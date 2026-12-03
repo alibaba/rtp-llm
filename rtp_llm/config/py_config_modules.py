@@ -29,6 +29,7 @@ from rtp_llm.ops import (
     RoleType,
     RuntimeConfig,
     SpeculativeExecutionConfig,
+    SpeculativeType,
     VitSeparation,
 )
 
@@ -1010,4 +1011,26 @@ def resolve_max_generate_batch_size(py_env_configs: PyEnvConfigs) -> int:
                 f"{py_env_configs.max_generate_batch_size_override}"
             )
         cap = py_env_configs.max_generate_batch_size_override
+    spec = py_env_configs.sp_config
+    if (
+        spec.type == SpeculativeType.DSPARK
+        and spec.sp_dspark_confidence_mode == "bounded"
+        and spec.sp_dspark_verify_budget_mode == "fixed"
+        and spec.sp_dspark_verify_mode == "packed"
+        and 0 < spec.sp_dspark_verify_budget < spec.gen_num_per_cycle
+        and not float(spec.sp_dspark_verify_budget).is_integer()
+        and py_env_configs.role_config.role_type == RoleType.DECODE
+        and py_env_configs.py_hw_kernel_config.enable_cuda_graph
+    ):
+        # Use the same cap for the Python model, DeepEP and scheduler before
+        # allocating any of their buffers. Each admitted batch needs a graph.
+        cap = min(cap, py_env_configs.concurrency_config.concurrency_limit)
+        buckets = py_env_configs.py_hw_kernel_config.decode_capture_batch_sizes
+        if buckets:
+            max_bucket = max(buckets)
+            if min(buckets) <= 0 or max_bucket > cap:
+                raise ValueError(
+                    f"Fractional DSpARK decode capture buckets must be in [1, {cap}]"
+                )
+            cap = max_bucket
     return cap

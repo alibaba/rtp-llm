@@ -196,6 +196,7 @@ class Qwen3DSparkRegistrationTest(unittest.TestCase):
             gen_num_per_cycle=7,
             sp_dspark_mask_token_id=-1,
             sp_dspark_sample_from_anchor=False,
+            sp_dspark_verify_budget=-1.0,
         )
         target_config = SimpleNamespace(
             num_layers=48,
@@ -220,6 +221,7 @@ class Qwen3DSparkRegistrationTest(unittest.TestCase):
             gen_num_per_cycle=7,
             sp_dspark_mask_token_id=-1,
             sp_dspark_sample_from_anchor=False,
+            sp_dspark_verify_budget=-1.0,
         )
         target_config = SimpleNamespace(
             num_layers=48,

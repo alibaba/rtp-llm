@@ -1,3 +1,4 @@
+import math
 import argparse
 import importlib
 import io
@@ -17,6 +18,135 @@ from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
+
+
+class DSparkConfidenceArgumentsTest(TestCase):
+    def parse_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.speculative_decoding_group_args import (
+            init_speculative_decoding_group_args,
+        )
+
+        configs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(configs)
+        init_speculative_decoding_group_args(parser, configs.sp_config)
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["server"]),
+        ):
+            parser.parse_args(args)
+        return configs.sp_config
+
+    def test_fractional_fixed_budget_from_cli_and_env_survives_pickle(self):
+        for args, env, expected in (
+            (
+                ["--sp_dspark_verify_budget", "2.5"],
+                {"SP_DSPARK_VERIFY_BUDGET": "1.5"},
+                2.5,
+            ),
+            ([], {"SP_DSPARK_VERIFY_BUDGET": "1.5"}, 1.5),
+            (None, {"SP_DSPARK_VERIFY_BUDGET": "0.25"}, 0.25),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_config(
+                    args,
+                    {
+                        "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+                        "GEN_NUM_PER_CIRCLE": "5",
+                        **env,
+                    },
+                )
+                for value in (config, pickle.loads(pickle.dumps(config))):
+                    self.assertEqual(value.sp_dspark_verify_budget, expected)
+                    self.assertIs(type(value.__getstate__()[10]), float)
+                    self.assertEqual(value.sp_dspark_verify_budget_mode, "fixed")
+
+    def test_fractional_packed_decode_batch_cap_matches_graph_capacity(self):
+        from rtp_llm.config.py_config_modules import (
+            PyEnvConfigs,
+            resolve_max_generate_batch_size,
+        )
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark", "--sp_dspark_verify_budget", "2.5"],
+            {"SP_DSPARK_CONFIDENCE_MODE": "bounded", "GEN_NUM_PER_CIRCLE": "5"},
+        )
+        configs.sp_config.sp_dspark_verify_mode = "packed"
+        configs.role_config.role_type = RoleType.DECODE
+        configs.concurrency_config.concurrency_limit = 8
+        configs.max_generate_batch_size_override = 16
+        hw = configs.py_hw_kernel_config
+        hw.enable_cuda_graph = True
+        hw.decode_capture_batch_sizes = []
+        self.assertEqual(resolve_max_generate_batch_size(configs), 8)
+        hw.decode_capture_batch_sizes = [1, 4]
+        self.assertEqual(
+            EngineConfig.create(configs).runtime_config.max_generate_batch_size, 4
+        )
+        hw.decode_capture_batch_sizes = [9]
+        with self.assertRaisesRegex(ValueError, "capture buckets"):
+            resolve_max_generate_batch_size(configs)
+        hw.enable_cuda_graph = False
+        self.assertEqual(resolve_max_generate_batch_size(configs), 16)
+        hw.enable_cuda_graph = True
+        configs.sp_config.sp_dspark_verify_mode = "dense"
+        self.assertEqual(resolve_max_generate_batch_size(configs), 16)
+
+    def test_fixed_draft_rows_follow_final_worker_config_after_pickle(self):
+        from rtp_llm.config.engine_config import (
+            EngineConfig,
+            dspark_draft_rows_by_batch,
+        )
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark", "--sp_dspark_verify_budget", "2.5"],
+            {"SP_DSPARK_CONFIDENCE_MODE": "bounded", "GEN_NUM_PER_CIRCLE": "5"},
+        )
+        configs.sp_config = pickle.loads(pickle.dumps(configs.sp_config))
+        configs.concurrency_config.concurrency_limit = 4
+        engine = EngineConfig.create(configs)
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10])
+        engine.runtime_config.max_generate_batch_size = 0
+        with self.assertRaisesRegex(ValueError, "at least one request"):
+            dspark_draft_rows_by_batch(engine)
+        engine.runtime_config.max_generate_batch_size = 7
+        self.assertEqual(
+            dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10, 13, 15, 18]
+        )
+        engine.concurrency_config.concurrency_limit = 88
+        engine.runtime_config.max_generate_batch_size = 100
+        for budget, batch, expected in (
+            (0.1, 3, 1),
+            (math.nextafter(1.1, 0.0), 100, 110),
+            (1.1, 100, 110),
+            (math.nextafter(1.1, math.inf), 100, 111),
+            (3.4, 88, 300),
+            (3.5455, 88, 313),
+            (math.nextafter(0.0, 1.0), 100, 1),
+        ):
+            with self.subTest(budget=budget, batch=batch):
+                engine.sp_config.sp_dspark_verify_budget = budget
+                rows = dspark_draft_rows_by_batch(engine)
+                self.assertEqual(len(rows), 101)
+                self.assertEqual(rows[0], 0)
+                self.assertEqual(rows[batch], expected)
+        engine.runtime_config.max_generate_batch_size = 4
+        self.assertEqual(len(dspark_draft_rows_by_batch(engine)), 89)
+
+        engine.sp_config.sp_dspark_verify_budget = 2
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget = 2.5
+        engine.sp_config.sp_dspark_verify_budget_mode = "adaptive"
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget_mode = "fixed"
+        engine.concurrency_config.concurrency_limit = 2**30
+        with self.assertRaisesRegex(ValueError, "int32"):
+            dspark_draft_rows_by_batch(engine)
 
 
 class ScrArgumentsTest(TestCase):

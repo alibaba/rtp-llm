@@ -640,13 +640,13 @@ class ModelFactory:
             raise ValueError(
                 "DSpark confidence temperature must be positive and finite"
             )
-        try:
-            budget = sp_config.sp_dspark_verify_budget
-        except AttributeError:
-            budget = -1
-        verify_budget = int(budget)
-        if verify_budget < -1 or verify_budget > gamma:
-            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        verify_budget = float(sp_config.sp_dspark_verify_budget)
+        if not math.isfinite(verify_budget) or (
+            verify_budget != -1 and not 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpark verify budget must be finite and either -1 or between 0 and gamma"
+            )
         if confidence_mode != "bounded" and verify_budget != -1:
             raise ValueError("DSpark verify budget requires bounded confidence mode")
         if verify_budget_mode == "adaptive" and (
@@ -655,6 +655,10 @@ class ModelFactory:
             raise ValueError(
                 "Adaptive DSpark verification requires bounded confidence mode, "
                 "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_budget_mode == "adaptive" and not verify_budget.is_integer():
+            raise ValueError(
+                "Adaptive DSpark verification requires an integer cold-start budget"
             )
         if verify_mode == "packed" and (
             confidence_mode != "bounded" or verify_budget < 0

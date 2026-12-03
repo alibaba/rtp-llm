@@ -55,6 +55,7 @@ struct GraphParams {
     c10::ScalarType  model_data_type       = c10::ScalarType::Float;
     bool is_packed_target_verify = false;
     int dspark_capacity_query_width = 0;
+    std::vector<int64_t> dspark_draft_rows_by_batch;  // Fixed fractional bank, indexed by live request count.
     std::vector<int> prefill_capture_seq_lens;
     std::vector<int> decode_capture_batch_sizes;
     int              generation_prefill_cuda_graph_max_requests = 0;

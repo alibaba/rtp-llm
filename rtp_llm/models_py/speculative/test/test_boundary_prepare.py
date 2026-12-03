@@ -159,6 +159,7 @@ class BoundaryPrepareTest(unittest.TestCase):
                         return torch.full(shape, -99, device="cuda", dtype=dtype)
 
                     meta = SimpleNamespace(
+                        valid_requests=None,
                         q_len_per_req=width,
                         window_size=window,
                         start_pos=buf((capacity,)),
