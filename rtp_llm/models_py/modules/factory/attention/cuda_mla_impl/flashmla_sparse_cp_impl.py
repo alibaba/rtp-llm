@@ -36,7 +36,6 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.triton_kv_scatter
     triton_kv_scatter,
 )
 from rtp_llm.ops import (
-    NVFP4_MLA_ROW_BYTES,
     AttentionConfigs,
     FMHAConfig,
     FMHAType,
@@ -2361,11 +2360,10 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
             use_cuda_graph=use_cuda_graph,
             bf16_prefill_num_heads=bf16_prefill_num_heads,
         )
-        self.deinterleave_rope = bool(deinterleave_rope)
         self._nvfp4_executor = Nvfp4MlaExecutor(
             kv_lora_rank=self.kv_lora_rank,
             scale=self.scale,
-            deinterleave_rope=self.deinterleave_rope,
+            deinterleave_rope=bool(deinterleave_rope),
         )
 
     def _use_gather_workspace(
@@ -2383,9 +2381,7 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
                 n_q, self.num_heads, self.top_k
             )
 
-    def pack_sharded_local(
-        self, kv_cache, *, out: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
+    def pack_sharded_local(self, kv_cache) -> torch.Tensor:
         from .nvfp4_mla_cache import gather_padded_nvfp4_mla_rows
 
         return gather_padded_nvfp4_mla_rows(
@@ -2394,7 +2390,6 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
             self.sharded_actual_local_kv_lens,
             self.sharded_workspace_starts,
             self.sharded_total_local_kv_len,
-            out=out,
         )
 
     def _gather_cp_history(self, kv_cache) -> torch.Tensor:
@@ -2592,6 +2587,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
         self._glm53_prefill_workspace: Optional[Glm53PrefillWorkspace] = None
         self.overlap_kv = (
             self._kv_cache_sharded
+            and not self.use_nvfp4_cache
             and self.fmha_impl._gather is not None
             and attn_configs.q_lora_rank > 0
             and not is_cuda_graph
@@ -2870,86 +2866,6 @@ class SparseMlaCpImpl(SparseMlaImpl):
             self.rope_impl.forward_query(q[:, :, self.nope_head_dim :], positions)
 
     @contextmanager
-    def _prepare_nvfp4_same_layer_kv_async(
-        self,
-        compressed_kv: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_cache,
-        compute: torch.cuda.Stream,
-        stream: torch.cuda.Stream,
-        local_rows: int,
-        width: int,
-        history_rows: int,
-    ):
-        """Overlap NVFP4 new-KV write and 336B sharded history gather with Indexer."""
-        op = self.fmha_impl
-        local_new = torch.cat((compressed_kv, k_pe), dim=-1)
-        raw = torch.empty(
-            (local_rows * self._cp_size, width),
-            dtype=compressed_kv.dtype,
-            device=compressed_kv.device,
-        )
-        local_packed = torch.empty(
-            (history_rows, NVFP4_MLA_ROW_BYTES),
-            dtype=torch.uint8,
-            device=compressed_kv.device,
-        )
-        history_u8 = torch.empty(
-            (history_rows * self._cp_size, NVFP4_MLA_ROW_BYTES),
-            dtype=torch.uint8,
-            device=compressed_kv.device,
-        )
-        stream.wait_stream(compute)
-        local_new.record_stream(stream)
-        raw.record_stream(stream)
-        local_packed.record_stream(stream)
-        history_u8.record_stream(stream)
-        try:
-            with torch.cuda.stream(stream):
-                all_gather_kv_overlap(local_new, Group.TP, output=raw)
-                raw_ckv, raw_kpe = raw.split(
-                    (compressed_kv.size(1), k_pe.size(1)), dim=-1
-                )
-                op.write_kv(
-                    compressed_kv,
-                    k_pe,
-                    kv_cache,
-                    gathered_kv=(raw_ckv, raw_kpe, None),
-                )
-                op.pack_sharded_local(kv_cache, out=local_packed)
-                all_gather_kv_overlap(local_packed, Group.TP, output=history_u8)
-                ready = torch.cuda.Event()
-                ready.record(stream)
-            # Drop staging buffers before Indexer/Q/Attention peak memory;
-            # record_stream above keeps their storage live until stream finishes.
-            del local_new, raw, raw_ckv, raw_kpe, local_packed
-            yield history_u8.reshape(-1, 1, NVFP4_MLA_ROW_BYTES), ready
-        finally:
-            compute.wait_stream(stream)
-
-    @contextmanager
-    def _prepare_nvfp4_history_async(self, kv_cache, compute, stream):
-        """Pack owned 336B NVFP4 rows on compute and all-gather history on overlap stream."""
-        local_packed = self.fmha_impl.pack_sharded_local(kv_cache)
-        history_u8 = torch.empty(
-            (self._cp_size * local_packed.size(0), NVFP4_MLA_ROW_BYTES),
-            dtype=torch.uint8,
-            device=local_packed.device,
-        )
-        stream.wait_stream(compute)
-        local_packed.record_stream(stream)
-        history_u8.record_stream(stream)
-        try:
-            with torch.cuda.stream(stream):
-                all_gather_kv_overlap(local_packed, Group.TP, output=history_u8)
-                ready = torch.cuda.Event()
-                ready.record(stream)
-            del local_packed
-            yield history_u8.reshape(-1, 1, NVFP4_MLA_ROW_BYTES), ready
-        finally:
-            compute.wait_stream(stream)
-
-    @contextmanager
     def _prepare_same_layer_kv_async(self, compressed_kv, k_pe, kv_cache):
         """Run both KV collectives and cache preparation beside the Indexer.
 
@@ -2972,19 +2888,6 @@ class SparseMlaCpImpl(SparseMlaImpl):
         if rank_major_slots.numel() != local_rows * self._cp_size:
             raise ValueError("CP KV gather rows differ from the rank-major write plan")
         history_rows = op.sharded_total_local_kv_len
-        if self.use_nvfp4_cache:
-            with self._prepare_nvfp4_same_layer_kv_async(
-                compressed_kv,
-                k_pe,
-                kv_cache,
-                compute,
-                stream,
-                local_rows,
-                width,
-                history_rows,
-            ) as prepared:
-                yield prepared
-            return
         capacity = max(local_rows, history_rows)
         local = torch.empty(
             (capacity, width), dtype=compressed_kv.dtype, device=compressed_kv.device
@@ -3091,12 +2994,6 @@ class SparseMlaCpImpl(SparseMlaImpl):
             # Forward cleanup owns the producer join. A layer-exit wait here
             # would serialize the next layer's prefetch before O projection.
             yield pipeline.prepare(layer_id, kv_cache)
-            return
-        if self.use_nvfp4_cache:
-            with self._prepare_nvfp4_history_async(
-                kv_cache, compute, stream
-            ) as prepared:
-                yield prepared
             return
         fused_kv = self.fmha_impl._allocate_fused_kv()
         # Pack before releasing independent compute. Otherwise Q BMM can use

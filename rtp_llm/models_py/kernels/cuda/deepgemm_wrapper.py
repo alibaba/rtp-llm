@@ -19,9 +19,11 @@ __all__ = [
     "fp8_fp4_gemm_nt",
     "m_grouped_fp8_fp4_gemm_nt_contiguous",
     "m_grouped_fp8_fp4_gemm_nt_masked",
+    "deepgemm_mqa_compact_rows",
     "fp8_mqa_logits",
     "fp8_paged_mqa_logits",
     "get_paged_mqa_logits_metadata",
+    "has_paged_mqa_logits_metadata",
     "mqa_uses_mxfp8",
     "per_token_cast_to_fp4",
     "cast_back_from_fp4",
@@ -800,6 +802,19 @@ _UNIT_Q_SCALE_CACHE: dict[torch.device, torch.Tensor] = {}
 _RETIRED_UNIT_Q_SCALES: list[torch.Tensor] = []
 
 
+def deepgemm_mqa_compact_rows() -> bool:
+    """Return True when DeepGEMM exposes the 2.8+ compact-row MQA API."""
+    return _fp8_mqa_logits_impl is None and _fp8_fp4_mqa_logits_impl is not None
+
+
+def has_paged_mqa_logits_metadata() -> bool:
+    """Return True when DeepGEMM provides paged MQA scheduler metadata helpers."""
+    return (
+        _get_paged_mqa_logits_metadata_impl is not None
+        and _get_num_sms_impl is not None
+    )
+
+
 def _unit_mxfp8_q_scale(
     shape: torch.Size, device: torch.device, *, cache: bool
 ) -> torch.Tensor:
@@ -819,15 +834,13 @@ def _unit_mxfp8_q_scale(
         new_cap = max(new_cap, cached.numel() * 2)
         # Retain prior buffers so already-captured CUDA graphs never dangle.
         _RETIRED_UNIT_Q_SCALES.append(cached)
-    init_stream = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(init_stream):
-        buf = torch.full(
-            (new_cap,),
-            _UNIT_UE8M0_PACKED_I32,
-            dtype=torch.int32,
-            device=device,
-        )
-    init_stream.synchronize()
+    buf = torch.full(
+        (new_cap,),
+        _UNIT_UE8M0_PACKED_I32,
+        dtype=torch.int32,
+        device=device,
+    )
+    torch.cuda.current_stream(device).synchronize()
     _UNIT_Q_SCALE_CACHE[device] = buf
     return buf[:numel].view(shape)
 

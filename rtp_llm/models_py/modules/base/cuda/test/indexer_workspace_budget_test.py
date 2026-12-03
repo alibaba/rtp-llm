@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+    deepgemm_mqa_compact_rows,
     fp8_mqa_logits,
     mqa_uses_mxfp8,
 )
@@ -59,13 +60,15 @@ class IndexerWorkspacePolicyTest(TestCase):
                 )
 
     def test_budget_uses_padding_and_live_writer_workspace(self):
-        for mxfp8 in (False, True):
-            with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=mxfp8):
+        for compact in (False, True):
+            with patch.object(
+                indexer_op_module, "deepgemm_mqa_compact_rows", return_value=compact
+            ):
                 for heads in (8, 16, 32, 64):
                     for k in (1, 255, 256, 257, 8193, 1000000):
                         for canonicalize in (False, True):
                             with self.subTest(
-                                mxfp8=mxfp8,
+                                compact=compact,
                                 heads=heads,
                                 k=k,
                                 canonical=canonicalize,
@@ -95,12 +98,16 @@ class IndexerWorkspacePolicyTest(TestCase):
                                 )
                                 self.assertGreater(next_peak, 256 * 1024 * 1024)
         # A 1-row view still retains its entire padded DeepGEMM allocation.
-        with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=False):
+        with patch.object(
+            indexer_op_module, "deepgemm_mqa_compact_rows", return_value=False
+        ):
             self.assertEqual(
                 _fp8_mqa_chunk_workspace_bytes(1, 257, 1, 32, torch.float32, False),
                 4 * 3072 + 4,
             )
-        with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=True):
+        with patch.object(
+            indexer_op_module, "deepgemm_mqa_compact_rows", return_value=True
+        ):
             self.assertEqual(
                 _fp8_mqa_chunk_workspace_bytes(1, 257, 1, 32, torch.float32, False),
                 4 * 1024 + 257 * 4,
@@ -311,9 +318,10 @@ class IndexerWorkspaceGpuTest(TestCase):
             return orig_logits(q_chunk, *args, **kwargs)
 
         with policy_env(env):
+            compact = deepgemm_mqa_compact_rows()
             expected_chunk = _fp8_mqa_logits_chunk_rows(
                 total_q,
-                kv_per_req if mqa_uses_mxfp8() else total_kv,
+                kv_per_req if compact else total_kv,
                 512,
                 32,
             )
@@ -326,7 +334,7 @@ class IndexerWorkspaceGpuTest(TestCase):
 
         self.assertTrue(torch.equal(actual, expected))
         self.assertEqual(seen_chunk_rows[0], expected_chunk)
-        if mqa_uses_mxfp8():
+        if compact:
             with policy_env(env):
                 self.assertGreater(
                     expected_chunk,

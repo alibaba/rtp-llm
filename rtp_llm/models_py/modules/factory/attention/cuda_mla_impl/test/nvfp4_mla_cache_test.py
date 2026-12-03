@@ -42,16 +42,23 @@ from rtp_llm.ops.compute_ops import LayerKVCache
 from rtp_llm.test.utils.port_util import PortManager
 
 
+def _e2m1_bins_rne_ref(scaled_abs: torch.Tensor) -> torch.Tensor:
+    """RNE E2M1 magnitude bin indices in [0, 7] matching Megatron-Bridge."""
+    bins = torch.where(scaled_abs > 5.0, 7, 6)
+    bins = torch.where(scaled_abs < 3.5, 5, bins)
+    bins = torch.where(scaled_abs <= 2.5, 4, bins)
+    bins = torch.where(scaled_abs < 1.75, 3, bins)
+    bins = torch.where(scaled_abs <= 1.25, 2, bins)
+    bins = torch.where(scaled_abs < 0.75, 1, bins)
+    return torch.where(scaled_abs <= 0.25, 0, bins).to(torch.uint8)
+
+
 def _e2m1_qdq_rne_ref(x_scaled: torch.Tensor) -> torch.Tensor:
     """Mirror Megatron-Bridge ``_e2m1_qdq_rne_torch`` (RNE E2M1 with forced +0)."""
-    ax = x_scaled.abs().clamp(max=6.0)
-    q = torch.where(ax > 5.0, 6.0, 4.0)
-    q = torch.where(ax < 3.5, 3.0, q)
-    q = torch.where(ax <= 2.5, 2.0, q)
-    q = torch.where(ax < 1.75, 1.5, q)
-    q = torch.where(ax <= 1.25, 1.0, q)
-    q = torch.where(ax < 0.75, 0.5, q)
-    q = torch.where(ax <= 0.25, 0.0, q)
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x_scaled.device
+    )
+    q = lut[_e2m1_bins_rne_ref(x_scaled.abs().clamp(max=6.0)).long()]
     return torch.where(q == 0.0, torch.zeros_like(q), torch.where(x_scaled < 0.0, -q, q))
 
 
@@ -67,17 +74,26 @@ def _megatron_bridge_nvfp4_block16_no_gsf_ref(value: torch.Tensor) -> torch.Tens
     )
 
 
-def _megatron_bridge_fp8_group128_ref(value: torch.Tensor) -> torch.Tensor:
-    """Mirror Megatron-Bridge ``fp8_group128_activation`` (UE8M0 ceiling scales)."""
-    cols = value.shape[-1]
-    blocks = value.reshape(-1, cols).float().view(-1, cols // 128, 128)
-    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+def _fp8_group128_ue8m0_quant_ref(
+    value: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mirror Megatron-Bridge ``fp8_group128_activation`` quantized FP8 + UE8M0 scales."""
+    groups = value.float().unflatten(-1, (-1, 128))
+    amax = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
     bits = (amax / 448.0).contiguous().view(torch.int32)
     scale = (
         (bits & 0x7F800000) + ((bits & 0x007FFFFF) != 0).to(torch.int32) * 0x00800000
     ).view(torch.float32)
-    quantized = (blocks / scale).to(torch.float8_e4m3fn).float()
-    return (quantized * scale).reshape(value.shape).to(value.dtype)
+    quantized = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return quantized, scale.squeeze(-1)
+
+
+def _megatron_bridge_fp8_group128_ref(value: torch.Tensor) -> torch.Tensor:
+    """Mirror Megatron-Bridge ``fp8_group128_activation`` (UE8M0 ceiling scales)."""
+    quantized, scale = _fp8_group128_ue8m0_quant_ref(value)
+    return (quantized.float() * scale.unsqueeze(-1)).reshape(value.shape).to(
+        value.dtype
+    )
 
 
 def _quant_segment_nvfp4_ref(
@@ -87,23 +103,15 @@ def _quant_segment_nvfp4_ref(
     width = values.shape[-1]
     prefix = values.shape[:-1]
     groups = values.float().reshape(*prefix, width // 16, 16)
-    abs_groups = groups.abs()
-    block_amax = abs_groups.amax(dim=-1).clamp_min(1e-12)
+    block_amax = groups.abs().amax(dim=-1).clamp_min(1e-12)
     # Match PyTorch CUDA aten::div.Scalar: block_amax / 6.0 == block_amax * float32(1/6).
     group_scale = (
         (block_amax * 0.1666666716337204)
         .clamp(min=1.0 / 512.0, max=448.0)
         .to(torch.float8_e4m3fn)
     )
-    scaled_abs = (abs_groups / group_scale.float().unsqueeze(-1)).clamp(max=6.0)
-
-    bins = torch.where(scaled_abs > 5.0, 7, 6)
-    bins = torch.where(scaled_abs < 3.5, 5, bins)
-    bins = torch.where(scaled_abs <= 2.5, 4, bins)
-    bins = torch.where(scaled_abs < 1.75, 3, bins)
-    bins = torch.where(scaled_abs <= 1.25, 2, bins)
-    bins = torch.where(scaled_abs < 0.75, 1, bins)
-    bins = torch.where(scaled_abs <= 0.25, 0, bins).to(torch.uint8)
+    scaled_abs = (groups.abs() / group_scale.float().unsqueeze(-1)).clamp(max=6.0)
+    bins = _e2m1_bins_rne_ref(scaled_abs)
     sign_bits = torch.where((groups < 0.0) & (bins != 0), 8, 0).to(torch.uint8)
     encoded = (bins | sign_bits).reshape(*prefix, width)
     packed = encoded[..., 0::2] | (encoded[..., 1::2] << 4)
@@ -116,8 +124,8 @@ def _dequant_segment_nvfp4_ref(rows: torch.Tensor, width: int) -> torch.Tensor:
     scale_end = scale_start + width // 16
     packed = rows[..., :scale_start]
     codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
-    code = (codes & 7).float()
-    value = torch.where(code < 4, code / 2, torch.where(code < 7, code - 2, 6))
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=rows.device)
+    value = lut[(codes & 7).long()]
     value = torch.where((codes & 8) != 0, -value, value)
     blocks = rows[..., scale_start:scale_end].view(torch.float8_e4m3fn).float()
     grouped = value.reshape(*rows.shape[:-1], width // 16, 16)
@@ -146,10 +154,8 @@ def _pack_nvfp4_mla_rows_ref(
 def _nvfp4_mla_rows_to_fp8_ref(
     packed: torch.Tensor, *, deinterleave_rope: bool = True
 ) -> torch.Tensor:
-    nope_bf16 = (
-        _dequant_segment_nvfp4_ref(packed[..., :MLA_NOPE_BYTES], 512)
-        .to(torch.bfloat16)
-        .float()
+    nope_bf16 = _dequant_segment_nvfp4_ref(packed[..., :MLA_NOPE_BYTES], 512).to(
+        torch.bfloat16
     )
     rope_de = _dequant_segment_nvfp4_ref(
         packed[..., MLA_NOPE_BYTES : MLA_NOPE_BYTES + MLA_ROPE_BYTES], 64
@@ -157,21 +163,10 @@ def _nvfp4_mla_rows_to_fp8_ref(
     if deinterleave_rope:
         rope_de = torch.stack((rope_de[..., :32], rope_de[..., 32:]), dim=-1).flatten(-2)
     rope = rope_de.to(torch.bfloat16)
-
-    groups = nope_bf16.unflatten(-1, (-1, 128))
-    raw_scale = groups.abs().amax(-1).clamp_min(1e-4) / 448.0
-    bits = raw_scale.contiguous().view(torch.int32)
-    exp = (bits & 0x7F800000) + ((bits & 0x007FFFFF) != 0).to(torch.int32) * 0x00800000
-    scales = exp.view(torch.float32)
-    fp8_vals = (
-        (groups / scales.unsqueeze(-1))
-        .clamp(-448.0, 448.0)
-        .flatten(-2)
-        .to(torch.float8_e4m3fn)
-    )
+    fp8_vals, scales = _fp8_group128_ue8m0_quant_ref(nope_bf16)
     return torch.cat(
         (
-            fp8_vals.view(torch.uint8),
+            fp8_vals.flatten(-2).view(torch.uint8),
             scales.contiguous().view(torch.uint8),
             rope.contiguous().view(torch.uint8),
         ),
@@ -183,16 +178,18 @@ def _nvfp4_mla_rows_to_bf16_qad_ref(
     packed: torch.Tensor, *, deinterleave_rope: bool = True
 ) -> torch.Tensor:
     """Reference matching Megatron-Bridge mla_cache_backend (NVFP4 + FP8 kv_c Q/DQ)."""
-    fp8_rows = _nvfp4_mla_rows_to_fp8_ref(packed, deinterleave_rope=deinterleave_rope)
-    fp8_vals = fp8_rows[..., :512].contiguous().view(torch.float8_e4m3fn).float()
-    scales = fp8_rows[..., 512:528].contiguous().view(torch.float32)
-    rope = fp8_rows[..., 528:].contiguous().view(torch.bfloat16)
-    nope_qad = (
-        (fp8_vals.unflatten(-1, (4, 128)) * scales.unsqueeze(-1))
-        .flatten(-2)
-        .to(torch.bfloat16)
+    nope_bf16 = _dequant_segment_nvfp4_ref(packed[..., :MLA_NOPE_BYTES], 512).to(
+        torch.bfloat16
     )
-    return torch.cat((nope_qad, rope), dim=-1)
+    rope_de = _dequant_segment_nvfp4_ref(
+        packed[..., MLA_NOPE_BYTES : MLA_NOPE_BYTES + MLA_ROPE_BYTES], 64
+    )
+    if deinterleave_rope:
+        rope_de = torch.stack((rope_de[..., :32], rope_de[..., 32:]), dim=-1).flatten(-2)
+    return torch.cat(
+        (_megatron_bridge_fp8_group128_ref(nope_bf16), rope_de.to(torch.bfloat16)),
+        dim=-1,
+    )
 
 
 @skipUnless(torch.cuda.is_available(), "requires a CUDA device")

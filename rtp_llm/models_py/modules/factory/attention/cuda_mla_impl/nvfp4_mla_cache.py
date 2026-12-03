@@ -240,7 +240,7 @@ def write_nvfp4_mla_cache(
     )
 
 
-@triton.jit(do_not_specialize=["total_rows", "max_blocks", "batch_size"])
+@triton.jit(do_not_specialize=["total_rows", "bt_stride_0", "max_blocks", "batch_size"])
 def _gather_mla_rows(
     Cache,
     BlockTable,
@@ -486,7 +486,7 @@ def _transcode_selected_mla_rows_to_fp8_kernel(
     tl.store(
         Out + r[:, None] * _TL_FP8_ROW_BYTES + col[None, :],
         tl.reshape(quantized, (_TL_ROWS_PER_CTA, 512)).to(tl.uint8, bitcast=True),
-        mask=in_bounds[:, None],
+        mask=valid[:, None],
     )
     out_f32 = tl.cast(Out, tl.pointer_type(tl.float32))
     grp = tl.arange(0, 4)
@@ -496,7 +496,7 @@ def _transcode_selected_mla_rows_to_fp8_kernel(
         + _TL_FP8_SCALE_WORD_OFFSET
         + grp[None, :],
         scale,
-        mask=in_bounds[:, None],
+        mask=valid[:, None],
     )
     out_bf16 = tl.cast(Out, tl.pointer_type(tl.bfloat16))
     j = tl.arange(0, 64)
@@ -507,12 +507,12 @@ def _transcode_selected_mla_rows_to_fp8_kernel(
         + _TL_FP8_ROPE_BF16_OFFSET
         + dst_j[None, :],
         r_out,
-        mask=in_bounds[:, None],
+        mask=valid[:, None],
     )
     tl.store(Remapped + r, tl.where(valid, r, -1).to(tl.int32), mask=in_bounds)
 
 
-@triton.jit(do_not_specialize=["num_rows", "max_blocks", "batch_size"])
+@triton.jit(do_not_specialize=["num_rows", "bt_stride_0", "max_blocks", "batch_size"])
 def _transcode_paged_mla_rows_to_bf16_kernel(
     Packed,
     Starts,

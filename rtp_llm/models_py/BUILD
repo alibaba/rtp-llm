@@ -154,33 +154,6 @@ py_test(
 )
 
 py_test(
-    name = "glm5_mega_moe_nvfp4_test",
-    srcs = ["modules/glm5_mega_moe/test_mega_moe_nvfp4.py"],
-    main = "modules/glm5_mega_moe/test_mega_moe_nvfp4.py",
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = ["SM103_CU13"],
-    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
-)
-
-py_test(
-    name = "glm5_mega_moe_nvfp4_ep_test",
-    srcs = [
-        "modules/glm5_mega_moe/test_mega_moe_nvfp4.py",
-        "modules/glm5_mega_moe/test_mega_moe_nvfp4_ep.py",
-    ],
-    main = "modules/glm5_mega_moe/test_mega_moe_nvfp4_ep.py",
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "2"},
-    tags = ["SM103_CU13"],
-    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
-)
-
-py_test(
     name = "gc_moe_contract_test",
     srcs = ["modules/glm5_gc_moe/test_gc_moe_contract.py"],
     main = "modules/glm5_gc_moe/test_gc_moe_contract.py",

@@ -148,6 +148,8 @@ class Nvfp4MlaExecutor:
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Decode / selected-row path: transcode addressed rows to FP8 pages."""
+        if q.size(0) == 0:
+            return q.new_empty((0, actual_heads, self.kv_lora_rank))
         indices = _topk_2d(physical_indices)
         topk = int(indices.size(1))
         chunk_rows = max(1, MAX_NVFP4_MLA_SELECTED_ROWS // topk)

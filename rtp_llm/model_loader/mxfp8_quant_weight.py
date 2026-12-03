@@ -27,8 +27,6 @@ from rtp_llm.model_loader.weight_module import CompositeWeight, WeightModule
 from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
     W,
-    ffn_sp_0,
-    ffn_sp_neg1,
     identity,
     is_v4_weight,
     pad,
@@ -132,14 +130,6 @@ class Mxfp8Weight(PerBlockFp8Weight):
             and getattr(self, "kernel", None) is not None
         ):
             kernel_split = self.kernel._get_split_func()
-            # FFN tensors follow FFN TP, which can differ from attention TP
-            # when sequence parallelism replicates the shared expert on every
-            # EP rank. The stacked w13 splitter already follows FFN TP.
-            if self.kernel.name in (W.ffn_w1, W.ffn_w3):
-                kernel_split = ffn_sp_0
-            elif self.kernel.name == W.ffn_w2:
-                kernel_split = ffn_sp_neg1
-            self.kernel._get_split_func = lambda _f=kernel_split: _f
             self.scale._get_split_func = lambda _f=kernel_split: _f
 
     def _get_scale_suffix(self, scale_fmt: object) -> str:

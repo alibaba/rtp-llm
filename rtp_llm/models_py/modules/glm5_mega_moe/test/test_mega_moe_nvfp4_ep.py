@@ -8,7 +8,9 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from rtp_llm.models_py.modules.glm5_mega_moe import test_mega_moe_nvfp4 as nvfp4_test
+from rtp_llm.models_py.modules.glm5_mega_moe.test import (
+    test_mega_moe_nvfp4 as nvfp4_test,
+)
 
 
 def _worker(rank: int, init_path: str) -> None:

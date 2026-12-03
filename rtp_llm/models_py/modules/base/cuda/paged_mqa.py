@@ -49,10 +49,8 @@ def _cached_query_indices(
         # Retain prior buffers so already-captured CUDA graphs never dangle.
         _RETIRED_QUERY_INDICES.append(cached)
     cap_groups = (min_tokens + group_size - 1) // group_size
-    init_stream = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(init_stream):
-        buf = _make_query_indices(cap_groups, group_size, device)
-    init_stream.synchronize()
+    buf = _make_query_indices(cap_groups, group_size, device)
+    torch.cuda.current_stream(device).synchronize()
     _QUERY_INDICES_CACHE[key] = buf
     return buf[:total_tokens]
 

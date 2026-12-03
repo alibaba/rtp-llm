@@ -10,6 +10,7 @@ from rtp_llm.models_py import prefill_optimization as _prefill_optimization
 from rtp_llm.models_py.distributed.collective_torch import Group, barrier
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
 from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+    deepgemm_mqa_compact_rows,
     fp8_mqa_logits,
     fp8_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
@@ -56,9 +57,9 @@ def _fp8_mqa_chunk_workspace_bytes(
         return 0
     block_q = 128 // index_n_heads
     padded_rows = (rows + block_q - 1) // block_q * block_q
-    if mqa_uses_mxfp8():
-        # SM100 DeepGEMM 2.8+ outputs BF16 compact rows (split_kv=384, 1024B
-        # row stride), then deepgemm_wrapper casts to score_dtype while the BF16
+    if deepgemm_mqa_compact_rows():
+        # DeepGEMM 2.8+ outputs BF16 compact rows (split_kv=384, 1024B row
+        # stride), then deepgemm_wrapper casts to score_dtype while the BF16
         # buffer is still live before releasing it ahead of TopK allocation.
         bf16_cols = (num_kv_tokens + 383) // 384 * 384
         bf16_row_bytes = (bf16_cols * 2 + 1023) // 1024 * 1024
@@ -314,6 +315,7 @@ class IndexerOp(nn.Module):
         self.block_size = block_size
         self.is_neox_style = is_neox_style
         self.use_hadamard = use_hadamard
+        self._mqa_compact_rows = deepgemm_mqa_compact_rows()
         self._mqa_mxfp8 = mqa_uses_mxfp8()
         if self._mqa_mxfp8 and (index_head_dim != 128 or block_size != 128):
             raise ValueError("SM100 MXFP8 Indexer MQA requires 128-element keys")
@@ -949,7 +951,7 @@ class IndexerOp(nn.Module):
         # DeepGEMM 2.8+ compact rows have width prefill_max_kv_len, not total_kv_tokens.
         chunk_rows = _fp8_mqa_logits_chunk_rows(
             num_rows,
-            prefill_max_kv_len if self._mqa_mxfp8 else total_kv_tokens,
+            prefill_max_kv_len if self._mqa_compact_rows else total_kv_tokens,
             self.index_topk,
             self.index_n_heads,
             topk_backend=self._prefill_topk_backend,
@@ -1251,7 +1253,7 @@ class IndexerOp(nn.Module):
                 return topk_result
             chunk_rows = _fp8_mqa_logits_chunk_rows(
                 nr,
-                prefill_max_kv_len if self._mqa_mxfp8 else total_kv_tokens,
+                prefill_max_kv_len if self._mqa_compact_rows else total_kv_tokens,
                 self.index_topk,
                 self.index_n_heads,
                 topk_backend=self._prefill_topk_backend,

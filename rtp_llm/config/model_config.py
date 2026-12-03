@@ -282,6 +282,8 @@ class ModelConfig(CppModelConfig):
             return 0
         # Get kv_cache_dtype from attn_config
         kv_cache_dtype_enum = self.attn_config.kv_cache_dtype
+        if kv_cache_dtype_enum == KvCacheDataType.NVFP4:
+            return self.num_layers * NVFP4_MLA_ROW_BYTES * self.max_seq_len
         kv_cache_bytes = (
             1
             if kv_cache_dtype_enum in [KvCacheDataType.FP8, KvCacheDataType.INT8]

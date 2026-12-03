@@ -373,12 +373,13 @@ class QuantizationConfig(ABC):
         mixed_attention = bool(
             (config_json.get("text_config") or {}).get("full_attention_interval", 0)
         )
-        excluded = (
+        excluded = list(
             modelopt_quant.get("exclude_modules")
             or quant_config.get("exclude_modules")
-            or quant_config.get("ignore")
             or []
         )
+        if quant_config.get("ignore"):
+            excluded.extend(quant_config["ignore"])
         raw_scale_fmt = modelopt_quant.get("scale_fmt")
         if raw_scale_fmt is None:
             raw_scale_fmt = quant_config.get("scale_fmt")
@@ -545,7 +546,6 @@ class QuantizationConfig(ABC):
                         "group_size": 16,
                         "is_quanted": True,
                         "mixed_attention": mixed_attention,
-                        "hybrid_attn_quant_method": hybrid_method,
                         "scale_fmt": scale_fmt,
                         "exclude_modules": excluded,
                     }

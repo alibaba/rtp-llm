@@ -23,7 +23,7 @@ import torch
 
 from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
     get_paged_mqa_logits_metadata,
-    has_deep_gemm,
+    has_paged_mqa_logits_metadata,
 )
 from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_schedule_inputs
 from rtp_llm.models_py.modules.factory.attention import common
@@ -594,7 +594,6 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
 
         deinterleave_rope = bool(kwargs.pop("deinterleave_rope", True))
         super().__init__(*args, **kwargs)
-        self.deinterleave_rope = deinterleave_rope
         self._nvfp4_executor = Nvfp4MlaExecutor(
             kv_lora_rank=self.kv_lora_rank,
             scale=self.scale,
@@ -688,8 +687,6 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
 
 class SparseMlaImpl(MlaImplBase):
     """Wraps a SparseMlaOp / SparseMlaFp8Op / SparseMlaNvfp4Op with rope, KV write, and absorbed BMMs."""
-
-    use_nvfp4_cache: bool = False
 
     def __init__(
         self,
@@ -815,7 +812,7 @@ class SparseMlaImpl(MlaImplBase):
             or not bool(getattr(attn_inputs, "is_prefill", False))
         ):
             return
-        if not has_deep_gemm():
+        if not has_paged_mqa_logits_metadata():
             return
 
         if _is_multi_token_decode(attn_inputs):
