@@ -60,6 +60,7 @@ struct GroupSetResource {
     CandidateMeta candidate_meta;
     uint64_t      eviction_access_seq{0};
     uint64_t      generation{0};
+    CacheBlockOrigin origin{CacheBlockOrigin::Unknown};
 
     bool hasTier(Tier tier) const {
         switch (tier) {

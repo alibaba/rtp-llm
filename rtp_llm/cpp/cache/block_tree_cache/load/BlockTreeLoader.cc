@@ -290,6 +290,12 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
             }
         }
     }
+    const size_t local_count =
+        result.async_context ? result.async_context->localMatchedBlocks() : result.matched_device_blocks;
+    result.block_origins.reserve(local_count);
+    for (size_t i = 0; i < local_count; ++i) {
+        result.block_origins.push_back(path[i]->blockOrigin());
+    }
     if (result.async_context) {
         result.async_context->setLocalMatchLengths(result.matched_device_blocks, result.matched_device_host_blocks);
         result.async_context->setValidPrefix(valid_prefix);

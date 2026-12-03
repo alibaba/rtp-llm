@@ -46,6 +46,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/store/BlockTreeStorer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/ClientWrapper.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/CacheKeyMeta.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/PayloadDispatchProof.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/PublicationSettlement.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/GroupPolicy.h"
@@ -752,8 +753,11 @@ public:
         (void)remainingTimeout(request, "before match");
         bool                        success = false;
         kv_cache_manager::Locations locations;
+        std::vector<std::string>    key_metas;
+        size_t                      meta_begin = 0;
         bool                        positional = query_type == kv_cache_manager::QueryType::QT_BATCH_GET;
         if (kv_cache_config_.kvcm_read_backend_type != 0) {
+            std::vector<std::vector<std::string>> backend_metas;
             auto result = client_wrapper_->getCacheLocationsByBackend(
                 "",
                 trace_id,
@@ -761,23 +765,32 @@ public:
                 {},
                 request.local_matched_blocks_num,
                 {},
-                static_cast<kv_cache_manager::StorageType>(kv_cache_config_.kvcm_read_backend_type));
+                static_cast<kv_cache_manager::StorageType>(kv_cache_config_.kvcm_read_backend_type),
+                &backend_metas);
             success = result.first;
             if (success) {
                 locations = selectBackendLocations(result.second);
+                if (backend_metas.size() == locations.size()) {
+                    key_metas.resize(locations.size());
+                    for (size_t i = 0; i < locations.size(); ++i) {
+                        if (!locations[i].empty() && backend_metas[i].size() == 1)
+                            key_metas[i] = std::move(backend_metas[i].front());
+                    }
+                }
+                meta_begin = request.local_matched_blocks_num;
             }
             positional = true;
         } else if (positional && request.local_matched_blocks_num > 0) {
             const CacheKeysType query_keys(keys.begin() + request.local_matched_blocks_num, keys.end());
             auto result = client_wrapper_->match(
-                "", trace_id, query_type, query_keys, kv_cache_manager::BlockMaskOffset{0}, {});
+                "", trace_id, query_type, query_keys, kv_cache_manager::BlockMaskOffset{0}, {}, &key_metas);
             success = result.first;
             locations = std::move(result.second);
             if (success) {
                 locations.insert(locations.begin(), request.local_matched_blocks_num, kv_cache_manager::Location{});
             }
         } else {
-            auto result = client_wrapper_->match("", trace_id, query_type, keys, request.local_matched_blocks_num, {});
+            auto result = client_wrapper_->match("", trace_id, query_type, keys, request.local_matched_blocks_num, {}, &key_metas);
             success     = result.first;
             locations   = std::move(result.second);
         }
@@ -791,6 +804,7 @@ public:
         if (positional) {
             auto meta                              = std::make_shared<KVCMMatchMeta>();
             meta->locations                        = reusableLocations(request, std::move(locations));
+            meta->block_origins = kvcm::decodeCacheKeyMetas(key_metas, meta_begin, meta->locations.size());
             meta->filtered                         = true;
             collector.remote_match_fail_qps        = false;
             collector.remote_match_reuse_block_num = static_cast<int64_t>(meta->locations.size());
@@ -811,6 +825,7 @@ public:
         }
         auto meta                              = std::make_shared<KVCMMatchMeta>();
         meta->locations                        = std::move(locations);
+        meta->block_origins = kvcm::decodeCacheKeyMetas(key_metas, 0, locations_view.size());
         collector.remote_match_fail_qps        = false;
         collector.remote_match_reuse_block_num = static_cast<int64_t>(locations_view.size());
         lookup_outcome = !locations_view.empty() ? "usable_found" :
@@ -1114,7 +1129,8 @@ public:
                                                      /*tokens=*/{},
                                                      location_spec_group_names,
                                                      /*write_timeout_seconds=*/300,
-                                                     kv_cache_config_.kvcm_min_replica_count);
+                                                     kv_cache_config_.kvcm_min_replica_count,
+                                                     request.block_origins);
         }();
         RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
         publication.start_acknowledged = true;
@@ -3262,6 +3278,7 @@ bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& reso
                 snapshot->decode_publication_keys = std::make_shared<const CacheKeysType>(resource.cacheKeys(0));
             }
             snapshot->decode_endpoint = resource.decode_endpoint;
+            snapshot->copyHandoffOriginsFrom(resource);
             if (const auto handoff = resource.prefillComputedEnd()) snapshot->recordPrefillComputedEnd(*handoff);
             admitted = enqueuePlannedWrite(
                 [this, snapshot = std::move(snapshot), admission = std::move(admission), end, deadline] {

@@ -132,6 +132,8 @@ public:
 
     void holdKVCacheForPDSep();
     void releaseKVCacheForPDSep();
+    CacheReuseOriginPrefix adoptedOriginPrefix() const;
+    const auto& prefillHandoffOrigins() const { return prefill_handoff_origins_; }
 
     std::string debugString() const {
         std::stringstream debug_string;
@@ -177,6 +179,7 @@ private:
 
     // Physical block pins held for PD separation.
     std::shared_ptr<KVCacheResource> pd_kvcache_ref_;
+    std::optional<CacheReuseOriginPrefix> prefill_handoff_origins_;
 };
 
 }  // namespace rtp_llm

@@ -1,4 +1,5 @@
 #include "ClientWrapper.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/CacheKeyMeta.h"
 #include <utility>
 #include <limits>
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/SdkBufferSafety.h"
@@ -345,8 +346,15 @@ ClientWrapper::match(const std::string&                      unique_id,
                      kv_cache_manager::QueryType             query_type,
                      const std::vector<int64_t>&             keys,
                      const kv_cache_manager::BlockMask&      block_mask,
-                     const kv_cache_manager::ForwardContext& forward_context) {
+                     const kv_cache_manager::ForwardContext& forward_context,
+                     std::vector<std::string>* key_metas) {
+    if (key_metas) key_metas->clear();
     CHECK_INIT2(unique_id);
+#ifdef KVCM_HAS_CACHE_KEY_META
+    if (key_metas) {
+        CALL_CLIENT2(MatchLocationWithMeta, trace_id, query_type, keys, {}, block_mask, forward_context.sw_size, {}, *key_metas);
+    }
+#endif
     CALL_CLIENT2(MatchLocation, trace_id, query_type, keys, {}, block_mask, forward_context.sw_size, {});
 }
 
@@ -357,8 +365,17 @@ ClientWrapper::getWriteLocation(const std::string&              unique_id,
                                 const std::vector<int64_t>&     tokens,
                                 const std::vector<std::string>& location_spec_group_names,
                                 int64_t                         write_timeout_seconds,
-                                int32_t                         min_replica_count) {
+                                int32_t                         min_replica_count,
+                                const std::vector<CacheBlockOrigin>& block_origins) {
     CHECK_INIT2(unique_id);
+#ifdef KVCM_HAS_CACHE_KEY_META
+    if (!block_origins.empty()) {
+        CALL_CLIENT2(StartWriteWithMeta, trace_id, keys, tokens, location_spec_group_names,
+                     write_timeout_seconds, min_replica_count, encodeCacheKeyMetas(block_origins, keys.size()));
+    }
+#else
+    (void)block_origins;
+#endif
     auto [ec, result] = client->StartWrite(trace_id, keys, tokens, location_spec_group_names,
                                           write_timeout_seconds, min_replica_count);
     if (!checkError(ec, client)) {
@@ -380,8 +397,16 @@ ClientWrapper::getCacheLocationsByBackend(const std::string& unique_id, const st
                                           const std::vector<int64_t>& keys, const std::vector<int64_t>& tokens,
                                           const kv_cache_manager::BlockMask& block_mask,
                                           const std::vector<std::string>& location_spec_names,
-                                          kv_cache_manager::StorageType backend_type) {
+                                          kv_cache_manager::StorageType backend_type,
+                                          std::vector<std::vector<std::string>>* key_metas) {
+    if (key_metas) key_metas->clear();
     CHECK_INIT2(unique_id);
+#ifdef KVCM_HAS_CACHE_KEY_META
+    if (key_metas) {
+        CALL_CLIENT2(GetCacheLocationsByBackendWithMeta, trace_id, keys, tokens, block_mask, location_spec_names,
+                     backend_type, kv_cache_manager::BackendSelectStrategy::LSS_WEIGHTED_RANDOM, *key_metas);
+    }
+#endif
     CALL_CLIENT2(GetCacheLocationsByBackend, trace_id, keys, tokens, block_mask, location_spec_names,
                  backend_type, kv_cache_manager::BackendSelectStrategy::LSS_WEIGHTED_RANDOM);
 }

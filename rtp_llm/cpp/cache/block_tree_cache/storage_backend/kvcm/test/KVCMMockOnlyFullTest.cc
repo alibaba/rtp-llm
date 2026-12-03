@@ -259,12 +259,16 @@ TEST(KVCMMockOnlyFullTest, SwaPayloadMatchUsesBatchLocationsForFullPrefix) {
         {{"tp0_Ffull0", "full_101"}},
         {{"tp0_Ffull0", "full_102"}, {"tp0_Lwindow0", "window_102"}},
         {{"tp0_Ffull0", "full_103"}, {"tp0_Lwindow0", "window_103"}}};
+    client->matched_key_metas = {"P", "D", ""};
     EXPECT_CALL(*client, match(_, _, kv_cache_manager::QueryType::QT_BATCH_GET,
                               std::vector<int64_t>({101, 102, 103}), _, _))
         .WillOnce(Return(std::make_pair(true, locations)));
     const auto result = match(*backend.backend, makeStorageRequest(environment, {101, 102, 103}));
     EXPECT_TRUE(result.success);
     EXPECT_EQ(result.matched_blocks_num, 3u);
+    ASSERT_NE(result.match_meta, nullptr);
+    EXPECT_EQ(result.match_meta->block_origins,
+              (std::vector<CacheBlockOrigin>{CacheBlockOrigin::Prefill, CacheBlockOrigin::Decode, CacheBlockOrigin::Unknown}));
 }
 
 TEST(KVCMMockOnlyFullTest, BackendMatchStopsAtAMissAndPreservesReadUriPosition) {
@@ -324,6 +328,7 @@ TEST(KVCMMockOnlyFullTest, BackendReadPreservesLocalPrefixAndStopsAtRemoteMiss) 
         {{backend_type, spec_size, {{"tp0_Fdefault", "uri_103"}}}}, {},
         {{backend_type, spec_size, {{"tp0_Fdefault", "uri_105"}}}}};
     const kv_cache_manager::BlockMask offset = kv_cache_manager::BlockMaskOffset{1};
+    client->backend_key_metas = {{"P"}, {"D"}, {"P"}, {}, {"D"}};
     EXPECT_CALL(*client, getCacheLocationsByBackend(_, _, std::vector<int64_t>({101, 102, 103, 104, 105}), _,
                                                    offset, _, backend_type))
         .WillOnce(Return(std::make_pair(true, locations)));
@@ -334,6 +339,8 @@ TEST(KVCMMockOnlyFullTest, BackendReadPreservesLocalPrefixAndStopsAtRemoteMiss) 
     ASSERT_NE(result.match_meta, nullptr);
 
     // Only the contiguous remote suffix is materialized; the hit after the miss is excluded.
+    EXPECT_EQ(result.match_meta->block_origins,
+              (std::vector<CacheBlockOrigin>{CacheBlockOrigin::Decode, CacheBlockOrigin::Prefill}));
     request.keys = std::make_shared<const CacheKeysType>(CacheKeysType{101, 102, 103});
     request.handles.resize(result.matched_blocks_num);
     const std::vector<void*> bases{blockBase(environment, "default", block_ids[1]),
