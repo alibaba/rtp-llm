@@ -140,7 +140,7 @@ def subscribe_deps():
         }),
     )
 
-_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+29dfed2.cu132-py3-none-any.whl#sha256=c7602cab6272d5c08aa3895f29cf5e761c89fffefbbd63e4224a016b573cbdf0"
+_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode,main-scores] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+a3e585f.cu132-py3-none-any.whl#sha256=bea6c47560d31a27e3640dc45e7c0a671e8bdec2ca4f32581d7818f3025309e8"
 
 # Keep the release metadata aligned with both CUDA 13 requirements locks.
 _CUDA13_FLASHINFER_WHEEL_DEPS = [

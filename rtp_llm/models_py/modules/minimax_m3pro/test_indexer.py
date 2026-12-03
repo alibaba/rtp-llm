@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -104,22 +105,36 @@ class M3ProIndexerTest(unittest.TestCase):
 
         def select():
             _rtp_llm_ops.topk_v3_k128_small_decode(
-                scores, batch_ids, positions, lengths, indices, values,
+                scores,
+                batch_ids,
+                positions,
+                lengths,
+                indices,
+                values,
             )
 
         def check(ids, pos, seq):
             for row, (batch, position) in enumerate(zip(ids, pos)):
-                tokens = max(0, min(position + 1, seq[batch])) if 0 <= batch < len(seq) else 0
+                tokens = (
+                    max(0, min(position + 1, seq[batch]))
+                    if 0 <= batch < len(seq)
+                    else 0
+                )
                 valid_blocks = min(width, (tokens + PAGE_SIZE - 1) // PAGE_SIZE)
                 valid_ids = indices[row] >= 0
                 chosen = indices[row, valid_ids].long()
                 self.assertTrue(bool((chosen < valid_blocks).all()))
                 self.assertEqual(torch.unique(chosen).numel(), chosen.numel())
                 torch.testing.assert_close(
-                    values[row, valid_ids], scores[row, chosen], rtol=0, atol=0,
+                    values[row, valid_ids],
+                    scores[row, chosen],
+                    rtol=0,
+                    atol=0,
                 )
                 self.assertTrue(bool(torch.isneginf(values[row, ~valid_ids]).all()))
-                expected = scores[row, :valid_blocks].topk(min(valid_blocks, 128)).values
+                expected = (
+                    scores[row, :valid_blocks].topk(min(valid_blocks, 128)).values
+                )
                 expected = expected[torch.isfinite(expected)]
                 torch.testing.assert_close(
                     values[row, valid_ids].sort().values,
@@ -151,11 +166,97 @@ class M3ProIndexerTest(unittest.TestCase):
         graph.replay()
         check(*second)
 
-    def test_native_prefill_complete_store_matches_initialized_scores(self):
+    def test_four_centroid_default_uses_msa_on_graph_replay(self):
+        if not (
+            torch.version.cuda
+            and torch.version.cuda.startswith("13.")
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        ):
+            self.skipTest("MSA scores require CUDA 13 on SM100/SM103")
+        import fmha_sm100
+
+        from rtp_llm.models_py.modules.minimax_m3pro.quad_query_native import (
+            quad_query_scores_out,
+        )
+
+        torch.manual_seed(71)
+        pages, queries = 20, 3
+        cache = torch.zeros(
+            pages, PAGE_SIZE, INDEX_ENTRY_BYTES, device="cuda", dtype=torch.uint8
+        )
+        keys = torch.randn(pages * PAGE_SIZE, 128, device="cuda", dtype=torch.bfloat16)
+        write_index_k(keys, torch.arange(len(keys), device="cuda"), cache)
+        q, scales = quantize_index_q(
+            torch.randn(queries, 4, 128, device="cuda", dtype=torch.bfloat16)
+        )
+        table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(queries, 1)
+        ids = torch.arange(queries, device="cuda", dtype=torch.int32)
+        positions = torch.full_like(ids, pages * PAGE_SIZE - 1)
+        lengths = positions + 1
+        inputs = q, scales, cache, table, ids, positions, lengths
+        out = torch.empty((queries, 4, pages + 1), device="cuda")[..., :pages]
+        expected = torch.empty_like(out)
+        with patch.object(
+            fmha_sm100, "sparse_main_scores", wraps=fmha_sm100.sparse_main_scores
+        ) as score:
+            self.assertIs(index_block_scores_out(*inputs, out), out)
+            score.assert_called_once()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            index_block_scores_out(*inputs, out)
+        positions[0] = 3
+        table[1, 0] = -1
+        out.fill_(float("nan"))
+        graph.replay()
+        quad_query_scores_out(
+            *inputs,
+            expected,
+            query_group=1,
+            blocks_per_program=8,
+            num_warps=4,
+            native_nvfp4=True,
+        )
+        self.assertTrue(torch.equal(out.view(torch.int32), expected.view(torch.int32)))
+
+    def test_four_centroid_fallback_layout_and_fp32_scale_limit(self):
+        pages = 3
+        q = torch.zeros(2, 4, 64, dtype=torch.uint8, device="cuda")
+        scales = torch.full((2, 4, 8), 0x38, dtype=torch.uint8, device="cuda")
+        cache = torch.zeros(pages, 16, 72, dtype=torch.uint8, device="cuda")
+        table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(2, 1)
+        ids = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+        lengths = torch.tensor([16, 48], device="cuda", dtype=torch.int32)
+        inputs = q, scales, cache, table, ids, lengths - 1, lengths
+        expected = torch.zeros((2, 4, pages), device="cuda")
+        expected[0, :, 1:] = -float("inf")
+        storage = torch.full((10, pages), 7.0, device="cuda")
+        # Row starts, in pages: [0,2,4,6] and [3,5,7,9]. Rows 1 and 8 are padding.
+        interleaved = storage.as_strided((2, 4, pages), (3 * pages, 2 * pages, 1))
+        for out, scale in (
+            (interleaved, 1.0),
+            (torch.empty_like(expected), torch.finfo(torch.float32).max),
+        ):
+            with self.subTest(strides=out.stride(), scale=scale):
+                out.fill_(float("nan"))
+                self.assertIs(
+                    index_block_scores_out(
+                        *inputs,
+                        out,
+                        qk_scale=scale,
+                        init_blocks=0,
+                        local_blocks=0,
+                    ),
+                    out,
+                )
+                self.assertTrue(torch.equal(out, expected))
+        self.assertTrue((storage[[1, 8]] == 7.0).all())
+
+    def test_native_prefill_strided_and_contiguous_scores_match(self):
         if torch.cuda.get_device_capability() != (10, 3):
             self.skipTest("SM103 native FP4 required")
         device = "cuda"
-        blocks = 1035  # Exercise multiple 1024-column CTA strides and the partial tile.
+        blocks = 1035  # Include a partial tile beyond the 1024th page.
         batch_ids = torch.tensor(
             [0] * 8 + [1, 2, 1, -1, 2, 0, 3, 1, 2], device=device, dtype=torch.int32
         )
@@ -168,9 +269,9 @@ class M3ProIndexerTest(unittest.TestCase):
             [blocks * PAGE_SIZE, 50, 0], device=device, dtype=torch.int32
         )
         pages = 4
-        block_table = (torch.arange(blocks, device=device, dtype=torch.int32) % pages).repeat(
-            3, 1
-        )
+        block_table = (
+            torch.arange(blocks, device=device, dtype=torch.int32) % pages
+        ).repeat(3, 1)
         block_table[0, 1] = -1
         block_table[0, 1024] = pages
         block_table[1, 0] = -1
@@ -182,11 +283,11 @@ class M3ProIndexerTest(unittest.TestCase):
         q_payload, q_scales = quantize_index_q(
             torch.ones(batch_ids.numel(), 4, 128, dtype=torch.bfloat16, device=device)
         )
-        # A padded row stride exercises the initialized fallback.
-        baseline = torch.empty((batch_ids.numel(), blocks + 1), device=device)[:, :blocks]
-        candidate = torch.full(
-            (batch_ids.numel(), blocks), float("nan"), device=device
-        )
+        # Exercise the same score computation with and without row padding.
+        baseline = torch.empty((batch_ids.numel(), blocks + 1), device=device)[
+            :, :blocks
+        ]
+        candidate = torch.full((batch_ids.numel(), blocks), float("nan"), device=device)
         for scores in (baseline, candidate):
             index_block_scores_out(
                 q_payload,
