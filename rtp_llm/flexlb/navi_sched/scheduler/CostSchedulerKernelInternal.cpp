@@ -443,12 +443,27 @@ size_t CostSchedulerKernelInternal::ProjectionLocks::target(
         horizon = completed + std::min(maximum - completed, static_cast<size_t>(remaining / estimate));
         horizon = std::clamp(horizon, std::min(minimum, maximum), maximum);
     }
-    size_t first = std::max<size_t>(2, (horizon + 1) / 2);
+    // A partial lock must leave both a free request and a subsequent projection.
+    if (nodes.size() < 2 || completed >= maximum) return locked;
+    horizon = std::max(horizon, completed + 1);
+    size_t first = std::min((horizon + 1) / 2, horizon - 1);
     if (locked == 0 && completed < first) return locked;
     // Spread the remaining unlocked requests over the remaining projections.
     size_t rounds = std::max(horizon, completed) - completed + 1;
     size_t remaining = nodes.size() - locked;
-    return locked + remaining / rounds + (remaining % rounds != 0);
+    return std::min(nodes.size() - 1, locked + remaining / rounds + (remaining % rounds != 0));
+}
+
+bool CostSchedulerKernelInternal::ProjectionLocks::finishStep(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t targetCount,
+    bool next, bool reserveFeedback)
+{
+    apply(weights, indexes, nodeCount, targetCount);
+    if (!reserveFeedback) return next;
+    if (locked != 0) return true;
+    // Integral rows did not need a partial lock. Only materialize the output.
+    apply(weights, indexes, nodeCount, nodes.size());
+    return false;
 }
 
 void CostSchedulerKernelInternal::ProjectionLocks::apply(
@@ -2035,8 +2050,9 @@ bool CostSchedulerKernelInternal::optimize(
         lastLoopEndUs = budgetEndUs;
         bool next = shouldRunNextLoop(actualLoopCount, maxLoopCount, optimizationTimeBudgetUs,
                                       elapsedUs, lastLoopUs, minLoopCount);
+        const bool reserve = locks.canReserveFeedback(next, actualLoopCount, maxLoopCount);
         auto target = locks.target(actualLoopCount, maxLoopCount, minLoopCount,
-                                   optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next);
+                                   optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next && !reserve);
         if (target > locks.locked) {
             auto loss = forwardDiscrete(context, costs, candidateNodeIndexes.data(),
                                         requestTokenCounts, inverseRequestTokenCounts.data(),
@@ -2048,7 +2064,7 @@ bool CostSchedulerKernelInternal::optimize(
                 bestNodeIndexes = candidateNodeIndexes;
             }
         }
-        locks.apply(weights, candidateNodeIndexes.data(), nodeCount, target);
+        next = locks.finishStep(weights, candidateNodeIndexes.data(), nodeCount, target, next, reserve);
         if (replayInfo && replayInfo->enabled) {
             replayInfo->optimizationRuns.back().projectionLockCounts.push_back(locks.locked);
         }
@@ -2121,7 +2137,7 @@ bool CostSchedulerKernelInternal::shouldRunNextLoop(size_t completedLoopCount,
     if (completedLoopCount >= maxLoopCount) {
         return false;
     }
-    const auto minimumLoopCount = std::min(minLoopCount, maxLoopCount);
+    const auto minimumLoopCount = std::min(std::max<size_t>(2, minLoopCount), maxLoopCount);
     if (completedLoopCount < minimumLoopCount ||
         optimizationTimeBudgetUs < 0) {
         return true;
