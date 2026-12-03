@@ -2,8 +2,9 @@
 """Launch a local GLM5.4 P4/D4 service with a separate ViT and frontend.
 
 Run inside a prepared RTP-LLM CUDA13 environment. The ViT has its own process
-and RPC port and shares the last Decode GPU by default. The launcher assumes
-the requested GPUs are already allocated to this job.
+and RPC port and shares the last Decode GPU by default. With a shared GPU,
+ViT starts after Decode is healthy to avoid overlapping weight loading. The
+launcher assumes the requested GPUs are already allocated to this job.
 
 P uses resident packed MLA with sharded KV and device/L2 prefix reuse.
 CP Pass 2 requires resident KV, so the separate layer-wise host MLA mode is
@@ -21,6 +22,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 ROLES = ("prefill", "decode", "vit", "frontend")
@@ -289,6 +291,17 @@ def plan(configs, devices, ports, python, host):
     }
 
 
+def decode_healthy(port):
+    connection = HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        connection.request("GET", "/health")
+        return connection.getresponse().status == 200
+    except (OSError, HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
 def run(job_dir, deployment, roles, unused_ports):
     job_dir = Path(job_dir).resolve()
     for port in unused_ports:
@@ -301,6 +314,38 @@ def run(job_dir, deployment, roles, unused_ports):
     (job_dir / "launch-plan.json").write_text(json.dumps(deployment, indent=2) + "\n")
     processes = {}
     requested_stop = None
+    role_plans = deployment["roles"]
+    device_key = "CUDA_VISIBLE_DEVICES"
+    defer_vit = (
+        "decode" in roles
+        and "vit" in roles
+        and role_plans["vit"]["env"][device_key]
+        in role_plans["decode"]["env"][device_key].split(",")
+    )
+    if defer_vit:
+        decode_args = role_plans["decode"]["command"]
+        decode_port = int(decode_args[decode_args.index("--start_port") + 1])
+        startup_timeout = int(
+            decode_args[decode_args.index("--startup_health_check_timeout") + 1]
+        )
+        vit_deadline = time.monotonic() + startup_timeout
+        print("waiting for Decode health before starting shared-GPU ViT", flush=True)
+
+    def start_role(role):
+        cfg = role_plans[role]
+        role_dir = job_dir / role
+        role_dir.mkdir(mode=0o700)
+        env = {**os.environ, **cfg["env"], "MODEL_SERVICE_CONFIG": route}
+        with (role_dir / "server.log").open("wb") as log:
+            processes[role] = subprocess.Popen(
+                cfg["command"],
+                cwd=role_dir,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        print(f"started {role} PID {processes[role].pid}; logs {role_dir}", flush=True)
 
     def stop(signum, _frame):
         nonlocal requested_stop
@@ -314,27 +359,22 @@ def run(job_dir, deployment, roles, unused_ports):
         for role in roles:
             if requested_stop:
                 break
-            cfg = deployment["roles"][role]
-            role_dir = job_dir / role
-            role_dir.mkdir(mode=0o700)
-            env = {**os.environ, **cfg["env"], "MODEL_SERVICE_CONFIG": route}
-            with (role_dir / "server.log").open("wb") as log:
-                processes[role] = subprocess.Popen(
-                    cfg["command"],
-                    cwd=role_dir,
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            print(
-                f"started {role} PID {processes[role].pid}; logs {role_dir}", flush=True
-            )
+            if role != "vit" or not defer_vit:
+                start_role(role)
         while requested_stop is None:
             for role, process in processes.items():
                 if (status := process.poll()) is not None:
                     print(f"{role} exited with {status}", file=sys.stderr)
                     return status if status > 0 else 1
+            if defer_vit:
+                if time.monotonic() >= vit_deadline:
+                    print(
+                        "Decode readiness timed out before ViT startup", file=sys.stderr
+                    )
+                    return 1
+                if decode_healthy(decode_port) and requested_stop is None:
+                    start_role("vit")
+                    defer_vit = False
             time.sleep(0.5)
         return 128 + requested_stop
     finally:

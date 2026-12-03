@@ -369,7 +369,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "memory_cache_swa_block_ratio"),
         type=_positive_finite_ratio,
         default=1.0,
-        help="HOST SWA/full 可用 block 数比例，默认 1.0；仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
+        help="HOST SWA/FULL 容量分配：默认 1.0 保持 DEVICE 各池的物理 block 数比例，并非 HOST 等量；其他正数指定 HOST SWA/FULL 可用 block 数比例。仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
     )
     kv_cache_group.add_argument(
         "--device_host_timeout_ms",

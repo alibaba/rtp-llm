@@ -1,4 +1,7 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 from tools.glm54_pdv import (
     ROLES,
@@ -6,6 +9,7 @@ from tools.glm54_pdv import (
     plan,
     reserved_ports,
     role_configs,
+    run,
 )
 
 
@@ -113,6 +117,61 @@ class Glm54PdvProfileTest(unittest.TestCase):
             reserved_ports(self.configs, {**self.ports, "decode": 19100})
         with self.assertRaisesRegex(ValueError, "CP stripe"):
             role_configs("/checkpoint", prefill_chunk_size=320)
+
+
+class Glm54PdvStartupTest(unittest.TestCase):
+    def run_profile(self, roles, *, vit_gpu="7", decode_exits=False):
+        devices = devices_for_roles(("0", "1", "2", "3"), ("4", "5", "6", "7"), vit_gpu)
+        ports = dict(zip(ROLES, (19080, 19480, 19680, 21280)))
+        deployment = plan(
+            role_configs("/checkpoint"), devices, ports, "python", "127.0.0.1"
+        )
+        launches = []
+        stopped = set()
+
+        def spawn(argv, **kwargs):
+            role = argv[argv.index("--role_type") + 1].lower()
+            launches.append(role)
+            pid = 100 + len(launches)
+
+            def poll():
+                if pid in stopped or "vit" in launches:
+                    return 0
+                return 1 if decode_exits and role == "decode" else None
+
+            return Mock(pid=pid, poll=Mock(side_effect=poll))
+
+        def decode_health(_port):
+            self.assertEqual(launches, ["prefill", "decode", "frontend"])
+            return readiness.call_count == 2
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("tools.glm54_pdv.subprocess.Popen", side_effect=spawn),
+            patch(
+                "tools.glm54_pdv.os.killpg", side_effect=lambda pid, _: stopped.add(pid)
+            ),
+            patch("tools.glm54_pdv.time.sleep"),
+            patch(
+                "tools.glm54_pdv.decode_healthy", side_effect=decode_health
+            ) as readiness,
+        ):
+            run(Path(temp) / "job", deployment, roles, ())
+            return launches, readiness.call_args_list
+
+    def test_shared_vit_starts_only_after_decode_is_healthy(self):
+        launches, probes = self.run_profile(ROLES)
+        self.assertEqual(launches, ["prefill", "decode", "frontend", "vit"])
+        self.assertEqual(probes, [call(19480), call(19480)])
+
+    def test_decode_exit_does_not_start_shared_vit(self):
+        launches, probes = self.run_profile(ROLES, decode_exits=True)
+        self.assertEqual(launches, ["prefill", "decode", "frontend"])
+        self.assertEqual(probes, [])
+
+    def test_independent_vit_start_does_not_probe_decode(self):
+        self.assertEqual(self.run_profile(("vit",)), (["vit"], []))
+        self.assertEqual(self.run_profile(ROLES, vit_gpu="8"), (list(ROLES), []))
 
 
 if __name__ == "__main__":
