@@ -67,3 +67,9 @@ App 候选源保持 `suggest_tagv(navi_sched.role.alive,hippo_app)(1h-ago)(defau
 App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步。空 options 原生展开 `()`，查询保留 `^()$` 并返回空；不得因空 options 删除 App 限制、退回全公司扫描。固定缓存 App 分组 anchor 可以保留，但必须以实际单/多选、不存在与空候选证明后续 regexp 约束仍生效。容器 All App/All Host 查询也须实际验证，不得只通过单 App 或有限 Host 推断全选可用。
 
 只读审计脚本在隔离 templateSrv 中按同一查询窗口执行已有 App query，填入正常 options 后再测原生 All；不能硬编码候选应用或更改用户 UI 模型。枚举失败应停止该轮查询，不能使用空值撤销筛选。公共 CLI 同时修复该范围和必要图例分组，Bazel 工具/单测为 `navi_sched_monitoring_dashboard` / `navi_sched_monitoring_dashboard_test`。
+
+### 秒级客户端发现性回归
+
+除长驻实例外，必须包含不加等待、立即正常退出的秒级客户端回归。原始 `role.alive` 和事件指标有数据，不代表长窗口建议值一定包含它：已观察到同一后端 `suggesttagv` 在绝对一小时范围遗漏秒级 App/Host/Deployment，而五分钟或六秒范围能返回；多个既有事件指标也有相同差异。先用原始 1s 数据及同参数短/长范围对照定位，不能直接归因为 SDK 未上报或 STATUS 丢失。
+
+建议值 API 的完整性和显式 App/Host/Deployment 数据查询分别验收。未经正式 UI 支持和实际验证，不得用本地 helper 窗口 union、硬编码候选、延长测试等待或假 alive 掩盖缺口；数值查询的 `queries[].granularity` 不是元数据接口支持相同参数的证明。后端实现若明确拒绝读取，应保存不含授权数据的最小成功请求/响应差异，停止于该权限边界；不得换镜像、搜索摘录或其他端点绕读同一受限实现。
