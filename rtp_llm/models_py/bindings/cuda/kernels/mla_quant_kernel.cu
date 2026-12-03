@@ -6,8 +6,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <algorithm>
 #include <type_traits>
 
 namespace rtp_llm {
@@ -353,37 +357,65 @@ __device__ __forceinline__ __nv_bfloat16 fp8_uint8_to_bf16(uint8_t val, float sc
     return __float2bfloat16(tmp * scale);
 }
 
-}  // namespace
+__device__ __forceinline__ uint32_t fp8x2_to_bf16x2_bits(uint16_t packed_fp8, float scale) {
+#ifndef USE_ROCM
+    const __half2_raw    h2_raw = __nv_cvt_fp8x2_to_halfraw2(packed_fp8, __NV_E4M3);
+    const float          f0     = half_to_float(h2_raw.x);
+    const float          f1     = half_to_float(h2_raw.y);
+    const __nv_bfloat162 bf2    = __floats2bfloat162_rn(f0 * scale, f1 * scale);
+    uint32_t             out;
+    __builtin_memcpy(&out, &bf2, sizeof(out));
+    return out;
+#else
+    const __nv_bfloat16 b0 = fp8_uint8_to_bf16(static_cast<uint8_t>(packed_fp8 & 0xffu), scale);
+    const __nv_bfloat16 b1 = fp8_uint8_to_bf16(static_cast<uint8_t>(packed_fp8 >> 8), scale);
+    uint16_t            u0, u1;
+    __builtin_memcpy(&u0, &b0, sizeof(u0));
+    __builtin_memcpy(&u1, &b1, sizeof(u1));
+    return static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
+#endif
+}
 
-__global__ void
-cp_gather_and_upconvert_fp8_kv_cache_kernel(const uint8_t* __restrict__ src_cache,  // [NUM_BLOCKS, BLOCK_SIZE, 656]
-                                            __nv_bfloat16* __restrict__ dst_compressed_kv,  // [TOT_TOKENS, 512]
-                                            __nv_bfloat16* __restrict__ dst_k_pe,           // [TOT_TOKENS, 64]
-                                            const int32_t* __restrict__ block_table,
-                                            const int32_t* __restrict__ seq_lens,
-                                            const int32_t* __restrict__ workspace_starts,
-                                            const int32_t block_size,
-                                            const int32_t compressed_kv_dim,
-                                            const int32_t k_pe_dim,
-                                            const int64_t block_table_stride,
-                                            const int64_t cache_block_stride,
-                                            const int64_t cache_entry_stride,
-                                            const int64_t dst_compressed_kv_stride,
-                                            const int64_t dst_k_pe_stride) {
+__device__ __forceinline__ uint4 fp8x8_to_bf16x8(uint2 packed_fp8, float scale) {
+    uint4 out;
+    out.x = fp8x2_to_bf16x2_bits(static_cast<uint16_t>(packed_fp8.x & 0xffffu), scale);
+    out.y = fp8x2_to_bf16x2_bits(static_cast<uint16_t>(packed_fp8.x >> 16), scale);
+    out.z = fp8x2_to_bf16x2_bits(static_cast<uint16_t>(packed_fp8.y & 0xffffu), scale);
+    out.w = fp8x2_to_bf16x2_bits(static_cast<uint16_t>(packed_fp8.y >> 16), scale);
+    return out;
+}
+
+// 3-warp (96-thread) gather + FP8->BF16 upconvert for DeepSeek V3/K3.1 656B MLA layout:
+//   - Lanes [0, 64):  512B FP8 E4M3 NoPE (vectorized: 8B uint2 load -> 16B uint4 BF16 store; scalar fallback: 8x1B)
+//   - Lanes [64, 96): 128B BF16 RoPE     (vectorized: 4B uint32_t copy; scalar fallback: 2x2B copy)
+template<bool kVectorized>
+__global__ __launch_bounds__(96) void cp_gather_and_upconvert_fp8_kv_cache_kernel(
+    const uint8_t* __restrict__ src_cache,          // [NUM_BLOCKS, BLOCK_SIZE, 656]
+    __nv_bfloat16* __restrict__ dst_compressed_kv,  // [TOT_TOKENS, 512]
+    __nv_bfloat16* __restrict__ dst_k_pe,           // [TOT_TOKENS, 64]
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ workspace_starts,
+    const int32_t block_size,
+    const int64_t block_table_stride,
+    const int64_t cache_block_stride,
+    const int64_t cache_entry_stride,
+    const int64_t dst_compressed_kv_stride,
+    const int64_t dst_k_pe_stride) {
     const int64_t bid         = blockIdx.x;
     const int32_t num_splits  = gridDim.y;
     const int32_t split       = blockIdx.y;
     const int32_t seq_start   = workspace_starts[bid];
-    const int32_t seq_len     = seq_lens[bid];
-    const int32_t tot_slots   = seq_len;
+    const int32_t tot_slots   = seq_lens[bid];
     const int32_t split_slots = (tot_slots + num_splits - 1) / num_splits;
     const int32_t split_start = split * split_slots;
     const int32_t split_end   = (split_start + split_slots < tot_slots) ? (split_start + split_slots) : tot_slots;
 
-    if (split_start >= tot_slots)
+    if (split_start >= tot_slots) {
         return;
+    }
 
-    const int32_t batch_offset       = bid * block_table_stride;
+    const int64_t batch_offset       = bid * block_table_stride;
     int32_t       offset             = split_start;
     int32_t       offset_div         = offset / block_size;
     offset                           = offset % block_size;
@@ -394,34 +426,51 @@ cp_gather_and_upconvert_fp8_kv_cache_kernel(const uint8_t* __restrict__ src_cach
 
     const int tid = threadIdx.x;
 
-    for (int pid = split_start; pid < split_end; ++pid) {
-        int            block_id              = batch_block_table[offset_div];
-        const uint8_t* token_ptr             = src_cache + block_id * cache_block_stride + offset * cache_entry_stride;
-        __nv_bfloat16* dst_compressed_kv_ptr = dst_compressed_kv + pid * dst_compressed_kv_stride;
-        __nv_bfloat16* dst_k_pe_ptr          = dst_k_pe + pid * dst_k_pe_stride;
+    for (int32_t pid = split_start; pid < split_end; ++pid) {
+        const int64_t  block_id = batch_block_table[offset_div];
+        const uint8_t* token_ptr =
+            src_cache + block_id * cache_block_stride + static_cast<int64_t>(offset) * cache_entry_stride;
+        __nv_bfloat16* dst_compressed_kv_ptr = dst_compressed_kv + static_cast<int64_t>(pid) * dst_compressed_kv_stride;
+        __nv_bfloat16* dst_k_pe_ptr          = dst_k_pe + static_cast<int64_t>(pid) * dst_k_pe_stride;
 
-        // FP8 format: 512 bytes fp8 + 16 bytes scales + 128 bytes rope (64 bf16)
-        const uint8_t*       no_pe_ptr  = token_ptr;
-        const float*         scales_ptr = reinterpret_cast<const float*>(token_ptr + 512);
-        const __nv_bfloat16* rope_ptr   = reinterpret_cast<const __nv_bfloat16*>(token_ptr + 512 + 16);
-
-        if (tid < compressed_kv_dim) {
-            const int     tile         = tid >> 7;
-            const float   scale        = scales_ptr[tile];
-            const uint8_t val          = no_pe_ptr[tid];
-            dst_compressed_kv_ptr[tid] = fp8_uint8_to_bf16(val, scale);
-        } else if (tid < compressed_kv_dim + k_pe_dim) {
-            const int rope_idx     = tid - compressed_kv_dim;
-            dst_k_pe_ptr[rope_idx] = rope_ptr[rope_idx];
+        if constexpr (kVectorized) {
+            if (tid < 64) {
+                const float* scales_ptr                              = reinterpret_cast<const float*>(token_ptr + 512);
+                const float  scale                                   = scales_ptr[tid >> 4];
+                const uint2  packed_fp8                              = reinterpret_cast<const uint2*>(token_ptr)[tid];
+                reinterpret_cast<uint4*>(dst_compressed_kv_ptr)[tid] = fp8x8_to_bf16x8(packed_fp8, scale);
+            } else {
+                const int       rope_vec_idx = tid - 64;
+                const uint32_t* rope_src     = reinterpret_cast<const uint32_t*>(token_ptr + 512 + 16);
+                reinterpret_cast<uint32_t*>(dst_k_pe_ptr)[rope_vec_idx] = rope_src[rope_vec_idx];
+            }
+        } else {
+            if (tid < 64) {
+#pragma unroll
+                for (int col = tid; col < 512; col += 64) {
+                    float scale;
+                    __builtin_memcpy(&scale, token_ptr + 512 + (col >> 7) * sizeof(float), sizeof(float));
+                    dst_compressed_kv_ptr[col] = fp8_uint8_to_bf16(token_ptr[col], scale);
+                }
+            } else {
+                const int      rope_idx   = tid - 64;
+                const uint8_t* rope_bytes = token_ptr + 512 + 16;
+                __builtin_memcpy(
+                    &dst_k_pe_ptr[rope_idx], rope_bytes + rope_idx * sizeof(__nv_bfloat16), sizeof(__nv_bfloat16));
+                __builtin_memcpy(&dst_k_pe_ptr[rope_idx + 32],
+                                 rope_bytes + (rope_idx + 32) * sizeof(__nv_bfloat16),
+                                 sizeof(__nv_bfloat16));
+            }
         }
 
-        offset += 1;
-        if (offset == block_size) {
-            offset_div += 1;
+        if (++offset == block_size) {
+            ++offset_div;
             offset = 0;
         }
     }
 }
+
+}  // namespace
 
 // V2: one block per token, 144 threads, 4 elements/thread vectorized.
 // Output to fused [total_tokens, 576] buffer (512 kv_nope + 64 rope).
@@ -586,6 +635,17 @@ void cp_gather_and_upconvert_fp8_kv_cache(const torch::Tensor& src_cache,
     TORCH_CHECK(dst_k_pe.dtype() == torch::kBFloat16, "dst_k_pe must be bfloat16");
     TORCH_CHECK(compressed_kv_dim == 512, "compressed_kv_dim must be 512 for MLA");
     TORCH_CHECK(k_pe_dim == 64, "k_pe_dim must be 64 for MLA");
+    TORCH_CHECK(dst_compressed_kv.size(0) == dst_k_pe.size(0),
+                "dst_compressed_kv and dst_k_pe must have the same token count");
+    TORCH_CHECK(src_cache.stride(2) == 1 && dst_compressed_kv.stride(1) == 1 && dst_k_pe.stride(1) == 1,
+                "src_cache, dst_compressed_kv, and dst_k_pe must be contiguous along the last dimension");
+
+    const int64_t total_workspace_tokens = dst_compressed_kv.size(0);
+    if (batch_size <= 0 || total_workspace_tokens <= 0 || block_size <= 0) {
+        return;
+    }
+
+    const int64_t sm_count = std::max<int>(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
 
     int64_t block_table_stride       = block_table.stride(0);
     int64_t cache_block_stride       = src_cache.stride(0);
@@ -593,25 +653,41 @@ void cp_gather_and_upconvert_fp8_kv_cache(const torch::Tensor& src_cache,
     int64_t dst_compressed_kv_stride = dst_compressed_kv.stride(0);
     int64_t dst_k_pe_stride          = dst_k_pe.stride(0);
 
-    int  num_splits = batch_size > 128 ? 2 : (batch_size > 64 ? 4 : 16);
-    dim3 grid(static_cast<unsigned>(batch_size), static_cast<unsigned>(num_splits));
-    dim3 block(576);
+    // Partition along the token dimension (`grid.y`) to saturate all SMs even at `batch_size == 1`
+    // (e.g., 300K+ prefix chunks in Page-RR Sparse MLA prefill).
+    constexpr int64_t kTargetBlocksPerSm = 8;
+    constexpr int64_t kMinTokensPerSplit = 16;
+    const int64_t     target_total_ctas  = sm_count * kTargetBlocksPerSm;
+    const int64_t     splits_for_sms     = (target_total_ctas + batch_size - 1) / batch_size;
+    const int64_t     avg_tokens_per_seq = (total_workspace_tokens + batch_size - 1) / batch_size;
+    const int64_t     max_useful_splits =
+        std::max<int64_t>(1, (avg_tokens_per_seq + kMinTokensPerSplit - 1) / kMinTokensPerSplit);
+    const int32_t num_splits =
+        static_cast<int32_t>(std::min<int64_t>(std::min<int64_t>(splits_for_sms, max_useful_splits), 65535));
 
-    cp_gather_and_upconvert_fp8_kv_cache_kernel<<<grid, block, 0, stream>>>(
-        src_cache.data_ptr<uint8_t>(),
-        reinterpret_cast<__nv_bfloat16*>(dst_compressed_kv.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(dst_k_pe.data_ptr()),
-        block_table.data_ptr<int32_t>(),
-        seq_lens.data_ptr<int32_t>(),
-        workspace_starts.data_ptr<int32_t>(),
-        block_size,
-        compressed_kv_dim,
-        k_pe_dim,
-        block_table_stride,
-        cache_block_stride,
-        cache_entry_stride,
-        dst_compressed_kv_stride,
-        dst_k_pe_stride);
+    const bool can_vectorize = reinterpret_cast<uintptr_t>(src_cache.data_ptr()) % 16 == 0
+                               && cache_block_stride % 16 == 0 && cache_entry_stride % 16 == 0
+                               && reinterpret_cast<uintptr_t>(dst_compressed_kv.data_ptr()) % 16 == 0
+                               && dst_compressed_kv_stride % 8 == 0
+                               && reinterpret_cast<uintptr_t>(dst_k_pe.data_ptr()) % 4 == 0 && dst_k_pe_stride % 2 == 0;
+
+    dim3 grid(static_cast<unsigned>(batch_size), static_cast<unsigned>(num_splits));
+    dim3 block(96);
+    auto kernel = can_vectorize ? cp_gather_and_upconvert_fp8_kv_cache_kernel<true> :
+                                  cp_gather_and_upconvert_fp8_kv_cache_kernel<false>;
+    kernel<<<grid, block, 0, stream>>>(src_cache.data_ptr<uint8_t>(),
+                                       reinterpret_cast<__nv_bfloat16*>(dst_compressed_kv.data_ptr()),
+                                       reinterpret_cast<__nv_bfloat16*>(dst_k_pe.data_ptr()),
+                                       block_table.data_ptr<int32_t>(),
+                                       seq_lens.data_ptr<int32_t>(),
+                                       workspace_starts.data_ptr<int32_t>(),
+                                       block_size,
+                                       block_table_stride,
+                                       cache_block_stride,
+                                       cache_entry_stride,
+                                       dst_compressed_kv_stride,
+                                       dst_k_pe_stride);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ============================================================================

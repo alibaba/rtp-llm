@@ -8,11 +8,11 @@ import torch
 sys.path.append("/data2/baowending.bwd/new/RTP-LLM/github-opensource/")
 
 import numpy as np
-
 from rtp_llm.models_py.bindings.cuda.test.concat_and_cache_mla.util import (
     create_mla_cache,
 )
 from rtp_llm.ops import compute_ops
+from rtp_llm.ops.compute_ops import rtp_llm_ops
 
 
 class TestConcatAndCacheDSMLA(unittest.TestCase):
@@ -278,6 +278,142 @@ class TestConcatAndCacheDSMLA(unittest.TestCase):
             dtype=torch.bfloat16,
             seed=42,
         )
+
+    def test_cp_gather_and_upconvert_fp8_kv_cache(self):
+        """Test vectorized, unaligned fallback, ragged paged, and 300K gather."""
+
+        def pack_and_ref(
+            nope_u8: torch.Tensor, scales: torch.Tensor, rope: torch.Tensor
+        ):
+            n = nope_u8.shape[0]
+            packed = torch.empty((n, 656), dtype=torch.uint8, device=self.device)
+            packed[:, :512] = nope_u8
+            packed[:, 512:528] = scales.contiguous().view(torch.uint8).view(n, 16)
+            packed[:, 528:656] = rope.contiguous().view(torch.uint8).view(n, 128)
+            f32 = (
+                nope_u8.view(torch.float8_e4m3fn)
+                .to(torch.float16)
+                .float()
+                .view(n, 4, 128)
+            )
+            ref_kv = (f32 * scales.unsqueeze(-1)).reshape(n, 512).to(torch.bfloat16)
+            return packed, ref_kv, rope.clone()
+
+        # 1. All 254 non-NaN E4M3 bytes: vectorized strided vs unaligned fallback.
+        vals = torch.tensor(
+            [v for v in range(256) if v not in (0x7F, 0xFF)],
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        idx64 = torch.arange(64 * 512, device=self.device) % vals.numel()
+        nope64 = vals[idx64].view(64, 512)
+        exp64 = torch.randint(
+            -8, 5, (64, 4), device=self.device, dtype=torch.int32
+        ).float()
+        scales64 = torch.pow(2.0, exp64)
+        rope64 = torch.randn((64, 64), dtype=torch.bfloat16, device=self.device)
+        packed64, ref_kv64, ref_pe64 = pack_and_ref(nope64, scales64, rope64)
+
+        table1 = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+        lens1 = torch.tensor([64], dtype=torch.int32, device=self.device)
+        starts1 = torch.tensor([0], dtype=torch.int32, device=self.device)
+
+        dense_vec = torch.empty((64, 576), dtype=torch.bfloat16, device=self.device)
+        rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache(
+            packed64.view(1, 64, 656),
+            dense_vec[:, :512],
+            dense_vec[:, 512:],
+            table1,
+            lens1,
+            starts1,
+            1,
+        )
+        backing = torch.empty((64 * 513 + 1,), dtype=torch.bfloat16, device=self.device)
+        kv_unaligned = backing[1 : 1 + 64 * 513].as_strided((64, 512), (513, 1))
+        pe_unaligned = torch.empty((64, 64), dtype=torch.bfloat16, device=self.device)
+        rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache(
+            packed64.view(1, 64, 656),
+            kv_unaligned,
+            pe_unaligned,
+            table1,
+            lens1,
+            starts1,
+            1,
+        )
+        self.assertTrue(torch.equal(dense_vec[:, :512], ref_kv64))
+        self.assertTrue(torch.equal(dense_vec[:, 512:], ref_pe64))
+        self.assertTrue(torch.equal(kv_unaligned, ref_kv64))
+        self.assertTrue(torch.equal(pe_unaligned, ref_pe64))
+
+        # 2. Ragged multi-batch paged gather with sentinel boundary check.
+        torch.manual_seed(17)
+        num_blocks, block_size = 20, 64
+        total_slots = num_blocks * block_size
+        raw_idx = torch.randint(0, vals.numel(), (total_slots, 512), device=self.device)
+        raw = vals[raw_idx]
+        sc = (
+            torch.rand((total_slots, 4), dtype=torch.float32, device=self.device) * 0.5
+            + 1e-3
+        )
+        rp = torch.randn((total_slots, 64), dtype=torch.bfloat16, device=self.device)
+        paged, ref_kv_all, ref_pe_all = pack_and_ref(raw, sc, rp)
+        ref_kv_blk = ref_kv_all.view(num_blocks, block_size, 512)
+        ref_pe_blk = ref_pe_all.view(num_blocks, block_size, 64)
+
+        seq_lens_list, starts_list, total_ws = [513, 0, 129], [0, 520, 520], 660
+        bgrid = torch.arange(num_blocks, dtype=torch.int32, device=self.device).view(
+            2, 10
+        )
+        btable = torch.stack([bgrid[0], bgrid[0], bgrid[1]])
+        dst_kv = torch.full(
+            (total_ws, 512), -7.0, dtype=torch.bfloat16, device=self.device
+        )
+        dst_pe = torch.full(
+            (total_ws, 64), -7.0, dtype=torch.bfloat16, device=self.device
+        )
+        rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache(
+            paged.view(num_blocks, block_size, 656),
+            dst_kv,
+            dst_pe,
+            btable,
+            torch.tensor(seq_lens_list, dtype=torch.int32, device=self.device),
+            torch.tensor(starts_list, dtype=torch.int32, device=self.device),
+            3,
+        )
+        written = torch.zeros((total_ws,), dtype=torch.bool, device=self.device)
+        for b, (slen, st) in enumerate(zip(seq_lens_list, starts_list)):
+            for pos in range(slen):
+                blk = btable[b, pos // block_size].item()
+                off = pos % block_size
+                written[st + pos] = True
+                self.assertTrue(torch.equal(dst_kv[st + pos], ref_kv_blk[blk, off]))
+                self.assertTrue(torch.equal(dst_pe[st + pos], ref_pe_blk[blk, off]))
+        self.assertTrue(torch.all(dst_kv[~written] == -7.0))
+
+        # 3. 300K+ single-batch prefix gather with zero dynamic allocation.
+        n_long = 300_037
+        idx_l = torch.randint(0, vals.numel(), (n_long, 512), device=self.device)
+        nope_l = vals[idx_l]
+        sc_l = torch.full((n_long, 4), 0.0625, dtype=torch.float32, device=self.device)
+        rp_l = torch.randn((n_long, 64), dtype=torch.bfloat16, device=self.device)
+        hist_l, ref_kv_l, ref_pe_l = pack_and_ref(nope_l, sc_l, rp_l)
+        dense_l = torch.empty((n_long, 576), dtype=torch.bfloat16, device=self.device)
+        lens_l = torch.tensor([n_long], dtype=torch.int32, device=self.device)
+        torch.cuda.synchronize()
+        mem_before = torch.cuda.memory_allocated(self.device)
+        rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache(
+            hist_l.view(1, n_long, 656),
+            dense_l[:, :512],
+            dense_l[:, 512:],
+            table1,
+            lens_l,
+            starts1,
+            1,
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(torch.cuda.memory_allocated(self.device), mem_before)
+        self.assertTrue(torch.equal(dense_l[:, :512], ref_kv_l))
+        self.assertTrue(torch.equal(dense_l[:, 512:], ref_pe_l))
 
 
 if __name__ == "__main__":
