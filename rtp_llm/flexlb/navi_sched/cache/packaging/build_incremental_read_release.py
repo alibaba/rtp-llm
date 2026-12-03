@@ -220,6 +220,7 @@ def main():
                 assert target.startswith("//aios/navi_sched/cache")
                 testing = ["test" if value == "build" else value for value in build if value != TARGET]
                 testing = [value if not value.startswith("--profile=") else "--profile=" + str(release / ("native-test-" + str(index) + ".json.gz")) for value in testing]
+                testing.append("--test_env=LD_LIBRARY_PATH=" + str(baseline_site))
                 testing.append(target)
                 logged(testing, release / ("native-test-" + str(index) + ".private.log"), workspace, env)
             dependency_inputs(workspace, source, overlay)
