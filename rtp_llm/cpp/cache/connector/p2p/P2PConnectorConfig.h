@@ -102,6 +102,7 @@ struct P2PConnectorWorkerConfig {
             cache_store_config.rdma_max_block_pairs_per_connection;
         config.transfer_backend_config.cache_store_listen_port =
             getP2PTransferListenPort(pd_sep_config.cache_store_listen_port);
+        config.transfer_backend_config.cache_store_rdma_listen_port = pd_sep_config.cache_store_rdma_listen_port;
         config.transfer_backend_config.cache_store_tcp_anet_rpc_thread_num =
             cache_store_config.cache_store_tcp_anet_rpc_thread_num;
         config.transfer_backend_config.cache_store_tcp_anet_rpc_queue_num =
