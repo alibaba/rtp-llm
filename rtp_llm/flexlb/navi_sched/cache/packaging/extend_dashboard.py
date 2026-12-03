@@ -321,6 +321,52 @@ def configure_cache_filters(original):
     return standardize_dashboard(dashboard)
 
 
+
+def repair_cache_query_grouping(original):
+    """Repair cache labels/grouping without rewriting other dashboard content.
+
+    A cache App grouping anchor survives the legacy All=None substitution. The
+    following optional app filter still narrows it for concrete selections.
+    """
+    dashboard = copy.deepcopy(original)
+    def walk(panels):
+        for panel in panels:
+            yield panel
+            yield from walk(panel.get("panels", []))
+    for panel in walk(dashboard.get("panels", [])):
+        for target in panel.get("targets", []):
+            if not target.get("metric", "").startswith("navi_sched.cache."):
+                continue
+            filters = target.get("filters", [])
+            if not any(item.get("tagk") == "hippo_app" and item.get("filter") == "*"
+                       and item.get("groupBy") for item in filters):
+                filters.insert(0, dict(tagk="hippo_app", type="wildcard", filter="*", groupBy=True))
+            target["filters"] = filters
+            # These optional dimensions remain selectors, but the cache views
+            # aggregate them into the selected app/host rather than naming them.
+            for item in filters:
+                if item.get("tagk") in ("deployment_name", "hippo_role", "container_ip", "physical_host_ip"):
+                    item["groupBy"] = False
+            summary = target.get("cache_instance_percentile", False)
+            if summary:
+                for item in filters:
+                    if item.get("tagk") in ("host_ip", "container_ip", "physical_host_ip"):
+                        item["groupBy"] = False
+            # Optional All=None dimensions are deliberately not forced back into
+            # grouping; their selectors keep working when chosen explicitly.
+            alias = " / ".join(part for part in target.get("alias", panel["title"]).split(" / ")
+                               if not any("$tag_" + name in part for name in
+                                          ("deployment_name", "hippo_role", "container_ip", "physical_host_ip")))
+            if summary:
+                alias = target["cache_percentile_label"] + " / 所选 Host 最大值"
+            if "$tag_hippo_app" not in alias:
+                alias += " / $tag_hippo_app"
+            if not summary and "$tag_host_ip" not in alias:
+                alias += " / $tag_host_ip"
+            target["alias"] = alias
+    return dashboard
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, required=True)

@@ -293,6 +293,50 @@ class DashboardTest(unittest.TestCase):
                         self.assertNotIn('navi_ec', target['tags'])
         self.assertEqual(result, module.configure_cache_filters(result))
 
+    def test_cache_grouping_repair_preserves_other_content_and_optional_filters(self):
+        edited = module.extend_dashboard(dashboard())
+        def walk(panels):
+            for panel in panels:
+                yield panel
+                yield from walk(panel.get('panels', []))
+        # Reproduce the observed v140 normalization: selected-tag filters only,
+        # removed duplicate container tags, all groupBy flags reset to True.
+        for panel in walk(edited['panels']):
+            for target in panel.get('targets', []):
+                if not target.get('metric', '').startswith('navi_sched.cache.'):
+                    continue
+                for name in ('container_ip', 'hippo_role'):
+                    target['tags'].pop(name, None)
+                target['filters'] = [dict(tagk=name, filter=value[7:-1] if value.startswith('regexp(') else value,
+                                          type='regexp' if value.startswith('regexp(') else 'wildcard', groupBy=True)
+                                     for name, value in target['tags'].items()]
+        before = copy.deepcopy(edited)
+        repaired = module.repair_cache_query_grouping(edited)
+        self.assertEqual(before, edited)
+        self.assertEqual(before['templating'], repaired['templating'])
+        old_panels = {p['id']: p for p in walk(before['panels'])}
+        new_panels = {p['id']: p for p in walk(repaired['panels'])}
+        self.assertEqual(set(old_panels), set(new_panels))
+        for identifier, panel in old_panels.items():
+            for old, new in zip(panel.get('targets', []), new_panels[identifier].get('targets', [])):
+                if not old.get('metric', '').startswith('navi_sched.cache.'):
+                    self.assertEqual(old, new)
+                    continue
+                self.assertEqual(old['tags'], new['tags'])
+                self.assertEqual(old.get('cache_fixed_tags'), new.get('cache_fixed_tags'))
+                self.assertEqual(1, sum(f['tagk']=='hippo_app' and f['filter']=='*' for f in new['filters']))
+                self.assertTrue(any(f['tagk']=='hippo_app' and f['filter']=='[[app]]' for f in new['filters']))
+                self.assertTrue(any(f['tagk']=='deployment_name' and f['filter']==old['tags']['deployment_name']
+                                    for f in new['filters']))
+                self.assertFalse(next(f['groupBy'] for f in new['filters'] if f['tagk']=='deployment_name'))
+                self.assertNotIn('$tag_deployment_name', new['alias'])
+                self.assertNotIn('$tag_hippo_role', new['alias'])
+                self.assertEqual(1, new['alias'].count('$tag_hippo_app'))
+                summary = new.get('cache_instance_percentile', False)
+                self.assertEqual(0 if summary else 1, new['alias'].count('$tag_host_ip'))
+                self.assertEqual(not summary, next(f['groupBy'] for f in new['filters'] if f['tagk']=='host_ip'))
+        self.assertEqual(repaired, module.repair_cache_query_grouping(repaired))
+
     def test_same_metric_statistics_are_not_mapped_to_the_first_query(self):
         original = dashboard()
         original['panels'][0]['panels'] = [{

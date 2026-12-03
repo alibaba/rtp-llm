@@ -43,3 +43,11 @@
 `navi_sched.cache.call_failure_qps` 使用原有 App、客户端 Deployment、容器角色和唯一 Host 变量；不引入第二套变量。按 PUT、元数据查询、GET、Key 回收、RESERVE、容量查询分别展示，固定 status=100，failure_reason/navi_ec 都保留分组及图例，单位 ops。6/7 目录查询/文件删除按 SDK 规则归入 operation1/3。已有 operation_qps 不增加这两个标签。
 
 计数是无回复 RPC 槽位，不是最终读写失败：一个操作可能在重试或另一副本上成功。deadline、stream_closed、unknown 是客户端结束观察，navi_ec 是受控原生错误码，不能当网络根因；没有事件时不填零。新诊断面板发布前必须用实际新 SDK 指标验证 App/Host/Deployment 和 reason/ec 标签，不能以旧 status100 推断新 reason，也不能把没有自然失败当作汇报功能已经通过。
+
+## 缓存查询分组和可选标签
+
+缓存实例曲线至少用真实 App/Host 区分，实例分位最大值图保留真实 App，跨所选 Host 取 max。容器资源曲线仍按 Host 展开，两者不得用同一次全局 groupBy 重建混为一谈。
+
+All=None 的可选选择器会被当前数据源移除。图例不得引用此时未返回的 deployment_name/hippo_role；缓存视图将这些维度 groupBy=false，保留具体值筛选，选择多个 Deployment 时聚合到所选 App/Host。App 使用仅缓存查询必要的固定 wildcard 分组 anchor，后续具体 App 约束仍必须保留并实测单选、多选及不存在的 App，防止 anchor 覆盖选择。不要把所有页面恢复一套固定 filters。
+
+`repair_cache_query_grouping` 可对既有面板执行这一范围明确的修复，不改变量、容器或其他业务面板，不添加尚未验证的新指标。变更后逐项检查所有非固定 groupBy 维度都有真实图例字段、无占位符/同名曲线，并回读实际生效 query。发布使用当前 version 和所有 targets 的 hash 双重检查，防止覆盖并发修改。v140 的实际 filters 变更已证明只看生成器源码不能证明线上配置仍相同；此处不推断是谁或哪个进程发布。
