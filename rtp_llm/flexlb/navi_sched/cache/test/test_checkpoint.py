@@ -127,47 +127,39 @@ class CheckpointTest(unittest.TestCase):
         self.assertFalse(report["capabilities"]["supports_list_prefix"])
         print({"official_h3_conformance": report}, flush=True)
 
-    def test_one_query_uses_one_key_and_preserves_append_prefix(self):
+    def test_one_query_root_owns_independent_file_streams(self):
         backend = self.backend()
         repo = DenoiseCheckpointRepository(backend, _lineage("single-append-key"))
         _base(repo)
         repo.commit_step(1, torch.full((8, 96), 1.0))
-        key = backend._key(repo.prefix)
-        before = backend._client.get(key)
-        position = backend._client._positions[key.hash()]
-        generation, count, length = position.generation, position.count, position.length
+        root = backend._key(repo.prefix)
+        before = {info.file_path: info for info in backend._client.list_files(root)}
+        self.assertGreater(len(before), 1)
         repo.commit_step(2, torch.full((8, 96), 2.0))
-        after = backend._client.get(key)
-        updated = backend._client._positions[key.hash()]
-        self.assertEqual({key.hash(), backend._key(repo.prefix, metadata=True).hash()}, set(backend._client._positions))
-        self.assertEqual({key.hash()}, set(backend._client._written_keys))
-        self.assertEqual(generation, updated.generation)
-        self.assertGreater(updated.count, count)
-        self.assertGreater(updated.length, length)
-        self.assertTrue(after.startswith(before))
-        self.assertEqual(key.hash(), backend._key(repo.prefix + "/base/manifest.json").hash())
-        self.assertEqual(key.hash(), backend._key(repo.prefix + "/blobs/step-00002-x").hash())
+        after = {info.file_path: info for info in backend._client.list_files(root)}
+        self.assertGreater(len(after), len(before))
+        self.assertEqual({root.hash()}, set(backend._client._written_keys))
+        self.assertIsNone(backend.head(repo.prefix))
         restored = DenoiseCheckpointRepository(self.backend(), _lineage("single-append-key")).load_latest_state()
         self.assertEqual(2, restored.completed_steps)
         self.assertTrue(torch.equal(torch.full((8, 96), 2.0), restored.video_target_rows))
         backend.on_session_complete(repo.prefix)
-        self.assertIsNone(backend._client.get(key))
-        print({"single_query_cache_keys": 1, "generation_preserved": True,
-               "chunks_before": count, "chunks_after": updated.count}, flush=True)
+        self.assertEqual([], backend._client.list_files(root))
 
     def test_cold_head_uses_only_internal_metadata_and_detects_legacy_overwrite(self):
         backend = self.backend()
         name = "head-query/lineage/blob"
         backend.put(name, b"payload-a", write_mode=WriteMode.OVERWRITE)
         reopened = self.backend()
-        with patch.object(reopened._client, "get", wraps=reopened._client.get) as payload_get:
+        with patch.object(reopened._client, "get_file", wraps=reopened._client.get_file) as payload_get:
             self.assertEqual(9, reopened.head(name).size_bytes)
-            self.assertIsNone(reopened.head("head-query/lineage/missing"))
+            self.assertIsNone(reopened.head(name).etag)
             self.assertEqual(0, payload_get.call_count)
+        self.assertIsNone(reopened.head("head-query/lineage/missing"))
         # A writer from the previous release changes the payload without updating the index.
         _, frames = backend._frames(name, b"a longer legacy overwrite")
-        backend._append(backend._key(name), frames)
-        with patch.object(reopened._client, "get", wraps=reopened._client.get) as payload_get:
+        backend._append(backend._payload_key(name, create=True), frames)
+        with patch.object(reopened._client, "get_file", wraps=reopened._client.get_file) as payload_get:
             self.assertEqual(25, reopened.head(name).size_bytes)
             self.assertEqual(1, payload_get.call_count)
         self.assertEqual(b"a longer legacy overwrite", reopened.get(name))
@@ -199,7 +191,7 @@ class CheckpointTest(unittest.TestCase):
                 self.assertEqual(b"new payload", cold.get(name))
                 backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
                 self.assertEqual(1, len(backend._client._written_keys))
-                with patch.object(cold._client, "get", side_effect=AssertionError("payload GET from indexed head")):
+                with patch.object(cold._client, "get_file", side_effect=AssertionError("payload GET from indexed head")):
                     self.assertEqual(11, cold.head(name).size_bytes)
                 backend.on_session_complete(backend._session(name))
                 for internal in (False, True):
@@ -230,7 +222,7 @@ class CheckpointTest(unittest.TestCase):
         backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
         self.assertNotIn(index_hash, backend._client._pending)
         self.assertEqual(1, len(backend._client._written_keys))
-        with patch.object(cold._client, "get", side_effect=AssertionError("metadata-only head read payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("metadata-only head read payload")):
             self.assertEqual(11, cold.head(name).size_bytes)
         backend.on_session_complete(backend._session(name))
 
@@ -262,15 +254,19 @@ class CheckpointTest(unittest.TestCase):
         backend.put(second, b"second", write_mode=WriteMode.OVERWRITE)
         backend.delete([first])
         cold = self.backend()
-        with patch.object(cold._client, "get", side_effect=AssertionError("indexed head fetched payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("indexed head fetched payload")):
             self.assertIsNone(cold.head(first))
             self.assertEqual(6, cold.head(second).size_bytes)
         backend._client._delete(backend._key(first, metadata=True))
         self.assertEqual(6, cold.head(second).size_bytes)
         backend.put(first, b"recreated", write_mode=WriteMode.OVERWRITE)
-        with patch.object(cold._client, "get", side_effect=AssertionError("rebuilt head fetched payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("rebuilt head fetched payload")):
             self.assertEqual(9, cold.head(first).size_bytes)
+        # Per-file index rebuild does not read unrelated tensors. The evicted
+        # second metadata entry falls back only to its own validated file.
+        with patch.object(cold._client, "get_file", wraps=cold._client.get_file) as reads:
             self.assertEqual(6, cold.head(second).size_bytes)
+            self.assertEqual(1, reads.call_count)
         backend.on_session_complete(backend._session(first))
 
     def test_snapshot_exception_and_close_release_all_session_buffers(self):
@@ -281,8 +277,8 @@ class CheckpointTest(unittest.TestCase):
             with backend.read_snapshot():
                 self.assertEqual(b"one", backend.get("one/session/object"))
                 self.assertEqual(b"two", backend.get("two/session/object"))
-                self.assertIn(("one/session", False), backend._read_snapshot)
-                self.assertIn(("two/session", False), backend._read_snapshot)
+                self.assertIn(("one/session/object", False), backend._read_snapshot)
+                self.assertIn(("two/session/object", False), backend._read_snapshot)
                 raise RuntimeError("interrupted")
         self.assertIsNone(backend._read_snapshot)
         with backend.read_snapshot():
@@ -298,13 +294,13 @@ class CheckpointTest(unittest.TestCase):
     def test_normal_base_and_step_commits_do_not_fetch_payload_chunks(self):
         backend = self.backend()
         repo = DenoiseCheckpointRepository(backend, _lineage("no-recovery"))
-        payload_hash = backend._key(repo.prefix).hash()
+        payload_hash = backend._key(repo.prefix, metadata=True).hash()
         original = backend._client._call
         payload_reads = []
 
         def observe(nodes, requests, deadline):
             payload_reads.extend(request for request in requests
-                                 if request.action == core._Action.GET and request.key_hash == payload_hash)
+                                 if request.action == core._Action.GET and request.key_hash != payload_hash)
             return original(nodes, requests, deadline)
 
         with patch.object(backend._client, "_call", side_effect=observe):
@@ -320,16 +316,16 @@ class CheckpointTest(unittest.TestCase):
         name = "inline-control/session/latest.json"
         backend.put_json(name, {"step": 1})
         cold = self.backend()
-        with patch.object(cold._client, "get", side_effect=AssertionError("inline JSON fetched payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("inline JSON fetched payload")):
             self.assertEqual({"step": 1}, cold.get_json(name))
         backend.put_json(name, {"step": 2})
-        with patch.object(cold._client, "get", side_effect=AssertionError("new JSON fetched payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("new JSON fetched payload")):
             self.assertEqual({"step": 2}, cold.get_json(name))
         _, frames = backend._frames(name, b'{"step":3}', content_type="application/json")
-        backend._append(backend._key(name), frames)
+        backend._append(backend._payload_key(name, create=True), frames)
         self.assertEqual({"step": 3}, cold.get_json(name))
         backend.put_json(name, {"step": 4})
-        with patch.object(cold._client, "get", side_effect=AssertionError("rebuilt JSON fetched payload")):
+        with patch.object(cold._client, "get_file", side_effect=AssertionError("rebuilt JSON fetched payload")):
             self.assertEqual({"step": 4}, cold.get_json(name))
         backend.delete([name])
         with self.assertRaises(CheckpointNotFoundError):
@@ -358,7 +354,7 @@ class CheckpointTest(unittest.TestCase):
                 cold = self.backend()
                 self.assertEqual({"step": 2}, cold.get_json(name))
                 backend.put_json(name, {"step": 2})
-                with patch.object(cold._client, "get", side_effect=AssertionError("inline retry fetched payload")):
+                with patch.object(cold._client, "get_file", side_effect=AssertionError("inline retry fetched payload")):
                     self.assertEqual({"step": 2}, cold.get_json(name))
                 backend.on_session_complete(backend._session(name))
 
@@ -375,29 +371,36 @@ class CheckpointTest(unittest.TestCase):
         large = {"text": "x" * (64 * 1024)}
         backend.put_json(name, large)
         cold = self.backend()
-        with patch.object(cold._client, "get", wraps=cold._client.get) as payload_reads:
+        with patch.object(cold._client, "get_file", wraps=cold._client.get_file) as payload_reads:
             self.assertEqual(large, cold.get_json(name))
             self.assertEqual(1, payload_reads.call_count)
 
-    def test_probe_uses_inline_controls_and_load_reads_one_fresh_prefix(self):
+    def test_probe_uses_inline_controls_and_load_fetches_only_required_files(self):
         backend = self.backend()
         lineage = _lineage("read-snapshot")
         repo = DenoiseCheckpointRepository(backend, lineage)
         _base(repo)
         repo.commit_step(1, torch.ones((8, 96)))
-        with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
+        original = backend._client._call
+        payload_keys = set()
+        def observe(nodes, requests, deadline):
+            payload_keys.update(request.key_hash for request in requests
+                                if request.action == core._Action.GET and request.version == 3)
+            return original(nodes, requests, deadline)
+        with patch.object(backend._client, "_call", side_effect=observe):
             self.assertIsNotNone(repo.probe_latest_manifest())
-            self.assertEqual(0, reads.call_count)
+            self.assertEqual(set(), payload_keys)
             loaded = repo.load_latest_state()
             self.assertTrue(torch.equal(torch.ones((8, 96)), loaded.video_target_rows))
-            self.assertEqual(1, reads.call_count)
+            self.assertEqual(2, len(payload_keys))  # conditioning and selected denoise state
             self.assertIsNone(backend._read_snapshot)
         repo.commit_step(2, torch.full((8, 96), 2.0))
-        with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
+        payload_keys.clear()
+        with patch.object(backend._client, "_call", side_effect=observe):
             loaded = repo.load_latest_state()
             self.assertEqual(2, loaded.completed_steps)
             self.assertTrue(torch.equal(torch.full((8, 96), 2.0), loaded.video_target_rows))
-            self.assertEqual(1, reads.call_count)
+            self.assertEqual(2, len(payload_keys))
 
     def test_native_tensor_io_bypasses_default_packing_and_owns_output(self):
         backend = self.backend()
@@ -417,7 +420,7 @@ class CheckpointTest(unittest.TestCase):
         self.assertTrue(backend.capabilities.supports_native_tensor_io)
         self.assertFalse(backend.capabilities.zero_copy_host_buffers)
         self.assertEqual(1 + sum(tensor.numel() > 0 for tensor in expected.values()),
-                         backend._client._positions[backend._key("native/tensors/value").hash()].count)
+                         backend._client._positions[backend._payload_key("native/tensors/value").hash()].count)
         self.assertEqual(info["bytes"], meta.size_bytes)
         self.assertEqual(info["bytes"], backend.head("native/tensors/value").size_bytes)
         loaded, loaded_header = backend.get_tensors("native/tensors/value",
@@ -640,22 +643,22 @@ class CheckpointTest(unittest.TestCase):
     def test_partial_object_is_corruption_not_a_hit(self):
         backend = self.backend()
         backend.put("raw/truncated", b"a" * 9000)
-        original = backend._client.get
+        original = backend._client.get_file
 
-        def truncated(key):
-            value = original(key)
+        def truncated(*args):
+            value = original(*args)
             return value[:-1]
 
-        with patch.object(backend._client, "get", side_effect=truncated):
+        with patch.object(backend._client, "get_file", side_effect=truncated):
             with self.assertRaises(CheckpointCorruptError):
                 backend.get("raw/truncated")
 
-    def test_tail_loss_characterizes_strict_overwrite_contract_gap(self):
+    def test_acked_overwrite_tail_loss_never_returns_previous_version(self):
         backend = self.backend()
         name = "raw/strict-overwrite-gap"
         backend.put(name, b"previous-complete-version")
         backend.put(name, b"new-complete-version")
-        index_hash = backend._key(name).hash()
+        index_hash = backend._payload_key(name).hash()
         original = backend._client._call
 
         def corrupt_latest_publication(nodes, requests, deadline):
@@ -667,16 +670,42 @@ class CheckpointTest(unittest.TestCase):
             return replies
 
         with patch.object(backend._client, "_call", side_effect=corrupt_latest_publication):
-            # This is evidence of a remaining contract gap, not a strict-KV
-            # acceptance assertion: the valid shorter log exposes an old value.
-            self.assertEqual(b"previous-complete-version", backend.get(name))
+            with self.assertRaises(CheckpointNotFoundError):
+                backend.get(name)
         self.assertEqual(b"new-complete-version", backend.get(name))
+        def evicted_tail(nodes, requests, deadline):
+            replies = original(nodes, requests, deadline)
+            for request, reply in zip(requests, replies):
+                if reply is not None and request.key_hash == index_hash and request.action == core._Action.LIST:
+                    reply.chunks = [chunk for chunk in reply.chunks if chunk.index == 0]
+            return replies
+        with patch.object(backend._client, "_call", side_effect=evicted_tail):
+            self.assertIsNone(backend.head(name))
+            with self.assertRaises(CheckpointNotFoundError):
+                backend.get(name)
+        self.assertEqual(b"new-complete-version", backend.get(name))
+
+    def test_legacy_flat_session_is_readable_and_deleted_with_new_files(self):
+        backend = self.backend()
+        name = "legacy/session/old.bin"
+        _, frames = backend._frames(name, b"old-v2-data")
+        backend._append(backend._key(name), frames)
+        cold = self.backend()
+        self.assertEqual(b"old-v2-data", cold.get(name))
+        self.assertEqual(11, cold.head(name).size_bytes)
+        backend.put("legacy/session/new.bin", b"new-v3-data")
+        self.assertEqual(b"old-v2-data", cold.get(name))
+        self.assertEqual(b"new-v3-data", cold.get("legacy/session/new.bin"))
+        backend.on_session_complete("legacy/session")
+        self.assertEqual([], cold._client.list_files(cold._key(name)))
+        self.assertIsNone(cold._client._get(cold._key(name)))
+        self.assertIsNone(cold._client._get(cold._key(name, metadata=True)))
 
     def test_permission_timeout_and_all_nodes_down_are_not_missing(self):
         backend = self.backend()
         for error, retryable in [(PermissionError("secret-credential"), False),
                                  (TimeoutError("signed-uri-secret"), True)]:
-            with patch.object(backend._client, "get", side_effect=error):
+            with patch.object(backend._client, "get_file", side_effect=error):
                 for operation in (backend.get, backend.head):
                     with self.assertRaises(CheckpointStorageError) as caught:
                         operation("raw/error")
@@ -697,7 +726,7 @@ class CheckpointTest(unittest.TestCase):
     def test_publication_lost_ack_then_read_and_next_overwrite(self):
         backend = self.backend()
         name = "raw/publication-ack"
-        index_hash = backend._key(name).hash()
+        index_hash = backend._payload_key(name).hash()
         original = backend._client._call
         dropped = 0
 
@@ -728,7 +757,7 @@ class CheckpointTest(unittest.TestCase):
         payload = bytes(range(256)) * (42 * 1024 * 1024 // 256)
         backend.put(name, payload)
         self.assertEqual(payload, self.backend().get(name))
-        blob = backend._key(name)
+        blob = backend._payload_key(name)
         nodes = backend._client._nodes()
         requests = [backend._client._request(core._Action.LIST, blob.hash()) for _ in nodes]
         replies = backend._client._runtime.call(nodes, requests, 3000)
@@ -749,7 +778,10 @@ class CheckpointTest(unittest.TestCase):
         def read_loop(reader):
             try:
                 for _ in range(20):
-                    self.assertIn(reader.get(key), values)
+                    try:
+                        self.assertIn(reader.get(key), values)
+                    except CheckpointNotFoundError:
+                        pass
             except BaseException as error:
                 errors.append(error)
 

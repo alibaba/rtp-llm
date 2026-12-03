@@ -369,3 +369,19 @@ H3 调用 get/get_json 时指定的是单个对象路径。payload 存储仍是�
 | 没有成功完成通知的普通 purge_session | 1 | 根据当前对象集合保留未要求删除的对象 |
 
 原控制读取方式的同一组正常四步写入，实测下载 5,887,553 payload 字节；新实现为 0 payload 字节和 375,072 元数据字节。四步恢复的原实现为 20 次完整前缀、47,061,640 payload 字节，新实现为 1 次完整前缀、2,353,082 payload 字节加 67,334 元数据字节。恢复 tensor 的 SHA-256 及 conditioning 字节均相同。以上是隔离合成状态的真实原生传输测量，未声称代表生产模型或 1,500 worker 并发性能。
+
+## 当前两级 Key 与文件接口（替代上文单会话 payload 流布局）
+
+一次请求对应结构化 root Key，所有请求字段仍由原生 canonical 编码参与 root hash。Key.file_path 默认空，旧 root hash 不变；非空文件名通过独立域、长度前缀、root hash 和相对文件路径计算 leaf hash。tenant、namespace、root attributes 因此同时隔离文件。公开 flat append/get/delete 拒绝非空 file_path，防止绕过父目录所有权登记；文件应使用 append_file/get_file/head_file/list_files/delete_files。get_files(root) 返回文件名到已校验字节前缀的映射，任何目录中已观察文件不可用或读取期间变代都报可重试错误，不默默交付残缺的请求集合。接口要求调用方串行操作；目录读取不提供并发写事务快照。
+
+每个文件单独编号、连续 offset 和 hash 链，append_file 返回该文件追加后的长度。head_file 返回从 chunk 0 开始经元数据链验证的连续前缀大小和块数，chunk 0 缺失返回 None；原生所有权目录中的最大 offset 仅是跨度上界，不能当作完整大小。get_file 对该文件的副本逐块读取并校验内容，坏副本重试其他副本，只返回正确连续前缀，不拉取同请求其他文件。root 级优先节点集合跨文件复用，容量不足时仍可扩展；业务未删除 Key 计数和大小在 root 聚合，内部小索引不增加业务 Key 数。
+
+每个文件使用独立 generation，因此删除一个文件后可用新代重建同名文件，其他文件继续追加。读取不固定在本地缓存的旧代；长驻 reader 能重新发现同名新代。整 root 删除在所有节点查询所有权目录，并合并客户端尚未完整发布的 generation，一次向每节点发送批量 DELETE_FILES，清理各代目录、payload 与 quota，设置父代墓碑拦截迟到写。单文件删除只设置对应叶代墓碑。目录采用 payload 所有权索引，目录 catalog 淘汰不应让孤块逃过 root 清理。
+
+H3 SPI 的完整对象路径映射为 root=case/lineage、file=剩余路径。每个 file 内仍以 NSC2 完整版本帧追加实现 OVERWRITE；普通 get 仅解析该文件。小对象索引保存每文件 watermark，并继续内联不超过 64 KiB 的 JSON，head 不为检查存在性下载 tensor。head(root 目录) 不返回目录伪造 ObjectMeta，目录使用 list_files。ObjectMeta 保留 SPI 的六个字段，etag=None；内部 record.version、generation、内容 hash 和 hash 链用于正确性，不作为对象存储 ETag 暴露。已经 ACK 的新版本尾块缺失时，已提交 watermark 阻止将较旧完整版本当作当前对象命中，get miss、head None；缓存允许 miss，不允许错误 hit。
+
+旧 v2 整会话流在新文件缺失时只读 fallback，legacy raw 字节在一次 read_snapshot 内复用。新增写入使用 v3 文件流；同一请求不支持旧版 writer 和新版 writer 交错修改同名对象，遵守已有外部 single-writer 及同版本约束。成功整会话清理同时尝试 v3 files、旧 flat payload 和内部索引，任一失败均报告并允许重试。索引丢失后仅重建正在写的文件索引，不为重建元数据下载其他 tensor；其他旧索引缺失文件按需 fallback 校验自身。
+
+正常新请求 commit_base/commit_step 不产生 tensor payload GET。启动 probe 从小索引读取 JSON 和对象元数据；实际恢复读取 conditioning 与选中步的 state 两个文件，不读取其他 step 的 tensor。冷客户端续写已有文件需要读取该文件已验证前缀以重建末端链；首次 miss 只有目录 LIST。上文按整 session 读取的历史基准不可作为当前文件布局的读流量口径。
+
+只读清理验收工具 test/inspect_key.py 对新布局必须加 --files，直接检查所有节点的 root 所有权目录，包括不完整文件尾部；只有全部预期节点成功返回且目录均为空，才报告 empty。默认 flat 模式仅用于历史 v2 数据，不能据此宣称 v3 root 已清空。

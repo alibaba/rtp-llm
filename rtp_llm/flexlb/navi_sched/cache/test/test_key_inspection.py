@@ -50,6 +50,17 @@ class KeyInspectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'metadata'):
                     module.inspect_key(self.client,self.key,expected_nodes=3,expect='empty')
 
+    def test_files_mode_checks_owner_directory_instead_of_flat_list(self):
+        for reply in self.replies:
+            reply.files = []
+        result = module.inspect_key(self.client, self.key, expected_nodes=3, expect='empty', files=True)
+        self.assertEqual([0, 0, 0], result['files_per_node'])
+        self.assertEqual('files', result['inspection_mode'])
+        self.assertEqual(3, self.client._root_request.call_count)
+        self.replies[2].files = [object()]
+        with self.assertRaises(AssertionError):
+            module.inspect_key(self.client, self.key, expected_nodes=3, expect='empty', files=True)
+
     def test_partial_topology_never_counts_as_absence(self):
         self.client._nodes.return_value=[object(),object()]
         with self.assertRaisesRegex(RuntimeError,'node view'):
@@ -91,6 +102,18 @@ class NativeKeyInspectionTest(unittest.TestCase):
             self.assertEqual(after['key_hash'],before['key_hash'])
             with self.assertRaises(AssertionError):
                 module.inspect_key(inspector,key,expected_nodes=3,expect='present')
+    def test_real_file_root_present_then_delete_is_empty(self):
+        from navi_sched.cache import NaviSchedCacheClientConfig
+        config = NaviSchedCacheClientConfig(diagnostic_nodes=self.fixture.nodes, block_bytes=1024, replicas=2)
+        key = module.NaviSchedCacheKey()
+        key.tenant_id = 'inspection-files'; key.namespace_name = 'control'; key.key = 'root'
+        with module.NaviSchedCacheClient(config) as client:
+            client.append_file(key, 'tensor', b'checked' * 1000)
+            module.inspect_key(client, key, expected_nodes=3, expect='present', files=True)
+            with self.assertRaises(AssertionError):
+                module.inspect_key(client, key, expected_nodes=3, expect='empty', files=True)
+            client.delete_files(key)
+            module.inspect_key(client, key, expected_nodes=3, expect='empty', files=True)
 
 
 if __name__ == '__main__':

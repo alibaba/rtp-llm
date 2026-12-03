@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import copy
+import json
 import random
 import time
 import uuid
@@ -9,6 +10,14 @@ import uuid
 from . import _navi_sched_cache_core as core
 from .config import NaviSchedCacheClientConfig, runtime_config
 from .discovery import vip_bootstrap_log_stats
+
+
+@dataclass(frozen=True)
+class NaviSchedCacheFileInfo:
+    file_path: str
+    generation: str
+    size_bytes: int
+    chunk_count: int
 
 
 @dataclass
@@ -41,6 +50,9 @@ class NaviSchedCacheClient:
         self._positions = {}
         self._pending = {}
         self._placement_nodes = {}
+        self._file_bindings = {}
+        self._root_groups = {}
+        self._file_written = {}
         self._random = random.SystemRandom()
         self._attempt = uuid.uuid4().hex
         self._closed = False
@@ -56,6 +68,237 @@ class NaviSchedCacheClient:
                 # Telemetry must not change append acknowledgements or verified reads.
                 pass
         return wrapped
+
+    @staticmethod
+    def _root_key(root):
+        root = core.NaviSchedCacheKey(root)
+        if getattr(root, "file_path", ""):
+            raise ValueError("file operations require a root key without file_path")
+        return root
+
+    @staticmethod
+    def _file_path(path):
+        if not isinstance(path, str) or not path or path.startswith("/") or any(
+                part in ("", ".", "..") for part in path.split("/")):
+            raise ValueError("file_path must be a normalized relative path")
+        return path
+
+    def _root_request(self, action, root, generation=""):
+        request = self._request(action, root.hash())
+        request.version = 3
+        request.parent_hash = root.hash()
+        request.group_generation = generation
+        return request
+
+    def _directory(self, root):
+        root = self._root_key(root)
+        nodes = self._nodes()
+        deadline = time.monotonic() + self._config.timeout_ms / 1000
+        replies = self._call(nodes, [self._root_request(core._Action.LIST_FILES, root) for _ in nodes], deadline)
+        if any(reply is None or reply.status != 0 or reply.key_hash != root.hash() for reply in replies):
+            raise ConnectionError("file directory incomplete")
+        grouped, witnesses = {}, []
+        for node, reply in zip(nodes, replies):
+            if reply.generation:
+                witnesses.append((node, reply.generation))
+            for info in reply.files:
+                path = self._file_path(info.file_path)
+                if info.key_hash != core._file_key_hash(root.hash(), path) or not info.generation:
+                    raise ConnectionError("file directory contains an invalid identity")
+                old = grouped.setdefault(info.generation, {}).get(path)
+                grouped[info.generation][path] = NaviSchedCacheFileInfo(
+                    path, info.generation, max(old.size_bytes if old else 0, info.total_bytes),
+                    max(old.chunk_count if old else 0, info.chunk_count))
+        deleted = {generation for _, generation in witnesses}
+        for generation in set(grouped) - deleted:
+            if not witnesses:
+                break
+            checks = [self._root_request(core._Action.LIST_FILES, root, generation) for _ in witnesses]
+            for request in checks:
+                request.record_id = "check_generation"
+            answers = self._call([node for node, _ in witnesses], checks, deadline)
+            if any(reply is None or reply.status != 0 or reply.generation != generation
+                   or reply.record_id != "not_deleted" for reply in answers):
+                deleted.add(generation)
+        return {generation: files for generation, files in grouped.items() if generation not in deleted}
+
+    def _file_info(self, root, path, generation):
+        leaf = core.NaviSchedCacheKey(root)
+        leaf.file_path = path
+        self._file_bindings[leaf.hash()] = (root, path, generation)
+        replicas = self._listed_replicas(leaf.hash(), self._nodes(),
+                                         time.monotonic() + self._config.timeout_ms / 1000)
+        reachable = {}
+        best = None
+        for copies in sorted(replicas.values(), key=lambda values: values[0][1].index):
+            chunk = copies[0][1]
+            if chunk.index == 0:
+                valid = chunk.offset == 0 and chunk.previous_hash == core._prefix_root(leaf.hash(), chunk.generation)
+            else:
+                parent = reachable.get(chunk.previous_hash)
+                valid = (parent is not None and parent.generation == chunk.generation and parent.index + 1 == chunk.index
+                         and parent.offset + parent.length == chunk.offset)
+            if valid:
+                reachable[chunk.chain_hash] = chunk
+                if best is None or (chunk.offset + chunk.length, chunk.index, chunk.chain_hash) > (
+                        best.offset + best.length, best.index, best.chain_hash):
+                    best = chunk
+        return (NaviSchedCacheFileInfo(path, best.generation, best.offset + best.length, best.index + 1)
+                if best is not None else None)
+
+    def list_files(self, root):
+        root = self._root_key(root)
+        candidates = {}
+        for generation, files in self._directory(root).items():
+            for path in files:
+                info = self._file_info(root, path, generation)
+                old = candidates.get(path)
+                if info is not None and (old is None or (info.size_bytes, info.generation) > (old.size_bytes, old.generation)):
+                    candidates[path] = info
+        self._root_groups[root.hash()] = {path: info.generation for path, info in candidates.items()}
+        return [candidates[path] for path in sorted(candidates)]
+
+    def get_files(self, root):
+        """Return all listed file prefixes, or raise if a listed file is unavailable.
+
+        This is a caller-serialized directory snapshot, not a concurrent-writer transaction.
+        """
+        root = self._root_key(root)
+        observed = {path for files in self._directory(root).values() for path in files}
+        infos = {info.file_path: info for info in self.list_files(root)}
+        if observed != set(infos):
+            raise ConnectionError("a listed file has no verified contiguous prefix")
+        result = {}
+        for path, info in infos.items():
+            value = self.get_file(root, path)
+            leaf_hash = core._file_key_hash(root.hash(), path)
+            position = self._positions.get(leaf_hash)
+            if value is None or len(value) < info.size_bytes or position.generation != info.generation:
+                raise ConnectionError("file changed or became unavailable during root read")
+            result[path] = value
+        return result
+
+    def _prepare_file(self, root, path, *, create=False):
+        root, path = self._root_key(root), self._file_path(path)
+        groups = self._root_groups.setdefault(root.hash(), {})
+        group = groups.get(path, "") if create else ""
+        leaf = core.NaviSchedCacheKey(root)
+        leaf.file_path = path
+        self._file_bindings[leaf.hash()] = (root, path, group)
+        if create and (not group or leaf.hash() not in self._positions
+                       or self._positions[leaf.hash()].generation != group):
+            self._file_bindings[leaf.hash()] = (root, path, "")
+            self._get(leaf)
+            position = self._positions.get(leaf.hash())
+            group = position.generation if position else uuid.uuid4().hex
+            groups[path] = group
+            self._file_bindings[leaf.hash()] = (root, path, group)
+            if position is None:
+                self._positions[leaf.hash()] = _Position(group, core._prefix_root(leaf.hash(), group), 0, 0)
+        return leaf
+
+    def get_file(self, root, path):
+        begin, status, size = time.monotonic(), 100, 0
+        try:
+            leaf = self._prepare_file(root, path)
+            value = self._get(leaf, report_success=True) if leaf is not None else None
+            status, size = (0, len(value)) if value is not None else (1, 0)
+            return value
+        finally:
+            self._report_operation(2, status, size, begin)
+
+    def head_file(self, root, path):
+        root, path = self._root_key(root), self._file_path(path)
+        return self._file_info(root, path, "")
+
+    def append_file(self, root, path, data):
+        if not isinstance(data, bytes) or not data:
+            raise ValueError("append_file requires nonempty bytes")
+        blocks = tuple(data[begin:begin + self._config.block_bytes]
+                       for begin in range(0, len(data), self._config.block_bytes))
+        return self._append_file_blocks(root, path, blocks)
+
+    def _append_file_blocks(self, root, path, blocks):
+        root = self._root_key(root)
+        leaf = self._prepare_file(root, path, create=True)
+        blocks = tuple(blocks)
+        if not blocks or any(not isinstance(block, bytes) or not block
+                             or len(block) > self._config.block_bytes for block in blocks):
+            raise ValueError("file blocks must be nonempty bytes within block_bytes")
+        begin, status, size = time.monotonic(), 100, 0
+        try:
+            total = self._append_payloads_impl(leaf, blocks, blocks)
+            old_group, old_size = self._written_keys.get(root.hash(), (None, 0))
+            group = self._file_bindings[leaf.hash()][2]
+            self._file_written[leaf.hash()] = (root.hash(), group, total)
+            root_size = sum(length for parent, generation, length in self._file_written.values()
+                            if parent == root.hash())
+            self._written_keys[root.hash()] = (old_group or group, root_size)
+            self._written_bytes += root_size - old_size
+            self._report_client_keys(len(self._written_keys), self._written_bytes, root_size, old_group is None)
+            status, size = 0, sum(map(len, blocks))
+            return total
+        finally:
+            self._report_operation(0, status, size, begin)
+
+    def delete_files(self, root, paths=None):
+        root = self._root_key(root)
+        begin, status, deleted = time.monotonic(), 100, 0
+        try:
+            groups = self._directory(root)
+            selected = None if paths is None else {self._file_path(path) for path in paths}
+            if selected is None:
+                generations = set(groups) | set(self._root_groups.get(root.hash(), {}).values()) | {group for parent, _, group in self._file_bindings.values()
+                                             if parent.hash() == root.hash() and group}
+                if generations:
+                    nodes = self._nodes()
+                    requests = [self._root_request(core._Action.DELETE_FILES, root) for _ in nodes]
+                    for request in requests:
+                        request.data = json.dumps(sorted(generations), separators=(",", ":")).encode()
+                    replies = self._call(nodes, requests, time.monotonic() + self._config.timeout_ms / 1000)
+                    if any(reply is None or reply.status != 0 or reply.key_hash != root.hash() for reply in replies):
+                        raise ConnectionError("root file deletion incomplete")
+                deleted = len({path for files in groups.values() for path in files})
+                self._root_groups.pop(root.hash(), None)
+            else:
+                root_files = self._root_groups.setdefault(root.hash(), {})
+                targets = {(generation, path) for generation, files in groups.items() for path in selected & files.keys()}
+                targets.update((group, path) for path, group in root_files.items() if path in selected and group)
+                targets.update((group, path) for parent, path, group in self._file_bindings.values()
+                               if parent.hash() == root.hash() and path in selected and group)
+                for generation, path in sorted(targets):
+                    root_files[path] = generation
+                    leaf = core.NaviSchedCacheKey(root)
+                    leaf.file_path = path
+                    self._file_bindings[leaf.hash()] = (root, path, generation)
+                    nodes = self._nodes()
+                    requests = [self._request(core._Action.DELETE_GENERATION, leaf.hash(), generation) for _ in nodes]
+                    replies = self._call(nodes, requests, time.monotonic() + self._config.timeout_ms / 1000)
+                    if any(reply is None or reply.status != 0 for reply in replies):
+                        raise ConnectionError("file deletion incomplete")
+                    self._file_written.pop(leaf.hash(), None)
+                    deleted += 1
+                deleted = len({path for _, path in targets})
+                for path in selected:
+                    root_files.pop(path, None)
+            for key_hash, binding in list(self._file_bindings.items()):
+                if binding[0].hash() == root.hash() and (selected is None or binding[1] in selected):
+                    self._positions.pop(key_hash, None)
+                    self._pending.pop(key_hash, None)
+                    self._placement_nodes.pop(key_hash, None)
+                    self._file_bindings.pop(key_hash, None)
+                    self._file_written.pop(key_hash, None)
+            old = self._written_keys.pop(root.hash(), None)
+            old_size = old[1] if old else 0
+            remaining = sum(length for parent, _, length in self._file_written.values() if parent == root.hash())
+            self._written_bytes += remaining - old_size
+            if remaining:
+                self._written_keys[root.hash()] = (old[0], remaining)
+            self._report_client_keys(len(self._written_keys), self._written_bytes, 0, False)
+            status = 0 if deleted else 1
+            return deleted
+        finally:
+            self._report_operation(3, status, 0, begin)
 
     def _nodes(self):
         if self._closed:
@@ -83,7 +326,7 @@ class NaviSchedCacheClient:
         replies = []
         # Submit every catalog query before waiting: one stalled batch must not
         # prevent discovery of healthy replicas later in the node snapshot.
-        catalog = nodes and requests and all(r.action == core._Action.LIST for r in requests)
+        catalog = nodes and requests and all(r.action in (core._Action.LIST, getattr(core._Action, "LIST_FILES", core._Action.LIST)) for r in requests)
         fanout = len(nodes) if catalog else self._config.max_fanout
         for begin in range(0, len(nodes), fanout):
             remaining = int((deadline - time.monotonic()) * 1000)
@@ -94,12 +337,16 @@ class NaviSchedCacheClient:
             replies.extend(self._runtime.call(nodes[begin:end], requests[begin:end], remaining))
         return replies
 
-    @staticmethod
-    def _request(action, key_hash, generation=""):
+    def _request(self, action, key_hash, generation=""):
         request = core._Operation()
         request.action = action
         request.key_hash = key_hash
         request.generation = generation
+        binding = self._file_bindings.get(key_hash)
+        if binding is not None:
+            root, path, group = binding
+            request.version = 3
+            request.parent_hash, request.file_path, request.group_generation = root.hash(), path, group or generation
         return request
 
     def _report_operation(self, action, status, size, begin):
@@ -110,6 +357,7 @@ class NaviSchedCacheClient:
     def get(self, key):
         begin, status, size = time.monotonic(), 100, 0
         try:
+            key = self._root_key(key)
             data = self._get(key, report_success=True)
             status = 0 if data is not None else 1
             size = len(data) if data is not None else 0
@@ -117,14 +365,8 @@ class NaviSchedCacheClient:
         finally:
             self._report_operation(2, status, size, begin)
 
-    def _get(self, key, *, report_success=False):
-        key = core.NaviSchedCacheKey(key)
-        key_hash = key.hash()
-        nodes = self._nodes()
-        deadline = time.monotonic() + self._config.timeout_ms / 1000
+    def _listed_replicas(self, key_hash, nodes, metadata_deadline):
         requests = [self._request(core._Action.LIST, key_hash) for _ in nodes]
-        # A missing node must not consume the budget needed to fetch healthy replicas.
-        metadata_deadline = min(deadline, time.monotonic() + self._config.timeout_ms / 3000)
         listings = self._call(nodes, requests, metadata_deadline)
         if not any(reply is not None and reply.status == 0 for reply in listings):
             raise ConnectionError("all cache metadata queries failed")
@@ -136,7 +378,8 @@ class NaviSchedCacheClient:
             if reply.generation:
                 deletion_nodes.append((node, reply.generation))
             for chunk in reply.chunks:
-                if chunk.key_hash != key_hash:
+                binding = self._file_bindings.get(key_hash)
+                if chunk.key_hash != key_hash or binding is not None and binding[2] and chunk.generation != binding[2]:
                     continue
                 try:
                     if chunk.chain_hash != chunk.calculate_hash():
@@ -164,6 +407,15 @@ class NaviSchedCacheClient:
                        for answer in answers):
                     deleted.add(generation)
             replicas = {identity: copies for identity, copies in replicas.items() if identity[0] not in deleted}
+        return replicas
+
+    def _get(self, key, *, report_success=False):
+        key = core.NaviSchedCacheKey(key)
+        key_hash = key.hash()
+        nodes = self._nodes()
+        deadline = time.monotonic() + self._config.timeout_ms / 1000
+        metadata_deadline = min(deadline, time.monotonic() + self._config.timeout_ms / 3000)
+        replicas = self._listed_replicas(key_hash, nodes, metadata_deadline)
         pending = list(replicas.values())
         collector = core._PrefixCollector(key)
         assigned = {(node.host, node.port): 0 for node in nodes}
@@ -201,6 +453,11 @@ class NaviSchedCacheClient:
             return None
         self._positions[key_hash] = _Position(prefix.generation, prefix.last_hash,
                                               prefix.chunk_count, len(data))
+        binding = self._file_bindings.get(key_hash)
+        if binding is not None:
+            root, path, _ = binding
+            self._file_bindings[key_hash] = (root, path, prefix.generation)
+            self._root_groups.setdefault(root.hash(), {})[path] = prefix.generation
         return data
 
     def append(self, key, data):
@@ -221,7 +478,8 @@ class NaviSchedCacheClient:
         limit = self._config.max_nodes_per_key
         if not limit or len(nodes) <= limit:
             return nodes
-        preferred = self._placement_nodes.get(key_hash, set())
+        placement_hash = self._file_bindings[key_hash][0].hash() if key_hash in self._file_bindings else key_hash
+        preferred = self._placement_nodes.get(placement_hash, set())
         candidates = list(nodes)
         self._random.shuffle(candidates)
         # Capacity is the primary criterion; retain prior placements only on
@@ -230,7 +488,7 @@ class NaviSchedCacheClient:
             -getattr(node, "available_bytes", -1),
             (node.host, node.port) not in preferred))
         selected = candidates[:limit]
-        self._placement_nodes[key_hash] = {(node.host, node.port) for node in selected}
+        self._placement_nodes[placement_hash] = {(node.host, node.port) for node in selected}
         return sorted(selected, key=lambda node: (node.host, node.port))
 
     def _reserve_and_write(self, targets, requests, all_nodes, deadline):
@@ -281,7 +539,7 @@ class NaviSchedCacheClient:
     def _append_payloads(self, key, data, payloads):
         begin, status, size = time.monotonic(), 100, 0
         try:
-            key = core.NaviSchedCacheKey(key)
+            key = self._root_key(key)
             total = self._append_payloads_impl(key, data, payloads)
             key_hash = key.hash()
             old_generation, old_size = self._written_keys.get(key_hash, (None, 0))
@@ -309,7 +567,8 @@ class NaviSchedCacheClient:
             raise ConnectionError("insufficient nodes for configured replicas")
         position = self._positions.get(key_hash)
         if position is None:
-            generation = uuid.uuid4().hex
+            binding = self._file_bindings.get(key_hash)
+            generation = binding[2] if binding is not None else uuid.uuid4().hex
             position = _Position(generation, core._prefix_root(key_hash, generation), 0, 0)
         self._positions[key_hash] = position
         pending = self._pending.get(key_hash)
@@ -371,7 +630,7 @@ class NaviSchedCacheClient:
     def delete(self, key):
         begin, status = time.monotonic(), 100
         try:
-            key = core.NaviSchedCacheKey(key)
+            key = self._root_key(key)
             found = self._delete(key)
             old = self._written_keys.pop(key.hash(), None)
             if old is not None:
@@ -423,12 +682,18 @@ class NaviSchedCacheClient:
                 self._pending.clear()
                 self._positions.clear()
                 self._placement_nodes.clear()
+                self._file_bindings.clear()
+                self._root_groups.clear()
+                self._file_written.clear()
                 self._closed = True
 
     def _retry_pending(self, key):
         pending = self._pending.get(key.hash())
         if pending is not None:
-            if isinstance(pending[0], tuple):
+            if key.hash() in self._file_bindings:
+                root, path, _ = self._file_bindings[key.hash()]
+                self._append_file_blocks(root, path, pending[0])
+            elif isinstance(pending[0], tuple):
                 self._append_blocks(key, pending[0])
             else:
                 self.append(key, pending[0])
