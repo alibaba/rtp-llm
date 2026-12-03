@@ -15,142 +15,129 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _count_tokens_per_expert_kernel(
-    recv_topk,
-    recv_topk_stride0,
-    recv_topk_stride1,
-    num_tokens_per_expert,
-    total_entries,
-    topk_num: tl.constexpr,
-    num_experts: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    recv_topk, recv_topk_stride0, recv_topk_stride1, num_tokens_per_expert, total_entries,
+    topk_num: tl.constexpr, num_experts: tl.constexpr, BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    token_ids = offsets // topk_num
-    topk_ids = offsets % topk_num
-    expert_ids = tl.load(
-        recv_topk + token_ids * recv_topk_stride0 + topk_ids * recv_topk_stride1,
-        mask=offsets < total_entries,
-        other=-1,
-    )
-    valid = (offsets < total_entries) & (expert_ids >= 0) & (expert_ids < num_experts)
-    tl.atomic_add(num_tokens_per_expert + expert_ids, 1, mask=valid)
+    expert_ids = tl.load(recv_topk + (offsets // topk_num) * recv_topk_stride0 + (offsets % topk_num) * recv_topk_stride1, mask=offsets < total_entries, other=-1)
+    tl.atomic_add(num_tokens_per_expert + expert_ids, 1, mask=(offsets < total_entries) & (expert_ids >= 0) & (expert_ids < num_experts))
 
 
 @triton.jit
 def _fwd_kernel_ep_scatter_1(
-    num_recv_tokens_per_expert,
-    expert_start_loc,
-    m_indices,
-    m_indices_size,
-    num_experts: tl.constexpr,
-    BLOCK_E: tl.constexpr,
-    BLOCK_EXPERT_NUM: tl.constexpr,
-    ALIGN_M: tl.constexpr,
+    num_recv_tokens_per_expert, expert_start_loc, m_indices, m_indices_size,
+    num_experts: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_EXPERT_NUM: tl.constexpr, ALIGN_M: tl.constexpr,
 ):
     cur_expert = tl.program_id(0).to(tl.int64)
     offset_cumsum = tl.arange(0, BLOCK_EXPERT_NUM)
-    tokens_per_expert = tl.load(
-        num_recv_tokens_per_expert + offset_cumsum,
-        mask=offset_cumsum < num_experts,
-        other=0,
-    )
-    tokens_per_expert = ((tokens_per_expert + ALIGN_M - 1) // ALIGN_M) * ALIGN_M
-    cumsum = tl.cumsum(tokens_per_expert) - tokens_per_expert
-    tl.store(expert_start_loc + offset_cumsum, cumsum, mask=offset_cumsum < num_experts)
-    cur_expert_start = tl.load(expert_start_loc + cur_expert).to(tl.int64)
-    cur_expert_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
+    raw = tl.load(num_recv_tokens_per_expert + offset_cumsum, mask=offset_cumsum < num_experts, other=0)
+    aligned = ((raw + ALIGN_M - 1) // ALIGN_M) * ALIGN_M
+    cumsum = tl.cumsum(aligned) - aligned
+    if tl.program_id(0) == 0:
+        tl.store(expert_start_loc + offset_cumsum, cumsum, mask=offset_cumsum < num_experts)
+    cur_expert_start = tl.sum(tl.where(offset_cumsum == cur_expert, cumsum, 0)).to(tl.int64)
+    cur_tok = tl.load(num_recv_tokens_per_expert + cur_expert)
+    cur_aligned = cur_tok if ALIGN_M == 1 else ((cur_tok + ALIGN_M - 1) // ALIGN_M) * ALIGN_M
     m_indices_start_ptr = m_indices + cur_expert_start
     off_expert = tl.arange(0, BLOCK_E).to(tl.int64)
-    for start_m in tl.range(0, cur_expert_token_num, BLOCK_E, num_stages=4):
-        start_m_i64 = start_m.to(tl.int64)
-        offs = start_m_i64 + off_expert
-        tl.store(
-            m_indices_start_ptr + offs,
-            cur_expert.to(tl.int32),
-            mask=(offs < cur_expert_token_num)
-            & (cur_expert_start + offs < m_indices_size),
-        )
+    for start_m in tl.range(0, cur_aligned, BLOCK_E, num_stages=4):
+        offs = start_m.to(tl.int64) + off_expert
+        val = cur_expert.to(tl.int32) if ALIGN_M == 1 else tl.where(offs < cur_tok, cur_expert.to(tl.int32), -1)
+        tl.store(m_indices_start_ptr + offs, val, mask=(offs < cur_aligned) & (cur_expert_start + offs < m_indices_size))
+
+
+@triton.jit
+def _fwd_kernel_ep_scatter_2_chunked(
+    total_token_num, expert_start_loc, recv_x, recv_x_stride0, recv_x_scale, recv_x_scale_stride0, recv_x_scale_stride1,
+    recv_topk, recv_topk_stride0, output_tensor, output_tensor_stride0, output_tensor_scale,
+    output_tensor_scale_stride0, output_tensor_scale_stride1, output_index, output_index_stride0, output_capacity,
+    topk_num: tl.constexpr, num_experts: tl.constexpr, H_CHUNK0: tl.constexpr, H_CHUNK1: tl.constexpr,
+    SCALE_HIDDEN_SIZE: tl.constexpr, SCALE_HIDDEN_SIZE_PAD: tl.constexpr, EVEN_SCALE: tl.constexpr,
+):
+    start_token_id, grid_num = tl.program_id(0), tl.num_programs(0)
+    off0 = tl.arange(0, H_CHUNK0)
+    if H_CHUNK1 > 0:
+        off1 = H_CHUNK0 + tl.arange(0, H_CHUNK1)
+    index_in_s = tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
+    if not EVEN_SCALE:
+        mask_s = index_in_s < SCALE_HIDDEN_SIZE
+    invalid_idx = tl.cast(-1, output_index.dtype.element_ty)
+
+    for token_id_int32 in range(start_token_id, total_token_num, grid_num):
+        token_id = token_id_int32.to(tl.int64)
+        rx_ptr = recv_x + token_id * recv_x_stride0
+        to_copy0 = tl.load(rx_ptr + off0)
+        if H_CHUNK1 > 0:
+            to_copy1 = tl.load(rx_ptr + off1)
+        rxs_ptr = recv_x_scale + token_id * recv_x_scale_stride0 + index_in_s * recv_x_scale_stride1
+        to_copy_s = tl.load(rxs_ptr) if EVEN_SCALE else tl.load(rxs_ptr, mask=mask_s)
+        rtk_row, oidx_row = recv_topk + token_id * recv_topk_stride0, output_index + token_id * output_index_stride0
+        for topk_index in tl.static_range(topk_num):
+            expert_id = tl.load(rtk_row + topk_index)
+            if expert_id >= 0 and expert_id < num_experts:
+                dest_i32 = tl.atomic_add(expert_start_loc + expert_id, 1)
+                dest_i64 = dest_i32.to(tl.int64)
+                valid_dest = dest_i64 < output_capacity
+                tl.store(oidx_row + topk_index, tl.where(valid_dest, tl.cast(dest_i32, output_index.dtype.element_ty), invalid_idx))
+                if valid_dest:
+                    out_p = output_tensor + dest_i64 * output_tensor_stride0
+                    out_sp = output_tensor_scale + dest_i64 * output_tensor_scale_stride0 + index_in_s * output_tensor_scale_stride1
+                    tl.store(out_p + off0, to_copy0)
+                    if H_CHUNK1 > 0:
+                        tl.store(out_p + off1, to_copy1)
+                    if EVEN_SCALE:
+                        tl.store(out_sp, to_copy_s)
+                    else:
+                        tl.store(out_sp, to_copy_s, mask=mask_s)
+            else:
+                tl.store(oidx_row + topk_index, invalid_idx)
 
 
 @triton.jit
 def _fwd_kernel_ep_scatter_2(
-    total_token_num,
-    expert_start_loc,
-    recv_x,
-    recv_x_stride0,
-    recv_x_stride1,
-    recv_x_scale,
-    recv_x_scale_stride0,
-    recv_x_scale_stride1,
-    recv_topk,
-    recv_topk_stride0,
-    recv_topk_stride1,
-    output_tensor,
-    output_tensor_stride0,
-    output_tensor_stride1,
-    output_tensor_scale,
-    output_tensor_scale_stride0,
-    output_tensor_scale_stride1,
-    output_index,
-    output_index_stride0,
-    output_index_stride1,
-    output_capacity,
-    expert_token_counts,
-    topk_num: tl.constexpr,
-    num_experts: tl.constexpr,
-    HIDDEN_SIZE: tl.constexpr,
-    HIDDEN_SIZE_PAD: tl.constexpr,
-    SCALE_HIDDEN_SIZE: tl.constexpr,
-    SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
+    total_token_num, expert_start_loc, recv_x, recv_x_stride0, recv_x_stride1, recv_x_scale,
+    recv_x_scale_stride0, recv_x_scale_stride1, recv_topk, recv_topk_stride0, recv_topk_stride1,
+    output_tensor, output_tensor_stride0, output_tensor_stride1, output_tensor_scale,
+    output_tensor_scale_stride0, output_tensor_scale_stride1, output_index, output_index_stride0, output_index_stride1,
+    output_capacity, expert_token_counts, topk_num: tl.constexpr, num_experts: tl.constexpr, HIDDEN_SIZE: tl.constexpr,
+    HIDDEN_SIZE_PAD: tl.constexpr, SCALE_HIDDEN_SIZE: tl.constexpr, SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
 ):
-    start_token_id = tl.program_id(0)
-    grid_num = tl.num_programs(0)
-    offset_in = tl.arange(0, HIDDEN_SIZE_PAD)
-    mask = offset_in < HIDDEN_SIZE
-    index_in_s = tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
-    mask_s = index_in_s < SCALE_HIDDEN_SIZE
+    start_token_id, grid_num = tl.program_id(0), tl.num_programs(0)
+    offset_in, index_in_s = tl.arange(0, HIDDEN_SIZE_PAD), tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
+    mask, mask_s = offset_in < HIDDEN_SIZE, index_in_s < SCALE_HIDDEN_SIZE
+    invalid_idx = tl.cast(-1, output_index.dtype.element_ty)
+
     for token_id_int32 in range(start_token_id, total_token_num, grid_num):
         token_id = token_id_int32.to(tl.int64)
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
-        to_copy_s = tl.load(
-            recv_x_scale
-            + token_id * recv_x_scale_stride0
-            + index_in_s * recv_x_scale_stride1,
-            mask=mask_s,
-        )
-        for topk_idx_int32 in tl.range(0, topk_num, 1, num_stages=4):
-            topk_index = topk_idx_int32.to(tl.int64)
-            expert_id = tl.load(recv_topk + token_id * recv_topk_stride0 + topk_index)
+        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in * recv_x_stride1, mask=mask)
+        to_copy_s = tl.load(recv_x_scale + token_id * recv_x_scale_stride0 + index_in_s * recv_x_scale_stride1, mask=mask_s)
+        rtk_row, oidx_row = recv_topk + token_id * recv_topk_stride0, output_index + token_id * output_index_stride0
+        for topk_index in tl.static_range(topk_num):
+            expert_id = tl.load(rtk_row + topk_index * recv_topk_stride1)
             if expert_id >= 0 and expert_id < num_experts:
                 if expert_token_counts is not None:
                     tl.atomic_add(expert_token_counts + expert_id, 1)
-                dest_token_index_int32 = tl.atomic_add(expert_start_loc + expert_id, 1)
-                dest_token_index = dest_token_index_int32.to(tl.int64)
-                dest_is_valid = dest_token_index < output_capacity
-                tl.store(
-                    output_index + token_id * output_index_stride0 + topk_index,
-                    dest_token_index_int32,
-                    mask=dest_is_valid,
-                )
-                output_tensor_ptr = (
-                    output_tensor + dest_token_index * output_tensor_stride0
-                )
-                output_tensor_scale_ptr = (
-                    output_tensor_scale + dest_token_index * output_tensor_scale_stride0
-                )
-                tl.store(
-                    output_tensor_ptr + offset_in,
-                    to_copy,
-                    mask=mask & dest_is_valid,
-                )
-                tl.store(
-                    output_tensor_scale_ptr + index_in_s * output_tensor_scale_stride1,
-                    to_copy_s,
-                    mask=mask_s & dest_is_valid,
-                )
+                dest_i32 = tl.atomic_add(expert_start_loc + expert_id, 1)
+                dest_i64 = dest_i32.to(tl.int64)
+                valid_dest = dest_i64 < output_capacity
+                tl.store(oidx_row + topk_index * output_index_stride1, tl.where(valid_dest, tl.cast(dest_i32, output_index.dtype.element_ty), invalid_idx))
+                if valid_dest:
+                    tl.store(output_tensor + dest_i64 * output_tensor_stride0 + offset_in * output_tensor_stride1, to_copy, mask=mask)
+                    tl.store(output_tensor_scale + dest_i64 * output_tensor_scale_stride0 + index_in_s * output_tensor_scale_stride1, to_copy_s, mask=mask_s)
+            else:
+                tl.store(oidx_row + topk_index * output_index_stride1, invalid_idx)
 
 
-# copy from https://github.com/ModelTC/lightllm/blob/main/lightllm/common/fused_moe/deepep_scatter_gather.py
+def _decompose_hidden_two_pow2(hidden_size: int):
+    if hidden_size <= 0:
+        return None
+    if (hidden_size & (hidden_size - 1)) == 0 and hidden_size <= 4096:
+        return hidden_size, 0
+    msb = 1 << (hidden_size.bit_length() - 1)
+    rem = hidden_size - msb
+    return (msb, rem) if (msb <= 4096 and rem > 0 and (rem & (rem - 1)) == 0) else None
+
+
 @torch.no_grad()
 def ep_scatter(
     recv_x: torch.Tensor,
@@ -162,91 +149,60 @@ def ep_scatter(
     output_tensor_scale: torch.Tensor,
     m_indices: torch.Tensor,
     output_index: torch.Tensor,
-    expert_token_counts: Optional[torch.Tensor],
+    expert_token_counts: Optional[torch.Tensor] = None,
     scale_ue8m0: bool = False,
     align_m: int = 128,
     derive_counts_from_topk: bool = False,
 ):
-    BLOCK_E = 128  # token num of per expert is aligned to 128
-    BLOCK_D = 128  # block size of quantization
-    num_warps = 8
-    num_experts = num_recv_tokens_per_expert.shape[0]
-    hidden_size = recv_x.shape[1]
-    # grid = (triton.cdiv(hidden_size, BLOCK_D), num_experts)
-    grid = num_experts
-    scale_hidden_size = hidden_size // BLOCK_D
-    if scale_ue8m0:
-        # ue8m0 scales are packed here (4 scales per int32),
-        # hence the effective size of this dimension is divided by 4.
-        scale_hidden_size = ceil_div(scale_hidden_size, 4)
-
+    num_experts, hidden_size = num_recv_tokens_per_expert.shape[0], recv_x.shape[1]
+    scale_hidden_size = ceil_div(hidden_size // 128, 4) if scale_ue8m0 else (hidden_size // 128)
     assert m_indices.shape[0] % align_m == 0
     assert recv_x_scale.dtype == output_tensor_scale.dtype
     assert recv_x_scale.shape[1] == output_tensor_scale.shape[1] == scale_hidden_size
-    layout_num_tokens_per_expert = num_recv_tokens_per_expert
+    layout_counts = num_recv_tokens_per_expert
     if derive_counts_from_topk:
-        # SM120 CUDA Graph workspace is derived from recv_topk shape. DeepEP
-        # metadata may include padded/redundant counts, so derive the layout
-        # from valid assignments to keep writes within that static capacity.
-        layout_num_tokens_per_expert = torch.zeros_like(num_recv_tokens_per_expert)
+        layout_counts = torch.zeros_like(num_recv_tokens_per_expert)
         total_entries = recv_topk.numel()
-        count_block_size = 256
-        _count_tokens_per_expert_kernel[
-            (triton.cdiv(total_entries, count_block_size),)
-        ](
-            recv_topk,
-            recv_topk.stride(0),
-            recv_topk.stride(1),
-            layout_num_tokens_per_expert,
-            total_entries,
-            topk_num=recv_topk.shape[1],
-            num_experts=num_experts,
-            BLOCK_SIZE=count_block_size,
+        if total_entries > 0:
+            _count_tokens_per_expert_kernel[(triton.cdiv(total_entries, 256),)](
+                recv_topk, recv_topk.stride(0), recv_topk.stride(1), layout_counts, total_entries,
+                topk_num=recv_topk.shape[1], num_experts=num_experts, BLOCK_SIZE=256,
+            )
+    _fwd_kernel_ep_scatter_1[(num_experts,)](
+        layout_counts, expert_start_loc, m_indices, m_indices.shape[0],
+        num_experts=num_experts, num_warps=4, BLOCK_E=128, BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts), ALIGN_M=align_m,
+    )
+    total_tokens = recv_topk.shape[0]
+    if total_tokens == 0:
+        return
+    grid = min(total_tokens, 65535)
+    scale_hidden_size_pad = triton.next_power_of_2(scale_hidden_size)
+    chunks = (
+        _decompose_hidden_two_pow2(hidden_size)
+        if (recv_x.stride(1) == 1 and output_tensor.stride(1) == 1 and recv_topk.stride(1) == 1 and output_index.stride(1) == 1)
+        else None
+    )
+    if chunks is not None and expert_token_counts is None:
+        _fwd_kernel_ep_scatter_2_chunked[(grid,)](
+            total_tokens, expert_start_loc, recv_x, recv_x.stride(0), recv_x_scale, recv_x_scale.stride(0), recv_x_scale.stride(1),
+            recv_topk, recv_topk.stride(0), output_tensor, output_tensor.stride(0), output_tensor_scale,
+            output_tensor_scale.stride(0), output_tensor_scale.stride(1), output_index, output_index.stride(0),
+            output_tensor.shape[0], topk_num=recv_topk.shape[1], num_experts=num_experts, num_warps=4,
+            H_CHUNK0=chunks[0], H_CHUNK1=chunks[1], SCALE_HIDDEN_SIZE=scale_hidden_size,
+            SCALE_HIDDEN_SIZE_PAD=scale_hidden_size_pad, EVEN_SCALE=(scale_hidden_size == scale_hidden_size_pad),
         )
-    _fwd_kernel_ep_scatter_1[(grid,)](
-        layout_num_tokens_per_expert,
-        expert_start_loc,
-        m_indices,
-        m_indices.shape[0],
-        num_experts=num_experts,
-        num_warps=num_warps,
-        BLOCK_E=BLOCK_E,
-        BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
-        ALIGN_M=align_m,
-    )
-    grid = min(recv_topk.shape[0], 1024 * 8)
-    _fwd_kernel_ep_scatter_2[(grid,)](
-        recv_topk.shape[0],
-        expert_start_loc,
-        recv_x,
-        recv_x.stride(0),
-        recv_x.stride(1),
-        recv_x_scale,
-        recv_x_scale.stride(0),
-        recv_x_scale.stride(1),
-        recv_topk,
-        recv_topk.stride(0),
-        recv_topk.stride(1),
-        output_tensor,
-        output_tensor.stride(0),
-        output_tensor.stride(1),
-        output_tensor_scale,
-        output_tensor_scale.stride(0),
-        output_tensor_scale.stride(1),
-        output_index,
-        output_index.stride(0),
-        output_index.stride(1),
-        output_tensor.shape[0],
-        expert_token_counts,
-        topk_num=recv_topk.shape[1],
-        num_experts=num_experts,
-        num_warps=num_warps,
-        HIDDEN_SIZE=hidden_size,
-        HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
-        SCALE_HIDDEN_SIZE=scale_hidden_size,
-        SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-    )
-    return
+    else:
+        _fwd_kernel_ep_scatter_2[(grid,)](
+            total_tokens, expert_start_loc, recv_x, recv_x.stride(0), recv_x.stride(1),
+            recv_x_scale, recv_x_scale.stride(0), recv_x_scale.stride(1), recv_topk, recv_topk.stride(0), recv_topk.stride(1),
+            output_tensor, output_tensor.stride(0), output_tensor.stride(1),
+            output_tensor_scale, output_tensor_scale.stride(0), output_tensor_scale.stride(1),
+            output_index, output_index.stride(0), output_index.stride(1), output_tensor.shape[0],
+            expert_token_counts,
+            topk_num=recv_topk.shape[1], num_experts=num_experts, num_warps=4, HIDDEN_SIZE=hidden_size,
+            HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size), SCALE_HIDDEN_SIZE=scale_hidden_size,
+            SCALE_HIDDEN_SIZE_PAD=scale_hidden_size_pad,
+        )
 
 
 @triton.jit
@@ -299,26 +255,31 @@ def _fwd_kernel_ep_scatter_2_v2(
     mask = offset_in < HIDDEN_SIZE
     index_in_s = tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
     mask_s = index_in_s < SCALE_HIDDEN_SIZE
+    invalid_idx = tl.cast(-1, output_index.dtype.element_ty)
+
     for token_id_int32 in range(start_token_id, total_token_num, grid_num):
         token_id = token_id_int32.to(tl.int64)
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
+        to_copy = tl.load(
+            recv_x + token_id * recv_x_stride0 + offset_in * recv_x_stride1, mask=mask
+        )
         to_copy_s = tl.load(
             recv_x_scale
             + token_id * recv_x_scale_stride0
             + index_in_s * recv_x_scale_stride1,
             mask=mask_s,
         )
-        for topk_idx_int32 in tl.range(0, topk_num, 1, num_stages=4):
-            topk_index = topk_idx_int32.to(tl.int64)
-            expert_id = tl.load(recv_topk + token_id * recv_topk_stride0 + topk_index)
+        rtk_row = recv_topk + token_id * recv_topk_stride0
+        oidx_row = output_index + token_id * output_index_stride0
+        for topk_index in tl.static_range(topk_num):
+            expert_id = tl.load(rtk_row + topk_index * recv_topk_stride1)
             if expert_id >= 0 and expert_id < num_experts:
                 if expert_token_counts is not None:
                     tl.atomic_add(expert_token_counts + expert_id, 1)
                 dest_token_index_int32 = tl.atomic_add(expert_start_loc + expert_id, 1)
                 dest_token_index = dest_token_index_int32.to(tl.int64)
                 tl.store(
-                    output_index + token_id * output_index_stride0 + topk_index,
-                    dest_token_index_int32,
+                    oidx_row + topk_index * output_index_stride1,
+                    tl.cast(dest_token_index_int32, output_index.dtype.element_ty),
                 )
                 output_tensor_ptr = (
                     output_tensor + dest_token_index * output_tensor_stride0
@@ -330,11 +291,20 @@ def _fwd_kernel_ep_scatter_2_v2(
                     + expert_id_i64 * output_tensor_scale_stride0
                     + token_idx * output_tensor_scale_stride1
                 )
-                tl.store(output_tensor_ptr + offset_in, to_copy, mask=mask)
+                tl.store(
+                    output_tensor_ptr + offset_in * output_tensor_stride1,
+                    to_copy,
+                    mask=mask,
+                )
                 tl.store(
                     output_tensor_scale_ptr + index_in_s * output_tensor_scale_stride2,
                     to_copy_s,
                     mask=mask_s,
+                )
+            else:
+                tl.store(
+                    oidx_row + topk_index * output_index_stride1,
+                    invalid_idx,
                 )
 
 
@@ -352,7 +322,7 @@ def ep_scatter_v2(
     scale_ue8m0: bool = False,
 ):
     BLOCK_D = 128  # block size of quantization
-    num_warps = 8
+    num_warps = 4
     num_experts = expert_start_loc.shape[0]
     hidden_size = recv_x.shape[1]
     scale_hidden_size = hidden_size // BLOCK_D
@@ -370,9 +340,12 @@ def ep_scatter_v2(
         num_warps=num_warps,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
     )
-    grid = min(recv_topk.shape[0], 1024 * 8)
+    total_tokens = recv_topk.shape[0]
+    if total_tokens == 0:
+        return
+    grid = min(total_tokens, 65535)
     _fwd_kernel_ep_scatter_2_v2[(grid,)](
-        recv_topk.shape[0],
+        total_tokens,
         expert_start_loc,
         recv_x,
         recv_x.stride(0),
@@ -427,44 +400,42 @@ def _fwd_kernel_ep_gather(
     output_tensor_stride1,
     topk_num: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr = 0,
+    EVEN_D: tl.constexpr = True,
 ):
     cur_block = tl.program_id(0).to(tl.int64)
     start_cur_token_int32 = tl.program_id(1)
     grid_num = tl.num_programs(1)
+    d_offsets = cur_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    in_d_offsets = d_offsets * input_tensor_stride1
+    out_d_offsets = d_offsets * output_tensor_stride1
+    if not EVEN_D:
+        mask = d_offsets < HIDDEN_SIZE
+
     for cur_token_int32 in range(start_cur_token_int32, total_token_num, grid_num):
         cur_token = cur_token_int32.to(tl.int64)
-        off_d = tl.arange(0, BLOCK_D)
+        ids_row = recv_topk_ids + cur_token * recv_topk_ids_stride0
+        idx_row = input_index + cur_token * input_index_stride0
+        w_row = recv_topk_weight + cur_token * recv_topk_weight_stride0
         accumulator = tl.zeros([BLOCK_D], dtype=tl.float32)
-        for topk_index_int32 in range(0, topk_num):
-            topk_index = topk_index_int32.to(tl.int64)
-            expert_id = tl.load(
-                recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
-            )
-            if expert_id >= 0:
-                source_token_index_int32 = tl.load(
-                    input_index + cur_token * input_index_stride0 + topk_index
-                )
-                source_token_index = source_token_index_int32.to(tl.int64)
-                if source_token_index >= 0 and source_token_index < total_input_tokens:
-                    acc_weight = tl.load(
-                        recv_topk_weight
-                        + cur_token * recv_topk_weight_stride0
-                        + topk_index
-                    )
-                    tmp = tl.load(
-                        input_tensor
-                        + source_token_index * input_tensor_stride0
-                        + cur_block * BLOCK_D
-                        + off_d
-                    )
-                    accumulator += tmp.to(tl.float32) * acc_weight
-        tl.store(
-            output_tensor
-            + cur_token * output_tensor_stride0
-            + cur_block * BLOCK_D
-            + off_d,
-            accumulator.to(output_tensor.dtype.element_ty),
-        )
+
+        for topk_index in tl.static_range(topk_num):
+            expert_id = tl.load(ids_row + topk_index * recv_topk_ids_stride1)
+            src_index = tl.load(idx_row + topk_index * input_index_stride1).to(tl.int64)
+            if (expert_id >= 0) and (src_index >= 0) and (src_index < total_input_tokens):
+                weigh_scale = tl.load(w_row + topk_index * recv_topk_weight_stride1).to(tl.float32)
+                input_ptr = input_tensor + src_index * input_tensor_stride0 + in_d_offsets
+                if EVEN_D:
+                    in_data = tl.load(input_ptr, eviction_policy="evict_first")
+                else:
+                    in_data = tl.load(input_ptr, mask=mask, other=0.0, eviction_policy="evict_first")
+                accumulator += in_data.to(tl.float32) * weigh_scale
+
+        out_ptr = output_tensor + cur_token * output_tensor_stride0 + out_d_offsets
+        if EVEN_D:
+            tl.store(out_ptr, accumulator.to(output_tensor.dtype.element_ty))
+        else:
+            tl.store(out_ptr, accumulator.to(output_tensor.dtype.element_ty), mask=mask)
 
 
 @torch.no_grad()
@@ -475,13 +446,33 @@ def ep_gather(
     input_index: torch.Tensor,
     output_tensor: torch.Tensor,
 ):
-    BLOCK_D = 512  # block size of quantization
-    num_warps = 2
     num_tokens = output_tensor.shape[0]
+    if num_tokens == 0:
+        return
+    if input_tensor.shape[0] == 0:
+        output_tensor.zero_()
+        return
+
     hidden_size = input_tensor.shape[1]
-    assert hidden_size % BLOCK_D == 0
-    grid = (triton.cdiv(hidden_size, BLOCK_D), min(num_tokens, 1024))
-    _fwd_kernel_ep_gather[grid](
+    assert input_tensor.stride(1) == 1 and output_tensor.stride(1) == 1
+    if hidden_size % 1024 == 0:
+        if num_tokens <= 64 and hidden_size % 256 == 0:
+            BLOCK_D, num_warps = 256, 2
+        elif num_tokens <= 256 and hidden_size % 512 == 0:
+            BLOCK_D, num_warps = 512, 4
+        else:
+            BLOCK_D, num_warps = 1024, 4
+        even_d = True
+    elif hidden_size % 512 == 0:
+        BLOCK_D = 256 if (num_tokens <= 64 and hidden_size % 256 == 0) else 512
+        num_warps = 2 if num_tokens <= 64 else 4
+        even_d = True
+    else:
+        BLOCK_D = min(1024, triton.next_power_of_2(hidden_size))
+        num_warps = 4
+        even_d = (hidden_size % BLOCK_D) == 0
+
+    _fwd_kernel_ep_gather[(triton.cdiv(hidden_size, BLOCK_D), min(num_tokens, 65535))](
         num_tokens,
         input_tensor.shape[0],
         input_tensor,
@@ -502,8 +493,9 @@ def ep_gather(
         topk_num=recv_topk_ids.shape[1],
         num_warps=num_warps,
         BLOCK_D=BLOCK_D,
+        HIDDEN_SIZE=hidden_size,
+        EVEN_D=even_d,
     )
-    return
 
 
 def get_tma_aligned_size(x: int, element_size: int) -> int:
@@ -632,43 +624,56 @@ def recompute_topk_ids_triton_kernel(
     tl.atomic_add(expert_count_ptr + adjusted, 1, mask=valid)
 
 
+@triton.jit
+def _recompute_topk_ids_hist_kernel(
+    topk_ids_ptr,
+    adjusted_topk_ids_ptr,
+    expert_count_ptr,
+    current_expert_start_id,
+    num_local_experts,
+    num_total,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+):
+    token_indices = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    mask = token_indices < num_total
+    expert_id = tl.load(topk_ids_ptr + token_indices, mask=mask, other=-1)
+    adjusted = expert_id - current_expert_start_id
+    valid = mask & (adjusted >= 0) & (adjusted < num_local_experts)
+    tl.store(adjusted_topk_ids_ptr + token_indices, tl.where(valid, adjusted, -1), mask=mask)
+    hist = tl.histogram(tl.where(valid, adjusted.to(tl.int32), 0), NUM_BINS, mask=valid)
+    bin_offsets = tl.arange(0, NUM_BINS)
+    tl.atomic_add(expert_count_ptr + bin_offsets, hist, mask=(bin_offsets < num_local_experts) & (hist > 0))
+
+
 def recompute_topk_ids_sum_expert_count(
     topk_ids: torch.Tensor, current_expert_start_id: int, num_local_experts: int
 ):
-    """
-    Recompute topk_ids by subtracting current_expert_start_id and count expert tokens.
-
-    Args:
-        topk_ids: Tensor of shape [num_tokens, topk] containing expert IDs.
-            Sentinel value -1 is allowed and treated as a padding/invalid slot.
-        current_expert_start_id: Starting expert ID to subtract
-        num_local_experts: Number of local experts
-
-    Returns:
-        tuple: (adjusted_topk_ids, expert_count)
-
-    Sentinel contract (relied on by PureDpRouter padding):
-        - Input slots equal to -1 are NOT counted in expert_count.
-        - Output adjusted_topk_ids preserves -1 in those slots (no remap).
-        - Out-of-range expert ids (after subtraction) also collapse to -1.
-    """
-    device = topk_ids.device
+    """Subtract current_expert_start_id, preserve -1 sentinels, and count tokens per local expert."""
     num_tokens, topk = topk_ids.shape
     num_total = num_tokens * topk
-
-    # Create output tensors
     adjusted_topk_ids = torch.empty_like(topk_ids)
-    expert_count = torch.zeros(num_local_experts, device=device, dtype=torch.int32)
+    expert_count = torch.zeros(num_local_experts, device=topk_ids.device, dtype=torch.int32)
+    if num_total == 0:
+        return adjusted_topk_ids, expert_count
 
-    # Configure triton kernel parameters
-    # Use smaller block size for better vectorization when topk is large
-    # Ensure BLOCK_SIZE is a power of 2 for triton compatibility
-    base_block_size = min(256, 1024 // max(topk, 1))
-    BLOCK_SIZE = triton.next_power_of_2(base_block_size)
+    if 0 < num_local_experts <= 1024 and num_total >= 16384:
+        BLOCK_SIZE = 1024
+        _recompute_topk_ids_hist_kernel[(triton.cdiv(num_total, BLOCK_SIZE),)](
+            topk_ids,
+            adjusted_topk_ids,
+            expert_count,
+            current_expert_start_id,
+            num_local_experts,
+            num_total,
+            BLOCK_SIZE=BLOCK_SIZE,
+            NUM_BINS=max(2, triton.next_power_of_2(num_local_experts)),
+            num_warps=4,
+        )
+        return adjusted_topk_ids, expert_count
 
-    # Launch recompute kernel
-    grid_recompute = (triton.cdiv(num_total, BLOCK_SIZE),)
-    recompute_topk_ids_triton_kernel[grid_recompute](
+    BLOCK_SIZE = triton.next_power_of_2(min(256, 1024 // max(topk, 1)))
+    recompute_topk_ids_triton_kernel[(triton.cdiv(num_total, BLOCK_SIZE),)](
         topk_ids,
         adjusted_topk_ids,
         expert_count,
@@ -677,7 +682,6 @@ def recompute_topk_ids_sum_expert_count(
         num_total,
         BLOCK_SIZE=BLOCK_SIZE,
     )
-
     return adjusted_topk_ids, expert_count
 
 

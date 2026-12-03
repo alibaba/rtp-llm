@@ -583,9 +583,15 @@ class LinearReplayTest(unittest.TestCase):
                             vector_gate=False,
                         )
 
+                    out_rtol = 2 * torch.finfo(expected.dtype).eps
                     actual = run_replay()
+                    # Separate Triton kernels may differ by 1 ULP due to NVPTX
+                    # per-thread FMA reduction ordering in tl.sum(state * k, 1).
                     torch.testing.assert_close(
-                        actual.reshape_as(expected), expected, rtol=0, atol=0
+                        actual.reshape_as(expected),
+                        expected,
+                        rtol=out_rtol,
+                        atol=1e-4,
                     )
                     # Capture without consuming a real window, then exercise
                     # the same graph with changing accepted-prefix metadata.
@@ -602,8 +608,12 @@ class LinearReplayTest(unittest.TestCase):
                     torch.cuda.current_stream().wait_stream(stream)
                     inputs.slot_ids.copy_(slots)
                     graph.replay()
+                    torch.testing.assert_close(graph_output, actual, rtol=0, atol=0)
                     torch.testing.assert_close(
-                        graph_output.reshape_as(expected), expected, rtol=0, atol=0
+                        graph_output.reshape_as(expected),
+                        expected,
+                        rtol=out_rtol,
+                        atol=1e-4,
                     )
                     snapshots = {
                         name: tensor.clone()
@@ -631,11 +641,13 @@ class LinearReplayTest(unittest.TestCase):
                             else:
                                 run_replay()
                             checkpoint = block_map[:, accepted - 1].long()
+                            state_rtol = 2 * torch.finfo(state_dtype).eps
+                            state_atol = 1e-6 if state_dtype == torch.float32 else 1e-4
                             torch.testing.assert_close(
                                 ssm[destination.long()],
                                 reference_ssm[checkpoint],
-                                rtol=0,
-                                atol=0,
+                                rtol=state_rtol,
+                                atol=state_atol,
                             )
                             torch.testing.assert_close(
                                 conv[destination.long()],

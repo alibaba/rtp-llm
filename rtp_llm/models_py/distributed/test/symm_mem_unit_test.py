@@ -76,6 +76,69 @@ class SymmMemConfigurationTest(unittest.TestCase):
                 allocate.assert_not_called()
                 rendezvous.assert_not_called()
 
+    def test_cc10_tp2_tp4_allows_two_shot_when_multicast_ptr_is_zero(self) -> None:
+        import torch
+
+        group = SimpleNamespace(group_name="tp_group")
+        shard = torch.empty((4, 5120), dtype=torch.bfloat16)
+
+        for world_size in (2, 4):
+            with (
+                self.subTest(world_size=world_size),
+                patch.object(symm_mem, "torch_symm_mem_available", True),
+                patch.object(symm_mem.torch.cuda, "set_device"),
+                patch.object(
+                    symm_mem.torch.cuda,
+                    "get_device_capability",
+                    return_value=(10, 0),
+                ),
+                patch.object(symm_mem.dist, "get_rank", return_value=0),
+                patch.object(symm_mem.dist, "get_world_size", return_value=world_size),
+                patch.object(
+                    symm_mem, "_agree_across_group", return_value=True
+                ) as agree,
+                patch.object(
+                    symm_mem.torch_symm_mem, "empty", return_value=torch.empty(16)
+                ),
+                patch.object(
+                    symm_mem.torch_symm_mem,
+                    "rendezvous",
+                    return_value=SimpleNamespace(multicast_ptr=0),
+                ),
+            ):
+                comm = symm_mem.TorchSymmMemCommunicator(group, 0)
+                self.assertFalse(comm.disabled)
+                self.assertFalse(comm._supports_multicast)
+                self.assertFalse(comm.should_torch_symm_mem_allgather(shard))
+                agree.assert_any_call(group, True, "rendezvous")
+
+        # TP=8 on CC 10 still uses multimem, so multicast_ptr == 0 disables it.
+        with (
+            patch.object(symm_mem, "torch_symm_mem_available", True),
+            patch.object(symm_mem.torch.cuda, "set_device"),
+            patch.object(
+                symm_mem.torch.cuda,
+                "get_device_capability",
+                return_value=(10, 0),
+            ),
+            patch.object(symm_mem.dist, "get_rank", return_value=0),
+            patch.object(symm_mem.dist, "get_world_size", return_value=8),
+            patch.object(
+                symm_mem, "_agree_across_group", side_effect=[True, False]
+            ) as agree,
+            patch.object(
+                symm_mem.torch_symm_mem, "empty", return_value=torch.empty(16)
+            ),
+            patch.object(
+                symm_mem.torch_symm_mem,
+                "rendezvous",
+                return_value=SimpleNamespace(multicast_ptr=0),
+            ),
+        ):
+            comm = symm_mem.TorchSymmMemCommunicator(group, 0)
+            self.assertTrue(comm.disabled)
+            agree.assert_any_call(group, False, "rendezvous")
+
 
 if __name__ == "__main__":
     unittest.main()

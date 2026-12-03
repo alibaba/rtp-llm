@@ -37,6 +37,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 ):
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
+    i_b64, i_h64 = i_b.to(tl.int64), i_h.to(tl.int64)
 
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
@@ -47,18 +48,21 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         ).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos, eos = i_b64 * T, i_b64 * T + T
+
+    bos64 = bos.to(tl.int64)
+    i_t64 = i_t.to(tl.int64)
 
     if i_t * BT >= T:
         return
 
-    i_tc0 = i_t * BT
-    i_tc1 = i_t * BT + BC
-    i_tc2 = i_t * BT + 2 * BC
-    i_tc3 = i_t * BT + 3 * BC
+    i_tc0 = i_t64 * BT
+    i_tc1 = i_t64 * BT + BC
+    i_tc2 = i_t64 * BT + 2 * BC
+    i_tc3 = i_t64 * BT + 3 * BC
 
-    k += (bos * Hg + i_h // (H // Hg)) * K
-    A += (bos * H + i_h) * BT
+    k += (bos64 * Hg + i_h64 // (H // Hg)) * K
+    A += (bos64 * H + i_h64) * BT
 
     o_i = tl.arange(0, BC)
     m_tc0 = (i_tc0 + o_i) < T
@@ -68,16 +72,16 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     p_b0_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc0)
     p_b0_m0 = (p_b0_i0 >= 0) & (p_b0_i0 < (T))
-    p_b0 = (beta + bos * H + i_h) + p_b0_i0 * (H)
+    p_b0 = (beta + bos64 * H + i_h64) + p_b0_i0 * (H)
     p_b1_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc1)
     p_b1_m0 = (p_b1_i0 >= 0) & (p_b1_i0 < (T))
-    p_b1 = (beta + bos * H + i_h) + p_b1_i0 * (H)
+    p_b1 = (beta + bos64 * H + i_h64) + p_b1_i0 * (H)
     p_b2_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc2)
     p_b2_m0 = (p_b2_i0 >= 0) & (p_b2_i0 < (T))
-    p_b2 = (beta + bos * H + i_h) + p_b2_i0 * (H)
+    p_b2 = (beta + bos64 * H + i_h64) + p_b2_i0 * (H)
     p_b3_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc3)
     p_b3_m0 = (p_b3_i0 >= 0) & (p_b3_i0 < (T))
-    p_b3 = (beta + bos * H + i_h) + p_b3_i0 * (H)
+    p_b3 = (beta + bos64 * H + i_h64) + p_b3_i0 * (H)
     b_b0 = tl.load(p_b0, mask=p_b0_m0, other=0).to(tl.float32)
     b_b1 = tl.load(p_b1, mask=p_b1_m0, other=0).to(tl.float32)
     b_b2 = tl.load(p_b2, mask=p_b2_m0, other=0).to(tl.float32)
@@ -86,16 +90,16 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     if USE_G:
         p_g0_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc0)
         p_g0_m0 = (p_g0_i0 >= 0) & (p_g0_i0 < (T))
-        p_g0 = (g + bos * H + i_h) + p_g0_i0 * (H)
+        p_g0 = (g + bos64 * H + i_h64) + p_g0_i0 * (H)
         p_g1_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc1)
         p_g1_m0 = (p_g1_i0 >= 0) & (p_g1_i0 < (T))
-        p_g1 = (g + bos * H + i_h) + p_g1_i0 * (H)
+        p_g1 = (g + bos64 * H + i_h64) + p_g1_i0 * (H)
         p_g2_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc2)
         p_g2_m0 = (p_g2_i0 >= 0) & (p_g2_i0 < (T))
-        p_g2 = (g + bos * H + i_h) + p_g2_i0 * (H)
+        p_g2 = (g + bos64 * H + i_h64) + p_g2_i0 * (H)
         p_g3_i0 = tl.arange(0, BC).to(tl.int64) + (i_tc3)
         p_g3_m0 = (p_g3_i0 >= 0) & (p_g3_i0 < (T))
-        p_g3 = (g + bos * H + i_h) + p_g3_i0 * (H)
+        p_g3 = (g + bos64 * H + i_h64) + p_g3_i0 * (H)
 
         b_g0 = tl.load(p_g0, mask=p_g0_m0, other=0).to(tl.float32)
         b_g1 = tl.load(p_g1, mask=p_g1_m0, other=0).to(tl.float32)

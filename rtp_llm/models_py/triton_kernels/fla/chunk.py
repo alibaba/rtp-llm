@@ -8,10 +8,14 @@ import logging
 from typing import Optional
 
 import torch
+import triton
 from einops import rearrange
 
+from rtp_llm.models_py.triton_kernels.fla.block import store_ssm_state_to_block_map
 from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+    _prepare_ssm_cache_args,
     chunk_gated_delta_rule_fwd_h,
+    chunk_gated_delta_rule_fwd_h_o_cache,
 )
 from rtp_llm.models_py.triton_kernels.fla.chunk_fwd import (
     chunk_gated_delta_rule_fwd_intra,
@@ -20,19 +24,35 @@ from rtp_llm.models_py.triton_kernels.fla.chunk_fwd import (
 from rtp_llm.models_py.triton_kernels.fla.chunk_o import chunk_fwd_o
 from rtp_llm.models_py.triton_kernels.fla.chunk_scaled_dot_kkt import (
     chunk_scaled_dot_kkt_fwd,
+    chunk_scaled_dot_kkt_fwd_kernel,
 )
-from rtp_llm.models_py.triton_kernels.fla.cumsum import chunk_local_cumsum
+from rtp_llm.models_py.triton_kernels.fla.cumsum import (
+    chunk_local_cumsum,
+    chunk_local_cumsum_scalar_kernel,
+)
+from rtp_llm.models_py.triton_kernels.fla.index import (
+    fast_launch_triton_kernel,
+    prepare_chunk_indices,
+)
 from rtp_llm.models_py.triton_kernels.fla.l2norm import fused_l2norm_qk, l2norm_fwd
-from rtp_llm.models_py.triton_kernels.fla.solve_tril import solve_tril
+from rtp_llm.models_py.triton_kernels.fla.solve_tril import (
+    _select_solve_tril_dot_precision,
+    solve_tril,
+    solve_tril_64x64_kernel,
+)
 from rtp_llm.models_py.triton_kernels.fla.utils import (
     SUPPRESS_LEVEL,
     autocast_custom_fwd,
+    custom_device_ctx,
     env_flag,
     input_guard,
     is_amd,
     is_amd_cdna3,
 )
-from rtp_llm.models_py.triton_kernels.fla.wy_fast import recompute_w_u_fwd
+from rtp_llm.models_py.triton_kernels.fla.wy_fast import (
+    recompute_w_u_fwd,
+    recompute_w_u_fwd_kernel,
+)
 
 RCP_LN2 = 1.0 / 0.6931471805599453
 logger = logging.getLogger(__name__)
@@ -43,125 +63,62 @@ logger = logging.getLogger(__name__)
 # correctness but show FlyDSL perf regression vs Triton, so they stay on Triton.
 # Future shapes should be added to TARGET first, then promoted to ENABLED after
 # both correctness and performance validation.
-FLYDSL_CHUNK_GDN_TARGET_SHAPES = frozenset(
-    {
-        (16, 16, 128, 128),
-        (8, 8, 128, 128),
-        (16, 32, 128, 128),
-        (8, 16, 128, 128),
-        (16, 48, 128, 128),
-        (8, 24, 128, 128),
-        (16, 64, 128, 128),
-        (8, 32, 128, 128),
-        (4, 16, 128, 128),
-        (2, 8, 128, 128),
-    }
-)
-FLYDSL_CHUNK_GDN_ENABLED_SHAPES = frozenset(
-    {
-        (16, 16, 128, 128),
-        # (8, 8, 128, 128) — target shape but excluded: FlyDSL perf regression
-        (16, 32, 128, 128),
-        (8, 16, 128, 128),
-        (16, 48, 128, 128),
-        (16, 64, 128, 128),
-        (8, 24, 128, 128),
-        (8, 32, 128, 128),
-        (4, 16, 128, 128),
-        (2, 8, 128, 128),
-    }
-)
+FLYDSL_CHUNK_GDN_ENABLED_SHAPES = frozenset({
+    (16, 16, 128, 128), (16, 32, 128, 128), (8, 16, 128, 128), (16, 48, 128, 128),
+    (16, 64, 128, 128), (8, 24, 128, 128), (8, 32, 128, 128), (4, 16, 128, 128), (2, 8, 128, 128),
+})
+FLYDSL_CHUNK_GDN_TARGET_SHAPES = FLYDSL_CHUNK_GDN_ENABLED_SHAPES | {(8, 8, 128, 128)}
 
 
 @functools.lru_cache(maxsize=None)
 def _use_flydsl_chunk_gdn() -> bool:
-    """Cached read of USE_FLYDSL env var (evaluated once per process)."""
     return env_flag("USE_FLYDSL")
 
 
 @functools.lru_cache(maxsize=1)
 def _is_flydsl_chunk_gdn_importable() -> bool:
-    """Probe the optional AITER/FlyDSL bridge once and fall back safely."""
     try:
         importlib.import_module("rtp_llm.models_py.triton_kernels.fla._flydsl_compat")
+        return True
     except ImportError as exc:
-        logger.warning(
-            "USE_FLYDSL is enabled but the AITER/FlyDSL Chunk-GDN bridge is "
-            "unavailable; falling back to the Triton implementation: %s",
-            exc,
-        )
+        logger.warning("USE_FLYDSL enabled but AITER/FlyDSL bridge unavailable; falling back to Triton: %s", exc)
         return False
-    return True
 
 
 def is_flydsl_chunk_gdn_enabled() -> bool:
     return _use_flydsl_chunk_gdn() and _is_flydsl_chunk_gdn_importable()
 
 
-def _flydsl_chunk_gdn_shape(
-    q: torch.Tensor, v: torch.Tensor
-) -> tuple[int, int, int, int]:
-    _, _, Hg, K = q.shape
-    _, _, H, V = v.shape
-    return (Hg, H, K, V)
+def _flydsl_chunk_gdn_shape(q: torch.Tensor, v: torch.Tensor) -> tuple[int, int, int, int]:
+    return (q.shape[2], v.shape[2], q.shape[3], v.shape[3])
 
 
-def is_flydsl_chunk_gdn_shape_supported(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-) -> bool:
-    if not is_amd_cdna3:
-        return False
-    if (
-        q.dtype != torch.bfloat16
-        or k.dtype != torch.bfloat16
-        or v.dtype != torch.bfloat16
-    ):
-        return False
-    # beta may be fp32 (preferred, matching SGL) or bf16; the FlyDSL wrapper
-    # casts fp32 -> bf16 before launching the megakernel.
-    if beta.dtype not in (torch.bfloat16, torch.float32):
-        return False
-    return _flydsl_chunk_gdn_shape(q, v) in FLYDSL_CHUNK_GDN_ENABLED_SHAPES
+def is_flydsl_chunk_gdn_shape_supported(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor) -> bool:
+    return (
+        is_amd_cdna3 and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and beta.dtype in (torch.bfloat16, torch.float32)
+        and _flydsl_chunk_gdn_shape(q, v) in FLYDSL_CHUNK_GDN_ENABLED_SHAPES
+    )
 
 
-def _validate_flydsl_chunk_gdn_inputs(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-) -> None:
+def _validate_flydsl_chunk_gdn_inputs(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor) -> None:
     B, T, Hg, K = q.shape
     _, _, H, V = v.shape
     errors = []
     if not is_amd_cdna3:
         errors.append("AMD/ROCm gfx942 (MI300X/MI308X) backend is required")
-    if (
-        q.dtype != torch.bfloat16
-        or k.dtype != torch.bfloat16
-        or v.dtype != torch.bfloat16
-    ):
+    if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
         errors.append(f"q/k/v must be bf16, got {q.dtype}/{k.dtype}/{v.dtype}")
-    # The wrapper casts fp32 -> bf16 before launching the FlyDSL megakernel,
-    # so accept either here. Other dtypes are still rejected.
     if beta.dtype not in (torch.bfloat16, torch.float32):
         errors.append(f"beta must be bf16 or fp32, got {beta.dtype}")
     shape = (Hg, H, K, V)
     if shape not in FLYDSL_CHUNK_GDN_ENABLED_SHAPES:
-        target_note = (
-            "target shape pending correctness"
-            if shape in FLYDSL_CHUNK_GDN_TARGET_SHAPES
-            else "not in Qwen3.5/Qwen3.6 target set"
-        )
-        errors.append(f"unsupported Hg/H/K/V={shape} ({target_note})")
+        note = "target shape pending correctness" if shape in FLYDSL_CHUNK_GDN_TARGET_SHAPES else "not in Qwen3.5/Qwen3.6 target set"
+        errors.append(f"unsupported Hg/H/K/V={shape} ({note})")
     if B < 1 or T < 1:
         errors.append(f"expected non-empty input, got B={B}, T={T}")
     if errors:
-        raise ValueError(
-            "USE_FLYDSL=1 Chunk-GDN path is unsupported: " + "; ".join(errors)
-        )
+        raise ValueError("USE_FLYDSL=1 Chunk-GDN path is unsupported: " + "; ".join(errors))
 
 
 def chunk_gated_delta_rule_fwd(
@@ -174,6 +131,7 @@ def chunk_gated_delta_rule_fwd(
     initial_state: Optional[torch.Tensor],
     output_final_state: bool,
     cu_seqlens: Optional[torch.LongTensor] = None,
+    state_dtype: Optional[torch.dtype] = None,
 ):
     # AMD: scale g to log2 domain (multiply cumsum by 1/ln2) so AMD-side
     # downstream kernels can use the single-instruction exp2.
@@ -225,6 +183,7 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        state_dtype=state_dtype,
     )
     o = chunk_fwd_o(
         q=q,
@@ -240,151 +199,224 @@ def chunk_gated_delta_rule_fwd(
 
 @torch.compiler.disable
 def chunk_gated_delta_rule_flydsl_with_cache_store(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    prefix_lengths: Optional[torch.Tensor] = None,
-    block_map: Optional[torch.Tensor] = None,
-    ssm_states: Optional[torch.Tensor] = None,
-    seq_size_per_block: Optional[int] = None,
-    scale: Optional[float] = None,
-    initial_state: Optional[torch.Tensor] = None,
-    output_final_state: bool = True,
-    cu_seqlens: Optional[torch.LongTensor] = None,
-    head_first: bool = False,
-    use_qk_l2norm_in_kernel: bool = False,
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    prefix_lengths: Optional[torch.Tensor] = None, block_map: Optional[torch.Tensor] = None,
+    ssm_states: Optional[torch.Tensor] = None, seq_size_per_block: Optional[int] = None,
+    scale: Optional[float] = None, initial_state: Optional[torch.Tensor] = None,
+    output_final_state: bool = True, cu_seqlens: Optional[torch.LongTensor] = None,
+    head_first: bool = False, use_qk_l2norm_in_kernel: bool = False,
 ):
-    """Run the FlyDSL Chunk-GDN megakernel.
-
-    When ssm_states is provided, the kernel also writes RTP SSM block cache
-    state directly. Without ssm_states it runs the same fused no-store path.
-    """
+    """Run the FlyDSL Chunk-GDN megakernel with optional direct SSM block cache writes."""
     if not is_flydsl_chunk_gdn_enabled():
-        raise RuntimeError(
-            "chunk_gated_delta_rule_flydsl_with_cache_store requires USE_FLYDSL=1 "
-            "and a compatible AITER/FlyDSL installation"
-        )
+        raise RuntimeError("chunk_gated_delta_rule_flydsl_with_cache_store requires USE_FLYDSL=1 and a compatible AITER/FlyDSL installation")
     if head_first:
-        raise ValueError(
-            "head_first is deprecated and is not supported by the FlyDSL Chunk-GDN path."
-        )
+        raise ValueError("head_first is deprecated and is not supported by the FlyDSL Chunk-GDN path.")
     if cu_seqlens is not None and q.shape[0] != 1:
-        raise ValueError(
-            f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-        )
-    if cu_seqlens is not None and initial_state is not None:
-        expected_states = len(cu_seqlens) - 1
-        if initial_state.shape[0] != expected_states:
-            raise ValueError(
-                f"The number of initial states is expected to be {expected_states} "
-                f"rather than {initial_state.shape[0]}."
-            )
-    # Keep fp32 beta for kkt/solve so the SGL-aligned fp32 sigmoid output of
-    # fused_gdn_gating is not truncated before A is computed. The FlyDSL
-    # megakernel itself hard-codes T.bf16 for the in-LDS beta pipeline
-    # (flydsl_chunk_gdn_mi308x.py: lds_beta is T.bf16, buffer_load_bf16_or_zero
-    # for beta), so we cast to bf16 only when launching the megakernel below.
+        raise ValueError(f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`.")
+    if cu_seqlens is not None and initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
+        raise ValueError(f"The number of initial states is expected to be {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.")
     _validate_flydsl_chunk_gdn_inputs(q=q, k=k, v=v, beta=beta)
     _, _, H, V = v.shape
     K = k.shape[-1]
     if ssm_states is not None:
         if prefix_lengths is None or block_map is None or seq_size_per_block is None:
-            raise ValueError(
-                "prefix_lengths, block_map and seq_size_per_block are required "
-                "when FlyDSL writes ssm_states directly"
-            )
+            raise ValueError("prefix_lengths, block_map and seq_size_per_block are required when FlyDSL writes ssm_states directly")
         if ssm_states.dtype not in (torch.bfloat16, torch.float32):
-            raise ValueError(
-                f"unsupported ssm_states dtype for FlyDSL direct store: {ssm_states.dtype}"
-            )
-        if (
-            ssm_states.stride(1) != K * V
-            or ssm_states.stride(2) != K
-            or ssm_states.stride(3) != 1
-        ):
-            raise ValueError(
-                "FlyDSL direct store expects ssm_states layout [block, head, V, K] "
-                "with contiguous per-head state"
-            )
-    if scale is None:
-        scale = k.shape[-1] ** -0.5
-
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-    g = g.contiguous()
-    beta = beta.contiguous()
+            raise ValueError(f"unsupported ssm_states dtype for FlyDSL direct store: {ssm_states.dtype}")
+        if ssm_states.stride(1) != K * V or ssm_states.stride(2) != K or ssm_states.stride(3) != 1:
+            raise ValueError("FlyDSL direct store expects ssm_states layout [block, head, V, K] with contiguous per-head state")
+    scale = k.shape[-1] ** -0.5 if scale is None else scale
+    q, k, v, g, beta = q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(), beta.contiguous()
     if initial_state is not None:
         initial_state = initial_state.contiguous()
-    if prefix_lengths is not None and prefix_lengths.dtype != torch.int32:
-        prefix_lengths = prefix_lengths.to(torch.int32)
-    if block_map is not None and block_map.dtype != torch.int32:
-        block_map = block_map.to(torch.int32)
-    if prefix_lengths is not None and not prefix_lengths.is_contiguous():
-        prefix_lengths = prefix_lengths.contiguous()
-    if block_map is not None and not block_map.is_contiguous():
-        block_map = block_map.contiguous()
-
+    if prefix_lengths is not None:
+        prefix_lengths = prefix_lengths.to(torch.int32).contiguous()
+    if block_map is not None:
+        block_map = block_map.to(torch.int32).contiguous()
     if use_qk_l2norm_in_kernel:
         if is_amd:
             q, k = fused_l2norm_qk(q, k)
         else:
-            q = l2norm_fwd(q)
-            k = l2norm_fwd(k)
+            q, k = l2norm_fwd(q), l2norm_fwd(k)
+    g = chunk_local_cumsum(g, chunk_size=64, scale=RCP_LN2, cu_seqlens=cu_seqlens)
+    A = chunk_gated_delta_rule_fwd_intra_a_only(k=k, g=g, beta=beta, cu_seqlens=cu_seqlens)
+    from rtp_llm.models_py.triton_kernels.fla.flydsl_chunk_gdn_mi308x import megakernel_fwd
 
-    g = chunk_local_cumsum(
-        g,
-        chunk_size=64,
-        scale=RCP_LN2,
-        cu_seqlens=cu_seqlens,
-    )
-    # kkt/solve runs on the original beta (fp32 when fused_gdn_gating produced
-    # fp32) so A is not lossy. Only the FlyDSL megakernel needs bf16 beta.
-    A = chunk_gated_delta_rule_fwd_intra_a_only(
-        k=k,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-    )
-
-    # Lazy import: flydsl depends on ROCm-only packages (flydsl.compiler, rocdl)
-    # that are unavailable on non-AMD environments.
-    from rtp_llm.models_py.triton_kernels.fla.flydsl_chunk_gdn_mi308x import (
-        megakernel_fwd,
-    )
-
-    flydsl_initial_state = (
-        initial_state.float()
-        if initial_state is not None and initial_state.dtype != torch.float32
-        else initial_state
-    )
-    flydsl_cu_seqlens = (
-        cu_seqlens.to(torch.long)
-        if cu_seqlens is not None and cu_seqlens.dtype != torch.long
-        else cu_seqlens
-    )
-    beta_bf16 = (
-        beta if beta.dtype == torch.bfloat16 else beta.to(torch.bfloat16).contiguous()
-    )
     o, final_state = megakernel_fwd(
-        q=q,
-        k=k,
-        v=v,
-        a=A,
-        g=g,
-        beta=beta_bf16,
+        q=q, k=k, v=v, a=A, g=g,
+        beta=beta if beta.dtype == torch.bfloat16 else beta.to(torch.bfloat16).contiguous(),
         scale=scale,
-        initial_state=flydsl_initial_state,
+        initial_state=initial_state.float() if (initial_state is not None and initial_state.dtype != torch.float32) else initial_state,
         output_final_state=output_final_state,
-        cu_seqlens=flydsl_cu_seqlens,
-        prefix_lengths=prefix_lengths,
-        block_map=block_map,
-        ssm_states=ssm_states,
-        seq_size_per_block=seq_size_per_block,
+        cu_seqlens=cu_seqlens.to(torch.long) if (cu_seqlens is not None and cu_seqlens.dtype != torch.long) else cu_seqlens,
+        prefix_lengths=prefix_lengths, block_map=block_map, ssm_states=ssm_states, seq_size_per_block=seq_size_per_block,
     )
     return o.to(q.dtype), final_state
+
+
+def _validate_cuda_cache_store_inputs(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
+    initial_state: Optional[torch.Tensor], cu_seqlens: Optional[torch.LongTensor], head_first: bool,
+) -> tuple[int, int, int, int, int, int, int]:
+    """Validate inputs for chunk_gated_delta_rule_cuda_with_cache_store."""
+    if head_first:
+        raise ValueError("head_first is deprecated and is not supported by chunk_gated_delta_rule_cuda_with_cache_store.")
+    assert q.dtype == k.dtype == v.dtype
+    assert q.dtype != torch.float32, "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
+    assert len(beta.shape) == 3, "beta must be of shape [B, T, H] if head_first=False."
+    B, T, Hg, K = q.shape
+    _, _, H, V = v.shape
+    if cu_seqlens is not None:
+        if B != 1:
+            raise ValueError(f"The batch size is expected to be 1 rather than {B} when using `cu_seqlens`.")
+        N = len(cu_seqlens) - 1
+    else:
+        N = B
+    if initial_state is not None and (initial_state.ndim != 4 or initial_state.shape != (N, H, V, K)):
+        raise ValueError(f"initial_state must have V-first shape ({N}, {H}, {V}, {K}) but got {tuple(initial_state.shape)}.")
+    return B, T, Hg, H, K, V, N
+
+
+def _chunk_cuda_cache_store_impl(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    prefix_lengths: Optional[torch.Tensor], block_map: Optional[torch.Tensor], ssm_states: Optional[torch.Tensor],
+    seq_size_per_block: Optional[int], scale: float, initial_state: Optional[torch.Tensor],
+    output_final_state: bool, cu_seqlens: Optional[torch.LongTensor], use_qk_l2norm_in_kernel: bool,
+    chunk_indices: Optional[torch.Tensor], chunk_offsets: Optional[torch.Tensor], g_is_cumsum: bool,
+    load_ssm_init: bool, B: int, T: int, Hg: int, H: int, K: int, V: int, N: int,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    v, g, beta = v.contiguous(), g.contiguous(), beta.contiguous()
+    if initial_state is not None:
+        initial_state = initial_state.contiguous()
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.contiguous()
+        chunk_indices = prepare_chunk_indices(cu_seqlens, 64) if chunk_indices is None else chunk_indices.contiguous()
+        if chunk_offsets is not None:
+            chunk_offsets = chunk_offsets.contiguous()
+    else:
+        chunk_indices = chunk_offsets = None
+    q, k = q.contiguous(), k.contiguous()
+    if use_qk_l2norm_in_kernel:
+        q, k = fused_l2norm_qk(q, k)
+
+    if is_amd or K > 128:
+        if not g_is_cumsum:
+            g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
+        A = solve_tril(A=chunk_scaled_dot_kkt_fwd(k=k, beta=beta, g_cumsum=g, cu_seqlens=cu_seqlens, output_dtype=torch.float32), cu_seqlens=cu_seqlens, output_dtype=k.dtype)
+        w, u = recompute_w_u_fwd(k=k, v=v, beta=beta, A=A, g_cumsum=g, cu_seqlens=cu_seqlens)
+        del A
+        if K <= 128:
+            o, final_state = chunk_gated_delta_rule_fwd_h_o_cache(
+                q=q, k=k, w=w, u=u, g=g, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
+                chunk_size=64, cu_seqlens=cu_seqlens, prefix_lengths=prefix_lengths, block_map=block_map,
+                ssm_states=ssm_states, seq_size_per_block=seq_size_per_block, is_log2=False, load_ssm_init=load_ssm_init,
+                chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
+            )
+        else:
+            need_final = output_final_state or (ssm_states is not None)
+            st_dt = ssm_states.dtype if (ssm_states is not None and ssm_states.dtype in (torch.bfloat16, torch.float16)) else None
+            h, v_new, final_state = chunk_gated_delta_rule_fwd_h(k=k, w=w, u=u, g=g, initial_state=initial_state, output_final_state=need_final, cu_seqlens=cu_seqlens, state_dtype=st_dt)
+            o = chunk_fwd_o(q=q, k=k, v=v_new, h=h, g=g, scale=scale, cu_seqlens=cu_seqlens)
+            if ssm_states is not None:
+                if prefix_lengths is None or block_map is None or seq_size_per_block is None:
+                    raise ValueError("prefix_lengths, block_map and seq_size_per_block are required when ssm_states is provided")
+                cu_store = cu_seqlens if cu_seqlens is not None else torch.arange(B + 1, device=q.device, dtype=torch.int32) * T
+                store_ssm_state_to_block_map(h=h, final_states=final_state, prefix_lengths=prefix_lengths, cu_seqlens=cu_store, block_map=block_map, ssm_states=ssm_states, seq_size_per_block=seq_size_per_block, chunk_size=64)
+            if not output_final_state:
+                final_state = None
+        return o if o.dtype == q.dtype else o.to(q.dtype), final_state
+
+    assert H % Hg == 0, f"H ({H}) must be divisible by Hg ({Hg})"
+    is_varlen = cu_seqlens is not None
+    NT = chunk_indices.shape[0] if is_varlen else (T + 63) // 64
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    cu_dtype = cu_seqlens.dtype if is_varlen else None
+    ci_dtype = chunk_indices.dtype if is_varlen else None
+    prefix_lengths_p, block_map_p, _, _, _ = _prepare_ssm_cache_args(
+        ssm_states=ssm_states, prefix_lengths=prefix_lengths, block_map=block_map,
+        seq_size_per_block=seq_size_per_block, N=N, H=H, V=V, K=K,
+    )
+    ptr_base = q.data_ptr() | k.data_ptr() | v.data_ptr() | beta.data_ptr()
+    if is_varlen:
+        ptr_base |= cu_seqlens.data_ptr() | chunk_indices.data_ptr()
+    if not g_is_cumsum:
+        g_cumsum = torch.empty_like(g, dtype=torch.float32)
+        fast_launch_triton_kernel(
+            chunk_local_cumsum_scalar_kernel,
+            ("cumsum_scalar", dev_idx, g.dtype, g_cumsum.dtype, cu_dtype, ci_dtype, B, H, is_varlen, ((ptr_base | g.data_ptr() | g_cumsum.data_ptr()) & 15) == 0),
+            NT, B * H, 1, stream, (g, g_cumsum, None, cu_seqlens, chunk_indices, T, B, H, 64, False, False, is_varlen, False),
+            num_warps=8, num_stages=3,
+        )
+        g = g_cumsum
+
+    ptr_with_g = ptr_base | g.data_ptr()
+    A = torch.empty(B, T, H, 64, device=k.device, dtype=torch.float32)
+    fast_launch_triton_kernel(
+        chunk_scaled_dot_kkt_fwd_kernel,
+        ("kkt_fwd", dev_idx, k.dtype, beta.dtype, g.dtype, A.dtype, cu_dtype, ci_dtype, H, Hg, K, is_varlen, ((ptr_with_g | A.data_ptr()) & 15) == 0),
+        NT, B * H, 1, stream, (k, beta, g, A, cu_seqlens, chunk_indices, T, H, Hg, K, 64, 64, is_varlen, True, False),
+        num_warps=2, num_stages=3,
+    )
+    Ai = torch.empty(B, T, H, 64, device=k.device, dtype=k.dtype)
+    solve_prec = _select_solve_tril_dot_precision(Ai.dtype)
+    fast_launch_triton_kernel(
+        solve_tril_64x64_kernel,
+        ("solve_tril_64", dev_idx, A.dtype, Ai.dtype, cu_dtype, ci_dtype, H, is_varlen, solve_prec, ((ptr_with_g | A.data_ptr() | Ai.data_ptr()) & 15) == 0),
+        NT, B * H, 1, stream, (A, Ai, cu_seqlens, chunk_indices, T, H, is_varlen, solve_prec),
+        num_warps=1, num_stages=3,
+    )
+    del A
+
+    BK, BV = min(128, max(64, triton.next_power_of_2(K))), min(128, max(64, triton.next_power_of_2(V)))
+    use_large = BK >= 128 and BV >= 128
+    u, w = torch.empty_like(v), k.new_empty(B, T, H, K)
+    fast_launch_triton_kernel(
+        recompute_w_u_fwd_kernel,
+        ("recompute_w_u", dev_idx, k.dtype, v.dtype, beta.dtype, Ai.dtype, g.dtype, cu_dtype, ci_dtype, H, Hg, K, V, BK, BV, is_varlen, ((ptr_with_g | Ai.data_ptr() | u.data_ptr() | w.data_ptr()) & 15) == 0),
+        NT, B * H, 1, stream, (k, v, beta, w, u, Ai, g, cu_seqlens, chunk_indices, T, H, Hg, K, V, 64, BK, BV, is_varlen, False),
+        num_warps=8 if use_large else 4, num_stages=2 if use_large else 3,
+    )
+    del Ai
+
+    o, final_state = chunk_gated_delta_rule_fwd_h_o_cache(
+        q=q, k=k, w=w, u=u, g=g, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
+        chunk_size=64, cu_seqlens=cu_seqlens, prefix_lengths=prefix_lengths_p, block_map=block_map_p,
+        ssm_states=ssm_states, seq_size_per_block=seq_size_per_block, is_log2=False, load_ssm_init=load_ssm_init,
+        chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
+    )
+    return o if o.dtype == q.dtype else o.to(q.dtype), final_state
+
+
+@torch.compiler.disable
+def chunk_gated_delta_rule_cuda_with_cache_store(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    prefix_lengths: Optional[torch.Tensor] = None, block_map: Optional[torch.Tensor] = None,
+    ssm_states: Optional[torch.Tensor] = None, seq_size_per_block: Optional[int] = None,
+    scale: Optional[float] = None, initial_state: Optional[torch.Tensor] = None,
+    output_final_state: bool = True, cu_seqlens: Optional[torch.LongTensor] = None,
+    head_first: bool = False, use_qk_l2norm_in_kernel: bool = False,
+    chunk_indices: Optional[torch.Tensor] = None, chunk_offsets: Optional[torch.Tensor] = None,
+    g_is_cumsum: bool = False, load_ssm_init: bool = False,
+):
+    """Run CUDA Chunk-GDN prefill without materializing per-chunk h or v_new."""
+    B, T, Hg, H, K, V, N = _validate_cuda_cache_store_inputs(q=q, k=k, v=v, beta=beta, initial_state=initial_state, cu_seqlens=cu_seqlens, head_first=head_first)
+    scale = K**-0.5 if scale is None else scale
+    if T == 0 or N == 0:
+        o = torch.empty_like(v)
+        final_state = None if not output_final_state else (initial_state.to(torch.float32).contiguous().clone() if initial_state is not None else k.new_zeros(N, H, V, K, dtype=torch.float32))
+        return o, final_state
+    dev_idx = q.device.index
+    kw = dict(
+        q=q, k=k, v=v, g=g, beta=beta, prefix_lengths=prefix_lengths, block_map=block_map, ssm_states=ssm_states,
+        seq_size_per_block=seq_size_per_block, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets, g_is_cumsum=g_is_cumsum, load_ssm_init=load_ssm_init, B=B, T=T, Hg=Hg, H=H, K=K, V=V, N=N,
+    )
+    if dev_idx is not None and torch.cuda.current_device() != dev_idx:
+        with custom_device_ctx(dev_idx):
+            return _chunk_cuda_cache_store_impl(**kw)
+    return _chunk_cuda_cache_store_impl(**kw)
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -404,6 +436,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_final_state: bool,
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
+        state_dtype: Optional[torch.dtype] = None,
     ):
         q_orig = q
         k_orig = k
@@ -427,6 +460,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            state_dtype=state_dtype if not torch.is_grad_enabled() else None,
         )
         return o.to(q.dtype), h, final_state
 
@@ -444,6 +478,7 @@ def chunk_gated_delta_rule(
     cu_seqlens: Optional[torch.LongTensor] = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    state_dtype: Optional[torch.dtype] = None,
 ):
     r"""
     Args:
@@ -579,6 +614,7 @@ def chunk_gated_delta_rule(
         output_final_state,
         cu_seqlens,
         use_qk_l2norm_in_kernel,
+        state_dtype,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

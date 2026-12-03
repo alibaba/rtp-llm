@@ -151,6 +151,13 @@ models_py_test(
     gpu = "L20_CU13",
 )
 
+cuda13_sm100_py_test(
+    name = "qwen4_topk_sm100_test",
+    srcs = ["qwen4_topk_test.py"],
+    main = "qwen4_topk_test.py",
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+)
+
 py_library(
     testonly = True,
     name = "small_moe_test_support",

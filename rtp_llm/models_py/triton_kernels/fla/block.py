@@ -24,7 +24,7 @@ def load_initial_state_from_block_map_kernel(
     SSM_PER_HEAD = K * V
     SSM_PER_BATCH = HEAD_NUM * SSM_PER_HEAD
 
-    i_b, i_h, i_v = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_b, i_h, i_v = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
     prefix = tl.load(prefix_lengths + i_b)
 
@@ -36,13 +36,17 @@ def load_initial_state_from_block_map_kernel(
     block_idx = tl.where(
         is_zero, 0, tl.load(block_map + i_b * block_map_stride_b + block_offset)
     ).to(tl.int64)
+    tl.device_assert(
+        is_zero | (block_idx >= 0),
+        "load_initial_state_from_block_map: unmaterialized linear block_idx < 0 for prefix > 0",
+    )
 
     p_out_i0 = tl.arange(0, BLOCK_V).to(tl.int64) + (v_offset)
     p_out_m0 = (p_out_i0 >= 0) & (p_out_i0 < (V))
     p_out_i1 = tl.arange(0, K).to(tl.int64) + (0)
     p_out_m1 = (p_out_i1 >= 0) & (p_out_i1 < (K))
     p_out = (
-        (initial_states + i_b * SSM_PER_BATCH + i_h * SSM_PER_HEAD)
+        (initial_states + linear_offset_64(i_b, SSM_PER_BATCH) + linear_offset_64(i_h, SSM_PER_HEAD))
         + p_out_i0[:, None] * (K)
         + p_out_i1[None, :] * (1)
     )
@@ -52,7 +56,7 @@ def load_initial_state_from_block_map_kernel(
     p_in_i1 = tl.arange(0, K).to(tl.int64) + (0)
     p_in_m1 = (p_in_i1 >= 0) & (p_in_i1 < (K))
     p_in = (
-        (conv_states + block_idx * CONV_STRIDE_TOKEN + i_h * SSM_PER_HEAD)
+        (conv_states + linear_offset_64(block_idx, CONV_STRIDE_TOKEN) + linear_offset_64(i_h, SSM_PER_HEAD))
         + p_in_i0[:, None] * (K)
         + p_in_i1[None, :] * (1)
     )
@@ -239,11 +243,12 @@ def store_ssm_state_to_block_map(
     chunk_size: int,
     block_v: int = 64,
 ):
-    # fp32 required: the Triton kernel accumulates SSM state directly at the
-    # loaded dtype; lower precision causes numerical drift across chunks.
-    assert (
-        h.dtype == torch.float32 and final_states.dtype == torch.float32
-    ), "h and final_states must be float32"
+    # Keep fp32 accumulation in chunk_delta_h (and final_states in fp32), while
+    # permitting per-chunk h in ssm_states.dtype when chunk_o / block storage
+    # both immediately consume h at that precision.
+    assert final_states.dtype == torch.float32 and (
+        h.dtype == torch.float32 or h.dtype == ssm_states.dtype
+    ), "final_states must be float32 and h must be float32 or match ssm_states.dtype"
     chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     _, head_num, v, k = ssm_states.shape
     chunk_num = chunk_indices.shape[0]

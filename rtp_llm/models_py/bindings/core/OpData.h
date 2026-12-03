@@ -63,6 +63,9 @@ struct GptModelInputs {
     // scheduling redesign no longer populates it (stays undefined).
     torch::Tensor lm_output_lengths;  // [total_batch_size]
     torch::Tensor prefix_lengths;     // [context_batch_size]
+    torch::Tensor prefix_lengths_host;    // [context_batch_size], optional
+    torch::Tensor input_lengths_host;     // [total_batch_size], optional
+    torch::Tensor sequence_lengths_host;  // [decoder_batch_size], optional
     // First token of this request's FULL cache-store write; zero on its first chunk.
     torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional

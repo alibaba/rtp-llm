@@ -16,6 +16,8 @@ _PREFILL_ROWS = (4093, 4094, 4095, 4096, 8192, 12288, 16384)
 
 
 class IpcAllReduce:
+    supports_residual_rmsnorm: bool = False
+
     def __init__(self, group, device, options):
         from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
 
@@ -163,13 +165,51 @@ def prepare_collective_workspaces(model_configs, engine_config):
         _communicator.prepare_large_prefill(model_configs, engine_config)
 
 
+def _is_sm103_device(device) -> bool:
+    try:
+        return (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and device is not None
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        )
+    except Exception:
+        return False
+
+
+def _is_flashinfer_auto_device(device) -> bool:
+    try:
+        return (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and device is not None
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device) in ((9, 0), (10, 3))
+        )
+    except Exception:
+        return False
+
+
 def _capability_error(device, options):
     try:
-        if (
-            not torch.cuda.is_available()
-            or torch.version.hip is not None
-            or torch.cuda.get_device_capability(device) != (12, 0)
-        ):
+        if torch.cuda.is_available() is False or torch.version.hip is not None:
+            return "requires NVIDIA CUDA"
+        capability = torch.cuda.get_device_capability(device)
+        if options.all_reduce_backend == "flashinfer":
+            if capability < (9, 0):
+                return "requires NVIDIA Hopper or Blackwell (SM90+)"
+            if torch.cuda.device_count() < 2:
+                return "requires at least 2 visible GPUs"
+            try:
+                from flashinfer.comm import (
+                    allreduce_fusion,  # noqa: F401
+                    create_allreduce_fusion_workspace,  # noqa: F401
+                )
+            except ImportError:
+                return "FlashInfer comm API unavailable"
+            return None
+        if capability != (12, 0):
             return "requires NVIDIA SM120"
         size = 2 if options.all_reduce_backend == "sm120_ipc" else 8
         if torch.cuda.device_count() < size:
@@ -222,9 +262,13 @@ def init_all_reduce(group, device, parallelism, options: CollectiveConfig):
 
     candidate = options
     if options.all_reduce_backend == "auto":
-        # Only TP2 IPC is automatically admitted. TP8 P2P remains an explicit
-        # experiment; unsupported DP/PP/CP topologies keep their current backend.
-        candidate = replace(options, all_reduce_backend="sm120_ipc", large_prefill=None)
+        # On NVIDIA SM90 (H20) and SM103 (B300), automatically use FlashInfer
+        # TRT-LLM one-shot/two-shot NVLink all-reduce for TP2/TP4/TP8. On SM120,
+        # keep TP2 IPC automatic; unsupported topologies fall back to NCCL.
+        auto_backend = "flashinfer" if _is_flashinfer_auto_device(device) else "sm120_ipc"
+        candidate = replace(
+            options, all_reduce_backend=auto_backend, large_prefill=None
+        )
         try:
             candidate.validate_topology(parallelism)
         except ValueError:
@@ -256,6 +300,16 @@ def init_all_reduce(group, device, parallelism, options: CollectiveConfig):
                     options.all_reduce_backend,
                     fallback_reason,
                 )
+        elif candidate.all_reduce_backend == "flashinfer":
+            from .flashinfer_all_reduce import FlashInferAllReduce
+
+            comm = FlashInferAllReduce(
+                group, device, single_node=True, force_enable=True
+            )
+            if comm.disabled:
+                fallback_reason = "FlashInfer initialization unavailable"
+            else:
+                communicator = comm
         elif candidate.all_reduce_backend == "sm120_p2p":
             from .canonical_p2p import init_canonical_p2p
 

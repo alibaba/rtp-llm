@@ -145,6 +145,19 @@ cc_library(
 )
 
 cc_library(
+    name = "skinny_bf16_gemm",
+    srcs = ["skinny_bf16_gemm.cu"],
+    hdrs = ["skinny_bf16_gemm.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "scaled_fp4_quant",
     srcs = ["scaled_fp4_quant.cu"],
     hdrs = [
@@ -167,10 +180,12 @@ cc_library(
 cc_library(
     name = "cuda_quantization",
     srcs = [
+        "norm_ue8m0_quant.cu",
         "per_token_group_quant_8bit.cu",
         "per_token_group_quant_8bit_v2.cu",
     ],
     hdrs = [
+        "norm_ue8m0_quant.h",
         "per_token_group_quant_8bit.h",
         "per_token_group_quant_8bit_v2.h",
     ],
@@ -178,10 +193,94 @@ cc_library(
         ":v41_quantization",
         "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
         "//rtp_llm/models_py/bindings/cuda:cuda_utils_cu",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
         ":cuda_utils_common",
         "//rtp_llm/cpp/utils:core_utils",
     ] + torch_deps(),
     copts = cuda_copts(),
+)
+
+cc_library(
+    name = "ar_res_norm_quant_common",
+    hdrs = ["ar_res_norm_quant_common.cuh"],
+)
+
+cc_library(
+    name = "nvlink_fused_ar_norm_quant",
+    srcs = ["nvlink_fused_ar_norm_quant.cu"],
+    hdrs = ["nvlink_fused_ar_norm_quant.h"],
+    deps = [
+        ":ar_res_norm_quant_common",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "lamport_fused_ar_quant",
+    srcs = ["lamport_fused_ar_quant.cu"],
+    hdrs = ["lamport_fused_ar_quant.h"],
+    deps = [
+        ":ar_res_norm_quant_common",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = copts() + cuda_default_copts_without_arch() + [
+        "-O3",
+        "-nvcc_options=use_fast_math",
+        "-nvcc_options=objdir-as-tempdir",
+    ] + select({
+        "@//:using_cuda13_arm": [
+            "--cuda-include-ptx=sm_100",
+            "--cuda-gpu-arch=sm_100",
+            "--cuda-include-ptx=sm_103",
+            "--cuda-gpu-arch=sm_103",
+        ],
+        "//conditions:default": [
+            "--cuda-include-ptx=sm_90",
+            "--cuda-gpu-arch=sm_90",
+        ],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "draft_embed_norm_quant",
+    srcs = ["draft_embed_norm_quant.cu"],
+    hdrs = ["draft_embed_norm_quant.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "fp8_splitk_utils",
+    srcs = ["fp8_splitk_utils.cu"],
+    hdrs = ["fp8_splitk_utils.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "causal_conv1d_fused",
+    srcs = ["causal_conv1d_fused.cu"],
+    hdrs = ["causal_conv1d_fused.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
 )
 
 cc_library(
@@ -377,6 +476,69 @@ cc_library(
 )
 
 cc_library(
+    name = "fused_rope_fp8_kvcache",
+    srcs = [
+        "fused_rope_fp8_kvcache.cu",
+        "fused_rope_fp8_kvcache_bf16_nonorm.cu",
+        "fused_rope_fp8_kvcache_bf16_norm.cu",
+        "fused_rope_fp8_kvcache_fp16_nonorm.cu",
+        "fused_rope_fp8_kvcache_fp16_norm.cu",
+    ],
+    hdrs = [
+        "fused_rope_fp8_kvcache.h",
+        "fused_rope_fp8_kvcache_internal.cuh",
+    ],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "gdn_fused_recurrent_norm_quant",
+    srcs = [
+        "gdn_fused_recurrent_norm_quant.cu",
+        "gdn_fused_recurrent_prefetch_bf16.cu",
+        "gdn_fused_recurrent_prefetch_fp16.cu",
+        "gdn_fused_recurrent_prefetch_fp32.cu",
+        "gdn_fused_recurrent_splitv.cu",
+    ],
+    hdrs = [
+        "gdn_fused_recurrent_norm_quant.h",
+        "gdn_fused_recurrent_norm_quant_internal.cuh",
+        "gdn_fused_recurrent_prefetch.cuh",
+        "gdn_recurrent_utils.cuh",
+    ],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "gdn_linear_replay_norm_quant",
+    srcs = ["gdn_linear_replay_norm_quant.cu"],
+    hdrs = [
+        "gdn_linear_replay_norm_quant.h",
+        "gdn_recurrent_utils.cuh",
+    ],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
+        ":cuda_utils_common",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mtp_target_verify_prepare",
     srcs = ["mtp_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],
@@ -388,6 +550,33 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:op_data",
     ] + torch_deps(),
     copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "p2p_all_reduce_kernels",
+    srcs = ["p2p_all_reduce.cu"],
+    hdrs = ["p2p_all_reduce.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "p2p_all_reduce_ops",
+    srcs = ["p2p_all_reduce_ops.cc"],
+    deps = [
+        ":p2p_all_reduce_kernels",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = copts(),
+    alwayslink = 1,
     visibility = ["//visibility:public"],
 )
 

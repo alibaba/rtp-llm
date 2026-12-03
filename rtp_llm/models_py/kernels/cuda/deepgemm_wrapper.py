@@ -148,6 +148,28 @@ def configure_deep_gemm_mk_alignment(alignment: int) -> Generator[None, None, No
         deep_gemm.set_mk_alignment_for_contiguous_layout(original)
 
 
+_deep_gemm_pdl_configured: bool = False
+
+
+def _configure_deep_gemm_pdl(deep_gemm_mod: Any) -> None:
+    global _deep_gemm_pdl_configured
+    if _deep_gemm_pdl_configured:
+        return
+    _deep_gemm_pdl_configured = True
+    try:
+        set_pdl = deep_gemm_mod.set_pdl
+    except AttributeError:
+        return
+    try:
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] >= 9
+        ):
+            set_pdl(True)
+    except Exception:
+        _deep_gemm_pdl_configured = False
+
+
 def _missing_deep_gemm() -> NoReturn:
     """Placeholder for unavailable DeepGEMM package."""
     raise RuntimeError(
@@ -179,6 +201,8 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
         return
 
     import deep_gemm
+
+    _configure_deep_gemm_pdl(deep_gemm)
 
     # resolve symbols
     for i, symbol in enumerate(symbols):

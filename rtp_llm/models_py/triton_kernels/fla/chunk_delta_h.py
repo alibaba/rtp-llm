@@ -9,11 +9,13 @@ import triton.language as tl
 
 from rtp_llm.models_py.triton_kernels.common.offset import linear_offset_64
 from rtp_llm.models_py.triton_kernels.fla.index import (
+    fast_launch_triton_kernel,
     prepare_chunk_indices,
     prepare_chunk_offsets,
 )
 from rtp_llm.models_py.triton_kernels.fla.op import exp, exp2, safe_exp
 from rtp_llm.models_py.triton_kernels.fla.utils import (
+    get_multiprocessor_count,
     is_amd,
     is_amd_cdna3,
     is_amd_cdna4,
@@ -550,3 +552,567 @@ def chunk_gated_delta_rule_fwd_h(
         num_stages=2,
     )
     return h, v_new, final_state
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+        "STORE_SSM_CACHE": lambda args: args["ssm_states"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.jit(do_not_specialize=["T", "block_map_stride_b", "ssm_state_stride_b"])
+def chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64(
+    q, k, w, u, g, o, h0, ht, cu_seqlens, prefix_lengths, block_map, ssm_states, scale,
+    T, block_map_stride_b: tl.int64, ssm_state_stride_b: tl.int64,
+    H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr,
+    BV: tl.constexpr, SEQ_SIZE_PER_BLOCK: tl.constexpr, USE_G: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr, STORE_FINAL_STATE: tl.constexpr,
+    STORE_SSM_CACHE: tl.constexpr, IS_VARLEN: tl.constexpr, IS_LOG2: tl.constexpr,
+    K_FIRST_REGS: tl.constexpr = False, LOAD_SSM_INIT: tl.constexpr = False,
+):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // H, i_nh % H
+    i_n64 = tl.cast(i_n, tl.int64)
+    if IS_VARLEN:
+        bos = tl.load(cu_seqlens + i_n64).to(tl.int32)
+        T = tl.load(cu_seqlens + i_n64 + 1).to(tl.int32) - bos
+    else:
+        bos = i_n64 * T
+    NT = tl.cdiv(T, BT)
+
+    if K_FIRST_REGS:
+        b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+        if K > 64:
+            b_h2 = tl.zeros([64, BV], dtype=tl.float32)
+    else:
+        b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
+        if K > 64:
+            b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+
+    i_kh = i_h // (H // Hg)
+    q += linear_offset_64(bos, Hg * K) + linear_offset_64(i_kh, K)
+    k += linear_offset_64(bos, Hg * K) + linear_offset_64(i_kh, K)
+    w += linear_offset_64(bos, H * K) + linear_offset_64(i_h, K)
+    u += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    o += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    if USE_G:
+        g_base = g + linear_offset_64(bos, H) + tl.cast(i_h, tl.int64)
+    if USE_INITIAL_STATE:
+        h0 += linear_offset_64(i_nh, K * V)
+    if STORE_FINAL_STATE:
+        ht += linear_offset_64(i_nh, K * V)
+    if STORE_SSM_CACHE or LOAD_SSM_INIT:
+        prefix = tl.load(prefix_lengths + i_n64).to(tl.int64)
+
+    o_v = tl.arange(0, BV).to(tl.int64) + tl.cast(i_v, tl.int64) * BV
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64).to(tl.int64)
+    m_k1 = o_k1 < K
+    if K > 64:
+        o_k2 = tl.arange(0, 64).to(tl.int64) + 64
+        m_k2 = o_k2 < K
+
+    if USE_INITIAL_STATE:
+        b_h0_1 = tl.load(h0 + o_v[:, None] * K + o_k1[None, :], mask=m_v[:, None] & m_k1[None, :], other=0).to(tl.float32)
+        b_h1 += tl.trans(b_h0_1) if K_FIRST_REGS else b_h0_1
+        if K > 64:
+            b_h0_2 = tl.load(h0 + o_v[:, None] * K + o_k2[None, :], mask=m_v[:, None] & m_k2[None, :], other=0).to(tl.float32)
+            b_h2 += tl.trans(b_h0_2) if K_FIRST_REGS else b_h0_2
+    elif LOAD_SSM_INIT:
+        if prefix > 0:
+            init_block_pos = (prefix - 1) // SEQ_SIZE_PER_BLOCK
+            init_block_id = tl.load(block_map + i_n64 * block_map_stride_b + init_block_pos).to(tl.int64)
+            tl.device_assert(init_block_id >= 0, "chunk_h_o: unmaterialized linear block_idx < 0 for prefix > 0")
+            init_ptr = ssm_states + linear_offset_64(init_block_id, ssm_state_stride_b) + linear_offset_64(i_h, K * V)
+            b_init1 = tl.load(init_ptr + o_v[:, None] * K + o_k1[None, :], mask=m_v[:, None] & m_k1[None, :], other=0).to(tl.float32)
+            b_h1 += tl.trans(b_init1) if K_FIRST_REGS else b_init1
+            if K > 64:
+                b_init2 = tl.load(init_ptr + o_v[:, None] * K + o_k2[None, :], mask=m_v[:, None] & m_k2[None, :], other=0).to(tl.float32)
+                b_h2 += tl.trans(b_init2) if K_FIRST_REGS else b_init2
+
+    o_i = tl.arange(0, BT)
+    m_A = o_i[:, None] >= o_i[None, :]
+    q_dtype = q.dtype.element_ty
+    k_dtype = k.dtype.element_ty
+    w_dtype = w.dtype.element_ty
+    u_dtype = u.dtype.element_ty
+    o_dtype = o.dtype.element_ty
+
+    for i_t in range(NT):
+        o_t = tl.arange(0, BT).to(tl.int64) + tl.cast(i_t, tl.int64) * BT
+        m_t = o_t < T
+
+        # (a) v_new = u - w @ h^T using pre-chunk state (kept in registers, no HBM store).
+        b_w = tl.load(w + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0)
+        b_v_pred = tl.dot(b_w, b_h1.to(w_dtype) if K_FIRST_REGS else tl.trans(b_h1.to(w_dtype)))
+        if K > 64:
+            b_w = tl.load(w + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :], other=0)
+            b_v_pred += tl.dot(b_w, b_h2.to(w_dtype) if K_FIRST_REGS else tl.trans(b_h2.to(w_dtype)))
+        b_v_new = tl.load(u + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0) - b_v_pred
+
+        # (b) Output chunk using pre-chunk h and in-register b_v_new.
+        b_q = tl.load(q + o_t[:, None] * (Hg * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0)
+        p_k1 = k + o_k1[:, None] + o_t[None, :] * (Hg * K)
+        b_k1 = tl.load(p_k1, mask=m_k1[:, None] & m_t[None, :], other=0)
+        b_o = tl.dot(b_q, b_h1.to(q_dtype) if K_FIRST_REGS else tl.trans(b_h1.to(q_dtype)))
+        b_A = tl.dot(b_q, b_k1)
+        if K > 64:
+            b_q = tl.load(q + o_t[:, None] * (Hg * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :], other=0)
+            p_k2 = k + o_k2[:, None] + o_t[None, :] * (Hg * K)
+            b_k2 = tl.load(p_k2, mask=m_k2[:, None] & m_t[None, :], other=0)
+            b_o += tl.dot(b_q, b_h2.to(q_dtype) if K_FIRST_REGS else tl.trans(b_h2.to(q_dtype)))
+            b_A += tl.dot(b_q, b_k2)
+
+        if USE_G:
+            b_g = tl.load(g_base + o_t * H, mask=m_t, other=0).to(tl.float32)
+            if IS_LOG2:
+                b_o, b_A = b_o * exp2(b_g)[:, None], b_A * exp2(b_g[:, None] - b_g[None, :])
+            else:
+                b_o, b_A = b_o * exp(b_g)[:, None], b_A * safe_exp(b_g[:, None] - b_g[None, :])
+
+        if IS_LOG2:
+            o_t32 = i_t * BT + o_i
+            m_t32 = o_t32 < T
+            b_A = tl.where((o_t32[:, None] >= o_t32[None, :]) & (m_t32[:, None] & m_t32), b_A, 0)
+        else:
+            b_A = tl.where(m_A, b_A, 0)
+
+        b_v_o = b_v_new.to(u_dtype)
+        b_o = b_o * scale + tl.dot(b_A.to(b_v_o.dtype), b_v_o) * scale
+        tl.store(o + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o_dtype), mask=m_t[:, None] & m_v[None, :])
+
+        # (c) Decay gate on fp32 b_v_new and recurrent state.
+        if USE_G:
+            last_idx = min((i_t + 1) * BT, T) - 1
+            b_g_last = tl.load(g_base + linear_offset_64(last_idx, H)).to(tl.float32)
+            if IS_LOG2:
+                b_v_new = b_v_new * tl.where((i_t * BT + o_i) < T, exp2(b_g_last - b_g), 0)[:, None]
+                b_g_last_exp = exp2(b_g_last)
+            else:
+                b_v_new = b_v_new * safe_exp(b_g_last - b_g)[:, None]
+                b_g_last_exp = exp(b_g_last)
+            b_h1 = b_h1 * b_g_last_exp
+            if K > 64:
+                b_h2 = b_h2 * b_g_last_exp
+
+        # (d) Update state; under BV=32 V-first registers, reload b_k1/b_k2 to cut spills.
+        b_v_decayed = b_v_new.to(k_dtype)
+        if K_FIRST_REGS:
+            b_h1 += tl.dot(b_k1, b_v_decayed)
+            if K > 64:
+                b_h2 += tl.dot(b_k2, b_v_decayed)
+        else:
+            b_h1 += tl.trans(tl.dot(tl.load(p_k1, mask=m_k1[:, None] & m_t[None, :], other=0), b_v_decayed))
+            if K > 64:
+                b_h2 += tl.trans(tl.dot(tl.load(p_k2, mask=m_k2[:, None] & m_t[None, :], other=0), b_v_decayed))
+
+        # (e) Direct sparse block store matching block.py.
+        if STORE_SSM_CACHE:
+            is_last_chunk = (i_t + 1) * BT >= T
+            if is_last_chunk or ((i_t + 1) * BT) % SEQ_SIZE_PER_BLOCK == 0:
+                dest_end = tl.where(is_last_chunk, tl.cast(T, tl.int64), (tl.cast(i_t, tl.int64) + 1) * BT)
+                dest_block_pos = (prefix + dest_end - 1) // SEQ_SIZE_PER_BLOCK
+                dest_block_id = tl.load(block_map + i_n64 * block_map_stride_b + dest_block_pos).to(tl.int64)
+                if dest_block_id > 0:
+                    ssm_ptr = ssm_states + linear_offset_64(dest_block_id, ssm_state_stride_b) + linear_offset_64(i_h, K * V)
+                    val_s1 = tl.trans(b_h1) if K_FIRST_REGS else b_h1
+                    tl.store(ssm_ptr + o_v[:, None] * K + o_k1[None, :], val_s1.to(ssm_states.dtype.element_ty), mask=m_v[:, None] & m_k1[None, :])
+                    if K > 64:
+                        val_s2 = tl.trans(b_h2) if K_FIRST_REGS else b_h2
+                        tl.store(ssm_ptr + o_v[:, None] * K + o_k2[None, :], val_s2.to(ssm_states.dtype.element_ty), mask=m_v[:, None] & m_k2[None, :])
+
+    if STORE_FINAL_STATE:
+        val_ht1 = tl.trans(b_h1) if K_FIRST_REGS else b_h1
+        tl.store(ht + o_v[:, None] * K + o_k1[None, :], val_ht1.to(ht.dtype.element_ty), mask=m_v[:, None] & m_k1[None, :])
+        if K > 64:
+            val_ht2 = tl.trans(b_h2) if K_FIRST_REGS else b_h2
+            tl.store(ht + o_v[:, None] * K + o_k2[None, :], val_ht2.to(ht.dtype.element_ty), mask=m_v[:, None] & m_k2[None, :])
+
+
+def _prepare_ssm_cache_args(
+    ssm_states: torch.Tensor | None, prefix_lengths: torch.Tensor | None, block_map: torch.Tensor | None,
+    seq_size_per_block: int | None, N: int, H: int, V: int, K: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, int, int, int]:
+    """Validate and normalize sparse block-cache arguments for fused chunk_h_o."""
+    if ssm_states is None:
+        return None, None, 0, 0, 1
+    if prefix_lengths is None or block_map is None or seq_size_per_block is None:
+        raise ValueError("prefix_lengths, block_map and seq_size_per_block are required when ssm_states is provided")
+    if seq_size_per_block <= 0:
+        raise ValueError(f"seq_size_per_block must be positive, got {seq_size_per_block}")
+    if ssm_states.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"unsupported ssm_states dtype: {ssm_states.dtype}")
+    if ssm_states.ndim != 4 or ssm_states.shape[1:] != (H, V, K):
+        raise ValueError(f"expected ssm_states shape (*, {H}, {V}, {K}), got {tuple(ssm_states.shape)}")
+    if ssm_states.stride(1) != V * K or ssm_states.stride(2) != K or ssm_states.stride(3) != 1:
+        raise ValueError("ssm_states must use contiguous per-head V-first layout [block, H, V, K]")
+    if prefix_lengths.shape[0] != N or block_map.shape[0] != N:
+        raise ValueError(f"prefix_lengths ({tuple(prefix_lengths.shape)}) and block_map ({tuple(block_map.shape)}) must match batch size N={N}")
+    prefix_lengths = prefix_lengths if prefix_lengths.is_contiguous() else prefix_lengths.contiguous()
+    block_map = block_map if block_map.stride(-1) == 1 else block_map.contiguous()
+    return prefix_lengths, block_map, block_map.stride(0), ssm_states.stride(0), seq_size_per_block
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+        "STORE_SSM_CACHE": lambda args: args["ssm_states"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.jit(do_not_specialize=["T", "block_map_stride_b", "ssm_state_stride_b"])
+def chunk_gated_delta_rule_fwd_kernel_h_vnew_blockdim64(
+    k, w, u, g, h_buf, v_new_out, h0, ht, cu_seqlens, chunk_offsets, prefix_lengths, block_map, ssm_states,
+    T, block_map_stride_b: tl.int64, ssm_state_stride_b: tl.int64,
+    H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr,
+    SEQ_SIZE_PER_BLOCK: tl.constexpr, USE_G: tl.constexpr, USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr, STORE_SSM_CACHE: tl.constexpr, IS_VARLEN: tl.constexpr,
+    IS_LOG2: tl.constexpr = False, LOAD_SSM_INIT: tl.constexpr = False,
+):
+    """Recurrent inter-chunk pass: computes v_new, exports per-chunk h_buf, and writes final states."""
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // H, i_nh % H
+    i_n64 = tl.cast(i_n, tl.int64)
+    if IS_VARLEN:
+        bos = tl.load(cu_seqlens + i_n64).to(tl.int64)
+        T_seq = tl.load(cu_seqlens + i_n64 + 1).to(tl.int64) - bos
+        NT = tl.cdiv(T_seq, BT).to(tl.int32)
+        boh = tl.load(chunk_offsets + i_n64).to(tl.int64)
+    else:
+        T_seq = tl.cast(T, tl.int64)
+        bos, NT = i_n64 * T_seq, tl.cdiv(T, BT)
+        boh = i_n64 * tl.cast(NT, tl.int64)
+
+    b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+    if K > 64:
+        b_h2 = tl.zeros([64, BV], dtype=tl.float32)
+
+    i_kh = i_h // (H // Hg)
+    k += linear_offset_64(bos, Hg * K) + linear_offset_64(i_kh, K)
+    w += linear_offset_64(bos, H * K) + linear_offset_64(i_h, K)
+    u += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    v_new_out += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    if USE_G:
+        g_base = g + linear_offset_64(bos, H) + tl.cast(i_h, tl.int64)
+    if STORE_FINAL_STATE:
+        ht += linear_offset_64(i_nh, K * V)
+    if STORE_SSM_CACHE or LOAD_SSM_INIT:
+        prefix = tl.load(prefix_lengths + i_n64).to(tl.int64)
+
+    o_v = tl.arange(0, BV).to(tl.int64) + tl.cast(i_v, tl.int64) * BV
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64).to(tl.int64)
+    m_k1 = o_k1 < K
+    if K > 64:
+        o_k2 = tl.arange(0, 64).to(tl.int64) + 64
+        m_k2 = o_k2 < K
+
+    if USE_INITIAL_STATE:
+        h0_base = h0 + linear_offset_64(i_nh, K * V)
+        b_h1 += tl.load(tl.make_block_ptr(h0_base, (K, V), (1, K), (0, i_v * BV), (64, BV), (0, 1)), boundary_check=(0, 1)).to(tl.float32)
+        if K > 64:
+            b_h2 += tl.load(tl.make_block_ptr(h0_base, (K, V), (1, K), (64, i_v * BV), (64, BV), (0, 1)), boundary_check=(0, 1)).to(tl.float32)
+    elif LOAD_SSM_INIT:
+        if prefix > 0:
+            init_block_pos = (prefix - 1) // SEQ_SIZE_PER_BLOCK
+            init_block_id = tl.load(block_map + i_n64 * block_map_stride_b + init_block_pos).to(tl.int64)
+            tl.device_assert(init_block_id >= 0, "chunk_h_vnew: unmaterialized linear block_idx < 0 for prefix > 0")
+            init_base = ssm_states + linear_offset_64(init_block_id, ssm_state_stride_b) + linear_offset_64(i_h, K * V)
+            b_h1 += tl.load(tl.make_block_ptr(init_base, (K, V), (1, K), (0, i_v * BV), (64, BV), (0, 1)), boundary_check=(0, 1)).to(tl.float32)
+            if K > 64:
+                b_h2 += tl.load(tl.make_block_ptr(init_base, (K, V), (1, K), (64, i_v * BV), (64, BV), (0, 1)), boundary_check=(0, 1)).to(tl.float32)
+
+    o_i, o_i32 = tl.arange(0, BT).to(tl.int64), tl.arange(0, BT)
+    k_dtype = k.dtype.element_ty
+    w_dtype = w.dtype.element_ty
+    v_dtype = v_new_out.dtype.element_ty
+    h_buf_dtype = h_buf.dtype.element_ty
+
+    for i_t in range(NT):
+        i_t64 = tl.cast(i_t, tl.int64)
+        o_t = o_i + i_t64 * BT
+        m_t = o_t < T_seq
+
+        h_slot = h_buf + linear_offset_64((boh + i_t64) * H + i_h, K * V)
+        tl.store(h_slot + o_v[:, None] * K + o_k1[None, :], tl.trans(b_h1).to(h_buf_dtype), mask=m_v[:, None] & m_k1[None, :])
+        if K > 64:
+            tl.store(h_slot + o_v[:, None] * K + o_k2[None, :], tl.trans(b_h2).to(h_buf_dtype), mask=m_v[:, None] & m_k2[None, :])
+
+        b_v_pred = tl.dot(tl.load(w + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0), b_h1.to(w_dtype))
+        if K > 64:
+            b_v_pred += tl.dot(tl.load(w + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :], other=0), b_h2.to(w_dtype))
+        b_v_new = tl.load(u + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0) - b_v_pred
+        tl.store(v_new_out + o_t[:, None] * (H * V) + o_v[None, :], b_v_new.to(v_dtype), mask=m_t[:, None] & m_v[None, :])
+
+        if USE_G:
+            b_g = tl.load(g_base + o_t * H, mask=m_t, other=0).to(tl.float32)
+            last_idx = tl.minimum((i_t64 + 1) * BT, T_seq) - 1
+            b_g_last = tl.load(g_base + last_idx * H).to(tl.float32)
+            if IS_LOG2:
+                b_v_new = b_v_new * tl.where((i_t * BT + o_i32) < tl.cast(T_seq, tl.int32), exp2(b_g_last - b_g), 0)[:, None]
+                b_g_last_exp = exp2(b_g_last)
+            else:
+                b_v_new = b_v_new * safe_exp(b_g_last - b_g)[:, None]
+                b_g_last_exp = exp(b_g_last)
+            b_h1 = b_h1 * b_g_last_exp
+            if K > 64:
+                b_h2 = b_h2 * b_g_last_exp
+
+        b_v_decayed = b_v_new.to(k_dtype)
+        b_h1 += tl.dot(tl.load(k + o_k1[:, None] + o_t[None, :] * (Hg * K), mask=m_k1[:, None] & m_t[None, :], other=0), b_v_decayed)
+        if K > 64:
+            b_h2 += tl.dot(tl.load(k + o_k2[:, None] + o_t[None, :] * (Hg * K), mask=m_k2[:, None] & m_t[None, :], other=0), b_v_decayed)
+
+    if STORE_SSM_CACHE and (T_seq > 0):
+        dest_block_pos = (prefix + T_seq - 1) // SEQ_SIZE_PER_BLOCK
+        dest_block_id = tl.load(block_map + i_n64 * block_map_stride_b + dest_block_pos).to(tl.int64)
+        if dest_block_id > 0:
+            ssm_ptr = ssm_states + linear_offset_64(dest_block_id, ssm_state_stride_b) + linear_offset_64(i_h, K * V)
+            tl.store(ssm_ptr + o_v[:, None] * K + o_k1[None, :], tl.trans(b_h1).to(ssm_states.dtype.element_ty), mask=m_v[:, None] & m_k1[None, :])
+            if K > 64:
+                tl.store(ssm_ptr + o_v[:, None] * K + o_k2[None, :], tl.trans(b_h2).to(ssm_states.dtype.element_ty), mask=m_v[:, None] & m_k2[None, :])
+
+    if STORE_FINAL_STATE:
+        tl.store(ht + o_v[:, None] * K + o_k1[None, :], tl.trans(b_h1).to(ht.dtype.element_ty), mask=m_v[:, None] & m_k1[None, :])
+        if K > 64:
+            tl.store(ht + o_v[:, None] * K + o_k2[None, :], tl.trans(b_h2).to(ht.dtype.element_ty), mask=m_v[:, None] & m_k2[None, :])
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "STORE_SSM_FROM_H": lambda args: args["ssm_states"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.jit(do_not_specialize=["T", "block_map_stride_b", "ssm_state_stride_b"])
+def chunk_gated_delta_rule_fwd_kernel_o_vnew(
+    q, k, v_new, h_buf, g, o, cu_seqlens, chunk_indices, prefix_lengths, block_map, ssm_states, scale,
+    T, block_map_stride_b: tl.int64, ssm_state_stride_b: tl.int64,
+    H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr, SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    USE_G: tl.constexpr, STORE_SSM_FROM_H: tl.constexpr, IS_VARLEN: tl.constexpr, IS_LOG2: tl.constexpr = False,
+):
+    """Chunk-parallel output pass consuming pre-chunk h_buf and v_new, plus intermediate SSM block stores."""
+    i_v, i_t_g, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_t_g64 = tl.cast(i_t_g, tl.int64)
+    if IS_VARLEN:
+        i_n64 = tl.load(chunk_indices + i_t_g64 * 2).to(tl.int64)
+        i_t64 = tl.load(chunk_indices + i_t_g64 * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n64).to(tl.int64)
+        T_seq = tl.load(cu_seqlens + i_n64 + 1).to(tl.int64) - bos
+        i_h, boh_t = tl.cast(i_bh % H, tl.int64), i_t_g64
+    else:
+        i_n64, i_h, i_t64 = tl.cast(i_bh // H, tl.int64), tl.cast(i_bh % H, tl.int64), i_t_g64
+        T_seq = tl.cast(T, tl.int64)
+        bos, boh_t = i_n64 * T_seq, i_n64 * tl.cast(tl.num_programs(1), tl.int64) + i_t64
+
+    i_kh = i_h // (H // Hg)
+    q += linear_offset_64(bos, Hg * K) + linear_offset_64(i_kh, K)
+    k += linear_offset_64(bos, Hg * K) + linear_offset_64(i_kh, K)
+    v_new += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    o += linear_offset_64(bos, H * V) + linear_offset_64(i_h, V)
+    h_ptr = h_buf + linear_offset_64(boh_t * H + i_h, K * V)
+    if USE_G:
+        g += linear_offset_64(bos, H) + i_h
+
+    if STORE_SSM_FROM_H:
+        need_ssm_store, ssm_ptr = False, ssm_states
+        if (i_t64 > 0) and ((i_t64 * BT) % SEQ_SIZE_PER_BLOCK == 0):
+            prefix = tl.load(prefix_lengths + i_n64).to(tl.int64)
+            prev_pos_s = (prefix + i_t64 * BT - 1) // SEQ_SIZE_PER_BLOCK
+            last_dest_pos_s = (prefix + T_seq - 1) // SEQ_SIZE_PER_BLOCK
+            if prev_pos_s < last_dest_pos_s:
+                dest_block_id = tl.load(block_map + i_n64 * block_map_stride_b + prev_pos_s).to(tl.int64)
+                if dest_block_id > 0:
+                    need_ssm_store = True
+                    ssm_ptr = ssm_states + linear_offset_64(dest_block_id, ssm_state_stride_b) + linear_offset_64(i_h, K * V)
+
+    o_i = tl.arange(0, BT).to(tl.int64)
+    o_t = i_t64 * BT + o_i
+    m_t = o_t < T_seq
+    o_v = tl.arange(0, BV).to(tl.int64) + tl.cast(i_v, tl.int64) * BV
+    m_v = o_v < V
+    b_o = tl.zeros([BT, BV], dtype=tl.float32)
+    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    for k_off in range(0, K, BK):
+        o_k = tl.arange(0, BK).to(tl.int64) + k_off
+        m_k = o_k < K
+        b_q = tl.load(q + o_t[:, None] * (Hg * K) + o_k[None, :], mask=m_t[:, None] & m_k[None, :], other=0)
+        b_k = tl.load(k + o_k[:, None] + o_t[None, :] * (Hg * K), mask=m_k[:, None] & m_t[None, :], other=0)
+        b_h = tl.load(tl.make_block_ptr(h_ptr, (K, V), (1, K), (k_off, i_v * BV), (BK, BV), (0, 1)), boundary_check=(0, 1))
+        if STORE_SSM_FROM_H and need_ssm_store:
+            tl.store(tl.make_block_ptr(ssm_ptr, (K, V), (1, K), (k_off, i_v * BV), (BK, BV), (0, 1)), b_h.to(ssm_states.dtype.element_ty), boundary_check=(0, 1))
+        b_o += tl.dot(b_q, b_h.to(b_q.dtype))
+        b_A += tl.dot(b_q, b_k)
+
+    if USE_G:
+        b_g = tl.load(g + o_t * H, mask=m_t, other=0).to(tl.float32)
+        if IS_LOG2:
+            b_o, b_A = b_o * exp2(b_g)[:, None], b_A * exp2(b_g[:, None] - b_g[None, :])
+        else:
+            b_o, b_A = b_o * exp(b_g)[:, None], b_A * safe_exp(b_g[:, None] - b_g[None, :])
+    if IS_LOG2:
+        o_t32 = tl.cast(i_t64, tl.int32) * BT + tl.arange(0, BT)
+        m_t32 = o_t32 < tl.cast(T_seq, tl.int32)
+        b_A = tl.where((o_t32[:, None] >= o_t32[None, :]) & (m_t32[:, None] & m_t32), b_A, 0)
+    else:
+        o_r = tl.arange(0, BT)
+        b_A = tl.where(o_r[:, None] >= o_r[None, :], b_A, 0)
+
+    b_v = tl.load(v_new + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0)
+    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    tl.store(o + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
+
+
+_SM_COUNT_CACHE, _SM90_CACHE = {}, {}
+_ORIG_GET_MULTIPROCESSOR_COUNT, _ORIG_GET_DEVICE_CAPABILITY = get_multiprocessor_count, torch.cuda.get_device_capability
+
+
+def _get_cached_sm_count(dev_idx: int) -> int:
+    fn = get_multiprocessor_count
+    if fn is not _ORIG_GET_MULTIPROCESSOR_COUNT:
+        return fn(dev_idx)
+    return _SM_COUNT_CACHE.setdefault(dev_idx, fn(dev_idx)) if dev_idx not in _SM_COUNT_CACHE else _SM_COUNT_CACHE[dev_idx]
+
+
+def _is_sm90_device(dev_idx: int) -> bool:
+    if is_amd:
+        return False
+    cap_fn = torch.cuda.get_device_capability
+    if cap_fn is not _ORIG_GET_DEVICE_CAPABILITY:
+        return cap_fn(dev_idx) == (9, 0)
+    if dev_idx not in _SM90_CACHE:
+        try:
+            _SM90_CACHE[dev_idx] = cap_fn(dev_idx) == (9, 0)
+        except Exception:
+            _SM90_CACHE[dev_idx] = False
+    return _SM90_CACHE[dev_idx]
+
+
+def _select_cuda_h_o_plan(N: int, T: int, NT: int, H: int, V: int, K: int, BT: int, dev_idx: int, is_log2: bool) -> tuple[bool, int, bool]:
+    if is_amd or is_log2:
+        return False, 32, False
+    num_sms = _get_cached_sm_count(dev_idx)
+    grid_bv32, grid_bv16 = triton.cdiv(V, 32) * N * H, triton.cdiv(V, 16) * N * H
+    low_sm_wave = num_sms > 0 and grid_bv32 < 2 * num_sms
+    if low_sm_wave and grid_bv16 < 3 * num_sms and BT == 64 and 64 < K <= 128 and 64 < V <= 128 and NT > 0 and T >= 512 * max(N, 1):
+        bv = 32 if (_is_sm90_device(dev_idx) and num_sms <= 132 and grid_bv32 >= num_sms) else 16
+        return True, bv, True
+    return (False, 16, True) if low_sm_wave else (False, 32, False)
+
+
+def _select_split_intra_warps(dev_idx: int, BK_o: int, BV_o: int) -> tuple[int, int]:
+    return (4, 4) if _is_sm90_device(dev_idx) else (2, 8 if (BK_o >= 128 and BV_o >= 64) else 4)
+
+
+def _ptr_aligned(*tensors: torch.Tensor | None) -> bool:
+    acc = 0
+    for t in tensors:
+        if t is not None:
+            acc |= t.data_ptr()
+    return (acc & 15) == 0
+
+
+def chunk_gated_delta_rule_fwd_h_o_cache(
+    q: torch.Tensor, k: torch.Tensor, w: torch.Tensor, u: torch.Tensor, g: torch.Tensor | None = None,
+    scale: float | None = None, initial_state: torch.Tensor | None = None, output_final_state: bool = False,
+    chunk_size: int = 64, cu_seqlens: torch.LongTensor | None = None, prefix_lengths: torch.Tensor | None = None,
+    block_map: torch.Tensor | None = None, ssm_states: torch.Tensor | None = None, seq_size_per_block: int | None = None,
+    is_log2: bool = False, load_ssm_init: bool = False, chunk_indices: torch.Tensor | None = None, chunk_offsets: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused chunk_h + chunk_o + sparse ssm_states cache store without materializing h/v_new."""
+    B, T, Hg, K = q.shape
+    H, V, BT = u.shape[-2], u.shape[-1], chunk_size
+    assert BT == 64 and K <= 128 and H % Hg == 0, f"unsupported h_o_cache shape BT={BT} K={K} H={H} Hg={Hg}"
+    N, scale = (B if cu_seqlens is None else len(cu_seqlens) - 1), (K**-0.5 if scale is None else scale)
+    prefix_lengths, block_map, block_map_stride_b, ssm_state_stride_b, seq_block_const = _prepare_ssm_cache_args(
+        ssm_states=ssm_states, prefix_lengths=prefix_lengths, block_map=block_map, seq_size_per_block=seq_size_per_block, N=N, H=H, V=V, K=K,
+    )
+    o, final_state = torch.empty_like(u), (k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None)
+    if T == 0 or N == 0:
+        if final_state is not None:
+            final_state.copy_(initial_state.to(torch.float32)) if initial_state is not None else final_state.zero_()
+        return o, final_state
+
+    if initial_state is not None and not initial_state.is_contiguous():
+        initial_state = initial_state.contiguous()
+    is_varlen = cu_seqlens is not None
+    if is_varlen:
+        cu_seqlens = cu_seqlens if cu_seqlens.is_contiguous() else cu_seqlens.contiguous()
+        if chunk_indices is not None and not chunk_indices.is_contiguous(): chunk_indices = chunk_indices.contiguous()
+        if chunk_offsets is not None and not chunk_offsets.is_contiguous(): chunk_offsets = chunk_offsets.contiguous()
+
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    NT_plan = chunk_indices.shape[0] if (is_varlen and chunk_indices is not None) else triton.cdiv(T, BT)
+    use_split_intra, bv, k_first_regs = _select_cuda_h_o_plan(N=N, T=T, NT=NT_plan, H=H, V=V, K=K, BT=BT, dev_idx=dev_idx, is_log2=is_log2)
+    use_g, use_init, store_final, store_ssm = g is not None, initial_state is not None, final_state is not None, ssm_states is not None
+    load_ssm_init_eff = bool(load_ssm_init and not use_init and store_ssm)
+    g_dt, init_dt, fin_dt, ssm_dt = (t.dtype if t is not None else None for t in (g, initial_state, final_state, ssm_states))
+    pl_dt, bm_dt = (t.dtype if t is not None else None for t in (prefix_lengths, block_map))
+    if not is_amd:
+        stream, cu_dt = torch.cuda.current_stream(dev_idx).cuda_stream, (cu_seqlens.dtype if is_varlen else None)
+
+    if use_split_intra:
+        BK_o, BV_o = min(128, max(64, triton.next_power_of_2(K))), min(64, max(16, triton.next_power_of_2(V)))
+        h1_warps, o_warps = _select_split_intra_warps(dev_idx, BK_o, BV_o)
+        if is_varlen:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if chunk_indices is None else chunk_indices
+            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT) if chunk_offsets is None else chunk_offsets
+            NT = chunk_indices.shape[0]
+        else:
+            chunk_indices, chunk_offsets, NT = None, None, triton.cdiv(T, BT)
+        v_new, h_buf = torch.empty_like(u), k.new_empty(B * NT, H, V, K, dtype=torch.float32 if (ssm_states is not None and ssm_states.dtype == torch.float32) else q.dtype)
+        if not is_amd:
+            co_dt, ci_dt = (chunk_offsets.dtype if chunk_offsets is not None else None), (chunk_indices.dtype if chunk_indices is not None else None)
+            hv_aligned = _ptr_aligned(k, w, u, h_buf, v_new, g, initial_state, final_state, cu_seqlens, chunk_offsets, ssm_states, prefix_lengths, block_map)
+            fast_launch_triton_kernel(
+                chunk_gated_delta_rule_fwd_kernel_h_vnew_blockdim64,
+                ("fwd_h_vnew_64", dev_idx, k.dtype, w.dtype, u.dtype, g_dt, h_buf.dtype, v_new.dtype, init_dt, fin_dt, ssm_dt, cu_dt, co_dt, pl_dt, bm_dt, H, Hg, K, V, bv, seq_block_const, use_g, use_init, store_final, store_ssm, is_varlen, is_log2, load_ssm_init_eff, hv_aligned, h1_warps),
+                triton.cdiv(V, bv), N * H, 1, stream,
+                (k, w, u, g, h_buf, v_new, initial_state, final_state, cu_seqlens, chunk_offsets, prefix_lengths, block_map, ssm_states, T, block_map_stride_b, ssm_state_stride_b, H, Hg, K, V, BT, bv, seq_block_const, use_g, use_init, store_final, store_ssm, is_varlen, is_log2, load_ssm_init_eff),
+                num_warps=h1_warps, num_stages=3,
+            )
+            if NT > 0:
+                ov_aligned = _ptr_aligned(q, k, v_new, h_buf, o, g, cu_seqlens, chunk_indices, ssm_states, prefix_lengths, block_map)
+                fast_launch_triton_kernel(
+                    chunk_gated_delta_rule_fwd_kernel_o_vnew,
+                    ("fwd_o_vnew", dev_idx, q.dtype, k.dtype, v_new.dtype, h_buf.dtype, g_dt, o.dtype, cu_dt, ci_dt, pl_dt, bm_dt, ssm_dt, H, Hg, K, V, BK_o, BV_o, scale, seq_block_const, use_g, store_ssm, is_varlen, is_log2, ov_aligned, o_warps),
+                    triton.cdiv(V, BV_o), NT, B * H, stream,
+                    (q, k, v_new, h_buf, g, o, cu_seqlens, chunk_indices, prefix_lengths, block_map, ssm_states, scale, T, block_map_stride_b, ssm_state_stride_b, H, Hg, K, V, BT, BK_o, BV_o, seq_block_const, use_g, store_ssm, is_varlen, is_log2),
+                    num_warps=o_warps, num_stages=2,
+                )
+        else:
+            chunk_gated_delta_rule_fwd_kernel_h_vnew_blockdim64[(triton.cdiv(V, bv), N * H)](
+                k=k, w=w, u=u, g=g, h_buf=h_buf, v_new_out=v_new, h0=initial_state, ht=final_state, cu_seqlens=cu_seqlens, chunk_offsets=chunk_offsets,
+                prefix_lengths=prefix_lengths, block_map=block_map, ssm_states=ssm_states, T=T, block_map_stride_b=block_map_stride_b,
+                ssm_state_stride_b=ssm_state_stride_b, H=H, Hg=Hg, K=K, V=V, BT=BT, BV=bv, SEQ_SIZE_PER_BLOCK=seq_block_const, IS_LOG2=is_log2, LOAD_SSM_INIT=load_ssm_init_eff, num_warps=h1_warps, num_stages=3,
+            )
+            if NT > 0:
+                chunk_gated_delta_rule_fwd_kernel_o_vnew[(triton.cdiv(V, BV_o), NT, B * H)](
+                    q=q, k=k, v_new=v_new, h_buf=h_buf, g=g, o=o, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, prefix_lengths=prefix_lengths, block_map=block_map, ssm_states=ssm_states,
+                    scale=scale, T=T, block_map_stride_b=block_map_stride_b, ssm_state_stride_b=ssm_state_stride_b, H=H, Hg=Hg, K=K, V=V, BT=BT, BK=BK_o, BV=BV_o, SEQ_SIZE_PER_BLOCK=seq_block_const, IS_LOG2=is_log2, num_warps=o_warps, num_stages=2,
+                )
+        return o, final_state
+
+    if not is_amd:
+        ho_aligned = _ptr_aligned(q, k, w, u, o, g, initial_state, final_state, cu_seqlens, ssm_states, prefix_lengths, block_map)
+        fast_launch_triton_kernel(
+            chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+            ("fwd_h_o_64", dev_idx, q.dtype, k.dtype, w.dtype, u.dtype, g_dt, o.dtype, init_dt, fin_dt, ssm_dt, cu_dt, pl_dt, bm_dt, H, Hg, K, V, bv, scale, seq_block_const, use_g, use_init, store_final, store_ssm, is_varlen, is_log2, k_first_regs, load_ssm_init_eff, ho_aligned),
+            triton.cdiv(V, bv), N * H, 1, stream,
+            (q, k, w, u, g, o, initial_state, final_state, cu_seqlens, prefix_lengths, block_map, ssm_states, scale, T, block_map_stride_b, ssm_state_stride_b, H, Hg, K, V, BT, bv, seq_block_const, use_g, use_init, store_final, store_ssm, is_varlen, is_log2, k_first_regs, load_ssm_init_eff),
+            num_warps=2, num_stages=2,
+        )
+    else:
+        chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64[(triton.cdiv(V, bv), N * H)](
+            q=q, k=k, w=w, u=u, g=g, o=o, h0=initial_state, ht=final_state, cu_seqlens=cu_seqlens, prefix_lengths=prefix_lengths,
+            block_map=block_map, ssm_states=ssm_states, scale=scale, T=T, block_map_stride_b=block_map_stride_b, ssm_state_stride_b=ssm_state_stride_b,
+            H=H, Hg=Hg, K=K, V=V, BT=BT, BV=bv, SEQ_SIZE_PER_BLOCK=seq_block_const, IS_LOG2=is_log2, K_FIRST_REGS=k_first_regs, LOAD_SSM_INIT=load_ssm_init_eff, num_warps=2, num_stages=2,
+        )
+    return o, final_state

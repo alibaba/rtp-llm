@@ -8,12 +8,13 @@ import triton.language as tl
 from torch import dtype as _dtype
 from torch.profiler import ProfilerActivity, profile, record_function
 
-from rtp_llm.models_py.utils.arch import is_hip
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
     sgl_per_token_group_quant_fp8,
 )
+from rtp_llm.models_py.utils.arch import is_hip
 from rtp_llm.ops.compute_ops import (
+    fused_silu_mul_per_token_group_quant_fp8_ue8m0,
     per_token_group_quant_fp8,
     per_token_group_quant_fp8_v2,
     per_token_group_quant_int8,
@@ -454,11 +455,15 @@ class DenseSiluGroupQuantTest(TestCase):
             sgl_per_token_group_quant_fp8,
         )
         from rtp_llm.models_py.modules.base.cuda.activation import FusedSiluAndMul
-        from rtp_llm.ops.compute_ops import per_token_group_quant_fp8_v2
+        from rtp_llm.ops.compute_ops import (
+            fused_silu_mul_per_token_group_quant_fp8_ue8m0,
+            per_token_group_quant_fp8_v2,
+        )
 
         self.make_scales = create_per_token_group_quant_fp8_output_scale
         self.quantize = sgl_per_token_group_quant_fp8
         self.quantize_v2 = per_token_group_quant_fp8_v2
+        self.fused_op = fused_silu_mul_per_token_group_quant_fp8_ue8m0
         self.silu_and_mul = FusedSiluAndMul()
 
     def _outputs(self, x):
@@ -467,19 +472,20 @@ class DenseSiluGroupQuantTest(TestCase):
         scales = self.make_scales(shape, x.device, 128, True, True, True)
         return q, scales
 
-    def _separate(self, x, activated, q, scales):
+    def _separate(self, x, activated, q, scales, eps=1e-4):
         activated.copy_(self.silu_and_mul(x))
-        per_token_group_quant_fp8(activated, q, scales, 128, 1e-4, -448.0, 448.0, True)
+        per_token_group_quant_fp8(activated, q, scales, 128, eps, -448.0, 448.0, True)
 
-    def _fused(self, x, q, scales):
-        self.quantize_v2(x, q, scales, 128, 1e-4, -448.0, 448.0, True, True, None, True)
+    def _fused(self, x, q, scales, eps=1e-4):
+        self.quantize_v2(x, q, scales, 128, eps, -448.0, 448.0, True, True, None, True)
 
-    def _assert_equal(self, x):
+    def _assert_equal(self, x, eps=1e-4):
         expected_q, expected_scales = self._outputs(x)
         actual_q, actual_scales = self._outputs(x)
+        expected_scales.zero_()
         activated = torch.empty_like(expected_q, dtype=torch.bfloat16)
-        self._separate(x, activated, expected_q, expected_scales)
-        self._fused(x, actual_q, actual_scales)
+        self._separate(x, activated, expected_q, expected_scales, eps=eps)
+        self._fused(x, actual_q, actual_scales, eps=eps)
         self.assertTrue(
             torch.equal(actual_scales, expected_scales), "UE8M0 scale mismatch"
         )
@@ -490,14 +496,14 @@ class DenseSiluGroupQuantTest(TestCase):
         return expected_q, expected_scales
 
     def test_rejects_incomplete_hidden_groups(self):
-        # These widths pass floor(hidden / 128) % 4 == 0 but contain a
-        # partial group. M=128 also passes the total-numel divisibility check.
-        # Call the raw binding to verify validation below the Python wrapper.
-        for hidden in (513, 3073):
+        # These widths contain a partial 128-element group. M=128 also passes
+        # the total-numel divisibility check. Call the raw binding to verify
+        # validation below the Python wrapper.
+        for hidden in (513, 3073, 4353):
             with self.subTest(hidden=hidden):
                 x = torch.empty((128, 2 * hidden), device="cuda", dtype=torch.bfloat16)
                 q, scales = self._outputs(x)
-                with self.assertRaisesRegex(RuntimeError, "hidden divisible by 512"):
+                with self.assertRaisesRegex(RuntimeError, "hidden divisible by 128"):
                     self._fused(x, q, scales)
 
     def test_target_and_prime_shapes(self):
@@ -614,6 +620,61 @@ class DenseSiluGroupQuantTest(TestCase):
                     torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
                 )
                 self.assertTrue(torch.equal(scales, expected_scales))
+
+    def test_fused_silu_mul_ue8m0_parity_and_graph(self):
+        from rtp_llm.models_py.triton_kernels.common.activation import (
+            silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd,
+        )
+
+        # Empty input
+        x_empty = torch.empty((0, 2 * 4352), device="cuda", dtype=torch.bfloat16)
+        exp_q, exp_s = self._outputs(x_empty)
+        op_q, op_s = self.fused_op(x_empty, 1e-4)
+        self.assertEqual((op_q.shape, op_q.dtype), (exp_q.shape, exp_q.dtype))
+        self.assertEqual((op_s.shape, op_s.stride(), op_s.dtype), (exp_s.shape, exp_s.stride(), exp_s.dtype))
+
+        # Parity across Qwen3.5 shapes (TP=1/4, non-512-multiple, gate_second={True, False}, Triton)
+        for hidden, tokens, eps in ((384, 5, 1e-4), (4352, 16, 1e-4), (17408, 1, 1e-4), (17408, 512, 1e-10)):
+            with self.subTest(hidden=hidden, tokens=tokens, eps=eps):
+                g = torch.Generator(device="cuda").manual_seed(hidden + tokens)
+                x = torch.randn((tokens, 2 * hidden), generator=g, dtype=torch.bfloat16, device="cuda")
+                ref_q, ref_s = self._assert_equal(x, eps=eps)
+                op_q, op_s = self.fused_op(x, eps)
+                self.assertTrue(torch.equal(op_q.view(torch.uint8), ref_q.view(torch.uint8)))
+                self.assertTrue(torch.equal(op_s, ref_s))
+                tri_q, tri_s = silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(
+                    x, quant_group_size=128, scale_ue8m0=True
+                )
+                if eps == 1e-4:
+                    self.assertTrue(torch.equal(tri_q.view(torch.uint8), ref_q.view(torch.uint8)))
+                    self.assertTrue(torch.equal(tri_s, ref_s))
+
+        # gate_second=True vs gate_second=False equivalence
+        k = 1024
+        up_gate = torch.randn((128, 2 * k), device="cuda", dtype=torch.bfloat16)
+        gate_up = torch.cat([up_gate[:, k:], up_gate[:, :k]], dim=-1).contiguous()
+        q_up, s_up = self.fused_op(up_gate, 1e-10, True)
+        q_ref, s_ref = self.fused_op(gate_up, 1e-10, False)
+        self.assertTrue(torch.equal(q_up.view(torch.uint8), q_ref.view(torch.uint8)))
+        self.assertTrue(torch.equal(s_up, s_ref))
+
+        # CUDA graph replay
+        x_g = torch.randn((15, 2 * 4352), device="cuda", dtype=torch.bfloat16)
+        self.fused_op(x_g, 1e-4)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gq, gs = self.fused_op(x_g, 1e-4)
+        try:
+            rep = torch.randn_like(x_g)
+            eq, es = self._outputs(rep)
+            self._separate(rep, torch.empty_like(eq, dtype=torch.bfloat16), eq, es, eps=1e-4)
+            x_g.copy_(rep)
+            graph.replay()
+            self.assertTrue(torch.equal(gq.view(torch.uint8), eq.view(torch.uint8)))
+            self.assertTrue(torch.equal(gs, es))
+        finally:
+            graph.reset()
 
 
 if __name__ == "__main__":
