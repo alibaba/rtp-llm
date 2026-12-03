@@ -51,7 +51,8 @@ public:
         events_.clearLoadInitiated();
     }
 
-    StreamState moveToNext();
+    StreamState moveToNext(bool prepare_prefill = false);
+    void claimPrefill();
 
     // Read with the owning stream mutex held, like the other transition state.
     bool waitingForMedia() const {
@@ -89,12 +90,12 @@ public:
     ErrorInfo                error_info;
 
 private:
-    void handleWaiting();
-    void handleLoading();
+    void handleWaiting(bool prepare_prefill);
+    void handleLoading(bool prepare_prefill);
     void handleRunning();
     bool pollPrefillMedia();
     bool waiting_for_media_ = false;
-    void transitionToRunning();
+    void finishPreparation(bool prepare_prefill);
     void releaseResource();
 
     StreamEvents events_;

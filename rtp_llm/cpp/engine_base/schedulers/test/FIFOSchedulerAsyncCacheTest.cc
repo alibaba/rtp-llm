@@ -13,6 +13,9 @@
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
 #include "gtest/gtest.h"
+#include "kmonitor/client/common/MinMaxCalculator.h"
+#include "kmonitor/client/core/MetricsCollector.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
 
 #define private public
 #define protected public
@@ -251,21 +254,146 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineIneligibleSingletonDoesNotReserveLoa
                                      /*max_batch_tokens_size=*/4,
                                      /*max_seq_len=*/8);
     auto oversized = createStream(std::vector<int>(8, 23), false, false, 0);
-    auto small     = createStream({41});
+    auto small     = createStream({41}, false, false, 1, {}, RoleType::PREFILL);
     ASSERT_TRUE(scheduler->enqueue(oversized).ok());
     ASSERT_TRUE(scheduler->enqueue(small).ok());
     RunningPrefillWorkers workers(*scheduler);
 
     ASSERT_TRUE(workers.waitForCandidate());
+    EXPECT_EQ(small->getStatus(), StreamState::READY);
+    EXPECT_EQ(small->moveToNext(), StreamState::READY);
+    EXPECT_TRUE(small->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(small->hasEvent(StreamEvents::PdKvTransferAllowed));
+    EXPECT_FALSE(small->hasEvent(StreamEvents::CanRun));
+    const auto ready_time_us = small->getTimeInfo().running_started_time_us;
+    EXPECT_GT(ready_time_us, 0);
     const auto before_claim_us = autil::TimeUtility::currentTimeInMicroSeconds();
     auto       batch           = scheduler->claimQueuedPrefill();
     ASSERT_TRUE(batch);
     EXPECT_GE(batch->claim_time_us, before_claim_us);
     EXPECT_LE(batch->claim_time_us, autil::TimeUtility::currentTimeInMicroSeconds());
     EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{small}));
-    EXPECT_FALSE(oversized->hasEvent(StreamEvents::CanRun));
+    EXPECT_EQ(small->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(small->getTimeInfo().running_started_time_us, ready_time_us);
+    EXPECT_EQ(small->getTimeInfo().prefill_dispatch_time_us, batch->claim_time_us);
+    EXPECT_FALSE(oversized->hasEvent(StreamEvents::PrefillPreparationStarted));
     small->reportEvent(StreamEvents::GenerateDone);
     scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineGroupedReadyKeepsSurvivingMembers) {
+    auto scheduler = createScheduler(2, 0, 0, true);
+    auto cancelled = createStream({1, 2}, false, false, 1, {}, RoleType::PREFILL);
+    auto survivor = createStream({3, 4}, false, false, 1, {}, RoleType::PREFILL);
+    ASSERT_EQ(scheduler->enqueueGroup({cancelled, survivor}).first, (std::vector<bool>{true, true}));
+    // One scheduler tick without a worker race makes cancellation enter through claim.
+    FIFOScheduler::QueuedPrefillBatch discarded;
+    ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
+    ASSERT_EQ(cancelled->getStatus(), StreamState::READY);
+    ASSERT_EQ(survivor->getStatus(), StreamState::READY);
+    EXPECT_TRUE(cancelled->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(survivor->hasPendingAsyncBookkeeping());
+    cancelled->reportError(ErrorCode::CANCELLED, "cancel grouped row before claim");
+    auto batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_TRUE(batch->grouped);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{survivor}));
+    EXPECT_EQ(cancelled->getStatus(), StreamState::FINISHED);
+    EXPECT_FALSE(cancelled->hasPendingAsyncBookkeeping());
+    EXPECT_EQ(survivor->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(scheduler->pipeline_streams_, 1);
+    survivor->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+    EXPECT_EQ(scheduler->pipeline_streams_, 0);
+    EXPECT_EQ(scheduler->pipeline_inited_streams_, 0);
+    EXPECT_FALSE(survivor->hasPendingAsyncBookkeeping());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) {
+    ASSERT_FALSE(telemetry::TelemetryRuntime::isActive());
+    auto scheduler = createScheduler(1, 0, 0, true);
+    auto monitor = std::make_shared<kmonitor::KMonitor>("prefill_queue_test");
+    monitor->SetServiceName("");
+    auto reporter = std::make_shared<kmonitor::MetricsReporter>(monitor, "", kmonitor::MetricsTags{});
+    scheduler->metrics_reporter_ = reporter;
+
+    auto a = createStream({1});
+    auto b = createStream({2});
+    auto r = createStream({3});
+    const auto now_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    for (const auto& stream : {a, b, r}) {
+        stream->setMetricsReporter(reporter);
+        stream->recordSchedulerEnqueueTime(stream == b ? now_us - 10'000'000 : now_us - 1000);
+        ASSERT_EQ(stream->preparePrefill(), StreamState::READY);
+        scheduler->cache_ready_streams_.push_back(stream);
+    }
+    FIFOScheduler::QueuedPrefillBatch discarded;
+    ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    ASSERT_EQ(executing->streams, (std::list<GenerateStreamPtr>{a}));
+    ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
+
+    RtpLLMSchedulerMetricsCollector queued;
+    scheduler->collectPrefillPipelineMetrics(queued);
+    EXPECT_EQ(queued.running_stream_size, 1);
+    EXPECT_EQ(queued.wait_stream_size, 2);
+    EXPECT_EQ(queued.prefill_queued_stream_size, 1);
+    EXPECT_EQ(queued.prefill_ready_stream_size, 1);
+    EXPECT_GE(queued.waiting_oldest_age_us, 10'000'000);
+    reporter->report<RtpLLMSchedulerMetrics, RtpLLMSchedulerMetricsCollector>(nullptr, &queued);
+
+    a->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*executing));
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->streams, (std::list<GenerateStreamPtr>{b}));
+
+    RtpLLMSchedulerMetricsCollector claimed;
+    scheduler->collectPrefillPipelineMetrics(claimed);
+    EXPECT_EQ(claimed.running_stream_size, 1);
+    EXPECT_EQ(claimed.wait_stream_size, 1);
+    EXPECT_EQ(claimed.prefill_queued_stream_size, 0);
+
+    ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
+    r->reportError(ErrorCode::CANCELLED, "test claim cancellation");
+    auto filtered = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(filtered);
+    EXPECT_TRUE(filtered->streams.empty());
+    EXPECT_EQ(r->getStatus(), StreamState::FINISHED);
+    EXPECT_FALSE(r->hasPendingAsyncBookkeeping());
+    scheduler->completeQueuedPrefill(std::move(*filtered));
+
+    kmonitor::MinMaxCalculator ready_to_candidate;
+    kmonitor::MinMaxCalculator candidate_to_claim;
+    for (const auto& stream : {a, b}) {
+        const auto time = stream->getTimeInfo();
+        ASSERT_GT(time.prefill_ready_publish_us, 0);
+        ASSERT_GE(time.prefill_candidate_join_us, time.prefill_ready_publish_us);
+        ASSERT_GE(time.prefill_dispatch_time_us, time.prefill_candidate_join_us);
+        ready_to_candidate.Add(time.prefill_candidate_join_us - time.prefill_ready_publish_us);
+        candidate_to_claim.Add(time.prefill_dispatch_time_us - time.prefill_candidate_join_us);
+    }
+
+    b->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*next));
+    kmonitor::MetricsCollector snapshot;
+    monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
+    std::unordered_map<std::string, std::string> samples;
+    for (const auto* record : snapshot.GetRecords().getRecords()) {
+        for (const auto* value : record->Values()) {
+            samples.emplace(value->Name(), value->Value());
+            if (value->Name() == "rtp_llm_prefill_claim_filtered_total") {
+                EXPECT_EQ(record->Tags()->FindTag("stage"), "claim");
+                EXPECT_EQ(record->Tags()->FindTag("reason"), "cancelled");
+            }
+        }
+    }
+    EXPECT_EQ(samples["rtp_llm_prefill_ready_to_candidate_us"], ready_to_candidate.ToString());
+    EXPECT_EQ(samples["rtp_llm_prefill_candidate_to_claim_us"], candidate_to_claim.ToString());
+    ASSERT_TRUE(samples.count("rtp_llm_prefill_claim_filtered_total"));
+    EXPECT_DOUBLE_EQ(std::stod(samples.at("rtp_llm_prefill_claim_filtered_total")), 1.0);
+    EXPECT_TRUE(samples.count("rtp_llm_prefill_queued_stream_size"));
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, PipelineExhaustedInitialAllocationDoesNotHoldOnlyCredit) {
@@ -362,7 +490,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineContinuationPreservesPageForNextLoca
     ASSERT_TRUE(batch);
     EXPECT_TRUE(batch->serial);
     EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{local}));
-    EXPECT_FALSE(later->hasEvent(StreamEvents::CanRun));
+    EXPECT_FALSE(later->hasEvent(StreamEvents::PrefillPreparationStarted));
 
     local->setIsContextStream(false);
     local->setSeqLength(3);
@@ -373,7 +501,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineContinuationPreservesPageForNextLoca
     EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{local}));
     EXPECT_FALSE(local->hasError());
     EXPECT_GE(local->curBlocksNum(), 2);
-    EXPECT_FALSE(later->hasEvent(StreamEvents::CanRun));
+    EXPECT_FALSE(later->hasEvent(StreamEvents::PrefillPreparationStarted));
     local->reportEvent(StreamEvents::GenerateDone);
     scheduler->completeQueuedPrefill(std::move(*batch));
     ASSERT_TRUE(workers.waitForCandidate());
@@ -490,11 +618,15 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineRetiresCancelledWaitersWhileLoadBudg
 TEST_F(FIFOSchedulerAsyncCacheTest, PipelineCacheStallRequiresAnExecutorWaitingForWork) {
     auto scheduler = createScheduler(/*max_generate_batch_size=*/2, 0, 0, /*prefill_async_scheduling=*/true);
     auto loading   = createStream();
+    auto waiting   = createStream({2, 3});
     {
         scheduler->prefill_load_reserved_ = 2;
+        loading->generate_status_->status.store(StreamState::LOADING_CACHE);
+        scheduler->prefill_load_token_charges_.emplace(loading.get(), 3);
+        scheduler->prefill_load_token_charges_.emplace(waiting.get(), 2);
         scheduler->prefill_loading_cache_streams_.insert(loading);
         RtpLLMSchedulerMetricsCollector collector;
-        scheduler->fillExtraMetrics(collector);
+        scheduler->collectPrefillPipelineMetrics(collector);
         EXPECT_EQ(collector.loading_cache_stream_size, 1);
         EXPECT_EQ(collector.wait_stream_size, 1);
 
@@ -2764,9 +2896,8 @@ TEST_F(FIFOSchedulerAsyncCacheTest, CancelledUnclaimedReadyRequestWakesBlockedLo
     auto scheduler = createScheduler(2, 0, 0, true);
     scheduler->subscribePrefillCapacityChanges();
     auto ready = createStream({11, 12, 13, 14, 15});
-    ready->reportEvent(StreamEvents::CanRun);
-    ASSERT_EQ(ready->moveToNext(), StreamState::RUNNING);
-    ASSERT_TRUE(ready->tryHoldPrefillResources());
+    ASSERT_EQ(ready->preparePrefill(), StreamState::READY);
+    ASSERT_TRUE(ready->hasPendingAsyncBookkeeping());
     scheduler->cache_ready_streams_.push_back(ready);
 
     auto pool     = cache_manager_->coordinator_manager_->groupBlockPools().front();

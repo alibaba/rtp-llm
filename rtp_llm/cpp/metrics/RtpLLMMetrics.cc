@@ -238,6 +238,8 @@ bool RtpLLMStreamMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(canrun_to_running_us_metric, "rtp_llm_stream_canrun_to_running_us");
     REGISTER_GAUGE_MUTABLE_METRIC(loading_cache_latency_us_metric, "rtp_llm_stream_loading_cache_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(load_done_to_running_us_metric, "rtp_llm_stream_load_done_to_running_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_ready_to_candidate_us_metric, "rtp_llm_prefill_ready_to_candidate_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_candidate_to_claim_us_metric, "rtp_llm_prefill_candidate_to_claim_us");
     REGISTER_GAUGE_MUTABLE_METRIC(pause_latency_us_metric, "rtp_llm_pause_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(iterate_count_metric, "rtp_llm_iterate_count");
     REGISTER_GAUGE_MUTABLE_METRIC(reuse_length_metric, "rtp_llm_reuse_length");
@@ -270,6 +272,10 @@ void RtpLLMStreamMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMStream
     REPORT_GAUGE(canrun_to_running_us);
     REPORT_GAUGE(loading_cache_latency_us);
     REPORT_GAUGE(load_done_to_running_us);
+    if (collector->prefill_ready_to_candidate_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(prefill_ready_to_candidate_us_metric, collector->prefill_ready_to_candidate_us);
+        RTP_REPORT_MUTABLE_METRIC(prefill_candidate_to_claim_us_metric, collector->prefill_candidate_to_claim_us);
+    }
     REPORT_GAUGE(pause_latency_us);
     REPORT_GAUGE(iterate_count);
     REPORT_GAUGE(reuse_length);
@@ -336,6 +342,12 @@ bool RtpLLMSchedulerMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(admitted_context_batch_size_metric, "rtp_llm_scheduler_admitted_context_batch_size");
     REGISTER_GAUGE_MUTABLE_METRIC(admitted_context_token_size_metric, "rtp_llm_scheduler_admitted_context_token_size");
     REGISTER_GAUGE_MUTABLE_METRIC(waiting_oldest_age_us_metric, "rtp_llm_scheduler_waiting_oldest_age_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_ready_stream_size_metric, "rtp_llm_prefill_ready_stream_size");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_queued_stream_size_metric, "rtp_llm_prefill_queued_stream_size");
+    REGISTER_MUTABLE_METRIC_BASE(prefill_claim_filtered_total_metric,
+                                 "rtp_llm_prefill_claim_filtered_total",
+                                 kmonitor::COUNTER,
+                                 kmonitor::NORMAL);
     REGISTER_MUTABLE_METRIC_BASE(
         group_fallback_acc_metric, "rtp_llm_scheduler_group_fallback_acc", kmonitor::COUNTER, kmonitor::NORMAL);
     REGISTER_GAUGE_MUTABLE_METRIC(cache_exposed_wait_us_metric, "rtp_llm_scheduler_cache_exposed_wait_us");
@@ -352,13 +364,22 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMSch
         RTP_REPORT_MUTABLE_METRIC(admitted_context_token_size_metric, collector->admitted_context_token_size);
     }
     if (collector->report_queues) {
-        RTP_REPORT_MUTABLE_METRIC(wait_stream_size_metric, collector->wait_stream_size);
-        RTP_REPORT_MUTABLE_METRIC(running_stream_size_metric, collector->running_stream_size);
+        const auto* queue_tags = tags;
+        kmonitor::MetricsTags pipeline_tags;
+        if (collector->prefill_pipeline) {
+            pipeline_tags = tags ? *tags : kmonitor::MetricsTags{};
+            pipeline_tags.AddTag("scheduler_mode", "prefill_pipeline");
+            queue_tags = &pipeline_tags;
+            reportKmonMetric(prefill_ready_stream_size_metric, queue_tags, collector->prefill_ready_stream_size);
+            reportKmonMetric(prefill_queued_stream_size_metric, queue_tags, collector->prefill_queued_stream_size);
+        }
+        reportKmonMetric(wait_stream_size_metric, queue_tags, collector->wait_stream_size);
+        reportKmonMetric(running_stream_size_metric, queue_tags, collector->running_stream_size);
         RTP_REPORT_MUTABLE_METRIC(remote_running_stream_size_metric, collector->remote_running_stream_size);
-        RTP_REPORT_MUTABLE_METRIC(loading_cache_stream_size_metric, collector->loading_cache_stream_size);
+        reportKmonMetric(loading_cache_stream_size_metric, queue_tags, collector->loading_cache_stream_size);
         REPORT_MUTABLE_METRIC(pending_decode_stream_size_metric, collector->pending_decode_stream_size);
         REPORT_MUTABLE_METRIC(decode_since_prefill_metric, collector->decode_since_prefill);
-        RTP_REPORT_MUTABLE_METRIC(waiting_oldest_age_us_metric, collector->waiting_oldest_age_us);
+        reportKmonMetric(waiting_oldest_age_us_metric, queue_tags, collector->waiting_oldest_age_us);
         if (collector->group_fallback_count > 0) {
             RTP_REPORT_MUTABLE_METRIC(group_fallback_acc_metric, collector->group_fallback_count);
         }
@@ -369,6 +390,10 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags*               t
                                     RtpLLMSchedulerCacheStallMetricsCollector* collector) {
     REPORT_MUTABLE_METRIC(cache_exposed_wait_us_metric, collector->cache_exposed_wait_us);
     REPORT_MUTABLE_METRIC(cache_exposed_wait_event_acc_metric, 1);
+}
+
+void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMPrefillClaimFilteredMetricsCollector*) {
+    RTP_REPORT_MUTABLE_QPS(prefill_claim_filtered_total_metric);
 }
 
 bool RtpLLMEngineMetrics::init(kmonitor::MetricsGroupManager* manager) {

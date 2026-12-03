@@ -223,6 +223,8 @@ TEST_F(PhaseSpanSynthesizerTest, PrefillAsyncPreparationSplitsPreviousBatchWait)
     timing.can_run_time_us                  = 1001000;
     timing.kv_ready_time_us                 = 1005000;
     timing.prefill_early_prepare_done_us    = 1007000;
+    timing.prefill_ready_publish_us         = 1005500;
+    timing.prefill_candidate_join_us        = 1007000;
     timing.prefill_previous_release_us      = 1010000;
     timing.prefill_dispatch_time_us         = 1011000;
     timing.prefill_forward_time_us          = 1012000;
@@ -245,6 +247,15 @@ TEST_F(PhaseSpanSynthesizerTest, PrefillAsyncPreparationSplitsPreviousBatchWait)
     ASSERT_NE(previous, nullptr);
     EXPECT_EQ(previous->GetStartTime().time_since_epoch().count(), int64_t(1007000) * 1000);
     EXPECT_EQ(previous->GetDuration().count(), int64_t(3000) * 1000);
+    const auto* ready = findSpan(spans, "prefill_ready_to_candidate");
+    const auto* claim = findSpan(spans, "prefill_candidate_to_claim");
+    const auto* prefill = findSpan(spans, "prefill");
+    ASSERT_NE(ready, nullptr);
+    ASSERT_NE(claim, nullptr);
+    ASSERT_NE(prefill, nullptr);
+    EXPECT_EQ(ready->GetDuration().count(), int64_t(1500) * 1000);
+    EXPECT_EQ(claim->GetDuration().count(), int64_t(4000) * 1000);
+    EXPECT_EQ(prefill->GetStartTime().time_since_epoch().count(), int64_t(1011000) * 1000);
 }
 
 TEST_F(PhaseSpanSynthesizerTest, PrefillAsyncPreparationPastReleaseMovesTailToFinalPrepare) {

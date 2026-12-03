@@ -348,6 +348,8 @@ void DeferredPrefillContext::finishLogicalTrace(const GenerateStream::TimeInfo* 
             phase_timing.can_run_time_us             = time_info.can_run_time_us;
             phase_timing.kv_ready_time_us            = time_info.kv_ready_time_us;
             phase_timing.prefill_early_prepare_done_us = time_info.prefill_early_prepare_done_us;
+            phase_timing.prefill_ready_publish_us = time_info.prefill_ready_publish_us;
+            phase_timing.prefill_candidate_join_us = time_info.prefill_candidate_join_us;
             phase_timing.prefill_previous_release_us   = time_info.prefill_previous_release_us;
             phase_timing.prefill_dispatch_time_us    = time_info.prefill_dispatch_time_us;
             phase_timing.prefill_forward_time_us     = time_info.prefill_forward_time_us;

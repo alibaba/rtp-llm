@@ -148,15 +148,16 @@ private:
     bool dispatchPrefillLoads();
     void appendReadyPrefill(QueuedPrefillBatch& batch);
     void pruneInvalidQueuedPrefill(QueuedPrefillBatch& discarded);
+    void reportFilteredPrefillClaims(const StreamGroup& streams, const char* stage);
     void refreshQueuedPrefill();
     void cancelGroups(StreamGroupQueue& group_queue);
-    void   evaluateWaitingGroupQueue(bool retry_capacity = true);
-    void   evaluateLoadingCacheGroupQueue(bool retry_capacity = true);
-    bool loadingGroupReady() const;
-    void   advanceLoadingGroup(StreamGroup& group, bool retry_capacity = true);
+    void   evaluateWaitingGroupQueue(bool retry_capacity = true, bool pipeline = false);
+    void   evaluateLoadingCacheGroupQueue(bool retry_capacity = true, bool pipeline = false);
+    bool loadingGroupReady(bool pipeline = false) const;
+    void   advanceLoadingGroup(StreamGroup& group, bool retry_capacity, bool pipeline);
     void moveGroupToNewStreams(StreamGroup& group);
     void moveGroupToAllocatingGroup(StreamGroup& group);
-    void dispatchPreparedGroup(StreamGroup& group);
+    void dispatchPreparedGroup(StreamGroup& group, bool pipeline);
 
     std::optional<RtpLLMSchedulerCacheStallMetricsCollector> updateCacheExposedWait(bool pipeline = false);
     void    collectPrefillPipelineMetrics(RtpLLMSchedulerMetricsCollector& collector);
@@ -191,6 +192,7 @@ private:
     std::deque<QueuedPrefillBatch>                    prefill_queue_;
     bool                                              prefill_serial_batch_     = false;
     bool                                              prefill_executor_waiting_ = false;
+    size_t                                            prefill_claimed_streams_  = 0;  // prefill_queue_mutex_
     size_t                                            pipeline_inited_streams_  = 0;
     size_t                                            pipeline_streams_         = 0;
     std::mutex                                        prefill_load_mutex_;
@@ -206,7 +208,6 @@ private:
     bool                                              prefill_serial_load_pending_ = false;
     // Load Worker publishes under lock_ alongside the reservation count.
     std::unordered_set<GenerateStreamPtr> prefill_loading_cache_streams_;
-    int64_t                               prefill_oldest_load_wait_enqueue_us_ = 0;
 
     StreamGroupQueue waiting_group_queue_;
     StreamGroupQueue loading_cache_group_queue_;

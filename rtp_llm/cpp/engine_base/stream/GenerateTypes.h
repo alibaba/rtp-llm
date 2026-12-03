@@ -313,7 +313,8 @@ enum class StreamState {
     WAITING,
     LOADING_CACHE,  // GPU blocks allocated, waiting for connector H2D copy
     RUNNING,
-    FINISHED
+    FINISHED,
+    READY  // Async Prefill owns its resources and awaits execution.
 };
 
 inline std::string StreamStateToString(StreamState state) {
@@ -322,6 +323,8 @@ inline std::string StreamStateToString(StreamState state) {
             return "WAITING";
         case StreamState::LOADING_CACHE:
             return "LOADING_CACHE";
+        case StreamState::READY:
+            return "READY";
         case StreamState::RUNNING:
             return "RUNNING";
         case StreamState::FINISHED:
@@ -344,6 +347,7 @@ public:
         Error               = 1 << 3,  // 出错，任何状态 -> FINISHED
         NeedRemoteGenerate  = 1 << 4,  // 需要远程生成
         CachePrepared       = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        PrefillPreparationStarted = 1 << 7,  // A pipeline owner has begun preparing this request.
         PdKvTransferAllowed = 1 << 6,  // Prefill RPC may start the P/D transfer handshake.
     };
 

@@ -37,6 +37,8 @@ struct PhaseTiming {
     int64_t     can_run_time_us             = 0;
     int64_t     kv_ready_time_us            = 0;
     int64_t     prefill_early_prepare_done_us = 0;
+    int64_t     prefill_ready_publish_us      = 0;
+    int64_t     prefill_candidate_join_us     = 0;
     int64_t     prefill_previous_release_us   = 0;
     int64_t     prefill_dispatch_time_us    = 0;
     int64_t     prefill_forward_time_us     = 0;
@@ -258,6 +260,17 @@ inline void synthesizePhaseSpans(const opentelemetry::nostd::shared_ptr<opentele
         try {
             parent_span->SetAttribute(kAttrRtpLlmPrefillCacheExposedWaitUs, timing.cache_exposed_wait_us);
         } catch (...) {}
+    }
+    if (role == PhaseRole::Prefill) {
+        const auto ready = timing.prefill_ready_publish_us;
+        const auto join = timing.prefill_candidate_join_us;
+        const auto claim = timing.prefill_dispatch_time_us;
+        if (ready >= begin && ready <= join && join <= claim && claim <= end) {
+            detail::synthesizeChildSpan(
+                parent_span, "prefill_ready_to_candidate", ready, join - ready, timing.request_id, nullptr);
+            detail::synthesizeChildSpan(
+                parent_span, "prefill_candidate_to_claim", join, claim - join, timing.request_id, nullptr);
+        }
     }
     // Enqueue-to-CanRun is independently valid even if later engine milestones
     // are missing. Keep the observable queue time instead of dropping all phases.

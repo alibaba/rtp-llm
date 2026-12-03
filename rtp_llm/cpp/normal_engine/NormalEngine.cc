@@ -1019,7 +1019,7 @@ absl::Status NormalEngine::step() try {
                 }
                 if (prefill_batch) {
                     for (const auto& stream : prefill_batch->streams) {
-                        if (!stream->checkTimeoutAndHasError()) {
+                        if (prefill_batch->leased || !stream->checkTimeoutAndHasError()) {
                             streams.push_back(stream);
                         }
                     }

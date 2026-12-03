@@ -224,6 +224,8 @@ public:
     int64_t canrun_to_running_us     = 0;
     int64_t loading_cache_latency_us = 0;
     int64_t load_done_to_running_us  = 0;
+    int64_t prefill_ready_to_candidate_us = -1;
+    int64_t prefill_candidate_to_claim_us = -1;
     int64_t pause_latency_us         = 0;
     int64_t iterate_count            = 0;
     int64_t reuse_length             = 0;
@@ -260,6 +262,8 @@ public:
     kmonitor::MutableMetric* canrun_to_running_us_metric     = nullptr;
     kmonitor::MutableMetric* loading_cache_latency_us_metric = nullptr;
     kmonitor::MutableMetric* load_done_to_running_us_metric  = nullptr;
+    kmonitor::MutableMetric* prefill_ready_to_candidate_us_metric = nullptr;
+    kmonitor::MutableMetric* prefill_candidate_to_claim_us_metric = nullptr;
     kmonitor::MutableMetric* pause_latency_us_metric         = nullptr;
     kmonitor::MutableMetric* iterate_count_metric            = nullptr;
     kmonitor::MutableMetric* reuse_length_metric             = nullptr;
@@ -333,9 +337,14 @@ public:
     int64_t admitted_context_token_size = 0;
     int64_t waiting_oldest_age_us       = 0;
     int64_t group_fallback_count        = 0;
+    int64_t prefill_ready_stream_size   = 0;
+    int64_t prefill_queued_stream_size  = 0;
+    bool    prefill_pipeline           = false;
     bool    report_queues               = true;
     bool    report_admission            = true;
 };
+
+struct RtpLLMPrefillClaimFilteredMetricsCollector {};
 
 class RtpLLMSchedulerCacheStallMetricsCollector final {
 public:
@@ -347,6 +356,7 @@ public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMSchedulerMetricsCollector* collector);
     void report(const kmonitor::MetricsTags* tags, RtpLLMSchedulerCacheStallMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMPrefillClaimFilteredMetricsCollector* collector);
 
 public:
     kmonitor::MutableMetric* wait_stream_size_metric             = nullptr;
@@ -358,6 +368,9 @@ public:
     kmonitor::MutableMetric* admitted_context_batch_size_metric  = nullptr;
     kmonitor::MutableMetric* admitted_context_token_size_metric  = nullptr;
     kmonitor::MutableMetric* waiting_oldest_age_us_metric        = nullptr;
+    kmonitor::MutableMetric* prefill_ready_stream_size_metric    = nullptr;
+    kmonitor::MutableMetric* prefill_queued_stream_size_metric   = nullptr;
+    kmonitor::MutableMetric* prefill_claim_filtered_total_metric  = nullptr;
     kmonitor::MutableMetric* group_fallback_acc_metric           = nullptr;
     kmonitor::MutableMetric* cache_exposed_wait_us_metric        = nullptr;
     kmonitor::MutableMetric* cache_exposed_wait_event_acc_metric = nullptr;

@@ -196,6 +196,7 @@ void GenerateStream::resetBeginTime(int64_t begin_time_us) {
     can_run_time_us_                   = 0;
     kv_ready_time_us_                  = 0;
     prefill_early_prepare_done_us_     = 0;
+    prefill_candidate_join_us_          = 0;
     prefill_load_admission_time_us_   = 0;
     prefill_previous_release_us_       = 0;
     prefill_previous_release_recorded_ = false;
@@ -972,6 +973,17 @@ void GenerateStream::recordPrefillEarlyPrepareDoneTime(int64_t time_us) {
     }
 }
 
+void GenerateStream::recordPrefillCandidateJoinTime(int64_t time_us, bool ordinary) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (prefill_candidate_join_us_ == 0) {
+        prefill_candidate_join_us_ = time_us;
+    }
+    // Keep the historical five-stage trace boundary for ordinary batches.
+    if (ordinary && prefill_early_prepare_done_us_ == 0) {
+        prefill_early_prepare_done_us_ = time_us;
+    }
+}
+
 void GenerateStream::recordPrefillLoadAdmissionTime(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
     if (prefill_load_admission_time_us_ == 0) {
@@ -1114,12 +1126,33 @@ void GenerateStream::setReserveStep(size_t reserve_step) {
 }
 
 StreamState GenerateStream::moveToNext() {
+    return advanceState(false);
+}
+
+StreamState GenerateStream::preparePrefill() {
+    return advanceState(true);
+}
+
+bool GenerateStream::claimForExecution(int64_t claim_time_us) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    checkTimeoutWithoutLock();
+    if (hasErrorWithoutLock() || hasEventWithoutLock(StreamEvents::GenerateDone)) {
+        return false;
+    }
+    RTP_LLM_CHECK(hasPendingAsyncBookkeeping() && !stream_cache_resource_->isResourceReleased());
+    generate_status_->claimPrefill();
+    prefill_dispatch_time_us_ = claim_time_us;
+    consumer_cv_->notify_all();
+    return true;
+}
+
+StreamState GenerateStream::advanceState(bool prepare_prefill) {
     // Most MTP rounds can execute from the immutable device page-table
     // snapshot while the previous host commit is in flight.  A page-capacity
     // boundary is different: the allocator must append blocks to the mutable
     // host table, so join the worker before acquiring mutex_.  Waiting after
     // taking mutex_ would deadlock with specUpdate().
-    if (needsAsyncBookkeepingJoinForKvReservation()) {
+    if (!prepare_prefill && needsAsyncBookkeepingJoinForKvReservation()) {
         RTP_LLM_PROFILE_SCOPE("stream.move_to_next(wait_async_bookkeeping_for_kv)");
         waitPendingAsyncBookkeeping();
     }
@@ -1130,7 +1163,12 @@ StreamState GenerateStream::moveToNext() {
         std::lock_guard<std::mutex> lock(*mutex_);
         checkTimeoutWithoutLock();
         const auto old_status = getStatus();
-        state                 = generate_status_->moveToNext();
+        if (prepare_prefill && old_status == StreamState::WAITING && !hasErrorWithoutLock()
+            && !hasEventWithoutLock(StreamEvents::PrefillPreparationStarted)) {
+            reportEventWithoutLock(StreamEvents::PrefillPreparationStarted);
+            recordCanRunTime();  // Preserve the old worker-start timestamp and metric names.
+        }
+        state = generate_status_->moveToNext(prepare_prefill);
         const auto new_status = getStatus();
         if (old_status == StreamState::LOADING_CACHE && new_status != StreamState::LOADING_CACHE
             && cache_exposed_wait_start_us_ > 0) {
@@ -1138,22 +1176,27 @@ StreamState GenerateStream::moveToNext() {
             cache_exposed_wait_us_ += std::max<int64_t>(0, now_us - cache_exposed_wait_start_us_);
             cache_exposed_wait_start_us_ = 0;
         }
-        const char* phase    = new_status == StreamState::RUNNING       ? "running" :
-                               new_status == StreamState::LOADING_CACHE ? "loading_cache" :
-                                                                          "waiting";
+        const bool historic_running_phase = new_status == StreamState::RUNNING || new_status == StreamState::READY;
+        const char* phase = historic_running_phase              ? "running" :
+                            new_status == StreamState::LOADING_CACHE ? "loading_cache" :
+                                                                      "waiting";
         const char* terminal = new_status != StreamState::FINISHED                         ? nullptr :
                                generate_status_->error_info.ok()                           ? "finished" :
                                generate_status_->error_info.code() == ErrorCode::CANCELLED ? "cancelled" :
                                                                                              "error";
         request_profile_.observe(phase, terminal);
 
-        if ((old_status == StreamState::WAITING && new_status != StreamState::WAITING)
-            || (old_status != StreamState::RUNNING && new_status == StreamState::RUNNING && !running_started_)) {
+        // Legacy traces and metrics use the old RUNNING milestone, now READY in the pipeline.
+        const bool ready = new_status == StreamState::READY && old_status != StreamState::READY;
+        const bool left_waiting = (old_status == StreamState::WAITING && new_status != StreamState::WAITING)
+                                  || (old_status == StreamState::LOADING_CACHE && ready);
+        const bool start_phase = ready || (old_status != StreamState::RUNNING && new_status == StreamState::RUNNING);
+        if (left_waiting || (start_phase && !running_started_)) {
             const auto transition_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-            if (old_status == StreamState::WAITING && new_status != StreamState::WAITING) {
+            if (left_waiting) {
                 wait_time_us_ = transition_time_us - begin_time_us_;
             }
-            if (old_status != StreamState::RUNNING && new_status == StreamState::RUNNING && !running_started_) {
+            if (start_phase && !running_started_) {
                 running_started_         = true;
                 running_started_time_us_ = transition_time_us;
             }
@@ -2217,6 +2260,13 @@ void GenerateStream::reportStreamMetrics() {
             }
             collector.loading_cache_latency_us = loading_cache_latency_us_;
             collector.load_done_to_running_us  = load_done_to_running_us_;
+            // Emit the frozen claim deltas with the existing terminal metrics.
+            // KMonitor reporting never runs on the successful claim path.
+            if (prefill_candidate_join_us_ > 0 && prefill_candidate_join_us_ >= running_started_time_us_
+                && prefill_dispatch_time_us_ >= prefill_candidate_join_us_) {
+                collector.prefill_ready_to_candidate_us = prefill_candidate_join_us_ - running_started_time_us_;
+                collector.prefill_candidate_to_claim_us = prefill_dispatch_time_us_ - prefill_candidate_join_us_;
+            }
             collector.batch_with_prefill_times = batch_with_prefill_times_;
             collector.batch_with_prefill_len   = batch_with_prefill_len_;
             collector.malloc_failed_times      = stream_cache_resource_->mallocFailedTimes();
@@ -2342,6 +2392,10 @@ GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     time_info.loading_cache_start_time_us = loading_cache_start_time_us_;
     time_info.kv_ready_time_us            = kv_ready_time_us_;
     time_info.prefill_early_prepare_done_us = prefill_early_prepare_done_us_;
+    if (hasEventWithoutLock(StreamEvents::PrefillPreparationStarted)) {
+        time_info.prefill_ready_publish_us = running_started_time_us_;
+        time_info.prefill_candidate_join_us = prefill_candidate_join_us_;
+    }
     time_info.prefill_previous_release_us   = prefill_previous_release_us_;
     time_info.prefill_dispatch_time_us    = prefill_dispatch_time_us_;
     time_info.prefill_forward_time_us     = prefill_forward_time_us_;

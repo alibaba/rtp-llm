@@ -269,6 +269,10 @@ void FIFOSchedulerBase::addStreamToNewState(const GenerateStreamPtr& stream, Str
         case StreamState::LOADING_CACHE:
             loading_cache_streams_.push_back(stream);
             break;
+        case StreamState::READY:
+            stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Unexpected Prefill READY in legacy scheduler");
+            stream->moveToNext();
+            break;
         case StreamState::RUNNING:
             onRunningStream(stream);
             new_streams_.push_back(stream);

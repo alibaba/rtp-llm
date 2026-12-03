@@ -334,6 +334,7 @@ public:
     void    recordKvReadyTime(int64_t time_us);
     void    recordRunningTime();
     void    recordPrefillEarlyPrepareDoneTime(int64_t time_us);
+    void    recordPrefillCandidateJoinTime(int64_t time_us, bool ordinary);
     void    recordPrefillLoadAdmissionTime(int64_t time_us);
     void    recordPrefillPreviousReleaseTime(int64_t time_us);
     void    recordPrefillDispatchTime(int64_t time_us);
@@ -395,6 +396,8 @@ public:
         return reserve_step_;
     }
     StreamState moveToNext();
+    StreamState preparePrefill();
+    bool claimForExecution(int64_t claim_time_us);
 
     virtual StreamState getStatus() const;
     bool                isFinished() const;  // Returns true if stream is finished
@@ -961,6 +964,8 @@ public:
         int64_t loading_cache_start_time_us = 0;
         int64_t kv_ready_time_us            = 0;
         int64_t prefill_early_prepare_done_us = 0;
+        int64_t prefill_ready_publish_us      = 0;
+        int64_t prefill_candidate_join_us     = 0;
         int64_t prefill_previous_release_us   = 0;
         int64_t prefill_dispatch_time_us    = 0;
         int64_t prefill_forward_time_us     = 0;
@@ -974,6 +979,7 @@ protected:
     // same mutex to commit accepted tokens/cache swaps.  Decide whether a
     // capacity-boundary join is needed before taking mutex_.
     bool needsAsyncBookkeepingJoinForKvReservation() const;
+    StreamState advanceState(bool prepare_prefill);
 
     // Consumer-visible state is read and written under mutex_. Public readers
     // acquire the lock; already-locked engine paths use these helpers.
@@ -1015,6 +1021,7 @@ protected:
     int64_t                               can_run_time_us_                   = 0;
     int64_t                               kv_ready_time_us_                  = 0;
     int64_t                               prefill_early_prepare_done_us_     = 0;
+    int64_t                               prefill_candidate_join_us_          = 0;
     int64_t                               prefill_load_admission_time_us_  = 0;
     int64_t                               prefill_previous_release_us_       = 0;
     bool                                  prefill_previous_release_recorded_ = false;
