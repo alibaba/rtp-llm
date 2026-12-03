@@ -1,5 +1,6 @@
 """Qwen4-Exp one-layer MTP draft model."""
 
+from copy import deepcopy
 from typing import Any, Collection, Dict, List
 
 from rtp_llm.config.model_config import ModelConfig
@@ -106,6 +107,16 @@ class Qwen4ExpMTPWeight(Qwen4ExpWeight):
 
 class Qwen4ExpMTP(Qwen4Exp):
     """Released one-layer draft using the restricted QSA MTP correctness path."""
+
+    def load(self, skip_python_model: bool = False):
+        if getattr(
+            self.model_config, "_qwen4_bf16_mtp_source", False
+        ) and self.moe_config.moe_strategy in ("nvfp4_cutlass", "nvfp4_marlin"):
+            # The packed target's forced executor cannot consume BF16 draft weights.
+            self.moe_config = deepcopy(self.moe_config)
+            self.moe_config.moe_strategy = "auto"
+            self.moe_config.fp4_moe_op = "auto"
+        return super().load(skip_python_model=skip_python_model)
 
     @staticmethod
     def _configure_precision_recipe(config: ModelConfig) -> None:
