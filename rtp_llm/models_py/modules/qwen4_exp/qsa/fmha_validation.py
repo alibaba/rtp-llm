@@ -5,13 +5,14 @@ import torch
 from .validation import DeviceChecks
 
 
-def matching_model_prefill_geometry(impl, cache, table, bases, lengths, device):
-    receipts = impl._model_prefill_geometry
-    if receipts is None:
-        return None
-    for receipt in receipts.get((device, cache.data_ptr()), ()):
-        if receipt.matches(impl, cache, table, bases, lengths):
-            return receipt
+def matching_prefill_receipt(receipt, impl, cache, table, bases, lengths, device):
+    if (
+        receipt is not None
+        and isinstance(cache, torch.Tensor)
+        and cache.device == device
+        and receipt.matches(impl, cache, table, bases, lengths)
+    ):
+        return receipt
     return None
 
 
@@ -190,6 +191,7 @@ def _validate_main_paged_geometry(
     graph_capture: bool = False,
     checks=None,
     token_count: int | None = None,
+    prefill_receipt=None,
 ) -> int:
     """Validate all pages that a paged prefill/decode may observe."""
     batch_size = int(sequence_bases.numel())
@@ -202,8 +204,14 @@ def _validate_main_paged_geometry(
         raise RuntimeError("qwen4_exp QSA paged sequence metadata has invalid geometry")
     receipt = None
     if not graph_capture:
-        receipt = matching_model_prefill_geometry(
-            self, cache, block_table, sequence_bases, query_lengths, device
+        receipt = matching_prefill_receipt(
+            prefill_receipt,
+            self,
+            cache,
+            block_table,
+            sequence_bases,
+            query_lengths,
+            device,
         )
     if token_count is not None:
         error = "qwen4_exp QSA paged token count does not match batch/query geometry"
@@ -349,6 +357,7 @@ def validate_qsa_before_side_write(
         graph_capture=graph_capture,
         checks=checks,
         token_count=int(hidden_states.shape[0]),
+        prefill_receipt=getattr(qsa_runtime, "prefill_receipt", None),
     )
     if not graph_capture and not is_incremental_prefill:
         from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_preflight import (

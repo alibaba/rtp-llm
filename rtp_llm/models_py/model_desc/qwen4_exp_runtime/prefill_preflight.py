@@ -93,7 +93,7 @@ class MainGeometryReceipt:
 
 @contextmanager
 def main_geometry_preflight(entries, host_values=None):
-    """Check all entries before publishing any receipt, and clear on exceptions."""
+    """Yield this forward's receipts by decoder layer after checking every pool."""
     from rtp_llm.models_py.kernels.cuda.qsa.paged_validation import (
         geometry_flags,
         raise_geometry_error,
@@ -114,13 +114,11 @@ def main_geometry_preflight(entries, host_values=None):
             staged[key] = source.to(device=device, non_blocking=True)
         return staged[key]
 
-    pending = []
+    receipts = {}
     flags_by_device = {}
-    for impl, cache, bases, lengths in entries:
+    for layer_idx, (impl, cache, bases, lengths) in entries.items():
         attn_inputs = impl.attn_inputs
         table = attn_inputs.kv_cache_kernel_block_id_device
-        if impl._model_prefill_geometry is not None:
-            raise RuntimeError("Qwen4 Prefill geometry scopes must not overlap")
         page_size, pages = _validate_main_cache_layout(
             impl, cache, table, bases.numel(), cache.device
         )
@@ -154,14 +152,14 @@ def main_geometry_preflight(entries, host_values=None):
         key = (receipt.signatures[1:], page_size, pages, receipt.padded)
         if key not in flags:
             flags[key] = geometry_flags(ld, pd, table, page_size, pages, receipt.padded)
-        pending.append((impl, receipt))
+        receipts[layer_idx] = receipt
     for flags in flags_by_device.values():
         # Accept every device's verdicts before publishing any receipt.
         for verdict in torch.stack(tuple(flags.values())).cpu().tolist():
             raise_geometry_error(verdict)
     packed_lengths = {}
     try:
-        for impl, receipt in pending:
+        for receipt in receipts.values():
             if (
                 receipt.host_geometry is not None
                 and receipt.host_geometry.max_end < 2**31
@@ -174,15 +172,19 @@ def main_geometry_preflight(entries, host_values=None):
                         pd.to(torch.int32).contiguous(),
                     )
                 receipt.device_lengths = packed_lengths[key]
-            receipts = impl._model_prefill_geometry
-            if receipts is None:
-                impl._model_prefill_geometry = receipts = {}
-            cache = receipt.owners[0]
-            receipts.setdefault((cache.device, cache.data_ptr()), []).append(receipt)
-        yield True
+        yield receipts
     finally:
-        for impl, _ in pending:
-            impl._model_prefill_geometry = None
+        # Inference tensors have no version counter across forwards. Expire
+        # even a receipt retained by a caller beyond this scope.
+        for receipt in receipts.values():
+            receipt.inputs = None
+        receipts.clear()
+
+
+class PrefillScope(NamedTuple):
+    share_qsa_metadata: bool = True
+    workspace: PrefillWorkspace | None = None
+    receipts: dict[int, MainGeometryReceipt] | None = None
 
 
 def _has_local_forward_hooks(model):
@@ -210,42 +212,39 @@ def _has_local_forward_hooks(model):
 
 def prefill_geometry_scope(model, inputs, fmha_impl):
     if model.kv_cache is None:
-        return nullcontext((True, None))
+        return nullcontext(PrefillScope())
     attn_inputs = get_primary_attention_inputs(inputs)
-    if (
-        not attn_inputs.is_prefill
-        or attn_inputs.is_target_verify
-        or attn_inputs.is_cuda_graph
-    ):
-        return nullcontext((True, None))
+    prefill = attn_inputs.is_prefill and not attn_inputs.is_target_verify
+    if attn_inputs.is_cuda_graph or (not prefill and not attn_inputs.is_s_padded):
+        return nullcontext(PrefillScope())
     config = model.config
-    # Only target QSA shares Prefill metadata across layers. Hooks can change
-    # inference tensors between layers without updating a version counter.
+    # Hooks can change inference tensors in place between eager layers.
     if (
-        config.is_mtp
-        or not config.enable_qwen4_qsa
+        not config.enable_qwen4_qsa
+        or (prefill and config.is_mtp)
         or hot_hook_runtime().enabled
         or torch.nn.modules.module._global_forward_hooks
         or torch.nn.modules.module._global_forward_pre_hooks
         or _has_local_forward_hooks(model)
     ):
-        return nullcontext((False, None))
+        return nullcontext(PrefillScope(share_qsa_metadata=False))
     if (
-        fmha_impl is None
+        not prefill
+        or fmha_impl is None
         or torch.version.hip is not None
         or not inputs.input_ids.is_cuda
         or torch.cuda.get_device_capability(inputs.input_ids.device) != (12, 0)
     ):
-        return nullcontext((True, None))
+        return nullcontext(PrefillScope())
     from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
     from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import (
         SparseGqaFmhaImpl,
     )
 
     if type(model) is not Qwen4ExpModel:
-        return nullcontext((True, None))
+        return nullcontext(PrefillScope())
 
-    entries = []
+    entries = {}
     host_values = {}
     for index, layer in enumerate(model.layers):
         impl = model._layer_fmha_impl(layer, fmha_impl, index)
@@ -256,7 +255,7 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
             or impl.is_target_verify
             or impl.attn_inputs.is_cuda_graph
         ):
-            return nullcontext((True, None))
+            return nullcontext(PrefillScope())
         bases = impl.attn_inputs.prefix_lengths
         lengths = impl.attn_inputs.input_lengths
         if (
@@ -267,17 +266,17 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
             or bases.dtype not in (torch.int32, torch.int64)
             or lengths.dtype not in (torch.int32, torch.int64)
         ):
-            return nullcontext((True, None))
+            return nullcontext(PrefillScope())
         if not _host_values(bases, host_values)[1]:
             continue
         cache = model.kv_cache.get_layer_cache(index, model._attention_tag(index))
-        entries.append((impl, cache.kv_cache_base, bases, lengths))
+        entries[index] = (impl, cache.kv_cache_base, bases, lengths)
     return _checked_prefill_scope(entries, host_values, inputs.input_ids)
 
 
 @contextmanager
 def _checked_prefill_scope(entries, host_values, input_ids):
-    with main_geometry_preflight(entries, host_values) as shared:
+    with main_geometry_preflight(entries, host_values) as receipts:
         rows = input_ids.numel()
         if (
             entries
@@ -286,6 +285,9 @@ def _checked_prefill_scope(entries, host_values, input_ids):
             and not torch.cuda.is_current_stream_capturing()
         ):
             with torch.profiler.record_function("qwen4.large_prefill_workspace"):
-                yield shared, PrefillWorkspace(input_ids.device, rows)
+                yield PrefillScope(
+                    workspace=PrefillWorkspace(input_ids.device, rows),
+                    receipts=receipts,
+                )
         else:
-            yield shared, None
+            yield PrefillScope(receipts=receipts)

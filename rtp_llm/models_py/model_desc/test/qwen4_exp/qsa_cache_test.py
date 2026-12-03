@@ -85,7 +85,6 @@ class Qwen4ExpQSACacheTest(QSARuntimeFixture, TestCase):
                     is_prefill=False,
                     is_target_verify=False,
                     _selected_indices=None,
-                    _model_prefill_geometry=None,
                     _is_draft_graph=lambda: False,
                     _is_prefix_reuse_prefill=lambda: False,
                     _paged_kv_scale_args=lambda cache: None,

@@ -453,8 +453,17 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
                     if callable(norm_gate_forward):
+                        receipt = getattr(qsa_runtime, "prefill_receipt", None)
+                        receipt_args = (
+                            {"prefill_receipt": receipt} if receipt is not None else {}
+                        )
                         attention = norm_gate_forward(
-                            qkv, kv_cache, self.layer_idx, gate, self.qk_fuse_norm
+                            qkv,
+                            kv_cache,
+                            self.layer_idx,
+                            gate,
+                            self.qk_fuse_norm,
+                            **receipt_args,
                         )
                     else:
                         if self.qk_fuse_norm is not None:
@@ -1187,6 +1196,7 @@ class Qwen4ExpModel(Qwen35Model):
         main_inputs: PyAttentionInputs,
         attention_inputs: Any,
         metadata_cache=None,
+        prefill_receipt=None,
     ) -> Qwen4ExpQSARuntimeContext:
         if self.kv_cache is None or not isinstance(attention_inputs, Mapping):
             raise RuntimeError(
@@ -1209,6 +1219,7 @@ class Qwen4ExpModel(Qwen35Model):
             ),
             is_mtp_draft=is_draft,
             metadata_cache=metadata_cache,
+            prefill_receipt=prefill_receipt,
             position_state_cache=(
                 self.kv_cache.get_layer_cache(layer_idx, INDEXER_ROPE_POS_TAG)
                 if has_positions
@@ -1267,15 +1278,13 @@ class Qwen4ExpModel(Qwen35Model):
         try:
             from .qwen4_exp_runtime.prefill_preflight import prefill_geometry_scope
 
-            with prefill_geometry_scope(self, inputs, fmha_impl) as (
-                share_qsa_metadata,
-                prefill_workspace,
-            ):
+            with prefill_geometry_scope(self, inputs, fmha_impl) as scope:
                 outputs = self._forward_with_ple_prefetch(
                     inputs,
                     fmha_impl,
-                    share_qsa_metadata=share_qsa_metadata,
-                    prefill_workspace=prefill_workspace,
+                    share_qsa_metadata=scope.share_qsa_metadata,
+                    prefill_workspace=scope.workspace,
+                    prefill_receipts=scope.receipts,
                 )
             return outputs
         finally:
@@ -1294,6 +1303,7 @@ class Qwen4ExpModel(Qwen35Model):
         *,
         share_qsa_metadata: bool = True,
         prefill_workspace=None,
+        prefill_receipts=None,
     ) -> PyModelOutputs:
         attention_inputs = get_attention_inputs_value(inputs)
         has_side_caches = bool(self.ple_layers) or any(
@@ -1463,6 +1473,9 @@ class Qwen4ExpModel(Qwen35Model):
                     layer_attention_inputs,
                     attention_inputs,
                     metadata_cache=qsa_metadata_cache,
+                    prefill_receipt=(
+                        prefill_receipts.get(i) if prefill_receipts else None
+                    ),
                 )
             layer_kwargs = dict(
                 kv_cache=layer_kv_cache,

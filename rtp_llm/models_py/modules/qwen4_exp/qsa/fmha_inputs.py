@@ -15,7 +15,7 @@ from .fmha_plans import (
 from .fmha_validation import (
     _validate_main_cache_layout,
     consume_main_geometry,
-    matching_model_prefill_geometry,
+    matching_prefill_receipt,
 )
 
 
@@ -222,6 +222,7 @@ def _prepare_incremental_prefill_inputs(
     selected_indices: torch.Tensor,
     *,
     prefix_reuse_confirmed: bool = False,
+    prefill_receipt=None,
 ) -> IncrementalPrefillInputs:
     """Build ragged per-request paged plans before the production writer."""
     prefixes = self.attn_inputs.prefix_lengths
@@ -261,7 +262,13 @@ def _prepare_incremental_prefill_inputs(
     if batch <= 0 or int(prefixes.numel()) != batch:
         raise ValueError("qwen4_exp incremental prefill lengths and prefixes disagree")
     plan = _try_prepare_host_incremental_prefill(
-        self, qkv, kv_cache, selected_indices, input_lengths, prefixes
+        self,
+        qkv,
+        kv_cache,
+        selected_indices,
+        input_lengths,
+        prefixes,
+        prefill_receipt=prefill_receipt,
     )
     if plan is not None:
         return plan
@@ -395,7 +402,7 @@ def _prepare_incremental_prefill_inputs(
 
 
 def _try_prepare_host_incremental_prefill(
-    self, qkv, cache, selected, lengths, prefixes
+    self, qkv, cache, selected, lengths, prefixes, *, prefill_receipt=None
 ):
     """Validate the device partition using the current host lengths."""
     from rtp_llm.models_py.kernels.cuda.qsa.prefill_validation import (
@@ -424,8 +431,8 @@ def _try_prepare_host_incremental_prefill(
     ):
         return None
     table = self.attn_inputs.kv_cache_kernel_block_id_device
-    receipt = matching_model_prefill_geometry(
-        self, cache.kv_cache_base, table, prefixes, lengths, qkv.device
+    receipt = matching_prefill_receipt(
+        prefill_receipt, self, cache.kv_cache_base, table, prefixes, lengths, qkv.device
     )
     if receipt is None:
         lens = lengths.tolist()

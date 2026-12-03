@@ -8,8 +8,12 @@ from rtp_llm.models_py.kernels.cuda.qsa import paged_validation, prefill_validat
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime import prefill_preflight
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_preflight import (
     MainGeometryReceipt,
+    PrefillScope,
     main_geometry_preflight,
     prefill_geometry_scope,
+)
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.step_metadata import (
+    cached_indexer_padding,
 )
 from rtp_llm.models_py.modules.qwen4_exp.qsa import fmha_inputs, fmha_validation
 from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import SparseGqaFmhaImpl
@@ -33,11 +37,13 @@ class PrefillGeometryScopeTest(unittest.TestCase):
             attn_configs=SimpleNamespace(kernel_tokens_per_block=4),
             head_dim=16,
             kv_head_num=1,
-            _model_prefill_geometry=None,
         )
-        entries = [(impl, pool, bases, lengths) for pool in (cache, second_pool)]
+        entries = {
+            2: (impl, cache, bases, lengths),
+            5: (impl, second_pool, bases, lengths),
+        }
 
-        def prepare(pool, rows=5):
+        def prepare(pool, receipt, rows=5):
             return fmha_inputs._try_prepare_host_incremental_prefill(
                 impl,
                 torch.empty(rows, 1),
@@ -45,6 +51,7 @@ class PrefillGeometryScopeTest(unittest.TestCase):
                 torch.zeros(rows, 1, dtype=torch.int32),
                 lengths,
                 bases,
+                prefill_receipt=receipt,
             )
 
         with patch.object(
@@ -56,12 +63,13 @@ class PrefillGeometryScopeTest(unittest.TestCase):
             "validate_prefill_inputs",
             return_value=torch.tensor([5, 6, 1, 2, 3], dtype=torch.int32),
         ) as packed:
-            with main_geometry_preflight(entries):
+            with main_geometry_preflight(entries) as receipts:
                 self.assertIs(
-                    prepare(cache).prefixes_device, prepare(second_pool).prefixes_device
+                    prepare(cache, receipts[2]).prefixes_device,
+                    prepare(second_pool, receipts[5]).prefixes_device,
                 )
                 with self.assertRaisesRegex(ValueError, "partition qkv"):
-                    prepare(cache, rows=6)
+                    prepare(cache, receipts[2], rows=6)
             geometry.assert_called_once()
             self.assertEqual(geometry.call_args.args[0].dtype, torch.int64)
             self.assertEqual(packed.call_count, 2)
@@ -85,33 +93,73 @@ class PrefillGeometryScopeTest(unittest.TestCase):
             side_effect=AssertionError("unexpected module scan"),
         ):
             with prefill_geometry_scope(model, inputs, None) as result:
-                self.assertEqual(result, (False, None))
+                self.assertEqual(result, PrefillScope(share_qsa_metadata=False))
             model.config.enable_qwen4_qsa = True
             model.config.is_mtp = True
             with prefill_geometry_scope(model, inputs, None) as result:
-                self.assertEqual(result, (False, None))
+                self.assertEqual(result, PrefillScope(share_qsa_metadata=False))
             attn.is_cuda_graph = True
             inputs.attention_inputs = attn
             with prefill_geometry_scope(model, inputs, None) as result:
-                self.assertEqual(result, (True, None))
+                self.assertEqual(result, PrefillScope())
 
         attn.is_cuda_graph = False
         inputs.attention_inputs = attn
         model.config.is_mtp = False
         with prefill_geometry_scope(model, inputs, None) as result:
-            self.assertEqual(result, (True, None))
+            self.assertEqual(result, PrefillScope())
         model[0] = torch.nn.Sequential(torch.nn.Identity())
         model[0].add_module("optional", None)
         leaf = model[0][0]
         for register in (leaf.register_forward_pre_hook, leaf.register_forward_hook):
             with register(lambda *_: None):
                 with prefill_geometry_scope(model, inputs, None) as result:
-                    self.assertEqual(result, (False, None))
+                    self.assertEqual(result, PrefillScope(share_qsa_metadata=False))
         with patch.object(leaf, "forward", leaf.forward):
             with prefill_geometry_scope(model, inputs, None) as result:
-                self.assertEqual(result, (False, None))
+                self.assertEqual(result, PrefillScope(share_qsa_metadata=False))
         with prefill_geometry_scope(model, inputs, None) as result:
-            self.assertEqual(result, (True, None))
+            self.assertEqual(result, PrefillScope())
+
+    @torch.inference_mode()
+    def test_eager_padding_reflects_page_changes_made_by_hooks(self):
+        model = torch.nn.Sequential(torch.nn.Identity())
+        model.kv_cache = object()
+        model.config = SimpleNamespace(is_mtp=False, enable_qwen4_qsa=True)
+        visible = torch.tensor([[8], [12]], dtype=torch.int32)
+        compressed = visible // 4
+        for target in (False, True):
+            with self.subTest(target_verify=target):
+                attn = PyAttentionInputs()
+                attn.is_prefill = attn.is_target_verify = target
+                attn.is_s_padded = True
+                inputs = PyModelInputs()
+                inputs.attention_inputs = attn
+                table = torch.tensor([[0], [3]], dtype=torch.int32)
+
+                def activate_first_row(*_):
+                    table[0, 0] = 1
+
+                with model[0].register_forward_hook(activate_first_row):
+                    with prefill_geometry_scope(model, inputs, None) as scope:
+                        context = SimpleNamespace(
+                            metadata_cache={} if scope.share_qsa_metadata else None
+                        )
+
+                        def active():
+                            return (
+                                cached_indexer_padding(
+                                    context, visible, compressed, table
+                                )[0]
+                                .flatten()
+                                .tolist()
+                            )
+
+                        self.assertEqual(active(), [False, True])
+                        model(visible)
+                        self.assertEqual(active(), [True, True])
+                with prefill_geometry_scope(model, inputs, None) as scope:
+                    self.assertTrue(scope.share_qsa_metadata)
 
 
 class PrefillPreflightTest(unittest.TestCase):
@@ -132,11 +180,10 @@ class PrefillPreflightTest(unittest.TestCase):
             attn_configs=SimpleNamespace(kernel_tokens_per_block=4),
             head_dim=16,
             kv_head_num=1,
-            _model_prefill_geometry=None,
         )
         return impl, cache, bases, lengths
 
-    def validate(self, entry):
+    def validate(self, entry, receipt=None):
         impl, cache, bases, lengths = entry
         return fmha_validation._validate_main_paged_geometry(
             impl,
@@ -145,6 +192,7 @@ class PrefillPreflightTest(unittest.TestCase):
             bases,
             lengths,
             cache.device,
+            prefill_receipt=receipt,
         )
 
     @torch.inference_mode()
@@ -161,16 +209,19 @@ class PrefillPreflightTest(unittest.TestCase):
         def scope(rows):
             lengths = torch.tensor([rows], dtype=torch.int32)
             return prefill_preflight._checked_prefill_scope(
-                [(impl, cache, bases, lengths)], {}, cache.new_empty(rows)
+                {0: (impl, cache, bases, lengths)}, {}, cache.new_empty(rows)
             )
 
         with scope(32768) as result:
-            self.assertEqual(result, (True, None))
-        with scope(32769) as (shared, first):
-            self.assertTrue(shared)
+            self.assertTrue(result.share_qsa_metadata)
+            self.assertIsNone(result.workspace)
+        with scope(32769) as result:
+            self.assertTrue(result.share_qsa_metadata)
+            first = result.workspace
             self.assertIsNone(first.buffer)
             first.bytes(64)
-        with scope(32769) as (_, second):
+        with scope(32769) as result:
+            second = result.workspace
             self.assertIsNot(first, second)
             self.assertIsNone(second.buffer)
             self.assertNotEqual(first.buffer.data_ptr(), second.bytes(64).data_ptr())
@@ -199,9 +250,12 @@ class PrefillPreflightTest(unittest.TestCase):
                 ).to(device)
                 qkv = torch.empty(sum(query), 1, device=device)
                 selected = torch.zeros(sum(query), 1, dtype=torch.int32, device=device)
-                entries = [(impl, pool, bases, lengths) for pool in (cache, other_pool)]
+                entries = {
+                    0: (impl, cache, bases, lengths),
+                    1: (impl, other_pool, bases, lengths),
+                }
 
-                def prepare(pool=cache):
+                def prepare(pool=cache, receipt=None):
                     return fmha_inputs._try_prepare_host_incremental_prefill(
                         impl,
                         qkv,
@@ -209,6 +263,7 @@ class PrefillPreflightTest(unittest.TestCase):
                         selected,
                         lengths,
                         bases,
+                        prefill_receipt=receipt,
                     )
 
                 with patch.object(
@@ -225,9 +280,9 @@ class PrefillPreflightTest(unittest.TestCase):
                     autospec=True,
                     side_effect=MainGeometryReceipt.matches,
                 ) as matches:
-                    with main_geometry_preflight(entries):
-                        plan = prepare()
-                        other_plan = prepare(other_pool)
+                    with main_geometry_preflight(entries) as receipts:
+                        plan = prepare(cache, receipts[0])
+                        other_plan = prepare(other_pool, receipts[1])
                     self.assertEqual(geometry.call_count, 1)
                     self.assertEqual(matches.call_count, 2)
                     ld, pd = geometry.call_args.args[:2]
@@ -241,24 +296,24 @@ class PrefillPreflightTest(unittest.TestCase):
                     self.assertIs(plan.prefixes_device, pd)
                     self.assertIs(other_plan.prefixes_device, pd)
 
-                with main_geometry_preflight(entries):
+                with main_geometry_preflight(entries) as receipts:
                     for index, error in (
                         (-2, "use -1"),
                         (prefix[0] + 1, "outside the row's visible KV"),
                     ):
                         selected[0, 0] = index
                         with self.assertRaisesRegex(ValueError, error):
-                            prepare()
+                            prepare(receipt=receipts[0])
                     selected.zero_()
                     attn.cu_seqlens_device[0] = 1
                     with self.assertRaisesRegex(ValueError, "cu_seqlens"):
-                        prepare()
+                        prepare(receipt=receipts[0])
                     attn.cu_seqlens_device[0] = 0
                     with patch.object(impl, "head_dim", 32):
                         with self.assertRaisesRegex(
                             RuntimeError, "main-cache geometry"
                         ):
-                            prepare()
+                            prepare(receipt=receipts[0])
                 table[0, (prefix[0] + query[0] - 1) // 4] = 0
                 with self.assertRaisesRegex(RuntimeError, "unallocated"):
                     with main_geometry_preflight(entries):
@@ -270,13 +325,12 @@ class PrefillPreflightTest(unittest.TestCase):
         impl, cache, bases, lengths = self.fixture()
         with self.assertRaisesRegex(RuntimeError, "out-of-range physical block"):
             with main_geometry_preflight(
-                [(impl, cache, bases, lengths), (impl, cache[:2], bases, lengths)]
+                {0: (impl, cache, bases, lengths), 1: (impl, cache[:2], bases, lengths)}
             ):
                 self.fail("Page 2 is outside the second pool")
-        self.assertIsNone(impl._model_prefill_geometry)
-        with main_geometry_preflight([(impl, cache, bases, lengths)]):
+        with main_geometry_preflight({0: (impl, cache, bases, lengths)}) as receipts:
             with self.assertRaisesRegex(RuntimeError, "out-of-range physical block"):
-                self.validate((impl, cache[:2], bases, lengths))
+                self.validate((impl, cache[:2], bases, lengths), receipts[0])
 
     def test_current_host_lengths_win_over_stale_mirrors_and_receipts(self):
         impl, cache, bases, lengths = self.fixture()
@@ -294,7 +348,7 @@ class PrefillPreflightTest(unittest.TestCase):
         qkv = torch.empty(4, 1, device=cache.device)
         selected = torch.zeros(4, 1, dtype=torch.int32, device=cache.device)
 
-        def prepare():
+        def prepare(receipt=None):
             return fmha_inputs._try_prepare_host_incremental_prefill(
                 impl,
                 qkv,
@@ -302,6 +356,7 @@ class PrefillPreflightTest(unittest.TestCase):
                 selected,
                 attn.input_lengths,
                 attn.prefix_lengths,
+                prefill_receipt=receipt,
             )
 
         # Python can read the engine-owned mirrors but cannot assign them.
@@ -309,55 +364,57 @@ class PrefillPreflightTest(unittest.TestCase):
             PyAttentionInputs, "input_lengths_device", stale_lengths
         ), patch.object(PyAttentionInputs, "prefix_lengths_device", stale_prefixes):
             self.assertEqual(prepare().requests[0].kv_lens.tolist(), [[5, 6, 7, 8]])
-            with main_geometry_preflight([(impl, cache, bases, lengths)]):
-                self.assertEqual(prepare().requests[0].kv_lens.tolist(), [[5, 6, 7, 8]])
+            with main_geometry_preflight(
+                {0: (impl, cache, bases, lengths)}
+            ) as receipts:
+                self.assertEqual(
+                    prepare(receipts[0]).requests[0].kv_lens.tolist(), [[5, 6, 7, 8]]
+                )
                 bases.fill_(3)
-                self.assertEqual(prepare().requests[0].kv_lens.tolist(), [[4, 5, 6, 7]])
+                self.assertEqual(
+                    prepare(receipts[0]).requests[0].kv_lens.tolist(), [[4, 5, 6, 7]]
+                )
 
     def test_preflight_keeps_int64_validation(self):
         impl, cache, _, lengths = self.fixture()
         bases = torch.tensor([2**32 + 4], dtype=torch.int64)
         with self.assertRaisesRegex(RuntimeError, "does not cover"):
-            with main_geometry_preflight([(impl, cache, bases, lengths)]):
+            with main_geometry_preflight({0: (impl, cache, bases, lengths)}):
                 self.fail("Int64 prefix was narrowed before validation")
 
     def test_receipts_are_forward_scoped_and_metadata_mutation_is_rechecked(self):
-        entries = [self.fixture(), self.fixture()]
-        with main_geometry_preflight(entries):
+        entries = {0: self.fixture(), 1: self.fixture()}
+        with main_geometry_preflight(entries) as receipts:
             with patch.object(
                 fmha_validation,
                 "_try_validate_main_paged_geometry",
                 side_effect=AssertionError("redundant scan"),
             ):
-                for entry in entries:
-                    self.assertEqual(self.validate(entry), 4)
+                for index, entry in entries.items():
+                    self.assertEqual(self.validate(entry, receipts[index]), 4)
             entries[0][0].attn_inputs.kv_cache_kernel_block_id_device[0, 1] = 0
             with self.assertRaisesRegex(RuntimeError, "unallocated"):
-                self.validate(entries[0])
-        self.assertTrue(
-            all(entry[0]._model_prefill_geometry is None for entry in entries)
-        )
+                self.validate(entries[0], receipts[0])
+        self.assertFalse(receipts)
         with self.assertRaisesRegex(RuntimeError, "unallocated"):
             with main_geometry_preflight(entries):
                 self.fail("Invalid live metadata entered the model body")
 
     def test_only_visible_pages_are_required_before_publishing_receipts(self):
-        entries = [self.fixture(), self.fixture()]
+        entries = {0: self.fixture(), 1: self.fixture()}
         entries[1][0].attn_inputs.kv_cache_kernel_block_id_device[0, -1] = 5
-        with main_geometry_preflight(entries):
-            self.assertEqual(self.validate(entries[1]), 4)
+        with main_geometry_preflight(entries) as receipts:
+            self.assertEqual(self.validate(entries[1], receipts[1]), 4)
         entries[1][0].attn_inputs.kv_cache_kernel_block_id_device[0, 1] = 5
         with self.assertRaisesRegex(RuntimeError, "out-of-range physical block"):
             with main_geometry_preflight(entries):
                 self.fail("Invalid page entered the model body")
-        for impl, *_ in entries:
-            self.assertIsNone(impl._model_prefill_geometry)
 
     def test_only_matching_model_receipt_allows_shared_prefill_checks(self):
         entry = self.fixture()
         impl, cache, bases, lengths = entry
 
-        def validate():
+        def validate(receipt=None):
             checks = DeviceChecks()
             fmha_validation._validate_main_paged_geometry(
                 impl,
@@ -367,15 +424,16 @@ class PrefillPreflightTest(unittest.TestCase):
                 lengths,
                 cache.device,
                 checks=checks,
+                prefill_receipt=receipt,
             )
             checks.verify()
             return checks.prefill_metadata_readonly
 
         self.assertFalse(validate())
-        with main_geometry_preflight([entry]):
-            self.assertTrue(validate())
+        with main_geometry_preflight({0: entry}) as receipts:
+            self.assertTrue(validate(receipts[0]))
             lengths.fill_(3)
-            self.assertFalse(validate())
+            self.assertFalse(validate(receipts[0]))
         self.assertFalse(validate())
 
     def test_decode_reuses_only_accepted_geometry_once_in_the_same_transaction(self):
@@ -429,35 +487,38 @@ class PrefillPreflightTest(unittest.TestCase):
     def test_receipt_cleanup_after_model_failure_and_new_host_lengths(self):
         entry = self.fixture()
         with self.assertRaisesRegex(ValueError, "model failure"):
-            with main_geometry_preflight([entry]):
+            with main_geometry_preflight({0: entry}) as receipts:
+                receipt = receipts[0]
                 raise ValueError("model failure")
-        self.assertIsNone(entry[0]._model_prefill_geometry)
+        self.assertFalse(receipt.matches(entry[0], *receipt.owners))
         entry[2].fill_(16)
         with self.assertRaisesRegex(RuntimeError, "does not cover"):
-            with main_geometry_preflight([entry]):
+            with main_geometry_preflight({0: entry}):
                 self.fail("New host lengths must be validated")
 
     def test_empty_padded_rows_keep_the_existing_geometry_semantics(self):
         entry = self.fixture(padded=True)
         entry[0].attn_inputs.kv_cache_kernel_block_id_device.zero_()
         entry[2].fill_(128)
-        with main_geometry_preflight([entry]):
-            self.assertEqual(self.validate(entry), 4)
+        with main_geometry_preflight({0: entry}) as receipts:
+            self.assertEqual(self.validate(entry, receipts[0]), 4)
 
     def test_native_inference_tensors_are_validated_fresh_for_each_forward(self):
         with torch.inference_mode():
             entry = self.fixture()
-            with main_geometry_preflight([entry]):
+            with main_geometry_preflight({0: entry}) as receipts:
+                receipt = receipts[0]
                 with patch.object(
                     fmha_validation,
                     "_try_validate_main_paged_geometry",
                     side_effect=AssertionError("inference receipt was bypassed"),
                 ):
-                    self.assertEqual(self.validate(entry), 4)
-            self.assertIsNone(entry[0]._model_prefill_geometry)
+                    self.assertEqual(self.validate(entry, receipt), 4)
             entry[0].attn_inputs.kv_cache_kernel_block_id_device[0, 1] = 0
             with self.assertRaisesRegex(RuntimeError, "unallocated"):
-                with main_geometry_preflight([entry]):
+                self.validate(entry, receipt)
+            with self.assertRaisesRegex(RuntimeError, "unallocated"):
+                with main_geometry_preflight({0: entry}):
                     self.fail("Stale inference metadata survived a forward")
 
 

@@ -81,7 +81,6 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
         self._qsa_main_geometry = None
-        self._model_prefill_geometry = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -189,6 +188,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         graph_capture: bool = False,
         checks=None,
         token_count: int | None = None,
+        prefill_receipt=None,
     ) -> int:
         return fmha_validation._validate_main_paged_geometry(
             self,
@@ -200,6 +200,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             graph_capture,
             checks,
             token_count,
+            prefill_receipt=prefill_receipt,
         )
 
     def validate_qsa_before_side_write(
@@ -246,6 +247,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         selected_indices: torch.Tensor,
         *,
         prefix_reuse_confirmed: bool = False,
+        prefill_receipt=None,
     ) -> dict:
         return fmha_inputs._prepare_incremental_prefill_inputs(
             self,
@@ -253,6 +255,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             kv_cache,
             selected_indices,
             prefix_reuse_confirmed=prefix_reuse_confirmed,
+            prefill_receipt=prefill_receipt,
         )
 
     @staticmethod
@@ -401,7 +404,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         captured_offset.copy_(offset, non_blocking=True)
 
     def forward_with_qk_norm_and_output_gate(
-        self, qkv, kv_cache, layer_idx, gate, norm
+        self, qkv, kv_cache, layer_idx, gate, norm, *, prefill_receipt=None
     ):
         if (
             norm is not None
@@ -425,13 +428,19 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and not self.attn_configs.use_logn_attn
         ):
             return self.forward_with_output_gate(
-                norm(qkv) if norm is not None else qkv, kv_cache, layer_idx, gate
+                norm(qkv) if norm is not None else qkv,
+                kv_cache,
+                layer_idx,
+                gate,
+                prefill_receipt=prefill_receipt,
             )
-        return self.forward(qkv, kv_cache, layer_idx, qk_norm=norm) * torch.sigmoid(
-            gate
-        )
+        return self.forward(
+            qkv, kv_cache, layer_idx, qk_norm=norm, prefill_receipt=prefill_receipt
+        ) * torch.sigmoid(gate)
 
-    def forward_with_output_gate(self, qkv, kv_cache, layer_idx, gate):
+    def forward_with_output_gate(
+        self, qkv, kv_cache, layer_idx, gate, *, prefill_receipt=None
+    ):
         if (
             (
                 self.is_target_verify
@@ -446,8 +455,16 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and gate.dtype == torch.bfloat16
             and gate.is_contiguous()
         ):
-            return self.forward(qkv, kv_cache, layer_idx, output_gate=gate)
-        return self.forward(qkv, kv_cache, layer_idx) * torch.sigmoid(gate)
+            return self.forward(
+                qkv,
+                kv_cache,
+                layer_idx,
+                output_gate=gate,
+                prefill_receipt=prefill_receipt,
+            )
+        return self.forward(
+            qkv, kv_cache, layer_idx, prefill_receipt=prefill_receipt
+        ) * torch.sigmoid(gate)
 
     def _is_eager_target_prefill(self):
         return (
@@ -465,6 +482,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         selected_indices: Optional[torch.Tensor] = None,
         output_gate: Optional[torch.Tensor] = None,
         qk_norm=None,
+        *,
+        prefill_receipt=None,
     ) -> torch.Tensor:
         """Rotate/write packed QKV, then run per-request sparse prefill attention.
 
@@ -519,6 +538,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 kv_cache,
                 selected_indices,
                 prefix_reuse_confirmed=is_incremental_prefill,
+                prefill_receipt=prefill_receipt,
             )
         elif self.is_target_verify or not self.is_prefill:
             paged_plan = self._prepare_paged_inputs(qkv, kv_cache, selected_indices)

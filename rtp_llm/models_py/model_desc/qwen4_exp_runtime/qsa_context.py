@@ -21,7 +21,7 @@ MTP-draft prefill with device metadata. Prefix-cache reuse is page-aligned.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -41,6 +41,9 @@ from . import qsa_decode, qsa_geometry, qsa_prefill, qsa_target
 from .qsa_cache_views import _same_tensor_metadata
 from .qsa_plans import IncrementalPrefillPlan, TargetVerifyPlan
 
+if TYPE_CHECKING:
+    from .prefill_preflight import MainGeometryReceipt
+
 
 @dataclass
 class Qwen4ExpQSARuntimeContext:
@@ -54,6 +57,9 @@ class Qwen4ExpQSARuntimeContext:
     metadata_cache: dict | None = field(default=None, repr=False, compare=False)
     position_state_cache: LayerKVCache | None = None
     position_state_inputs: PyAttentionInputs | None = None
+    prefill_receipt: MainGeometryReceipt | None = field(
+        default=None, repr=False, compare=False
+    )
     _position_state: Any = field(default=None, init=False, repr=False, compare=False)
     _side_cache_undo: IndexerCacheUndo | None = field(
         default=None, init=False, repr=False, compare=False

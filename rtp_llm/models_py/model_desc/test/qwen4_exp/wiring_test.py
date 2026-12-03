@@ -379,10 +379,12 @@ class Qwen4ExpFmhaRoutingTest(TestCase):
             INDEXER_ROPE_POS_TAG: object(),
         }
 
+        receipt = object()
         context = model._qsa_runtime_context(
-            3, main_cache, main_inputs, attention_inputs
+            3, main_cache, main_inputs, attention_inputs, prefill_receipt=receipt
         )
 
+        self.assertIs(context.prefill_receipt, receipt)
         self.assertIs(context.main_cache, main_cache)
         self.assertIs(context.main_inputs, main_inputs)
         self.assertEqual(context.indexer_kv_cache.tag, INDEXER_KV_TAG)
