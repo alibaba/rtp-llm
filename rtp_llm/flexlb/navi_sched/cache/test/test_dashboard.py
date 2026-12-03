@@ -90,15 +90,10 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual('[[master_pod_role]]', tags['hippo_role'])
                     self.assertEqual('[[master_pod_ip]]', tags['container_ip'])
                     self.assertNotIn('physical_host_ip', tags)
-                    filters = {f['tagk']: f for f in target['filters']}
-                    self.assertEqual(tags, {k: f['filter'] for k, f in filters.items()})
+                    self.assertNotIn('filters', target)
                     if panel.get('description') == 'navi_sched_cache_host_list':
                         self.assertEqual('navi_sched.role.alive', target['metric'])
                         self.assertEqual('$tag_host_ip', target['alias'])
-                        self.assertEqual({'host_ip'}, {k for k, f in filters.items() if f['groupBy']})
-                        self.assertEqual({'tagk': 'host_ip', 'type': 'wildcard', 'filter': '*', 'groupBy': True},
-                                         target['filters'][0])
-                        self.assertEqual('[[host]]', filters['host_ip']['filter'])
                         self.assertGreaterEqual(target['aggregateNumber'], 1500)
                         link = panel['styles'][0]['linkUrl']
                         self.assertTrue(link.startswith('/d/navi-sched-online/'))
@@ -106,10 +101,8 @@ class DashboardTest(unittest.TestCase):
                         self.assertEqual(1, link.count('var-host='))
                         self.assertIn('var-host=${__cell:raw}', link)
                         continue
-                    for tag in ('host_ip', 'container_ip', 'hippo_role', 'hippo_app', 'deployment_name'):
-                        self.assertFalse(filters[tag]['groupBy'])
-                    self.assertNotIn('$tag_host_ip', target['alias'])
-                    self.assertNotIn('$tag_deployment_name', target['alias'])
+                    self.assertIn('$tag_host_ip', target['alias'])
+                    self.assertIn('$tag_container_ip', target['alias'])
                     if 'cache_fixed_tags' in target:
                         for k, v in target['cache_fixed_tags'].items():
                             self.assertEqual(v, tags[k])
@@ -139,6 +132,7 @@ class DashboardTest(unittest.TestCase):
         variables = {v['name']: v for v in result['templating']['list']}
         self.assertTrue(variables['app']['multi'])
         self.assertEqual('*', variables['master_pod_role']['allValue'])
+        self.assertEqual('*', variables['host']['allValue'])
 
     def test_delete_requests_include_absent_keys_and_failures(self):
         result = module.extend_dashboard(dashboard())
@@ -149,7 +143,7 @@ class DashboardTest(unittest.TestCase):
                 target, = panels[name]['targets']
                 self.assertEqual('3', target['tags']['operation'])
                 self.assertNotIn('status', target['tags'])
-                self.assertNotIn('status', [f['tagk'] for f in target['filters']])
+                self.assertNotIn('filters', target)
                 self.assertEqual({'operation': '3'}, target['cache_fixed_tags'])
 
     def test_rejects_missing_shared_selectors_instead_of_creating_more(self):
@@ -166,6 +160,32 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual('[[host]]', result['panels'][0]['panels'][0]['targets'][0]['tags']['host_ip'])
         self.assertEqual('?var-host=${host}&x=$host', result['links'][0]['url'])
         self.assertNotIn('client_host', str(result))
+
+    def test_standardization_keeps_network_in_resources_and_expands_host_by_default(self):
+        original = module.extend_dashboard(dashboard())
+        original['panels'].insert(0, {
+            'id': 901, 'title': 'Master - 容器资源与健康', 'type': 'row',
+            'gridPos': {'x': 0, 'y': 0, 'w': 24, 'h': 1}, 'panels': []})
+        original['panels'].extend([
+            {'id': 902, 'title': 'Master - 容器网络', 'type': 'row', 'panels': []},
+            {'id': 903, 'title': 'Master 网络收发带宽', 'type': 'graph',
+             'targets': [{'metric': 'pod.network', 'tenant': 'asi', 'alias': '接收',
+                          'tags': {'hippo_app': '[[app]]', 'hippo_role': '[[master_pod_role]]',
+                                   'ip': '[[master_pod_ip]]'}}]},
+        ])
+        before = copy.deepcopy(original)
+        result = module.standardize_dashboard(original)
+        self.assertEqual(before, original)
+        resources = result['panels'][0]
+        self.assertEqual(['Master 网络收发带宽'], [p['title'] for p in resources['panels']])
+        self.assertFalse(any(p['title'] == 'Master - 容器网络' for p in result['panels']))
+        target, = resources['panels'][0]['targets']
+        self.assertIn('$tag_ip', target['alias'])
+        self.assertIn('没有 host_ip 标签', resources['description'])
+        self.assertNotIn('host_ip', target['tags'])
+        variables = {v['name']: v for v in result['templating']['list']}
+        self.assertEqual('*', variables['host']['allValue'])
+        self.assertEqual(result, module.standardize_dashboard(result))
 
     def test_rejects_other_dashboard(self):
         with self.assertRaisesRegex(ValueError, 'NaviSched'):

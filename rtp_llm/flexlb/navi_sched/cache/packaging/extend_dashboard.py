@@ -254,7 +254,7 @@ def configure_cache_filters(original):
                     target["alias"] += " / $tag_record_type"
             configure(panel.get("panels", []))
     configure(dashboard.get("panels", []))
-    return dashboard
+    return standardize_dashboard(dashboard)
 
 
 def main():
@@ -267,7 +267,71 @@ def main():
     dashboard = (configure_cache_filters(original) if any(
         p.get("description") == "navi_sched_cache" for p in original.get("panels", []))
         else extend_dashboard(original))
+    dashboard = standardize_dashboard(dashboard)
     args.output.write_text(json.dumps(dashboard, ensure_ascii=False, indent=2))
+
+
+def standardize_dashboard(original):
+    """Use NaviSched's tag substitution for shared selectors, including wildcard and multi-select."""
+    dashboard = copy.deepcopy(original)
+    for variable in dashboard.get("templating", {}).get("list", []):
+        if variable["name"] == "host":
+            variable["allValue"] = "*"
+
+    def walk(panels):
+        for panel in panels:
+            yield panel
+            yield from walk(panel.get("panels", []))
+
+    for panel in walk(dashboard["panels"]):
+        for target in panel.get("targets", []):
+            filters = target.get("filters", [])
+            if any("[[" in str(f.get("filter", "")) and f.get("type") == "literal_or" for f in filters):
+                tags = dict(target.get("tags", {}))
+                for item in filters:
+                    if item.get("type") not in ("literal_or", "wildcard"):
+                        raise ValueError("Cannot convert compound filter in " + panel["title"])
+                    tags[item["tagk"]] = item["filter"]
+                target["tags"] = tags
+                target.pop("filters", None)
+            if panel.get("description") == "navi_sched_cache_host_list":
+                target["alias"] = "$tag_host_ip"
+            elif target.get("metric", "").startswith("navi_sched.cache."):
+                tags = target.get("tags", {})
+                alias = target.get("alias", "").split(" / $tag_hippo_app")[0]
+                for tag in ("hippo_app", "host_ip", "hippo_role", "container_ip"):
+                    if tag in tags and "$tag_" + tag not in alias:
+                        alias += " / $tag_" + tag
+                target["alias"] = alias
+            if target.get("tenant") == "asi":
+                tags = target.get("tags", {})
+                alias = target.get("alias", panel["title"])
+                for tag in ("hippo_app", "hippo_role", "ip"):
+                    if tag in tags and "$tag_" + tag not in alias:
+                        alias += " / $tag_" + tag
+                target["alias"] = alias
+
+    rows = dashboard["panels"]
+    resources = next((p for p in rows if p["title"] == "Master - 容器资源与健康"), None)
+    network_row = next((p for p in rows if p["title"] == "Master - 容器网络"), None)
+    if network_row:
+        if resources is None:
+            raise ValueError("Container network panels require the container resource group")
+        start = rows.index(network_row)
+        end = next((i for i in range(start + 1, len(rows)) if rows[i]["type"] == "row"), len(rows))
+        network_panels = network_row.get("panels", []) + rows[start + 1:end]
+        resources.setdefault("panels", []).extend(network_panels)
+        del rows[start:end]
+        for index, panel in enumerate(resources["panels"]):
+            panel["gridPos"] = dict(x=(index % 2) * 12, y=resources.get("gridPos", {}).get("y", 0) + 1 + index // 2 * 8, w=12, h=8)
+    if resources is not None:
+        scope = "适用筛选为应用、容器角色、容器 IP。该 ASI 数据源没有 host_ip 标签，物理机 host 筛选仅影响业务指标。"
+        resources["description"] = scope
+        for panel in resources.get("panels", []):
+            description = panel.get("description", "")
+            if scope not in description:
+                panel["description"] = (description + "\n\n" + scope).strip()
+    return dashboard
 
 
 if __name__ == '__main__':
