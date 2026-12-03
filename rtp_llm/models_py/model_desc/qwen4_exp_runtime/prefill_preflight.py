@@ -281,7 +281,7 @@ def _checked_prefill_scope(entries, host_values, input_ids):
         rows = input_ids.numel()
         if (
             entries
-            and 32768 < rows <= 65536
+            and PrefillWorkspace.supports_rows(rows)
             and torch.is_inference_mode_enabled()
             and not torch.cuda.is_current_stream_capturing()
         ):

@@ -2,12 +2,15 @@
 
 import logging
 import os
+from types import SimpleNamespace
 from typing import List
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
 
+from rtp_llm.models_py.triton_kernels.fla import chunk
 from rtp_llm.models_py.triton_kernels.fla.chunk import chunk_gated_delta_rule
 from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h,
@@ -220,6 +223,35 @@ def test_chunk_varlen(
     assert_close("ht", ref_ht, tri_ht.transpose(-1, -2), 0.005)
 
 
+def test_borrowed_h_and_private_u_have_independent_lifetimes():
+    torch.manual_seed(901)
+    q, k, v = torch.randn(3, 1, 73, 2, 64, dtype=torch.bfloat16, device=device).unbind()
+    beta = torch.rand(1, 73, 2, dtype=torch.bfloat16, device=device)
+    g = -torch.rand_like(beta)
+    storage = torch.empty(2 * 2 * 64 * 64 * 4, device=device, dtype=torch.uint8)
+    workspace = SimpleNamespace(bytes=lambda size: storage[:size])
+    expected = chunk_gated_delta_rule(q, k, v, g, beta, output_final_state=True)
+    with patch.object(
+        chunk, "chunk_gated_delta_rule_fwd_h", wraps=chunk_gated_delta_rule_fwd_h
+    ) as recurrence:
+        borrowed = chunk_gated_delta_rule(
+            q, k, v, g, beta, output_final_state=True, state_workspace=workspace
+        )
+        assert not recurrence.call_args.kwargs["reuse_u"]
+        private = chunk_gated_delta_rule(
+            q, k, v, g, beta, output_final_state=True, reuse_u=True
+        )
+        assert recurrence.call_args.kwargs["reuse_u"]
+    assert borrowed[1].data_ptr() == storage.data_ptr()
+    assert private[1].data_ptr() != storage.data_ptr()
+    for actual in (borrowed, private):
+        for tensor, reference in zip(actual, expected):
+            torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
+    storage.zero_()
+    assert torch.count_nonzero(borrowed[1]) == 0
+    assert torch.count_nonzero(private[1]) > 0
+
+
 def test_recurrence_reuses_private_u():
     torch.manual_seed(421)
     dtype = torch.bfloat16
@@ -241,6 +273,7 @@ def test_recurrence_reuses_private_u():
 
 if __name__ == "__main__":
     if torch.version.hip is None:
+        test_borrowed_h_and_private_u_have_independent_lifetimes()
         test_recurrence_reuses_private_u()
     test_params = [
         # (H, D, mask_p, cu_seqlens, dtype, state_dtype)

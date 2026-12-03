@@ -130,7 +130,9 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             )
             if workspace is not None and not workspace.matches(expert_x.device, rows):
                 workspace = None
-            tile_rows = 12288 if workspace is not None else tiling.tile_rows
+            tile_rows = (
+                workspace.moe_tile_rows if workspace is not None else tiling.tile_rows
+            )
             output = self._tiled_prefill(
                 expert_x, ids, scales, dtype, tile_rows, workspace
             )

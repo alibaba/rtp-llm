@@ -175,8 +175,8 @@ def chunk_gated_delta_rule_fwd(
     output_final_state: bool,
     cu_seqlens: Optional[torch.LongTensor] = None,
     *,
-    return_intermediates: bool = True,
     state_workspace=None,
+    reuse_u: bool = False,
 ):
     # AMD: scale g to log2 domain (multiply cumsum by 1/ln2) so AMD-side
     # downstream kernels can use the single-instruction exp2.
@@ -220,9 +220,8 @@ def chunk_gated_delta_rule_fwd(
             cu_seqlens=cu_seqlens,
         )
 
-    if not return_intermediates:
-        # The solve matrix is no longer needed once w and u have been enqueued.
-        A = None
+    # The solve matrix is no longer needed once w and u have been enqueued.
+    del A
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -231,11 +230,10 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
-        reuse_u=state_workspace is not None and not is_amd,
+        reuse_u=reuse_u and not is_amd,
         state_workspace=state_workspace,
     )
-    if not return_intermediates:
-        w = None
+    del w
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -245,7 +243,7 @@ def chunk_gated_delta_rule_fwd(
         scale=scale,
         cu_seqlens=cu_seqlens,
     )
-    return g, o, A, final_state, w, h, v_new
+    return o, h, final_state
 
 
 @torch.compiler.disable
@@ -415,6 +413,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
         state_workspace=None,
+        reuse_u: bool = False,
     ):
         q_orig = q
         k_orig = k
@@ -428,7 +427,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 q = l2norm_fwd(q)
                 k = l2norm_fwd(k)
 
-        g, o, A, final_state, w, h, v_new = chunk_gated_delta_rule_fwd(
+        o, h, final_state = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -438,8 +437,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
-            return_intermediates=state_workspace is None,
             state_workspace=state_workspace,
+            reuse_u=reuse_u,
         )
         return o.to(q.dtype), h, final_state
 
@@ -458,6 +457,8 @@ def chunk_gated_delta_rule(
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     state_workspace=None,
+    *,
+    reuse_u: bool = False,
 ):
     r"""
     Args:
@@ -486,10 +487,18 @@ def chunk_gated_delta_rule(
         head_first (Optional[bool]):
             Whether the inputs are in the head-first format, which is not supported for variable-length inputs.
             Default: `False`.
+        state_workspace:
+            Optional scratch storage for the FP32 per-chunk states. Consume the
+            returned `h` on the calling stream before reusing this storage.
+        reuse_u (bool):
+            Allow the CUDA recurrence to overwrite its private value intermediate.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
+        h (torch.Tensor):
+            FP32 per-chunk states in V-first layout. With `state_workspace`,
+            this tensor borrows its storage. Otherwise it owns its allocation.
         final_state (torch.Tensor):
             Final state of shape `[N, H, V, K]` if `output_final_state=True` else `None`.
 
@@ -506,7 +515,7 @@ def chunk_gated_delta_rule(
         >>> beta = torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda').sigmoid()
         >>> g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda'))
         >>> h0 = torch.randn(B, H, V, K, dtype=torch.bfloat16, device='cuda')
-        >>> o, ht = chunk_gated_delta_rule(
+        >>> o, h, ht = chunk_gated_delta_rule(
             q, k, v, g, beta,
             initial_state=h0,
             output_final_state=True
@@ -515,7 +524,7 @@ def chunk_gated_delta_rule(
         >>> q, k, v, beta, g = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, beta, g))
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
-        >>> o_var, ht_var = chunk_gated_delta_rule(
+        >>> o_var, h_var, ht_var = chunk_gated_delta_rule(
             q, k, v, g, beta,
             initial_state=h0,
             output_final_state=True,
@@ -594,6 +603,7 @@ def chunk_gated_delta_rule(
         cu_seqlens,
         use_qk_l2norm_in_kernel,
         state_workspace,
+        reuse_u,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

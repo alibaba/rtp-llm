@@ -534,6 +534,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         attn_meta: Qwen3NextMetadata,
         *,
         state_workspace=None,
+        reuse_u: bool = False,
     ) -> torch.Tensor:
         g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
         ssm_states = (
@@ -667,6 +668,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 output_final_state=True,
                 cu_seqlens=cu_seqlens_without_padding,
                 state_workspace=state_workspace,
+                reuse_u=reuse_u,
                 use_qk_l2norm_in_kernel=True,
             )
         if ssm_states is not None and not use_flydsl_chunk_gdn:
