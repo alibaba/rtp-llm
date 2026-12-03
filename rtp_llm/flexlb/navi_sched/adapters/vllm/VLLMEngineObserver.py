@@ -4673,6 +4673,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
 
     def _cleanup_finished_forward_requests(self, native_requests):
         for external_request_id, state in list(self._forward_request_states.items()):
+            if external_request_id in native_requests:
+                continue
             with state.lock:
                 if state.released and external_request_id not in native_requests:
                     self._forward_request_states.pop(external_request_id, None)

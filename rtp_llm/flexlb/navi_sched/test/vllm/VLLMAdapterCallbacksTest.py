@@ -1,12 +1,17 @@
 """Device-free tests for NaviSched callbacks delegated by native vLLM."""
 
+import ast
 import logging
 import os
+import queue
 import sys
+import threading
 import types
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 ADAPTER = Path(__file__).resolve().parents[2] / "adapters/vllm"
@@ -396,6 +401,166 @@ class CacheTouchCompatibilityTest(unittest.TestCase):
                 self.assertEqual(events, [("touch", blocks), ("free", blocks)])
                 self.assertEqual(observer._cache_touch_promoted_blocks, 2)
                 self.assertFalse(observer._cache_touch_queue)
+
+
+
+_cleanup_source = ADAPTER / "VLLMEngineObserver.py"
+_cleanup_tree = ast.parse(_cleanup_source.read_text())
+_cleanup_observer = next(
+    node for node in _cleanup_tree.body
+    if isinstance(node, ast.ClassDef) and node.name == "VLLMEngineObserver"
+)
+_cleanup_method = next(
+    node for node in _cleanup_observer.body
+    if isinstance(node, ast.FunctionDef)
+    and node.name == "_cleanup_finished_forward_requests"
+)
+_cleanup_namespace = {}
+exec(
+    compile(
+        ast.fix_missing_locations(ast.Module(body=[_cleanup_method], type_ignores=[])),
+        str(_cleanup_source),
+        "exec",
+    ),
+    _cleanup_namespace,
+)
+cleanup_forward_requests = _cleanup_namespace["_cleanup_finished_forward_requests"]
+
+class VLLMForwardRequestCleanupTest(unittest.TestCase):
+    @staticmethod
+    def observer(states):
+        observer = SimpleNamespace(_forward_request_states=dict(states))
+        observer._cleanup_finished_forward_requests = types.MethodType(
+            cleanup_forward_requests, observer
+        )
+        return observer
+
+    def test_registered_requests_skip_batch_lock(self):
+        for released in (False, True):
+            lock = mock.MagicMock()
+            state = SimpleNamespace(released=released, lock=lock)
+            observer = self.observer({"request": state})
+            observer._cleanup_finished_forward_requests({"request": object()})
+            self.assertIs(observer._forward_request_states["request"], state)
+            lock.__enter__.assert_not_called()
+
+    def test_released_absent_request_is_removed_under_lock(self):
+        lock = mock.MagicMock()
+        observer = self.observer({"request": SimpleNamespace(released=True, lock=lock)})
+        observer._cleanup_finished_forward_requests({})
+        self.assertEqual(observer._forward_request_states, {})
+        lock.__enter__.assert_called_once()
+
+    def test_pending_absent_request_is_retained(self):
+        lock = mock.MagicMock()
+        state = SimpleNamespace(released=False, lock=lock)
+        observer = self.observer({"request": state})
+        observer._cleanup_finished_forward_requests({})
+        self.assertIs(observer._forward_request_states["request"], state)
+        lock.__enter__.assert_called_once()
+
+    def test_shared_batch_keeps_registered_request(self):
+        state = SimpleNamespace(released=True, lock=threading.Lock())
+        observer = self.observer({"registered": state, "absent": state})
+        observer._cleanup_finished_forward_requests({"registered": object()})
+        self.assertEqual(list(observer._forward_request_states), ["registered"])
+        self.assertIs(observer._forward_request_states["registered"], state)
+
+    def test_all_release_and_registration_combinations(self):
+        request_ids = ("0", "request", "18446744073709551615", "查询")
+        for released_bits in range(16):
+            for registered_bits in range(16):
+                states = {
+                    request_id: SimpleNamespace(
+                        released=bool(released_bits & (1 << index)),
+                        lock=threading.Lock(),
+                    )
+                    for index, request_id in enumerate(request_ids)
+                }
+                registered = {
+                    request_id: object()
+                    for index, request_id in enumerate(request_ids)
+                    if registered_bits & (1 << index)
+                }
+                observer = self.observer(states)
+                observer._cleanup_finished_forward_requests(registered)
+                expected = [
+                    request_id
+                    for index, request_id in enumerate(request_ids)
+                    if not released_bits & (1 << index)
+                    or registered_bits & (1 << index)
+                ]
+                self.assertEqual(list(observer._forward_request_states), expected)
+
+    def test_registration_is_rechecked_after_lock(self):
+        registered = {}
+        lock = mock.MagicMock()
+        lock.__enter__.side_effect = lambda: registered.update(request=object())
+        state = SimpleNamespace(released=True, lock=lock)
+        observer = self.observer({"request": state})
+        observer._cleanup_finished_forward_requests(registered)
+        self.assertIs(observer._forward_request_states["request"], state)
+        lock.__enter__.assert_called_once()
+
+    def test_contended_registered_lock_old_new_old(self):
+        def original_cleanup(observer, registered):
+            for request_id, state in list(observer._forward_request_states.items()):
+                with state.lock:
+                    if state.released and request_id not in registered:
+                        observer._forward_request_states.pop(request_id, None)
+
+        first_events = []
+        for cleanup in (original_cleanup, cleanup_forward_requests, original_cleanup):
+            events = queue.Queue()
+            held = threading.Lock()
+            held.acquire()
+            finished = threading.Event()
+
+            class BatchLock:
+                def __enter__(self):
+                    events.put("lock_attempted")
+                    held.acquire()
+
+                def __exit__(self, *args):
+                    held.release()
+
+            observer = self.observer(
+                {"request": SimpleNamespace(released=False, lock=BatchLock())}
+            )
+
+            def run():
+                try:
+                    cleanup(observer, {"request": object()})
+                finally:
+                    finished.set()
+                    events.put("done")
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                first_events.append(events.get(timeout=2))
+            finally:
+                held.release()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(finished.is_set())
+            self.assertIn("request", observer._forward_request_states)
+        self.assertEqual(first_events, ["lock_attempted", "done", "lock_attempted"])
+
+    def test_cleanup_failure_is_not_swallowed(self):
+        error = RuntimeError("request removal failed")
+
+        class FailingRequestMap(dict):
+            def pop(self, *args):
+                raise error
+
+        observer = self.observer({})
+        observer._forward_request_states = FailingRequestMap(
+            request=SimpleNamespace(released=True, lock=threading.Lock())
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            observer._cleanup_finished_forward_requests({})
+        self.assertIs(caught.exception, error)
 
 
 if __name__ == "__main__":
