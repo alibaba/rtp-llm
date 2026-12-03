@@ -88,11 +88,11 @@ def _prepare_paged_inputs(
         raise RuntimeError("qwen4_exp sparse GQA Graph requires host lengths")
     if graph_paged and bool(torch.any(lengths_source < 0).item()):
         raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
-    cached = getattr(self, "_qsa_target_visible_lengths", None)
+    cached = self._qsa_target_visible_lengths
     self._qsa_target_visible_lengths = None
-    target_kv_lens_masked = getattr(self, "_qsa_target_visible_lengths_masked", False)
+    target_kv_lens_masked = self._qsa_target_visible_lengths_masked
     self._qsa_target_visible_lengths_masked = False
-    cached_decode = getattr(self, "_qsa_decode_visible_lengths", None)
+    cached_decode = self._qsa_decode_visible_lengths
     self._qsa_decode_visible_lengths = None
     block_table = self.attn_inputs.kv_cache_kernel_block_id_device
     kv_lens_masked = False
@@ -101,7 +101,7 @@ def _prepare_paged_inputs(
         if not (
             owner_inputs is self.attn_inputs
             and owner_tokens == tokens
-            and isinstance(kv_lens, torch.Tensor)
+            and kv_lens is not None
             and kv_lens.device == qkv.device
             and kv_lens.dtype == torch.int32
             and tuple(kv_lens.shape) == (batch, query_len)
@@ -120,7 +120,7 @@ def _prepare_paged_inputs(
             owner_inputs is self.attn_inputs
             and owner_tokens == tokens
             and owner_table is block_table
-            and isinstance(kv_lens, torch.Tensor)
+            and kv_lens is not None
             and kv_lens.device == qkv.device
             and kv_lens.dtype == torch.int32
             and tuple(kv_lens.shape) == (batch, query_len)

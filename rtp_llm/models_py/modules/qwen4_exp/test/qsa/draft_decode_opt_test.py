@@ -286,8 +286,8 @@ class Qwen4MtpDraftDecodeOptTest(unittest.TestCase):
     def test_b8_b16_cub_packed_draft_topk_16k_short_and_long_prefixes_graph(self):
         from rtp_llm.models_py.kernels.cuda.qsa import cub_topk as cub
         from rtp_llm.models_py.kernels.cuda.qsa.draft_metadata_triton import draft_rows
-        from rtp_llm.models_py.kernels.cuda.qsa.test.qsa_cub_topk_test import (
-            QsaCubTopkTest,
+        from rtp_llm.models_py.kernels.cuda.qsa.test.reference.cub_topk_reference import (
+            cub_topk_reference,
         )
 
         for batch in (8, 16):
@@ -362,7 +362,7 @@ class Qwen4MtpDraftDecodeOptTest(unittest.TestCase):
                     _, inverse, valid, _, visible = draft_rows(
                         lengths, prefix, cu, rows
                     )
-                    fixed = QsaCubTopkTest.reference(scores, visible.flatten())
+                    fixed = cub_topk_reference(scores, visible.flatten())
                     expected = torch.where(
                         valid[:, None], fixed.index_select(0, inverse), -1
                     )
@@ -883,7 +883,7 @@ class Qwen4MtpDraftDecodeOptTest(unittest.TestCase):
                 layers=[SimpleNamespace(self_attn=attn, mlp=None)],
             )
             prepare_draft_bf16_projections(dummy_model)
-            self.assertTrue(hasattr(attn, "_draft_merged_qkv_gate_idx"))
+            self.assertIsNotNone(attn._draft_merged_qkv_gate_idx)
 
             # Build caches & inputs for draft extend graph.
             pages = batch * 4 + 2
@@ -1036,9 +1036,9 @@ class Qwen4MtpDraftDecodeOptTest(unittest.TestCase):
                             )
                             self.assertEqual(spy_topk.call_count, 1)
                             self.assertEqual(spy_fmha.call_count, 1)
-                            self.assertTrue(
-                                spy_fmha.call_args.kwargs.get("packed_qsa_tail")
-                            )
+                            fmha_kwargs = spy_fmha.call_args.kwargs
+                            self.assertIn("packed_qsa_tail", fmha_kwargs)
+                            self.assertTrue(fmha_kwargs["packed_qsa_tail"])
                             return out, idx_kv_raw.clone(), idx_st_raw.clone()
                     out = attn(hidden, fmha, main_cache, attn_inputs, qsa_runtime=ctx)
                     return out, idx_kv_raw.clone(), idx_st_raw.clone()

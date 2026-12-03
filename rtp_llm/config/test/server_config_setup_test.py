@@ -25,7 +25,13 @@ from rtp_llm.config.server_config_setup import (
     setup_and_configure_server,
     setup_default_args,
 )
-from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod, KvCacheDataType, NcclCommConfig, RoleType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    CPRotateMethod,
+    KvCacheDataType,
+    NcclCommConfig,
+    RoleType,
+)
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.start_backend_server import start_backend_server
 
@@ -42,7 +48,15 @@ def _jit_env(**values):
 
 
 class RtxPeerTransportTest(TestCase):
-    def configure(self, *, capability=(12, 0), peer=True, explicit=None, role=None):
+    def configure(
+        self,
+        *,
+        capability=(12, 0),
+        peer=True,
+        probe_error=None,
+        explicit=None,
+        role=None,
+    ):
         configs = PyEnvConfigs()
         configs.model_args.model_type = "fake_model"
         if role is not None:
@@ -59,19 +73,19 @@ class RtxPeerTransportTest(TestCase):
             patch("torch.cuda.get_device_capability", return_value=capability),
             patch(
                 "torch.cuda.can_device_access_peer",
-                side_effect=peer if isinstance(peer, Exception) else None,
+                side_effect=probe_error,
                 return_value=peer,
             ),
         ):
             setup_default_args(configs)
-            return os.environ.get("NCCL_P2P_DISABLE")
+            return os.getenv("NCCL_P2P_DISABLE")
 
     def test_blackwell_direct_peers_keep_native_nccl_transport(self):
         self.assertIsNone(self.configure())
 
     def test_missing_peer_or_failed_probe_retains_rtx_fallback(self):
         self.assertEqual(self.configure(peer=False), "1")
-        self.assertEqual(self.configure(peer=RuntimeError("probe failed")), "1")
+        self.assertEqual(self.configure(probe_error=RuntimeError("probe failed")), "1")
 
     def test_older_rtx_retains_existing_policy(self):
         self.assertEqual(self.configure(capability=(8, 9)), "1")
@@ -385,7 +399,8 @@ class SingleGpuBackendRankTest(TestCase):
             selected_world_rank,
             pipe_writer,
             service_draining=None,
-            *, scr_manifest,
+            *,
+            scr_manifest,
         ):
             self.assertIsNone(scr_manifest)
             set_parallelism_config(
@@ -868,7 +883,9 @@ class GenerateConfigTest(TestCase):
         restored_source = restore(source_state)
         self.assertEqual(restored_source.dsv4_fixed_pool_blocks, 512)
         self.assertEqual(restored_source.dsv4_hca_state_pool_blocks, 256)
-        self.assertEqual(restored_source.memory_cache_max_descriptors_per_transfer_batch, 17)
+        self.assertEqual(
+            restored_source.memory_cache_max_descriptors_per_transfer_batch, 17
+        )
         self.assertFalse(hasattr(restored_source, "write_cache_sync"))
 
         write_sync_state = (state[0], 2, *legacy_state[2:57], True)

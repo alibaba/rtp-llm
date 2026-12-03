@@ -180,8 +180,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         return None
     batch = accept_len.numel()
     single_boundary = (
-        getattr(transaction, "graph_key", None) is not None
-        and transaction.query_len <= stage.page_size
+        transaction.graph_key is not None and transaction.query_len <= stage.page_size
     )
     fields = 6 if single_boundary else 3
     payload = torch.empty(

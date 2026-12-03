@@ -721,6 +721,9 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
 
 
 class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
+    # Set by Qwen4 when it enables the fused target-verify recurrent path.
+    _qwen4_layer_idx: Optional[int] = None
+
     @staticmethod
     def _is_target_verify(
         attn_inputs: PyAttentionInputs, attn_meta: Qwen3NextMetadata
@@ -890,7 +893,7 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 scale=None,
             )
         else:
-            layer_idx = getattr(self, "_qwen4_layer_idx", None)
+            layer_idx = self._qwen4_layer_idx
             fla_block_map = self._get_fla_block_map(attn_inputs)
             if is_target_verify and layer_idx is not None:
                 fused_out = try_fused_recurrent_gdn_verify(

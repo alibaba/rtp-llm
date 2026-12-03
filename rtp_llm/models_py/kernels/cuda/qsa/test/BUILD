@@ -92,6 +92,7 @@ models_py_test(
     name = "qsa_cub_topk_test",
     src = "qsa_cub_topk_test.py",
     gpu = "RTX_5000_PRO_CU13",
+    deps = ["//rtp_llm/models_py/kernels/cuda/qsa/test/reference:math_references"],
 )
 
 models_py_test(

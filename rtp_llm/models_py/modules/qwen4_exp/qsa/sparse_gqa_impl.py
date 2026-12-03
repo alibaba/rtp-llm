@@ -49,6 +49,11 @@ from .fmha_plans import IncrementalPrefillInputs, PagedInputs
 class SparseGqaFmhaImpl(FMHAImplBase):
     """Block-sparse GQA attention for qwen4 prefill and paged decode."""
 
+    # One-shot handoffs from the QSA owner to the next paged-input preparation.
+    _qsa_target_visible_lengths = None
+    _qsa_target_visible_lengths_masked = False
+    _qsa_decode_visible_lengths = None
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,

@@ -5,6 +5,9 @@ import torch
 
 from rtp_llm.models_py.kernels.cuda.qsa import cub_topk as cub
 from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_tokens
+from rtp_llm.models_py.kernels.cuda.qsa.test.reference.cub_topk_reference import (
+    cub_topk_reference,
+)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
@@ -71,26 +74,7 @@ class QsaCubTopkTest(unittest.TestCase):
 
     @staticmethod
     def reference(scores, lengths, finite=True):
-        masked = scores.masked_fill(
-            torch.arange(scores.shape[1], device=scores.device)[None, :]
-            >= lengths[:, None] // 4,
-            float("-inf"),
-        )
-        values, indices = torch.topk(masked, 512, dim=-1)
-        valid = torch.isfinite(values) if finite else values > float("-inf")
-        tokens = (
-            torch.where(
-                valid[..., None],
-                indices[..., None] * 4 + torch.arange(4, device=scores.device),
-                -1,
-            )
-            .flatten(1)
-            .int()
-        )
-        tail = lengths[:, None] // 4 * 4 + torch.arange(3, device=scores.device)
-        return torch.cat(
-            (tokens, torch.where(tail < lengths[:, None], tail, -1).int()), 1
-        )
+        return cub_topk_reference(scores, lengths, finite)
 
     def test_native_bits_ties_nan_signs_ragged_and_partial_columns(self):
         for rows in (1, 3, 4, 8, 16, 20, 24, 28, 32):

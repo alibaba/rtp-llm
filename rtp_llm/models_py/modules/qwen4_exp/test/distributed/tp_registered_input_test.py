@@ -1,4 +1,3 @@
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -8,87 +7,181 @@ import torch
 from rtp_llm.models_py.distributed import all_reduce as parent
 from rtp_llm.models_py.distributed.flashinfer_ipc_all_reduce import (
     FlashInferIpcAllReduce,
+    IpcInitializationError,
 )
 from rtp_llm.models_py.modules.qwen4_exp import tp_reduce
 
 
 class TargetReducePolicyTest(unittest.TestCase):
-    def prepare(self, mode="ipc256", peers=None, config=None, parallelism=None):
-        config = config or SimpleNamespace(is_mtp=False)
+    MAX_BYTES = 256 * 2560 * 2
+    META_BYTES = 4096
+    REQUIRED_BYTES = 8 * 1024 * 1024 + 2 * MAX_BYTES + META_BYTES
+
+    def communicator(self, **overrides):
+        values = dict(
+            disabled=False,
+            cpp_small_enabled=True,
+            group=object(),
+            device=torch.device("cuda:0"),
+            _workspace=SimpleNamespace(
+                ops=SimpleNamespace(meta_size=MagicMock(return_value=self.META_BYTES))
+            ),
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def prepare(
+        self,
+        peers=None,
+        config=None,
+        parallelism=None,
+        communicator=None,
+        free_bytes=None,
+        ctor_error=None,
+    ):
+        config = config or SimpleNamespace(is_mtp=False, hidden_size=2560)
         parallelism = parallelism or SimpleNamespace(
             role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2
         )
-        communicator = SimpleNamespace(
-            disabled=False, cpp_small_enabled=True, group=object()
-        )
+        communicator = communicator or self.communicator()
+        free_bytes = self.REQUIRED_BYTES if free_bytes is None else free_bytes
 
-        def exchange(values, local_mode, group):
+        def exchange(group, state, tag):
             self.assertIs(group, communicator.group)
-            values[:] = peers if peers is not None else [local_mode] * 2
+            self.assertEqual(tag, "qwen4_target_memory")
+            return [state, None] if peers is None else [state, *peers]
 
-        values = {} if mode is None else {"RTP_QWEN4_TARGET_REDUCE": mode}
         with (
-            patch.dict(os.environ, values, clear=True),
             patch.object(tp_reduce, "get_all_reduce", return_value=communicator),
             patch.object(
-                tp_reduce.dist, "all_gather_object", side_effect=exchange
-            ) as vote,
-            patch.object(tp_reduce, "Qwen4TargetReduce") as constructor,
+                tp_reduce, "exchange_group_state", side_effect=exchange
+            ) as gather,
+            patch.object(
+                torch.cuda, "mem_get_info", return_value=(free_bytes, 2 * free_bytes)
+            ) as mem_info,
+            patch.object(
+                tp_reduce, "Qwen4TargetReduce", side_effect=ctor_error
+            ) as constructor,
         ):
             result = tp_reduce.prepare_target_reduce(config, parallelism)
-            return result, vote, constructor, communicator
+        return result, gather, mem_info, constructor, communicator
 
-    def test_explicit_ipc_requires_both_ranks_to_agree(self):
-        result, vote, constructor, communicator = self.prepare()
+    def test_agreed_memory_constructs_target_reduce(self):
+        result, gather, mem_info, constructor, communicator = self.prepare()
         self.assertIs(result, constructor.return_value)
-        constructor.assert_called_once_with(communicator)
-        vote.assert_called_once()
+        constructor.assert_called_once_with(communicator, max_bytes=self.MAX_BYTES)
+        communicator._workspace.ops.meta_size.assert_called_once_with()
+        mem_info.assert_called_once_with(communicator.device)
+        gather.assert_called_once_with(communicator.group, None, "qwen4_target_memory")
 
-    def test_default_preserves_original_target_reduction(self):
-        result, vote, constructor, _ = self.prepare(mode=None)
+    def test_pdfusion_and_enum_style_roles_are_eligible(self):
+        for role in ("PDFUSION", "RoleType.DECODE"):
+            with self.subTest(role=role):
+                result, _, _, constructor, _ = self.prepare(
+                    parallelism=SimpleNamespace(
+                        role_type=role, tp_size=2, dp_size=1, local_world_size=2
+                    )
+                )
+                self.assertIs(result, constructor.return_value)
+
+    def test_insufficient_local_memory_is_exchanged_and_skips_workspace(self):
+        result, gather, _, constructor, communicator = self.prepare(
+            free_bytes=self.REQUIRED_BYTES - 1
+        )
         self.assertIsNone(result)
-        self.assertEqual(vote.call_args.args[1], "legacy")
+        gather.assert_called_once_with(
+            communicator.group,
+            "insufficient free memory for target IPC workspace",
+            "qwen4_target_memory",
+        )
         constructor.assert_not_called()
 
-    def test_explicit_legacy_or_rank_disagreement_keeps_original_collectives(self):
-        for mode, peers in (
-            ("legacy", None),
-            ("ipc256", ["ipc256", "legacy"]),
-            ("legacy", ["legacy", "ipc256"]),
-        ):
-            with self.subTest(mode=mode, peers=peers):
-                result, vote, constructor, _ = self.prepare(mode, peers)
-                self.assertIsNone(result)
-                vote.assert_called_once()
-                constructor.assert_not_called()
+    def test_peer_memory_failure_keeps_existing_reducer(self):
+        result, gather, _, constructor, _ = self.prepare(peers=["peer out of memory"])
+        self.assertIsNone(result)
+        gather.assert_called_once()
+        constructor.assert_not_called()
 
-    def test_invalid_rank_policy_is_rejected_before_workspace_allocation(self):
-        for peers in (["invalid", "ipc256"], ["ipc256", "invalid"]):
-            with self.subTest(peers=peers):
-                with self.assertRaisesRegex(ValueError, "every rank"):
-                    self.prepare(peers=peers)
+    def test_memory_probe_failure_is_exchanged_without_raising(self):
+        communicator = self.communicator()
+        communicator._workspace.ops.meta_size.side_effect = RuntimeError("meta failed")
+        result, gather, mem_info, constructor, _ = self.prepare(
+            communicator=communicator
+        )
+        self.assertIsNone(result)
+        self.assertEqual(gather.call_args.args[1], "meta failed")
+        mem_info.assert_not_called()
+        constructor.assert_not_called()
 
-    def test_mtp_and_unsupported_topologies_do_not_exchange_or_allocate(self):
-        cases = [(SimpleNamespace(is_mtp=True), None)]
+    def test_workspace_initialization_failure_falls_back(self):
+        result, gather, _, constructor, communicator = self.prepare(
+            ctor_error=IpcInitializationError("setup failed")
+        )
+        self.assertIsNone(result)
+        gather.assert_called_once()
+        constructor.assert_called_once_with(communicator, max_bytes=self.MAX_BYTES)
+
+    def test_ineligible_models_topologies_and_communicators_do_not_exchange(self):
+        topology = dict(role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2)
+        cases = [
+            ("mtp", SimpleNamespace(is_mtp=True, hidden_size=2560), topology, {}),
+            (
+                "hidden_size",
+                SimpleNamespace(is_mtp=False, hidden_size=4096),
+                topology,
+                {},
+            ),
+        ]
         for key, value in (
             ("role_type", "PREFILL"),
             ("tp_size", 4),
             ("dp_size", 2),
             ("local_world_size", 1),
         ):
-            parallelism = dict(
-                role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2
+            cases.append(
+                (
+                    key,
+                    SimpleNamespace(is_mtp=False, hidden_size=2560),
+                    {**topology, key: value},
+                    {},
+                )
             )
-            parallelism[key] = value
-            cases.append((None, SimpleNamespace(**parallelism)))
-        for config, parallelism in cases:
-            with self.subTest(config=config, parallelism=parallelism):
-                result, vote, constructor, _ = self.prepare(
-                    config=config, parallelism=parallelism
+        for key in ("disabled", "cpp_small_enabled"):
+            cases.append(
+                (
+                    key,
+                    SimpleNamespace(is_mtp=False, hidden_size=2560),
+                    topology,
+                    {key: key == "disabled"},
+                )
+            )
+        for name, config, parallelism, overrides in cases:
+            with self.subTest(case=name):
+                result, gather, mem_info, constructor, _ = self.prepare(
+                    config=config,
+                    parallelism=SimpleNamespace(**parallelism),
+                    communicator=self.communicator(**overrides),
                 )
                 self.assertIsNone(result)
-                vote.assert_not_called()
+                gather.assert_not_called()
+                mem_info.assert_not_called()
                 constructor.assert_not_called()
+
+    def test_missing_communicator_does_not_exchange_or_allocate(self):
+        with (
+            patch.object(tp_reduce, "get_all_reduce", return_value=None),
+            patch.object(tp_reduce, "exchange_group_state") as gather,
+            patch.object(tp_reduce, "Qwen4TargetReduce") as constructor,
+        ):
+            result = tp_reduce.prepare_target_reduce(
+                SimpleNamespace(is_mtp=False, hidden_size=2560),
+                SimpleNamespace(
+                    role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2
+                ),
+            )
+        self.assertIsNone(result)
+        gather.assert_not_called()
+        constructor.assert_not_called()
 
 
 class TpRegisteredInputTest(unittest.TestCase):

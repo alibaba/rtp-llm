@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import gc
 import importlib
 import inspect
@@ -589,6 +590,16 @@ class MixedDeviceMetadataModel(CacheStoreForwardModel):
         return super()._forward_one(inputs)
 
 
+@functools.singledispatch
+def _primary_attention_inputs(attention_inputs):
+    return attention_inputs
+
+
+@_primary_attention_inputs.register(dict)
+def _primary_tagged_attention_inputs(attention_inputs):
+    return next(iter(attention_inputs.values()))
+
+
 class DeviceLengthFallbackModel(CacheStoreForwardModel):
     def __init__(self):
         super().__init__()
@@ -596,9 +607,7 @@ class DeviceLengthFallbackModel(CacheStoreForwardModel):
         self.kv_totals = []
 
     def _forward_one(self, inputs):
-        attn = inputs.attention_inputs
-        if isinstance(attn, dict):
-            attn = next(iter(attn.values()))
+        attn = _primary_attention_inputs(inputs.attention_inputs)
         self.kv_totals.append(attn.context_total_kv_length)
         self.metadata.append(
             (

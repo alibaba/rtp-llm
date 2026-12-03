@@ -97,6 +97,12 @@ class Qwen4ExpAttention(Qwen3NextAttention):
     writes and hands request-local token selections to sparse GQA FMHA.
     """
 
+    is_mtp_draft: bool = False
+    # Packed draft projections, installed by prepare_draft_bf16_projections.
+    _draft_merged_qkv_gate_idx: Optional[torch.Tensor] = None
+    _draft_merged_widths: Optional[tuple] = None
+    _draft_merged_sources: Optional[tuple] = None
+
     def __init__(
         self,
         attn_config: AttentionConfigs,
@@ -191,7 +197,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             )
         )
         raw_draft_decode = (
-            bool(getattr(self, "is_mtp_draft", False))
+            self.is_mtp_draft
             and not bool(qsa_runtime.main_inputs.is_prefill)
             and not bool(qsa_runtime.main_inputs.is_target_verify)
             and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
@@ -420,7 +426,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
 
                 prepared = None
                 precomputed_qkv = None
-                merged_w = getattr(self, "_draft_merged_qkv_gate_idx", None)
+                merged_w = self._draft_merged_qkv_gate_idx
                 is_draft_decode_merged = (
                     not bool(qsa_runtime.main_inputs.is_prefill)
                     and not bool(qsa_runtime.main_inputs.is_target_verify)
@@ -444,7 +450,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                     and hidden_states.shape[1] == merged_w.shape[1]
                     and hidden_states.is_contiguous()
                     and not hidden_states.requires_grad
-                    and getattr(self, "_draft_merged_sources", None)
+                    and self._draft_merged_sources
                     == (self.qkv_proj, self.gate, self.qsa_indexer)
                     and not (
                         self.qkv_proj._forward_pre_hooks
@@ -532,9 +538,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         set_selected(selected, packed_qsa_decode=True)
                     else:
                         set_selected(selected)
-                    decode_kv_lens = getattr(qsa_runtime, "_decode_main_kv_lens", None)
-                    if decode_kv_lens is not None and isinstance(
-                        fmha_impl, _sparse_gqa_backend.SparseGqaFmhaImpl
+                    decode_kv_lens = qsa_runtime._decode_main_kv_lens
+                    if (
+                        decode_kv_lens is not None
+                        and type(fmha_impl) is _sparse_gqa_backend.SparseGqaFmhaImpl
                     ):
                         fmha_impl._qsa_decode_visible_lengths = decode_kv_lens
                 fused_gate_forward = getattr(
@@ -853,6 +860,7 @@ class Qwen4ExpModel(Qwen35Model):
     """
 
     _decoder_layer_cls = Qwen4ExpDecoderLayer
+    _warming_fused_ar = None
     # Regions that are not a layer's attention region. Every one must be listed or
     # `_attention_tag` sees more than one candidate and raises -- full-attention
     # layers own three regions once the indexer is enabled.

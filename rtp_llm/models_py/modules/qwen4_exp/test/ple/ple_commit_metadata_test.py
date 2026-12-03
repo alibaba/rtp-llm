@@ -40,6 +40,7 @@ class PLECommitMetadataTest(unittest.TestCase):
             query_len=query,
             batch_size=batch,
             prefixes=prefixes,
+            graph_key=None,
         )
         return transaction, state_table, ctx_table, prefixes
 

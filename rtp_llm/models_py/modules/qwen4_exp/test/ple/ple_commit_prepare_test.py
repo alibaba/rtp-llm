@@ -336,10 +336,8 @@ class PLECommitPrepareTest(unittest.TestCase):
                 resolved_slot=resolution.boundary_slot,
             )[0]
             resolution.verify()
-            for field in vars(golden):
-                self.assertTrue(
-                    torch.equal(getattr(golden, field), getattr(result, field)), field
-                )
+            for field, expected in vars(golden).items():
+                self.assertTrue(torch.equal(expected, vars(result)[field]), field)
 
     def test_rollback_retry_refreshes_distinct_boundary_and_final_pages(self):
         owner, stage, _, _, _ = self.transaction_fixture(batch=3)

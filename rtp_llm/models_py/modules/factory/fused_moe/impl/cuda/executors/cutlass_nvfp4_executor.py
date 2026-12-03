@@ -58,7 +58,7 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
                 not quant_config.is_quanted()
                 or (
                     config.model_config.model_type in ("qwen4_exp", "qwen4_exp_mtp")
-                    and getattr(config.model_config, "_qwen4_nvfp4_source", False)
+                    and config.model_config._qwen4_nvfp4_source
                     and quant_config.bits == 4
                     and quant_config.group_size() == 16
                 )
@@ -86,7 +86,7 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             pinned
             and str(config.parallelism_config.role_type).rsplit(".", 1)[-1] == "PREFILL"
             and config.model_config.model_type == "qwen4_exp"
-            and getattr(config.model_config, "_qwen4_nvfp4_source", False)
+            and config.model_config._qwen4_nvfp4_source
             and self.ep_size == 2
             and self.tp_size == 1
             and self.w1.shape == (256, 1280, 160)

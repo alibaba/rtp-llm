@@ -6590,6 +6590,15 @@ static void verifyGlobalChunkBudgetFourRoundPrefix(RoleType role_type, const std
     ASSERT_TRUE(expectPrefillBatch(round4, {s4}, {3}));
 }
 
+static CacheConfig makeMtpPromptBatchCache() {
+    auto cache = rtp_llm::test::makeSimpleMhaCacheConfig(1, 64, 4, DataType::TYPE_FP16, 1, 4);
+    auto draft = cache;
+    for (int i = 0; i < 2; ++i) {
+        cache.mtp_sub_configs.push_back(cache.mergeMTPModule(draft, i, 1));
+    }
+    return cache;
+}
+
 TEST_F(FIFOSchedulerTest, MtpPrefillCoalesceConfig) {
     constexpr auto  key = "RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS";
     autil::EnvGuard restore(key, "0");

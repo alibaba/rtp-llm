@@ -105,9 +105,8 @@ _MROPE_INV_FREQ_CACHE: dict[tuple[float, torch.device], torch.Tensor] = {}
 
 def _get_mrope_inv_freq(base: float, device: torch.device) -> torch.Tensor:
     key = (base, device)
-    cached = _MROPE_INV_FREQ_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if key in _MROPE_INV_FREQ_CACHE:
+        return _MROPE_INV_FREQ_CACHE[key]
     # Avoid creating a cached tensor inside CUDA graph capture; only cache
     # eagerly and fall back to a fresh tensor if first hit during capture.
     inv_freq = base ** (
@@ -125,8 +124,8 @@ def _validate_interleaved_mrope_config(config):
         is_qsa_rope_style(config, "Mrope")
         and int(config.dim) == 64
         and int(config.index_factor) == 3
-        and bool(getattr(config, "indexer_is_neox_style", True))
-        and bool(getattr(config, "mrope_interleaved", False))
+        and bool(config.indexer_is_neox_style)
+        and bool(config.mrope_interleaved)
     ):
         return None
     sections = (
@@ -137,7 +136,7 @@ def _validate_interleaved_mrope_config(config):
     if min(sections) < 0 or sum(sections) != 32 or sections[1] > 11 or sections[2] > 10:
         return None
     base = float(config.base)
-    scale = float(getattr(config, "scale", 1.0))
+    scale = float(config.scale)
     # PyTorch's scalar division can round differently from a Triton reciprocal
     # for scaled MRoPE. The released verify geometry uses unit scale.
     if not (math.isfinite(base) and base > 0 and scale == 1.0):
@@ -181,7 +180,9 @@ def _interleaved_mrope(
     tl.store(SIN + offset + 32, sine, mask=row[:, None] < ROWS)
 
 
-def try_build_interleaved_mrope(positions, config, *, dtype, device, inv_freq=None):
+def try_build_interleaved_mrope(
+    positions, config, *, dtype, device, inv_freq: torch.Tensor | None = None
+):
     """Fused SM120 interleaved MRoPE for [N, 3] positions matching build_interleaved_mrope."""
     validated = _validate_interleaved_mrope_config(config)
     if validated is None or not (
@@ -201,8 +202,7 @@ def try_build_interleaved_mrope(positions, config, *, dtype, device, inv_freq=No
     if inv_freq is None:
         inv_freq = _get_mrope_inv_freq(base, device)
     elif not (
-        isinstance(inv_freq, torch.Tensor)
-        and inv_freq.device == device
+        inv_freq.device == device
         and inv_freq.dtype == torch.float32
         and inv_freq.shape == (32,)
         and inv_freq.is_contiguous()
@@ -277,7 +277,15 @@ def _group_interleaved_mrope(
 
 
 def try_build_group_mrope(
-    pool, slots, in_current, current, config, *, dtype, device, inv_freq=None
+    pool,
+    slots,
+    in_current,
+    current,
+    config,
+    *,
+    dtype,
+    device,
+    inv_freq: torch.Tensor | None = None,
 ):
     """Fused per-layer group_positions gather + interleaved MRoPE in one launch."""
     validated = _validate_interleaved_mrope_config(config)
@@ -310,8 +318,7 @@ def try_build_group_mrope(
     if inv_freq is None:
         inv_freq = _get_mrope_inv_freq(base, device)
     elif not (
-        isinstance(inv_freq, torch.Tensor)
-        and inv_freq.device == device
+        inv_freq.device == device
         and inv_freq.dtype == torch.float32
         and inv_freq.shape == (32,)
         and inv_freq.is_contiguous()

@@ -146,8 +146,7 @@ def select_decode_tokens(
         device=q.device,
     )
 
-    get_frequency = getattr(indexer, "rope_inv_freq", None)
-    frequency = get_frequency(rope_config) if callable(get_frequency) else None
+    frequency = indexer.rope_inv_freq(rope_config)
     prepared = None
     prepared_masked = False
     object.__setattr__(self, "_decode_main_kv_lens", None)
@@ -157,11 +156,9 @@ def select_decode_tokens(
             try_prepare_decode_positions,
         )
 
-        main_block_table = getattr(
-            self.main_inputs, "kv_cache_kernel_block_id_device", None
-        )
+        main_block_table = self.main_inputs.kv_cache_kernel_block_id_device
         can_fuse_main = (
-            isinstance(main_block_table, torch.Tensor)
+            main_block_table is not None
             and main_block_table.is_cuda
             and main_block_table.device == q.device
             and main_block_table.dtype == torch.int32

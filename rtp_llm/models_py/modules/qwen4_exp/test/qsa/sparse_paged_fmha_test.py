@@ -33,6 +33,9 @@ class SparsePagedIndexValidationTest(unittest.TestCase):
             kv_head_num=1,
             head_dim=8,
             attn_configs=SimpleNamespace(kernel_tokens_per_block=4),
+            _qsa_target_visible_lengths=None,
+            _qsa_target_visible_lengths_masked=False,
+            _qsa_decode_visible_lengths=None,
         )
         qkv = torch.zeros((1, 24), device="cuda", dtype=torch.bfloat16)
         selected = torch.tensor([[0, 4, -1]], device="cuda", dtype=torch.int32)

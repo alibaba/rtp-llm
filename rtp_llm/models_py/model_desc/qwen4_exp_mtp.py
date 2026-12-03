@@ -1,5 +1,6 @@
 """Python model descriptor for the Qwen4-Exp MTP draft."""
 
+import functools
 from collections.abc import Mapping
 from typing import Optional
 
@@ -20,6 +21,16 @@ from rtp_llm.models_py.modules.qwen4_exp.weight_views import (
 from rtp_llm.ops import HybridAttentionType, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs
 from rtp_llm.utils.model_weight import W
+
+
+@functools.singledispatch
+def _attention_input_values(groups) -> tuple:
+    return (groups,)
+
+
+@_attention_input_values.register(Mapping)
+def _tagged_attention_input_values(groups) -> tuple:
+    return tuple(groups.values())
 
 
 def normalize_mtp_prefill_positions(inputs, index_factor: int) -> None:
@@ -222,6 +233,8 @@ class Qwen4ExpMTPInputProjection(nn.Module):
 class Qwen4ExpMTPModel(Qwen4ExpModel):
     """One-layer draft model with target-hidden input fusion and QSA."""
 
+    _prepared_step_positions: Optional[tuple] = None
+
     def prepare_mtp_draft_graph_replay(self, inputs, fmha_impl) -> None:
         """Record one device RoPE page-offset refresh for the entire loop."""
         groups = get_attention_inputs_value(inputs)
@@ -238,8 +251,7 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         refreshed once for the replay and covers every step, including page
         crossings. All capture/warmup inputs use the reserved scratch page.
         """
-        groups = get_attention_inputs_value(inputs)
-        values = tuple(groups.values()) if isinstance(groups, Mapping) else (groups,)
+        values = _attention_input_values(get_attention_inputs_value(inputs))
         anchor = values[0]
         lengths_plus_one = anchor.sequence_lengths_plus_1_device
         if (
@@ -268,20 +280,12 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         index_factor = 0
         if self is not None:
             self._prepared_step_positions = None
-            cfg = getattr(self, "config", None)
-            input_ids = getattr(inputs, "input_ids", None)
-            if (
-                cfg is not None
-                and isinstance(input_ids, torch.Tensor)
-                and input_ids.numel() == lengths_plus_one.numel()
-            ):
-                index_factor = int(cfg.attn_config.rope_config.index_factor)
-                raw_pos = [getattr(inputs, "combo_position_ids", None)]
-                raw_pos.extend(
-                    getattr(value, "combo_position_ids", None) for value in values
-                )
+            if inputs.input_ids.numel() == lengths_plus_one.numel():
+                index_factor = int(self.config.attn_config.rope_config.index_factor)
+                raw_pos = [inputs.combo_position_ids]
+                raw_pos.extend(value.combo_position_ids for value in values)
                 if index_factor > 0 and all(
-                    isinstance(t, torch.Tensor)
+                    t is not None
                     and t.dtype == torch.int32
                     and t.device == lengths_plus_one.device
                     and t.numel() == lengths_plus_one.numel() * index_factor
@@ -439,14 +443,11 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         prepare_draft_bf16_projections(self)
 
     def forward(self, inputs: PyModelInputs, fmha_impl=None):
-        prepared = getattr(self, "_prepared_step_positions", None)
+        prepared = self._prepared_step_positions
         self._prepared_step_positions = None
         skip_normalize = False
         if prepared is not None and prepared[0] is inputs:
-            groups = get_attention_inputs_value(inputs)
-            values = (
-                tuple(groups.values()) if isinstance(groups, Mapping) else (groups,)
-            )
+            values = _attention_input_values(get_attention_inputs_value(inputs))
             if (
                 values
                 and not any(

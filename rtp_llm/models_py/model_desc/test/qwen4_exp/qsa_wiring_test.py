@@ -177,6 +177,8 @@ class Qwen4ExpQSAConstructionTest(TestCase):
 
     def _runtime(self, attention, inputs):
         class _Runtime:
+            _decode_main_kv_lens = None
+
             @staticmethod
             def host_values(tensor):
                 return tensor.tolist()

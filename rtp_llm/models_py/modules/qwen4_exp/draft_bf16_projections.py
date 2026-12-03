@@ -133,7 +133,7 @@ def _pack_linear(module, expected_shape: tuple[int, int], *, tinygemm_max_m: int
 def prepare_draft_bf16_projections(model) -> None:
     """Pack qualified Qwen4 MTP draft BF16 projections outside capture."""
     if (
-        not getattr(model.config, "is_mtp", False)
+        not model.config.is_mtp
         or torch.version.hip is not None
         or torch.cuda.is_current_stream_capturing()
     ):
@@ -157,7 +157,7 @@ def prepare_draft_bf16_projections(model) -> None:
     attn = getattr(layer, "self_attn", None)
     if attn is not None:
         o_proj = getattr(attn, "o_proj", None)
-        if o_proj is not None and isinstance(o_proj, CudaF16Linear):
+        if type(o_proj) is CudaF16Linear:
             q_width = int(o_proj.weight.shape[1])
             if q_width in (768, 1536, 3072, 6144):
                 packed_o = _pack_linear(o_proj, (2560, q_width), tinygemm_max_m=8)
@@ -172,8 +172,8 @@ def prepare_draft_bf16_projections(model) -> None:
             qkv_proj is not None
             and gate_proj is not None
             and indexer is not None
-            and getattr(indexer, "qk_projection", None) is None
-            and isinstance(getattr(indexer, "qk_proj", None), torch.Tensor)
+            and indexer.qk_projection is None
+            and indexer.qk_proj is not None
             and _is_qualified_bf16_linear(
                 qkv_proj, (int(qkv_proj.weight.shape[0]), 2560)
             )
@@ -216,7 +216,7 @@ def prepare_draft_bf16_projections(model) -> None:
     mlp = getattr(layer, "mlp", None)
     if mlp is not None:
         router = getattr(mlp, "gate", None)
-        if router is not None and isinstance(router, CudaF16Linear):
+        if type(router) is CudaF16Linear:
             expert_num = int(router.weight.shape[0])
             if expert_num > 0 and expert_num % 16 == 0:
                 packed_router = _pack_linear(

@@ -32,6 +32,7 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             128, device="cuda"
         ).bfloat16()
         self.indexer = SimpleNamespace(
+            rope_inv_freq=lambda _config: None,
             head_dim=128,
             n_heads=4,
             compress_ratio=4,
@@ -47,6 +48,7 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             mrope_dim2=10,
             mrope_dim3=10,
             mrope_interleaved=True,
+            indexer_is_neox_style=True,
             base=10000,
             scale=1.0,
         )

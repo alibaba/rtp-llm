@@ -27,7 +27,7 @@ from .step_metadata import cached_step_value, tensor_signature
 def _prefill_indexer_host_mirror(host, device_tensor, metadata_cache):
     """Use C++'s CPU source or take one batch-local snapshot of the live table."""
     if (
-        isinstance(host, torch.Tensor)
+        host is not None
         and host.device.type == "cpu"
         and host.dtype == device_tensor.dtype
         and host.shape == device_tensor.shape

@@ -28,6 +28,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
     _verify_rows = (8, 16, 32, 64)
     _bf16_verify_overlap = False
     _verify_expert_args = None
+    _fused_ar = None
 
     def prepare_shared_expert_overlap(self) -> None:
         """Allocate streams only for the explicitly qualified Qwen4 layout."""
@@ -55,12 +56,12 @@ class Qwen4MoeLayer(GenericMoeLayer):
         # FP8 shared experts may keep their (1, hidden) gate in BF16/F16; the
         # BF16 source layout needs all three projections to be BF16 linears.
         fp8_shared = (
-            getattr(self.config, "_qwen4_full_fp8_nvfp4", False)
+            self.config._qwen4_full_fp8_nvfp4
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
             and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
         )
-        bf16_shared = getattr(self.config, "_qwen4_nvfp4_source", False) and all(
+        bf16_shared = self.config._qwen4_nvfp4_source and all(
             type(projection) is CudaF16Linear
             and projection.weight.dtype == torch.bfloat16
             for projection in projections
@@ -87,9 +88,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             == (12, 0)
         ):
             return
-        self._bf16_verify_overlap = bf16_shared and not getattr(
-            self.config, "is_mtp", False
-        )
+        self._bf16_verify_overlap = bf16_shared and not self.config.is_mtp
         if bf16_shared and self.top_k == 10:
             from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_verify import (
                 prepare_verify_runner,
@@ -140,9 +139,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
 
         main = torch.cuda.current_stream(hidden_states.device)
         capturing = torch.cuda.is_current_stream_capturing()
-        fused_ar = (
-            getattr(self, "_fused_ar", None) if capturing and is_target_verify else None
-        )
+        fused_ar = self._fused_ar if capturing and is_target_verify else None
         self._shared_input_ready.record(main)
         try:
             with torch.cuda.stream(stream):

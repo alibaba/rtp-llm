@@ -20,7 +20,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4
 
 def prepare(model, inputs):
     comm = get_all_reduce()
-    if comm is None or getattr(model, "_warming_fused_ar", None) is not None:
+    if comm is None or model._warming_fused_ar is not None:
         return
     rows = inputs.input_ids.numel()
     if rows not in (32, 64):
@@ -62,7 +62,7 @@ def prepare(model, inputs):
 
 
 def finish(model):
-    ws = getattr(model, "_warming_fused_ar", None)
+    ws = model._warming_fused_ar
     if ws is not None:
         for layer in model.layers:
             layer.mlp._fused_ar = None

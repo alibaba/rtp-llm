@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
+
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -161,6 +162,9 @@ class ModelConfig(CppModelConfig):
     _extra_weight_bytes: float = 0.0
     _replicated_extra_weight_bytes: float = 0.0
     _extra_weight_param_count: int = 0
+    # Qwen4 checkpoint-format flags set while the model config is prepared.
+    _qwen4_nvfp4_source: bool = False
+    _qwen4_full_fp8_nvfp4: bool = False
 
     # Python-only fields that are allowed to be set
     _python_fields = {
