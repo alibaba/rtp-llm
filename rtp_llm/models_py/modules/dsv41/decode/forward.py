@@ -208,36 +208,28 @@ def build_metadata_eager(
     ``[0, max_seq_len - q_len]`` so the whole ``[start_pos, start_pos + q_len)``
     window stays within KV/compressed pool capacity. Packed verification uses
     each request's actual prefix and query length; its ``q_len`` is only the
-    average ``total_tokens / bs`` used for the packed buffer view.
+    execution group width used for the packed buffer view.
     """
     # Target verify is a multi-token decode. C++ MtpExecutor (see
     # MtpExecutor.cc) clears ``sequence_lengths`` and stashes the
     # prior decode positions into ``prefix_lengths``; ``input_lengths``
     # carries gamma+1 for dense verification, or each selected prefix length+1
     # for packed verification.
-    is_target_verify = bool(getattr(attn, "is_target_verify", False))
-    try:
-        packed_flag = attn.is_packed_target_verify
-    except AttributeError:
-        packed_flag = False
-    packed_verify = bool(packed_flag)
+    is_target_verify = attn.is_target_verify
+    packed_verify = attn.is_packed_target_verify
     if is_target_verify:
         input_lengths_d = attn.input_lengths
         bs = int(attn.prefix_lengths.shape[0])
         if packed_verify:
-            config = None
-            if fp8_kv_cache:
-                try:
-                    config = v4_args.v41_config
-                except AttributeError:
-                    pass
-            if not config:
+            if not fp8_kv_cache or not v4_args.v41_config:
                 raise ValueError("Packed target verification requires V4.1 FP8 decode")
-            if not bs or total_tokens is None or total_tokens <= 0 or total_tokens % bs:
-                raise ValueError(
-                    "Packed target rows must have an integral average width"
-                )
-            q_len = total_tokens // bs
+            from rtp_llm.models_py.modules.dsv41.fp8.decode.packed_metadata import (
+                packed_execution_shape,
+            )
+
+            if total_tokens is None:
+                raise ValueError("Packed verification requires a token count")
+            groups, q_len = packed_execution_shape(bs, total_tokens)
         else:
             q_len = int(input_lengths_d[0]) if input_lengths_d.numel() > 0 else 1
     else:
@@ -274,7 +266,8 @@ def build_metadata_eager(
             )
 
             meta = allocate_packed_decode_metadata(
-                max_batch_size=bs,
+                max_batch_size=groups,
+                request_capacity=bs,
                 q_len=q_len,
                 window_size=int(v4_args.window_size),
                 head_dim=int(v4_args.head_dim),

@@ -57,6 +57,7 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
         }
         inputs = SimpleNamespace(
             is_target_verify=True,
+            is_packed_target_verify=False,
             input_lengths=torch.full((batch,), width),
             prefix_lengths=torch.arange(batch, dtype=torch.int32, device=device) * 3
             + 1,
@@ -128,7 +129,7 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
             if i % 2:
                 count = impl.cuda_graph_valid_request_count_device
                 count.fill_(live_requests)
-            impl.prepare_cuda_graph(inputs, valid_request_count=count)
+            impl.prepare_cuda_graph(inputs, valid_request_count_device=count)
             graph.replay()
             self.assertEqual(meta.valid_requests.data_ptr(), validity_ptr)
             torch.testing.assert_close(

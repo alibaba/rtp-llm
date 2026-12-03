@@ -18,6 +18,8 @@
 #include <unordered_set>
 #include <exception>
 #include <limits>
+#include <optional>
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
 
@@ -41,11 +43,14 @@ public:
                          const kmonitor::MetricsReporterPtr     metrics_reporter,
                          int                                    dp_rank                 = 0,
                          std::chrono::milliseconds              allocation_wait_timeout = std::chrono::seconds(30),
-                         std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now):
-        allocation_wait_timeout_(allocation_wait_timeout), now_(std::move(now)) {
+                         std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now,
+                         std::optional<int64_t>                                 max_batch_size = std::nullopt):
+        allocation_wait_timeout_(allocation_wait_timeout), now_(std::move(now)), max_batch_size_(max_batch_size) {
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
+        const auto status = validateFractionalBatchSize(batch_size_);
+        RTP_LLM_CHECK_WITH_INFO(status.ok(), "%s", status.ToString().c_str());
         scheduler_type_   = SchedulerType::kBatchDecode;
         dp_rank_          = dp_rank;
     }
@@ -147,6 +152,10 @@ public:
         }
         if (config.batch_size_ <= 0 || config.batch_size_ > std::numeric_limits<uint32_t>::max()) {
             return absl::InvalidArgumentError("BatchDecodeScheduler requires a positive batch_size fitting uint32");
+        }
+        const auto status = validateFractionalBatchSize(config.batch_size_);
+        if (!status.ok()) {
+            return status;
         }
         if (config.mode_ != "decode" && config.mode_ != "prefill") {
             return absl::InvalidArgumentError("BatchDecodeScheduler mode must be decode or prefill");
@@ -514,6 +523,17 @@ public:
     }
 
 private:
+    absl::Status validateFractionalBatchSize(int64_t batch_size) const {
+        if (max_batch_size_ && (batch_size <= 0 || batch_size > *max_batch_size_)) {
+            return absl::InvalidArgumentError("batch_size " + std::to_string(batch_size)
+                                              + " is outside the supported fixed fractional DSpARK batch range [1, "
+                                              + std::to_string(*max_batch_size_)
+                                              + "]; configure CONCURRENCY_LIMIT (max_generate_batch_size) and any "
+                                                "packed decode capture buckets for the largest required batch");
+        }
+        return absl::OkStatus();
+    }
+
     StreamState finishAllocationTimeout(const GenerateStreamPtr& stream) {
         stream->reportError(ErrorCode::MALLOC_FAILED,
                             "BatchDecodeScheduler: KV allocation reached the "
@@ -562,6 +582,7 @@ private:
     int                                                          dp_rank_ = 0;
     const std::chrono::milliseconds                              allocation_wait_timeout_;
     const std::function<std::chrono::steady_clock::time_point()> now_;
+    const std::optional<int64_t>                                 max_batch_size_;
 };
 
 }  // namespace rtp_llm

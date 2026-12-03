@@ -28,11 +28,14 @@ starts, and heterogeneous per-request start_pos) and by
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from .decode_attn_metadata import DSv4DecodeAttnMetadataFP8
 
 
 @triton.jit(do_not_specialize=["valid_request_count"])
@@ -212,11 +215,12 @@ def _next_pow2(n: int) -> int:
 
 
 def fused_update_decode_meta_pure(
-    meta: Any,
+    meta: DSv4DecodeAttnMetadataFP8,
     start_pos: torch.Tensor,
     max_seq_len: int,
     *,
-    valid_request_count: int | torch.Tensor | None = None,
+    valid_request_count: int | None = None,
+    valid_request_count_device: torch.Tensor | None = None,
 ) -> None:
     """Fuse the pure-start_pos metadata preparation into a single Triton kernel.
 
@@ -231,18 +235,16 @@ def fused_update_decode_meta_pure(
     and hca_cmp_global_slots separately.
     """
     bs = int(start_pos.shape[0])
-    try:
-        valid_requests = meta.valid_requests
-    except AttributeError:
-        valid_requests = None
+    valid_requests = meta.valid_requests
     live_requests = bs if valid_request_count is None else valid_request_count
-    count_on_device = torch.is_tensor(live_requests)
-    if count_on_device:
+    if valid_request_count_device is not None:
+        if valid_request_count is not None:
+            raise ValueError("Specify only one decode live request count")
         if not (
-            live_requests.numel() == 1
-            and live_requests.dtype == torch.int32
-            and live_requests.device == start_pos.device
-            and live_requests.is_contiguous()
+            valid_request_count_device.numel() == 1
+            and valid_request_count_device.dtype == torch.int32
+            and valid_request_count_device.device == start_pos.device
+            and valid_request_count_device.is_contiguous()
         ):
             raise ValueError(
                 "Decode live request count must be one contiguous device int32"
@@ -313,8 +315,12 @@ def fused_update_decode_meta_pure(
         topk_total_128,
         bs,
         valid_requests,
-        live_requests,
-        VALID_COUNT_ON_DEVICE=count_on_device,
+        (
+            live_requests
+            if valid_request_count_device is None
+            else valid_request_count_device
+        ),
+        VALID_COUNT_ON_DEVICE=valid_request_count_device is not None,
         Q_LEN=q_len,
         WINDOW=window_size,
         INDEX_TOPK=max(index_topk, 1),
@@ -981,26 +987,10 @@ def _packed_valid_requests_kernel(
     tl.store(out_ptr + index, index < live, mask=index < N)
 
 
-def packed_valid_requests_fused(out, live):
-    """Fill the boolean request-validity mask without a host scalar readback.
-
-    ``live`` is either a Python ``int`` or the runner's persistent 0-dim int32
-    device counter, matching ``update_packed_decode_metadata``.
-    """
-    on_device = isinstance(live, torch.Tensor)
-    if on_device:
-        if not (
-            live.numel() == 1
-            and live.dtype == torch.int32
-            and live.device == out.device
-            and live.is_contiguous()
-        ):
-            return False
-        live_ptr = live
-    else:
-        if not 0 <= int(live) <= out.numel():
-            return False
-        live_ptr = None
+def packed_valid_requests_fused(
+    out, live: int, live_device: torch.Tensor | None = None
+):
+    """Fill the request mask from the validated host count or persistent device counter."""
     if (
         not out.is_cuda
         or out.dtype != torch.bool
@@ -1014,10 +1004,10 @@ def packed_valid_requests_fused(out, live):
     with torch.cuda.device(out.device):
         _packed_valid_requests_kernel[(triton.cdiv(count, 256),)](
             out,
-            live_ptr,
+            live_device,
             live,
             N=count,
-            LIVE_ON_DEVICE=on_device,
+            LIVE_ON_DEVICE=live_device is not None,
             BLOCK=256,
         )
     return True

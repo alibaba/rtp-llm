@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Dict, Optional
 
 import torch
@@ -37,7 +38,6 @@ from rtp_llm.ops import (
 )
 from rtp_llm.utils.gang_info import get_gang_member
 from rtp_llm.utils.scr.network import cache_store_advertise_ip
-
 
 
 @dataclass
@@ -296,6 +296,42 @@ class EngineConfig:
 # ============================================================================
 
 
+def dspark_draft_rows_by_batch(engine_config: EngineConfig) -> list[int]:
+    """Freeze each supported batch's exact draft count before native engine init."""
+    spec = engine_config.sp_config
+    budget = float(spec.sp_dspark_verify_budget)
+    if (
+        spec.sp_dspark_confidence_mode != "bounded"
+        or spec.sp_dspark_verify_budget_mode != "fixed"
+        or not 0 < budget <= spec.gen_num_per_cycle
+        or budget.is_integer()
+    ):
+        return []
+
+    runtime = engine_config.runtime_config
+    if (
+        engine_config.pd_sep_config.role_type != RoleType.PREFILL
+        and runtime.max_generate_batch_size < 1
+    ):
+        raise ValueError(
+            "Fractional DSpARK decode needs capacity for at least one request"
+        )
+    max_batch = max(
+        engine_config.concurrency_config.concurrency_limit,
+        runtime.max_generate_batch_size,
+    )
+    numerator, denominator = Decimal(str(budget)).as_integer_ratio()
+    if (
+        max_batch < 0
+        or max_batch * (numerator + denominator) > (2**31 - 1) * denominator
+    ):
+        raise ValueError("DSpARK verification query rows exceed the int32 batch range")
+    return [
+        (batch * numerator + denominator - 1) // denominator
+        for batch in range(max_batch + 1)
+    ]
+
+
 def update_worker_addrs(
     runtime_config: RuntimeConfig,
     parallelism_config: ParallelismConfig,
@@ -447,7 +483,6 @@ def setup_pd_sep_config(
 
     if pd_sep_config.role_type in (RoleType.PREFILL, RoleType.DECODE):
         pd_sep_config.cache_store_rdma_mode = cache_store_config.cache_store_rdma_mode
-
 
 
 GRAMMAR_MIN_COMPILE_THREADS = 8

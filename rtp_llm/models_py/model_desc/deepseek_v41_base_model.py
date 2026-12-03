@@ -1119,7 +1119,7 @@ class DeepSeekV4Model(GptModelBase):
         attn = as_tagged_attention_inputs(inputs.attention_inputs)
         if attn is None:
             return None
-        is_target_verify = bool(getattr(attn, "is_target_verify", False))
+        is_target_verify = attn.is_target_verify
         if not self._should_capture_cuda_graph(attn, is_target_verify):
             return None
         if self.kv_cache is None:
@@ -1146,11 +1146,8 @@ class DeepSeekV4Model(GptModelBase):
         batch_size = (
             int(attn.input_lengths.size(0)) if attn.input_lengths.numel() > 0 else 1
         )
-        try:
-            packed_flag = attn.is_packed_target_verify
-        except AttributeError:
-            packed_flag = False
-        packed_verify = bool(packed_flag)
+        request_capacity = batch_size
+        packed_verify = attn.is_packed_target_verify
         if packed_verify:
             if (
                 not is_target_verify
@@ -1158,12 +1155,13 @@ class DeepSeekV4Model(GptModelBase):
                 or not self._v4_args.v41_config
             ):
                 raise ValueError("Packed target verification requires V4.1 FP8 decode")
-            token_count = int(inputs.input_ids.numel())
-            if token_count <= 0 or token_count % batch_size:
-                raise ValueError(
-                    "Packed capture requires an integral average query width"
-                )
-            q_len = token_count // batch_size
+            from rtp_llm.models_py.modules.dsv41.fp8.decode.packed_metadata import (
+                packed_execution_shape,
+            )
+
+            batch_size, q_len = packed_execution_shape(
+                request_capacity, int(inputs.input_ids.numel())
+            )
         else:
             q_len = int(attn.input_lengths[0]) if attn.input_lengths.numel() > 0 else 1
         device = self.v4.embed.weight.device
@@ -1188,6 +1186,8 @@ class DeepSeekV4Model(GptModelBase):
         )
         if self.fp8_kv_cache:
             cfg_kwargs["packed_target_verify"] = packed_verify
+            if packed_verify:
+                cfg_kwargs["packed_request_capacity"] = request_capacity
         cfg = _DecodeFmhaImplConfig(**cfg_kwargs)
         impl = _DecodeFmhaImpl(cfg, device=device, attn_inputs=attn)
         return impl
