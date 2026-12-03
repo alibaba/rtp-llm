@@ -310,4 +310,64 @@ void top_k_renorm_probs(torch::Tensor                probs,
                 "TopKRenormProb failed with error code " + std::string(hipGetErrorString(status)));
 }
 
+
+bool softmax_inplace(torch::Tensor                logits,
+                     std::optional<torch::Tensor> maybe_temperature,
+                     uintptr_t                    stream) {
+    if (!logits.is_cuda() || !logits.is_contiguous() || logits.dim() != 2 || logits.scalar_type() != at::kFloat) {
+        return false;
+    }
+    if (maybe_temperature.has_value()) {
+        const auto& t = maybe_temperature.value();
+        if (!t.is_cuda() || !t.is_contiguous() || t.scalar_type() != at::kFloat || t.numel() < logits.size(0)) {
+            return false;
+        }
+    }
+    unsigned int batch_size = logits.sizes()[0];
+    unsigned int vocab_size = logits.sizes()[1];
+    hipSetDevice(logits.get_device());
+    bool       ran    = false;
+    hipError_t status = sampling::SoftmaxInplace(
+        static_cast<float*>(logits.data_ptr()),
+        maybe_temperature.has_value() ? static_cast<const float*>(maybe_temperature->data_ptr()) : nullptr,
+        batch_size,
+        vocab_size,
+        ran,
+        reinterpret_cast<hipStream_t>(stream));
+    TORCH_CHECK(status == hipSuccess,
+                "SoftmaxInplace failed with error code " + std::string(hipGetErrorString(status)));
+    return ran;
+}
+
+bool categorical_sample_from_probs(torch::Tensor                probs,
+                                   torch::Tensor                output,
+                                   torch::Tensor                philox_seed,
+                                   torch::Tensor                philox_offset,
+                                   uintptr_t                    stream,
+                                   std::optional<torch::Tensor> success) {
+    if (!probs.is_cuda() || !probs.is_contiguous() || probs.dim() != 2 || probs.scalar_type() != at::kFloat) {
+        return false;
+    }
+    if (!output.is_cuda() || !output.is_contiguous() || output.scalar_type() != at::kInt) {
+        return false;
+    }
+    unsigned int batch_size = probs.sizes()[0];
+    unsigned int vocab_size = probs.sizes()[1];
+    hipSetDevice(probs.get_device());
+    bool       ran    = false;
+    hipError_t status = sampling::CategoricalSampleFromProbs(
+        static_cast<const float*>(probs.data_ptr()),
+        static_cast<int*>(output.data_ptr()),
+        success.has_value() ? static_cast<bool*>(success->data_ptr()) : nullptr,
+        batch_size,
+        vocab_size,
+        reinterpret_cast<const uint64_t*>(philox_seed.data_ptr()),
+        reinterpret_cast<const uint64_t*>(philox_offset.data_ptr()),
+        ran,
+        reinterpret_cast<hipStream_t>(stream));
+    TORCH_CHECK(status == hipSuccess,
+                "CategoricalSampleFromProbs failed with error code " + std::string(hipGetErrorString(status)));
+    return ran;
+}
+
 }  // namespace rtp_llm

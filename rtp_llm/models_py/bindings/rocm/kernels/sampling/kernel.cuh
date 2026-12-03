@@ -1643,6 +1643,476 @@ hipError_t TopKRenormProb(DType*      probs,
     });
 }
 
+
+namespace detail {
+
+constexpr uint32_t kMultiCtaMaxBatch = 32;
+constexpr uint32_t kMultiCtaSplit    = 16;
+
+struct MultiCtaSamplingWorkspace {
+    float    chunk_max[kMultiCtaMaxBatch][kMultiCtaSplit];
+    float    chunk_sum[kMultiCtaMaxBatch][kMultiCtaSplit];
+    uint32_t chunk_bad[kMultiCtaMaxBatch][kMultiCtaSplit];
+};
+
+inline MultiCtaSamplingWorkspace* getMultiCtaSamplingWorkspace(hipStream_t stream) {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        return nullptr;
+    }
+    static std::mutex                                     mu;
+    static std::array<MultiCtaSamplingWorkspace*, 64>     ws_per_dev{};
+    MultiCtaSamplingWorkspace*                            ws = ws_per_dev[dev];
+    if (ws != nullptr) {
+        return ws;
+    }
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap_status) == hipSuccess
+        && cap_status != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    ws = ws_per_dev[dev];
+    if (ws == nullptr) {
+        if (hipMalloc(reinterpret_cast<void**>(&ws), sizeof(MultiCtaSamplingWorkspace)) != hipSuccess) {
+            return nullptr;
+        }
+        ws_per_dev[dev] = ws;
+    }
+    return ws;
+}
+
+struct MaxSumPair {
+    float m;
+    float s;
+};
+
+__device__ __forceinline__ MaxSumPair combineMaxSum(MaxSumPair a, MaxSumPair b) {
+    if (isnan(a.m)) return a;
+    if (isnan(b.m)) return b;
+    if (a.m == -INFINITY) return b;
+    if (b.m == -INFINITY) return a;
+    if (a.m >= b.m) {
+        return {a.m, a.s + b.s * expf(b.m - a.m)};
+    }
+    return {b.m, b.s + a.s * expf(a.m - b.m)};
+}
+
+__device__ __forceinline__ void onlineUpdateMaxSum(MaxSumPair& acc, float v) {
+    if (isnan(v)) {
+        acc.m = v;
+        acc.s = v;
+    } else if (!isnan(acc.m)) {
+        if (v > acc.m) {
+            acc.s = (acc.m == -INFINITY ? 0.0f : acc.s * expf(acc.m - v)) + 1.0f;
+            acc.m = v;
+        } else if (v > -INFINITY) {
+            acc.s += expf(v - acc.m);
+        }
+    }
+}
+
+template<uint32_t BLOCK_THREADS>
+__global__ void MultiCtaSoftmaxReduceKernel(const float* __restrict__ logits,
+                                            const float* __restrict__ temperatures,
+                                            MultiCtaSamplingWorkspace* ws,
+                                            uint32_t                   d) {
+    const uint32_t split = blockIdx.x;
+    const uint32_t bx    = blockIdx.y;
+    const uint32_t tx    = threadIdx.x;
+    const float*   row   = logits + static_cast<size_t>(bx) * d;
+    const float    inv_t = (temperatures != nullptr) ? (1.0f / (temperatures[bx] + 1e-6f)) : 1.0f;
+
+    const uint32_t vec_d = (d + 3u) >> 2;
+    const uint32_t v0    = (vec_d * split) / kMultiCtaSplit;
+    const uint32_t v1    = (vec_d * (split + 1u)) / kMultiCtaSplit;
+    const bool     aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+
+    MaxSumPair acc{-INFINITY, 0.0f};
+    for (uint32_t vi = v0 + tx; vi < v1; vi += BLOCK_THREADS) {
+        const uint32_t base = vi << 2;
+        if (aligned && base + 3u < d) {
+            float4 v = *reinterpret_cast<const float4*>(row + base);
+            onlineUpdateMaxSum(acc, v.x * inv_t);
+            onlineUpdateMaxSum(acc, v.y * inv_t);
+            onlineUpdateMaxSum(acc, v.z * inv_t);
+            onlineUpdateMaxSum(acc, v.w * inv_t);
+        } else {
+            for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                onlineUpdateMaxSum(acc, row[base + k] * inv_t);
+            }
+        }
+    }
+
+    // Wave-level reduction (64 lanes on CDNA)
+    for (int off = 32; off > 0; off >>= 1) {
+        MaxSumPair other;
+        other.m = __shfl_down(acc.m, off, 64);
+        other.s = __shfl_down(acc.s, off, 64);
+        acc     = combineMaxSum(acc, other);
+    }
+
+    constexpr uint32_t kNumWarps = BLOCK_THREADS / 64;
+    __shared__ float   s_m[kNumWarps];
+    __shared__ float   s_s[kNumWarps];
+    if ((tx & 63u) == 0u) {
+        s_m[tx >> 6] = acc.m;
+        s_s[tx >> 6] = acc.s;
+    }
+    __syncthreads();
+
+    if (tx == 0) {
+        MaxSumPair res{s_m[0], s_s[0]};
+        #pragma unroll
+        for (uint32_t w = 1; w < kNumWarps; ++w) {
+            res = combineMaxSum(res, {s_m[w], s_s[w]});
+        }
+        ws->chunk_max[bx][split] = res.m;
+        ws->chunk_sum[bx][split] = res.s;
+    }
+}
+
+template<uint32_t BLOCK_THREADS>
+__global__ void MultiCtaSoftmaxApplyKernel(float* __restrict__ logits,
+                                           const float* __restrict__ temperatures,
+                                           const MultiCtaSamplingWorkspace* ws,
+                                           uint32_t                         d) {
+    const uint32_t split = blockIdx.x;
+    const uint32_t bx    = blockIdx.y;
+    const uint32_t tx    = threadIdx.x;
+    float*         row   = logits + static_cast<size_t>(bx) * d;
+    const float    inv_t = (temperatures != nullptr) ? (1.0f / (temperatures[bx] + 1e-6f)) : 1.0f;
+
+    __shared__ float s_row_max;
+    __shared__ float s_inv_sum;
+    __shared__ int   s_bad;
+    if (tx == 0) {
+        MaxSumPair res{ws->chunk_max[bx][0], ws->chunk_sum[bx][0]};
+        #pragma unroll
+        for (uint32_t s = 1; s < kMultiCtaSplit; ++s) {
+            res = combineMaxSum(res, {ws->chunk_max[bx][s], ws->chunk_sum[bx][s]});
+        }
+        s_row_max = res.m;
+        const bool bad = isnan(res.m) || isnan(res.s) || !(res.s > 0.0f) || !isfinite(res.s);
+        s_bad          = bad ? 1 : 0;
+        s_inv_sum      = bad ? 0.0f : (1.0f / res.s);
+    }
+    __syncthreads();
+
+    const float row_max = s_row_max;
+    const float inv_sum = s_inv_sum;
+    const bool  bad     = (s_bad != 0);
+
+    const uint32_t vec_d   = (d + 3u) >> 2;
+    const uint32_t v0      = (vec_d * split) / kMultiCtaSplit;
+    const uint32_t v1      = (vec_d * (split + 1u)) / kMultiCtaSplit;
+    const bool     aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+
+    for (uint32_t vi = v0 + tx; vi < v1; vi += BLOCK_THREADS) {
+        const uint32_t base = vi << 2;
+        if (aligned && base + 3u < d) {
+            float4 v = *reinterpret_cast<const float4*>(row + base);
+            float4 o;
+            if (bad) {
+                const float nan_v = nanf("");
+                o = make_float4(nan_v, nan_v, nan_v, nan_v);
+            } else {
+                const float x0 = v.x * inv_t;
+                const float x1 = v.y * inv_t;
+                const float x2 = v.z * inv_t;
+                const float x3 = v.w * inv_t;
+                o.x = (x0 == -INFINITY) ? 0.0f : expf(x0 - row_max) * inv_sum;
+                o.y = (x1 == -INFINITY) ? 0.0f : expf(x1 - row_max) * inv_sum;
+                o.z = (x2 == -INFINITY) ? 0.0f : expf(x2 - row_max) * inv_sum;
+                o.w = (x3 == -INFINITY) ? 0.0f : expf(x3 - row_max) * inv_sum;
+            }
+            *reinterpret_cast<float4*>(row + base) = o;
+        } else {
+            for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                if (bad) {
+                    row[base + k] = nanf("");
+                } else {
+                    const float x = row[base + k] * inv_t;
+                    row[base + k] = (x == -INFINITY) ? 0.0f : expf(x - row_max) * inv_sum;
+                }
+            }
+        }
+    }
+}
+
+template<uint32_t BLOCK_THREADS>
+__global__ void MultiCtaCategoricalSumKernel(const float* __restrict__ probs,
+                                             MultiCtaSamplingWorkspace* ws,
+                                             uint32_t                   d) {
+    const uint32_t split   = blockIdx.x;
+    const uint32_t bx      = blockIdx.y;
+    const uint32_t tx      = threadIdx.x;
+    const float*   row     = probs + static_cast<size_t>(bx) * d;
+    const uint32_t vec_d   = (d + 3u) >> 2;
+    const uint32_t v0      = (vec_d * split) / kMultiCtaSplit;
+    const uint32_t v1      = (vec_d * (split + 1u)) / kMultiCtaSplit;
+    const bool     aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+
+    float    sum = 0.0f;
+    uint32_t bad = 0u;
+    for (uint32_t vi = v0 + tx; vi < v1; vi += BLOCK_THREADS) {
+        const uint32_t base = vi << 2;
+        if (aligned && base + 3u < d) {
+            float4 v = *reinterpret_cast<const float4*>(row + base);
+            if (!isfinite(v.x) || v.x < 0.0f || !isfinite(v.y) || v.y < 0.0f || !isfinite(v.z) || v.z < 0.0f
+                || !isfinite(v.w) || v.w < 0.0f) {
+                bad = 1u;
+            }
+            sum += (v.x + v.y) + (v.z + v.w);
+        } else {
+            for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                const float v = row[base + k];
+                if (!isfinite(v) || v < 0.0f) {
+                    bad = 1u;
+                }
+                sum += v;
+            }
+        }
+    }
+
+    for (int off = 32; off > 0; off >>= 1) {
+        sum += __shfl_down(sum, off, 64);
+        bad |= __shfl_down(bad, off, 64);
+    }
+    constexpr uint32_t kNumWarps = BLOCK_THREADS / 64;
+    __shared__ float    s_sum[kNumWarps];
+    __shared__ uint32_t s_bad[kNumWarps];
+    if ((tx & 63u) == 0u) {
+        s_sum[tx >> 6] = sum;
+        s_bad[tx >> 6] = bad;
+    }
+    __syncthreads();
+    if (tx == 0) {
+        float    tot = 0.0f;
+        uint32_t b   = 0u;
+        #pragma unroll
+        for (uint32_t w = 0; w < kNumWarps; ++w) {
+            tot += s_sum[w];
+            b |= s_bad[w];
+        }
+        ws->chunk_sum[bx][split] = tot;
+        ws->chunk_bad[bx][split] = b;
+    }
+}
+
+template<uint32_t BLOCK_THREADS>
+__global__ void MultiCtaCategoricalPickKernel(const float* __restrict__ probs,
+                                              int* __restrict__ output,
+                                              bool* __restrict__ success,
+                                              const MultiCtaSamplingWorkspace* ws,
+                                              const uint64_t* __restrict__ philox_seed,
+                                              const uint64_t* __restrict__ philox_offset,
+                                              uint32_t d) {
+    const uint32_t bx  = blockIdx.x;
+    const uint32_t tx  = threadIdx.x;
+    const float*   row = probs + static_cast<size_t>(bx) * d;
+
+    __shared__ int      s_win_split;
+    __shared__ float    s_rem;
+    __shared__ int      s_invalid;
+    __shared__ float    s_block_prefix;
+    __shared__ int      s_found_idx;
+    __shared__ int      s_last_pos_idx;
+
+    if (tx == 0) {
+        float    total     = 0.0f;
+        uint32_t bad       = 0u;
+        int      last_pos  = -1;
+        float    csums[kMultiCtaSplit];
+        #pragma unroll
+        for (uint32_t s = 0; s < kMultiCtaSplit; ++s) {
+            const float c = ws->chunk_sum[bx][s];
+            csums[s]      = c;
+            total += c;
+            bad |= ws->chunk_bad[bx][s];
+            if (c > 0.0f) {
+                last_pos = static_cast<int>(s);
+            }
+        }
+        if (bad != 0u || !isfinite(total) || !(total > 0.0f) || last_pos < 0) {
+            s_invalid   = 1;
+            output[bx]  = -1;
+            if (success != nullptr) {
+                success[bx] = false;
+            }
+        } else {
+            s_invalid = 0;
+            hiprandStatePhilox4_32_10_t state;
+            hiprand_init(philox_seed[bx], 0, philox_offset[bx], &state);
+            float u = hiprand_uniform(&state) * total;
+            if (u >= total) {
+                u = nextafterf(total, 0.0f);
+            }
+            float pref = 0.0f;
+            int   win  = last_pos;
+            float rem  = csums[last_pos];
+            #pragma unroll
+            for (uint32_t s = 0; s < kMultiCtaSplit; ++s) {
+                if (csums[s] > 0.0f && u < pref + csums[s]) {
+                    win = static_cast<int>(s);
+                    rem = u - pref;
+                    break;
+                }
+                pref += csums[s];
+            }
+            s_win_split    = win;
+            s_rem          = rem;
+            s_block_prefix = 0.0f;
+            s_found_idx    = -1;
+            s_last_pos_idx = -1;
+        }
+    }
+    __syncthreads();
+    if (s_invalid != 0) {
+        return;
+    }
+
+    const uint32_t split   = static_cast<uint32_t>(s_win_split);
+    const float    rem     = s_rem;
+    const uint32_t vec_d   = (d + 3u) >> 2;
+    const uint32_t v0      = (vec_d * split) / kMultiCtaSplit;
+    const uint32_t v1      = (vec_d * (split + 1u)) / kMultiCtaSplit;
+    const bool     aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+
+    using BlockScanT = hipcub::BlockScan<float, BLOCK_THREADS>;
+    __shared__ typename BlockScanT::TempStorage scan_storage;
+    using BlockReduceIntT = hipcub::BlockReduce<int, BLOCK_THREADS>;
+    __shared__ typename BlockReduceIntT::TempStorage reduce_storage;
+    __shared__ float s_tile_total;
+
+    int thread_last_pos = -1;
+    for (uint32_t tile = v0; tile < v1; tile += BLOCK_THREADS) {
+        const uint32_t vi   = tile + tx;
+        const uint32_t base = vi << 2;
+        float          vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (vi < v1) {
+            if (aligned && base + 3u < d) {
+                float4 v = *reinterpret_cast<const float4*>(row + base);
+                vals[0]  = v.x;
+                vals[1]  = v.y;
+                vals[2]  = v.z;
+                vals[3]  = v.w;
+            } else {
+                for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                    vals[k] = row[base + k];
+                }
+            }
+            for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                if (vals[k] > 0.0f) {
+                    thread_last_pos = static_cast<int>(base + k);
+                }
+            }
+        }
+        const float thread_sum = (vals[0] + vals[1]) + (vals[2] + vals[3]);
+        float       excl_sum   = 0.0f;
+        float       tile_total = 0.0f;
+        BlockScanT(scan_storage).ExclusiveSum(thread_sum, excl_sum, tile_total);
+        if (tx == 0) {
+            s_tile_total = tile_total;
+        }
+        __syncthreads();
+
+        const float cur_pref   = s_block_prefix;
+        const float tile_sum_b = s_tile_total;
+        if (cur_pref + tile_sum_b > rem) {
+            int cand = static_cast<int>(d);
+            if (cur_pref + excl_sum <= rem && cur_pref + excl_sum + thread_sum > rem) {
+                float p = cur_pref + excl_sum;
+                for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                    if (vals[k] > 0.0f && p + vals[k] > rem) {
+                        cand = static_cast<int>(base + k);
+                        break;
+                    }
+                    p += vals[k];
+                }
+            }
+            int min_cand = BlockReduceIntT(reduce_storage).Reduce(cand, MinReduceOp());
+            if (tx == 0 && min_cand < static_cast<int>(d)) {
+                s_found_idx = min_cand;
+            }
+            __syncthreads();
+        }
+        if (tx == 0) {
+            s_block_prefix = cur_pref + tile_sum_b;
+        }
+        __syncthreads();
+        if (s_found_idx >= 0) {
+            break;
+        }
+    }
+
+    if (s_found_idx < 0) {
+        int max_pos = BlockReduceIntT(reduce_storage).Reduce(thread_last_pos, MaxReduceOp());
+        if (tx == 0) {
+            s_last_pos_idx = max_pos;
+        }
+        __syncthreads();
+    }
+
+    if (tx == 0) {
+        const int picked = (s_found_idx >= 0) ? s_found_idx : s_last_pos_idx;
+        output[bx]       = picked;
+        if (success != nullptr) {
+            success[bx] = (picked >= 0);
+        }
+    }
+}
+
+}  // namespace detail
+
+inline hipError_t SoftmaxInplace(float*       logits,
+                                 const float* temperatures,
+                                 uint32_t     batch_size,
+                                 uint32_t     d,
+                                 bool&        ran,
+                                 hipStream_t  stream = 0) {
+    ran = false;
+    if (batch_size == 0 || batch_size > detail::kMultiCtaMaxBatch || d < 16384) {
+        return hipSuccess;
+    }
+    auto* ws = detail::getMultiCtaSamplingWorkspace(stream);
+    if (ws == nullptr) {
+        return hipSuccess;
+    }
+    constexpr uint32_t kThreads = 256;
+    dim3               grid(detail::kMultiCtaSplit, batch_size);
+    detail::MultiCtaSoftmaxReduceKernel<kThreads><<<grid, kThreads, 0, stream>>>(logits, temperatures, ws, d);
+    detail::MultiCtaSoftmaxApplyKernel<kThreads><<<grid, kThreads, 0, stream>>>(logits, temperatures, ws, d);
+    ran = true;
+    return hipGetLastError();
+}
+
+inline hipError_t CategoricalSampleFromProbs(const float*    probs,
+                                             int*            output,
+                                             bool*           success,
+                                             uint32_t        batch_size,
+                                             uint32_t        d,
+                                             const uint64_t* philox_seed,
+                                             const uint64_t* philox_offset,
+                                             bool&           ran,
+                                             hipStream_t     stream = 0) {
+    ran = false;
+    if (batch_size == 0 || batch_size > detail::kMultiCtaMaxBatch || d < 16384) {
+        return hipSuccess;
+    }
+    auto* ws = detail::getMultiCtaSamplingWorkspace(stream);
+    if (ws == nullptr) {
+        return hipSuccess;
+    }
+    constexpr uint32_t kThreads = 256;
+    dim3               sum_grid(detail::kMultiCtaSplit, batch_size);
+    detail::MultiCtaCategoricalSumKernel<kThreads><<<sum_grid, kThreads, 0, stream>>>(probs, ws, d);
+    detail::MultiCtaCategoricalPickKernel<kThreads>
+        <<<batch_size, kThreads, 0, stream>>>(probs, output, success, ws, philox_seed, philox_offset, d);
+    ran = true;
+    return hipGetLastError();
+}
+
 }  // namespace sampling
 
 }  // namespace rtp_llm

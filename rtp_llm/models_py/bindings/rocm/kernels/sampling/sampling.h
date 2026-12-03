@@ -58,4 +58,15 @@ void finalize_sampling_probs(torch::Tensor                probs,
                              torch::Tensor                success,
                              std::optional<torch::Tensor> log_probs,
                              uintptr_t                    stream = 0);
+
+bool softmax_inplace(torch::Tensor                logits,
+                     std::optional<torch::Tensor> maybe_temperature,
+                     uintptr_t                    stream = 0);
+
+bool categorical_sample_from_probs(torch::Tensor                probs,
+                                   torch::Tensor                output,
+                                   torch::Tensor                philox_seed,
+                                   torch::Tensor                philox_offset,
+                                   uintptr_t                    stream  = 0,
+                                   std::optional<torch::Tensor> success = std::nullopt);
 }  // namespace rtp_llm

@@ -683,31 +683,17 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     // [step + 1, batch_size]
     auto transposed_tokens = device_tokens.transpose(0, 1).contiguous();
 
-    // 1. Apply temperature penalty
-    if (std::any_of(params.temperature.data_ptr<float>(),
-                    params.temperature.data_ptr<float>() + batch_size,
-                    [&](auto t) { return t != 1.0f; })) {
-        // A blocking 24-byte H2D copy can synchronize behind the entire
-        // target forward on ROCm. Stage this small vector in event-guarded
-        // pinned storage and enqueue it on the current HIP stream.
-        auto temperature_gpu =
-            stagePinnedFloatToDevice(params.temperature, batch_size, params.logits.device(), cur_stream);
-        invokeBatchApplyTemperaturePenalty(params.logits.data_ptr<float>(),
-                                           (float*)nullptr,  // embedding_bias
-                                           temperature_gpu.data_ptr<float>(),
-                                           batch_size,
-                                           vocab_size_padded,
-                                           vocab_size_padded,
-                                           cur_stream);
-    }
-
-    // 2. Apply repetition/presence/frequency penalty
+    const bool has_temp = std::any_of(params.temperature.data_ptr<float>(),
+                                      params.temperature.data_ptr<float>() + batch_size,
+                                      [&](auto t) { return t != 1.0f; });
+    bool has_rep_penalty = false;
     if (params.repetition_penalty.has_value()) {
         RTP_LLM_CHECK(params.presence_penalty.has_value() && params.frequency_penalty.has_value());
         const auto& repetition_penalty = params.repetition_penalty.value();
         const auto& presence_penalty   = params.presence_penalty.value();
         const auto& frequency_penalty  = params.frequency_penalty.value();
-        if (std::any_of(repetition_penalty.data_ptr<float>(),
+        has_rep_penalty =
+            std::any_of(repetition_penalty.data_ptr<float>(),
                         repetition_penalty.data_ptr<float>() + batch_size,
                         [&](auto t) { return t != 1.0f; })
             || std::any_of(presence_penalty.data_ptr<float>(),
@@ -715,36 +701,60 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
                            [&](auto t) { return t != 0.0f; })
             || std::any_of(frequency_penalty.data_ptr<float>(),
                            frequency_penalty.data_ptr<float>() + batch_size,
-                           [&](auto t) { return t != 0.0f; })) {
-            auto sequence_lengths_gpu = params.input_lengths.to(torch::kCUDA);
-            if (decoder_batch_size > 0) {
-                auto dst_slice = sequence_lengths_gpu.slice(0, 0, decoder_batch_size);
-                dst_slice.copy_(params.sequence_lengths.to(torch::kCUDA));
-            }
-            auto penalty_ws             = torch::zeros({(int64_t)batch_size, (int64_t)vocab_size_padded},
-                                           torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-            auto repetition_penalty_gpu = repetition_penalty.to(torch::kCUDA);
-            auto presence_penalty_gpu   = presence_penalty.to(torch::kCUDA);
-            auto frequency_penalty_gpu  = frequency_penalty.to(torch::kCUDA);
-            invokeBatchApplyRepetitionPenalty(params.logits.data_ptr<float>(),
-                                              penalty_ws.data_ptr<int32_t>(),
-                                              repetition_penalty_gpu.data_ptr<float>(),
-                                              presence_penalty_gpu.data_ptr<float>(),
-                                              frequency_penalty_gpu.data_ptr<float>(),
-                                              transposed_tokens.data_ptr<int32_t>(),
-                                              batch_size,
-                                              batch_size,  // local_batch_size
-                                              vocab_size_padded,
-                                              sequence_lengths_gpu.data_ptr<int32_t>(),
-                                              step + 1,  // max_input_length
-                                              step + 1,  // step
-                                              cur_stream);
+                           [&](auto t) { return t != 0.0f; });
+    }
+    auto       top_k_ptr     = params.top_k.data_ptr<int32_t>();
+    const bool all_top_k_one = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
+
+    // Defer temperature scaling into multi-CTA softmax when no intervening op reads scaled logits.
+    std::optional<torch::Tensor> deferred_temp_gpu = std::nullopt;
+    if (has_temp) {
+        auto temperature_gpu =
+            stagePinnedFloatToDevice(params.temperature, batch_size, params.logits.device(), cur_stream);
+        if (!has_rep_penalty && !all_top_k_one) {
+            deferred_temp_gpu = temperature_gpu;
+        } else {
+            invokeBatchApplyTemperaturePenalty(params.logits.data_ptr<float>(),
+                                               (float*)nullptr,  // embedding_bias
+                                               temperature_gpu.data_ptr<float>(),
+                                               batch_size,
+                                               vocab_size_padded,
+                                               vocab_size_padded,
+                                               cur_stream);
         }
     }
 
+    // 2. Apply repetition/presence/frequency penalty
+    if (has_rep_penalty) {
+        const auto& repetition_penalty = params.repetition_penalty.value();
+        const auto& presence_penalty   = params.presence_penalty.value();
+        const auto& frequency_penalty  = params.frequency_penalty.value();
+        auto sequence_lengths_gpu = params.input_lengths.to(torch::kCUDA);
+        if (decoder_batch_size > 0) {
+            auto dst_slice = sequence_lengths_gpu.slice(0, 0, decoder_batch_size);
+            dst_slice.copy_(params.sequence_lengths.to(torch::kCUDA));
+        }
+        auto penalty_ws             = torch::zeros({(int64_t)batch_size, (int64_t)vocab_size_padded},
+                                       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        auto repetition_penalty_gpu = repetition_penalty.to(torch::kCUDA);
+        auto presence_penalty_gpu   = presence_penalty.to(torch::kCUDA);
+        auto frequency_penalty_gpu  = frequency_penalty.to(torch::kCUDA);
+        invokeBatchApplyRepetitionPenalty(params.logits.data_ptr<float>(),
+                                          penalty_ws.data_ptr<int32_t>(),
+                                          repetition_penalty_gpu.data_ptr<float>(),
+                                          presence_penalty_gpu.data_ptr<float>(),
+                                          frequency_penalty_gpu.data_ptr<float>(),
+                                          transposed_tokens.data_ptr<int32_t>(),
+                                          batch_size,
+                                          batch_size,  // local_batch_size
+                                          vocab_size_padded,
+                                          sequence_lengths_gpu.data_ptr<int32_t>(),
+                                          step + 1,  // max_input_length
+                                          step + 1,  // step
+                                          cur_stream);
+    }
+
     // 3. Fast path for topk = 1
-    auto       top_k_ptr     = params.top_k.data_ptr<int32_t>();
-    const bool all_top_k_one = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
     if (all_top_k_one && !params.cum_log_probs.has_value() && !params.return_original_all_probs
         && (!params.output_all_probs.has_value() || params.output_all_probs->size(1) == vocab_size_padded)) {
         torch::Tensor samples_t =
@@ -761,9 +771,23 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
         return GreedyOutput{};
     }
 
-    // 4. Compute softmax probabilities
-    auto probs_t = torch::softmax(params.logits, -1);
-    params.logits.copy_(probs_t);
+    // 4. Compute softmax probabilities (in-place multi-CTA fast path on ROCm)
+    torch::Tensor probs_t;
+    if (softmax_inplace(params.logits, deferred_temp_gpu, reinterpret_cast<uintptr_t>(cur_stream))) {
+        probs_t = params.logits;
+    } else {
+        if (deferred_temp_gpu.has_value()) {
+            invokeBatchApplyTemperaturePenalty(params.logits.data_ptr<float>(),
+                                               (float*)nullptr,
+                                               deferred_temp_gpu->data_ptr<float>(),
+                                               batch_size,
+                                               vocab_size_padded,
+                                               vocab_size_padded,
+                                               cur_stream);
+        }
+        probs_t = torch::softmax(params.logits, -1);
+        params.logits.copy_(probs_t);
+    }
 
     // 5. Prepare sampling parameters
     constexpr bool deterministic = true;
@@ -840,18 +864,36 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
         auto offset_t = offset_h.to(params.logits.device(), /*non_blocking=*/true).contiguous();
 
         if (all_top_k_no_limit) {
-            top_p_sampling_from_probs(probs_t,
-                                      samples_t,
-                                      std::nullopt,
-                                      top_p_t,
-                                      1.0,
-                                      deterministic,
-                                      seed_t,
-                                      offset_t,
-                                      reinterpret_cast<uintptr_t>(cur_stream),
-                                      success);
             if (need_renorm_probs) {
                 top_p_renorm_probs(probs_t, sampling_probs_t, top_p_t, 1.0, reinterpret_cast<uintptr_t>(cur_stream));
+                if (!categorical_sample_from_probs(sampling_probs_t,
+                                                   samples_t,
+                                                   seed_t,
+                                                   offset_t,
+                                                   reinterpret_cast<uintptr_t>(cur_stream),
+                                                   success)) {
+                    top_p_sampling_from_probs(probs_t,
+                                              samples_t,
+                                              std::nullopt,
+                                              top_p_t,
+                                              1.0,
+                                              deterministic,
+                                              seed_t,
+                                              offset_t,
+                                              reinterpret_cast<uintptr_t>(cur_stream),
+                                              success);
+                }
+            } else {
+                top_p_sampling_from_probs(probs_t,
+                                          samples_t,
+                                          std::nullopt,
+                                          top_p_t,
+                                          1.0,
+                                          deterministic,
+                                          seed_t,
+                                          offset_t,
+                                          reinterpret_cast<uintptr_t>(cur_stream),
+                                          success);
             }
         } else if (all_top_p_one) {
             top_k_sampling_from_probs(probs_t,
