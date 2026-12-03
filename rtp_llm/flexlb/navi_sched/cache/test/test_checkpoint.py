@@ -685,6 +685,36 @@ class CheckpointTest(unittest.TestCase):
                 backend.get(name)
         self.assertEqual(b"new-complete-version", backend.get(name))
 
+    def test_short_and_nested_object_names_never_alias_under_same_root(self):
+        backend = self.backend()
+        first, second = "alias-case/name", "alias-case/name/name"
+        self.assertEqual(backend._key(first).hash(), backend._key(second).hash())
+        first_meta = backend.put(first, b"short-object", metadata={"path": "short"})
+        second_meta = backend.put(second, b"nested-object", metadata={"path": "nested"})
+        self.assertNotEqual(backend._payload_key(first).hash(), backend._payload_key(second).hash())
+        reader = self.backend()
+        for name, value, label in ((first, b"short-object", "short"), (second, b"nested-object", "nested")):
+            self.assertEqual(value, reader.get(name))
+            head = reader.head(name)
+            self.assertEqual(name, head.key)
+            self.assertEqual(len(value), head.size_bytes)
+            self.assertEqual({"path": label}, head.metadata)
+            self.assertIsNone(head.etag)
+        backend.delete([first])
+        self.assertIsNone(reader.head(first))
+        with self.assertRaises(CheckpointNotFoundError):
+            reader.get(first)
+        self.assertEqual(b"nested-object", reader.get(second))
+        self.assertEqual(second_meta.size_bytes, reader.head(second).size_bytes)
+        backend.put(first, b"recreated-short")
+        backend.delete([second])
+        self.assertIsNone(reader.head(second))
+        with self.assertRaises(CheckpointNotFoundError):
+            reader.get(second)
+        self.assertEqual(b"recreated-short", reader.get(first))
+        backend.on_session_complete(backend._session(first))
+        self.assertEqual([], reader._client.list_files(reader._key(first)))
+
     def test_legacy_flat_session_is_readable_and_deleted_with_new_files(self):
         backend = self.backend()
         name = "legacy/session/old.bin"

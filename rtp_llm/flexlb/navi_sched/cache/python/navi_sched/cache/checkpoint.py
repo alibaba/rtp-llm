@@ -112,8 +112,9 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         return key
 
     def _relative_file(self, name):
-        parts = name.split("/")
-        return "/".join(parts[2:] if len(parts) > 2 else parts[1:])
+        # Full normalized SPI identity is injective even for short object paths.
+        # root remains case/lineage; repeating it in the leaf avoids aliases.
+        return name
 
     def _payload_key(self, name, *, create=False):
         path = self._relative_file(name)

@@ -378,7 +378,7 @@ H3 调用 get/get_json 时指定的是单个对象路径。payload 存储仍是�
 
 每个文件使用独立 generation，因此删除一个文件后可用新代重建同名文件，其他文件继续追加。读取不固定在本地缓存的旧代；长驻 reader 能重新发现同名新代。整 root 删除在所有节点查询所有权目录，并合并客户端尚未完整发布的 generation，一次向每节点发送批量 DELETE_FILES，清理各代目录、payload 与 quota，设置父代墓碑拦截迟到写。单文件删除只设置对应叶代墓碑。目录采用 payload 所有权索引，目录 catalog 淘汰不应让孤块逃过 root 清理。
 
-H3 SPI 的完整对象路径映射为 root=case/lineage、file=剩余路径。每个 file 内仍以 NSC2 完整版本帧追加实现 OVERWRITE；普通 get 仅解析该文件。小对象索引保存每文件 watermark，并继续内联不超过 64 KiB 的 JSON，head 不为检查存在性下载 tensor。head(root 目录) 不返回目录伪造 ObjectMeta，目录使用 list_files。ObjectMeta 保留 SPI 的六个字段，etag=None；内部 record.version、generation、内容 hash 和 hash 链用于正确性，不作为对象存储 ETag 暴露。已经 ACK 的新版本尾块缺失时，已提交 watermark 阻止将较旧完整版本当作当前对象命中，get miss、head None；缓存允许 miss，不允许错误 hit。
+H3 SPI 的完整对象路径映射为 root=case/lineage、file=完整规范化 SPI 对象路径。file 中重复 root 路径以保持映射单射，短路径 raw/name 与嵌套路径 raw/name/name 共享 root 但使用不同 leaf，互不覆盖或清理。每个 file 内仍以 NSC2 完整版本帧追加实现 OVERWRITE；普通 get 仅解析该文件。小对象索引保存每文件 watermark，并继续内联不超过 64 KiB 的 JSON，head 不为检查存在性下载 tensor。head(root 目录) 不返回目录伪造 ObjectMeta，目录使用 list_files。ObjectMeta 保留 SPI 的六个字段，etag=None；内部 record.version、generation、内容 hash 和 hash 链用于正确性，不作为对象存储 ETag 暴露。已经 ACK 的新版本尾块缺失时，已提交 watermark 阻止将较旧完整版本当作当前对象命中，get miss、head None；缓存允许 miss，不允许错误 hit。
 
 旧 v2 整会话流在新文件缺失时只读 fallback，legacy raw 字节在一次 read_snapshot 内复用。新增写入使用 v3 文件流；同一请求不支持旧版 writer 和新版 writer 交错修改同名对象，遵守已有外部 single-writer 及同版本约束。成功整会话清理同时尝试 v3 files、旧 flat payload 和内部索引，任一失败均报告并允许重试。索引丢失后仅重建正在写的文件索引，不为重建元数据下载其他 tensor；其他旧索引缺失文件按需 fallback 校验自身。
 
