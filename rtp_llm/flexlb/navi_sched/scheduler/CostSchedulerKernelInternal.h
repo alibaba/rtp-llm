@@ -16,6 +16,38 @@ public:
     static constexpr size_t MAX_DISCRETE_REFINEMENT_EVALUATIONS = 4096;
     static constexpr int64_t MAX_DISCRETE_REFINEMENT_US = 2000;
 
+    // Per-request support collected during projection. Dense rows use the original
+    // matrix, so temporary storage is bounded independently of the node count.
+    struct ProjectedSupport {
+        static constexpr uint32_t LIMIT = 32;
+        uint32_t nodes[LIMIT];
+        uint32_t count = 0;
+        uint32_t stratifiedNode = UINT32_MAX;
+        void add(size_t node) {
+            if (count < LIMIT) nodes[count] = static_cast<uint32_t>(node);
+            if (count <= LIMIT) ++count;
+        }
+    };
+
+    struct ProjectionLocks {
+        explicit ProjectionLocks(size_t requestCount = 0)
+            : nodes(requestCount, UINT32_MAX), support(requestCount) {}
+        std::vector<uint32_t> nodes;
+        std::vector<ProjectedSupport> support;
+        size_t locked = 0;
+        void materialize(double *weights, size_t nodeBegin, size_t nodeEnd) const;
+        void finishMaterialization() { pendingDense.clear(); }
+        size_t target(size_t completed, size_t maximum, size_t minimum,
+                      int64_t budget, int64_t elapsed, int64_t last, bool final) const;
+        void apply(double *weights, uint32_t *indexes, size_t nodeCount, size_t target);
+    private:
+        struct Candidate { size_t request; double weight; };
+        std::vector<Candidate> candidates;
+        std::vector<unsigned char> selected;
+        std::vector<double> debt;
+        std::vector<size_t> pendingDense;
+    };
+
     struct NodeGradient {
         double cost = 0.0;
         double totalPromptToken = 0.0;
@@ -150,6 +182,7 @@ public:
             int64_t elapsedUs = 0;
             size_t actualLoopCount = 0;
             std::string stopReason;
+            std::vector<size_t> projectionLockCounts;
             bool adoptedGreedy = false;
             size_t refinementEvaluations = 0;
             size_t refinementMoves = 0;
@@ -311,6 +344,11 @@ public:
                                     const GradientSpan *gradientSpans = nullptr,
                                     size_t gradientSpanCount = 0, double alpha = 0.0,
                                     uint64_t selectionRandomSeed = 0);
+    static bool projectWithLocks(double *weights, size_t requestCount, size_t nodeCount,
+                                 size_t begin, size_t end, double *workspace,
+                                 uint32_t *indexes, const GradientSpan *spans,
+                                 size_t spanCount, double alpha, uint64_t seed,
+                                 ProjectionLocks *locks);
     static bool selectNodes(NaviSchedScheduleContext &context,
                             const uint32_t *nodeIndexes);
     static bool selectWeightRequestRange(const double *weights, size_t requestCount,

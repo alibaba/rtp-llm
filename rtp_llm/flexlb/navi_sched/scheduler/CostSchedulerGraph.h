@@ -37,6 +37,7 @@ public:
     bool runProjection(size_t workerIndex, size_t iteration);
     bool finishProjection(size_t iteration);
     bool shouldContinue() const;
+    bool setReplayLockCounts(const std::vector<size_t> &counts);
     bool runFinalRow(size_t workerIndex);
     bool finalize(int64_t replayRefinementEvaluations = -1, bool replayAdoptedGreedy = false);
     bool resetWeights(const double *weights, size_t weightCount);
@@ -71,6 +72,9 @@ private:
     size_t _requestCount = 0;
     size_t _nodeCount = 0;
     size_t _weightCount = 0;
+    CostSchedulerKernelInternal::ProjectionLocks _locks;
+    bool _replayingLocks = false;
+    std::vector<size_t> _recordedLockCounts;
     int64_t _totalTokenCount = 0;
     double _tokenNormalizationDenominator = 0.0;
     std::unique_ptr<int64_t[]> _requestTokenCounts;
