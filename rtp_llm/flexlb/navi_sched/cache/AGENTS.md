@@ -18,10 +18,10 @@
 
 - Navi 应用不自行注册、发布或注销服务；服务发布统一由 Whale/Carbon 等部署平台负责。应用仅启动监听、提供健康检查，客户端通过 GIG 订阅。禁止添加 PublisherR、自注册开关或应用内 VIP 发布凭据。
 
-- KMon 缓存面板复用 NaviSched 大盘已有的 App、Deployment、Host、容器角色、容器 IP 变量；不得再增加一套 cache 专用变量。`hippo_role` 必须与平台容器指标使用同一完整角色值；Carbon 部署使用 `C2_GROUP.C2_ROLE`，不能上报只有 `C2_ROLE` 的短角色名。
+- KMon 缓存面板复用 NaviSched 大盘已有的 App、Deployment、Host、容器角色变量；不得再增加一套 cache 专用变量。`hippo_role` 必须与平台容器指标使用同一完整角色值；Carbon 部署使用 `C2_GROUP.C2_ROLE`，不能上报只有 `C2_ROLE` 的短角色名。
 
 - 当前线上 H3 验收先跑全量输入、观察真实持续写入。保持 `WM_CHECKPOINT_FAULT_AFTER_STEP=0`，不得主动触发抢占、SIGKILL 或故障演练。`WM_INPUT_LIMIT=0` 表示不限制输入记录数。用户随后明确批准重建任务并要求 1500 个 GPU worker；平台 worker 数和 H3 actor 数均设为 1500。该配置重建已获授权，但不能把目标数量或提交成功表述成 1500 个 worker 已就绪；实际申请、分配、运行、就绪数量须分别核验。
 
 - 大盘全页统一使用既有 `host` 变量；删除 `client_host`，不得在任何缓存或非缓存面板、变量查询、链接里残留其引用。Host 单选、多选、All、`*` 必须通过真实数据源转换及查询验证。读写和回收分开命名，不用“操作 QPS”掩盖业务含义；空闲和从未失败的计数器初始化为零，延迟和大小没有真实样本时不得伪造零值。
 
-- 指标标签、变量筛选、面板分组、单位和验收方式遵循 NaviSched 公共规范 docs/monitoring_configuration.md（相对 NaviSched 根目录）。每次修改须验证实际数据源的 All、*、单选、多选、无匹配值及返回标签，资源面板明确标注其支持的应用、角色、容器 IP 维度。
+- 指标标签、变量筛选、面板分组、单位和验收方式遵循 NaviSched 公共规范 docs/monitoring_configuration.md（相对 NaviSched 根目录）。每次修改须验证实际数据源的 All、*、单选、多选、无匹配值及返回标签，全页只保留一个 Host，并把业务实例地址及 ASI 容器地址绑定到该选择器。

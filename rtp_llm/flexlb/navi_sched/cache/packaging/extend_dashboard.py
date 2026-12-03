@@ -1,4 +1,4 @@
-"""Append cache panels to an exported NaviSched dashboard without changing existing panels."""
+"""Extend NaviSched cache views and standardize shared dashboard selectors."""
 
 import argparse
 import copy
@@ -173,8 +173,13 @@ def unify_host_selector(original):
     """Use the existing Host selector throughout the entire dashboard."""
     def replace(value):
         if isinstance(value, str):
-            value = value.replace("[[client_host]]", "[[host]]").replace("${client_host}", "${host}")
-            return re.sub(r"\$client_host\b", "$host", value)
+            for old in ("client_host", "master_pod_ip", "host_ip"):
+                value = value.replace("&${" + old + ":queryparam}", "")
+                value = value.replace("[[" + old + "]]", "[[host]]")
+                value = value.replace("${" + old + ":regex}", "${host:regex}")
+                value = value.replace("${" + old + "}", "${host}")
+                value = re.sub(r"\$" + old + r"\b", "$host", value)
+            return value
         if isinstance(value, list):
             return [replace(v) for v in value]
         if isinstance(value, dict):
@@ -182,7 +187,7 @@ def unify_host_selector(original):
         return value
     dashboard = replace(original)
     variables = dashboard.setdefault("templating", {}).setdefault("list", [])
-    variables[:] = [v for v in variables if v["name"] != "client_host"]
+    variables[:] = [v for v in variables if v["name"] not in ("client_host", "master_pod_ip", "host_ip")]
     return dashboard
 
 
@@ -195,7 +200,7 @@ def configure_cache_filters(original):
     variables[:] = [v for v in variables if not v["name"].startswith(("cache_server_", "cache_client_"))]
     shared = {v["name"]: v for v in variables}
     required = {"app", "master_deployment", "client_deployment", "host",
-                "master_pod_role", "master_pod_ip"}
+                "master_pod_role"}
     if required - shared.keys():
         raise ValueError("missing shared NaviSched selectors: " + ", ".join(sorted(required - shared.keys())))
     # All components report the same role.alive identity metric. Keep the
@@ -215,7 +220,6 @@ def configure_cache_filters(original):
     shared["master_pod_role"]["allValue"] = "*"
     shared["master_deployment"]["label"] = "服务端 Deployment"
     shared["master_pod_role"]["label"] = "容器角色"
-    shared["master_pod_ip"]["label"] = "容器 IP"
     def configure(panels):
         for panel in panels:
             for target in panel.get("targets", []):
@@ -228,7 +232,7 @@ def configure_cache_filters(original):
                 tags = {"role": role, "hippo_app": "[[app]]",
                         "deployment_name": "[[master_deployment]]" if role == "cache_server" else "[[client_deployment]]",
                         "host_ip": "[[host]]",
-                        "hippo_role": "[[master_pod_role]]", "container_ip": "[[master_pod_ip]]"}
+                        "hippo_role": "[[master_pod_role]]", "container_ip": "[[host]]"}
                 fixed = target.get("cache_fixed_tags")
                 if fixed is not None:
                     tags.update(fixed)
@@ -242,7 +246,7 @@ def configure_cache_filters(original):
                 grouped = {"host_ip"} if host_list else {"operation", "status", "reason", "record_type"}
                 target["filters"] = [dict(tagk=name, type="wildcard" if value == "*" else "literal_or",
                                           filter=value, groupBy=name in grouped)
-                                     for name, value in tags.items()]
+                                     for name, value in sorted(tags.items())]
                 if host_list:
                     # KMon drops the shared "None" All value. Keep a grouping
                     # wildcard first so an explicit selection can override it.
@@ -272,21 +276,69 @@ def main():
 
 
 def standardize_dashboard(original):
-    """Use NaviSched's tag substitution for shared selectors, including wildcard and multi-select."""
-    dashboard = copy.deepcopy(original)
+    """Bind one Host across business and container panels with supported KMon filters."""
+    dashboard = unify_host_selector(original)
     for variable in dashboard.get("templating", {}).get("list", []):
         if variable["name"] == "host":
-            variable["allValue"] = "*"
+            variable["allValue"] = ".*"
+            current = variable.get("current", {})
+            values = current.get("value", [])
+            values = values if isinstance(values, list) else [values]
+            if any(value in ("*", "None", "$__all", "All") for value in values):
+                current["value"] = ["$__all"] if variable.get("multi") else "$__all"
+                current["text"] = ["All"] if variable.get("multi") else "All"
+            variable["description"] = "All 表示通配 *，支持单选和多选。旧链接中的裸 * 参数应删除或改为 All。"
+        for field in ("query", "definition"):
+            if isinstance(variable.get(field), str):
+                variable[field] = variable[field].replace(",host_ip=[[host]]", "").replace(",host_ip=regexp(^${host:regex}$)", "")
 
     def walk(panels):
         for panel in panels:
             yield panel
             yield from walk(panel.get("panels", []))
 
+    next_id = max((panel.get("id", 0) for panel in walk(dashboard["panels"])), default=0)
+
+    def split_ambiguous_queries(panels):
+        nonlocal next_id
+        result = []
+        for panel in panels:
+            if panel.get("panels"):
+                children = panel["panels"]
+                panel["panels"] = split_ambiguous_queries(children)
+                if len(children) != len(panel["panels"]):
+                    x, y, height = 0, panel.get("gridPos", {}).get("y", 0) + 1, 0
+                    for child in panel["panels"]:
+                        grid = child.get("gridPos", {})
+                        width = min(24, grid.get("w", 12))
+                        if x + width > 24:
+                            x, y, height = 0, y + height, 0
+                        child["gridPos"] = dict(x=x, y=y, w=width, h=grid.get("h", 8))
+                        x += width
+                        height = max(height, child["gridPos"]["h"])
+            targets = [target for target in panel.get("targets", []) if target.get("metric") and not target.get("hide")]
+            metrics = [target["metric"] for target in targets]
+            if len(metrics) == len(set(metrics)):
+                result.append(panel)
+                continue
+            # The legacy datasource maps filter queries by metric name. One target per panel
+            # prevents averages, peaks and percentiles of the same metric being mislabeled.
+            for index, target in enumerate(targets):
+                child = copy.deepcopy(panel)
+                if index:
+                    next_id += 1
+                    child["id"] = next_id
+                child["title"] += " / " + target.get("alias", target["refId"]).split(" / ")[0]
+                child["targets"] = [target]
+                target["isFirst"] = True
+                result.append(child)
+        return result
+
+    dashboard["panels"] = split_ambiguous_queries(dashboard["panels"])
     for panel in walk(dashboard["panels"]):
         for target in panel.get("targets", []):
             filters = target.get("filters", [])
-            if any("[[" in str(f.get("filter", "")) and f.get("type") == "literal_or" for f in filters):
+            if filters and all(item.get("type") in ("literal_or", "wildcard") for item in filters):
                 tags = dict(target.get("tags", {}))
                 for item in filters:
                     if item.get("type") not in ("literal_or", "wildcard"):
@@ -294,13 +346,40 @@ def standardize_dashboard(original):
                     tags[item["tagk"]] = item["filter"]
                 target["tags"] = tags
                 target.pop("filters", None)
+            tags = target.setdefault("tags", {})
+            if target.get("metric", "").startswith("navi_sched.") or tags.get("host_ip") in ("[[host]]", "${host}", "$host"):
+                tags["host_ip"] = "regexp(^${host:regex}$)"
+            if tags.get("container_ip") in ("[[host]]", "${host}"):
+                tags["container_ip"] = "regexp(^${host:regex}$)"
+            if target.get("tenant") == "asi" and "ip" in tags:
+                tags["ip"] = "regexp(^${host:regex}$)"
+            if any(value.startswith("regexp(") for value in tags.values()):
+                # This KMon plugin cannot map regexp tags back to their target.
+                # Its supported filter representation preserves the same query and metric mapping.
+                target["filters"] = [
+                    dict(tagk=name,
+                         type="regexp" if value.startswith("regexp(") else
+                              "wildcard" if "[[" in value or "${" in value or "*" in value else "literal_or",
+                         filter=value[7:-1] if value.startswith("regexp(") else value,
+                         groupBy=True)
+                    for name, value in sorted(tags.items())]
+                # Keep a grouping wildcard when a legacy All=None substitution drops the
+                # optional selector. A concrete selection follows it and narrows the same tag.
+                target["filters"] = [
+                    dict(tagk=name, type="wildcard", filter="*", groupBy=True)
+                    for name, value in sorted(tags.items()) if value.startswith("[[")
+                ] + target["filters"]
             if panel.get("description") == "navi_sched_cache_host_list":
                 target["alias"] = "$tag_host_ip"
-            elif target.get("metric", "").startswith("navi_sched.cache."):
+            elif target.get("metric", "").startswith("navi_sched."):
                 tags = target.get("tags", {})
-                alias = target.get("alias", "").split(" / $tag_hippo_app")[0]
-                for tag in ("hippo_app", "host_ip", "hippo_role", "container_ip"):
-                    if tag in tags and "$tag_" + tag not in alias:
+                alias = target.get("alias", "")
+                if target["metric"].startswith("navi_sched.cache."):
+                    alias = alias.split(" / $tag_hippo_app")[0]
+                for tag, value in sorted(tags.items()):
+                    if tag in ("container_ip", "physical_host_ip"):
+                        continue
+                    if ("[[" in value or "${" in value or "*" in value) and "$tag_" + tag not in alias:
                         alias += " / $tag_" + tag
                 target["alias"] = alias
             if target.get("tenant") == "asi":
@@ -325,10 +404,15 @@ def standardize_dashboard(original):
         for index, panel in enumerate(resources["panels"]):
             panel["gridPos"] = dict(x=(index % 2) * 12, y=resources.get("gridPos", {}).get("y", 0) + 1 + index // 2 * 8, w=12, h=8)
     if resources is not None:
-        scope = "适用筛选为应用、容器角色、容器 IP。该 ASI 数据源没有 host_ip 标签，物理机 host 筛选仅影响业务指标。"
+        scope = "全页共用 Host，All 表示通配。业务 host_ip、container_ip 和 ASI ip 使用同一个 Host 选择，应用与容器角色共同筛选。"
         resources["description"] = scope
         for panel in resources.get("panels", []):
             description = panel.get("description", "")
+            for old_scope in (
+                    "适用筛选为应用、容器角色、容器 IP。该 ASI 数据源没有 host_ip 标签，物理机 host 筛选仅影响业务指标。",
+                    "适用筛选为应用、容器角色、容器 IP。该 ASI 数据源没有 host_ip 标签，业务 host 筛选仅影响业务指标。",
+                    "适用筛选为应用、Host、容器角色、容器 IP。Host 与容器 IP 在 ASI 的 ip 标签上取交集，All 表示通配。"):
+                description = description.replace(old_scope, "").strip()
             if scope not in description:
                 panel["description"] = (description + "\n\n" + scope).strip()
     return dashboard
