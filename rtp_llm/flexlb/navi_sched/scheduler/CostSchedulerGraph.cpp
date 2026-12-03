@@ -827,19 +827,15 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
             CostSchedulerGraphKernelUtil::maxWorkerTime(_workers,
                                                         &WorkerState::projectionUs));
     }
-    if (!CostSchedulerKernelInternal::shouldRunNextLoop(
-            _actualLoopCount, static_cast<size_t>(_config.maxLoopCount),
-            _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs,
-            _config.minLoopCount)) {
-        _allowedLoopCount = _actualLoopCount;
-        _stopReason = _actualLoopCount >= static_cast<size_t>(_config.maxLoopCount)
-                          ? "max_loop_count"
-                          : "time_budget";
-    }
+    const auto maximum = static_cast<size_t>(_config.maxLoopCount);
+    bool next = CostSchedulerKernelInternal::shouldRunNextLoop(
+        _actualLoopCount, maximum, _config.optimizationTimeBudgetUs,
+        elapsedUs, lastLoopUs, _config.minLoopCount);
     if (!_replayingLocks || !_recordedLockCounts.empty()) {
+        const bool reserve = !_replayingLocks && _locks.canReserveFeedback(next, _actualLoopCount, maximum);
         size_t target = _replayingLocks ? _recordedLockCounts[iteration] :
             _locks.target(_actualLoopCount, _config.maxLoopCount, _config.minLoopCount,
-                          _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !shouldContinue());
+                          _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next && !reserve);
         // Rounding can improve balance while raising the discrete objective.
         // Retain the unrounded candidate before changing its indexes in place.
         if (target > _locks.locked) {
@@ -853,13 +849,17 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
                 std::copy_n(_candidateNodeIndexes.get(), _requestCount, _bestNodeIndexes.get());
             }
         }
-        _locks.apply(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target);
+        next = _locks.finishStep(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target, next, reserve);
         if (_replayInfo) {
             _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(_locks.locked);
             _locks.materialize(_weights.get(), 0, _nodeCount);
             _locks.finishMaterialization();
-            if (shouldContinue()) _weightsBeforeUpdate.assign(_weights.get(), _weights.get() + _weightCount);
+            if (next) _weightsBeforeUpdate.assign(_weights.get(), _weights.get() + _weightCount);
         }
+    }
+    if (!next) {
+        _allowedLoopCount = _actualLoopCount;
+        _stopReason = _actualLoopCount >= maximum ? "max_loop_count" : "time_budget";
     }
     _context->recordCostOptimizerProgress(_actualLoopCount,
                                           static_cast<size_t>(_config.maxLoopCount),
