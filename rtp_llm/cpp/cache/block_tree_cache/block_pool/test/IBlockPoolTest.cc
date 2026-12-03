@@ -230,6 +230,24 @@ TEST(IBlockPoolTest, AvailableBlocksCountOnlyFreeAndCacheOnlyBlocks) {
     EXPECT_EQ(pool->availableBlocksNum(), total_blocks);
 }
 
+TEST(IBlockPoolTest, ReservationCanRollBackAfterInterleavedFreesAndRefill) {
+    TestPool pool(std::make_shared<TestPoolConfig>("test", 7));
+    ASSERT_TRUE(pool.init());
+    const auto held = pool.reserveTreeBlocks(1, BlockTreeRefType::EVICT);
+    ASSERT_TRUE(held);
+    ASSERT_EQ(*held, (BlockIdList{1}));
+    const auto allocated = pool.malloc(4);
+    ASSERT_EQ(allocated.value(), (BlockIdList{2, 3, 4, 5}));
+    pool.incTreeRef(*allocated, BlockTreeRefType::CACHE);
+    pool.decTreeRef(BlockIdList{5, 2, 4}, BlockTreeRefType::CACHE);
+
+    const auto recycled = pool.malloc(3);
+    ASSERT_EQ(recycled.value(), (BlockIdList{2, 4, 5}));
+    pool.decTreeRef(*held, BlockTreeRefType::EVICT);
+    EXPECT_EQ(pool.referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
+    EXPECT_EQ(pool.malloc(2).value(), (BlockIdList{1, 6}));
+}
+
 TEST(IBlockPoolTest, AscendingOrderReturnsSortedBlockIds) {
     auto pool = TestPool(std::make_shared<TestPoolConfig>("test", 6));
     ASSERT_TRUE(pool.init());

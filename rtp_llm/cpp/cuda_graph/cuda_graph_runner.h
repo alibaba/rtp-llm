@@ -196,6 +196,7 @@ public:
                                           CudaGraphState&      state,
                                           bool                 skip_forward_event_sync = false) override;
     void           updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) override;
+    bool           skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const override;
     bool           canRun(const PyModelInputs& inputs,
                           CudaGraphState&      state,
                           CudaGraphCheckMode   mode = CudaGraphCheckMode::FORWARD) override;

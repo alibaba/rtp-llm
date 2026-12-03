@@ -25,7 +25,7 @@ enum class EvictionVictimTrigger : uint8_t {
     FORCE_DROP,
 };
 
-enum class EvictionVictimSkipReason : uint8_t {
+enum class EvictionCandidateSkipReason : uint8_t {
     CACHED_REJECTION,
     REQUEST_REF,
     FROZEN,
@@ -35,8 +35,8 @@ enum class EvictionVictimSkipReason : uint8_t {
     COUNT,
 };
 
-inline constexpr std::array<const char*, static_cast<size_t>(EvictionVictimSkipReason::COUNT)>
-    kEvictionVictimSkipReasonNames = {
+inline constexpr std::array<const char*, static_cast<size_t>(EvictionCandidateSkipReason::COUNT)>
+    kEvictionCandidateSkipReasonNames = {
         "cached_rejection", "request_ref", "frozen", "not_reclaimable", "child_loading", "invalid_candidate"};
 
 struct EvictionVictimCounters {
@@ -45,7 +45,7 @@ struct EvictionVictimCounters {
     uint64_t                                                                   selected{0};
     uint64_t                                                                   latency_sum_ns{0};
     uint64_t                                                                   scanned_candidates{0};
-    std::array<uint64_t, static_cast<size_t>(EvictionVictimSkipReason::COUNT)> skipped{};
+    std::array<uint64_t, static_cast<size_t>(EvictionCandidateSkipReason::COUNT)> skipped{};
     bool                                                                       observed{false};
 };
 

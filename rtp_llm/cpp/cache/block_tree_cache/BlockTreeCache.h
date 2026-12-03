@@ -86,10 +86,8 @@ public:
                   size_t                                            remote_reuse_begin = 0,
                   size_t                                            remote_reuse_end   = 0,
                   const ReuseAccounting&                            accounting         = {});
-    // Evict on demand to free num_blocks in the DEVICE pool for this group
-    // (target_tier = NONE, content dropped). Returns the number actually freed.
-    // Skips plans containing device blocks that would remain referenced after dropping.
-    int evictForGroup(std::string_view group_tag, size_t num_blocks);
+    // Drop joint DEVICE candidates and report blocks actually freed in the requesting member pool.
+    size_t evictForGroupSet(ReusableGroupLocation requesting_member, size_t num_blocks);
 
     CacheStats                    getStats() const;
     std::vector<CachePoolMetrics> poolMetrics() const;
