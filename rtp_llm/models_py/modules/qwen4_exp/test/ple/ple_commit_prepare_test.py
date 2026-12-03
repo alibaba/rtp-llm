@@ -252,9 +252,13 @@ class PLECommitPrepareTest(unittest.TestCase):
                 if failure == "duplicate":
                     table[0].copy_(table[1])
                 inputs.kv_cache_block_id_device = table
+            from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+                drain_async_verdicts,
+            )
+
             with self.assertRaises(RuntimeError):
                 owner.prepare_speculative_target_commit(accepted.int())
-            self.assertIsNone(owner.active_transaction.prepared_writes)
+                drain_async_verdicts(stage.state_pool.device)
             self.assertTrue(torch.equal(stage.state_pool, before[0]))
             self.assertTrue(torch.equal(stage.ctx_pool, before[1]))
             owner.finish_speculative_target_commit(False)

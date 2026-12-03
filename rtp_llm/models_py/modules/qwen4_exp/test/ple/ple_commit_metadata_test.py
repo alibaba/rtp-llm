@@ -6,6 +6,7 @@ import torch
 
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
     begin_accepted_pair_resolution,
+    drain_async_verdicts,
 )
 
 
@@ -139,6 +140,20 @@ class PLECommitMetadataTest(unittest.TestCase):
             resolution = self.begin(transaction, self.accept([1, 2, 3, 1]))
             self.assertIsNotNone(resolution)
             resolution.verify()
+
+    def test_verify_async_defers_and_drains_errors(self):
+        transaction, _, _, _ = self.fixture()
+        for _ in range(3):
+            resolution = self.begin(transaction, self.accept([1, 2, 3, 1]))
+            self.assertIsNotNone(resolution)
+            resolution.verify_async()
+        drain_async_verdicts(transaction.prefixes.device)
+
+        bad = self.begin(transaction, self.accept([1, 99, 1, 1]))
+        self.assertIsNotNone(bad)
+        bad.verify_async()
+        with self.assertRaisesRegex(RuntimeError, "accept_len must be in"):
+            drain_async_verdicts(transaction.prefixes.device)
 
 
 if __name__ == "__main__":

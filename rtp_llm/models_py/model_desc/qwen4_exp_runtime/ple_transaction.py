@@ -30,14 +30,21 @@ class PLETransactionCoordinator:
         self.fault_hook = fault_hook
         self.active_transaction: Optional[_PLETargetTransaction] = None
         self.captured_transactions: dict[int, _PLETargetTransaction] = {}
+        self._last_prepare_was_async: bool = False
 
     def close(self) -> None:
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+            drain_async_verdicts,
+        )
+
         if self.active_transaction is not None:
             self._synchronize_ple_transaction(self.active_transaction)
         for transaction in self.captured_transactions.values():
             self._synchronize_ple_transaction(transaction)
         self.active_transaction = None
         self.captured_transactions.clear()
+        self._last_prepare_was_async = False
+        drain_async_verdicts()
 
     _physical_blocks = staticmethod(PLECacheViews._physical_blocks)
     _commit_physical_blocks = staticmethod(PLECacheViews._commit_physical_blocks)
@@ -302,6 +309,7 @@ class PLETransactionCoordinator:
             transaction.prepared_writes = None
             transaction.commit_started = False
             transaction.tentative_committed = False
+        self._last_prepare_was_async = False
         self.active_transaction = None
 
     def prepare_speculative_target_commit(self, accept_len: torch.Tensor) -> None:
@@ -435,6 +443,7 @@ class PLETransactionCoordinator:
             begin_accepted_pair_resolution,
         )
 
+        self._last_prepare_was_async = False
         resolution = begin_accepted_pair_resolution(transaction, accept_len)
         if resolution is not None:
             # The verdict read is deferred: the gather launches below run while
@@ -546,9 +555,11 @@ class PLETransactionCoordinator:
         # synchronize observes their failures without draining unrelated
         # streams (async bookkeeping) the way a device-wide sync does.
         if resolution is not None:
-            resolution.verify()
+            resolution.verify_async()
+            self._last_prepare_was_async = True
         else:
             self._synchronize_ple_transaction(transaction)
+            self._last_prepare_was_async = False
         owner.prepared_writes = prepared_writes
 
     def _prepare_boundary_slots(
@@ -716,8 +727,17 @@ class PLETransactionCoordinator:
             # Also synchronize an uncommitted transaction: target staging and a
             # failed prepare may have queued work even though no pool write was
             # launched.  Do not clear its lifetime until that work is settled.
+            from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+                drain_async_verdicts,
+            )
+
             self._synchronize_ple_transaction(transaction)
+            self._last_prepare_was_async = False
             self._release_ple_target_transaction(transaction)
+            try:
+                drain_async_verdicts(transaction.prefixes.device)
+            except Exception:
+                pass
             return
 
         if transaction.prepared_writes is None:
@@ -735,7 +755,8 @@ class PLETransactionCoordinator:
                 write.ctx_pool.index_copy_(0, slot.ctx_blocks, slot.ctx_values)
             write.state_pool.index_copy_(0, write.state_blocks, write.state_values)
             write.ctx_pool.index_copy_(0, write.ctx_blocks, write.ctx_values)
-        self._synchronize_ple_transaction(transaction)
+        if not self._last_prepare_was_async:
+            self._synchronize_ple_transaction(transaction)
         transaction.tentative_committed = True
 
     def finalize_speculative_target_commit(self) -> None:

@@ -170,7 +170,21 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
     def _has_nonzero_prefill_prefix(self) -> bool:
         prefixes = self.attn_inputs.prefix_lengths
-        return bool(prefixes.numel()) and bool(torch.any(prefixes != 0).item())
+        if not prefixes.numel():
+            return False
+        if prefixes.is_cuda and not self.attn_inputs.is_cuda_graph:
+            cached = getattr(self, "_cached_has_nonzero_prefill_prefix", None)
+            if cached is not None:
+                return cached
+            total_tok = int(getattr(self.attn_inputs, "total_tokens", 0))
+            total_kv = int(getattr(self.attn_inputs, "context_total_kv_length", 0))
+            if total_tok > 0 and total_kv >= total_tok:
+                res = total_kv > total_tok
+            else:
+                res = bool(torch.any(prefixes != 0).item())
+            self._cached_has_nonzero_prefill_prefix = res
+            return res
+        return bool(torch.any(prefixes != 0).item())
 
     def _validate_main_paged_geometry(
         self,
@@ -356,6 +370,10 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             self.attn_inputs.is_cuda_graph
             and (not self.is_prefill or self.is_target_verify or self._is_draft_graph())
         )
+
+    def cuda_graph_prepare_device_only(self) -> bool:
+        """Return True when prepare_cuda_graph reads only device tensors."""
+        return bool(self.is_target_verify)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         """Refresh the captured RoPE page offsets for this replay's block table."""

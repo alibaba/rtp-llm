@@ -905,8 +905,11 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
         model_input.mm_features_locs  = model_input.mm_features_locs.slice(0, 0, ctx.mm_feature_index);
         model_input.mm_features_spans = model_input.mm_features_spans.slice(0, 0, ctx.mm_feature_index);
     }
-    model_input.prefix_lengths =
-        deviceInputEnabled() ? publishInt32ToCuda(prefix_lengths_host, host_holder) : prefix_lengths_host;
+    const bool keep_prefill_on_host = stream_groups.totalContextBatchSize() > 0
+                                      && stream_groups.totalDecodeBatchSize() == 0;
+    model_input.prefix_lengths = (deviceInputEnabled() && !keep_prefill_on_host) ?
+                                     publishInt32ToCuda(prefix_lengths_host, host_holder) :
+                                     prefix_lengths_host;
     if (model_input.custom_output_indexes.defined()) {
         model_input.custom_output_indexes = model_input.custom_output_indexes.narrow(0, 0, custom_output_count);
     }
@@ -1071,7 +1074,9 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     // No host mirrors are kept for ModelInputsLogger: it snapshots every tensor
     // in place (device-side clone + per-device c10::Event) and only pays the D2H
     // on its own worker thread, so it reads post-publish CUDA members directly.
-    if (deviceInputEnabled()) {
+    const bool keep_prefill_on_host = stream_groups.totalContextBatchSize() > 0
+                                      && stream_groups.totalDecodeBatchSize() == 0;
+    if (deviceInputEnabled() && !keep_prefill_on_host) {
         publishModelInputCoreTensorsToCuda(model_input, host_holder);
         if (stream_groups.hasNormalDeviceStates()) {
             // Shared MTP gather still expands host positions. Only the normal

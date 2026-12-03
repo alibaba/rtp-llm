@@ -158,9 +158,12 @@ protected:
     void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
     void launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
     // post_rejection=true forks with the final post-commit input, which is
-    // safe under speculative target hooks; the default pre-rejection fork
-    // keeps its historical useAsyncPrepare() gate.
-    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
+    // safe under speculative target hooks; pre_verify_transactional=true forks
+    // right before target verify forward for FIXED_WIDTH layouts; the default
+    // pre-rejection fork keeps its historical useAsyncPrepare() gate.
+    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input,
+                                                   bool                  post_rejection           = false,
+                                                   bool                  pre_verify_transactional = false);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
     void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
                                                          const StreamGroups&   stream_groups) const;
