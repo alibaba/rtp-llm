@@ -924,6 +924,31 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
             processed_res[self.scale.name] = scales.contiguous()
             return processed_res
 
+        if (
+            load_config.moe_strategy == "glm54_source_fp32_moe"
+            and self.kernel.name in (W.moe_w1, W.moe_w2)
+        ):
+            scales = processed_res[self.scale.name] if self.scale is not None else None
+            if (
+                not getattr(self.quant_config, "glm54_source_fp32_linear", False)
+                or kernel_weight.ndim != 3
+                or kernel_weight.dtype != torch.float8_e4m3fn
+                or scales is None
+                or scales.dtype != torch.float32
+                or scales.shape
+                != (
+                    kernel_weight.shape[0],
+                    (kernel_weight.shape[1] + 127) // 128,
+                    (kernel_weight.shape[2] + 127) // 128,
+                )
+            ):
+                raise ValueError(
+                    "GLM5.4 source-scale MoE needs original E4M3/F32 block weights"
+                )
+            processed_res[self.kernel.name] = kernel_weight.contiguous()
+            processed_res[self.scale.name] = scales.contiguous()
+            return processed_res
+
         # e8m0 not reshape, weight scale need be non contiguous
         # TODO: rm reshape all time
         if not is_deep_gemm_e8m0_used():
@@ -994,7 +1019,9 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         name = src_weight_info.name
         if name not in cls.w8a8_weight_list or name in [W.mla_kc, W.mla_vc]:
             return False
-        return not (quant_config.skip_moe and isinstance(src_weight_info, MoeAtomicWeight))
+        return not (
+            quant_config.skip_moe and isinstance(src_weight_info, MoeAtomicWeight)
+        )
 
     def __init__(
         self,

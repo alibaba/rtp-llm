@@ -1017,7 +1017,10 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
     def prepare_moe_forward(self, tokens: int, is_prefill: bool) -> bool:
         """Resolve the EP-wide phase and capacity before graph selection."""
         self._moe_forward_plan = None
-        if not is_mega_moe_strategy(self.moe_config.moe_strategy):
+        if (
+            not is_mega_moe_strategy(self.moe_config.moe_strategy)
+            and self.moe_config.moe_strategy != "glm54_source_fp32_moe"
+        ):
             return True
         backend = torch.distributed.get_backend()
         device = (
@@ -1059,6 +1062,14 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         self._moe_forward_plan = None
         allow_eager_decode_chunking = self.needs_ep_chunk_plan_for_decode()
         synchronized_tokens = forward_plan[0] if forward_plan is not None else None
+        if (
+            forward_plan is not None
+            and forward_plan[1]
+            and self.moe_config.moe_strategy == "glm54_source_fp32_moe"
+            and self.parallelism_config.prefill_cp_config.is_enabled()
+        ):
+            # Plan uses rows before ZigZag slicing; resync actual CP-local rows.
+            synchronized_tokens = None
         if allow_eager_decode_chunking:
             # With CP, the engine's mixed-phase plan counts rows before
             # ZigZag padding. Plan on actual rank-local hidden rows instead.

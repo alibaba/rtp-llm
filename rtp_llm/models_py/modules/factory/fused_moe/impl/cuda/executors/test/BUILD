@@ -401,3 +401,8 @@ cuda13_sm100_py_test(
     ],
     timeout = "long",
 )
+
+models_py_test(
+    name = "glm54_source_fp32_executor_test",
+    src = "glm54_source_fp32_executor_test.py",
+)

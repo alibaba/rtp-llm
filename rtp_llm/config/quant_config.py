@@ -1105,7 +1105,10 @@ def resolve_fp8_moe_recipe(quant_config, moe_strategy):
     if (
         isinstance(quant_config, Fp8BlockWiseQuantConfig)
         and quant_config.skip_moe
-        and moe_strategy in FP8_MEGA_MOE_STRATEGIES
+        and (
+            moe_strategy in FP8_MEGA_MOE_STRATEGIES
+            or moe_strategy == "glm54_source_fp32_moe"
+        )
     ):
         quant_config = copy(quant_config)
         quant_config.skip_moe = False
@@ -1114,7 +1117,9 @@ def resolve_fp8_moe_recipe(quant_config, moe_strategy):
 
 def get_moe_quant_method(quant_config, moe_strategy):
     config = resolve_fp8_moe_recipe(quant_config, moe_strategy)
-    if config is None or (isinstance(config, Fp8BlockWiseQuantConfig) and config.skip_moe):
+    if config is None or (
+        isinstance(config, Fp8BlockWiseQuantConfig) and config.skip_moe
+    ):
         return None
     return config.get_method()
 

@@ -29,6 +29,7 @@ from .fp8_per_tensor import (
     CudaFp8PerTensorEpNormalStrategy,
     CudaFp8PerTensorNoDPStrategy,
 )
+from .glm54_source_fp32 import CudaGlm54SourceFp32Strategy
 from .no_quant import (
     CudaNoQuantCppStrategy,
     CudaNoQuantDpNormalStrategy,
@@ -41,6 +42,7 @@ from .w4a8_int4_per_channel import (
 )
 
 __all__ = [
+    "CudaGlm54SourceFp32Strategy",
     "CudaNvfp4CutlassStrategy",
     "CudaNvfp4MarlinStrategy",
     # No quantization

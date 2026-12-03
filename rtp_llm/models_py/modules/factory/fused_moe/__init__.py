@@ -102,6 +102,9 @@ else:
     registry = StrategyRegistry()
     # Registration order is the public ``auto`` preference for eligible
     # FP8/FP4 EP models. ``mega_moe`` remains an explicit rollback path.
+    from .impl.cuda.strategy import CudaGlm54SourceFp32Strategy
+
+    registry.register(CudaGlm54SourceFp32Strategy())
     registry.register(CudaMegaMoeSEStrategy())
     registry.register(CudaMegaMoeStrategy())
     registry.register(CudaMegaMoeFp8Strategy())

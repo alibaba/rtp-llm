@@ -280,6 +280,7 @@ def synchronized_moe_chunk_plan(
                 not getattr(executor, "_is_decode_role", False)
                 and getattr(executor, "_prepared_policy", None) is not None
             )
+            or getattr(executor, "requires_synchronized_token_plan", False)
             for layer, executor in modules
         )
         if needs_sync:

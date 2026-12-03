@@ -35,6 +35,7 @@ class ExecutorType(Enum):
     CUTLASS_BATCHED_W4A8_INT4_PER_CHANNEL = (
         6  # Cutlass batched W4A8 INT4 PER CHANNEL (most optimized)
     )
+    TRTLLM_FP8 = 12  # Original block-FP32 scales, explicit GLM5.4 strategy
     TRTLLM_FP4 = 7  # TRTLLM FP4 executor (specialized)
     CUTEDSL_FP4 = 8  # CuteDSL FP4 executor (FP4 optimized)
     FP8_FP4 = 9  # DeepGEMM FP8-activation x FP4-weight executor

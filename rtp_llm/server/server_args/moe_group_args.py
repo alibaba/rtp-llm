@@ -27,6 +27,7 @@ MOE_STRATEGY_CHOICES = (
     "mega_moe_se",
     "mega_moe_fp8",
     "mega_moe_fp8_se",
+    "glm54_source_fp32_moe",
     "mega_moe_fused",
     "grouped_fp4",
     "local_loop",
