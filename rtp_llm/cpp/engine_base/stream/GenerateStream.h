@@ -417,6 +417,8 @@ public:
     void    recordLoadingCacheDoneTime();
     void    recordKvReadyTime(int64_t time_us);
     void    recordRunningTime();
+    void    recordPrefillEarlyPrepareDoneTime(int64_t time_us);
+    void    recordPrefillLoadAdmissionTime(int64_t time_us);
     void    recordPrefillPreviousReleaseTime(int64_t time_us);
     void    recordPrefillDispatchTime(int64_t time_us);
     void    recordPrefillForwardTime(int64_t time_us);
@@ -543,9 +545,10 @@ public:
     void          setLastHiddenStates(torch::Tensor hidden_states) {
         last_hidden_states_ = std::move(hidden_states);
     };
-    torch::Tensor        getSoftmaxProbs();
-    StreamCacheResource& streamCacheResource();
-    void                 setPerfTest(bool perf_test_);
+    torch::Tensor                 getSoftmaxProbs();
+    StreamCacheResource&          streamCacheResource();
+    std::shared_ptr<AsyncContext> takeLoadCompletionContext();
+    void                          setPerfTest(bool perf_test_);
     bool                 isPerfTest() const {
         return perf_test_;
     }
@@ -737,6 +740,7 @@ public:
     // releaseResource waits for zero so worker-side update/specUpdate cannot
     // write into blocks already returned to the pool.
     void incPendingAsyncBookkeeping();
+    bool tryHoldPrefillResources();
     void decPendingAsyncBookkeepingAndMaybeRelease();
     bool hasPendingAsyncBookkeeping() const;
     void waitPendingAsyncBookkeeping();
@@ -1026,10 +1030,12 @@ public:
         int64_t first_token_rt_us           = 0;
         bool    generation_done             = false;
         int64_t generation_done_time_us     = 0;
-        int64_t scheduler_enqueue_time_us   = 0;
-        int64_t can_run_time_us             = 0;
-        int64_t kv_ready_time_us            = 0;
-        int64_t prefill_previous_release_us = 0;
+        int64_t scheduler_enqueue_time_us      = 0;
+        int64_t can_run_time_us                = 0;
+        int64_t prefill_load_admission_time_us = 0;
+        int64_t kv_ready_time_us               = 0;
+        int64_t prefill_early_prepare_done_us  = 0;
+        int64_t prefill_previous_release_us    = 0;
         int64_t prefill_dispatch_time_us    = 0;
         int64_t prefill_forward_time_us     = 0;
         int64_t cache_exposed_wait_us       = 0;
@@ -1107,6 +1113,8 @@ protected:
     int64_t                               scheduler_enqueue_time_us_         = 0;
     int64_t                               can_run_time_us_                   = 0;
     int64_t                               kv_ready_time_us_                  = 0;
+    int64_t                               prefill_early_prepare_done_us_     = 0;
+    int64_t                               prefill_load_admission_time_us_    = 0;
     int64_t                               prefill_previous_release_us_       = 0;
     bool                                  prefill_previous_release_recorded_ = false;
     int64_t                               loading_cache_start_time_us_       = 0;

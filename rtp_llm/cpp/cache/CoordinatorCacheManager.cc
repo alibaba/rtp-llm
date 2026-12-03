@@ -1997,23 +1997,31 @@ std::shared_ptr<KVCacheResource> CoordinatorCacheManager::incrKVCacheRef(const K
     }
     const auto& resource_keys = kvcache_resource.cacheKeys();
 
-    const auto ref_type              = is_connector ? DeviceBlockRefType::PD_CONNECTOR : DeviceBlockRefType::REQUEST;
-    auto selected_resource_ptr = new KVCacheResource(kvcache_resource);
-    auto       deleter               = [self = shared_from_this(), ref_type](KVCacheResource* resource) {
-        self->decrKVCacheRef(*resource, ref_type);
-        delete resource;
+    // The exported block table is a view. Only the allocation tickets
+    // acquired by this owner contribute to release, even during unwinding.
+    struct Selection {
+        Selection(std::shared_ptr<CoordinatorCacheManager> coordinator, const KVCacheResource& resource):
+            coordinator(std::move(coordinator)), resource(resource) {}
+
+        std::shared_ptr<CoordinatorCacheManager>   coordinator;
+        KVCacheResource                            resource;
+        std::vector<DeviceBlockPool::ReferencePin> pins;
     };
-    std::shared_ptr<KVCacheResource> selected_resource(selected_resource_ptr, deleter);
-    selected_resource->initGroups(config_.topologyPtr());
+    const auto ref_type = is_connector ? DeviceBlockRefType::PD_CONNECTOR : DeviceBlockRefType::REQUEST;
 
     if (is_connector && cache_keys == resource_keys) {
+        auto  selection         = std::make_shared<Selection>(shared_from_this(), kvcache_resource);
+        auto& selected_resource = selection->resource;
+        selected_resource.initGroups(config_.topologyPtr());
+        selection->pins.reserve(groups.size());
         // P2P projects the complete logical keys onto each rank's physical table later.
         // Keep each group's local layout intact, including sparse and reserved slots.
+        std::vector<BlockIndicesType> physical_blocks(groups.size());
         for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-            const auto& blocks = *source_blocks_by_group[group_id];
-            kv_cache_groups_[group_id]->reference(validReferenceBlocks(blocks), ref_type);
+            const auto& blocks             = *source_blocks_by_group[group_id];
+            physical_blocks[group_id]      = validReferenceBlocks(blocks);
             const auto& tag                = groups[group_id].tag;
-            auto& selected_block_ids = selected_resource->mutableBlockIds(tag);
+            auto&       selected_block_ids = selected_resource.mutableBlockIds(tag);
             selected_block_ids.assign(blocks);
             // Keep the logical dummy tail when the local table has no CP block sharding.
             if (!kvcache_resource.lastBlockAligned() && blocks.size() + 1 == resource_keys.size()
@@ -2021,7 +2029,11 @@ std::shared_ptr<KVCacheResource> CoordinatorCacheManager::incrKVCacheRef(const K
                 selected_block_ids.resize(resource_keys.size());
             }
         }
-        return selected_resource;
+        for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+            selection->pins.push_back(
+                group_block_pools_[group_id]->pinReferences(std::move(physical_blocks[group_id]), ref_type));
+        }
+        return {selection, &selected_resource};
     }
 
     std::unordered_map<CacheKeyType, size_t> key_to_pos;
@@ -2072,29 +2084,23 @@ std::shared_ptr<KVCacheResource> CoordinatorCacheManager::incrKVCacheRef(const K
         return nullptr;
     }
 
-    selected_resource->cacheKeys() = std::move(selected_keys);
-    selected_resource->setBlockDependencies(std::move(selected_dependencies));
-    for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
-        kv_cache_groups_[static_cast<size_t>(group_id)]->reference(
-            validReferenceBlocks(selected_blocks[static_cast<size_t>(group_id)]), ref_type);
-        selected_resource->mutableBlockIds(groups[static_cast<size_t>(group_id)].tag)
-            .assign(std::move(selected_blocks[static_cast<size_t>(group_id)]));
-    }
-    return selected_resource;
-}
+    auto  selection         = std::make_shared<Selection>(shared_from_this(), kvcache_resource);
+    auto& selected_resource = selection->resource;
+    selected_resource.initGroups(config_.topologyPtr());
+    selected_resource.cacheKeys() = std::move(selected_keys);
+    selected_resource.setBlockDependencies(std::move(selected_dependencies));
 
-void CoordinatorCacheManager::decrKVCacheRef(const KVCacheResource& kvcache_resource, DeviceBlockRefType ref_type) {
-    const auto& groups = config_.topology().groups();
-    RTP_LLM_CHECK_WITH_INFO(kvcache_resource.groupNums() == config_.groupNums(),
-                            "cache resource and coordinator group counts differ");
-    std::vector<const BlockIndicesType*> blocks_by_group;
-    blocks_by_group.reserve(groups.size());
-    for (const auto& group : groups) {
-        blocks_by_group.push_back(&kvcache_resource.blocks(group.tag));
+    std::vector<BlockIndicesType> physical_blocks(groups.size());
+    selection->pins.reserve(groups.size());
+    for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+        physical_blocks[group_id] = validReferenceBlocks(selected_blocks[group_id]);
+        selected_resource.mutableBlockIds(groups[group_id].tag).assign(std::move(selected_blocks[group_id]));
     }
     for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-        kv_cache_groups_[group_id]->unreference(validReferenceBlocks(*blocks_by_group[group_id]), ref_type);
+        selection->pins.push_back(
+            group_block_pools_[group_id]->pinReferences(std::move(physical_blocks[group_id]), ref_type));
     }
+    return {selection, &selected_resource};
 }
 
 bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,

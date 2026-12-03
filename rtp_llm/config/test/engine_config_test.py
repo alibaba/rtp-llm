@@ -13,6 +13,7 @@ class DummyFIFOSchedulerConfig:
         self.max_context_batch_size = 2
         self.max_batch_tokens_size = 0
         self.prefill_chunk_size = 0
+        self.prefill_async_scheduling = False
 
 
 class EngineConfigTest(TestCase):
@@ -102,6 +103,33 @@ class EngineConfigTest(TestCase):
                 chunk_size=64,
                 use_batch_decode_scheduler=True,
             )
+
+    def test_finalize_scheduler_config_disables_prefill_async_scheduling_on_non_prefill_role(
+        self,
+    ):
+        for role in (RoleType.DECODE, RoleType.PDFUSION):
+            with self.subTest(role=role):
+                cfg = DummyFIFOSchedulerConfig()
+                cfg.prefill_async_scheduling = True
+                finalize_scheduler_config(
+                    cfg,
+                    max_seq_len=1024,
+                    role_type=role,
+                    use_batch_decode_scheduler=False,
+                    seq_size_per_block=64,
+                )
+                self.assertFalse(cfg.prefill_async_scheduling)
+
+        prefill_cfg = DummyFIFOSchedulerConfig()
+        prefill_cfg.prefill_async_scheduling = True
+        finalize_scheduler_config(
+            prefill_cfg,
+            max_seq_len=1024,
+            role_type=RoleType.PREFILL,
+            use_batch_decode_scheduler=False,
+            seq_size_per_block=64,
+        )
+        self.assertTrue(prefill_cfg.prefill_async_scheduling)
 
 
 if __name__ == "__main__":

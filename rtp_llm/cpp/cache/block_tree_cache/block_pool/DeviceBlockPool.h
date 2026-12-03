@@ -59,6 +59,18 @@ public:
     // Release cannot allocate and isolates capacity-notification exceptions.
     std::function<void()> pinForStorageIo(BlockIdxType block);
 
+    struct ReferencePinDeleter {
+        BlockIdList           blocks;
+        DeviceBlockRefType    type = DeviceBlockRefType::REQUEST;
+        std::function<void()> notify;
+        void                  operator()(DeviceBlockPool* pool) const noexcept;
+    };
+    using ReferencePin = std::unique_ptr<DeviceBlockPool, ReferencePinDeleter>;
+    // The pin's owner keeps this pool alive. A batch is acquired all at once,
+    // and destroying the pin releases exactly those references without allocating.
+    ReferencePin pinReferences(BlockIdList blocks, DeviceBlockRefType type);
+    void         setPdCapacityChangeCallback(std::weak_ptr<const std::function<void()>> callback);
+
     struct RequestReferenceUpdate {
         BlockIdxType block;
         int          old_count;
@@ -133,6 +145,9 @@ protected:
 private:
     bool hasRequestRefNoLock(BlockIdxType block) const;
     void releaseStorageIoPin(BlockIdxType block, const std::function<void()>& notify) noexcept;
+    void incrementRefNoLock(BlockIdxType block, size_t type);
+    void decRefNoLock(BlockIdxType block, size_t type_index);
+    std::weak_ptr<const std::function<void()>> pd_capacity_changed_;
     // global_layer_id -> {layout_index, local_layer_id}
     std::pair<int, int> mapGlobalLayerIdToLocal(int global_layer_id) const;
     void                checkLayoutValidity(int layout_id) const;

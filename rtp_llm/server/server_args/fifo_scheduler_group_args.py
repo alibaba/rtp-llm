@@ -91,7 +91,18 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         bind_to=[(fifo_scheduler_config, "max_inited_kv_cache_streams")],
         type=int,
         default=0,
-        help="FIFO 中已初始化 KV cache block 的 stream 数上限，0 表示不限制。",
+        help=(
+            "FIFO 中已初始化 KV cache block 的 stream 数上限。0 在同步调度下表示不限制，"
+            "在异步 Prefill 流水线下对普通请求使用 4 × max_generate_batch_size 的加载上限。"
+        ),
+    )
+    fifo_scheduler_group.add_argument(
+        "--prefill_async_scheduling",
+        env_name="RTP_LLM_PREFILL_ASYNC_SCHEDULING",
+        bind_to=[(fifo_scheduler_config, "prefill_async_scheduling")],
+        type=str2bool,
+        default=False,
+        help="Enable the single-candidate text Prefill pipeline on a dedicated PREFILL role (DP1/PP1).",
     )
     fifo_scheduler_group.add_argument(
         "--prefill_chunk_size",

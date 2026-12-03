@@ -98,6 +98,11 @@ void GenerateStateMachine::handleWaiting() {
             // Prefill can compute locally when there is no asynchronous load.
             transitionToRunning();
         }
+        if (role_type == RoleType::PREFILL) {
+            // Keep P/D LOAD eligible across LOADING_CACHE -> WAITING once the
+            // allocator accepts the initial request, including deferred materialization.
+            reportEvent(StreamEvents::PdKvTransferAllowed);
+        }
         return;
     }
 

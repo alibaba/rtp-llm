@@ -398,7 +398,6 @@ def setup_pd_sep_config(
         pd_sep_config.cache_store_rdma_mode = cache_store_config.cache_store_rdma_mode
 
 
-
 GRAMMAR_MIN_COMPILE_THREADS = 8
 GRAMMAR_MAX_COMPILE_THREADS = 32
 
@@ -453,6 +452,16 @@ def finalize_scheduler_config(
     logging.info(
         f"max_batch_tokens_size: {fifo_scheduler_config.max_batch_tokens_size}"
     )
+
+    if (
+        getattr(fifo_scheduler_config, "prefill_async_scheduling", False)
+        and role_type != RoleType.PREFILL
+    ):
+        logging.info(
+            f"prefill_async_scheduling only applies to PREFILL role; "
+            f"disabling for role_type={role_type}"
+        )
+        fifo_scheduler_config.prefill_async_scheduling = False
 
     # Chunked prefill normalization + engine-level hard gates.
     chunk_size = fifo_scheduler_config.prefill_chunk_size

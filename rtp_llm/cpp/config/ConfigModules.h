@@ -506,6 +506,7 @@ struct FIFOSchedulerConfig {
     // deterministic batched serving mode to pin the prefill batch-total M to
     // each request's own length.
     bool        force_single_prefill           = false;
+    bool        prefill_async_scheduling       = false;
     int64_t     max_inited_kv_cache_streams    = 0;
     int64_t     max_batch_tokens_without_cache = 0;
     int64_t     max_batch_kv_len               = 0;

@@ -2022,12 +2022,84 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReferenceIdentityMismatchDoesNotMu
     resource.mutableBlockIds("unexpected").assign(full_blocks);
 
     EXPECT_ANY_THROW(allocator->incrKVCacheRef(resource, {100}));
-    EXPECT_ANY_THROW(allocator->decrKVCacheRef(resource, DeviceBlockRefType::REQUEST));
     EXPECT_EQ(linear_pool->refCount(linear_blocks.front()), linear_ref);
     EXPECT_EQ(full_pool->refCount(full_blocks.front()), full_ref);
 
     linear_pool->decRef(linear_blocks);
     full_pool->decRef(full_blocks);
+}
+
+TEST_F(HybridTypeCoordinatorCacheManagerTest, ConnectorReferenceFailureReleasesOnlyAcquiredPools) {
+    auto config    = makeTinyHybridConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator->init());
+    const auto& pools  = allocator->groupBlockPools();
+    const auto& groups = config.topology().groups();
+    ASSERT_EQ(pools.size(), 2u);
+
+    auto live  = pools[0]->malloc();
+    auto stale = pools[1]->malloc();
+    ASSERT_TRUE(live && stale);
+    pools[0]->incRef(*live);
+    pools[1]->incRef(*stale);
+    pools[1]->decRef(*stale);
+    auto other_connector = pools[0]->pinReferences({*live}, DeviceBlockRefType::PD_CONNECTOR);
+
+    KVCacheResource resource;
+    resource.initGroups(config.topologyPtr());
+    resource.setCacheKeys({101});
+    resource.mutableBlockIds(groups[0].tag).assign({*live});
+    resource.mutableBlockIds(groups[1].tag).assign({*stale});
+    const auto free_before = allocator->freeBlocksNum();
+    EXPECT_ANY_THROW(allocator->incrKVCacheRef(resource, {101}, /*is_connector=*/true));
+    EXPECT_EQ(pools[0]->refCount(*live), 2u);
+    EXPECT_TRUE(pools[0]->hasRequestRef(*live));
+    EXPECT_FALSE(pools[1]->isAllocated(*stale));
+    EXPECT_EQ(allocator->freeBlocksNum(), free_before);
+
+    other_connector.reset();
+    EXPECT_EQ(pools[0]->refCount(*live), 1u);
+    pools[0]->decRef(*live);
+    EXPECT_FALSE(pools[0]->isAllocated(*live));
+}
+
+TEST_F(HybridTypeCoordinatorCacheManagerTest, ConnectorReferencePinsRepeatedLinearBlockIdsAndFiresPdCallback) {
+    auto config    = makeTinyHybridConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator->init());
+    int  callback_count = 0;
+    auto callback       = std::make_shared<const std::function<void()>>([&] { ++callback_count; });
+    for (const auto& pool : allocator->groupBlockPools()) {
+        pool->setPdCapacityChangeCallback(callback);
+    }
+
+    auto       linear_pool   = poolForTag(*allocator, "linear");
+    auto       full_pool     = poolForTag(*allocator, "full1");
+    const auto linear_blocks = allocateReferencedBlocks(linear_pool, 1);
+    const auto full_blocks   = allocateReferencedBlocks(full_pool, 2);
+    // Cyclic/shared LINEAR state reuses the same physical block across slots.
+    linear_pool->incRef(linear_blocks[0]);
+    ASSERT_EQ(linear_pool->refCount(linear_blocks[0]), 2u);
+
+    KVCacheResource resource;
+    resource.initGroups(config.topologyPtr());
+    resource.setCacheKeys({201, 202});
+    resource.mutableBlockIds("linear").assign({linear_blocks[0], linear_blocks[0]});
+    resource.mutableBlockIds("full1").assign({full_blocks[0], full_blocks[1]});
+
+    auto ref = allocator->incrKVCacheRef(resource, {201, 202}, /*is_connector=*/true);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_EQ(linear_pool->refCount(linear_blocks[0]), 4u);
+
+    linear_pool->decRef(linear_blocks[0]);
+    linear_pool->decRef(linear_blocks[0]);
+    full_pool->decRef(full_blocks);
+    EXPECT_EQ(callback_count, 0);
+    EXPECT_TRUE(linear_pool->isAllocated(linear_blocks[0]));
+
+    ref.reset();
+    EXPECT_FALSE(linear_pool->isAllocated(linear_blocks[0]));
+    EXPECT_GT(callback_count, 0);
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, FreeIdentityMismatchDoesNotPartiallyReleaseOrClearRows) {

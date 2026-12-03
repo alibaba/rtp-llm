@@ -1256,6 +1256,15 @@ size_t StreamCacheResource::treeCoveredBlockNum() const {
     return load_context->matchedBlocks();
 }
 
+std::shared_ptr<AsyncContext> StreamCacheResource::takeLoadCompletionContext() {
+    auto context = allocator_load_context_ ? allocator_load_context_ : p2p_load_context_;
+    if (!context || notified_load_context_.lock() == context) {
+        return nullptr;
+    }
+    notified_load_context_ = context;
+    return context;
+}
+
 bool StreamCacheResource::loadCacheDone() {
     bool allocator_completed = false;
     if (allocator_load_context_) {

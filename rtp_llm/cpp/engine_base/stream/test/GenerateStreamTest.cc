@@ -460,6 +460,7 @@ TEST_F(GenerateStreamTest, testConstruct) {
 TEST_F(GenerateStreamTest, CacheExposedWaitIncludesRetriedLoadWindow) {
     GenerateStreamBuilder builder;
     auto                  stream = builder.createContextStream({1, 2, 3});
+    stream->generate_status_->status.store(StreamState::LOADING_CACHE);
     stream->recordLoadingCacheStartTime();
     const auto first_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
     stream->startCacheExposedWait(first_start_us);
@@ -470,7 +471,12 @@ TEST_F(GenerateStreamTest, CacheExposedWaitIncludesRetriedLoadWindow) {
     // A retry enters LOADING_CACHE again after the first completion marker.
     stream->startCacheExposedWait(autil::TimeUtility::currentTimeInMicroSeconds() - 1000);
     stream->recordLoadingCacheDoneTime();
-    EXPECT_GE(stream->getTimeInfo().cache_exposed_wait_us, 1100);
+    const auto exposed_us = stream->getTimeInfo().cache_exposed_wait_us;
+    EXPECT_GE(exposed_us, 1100);
+
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    stream->startCacheExposedWait(autil::TimeUtility::currentTimeInMicroSeconds() - 1000);
+    EXPECT_EQ(stream->getTimeInfo().cache_exposed_wait_us, exposed_us);
 }
 
 TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAuxInfo) {

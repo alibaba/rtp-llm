@@ -20,11 +20,14 @@
 
 namespace rtp_llm {
 
+class FIFOScheduler;
 struct AccuracyScenario;
 
 class NormalEngine: public EngineBase {
 public:
-    NormalEngine(const EngineInitParams& params, std::unique_ptr<ProposeModelEngineInitParams> propose_params);
+    NormalEngine(const EngineInitParams&                       params,
+                 std::unique_ptr<ProposeModelEngineInitParams> propose_params,
+                 bool                                          start_loop = true);
     ~NormalEngine();
 
     std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input) override;
@@ -100,8 +103,11 @@ private:
     bool isDSpark() override;
 
 private:
-    int64_t                                       previous_execution_release_us_ = 0;
+    std::atomic<int64_t>                          previous_execution_release_us_{0};
     autil::ThreadPtr                              loop_thread_;
+    autil::ThreadPtr                              prefill_scheduler_thread_;
+    autil::ThreadPtr                              prefill_load_thread_;
+    FIFOScheduler*                                prefill_pipeline_scheduler_ = nullptr;
     std::atomic<bool>                             running_{false};
     bool                                          dynamic_decode_gate_enabled_ = false;
     std::unique_ptr<Executor>                     executor_;

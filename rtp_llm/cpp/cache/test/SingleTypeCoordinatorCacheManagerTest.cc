@@ -2367,7 +2367,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefReferencesMatchedBlo
 
     block_pool->decRef(blocks);
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before - 2);  // blocks[1] & blocks[2] are still referenced
-    // incrKVCacheRef returns a resource with a custom deleter that calls decrKVCacheRef().
+    // Releasing the exported view returns its separately owned references.
     // Release it to drop ref-counts and unblock the pending frees.
     ref_resource.reset();
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before);

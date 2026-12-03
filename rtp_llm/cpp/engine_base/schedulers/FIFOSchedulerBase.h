@@ -48,6 +48,7 @@ public:
     std::vector<EngineScheduleInfo::TaskInfo> runningTaskList() override;
 
     void reportMetrics();
+    void collectMetrics(RtpLLMSchedulerMetricsCollector& collector) const;
 
     // for test
     int64_t waitingStreamsSize();
@@ -60,6 +61,9 @@ protected:
     virtual bool        waitPredicate()                                                  = 0;
     virtual void        onRunningStream(const GenerateStreamPtr& stream) {}
     virtual void        cancelExtraStreams() {}
+    virtual bool        hasExtraStreams() const {
+        return false;
+    }
     virtual int64_t extraOnflightStreams() const {
         return 0;
     }
@@ -84,6 +88,7 @@ protected:
     PDSepConfig                     pd_sep_config_;
     std::list<GenerateStreamPtr>    waiting_streams_;
     std::list<GenerateStreamPtr>    loading_cache_streams_;
+    std::list<GenerateStreamPtr>    cache_ready_streams_;
     std::list<GenerateStreamPtr>    running_streams_;
     std::list<GenerateStreamPtr>    new_streams_;
     std::shared_ptr<KVCacheManager> cache_manager_;

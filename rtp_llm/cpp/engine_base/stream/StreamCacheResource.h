@@ -96,6 +96,8 @@ public:
     void                        failPrefillPublication(const ErrorInfo& error);
     bool                        asyncLoadCache();
     bool                        loadCacheDone();
+    // Register one scheduler wakeup per allocator load without owning its lifetime.
+    std::shared_ptr<AsyncContext> takeLoadCompletionContext();
 
     // swap all linear groups rhs and lhs
     void swapLinearBlocks(int32_t batch_id, size_t rhs, size_t lhs);
@@ -237,6 +239,7 @@ private:
     uint64_t                         writeback_kv_step_ = 0;
     std::shared_ptr<torch::Event>     kv_cache_write_event_;
     std::shared_ptr<AsyncContext>    allocator_load_context_;
+    std::weak_ptr<AsyncContext>       notified_load_context_;
     ReuseAccounting                  reuse_accounting_;
     bool                             reuse_accounting_done_ = false;
     RtpLLMCacheReuseMetricsCollector cache_reuse_metrics_;

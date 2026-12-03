@@ -263,7 +263,8 @@ public:
         GenerateDone       = 1 << 2,  // 本地生成完成（RUNNING -> FINISHED）
         Error              = 1 << 3,  // 出错，任何状态 -> FINISHED
         PrefillHandoffReady = 1 << 4,  // Prefill output is ready for Decode handoff
-        CachePrepared = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        CachePrepared       = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        PdKvTransferAllowed = 1 << 6,  // Prefill RPC may start the P/D transfer handshake.
     };
 
     void append(EventType event) {

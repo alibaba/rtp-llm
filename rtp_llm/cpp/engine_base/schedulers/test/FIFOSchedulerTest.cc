@@ -2069,23 +2069,24 @@ TEST_F(FIFOSchedulerTest, testFIFOAsyncLoadAdmissionStillSelectsExecutionMode) {
     EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
     EXPECT_EQ(prefill_only->curBlocksNum(), 0);
 
-    // Successful load admission owns the first round's mode, not the next round's queue order.
     ASSERT_TRUE(load_context->settle(true));
     auto prefill = scheduler.schedule();
     ASSERT_TRUE(prefill.ok());
     ASSERT_EQ(prefill->streams.size(), 1);
-    EXPECT_EQ(prefill->streams.front(), prefill_only);
-    EXPECT_EQ(generation->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(prefill->streams.front(), generation);
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::WAITING);
+    EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
     ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler.waiting_streams_.front(), generation);
+    EXPECT_EQ(scheduler.waiting_streams_.front(), prefill_only);
+    EXPECT_TRUE(scheduler.cache_ready_streams_.empty());
 
-    prefill_only->reportEvent(StreamEvents::GenerateDone);
+    generation->reportEvent(StreamEvents::GenerateDone);
     auto loaded = scheduler.schedule();
     ASSERT_TRUE(loaded.ok());
     ASSERT_EQ(loaded->streams.size(), 1);
-    EXPECT_EQ(loaded->streams.front(), generation);
-    EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
-    EXPECT_FALSE(generation->hasError());
+    EXPECT_EQ(loaded->streams.front(), prefill_only);
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::RUNNING);
+    EXPECT_FALSE(prefill_only->hasError());
     EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
 }
 
@@ -2194,7 +2195,7 @@ TEST_F(FIFOSchedulerTest, testFIFORetryableKVShortageDoesNotBlockLoadedOppositeM
     EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
 }
 
-TEST_F(FIFOSchedulerTest, testPDFusionLoadedOppositeModeWaitsForItsOwnPrefillRound) {
+TEST_F(FIFOSchedulerTest, testPDFusionCacheReadySelectsModeBeforeOrdinaryWaiter) {
     auto [cache_manager, resource_context, model_config, runtime_config] =
         makeReadinessResources(16, 1, RoleType::PDFUSION, 4);
     ASSERT_TRUE(cache_manager->init());
@@ -2224,33 +2225,33 @@ TEST_F(FIFOSchedulerTest, testPDFusionLoadedOppositeModeWaitsForItsOwnPrefillRou
     ASSERT_EQ(scheduler.waiting_streams_.front(), prefill_only);
     ASSERT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
 
-    // B returns behind A with LoadInitiated intact, but CanRun cleared for fresh admission.
     ASSERT_TRUE(load_context->settle(true));
     auto prefill = scheduler.schedule();
     ASSERT_TRUE(prefill.ok());
     ASSERT_EQ(prefill->streams.size(), 1)
         << "Completed cache loading must not bypass this round's execution-mode filter";
-    EXPECT_EQ(prefill->streams.front(), prefill_only);
-    EXPECT_TRUE(prefill->streams.front()->generateConfig()->isPrefillOnly());
+    EXPECT_EQ(prefill->streams.front(), generation);
+    EXPECT_FALSE(prefill->streams.front()->generateConfig()->isPrefillOnly());
     EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
     EXPECT_EQ(scheduler.pendingDecodeStreamsSize(), 1);
     EXPECT_EQ(scheduler.runningStreamsSize(), 0);
     ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler.waiting_streams_.front(), generation);
-    EXPECT_EQ(generation->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(scheduler.waiting_streams_.front(), prefill_only);
+    EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
     EXPECT_EQ(generation->curBlocksNum(), 2);
-    EXPECT_FALSE(generation->hasEvent(StreamEvents::CanRun));
-    EXPECT_TRUE(generation->hasEvent(StreamEvents::LoadInitiated));
+    EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
+    EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::LoadInitiated));
+    EXPECT_TRUE(scheduler.cache_ready_streams_.empty());
     EXPECT_FALSE(generation->hasError());
 
-    prefill_only->reportEvent(StreamEvents::GenerateDone);
+    generation->reportEvent(StreamEvents::GenerateDone);
     auto next_prefill = scheduler.schedule();
     ASSERT_TRUE(next_prefill.ok());
     ASSERT_EQ(next_prefill->streams.size(), 1);
-    EXPECT_EQ(next_prefill->streams.front(), generation);
-    EXPECT_FALSE(next_prefill->streams.front()->generateConfig()->isPrefillOnly());
-    EXPECT_EQ(prefill_only->getStatus(), StreamState::FINISHED);
-    EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(next_prefill->streams.front(), prefill_only);
+    EXPECT_TRUE(next_prefill->streams.front()->generateConfig()->isPrefillOnly());
+    EXPECT_EQ(generation->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(generation->hasError());
     EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
     EXPECT_EQ(scheduler.pendingDecodeStreamsSize(), 1);
@@ -2399,26 +2400,26 @@ TEST_F(FIFOSchedulerTest, testPDFusionCompletedLoadRespectsTokenAdmission) {
         ASSERT_TRUE(result.ok());
         // Both requests have the same mode. The existing token gate is strict: 2 * 2 < budget.
         ASSERT_EQ(result->streams.size(), token_budget == 4 ? 1 : 2);
-        EXPECT_EQ(result->streams.front(), first);
+        EXPECT_EQ(result->streams.front(), loaded);
         EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
         EXPECT_FALSE(first->hasError());
         EXPECT_FALSE(loaded->hasError());
         if (token_budget == 4) {
-            EXPECT_EQ(loaded->getStatus(), StreamState::WAITING);
-            EXPECT_EQ(loaded->curBlocksNum(), 2);
-            EXPECT_FALSE(loaded->hasEvent(StreamEvents::CanRun));
-            EXPECT_TRUE(loaded->hasEvent(StreamEvents::LoadInitiated));
+            EXPECT_EQ(first->getStatus(), StreamState::WAITING);
+            EXPECT_EQ(first->curBlocksNum(), 0);
+            EXPECT_FALSE(first->hasEvent(StreamEvents::CanRun));
+            EXPECT_FALSE(first->hasEvent(StreamEvents::LoadInitiated));
             ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
-            EXPECT_EQ(scheduler.waiting_streams_.front(), loaded);
-            first->reportEvent(StreamEvents::GenerateDone);
+            EXPECT_EQ(scheduler.waiting_streams_.front(), first);
+            loaded->reportEvent(StreamEvents::GenerateDone);
             result = scheduler.schedule();
             ASSERT_TRUE(result.ok());
             ASSERT_EQ(result->streams.size(), 1);
-            EXPECT_EQ(result->streams.front(), loaded);
+            EXPECT_EQ(result->streams.front(), first);
         } else {
-            EXPECT_EQ(result->streams.back(), loaded);
+            EXPECT_EQ(result->streams.back(), first);
         }
-        EXPECT_EQ(loaded->getStatus(), StreamState::RUNNING);
+        EXPECT_EQ(first->getStatus(), StreamState::RUNNING);
         EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
     }
 }
@@ -2430,12 +2431,23 @@ TEST_F(FIFOSchedulerTest, testPDFusionReapsTimedOutLoadedWaiterRejectedByAdmissi
             makeReadinessResources(16, 1, RoleType::PDFUSION, 2, reject_by_mode ? 8192 : 4);
         ASSERT_TRUE(cache_manager->init());
         const auto             free_blocks_before = cache_manager->freeBlocksNum();
-        auto                   load_context       = setupPendingCacheLoad(cache_manager);
+        auto                   first_load_context = setupPendingCacheLoad(cache_manager);
         PDSepConfig            pd_sep_config      = makePDFusionPDSepConfig();
         ParallelismConfig      parallelism_config;
         PDFusionRatioScheduler scheduler(
             runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
+        const int waiter_max_new_tokens = reject_by_mode ? 0 : 1;
+        auto      first = makeStream({3, 4}, model_config, runtime_config, resource_context, waiter_max_new_tokens);
+        first->generateConfig()->reuse_cache         = false;
+        first->generateConfig()->enable_memory_cache = true;
+        ASSERT_TRUE(scheduler.enqueue(first).ok());
+        auto first_loading = scheduler.schedule();
+        ASSERT_TRUE(first_loading.ok());
+        ASSERT_TRUE(first_loading->streams.empty());
+        ASSERT_EQ(first->getStatus(), StreamState::LOADING_CACHE);
+
+        auto load_context                             = setupPendingCacheLoad(cache_manager);
         auto loaded                           = makeStream({1, 2}, model_config, runtime_config, resource_context);
         loaded->generateConfig()->reuse_cache = true;
         loaded->generateConfig()->enable_memory_cache = true;
@@ -2447,21 +2459,19 @@ TEST_F(FIFOSchedulerTest, testPDFusionReapsTimedOutLoadedWaiterRejectedByAdmissi
         ASSERT_EQ(loaded->getStatus(), StreamState::LOADING_CACHE);
         ASSERT_EQ(loaded->curBlocksNum(), 2);
 
-        const int waiter_max_new_tokens = reject_by_mode ? 0 : 1;
-        auto      first  = makeStream({3, 4}, model_config, runtime_config, resource_context, waiter_max_new_tokens);
-        auto      second = makeStream({5, 6}, model_config, runtime_config, resource_context, waiter_max_new_tokens);
-        first->generateConfig()->reuse_cache  = false;
+        auto second = makeStream({5, 6}, model_config, runtime_config, resource_context, waiter_max_new_tokens);
         second->generateConfig()->reuse_cache = false;
-        ASSERT_TRUE(enqueueIndividually(scheduler, {first, second}));
+        ASSERT_TRUE(scheduler.enqueue(second).ok());
+        ASSERT_TRUE(first_load_context->settle(true));
         ASSERT_TRUE(load_context->settle(true));
         auto selected = scheduler.schedule();
         ASSERT_TRUE(selected.ok());
         ASSERT_EQ(selected->streams.size(), 1);
         ASSERT_EQ(selected->streams.front(), first);
-        // Loading returns behind both waiters; the in-flight batch cap admits only the first.
-        ASSERT_EQ(scheduler.waiting_streams_.size(), 2);
+        ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
         ASSERT_EQ(scheduler.waiting_streams_.front(), second);
-        ASSERT_EQ(scheduler.waiting_streams_.back(), loaded);
+        ASSERT_EQ(scheduler.cache_ready_streams_.size(), 1);
+        ASSERT_EQ(scheduler.cache_ready_streams_.front(), loaded);
         ASSERT_TRUE(scheduler.loading_cache_streams_.empty());
         ASSERT_EQ(loaded->getStatus(), StreamState::WAITING);
         ASSERT_EQ(loaded->curBlocksNum(), 2);
@@ -2474,8 +2484,6 @@ TEST_F(FIFOSchedulerTest, testPDFusionReapsTimedOutLoadedWaiterRejectedByAdmissi
         loaded->generateConfig()->timeout_ms = 10;
         loaded->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds() - 100 * 1000);
         ASSERT_FALSE(loaded->hasError());
-        // No consumer polls the stream. Only schedule() can publish the expired deadline and
-        // release KV, even though the second waiter makes loaded fail admission again this round.
         auto reaped = scheduler.schedule();
         ASSERT_TRUE(reaped.ok());
         ASSERT_EQ(reaped->streams.size(), 1);
@@ -2486,6 +2494,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionReapsTimedOutLoadedWaiterRejectedByAdmissi
         EXPECT_FALSE(loaded->getTimeInfo().running_started);
         EXPECT_EQ(loaded->getTimeInfo().running_started_time_us, 0);
         EXPECT_TRUE(scheduler.waiting_streams_.empty());
+        EXPECT_TRUE(scheduler.cache_ready_streams_.empty());
         EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
         EXPECT_EQ(scheduler.onflightStreams(), 1);
         EXPECT_EQ(second->curBlocksNum(), 2);
@@ -6797,12 +6806,14 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillTopUpCountsRequestsAndBudgetsMaximum
         auto next   = env.makeStream(std::vector<int>(20, 2));
         auto fanout = makeStream({3, 3, 3, 3},
                                  env.model_config,
-                                 env.runtime_config,
+                                 RuntimeConfig{},
                                  env.resource_context,
                                  /*max_new_tokens=*/8,
                                  /*num_return_sequences=*/1,
                                  /*variable_num_beams=*/{1, 2});
+        fanout->setChunkSize(config.prefill_chunk_size);
         auto excess = env.makeStream({4, 4, 4, 4});
+        ASSERT_FALSE(fanout->hasError());
         ASSERT_EQ(fanout->currentBatchSize(), 1);
         ASSERT_EQ(fanout->maxBatchSize(), 2);
         ASSERT_TRUE(enqueueIndividually(scheduler, {next, fanout, excess}));

@@ -226,6 +226,8 @@ void GenerateStream::resetBeginTime(int64_t begin_time_us) {
     loading_cache_start_time_us_       = 0;
     loading_cache_done_time_us_        = 0;
     first_running_time_us_             = 0;
+    prefill_early_prepare_done_us_     = 0;
+    prefill_load_admission_time_us_    = 0;
     prefill_dispatch_time_us_          = 0;
     prefill_forward_time_us_           = 0;
     cache_exposed_wait_start_us_       = 0;
@@ -279,11 +281,28 @@ void GenerateStream::releaseResource() {
     RTP_LLM_PROFILE_FUNCTION();
     // Return KV blocks only after all workers that captured this stream finish.
     // Earlier release could let a worker write into blocks owned by another stream.
-    waitPendingAsyncBookkeeping();
-    std::lock_guard<std::mutex> lock(*mutex_);
-    if (!stream_cache_resource_->isResourceReleased()) {
-        stream_cache_resource_->releaseResource();
+    for (;;) {
+        waitPendingAsyncBookkeeping();
+        std::lock_guard<std::mutex> lock(*mutex_);
+        // A prefill preparer may acquire a new lease under mutex_ after
+        // waitPendingAsyncBookkeeping() returns; recheck before releasing.
+        if (hasPendingAsyncBookkeeping()) {
+            continue;
+        }
+        if (!stream_cache_resource_->isResourceReleased()) {
+            stream_cache_resource_->releaseResource();
+        }
+        return;
     }
+}
+
+bool GenerateStream::tryHoldPrefillResources() {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (hasErrorWithoutLock() || stream_cache_resource_->isResourceReleased()) {
+        return false;
+    }
+    incPendingAsyncBookkeeping();
+    return true;
 }
 
 void GenerateStream::onLocalCleanupProgress(std::function<void()> callback) {
@@ -1068,6 +1087,20 @@ void GenerateStream::recordPrefillDispatchTime(int64_t time_us) {
     }
 }
 
+void GenerateStream::recordPrefillEarlyPrepareDoneTime(int64_t time_us) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (prefill_early_prepare_done_us_ == 0) {
+        prefill_early_prepare_done_us_ = time_us;
+    }
+}
+
+void GenerateStream::recordPrefillLoadAdmissionTime(int64_t time_us) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (prefill_load_admission_time_us_ == 0) {
+        prefill_load_admission_time_us_ = time_us;
+    }
+}
+
 void GenerateStream::recordPrefillPreviousReleaseTime(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
     if (!prefill_previous_release_recorded_) {
@@ -1085,9 +1118,9 @@ void GenerateStream::recordPrefillForwardTime(int64_t time_us) {
 
 void GenerateStream::startCacheExposedWait(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
-    // FIFO calls this only for the current LOADING_CACHE attempt; an earlier
-    // retry may already have set the first-completion timestamp.
-    if (cache_exposed_wait_start_us_ == 0 && loading_cache_start_time_us_ > 0) {
+    // The Load Worker may have completed the observed attempt before this lock.
+    if (getStatus() == StreamState::LOADING_CACHE && cache_exposed_wait_start_us_ == 0
+        && loading_cache_start_time_us_ > 0) {
         cache_exposed_wait_start_us_ = time_us;
     }
 }
@@ -1710,7 +1743,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     }
 
     // for spec-decode linear attention, we need to adjust cache blocks
-    if (accept_token_num > 1 && stream_cache_resource_) {
+    if (accept_token_num > 1 && stream_cache_resource_ && stream_cache_resource_->resourceContext().cache_manager) {
         const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
         const auto& topology = config.topology();
         for (const auto& group : topology.groups()) {
@@ -2218,6 +2251,11 @@ StreamCacheResource& GenerateStream::streamCacheResource() {
     return *stream_cache_resource_;
 }
 
+std::shared_ptr<AsyncContext> GenerateStream::takeLoadCompletionContext() {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    return stream_cache_resource_->takeLoadCompletionContext();
+}
+
 void GenerateStream::CopyOnWrite(const GenerateStream& other_stream, bool copy_loss, bool share) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("GenerateStream::CopyOnWrite(copy_loss=%d, share=%d)", copy_loss, share);
     complete_token_ids_ = make_shared<CompleteTokenIds>(*other_stream.complete_token_ids_, share);
@@ -2244,15 +2282,17 @@ GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     time_info.first_token_time_us     = first_token_time_us;
     // BatchDecodeScheduler can reset begin_time_us_ after the first token commits.
     // Preserve the latency recorded at commit for metrics and aux_info.
-    time_info.first_token_rt_us           = complete_token_ids_->firstTokenLatencyUs();
-    time_info.generation_done             = generation_done_;
-    time_info.generation_done_time_us     = generation_done_time_us_;
-    time_info.scheduler_enqueue_time_us   = scheduler_enqueue_time_us_;
-    time_info.can_run_time_us             = can_run_time_us_;
-    time_info.kv_ready_time_us            = kv_ready_time_us_;
-    time_info.prefill_previous_release_us = prefill_previous_release_us_;
-    time_info.prefill_dispatch_time_us    = prefill_dispatch_time_us_;
-    time_info.prefill_forward_time_us     = prefill_forward_time_us_;
+    time_info.first_token_rt_us              = complete_token_ids_->firstTokenLatencyUs();
+    time_info.generation_done                = generation_done_;
+    time_info.generation_done_time_us        = generation_done_time_us_;
+    time_info.scheduler_enqueue_time_us      = scheduler_enqueue_time_us_;
+    time_info.can_run_time_us                = can_run_time_us_;
+    time_info.kv_ready_time_us               = kv_ready_time_us_;
+    time_info.prefill_previous_release_us    = prefill_previous_release_us_;
+    time_info.prefill_load_admission_time_us = prefill_load_admission_time_us_;
+    time_info.prefill_early_prepare_done_us  = prefill_early_prepare_done_us_;
+    time_info.prefill_dispatch_time_us       = prefill_dispatch_time_us_;
+    time_info.prefill_forward_time_us        = prefill_forward_time_us_;
     time_info.cache_exposed_wait_us       = cache_exposed_wait_us_;
     if (cache_exposed_wait_start_us_ > 0) {
         time_info.cache_exposed_wait_us +=

@@ -2,6 +2,7 @@ import pickle
 import unittest
 
 from rtp_llm.ops import (
+    FIFOSchedulerConfig,
     GrammarConfig,
     HWKernelConfig,
     MoeConfig,
@@ -423,6 +424,47 @@ class RuntimeConfigPickleTest(unittest.TestCase):
                 restored.__setstate__(state[:size])
                 self.assertEqual(restored.output_dispatcher_worker_count, 0)
                 self.assertEqual(restored.model_warm_up, size == 12)
+
+
+class FIFOSchedulerConfigPickleTest(unittest.TestCase):
+    def test_prefill_async_scheduling_round_trip(self):
+        config = FIFOSchedulerConfig()
+        config.max_context_batch_size = 8
+        config.max_batch_tokens_size = 65536
+        config.prefill_chunk_size = 65536
+        config.max_batch_kv_len = 3145728
+        config.prefill_async_scheduling = True
+
+        restored = pickle.loads(pickle.dumps(config))
+
+        self.assertEqual(len(config.__getstate__()), 11)
+        self.assertEqual(restored.max_context_batch_size, 8)
+        self.assertEqual(restored.max_batch_tokens_size, 65536)
+        self.assertEqual(restored.prefill_chunk_size, 65536)
+        self.assertEqual(restored.max_batch_kv_len, 3145728)
+        self.assertTrue(restored.prefill_async_scheduling)
+
+    def test_legacy_tuples_round_trip(self):
+        base = (8, 65536, "prefill_first", "1", False, 16, 4096)
+        chunk_8 = base + (65536,)
+        restored = FIFOSchedulerConfig.__new__(FIFOSchedulerConfig)
+        restored.__setstate__(chunk_8)
+        self.assertEqual(restored.prefill_chunk_size, 65536)
+        self.assertFalse(restored.prefill_async_scheduling)
+
+        async_8 = base + (True,)
+        restored_async = FIFOSchedulerConfig.__new__(FIFOSchedulerConfig)
+        restored_async.__setstate__(async_8)
+        self.assertEqual(restored_async.prefill_chunk_size, 0)
+        self.assertTrue(restored_async.prefill_async_scheduling)
+
+        chunk_10 = base + (65536, True, 3145728)
+        restored_10 = FIFOSchedulerConfig.__new__(FIFOSchedulerConfig)
+        restored_10.__setstate__(chunk_10)
+        self.assertEqual(restored_10.prefill_chunk_size, 65536)
+        self.assertTrue(restored_10.force_single_prefill)
+        self.assertEqual(restored_10.max_batch_kv_len, 3145728)
+        self.assertFalse(restored_10.prefill_async_scheduling)
 
 
 if __name__ == "__main__":

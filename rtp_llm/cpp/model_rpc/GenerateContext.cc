@@ -39,13 +39,29 @@ void GenerateContext::synthesizeTracePhases(telemetry::PhaseRole role, bool exce
     phase_timing.generation_done_time_us     = time_info.generation_done_time_us;
     phase_timing.synthesis_end_time_us       = currentTimeUs();
     phase_timing.request_id                  = request_id;
-    phase_timing.scheduler_enqueue_time_us   = time_info.scheduler_enqueue_time_us;
-    phase_timing.can_run_time_us             = time_info.can_run_time_us;
-    phase_timing.kv_ready_time_us            = time_info.kv_ready_time_us;
-    phase_timing.prefill_previous_release_us = time_info.prefill_previous_release_us;
+    phase_timing.scheduler_enqueue_time_us     = time_info.scheduler_enqueue_time_us;
+    phase_timing.can_run_time_us               = time_info.can_run_time_us;
+    phase_timing.kv_ready_time_us              = time_info.kv_ready_time_us;
+    phase_timing.prefill_early_prepare_done_us = time_info.prefill_early_prepare_done_us;
+    phase_timing.prefill_previous_release_us   = time_info.prefill_previous_release_us;
     phase_timing.prefill_dispatch_time_us    = time_info.prefill_dispatch_time_us;
     phase_timing.prefill_forward_time_us     = time_info.prefill_forward_time_us;
     phase_timing.cache_exposed_wait_us       = time_info.cache_exposed_wait_us;
+
+    if (role == telemetry::PhaseRole::Prefill) {
+        auto parent_span = trace_span_guard->sharedSpan();
+        parent_span->SetAttribute("rtp_llm.prefill.enqueue_us", time_info.scheduler_enqueue_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_admission_us", time_info.prefill_load_admission_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_worker_start_us", time_info.can_run_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_issued_us", time_info.loading_cache_start_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.ready_us", time_info.kv_ready_time_us);
+        if (time_info.prefill_early_prepare_done_us > 0) {
+            parent_span->SetAttribute("rtp_llm.prefill.candidate_join_us", time_info.prefill_early_prepare_done_us);
+        }
+        parent_span->SetAttribute("rtp_llm.prefill.claim_us", time_info.prefill_dispatch_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.forward_submit_us", time_info.prefill_forward_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.first_token_us", time_info.first_token_time_us);
+    }
 
     const bool request_ok = error_status.ok() && !exception_unwinding;
     if (request_ok && time_info.generation_done) {
