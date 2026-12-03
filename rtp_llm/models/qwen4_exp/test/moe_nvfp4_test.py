@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -22,7 +23,7 @@ from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
 from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP, Qwen4ExpMTPWeight
 from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
 from rtp_llm.models.qwen4_exp.test.config_fixture import qwen4_config
-from rtp_llm.ops import HWKernelConfig, ParallelismConfig
+from rtp_llm.ops import HWKernelConfig, MoeConfig as RuntimeMoeConfig, ParallelismConfig
 from rtp_llm.utils.model_weight import W
 
 
@@ -272,6 +273,32 @@ class Qwen4Nvfp4Test(unittest.TestCase):
                 validate_nvfp4_manifest(
                     config_json, {k: v for k, v in keys.items() if k != name}
                 )
+
+    def test_bf16_mtp_uses_its_own_moe_strategy(self):
+        for strategy, op in (("nvfp4_cutlass", "cutlass"), ("nvfp4_marlin", "marlin")):
+            for bf16_mtp in (False, True):
+                with self.subTest(strategy=strategy, bf16_mtp=bf16_mtp):
+                    target_moe = RuntimeMoeConfig()
+                    target_moe.moe_strategy = strategy
+                    target_moe.fp4_moe_op = op
+                    target_moe.use_all_gather = False
+                    draft = Qwen4ExpMTP.__new__(Qwen4ExpMTP)
+                    draft.model_config = SimpleNamespace(
+                        _qwen4_bf16_mtp_source=bf16_mtp
+                    )
+                    draft.moe_config = target_moe
+                    with patch.object(Qwen4Exp, "load") as base_load:
+                        draft.load(skip_python_model=True)
+                        base_load.assert_called_once_with(skip_python_model=True)
+                    self.assertEqual(target_moe.moe_strategy, strategy)
+                    self.assertEqual(target_moe.fp4_moe_op, op)
+                    self.assertFalse(draft.moe_config.use_all_gather)
+                    if bf16_mtp:
+                        self.assertIsNot(draft.moe_config, target_moe)
+                        self.assertEqual(draft.moe_config.moe_strategy, "auto")
+                        self.assertEqual(draft.moe_config.fp4_moe_op, "auto")
+                    else:
+                        self.assertIs(draft.moe_config, target_moe)
 
     def test_fused_outer_scale_mismatch_is_rejected(self):
         class Source(TensorSource):
