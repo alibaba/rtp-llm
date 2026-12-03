@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "autil/EnvUtil.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -243,6 +244,50 @@ static ModelConfig makeFlashMtpModelConfig() {
     mc.attn_config.layer_compress_ratios = {0};
     setDsv4KvCacheSpecs(mc, mc.attn_config.layer_compress_ratios);
     return mc;
+}
+
+TEST(CacheConfigTest, DSV4OffloadRespectsHostBudgetAndRejectsNonDevicePools) {
+    auto model                              = makeFlashModelConfig();
+    model.num_layers                        = 3;
+    model.attn_config.kv_cache_dtype        = KvCacheDataType::FP8;
+    model.attn_config.layer_compress_ratios = {4, 128, 4};
+    setDsv4KvCacheSpecs(model, model.attn_config.layer_compress_ratios);
+    for (auto& layer : model.kv_cache_spec_descs) {
+        for (auto& desc : layer) {
+            if (desc.tag == "csa_kv") {
+                desc.offload = CacheOffloadPolicy{true, 8};
+            }
+        }
+    }
+    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
+    KVCacheConfig   options;
+    options.enable_sparse_kv_offload           = true;
+    options.sparse_kv_offload_host_mb_per_rank = 1024;
+    auto       config                          = CacheConfigCreator::createConfig(model, {}, options);
+    const auto total = CacheConfigCreator::configureOffloadCapacity(config, options, size_t{1} << 40, 1);
+    config.finalizeBlockNums(total, {});
+    const auto&  tiered     = config.tiered_cache_configs.at("csa_kv");
+    const size_t csa_bytes  = config.blockSizeBytesForGroup("csa_kv");
+    const size_t host_bytes = static_cast<size_t>(tiered.total_blocks - tiered.hbm_blocks) * csa_bytes;
+    const size_t host_limit = size_t{1024} * 1024 * options.sparse_kv_offload_host_mb_per_rank;
+    EXPECT_LE(host_bytes, host_limit);
+    EXPECT_GT(host_bytes + csa_bytes, host_limit);
+
+    config.pool_block_weights["csa_kv"] = 2;
+    EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(config, options, size_t{1} << 40, 1));
+    config.pool_block_weights.clear();
+
+    std::vector<CacheGroupPolicy> non_device;
+    for (const auto& group : config.groups()) {
+        auto policy = group.policy;
+        if (!policy.offload.enabled) {
+            policy.memory_placement       = CacheMemoryPlacement::HOST_PINNED;
+            policy.charge_to_paged_budget = false;
+        }
+        non_device.push_back(policy);
+    }
+    test::setTestGroupPolicies(config, non_device);
+    EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(config, options, size_t{1} << 40, 1));
 }
 
 static ModelConfig makeHybridAttentionModelConfig(int size_per_head = 16) {

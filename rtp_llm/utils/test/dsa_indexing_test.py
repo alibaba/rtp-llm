@@ -27,7 +27,7 @@ class DsaIndexingTest(unittest.TestCase):
         )
 
     def test_frequency_keeps_initial_full_layers(self):
-        cfg = self.config(index_topk_freq=3)
+        cfg = self.config(index_topk_freq=3, index_skip_topk_offset=2)
         self.assertEqual(
             self.indexing.build_dsa_indexer_kv_slot_mapping(cfg, 8),
             [0, 1, 1, 1, 2, 2, 2, 3],
@@ -41,6 +41,10 @@ class DsaIndexingTest(unittest.TestCase):
         )
 
     def test_invalid_patterns_fail_before_cache_allocation(self):
+        with self.assertRaisesRegex(ValueError, "requires explicit"):
+            self.indexing.build_dsa_indexer_kv_slot_mapping(
+                self.config(index_topk_freq=3), 8
+            )
         with self.assertRaises(ValueError):
             self.indexing.build_dsa_indexer_kv_slot_mapping(
                 self.config(index_topk_pattern="SF"), 2

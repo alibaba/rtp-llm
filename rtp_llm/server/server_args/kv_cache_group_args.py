@@ -298,6 +298,39 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="在测试时强制指定BLOCK的数量",
     )
     kv_cache_group.add_argument(
+        "--enable_sparse_kv_offload",
+        env_name="ENABLE_SPARSE_KV_OFFLOAD",
+        bind_to=(kv_cache_config, "enable_sparse_kv_offload"),
+        type=str2bool,
+        default=False,
+        help="Enable sparse KV offload on supported P/D decode models.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_host_mb_per_rank",
+        env_name="SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK",
+        bind_to=(kv_cache_config, "sparse_kv_offload_host_mb_per_rank"),
+        type=int,
+        default=0,
+        help="Pinned host KV budget in MiB per rank.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_hot_rows",
+        env_name="SPARSE_KV_OFFLOAD_HOT_ROWS",
+        bind_to=(kv_cache_config, "sparse_kv_offload_hot_rows"),
+        type=int,
+        default=2048,
+        help="Hot KV positions per request/query; multiplied by concurrency and speculative query count. Must be at least indexer_topk.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_policy",
+        env_name="SPARSE_KV_OFFLOAD_POLICY",
+        bind_to=(kv_cache_config, "sparse_kv_offload_policy"),
+        type=str,
+        choices=["rr", "lru"],
+        default="rr",
+        help="Request-local hot KV eviction policy: round-robin (default) or least recently used. Host reads remain deduplicated across the selection.",
+    )
+    kv_cache_group.add_argument(
         "--enable_memory_cache",
         env_name="ENABLE_MEMORY_CACHE",
         bind_to=(kv_cache_config, "enable_memory_cache"),

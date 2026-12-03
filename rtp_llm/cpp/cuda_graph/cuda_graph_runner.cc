@@ -2101,6 +2101,12 @@ void CudaGraphRunner::replayGraph(int key) {
     }
 }
 
+void CudaGraphRunner::resetSparseKvOffload() {
+    if (py::hasattr(py_instance_, "reset_sparse_kv_offload")) {
+        py_instance_.attr("reset_sparse_kv_offload")();
+    }
+}
+
 void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
     auto inputs = graph_instances_[key].mem_hold_.py_model_inputs_;
 
@@ -2128,6 +2134,7 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
         throw;
     }
     RTP_LLM_LOG_INFO("WarmUp for %s %d successfully.", key_type, key);
+    resetSparseKvOffload();
 
     {
         // sync before capture
@@ -2204,11 +2211,19 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
                          graph_pool_delta / 1024 / 1024,
                          post_capture_reserved / 1024 / 1024);
     }
+    resetSparseKvOffload();
 }
 
 void CudaGraphRunner::replayAndSyncCheck(int key, const char* key_type) {
     RTP_LLM_LOG_INFO("replay start check for %s %d", key_type, key);
     replayGraph(key);
+    const bool offload_active =
+        py::hasattr(py_instance_, "offload_plans") && py::len(py_instance_.attr("offload_plans")) != 0;
+    if (offload_active) {
+        // Queue the guard before clearing metadata on the same stream.
+        py_instance_.attr("check_sparse_kv_offload_errors")();
+        resetSparseKvOffload();
+    }
     cuda_graph::graphDeviceSynchronize();
     RTP_LLM_LOG_INFO("replay end check for %s %d", key_type, key);
 }

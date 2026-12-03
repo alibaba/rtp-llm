@@ -2,7 +2,14 @@ import pickle
 from unittest import TestCase, main
 
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_FIELD_VALUES
-from rtp_llm.ops import DataType, KVCacheConfig, LinearAttentionConfig
+from rtp_llm.ops import (
+    CacheOffloadPolicy,
+    DataType,
+    KVCacheConfig,
+    KVCacheSpecDesc,
+    LinearAttentionConfig,
+    TpCacheTransferMode,
+)
 
 BASE_EVENT_FIELD_VALUES = {
     name: value
@@ -90,6 +97,18 @@ class KVCacheConfigPickleTest(TestCase):
                 previous.__setstate__((state[0], version, *state[2:83], *limits))
                 self.assertEqual(previous.__getstate__(), state)
 
+    def test_v28_pickle_uses_offload_defaults(self):
+        config = KVCacheConfig()
+        config.enable_sparse_kv_offload = True
+        config.sparse_kv_offload_policy = "lru"
+        config.block_tree_last_tier_evict_strategy = "watermark"
+        state = config.__getstate__()
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__((state[0], 28, *state[2:83]))
+        self.assertFalse(restored.enable_sparse_kv_offload)
+        self.assertEqual(restored.sparse_kv_offload_policy, "rr")
+        self.assertEqual(restored.block_tree_last_tier_evict_strategy, "watermark")
+
     def test_pool_block_weights_binding_defaults_empty_and_preserves_raw_json(self):
         config = KVCacheConfig()
         self.assertEqual(config.kv_cache_pool_block_weights, "")
@@ -105,8 +124,8 @@ class KVCacheConfigPickleTest(TestCase):
         config.reserve_block_ratio = 9
         config.kv_cache_event_instance_group = "weighted-pools"
         state = config.__getstate__()
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
-        self.assertEqual(len(state), 86)
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
+        self.assertEqual(len(state), 90)
         self.assertEqual(state[80], config.kv_cache_pool_block_weights)
         self.assertTrue(state[79])
 
@@ -127,17 +146,42 @@ class KVCacheConfigPickleTest(TestCase):
         config.block_tree_last_tier_evict_strategy = "watermark"
         config.device_cache_evict_max_pending_bytes = 456
         state = config.__getstate__()
-        self.assertEqual(state[81:], ("watermark", 456, 3, None, 7))
+        self.assertEqual(state[81:86], ("watermark", 456, 3, None, 7))
         self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
         restored = KVCacheConfig.__new__(KVCacheConfig)
         restored.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(restored.disk_cache_staging_block_count, 16)
-        self.assertEqual(restored.__getstate__()[83:], (None, None, None))
+        self.assertEqual(restored.__getstate__()[83:86], (None, None, None))
 
         # The staging branch wrote a distinct v26 layout with 84 entries.
         staging_only = KVCacheConfig.__new__(KVCacheConfig)
         staging_only.__setstate__((state[0], 26, *state[2:81], 3, 5, 7))
-        self.assertEqual(staging_only.__getstate__()[81:], ("on_demand", 0, 3, 5, 7))
+        self.assertEqual(staging_only.__getstate__()[81:86], ("on_demand", 0, 3, 5, 7))
+
+    def test_v30_combines_both_v29_layouts(self):
+        config = KVCacheConfig()
+        config.disk_cache_full_staging_block_count = 3
+        config.disk_cache_swa_staging_block_count = 5
+        config.disk_cache_linear_staging_block_count = 7
+        config.enable_sparse_kv_offload = True
+        config.sparse_kv_offload_host_mb_per_rank = 512
+        config.sparse_kv_offload_hot_rows = 128
+        config.sparse_kv_offload_policy = "lru"
+        state = config.__getstate__()
+        staging = (3, 5, 7)
+        offload = (True, 512, 128, "lru")
+        self.assertEqual(state[83:], staging + offload)
+        self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
+
+        defaults = KVCacheConfig().__getstate__()
+        for tail, expected_tail in (
+            (staging, staging + defaults[86:]),
+            (offload, defaults[83:86] + offload),
+        ):
+            with self.subTest(tail=tail):
+                restored = KVCacheConfig.__new__(KVCacheConfig)
+                restored.__setstate__((state[0], 29, *state[2:83], *tail))
+                self.assertEqual(restored.__getstate__(), state[:83] + expected_tail)
 
     def test_version_nine_state_keeps_reclaim_and_defaults_pool_weights_empty(self):
         config = KVCacheConfig()
@@ -189,8 +233,8 @@ class KVCacheConfigPickleTest(TestCase):
                 config.kv_cache_pool_block_weights = '{"full":7,"linear":2}'
                 state = config.__getstate__()
                 v22_state = _version_twenty_two_state(config)
-                self.assertEqual(len(state), 86)
-                self.assertEqual(state[:2], ("KVCacheConfig", 29))
+                self.assertEqual(len(state), 90)
+                self.assertEqual(state[:2], ("KVCacheConfig", 30))
                 self.assertEqual(state[63:68], tuple(BASE_EVENT_FIELD_VALUES.values()))
                 self.assertIs(state[68], enable_crc)
                 self.assertEqual(state[77], 6)
@@ -198,6 +242,7 @@ class KVCacheConfigPickleTest(TestCase):
                 # main's v23 fields.
                 self.assertTrue(state[79])
                 self.assertEqual(state[80], '{"full":7,"linear":2}')
+                self.assertEqual(state[86:], (False, 0, 2048, "rr"))
                 # Restoring fields must not mutate the supplied tuple.
                 original_state = tuple(list(state))
                 direct = KVCacheConfig.__new__(KVCacheConfig)
@@ -386,6 +431,24 @@ class KVCacheConfigPickleTest(TestCase):
         self.assertFalse(hasattr(config, "linear_step"))
         self.assertFalse(hasattr(config, "linear_cache_tail_blocks"))
 
+    def test_version_nine_uses_offload_defaults(self):
+        source = KVCacheConfig()
+        source.enable_crc = False
+        source.reuse_cache_tail_blocks = 13
+        source.linear_pool_blocks = 31
+        source.swa_pool_blocks = 17
+        source.enable_sparse_kv_offload = True
+        source.sparse_kv_offload_host_mb_per_rank = 1024
+        state = _version_twenty_two_state(source)
+        previous = (state[0], 9, *state[2:72])
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__(previous)
+        self.assertEqual(restored.reuse_cache_tail_blocks, 13)
+        self.assertEqual(restored.linear_pool_blocks, 31)
+        self.assertEqual(restored.swa_pool_blocks, 17)
+        self.assertFalse(restored.enable_crc)
+        self.assertFalse(restored.enable_sparse_kv_offload)
+
     def test_version_eight_uses_new_retention_defaults(self):
         source = KVCacheConfig()
         source.enable_crc = False
@@ -508,6 +571,97 @@ class KVCacheConfigPickleTest(TestCase):
             ):
                 restored = KVCacheConfig.__new__(KVCacheConfig)
                 restored.__setstate__(malformed)
+
+    def test_offload_round_trip_and_previous_event_state(self):
+        source = KVCacheConfig()
+        values = {
+            "enable_sparse_kv_offload": True,
+            "sparse_kv_offload_host_mb_per_rank": 1024,
+        }
+        for name, value in values.items():
+            setattr(source, name, value)
+        restored = pickle.loads(pickle.dumps(source))
+        for name, value in values.items():
+            self.assertEqual(getattr(restored, name), value)
+        state = source.__getstate__()
+        previous = (state[0], 7, *_version_twenty_two_state(source)[2:69])
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__(previous)
+        defaults = KVCacheConfig()
+        for name in values:
+            self.assertEqual(getattr(restored, name), getattr(defaults, name))
+        self.assertFalse(restored.enable_sparse_kv_offload)
+
+    def test_offload_fields_round_trip_and_validation(self):
+        source = KVCacheConfig()
+        self.assertEqual(source.sparse_kv_offload_policy, "rr")
+        self.assertEqual(source.sparse_kv_offload_hot_rows, 2048)
+        source.sparse_kv_offload_host_mb_per_rank = 4096
+        source.sparse_kv_offload_hot_rows = 4096
+        source.sparse_kv_offload_policy = "lru"
+        restored = pickle.loads(pickle.dumps(source))
+        self.assertEqual(restored.sparse_kv_offload_host_mb_per_rank, 4096)
+        self.assertEqual(restored.sparse_kv_offload_hot_rows, 4096)
+        self.assertEqual(restored.sparse_kv_offload_policy, "lru")
+        state = source.__getstate__()
+        for bad_state in (
+            (*state[:-2], 0, state[-1]),
+            (*state[:-1], "invalid"),
+        ):
+            with self.subTest(bad_state=bad_state[-2:]), self.assertRaises(RuntimeError):
+                KVCacheConfig.__new__(KVCacheConfig).__setstate__(bad_state)
+
+    def test_v23_state_uses_offload_defaults(self):
+        config = KVCacheConfig()
+        config.block_tree_task_pool_size = 6
+        config.enable_sparse_kv_offload = True
+        config.sparse_kv_offload_policy = "lru"
+        state = config.__getstate__()
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__((state[0], 23, *state[2:79]))
+        self.assertEqual(restored.block_tree_task_pool_size, 6)
+        self.assertFalse(restored.enable_sparse_kv_offload)
+        self.assertEqual(restored.sparse_kv_offload_policy, "rr")
+
+    def test_descriptor_offload_round_trip_and_main_compat(self):
+        desc = KVCacheSpecDesc()
+        desc.tag = "default"
+        desc.tp_transfer_mode = TpCacheTransferMode.REPLICATED
+        policy = CacheOffloadPolicy()
+        policy.enabled = True
+        policy.max_selected_rows = 256
+        policy.max_requests = 8
+        policy.eviction_policy = "lru"
+        policy.runtime_group = 7
+        desc.offload = policy
+        restored = pickle.loads(pickle.dumps(desc))
+        self.assertEqual(restored.tag, "default")
+        self.assertEqual(restored.tp_transfer_mode, TpCacheTransferMode.REPLICATED)
+        self.assertTrue(restored.offload.enabled)
+        self.assertEqual(restored.offload.max_selected_rows, 256)
+        self.assertEqual(restored.offload.max_requests, 8)
+        self.assertEqual(restored.offload.eviction_policy, "lru")
+        self.assertEqual(restored.offload.runtime_group, 7)
+
+        state = desc.__getstate__()
+        self.assertEqual(len(state), 22)
+        self.assertEqual(state[20], TpCacheTransferMode.REPLICATED)
+
+        # main 21-field state (with tp_transfer_mode at index 20)
+        main_21 = KVCacheSpecDesc.__new__(KVCacheSpecDesc)
+        main_21.__setstate__((*state[:20], TpCacheTransferMode.MHA_HEADS))
+        self.assertEqual(main_21.tp_transfer_mode, TpCacheTransferMode.MHA_HEADS)
+        self.assertIsNone(main_21.offload)
+
+        # legacy 20-field state
+        legacy_20 = KVCacheSpecDesc.__new__(KVCacheSpecDesc)
+        legacy_20.__setstate__(state[:20])
+        self.assertEqual(legacy_20.tag, "default")
+        self.assertEqual(legacy_20.tp_transfer_mode, TpCacheTransferMode.LEGACY)
+        self.assertIsNone(legacy_20.offload)
+
+        with self.assertRaises(RuntimeError):
+            CacheOffloadPolicy.__new__(CacheOffloadPolicy).__setstate__((True, 256, 8, "rr"))
 
 
 if __name__ == "__main__":

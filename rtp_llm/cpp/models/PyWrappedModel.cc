@@ -1133,6 +1133,19 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 
+        if (check_sparse_offload_errors_) {
+            if (can_run_graph && sparse_offload_error_.defined()) {
+                // Graph replay already executed captured drains on this stream.
+                // Check the shared error scalar directly in C++ without the GIL.
+                at::_assert_async(
+                    sparse_offload_error_.eq(0),
+                    "sparse KV offload: invalid row/request identity or insufficient hot-cache capacity/quota");
+            } else {
+                py::gil_scoped_acquire gil;
+                py_model_.attr("check_sparse_kv_offload_errors")();
+            }
+        }
+
         cache_store_write_cycle.finish();
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
@@ -1528,6 +1541,7 @@ void PyWrappedModel::holdInputsHostBuffers(const GptModelInputs& inputs) {
     buffer_holder_.hold_host(inputs.kv_cache_block_id);
     buffer_holder_.hold_host(inputs.kv_cache_group_types);
     buffer_holder_.hold_host(inputs.kv_cache_update_mapping);
+    buffer_holder_.hold_host(inputs.kv_cache_generation_updates);
     if (inputs.multimodal_features.has_value()) {
         for (auto& mm_feature : inputs.multimodal_features.value()) {
             buffer_holder_.hold_host(mm_feature);

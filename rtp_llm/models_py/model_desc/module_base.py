@@ -1,3 +1,4 @@
+import functools
 import logging
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -29,6 +30,34 @@ from rtp_llm.utils.model_weight import W
 
 
 class GptModelBase(nn.Module):
+    offload_plans: dict[tuple[int, str], Any] = {}
+    _offload_signature: Any = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        orig_forward = cls.__dict__.get("forward")
+        if orig_forward is None or getattr(orig_forward, "_offload_wrapped", False):
+            return
+
+        @functools.wraps(orig_forward)
+        def _wrapped_forward(self, *args: Any, **kwargs: Any):
+            if not self.offload_plans or getattr(self, "_in_offload_forward", False):
+                return orig_forward(self, *args, **kwargs)
+            inputs = args[0] if args else kwargs.get("inputs")
+            if inputs is not None:
+                self.validate_sparse_kv_offload_inputs(inputs.attention_inputs)
+            self._in_offload_forward = True
+            try:
+                return orig_forward(self, *args, **kwargs)
+            except Exception:
+                self.cleanup_sparse_kv_offload_after_forward_error()
+                raise
+            finally:
+                self._in_offload_forward = False
+
+        _wrapped_forward._offload_wrapped = True  # type: ignore[attr-defined]
+        cls.forward = _wrapped_forward  # type: ignore[assignment]
+
     def __init__(
         self,
         config: ModelConfig,
@@ -52,8 +81,11 @@ class GptModelBase(nn.Module):
         )
         self.layer_num: int = config.num_layers
         self.vocab_size: int = config.vocab_size
+        self.max_generate_batch_size = max_generate_batch_size
 
         self.kv_cache: Optional[KVCache] = None
+        self.offload_plans: dict[tuple[int, str], Any] = {}
+        self._offload_signature: Any = None
         self.device_type: DeviceType = get_device_type()
         self._mtp_aux_capture_layer_ids = tuple(
             config.capture_aux_hidden_layer_ids or ()
@@ -133,6 +165,9 @@ class GptModelBase(nn.Module):
         return {"hidden_states": hidden_template}
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
+        if init_resource.kv_cache is None:
+            self.release_kv_cache()
+            return True
         self.kv_cache = init_resource.kv_cache
         if self.kv_cache is not None:
             num_layers = self.kv_cache.layer_count
@@ -152,6 +187,142 @@ class GptModelBase(nn.Module):
             )
         return True
 
+    def offload_max_write_rows(
+        self,
+        max_batch_size: Optional[int] = None,
+        gen_num_per_cycle: Optional[int] = None,
+    ) -> int:
+        batch = (
+            self.max_generate_batch_size
+            if max_batch_size is None
+            else int(max_batch_size)
+        )
+        gen = (
+            int(self.config.gen_num_per_cycle)
+            if gen_num_per_cycle is None
+            else int(gen_num_per_cycle)
+        )
+        return batch * max(1, gen + 1)
+
+    def release_model_kv_cache_resources(self) -> None:
+        """Release model-specific references to the cache being detached."""
+
+    def release_model_offload_resources(self) -> None:
+        """Release attention adapters and staging separately from other state."""
+
+    def release_sparse_kv_offload(self) -> None:
+        """Release only buffers separately budgeted by offload capacity sizing."""
+        runtimes = {
+            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
+        }
+        for runtime in runtimes:
+            runtime.drain()
+            runtime.transfer_stream.synchronize()
+        # Writes and writer staging run on the compute stream. Joining only
+        # the fetch stream is insufficient before freeing/replacing them.
+        for device in {runtime.device for runtime in runtimes}:
+            torch.cuda.current_stream(device).synchronize()
+        self.release_model_offload_resources()
+        self.offload_plans = {}
+        self._offload_signature = None
+
+    def release_kv_cache(self) -> None:
+        """Detach temporary warmup storage before production capacity is sized."""
+        self.release_sparse_kv_offload()
+        self.release_model_kv_cache_resources()
+        self.kv_cache = None
+
+    def reset_sparse_kv_offload(self) -> None:
+        runtimes = {
+            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
+        }
+        for runtime in runtimes:
+            runtime.drain()
+            runtime.reset()
+
+    def cleanup_sparse_kv_offload_after_forward_error(self) -> None:
+        if not getattr(self, "offload_plans", {}) or not torch.cuda.is_initialized():
+            return
+        try:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            # The failed forward may have enqueued fetches without recording
+            # their ready events. reset() joins the whole transfer stream.
+            self.reset_sparse_kv_offload()
+            torch.cuda.current_stream().synchronize()
+        except Exception:
+            logging.exception("Failed to drain sparse KV offload after forward error")
+
+    def validate_sparse_kv_offload_inputs(self, attention_inputs: Any) -> None:
+        if not getattr(self, "offload_plans", {}):
+            return
+        groups = (
+            attention_inputs.values()
+            if isinstance(attention_inputs, Mapping)
+            else (attention_inputs,)
+        )
+        for attn in groups:
+            if (
+                bool(getattr(attn, "is_prefill", False))
+                and not bool(getattr(attn, "is_target_verify", False))
+                and not bool(getattr(attn, "is_draft_extend", False))
+            ):
+                raise ValueError(
+                    "sparse KV offload does not support ordinary context prefill; "
+                    "only decode, target verify and draft extend are supported"
+                )
+
+    def sparse_kv_offload_error_tensor(self) -> Optional[torch.Tensor]:
+        """Return the shared scalar error tensor when all runtimes share one."""
+        runtimes = {
+            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
+        }
+        if not runtimes:
+            return None
+        unique_errors: dict[int, torch.Tensor] = {}
+        for runtime in runtimes:
+            err = getattr(runtime, "error", None)
+            if (
+                not isinstance(err, torch.Tensor)
+                or not err.is_cuda
+                or err.dtype != torch.int32
+                or err.numel() != 1
+            ):
+                return None
+            unique_errors[err.data_ptr()] = err.reshape(())
+        if len(unique_errors) == 1:
+            return next(iter(unique_errors.values()))
+        return None
+
+    def check_sparse_kv_offload_errors(self) -> None:
+        """Check device guards after eager execution AND CUDA graph replay.
+
+        Keep this on the GPU: a healthy step must not acquire an extra CPU/GPU
+        barrier. This production assertion is independent of TRITON_DEBUG;
+        an internal cache invariant violation fails at the next CUDA boundary.
+        """
+        runtimes = {
+            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
+        }
+        if not runtimes:
+            return
+        for runtime in runtimes:
+            runtime.drain()
+        unique_errors: dict[int, torch.Tensor] = {}
+        for runtime in runtimes:
+            err = runtime.error
+            unique_errors[err.data_ptr()] = err.reshape(())
+        errors = list(unique_errors.values())
+        condition = (
+            errors[0].eq(0)
+            if len(errors) == 1
+            else torch.stack(errors).eq(0).all()
+        )
+        torch._assert_async(
+            condition,
+            "sparse KV offload: invalid row/request identity or insufficient hot-cache capacity/quota",
+        )
+
     def prepare_fmha_impl(
         self,
         inputs: PyModelInputs,
@@ -159,6 +330,7 @@ class GptModelBase(nn.Module):
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> AttentionImpl | dict[str, AttentionImpl]:
         attention_inputs = get_attention_inputs_value(inputs)
+        self.validate_sparse_kv_offload_inputs(attention_inputs)
         if getattr(self, "_dynamic_decode_enabled", False) and is_cuda_graph:
             from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
             from rtp_llm.models_py.modules.factory.attention.dispatch.backend_selector import (

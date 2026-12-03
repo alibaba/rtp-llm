@@ -45,7 +45,7 @@ public:
             }
             auto context =
                 std::make_shared<TransferBatchAsyncContext>(task.descriptors().size(), nullptr, task.completionProof());
-            entered_     = true;
+            entered_ = true;
             pending_.push_back({std::move(task), context});
             cv_.notify_all();
             return context;
@@ -157,9 +157,8 @@ static DeviceBlockPoolPtr poolForTag(const CoordinatorCacheManager& allocator, c
 }
 
 static const TaggedBlockIdPair* updateForTag(const std::vector<TaggedBlockIdPair>& mapping, const std::string& tag) {
-    const auto found = std::find_if(mapping.begin(), mapping.end(), [&tag](const auto& entry) {
-        return entry.tag == tag;
-    });
+    const auto found =
+        std::find_if(mapping.begin(), mapping.end(), [&tag](const auto& entry) { return entry.tag == tag; });
     return found == mapping.end() ? nullptr : &*found;
 }
 
@@ -333,7 +332,7 @@ makeBatchResource(int batch_size, const CacheConfig& config, CacheKeysType keys,
         // an actual received row permutation in this test-owned resource instead;
         // shared holders and layer membership remain unchanged.
         for (int b = 0; b < batch_size; b += 2) {
-            auto& rows = const_cast<GroupBlockIds&>(res->cacheResource(b).groupBlockIds());
+            auto&      rows = const_cast<GroupBlockIds&>(res->cacheResource(b).groupBlockIds());
             const auto tags = rows.orderedTags();
             std::reverse(rows.rows_.begin(), rows.rows_.end());
             for (size_t index = 0; index < tags.size(); ++index) {
@@ -1315,9 +1314,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossF
 TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesRequestRef) {
     for (bool fail_load : {false, true}) {
         SCOPED_TRACE(fail_load);
-        auto config      = makeTinyHybridConfig();
+        auto config = makeTinyHybridConfig();
         setGroupBlockCounts(config, 32, 32);
-        auto allocator   = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+        auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
 
         KVCacheConfig tiered_config;
         tiered_config.enable_memory_cache  = true;
@@ -1615,7 +1614,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DisableDeviceCacheSkipsReuseMatchA
 TEST_F(HybridTypeCoordinatorCacheManagerTest, PreparedLoadReclaimsIndependentPoolTreeCandidatesBeforeRetry) {
     auto config = makeTinyHybridConfig();
     setGroupBlockCounts(config, 5, 5);
-    auto          allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     // Keep the seeded path until the on-demand capacity check.
     block_tree_cache_test::BlockTreeCacheTestPeer::setTierWatermarkForTest(
@@ -1998,14 +1997,14 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReferenceIdentityMismatchDoesNotMu
     const size_t linear_ref    = linear_pool->refCount(linear_blocks.front());
     const size_t full_ref      = full_pool->refCount(full_blocks.front());
 
-    auto       groups     = config.topology().groups();
-    auto& mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
-    const auto old_tag    = mismatched_group.tag;
-    mismatched_group.tag = "unexpected";
-    auto replacement_spec = mismatched_group.spec->clone();
-    replacement_spec->tag = mismatched_group.tag;
-    mismatched_group.spec = std::move(replacement_spec);
-    auto layers           = config.topology().layers();
+    auto       groups           = config.topology().groups();
+    auto&      mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
+    const auto old_tag          = mismatched_group.tag;
+    mismatched_group.tag        = "unexpected";
+    auto replacement_spec       = mismatched_group.spec->clone();
+    replacement_spec->tag       = mismatched_group.tag;
+    mismatched_group.spec       = std::move(replacement_spec);
+    auto layers                 = config.topology().layers();
     for (auto& layer : layers) {
         std::replace(layer.group_tags.begin(), layer.group_tags.end(), old_tag, std::string("unexpected"));
     }
@@ -2036,14 +2035,14 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, FreeIdentityMismatchDoesNotPartial
     const size_t linear_ref    = linear_pool->refCount(linear_blocks.front());
     const size_t full_ref      = full_pool->refCount(full_blocks.front());
 
-    auto       groups     = config.topology().groups();
-    auto& mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
-    const auto old_tag    = mismatched_group.tag;
-    mismatched_group.tag = "unexpected";
-    auto replacement_spec = mismatched_group.spec->clone();
-    replacement_spec->tag = mismatched_group.tag;
-    mismatched_group.spec = std::move(replacement_spec);
-    auto layers           = config.topology().layers();
+    auto       groups           = config.topology().groups();
+    auto&      mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
+    const auto old_tag          = mismatched_group.tag;
+    mismatched_group.tag        = "unexpected";
+    auto replacement_spec       = mismatched_group.spec->clone();
+    replacement_spec->tag       = mismatched_group.tag;
+    mismatched_group.spec       = std::move(replacement_spec);
+    auto layers                 = config.topology().layers();
     for (auto& layer : layers) {
         std::replace(layer.group_tags.begin(), layer.group_tags.end(), old_tag, std::string("unexpected"));
     }
@@ -2115,8 +2114,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ConnectorRefPreservesDummyTailAcro
 TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryBecomesReusableAndEvictableWhileRequestRuns) {
     auto config                        = makeTinyHybridConfig();
     config.enable_linear_cache_reclaim = true;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     auto       linear_pool = poolForTag(*allocator, "linear");
@@ -2162,8 +2161,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryBecomesReusableAndEvi
 TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryPrefixHitDoesNotRematerializeRetiredCheckpoints) {
     auto config                        = makeTinyHybridConfig();
     config.enable_linear_cache_reclaim = true;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     auto       linear_pool = poolForTag(*allocator, "linear");
@@ -2238,7 +2237,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InsertIntoCacheInsertsOnlyFullBloc
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, InsertIntoCachePreservesLinearHoleAndPublishesLaterState) {
-    auto config    = makeTinyHybridConfig();
+    auto config                    = makeTinyHybridConfig();
     config.reuse_cache_tail_blocks = 10000;
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
@@ -2502,8 +2501,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, PdDecodeLinearTailOnlyAdmissionIgn
         SCOPED_TRACE(test_case.reserve_step);
         // Keep-history baseline: a full-checkpoint reuse window must reserve the
         // whole 16-slot LINEAR history, which the small pool cannot hold.
-        auto legacy_config                     = makeTinyHybridConfig();
-        legacy_config.reuse_cache_tail_blocks  = 16;
+        auto legacy_config                    = makeTinyHybridConfig();
+        legacy_config.reuse_cache_tail_blocks = 16;
         setGroupBlockCounts(legacy_config, test_case.linear_pool_blocks, /*full_count=*/20);
 
         auto legacy_allocator =
@@ -2893,7 +2892,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, PrefillReuseTailAllocatesExactCapa
 // The allocator is invoked on an already-populated resource, so malloc() dispatches directly
 // to incrMalloc(). Cleanup retains the decode read state and current state independently of n.
 TEST_F(HybridTypeCoordinatorCacheManagerTest, DecodeIncrMallocAppliesSparseCleanupOnLinearGroups) {
-    auto config = makeTinyHybridConfig();
+    auto config                    = makeTinyHybridConfig();
     config.reuse_cache_tail_blocks = 10000;
     setGroupBlockCounts(config, 7, 7);  // Six usable blocks per independent pool.
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -2953,8 +2952,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastRequiresConfigA
         SCOPED_TRACE(enabled);
         auto config                        = makeTinyHybridConfig();
         config.enable_linear_cache_reclaim = enabled;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-        config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+        // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
         ASSERT_TRUE(allocator->init());
         auto resource = makeBatchResource(1, config, {});
@@ -2976,8 +2975,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastRequiresConfigA
 TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastPreservesInitialPrefillPeak) {
     auto config                        = makeTinyHybridConfig();
     config.enable_linear_cache_reclaim = true;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     auto resource = makeBatchResource(1, config, {});
@@ -3008,8 +3007,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastFallsBackForUns
                      << " cp=" << test_case.cp_sharded << " device_cache=" << test_case.device_cache);
         auto config                        = makeTinyHybridConfig();
         config.enable_linear_cache_reclaim = true;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-        config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+        // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
         KVCacheConfig kv_config;
         kv_config.enable_device_cache = test_case.device_cache;
@@ -3037,8 +3036,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastFallsBackForUns
 TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastDoesNotCreditSharedOrLoadPinnedCurrentBlocks) {
     auto config                        = makeTinyHybridConfig();
     config.enable_linear_cache_reclaim = true;
-// Full-checkpoint materialization window, the pre-#1574 linear_step=1
-    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    // Full-checkpoint materialization window, the pre-#1574 linear_step=1
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     auto       linear_pool = poolForTag(*allocator, "linear");
@@ -3331,6 +3330,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
     constexpr int upper_bound      = 68;
     constexpr int reserve_step     = 3;
     constexpr int block_tokens     = 4;
+    constexpr int window_tokens    = 8;
+    constexpr int window_begin     = (completed_length - window_tokens) / block_tokens;
     constexpr int completed_slots  = (completed_length + reserve_step + block_tokens - 1) / block_tokens;
     constexpr int reserved_slots   = (upper_bound + reserve_step + block_tokens - 1) / block_tokens;
     for (const bool reuse_cache : {false, true}) {
@@ -3338,8 +3339,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
         auto config = makeSingleGroupCacheConfig(
             makeMhaSpec("swa", block_tokens, DataType::TYPE_FP16, 1, 1), CacheGroupType::SWA, 1, 64);
         auto groups                               = config.groups();
-        groups.front().policy.sliding_window_size = 8;
-        groups.front().policy.active_tail_blocks  = 2;
+        groups.front().policy.sliding_window_size = window_tokens;
+        groups.front().policy.active_tail_blocks  = window_tokens / block_tokens;
         groups.front().policy.enable_prefix_reuse = true;
         config.setTopology(std::move(groups), config.topology().layers());
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -3371,11 +3372,11 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
             EXPECT_FALSE(isNullBlockIdx(reserved[position]));
         }
 
-        // Both the old attention window (tokens 24..31) and every future page survive.
-        for (size_t position = 4; position < completed.size(); ++position) {
+        // The committed window and its partial reservation retain their original pages.
+        for (size_t position = window_begin; position < completed.size(); ++position) {
             EXPECT_EQ(reserved[position], completed[position]);
         }
-        for (size_t position = 0; position < 4; ++position) {
+        for (size_t position = 0; position < window_begin; ++position) {
             EXPECT_TRUE(isNullBlockIdx(reserved[position]));
         }
         allocator->free(FreeInfo{baseline, nullptr});

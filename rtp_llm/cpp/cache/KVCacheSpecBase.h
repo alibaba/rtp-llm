@@ -68,6 +68,33 @@ struct KVCacheSpec;
 using KVCacheSpecPtr    = std::shared_ptr<KVCacheSpec>;
 using LayerKVCacheSpecs = std::vector<std::vector<KVCacheSpecPtr>>;
 
+// A plane is a 2D [rows_per_page, width] view into one native kernel KV page.
+struct CacheEntryPlane {
+    DataType dtype        = TYPE_INVALID;
+    size_t   offset_bytes = 0;
+    int64_t  width        = 0;
+};
+
+struct CacheEntryLayout {
+    uint32_t                     rows_per_page = 0;
+    std::vector<CacheEntryPlane> planes;
+
+    void validate(size_t page_bytes) const {
+        RTP_LLM_CHECK_WITH_INFO(rows_per_page > 0 && !planes.empty(),
+                                "cache group does not expose addressable KV entries");
+        for (const auto& plane : planes) {
+            const size_t element = getTypeSize(plane.dtype);
+            RTP_LLM_CHECK_WITH_INFO(plane.dtype != TYPE_INVALID && element > 0 && plane.width > 0
+                                        && page_bytes % element == 0 && plane.offset_bytes % element == 0
+                                        && plane.offset_bytes < page_bytes,
+                                    "invalid cache entry plane offset, width, or dtype");
+            const uint64_t plane_elems = static_cast<uint64_t>(rows_per_page) * static_cast<uint64_t>(plane.width);
+            RTP_LLM_CHECK_WITH_INFO(plane_elems <= (page_bytes - plane.offset_bytes) / element,
+                                    "cache entry plane exceeds its native page");
+        }
+    }
+};
+
 struct KVCacheSpec {
     std::string tag;
     uint32_t    seq_size_per_block;         // tokens/physical block of this group
@@ -132,6 +159,11 @@ struct KVCacheSpec {
     }
 
     virtual rtp_llm::DataType memoryLayoutDType() const = 0;
+
+    // State/ring specs remain unsupported unless they provide an entry view.
+    virtual CacheEntryLayout entryLayout() const {
+        return {};
+    }
 
     virtual KVCacheSpecPtr clone() const = 0;
 

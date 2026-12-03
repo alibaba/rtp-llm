@@ -15,6 +15,23 @@ cuda13_torch_link_deps = select({
     "//conditions:default": [],
 })
 
+cc_test(
+    name = "tiered_cache_config_test",
+    srcs = ["TieredCacheConfigTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:cache_config",
+    ] + cuda13_torch_link_deps + torch_deps() + [
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {},
+    # The linked Torch libraries load libcuda.so.1 at process startup.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 test_copts = [
     "-fno-access-control",
 ] + copts()
@@ -209,6 +226,8 @@ cc_library(
     copts = copts(),
     deps = [
         "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/pybind:py_utils",
         "//rtp_llm/cpp/pybind:th_compute_lib",
     ] + torch_deps(),
@@ -342,6 +361,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache/connector/p2p:layer_block_converter",
         "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",

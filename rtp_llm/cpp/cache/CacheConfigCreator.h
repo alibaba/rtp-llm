@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -30,6 +31,20 @@ struct KVCacheBlockBudget {
 //   explicit reserve + N * (paged bytes + SWA bytes).
 // Fully explicit layouts use a baseline of one when their reservation fits.
 uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlockBudget& budget);
+
+struct TieredCacheBudget {
+    size_t   gpu_bytes               = 0;
+    size_t   host_bytes              = 0;
+    size_t   fixed_gpu_bytes         = 0;
+    size_t   offload_block_bytes     = 0;  // Offloaded KV per block (on HBM or Host).
+    size_t   common_gpu_block_bytes  = 0;  // Non-offloaded GPU KV + generations per total block.
+    size_t   host_gpu_metadata_bytes = 0;  // Hot-cache mapping/owners per Host block.
+    uint32_t test_hbm_blocks         = 0;
+    uint32_t max_blocks              = std::numeric_limits<int32_t>::max();
+};
+
+// Returns {hbm_blocks, host_blocks}.
+std::pair<uint32_t, uint32_t> solveTieredCacheCapacity(const TieredCacheBudget& budget);
 
 class CacheConfigCreator {
 public:
@@ -77,6 +92,17 @@ public:
     static SizingSignature
                 sizingSignature(const CacheConfig& config, uint32_t baseline = 0, bool is_ffn_service = false);
     static void validateSizingSignatures(const int32_t* signatures, size_t rank_count);
+    static uint32_t computeLocalOffloadConfig(CacheConfig&                       config,
+                                              const ModelConfig&                 model_config,
+                                              const RuntimeConfig&               runtime_config,
+                                              const KVCacheConfig&               kv_cache_config,
+                                              const ParallelismConfig&           parallelism_config,
+                                              const std::optional<WarmUpResult>& warm_up_result = std::nullopt);
+    static uint32_t configureOffloadCapacity(CacheConfig&         config,
+                                             const KVCacheConfig& kv_cache_config,
+                                             size_t               gpu_bytes,
+                                             size_t               max_write_rows);
+    static uint32_t synchronizeOffloadConfig(CacheConfig& config, const ParallelismConfig& parallelism_config);
 
 private:
     static CacheConfig createMainModelCacheConfig(const ModelConfig&       model_config,

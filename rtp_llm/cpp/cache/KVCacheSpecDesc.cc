@@ -70,6 +70,9 @@ uint32_t SpecBuilder::kernelSeqSizePerBlock(const KVCacheSpecDesc&  desc,
 
 CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
     CacheGroupPolicy policy = defaultCacheGroupPolicy(groupType(desc));
+    if (desc.offload.has_value()) {
+        policy.offload = {desc.offload->enabled, desc.offload->max_selected_rows, desc.offload->max_requests, desc.offload->eviction_policy};
+    }
     if (desc.is_state_cache) {
         policy.enable_prefix_reuse = true;
     }

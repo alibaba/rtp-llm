@@ -207,6 +207,7 @@ public:
 private:
     // Common capture logic for both prefill and decode
     void captureOneGraphInstance(int key, const char* key_type);
+    void resetSparseKvOffload();
     // Common replay and sync check logic
     void replayAndSyncCheck(int key, const char* key_type);
 

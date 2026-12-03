@@ -514,6 +514,66 @@ class AttentionInputRoutingTest(unittest.TestCase):
         for call in factory.call_args_list:
             self.assertEqual(call.kwargs["decode_cascade_max_requests"], 0)
 
+    def test_sparse_offload_prefill_guard_runs_before_backend_selection(self):
+        for model_type in (GenericMoeModel, DeepSeekV4Model):
+            model = object.__new__(model_type)
+            nn.Module.__init__(model)
+            model.config = SimpleNamespace(
+                attn_config=SimpleNamespace(use_mla=False, is_sparse=False)
+            )
+            model.offload_plans = {(0, "default"): SimpleNamespace(runtime=Mock())}
+            model.kv_cache = SimpleNamespace(group_tags=["default"])
+            attn = PyAttentionInputs()
+            attn.is_prefill = True
+            inputs = SimpleNamespace(attention_inputs=attn)
+            for graph in (False, True):
+                with self.subTest(model=model_type.__name__, graph=graph):
+                    with self.assertRaisesRegex(ValueError, "ordinary context prefill"):
+                        model.prepare_fmha_impl(inputs, is_cuda_graph=graph)
+            with self.assertRaisesRegex(ValueError, "ordinary context prefill"):
+                model.forward(inputs)
+            for verify, extend in ((True, False), (False, True)):
+                attn.is_target_verify = verify
+                attn.is_draft_extend = extend
+                model.validate_sparse_kv_offload_inputs({"default": attn})
+            attn.is_prefill = False
+            attn.is_target_verify = False
+            attn.is_draft_extend = False
+            model.validate_sparse_kv_offload_inputs(attn)
+
+    def test_v4_forward_error_drains_offload_outside_capture(self):
+        model = object.__new__(DeepSeekV4Model)
+        nn.Module.__init__(model)
+        error = RuntimeError("decode forward failed")
+        runtime = Mock()
+        model.kv_cache = object()
+        model.offload_plans = {(0, "csa_kv"): SimpleNamespace(runtime=runtime)}
+        inputs = SimpleNamespace(attention_inputs=SimpleNamespace(is_prefill=False))
+        initialized = patch.object(torch.cuda, "is_initialized", return_value=True)
+        initialized.start()
+        self.addCleanup(initialized.stop)
+        fail_attn = patch(
+            "rtp_llm.models_py.model_desc.deepseek_v4_model.primary_attention_inputs",
+            side_effect=error,
+        )
+        fail_attn.start()
+        self.addCleanup(fail_attn.stop)
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            with patch.object(torch.cuda, "current_stream") as stream:
+                with self.assertRaises(RuntimeError) as raised:
+                    model.forward(inputs)
+        self.assertIs(raised.exception, error)
+        runtime.drain.assert_called_once_with()
+        runtime.reset.assert_called_once_with()
+        stream.return_value.synchronize.assert_called_once_with()
+
+        runtime.reset_mock()
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            with self.assertRaises(RuntimeError) as raised:
+                model.forward(inputs)
+        self.assertIs(raised.exception, error)
+        self.assertEqual(runtime.mock_calls, [])
+
     def test_dspark_commit_publishes_only_with_swa_inputs(self):
         model = object.__new__(DeepSeekV4DSparkModel)
         nn.Module.__init__(model)
