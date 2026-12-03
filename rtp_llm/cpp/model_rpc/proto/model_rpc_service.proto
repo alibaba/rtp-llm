@@ -1083,7 +1083,7 @@ message SideChannelPayloadPB {
     int32  disk_reuse_len          = 8;
     // GenerationPrefillCudaGraphStatus value; zero means NOT_REQUESTED.
     uint32 generation_prefill_cuda_graph_status = 9;
-    bool prefill_use_independent_block_pools = 10;
+    reserved 10;
     // Post-Prefill request-local CUDA RNG position; seed is in GenerateConfigPB.
     bool has_rng_state = 11;
     uint64 rng_offset = 12;

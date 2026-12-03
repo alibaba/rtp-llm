@@ -2283,7 +2283,7 @@ TEST_F(StreamCacheResourceTest, CacheReuseMetricsDecodeDoesNotDuplicateWriteback
     stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags()));
     stream_->setInitialReuseLength(28);
     stream_->setWritebackFirstUseLength(16);
-    stream_->setPrefillReuseLength(20, 20, 0, 0, 0, false, 8);
+    stream_->setPrefillReuseLength(20, 20, 0, 0, 0, 8);
     resource.reportCacheReuseMetrics();
     EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, -1);
     EXPECT_EQ(resource.cache_reuse_metrics_.kv_cache_reuse_length, 28);
@@ -4187,7 +4187,6 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
             ASSERT_TRUE(prefill_connector.stream_store_->takePrefillPayload(key, published));
             EXPECT_EQ(published.first_token_tensors.size(), (requested ? 7u : 0u) + (compact ? 3u : 0u));
             EXPECT_EQ(published.multimodal_lengths, (std::map<int, int>{{1, 4}, {2, 2}}));
-            EXPECT_EQ(published.prefill_use_independent_block_pools, hybrid);
             EXPECT_EQ(published.prompt_logits.has_value(), prompt_scores);
             EXPECT_EQ(published.generation_prefill_cuda_graph_status, static_cast<uint32_t>(graph_status));
             // Reusing executor buffers after publication must not change the payload.
@@ -4249,7 +4248,6 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
                 EXPECT_EQ(output.aux_info.multimodal_lengths, published.multimodal_lengths);
             }
             EXPECT_EQ(output.finished, eos || prompt_scores);
-            EXPECT_EQ(decode->prefillUsesIndependentBlockPools(), hybrid);
             EXPECT_EQ(decode->generationPrefillCudaGraphStatus(), graph_status);
             if (requested) {
                 EXPECT_EQ(output.aux_info.generation_prefill_cuda_graph_status,

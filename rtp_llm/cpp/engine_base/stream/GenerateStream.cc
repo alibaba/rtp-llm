@@ -775,19 +775,13 @@ void GenerateStream::setPrefillReuseLength(int64_t total,
                                            int64_t remote,
                                            int64_t memory,
                                            int64_t disk,
-                                           bool    independent_pools,
                                            int     writeback_first_use_len) {
     prefill_writeback_first_use_length_ = writeback_first_use_len;
-    prefill_independent_block_pools_ = independent_pools;
     prefill_total_reuse_len_         = total;
     prefill_local_reuse_len_         = local;
     prefill_remote_reuse_len_        = remote;
     prefill_memory_reuse_len_        = memory;
     prefill_disk_reuse_len_          = disk;
-}
-
-bool GenerateStream::prefillUsesIndependentBlockPools() const {
-    return prefill_independent_block_pools_;
 }
 
 int64_t GenerateStream::prefillTotalReuseLen() const {

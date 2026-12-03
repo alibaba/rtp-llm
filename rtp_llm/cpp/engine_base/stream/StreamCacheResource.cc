@@ -189,7 +189,6 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                                       payload.remote_reuse_len,
                                       payload.memory_reuse_len,
                                       payload.disk_reuse_len,
-                                      payload.prefill_use_independent_block_pools,
                                       payload.writeback_first_use_len);
     }
 
