@@ -18,6 +18,32 @@ std::string setting(const char *name, const std::string &fallback = {}) {
     return autil::EnvUtil::getEnv(name, fallback);
 }
 void stopOwnedMetrics() { kmonitor::KMonitorFactory::Shutdown(); }
+
+struct LatencySample {
+    double milliseconds;
+    bool clientEndToEnd;
+};
+
+class LatencyMetrics : public kmonitor::MetricsGroup {
+public:
+    bool init(kmonitor::MetricsGroupManager *manager) override {
+        constexpr auto flags = kmonitor::StatisticsType::DEFAULT
+            | kmonitor::StatisticsType::PERCENTILE_95 | kmonitor::StatisticsType::PERCENTILE_99;
+        _client = manager->declareMutableMetrics("cache.client_operation_latency_distribution_ms",
+            kmonitor::SUMMARY, kmonitor::FATAL, flags);
+        _server = manager->declareMutableMetrics("cache.operation_latency_distribution_ms",
+            kmonitor::SUMMARY, kmonitor::FATAL, flags);
+        return _client && _server;
+    }
+    void report(const kmonitor::MetricsTags *tags, const LatencySample *sample) {
+        auto *metric = sample->clientEndToEnd ? _client : _server;
+        metric->Report(tags, sample->milliseconds);
+    }
+private:
+    kmonitor::MutableMetric *_client = nullptr;
+    kmonitor::MutableMetric *_server = nullptr;
+};
+
 // Called under the lock in createMetrics.
 kmonitor::MetricsReporterPtr clientEventReporter(const std::string &service, const kmonitor::MetricsTags &tags) {
     // A short-lived writer can close before KMonitor samples its first write.
@@ -136,6 +162,14 @@ void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t acti
     reporter->report(1, "cache.operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     reporter->report(bytes, "cache.payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     reporter->report(latencyMs, "cache.operation_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    const auto &identity = reporter->getTags().GetTagsMap();
+    const auto role = identity.find("role");
+    if (role != identity.end() && role->second == "cache_server") {
+        // This measures the server request, including all chunks of a delete.
+        // Client RPC batches and passive eviction are different operations.
+        LatencySample sample{latencyMs, false};
+        reporter->report<LatencyMetrics>(&tags, &sample);
+    }
     if (action == 0 && status == 0) {
         reporter->report(bytes, "cache.chunk_write_bytes", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
     }
@@ -151,6 +185,8 @@ void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_
         {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
     reporter->report(1, "cache.client_operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     reporter->report(latencyMs, "cache.client_operation_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    LatencySample sample{latencyMs, true};
+    reporter->report<LatencyMetrics>(&tags, &sample);
     if (status == 0) {
         reporter->report(bytes, "cache.client_payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
         reporter->report(bytes, "cache.client_operation_bytes", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);

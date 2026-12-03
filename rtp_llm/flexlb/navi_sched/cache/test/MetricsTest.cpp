@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <unistd.h>
 #include <thread>
@@ -287,6 +288,151 @@ public:
 private:
     std::ofstream _output;
 };
+
+class SummaryCaptureAgent : public kmonitor::BaseAgentClient {
+public:
+    struct Event { std::string body; std::map<std::string, std::string> headers; };
+    bool AppendBatch(const kmonitor::BatchFlumeEventPtr &events) override {
+        for (const auto *event : *events->Get()) { captured.push_back({event->GetBody(), event->GetHeader()}); }
+        return true;
+    }
+    bool Started() const override { return true; }
+    bool Init() override { return true; }
+    void Close() override {}
+    bool ReConnect() override { return true; }
+    std::vector<Event> captured;
+};
+
+struct SketchCounts : public autil::legacy::Jsonizable {
+    void Jsonize(JsonWrapper &json) override {
+        json.Jsonize("counts", counts);
+        json.Jsonize("zeroCount", zeros);
+    }
+    int64_t total() const {
+        int64_t value = zeros;
+        for (const auto count : counts) { value += count; }
+        return value;
+    }
+    std::vector<int64_t> counts;
+    int64_t zeros = 0;
+};
+}
+
+TEST_F(CacheRuntimeMetricsTest, LatencyDistributionsHaveExplicitQuantilesAndRealFlumeWire) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");
+    auto client = createMetrics("cache_client");
+    auto server = createMetrics("cache_server");
+    auto *worker = kmonitor::KMonitorFactory::GetWorker();
+    auto *agent = new SummaryCaptureAgent;
+    auto sink = std::make_shared<kmonitor::FlumeSink>("default", agent);
+    ASSERT_TRUE(sink->Init());
+    worker->AddSink(sink);
+    for (uint32_t action : {0, 2, 3}) {
+        for (size_t i = 1; i <= 50; ++i) {
+            reportClientOperation(client.events, action, 0, 1024, i);
+            reportOperation(server.live, action, 0, 1024, 2 * i);
+        }
+    }
+    // Client per-RPC batches must not silently become server request samples.
+    reportOperation(client.events, 2, 0, 1024, 99999);
+    kmonitor::MetricsData *data = nullptr;
+    kmonitor::MetricsTestUtil::getMetricsData(client.events.get(),
+        "navi_sched.cache.client_operation_latency_distribution_ms", data);
+    ASSERT_NE(nullptr, data);
+    ASSERT_EQ(kmonitor::SUMMARY, data->type_);
+    ASSERT_EQ(kmonitor::FATAL, data->level_);
+    ASSERT_EQ(99, data->flag_);
+    const auto snapshot = [&]() {
+        auto records = worker->getMetricsSystem()->SampleMetrics({kmonitor::FATAL},
+            autil::TimeUtility::currentTimeInMilliSeconds());
+        worker->getMetricsSystem()->PublishMetrics(records);
+    };
+    snapshot();
+    const auto values = [&](const std::string &metric, const std::string &role, uint32_t action) {
+        std::vector<std::string> result;
+        for (const auto &event : agent->captured) {
+            std::istringstream fields(event.body);
+            std::string name, value;
+            int64_t timestamp;
+            fields >> name >> timestamp >> value;
+            if (name == "navi_sched.cache." + metric && event.body.find("role=" + role) != std::string::npos
+                && event.body.find("operation=" + std::to_string(action)) != std::string::npos) {
+                result.push_back(value);
+                if (metric.find(".summary") != std::string::npos) {
+                    EXPECT_EQ("ddsketch", event.headers.at("format"));
+                }
+            }
+        }
+        return result;
+    };
+    for (uint32_t action : {0, 2, 3}) {
+        for (bool isClient : {false, true}) {
+            const auto base = isClient ? "client_operation_latency_distribution_ms" : "operation_latency_distribution_ms";
+            const auto role = isClient ? "cache_client" : "cache_server";
+            const auto p95 = values(std::string(base) + ".p95", role, action);
+            const auto p99 = values(std::string(base) + ".p99", role, action);
+            ASSERT_EQ(1, p95.size());
+            ASSERT_EQ(1, p99.size());
+            ASSERT_NEAR(isClient ? 48.45 : 96.9, std::stod(p95[0]), 0.000001);
+            ASSERT_DOUBLE_EQ(isClient ? 50 : 100, std::stod(p99[0]));
+            const auto encoded = values(std::string(base) + ".summary", role, action);
+            ASSERT_EQ(1, encoded.size());
+            SketchCounts sketch;
+            autil::legacy::FromJsonString(sketch, encoded[0]);
+            ASSERT_EQ(50, sketch.total());
+        }
+    }
+    ASSERT_TRUE(values("operation_latency_distribution_ms.p99", "cache_client", 2).empty());
+    ASSERT_FALSE(values("client_operation_latency_ms", "cache_client", 0).empty());
+    agent->captured.clear();
+    for (size_t i = 1; i <= 1000; ++i) { reportClientOperation(client.events, 2, 0, 1024, i); }
+    snapshot();
+    const auto p95 = values("client_operation_latency_distribution_ms.p95", "cache_client", 2);
+    const auto p99 = values("client_operation_latency_distribution_ms.p99", "cache_client", 2);
+    ASSERT_EQ(1, p95.size());
+    ASSERT_EQ(1, p99.size());
+    ASSERT_NEAR(950, std::stod(p95[0]), 10);
+    ASSERT_NEAR(990, std::stod(p99[0]), 10);
+    const auto encoded = values("client_operation_latency_distribution_ms.summary", "cache_client", 2);
+    ASSERT_EQ(1, encoded.size());
+    SketchCounts sketch;
+    autil::legacy::FromJsonString(sketch, encoded[0]);
+    ASSERT_EQ(1000, sketch.total());
+    agent->captured.clear();
+    snapshot();
+    ASSERT_TRUE(values("client_operation_latency_distribution_ms.p99", "cache_client", 2).empty());
+}
+
+TEST_F(CacheRuntimeMetricsTest, BoundedLatencyReportingHotPathComparison) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto client = createMetrics("cache_client");
+    const auto gaugeOnly = [&](double latency) {
+        const kmonitor::MetricsTags tags(std::map<std::string, std::string>{{"operation", "2"}, {"status", "0"}});
+        client.events->report(1, "cache.client_operation_qps", kmonitor::QPS, &tags, kmonitor::FATAL);
+        client.events->report(latency, "cache.client_operation_latency_ms", kmonitor::GAUGE, &tags, kmonitor::FATAL);
+        client.events->report(65536, "cache.client_payload_bytes_per_second", kmonitor::QPS, &tags, kmonitor::FATAL);
+        client.events->report(65536, "cache.client_operation_bytes", kmonitor::GAUGE, &tags, kmonitor::FATAL);
+    };
+    for (size_t i = 0; i < 1000; ++i) { gaugeOnly(1); reportClientOperation(client.events, 2, 0, 65536, 1); }
+    const size_t iterations = 100000;
+    std::vector<double> gauge, summary;
+    const auto measure = [&](bool withSummary) {
+        const auto begin = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < iterations; ++i) {
+            const auto latency = 1.0 + (i % 2000) * 0.05;
+            if (withSummary) { reportClientOperation(client.events, 2, 0, 65536, latency); }
+            else { gaugeOnly(latency); }
+        }
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin).count() / iterations;
+    };
+    for (size_t round = 0; round < 3; ++round) { gauge.push_back(measure(false)); summary.push_back(measure(true)); }
+    std::sort(gauge.begin(), gauge.end());
+    std::sort(summary.begin(), summary.end());
+    std::cout << "LATENCY_METRICS_BENCHMARK={\"iterations_per_round\":" << iterations
+        << ",\"rounds\":3,\"gauge_only_ns_per_operation\":" << gauge[1]
+        << ",\"gauge_plus_summary_ns_per_operation\":" << summary[1]
+        << ",\"ratio\":" << summary[1] / gauge[1] << "}" << std::endl;
 }
 
 TEST(CacheMetricsExitDeathTest, FlumeWireKeepsPublishedAndFinalSamplesAtSecondPrecision) {
