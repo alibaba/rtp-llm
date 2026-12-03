@@ -2030,6 +2030,17 @@ bool CostSchedulerKernelInternal::optimize(
                                       elapsedUs, lastLoopUs, minLoopCount);
         auto target = locks.target(actualLoopCount, maxLoopCount, minLoopCount,
                                    optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next);
+        if (target > locks.locked) {
+            auto loss = forwardDiscrete(context, costs, candidateNodeIndexes.data(),
+                                        requestTokenCounts, inverseRequestTokenCounts.data(),
+                                        tokenNormalizationDenominator, lambda, latencyWeightConcavity,
+                                        discreteForwardWorkspace);
+            if (!std::isfinite(loss)) return false;
+            if (loss < bestLoss) {
+                bestLoss = loss;
+                bestNodeIndexes = candidateNodeIndexes;
+            }
+        }
         locks.apply(weights, candidateNodeIndexes.data(), nodeCount, target);
         if (replayInfo && replayInfo->enabled) {
             replayInfo->optimizationRuns.back().projectionLockCounts.push_back(target);

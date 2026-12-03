@@ -840,6 +840,19 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
         size_t target = _replayingLocks ? _recordedLockCounts[iteration] :
             _locks.target(_actualLoopCount, _config.maxLoopCount, _config.minLoopCount,
                           _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !shouldContinue());
+        // Rounding can improve balance while raising the discrete objective.
+        // Retain the unrounded candidate before changing its indexes in place.
+        if (target > _locks.locked) {
+            const auto loss = CostSchedulerKernelInternal::forwardDiscrete(
+                *_context, _costs.get(), _candidateNodeIndexes.get(), _requestTokenCounts.get(),
+                _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
+                _config.latencyWeightConcavity, _discreteForwardWorkspace);
+            if (!std::isfinite(loss)) { fail(); return false; }
+            if (loss < _bestLoss) {
+                _bestLoss = loss;
+                std::copy_n(_candidateNodeIndexes.get(), _requestCount, _bestNodeIndexes.get());
+            }
+        }
         _locks.apply(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target);
         if (_replayInfo) {
             _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(target);
