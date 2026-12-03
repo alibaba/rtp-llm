@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
-
 import os
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -51,11 +50,8 @@ def _decode_shared_score_geometry(queries, block_table):
         and block_table.stride() == (block_table.shape[1], 1)
     )
 
-# --- W4 candidate (independent install layer, review-corrected) ---------------
-# Enables the shipped native quad block-score kernel for real Decode at target
-# verify width 4 (64 queries/16 owners, 96 queries/24 owners) on SM103.
-# W5 80/120, Prefill, the unmapped/generic entry and TopK keep the original path.
-# Rollback = drop this install layer from PYTHONPATH; no in-place edit.
+
+# W4 opts into grouped scoring with the configured shared/per-centroid output policy.
 _W4_QUAD_CANDIDATE = True
 _W4_QUERIES = (64, 96)
 _W4_PAGE_COLUMNS = (5016, 5122)
@@ -176,7 +172,9 @@ def _pool_index_heads_to_q4(index_q, compress_query, out_payload, out_scales):
     centroid = tl.program_id(1).to(tl.int64)
     channels = tl.arange(0, 128)
     head = centroid * 4 + tl.arange(0, 4)
-    q = tl.load(index_q + (row * 16 + head[:, None]) * 128 + channels[None, :]).to(tl.float32)
+    q = tl.load(index_q + (row * 16 + head[:, None]) * 128 + channels[None, :]).to(
+        tl.float32
+    )
     query = tl.load(compress_query + channels).to(tl.float32)
     logits = tl.sum(q * query[None, :], axis=1) * (128**-0.5)
     logits -= tl.max(logits, axis=0)
@@ -205,9 +203,7 @@ def _softmax_pool_index_heads_kernel(index_q, compress_query, out):
     channels = tl.arange(0, _INDEX_DIM)
     head = centroid * 4 + group_head
     q = tl.load(
-        index_q
-        + (row * _INDEX_HEADS + head[:, None]) * _INDEX_DIM
-        + channels[None, :]
+        index_q + (row * _INDEX_HEADS + head[:, None]) * _INDEX_DIM + channels[None, :]
     ).to(tl.float32)
     query = tl.load(compress_query + channels).to(tl.float32)
     logits = tl.sum(q * query[None, :], axis=1) * (_INDEX_DIM**-0.5)
@@ -307,8 +303,7 @@ def _block_score_kernel(
             (blocks_per_program * _PAGE_SIZE,),
         )
         token_in_page = tl.reshape(
-            token_lane[None, :]
-            + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int32),
+            token_lane[None, :] + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int32),
             (blocks_per_program * _PAGE_SIZE,),
         )
         logical_token = block[:, None] * _PAGE_SIZE + token_lane[None, :]
@@ -352,10 +347,7 @@ def _block_score_kernel(
             tl.where(block_valid[:, None] & forced_local, 1.0e29, scores),
         )
         tl.store(
-            out
-            + query * out_stride_m
-            + heads[None, :] * out_stride_h
-            + block[:, None],
+            out + query * out_stride_m + heads[None, :] * out_stride_h + block[:, None],
             scores,
             mask=(block[:, None] < num_blocks) & (heads[None, :] < query_heads),
         )
@@ -422,10 +414,16 @@ def quantize_pooled_index_q(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pool four BF16 index heads per centroid and emit packed Q4."""
     rows = index_q.shape[0]
-    payload = torch.empty((rows, INDEX_CENTROIDS, INDEX_PAYLOAD_BYTES),
-                          dtype=torch.uint8, device=index_q.device)
-    scales = torch.empty((rows, INDEX_CENTROIDS, INDEX_SCALE_BYTES),
-                         dtype=torch.uint8, device=index_q.device)
+    payload = torch.empty(
+        (rows, INDEX_CENTROIDS, INDEX_PAYLOAD_BYTES),
+        dtype=torch.uint8,
+        device=index_q.device,
+    )
+    scales = torch.empty(
+        (rows, INDEX_CENTROIDS, INDEX_SCALE_BYTES),
+        dtype=torch.uint8,
+        device=index_q.device,
+    )
     _pool_index_heads_to_q4[(rows, INDEX_CENTROIDS)](
         index_q, compress_query, payload, scales, num_warps=4
     )
@@ -467,6 +465,20 @@ def softmax_pool_index_heads_out(
     return out
 
 
+def _msa_supports_score_layout(out: torch.Tensor) -> bool:
+    if out.is_contiguous() or not out.numel():
+        return True
+    # The wheel requires each outer stride to span all faster dimensions.
+    # RTP can also write disjoint rows interleaved within that span.
+    span = out.shape[-1]
+    for stride, size in sorted(zip(out.stride()[:-1], out.shape[:-1])):
+        if size > 1:
+            if stride < span:
+                return False
+            span += (size - 1) * stride
+    return True
+
+
 def index_block_scores_out(
     q_payload: torch.Tensor,
     q_scales: torch.Tensor,
@@ -484,7 +496,7 @@ def index_block_scores_out(
     w4_shared_out: bool = False,
     decode_shared_output: bool = False,
 ) -> torch.Tensor:
-    """Write per-centroid scores or native shared Prefill scores into out."""
+    """Write per-centroid or shared block scores into the caller's FP32 buffer."""
     queries = q_payload.shape[0]
     query_heads = q_payload.shape[1] if q_payload.ndim == 3 else 0
     if query_heads not in (4, INDEX_HEADS) or q_payload.shape != (
@@ -524,7 +536,8 @@ def index_block_scores_out(
             "dense block table)"
         )
     if decode_shared_output and (
-        native_prefill or query_heads != INDEX_CENTROIDS
+        native_prefill
+        or query_heads != INDEX_CENTROIDS
         or not _decode_shared_score_geometry(queries, block_table)
     ):
         raise ValueError("shared Decode score requires native W5 NVFP4 geometry")
@@ -571,116 +584,120 @@ def index_block_scores_out(
         not tensor.is_cuda or tensor.device != q_payload.device for tensor in tensors
     ):
         raise ValueError("all indexer tensors must share one CUDA device")
-    if native_prefill:
-        from .quad_query_native import quad_query_scores_out as score_prefill
-
-        complete_store = out.is_contiguous()
-        return score_prefill(
-            q_payload,
-            q_scales,
-            index_cache,
-            block_table,
-            query_batch_ids,
-            query_positions,
-            sequence_lengths,
-            out,
-            qk_scale=qk_scale,
-            init_blocks=init_blocks,
-            local_blocks=local_blocks,
-            blocks_per_program=8,
-            num_warps=4,
-            query_tile=8,
-            query_group=8,
-            single_owner_fast_path=complete_store,
-            native_nvfp4=True,
-            complete_shared_store=complete_store,
-        )
+    query_group = 8 if native_prefill else None
     quad_score_mode = "nvfp4" if decode_shared_output else _DECODE_VERIFY_SCORE
     if (
-        quad_score_mode
+        not native_prefill
+        and quad_score_mode
         and query_heads == INDEX_CENTROIDS
         and (decode_shared_output or queries in (80, 120))
     ):
         capability = torch.cuda.get_device_capability(q_payload.device)
         table_shape = tuple(block_table.shape)
-        use_quad = (
-            capability == (10, 3)
-            and (
-                decode_shared_output
-                or (table_shape[0] == queries // 5 and table_shape[1] in (5016, 5122))
-            )
+        use_quad = capability == (10, 3) and (
+            decode_shared_output
+            or (table_shape[0] == queries // 5 and table_shape[1] in (5016, 5122))
         )
-        geometry = (queries, table_shape, tuple(block_table.stride()), capability, use_quad)
+        geometry = (
+            queries,
+            table_shape,
+            tuple(block_table.stride()),
+            capability,
+            use_quad,
+        )
         if geometry not in _reported_decode_score_shapes:
             _reported_decode_score_shapes.add(geometry)
-            mode = quad_score_mode if use_quad else "legacy"
-            print(f"M3PRO_DECODE_SCORE queries={queries} pages={table_shape} "
-                  f"stride={tuple(block_table.stride())} capability={capability} mode={mode}", flush=True)
-        if use_quad:
-            native = quad_score_mode == "nvfp4"
-            if native:
-                from .quad_query_native import quad_query_scores_out as score_quad
-            else:
-                from .quad_query import quad_query_scores_out as score_quad
-            options = {"native_nvfp4": True, "single_owner_fast_path": True} if native else {}
-            if decode_shared_output:
-                options["complete_shared_store"] = True
-            return score_quad(
-                q_payload,
-                q_scales,
-                index_cache,
-                block_table,
-                query_batch_ids,
-                query_positions,
-                sequence_lengths,
-                out,
-                qk_scale=qk_scale,
-                init_blocks=init_blocks,
-                local_blocks=local_blocks,
-                blocks_per_program=8 if native else 16,
-                num_warps=4 if native else 8,
-                query_group=5,
-                **options,
+            mode = quad_score_mode if use_quad else "default"
+            print(
+                f"M3PRO_DECODE_SCORE queries={queries} pages={table_shape} "
+                f"stride={tuple(block_table.stride())} capability={capability} mode={mode}",
+                flush=True,
             )
-    if w4_native:
-        from .quad_query_native import quad_query_scores_out as score_w4
+        if use_quad:
+            if quad_score_mode == "fp16":
+                from .quad_query import quad_query_scores_out
 
+                return quad_query_scores_out(
+                    *tensors,
+                    qk_scale=qk_scale,
+                    init_blocks=init_blocks,
+                    local_blocks=local_blocks,
+                    query_group=5,
+                )
+            query_group = 5
+    if w4_native and query_group is None:
         capability = tuple(torch.cuda.get_device_capability(q_payload.device))
-        geometry = (queries, tuple(block_table.shape), tuple(block_table.stride()), capability,
-                    "w4_quad", out.ndim)
+        geometry = (
+            queries,
+            tuple(block_table.shape),
+            tuple(block_table.stride()),
+            capability,
+            "w4_quad",
+            out.ndim,
+        )
         if geometry not in _reported_w4_score_shapes:
             _reported_w4_score_shapes.add(geometry)
-            print(f"M3PRO_DECODE_SCORE queries={queries} pages={tuple(block_table.shape)} "
-                  f"stride={tuple(block_table.stride())} capability={capability} "
-                  f"mode=w4_quad group=4 out_ndim={out.ndim} "
-                  f"target_verify_width={os.environ.get('RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH')}",
-                  flush=True)
-        return score_w4(
-            q_payload,
-            q_scales,
-            index_cache,
-            block_table,
-            query_batch_ids,
-            query_positions,
-            sequence_lengths,
-            out,
+            print(
+                f"M3PRO_DECODE_SCORE queries={queries} pages={tuple(block_table.shape)} "
+                f"stride={tuple(block_table.stride())} capability={capability} "
+                f"mode=w4_quad group=4 out_ndim={out.ndim} "
+                f"target_verify_width={os.environ.get('RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH')}",
+                flush=True,
+            )
+        query_group = 4
+    if decode_shared_output and query_group != 5:
+        raise ValueError("shared Decode score requires the SM103 native W5 kernel")
+
+    # The CUDA 13 wheel handles four centroids. Preserve the Triton paths for
+    # devices, index ranges and scalar arguments outside its launch contract.
+    if (
+        query_heads == INDEX_CENTROIDS
+        and torch.version.cuda is not None
+        and torch.version.cuda.startswith("13.")
+        and torch.cuda.get_device_capability(q_payload.device) in ((10, 0), (10, 3))
+        and queries <= 65535 * 32
+        and block_table.shape[1] < 2**27
+        and max(block_table.shape[0], index_cache.shape[0]) < 2**31
+        and type(qk_scale) in (float, int)
+        # Match the published wheel's host-scalar bound before dispatch.
+        and abs(qk_scale) <= 3.402823466e38
+        and all(type(n) is int and 0 <= n < 2**31 for n in (init_blocks, local_blocks))
+        and _msa_supports_score_layout(out)
+    ):
+        from fmha_sm100 import sparse_main_scores
+
+        # A 32-row group keeps large prefills within the CUDA grid Y limit.
+        return sparse_main_scores(
+            *tensors,
+            qk_scale=qk_scale,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            query_group=32 if queries > 65535 else query_group,
+            query_tile=8 if native_prefill else None,
+        )
+
+    if query_group is not None:
+        from .quad_query_native import quad_query_scores_out
+
+        complete_store = decode_shared_output or (
+            native_prefill and out.is_contiguous()
+        )
+        return quad_query_scores_out(
+            *tensors,
             qk_scale=qk_scale,
             init_blocks=init_blocks,
             local_blocks=local_blocks,
             blocks_per_program=8,
             num_warps=4,
             query_tile=8,
-            query_group=4,
-            single_owner_fast_path=True,
+            query_group=query_group,
+            single_owner_fast_path=not native_prefill or complete_store,
             native_nvfp4=True,
+            complete_shared_store=complete_store,
         )
-    if decode_shared_output:
-        raise ValueError("shared Decode score requires the SM103 native W5 kernel")
     if queries and block_table.shape[1]:
         blocks_per_program = 16
-        block_programs = min(
-            triton.cdiv(block_table.shape[1], blocks_per_program), 128
-        )
+        block_programs = min(triton.cdiv(block_table.shape[1], blocks_per_program), 128)
         out.fill_(-float("inf"))
         _block_score_kernel[(queries, block_programs)](
             q_payload,
@@ -875,7 +892,9 @@ def index_score_topk_shared(
     )
     use_w4_shared = False
     if not use_native_prefill and _w4_score_policy_shared():
-        use_w4_shared = w4_native_gate(q_payload.shape[0], block_table, q_payload.device)
+        use_w4_shared = w4_native_gate(
+            q_payload.shape[0], block_table, q_payload.device
+        )
     use_shared_decode = (
         is_decode
         and not native_prefill
@@ -910,9 +929,7 @@ def index_score_topk_shared(
         decode_shared_output=use_shared_decode,
     )
     scores = (
-        score_buffer
-        if shared_scores
-        else reduce_centroid_block_scores(score_buffer)
+        score_buffer if shared_scores else reduce_centroid_block_scores(score_buffer)
     )
     selected = min(topk, scores.shape[-1])
     # D1a #3: the native fused Top-128 operator replaces the torch.topk
@@ -936,13 +953,21 @@ def index_score_topk_shared(
                 <= scores.shape[1]
                 <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH
             )
-            and query_batch_ids.dtype == query_positions.dtype == sequence_lengths.dtype == torch.int32
+            and query_batch_ids.dtype
+            == query_positions.dtype
+            == sequence_lengths.dtype
+            == torch.int32
             and hasattr(_rtp_llm_ops, "topk_v3_k128_small_decode")
             and torch.cuda.get_device_capability(scores.device) == (10, 3)
         )
         if use_small_decode_topk:
             _rtp_llm_ops.topk_v3_k128_small_decode(
-                scores, query_batch_ids, query_positions, sequence_lengths, indices, values,
+                scores,
+                query_batch_ids,
+                query_positions,
+                sequence_lengths,
+                indices,
+                values,
             )
         else:
             _rtp_llm_ops.topk_v3_k128(
@@ -1042,9 +1067,7 @@ def index_score_topk_shared_out(
     if indices_out.dtype == torch.int32:
         if topk != TOPK_BLOCKS or not native_topk128_available():
             raise ValueError("INT32 TopK output requires the native Top128 operator")
-        _rtp_llm_ops.topk_v3_k128(
-            scores_out, indices_out, values_out, score_capacity
-        )
+        _rtp_llm_ops.topk_v3_k128(scores_out, indices_out, values_out, score_capacity)
     else:
         torch.topk(
             scores_out,
@@ -1054,7 +1077,5 @@ def index_score_topk_shared_out(
             out=(values_out, indices_out),
         )
     if indices_out.dtype != torch.int32 and values_out.numel():
-        _sanitize_topk_kernel[(queries,)](
-            values_out, indices_out, queries, topk=topk
-        )
+        _sanitize_topk_kernel[(queries,)](values_out, indices_out, queries, topk=topk)
     return indices_out, values_out
