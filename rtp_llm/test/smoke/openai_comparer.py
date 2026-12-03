@@ -605,7 +605,7 @@ class OpenaiComparer(BaseComparer):
                 "role_addrs.grpc_port",
             ]
         )
-        # Goldens recorded before the speculative counters existed have no such
+        # Goldens recorded before these counters existed have no such
         # keys in their raw JSON; only compare once a golden records the field.
         raw_result = self.qr_info.get("result")
         raw_aux = raw_result.get("aux_info") if isinstance(raw_result, dict) else None
@@ -613,6 +613,7 @@ class OpenaiComparer(BaseComparer):
             "speculative_draft_rounds",
             "speculative_accepted_tokens_per_pos",
             "speculative_verified_draft_tokens",
+            "prefill_batch_context_tokens",
         ):
             if not isinstance(raw_aux, dict) or spec_field not in raw_aux:
                 ignore_fields.add(spec_field)
