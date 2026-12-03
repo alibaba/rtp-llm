@@ -359,6 +359,7 @@ cc_test_wrapper(
         "//rtp_llm/cpp/cache/block_tree_cache/test:bounded_thread_test_utils",
         "//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:submission_boundary_test_source",
         "//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:sdk_buffer_safety",
+        "//rtp_llm/cpp/config:static_config",
     ],
     tags = ["L20_CU13", "exclusive-if-local"],
 )

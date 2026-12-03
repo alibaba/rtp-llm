@@ -54,6 +54,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/model_rpc/BroadcastManager.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
+#include "rtp_llm/cpp/config/StaticConfig.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/RemoteCacheConfig.h"
@@ -969,6 +970,56 @@ TEST_F(KVCMSubmissionBoundaryTest, CompletedDecodePayloadCannotAbortAnUnacknowle
         ASSERT_NO_FATAL_FAILURE(s.expectSettled(true, false));
         EXPECT_EQ(s.saves.load(), 2);
         EXPECT_EQ(finishes.load(), 1); // No retry/abort even though all payload is safe.
+        EXPECT_EQ(s.closes.load(), 0);
+    });
+}
+
+namespace {
+struct ScopedCoreDumpOnException {
+    bool previous = StaticConfig::user_ft_core_dump_on_exception;
+    explicit ScopedCoreDumpOnException(bool value) { StaticConfig::user_ft_core_dump_on_exception = value; }
+    ~ScopedCoreDumpOnException() { StaticConfig::user_ft_core_dump_on_exception = previous; }
+};
+}  // namespace
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeStartWriteFailureIsBufferSafeWithoutAssertAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        Fixture s(true);
+        EXPECT_CALL(*s.client, getWriteLocation(_, _, _, _, _, 300, _))
+            .WillOnce(Invoke([&](const auto&, const auto&, const auto&, const auto&, const auto&, auto, auto) {
+                ++s.starts;
+                return std::make_pair(false, kv_cache_manager::WriteLocation{});
+            }));
+        ASSERT_TRUE(s.submit(s.request(true)));
+        ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/true, /*source_unknown=*/false));
+        EXPECT_EQ(s.starts.load(), 1);
+        EXPECT_EQ(s.saves.load(), 0);
+        EXPECT_EQ(s.closes.load(), 0);
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeFinishWriteFailureIsBufferSafeWithoutAssertAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        std::atomic<int> finishes{0};
+        Fixture s(true);
+        s.client->finish_write_result = [&](const auto& mask, const auto& locations) {
+            ++finishes;
+            const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+            EXPECT_NE(offset, nullptr);
+            if (offset) {
+                EXPECT_EQ(*offset, 1u);
+            }
+            EXPECT_TRUE(locations.empty());
+            return kvcm::ClientWrapper::FinishWriteResult::UNKNOWN;
+        };
+        ASSERT_TRUE(s.submit(s.request(true)));
+        ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/true, /*source_unknown=*/false));
+        EXPECT_EQ(s.saves.load(), 2);
+        EXPECT_EQ(finishes.load(), 1);
         EXPECT_EQ(s.closes.load(), 0);
     });
 }

@@ -1116,7 +1116,12 @@ public:
                                                      /*write_timeout_seconds=*/300,
                                                      kv_cache_config_.kvcm_min_replica_count);
         }();
-        RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
+        if (!success) {
+            if (decode_publication_enabled_ && request.decode_completion) {
+                throw StorageOperationBufferSafeFailure("KVCM StartWrite failed");
+            }
+            RTP_LLM_CHECK_WITH_INFO(false, "KVCM StartWrite failed");
+        }
         publication.start_acknowledged = true;
         auto& write_location = publication.location;
         write_location = std::move(allocation);
@@ -1329,9 +1334,14 @@ public:
             const auto                             stage_start = Clock::now();
             block_tree_cache_detail::ScopeRollback timer(
                 [&] { collector.remote_finish_write_time_us += elapsedTimeUs(stage_start); });
-            RTP_LLM_CHECK_WITH_INFO(
-                finishSession(request, write, write_location.locations.size(), actual_locations, false),
-                "KVCM FinishWrite failed");
+            const bool finished =
+                finishSession(request, write, write_location.locations.size(), actual_locations, false);
+            if (!finished) {
+                if (decode_publication_enabled_ && request.decode_completion) {
+                    throw StorageOperationBufferSafeFailure("KVCM FinishWrite failed");
+                }
+                RTP_LLM_CHECK_WITH_INFO(false, "KVCM FinishWrite failed");
+            }
         }
         collector.remote_write_cache_block_num = static_cast<int64_t>(write_location.locations.size());
         collector.remote_write_fail_qps        = false;
