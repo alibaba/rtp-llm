@@ -37,3 +37,9 @@
 - 查询使用每个面板真实 aggregateMethod、aggregateNumber 和 getLinesLimit，不能统一硬编码 top:2000。活跃主机表可使用自己的 2,000 条上限。
 - 隔离查询应复制数据源和 templateSrv 模型，初始化完整变量，再使用空 scopedVars 走正常格式化。自定义 All 只在变量处于 All 状态时跳过 regex 转义，不能把 scopedVars.value 人工设成 .* 代替 All。查询完成后不得改变用户当前页面选择。
 - 大盘链接使用 Grafana 正式 queryparam 格式。实测 All 输出 var-host=All，多选输出重复的 var-host 参数。旧链接中的 var-host=* 表示字面星号，须删除参数或改为 All，不能把内部正则值手工写进 URL。
+
+## 客户端 RPC 无回复原因
+
+`navi_sched.cache.call_failure_qps` 使用原有 App、客户端 Deployment、容器角色和唯一 Host 变量；不引入第二套变量。按 PUT、元数据查询、GET、Key 回收、RESERVE、容量查询分别展示，固定 status=100，failure_reason/navi_ec 都保留分组及图例，单位 ops。6/7 目录查询/文件删除按 SDK 规则归入 operation1/3。已有 operation_qps 不增加这两个标签。
+
+计数是无回复 RPC 槽位，不是最终读写失败：一个操作可能在重试或另一副本上成功。deadline、stream_closed、unknown 是客户端结束观察，navi_ec 是受控原生错误码，不能当网络根因；没有事件时不填零。新诊断面板发布前必须用实际新 SDK 指标验证 App/Host/Deployment 和 reason/ec 标签，不能以旧 status100 推断新 reason，也不能把没有自然失败当作汇报功能已经通过。

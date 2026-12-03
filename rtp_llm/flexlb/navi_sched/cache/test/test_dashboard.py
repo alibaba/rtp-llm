@@ -257,6 +257,42 @@ class DashboardTest(unittest.TestCase):
             self.assertTrue(all(t['aggregator'] == 'global_avg' for t in means))
         self.assertEqual(result, module.configure_cache_filters(result))
 
+    def test_call_failure_diagnostics_keep_host_scope_and_distinguishable_reason_ec(self):
+        result = module.extend_dashboard(dashboard())
+        client = next(row for row in result['panels'] if row['title'] == '缓存客户端')
+        diagnostics = [panel for panel in client['panels']
+                       if panel['targets'][0]['metric'] == 'navi_sched.cache.call_failure_qps']
+        self.assertEqual(6, len(diagnostics))
+        self.assertEqual(set('012345'), {panel['targets'][0]['tags']['operation'] for panel in diagnostics})
+        for panel in diagnostics:
+            target = panel['targets'][0]
+            self.assertEqual('ops', panel['yaxes'][0]['format'])
+            self.assertEqual('sum', target['aggregator'])
+            self.assertEqual('100', target['tags']['status'])
+            self.assertEqual('cache_client', target['tags']['role'])
+            self.assertEqual('[[app]]', target['tags']['hippo_app'])
+            self.assertEqual('[[client_deployment]]', target['tags']['deployment_name'])
+            filters = {entry['tagk']: entry for entry in target['filters']}
+            for tag in ('host_ip', 'container_ip'):
+                self.assertEqual('regexp', filters[tag]['type'])
+                self.assertEqual('^${host:regex}$', filters[tag]['filter'])
+            for tag in ('failure_reason', 'navi_ec'):
+                self.assertTrue(filters[tag]['groupBy'])
+                self.assertEqual('*', filters[tag]['filter'])
+                self.assertEqual(1, target['alias'].count('$tag_' + tag))
+            self.assertEqual(1, target['alias'].count('$tag_host_ip'))
+            self.assertNotIn('$tag_container_ip', target['alias'])
+            self.assertIn('不是最终业务失败', panel['description'])
+        # The reason/ec cardinality is exclusive to the new metric, not the old
+        # physical operation counters or final API-success/failure counters.
+        for row in result['panels'][1:]:
+            for panel in row['panels']:
+                for target in panel['targets']:
+                    if target['metric'].endswith('operation_qps'):
+                        self.assertNotIn('failure_reason', target['tags'])
+                        self.assertNotIn('navi_ec', target['tags'])
+        self.assertEqual(result, module.configure_cache_filters(result))
+
     def test_same_metric_statistics_are_not_mapped_to_the_first_query(self):
         original = dashboard()
         original['panels'][0]['panels'] = [{

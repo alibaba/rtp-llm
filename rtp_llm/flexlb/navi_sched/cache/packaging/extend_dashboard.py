@@ -109,7 +109,15 @@ def configure_cache_observability(original):
             ("Chunk 写入 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
             ("Chunk 读取 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
             ("回收 Key 请求 QPS", "client_operation_qps", "ops", "sum", {"operation": "3"}),
-            ("回收 Key 端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "3"})]}
+            ("回收 Key 端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "3"})]
+            + [(title, "call_failure_qps", "ops", "sum",
+                {"operation": operation, "status": "100", "failure_reason": "*", "navi_ec": "*"})
+               for title, operation in [("Chunk 写入无回复原因 QPS", "0"),
+                                        ("元数据查询无回复原因 QPS", "1"),
+                                        ("Chunk 读取无回复原因 QPS", "2"),
+                                        ("Key 回收无回复原因 QPS", "3"),
+                                        ("Quota 申请无回复原因 QPS", "4"),
+                                        ("容量查询无回复原因 QPS", "5")]]}
     y = None
     for row in dashboard["panels"]:
         if row.get("description") != "navi_sched_cache":
@@ -135,6 +143,13 @@ def configure_cache_observability(original):
             target["cache_fixed_tags"] = tags
             panel["targets"] = [target]
             panel["description"] = "navi_sched_cache_operation_detail"
+            if metric == "call_failure_qps":
+                panel["description"] += (
+                    "\n客户端单 RPC 槽位无回复次数，按 failure_reason 和 Navi ec 分组；不是最终业务失败。"
+                    "deadline 表示本地截止时间前未收到 dispatch；stream_closed 表示会话完成的空回调；"
+                    "unknown 表示未分类。navi_ec=0 也可能是正常 EOF，不能仅凭此认定网络或远端故障。"
+                    "包含内部元数据查询、重试及副本切换；目录查询归入元数据查询，文件删除归入 Key 回收。"
+                    "只产生失败事件，没有事件时允许无数据，不填零。")
             if existing:
                 panels[panels.index(existing)] = panel
             else:
