@@ -63,6 +63,8 @@ public:
 
     grpc::Status SetPause(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
+    grpc::Status RlControl(grpc::ServerContext* context, const RlControlRequestPB* request, RlControlResponsePB* response);
+
     grpc::Status SetRestart(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
     grpc::Status SetLogLevel(grpc::ServerContext* context, const SetLogLevelRequestPB* request, EmptyPB* response);
@@ -180,6 +182,39 @@ protected:
     std::chrono::steady_clock::time_point torch_allocator_dump_last_completed_at_;
     std::unordered_set<std::string>       torch_allocator_dump_ids_;
     std::deque<std::string>               torch_allocator_dump_id_order_;
+
+    enum class RlControlPhase {
+        Running,
+        Paused,
+        Updating,
+        Failed,
+    };
+
+    struct RlControlState {
+        std::mutex     mutex;
+        RlControlPhase phase               = RlControlPhase::Running;
+        std::string    update_id;
+        uint64_t       version_sequence    = 0;
+        int64_t        global_step         = 0;
+        int64_t        pending_global_step = 0;
+        uint64_t       received_weights    = 0;
+        uint64_t       applied_weights     = 0;
+
+        const char* phaseName() const {
+            switch (phase) {
+                case RlControlPhase::Running:
+                    return "running";
+                case RlControlPhase::Paused:
+                    return "paused";
+                case RlControlPhase::Updating:
+                    return "updating";
+                case RlControlPhase::Failed:
+                    return "failed";
+            }
+            return "failed";
+        }
+    };
+    RlControlState rl_control_;
 };
 
 }  // namespace rtp_llm

@@ -149,8 +149,105 @@ def _get_validated_world_ep_group(cfg, dist):
     return group
 
 
+def transform_mxfp4_routed_experts(
+    w13: torch.Tensor,
+    s13_raw: torch.Tensor,
+    w2: torch.Tensor,
+    s2_raw: torch.Tensor,
+    *,
+    source_inter: int,
+    inter: int,
+    moe_w1_layout: str,
+    deep_gemm=None,
+):
+    """Production transform of checkpoint MXFP4 experts into the MegaMoE layout.
+
+    Inputs are one rank's stacked experts as loaded: ``w13 [E, 2*I, D//2]``
+    int8 and ``s13 [E, 2*I, D//32]`` UE8M0, ``w2 [E, D, I//2]`` int8 and
+    ``s2 [E, D, I//32]`` UE8M0. Returns ``(l1_w, l1_sf, l2_w, l2_sf)``:
+
+      L1 w [E, 2*inter, D//2] int8, gate/up interleaved with granularity 8 along N
+      L1 sf int32 (``transform_sf_into_required_layout`` + UTCCP transpose)
+      L2 w [E, D, inter//2] int8
+      L2 sf int32
+
+    When ``inter`` is padded above ``source_inter``, the tail of L1 and L2 is
+    zero-filled with neutral UE8M0 scales, so the extra columns contribute
+    exactly zero to the fused SwiGLU. L1 and L2 are transformed one after the
+    other with the inputs released in between, keeping at most one input stack
+    alive. The caller must not hold other references to the inputs.
+    """
+    if deep_gemm is None:
+        import deep_gemm
+    E = w13.shape[0]
+    D = w2.shape[1]
+
+    w13, s13_raw = normalize_moe_w13_gate_up(
+        w13,
+        s13_raw,
+        source_inter,
+        moe_w1_layout,
+    )
+    device = w13.device
+    if inter != source_inter:
+        padded_w13 = torch.zeros((E, 2 * inter, D // 2), dtype=torch.int8, device=device)
+        padded_s13 = torch.empty(
+            (E, 2 * inter, D // FP4_BLOCK),
+            dtype=torch.float8_e8m0fnu,
+            device=device,
+        )
+        padded_s13.view(torch.uint8).fill_(127)
+        padded_w13[:, :source_inter].copy_(w13[:, :source_inter])
+        padded_s13[:, :source_inter].copy_(s13_raw[:, :source_inter])
+        padded_w13[:, inter : inter + source_inter].copy_(w13[:, source_inter:])
+        padded_s13[:, inter : inter + source_inter].copy_(s13_raw[:, source_inter:])
+        del w13, s13_raw
+        w13, s13_raw = padded_w13, padded_s13
+    s13_int = prepare_fp4_weight_scale_for_deepgemm(s13_raw, 2 * inter, D, E)
+    del s13_raw
+    torch.cuda.empty_cache()
+
+    if inter != source_inter:
+        padded_w2 = torch.zeros((E, D, inter // 2), dtype=torch.int8, device=device)
+        padded_s2 = torch.empty(
+            (E, D, inter // FP4_BLOCK),
+            dtype=torch.float8_e8m0fnu,
+            device=device,
+        )
+        padded_s2.view(torch.uint8).fill_(127)
+        padded_w2[:, :, : source_inter // 2].copy_(w2)
+        padded_s2[:, :, : source_inter // FP4_BLOCK].copy_(s2_raw)
+        del w2, s2_raw
+        w2, s2_raw = padded_w2, padded_s2
+    s2_int = prepare_fp4_weight_scale_for_deepgemm(s2_raw, D, inter, E)
+    del s2_raw
+    torch.cuda.empty_cache()
+
+    # Mega MoE transform: L1 gate/up interleave (gran=8 along N) +
+    # both SFs UTCCP-transposed. Drop inputs immediately after.
+    (l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe(
+        (w13, s13_int),
+        (w2, s2_int),
+    )
+    del w13, s13_int, w2, s2_int
+    torch.cuda.empty_cache()
+    return l1_w, l1_sf, l2_w, l2_sf
+
+
 class MegaMoeExecutor(Fp8Fp4ExecutorBase):
     execute_empty_inputs = True
+    # The activation dispatch this executor's kernel consumes. The BF16
+    # variant overrides both, so everything shared below -- buffer sizing, JIT
+    # warmup bucket selection, capacity checks -- reads them from the class.
+    mma_type = _MMA_TYPE
+    use_fp8_dispatch = True
+
+    @staticmethod
+    def _intermediate_size(cfg) -> int:
+        return _mega_intermediate_size(cfg)
+
+    def _make_input_packer(self):
+        return get_mega_moe_input_packer()
 
     @property
     def supports_gate_pack(self) -> bool:
@@ -174,7 +271,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
         cfg = self.cfg
         D = cfg.dim
-        inter = _mega_intermediate_size(cfg)
+        inter = self._intermediate_size(cfg)
         device = self._transform_routed_weights(layer_weights, deep_gemm, inter)
 
         # (4) Allocate the symmetric-memory buffer.  Uses
@@ -195,8 +292,9 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             num_topk=cfg.n_activated_experts,
             hidden=D,
             intermediate_hidden=inter,
-            use_fp8_dispatch=True,
+            use_fp8_dispatch=self.use_fp8_dispatch,
             activation="swiglu",
+            mma_type=self.mma_type,
         )
         # Single-layer staging output. All MoE layers execute sequentially, so one
         # process-local buffer is enough and avoids O(layers) persistent memory.
@@ -206,105 +304,36 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             torch.bfloat16,
             device,
         )
-        self._input_packer = get_mega_moe_input_packer()
+        self._input_packer = self._make_input_packer()
         self._maybe_warmup_jit_once()
 
     def _transform_routed_weights(
         self, layer_weights: Dict, deep_gemm, inter: int
     ) -> torch.device:
-        """Stack EP-local routed-expert SFs into the int32 UTCCP-transposed
-        layout ``fp8_fp4_mega_moe`` expects.
+        """Move this layer's EP-local MXFP4 experts into the MegaMoE layout.
 
         Routed weights arrive as already-EP-sliced stacks (the loader handles
-        rank slicing), each shaped ``[E_local, ...]``. We pop them so the only references
-        kept alive are the kernel-consumable l1/l2 buffers below.
-
-        Mega MoE expects, per expert:
-          L1 w [2*inter, dim//2] int8 (gate | up rows concatenated)
-          L1 sf [2*inter, ...] int32  (post-``transform_sf_into_required_layout``
-            + ``transform_weights_for_mega_moe``: gate/up interleaved gran=8
-            along N, SF UTCCP-transposed)
-          L2 w [dim, inter//2] int8
-          L2 sf [dim, ...] int32
-
-        When ``inter`` is padded above the checkpoint width, the tail of L1 and
-        L2 is zero-filled with neutral UE8M0 scales, so the extra columns
-        contribute exactly zero to the fused SwiGLU.
-
-        Memory: serialise L1 → L2 with ``del`` + ``empty_cache()`` between
-        stages. Pre-allocating both fp32 SF stacks at once also keeps the
-        transform's temporary allocations alive. Splitting keeps the live set
-        to at most one input stack.
+        rank slicing). They are popped so the only references kept alive are
+        the kernel-consumable l1/l2 buffers.
         """
         cfg = self.cfg
-        E = cfg.n_local_experts
-        D = cfg.dim
-        source_inter = cfg.moe_inter_dim
-
-        w13 = layer_weights.pop(W.moe_w1)
-        s13_raw = layer_weights.pop(W.moe_s1)
-        w13, s13_raw = normalize_moe_w13_gate_up(
-            w13,
-            s13_raw,
-            source_inter,
-            cfg.moe_w1_layout,
+        l1_w, l1_sf, l2_w, l2_sf = transform_mxfp4_routed_experts(
+            layer_weights.pop(W.moe_w1),
+            layer_weights.pop(W.moe_s1),
+            layer_weights.pop(W.moe_w2),
+            layer_weights.pop(W.moe_s2),
+            source_inter=cfg.moe_inter_dim,
+            inter=inter,
+            moe_w1_layout=cfg.moe_w1_layout,
+            deep_gemm=deep_gemm,
         )
-        device = w13.device
-        if inter != source_inter:
-            padded_w13 = torch.zeros(
-                (E, 2 * inter, D // 2), dtype=torch.int8, device=device
-            )
-            padded_s13 = torch.empty(
-                (E, 2 * inter, D // FP4_BLOCK),
-                dtype=torch.float8_e8m0fnu,
-                device=device,
-            )
-            padded_s13.view(torch.uint8).fill_(127)
-            padded_w13[:, :source_inter].copy_(w13[:, :source_inter])
-            padded_s13[:, :source_inter].copy_(s13_raw[:, :source_inter])
-            padded_w13[:, inter : inter + source_inter].copy_(w13[:, source_inter:])
-            padded_s13[:, inter : inter + source_inter].copy_(s13_raw[:, source_inter:])
-            del w13, s13_raw
-            w13, s13_raw = padded_w13, padded_s13
-        s13_int = prepare_fp4_weight_scale_for_deepgemm(s13_raw, 2 * inter, D, E)
-        del s13_raw
-        torch.cuda.empty_cache()
-
-        w2 = layer_weights.pop(W.moe_w2)
-        s2_raw = layer_weights.pop(W.moe_s2)
-        if inter != source_inter:
-            padded_w2 = torch.zeros((E, D, inter // 2), dtype=torch.int8, device=device)
-            padded_s2 = torch.empty(
-                (E, D, inter // FP4_BLOCK),
-                dtype=torch.float8_e8m0fnu,
-                device=device,
-            )
-            padded_s2.view(torch.uint8).fill_(127)
-            padded_w2[:, :, : source_inter // 2].copy_(w2)
-            padded_s2[:, :, : source_inter // FP4_BLOCK].copy_(s2_raw)
-            del w2, s2_raw
-            w2, s2_raw = padded_w2, padded_s2
-        s2_int = prepare_fp4_weight_scale_for_deepgemm(s2_raw, D, inter, E)
-        del s2_raw
-        torch.cuda.empty_cache()
-
-        # Mega MoE transform: L1 gate/up interleave (gran=8 along N) +
-        # both SFs UTCCP-transposed. Drop inputs immediately after.
-        (l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe(
-            (w13, s13_int),
-            (w2, s2_int),
-        )
-        del w13, s13_int, w2, s2_int
-        torch.cuda.empty_cache()
-
         # Stash as plain attributes (not Parameters — the kernel reads
-        # raw int8/int32 buffers with no autograd).  Original stacked
-        # fp32 SFs are dropped now that the int layout has been derived.
+        # raw int8/int32 buffers with no autograd).
         self._mega_l1_w = l1_w
         self._mega_l1_sf = l1_sf
         self._mega_l2_w = l2_w
         self._mega_l2_sf = l2_sf
-        return device
+        return l1_w.device
 
     def _resolve_jit_warmup_token_counts(
         self, num_sms: int, deep_gemm=None
@@ -327,14 +356,14 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 max_tokens_per_rank,
                 tokens,
                 cfg.n_activated_experts,
-                _MMA_TYPE,
+                self.mma_type,
             )
         return generate_mega_moe_jit_token_counts(
             num_ranks=cfg.ep_size,
             num_experts=cfg.n_routed_experts,
             num_experts_per_rank=cfg.n_local_experts,
             num_topk=cfg.n_activated_experts,
-            intermediate_hidden=_mega_intermediate_size(cfg),
+            intermediate_hidden=self._intermediate_size(cfg),
             num_sms=num_sms,
             max_tokens_per_rank=max_tokens_per_rank,
             include_cap=cfg.warmup_include_capacity,

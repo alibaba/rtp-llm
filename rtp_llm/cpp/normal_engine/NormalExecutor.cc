@@ -118,7 +118,9 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     parallelism_config_        = params.parallelism_config;
     role_type_                 = params.pd_sep_config.role_type;
     record_aligned_dp_forwards_ =
-        !warm_up_ && !is_propose_ && params.moe_config.moe_strategy == "mega_moe" && parallelism_config_.tp_size == 1
+        !warm_up_ && !is_propose_
+        && (params.moe_config.moe_strategy == "mega_moe" || params.moe_config.moe_strategy == "bf16_mega_moe")
+        && parallelism_config_.tp_size == 1
         && parallelism_config_.pp_size == 1 && parallelism_config_.dp_size > 1
         && parallelism_config_.dp_size == parallelism_config_.ep_size
         && parallelism_config_.world_size == parallelism_config_.local_world_size;
@@ -275,7 +277,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                                  params.profiling_debug_logging_config,
                                                                  cache_config,
                                                                  warm_up_,
-                                                                 async_worker_count));
+                                                                 async_worker_count,
+                                                                 params.hw_kernel_config.batch_invariant));
     LogitsProcessorFactory::init(params.model_config_,
                                  params.grammar_config,
                                  params.sp_config.tree_decode_config,
@@ -484,6 +487,16 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         return absl::OkStatus();
     }
 
+    if (model_output.routed_experts.defined()) {
+        const auto& device_rows = model_output.routed_experts;
+        RTP_LLM_CHECK_WITH_INFO(device_rows.dim() == 3 && device_rows.size(0) == static_cast<int64_t>(stream_groups.modelExecuteTokenSize()),
+                                "router must provide one row per executed input token");
+        auto cpu_rows = torch::empty(device_rows.sizes(), torch::TensorOptions().dtype(torch::kInt16).pinned_memory(true));
+        // Enqueue before the sampler event, on the producer stream. An overlapping dispatch
+        // reads this batch's pinned storage, never the workspace reused by the next graph.
+        cpu_rows.copy_(device_rows, /*non_blocking=*/true);
+        model_output.routed_experts = std::move(cpu_rows);
+    }
     // Gather selects the execution mode from non-errored streams in model order.
     // Use that same decision: streams.front() may already have failed or be reordered.
     const bool zero_token_batch = model_input.skip_lm_head;
@@ -568,7 +581,8 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         if (zero_token_batch) {
             cudaSyncAndCheck();
             result = batch_stream_processor_->dispatchPrefillOnly(stream_groups,
-                                                                  model_output.generation_prefill_cuda_graph_status);
+                                                                  model_output.generation_prefill_cuda_graph_status,
+                                                                  model_output.routed_experts);
         } else {
             MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), std::move(recorded_batch)};
             if (useDeviceInput()) {
@@ -992,6 +1006,19 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&            
         profile_step_finish();
     }
 
+    return absl::OkStatus();
+}
+
+absl::Status NormalExecutor::quiesce() {
+    dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+    cuda_graph::graphDeviceSynchronize();
+    // Drop staging references after the last asynchronous dispatcher has joined.
+    buffer_holder_.release();
+    buffer_holder_.release();
+    if (model_) {
+        model_->releaseBuffers();
+        model_->releaseBuffers();
+    }
     return absl::OkStatus();
 }
 

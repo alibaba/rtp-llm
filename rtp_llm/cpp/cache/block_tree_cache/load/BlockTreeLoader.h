@@ -25,6 +25,7 @@ struct BlockTreeMatchResult {
     std::vector<MultiNodeResource>                      matched_device_resources;
     std::shared_ptr<LoadAsyncContext>                   async_context;
     std::vector<BlockTreeCacheReuseTimeMetricsSnapshot> reuse_time_metrics_snapshots;
+    RoutedExpertPages                                   matched_route_pages;
 };
 
 // Owns matching and the complete lower-tier-to-device load workflow.
@@ -44,7 +45,8 @@ public:
                     int                             host_timeout_ms,
                     bool                            enable_device_cache,
                     std::shared_ptr<StorageBackend> storage_backend,
-                    SettledFn                       settled);
+                    SettledFn                       settled,
+                    bool                            require_routed_experts = false);
 
     // The caller must hold the shared BlockTreeCache mutex.
     BlockTreeMatchResult matchLocked(const CacheKeysType&               cache_keys,
@@ -52,6 +54,8 @@ public:
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
+    void                 suspendAndDrain();
+    void                 resumeAdmission();
     void                 shutdown();
 
 private:
@@ -93,6 +97,7 @@ private:
     BlockTreeCacheMetricsReporter&          metrics_reporter_;
     std::mutex&                             mutex_;
     bool                                    enable_device_cache_{true};
+    bool                                    require_routed_experts_{false};
     std::shared_ptr<StorageBackend>         storage_backend_;
     SettledFn                               settled_;
     LoadTaskRunner                          load_task_runner_;

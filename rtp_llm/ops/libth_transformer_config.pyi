@@ -691,6 +691,7 @@ class HybridAttentionType:
         ...
 class KVCacheConfig:
     enable_crc: bool
+    enable_rl_vmm_sleep: bool
     enable_device_cache: bool
     enable_memory_cache: bool
     enable_disk_cache: bool
@@ -713,6 +714,8 @@ class KVCacheConfig:
     block_tree_disk_evict_high_watermark_ratio: float
     fp8_kv_cache: int
     kv_cache_mem_mb: int
+    target_initialize_gpu_growth_bytes: int
+    draft_initialize_gpu_growth_bytes: int
     reuse_cache_tail_blocks: int
     linear_pool_blocks: int
     swa_pool_blocks: int
@@ -1130,6 +1133,7 @@ class MoeConfig:
     hack_moe_expert: bool
     ll_num_max_token: int
     masked_max_token_num: int
+    enable_return_routed_experts: bool
     moe_strategy: str
     use_all_gather: bool
     use_deepep_internode: bool
@@ -1583,6 +1587,9 @@ class RuntimeConfig:
     model_name: str
     reserve_runtime_mem_mb: int
     specify_gpu_arch: str
+    rl_mode: bool
+    rl_run_id: str
+    rl_manifest_dir: str
     use_batch_decode_scheduler: bool
     warm_up: bool
     warm_up_with_loss: bool

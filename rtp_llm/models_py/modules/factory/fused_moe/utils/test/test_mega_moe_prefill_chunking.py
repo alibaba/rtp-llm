@@ -75,6 +75,93 @@ class MegaMoePrefillChunkingTest(unittest.TestCase):
             with self.subTest(fused=use_fused_pack, shared=use_shared_gates):
                 self._check_qwen4_routing(use_fused_pack, use_shared_gates)
 
+    def test_route_capture_records_whole_batch_once_across_chunks(self):
+        from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
+        from rtp_llm.models_py.model_desc.qwen4_exp import (
+            _RouteRecordingTopk,
+            _RoutedExpertsBatch,
+        )
+
+        layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
+        torch.nn.Module.__init__(layer)
+        group = Mock(spec=dist.ProcessGroup)
+        group.size.return_value = 72
+        layer.prefill_chunker = MegaMoePrefillChunker(4, group)
+        layer._uses_shared_expert_gates = False
+        layer.batch_invariant = False
+        layer.top_k = 2
+        layer.config = SimpleNamespace(
+            scoring_func=0, has_moe_norm=True, routed_scaling_factor=1.0
+        )
+        layer.correction_bias = None
+        layer.fake_balance_expert = None
+        # The executor could pack gates itself; capture must still route explicitly.
+        layer.fused_moe = SimpleNamespace(
+            supports_gate_pack=True,
+            includes_shared_expert=False,
+            topk_ids_dtype=torch.int32,
+        )
+        layer.shared_expert = None
+        layer.shared_expert_gate = None
+        layer.gate = lambda x: x.float().repeat(1, 3)
+        topk_calls = []
+
+        def select_topk(logits, ids, weights):
+            topk_calls.append(logits.size(0))
+            rows = torch.arange(logits.size(0), dtype=ids.dtype).unsqueeze(1)
+            ids.copy_(torch.cat([rows, rows + 100], dim=1))
+            weights.fill_(0.5)
+
+        workspace = torch.full((8, 3, 2), -1, dtype=torch.int16)
+        capture = _RoutedExpertsBatch(workspace)
+        layer.select_topk = _RouteRecordingTopk(select_topk, capture, 1)
+        layer.route_capture = True
+        layer._forward_gate_pack = Mock(side_effect=AssertionError("gate pack bypasses R3"))
+        chunks = []
+
+        def routed(x, weights, ids, extra):
+            chunks.append(ids.clone())
+            return x * 2
+
+        layer._forward_with_routing = routed
+        layer._finish_forward = lambda hidden, experts, gate=None: experts
+        inputs = torch.arange(5, dtype=torch.bfloat16).view(-1, 1)
+
+        def exchange(count, *, op, group):
+            count.fill_(5)
+
+        capture.begin(inputs.size(0))
+        with patch.object(dist, "all_reduce", side_effect=exchange):
+            with layer.prefill_chunker.plan(inputs.size(0), inputs.device):
+                actual = layer(inputs)
+        torch.testing.assert_close(actual, inputs * 2)
+        self.assertEqual(topk_calls, [5])
+        expected = torch.tensor([[r, r + 100] for r in range(5)], dtype=torch.int16)
+        torch.testing.assert_close(workspace[:5, 1], expected)
+        self.assertTrue(bool((workspace[5:] == -1).all()))
+        self.assertTrue(bool((workspace[:5, 0] == -1).all()))
+        torch.testing.assert_close(
+            torch.cat(chunks).to(torch.int16), expected
+        )
+        self.assertFalse(
+            GenericMoeLayer._uses_fused_gate_pack(layer, torch.zeros(1, 3, dtype=torch.bfloat16))
+        )
+
+    def test_route_capture_workspace_covers_single_max_seq_len_prompt(self):
+        from rtp_llm.models_py.model_desc.qwen4_exp import _route_capture_rows
+
+        config = SimpleNamespace(moe_prefill_max_tokens_per_rank=16384, max_seq_len=32768)
+        hw = SimpleNamespace(
+            decode_capture_batch_sizes=[1, 2, 4, 8, 16, 20],
+            generation_prefill_capture_token_buckets=[],
+        )
+        self.assertEqual(_route_capture_rows(config, 20, hw), 32768 + 20)
+        config.max_seq_len = 8192
+        self.assertEqual(_route_capture_rows(config, 20, hw), 16384 + 20)
+        config.moe_prefill_max_tokens_per_rank = 0
+        with self.assertRaisesRegex(ValueError, "batch-token budget"):
+            _route_capture_rows(config, 20, hw)
+
     def _check_qwen4_routing(self, use_fused_pack, use_shared_gates):
         layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
         torch.nn.Module.__init__(layer)

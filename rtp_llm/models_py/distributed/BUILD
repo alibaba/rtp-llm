@@ -1,7 +1,8 @@
-# Authoritative rank coordinate system: pure stdlib, zero deps.
+# Authoritative rank coordinate system: re-exported from pure-stdlib distribute/rank_layout.
 py_library(
     name = "rank_layout",
     srcs = ["rank_layout.py"],
+    deps = ["//rtp_llm/distribute:topology_primitives"],
     visibility = ["//visibility:public"],
 )
 

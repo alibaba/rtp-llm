@@ -45,6 +45,10 @@ class GenericMoeLayer(nn.Module):
     """Generic MoE layer supporting both Qwen3 and internal model."""
 
     _shared_mlp_cls = None
+    # Set when a model records the logical router's top-k (R3 route capture).
+    # The fused gate pack computes top-k inside the expert kernel and would
+    # bypass that record, so it is disabled for capturing layers.
+    route_capture = False
 
     def __init__(
         self,
@@ -206,7 +210,8 @@ class GenericMoeLayer(nn.Module):
 
     def _uses_fused_gate_pack(self, router_logits: torch.Tensor) -> bool:
         return (
-            self.fused_moe.supports_gate_pack is True
+            not self.route_capture
+            and self.fused_moe.supports_gate_pack is True
             and (
                 self._uses_shared_expert_gates
                 # Preserve the explicit batch-invariant router in routed-only MoE.

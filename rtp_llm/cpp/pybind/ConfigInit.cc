@@ -466,6 +466,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::init<>())
         .def_readwrite("reuse_cache", &KVCacheConfig::reuse_cache)
         .def_readwrite("enable_remote_cache", &KVCacheConfig::enable_remote_cache)
+        .def_readwrite("enable_rl_vmm_sleep", &KVCacheConfig::enable_rl_vmm_sleep)
         .def_readwrite("enable_device_cache", &KVCacheConfig::enable_device_cache)
         .def_readwrite("enable_crc", &KVCacheConfig::enable_crc)
         .def_readwrite("multi_task_prompt", &KVCacheConfig::multi_task_prompt)
@@ -502,6 +503,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("fp8_kv_cache", &KVCacheConfig::fp8_kv_cache)
         .def_readwrite("ssm_state_dtype", &KVCacheConfig::ssm_state_dtype)
         .def_readwrite("kv_cache_mem_mb", &KVCacheConfig::kv_cache_mem_mb)
+        .def_readwrite("target_initialize_gpu_growth_bytes", &KVCacheConfig::target_initialize_gpu_growth_bytes)
+        .def_readwrite("draft_initialize_gpu_growth_bytes", &KVCacheConfig::draft_initialize_gpu_growth_bytes)
         .def_readwrite("seq_size_per_block", &KVCacheConfig::seq_size_per_block)
         .def_readwrite("kernel_seq_size_per_block", &KVCacheConfig::kernel_seq_size_per_block)
         .def_readwrite("test_block_num", &KVCacheConfig::test_block_num)
@@ -566,7 +569,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      9,
+                                      10,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -636,9 +639,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.kv_cache_event_host_ip_port,
                                       self.enable_crc,
                                       self.linear_pool_blocks,
-                                      self.swa_pool_blocks);
+                                      self.swa_pool_blocks,
+                                      self.enable_rl_vmm_sleep);
             },
             [](py::tuple t) {
+                const bool has_vmm = t.size() == 73 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 10;
+                const bool vmm_enabled = has_vmm && t[72].cast<bool>();
+                if (has_vmm) {
+                    t = t[py::slice(0, 72, 1)].cast<py::tuple>();
+                    t[1] = py::int_(9);
+                }
                 const py::tuple tail_state = t;
                 const bool has_tail_fields = t.size() == 72 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 9;
                 if (has_tail_fields) {
@@ -683,6 +693,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 }
 
                 KVCacheConfig c;
+                c.enable_rl_vmm_sleep = vmm_enabled;
                 // Legacy indices include host pinning (removed in v4) and the absolute reserve (removed in v5).
                 const auto value = [&](size_t index) {
                     return t[index + 2 - (version >= 4 && index > 18 ? 1 : 0) - (version >= 5 && index > 49 ? 1 : 0)];
@@ -955,6 +966,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("ll_num_max_token", &MoeConfig::ll_num_max_token)
         .def_readwrite("moe_strategy", &MoeConfig::moe_strategy)
         .def_readwrite("fp4_moe_op", &MoeConfig::fp4_moe_op)
+        .def_readwrite("enable_return_routed_experts", &MoeConfig::enable_return_routed_experts)
         .def("to_string", &MoeConfig::to_string)
         .def(py::pickle(
             [](const MoeConfig& self) {
@@ -970,10 +982,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.use_all_gather,
                                       self.ll_num_max_token,
                                       self.moe_strategy,
-                                      self.fp4_moe_op);
+                                      self.fp4_moe_op,
+                                      self.enable_return_routed_experts);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13)
+                if (t.size() < 12 || t.size() > 14)
                     throw std::runtime_error("Invalid state!");
                 MoeConfig c;
                 try {
@@ -989,8 +1002,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.use_all_gather             = t[9].cast<bool>();
                     c.ll_num_max_token           = t[10].cast<int>();
                     c.moe_strategy               = t[11].cast<std::string>();
-                    if (t.size() == 13) {
+                    if (t.size() >= 13) {
                         c.fp4_moe_op = t[12].cast<std::string>();
+                    }
+                    if (t.size() >= 14) {
+                        c.enable_return_routed_experts = t[13].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MoeConfig unpickle error: ") + e.what());
@@ -1543,6 +1559,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("worker_grpc_addrs", &RuntimeConfig::worker_grpc_addrs)
         .def_readwrite("worker_addrs", &RuntimeConfig::worker_addrs)
         .def_readwrite("specify_gpu_arch", &RuntimeConfig::specify_gpu_arch)
+        .def_readwrite("rl_mode", &RuntimeConfig::rl_mode)
+        .def_readwrite("rl_run_id", &RuntimeConfig::rl_run_id)
+        .def_readwrite("rl_manifest_dir", &RuntimeConfig::rl_manifest_dir)
         // Add sub-configs as properties that return references
         .def_property_readonly(
             "batch_decode_scheduler_config",
@@ -1568,10 +1587,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.worker_addrs,
                                       self.specify_gpu_arch,
                                       self.model_warm_up,
-                                      self.output_dispatcher_worker_count);
+                                      self.output_dispatcher_worker_count,
+                                      self.rl_mode,
+                                      self.rl_run_id,
+                                      self.rl_manifest_dir);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14)
+                if (t.size() < 12 || t.size() > 17)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
@@ -1592,6 +1614,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
+                    }
+                    if (t.size() >= 15) {
+                        c.rl_mode = t[14].cast<bool>();
+                    }
+                    if (t.size() >= 16) {
+                        c.rl_run_id = t[15].cast<std::string>();
+                    }
+                    if (t.size() >= 17) {
+                        c.rl_manifest_dir = t[16].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());

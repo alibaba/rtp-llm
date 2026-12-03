@@ -56,7 +56,8 @@ public:
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     const RoutedExpertPages&                          route_pages = {});
 
     bool      isRemovable(TreeNode* node) const;
     void      removePendingNodes(const std::unordered_set<TreeNode*>& nodes);
@@ -74,6 +75,9 @@ public:
     }
     size_t size() const {
         return node_pool_.size();
+    }
+    size_t pendingNodeCount() const {
+        return pending_node_pool_.size();
     }
     CacheKeysType cacheKeys() const;
     int64_t keyVersion() const {
@@ -100,12 +104,14 @@ private:
     std::unordered_set<CacheKeyType>   published_keys_;
     int64_t                            publication_version_{-1};
 
+    friend class BlockTreeCache;
     friend class BlockTreeEvictor;
 
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         const RoutedExpertPages&                          route_pages = {});
 
     void      removeNode(TreeNode* node);
     TreeNode* createNode(CacheKeyType key, TreeNode* parent);

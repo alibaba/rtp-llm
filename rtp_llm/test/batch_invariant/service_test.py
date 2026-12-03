@@ -79,6 +79,7 @@ def read_tensor(tensor, data_type, field, dtype):
 
 def collect(call, steps, vocab_size):
     tokens, logits, softmax_probs, token_logprobs = [], [], [], []
+    raw_logprobs = []
     for response in call:
         output = response.flatten_output
         ids = read_tensor(output.output_ids, pb.TensorPB.INT32, "int32_data", "<i4")
@@ -97,6 +98,12 @@ def collect(call, steps, vocab_size):
         tokens.append(ids.item())
         logits.append(row.reshape(vocab_size))
         softmax_probs.append(probs.item())
+        aux = output.aux_info[0]
+        if "raw_logprobs" in aux.DESCRIPTOR.fields_by_name:
+            assert aux.HasField("raw_logprobs")
+            raw = read_tensor(aux.raw_logprobs, pb.TensorPB.FP32, "fp32_data", "<f4")
+            assert raw.size == 1 and np.isfinite(raw.item())
+            raw_logprobs.append(raw.item())
         if "token_logprobs" in output.DESCRIPTOR.fields_by_name:
             logprob = read_tensor(
                 output.token_logprobs, pb.TensorPB.FP32, "fp32_data", "<f4"
@@ -111,6 +118,8 @@ def collect(call, steps, vocab_size):
         "logits": np.stack(logits),
         "softmax_probs": np.asarray(softmax_probs, dtype=np.float32),
     }
+    if raw_logprobs:
+        result["raw_logprobs"] = np.asarray(raw_logprobs, dtype=np.float32)
     if token_logprobs:
         assert len(token_logprobs) == steps
         result["token_logprobs"] = np.asarray(token_logprobs, dtype=np.float32)
@@ -269,6 +278,7 @@ def run_mixed(
     *,
     target_request=None,
     blocker_steps=BLOCKER_STEPS,
+    submit_interval=0.025,
     peer=None,
 ):
     # Keep the worker busy so all the measured requests can queue together.
@@ -285,7 +295,7 @@ def run_mixed(
             else make_request(ids, steps, measure=ids is target)
         )
         calls.append(stub.GenerateStreamCall(request, timeout=180))
-        time.sleep(0.025)
+        time.sleep(submit_interval)
     for _ in hold:
         pass
     for ids, call in zip(order, calls):

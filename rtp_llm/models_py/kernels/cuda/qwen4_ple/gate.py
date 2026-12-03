@@ -102,6 +102,14 @@ def try_ple_gate(
     if not (
         (capability == (12, 0) and width == 10240)
         or (capability in ((10, 0), (10, 3)) and width == 32768 and not projected)
+        # The single-pass kernel reduces one (row, branch) pair per CTA. Only
+        # batch invariance requests it for Qwen3.8-Flash-Next on SM10x.
+        or (
+            single_pass_triton
+            and capability in ((10, 0), (10, 3))
+            and width == 10240
+            and not projected
+        )
     ):
         return None
     group_size = width // 4

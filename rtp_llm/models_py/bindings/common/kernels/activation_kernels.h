@@ -23,6 +23,7 @@
 #if USING_ROCM
 #include "rtp_llm/models_py/bindings/rocm/cuda_shims.h"
 #endif
+#include <cstdint>
 #include <stdlib.h>
 
 namespace rtp_llm {
@@ -36,5 +37,10 @@ void invokeAddBiasSoftMax(T*           logits,
                           const int    n_padded,
                           const int    n,
                           cudaStream_t stream);
+
+#if USING_CUDA
+// Batch-invariant 1-CTA-per-row FP32 logsumexp over rows of [m, n].
+void invokeRowLogSumExp(const float* logits, float* out, int64_t m, int64_t n, cudaStream_t stream);
+#endif
 
 }  // namespace rtp_llm

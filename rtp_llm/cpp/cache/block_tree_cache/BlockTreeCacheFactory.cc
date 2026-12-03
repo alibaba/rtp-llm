@@ -627,6 +627,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     if (!config.enable_remote_cache) {
         storage_backend = nullptr;
     }
+    config.require_routed_experts = cache_config.require_routed_experts;
     config.device_eviction_policy = *device_eviction_policy;
     config.host_eviction_policy   = *host_eviction_policy;
     config.disk_eviction_policy   = *disk_eviction_policy;

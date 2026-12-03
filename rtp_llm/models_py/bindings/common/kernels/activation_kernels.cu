@@ -120,4 +120,98 @@ template void invokeAddBiasSoftMax(__nv_bfloat16*       logits,
                                    const int            n,
                                    cudaStream_t         stream);
 
+#if USING_CUDA
+namespace {
+
+__device__ __inline__ double warpReduceSumDouble(double val) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        val += __shfl_xor_sync(FINAL_MASK, val, mask, 32);
+    }
+    return val;
+}
+
+__global__ void rowLogSumExpKernel(const float* __restrict__ logits, float* __restrict__ out, const int64_t n) {
+    constexpr int kWarps     = 32;  // blockDim.x == 1024
+    const int64_t row_offset = static_cast<int64_t>(blockIdx.x) * n;
+    const int     lane       = threadIdx.x & 31;
+    const int     wid        = threadIdx.x >> 5;
+
+    __shared__ float  s_max_buf[kWarps];
+    __shared__ double s_sum_buf[kWarps];
+    __shared__ float  s_max_val;
+
+    // 1. Fixed-order row max (1 CTA per row; independent of batch size m).
+    float max_val = -INFINITY;
+    for (int64_t col = threadIdx.x; col < n; col += blockDim.x) {
+        const float v = logits[row_offset + col];
+        if (isnan(v) || (!isnan(max_val) && v > max_val)) {
+            max_val = v;
+        }
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float other = __shfl_xor_sync(FINAL_MASK, max_val, mask, 32);
+        if (isnan(other) || (!isnan(max_val) && other > max_val)) {
+            max_val = other;
+        }
+    }
+    if (lane == 0) {
+        s_max_buf[wid] = max_val;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        max_val = s_max_buf[lane];
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float other = __shfl_xor_sync(FINAL_MASK, max_val, mask, 32);
+            if (isnan(other) || (!isnan(max_val) && other > max_val)) {
+                max_val = other;
+            }
+        }
+        if (lane == 0) {
+            s_max_val = max_val;
+        }
+    }
+    __syncthreads();
+
+    const float row_max = s_max_val;
+    if (!isfinite(row_max)) {
+        if (threadIdx.x == 0) {
+            out[blockIdx.x] = row_max;
+        }
+        return;
+    }
+
+    // 2. Fixed-order FP64 accumulation of sum(exp(x - row_max)) with identical stride & tree
+    //    for every batch size, avoiding both batch-dependent split-reduction drift and FP32 absorption.
+    double sum_val = 0.0;
+    for (int64_t col = threadIdx.x; col < n; col += blockDim.x) {
+        sum_val += static_cast<double>(expf(logits[row_offset + col] - row_max));
+    }
+    sum_val = warpReduceSumDouble(sum_val);
+    if (lane == 0) {
+        s_sum_buf[wid] = sum_val;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        sum_val = warpReduceSumDouble(s_sum_buf[lane]);
+        if (lane == 0) {
+            out[blockIdx.x] = static_cast<float>(static_cast<double>(row_max) + log(sum_val));
+        }
+    }
+}
+
+}  // namespace
+
+void invokeRowLogSumExp(const float* logits, float* out, int64_t m, int64_t n, cudaStream_t stream) {
+    if (m <= 0) {
+        return;
+    }
+    dim3 grid(static_cast<unsigned int>(m));
+    dim3 block(1024);
+    rowLogSumExpKernel<<<grid, block, 0, stream>>>(logits, out, n);
+}
+#endif
+
 }  // namespace rtp_llm

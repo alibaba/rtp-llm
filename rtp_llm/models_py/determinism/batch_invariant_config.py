@@ -30,74 +30,108 @@ def is_qwen3_8b_dense(model: "ModelConfig") -> bool:
     ) == ("qwen_3", 36, 4096, 12288)
 
 
-def _check_m11(engine: "EngineConfig", model: "ModelConfig", conflicts: list) -> None:
+# Qwen3.8-Flash-Next shares M11's qwen4_exp decoder but ships BF16 experts.
+# The 8-layer proxy keeps the released 48-layer width, experts and PLE layer.
+_QWEN38_LAYERS = (48, 8)
+_QWEN38_SHAPE = (2560, (24, 2, 256), (640, 512, 10, 640))
+# BF16 MegaMoE moves tokens over NVLink peer memory, so one group must stay
+# inside an NVLink domain. Each rank combines its own tokens in a fixed order.
+_QWEN38_EP_SIZES = (8, 16, 32)
+
+
+def _check_qwen4(
+    engine: "EngineConfig", model: "ModelConfig", conflicts: list, is_m11: bool
+) -> None:
     attn = model.attn_config
+    name = "Qwen4-Max M11" if is_m11 else "Qwen3.8-Flash-Next"
     # Use the geometry already parsed by the Qwen4 loader, including layer order.
     cycle = [HybridAttentionType.LINEAR] * 3 + [HybridAttentionType.NONE]
+    indexer_heads = 8 if is_m11 else 4
     if (
-        not getattr(model, "_qwen4_mxfp4_source", False)
+        getattr(model, "_qwen4_mxfp4_source", False) != is_m11
         or model.quantization
         or not (attn.is_sparse and attn.use_sparse_gqa_fmha)
-        or list(model.hybrid_attention_config.hybrid_attention_types) != cycle * 15
+        or list(model.hybrid_attention_config.hybrid_attention_types)
+        != cycle * (model.num_layers // len(cycle))
         or model.hc_mult != 4
         or model._qwen4_ple_layer_ids != [2]
         or (attn.indexer_head_num, attn.indexer_head_dim, model._qwen4_indexer_kv_heads)
-        != (8, 128, 1)
+        != (indexer_heads, 128, 1)
         or (model._qwen4_indexer_budget, model._qwen4_indexer_compress_ratio)
         != (2048, 4)
     ):
-        conflicts.append(
-            "requires the native Qwen4-Max M11 MXFP4 GDN/QSA/PLE checkpoint"
-        )
+        weights = "MXFP4" if is_m11 else "BF16"
+        conflicts.append(f"requires the native {name} {weights} GDN/QSA/PLE checkpoint")
     if model.linear_attention_config.ssm_state_dtype != DataType.TYPE_FP32:
-        conflicts.append("M11 requires FP32 SSM state")
+        conflicts.append(f"{name} requires FP32 SSM state")
     if model.vit_separation != VitSeparation.VIT_SEPARATION_REMOTE:
-        conflicts.append("M11 requires a text worker with vit_separation=2")
-    if engine.hw_kernel_config.enable_cuda_graph:
-        conflicts.append("M11 requires eager execution with CUDA Graph disabled")
+        conflicts.append(f"{name} requires a text worker with vit_separation=2")
+    if is_m11 and engine.hw_kernel_config.enable_cuda_graph:
+        conflicts.append(f"{name} requires eager execution with CUDA Graph disabled")
     if (attn.tokens_per_block, attn.kernel_tokens_per_block) != (128, 128):
-        conflicts.append("M11 requires BF16 KV cache with 128-token pages")
+        conflicts.append(f"{name} requires BF16 KV cache with 128-token pages")
     moe = engine.moe_config
-    if moe.moe_strategy != "mega_moe" or moe.use_deepep_moe or moe.use_mori_ep:
-        conflicts.append("M11 requires native mega_moe with DeepEP and MoriEP disabled")
+    strategies = ("mega_moe",) if is_m11 else ("auto", "bf16_mega_moe")
+    if moe.moe_strategy not in strategies or moe.use_deepep_moe or moe.use_mori_ep:
+        conflicts.append(
+            "M11 requires native mega_moe with DeepEP and MoriEP disabled"
+            if is_m11
+            else f"{name} requires BF16 MegaMoE (MOE_STRATEGY=auto or "
+            "bf16_mega_moe) with DeepEP and MoriEP disabled"
+        )
 
 
 def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -> None:
     hw = engine.hw_kernel_config
     attn = model.attn_config
-    is_m11 = model.model_type == "qwen4_exp"
-    is_moe = model.model_type == "qwen_3_moe" or is_m11
+    is_qwen4 = model.model_type == "qwen4_exp"
+    is_moe = model.model_type == "qwen_3_moe" or is_qwen4
+    is_m11 = is_qwen38 = False
     heads = (attn.head_num, attn.kv_head_num, attn.size_per_head)
     if is_moe:
         # inter_size is the width of the shared expert for these MoE loaders.
         ffn = (model.inter_size, model.expert_num, model.moe_k, model.moe_inter_size)
         shape = (model.num_layers, model.hidden_size, heads, ffn)
-        supported = (
-            shape == (60, 8192, (64, 4, 256), (2048, 768, 10, 2048))
-            if is_m11
-            else shape == (48, 2048, (32, 4, 128), (0, 128, 8, 768))
-        )
+        if is_qwen4:
+            is_m11 = shape == (60, 8192, (64, 4, 256), (2048, 768, 10, 2048))
+            is_qwen38 = shape[0] in _QWEN38_LAYERS and shape[1:] == _QWEN38_SHAPE
+            supported = is_m11 or is_qwen38
+        else:
+            supported = shape == (48, 2048, (32, 4, 128), (0, 128, 8, 768))
     else:
         supported = is_qwen3_8b_dense(model) and heads == (32, 8, 128)
     if not supported:
         raise ValueError(
-            "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B or Qwen4-Max M11"
+            "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
+            "Qwen4-Max M11 or Qwen3.8-Flash-Next"
         )
 
     parallel = engine.parallelism_config
     cp = parallel.prefill_cp_config
     cache = engine.kv_cache_config
     conflicts = []
-    if not is_cuda() or torch.cuda.get_device_capability() != (10, 3):
-        conflicts.append("requires an SM103 CUDA GPU")
+    # Qwen3.8-Flash-Next is also served on B200 and GB200.
+    capabilities = ((10, 0), (10, 3)) if is_qwen38 else ((10, 3),)
+    if not is_cuda() or torch.cuda.get_device_capability() not in capabilities:
+        gpus = " or ".join(f"SM{major}{minor}" for major, minor in capabilities)
+        conflicts.append(f"requires an {gpus} CUDA GPU")
+    if is_qwen4:
+        _check_qwen4(engine, model, conflicts, is_m11)
     if is_m11:
-        _check_m11(engine, model, conflicts)
         topology_supported = (
             parallel.tp_size == parallel.ffn_tp_size == 1
             and parallel.world_size == parallel.local_world_size == 8
             and (parallel.dp_size, parallel.ep_size, parallel.pp_size) == (8, 8, 1)
         )
         layout = "single-node PDFUSION TP1/DP8/EP8 with world_size=local_world_size=8"
+    elif is_qwen38:
+        topology_supported = (
+            parallel.tp_size == parallel.ffn_tp_size == 1
+            and parallel.world_size in _QWEN38_EP_SIZES
+            and parallel.dp_size == parallel.ep_size == parallel.world_size
+            and parallel.pp_size == 1
+        )
+        layout = "PDFUSION TP1 with DP=EP=WORLD_SIZE in {8, 16, 32}"
     else:
         topology_supported = (
             parallel.local_world_size == parallel.world_size
@@ -143,8 +177,10 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         conflicts.append("requires USE_BATCH_DECODE_SCHEDULER to be disabled")
     if attn.kv_cache_dtype != KvCacheDataType.BASE:
         conflicts.append("requires BF16 KV cache")
+    # Qwen3.8-Flash-Next restores GDN, PLE and QSA state from 128-token pages
+    # written in the same process. Other caches may come from another build.
     if (
-        cache.reuse_cache
+        (cache.reuse_cache and not is_qwen38)
         or cache.enable_remote_cache
         or cache.enable_disk_cache
         or cache.enable_memory_cache
@@ -157,7 +193,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         )
     if is_moe:
         moe = engine.moe_config
-        if not is_m11 and (
+        if not is_qwen4 and (
             moe.moe_strategy not in ("auto", "no_quant_cpp")
             or not moe.use_all_gather
             or moe.use_deepep_moe
@@ -182,8 +218,12 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     hw.enable_decode_cascade_attention = False
     # The invariant projection accumulates BF16 products directly into FP32 logits.
     model.enable_fp32_lm_head = False
-    if is_m11:
+    if is_qwen4:
         model.mm_model_config.is_multimodal = False
-    elif is_moe:
+    if is_qwen38:
+        # BF16 MegaMoE is selected by name only. Its kernel owns dispatch, both
+        # expert projections and the per-token combine.
+        engine.moe_config.moe_strategy = "bf16_mega_moe"
+    elif is_moe and not is_m11:
         # Select the BF16 backend that implements fixed-order expert projections.
         engine.moe_config.moe_strategy = "no_quant_cpp"

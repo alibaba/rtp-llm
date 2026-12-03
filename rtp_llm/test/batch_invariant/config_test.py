@@ -250,6 +250,87 @@ class BatchInvariantConfigTest(unittest.TestCase):
                     configure_batch_invariant_model(self.engine, model)
             self.assertTrue(model.mm_model_config.is_multimodal)
 
+    def _set_qwen38(self, layers=48):
+        self._set_m11()
+        model = self.model
+        model.num_layers, model.hidden_size = layers, 2560
+        model.inter_size = model.moe_inter_size = 640
+        model.expert_num = 512
+        model._qwen4_mxfp4_source = False
+        cycle = [HybridAttentionType.LINEAR] * 3 + [HybridAttentionType.NONE]
+        model.hybrid_attention_config.hybrid_attention_types = cycle * (layers // 4)
+        attn = model.attn_config
+        attn.head_num, attn.kv_head_num = 24, 2
+        attn.indexer_head_num = 4
+        self.engine.moe_config.moe_strategy = "auto"
+
+    def test_qwen38_uses_bf16_mega_moe_on_sm100_and_sm103(self):
+        for layers, world, local, capability in (
+            (48, 8, 8, (10, 3)),
+            (8, 8, 8, (10, 0)),
+            (48, 16, 4, (10, 0)),
+            (48, 32, 4, (10, 0)),
+        ):
+            with self.subTest(layers=layers, world=world, capability=capability):
+                self._set_qwen38(layers)
+                parallel = self.parallel
+                parallel.world_size = parallel.dp_size = parallel.ep_size = world
+                parallel.local_world_size = local
+                with patch.object(
+                    bi.torch.cuda, "get_device_capability", return_value=capability
+                ):
+                    configure_batch_invariant_model(self.engine, self.model)
+                self.assertEqual(self.engine.moe_config.moe_strategy, "bf16_mega_moe")
+                self.assertFalse(self.model.mm_model_config.is_multimodal)
+                self.assertFalse(self.model.enable_fp32_lm_head)
+                self.assertFalse(self.hw.enable_decode_cascade_attention)
+
+    def test_qwen38_admits_decode_cuda_graph_and_local_prefix_reuse(self):
+        self._set_qwen38()
+        self.hw.enable_cuda_graph = True
+        self.cache.reuse_cache = True
+        configure_batch_invariant_model(self.engine, self.model)
+        self.assertTrue(self.hw.enable_cuda_graph)
+        self.assertTrue(self.cache.reuse_cache)
+        self.assertEqual(self.engine.moe_config.moe_strategy, "bf16_mega_moe")
+        self.hw.generation_prefill_capture_token_buckets = [64]
+        with self.assertRaisesRegex(ValueError, "GENERATION_PREFILL_CAPTURE_CONFIG"):
+            configure_batch_invariant_model(self.engine, self.model)
+
+    def test_qwen38_rejects_incompatible_checkpoint_execution_and_topology(self):
+        self._set_qwen38()
+        model = self.model
+        for obj, key, value, message in (
+            (model, "num_layers", 12, "Qwen3.8-Flash-Next"),
+            (model, "_qwen4_mxfp4_source", True, "BF16 GDN/QSA/PLE"),
+            (model, "quantization", "MXFP8", "BF16 GDN/QSA/PLE"),
+            (model.attn_config, "indexer_head_num", 8, "BF16 GDN/QSA/PLE"),
+            (model, "_qwen4_ple_layer_ids", [], "BF16 GDN/QSA/PLE"),
+            (model.attn_config, "tokens_per_block", 64, "128-token"),
+            (model, "vit_separation", VitSeparation.VIT_SEPARATION_LOCAL, "vit_sep"),
+            (self.parallel, "ep_size", 4, "DP=EP=WORLD_SIZE"),
+            (self.parallel, "tp_size", 2, "TP1"),
+            (self.engine.moe_config, "moe_strategy", "mega_moe", "BF16 MegaMoE"),
+            (self.engine.moe_config, "use_deepep_moe", True, "DeepEP"),
+            (self.cache, "enable_memory_cache", True, "external KV caches"),
+            (self.engine.sp_config, "type", SpeculativeType.MTP, "speculative"),
+        ):
+            with self.subTest(key=key), patch.object(obj, key, value):
+                with self.assertRaisesRegex(ValueError, message):
+                    configure_batch_invariant_model(self.engine, model)
+            self.assertEqual(self.engine.moe_config.moe_strategy, "auto")
+            self.assertTrue(model.mm_model_config.is_multimodal)
+        for world in (4, 64):
+            with self.subTest(world=world):
+                self.parallel.world_size = self.parallel.dp_size = world
+                self.parallel.ep_size = world
+                with self.assertRaisesRegex(ValueError, "8, 16, 32"):
+                    configure_batch_invariant_model(self.engine, model)
+        self._set_qwen38()
+        with patch.object(bi.torch.cuda, "get_device_capability", return_value=(9, 0)):
+            with self.assertRaisesRegex(ValueError, "SM100 or SM103"):
+                configure_batch_invariant_model(self.engine, model)
+
     def test_disabled_qwen3_moe_preserves_automatic_selection(self):
         self._set_qwen3_moe()
         self.hw.batch_invariant = False

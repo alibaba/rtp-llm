@@ -228,9 +228,15 @@ class Qwen4ExpPleNgramWeight(AtomicWeight):
 
 
 class _PackedExpertWeight(MoeAtomicWeight):
-    """Preserve checkpoint bytes and let the FP8/FP4 executor set its layout."""
+    """Preserve checkpoint bytes and let the FP8/FP4 executor set its layout.
+
+    RL keeps these native MXFP4 routed experts frozen: the MegaMoE executor
+    consumes them into its own layout at startup, and in-place refit never
+    writes them.
+    """
 
     supports_fastsafetensors_iteration = False
+    rl_static_component = True
 
     def _postprocess(self, tensor, device, load_config):
         raw = tensor[self.name] if isinstance(tensor, dict) else tensor
@@ -271,6 +277,54 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
             self.model_config, "_qwen4_nvfp4_source", False
         ):
             self._align_size = 0
+
+    _RL_QSA_INDEXER_TARGET_NAMES = frozenset(
+        {
+            W.qwen4_indexer_qk_proj_w,
+            W.qwen4_indexer_q_ln_gamma,
+            W.qwen4_indexer_k_ln_gamma,
+        }
+    )
+
+    _RL_FROZEN_MXFP4_EXPERT_NAMES = frozenset(
+        {W.moe_w1, W.moe_s1, W.moe_w2, W.moe_s2}
+    )
+
+    def validate_rl_bf16_refit(self) -> None:
+        # Native MXFP4 checkpoints refit only their BF16 non-routed weights; the
+        # routed experts are static RL components (_PackedExpertWeight).
+        if (
+            getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
+            or getattr(self.model_config, "_qwen4_nvfp4_source", False)
+            or getattr(self.model_config, "_qwen4_fp8_source", False)
+        ):
+            raise ValueError(
+                "RL in-place BF16 update rejects quantized / FP8 / NVFP4 Qwen4 runtime weights"
+            )
+
+    def rl_expand_static_target_keys(self, weight_name: str, entries):
+        if weight_name == W.qwen4_ple_ngram_shards:
+            ple_shard_prefix = f"{W.qwen4_ple_ngram_shards}."
+            table_keys = {
+                key
+                for key in entries
+                if key.startswith(ple_shard_prefix)
+                or key == W.qwen4_ple_ngram_scale
+            }
+            return table_keys, set()
+        if (
+            weight_name in self._RL_FROZEN_MXFP4_EXPERT_NAMES
+            and getattr(self.model_config, "_qwen4_mxfp4_source", False)
+        ):
+            # Frozen expert bytes are never snapshotted as refit metadata.
+            return ({weight_name} & set(entries)), set()
+        return super().rl_expand_static_target_keys(weight_name, entries)
+
+    def rl_frozen_source_group_target_names(self) -> frozenset[str]:
+        return self._RL_QSA_INDEXER_TARGET_NAMES
+
+    def rl_non_vmm_target_names(self) -> frozenset[str]:
+        return self._RL_QSA_INDEXER_TARGET_NAMES
 
     def _create_moe_expert_weights(self, moe_config):
         if not getattr(self.model_config, "_qwen4_mxfp4_source", False):
@@ -460,9 +514,15 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
                         else None
                     ),
                     preserve_fp8=preserve_fp8,
+                    # Map the staged table whenever startup produced one. It is
+                    # staged for the MXFP4 source and, now, for any qwen4_exp
+                    # checkpoint whose DP topology would otherwise replicate the
+                    # table once per rank; _qwen4_ple_table_path being set is
+                    # exactly that decision, already made and validated against
+                    # this checkpoint by resolve_shared_ple_table.
                     shared_ple_checkpoint=(
                         self.model_config.ckpt_path
-                        if getattr(self.model_config, "_qwen4_mxfp4_source", False)
+                        if getattr(self.model_config, "_qwen4_ple_table_path", None)
                         else None
                     ),
                     shared_ple_table_path=getattr(

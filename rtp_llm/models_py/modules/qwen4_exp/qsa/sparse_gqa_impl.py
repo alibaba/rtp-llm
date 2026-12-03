@@ -1164,11 +1164,8 @@ def create_sparse_gqa_impl(
             else CudaGraphSelectionMode.EAGER
         )
     )
-    if (
-        batch_invariant
-        and (is_cuda_graph or selection_mode != CudaGraphSelectionMode.EAGER)
-    ):
-        raise ValueError("batch-invariant sparse GQA requires eager execution")
+    if batch_invariant and attn_inputs.is_prefill and is_cuda_graph:
+        raise ValueError("batch-invariant sparse GQA captures decode only")
     if (
         selection_mode != CudaGraphSelectionMode.EAGER
         and selection_mode != CudaGraphSelectionMode.DECODE_GRAPH

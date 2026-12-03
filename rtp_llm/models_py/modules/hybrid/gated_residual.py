@@ -84,6 +84,9 @@ class GatedResidual(nn.Module):
         norm_eps: float,
         weight_scales=None,
         role="PDFUSION",
+        weight_dict: Optional[dict] = None,
+        weight_names: Optional[Tuple[str, str]] = None,
+        unit_name: Optional[str] = None,
     ):
         super().__init__()
         hc_hidden = norm_gamma.shape[-1]
@@ -123,20 +126,74 @@ class GatedResidual(nn.Module):
             else None
         )
         self.merged_down_inject = None
-        if (
+        can_merge = (
             inject is not None
             and hc_mult == 4
             and mix_down.is_cuda
             and torch.version.hip is None
             and mix_down.dtype == inject.dtype == torch.bfloat16
             and mix_down.device == inject.device
+        )
+        if (
+            weight_dict is not None
+            and weight_names is not None
+            and unit_name is not None
         ):
-            # Build the read-only projection before any CUDA Graph capture.
-            # Padding the output width gives cuBLAS an aligned GEMM shape.
+            from rtp_llm.model_loader.rl_vmm import (
+                register_compute_reader,
+                register_zero_on_remap,
+            )
+            from rtp_llm.resident_weights import resident_init_tensors
+
+            def _build_merged():
+                if not can_merge:
+                    return None
+                # Build the read-only projection before any CUDA Graph capture.
+                # Padding the output width gives cuBLAS an aligned GEMM shape.
+                padding = (-(mix_down.shape[0] + hc_mult)) % 16
+                merged = torch.cat(
+                    (mix_down, inject, mix_down.new_zeros((padding, hc_hidden))),
+                    dim=0,
+                ).contiguous()
+                return (merged,)
+
+            transform_key = f"qwen4.hc.{unit_name}.merged_down_inject"
+            result = resident_init_tensors(
+                weight_dict,
+                transform_key=transform_key,
+                output_names=(transform_key,),
+                consumed_names=weight_names,
+                builder=_build_merged,
+            )
+            if result is not None:
+                (self.merged_down_inject,) = result
+                tail_start = int(mix_down.shape[0]) + int(hc_mult)
+                if tail_start < self.merged_down_inject.shape[0]:
+                    register_zero_on_remap(self.merged_down_inject[tail_start:])
+                register_compute_reader(
+                    weight_dict,
+                    f"{unit_name}.merged_down_inject",
+                    owner=self,
+                    reader=lambda owner: owner.merged_down_inject,
+                )
+        elif can_merge:
+            # Standalone construction (e.g. unit tests without a WeightDict).
             padding = (-(mix_down.shape[0] + hc_mult)) % 16
             self.merged_down_inject = torch.cat(
                 (mix_down, inject, mix_down.new_zeros((padding, hc_hidden))), dim=0
             ).contiguous()
+            from rtp_llm.model_loader.rl_vmm import (
+                pack_if_rl_vmm,
+                register_zero_on_remap,
+            )
+
+            self.merged_down_inject, vmm_manager = pack_if_rl_vmm(
+                self.merged_down_inject, mix_down
+            )
+            if vmm_manager is not None:
+                tail_start = int(mix_down.shape[0]) + int(hc_mult)
+                if tail_start < self.merged_down_inject.shape[0]:
+                    register_zero_on_remap(self.merged_down_inject[tail_start:])
 
     def _norm(self, hyper_input: torch.Tensor) -> torch.Tensor:
         return grouped_rms_norm(

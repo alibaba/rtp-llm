@@ -154,6 +154,7 @@ constexpr double kDefaultDiskLowWatermarkRatio    = 0.92;
 constexpr double kDefaultDiskHighWatermarkRatio   = 0.97;
 
 struct KVCacheConfig {
+    bool enable_rl_vmm_sleep = false;
     bool                                    reuse_cache           = false;
     std::string                             multi_task_prompt     = "";
     std::string                             multi_task_prompt_str = "";
@@ -211,6 +212,15 @@ struct KVCacheConfig {
     // DSV4 fixed-pool residency switch. false = GPU BlockPool; true = pinned
     // CPU BlockPool for INDEXER_STATE / CSA_STATE / HCA_STATE / SWA_KV.
     bool dsv4_fixed_pool_use_memory = false;
+
+    // GPU memory the model's initialize() adds (net of what it frees). The KV cache is sized from
+    // free memory before initialize(), so a cold start pays this out of the runtime reserve. Only a
+    // resident weights restart sets these: it attaches the cold initialize()'s output before the
+    // sizing, and getKVCacheMemorySize adds it back so the restart sizes like its cold start.
+    // Runtime values, not flags, and not pickled. If the KV cache is ever sized after initialize(),
+    // the growth is already reflected in free memory: these must stay 0, and can then be removed.
+    int64_t target_initialize_gpu_growth_bytes = 0;
+    int64_t draft_initialize_gpu_growth_bytes  = 0;
 
     // HBM cache event publishing. Only tp_rank=0 with pp_size=1 creates an active publisher for each DP replica.
     std::string kv_cache_event_publisher_type   = "none";  // none | kvcm
@@ -315,6 +325,7 @@ struct HWKernelConfig {
 };
 
 struct MoeConfig {
+    bool enable_return_routed_experts = false;
     bool        use_deepep_moe             = false;
     bool        use_deepep_internode       = false;
     bool        use_deepep_low_latency     = true;
@@ -496,6 +507,11 @@ struct RuntimeConfig {
     std::vector<std::string> worker_addrs;
 
     std::string specify_gpu_arch = "";
+
+    // RL rollout mode configuration (bound via server_args CLI/env pairs).
+    bool        rl_mode         = false;
+    std::string rl_run_id       = "";
+    std::string rl_manifest_dir = "";
 
     std::string to_string() const;
 };

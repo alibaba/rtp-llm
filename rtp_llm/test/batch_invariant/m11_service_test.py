@@ -84,17 +84,25 @@ def verify_layout(
     )
 
 
-def run_cases(server, directory, checkpoint, budget, baseline):
+def run_cases(
+    server,
+    directory,
+    checkpoint,
+    budget,
+    baseline,
+    continuation=" red blue green yellow",
+):
     tokenizer = TokenizerFactory.create(str(checkpoint), str(checkpoint), "qwen4_exp")
 
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False)
 
-    continuation = " red blue green yellow"
     fixed = encode(continuation)
     vocab_size = rpc.read_vocab_size(checkpoint)
     make_prompt = partial(
-        rpc.make_prompt, encode, instruction=f"\nContinue with the text:{continuation}\n"
+        rpc.make_prompt,
+        encode,
+        instruction=f"\nContinue with the text:{continuation}\n",
     )
     target = make_prompt(257, " The ocean is calm.")
     short = make_prompt(11, " Good.")

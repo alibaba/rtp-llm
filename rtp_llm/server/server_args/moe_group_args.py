@@ -5,6 +5,7 @@ MOE_STRATEGY_CHOICES = (
     "auto",
     "no_auant_ep_low_latency",
     "no_quant_cpp",
+    "no_quant_pure_dp",
     "no_auant_dp_normal",
     "fp8_per_block_no_dp_masked",
     "fp8_per_block_no_dp",
@@ -25,6 +26,7 @@ MOE_STRATEGY_CHOICES = (
     "nvfp4_marlin",
     "mega_moe",
     "mega_moe_se",
+    "bf16_mega_moe",
     "grouped_fp4",
     "local_loop",
     "rocm_ep_normal",
@@ -188,6 +190,13 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
         type=str2bool,
         default=True,
         help="是否使用 all_gather 进行通信。",
+    )
+    moe_group.add_argument(
+        "--enable_return_routed_experts",
+        bind_to=(moe_config, "enable_return_routed_experts"),
+        type=str2bool,
+        default=False,
+        help="Capture Qwen4 MoE routing for rollout requests and reusable KV prefixes.",
     )
     moe_group.add_argument(
         "--moe_strategy",

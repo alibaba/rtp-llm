@@ -2,6 +2,10 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/models_py/bindings/common/kernels/activation_kernels.h"
 #include "rtp_llm/models_py/bindings/common/kernels/mask_logits.h"
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <limits>
 
 namespace rtp_llm {
 
@@ -55,6 +59,25 @@ void cudaMaskLogits(torch::Tensor& logits, const torch::Tensor& mask, cudaStream
     } else {
         RTP_LLM_CHECK_WITH_INFO(false, "cudaMaskLogits: unsupported dtype");
     }
+}
+
+torch::Tensor cudaRowLogSumExp(const torch::Tensor& input) {
+    RTP_LLM_CHECK(input.dim() == 2);
+    RTP_LLM_CHECK(input.is_cuda());
+    RTP_LLM_CHECK(input.scalar_type() == torch::kFloat32);
+    RTP_LLM_CHECK(input.size(1) > 0);
+    RTP_LLM_CHECK(input.size(0) <= static_cast<int64_t>(std::numeric_limits<int>::max()));
+    c10::cuda::CUDAGuard device_guard(input.device());
+    auto                 contiguous = input.contiguous();
+    auto                 out        = torch::empty({contiguous.size(0), 1}, contiguous.options());
+    if (contiguous.size(0) == 0) {
+        return out;
+    }
+    auto stream = at::cuda::getCurrentCUDAStream(input.device().index()).stream();
+    invokeRowLogSumExp(
+        contiguous.data_ptr<float>(), out.data_ptr<float>(), contiguous.size(0), contiguous.size(1), stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 }  // namespace rtp_llm

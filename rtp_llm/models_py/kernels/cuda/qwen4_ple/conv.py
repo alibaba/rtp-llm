@@ -323,6 +323,15 @@ def try_ple_conv(
     warps = 4
     if capability == (12, 0) and width == 10240 and not return_state:
         block = 1024
+    elif (
+        # A fixed row block is position-local at any width. Only batch
+        # invariance requests it for Qwen3.8-Flash-Next on SM10x.
+        row_block_size is not None
+        and capability in ((10, 0), (10, 3))
+        and width == 10240
+        and not return_state
+    ):
+        block = row_block_size
     elif capability in ((10, 0), (10, 3)) and width == 32768:
         if return_state and length != 1:
             return None

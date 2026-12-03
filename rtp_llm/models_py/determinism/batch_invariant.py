@@ -584,7 +584,8 @@ def batch_invariant_experts(
     return output
 
 
-# Qwen4-Max M11. The model binds these operators to its existing layer classes.
+# Qwen4 (M11 and Qwen3.8-Flash-Next). The model binds these operators to its
+# existing layer classes.
 def batch_invariant_gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
     """Use the same per-head reduction on both sides of FLA's 128-row cutoff."""
     from rtp_llm.models_py.triton_kernels.fla.l2norm import l2norm_fwd_kernel1
@@ -649,7 +650,7 @@ class BatchInvariantQwen4MoeTopk(torch.nn.Module):
             and supports_topk_layout(router_logits, topk_ids, topk_weights)
             and router_logits.shape[1] in self._EXPERT_COUNTS
         ):
-            raise RuntimeError("M11 batch-invariant MoE requires the ordered router")
+            raise RuntimeError("Qwen4 batch-invariant MoE requires the ordered router")
         experts = router_logits.shape[1]
         _moe_topk[(router_logits.shape[0],)](
             router_logits,
@@ -743,22 +744,23 @@ class Qwen4GatedResidualMixin:
         return mixed, hyper_input, inject_weights
 
 
-def _is_m11_ple_input(states):
+def _is_bi_ple_input(states):
+    # Four hyper-connection branches: Qwen3.8-Flash-Next 4 x 2560, M11 4 x 8192.
     return (
         states.is_cuda
         and torch.version.hip is None
         and states.ndim == 3
-        and states.shape[-1] == 32768
-        and torch.cuda.get_device_capability(states.device) == (10, 3)
+        and states.shape[-1] in (10240, 32768)
+        and torch.cuda.get_device_capability(states.device) in ((10, 0), (10, 3))
     )
 
 
 def ple_gated_values(layer, hidden, embeddings, padding_mask):
-    """M11 uses one fused gate reduction per token and branch at every length."""
+    """Use one fused gate reduction per token and branch at every length."""
     from rtp_llm.models_py.kernels.cuda.qwen4_ple.gate import try_ple_gate
 
     values = None
-    if _is_m11_ple_input(hidden):
+    if _is_bi_ple_input(hidden):
         values = try_ple_gate(
             batch_invariant_linear(embeddings, layer.key_proj),
             batch_invariant_linear(embeddings, layer.value_proj),
@@ -770,7 +772,7 @@ def ple_gated_values(layer, hidden, embeddings, padding_mask):
             single_pass_triton=True,
         )
     if values is None:
-        raise RuntimeError("M11 batch-invariant PLE requires the row-local gate")
+        raise RuntimeError("batch-invariant PLE requires the row-local gate")
     gated, normed = values
     if padding_mask is not None:
         keep = padding_mask.unsqueeze(-1).to(gated.dtype)
@@ -783,7 +785,7 @@ def ple_conv(layer, gated, normed, initial, residual=None):
     from rtp_llm.models_py.kernels.cuda.qwen4_ple.conv import try_ple_conv
 
     output = None
-    if _is_m11_ple_input(gated):
+    if _is_bi_ple_input(gated):
         output = try_ple_conv(
             gated,
             normed,
@@ -794,9 +796,7 @@ def ple_conv(layer, gated, normed, initial, residual=None):
             row_block_size=1024,
         )
     if output is None:
-        raise RuntimeError(
-            "M11 batch-invariant PLE requires the fixed-order convolution"
-        )
+        raise RuntimeError("batch-invariant PLE requires the fixed-order convolution")
     return output
 
 
@@ -815,7 +815,7 @@ def ple_page_snapshots(layer, hidden, embeddings, page_size, initial, add_residu
 
 
 class Qwen4QSAIndexerMixin:
-    """Q/K projection for M11's paged indexer."""
+    """Q/K projection for the Qwen4 paged indexer."""
 
     batch_invariant = True
     _allow_flashinfer_prefill = False
@@ -852,7 +852,7 @@ class Qwen4QSAIndexerMixin:
     def pool_completed_keys(keys, dtype, gamma, eps):
         """Normalize the four-key mean with a fixed reduction tree at any row count."""
         if keys.shape[1] != 4:
-            raise ValueError("M11 batch-invariant QSA compresses four keys per block")
+            raise ValueError("Qwen4 batch-invariant QSA compresses four keys per block")
         pooled = ((keys[:, 0] + keys[:, 1]) + (keys[:, 2] + keys[:, 3])) * 0.25
         return head_rms_norm(pooled.to(dtype), gamma, eps)
 
@@ -875,25 +875,35 @@ def _prepare_grouped_splits(
     output_gate,
     fp16_pv,
 ):
-    """Pack M11 token IDs for the same eight grouped splits on every request."""
+    """Pack token IDs for the same eight grouped splits on every request."""
     from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import compact_qsa_selection
 
+    # The grouped kernel tiles the query heads of one KV head with a 16-row
+    # mask, so any GQA group of at most 16 heads takes the same path:
+    # M11 64/4 and Qwen3.8-Flash-Next 24/2 per rank.
+    heads, kv_heads = q.shape[1], cache.shape[2]
     if (
-        (q.shape[1], cache.shape[2], q.shape[3], page_size, block_k)
-        != (64, 4, 256, 128, 64)
+        (q.shape[3], page_size, block_k) != (256, 128, 64)
+        or kv_heads < 1
+        or heads % kv_heads
+        or heads // kv_heads > 16
         or cache.dtype != torch.bfloat16
         or selected.shape[-1] != 2051
         or selected_has_count
-        or graph_capture
         or output_gate is not None
         or fp16_pv
     ):
-        raise ValueError("M11 batch-invariant QSA requires eager BF16 paged GQA")
+        # Graph capture keeps the same packing and split count. Only the
+        # host-side selection validation is skipped, as in the native path.
+        raise ValueError(
+            "batch-invariant QSA requires BF16 paged GQA with 256-wide "
+            "heads, 128-token pages and at most 16 query heads per KV head"
+        )
     return compact_qsa_selection(selected), 8
 
 
 def paged_attention(query, cache, table, lengths, selected, **kwargs):
-    """Validate paged KV operands before launching the fixed M11 split kernel."""
+    """Validate paged KV operands before launching the fixed split kernel."""
     from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
         sparse_paged_gqa_attn,
     )

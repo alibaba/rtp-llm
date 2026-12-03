@@ -243,6 +243,7 @@ protected:
         std::vector<RequiredPositions> required_positions;
         std::vector<BlockIndicesType>  referenced_blocks;
         std::vector<size_t>            original_sizes;
+        RoutedExpertPages              matched_route_pages;
         MallocStatus                   materialize_status = MallocStatus::NONE;
     };
 

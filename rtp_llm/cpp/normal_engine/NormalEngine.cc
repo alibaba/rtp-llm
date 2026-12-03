@@ -199,6 +199,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
+    initRlMode(params);
     // As in PyWrappedModel, failed construction must release Python references under the GIL.
     auto cleanup_on_failure = [](NormalEngine* engine) noexcept {
         if (engine->custom_output_selector_) {
@@ -312,6 +313,48 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     initScheduler();
     (void)startLoop();
     (void)construction_guard.release();
+}
+
+void NormalEngine::initRlMode(const EngineInitParams& params) {
+    rl_.enabled = params.runtime_config.rl_mode;
+    if (rl_.enabled) {
+        const std::string& run_id = params.runtime_config.rl_run_id;
+        RTP_LLM_CHECK_WITH_INFO(!run_id.empty(), "RL mode requires non-empty rl_run_id (--rl_run_id / RTP_LLM_RL_RUN_ID)");
+        RTP_LLM_CHECK_WITH_INFO(model_config_.data_type == DataType::TYPE_BF16 && !model_config_.quant_algo.isQuant(),
+                                "RL mode requires an unquantized BF16 model (got model_type=%s)",
+                                model_config_.model_type.c_str());
+        RTP_LLM_CHECK_WITH_INFO(parallelism_config.pp_size == 1
+                                    && parallelism_config.world_size
+                                           == parallelism_config.tp_size * parallelism_config.dp_size
+                                    && parallelism_config.ep_size >= 1
+                                    && parallelism_config.world_size % parallelism_config.ep_size == 0,
+                                "RL mode requires single-PP topology with world_size=tp*dp and ep dividing world_size");
+        rl_.world_vote = parallelism_config.dp_size > 1 || parallelism_config.ep_size > parallelism_config.tp_size;
+        RTP_LLM_CHECK_WITH_INFO(!propose_params_ && sp_config.type == SP_TYPE_NONE,
+                                "RL mode does not support speculative execution");
+        RTP_LLM_CHECK_WITH_INFO(kv_cache_config.multi_task_prompt_tokens.empty()
+                                    && !kv_cache_config.enable_remote_cache,
+                                "RL mode requires resident system prompts and remote cache to be disabled");
+        rl_.model_version = run_id + ":0";
+        rl_.global_step   = 0;
+        rl_.kv_ready      = true;
+    }
+
+    if (params.moe_config.enable_return_routed_experts) {
+        bool model_supports_r3 = false;
+        if (params.py_model && !params.py_model.is_none()) {
+            py::gil_scoped_acquire gil;
+            model_supports_r3 = py::hasattr(params.py_model, "supports_return_routed_experts")
+                                && params.py_model.attr("supports_return_routed_experts").cast<bool>();
+        }
+        RTP_LLM_CHECK_WITH_INFO(
+            rl_.enabled && model_supports_r3 && parallelism_config.pp_size == 1
+                && parallelism_config.world_size == parallelism_config.tp_size * parallelism_config.dp_size
+                && pd_sep_config.role_type == RoleType::PDFUSION,
+            "routed expert capture requires a colocated BF16 RL model declaring supports_return_routed_experts=True "
+            "with pp_size=1");
+        resource_context_.capture_routed_experts = parallelism_config.tp_rank == 0;
+    }
 }
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
@@ -884,6 +927,12 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                   nullptr;
     auto               config               = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+    config.enable_rl_vmm_sleep    = kv_cache_config.enable_rl_vmm_sleep;
+    config.require_routed_experts = resource_context_.capture_routed_experts;
+    RTP_LLM_CHECK_WITH_INFO(!config.enable_rl_vmm_sleep
+                                || (rl_.enabled && pd_sep_config.role_type == RoleType::PDFUSION
+                                    && !use_device_malloc_block_pool),
+                            "RL VMM sleep requires a local BF16 PDFUSION RL rollout without RDMA registration");
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
     const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(
@@ -933,6 +982,13 @@ absl::Status NormalEngine::initSystemPrompt() {
 }
 
 KVCacheInfo NormalEngine::getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) {
+    std::unique_lock<std::mutex> lock(rl_.mutex, std::defer_lock);
+    if (rl_.enabled) {
+        lock.lock();
+        if (!rl_.kv_ready || rl_.failed) {
+            return KVCacheInfo{};
+        }
+    }
     return resource_context_.cache_manager->getKVCacheInfo(latest_version, need_cache_keys);
 }
 
@@ -955,6 +1011,10 @@ absl::Status NormalEngine::stop() {
     }
     RTP_LLM_LOG_INFO("stop normal engine");
     running_ = false;
+    if (rl_.enabled) {
+        std::lock_guard<std::mutex> lock(rl_.mutex);
+        rl_.cv.notify_all();
+    }
     const auto scheduler_status = scheduler_->stop();
     // Ask rank 0 to stop at a step boundary. Receivers must finish all model
     // collectives for inputs that rank 0 has already published before exiting.
@@ -1001,6 +1061,17 @@ absl::Status NormalEngine::trySaveStepError() const {
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    const auto& config = *stream->generateConfig();
+    if (config.return_routed_experts && !resource_context_.capture_routed_experts) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "enable_return_routed_experts is required on this replica");
+        return false;
+    }
+    if (resource_context_.capture_routed_experts &&
+        (config.num_beams != 1 || !config.variable_num_beams.empty() || config.num_return_sequences != 1
+         || (config.return_routed_experts && (config.isPrefillOnly() || !config.aux_info)))) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "routed expert capture requires a single generating sequence");
         return false;
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
@@ -1064,9 +1135,32 @@ std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<G
     return stream;
 }
 
+bool NormalEngine::rlAdmitStreamLocked(const GenerateStreamPtr& stream) {
+    if (rl_.pause_requested || rl_.paused || rl_.failed || !rl_.kv_ready || !rl_.weights_initialized) {
+        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "RL engine admission is closed");
+        return false;
+    }
+    const auto& config = stream->generateConfig();
+    if (config && config->enable_remote_cache) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "RL mode does not allow remote cache reuse yet");
+        return false;
+    }
+    stream->generateInput()->rl_model_version = rl_.model_version;
+    stream->generateInput()->rl_global_step   = rl_.global_step;
+    return true;
+}
+
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
     if (!validateStreamForScheduling(stream)) {
+        return;
+    }
+    if (rl_.enabled) {
+        std::lock_guard<std::mutex> lock(rl_.mutex);
+        if (!rlAdmitStreamLocked(stream)) {
+            return;
+        }
+        (void)scheduler_->enqueue(stream);
         return;
     }
     (void)scheduler_->enqueue(stream);
@@ -1116,6 +1210,26 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
         }
     }
 
+    if (rl_.enabled) {
+        std::lock_guard<std::mutex>    lock(rl_.mutex);
+        std::vector<GenerateStreamPtr> admitted_streams;
+        std::vector<size_t>            admitted_indexes;
+        admitted_streams.reserve(schedulable_streams.size());
+        admitted_indexes.reserve(schedulable_indexes.size());
+        for (size_t i = 0; i < schedulable_streams.size(); ++i) {
+            if (rlAdmitStreamLocked(schedulable_streams[i])) {
+                admitted_indexes.push_back(schedulable_indexes[i]);
+                admitted_streams.push_back(schedulable_streams[i]);
+            }
+        }
+        auto              admitted_result = scheduler_->enqueueGroup(admitted_streams);
+        std::vector<bool> enqueue_successes(streams.size(), false);
+        for (size_t i = 0; i < admitted_indexes.size(); ++i) {
+            enqueue_successes[admitted_indexes[i]] = admitted_result.first[i];
+        }
+        return {std::move(enqueue_successes), std::move(streams)};
+    }
+
     auto              schedulable_result = scheduler_->enqueueGroup(schedulable_streams);
     std::vector<bool> enqueue_successes(streams.size(), false);
     for (size_t i = 0; i < schedulable_indexes.size(); ++i) {
@@ -1126,6 +1240,12 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
+    if (rl_.enabled) {
+        RETURN_IF_STATUS_ERROR(rlCheckpoint());
+        if (!running_) {
+            return absl::OkStatus();
+        }
+    }
     while (pause_) {
         // wait 50ms if system paused.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1409,6 +1529,173 @@ bool NormalEngine::updateEplbConfig(const EPLBConfig& config) {
 
 void NormalEngine::startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) {
     step_profiler_.configure(true, trace_name, start_step, num_steps);
+}
+
+bool NormalEngine::rlEnabled() const {
+    return rl_.enabled;
+}
+
+bool NormalEngine::rlPaused() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.paused && !rl_.failed;
+}
+
+std::string NormalEngine::rlModelVersion() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.model_version;
+}
+
+bool NormalEngine::rlWeightsMapped() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.weights_mapped;
+}
+
+bool NormalEngine::rlWeightsReady() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.weights_mapped && rl_.weights_initialized && !rl_.failed;
+}
+
+void NormalEngine::rlSetWeightsMapped(bool mapped) {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    RTP_LLM_CHECK(rl_.enabled && rl_.paused && !rl_.failed);
+    if (mapped != rl_.weights_mapped) {
+        rl_.weights_mapped = mapped;
+        // Remapping restores addresses, but only a complete refit restores the policy.
+        rl_.weights_initialized = false;
+    }
+}
+
+size_t NormalEngine::rlSetKVMapping(bool mapped) {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    RTP_LLM_CHECK(rl_.enabled && rl_.paused && !rl_.failed && resource_context_.cache_manager);
+    if (rl_.kv_ready == mapped) {
+        return 0;
+    }
+    try {
+        const auto released = resource_context_.cache_manager->setPhysicalResidency(mapped);
+#if USING_CUDA
+        if (mapped) {
+            RTP_LLM_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        }
+#endif
+        rl_.kv_ready = mapped;
+        return released;
+    } catch (...) {
+        rl_.failed = true;
+        throw;
+    }
+}
+
+bool NormalEngine::rlKVCacheReady() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.kv_ready && !rl_.failed;
+}
+
+size_t NormalEngine::rlKVCacheBytes() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return (rl_.kv_ready && resource_context_.cache_manager) ? resource_context_.cache_manager->backingBytes() : 0;
+}
+
+absl::Status NormalEngine::rlPause(int64_t timeout_ms) {
+    if (!rl_.enabled || timeout_ms <= 0) {
+        return absl::FailedPreconditionError("RL mode and a positive timeout are required");
+    }
+    std::unique_lock<std::mutex> lock(rl_.mutex);
+    if (rl_.failed) {
+        return absl::FailedPreconditionError("RL engine failed; restart the entire replica");
+    }
+    rl_.pause_requested = true;
+    auto* fifo          = dynamic_cast<FIFOSchedulerBase*>(scheduler_.get());
+    RTP_LLM_CHECK_WITH_INFO(fifo != nullptr, "RL mode requires a FIFO-family scheduler");
+    fifo->wakeForControl();
+    if (!rl_.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] { return rl_.paused || !running_; })
+        || !rl_.paused) {
+        rl_.failed = true;
+        return absl::DeadlineExceededError("RL drain timed out; restart the entire replica");
+    }
+    return absl::OkStatus();
+}
+
+absl::Status NormalEngine::rlResume(int64_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(rl_.mutex);
+    if (!rl_.enabled || !rl_.paused || rl_.failed || !rl_.kv_ready || !rl_.weights_initialized) {
+        return absl::FailedPreconditionError(
+            "RL engine requires a safely paused initialized policy with resident KV cache");
+    }
+    rl_.pause_requested = false;
+    rl_.cv.notify_all();
+    if (!rl_.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] { return !rl_.paused || !running_; })
+        || !running_) {
+        rl_.failed          = true;
+        rl_.pause_requested = true;
+        return absl::DeadlineExceededError("RL resume timed out; restart the entire replica");
+    }
+    return absl::OkStatus();
+}
+
+absl::Status NormalEngine::rlClearCache() {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    if (!rl_.enabled || !rl_.paused || rl_.failed) {
+        return absl::FailedPreconditionError("RL cache invalidation requires a safely paused engine");
+    }
+    if (!resource_context_.cache_manager) {
+        return absl::OkStatus();
+    }
+    if (!rl_.kv_ready) {
+        // SLEEP cleared the tree before unmap; admission remains fenced through the refit.
+        auto tree = resource_context_.cache_manager->blockTreeCache();
+        if (tree && tree->getStats().tree_node_count != 0) {
+            rl_.failed = true;
+            return absl::InternalError("KV metadata was repopulated while its backing was unmapped");
+        }
+        return absl::OkStatus();
+    }
+    const auto status = resource_context_.cache_manager->clearAllCachedBlocks();
+    if (!status.ok()) {
+        rl_.failed = true;
+        return status;
+    }
+    return absl::OkStatus();
+}
+
+absl::Status NormalEngine::rlSetModelVersion(const std::string& version, int64_t global_step) {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    if (!rl_.enabled || !rl_.paused || rl_.failed || !rl_.weights_mapped || version.empty()
+        || global_step < rl_.global_step) {
+        return absl::FailedPreconditionError("model version may only advance while safely paused");
+    }
+    rl_.model_version       = version;
+    rl_.global_step         = global_step;
+    rl_.weights_initialized = true;
+    return absl::OkStatus();
+}
+
+absl::Status NormalEngine::rlCheckpoint() {
+    auto decision = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+    if (parallelism_config.tp_rank == 0) {
+        std::lock_guard<std::mutex> lock(rl_.mutex);
+        decision.data_ptr<int64_t>()[0] = rl_.pause_requested && scheduler_->empty();
+    }
+    if (parallelism_config.tp_size > 1) {
+        execBroadcastCpu({{decision}, 0});
+    }
+    if (rl_.world_vote) {
+        auto vote = decision.to(torch::Device(torch::kCUDA, parallelism_config.local_rank));
+        vote      = execAllReduce({vote, ReduceOp::Min, ParallelMode::WORLD}).buffer;
+        decision  = vote.to(torch::kCPU);
+    }
+    if (!decision.item<int64_t>()) {
+        return absl::OkStatus();
+    }
+    RETURN_IF_STATUS_ERROR(executor_->quiesce());
+    std::unique_lock<std::mutex> lock(rl_.mutex);
+    rl_.pause_requested = true;
+    rl_.paused          = true;
+    rl_.cv.notify_all();
+    rl_.cv.wait(lock, [this] { return (!rl_.pause_requested && !rl_.failed) || !running_; });
+    rl_.paused = false;
+    rl_.cv.notify_all();
+    return absl::OkStatus();
 }
 
 bool NormalEngine::isMTPEagle() {

@@ -14,7 +14,6 @@
 #include "rtp_llm/cpp/utils/TensorDebugUtils.h"
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/ops/StandaloneOps.h"
-#include "ATen/cuda/CUDAContext.h"
 #endif
 
 namespace rtp_llm {
@@ -23,6 +22,16 @@ namespace {
 bool asyncDebugEnabled() {
     const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
     return env != nullptr && std::string(env) == "1";
+}
+
+torch::Tensor rowLogSumExp(const torch::Tensor& logits, bool batch_invariant) {
+#if USING_CUDA
+    if (batch_invariant && logits.is_cuda()) {
+        return cudaRowLogSumExp(logits);
+    }
+#endif
+    (void)batch_invariant;
+    return logits.logsumexp(-1, /*keepdim=*/true);
 }
 
 torch::Tensor copyToPinnedCpuAsync(const torch::Tensor& tensor, bool& need_sync) {
@@ -49,8 +58,10 @@ void syncPinnedCpuCopies(bool need_sync) {
 
 }  // namespace
 
-NormalOutputDispatcher::NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids, int async_worker_count):
-    output_vocab_ids_(std::move(output_vocab_ids)) {
+NormalOutputDispatcher::NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids,
+                                               int                  async_worker_count,
+                                               bool                 batch_invariant):
+    output_vocab_ids_(std::move(output_vocab_ids)), batch_invariant_(batch_invariant) {
     if (async_worker_count < 0) {
         throw std::invalid_argument("output_dispatcher_worker_count must be non-negative");
     }
@@ -80,7 +91,8 @@ std::optional<PromptLogitsOutput> makePromptLogitsOutput(const torch::Tensor& re
                                                          int                  top_k,
                                                          int                  start,
                                                          int                  end,
-                                                         bool                 return_target_logprob) {
+                                                         bool                 return_target_logprob,
+                                                         bool                 batch_invariant) {
     const int token_size = static_cast<int>(request_logits.size(0));
     const int start_pos  = std::clamp(start >= 0 ? start : 0, 0, token_size);
     const int end_pos    = std::clamp(end >= 0 ? end : token_size, start_pos, token_size);
@@ -95,7 +107,7 @@ std::optional<PromptLogitsOutput> makePromptLogitsOutput(const torch::Tensor& re
     /** Ranking raw logits preserves log-probability order. One log-normalizer reduction avoids
      * materializing the full [slice_len, vocab_size] probability tensor. */
     auto [topk_values_raw, topk_indices] = sliced_logits.topk(top_k, -1);
-    auto log_sum_exp                     = sliced_logits.logsumexp(-1, /*keepdim=*/true);
+    auto log_sum_exp                     = rowLogSumExp(sliced_logits, batch_invariant);
     auto topk_logprobs                   = topk_values_raw - log_sum_exp;
 
     torch::Tensor target_logprobs;
@@ -217,11 +229,30 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
             token_ids_for_copy     = sampler_output.token_ids.narrow(1, last_col, 1).contiguous();
         }
     }
-    bool                need_d2h_sync = false;
+    bool                need_d2h_sync = merge_outputs.model_output.routed_experts.defined();
     const torch::Tensor token_ids_cpu = copyToPinnedCpuAsync(token_ids_for_copy, need_d2h_sync);
     const torch::Tensor success_cpu   = copyToPinnedCpuAsync(sampler_output.success, need_d2h_sync);
     const torch::Tensor custom_output_cpu =
         copyToPinnedCpuAsync(merge_outputs.model_output.custom_output, need_d2h_sync);
+    bool any_softmax_probs = false;
+    bool direct_rows       = stream_groups.totalSamplerBatchSizeIn() == total_batch_size_out;
+    for (const auto& stream : stream_groups.allStreams()) {
+        any_softmax_probs |= stream->calculateSoftmaxProbs();
+        direct_rows &=
+            !stream->usesBeamSearchTokenLayoutForCurrentStep() && stream->currentBatchSize() == stream->nextBatchSize();
+    }
+    torch::Tensor selected_probs_cpu;
+    torch::Tensor selected_logprobs_cpu;
+    if (any_softmax_probs && direct_rows) {
+        const auto& logits = merge_outputs.model_output.logits;
+        RTP_LLM_CHECK(logits.defined() && logits.dim() == 2
+                      && logits.size(0) >= static_cast<int64_t>(total_batch_size_out) && logits.size(1) > 0);
+        auto raw_logits   = logits.narrow(0, 0, total_batch_size_out).to(torch::kFloat32);
+        auto selected_ids = token_ids_for_copy.to(raw_logits.device(), torch::kLong).clamp(0, raw_logits.size(1) - 1);
+        auto selected     = raw_logits.gather(1, selected_ids) - rowLogSumExp(raw_logits, batch_invariant_);
+        selected_logprobs_cpu = copyToPinnedCpuAsync(selected, need_d2h_sync);
+        selected_probs_cpu    = copyToPinnedCpuAsync(selected.exp(), need_d2h_sync);
+    }
     syncPinnedCpuCopies(need_d2h_sync);
     RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugStringWithData<int32_t>(token_ids_cpu).c_str());
     int  batch_idx_in     = 0;
@@ -278,6 +309,8 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
                                  new_tokens_all,
                                  token_ids_cpu,
                                  success_cpu,
+                                 selected_probs_cpu,
+                                 selected_logprobs_cpu,
                                  custom_output_cpu,
                                  custom_output_batch_idx);
         };
@@ -318,6 +351,8 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
                                                   const torch::Tensor& new_tokens_all,
                                                   const torch::Tensor& token_ids_cpu,
                                                   const torch::Tensor& success_cpu,
+                                                  const torch::Tensor& selected_probs_cpu,
+                                                  const torch::Tensor& selected_logprobs_cpu,
                                                   const torch::Tensor& custom_output_cpu,
                                                   int                  custom_output_batch_idx) const {
 
@@ -441,7 +476,8 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
                                              config->prompt_logits_top_k,
                                              config->prompt_logits_start,
                                              config->prompt_logits_end,
-                                             config->return_target_logprob);
+                                             config->return_target_logprob,
+                                             batch_invariant_);
         if (output.has_value()) {
             prompt_logits_output = std::move(output.value());
         }
@@ -481,17 +517,22 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
 
     torch::Tensor current_softmax_result;
     if (stream->calculateSoftmaxProbs()) {
+        if (selected_probs_cpu.defined()) {
+            current_softmax_result = selected_probs_cpu.narrow(0, batch_idx_out, next_batch_size);
+        } else {
 #if USING_CUDA
-        // The in-place kernel must not overwrite model logits or the views returned to streams.
-        auto batch_softmax_input = raw_logits.to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true).contiguous();
-        cudaSoftmaxInplace(batch_softmax_input, at::cuda::getCurrentCUDAStream().stream());
+            // The in-place kernel must not overwrite model logits or the views returned to streams.
+            auto batch_softmax_input =
+                raw_logits.to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true).contiguous();
+            cudaSoftmaxInplace(batch_softmax_input, at::cuda::getCurrentCUDAStream().stream());
 #else
-        auto batch_softmax_input = torch::softmax(raw_logits.to(torch::kFloat32).contiguous(), -1);
+            auto batch_softmax_input = torch::softmax(raw_logits.to(torch::kFloat32).contiguous(), -1);
 #endif
-        auto batch_softmax_tensor = batch_softmax_input.cpu();
-        current_softmax_result    = torch::empty({(int64_t)next_batch_size, 1}, torch::kFloat32);
-        for (int i = 0; i < next_batch_size; ++i) {
-            current_softmax_result[i][0] = batch_softmax_tensor[get_src_idx(i)][new_tokens.data_ptr<int32_t>()[i]];
+            auto batch_softmax_tensor = batch_softmax_input.cpu();
+            current_softmax_result    = torch::empty({(int64_t)next_batch_size, 1}, torch::kFloat32);
+            for (int i = 0; i < next_batch_size; ++i) {
+                current_softmax_result[i][0] = batch_softmax_tensor[get_src_idx(i)][new_tokens.data_ptr<int32_t>()[i]];
+            }
         }
     }
 
@@ -545,6 +586,12 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
                                  stream->isContextStream() ? model_output.generation_prefill_cuda_graph_status :
                                                              GenerationPrefillCudaGraphStatus::NOT_REQUESTED,
                                  batch_custom_output};
+    if (model_output.routed_experts.defined()) {
+        update_info.routed_experts = model_output.routed_experts.narrow(0, token_offset, token_size);
+    }
+    if (stream->calculateSoftmaxProbs() && selected_logprobs_cpu.defined()) {
+        update_info.raw_logprobs = selected_logprobs_cpu.narrow(0, batch_idx_out, next_batch_size);
+    }
     stream->update(update_info, true, recorded_timings, cur_batch_size);
 }
 

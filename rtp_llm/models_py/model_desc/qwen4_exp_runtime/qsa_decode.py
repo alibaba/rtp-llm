@@ -333,7 +333,11 @@ def select_decode_tokens(
         rope_cos, rope_sin = position_state.rope(rope_config, group=True)
         position_state.stage()
     batch_invariant = getattr(indexer, "batch_invariant", False)
-    fused_writer = not batch_invariant
+    # Batch invariance keeps the transactional writer, which pools completed
+    # groups like prefill. The one-program-per-request fused writer is also
+    # batch invariant and is the only one a CUDA Graph can replay, so a graph
+    # run uses it for every decode step, captured or not.
+    fused_writer = not batch_invariant or getattr(indexer, "graph_decode_writer", False)
     if fused_writer:
         from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (
             is_supported,

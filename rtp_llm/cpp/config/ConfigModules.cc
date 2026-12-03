@@ -454,7 +454,10 @@ std::string RuntimeConfig::to_string() const {
             oss << ", ";
     }
     oss << "]\n"
-        << "specify_gpu_arch: " << specify_gpu_arch;
+        << "specify_gpu_arch: " << specify_gpu_arch << "\n"
+        << "rl_mode: " << rl_mode << "\n"
+        << "rl_run_id: " << rl_run_id << "\n"
+        << "rl_manifest_dir: " << rl_manifest_dir;
     return oss.str();
 }
 
