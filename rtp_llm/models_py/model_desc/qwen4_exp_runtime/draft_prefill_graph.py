@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 
-import numpy as np
 import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
@@ -63,10 +62,6 @@ class DraftPrefillGraphReplay(Mapping):
         self.position_factor = position_factor
         self.token_capacity = token_capacity
         self.state_cache = state_cache
-        self._host_pos_cache = {}
-        self._dev_pos_cache = {}
-        self._host_cu_cache = {}
-        self._host_canonical_cache = {}
 
     def __getitem__(self, key):
         return self.impls[key]
@@ -107,17 +102,21 @@ class DraftPrefillGraphReplay(Mapping):
             raise RuntimeError(
                 "QSA draft graph cu_seqlens do not partition the live token capacity"
             )
-        anchor_in_np = anchor.input_lengths.numpy()
-        anchor_pr_np = anchor.prefix_lengths.numpy()
         state_geometry = None
         for tag, pool_size, page_size, compressed in self.bounds:
             inputs = groups[tag]
             if (
                 inputs.input_lengths is not anchor.input_lengths
-                and not np.array_equal(inputs.input_lengths.numpy(), anchor_in_np)
+                and (
+                    inputs.input_lengths.device != anchor.input_lengths.device
+                    or not torch.equal(inputs.input_lengths, anchor.input_lengths)
+                )
             ) or (
                 inputs.prefix_lengths is not anchor.prefix_lengths
-                and not np.array_equal(inputs.prefix_lengths.numpy(), anchor_pr_np)
+                and (
+                    inputs.prefix_lengths.device != anchor.prefix_lengths.device
+                    or not torch.equal(inputs.prefix_lengths, anchor.prefix_lengths)
+                )
             ):
                 raise RuntimeError("QSA draft graph cache groups disagree on lengths")
             if tag == INDEXER_STATE_TAG:
@@ -135,7 +134,6 @@ class DraftPrefillGraphReplay(Mapping):
                 raise RuntimeError(
                     "QSA draft graph replay requires host int32 block tables"
                 )
-            values = table.numpy()
             for row, (length, prefix) in enumerate(zip(lengths, prefixes)):
                 if not length:
                     continue
@@ -147,11 +145,12 @@ class DraftPrefillGraphReplay(Mapping):
                     raise RuntimeError(
                         "QSA draft graph block table does not cover the visible tail"
                     )
-                sub = values[row, :end]
-                if sub.size and (int(sub.min()) <= 0 or int(sub.max()) >= pool_size):
-                    raise RuntimeError(
-                        "QSA draft graph live row resolves to an unallocated or out-of-range physical block"
-                    )
+                if end > 0:
+                    sub = table[row, :end]
+                    if int(sub.amin()) <= 0 or int(sub.amax()) >= pool_size:
+                        raise RuntimeError(
+                            "QSA draft graph live row resolves to an unallocated or out-of-range physical block"
+                        )
         # The draft uses logical Base-RoPE coordinates. The target transports
         # MRoPE coordinates, which differ after an image or timestamped frame;
         # normalize this graph-owned buffer just as eager draft prefill does.
@@ -162,67 +161,28 @@ class DraftPrefillGraphReplay(Mapping):
         ):
             raise RuntimeError("QSA draft graph transported position capacity changed")
         n_pos = len(positions)
-        pos_key = (n_pos, transported.dtype, transported.is_cuda)
-        if pos_key not in self._host_pos_cache:
-            self._host_pos_cache[pos_key] = torch.empty(
-                n_pos,
-                dtype=transported.dtype,
-                device="cpu",
-                pin_memory=transported.is_cuda,
-            )
-        pos_host = self._host_pos_cache[pos_key]
-        if n_pos:
-            pos_np = np.asarray(positions, dtype=pos_host.numpy().dtype)
-            pos_host.numpy()[:] = pos_np
-        else:
-            pos_np = None
-
-        can_key = (
-            self.token_capacity,
-            self.position_factor,
-            transported.dtype,
-            transported.is_cuda,
+        expected_positions = torch.tensor(
+            positions,
+            dtype=transported.dtype,
+            device="cpu",
+            pin_memory=transported.is_cuda,
         )
-        if can_key not in self._host_canonical_cache:
-            self._host_canonical_cache[can_key] = torch.empty(
-                (self.token_capacity, self.position_factor),
-                dtype=transported.dtype,
-                device="cpu",
-                pin_memory=transported.is_cuda,
-            )
-        canonical_host = self._host_canonical_cache[can_key]
-        can_np = canonical_host.numpy()
-        if n_pos < self.token_capacity:
-            can_np[n_pos:].fill(0)
-        if n_pos:
-            can_np[:n_pos] = pos_np[:, None]
-
         if transported.is_cuda:
-            dev_pos_key = (n_pos, transported.dtype, transported.device)
-            if dev_pos_key not in self._dev_pos_cache:
-                self._dev_pos_cache[dev_pos_key] = torch.empty(
-                    n_pos, dtype=transported.dtype, device=transported.device
-                )
-            expected_positions = self._dev_pos_cache[dev_pos_key]
-            if n_pos:
-                expected_positions.copy_(pos_host, non_blocking=True)
-        else:
-            expected_positions = pos_host
+            expected_positions = expected_positions.to(
+                device=transported.device, non_blocking=True
+            )
+        canonical = transported.reshape(self.token_capacity, self.position_factor)
+        if n_pos:
+            canonical[:n_pos].copy_(expected_positions.unsqueeze(1))
+        if n_pos < self.token_capacity:
+            canonical[n_pos:].zero_()
 
-        copied = set()
-        first_target = None
+        copied = {transported.data_ptr()}
         for value in groups.values():
             target = value.combo_position_ids
             ptr = target.data_ptr()
             if ptr not in copied:
-                if first_target is None:
-                    target.copy_(
-                        canonical_host.reshape_as(target),
-                        non_blocking=transported.is_cuda,
-                    )
-                    first_target = target
-                else:
-                    target.copy_(first_target.reshape_as(target))
+                target.copy_(transported.reshape_as(target))
                 copied.add(ptr)
         if state_geometry is None:
             raise RuntimeError("QSA draft graph requires a raw-state cache group")
@@ -275,16 +235,11 @@ class DraftPrefillGraphReplay(Mapping):
                 : len(positions)
             ]
             invalid_positions = (actual != expected_positions.unsqueeze(1)).any()
-            cu_key = (len(expected), cu.dtype, cu.is_cuda)
-            if cu_key not in self._host_cu_cache:
-                self._host_cu_cache[cu_key] = torch.empty(
-                    len(expected), dtype=cu.dtype, device="cpu", pin_memory=cu.is_cuda
-                )
-            cu_host = self._host_cu_cache[cu_key]
-            cu_host.numpy()[:] = np.asarray(expected, dtype=cu_host.numpy().dtype)
-            expected_cu = (
-                cu_host.to(device=cu.device, non_blocking=True) if cu.is_cuda else cu_host
+            expected_cu = torch.tensor(
+                expected, dtype=cu.dtype, device="cpu", pin_memory=cu.is_cuda
             )
+            if cu.is_cuda:
+                expected_cu = expected_cu.to(device=cu.device, non_blocking=True)
             invalid_replay = invalid_state | invalid_positions | torch.any(cu != expected_cu)
         if bool(invalid_replay.item()):
             raise RuntimeError(

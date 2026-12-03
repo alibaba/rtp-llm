@@ -208,6 +208,15 @@ class DraftPrefillGraphTest(unittest.TestCase):
                     hook.prepare_cuda_graph(groups)
                 delegate.prepare_cuda_graph.assert_not_called()
 
+    def test_replay_rejects_group_length_mismatch(self):
+        hook, groups, delegate = self._replay()
+        groups[INDEXER_KV_TAG].input_lengths = torch.tensor(
+            [2, 3, 0], dtype=torch.int32
+        )
+        with self.assertRaisesRegex(RuntimeError, "disagree on lengths"):
+            hook.prepare_cuda_graph(groups)
+        delegate.prepare_cuda_graph.assert_not_called()
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA replay mirrors are required")
     def test_replay_uses_device_state_table_with_stale_host_table(self):
         hook, groups, delegate = self._replay(device="cuda")

@@ -199,7 +199,7 @@ public:
                                     bool                                copy_input_data,
                                     const AttentionInputMetadataParams* metadata = nullptr);
     void updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) override;
-    bool skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const override;
+    bool skipsHostMirrorD2H(const CudaGraphState& state) const override;
     bool canRun(const PyModelInputs& inputs,
                 CudaGraphState&      state,
                 CudaGraphCheckMode   mode = CudaGraphCheckMode::FORWARD) override;

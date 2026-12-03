@@ -162,6 +162,10 @@ private:
     GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
     CudaGraphState& selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
     std::optional<size_t> selectDSparkGraphIndex(const torch_ext::PyAttentionInputs& attention_inputs) const;
+    void                  resolveDeferredContextTotalKvLength(torch_ext::PyAttentionInputs&    attn_inputs,
+                                                              torch_ext::AttentionInputsByTag& tagged_inputs,
+                                                              torch_ext::PyAttentionInputs*    extra_attn_inputs   = nullptr,
+                                                              torch_ext::AttentionInputsByTag* extra_tagged_inputs = nullptr);
     void                  cleanupAfterConstructionFailure() noexcept;
 
     // Member variables (formerly inherited from GptModel)

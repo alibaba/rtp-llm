@@ -169,6 +169,15 @@ class GatedResidualTest(unittest.TestCase):
         for got, want in zip(actual, expected):
             torch.testing.assert_close(got, want, atol=0, rtol=0)
 
+    def test_persistent_mix_rejects_inject_without_compute_weight(self):
+        from types import SimpleNamespace
+
+        unit = self._build(self.inject)
+        unit.inject_projection = SimpleNamespace(
+            bias=None, role="DECODE", compute_weight=None
+        )
+        self.assertIsNone(unit._persistent_mix_inputs())
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_composed_injection_norm_rounding_and_graph_replay(self):
         for hidden in (127, 2560):

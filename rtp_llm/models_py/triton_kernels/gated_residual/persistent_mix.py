@@ -16,6 +16,15 @@ import triton.language as tl
 
 _PERSISTENT_MIX_MAX_ROWS = 32
 _COUNTERS_CACHE = {}
+_SM_COUNT_CACHE = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    if device not in _SM_COUNT_CACHE:
+        _SM_COUNT_CACHE[device] = torch.cuda.get_device_properties(
+            device
+        ).multi_processor_count
+    return _SM_COUNT_CACHE[device]
 
 
 def get_persistent_counters(device: torch.device) -> torch.Tensor:
@@ -246,12 +255,12 @@ def _hc_mix_persistent_kernel(
             mask=mask_m[:, None] & mask_j[None, :],
         )
 
-    # Phase 3: last CTA resets barrier counters so CUDA Graph replays cleanly.
+    # Phase 3: last CTA resets barrier counters with GPU-scope release before next replay.
     ticket = tl.atomic_add(counters_ptr + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == num_ctas - 1:
-        tl.store(counters_ptr + 0, 0)
-        tl.store(counters_ptr + 1, 0)
-        tl.store(counters_ptr + 2, 0)
+        tl.atomic_xchg(counters_ptr + 0, 0, sem="release", scope="gpu")
+        tl.atomic_xchg(counters_ptr + 1, 0, sem="release", scope="gpu")
+        tl.atomic_xchg(counters_ptr + 2, 0, sem="release", scope="gpu")
 
 
 def _valid_weight(w: Optional[torch.Tensor], expected_dtype: torch.dtype) -> bool:
@@ -339,8 +348,9 @@ def try_persistent_hc_mix(
     scale_up: Optional[torch.Tensor] = None,
     w_inj: Optional[torch.Tensor] = None,
     counters: Optional[torch.Tensor] = None,
+    validated: bool = False,
 ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
-    if not can_use_persistent_hc_mix(
+    if not validated and not can_use_persistent_hc_mix(
         normed,
         w_down,
         w_up,
@@ -364,7 +374,7 @@ def try_persistent_hc_mix(
     lowrank = w_down.shape[0]
     normed_2d = normed.reshape(rows, hc_hidden)
 
-    num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
+    num_ctas = _sm_count(device)
     split_k = min(16, hc_hidden // 256)
     t_partial = torch.empty(
         (split_k, rows_pad, lowrank), dtype=torch.float32, device=device
