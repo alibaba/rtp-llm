@@ -84,10 +84,13 @@ public:
         std::vector<std::vector<size_t>> geometryRequests;
     };
 
+    enum class DiscreteStart { Original, Greedy, Compare };
+
     struct DiscreteRefinementStats {
         size_t evaluations = 0;
         size_t moves = 0;
         bool budgetExhausted = false;
+        bool adoptedGreedy = false;
     };
 
     struct SchedInfo {
@@ -147,6 +150,7 @@ public:
             int64_t elapsedUs = 0;
             size_t actualLoopCount = 0;
             std::string stopReason;
+            bool adoptedGreedy = false;
             size_t refinementEvaluations = 0;
             size_t refinementMoves = 0;
         };
@@ -171,7 +175,7 @@ public:
                        const uint32_t *bestNodeIndexes, size_t requestCount,
                        int64_t elapsedUs, size_t actualLoopCount,
                        const std::string &stopReason, size_t refinementEvaluations = 0,
-                       size_t refinementMoves = 0);
+                       size_t refinementMoves = 0, bool adoptedGreedy = false);
         void finish(NaviSchedScheduleContext &context, const float *costs,
                     const double *weights, size_t requestCount, size_t nodeCount);
 
@@ -273,7 +277,8 @@ public:
         uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
         const double *inverseRequestTokenCounts, double tokenNormalizationDenominator,
         double lambda, double latencyWeightConcavity, double &value, int64_t timeBudgetUs,
-        size_t maxEvaluations, DiscreteRefinementStats &stats);
+        size_t maxEvaluations, DiscreteRefinementStats &stats,
+        DiscreteStart start = DiscreteStart::Original);
     static int64_t discreteRefinementBudgetUs(int64_t optimizationTimeBudgetUs,
                                               int64_t elapsedUs);
     static void backwardNodeRange(const NaviSchedScheduleContext &context,
@@ -316,6 +321,12 @@ public:
                                size_t iteration);
 
 private:
+    static bool improveDiscreteAssignment(
+        const NaviSchedScheduleContext &context, const float *costs,
+        uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
+        const double *inverseRequestTokenCounts, double tokenNormalizationDenominator,
+        double lambda, double latencyWeightConcavity, double &value, int64_t timeBudgetUs,
+        size_t maxEvaluations, DiscreteRefinementStats &stats);
     static double forwardDiscreteImpl(
         const NaviSchedScheduleContext &context, const float *costs,
         const uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
