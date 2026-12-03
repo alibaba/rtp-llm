@@ -275,6 +275,29 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DeviceAndHostWatermarksEvictToDiskAn
     }
 
     ASSERT_NO_FATAL_FAILURE(initManager(/*device_blocks=*/8));
+    verifyDiskPrefixReuseAfterWatermarkEviction();
+}
+
+TEST_P(KVCacheManagerWithTierCacheTest, FullAndLinearRequestsReuseDiskPrefix) {
+    if (GetParam() != TierLayout::HOST_DISK) {
+        GTEST_SKIP() << "disk round-trip requires the HostDisk layout";
+    }
+    cache_config_ = makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/8, /*tokens_per_block=*/4, DataType::TYPE_FP16, /*group_layer_num=*/2, 1, 32);
+    manager_ = std::make_shared<KVCacheManager>(
+        cache_config_, /*warmup=*/false, nullptr, makeTierConfig(GetParam(), disk_dir_.path()));
+    ASSERT_TRUE(manager_->init());
+    const auto cache = manager_->blockTreeCache();
+    ASSERT_NE(cache, nullptr);
+    const auto& groups = cache->groupSets();
+    ASSERT_EQ(groups.size(), 2u);
+    ASSERT_TRUE(std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+        return group->groupType() == CacheGroupType::LINEAR;
+    }));
+    verifyDiskPrefixReuseAfterWatermarkEviction();
+}
+
+void KVCacheManagerWithTierCacheTest::verifyDiskPrefixReuseAfterWatermarkEviction() {
     ASSERT_NE(manager_, nullptr);
     auto cache = manager_->blockTreeCache();
 
@@ -517,6 +540,8 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DeviceAndHostWatermarksEvictToDiskAn
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
         requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+    ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
+        manager_, *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{load_resource, load_token_ids});
     const size_t submits_before_second_hit = pausable_engine->submittedDescriptorCount();

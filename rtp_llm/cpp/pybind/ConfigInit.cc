@@ -496,6 +496,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("device_cache_evict_max_pending_bytes", &KVCacheConfig::device_cache_evict_max_pending_bytes)
         .def_readwrite("host_cache_evict_max_pending_bytes", &KVCacheConfig::host_cache_evict_max_pending_bytes)
         .def_readwrite("disk_cache_staging_block_count", &KVCacheConfig::disk_cache_staging_block_count)
+        .def_readwrite("disk_cache_full_staging_block_count", &KVCacheConfig::disk_cache_full_staging_block_count)
+        .def_readwrite("disk_cache_swa_staging_block_count", &KVCacheConfig::disk_cache_swa_staging_block_count)
+        .def_readwrite("disk_cache_linear_staging_block_count", &KVCacheConfig::disk_cache_linear_staging_block_count)
         .def_readwrite("memory_cache_max_descriptors_per_transfer_batch",
                        &KVCacheConfig::memory_cache_max_descriptors_per_transfer_batch)
         .def_readwrite("block_tree_task_pool_size", &KVCacheConfig::block_tree_task_pool_size)
@@ -591,7 +594,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      28,
+                                      29,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -675,7 +678,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_linear_cache_reclaim,
                                       self.kv_cache_pool_block_weights,
                                       self.block_tree_last_tier_evict_strategy,
-                                      self.device_cache_evict_max_pending_bytes);
+                                      self.device_cache_evict_max_pending_bytes,
+                                      self.disk_cache_full_staging_block_count,
+                                      self.disk_cache_swa_staging_block_count,
+                                      self.disk_cache_linear_staging_block_count);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -689,12 +695,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       (size 81).
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
-                const py::tuple eviction_state = t;
-                const auto eviction_version    = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool has_eviction_fields = (eviction_version == 28 && t.size() == 83)
-                                                 || (eviction_version == 27 && t.size() == 86)
-                                                 || (eviction_version == 26 && t.size() == 85);
-                if (has_eviction_fields) {
+                const py::tuple extended_state = t;
+                const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
+                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
+                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
+                const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
+                                                 || (extended_version == 27 && t.size() == 86)
+                                                 || (extended_version == 26 && t.size() == 85);
+                if (has_eviction_fields || has_v26_staging) {
                     t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
                     t[1] = py::int_(25);
                 }
@@ -908,8 +917,14 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
                 }
                 if (has_eviction_fields) {
-                    c.block_tree_last_tier_evict_strategy  = eviction_state[81].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = eviction_state[82].cast<int64_t>();
+                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
+                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
+                }
+                if (has_v29_staging || has_v26_staging) {
+                    const size_t offset = has_v29_staging ? 83 : 81;
+                    c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
+                    c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
+                    c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();

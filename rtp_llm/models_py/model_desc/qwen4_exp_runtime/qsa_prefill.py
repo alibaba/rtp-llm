@@ -25,6 +25,7 @@ from .qsa_cache_views import (
 )
 from .qsa_selection import select_qsa_paged_tokens
 from .qsa_step_plan import get_cold_step_plan
+from .step_metadata import cached_step_value, tensor_signature
 
 
 def write_prefill_indexer_cache(
@@ -695,7 +696,7 @@ def _incremental_prefill_selection(
                 norm_eps=float(indexer.norm_eps),
             )
             object.__setattr__(self, "_side_cache_undo", undo)
-        else:
+        elif draft or not _try_prefix_prefill_write(self, plan, raw_keys, indexer):
             self._write_indexer_cache_transactional(
                 raw_keys,
                 plan.cu_seqlens,
@@ -790,6 +791,76 @@ def _incremental_prefill_selection(
     if selected.shape[0] == token_count:
         return selected
     return selected.index_select(0, valid_rows_map)
+
+
+def _try_prefix_prefill_write(context, plan, raw_keys, indexer):
+    gamma = indexer.k_norm_gamma
+    if (
+        torch.version.hip is not None
+        or torch.cuda.get_device_capability(raw_keys.device) != (12, 0)
+        or context.main_inputs.is_cuda_graph
+        or context.main_inputs.is_s_padded
+        or plan.ratio != 4
+        or plan.head_dim != 128
+        or plan.kv_tokens_per_block != 128
+        or plan.state_tokens_per_block != 128
+        or not plan.kv_pool.is_contiguous()
+        or not plan.state_pool.is_contiguous()
+        or gamma.dtype not in (torch.float32, torch.bfloat16)
+        or not gamma.is_contiguous()
+        or raw_keys.shape[0] > 4 * 262144
+        or raw_keys.requires_grad
+        or gamma.requires_grad
+        or not math.isfinite(float(indexer.norm_eps))
+        or indexer.norm_eps < 0
+        or plan.rope_cos.shape != (raw_keys.shape[0], 64)
+        or plan.rope_sin.shape != plan.rope_cos.shape
+        or plan.rope_cos.dtype != torch.bfloat16
+        or plan.rope_sin.dtype != torch.bfloat16
+    ):
+        return False
+
+    from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
+        prepare_prefix_write_tables,
+        write_prefix_prefill,
+    )
+
+    inputs = context.main_inputs
+    cu = inputs.cu_seqlens_device
+    pool_sizes = (plan.state_pool.shape[0], plan.kv_pool.shape[0])
+    tables = cached_step_value(
+        context,
+        (
+            "prefix_prefill_write_tables",
+            tensor_signature(inputs.prefix_lengths),
+            tensor_signature(cu),
+            tensor_signature(plan.kv_table),
+            tensor_signature(plan.state_table),
+            tuple(plan.lengths),
+            pool_sizes,
+        ),
+        lambda: prepare_prefix_write_tables(
+            cu, plan.lengths, plan.prefixes, plan.kv_table, plan.state_table, pool_sizes
+        ),
+    )
+    if tables is None:
+        return False
+    if context._side_cache_undo is not None:
+        raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
+    undo = write_prefix_prefill(
+        raw_keys,
+        cu,
+        plan.lengths,
+        plan.rope_cos,
+        plan.rope_sin,
+        gamma,
+        plan.kv_pool,
+        plan.state_pool,
+        tables,
+        norm_eps=float(indexer.norm_eps),
+    )
+    object.__setattr__(context, "_side_cache_undo", undo)
+    return True
 
 
 def _select_prefix_prefill_chunks(q, weights, plan):

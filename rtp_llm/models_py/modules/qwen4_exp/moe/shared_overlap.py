@@ -622,6 +622,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             stream = self._reused_shared_stream
         if not (
             stream is not None
+            and not torch.are_deterministic_algorithms_enabled()
             and hidden_states.is_cuda
             and hidden_states.device == stream.device
             and hidden_states.dtype == torch.bfloat16

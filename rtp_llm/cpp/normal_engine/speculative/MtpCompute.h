@@ -79,6 +79,8 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
  * COMPACT syncs shapes and data because compaction changes input sizes.
  * FIXED_WIDTH broadcasts only tokens, hidden states and output indexes into matching CUDA buffers;
  * the remaining input fields must already agree across ranks. */
+void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int root, int tp_rank);
+
 void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
                                  DraftInputLayout         layout,
                                  const ParallelismConfig& parallelism_config);

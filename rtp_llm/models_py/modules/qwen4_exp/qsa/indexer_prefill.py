@@ -1,4 +1,4 @@
-"""Transactional, zero-prefix QSA prefill for the released BF16 layout."""
+"""Transactional QSA prefill writes for the released BF16 layout."""
 
 import itertools
 
@@ -40,7 +40,9 @@ def restore_padded_indexer_cache(undo: IndexerCacheUndo) -> None:
             _restore_slots[(slots.numel(),)](pool, slots, original, num_warps=4)
 
 
-def _check_host_mirrors(lengths, cu, tables, device_tables, pool_sizes, page_size):
+def _check_host_mirrors(
+    lengths, cu, tables, device_tables, pool_sizes, page_size=128
+):
     """Validate C++'s CPU sources of the device metadata without a GPU readback.
 
     None means that a device-only path must use the GPU preflight below. C++
@@ -219,7 +221,136 @@ def write_zero_prefix_prefill(
                 )
         elif host_alias:
             return None
+    return _write_prefill_window(
+        raw_keys,
+        cu_seqlens,
+        lengths,
+        rope_cos,
+        rope_sin,
+        gamma,
+        kv_pool,
+        kv_table,
+        state_pool,
+        state_table,
+        page_size=page_size,
+        norm_eps=norm_eps,
+        emit_dense_keys=emit_dense_keys,
+    )
 
+
+def _prefill_tables_aliased(
+    lengths,
+    cu,
+    tables,
+    pool_sizes,
+    host_cu=None,
+    host_tables=(None, None),
+):
+    host_alias = _check_host_mirrors(lengths, host_cu, host_tables, tables, pool_sizes)
+    if host_alias is not None:
+        return host_alias
+
+    # Device-only tables use one readback for the whole write plan.
+    batch = len(lengths)
+    expected = [0, *itertools.accumulate(lengths)]
+    counts = (
+        [triton.cdiv(n, 128) for n in lengths],
+        [triton.cdiv(n // 4 * 4, 128) for n in lengths],
+    )
+    metadata = torch.tensor(
+        [*expected, *counts[0], *counts[1]],
+        dtype=torch.int32,
+        device="cpu",
+        pin_memory=True,
+    ).to(device=cu.device, non_blocking=True)
+    invalid = torch.any(cu != metadata[: batch + 1])
+    aliases = torch.zeros((), dtype=torch.bool, device=cu.device)
+    sentinel = torch.iinfo(torch.int32).max
+    for index, (table, size) in enumerate(zip(tables, pool_sizes)):
+        offset = batch + 1 + index * batch
+        required = (
+            torch.arange(table.shape[1], device=cu.device)[None, :]
+            < metadata[offset : offset + batch, None]
+        )
+        invalid = invalid | torch.any(required & ((table <= 0) | (table >= size)))
+        ids = torch.where(required, table, sentinel).flatten().sort().values
+        aliases = aliases | torch.any((ids[1:] == ids[:-1]) & (ids[1:] != sentinel))
+    verdict = int((invalid.to(torch.int32) + 2 * aliases.to(torch.int32)).item())
+    if verdict & 1:
+        raise ValueError("QSA prefill has invalid cu_seqlens or physical block ids")
+    return bool(verdict & 2)
+
+
+def prepare_prefix_write_tables(
+    cu, lengths, prefixes, kv_table, state_table, pool_sizes
+):
+    """Resolve each aligned suffix's destination pages once per forward."""
+    pages = triton.cdiv(max(lengths), 128)
+    columns = (prefixes[:, None] // 128) + torch.arange(pages, device=cu.device)
+
+    def suffix(table):
+        in_bounds = columns < table.shape[1]
+        selected = table.gather(1, columns.clamp_max(table.shape[1] - 1))
+        return selected.masked_fill(~in_bounds, 0).contiguous()
+
+    kv, state = suffix(kv_table), suffix(state_table)
+    if _prefill_tables_aliased(lengths, cu, (state, kv), pool_sizes):
+        return None
+    return kv, state
+
+
+def write_prefix_prefill(
+    raw_keys,
+    cu,
+    lengths,
+    cos,
+    sin,
+    gamma,
+    kv_pool,
+    state_pool,
+    tables,
+    *,
+    norm_eps,
+):
+    """Write the packed suffix with the same kernels as zero-prefix prefill."""
+    kv_table, state_table = tables
+    return _write_prefill_window(
+        raw_keys,
+        cu.contiguous(),
+        lengths,
+        cos.contiguous(),
+        sin.contiguous(),
+        gamma,
+        kv_pool,
+        kv_table,
+        state_pool,
+        state_table,
+        page_size=128,
+        norm_eps=norm_eps,
+        packed_rope=True,
+    )["undo"]
+
+
+def _write_prefill_window(
+    raw_keys,
+    cu_seqlens,
+    lengths,
+    rope_cos,
+    rope_sin,
+    gamma,
+    kv_pool,
+    kv_table,
+    state_pool,
+    state_table,
+    *,
+    page_size,
+    norm_eps,
+    emit_dense_keys=False,
+    packed_rope=False,
+):
+    batch, maximum = len(lengths), max(lengths)
+    pages, groups = triton.cdiv(maximum, page_size), maximum // 4
+    device = raw_keys.device
     # index_qk_proj exposes K as a strided slice of the joint Q/K output.
     raw_keys = raw_keys.contiguous()
     dense_keys = (
@@ -267,9 +398,12 @@ def write_zero_prefix_prefill(
             PAGE=page_size,
             num_warps=4,
         )
-    token_state_slots = torch.empty(raw_keys.shape[0], dtype=torch.int64, device=device)
-    token_kv_slots = torch.empty_like(token_state_slots)
-    completed = torch.empty(raw_keys.shape[0], dtype=torch.bool, device=device)
+    if not packed_rope:
+        token_state_slots = torch.empty(
+            raw_keys.shape[0], dtype=torch.int64, device=device
+        )
+        token_kv_slots = torch.empty_like(token_state_slots)
+        completed = torch.empty(raw_keys.shape[0], dtype=torch.bool, device=device)
     # All allocations and snapshot launches precede any mutation.
     try:
         _state_write[(batch, pages)](
@@ -295,25 +429,29 @@ def write_zero_prefix_prefill(
                 MAX_LENGTH=maximum,
                 EPS=norm_eps,
                 EMIT_DENSE=emit_dense_keys,
+                PACKED_ROPE=packed_rope,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-        _metadata[(batch, triton.cdiv(maximum, 128))](
-            cu_seqlens,
-            state_table,
-            kv_table,
-            token_state_slots,
-            token_kv_slots,
-            completed,
-            STATE_WIDTH=state_table.shape[1],
-            KV_WIDTH=kv_table.shape[1],
-            PAGE=page_size,
-            num_warps=4,
-        )
+        if not packed_rope:
+            _metadata[(batch, triton.cdiv(maximum, 128))](
+                cu_seqlens,
+                state_table,
+                kv_table,
+                token_state_slots,
+                token_kv_slots,
+                completed,
+                STATE_WIDTH=state_table.shape[1],
+                KV_WIDTH=kv_table.shape[1],
+                PAGE=page_size,
+                num_warps=4,
+            )
     except BaseException:
         restore_padded_indexer_cache(undo)
         torch.cuda.current_stream(device).synchronize()
         raise
+    if packed_rope:
+        return {"undo": undo}
     return dict(
         state_slots=token_state_slots,
         kv_slots=token_kv_slots,

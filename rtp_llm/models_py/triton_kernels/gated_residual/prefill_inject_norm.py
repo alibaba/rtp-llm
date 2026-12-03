@@ -73,7 +73,9 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=T
     norm = torch.empty_like(x)
     sm90 = cached_device_capability(x.device) == (9, 0)
     collect = collect_scale and (
-        (1 <= rows <= 32768) if sm90 else (1 <= rows <= 4096 or 8192 <= rows <= 16384)
+        (1 <= rows <= 32768)
+        if sm90
+        else (7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384)
     )
     pdl = sm90_pdl_enabled(x.device)
     partial = (

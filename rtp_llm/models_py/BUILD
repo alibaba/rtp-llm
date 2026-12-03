@@ -345,6 +345,7 @@ py_library(
         ":utils",
         "//rtp_llm/resident_weights",
         "//rtp_llm:torch",
+        "//rtp_llm:torch_extension_lock",
         "//rtp_llm/models_py/triton_kernels:common",
         "//rtp_llm/models_py/triton_kernels:fla",
     ] + triton_deps(["triton"]),

@@ -831,4 +831,41 @@ void invokeMtpAdvanceCacheTable(const torch::Tensor& current,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__ void expandTargetVerifyPositionIdsKernel(const int32_t* __restrict__ prefix_lengths,
+                                                    int32_t* __restrict__ out_position_ids,
+                                                    int64_t batch_size,
+                                                    int64_t target_width,
+                                                    int64_t position_id_len_factor) {
+    const int64_t total = batch_size * target_width * position_id_len_factor;
+    const int64_t tid   = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= total) {
+        return;
+    }
+    const int64_t row_idx = tid / position_id_len_factor;
+    const int64_t b       = row_idx / target_width;
+    const int64_t step    = row_idx - b * target_width;
+    out_position_ids[tid] = prefix_lengths[b] + static_cast<int32_t>(step);
+}
+
+void invokeExpandTargetVerifyPositionIds(const torch::Tensor& prefix_lengths,
+                                         torch::Tensor&       out_position_ids,
+                                         int64_t              batch_size,
+                                         int64_t              target_width,
+                                         int64_t              position_id_len_factor,
+                                         cudaStream_t         stream) {
+    const int64_t total = batch_size * target_width * position_id_len_factor;
+    if (total <= 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int     grid_size  = static_cast<int>((total + block_size - 1) / block_size);
+    expandTargetVerifyPositionIdsKernel<<<grid_size, block_size, 0, stream>>>(
+        prefix_lengths.data_ptr<int32_t>(),
+        out_position_ids.data_ptr<int32_t>(),
+        batch_size,
+        target_width,
+        position_id_len_factor);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace rtp_llm

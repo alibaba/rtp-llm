@@ -781,6 +781,9 @@ class KVCacheConfig:
     memory_cache_max_descriptors_per_transfer_batch: int
     host_cache_evict_max_pending_bytes: int
     disk_cache_staging_block_count: int
+    disk_cache_full_staging_block_count: int | None
+    disk_cache_swa_staging_block_count: int | None
+    disk_cache_linear_staging_block_count: int | None
     multi_task_prompt: str
     multi_task_prompt_str: str
     multi_task_prompt_tokens: dict[str, list[int]]

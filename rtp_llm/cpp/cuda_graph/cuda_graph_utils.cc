@@ -4,6 +4,29 @@
 
 namespace rtp_llm {
 
+bool shouldSkipHostBlockTableMirrorD2H(const py::object& attn_pyobj) {
+    py::gil_scoped_acquire gil;
+    if (!attn_pyobj || attn_pyobj.is_none()) {
+        return false;
+    }
+    if (py::isinstance<py::dict>(attn_pyobj)) {
+        auto impls = attn_pyobj.cast<py::dict>();
+        if (impls.empty()) {
+            return false;
+        }
+        for (auto item : impls) {
+            auto val = item.second;
+            if (!val || val.is_none() || !py::hasattr(val, "skip_host_block_table_mirror_d2h")
+                || !val.attr("skip_host_block_table_mirror_d2h").cast<bool>()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return py::hasattr(attn_pyobj, "skip_host_block_table_mirror_d2h")
+           && attn_pyobj.attr("skip_host_block_table_mirror_d2h").cast<bool>();
+}
+
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {
     for (auto& [tag, tagged_inputs] : inputs.attention_inputs_by_tag) {
         (void)tag;

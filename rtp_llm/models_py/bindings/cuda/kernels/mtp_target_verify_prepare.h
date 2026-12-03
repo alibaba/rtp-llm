@@ -75,4 +75,13 @@ void invokeMtpAdvanceCacheTable(const torch::Tensor& current,
                                 int64_t              tokens_per_block,
                                 cudaStream_t         stream);
 
+// Single-kernel expansion for target-verify/draft position IDs when all per-axis offsets equal 0:
+// out_position_ids[(b * target_width + step) * factor + d] = prefix_lengths[b] + step.
+void invokeExpandTargetVerifyPositionIds(const torch::Tensor& prefix_lengths,
+                                         torch::Tensor&       out_position_ids,
+                                         int64_t              batch_size,
+                                         int64_t              target_width,
+                                         int64_t              position_id_len_factor,
+                                         cudaStream_t         stream);
+
 }  // namespace rtp_llm

@@ -127,6 +127,8 @@ void CudaGraphRunner::capturePrefill() {
             prepareFmhaImpl(graph_instances_[seq_len].mem_hold_.py_model_inputs_, true);
         graph_instances_[seq_len].mem_hold_.device_attention_preparation_ =
             supportsDeviceAttentionPreparation(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
+        graph_instances_[seq_len].mem_hold_.skip_host_block_table_mirror_d2h_ =
+            shouldSkipHostBlockTableMirrorD2H(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.

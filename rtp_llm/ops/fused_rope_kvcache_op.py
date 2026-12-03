@@ -276,6 +276,7 @@ class FusedRopeKVCacheDecodeOp:
         self.attn_configs = attn_configs
         self._dummy_scale: Optional[torch.Tensor] = None
         self._sequence_lengths_device: Optional[torch.Tensor] = None
+        self.use_device_plus_1: bool = False
 
     def _get_kv_scale(self, kv_cache: LayerKVCache) -> Optional[torch.Tensor]:
         # FP8 KV cache uses direct cast (no dynamic scaling), so the kernel always writes
@@ -316,6 +317,20 @@ class FusedRopeKVCacheDecodeOp:
         ``forbid_reallocation=True`` and enqueue this refresh on the same stream
         as the subsequent graph replay.
         """
+        if (
+            self.use_device_plus_1
+            and forbid_reallocation
+            and attn_inputs.is_cuda_graph
+            and self._sequence_lengths_device is not None
+        ):
+            sp1 = attn_inputs.sequence_lengths_plus_1_device
+            if (
+                sp1 is not None
+                and sp1.is_cuda
+                and sp1.dtype == torch.int32
+                and sp1.shape == self._sequence_lengths_device.shape
+            ):
+                return torch.sub(sp1, 1, out=self._sequence_lengths_device)
         sequence_lengths = attn_inputs.sequence_lengths
         if sequence_lengths is None or sequence_lengths.numel() == 0:
             raise DecodeRopeContractError(

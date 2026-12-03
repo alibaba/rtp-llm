@@ -565,6 +565,10 @@ public:
         return {std::vector<bool>(streams.size(), true), streams};
     }
 
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
+
     absl::Status stop() override {
         return absl::OkStatus();
     }
@@ -1050,6 +1054,10 @@ class CompletionEngine: public EngineBase {
 public:
     CompletionEngine(bool commit_before_poll, bool fail):
         EngineBase(EngineInitParams{}), commit_before_poll_(commit_before_poll), fail_(fail) {}
+
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
 
     GenerateStreamPtr makeStream(const std::shared_ptr<GenerateInput>& input) override {
         ModelConfig model;

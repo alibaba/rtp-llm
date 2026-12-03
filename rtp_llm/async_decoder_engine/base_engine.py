@@ -30,6 +30,13 @@ class BaseEngine:
     def set_serving(self, serving: bool) -> None:
         """Update service-status metrics without stopping in-flight work."""
 
+    def start_service(self) -> None:
+        """Start deferred listeners when the engine owns a service endpoint."""
+
+    def update_runtime_endpoints(self, runtime_config, world_info) -> None:
+        """Repair endpoint state for engines supporting template restore."""
+        raise RuntimeError("engine does not support template endpoint fixup")
+
     def ready(self) -> bool:
         return self.started
 
