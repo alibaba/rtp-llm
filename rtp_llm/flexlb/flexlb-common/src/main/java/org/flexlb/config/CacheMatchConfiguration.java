@@ -79,7 +79,7 @@ public class CacheMatchConfiguration {
                     "KVCM cache matching configuration: serviceId={}, address={}, namespace={}, "
                             + "requestTimeoutMs={}, leaderRefreshIntervalMs={}, "
                             + "heartbeatFailureThreshold={}, queryFailureThreshold={}, maxQueryRetryCount={}, "
-                            + "recoverySuccessThreshold={}, globalKvsHostCount={}, enableP2p={}, medium={}",
+                            + "recoverySuccessThreshold={}, topKHostCount={}, backendTypes={}, medium={}",
                     kvcmServiceRoute.getServiceId(),
                     kvcmConfig.getAddress(),
                     kvcmConfig.getNamespace(),
@@ -89,8 +89,8 @@ public class CacheMatchConfiguration {
                     kvcmRuntimeConfig.getQueryFailureThreshold(),
                     kvcmRuntimeConfig.getMaxQueryRetryCount(),
                     kvcmRuntimeConfig.getRecoverySuccessThreshold(),
-                    kvcmRuntimeConfig.getGlobalKvsHostCount(),
-                    kvcmRuntimeConfig.isEnableP2p(),
+                    kvcmRuntimeConfig.getTopKHostCount(),
+                    kvcmRuntimeConfig.getBackendTypes(),
                     kvcmRuntimeConfig.getMedium());
         }
         if (localStandbyEnabled) {

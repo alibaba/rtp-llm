@@ -306,7 +306,7 @@ final class FlexlbConfigValidator {
         positive(kvcm.getQueryFailureThreshold(), "cacheMatching.queryFailureThreshold");
         nonNegative(kvcm.getMaxQueryRetryCount(), "cacheMatching.maxQueryRetryCount");
         positive(kvcm.getRecoverySuccessThreshold(), "cacheMatching.recoverySuccessThreshold");
-        nonNegative(kvcm.getGlobalKvsHostCount(), "cacheMatching.globalKvsHostCount");
+        nonNegative(kvcm.getTopKHostCount(), "cacheMatching.topKHostCount");
         require(
                 kvcm.getLocalStandby() != null,
                 "cacheMatching.localStandby",

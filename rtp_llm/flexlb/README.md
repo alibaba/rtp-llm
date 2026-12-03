@@ -17,6 +17,24 @@ FlexLB is a high-performance, intelligent load balancer specifically designed fo
 - **Metrics & Monitoring**: Prometheus metrics integration
 - **Master Election**: ZooKeeper-based master election for high availability
 
+### KVCM cache matching
+
+In `FLEXLB_CONFIG`, the following `cacheMatching` section enables KVCM and selects both remote cache sources.
+
+```json
+{
+  "cacheMatching": {
+    "type": "KVCM",
+    "topKHostCount": 3,
+    "backendTypes": ["ST_TAIRMEMPOOL", "ST_EVENT_REPORT_L2"]
+  }
+}
+```
+
+KVCM ranks hosts by local prefix hits. For the first `topKHostCount` hosts, it also counts prefix blocks available from the selected remote sources. `ST_TAIRMEMPOOL` selects the shared Tair memory pool. `ST_EVENT_REPORT_L2` selects L2 cache on other nodes reachable via P2P. Either source can be selected independently. An empty list or a count of zero requests local matches only.
+
+The defaults are three hosts and `["ST_TAIRMEMPOOL"]`. When upgrading, rename `globalKvsHostCount` to `topKHostCount`. Replace `enableP2p: true` with both sources as shown above. For `enableP2p: false`, use the default list. The previous field names are rejected.
+
 ## Architecture
 
 FlexLB consists of four main modules:

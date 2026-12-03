@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -569,6 +570,25 @@ class ConfigServiceTest {
             config.getRequestLifecycle().getDecision().setLifetime(invalid);
             assertThrows(ConfigValidationException.class, () -> FlexlbConfigValidator.validate(config));
         }
+    }
+
+    @Test
+    void kvcmConfigUsesHostCacheStateOptions() {
+        String json = "{\"cacheMatching\":{\"type\":\"KVCM\"%s}}";
+        var defaults = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted("")).getCacheMatching();
+        assertEquals(3, defaults.getTopKHostCount());
+        assertEquals(List.of(KvcmCacheMatchingConfig.BackendType.ST_TAIRMEMPOOL), defaults.getBackendTypes());
+        var p2p = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted(
+                ",\"topKHostCount\":1,\"backendTypes\":[\"ST_EVENT_REPORT_L2\"]")).getCacheMatching();
+        assertEquals(1, p2p.getTopKHostCount());
+        assertEquals(List.of(KvcmCacheMatchingConfig.BackendType.ST_EVENT_REPORT_L2), p2p.getBackendTypes());
+        var local = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted(
+                ",\"backendTypes\":[]")).getCacheMatching();
+        assertTrue(local.getBackendTypes().isEmpty());
+        assertInvalid(json.formatted(",\"backendTypes\":[\"ST_3FS\"]"), "backendTypes");
+        assertInvalid(json.formatted(",\"topKHostCount\":-1"), "topKHostCount");
+        assertInvalid(json.formatted(",\"enableP2p\":true"), "enableP2p");
+        assertInvalid(json.formatted(",\"globalKvsHostCount\":3"), "globalKvsHostCount");
     }
 
     @Test

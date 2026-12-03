@@ -19,6 +19,7 @@ import org.flexlb.kvcm.grpc.GetHostCacheStateRequest;
 import org.flexlb.kvcm.grpc.GetHostCacheStateResponse;
 import org.flexlb.kvcm.grpc.HostCacheMatch;
 import org.flexlb.kvcm.grpc.QueryType;
+import org.flexlb.kvcm.grpc.StorageType;
 import org.flexlb.listener.ApplicationWarmupState;
 import org.springframework.stereotype.Component;
 
@@ -206,16 +207,24 @@ public class KvcmGrpcClient {
             throw new KvcmQueryException("KVCM leader is unavailable");
         }
 
-        GetHostCacheStateRequest request =
+        int topK = config.getTopKHostCount();
+        GetHostCacheStateRequest.Builder builder =
                 GetHostCacheStateRequest.newBuilder()
                         .setTraceId(requestId)
                         .setInstanceId(namespace)
                         .setQueryType(queryType)
                         .addAllBlockCacheKeys(blockCacheKeys)
                         .addAllMedium(config.getMedium())
-                        .setGlobalKvsHostCount(Math.max(0, config.getGlobalKvsHostCount()))
-                        .setEnableP2P(config.isEnableP2p())
-                        .build();
+                        .setTopKHostCount(topK);
+        if (topK > 0) {
+            for (var backend : config.getBackendTypes()) {
+                builder.addBackendTypes(switch (backend) {
+                    case ST_TAIRMEMPOOL -> StorageType.ST_TAIRMEMPOOL;
+                    case ST_EVENT_REPORT_L2 -> StorageType.ST_EVENT_REPORT_L2;
+                });
+            }
+        }
+        GetHostCacheStateRequest request = builder.build();
 
         long startTimeNanos = System.nanoTime();
         int responseBytes = 0;
