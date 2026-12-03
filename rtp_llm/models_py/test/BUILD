@@ -5,6 +5,7 @@ exports_files(["defs.bzl", "test_main.py"])
 py_library(
     name = "test_runner",
     srcs = ["__init__.py", "test_runner.py"],
+    deps = ["//rtp_llm/test/utils:hang_watchdog"],
 )
 
 py_test(
