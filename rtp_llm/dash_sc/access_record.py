@@ -822,7 +822,13 @@ class GrpcAccessRecord:
                 is_first_token = True
         return is_first, is_first_token, now
 
-    def resolve_status(self, context, exc: Optional[BaseException]) -> float:
+    def resolve_status(
+        self,
+        context,
+        exc: Optional[BaseException],
+        *,
+        terminal_delivered: Optional[bool] = None,
+    ) -> float:
         """Classify the final RPC outcome and return the end timestamp.
 
         Reads the gRPC ``context`` status + the handler exception (if any) and
@@ -835,12 +841,14 @@ class GrpcAccessRecord:
         1. Backend wrote a non-empty ``error_message`` frame — canonical
            protocol-level failure channel (predict_v2.proto); gRPC status stays
            OK. Without this these dropped into the success bucket.
-        2. Inference completed (``terminal_seen``) and a teardown signal showed
+        2. Inference delivered a terminal frame and a teardown signal showed
            up afterwards (exception, or a non-OK close status). These are
            post-success events — client cancel / LBS drop / late RpcError — and
            must not poison the success counter.
         3. Falls through to the exception / gRPC-code logic.
         """
+        if terminal_delivered is None:
+            terminal_delivered = self.terminal_seen
         try:
             code = context.code()
         except Exception:
@@ -867,7 +875,7 @@ class GrpcAccessRecord:
             )
             self.status_detail = self.error_message
         elif exc is not None:
-            if self.terminal_seen:
+            if terminal_delivered:
                 if self.status == "OK":
                     self.status_detail = None
             else:
@@ -877,7 +885,7 @@ class GrpcAccessRecord:
         elif code is None or code == grpc.StatusCode.OK:
             if self.status == "OK":
                 self.status_detail = None
-        elif self.terminal_seen:
+        elif terminal_delivered:
             if self.status == "OK":
                 self.status_detail = None
         else:

@@ -7,6 +7,10 @@ from unittest import mock
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from rtp_llm.telemetry import RequestTimeline, stage, traced_stage, tracing
+from rtp_llm.telemetry.stream_timing import (
+    STREAM_TIMING_EVENT_NAME,
+    StreamTimeline,
+)
 
 
 class RequestTimelineTest(unittest.IsolatedAsyncioTestCase):
@@ -70,6 +74,223 @@ class RequestTimelineTest(unittest.IsolatedAsyncioTestCase):
         times = [e.timestamp for e in span.events]
         self.assertEqual(times, sorted(times))
         self.assertEqual(span.events[-2].attributes["finish_reason"], 1)
+
+    def test_stream_timing_reports_3_stages_per_window_and_catches_mid_window_stalls(
+        self,
+    ):
+        timeline = RequestTimeline("dash_sc")
+        state = tracing.start_server_span(
+            "request", {}, request_start_ns=timeline.started_ns
+        )
+        timeline.attach(state)
+        now = 0.0
+
+        with mock.patch("rtp_llm.telemetry.stream_timing.time.monotonic") as clock:
+            clock.side_effect = lambda: now
+            timing = state.start_stream_timeline(1000)
+            self.assertIs(timing, tracing.current_stream_timing())
+            yr_tot = 0.0
+            for i in range(1, 2351):
+                if i == 1:
+                    read_s = 5.0  # Prefill / TTFT
+                    timing.first_read_s = read_s
+                elif i == 420:
+                    read_s = 0.8
+                    timing.er_cnt += 1
+                    timing.er_tot += read_s
+                elif i == 1542:
+                    read_s = 1.2
+                    timing.er_cnt += 1
+                    timing.er_tot += read_s
+                else:
+                    read_s = 0.01
+                    timing.er_cnt += 1
+                    timing.er_tot += read_s
+
+                fp_s = 0.05 if i == 700 else 0.002
+                now += read_s + fp_s
+                if i == 1:
+                    timing.mark_first_frame(now)
+
+                yield_s = 0.3 if i == 1800 else 0.001
+                now += yield_s
+                yr_tot += yield_s
+                if i % 1000 == 0:
+                    timing.flush(i, i * 2, yr_tot, now=now)
+                    yr_tot = 0.0
+
+            now += 0.04
+            timing.end_cnt += 1
+            timing.end_tot += 0.04
+            timing.close(2350, 4700, yr_tot)
+
+        self.assertIsNone(tracing.current_stream_timing())
+        state.finish()
+
+        (span,) = self.spans()
+        windows = [
+            e.attributes for e in span.events if e.name == STREAM_TIMING_EVENT_NAME
+        ]
+        self.assertEqual(len(windows), 3)
+
+        # Window 1: TTFT separated, engine stall #420 & frontend stall #700 visible in totals!
+        w1 = windows[0]
+        self.assertEqual(w1["report_interval_iterations"], 1000)
+        self.assertEqual(w1["window_index"], 1)
+        self.assertEqual(w1["window_start_iteration"], 1)
+        self.assertEqual(w1["window_end_iteration"], 1000)
+        self.assertEqual(w1["window_iterations"], 1000)
+        self.assertEqual(w1["total_iterations"], 1000)
+        self.assertEqual(w1["window_output_tokens"], 2000)
+        self.assertEqual(w1["total_output_tokens"], 2000)
+        self.assertFalse(w1["is_final"])
+        self.assertAlmostEqual(w1["first_engine_read_ms"], 5000.0, places=3)
+        self.assertAlmostEqual(w1["first_pull_ms"], 5002.0, places=3)
+        self.assertEqual(w1["engine_read.count"], 999)
+        self.assertAlmostEqual(w1["engine_read.total_ms"], 998 * 10 + 800.0, places=3)
+        self.assertEqual(w1["frontend_process.count"], 999)
+        self.assertAlmostEqual(
+            w1["frontend_process.total_ms"], 998 * 2 + 50.0, places=3
+        )
+        self.assertEqual(w1["yield_resume.count"], 1000)
+        self.assertAlmostEqual(w1["yield_resume.total_ms"], 1000.0, places=3)
+
+        # Window 2: engine stall #1542 & yield_resume stall #1800 visible in totals!
+        w2 = windows[1]
+        self.assertEqual(w2["window_index"], 2)
+        self.assertEqual(w2["window_start_iteration"], 1001)
+        self.assertEqual(w2["window_end_iteration"], 2000)
+        self.assertEqual(w2["window_iterations"], 1000)
+        self.assertFalse(w2["is_final"])
+        self.assertNotIn("first_engine_read_ms", w2)
+        self.assertEqual(w2["engine_read.count"], 1000)
+        self.assertAlmostEqual(w2["engine_read.total_ms"], 999 * 10 + 1200.0, places=3)
+        self.assertAlmostEqual(w2["yield_resume.total_ms"], 999 * 1 + 300.0, places=3)
+
+        # Window 3: partial tail + EOF wait.
+        w3 = windows[2]
+        self.assertEqual(w3["window_index"], 3)
+        self.assertEqual(w3["window_start_iteration"], 2001)
+        self.assertEqual(w3["window_end_iteration"], 2350)
+        self.assertEqual(w3["window_iterations"], 350)
+        self.assertEqual(w3["total_iterations"], 2350)
+        self.assertEqual(w3["window_output_tokens"], 700)
+        self.assertEqual(w3["total_output_tokens"], 4700)
+        self.assertEqual(w3["engine_read_end.count"], 1)
+        self.assertAlmostEqual(w3["engine_read_end.total_ms"], 40.0, places=3)
+        self.assertTrue(w3["is_final"])
+
+    def test_short_stream_emits_single_final_window(self):
+        state = tracing.start_server_span("request", {}, request_start_ns=0)
+        now = 0.0
+        with mock.patch("rtp_llm.telemetry.stream_timing.time.monotonic") as clock:
+            clock.side_effect = lambda: now
+            timing = state.start_stream_timeline(1000)
+            now = 0.74
+            timing.close(370, 370, 0.37)
+        state.finish()
+        (span,) = self.spans()
+        (event,) = span.events
+        self.assertEqual(event.name, STREAM_TIMING_EVENT_NAME)
+        attrs = event.attributes
+        self.assertEqual(attrs["window_index"], 1)
+        self.assertEqual(attrs["window_start_iteration"], 1)
+        self.assertEqual(attrs["window_end_iteration"], 370)
+        self.assertEqual(attrs["window_iterations"], 370)
+        self.assertEqual(attrs["total_output_tokens"], 370)
+        self.assertAlmostEqual(attrs["window_elapsed_ms"], 740.0, places=3)
+        self.assertAlmostEqual(attrs["iteration_avg_ms"], 2.0, places=3)
+        self.assertTrue(attrs["is_final"])
+
+    def test_exact_boundary_emits_no_empty_tail_unless_eof_wait_recorded(self):
+        for with_eof_wait in (False, True):
+            with self.subTest(with_eof_wait=with_eof_wait):
+                self.exporter.clear()
+                state = tracing.start_server_span("request", {}, request_start_ns=0)
+                now = 0.0
+                with mock.patch(
+                    "rtp_llm.telemetry.stream_timing.time.monotonic"
+                ) as clock:
+                    clock.side_effect = lambda: now
+                    timing = state.start_stream_timeline(3)
+                    now = 0.006
+                    timing.flush(3, 3, 0.003, now=now)
+                    if with_eof_wait:
+                        timing.end_cnt += 1
+                        timing.end_tot += 0.025
+                        now += 0.025
+                    timing.close(3, 3, 0.0)
+                state.finish()
+                (span,) = self.spans()
+                windows = [
+                    e.attributes
+                    for e in span.events
+                    if e.name == STREAM_TIMING_EVENT_NAME
+                ]
+                if not with_eof_wait:
+                    self.assertEqual(len(windows), 1)
+                    self.assertEqual(windows[0]["window_iterations"], 3)
+                    self.assertFalse(windows[0]["is_final"])
+                else:
+                    self.assertEqual(len(windows), 2)
+                    self.assertEqual(windows[0]["window_iterations"], 3)
+                    self.assertEqual(windows[1]["window_iterations"], 0)
+                    self.assertTrue(windows[1]["is_final"])
+                    self.assertAlmostEqual(
+                        windows[1]["engine_read_end.total_ms"], 25.0, places=3
+                    )
+
+    def test_empty_stream_emits_no_window_event(self):
+        state = tracing.start_server_span("request", {})
+        state.start_stream_timeline(10).close()
+        state.finish()
+        (span,) = self.spans()
+        self.assertEqual(span.events, ())
+
+    def test_exit_while_suspended_in_yield_records_yield_resume_and_flushes(self):
+        state = tracing.start_server_span("request", {}, request_start_ns=0)
+        now = 0.0
+        with mock.patch("rtp_llm.telemetry.stream_timing.time.monotonic") as clock:
+            clock.side_effect = lambda: now
+            timing = state.start_stream_timeline(10)
+            now = 0.053
+            timing.close(1, 1, 0.05)
+        state.finish()
+        (span,) = self.spans()
+        (event,) = span.events
+        self.assertEqual(event.attributes["yield_resume.count"], 1)
+        self.assertAlmostEqual(event.attributes["yield_resume.total_ms"], 50.0, places=3)
+        self.assertTrue(event.attributes["is_final"])
+
+    def test_report_interval_must_be_a_positive_integer(self):
+        for invalid in (0, -1, True, False, 1.5, "1000"):
+            with self.subTest(interval=invalid):
+                with self.assertRaises(ValueError):
+                    StreamTimeline(0, report_interval_iterations=invalid)
+
+    def test_stream_timing_disabled_without_recording_span_and_on_reentry(self):
+        state = tracing.start_server_span("request", {})
+        outer = state.start_stream_timeline(10)
+        self.assertIsNotNone(outer)
+        self.assertIsNone(state.start_stream_timeline(10))
+        self.assertIs(tracing.current_stream_timing(), outer)
+        outer.close()
+        self.assertIsNone(tracing.current_stream_timing())
+        state.finish()
+        self.assertIsNone(state.start_stream_timeline(10))
+
+        unsampled = tracing.RequestTraceState(
+            server_span=mock.Mock(is_recording=mock.Mock(return_value=False)),
+            server_context=None,
+        )
+        self.assertIsNone(unsampled.start_stream_timeline(10))
+
+    def test_stream_timing_export_failure_is_fail_open(self):
+        state = mock.Mock()
+        state.add_event.side_effect = RuntimeError("exporter error")
+        timeline = StreamTimeline(0, report_interval_iterations=1, state=state)
+        timeline.flush(1, 1, 0.002, now=0.003)
+        self.assertEqual(state.add_event.call_count, 1)
 
     def test_sync_stage_preserves_result_and_reports_failure_without_payload(self):
         state = tracing.start_server_span("request", {})
@@ -205,3 +426,7 @@ class RequestTimelineTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError) as caught:
             await execute(True)
         self.assertIs(caught.exception, error)
+
+
+if __name__ == "__main__":
+    unittest.main()

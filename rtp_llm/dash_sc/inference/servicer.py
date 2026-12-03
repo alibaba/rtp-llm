@@ -119,6 +119,10 @@ from rtp_llm.server.request_headers import (
 from rtp_llm.telemetry import CURRENT_TRACE_STATE, RequestTimeline
 from rtp_llm.telemetry import request_event as milestone
 from rtp_llm.telemetry import stage, start_server_span, traced_stage
+from rtp_llm.telemetry.stream_timing import (
+    DEFAULT_REPORT_INTERVAL_ITERATIONS,
+    validate_report_interval_iterations,
+)
 from rtp_llm.telemetry.tracing import (
     metadata_to_headers,
     select_valid_server_trace_carrier,
@@ -2151,6 +2155,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         repetition_monitor_config: Optional[RequestRepetitionMonitorConfig] = None,
         grammar_validator: Optional[GrammarValidator] = None,
         v41_image_token_id: Optional[int] = None,
+        report_interval_iterations: int = DEFAULT_REPORT_INTERVAL_ITERATIONS,
     ):
         if backend_visitor is None:
             raise ValueError("backend_visitor is required for DashScInferenceServicer")
@@ -2192,6 +2197,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # (invalid grammars surface as an engine-side error mid-stream).
         self._grammar_validator = grammar_validator
         self._v41_image_token_id = v41_image_token_id
+        self._report_interval_iterations = validate_report_interval_iterations(
+            report_interval_iterations
+        )
         self._enable_fake_first_packet = _env_flag(_FAKE_FIRST_PACKET_ENV)
 
     @traced_stage("dash_sc.grammar_validation")
@@ -2385,6 +2393,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             return trace_state
 
         exc: Optional[BaseException] = None
+        terminal_delivered = False
         try:
             emit_query_log(record, rank_id=self._rank_id, server_id=self._server_id)
             timeline.query_logged()
@@ -2455,6 +2464,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         finished=True,
                         finish_reason=error_spec.finish_reason,
                     )
+                    terminal_delivered = True
                     yield resp
                     return
                 if parsed_input_ids is None:
@@ -2477,6 +2487,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         finished=True,
                         finish_reason=error_spec.finish_reason,
                     )
+                    terminal_delivered = True
                     yield resp
                     return
                 input_ids_list = parsed_input_ids.values
@@ -2529,6 +2540,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         finished=True,
                         finish_reason=error_spec.finish_reason,
                     )
+                    terminal_delivered = True
                     yield resp
                     return
 
@@ -2551,6 +2563,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         finished=True,
                         finish_reason=error_spec.finish_reason,
                     )
+                    terminal_delivered = True
                     yield resp
                     return
 
@@ -2575,6 +2588,17 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     mm_inputs=mm_inputs,
                     enable_fake_first_packet=self._enable_fake_first_packet,
                 )
+
+                st = (
+                    trace_state.start_stream_timeline(self._report_interval_iterations)
+                    if trace_state is not None
+                    else None
+                )
+                monotonic = time.monotonic
+                next_report = self._report_interval_iterations if st is not None else -1
+                need_ms = st is not None
+                frames = tokens = 0
+                yr_tot = t_yield = 0.0
                 try:
                     async for resp, stats in response_iter:
                         (
@@ -2595,10 +2619,6 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                             prompt_token_num=prompt_token_num,
                             prompt_cached_token_num=prompt_cached_token_num,
                         )
-                        if trace_state is not None and generated_ids_for_log:
-                            trace_state.record_frontend_output_tokens(
-                                len(generated_ids_for_log)
-                            )
                         _log_dashsc_grpc_egress_logprobs(
                             resp,
                             request_log_tag=f"request_id={request.id}",
@@ -2606,13 +2626,34 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                             and request_controls.log_input_output,
                             finished=bool(finished),
                         )
-                        timeline.response_yielded(
-                            has_tokens=bool(generated_ids_for_log),
-                            finished=finished,
-                            finish_reason=finish_reason,
-                        )
+                        terminal_delivered = record.terminal_seen
+                        if st is None:
+                            yield resp
+                            continue
+                        if need_ms or finished:
+                            need_ms = st.record_milestone(
+                                timeline,
+                                len(generated_ids_for_log),
+                                record.output_len,
+                                finished,
+                                finish_reason,
+                            )
+                        frames += 1
+                        tokens = record.output_len
+                        t_yield = monotonic()
+                        if frames == 1:
+                            st.mark_first_frame(t_yield)
                         yield resp
+                        t_resumed = monotonic()
+                        yr_tot += t_resumed - t_yield
+                        t_yield = 0.0
+                        if frames == next_report:
+                            st.flush(frames, tokens, yr_tot, now=t_resumed)
+                            yr_tot = 0.0
+                            next_report += self._report_interval_iterations
                 finally:
+                    if st is not None:
+                        st.close(frames, tokens, yr_tot, t_yield)
                     await response_iter.aclose()
                 return
             if first_request:
@@ -2630,7 +2671,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         finally:
             try:
                 _ensure_span()
-                end_ts = record.resolve_status(context, exc)
+                end_ts = record.resolve_status(
+                    context, exc, terminal_delivered=terminal_delivered
+                )
                 timeline.finished(record.status)
                 try:
                     # Log first, metrics second — a kmonitor hiccup must never delay or

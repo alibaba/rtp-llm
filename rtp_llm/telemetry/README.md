@@ -76,6 +76,19 @@ export POD_IP=10.0.0.12
 
 发送一次受控请求，在 Unitrace 中按 trace ID 检查 Trace 是否出现。若没有 Trace，确认所有相关进程都注入了 JSON，并检查启动日志和接收端鉴权状态。
 
+## DashSC 流式回包耗时
+
+在已采样的 `dash_sc.ModelStreamInfer` 模型响应流中，一次迭代对应 DashSC 交付一帧（空帧、结束帧和包含多个 token 的帧均计一次）。为避免每帧写 Trace event 影响性能和触及 OTel 单 span 128 条 event 上限，`StreamTimeline(started_ns, report_interval_iterations=1000)` 统一使用前端进程单调时钟在内存中统计**每一帧**的 3 个非重叠阶段耗时，每满 `1,000` 帧上报一条 `dash_sc.stream_timing_window` 事件并重置窗口，流正常结束、提前关闭或异常退出时再补报未满窗口的尾段（`is_final=true`）。未采样请求不执行任何计时代码，零额外开销。
+
+| 阶段 | 计时范围 |
+|---|---|
+| `engine_read` | `model_rpc_client` 中等待后端引擎 gRPC 流返回下一条 protobuf（请求首帧的 Prefill/TTFT 单独记为 `first_engine_read_ms`，避免掩盖多轮 decode 卡顿） |
+| `engine_read_end` | 末次读引擎流遇到 EOF、错误或取消的等待耗时（用于排查 Decode 结束后的长尾或异常断流） |
+| `frontend_process` | 拉取并准备好一帧的总耗时减去 `engine_read`，覆盖 `trans_output`、组包和指标/日志记账（首帧总拉取耗时单独记为 `first_pull_ms`） |
+| `yield_resume` | `yield resp` 交给 gRPC 到生成器恢复或关闭，覆盖写出、流控、客户端背压和事件循环调度等待 |
+
+每条 `dash_sc.stream_timing_window` 事件包含窗口进度（`window_index`、`window_start_iteration`、`window_end_iteration`、`window_iterations`、`total_iterations`、`window_output_tokens`、`total_output_tokens`、`window_elapsed_ms`、`iteration_avg_ms`、`is_final`）及各活跃阶段的 `count`、`total_ms`、`avg_ms`，可直接区分卡顿发生在后端引擎、前端 Python 处理还是 gRPC 回包。
+
 ## ViT 单媒体阶段
 
 ViT 复用上述配置、采样和 OTLP/HTTP exporter，不增加独立开关。媒体 span

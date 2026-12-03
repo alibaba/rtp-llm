@@ -76,7 +76,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     RoleAddrPB,
     TensorPB,
 )
-from rtp_llm.telemetry import CURRENT_TRACE_STATE, tracing
+from rtp_llm.telemetry import CURRENT_TRACE_STATE, stream_timing, tracing
 from rtp_llm.utils.base_model_datatypes import (
     AuxInfo,
     BatchedTerminalOutputs,
@@ -2722,6 +2722,7 @@ class _FakeTraceState:
         self.settled_ok = settled_ok
         self.renderer_completed = renderer_completed
         self.server_context = None
+        self.stream_timing = None
 
     def set_attribute(self, key, value):
         pass
@@ -2926,6 +2927,100 @@ class ClientSpanSettlementTest(TestCase):
         self.assertFalse(_engine_reported_finished(outputs))
         outputs.generate_outputs = [_FakeOut(True), _FakeOut(True)]
         self.assertTrue(_engine_reported_finished(outputs))
+
+    def test_stream_timing_records_engine_reads_and_eof_and_skips_when_disabled(self):
+        rpc = importlib.import_module(trans_output.__module__)
+        now_s = 0.0
+        now_clock = MagicMock(side_effect=lambda: now_s)
+
+        async def frames(*args, **kwargs):
+            nonlocal now_s
+            for delay_s, finished in ((0.05, False), (0.005, False), (0.025, True)):
+                now_s += delay_s
+                yield _make_response(finished=finished)
+            now_s += 0.007
+
+        # Disabled (stream_timing is None): stream completes without recording timing.
+        disabled_state = _FakeTraceState()
+        client = self._build_client(None, total=3, trace_state=disabled_state)
+
+        async def drain():
+            return [item async for item in client.enqueue(self._make_input())]
+
+        with patch.object(client._test_stub, "GenerateStreamCall", frames):
+            self.assertEqual(len(asyncio.run(drain())), 3)
+        self.assertIsNone(disabled_state.stream_timing)
+
+        # Enabled: first read separated as TTFT, decode reads + EOF recorded.
+        now_s = 0.0
+        state = _FakeTraceState()
+        client = self._build_client(None, total=3, trace_state=state)
+        state.stream_timing = stream_timing.StreamTimeline(0)
+
+        with (
+            patch.object(client._test_stub, "GenerateStreamCall", frames),
+            patch.object(rpc.time, "monotonic", now_clock),
+        ):
+            self.assertEqual(len(asyncio.run(drain())), 3)
+
+        report = state.stream_timing.finish(3, 3, now=now_s)
+        self.assertIsNotNone(report)
+        self.assertAlmostEqual(report.first_engine_read_ms, 50.0, places=3)
+        self.assertEqual(report.engine_read_count, 2)
+        self.assertAlmostEqual(report.engine_read_total_ms, 30.0, places=3)
+        self.assertEqual(report.engine_read_end_count, 1)
+        self.assertAlmostEqual(report.engine_read_end_total_ms, 7.0, places=3)
+
+    def test_stream_timing_records_engine_read_end_on_failure_and_cancel(self):
+        rpc = importlib.import_module(trans_output.__module__)
+        for error in (asyncio.CancelledError(), RuntimeError("read failed")):
+            with self.subTest(error=type(error).__name__):
+                now_s = 0.0
+                now_clock = MagicMock(side_effect=lambda: now_s)
+                state = _FakeTraceState()
+                client = self._build_client(None, total=1, trace_state=state)
+                state.stream_timing = stream_timing.StreamTimeline(0)
+
+                class _FailingIterator:
+                    def __init__(self):
+                        self._step = 0
+
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        nonlocal now_s
+                        if self._step == 0:
+                            self._step = 1
+                            now_s += 0.01
+                            return _make_response(finished=False)
+                        now_s += 0.04
+                        raise error
+
+                    def cancel(self):
+                        pass
+
+                async def consume():
+                    stream = client.enqueue(self._make_input())
+                    await stream.__anext__()
+                    with self.assertRaises(type(error)) as caught:
+                        await stream.__anext__()
+                    self.assertIs(caught.exception, error)
+
+                with (
+                    patch.object(
+                        client._test_stub,
+                        "GenerateStreamCall",
+                        return_value=_FailingIterator(),
+                    ),
+                    patch.object(rpc.time, "monotonic", now_clock),
+                ):
+                    asyncio.run(consume())
+
+                report = state.stream_timing.finish(1, 1, now=now_s)
+                self.assertAlmostEqual(report.first_engine_read_ms, 10.0, places=3)
+                self.assertEqual(report.engine_read_end_count, 1)
+                self.assertAlmostEqual(report.engine_read_end_total_ms, 40.0, places=3)
 
     def test_usage_attributes_skip_non_positive(self):
         span = _FakeClientSpan()

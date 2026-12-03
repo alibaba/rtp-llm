@@ -44,6 +44,7 @@ from rtp_llm.telemetry import attributes as trace_attrs
 from rtp_llm.telemetry import inject_context_to_metadata, internal_span
 from rtp_llm.telemetry import request_event as trace_event
 from rtp_llm.telemetry import start_client_span
+from rtp_llm.telemetry.tracing import current_stream_timing
 from rtp_llm.utils.base_model_datatypes import (
     GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED,
     AuxInfo,
@@ -1413,6 +1414,8 @@ class ModelRpcClient(object):
             client_span.set_attribute(trace_attrs.REQUEST_ID, str(input_py.request_id))
         full_aux_info = input_py.generate_config.aux_info
         last_output = None
+        stream_timing = None
+        read_start = -1.0
 
         try:
             ticket = input_pb.multimodal_inputs.inspection_ticket
@@ -1450,8 +1453,20 @@ class ModelRpcClient(object):
                 response_iterator = stub.GenerateStreamCall(input_pb, **grpc_kwargs)
             trace_event("rtp_llm.engine_rpc_started")
             # 调用服务器方法并接收流式响应
+            # Per-request isolated via CURRENT_TRACE_STATE ContextVar (no cross-request conflict).
+            stream_timing = current_stream_timing()
+            monotonic = time.monotonic
+            read_start = monotonic() if stream_timing is not None else -1.0
             async for response in response_iterator.__aiter__():
                 first_response = last_output is None
+                if stream_timing is not None:
+                    read_dur = monotonic() - read_start
+                    if first_response and stream_timing.first_read_s is None:
+                        stream_timing.first_read_s = read_dur
+                    else:
+                        stream_timing.er_cnt += 1
+                        stream_timing.er_tot += read_dur
+                    read_start = -1.0
                 if first_response:
                     trace_event("rtp_llm.first_engine_response_received")
                     if ticket:
@@ -1487,6 +1502,8 @@ class ModelRpcClient(object):
                             _consume_settlement_task
                         )
                 yield output_py
+                if stream_timing is not None:
+                    read_start = monotonic()
             if ticket and last_output is None:
                 raise FtRuntimeException(
                     ExceptionType.MM_PROCESS_ERROR,
@@ -1580,6 +1597,9 @@ class ModelRpcClient(object):
             )
             raise e
         finally:
+            if stream_timing is not None and read_start >= 0.0:
+                stream_timing.end_cnt += 1
+                stream_timing.end_tot += time.monotonic() - read_start
             try:
                 if client_span is not None:
                     if (

@@ -5939,6 +5939,14 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
         return self.exporter.get_finished_spans()
 
     @staticmethod
+    def _stream_windows(span):
+        return [
+            event.attributes
+            for event in span.events
+            if event.name == "dash_sc.stream_timing_window"
+        ]
+
+    @staticmethod
     def _request(request_id: str) -> predict_v2_pb2.ModelInferRequest:
         request = predict_v2_pb2.ModelInferRequest()
         request.id = request_id
@@ -6044,10 +6052,18 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
             "dash_sc.first_response_yielded",
             "dash_sc.first_token_response_yielded",
             "dash_sc.finished_response_yielded",
+            "dash_sc.stream_timing_window",
             "dash_sc.request_finished",
         ]
         positions = [event_names.index(name) for name in expected_order]
         self.assertEqual(positions, sorted(positions))
+        (window,) = self._stream_windows(server)
+        self.assertEqual(window["window_index"], 1)
+        self.assertEqual(window["window_iterations"], 1)
+        self.assertEqual(window["total_iterations"], 1)
+        self.assertEqual(window["total_output_tokens"], 1)
+        self.assertTrue(window["is_final"])
+        self.assertEqual(window["yield_resume.count"], 1)
         self.assertEqual(server.events[0].timestamp, server.start_time)
         timestamps = [event.timestamp for event in server.events]
         self.assertEqual(timestamps, sorted(timestamps))
@@ -6425,6 +6441,167 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
         await response_iter.aclose()
 
         self.assertTrue(backend_stream.aclose_called)
+
+    async def test_stream_timing_reports_every_window_and_catches_mid_window_stall(
+        self,
+    ) -> None:
+        chunks = [
+            GenerateOutputs(
+                generate_outputs=[
+                    GenerateOutput(
+                        output_ids=torch.tensor([10 + i], dtype=torch.int32),
+                        finished=(i == 4),
+                        aux_info=AuxInfo(input_len=1, reuse_len=0),
+                    )
+                ]
+            )
+            for i in range(5)
+        ]
+        servicer = DashScInferenceServicer(
+            backend_visitor=_FakeVisitor(_FakeAsyncStream(chunks)),
+            report_interval_iterations=2,
+        )
+        responses = []
+        async for resp in servicer.ModelStreamInfer(
+            _areq_iter([self._request("windowed")]), _FakeGrpcContext()
+        ):
+            responses.append(resp)
+
+        self.assertEqual(len(responses), 5)
+        (span,) = self._finished_spans()
+        windows = self._stream_windows(span)
+        self.assertEqual(len(windows), 3)
+        self.assertEqual(
+            [
+                (
+                    w["window_index"],
+                    w["window_start_iteration"],
+                    w["window_end_iteration"],
+                    w["window_iterations"],
+                    w["is_final"],
+                )
+                for w in windows
+            ],
+            [
+                (1, 1, 2, 2, False),
+                (2, 3, 4, 2, False),
+                (3, 5, 5, 1, True),
+            ],
+        )
+        self.assertEqual(windows[-1]["total_iterations"], 5)
+        self.assertEqual(windows[-1]["total_output_tokens"], 5)
+        for w in windows:
+            self.assertEqual(w["yield_resume.count"], w["window_iterations"])
+            self.assertEqual(w["frontend_process.count"], w["window_iterations"])
+
+    async def test_chunk_metric_failure_excludes_unyielded_frame_from_window(
+        self,
+    ) -> None:
+        chunks = [
+            GenerateOutputs(
+                generate_outputs=[
+                    GenerateOutput(
+                        output_ids=torch.full((width,), 42, dtype=torch.int32),
+                        finished=width == 3,
+                        aux_info=AuxInfo(input_len=1),
+                    )
+                ]
+            )
+            for width in (1, 2, 3)
+        ]
+        original_report = grpc_metrics.kmonitor.report
+        for interval, fail_on in ((1, 1), (1000, 1), (2, 2), (2, 3)):
+            with self.subTest(interval=interval, fail_on=fail_on):
+                self.exporter.clear()
+                servicer = DashScInferenceServicer(
+                    backend_visitor=_FakeVisitor(_FakeAsyncStream(chunks)),
+                    report_interval_iterations=interval,
+                )
+                error = RuntimeError("chunk metric write failed")
+                attempted = 0
+
+                def report(metric, *args, **kwargs):
+                    nonlocal attempted
+                    if metric is AccMetrics.ITER_QPS_METRIC:
+                        attempted += 1
+                        if attempted == fail_on:
+                            raise error
+                    return original_report(metric, *args, **kwargs)
+
+                frames = []
+                with (
+                    patch.object(grpc_metrics.kmonitor, "report", report),
+                    self.assertRaises(RuntimeError) as caught,
+                ):
+                    async for resp in servicer.ModelStreamInfer(
+                        _areq_iter([self._request("metric-failure")]),
+                        _FakeGrpcContext(),
+                    ):
+                        frames.append(_gen_ids(resp))
+                self.assertIs(caught.exception, error)
+                self.assertEqual(len(frames), fail_on - 1)
+                (span,) = self._finished_spans()
+                windows = self._stream_windows(span)
+                if fail_on == 1:
+                    self.assertEqual(windows, [])
+                else:
+                    self.assertEqual(windows[-1]["total_iterations"], fail_on - 1)
+                    self.assertEqual(
+                        windows[-1]["total_output_tokens"],
+                        sum(len(ids) for ids in frames),
+                    )
+
+    async def test_consumer_close_flushes_final_window_before_backend_teardown(
+        self,
+    ) -> None:
+        events_at_close = []
+
+        class _ObservingStream:
+            def __init__(self):
+                self._sent = 0
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self._sent >= 3:
+                    raise StopAsyncIteration
+                self._sent += 1
+                return GenerateOutputs(
+                    generate_outputs=[
+                        GenerateOutput(
+                            output_ids=torch.tensor([self._sent], dtype=torch.int32),
+                            finished=False,
+                            aux_info=AuxInfo(input_len=1, reuse_len=0),
+                        )
+                    ]
+                )
+
+            async def aclose(self):
+                events_at_close.append(tracing.current_stream_timing())
+
+        servicer = DashScInferenceServicer(
+            backend_visitor=_FakeVisitor(_ObservingStream()),
+            report_interval_iterations=2,
+        )
+        stream = servicer.ModelStreamInfer(
+            _areq_iter([self._request("close-order")]), _FakeGrpcContext()
+        )
+        await stream.__anext__()
+        await stream.__anext__()
+        await stream.__anext__()
+        await stream.aclose()
+
+        # StreamTiming exited and cleared before backend stream aclose ran.
+        self.assertEqual(events_at_close, [None])
+        (span,) = self._finished_spans()
+        windows = self._stream_windows(span)
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(windows[0]["window_iterations"], 2)
+        self.assertFalse(windows[0]["is_final"])
+        self.assertEqual(windows[1]["window_iterations"], 1)
+        self.assertTrue(windows[1]["is_final"])
+        self.assertEqual(windows[1]["yield_resume.count"], 1)
 
     async def test_concurrent_stream_contexts_do_not_cross(self) -> None:
         visitor = self._ClientSpanVisitor(self._terminal_stream)

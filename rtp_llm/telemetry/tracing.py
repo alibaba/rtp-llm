@@ -29,6 +29,7 @@ from rtp_llm.telemetry.config import (
     load_trace_config,
     package_scope_version,
 )
+from rtp_llm.telemetry.stream_timing import StreamTimeline
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -670,16 +671,38 @@ class RequestTraceState:
         request_start_ns: Optional[int] = None,
     ):
         self.server_span = server_span
+        self.stream_timing: Optional[StreamTimeline] = None
         self._server_context = server_context
         self._request_start_ns = (
             request_start_ns if request_start_ns is not None else time.monotonic_ns()
         )
         self._first_visible_token_ns: Optional[int] = None
+        self._last_visible_token_ns: Optional[int] = None
         self._visible_output_tokens = 0
         self._finished = False
         self._settled_ok: Optional[bool] = None
         self._renderer_completed = False
         self._lock = threading.Lock()
+
+    def start_stream_timeline(
+        self, report_interval_iterations: int
+    ) -> Optional[StreamTimeline]:
+        """Give a single stream scope ownership of this request's timeline."""
+        try:
+            with self._lock:
+                if (
+                    self._finished
+                    or self.stream_timing is not None
+                    or self.server_span is None
+                    or not self.server_span.is_recording()
+                ):
+                    return None
+                self.stream_timing = StreamTimeline(
+                    self._request_start_ns, report_interval_iterations, state=self
+                )
+                return self.stream_timing
+        except Exception:  # noqa: BLE001 - fail-open
+            return None
 
     @property
     def server_context(self) -> Optional[Any]:
@@ -760,7 +783,10 @@ class RequestTraceState:
         reported as 0.0, which a dashboard would read as instant decoding.
         """
         if (
-            not isinstance(token_count, int)
+            self.server_span is None
+            or self._finished
+            or not self.server_span.is_recording()
+            or not isinstance(token_count, int)
             or isinstance(token_count, bool)
             or token_count <= 0
         ):
@@ -773,34 +799,22 @@ class RequestTraceState:
             )
             if not isinstance(observed_ns, int) or isinstance(observed_ns, bool):
                 return
-            with self._lock:
-                if self.server_span is None or self._finished:
-                    return
-                if observed_ns < self._request_start_ns:
-                    return
-                if self._first_visible_token_ns is None:
-                    self._first_visible_token_ns = observed_ns
-                    ttft_ms = (observed_ns - self._request_start_ns) / 1e6
-                    self.server_span.set_attribute(
-                        trace_attrs.GEN_AI_TIME_TO_FIRST_TOKEN, ttft_ms
-                    )
-                elif observed_ns < self._first_visible_token_ns:
-                    return
-
-                self._visible_output_tokens += token_count
-                if (
-                    self._visible_output_tokens > 1
-                    and observed_ns > self._first_visible_token_ns
-                ):
-                    tpot_ms = (
-                        (observed_ns - self._first_visible_token_ns)
-                        / 1e6
-                        / (self._visible_output_tokens - 1)
-                    )
-                    self.server_span.set_attribute(
-                        trace_attrs.RTP_LLM_FRONTEND_TIME_PER_OUTPUT_TOKEN_MS,
-                        tpot_ms,
-                    )
+            if observed_ns < self._request_start_ns:
+                return
+            if self._first_visible_token_ns is None:
+                self._first_visible_token_ns = observed_ns
+                self.server_span.set_attribute(
+                    trace_attrs.GEN_AI_TIME_TO_FIRST_TOKEN,
+                    (observed_ns - self._request_start_ns) / 1e6,
+                )
+            elif observed_ns < self._first_visible_token_ns:
+                return
+            self._visible_output_tokens += token_count
+            if (
+                self._last_visible_token_ns is None
+                or observed_ns > self._last_visible_token_ns
+            ):
+                self._last_visible_token_ns = observed_ns
         except Exception:  # noqa: BLE001 - fail-open
             pass
 
@@ -815,8 +829,21 @@ class RequestTraceState:
                 self._finished = True
                 self._settled_ok = error is None and not error_type
                 span = self.server_span
+                first_ns = self._first_visible_token_ns
+                last_ns = self._last_visible_token_ns
+                visible_tokens = self._visible_output_tokens
             if span is None:
                 return
+            if (
+                first_ns is not None
+                and last_ns is not None
+                and visible_tokens > 1
+                and last_ns > first_ns
+            ):
+                span.set_attribute(
+                    trace_attrs.RTP_LLM_FRONTEND_TIME_PER_OUTPUT_TOKEN_MS,
+                    (last_ns - first_ns) / 1e6 / (visible_tokens - 1),
+                )
             if error is not None or error_type:
                 resolved_error_type = error_type or type(error).__name__
                 if OTEL_AVAILABLE:
@@ -848,6 +875,19 @@ CURRENT_TRACE_STATE: ContextVar[Optional[RequestTraceState]] = ContextVar(
 CURRENT_INTERNAL_CONTEXT: ContextVar[Optional[Any]] = ContextVar(
     "rtp_llm_current_internal_context", default=None
 )
+
+
+def current_stream_timing() -> Optional[StreamTimeline]:
+    """Return the active request's StreamTimeline, or None if unsampled/inactive.
+
+    Isolated per request via ``CURRENT_TRACE_STATE`` (``ContextVar``): each
+    concurrent gRPC request task owns its own ``StreamTimeline`` instance, so
+    direct slot writes have no cross-request conflict. Assumes serial
+    single-stream consumption within a request (do not share across concurrent
+    sub-streams spawned via ``create_task`` inside the same request).
+    """
+    state = CURRENT_TRACE_STATE.get()
+    return state.stream_timing if state is not None else None
 
 
 def reset_telemetry_for_test(deadline_ms: int = 2000) -> bool:
