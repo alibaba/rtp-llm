@@ -318,6 +318,50 @@ struct SketchCounts : public autil::legacy::Jsonizable {
 };
 }
 
+TEST_F(CacheRuntimeMetricsTest, InternalReadIdleRatesAreClientOnlyAndHaveNoFakeSamples) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto client = createMetrics("cache_client");
+    auto server = createMetrics("cache_server");
+    auto *worker = kmonitor::KMonitorFactory::GetWorker();
+    auto *agent = new SummaryCaptureAgent;
+    auto sink = std::make_shared<kmonitor::FlumeSink>("default", agent);
+    ASSERT_TRUE(sink->Init());
+    worker->AddSink(sink);
+    auto records = worker->getMetricsSystem()->SampleMetrics(
+        {kmonitor::FATAL}, autil::TimeUtility::currentTimeInMilliSeconds());
+    worker->getMetricsSystem()->PublishMetrics(records);
+    for (uint32_t action : {16, 17}) {
+        for (uint32_t status : {0, 1, 100}) {
+            bool found = false;
+            for (const auto &event : agent->captured) {
+                if (event.body.find("operation=" + std::to_string(action)) == std::string::npos) { continue; }
+                ASSERT_EQ(std::string::npos, event.body.find("role=cache_server"));
+                ASSERT_EQ(std::string::npos, event.body.find("latency"));
+                ASSERT_EQ(std::string::npos, event.body.find("client_operation_bytes"));
+                if (event.body.find("status=" + std::to_string(status)) == std::string::npos) { continue; }
+                std::istringstream fields(event.body);
+                std::string name;
+                int64_t timestamp;
+                double value;
+                fields >> name >> timestamp >> value;
+                ASSERT_DOUBLE_EQ(0, value);
+                if (name == "navi_sched.cache.client_operation_qps") { found = true; }
+            }
+            ASSERT_TRUE(found) << action << "/" << status;
+        }
+        const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+            {"operation", std::to_string(action)}, {"status", "0"}});
+        reportClientOperation(client.events, action, 0, 1234, 7.5);
+        refreshIdleRates(client.events);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(client.events.get(),
+            "navi_sched.cache.client_operation_qps", &tags, 1);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(client.events.get(),
+            "navi_sched.cache.client_payload_bytes_per_second", &tags, 1234);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(client.events.get(),
+            "navi_sched.cache.client_operation_latency_ms", &tags, 7.5);
+    }
+}
+
 TEST_F(CacheRuntimeMetricsTest, LatencyDistributionsHaveExplicitQuantilesAndRealFlumeWire) {
     autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
     autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");

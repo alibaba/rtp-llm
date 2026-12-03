@@ -25,6 +25,37 @@ from . import _navi_sched_cache_core as core
 import torch
 
 
+# SPI-internal read telemetry; these are not wire Action values.
+_METADATA_INDEX_READ = 16
+_LEGACY_FALLBACK_READ = 17
+_INTERNAL_READ_PURPOSES = {16: "metadata_index_read", 17: "legacy_fallback_read"}
+_LARGE_INTERNAL_READ_BYTES = 32 * 1024 * 1024
+_LARGE_READ_LOG_LIMIT = 8
+_LARGE_READ_LOG_PERIOD_SECONDS = 60
+_large_read_log_lock = threading.Lock()
+_large_read_log_period_start = 0.0
+_large_read_log_emitted = 0
+
+
+def _log_large_internal_read(operation, key_hash, size, elapsed_ms):
+    global _large_read_log_period_start, _large_read_log_emitted
+    try:
+        if operation not in _INTERNAL_READ_PURPOSES or size < _LARGE_INTERNAL_READ_BYTES or not re.fullmatch(r"[0-9a-f]{64}", key_hash):
+            return
+        now = time.monotonic()
+        with _large_read_log_lock:
+            if now - _large_read_log_period_start >= _LARGE_READ_LOG_PERIOD_SECONDS or now < _large_read_log_period_start:
+                _large_read_log_period_start, _large_read_log_emitted = now, 0
+            if _large_read_log_emitted >= _LARGE_READ_LOG_LIMIT:
+                return
+            _large_read_log_emitted += 1
+        print(json.dumps({"event": "navi_sched_cache_large_internal_read",
+                          "purpose": _INTERNAL_READ_PURPOSES[operation], "key_hash": key_hash,
+                          "bytes": size, "elapsed_ms": round(elapsed_ms, 3)}), flush=True)
+    except Exception:
+        pass
+
+
 def _environment_config():
     return vars(NaviSchedCacheClientConfig.from_env())
 
@@ -304,9 +335,28 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             self._read_snapshot[session] = self._load_objects(name, metadata=metadata)
         return self._read_snapshot[session]
 
+    def _read_internal(self, key, operation):
+        begin, status, size = time.monotonic(), 100, 0
+        try:
+            raw = self._client._get(key)
+            status, size = (0, len(raw)) if raw is not None else (1, 0)
+            return raw
+        finally:
+            # Telemetry must preserve the original read result or exception.
+            try:
+                self._client._report_operation(operation, status, size, begin)
+            except Exception:
+                pass
+            if size >= _LARGE_INTERNAL_READ_BYTES:
+                try:
+                    _log_large_internal_read(operation, key.hash(), size,
+                                             (time.monotonic() - begin) * 1000)
+                except Exception:
+                    pass
+
     def _load_objects(self, name, *, metadata=False):
         if metadata:
-            raw = self._client._get(self._key(name, metadata=True))
+            raw = self._read_internal(self._key(name, metadata=True), _METADATA_INDEX_READ)
         else:
             if not self._relative_file(name):
                 return {}
@@ -320,7 +370,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                 if self._read_snapshot is not None and legacy_key in self._read_snapshot:
                     raw = self._read_snapshot[legacy_key]
                 else:
-                    raw = self._client._get(root)
+                    raw = self._read_internal(root, _LEGACY_FALLBACK_READ)
                     if self._read_snapshot is not None:
                         self._read_snapshot[legacy_key] = raw
         objects = {}

@@ -73,3 +73,9 @@ App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步�
 除长驻实例外，必须包含不加等待、立即正常退出的秒级客户端回归。原始 `role.alive` 和事件指标有数据，不代表长窗口建议值一定包含它：已观察到同一后端 `suggesttagv` 在绝对一小时范围遗漏秒级 App/Host/Deployment，而五分钟或六秒范围能返回；多个既有事件指标也有相同差异。先用原始 1s 数据及同参数短/长范围对照定位，不能直接归因为 SDK 未上报或 STATUS 丢失。
 
 建议值 API 的完整性和显式 App/Host/Deployment 数据查询分别验收。未经正式 UI 支持和实际验证，不得用本地 helper 窗口 union、硬编码候选、延长测试等待或假 alive 掩盖缺口；数值查询的 `queries[].granularity` 不是元数据接口支持相同参数的证明。后端实现若明确拒绝读取，应保存不含授权数据的最小成功请求/响应差异，停止于该权限边界；不得换镜像、搜索摘录或其他端点绕读同一受限实现。
+
+### SPI 内部索引与旧版回退读取
+
+缓存 `client_operation_*` 中 operation16=`metadata_index_read`、17=`legacy_fallback_read` 为独立内部读取，不是 wire Action，不并入 operation2 或 `client_read_success_*`。16读取 case/lineage 索引流；17读取新版文件 miss 后的旧版 root/session 流。QPS/延迟按 status0成功、1未命中、100异常分开，成功吞吐统计返回的校验前缀流字节（含 framing），不能解释成物理 RPC 总字节或 Tensor 净大小。App、Deployment 和唯一 Host 沿用原变量，key/hash 不放进指标标签。
+
+native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 latency/size/SUMMARY；服务端不预置这些客户端内部操作。返回流≥32MiB的日志只含受控purpose、64位key hash、字节数、耗时，进程级每60秒最多8条，不打印路径/URI/数据/异常正文。完整口径见 cache/docs/internal_read_metrics.md。新增六图须用实际16/17事件验收后发布；旧数据无该操作值不能视为新汇报已通过。

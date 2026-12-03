@@ -146,6 +146,27 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual('*', variables['master_pod_role']['allValue'])
         self.assertEqual('.*', variables['host']['allValue'])
 
+    def test_internal_reads_have_separate_operation_views_and_shared_host_scope(self):
+        result = module.extend_dashboard(dashboard())
+        client = next(row for row in result['panels'] if row['title'] == '缓存客户端')
+        panels = {p['title']: p for p in client['panels']}
+        for prefix, operation in [('内部索引读取', '16'), ('旧版整 Key 回退读取', '17')]:
+            for suffix, metric, unit in [(' QPS', 'client_operation_qps', 'ops'),
+                                          ('吞吐', 'client_payload_bytes_per_second', 'Bps'),
+                                          ('端到端延迟', 'client_operation_latency_ms', 'ms')]:
+                panel = panels[prefix + suffix]
+                target = panel['targets'][0]
+                self.assertEqual('navi_sched.cache.' + metric, target['metric'])
+                self.assertEqual(operation, target['tags']['operation'])
+                self.assertEqual(unit, panel['yaxes'][0]['format'])
+                self.assertEqual('cache_client', target['tags']['role'])
+                self.assertIn('不是物理 GET 总字节', panel['description'])
+                host = next(f for f in target['filters'] if f['tagk'] == 'host_ip')
+                self.assertEqual('regexp', host['type'])
+                self.assertEqual('^${host:regex}$', host['filter'])
+                self.assertFalse(any(f['tagk'] in ('key_hash', 'lineage') for f in target['filters']))
+        self.assertEqual('2', panels['有效读取吞吐']['targets'][0]['tags']['operation'])
+
     def test_delete_requests_include_absent_keys_and_failures(self):
         result = module.extend_dashboard(dashboard())
         panels = {panel['title']: panel for row in result['panels'] if row.get('description') == 'navi_sched_cache'

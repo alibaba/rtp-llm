@@ -104,6 +104,12 @@ def configure_cache_observability(original):
             ("单次追加大小", "client_operation_bytes", "bytes", "global_avg", {"operation": "0", "status": "0"}),
             ("有效写入吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "0", "status": "0"}),
             ("有效读取吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "2", "status": "0"}),
+            ("内部索引读取 QPS", "client_operation_qps", "ops", "sum", {"operation": "16", "status": "*"}),
+            ("内部索引读取吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "16", "status": "0"}),
+            ("内部索引读取端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "16", "status": "*"}),
+            ("旧版整 Key 回退读取 QPS", "client_operation_qps", "ops", "sum", {"operation": "17", "status": "*"}),
+            ("旧版整 Key 回退读取吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "17", "status": "0"}),
+            ("旧版整 Key 回退读取端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "17", "status": "*"}),
             ("Chunk 写入 QPS", "operation_qps", "ops", "sum", {"operation": "0", "status": "0"}),
             ("Chunk 读取 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "0"}),
             ("Chunk 写入 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
@@ -143,6 +149,15 @@ def configure_cache_observability(original):
             target["cache_fixed_tags"] = tags
             panel["targets"] = [target]
             panel["description"] = "navi_sched_cache_operation_detail"
+            if tags.get("operation") in ("16", "17"):
+                panel["description"] += (
+                    "\nSPI 内部索引读取" if tags["operation"] == "16" else "\nSPI 旧版整 Key 回退读取")
+                panel["description"] += (
+                    "，独立于对外 GET(operation2)和读取成功计数。status0 为返回非空/空字节对象，"
+                    "status1 为 None 未命中，status100 为异常；同一父调用的多次内部读取分别计数。"
+                    "字节是该次内部 _get 返回的已校验前缀流，包含记录 framing；不是物理 GET 总字节或业务 Tensor 净大小。"
+                    "延迟覆盖 _get 的发现/元数据/分块请求、校验与重组，不含后续 SPI 记录解析，也不是纯网络延迟。"
+                    "App、Deployment 和唯一 Host 复用原有变量；空闲 QPS/吞吐由客户端 seed0，未发生操作不造延迟样本。")
             if metric == "call_failure_qps":
                 panel["description"] += (
                     "\n客户端单 RPC 槽位无回复次数，按 failure_reason 和 Navi ec 分组；不是最终业务失败。"

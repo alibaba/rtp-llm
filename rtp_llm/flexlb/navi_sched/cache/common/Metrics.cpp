@@ -137,6 +137,17 @@ void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
         }
     }
     if (role == "cache_client") {
+        // SPI metadata/legacy reads are separate from public GET and wire actions.
+        for (uint32_t action : {16, 17}) {
+            for (uint32_t status : {0, 1, 100}) {
+                const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+                    {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
+                reporter->report(0, "cache.client_operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+                if (status == 0) {
+                    reporter->report(0, "cache.client_payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+                }
+            }
+        }
         for (const auto *name : {"cache.client_read_success_qps", "cache.client_new_key_qps"}) {
             reporter->report(0, name, kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
         }
