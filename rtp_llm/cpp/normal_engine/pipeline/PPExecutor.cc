@@ -275,6 +275,9 @@ void PPExecutor::validateConfig(const EngineInitParams& params) const {
     RTP_LLM_CHECK_WITH_INFO(!sp_enabled || params.sp_config.gen_num_per_cycle > 0,
                             "PP speculative decoding requires a positive gen_num_per_cycle, got %ld",
                             params.sp_config.gen_num_per_cycle);
+    RTP_LLM_CHECK_WITH_INFO(!is_dspark_ || role_type_ == RoleType::PREFILL
+                                || dspark_retained_proposals_ == static_cast<size_t>(propose_step_),
+                            "DSpARK pipeline Decode requires verify width gen_num_per_cycle + 1");
     RTP_LLM_CHECK_WITH_INFO(!params.kv_cache_config.enable_remote_cache,
                             "pipeline parallelism does not support enable_remote_cache");
 }
