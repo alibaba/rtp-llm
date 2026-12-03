@@ -15,7 +15,6 @@ environment:
 phases:
   - id: startup
     describe: 检查选举结果并等待 Engine 发现传播。
-    timeout: 10s
     steps:
       - id: check_master_leader
         describe: 只有一个主 Master。
@@ -25,7 +24,6 @@ phases:
         wait_after: 2s
   - id: traffic
     describe: 20 条请求按总 QPS=2 播放，收尾后检查完整结果。
-    timeout: 35s
     steps:
       - id: start_frontend
         describe: Frontend 自行发现主 Master，开始单轮播放。

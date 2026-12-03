@@ -46,7 +46,7 @@ class PlaybackTest {
     FrontendReplayPlan frontendReplayPlan(String master, int count, double qps, int slots, int queue) throws Exception {
         var start = InputFixture.plan(directory, List.of(master), count, qps, slots, queue, 3000, 1000);
         try (var input = new IndexedTrafficReader(Path.of(start.requests_file()))) {
-            return new FrontendReplayPlan(1, start.masters(), start.requests_file(), input.count, 0, 1, 1, input.identity,
+            return new FrontendReplayPlan(start.masters(), start.requests_file(), 0, 1, input.identity,
                 qps, null, slots, queue, 3000, 1000);
         }
     }
@@ -91,7 +91,7 @@ class PlaybackTest {
         try (var h = new BackendRpcTransportTest.Harness()) {
             h.tokenDelay = 5000;
             var plan = frontendReplayPlan(master(h), 10, 20, 1, 10);
-            plan = new FrontendReplayPlan(1, plan.masters(), plan.requests_file(), plan.count(), 0, 1, 1, plan.sha256(), plan.qps(), plan.replay_speed(), 1, 10, 10000, 80);
+            plan = new FrontendReplayPlan(plan.masters(), plan.requests_file(), 0, 1, plan.sha256(), plan.qps(), plan.replay_speed(), 1, 10, 10000, 80);
             try (var load = worker(plan, new FrontendMetrics(), h)) {
                 load.begin(System.currentTimeMillis() + 30);
                 assertTrue(h.scheduleEntered.await(2, TimeUnit.SECONDS));
@@ -129,16 +129,14 @@ class PlaybackTest {
             assertThrows(IllegalStateException.class, () -> one.startReplay(start));
             zero.startReplay(start);
             assertThrows(IllegalStateException.class, () -> zero.startReplay(start));
-            eventually(() -> zero.state(new Sequence(1)).done() && one.state(new Sequence(1)).done() && two.state(new Sequence(1)).done());
+            eventually(() -> zero.state().done() && one.state().done() && two.state().done());
             var result = zero.stopReplay(new Empty());
             assertTrue(result.errors().isEmpty(), result.toString()); assertEquals(3, result.frontends().size());
             assertEquals(7, result.frontends().values().stream().mapToLong(State::issued).sum());
             assertEquals(7, h.schedules.get()); assertEquals(result, zero.stopReplay(new Empty()));
-            zero.startReplay(start);
-            assertThrows(IllegalStateException.class, () -> one.halt(new Sequence(1)));
-            zero.stopReplay(new Empty());
-            assertTrue(Files.exists(directory.resolve("one/playback/1/result.json")));
-            assertTrue(Files.exists(directory.resolve("zero/coordinator/2/result.json")));
+            assertThrows(IllegalStateException.class, () -> zero.startReplay(start));
+            assertTrue(Files.exists(directory.resolve("one/playback/result.json")));
+            assertTrue(Files.exists(directory.resolve("zero/coordinator/result.json")));
         }
     }
 
@@ -148,18 +146,35 @@ class PlaybackTest {
         assertTrue(condition.getAsBoolean(), "Condition did not become true");
     }
 
-    @Test void transientWorkerStateTimeoutDoesNotStopPlayback() throws Exception {
+    @Test void onlineRateChangeWakesBothPlayersWithoutRestartingTheTrace() throws Exception {
+        assertOnlineRateChange(false);
+    }
+
+    @Test void onlineQpsChangeKeepsGlobalRequestOrdinalsAcrossPlayers() throws Exception {
+        assertOnlineRateChange(true);
+    }
+
+    @Test void workerStateQueriesAreConcurrentAndRetryTransientTimeouts() throws Exception {
         var peer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
-        var timeouts = new java.util.concurrent.atomic.AtomicInteger();
+        var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        peer.setExecutor(executor);
+        var fastStateRequested = new java.util.concurrent.CountDownLatch(1);
+        var slowStateRequests = new java.util.concurrent.atomic.AtomicInteger();
         var halted = new java.util.concurrent.atomic.AtomicBoolean();
         var json = new ObjectMapper();
-        peer.createContext("/invoke", exchange -> {
+        peer.createContext("/", exchange -> {
             try (exchange) {
                 String operation = json.readTree(exchange.getRequestBody()).get("interface").asText();
                 if (operation.equals("worker/halt")) halted.set(true);
-                if (operation.equals("worker/state") && timeouts.getAndIncrement() == 0) {
-                    exchange.sendResponseHeaders(504, -1);
-                    return;
+                if (operation.equals("worker/state")) {
+                    if (exchange.getRequestURI().getPath().startsWith("/fast/")) fastStateRequested.countDown();
+                    else if (slowStateRequests.getAndIncrement() == 0) {
+                        boolean concurrent;
+                        try { concurrent = fastStateRequested.await(3, TimeUnit.SECONDS); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                        exchange.sendResponseHeaders(concurrent ? 504 : 500, -1);
+                        return;
+                    }
                 }
                 Object result = operation.equals("worker/state")
                     ? new State(true, false, 1, 1, 1, 0, 0, 0, Map.of("success", 1L), List.of())
@@ -175,16 +190,18 @@ class PlaybackTest {
              var zero = new FrontendNode("frontend-0", topology, directory.resolve("zero"))) {
             json.writeValue(topology.toFile(), List.of(h.endpoint(),
                 Map.of("role", "frontend", "control", zero.url()),
-                Map.of("role", "frontend", "control", "http://127.0.0.1:" + peer.getAddress().getPort())));
-            zero.startReplay(InputFixture.plan(directory, null, 2, 10, 2, 4, 3000, 1000));
-            var report = directory.resolve("zero/coordinator/1/result.json");
+                Map.of("role", "frontend", "control", "http://127.0.0.1:" + peer.getAddress().getPort() + "/slow"),
+                Map.of("role", "frontend", "control", "http://127.0.0.1:" + peer.getAddress().getPort() + "/fast")));
+            zero.startReplay(InputFixture.plan(directory, null, 3, 10, 3, 4, 3000, 1000));
+            var report = directory.resolve("zero/coordinator/result.json");
             eventually(() -> Files.exists(report));
             var summary = zero.stopReplay(new Empty());
             assertTrue(summary.errors().isEmpty(), summary.toString());
             assertFalse(halted.get());
-            assertEquals(2, timeouts.get());
+            assertEquals(2, slowStateRequests.get());
+            assertEquals(3, summary.frontends().size());
             assertEquals(1, h.schedules.get());
-        } finally { peer.stop(0); }
+        } finally { peer.stop(0); executor.close(); }
     }
 
     @Test void replayCoordinatesWorkersAndEarlyStopInterruptsLongArrivalWaits() throws Exception {
@@ -199,7 +216,7 @@ class PlaybackTest {
                     Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
                 zero.startReplay(new Start(List.of(master(h)), source.toString(), null, 5.0, 4, 8, 3000, 1000, true, null, null));
                 assertTrue(h.scheduleEntered.await(3, TimeUnit.SECONDS));
-                if (!early) eventually(() -> zero.state(new Sequence(1)).done() && one.state(new Sequence(1)).done());
+                if (!early) eventually(() -> zero.state().done() && one.state().done());
                 var result = zero.stopReplay(new Empty());
                 assertTrue(result.errors().isEmpty(), result.toString());
                 assertEquals(early ? 1 : 6, result.frontends().values().stream().mapToLong(State::issued).sum());
@@ -219,7 +236,7 @@ class PlaybackTest {
             new ObjectMapper().writeValue(topology.toFile(), List.of(h.endpoint(),
                 Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
             zero.startReplay(InputFixture.plan(directory, List.of(master(h)), 100, 500, 2, 1, 3000, 1000));
-            eventually(() -> zero.state(new Sequence(1)).done() && one.state(new Sequence(1)).done());
+            eventually(() -> zero.state().done() && one.state().done());
             var result = zero.stopReplay(new Empty());
             assertFalse(result.errors().isEmpty()); assertTrue(result.frontends().values().stream().allMatch(State::done));
             assertTrue(result.frontends().values().stream().mapToLong(State::issued).sum() < 100);
@@ -235,11 +252,11 @@ class PlaybackTest {
                 Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
             zero.startReplay(InputFixture.plan(directory, List.of(master(h)), 20, 2, 2, 4, 3000, 1000));
             one.close();
-            eventually(() -> zero.state(new Sequence(1)).done());
+            eventually(() -> zero.state().done());
             var result = zero.stopReplay(new Empty());
             assertFalse(result.errors().isEmpty());
-            assertTrue(zero.state(new Sequence(1)).stopped());
-            assertTrue(zero.state(new Sequence(1)).issued() < 10);
+            assertTrue(zero.state().stopped());
+            assertTrue(zero.state().issued() < 10);
         }
     }
 
@@ -251,7 +268,7 @@ class PlaybackTest {
             assertThrows(java.io.IOException.class, () -> zero.startReplay(new Start(null, input.toString(), 10.0, null, 1, 4, 3000, 1000)));
             assertFalse(zero.stopReplay(new Empty()).errors().isEmpty());
             assertEquals(0, h.schedules.get());
-            assertFalse(Files.exists(directory.resolve("zero/playback/1/plan.json")));
+            assertFalse(Files.exists(directory.resolve("zero/playback/plan.json")));
         }
     }
 
@@ -268,7 +285,7 @@ class PlaybackTest {
             data[payload] ^= 1;
             Files.write(input, data);
             zero.startReplay(new Start(null, input.toString(), 2.0, null, 2, 4, 3000, 1000));
-            eventually(() -> zero.state(new Sequence(1)).done() && one.state(new Sequence(1)).done());
+            eventually(() -> zero.state().done() && one.state().done());
             var result = zero.stopReplay(new Empty());
             assertFalse(result.errors().isEmpty());
             assertTrue(result.frontends().values().stream().allMatch(State::stopped));
@@ -280,6 +297,39 @@ class PlaybackTest {
         assertThrows(IllegalArgumentException.class, () -> new Start(List.of("m:1"), "/input.mckidx", Double.NaN, null, 1, 1, 100, 100));
         assertThrows(IllegalArgumentException.class, () -> new Start(List.of("m:1"), "/input.mckidx", 0.0, null, 1, 1, 100, 100));
         assertThrows(IllegalArgumentException.class, () -> new Start(null, null, 1.0, null, 1, 1, 100, 100));
+    }
+
+    private void assertOnlineRateChange(boolean fixedQps) throws Exception {
+        Path topology = directory.resolve("online-rate.json");
+        Path source = InputFixture.write(directory.resolve("online-rate.mckidx"), List.of(0L, 0L, 15_000L, 16_000L));
+        var json = new ObjectMapper();
+        try (var h = new BackendRpcTransportTest.Harness();
+             var zero = new FrontendNode("frontend-0", topology, directory.resolve("zero"));
+             var one = new FrontendNode("frontend-1", topology, directory.resolve("one"));
+             var client = java.net.http.HttpClient.newHttpClient()) {
+            json.writeValue(topology.toFile(), List.of(h.endpoint(),
+                Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
+            double startQps = 0.15;
+            zero.startReplay(new Start(null, source.toString(), fixedQps ? startQps : null,
+                fixedQps ? null : 1.0, 2, 4, 3000, 1000));
+            eventually(() -> h.schedules.get() == (fixedQps ? 1 : 2));
+            var rate = fixedQps ? new SetRate(null, 20.0) : new SetRate(20.0);
+            var body = Map.of("interface", "frontend/set_rate", "args", rate, "timeout_ms", 5_000);
+            var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(zero.url() + "/invoke"))
+                .timeout(java.time.Duration.ofSeconds(6)).header("Content-Type", "application/json")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
+            long sentAt = System.nanoTime();
+            var response = client.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sentAt);
+            assertEquals(200, response.statusCode(), response.body());
+            assertTrue(elapsedMillis >= 2900, "The response must wait for the shared rate change");
+            assertEquals(json.valueToTree(new Ack(true)), json.readTree(response.body()).get("result"));
+            eventually(() -> zero.state().done() && one.state().done());
+            var summary = zero.stopReplay(new Empty());
+            assertTrue(summary.errors().isEmpty(), summary.toString());
+            assertTrue(summary.frontends().values().stream().allMatch(state -> state.issued() == 2 && !state.stopped()));
+            assertEquals(4, h.schedules.get());
+        }
     }
 
     private ReplayWorker worker(FrontendReplayPlan plan, FrontendMetrics metrics, BackendRpcTransportTest.Harness harness)

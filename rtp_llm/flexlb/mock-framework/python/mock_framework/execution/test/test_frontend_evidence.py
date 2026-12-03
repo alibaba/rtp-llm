@@ -10,12 +10,11 @@ from mock_framework.execution.runner import run_case
 from mock_framework.execution.step.step_registry import StepRegistry
 from mock_framework.execution.test.helpers import FRAMEWORK
 from mock_framework.execution.test.helpers.input import write_inputs
+from mock_framework.execution.test.helpers.master import master_configuration
 from mock_framework.execution.test.helpers.zookeeper import command as zookeeper_command
 
 
-def test_frontend_playback_through_real_master(tmp_path):
-    from mock_framework.execution.test.test_master import configuration
-
+def test_frontend_partitions_indexed_playback_with_real_master(tmp_path):
     root = FRAMEWORK
     replicas, count = 2, 12
     java = str(Path(os.environ["JAVA_HOME"]) / "bin/java")
@@ -25,7 +24,7 @@ def test_frontend_playback_through_real_master(tmp_path):
             (root / "java/master/target/dependencies.txt").read_text().strip(),
         ]
     )
-    native = configuration()
+    native = master_configuration()
     # Match the sender's concurrency so this test measures playback, not DIRECT admission rejection.
     native["FLEXLB_CONFIG"] = json.dumps(
         {
@@ -63,7 +62,6 @@ def test_frontend_playback_through_real_master(tmp_path):
             {
                 "id": "traffic",
                 "describe": "Play and collect",
-                "timeout": "35s",
                 "steps": [
                     {
                         "id": "start",
@@ -158,7 +156,7 @@ def test_frontend_playback_through_real_master(tmp_path):
                 "id": instance_id,
             }
     summary = json.loads(
-        (output / "components/frontend-0/coordinator/1/result.json").read_text()
+        (output / "components/frontend-0/coordinator/result.json").read_text()
     )
     assert not summary["errors"] and len(summary["frontends"]) == replicas
     assert sum(v["issued"] for v in summary["frontends"].values()) == count
@@ -176,7 +174,7 @@ def test_frontend_playback_through_real_master(tmp_path):
         and json.loads(line).get("node", "").startswith("frontend-")
     ]
     assert len(set(pids)) == replicas
-    coordinator = output / "components/frontend-0/coordinator/1"
+    coordinator = output / "components/frontend-0/coordinator"
     coordinator_plan = json.loads((coordinator / "plan.json").read_text())
     assert coordinator_plan["count"] == count
     assert coordinator_plan["config"]["requests_file"] == str(source)
@@ -184,7 +182,7 @@ def test_frontend_playback_through_real_master(tmp_path):
     assert not (coordinator / "shards").exists()
     for i in range(replicas):
         plan = json.loads(
-            (output / f"components/frontend-{i}/playback/1/plan.json").read_text()
+            (output / f"components/frontend-{i}/playback/plan.json").read_text()
         )
         assert (
             plan["requests_file"] == str(source)

@@ -9,6 +9,8 @@ from ...config.validation import duration, expectation_operand_schema, validate
 from .. import ExecutionError
 from .step_registry import StepDefinition, to_record_value
 
+DEFAULT_STEP_TIMEOUT = "30s"
+
 
 def resolve_refs(value, results, addresses):
     if isinstance(value, Reference):
@@ -63,7 +65,7 @@ class Step:
     describe: str
     args: dict[str, Any]
     expect: Expect | None = None
-    within: str | None = None
+    timeout: str = DEFAULT_STEP_TIMEOUT
     wait_after: str = "0s"
     background: bool = False
 
@@ -74,7 +76,7 @@ class Step:
             "interface": self.definition.name,
             "args": to_record_value(self.args),
             "expect": to_record_value(self.expect),
-            "within": self.within,
+            "timeout": self.timeout,
             "wait_after": self.wait_after,
             "background": self.background,
         }
@@ -120,6 +122,8 @@ class Step:
                 definition.run_with_arguments(context, arguments), budget
             )
             returned = True
+            if definition.effect == "write":
+                records.emit(event="step_action_finished")
             stage = "expect"
             if gate is not None:
                 gate.update(
@@ -133,9 +137,8 @@ class Step:
             if wait > 0:
                 stage = "wait_after"
                 records.emit(event="wait_started", duration=self.wait_after)
-                budget = context.timeout
                 await runtime.supervisor.run_until_process_failure(
-                    asyncio.sleep(wait), budget
+                    asyncio.sleep(wait), None
                 )
             results[self.id] = actual
             records.emit(

@@ -11,6 +11,13 @@ repos:
     # Formatters
   - repo: local
     hooks:
+      - id: mock-cases
+        name: Check Mock Case step order and configuration
+        entry: python rtp_llm/flexlb/mock-framework/scripts/check_mock_cases.py
+        language: python
+        additional_dependencies: [PyYAML==6.0.3]
+        pass_filenames: false
+        always_run: true
       - id: flexlb-java-checker-tests
         name: Test FlexLB Java checkers
         entry: python -m unittest discover -s rtp_llm/flexlb/tools -p test_*.py

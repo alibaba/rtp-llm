@@ -26,16 +26,14 @@ final class RequestJournal {
     private boolean closing;
     private volatile String failure;
 
-    RequestJournal(Path path, String frontend, FrontendProtocol.FrontendReplayPlan plan) throws IOException {
-        this(path, frontend, plan, 8 * 1024 * 1024);
+    RequestJournal(Path path, String frontend, FrontendProtocol.FrontendReplayPlan plan, long planned) throws IOException {
+        this(path, frontend, plan, planned, 8 * 1024 * 1024);
     }
-    RequestJournal(Path path, String frontend, FrontendProtocol.FrontendReplayPlan plan, int capacity) throws IOException {
+    RequestJournal(Path path, String frontend, FrontendProtocol.FrontendReplayPlan plan, long planned, int capacity) throws IOException {
         this.capacity = capacity;
         header = JSON.createObjectNode().put("version", 1).put("frontend", frontend)
-            .put("playback", Long.toString(plan.sequence()))
-            .put("first_request_id", Long.toString(plan.first_request_id()))
             .put("first_index", Long.toString(plan.first_index())).put("stride", plan.stride())
-            .put("planned", Long.toString(plan.count())).put("concurrency", plan.concurrency());
+            .put("planned", Long.toString(planned)).put("concurrency", plan.concurrency());
         Files.createDirectories(path.getParent());
         file = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         writer = Thread.ofPlatform().daemon().name("frontend-evidence").start(this::write);

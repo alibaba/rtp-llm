@@ -6,9 +6,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Annotated
-from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -52,7 +50,7 @@ def step(name="read", **kw):
 
 @pytest.fixture
 def setup(tmp_path):
-    def make(steps, timeout="2s", child="ready"):
+    def make(steps, child="ready"):
         registry = StepRegistry.standard()
         registry.register(read)
         registry.register(write)
@@ -74,9 +72,7 @@ def setup(tmp_path):
             "id": "case",
             "describe": "runtime",
             "environment": {"master": {"config": {}}},
-            "phases": [
-                {"id": "phase", "describe": "phase", "timeout": timeout, "steps": steps}
-            ],
+            "phases": [{"id": "phase", "describe": "phase", "steps": steps}],
         }
         path = tmp_path / "case.yaml"
         path.write_text(yaml.safe_dump(document))
@@ -256,7 +252,7 @@ def test_bad_result_or_gate_stops_following_steps(
 
 def test_timed_out_write_is_not_retried(setup, tmp_path):
     result, out = run(
-        setup, tmp_path, [step("write", args={"delay": 1}, within="30ms")]
+        setup, tmp_path, [step("write", args={"delay": 1}, timeout="30ms")]
     )
     assert result["status"] == "ERROR"
     assert len([e for e in events(out) if e["event"] == "mutation"]) == 1
@@ -274,17 +270,19 @@ def test_failed_write_assertion_is_not_replayed_or_marked_unknown(setup, tmp_pat
     ]
 
 
-def test_phase_budget_includes_earlier_steps(setup, tmp_path):
+def test_each_step_starts_its_own_timeout(setup, tmp_path):
     result, out = run(
         setup,
         tmp_path,
-        [step(args={"delay": 0.08}), step("write", args={"delay": 0.2}, within="5s")],
-        timeout="150ms",
+        [
+            step(args={"delay": 0.3}),
+            step("write", args={"delay": 0.05}, timeout="250ms"),
+        ],
     )
-    assert result["status"] == "ERROR"
+    assert result["status"] == "PASS"
     assert [e["status"] for e in events(out) if e["event"] == "step_finished"] == [
         "PASS",
-        "ERROR",
+        "PASS",
     ]
 
 
@@ -446,35 +444,45 @@ def test_wait_after_preserves_refs_and_also_runs_on_last_step(setup, tmp_path):
 )
 def test_failed_call_or_assertion_does_not_wait(setup, tmp_path, args, expect, status):
     options = {"expect": expect} if expect else {}
-    result, out = run(
-        setup, tmp_path, [step(args=args, wait_after="10s", **options)], timeout="1s"
-    )
+    result, out = run(setup, tmp_path, [step(args=args, wait_after="10s", **options)])
     assert result["status"] == status
     assert not any(e["event"] == "wait_started" for e in events(out))
 
 
-@pytest.mark.parametrize("within,timeout", [("150ms", "2s"), (None, "150ms")])
-def test_wait_timeout_preserves_successful_write_and_stops_next_step(
-    setup, tmp_path, within, timeout
-):
+def test_wait_after_can_outlast_step_timeout(setup, tmp_path):
+    from mock_framework.view.records import load_experiment_view, milliseconds
+
     result, out = run(
         setup,
         tmp_path,
-        [step("write", args={"delay": 0.1}, wait_after="100ms", within=within), step()],
-        timeout=timeout,
+        [step("write", timeout="200ms", wait_after="250ms"), step()],
     )
-    assert result["status"] == "ERROR"
-    finished = [e for e in events(out) if e["event"] == "step_finished"]
-    assert len(finished) == 1 and finished[0]["error_stage"] == "wait_after"
-    assert finished[0]["result"] == 2 and not finished[0]["outcome_unknown"]
-    assert len([e for e in events(out) if e["event"] == "mutation"]) == 1
+    assert result["status"] == "PASS"
+    log = events(out)
+    assert [e["event"] for e in log if e.get("step_id") == "write"] == [
+        "step_started",
+        "mutation",
+        "step_action_finished",
+        "wait_started",
+        "step_finished",
+    ]
+    action = next(e for e in log if e["event"] == "step_action_finished")
+    assert action["step_id"] == "write"
+    view = load_experiment_view(out)
+    markers = [m for m in view["annotations"] if m["step_id"] == "write"]
+    assert len(markers) == 1
+    assert markers[0]["time"] == milliseconds(action["recorded_at"])
+    assert [e["step_id"] for e in log if e["event"] == "step_finished"] == [
+        "write",
+        "read",
+    ]
 
 
 @pytest.mark.parametrize("interrupt", ["cancel", "process_exit"])
 def test_wait_is_interruptible_without_losing_completed_action(
     setup, tmp_path, interrupt
 ):
-    case, launch = setup([step("write", wait_after="10s"), step()], timeout="20s")
+    case, launch = setup([step("write", wait_after="10s"), step()])
     out = tmp_path / "out"
 
     async def exercise():
@@ -728,7 +736,7 @@ def test_phase_waits_for_background_to_finish(setup, tmp_path):
     )
 
 
-def test_master_ports_reserved_before_engines_start(tmp_path):
+def test_runtime_starts_election_and_engines_before_master_and_frontend(tmp_path):
     from types import SimpleNamespace
 
     async def check():
@@ -737,18 +745,32 @@ def test_master_ports_reserved_before_engines_start(tmp_path):
             {"components": {}},
             SimpleNamespace(directory=tmp_path),
         )
+        starts = []
 
         def configure_election(_connect):
+            starts.append("election")
             runtime.masters.election_env["MOCK_MASTER_PORT"] = "26133"
 
         async def start_engines():
+            starts.append("engines")
             assert {26133, 26135} <= runtime.engines.used_ports
 
-        runtime.zookeeper.start = AsyncMock(return_value="127.0.0.1:2181")
+        async def start_zookeeper():
+            starts.append("zookeeper")
+            return "127.0.0.1:2181"
+
+        async def start_master():
+            starts.append("master")
+
+        async def start_frontend():
+            starts.append("frontend")
+
+        runtime.zookeeper.start = start_zookeeper
         runtime.masters.configure_election = configure_election
         runtime.engines.start = start_engines
-        runtime.masters.start = AsyncMock()
-        runtime.frontends.start = AsyncMock()
+        runtime.masters.start = start_master
+        runtime.frontends.start = start_frontend
         await runtime.start()
+        assert starts == ["zookeeper", "election", "engines", "master", "frontend"]
 
     asyncio.run(check())

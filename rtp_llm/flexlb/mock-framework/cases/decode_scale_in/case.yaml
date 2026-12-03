@@ -1,0 +1,232 @@
+id: decode_scale_in
+name: Decode 缩容
+describe: 原速回放预热后一次从 192 缩至 104 个 Decode，检查发现收敛、摘除影响和恢复期性能。
+environment:
+  master:
+    deployment:
+      replicas: 2
+    config: configs/master.yaml
+  prefill:
+    engine: rtp
+    deployment:
+      replicas: 55
+    config: configs/prefill.yaml
+  decode:
+    engine: rtp
+    deployment:
+      replicas: 192
+    config: configs/decode.yaml
+  vit:
+    deployment:
+      replicas: 160
+    config: configs/vit.yaml
+  frontend:
+    deployment:
+      replicas: 4
+    config:
+      seq_size_per_block: 128
+      prefill_cp_size: 4
+      image_token_id: 129264
+      cache_key_hash_seed: "4923373599811257905"
+phases:
+  - id: startup
+    describe: 检查 Master 选主及初始 Decode 拓扑。
+    steps:
+      - id: check_master_leader
+        describe: 确认恰好一个主 Master。
+        interface: master/list/addresses
+        args:
+          is_leader: true
+        expect: { count: 1 }
+        wait_after: 10s
+      - id: check_master_count
+        describe: 确认两台 Master 在线。
+        interface: master/list/addresses
+        expect: { count: 2 }
+      - id: check_decode_before_playback
+        describe: 两台 Master 均已发现完整的初始 Decode 地址集合。
+        interface: master/check/engines
+        args:
+          role: decode
+          expected_engines: { ref: globals.decode }
+        expect: { count: 2 }
+  - id: warmup
+    describe: 启动单遍回放并固定预热 510 秒。
+    steps:
+      - id: start_frontend
+        describe: 启动连续回放，前 120 秒用 0.25 倍速起跑，随后切到原速。
+        interface: frontend/start/playback
+        args:
+          # 在 .cache/ 下链接外部数据集。预热、缩容和排空共用一次单遍回放。
+          requests_file: .cache/deepseek-v4.1-40min.mckidx
+          reuse_cache: true
+          replay_speed: 1.0
+          initial_rate:
+            duration: 120s
+            rate_scale: 0.25
+          total_concurrency: 32000
+          queue_capacity: 48000
+          request_timeout: 120s
+          drain_timeout: 150s
+        wait_after: 510s
+  - id: baseline
+    describe: 检查 192 D 以原速接住流量，并记录性能基线。
+    steps:
+      - id: measure_baseline_qps
+        describe: 记录最近 60 秒的签发 QPS。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1080, lte: 1300 }
+      - id: measure_baseline_success_rate
+        describe: 记录最近 60 秒的终态成功率。
+        interface: frontend/query/success_rate
+        args: { range: [-65s, -5s] }
+        expect: { gte: 0.9999 }
+      - id: measure_baseline_decode_tps
+        describe: 检查最近 60 秒的 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1145000 }
+      - id: measure_baseline_ttft
+        describe: 记录最近 60 秒的 TTFT P95。
+        interface: frontend/query/ttft
+        args: { range: [-65s, -5s], statistic: p95 }
+      - id: measure_baseline_tpot
+        describe: 记录最近 60 秒的 TPOT P95。
+        interface: frontend/query/tpot
+        args: { range: [-65s, -5s], statistic: p95 }
+      - id: measure_baseline_prefill_wait_latency
+        describe: 记录最近 60 秒的 Prefill 平均排队耗时。
+        interface: engine/query/prefill_wait_latency
+        args: { range: [-65s, -5s] }
+      - id: measure_baseline_prefill_hit_rate
+        describe: 记录最近 60 秒的 Prefill token 加权命中率。
+        interface: engine/query/cache_hit_rate
+        args: { range: [-65s, -5s] }
+  - id: scale_in
+    describe: 一次摘除 88 个 Decode，并检查发现收敛和摘除窗口的终态成功率。
+    steps:
+      - id: mark_scale_start
+        describe: 记录摘除开始的采样边界。
+        interface: case/get/time
+      - id: remove_decode_workers
+        describe: 从 192 个 Decode 一次缩到 104 个。
+        interface: engine/scale
+        args: { direction: in, role: decode, count: 88 }
+        expect: { count: 88 }
+        timeout: 360s
+      - id: mark_scale_end
+        describe: 记录摘除完成的采样边界，给两台 Master 15 秒收敛。
+        interface: case/get/time
+        wait_after: 15s
+      - id: check_decode_after_scale_in
+        describe: 两台 Master 均已收敛到同一组 104 个 Decode。
+        interface: master/check/engines
+        args:
+          role: decode
+          expected_engines: { ref: globals.decode }
+        expect: { count: 2 }
+      - id: wait_for_transition_samples
+        describe: 等到摘除完成后两分钟，并留出 5 秒抓取余量。
+        interface: case/wait
+        args: { duration: 110s }
+        timeout: 125s
+      - id: check_transition_success_rate
+        describe: 从开始摘除到摘除完成后两分钟，非成功终态占比最多 3.4%。
+        interface: frontend/query/success_rate
+        args:
+          start_at: { timestamp: { ref: steps.mark_scale_start } }
+          end_at: { timestamp: { ref: steps.mark_scale_end }, offset: 120s }
+        expect: { gte: 0.966 }
+  - id: recovery
+    describe: 在缩容后的拓扑上继续原速回放 20 分钟。
+    steps:
+      - id: wait_for_recovery
+        describe: 补足摘除完成后的 20 分钟观察期。
+        interface: case/wait
+        args: { duration: 1075s }
+        timeout: 1090s
+  - id: measure_recovery
+    describe: 检查恢复期累计成功率与每个 60 秒滚动窗口。
+    steps:
+      - id: check_decode_end_of_hold
+        describe: 两台 Master 在观察期末段仍发现同一组 104 个 Decode。
+        interface: master/check/engines
+        args:
+          role: decode
+          expected_engines: { ref: globals.decode }
+        expect: { count: 2 }
+      - id: check_recovery_cumulative_success_rate
+        describe: 检查摘除后第 2 分钟至观察期末段的累计终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          start_at: { timestamp: { ref: steps.mark_scale_end }, offset: 120s }
+          end_at: { timestamp: { ref: steps.mark_scale_end }, offset: 1195s }
+        expect: { gte: 0.99999 }
+      - id: check_recovery_qps
+        describe: 从摘除后第 3 分钟开始，检查每个滚动窗口的签发 QPS。
+        interface: frontend/query/qps
+        args: &recovery_windows
+          mode: series
+          window: &recovery_window 60s
+          step: &recovery_step 15s
+          start_at:
+            &recovery_start {
+              timestamp: { ref: steps.mark_scale_end },
+              offset: 180s,
+            }
+          end_at:
+            &recovery_end {
+              timestamp: { ref: steps.mark_scale_end },
+              offset: 1195s,
+            }
+        expect: { gte: 1135, lte: 1225 }
+      - id: check_recovery_success_rate
+        describe: 检查每个滚动窗口的终态成功率。
+        interface: frontend/query/success_rate
+        args: *recovery_windows
+        expect: { gte: 0.9999 }
+      - id: check_recovery_decode_tps
+        describe: 检查每个滚动窗口的 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args: *recovery_windows
+        expect: { gte: 1145000 }
+      - id: check_recovery_ttft
+        describe: 检查每个滚动窗口的 TTFT P95。
+        interface: frontend/query/ttft
+        args:
+          mode: series
+          window: *recovery_window
+          step: *recovery_step
+          start_at: *recovery_start
+          end_at: *recovery_end
+          statistic: p95
+        expect: { lte: 1000ms }
+      - id: check_recovery_tpot
+        describe: 检查每个滚动窗口的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          mode: series
+          window: *recovery_window
+          step: *recovery_step
+          start_at: *recovery_start
+          end_at: *recovery_end
+          statistic: mean
+        expect: { lte: 9.8ms }
+      - id: check_recovery_prefill_wait_latency
+        describe: 检查每个滚动窗口的 Prefill 平均排队耗时。
+        interface: engine/query/prefill_wait_latency
+        args: *recovery_windows
+        expect: { lte: 160ms }
+      - id: check_recovery_prefill_hit_rate
+        describe: 检查每个滚动窗口的 Prefill token 加权命中率。
+        interface: engine/query/cache_hit_rate
+        args: *recovery_windows
+        expect: { gte: 0.931 }
+  - id: drain
+    describe: 停止回放并排空已发请求。
+    steps:
+      - id: stop_frontend
+        describe: 停止签发，等待已发请求结束。
+        interface: frontend/stop/playback
+        timeout: 190s

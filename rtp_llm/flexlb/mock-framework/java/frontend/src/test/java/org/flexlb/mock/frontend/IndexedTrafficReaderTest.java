@@ -51,13 +51,14 @@ class IndexedTrafficReaderTest {
         var header = ByteBuffer.wrap(data);
         data[Math.toIntExact(header.getLong(56) + header.getLong(112 + 20))] ^= 1;
         Files.write(path, data);
-        var plan = new FrontendReplayPlan(1, null, path.toString(), 2, 0, 2048, 100, identity, null, 2.0, 1, 4, 1000, 1000);
+        var plan = new FrontendReplayPlan(null, path.toString(), 0, 2048, identity, null, 2.0, 1, 4, 1000, 1000);
         var items = new ArrayList<ReplayWorker.Item>();
         long past = System.nanoTime() - 2_000_000_000;
-        ReplayWorker.play(plan, past, MultimodalProtocol.IMAGE_TOKEN, items::add);
-        assertEquals(List.of(100L, 2148L), items.stream().map(ReplayWorker.Item::requestId).toList());
+        var clock = new ReplayClock(past, plan.qps(), plan.replay_speed(), plan.initial_rate());
+        ReplayWorker.play(plan, clock, 2, MultimodalProtocol.IMAGE_TOKEN, items::add);
+        assertEquals(List.of(1L, 2049L), items.stream().map(ReplayWorker.Item::requestId).toList());
         assertEquals(List.of(0L, 1_024_000_000L), items.stream().map(item -> {
-            try { return ReplayWorker.delayNanos(item.requestId() - 100, item.entry().arrivalMs(), null, 2.0, null); }
+            try { return clock.deadline(item.requestId() - 1, item.entry().arrivalMs()); }
             catch (IOException error) { throw new AssertionError(error); }
         }).toList());
         assertEquals(List.of(924, 924, 924), items.getFirst().entry().expectedImageTokens());
@@ -73,31 +74,34 @@ class IndexedTrafficReaderTest {
             long past = System.nanoTime() - 1_000_000_000;
             var expected = List.of(List.of(0L, 20_000_000L, 40_000_000L), List.of(10_000_000L, 30_000_000L));
             for (int worker = 0; worker < 2; worker++) {
-                var plan = new FrontendReplayPlan(1, null, path.toString(), expected.get(worker).size(), worker, 2,
-                    100, input.identity, 100.0, null, 1, 4, 1000, 1000);
+                var plan = new FrontendReplayPlan(null, path.toString(), worker, 2,
+                    input.identity, 100.0, null, 1, 4, 1000, 1000);
                 var times = new ArrayList<Long>();
-                ReplayWorker.play(plan, past, MultimodalProtocol.IMAGE_TOKEN, item -> times.add(assertDoesNotThrow(() ->
-                    ReplayWorker.delayNanos(item.requestId() - 100, item.entry().arrivalMs(), plan.qps(), null, null))));
+                var clock = new ReplayClock(past, plan.qps(), plan.replay_speed(), plan.initial_rate());
+                ReplayWorker.play(plan, clock, expected.get(worker).size(), MultimodalProtocol.IMAGE_TOKEN, item -> times.add(assertDoesNotThrow(() ->
+                    clock.deadline(item.requestId() - 1, item.entry().arrivalMs()))));
                 assertEquals(expected.get(worker), times);
             }
         }
     }
 
     @Test void warmupScalesBothClocksAndJoinsTheFormalScheduleAtTheBoundary() throws Exception {
-        var warmup = new Warmup(4000, 0.25);
-        assertEquals(0L, ReplayWorker.delayNanos(0, 0, 2.0, null, warmup));
-        assertEquals(2_000_000_000L, ReplayWorker.delayNanos(1, 0, 2.0, null, warmup));
-        assertEquals(4_000_000_000L, ReplayWorker.delayNanos(2, 0, 2.0, null, warmup));
-        assertEquals(4_500_000_000L, ReplayWorker.delayNanos(3, 0, 2.0, null, warmup));
+        var warmup = new InitialRate(4000, 0.25);
+        var fixedQps = new ReplayClock(0, 2.0, null, warmup);
+        assertEquals(0L, fixedQps.deadline(0, 0));
+        assertEquals(2_000_000_000L, fixedQps.deadline(1, 0));
+        assertEquals(4_000_000_000L, fixedQps.deadline(2, 0));
+        assertEquals(4_500_000_000L, fixedQps.deadline(3, 0));
+        assertThrows(IOException.class, () -> fixedQps.checkPlaybackEnd(1, 0));
+        assertDoesNotThrow(() -> fixedQps.checkPlaybackEnd(2, 0));
 
-        assertEquals(2_000_000_000L, ReplayWorker.delayNanos(9, 1000, null, 2.0, warmup));
-        assertEquals(4_000_000_000L, ReplayWorker.delayNanos(10, 2000, null, 2.0, warmup));
-        assertEquals(4_500_000_000L, ReplayWorker.delayNanos(11, 3000, null, 2.0, warmup));
-        assertThrows(IOException.class, () -> ReplayWorker.checkPlaybackEnd(1, 0, 2.0, null, warmup));
-        assertDoesNotThrow(() -> ReplayWorker.checkPlaybackEnd(2, 0, 2.0, null, warmup));
-        assertThrows(IOException.class, () -> ReplayWorker.checkPlaybackEnd(0, 172_800_000, null, 2.0, warmup));
-        assertThrows(IllegalArgumentException.class, () -> new Warmup(0, 0.25));
-        assertThrows(IllegalArgumentException.class, () -> new Warmup(1000, 1.0));
+        var sourceTime = new ReplayClock(0, null, 2.0, warmup);
+        assertEquals(2_000_000_000L, sourceTime.deadline(9, 1000));
+        assertEquals(4_000_000_000L, sourceTime.deadline(10, 2000));
+        assertEquals(4_500_000_000L, sourceTime.deadline(11, 3000));
+        assertThrows(IOException.class, () -> sourceTime.checkPlaybackEnd(0, 172_800_000));
+        assertThrows(IllegalArgumentException.class, () -> new InitialRate(0, 0.25));
+        assertThrows(IllegalArgumentException.class, () -> new InitialRate(1000, 1.0));
     }
 
     @Test void outputLengthsStayIndependentAndFallbackIsOnlyForMissingValues() throws Exception {
@@ -130,7 +134,7 @@ class IndexedTrafficReaderTest {
             var error = assertThrows(IOException.class, () ->
                 frontend.startReplay(new Start(null, path.toString(), 1.0, null, 1, 4, 1000, 1000)));
             assertTrue(error.getMessage().contains("fallback_max_output_tokens"));
-            var plan = json.readTree(directory.resolve("worker/coordinator/1/plan.json").toFile());
+            var plan = json.readTree(directory.resolve("worker/coordinator/plan.json").toFile());
             assertEquals(path.toString(), plan.path("config").path("requests_file").asText());
             assertFalse(plan.has("count"));
             assertFalse(plan.has("sha256"));
@@ -150,19 +154,19 @@ class IndexedTrafficReaderTest {
              var one = new FrontendNode("frontend-1", topology, oneDirectory)) {
             json.writeValue(topology.toFile(), List.of(backend.endpoint(),
                 Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
-            zero.startReplay(new Start(List.of(PlaybackTest.master(backend)), source.toString(), null, 2.0, 4, 8, 3000, 1000, false, null, new Warmup(20, 0.25)));
-            PlaybackTest.eventually(() -> zero.state(new Sequence(1)).done() && one.state(new Sequence(1)).done());
+            zero.startReplay(new Start(List.of(PlaybackTest.master(backend)), source.toString(), null, 2.0, 4, 8, 3000, 1000, false, null, new InitialRate(20, 0.25)));
+            PlaybackTest.eventually(() -> zero.state().done() && one.state().done());
             var summary = zero.stopReplay(new Empty());
             assertTrue(summary.errors().isEmpty(), summary.toString());
-            assertEquals(3, zero.state(new Sequence(1)).issued());
-            assertEquals(2, one.state(new Sequence(1)).issued());
+            assertEquals(3, zero.state().issued());
+            assertEquals(2, one.state().issued());
             assertEquals(5, backend.schedules.get());
-            assertFalse(Files.exists(zeroDirectory.resolve("coordinator/1/shards")));
+            assertFalse(Files.exists(zeroDirectory.resolve("coordinator/shards")));
             for (var directory : List.of(zeroDirectory, oneDirectory)) {
-                var plan = json.readTree(directory.resolve("playback/1/plan.json").toFile());
+                var plan = json.readTree(directory.resolve("playback/plan.json").toFile());
                 assertEquals(source.toString(), plan.get("requests_file").asText());
-                assertEquals(20, plan.at("/warmup/duration_ms").intValue());
-                assertEquals(0.25, plan.at("/warmup/rate_scale").doubleValue());
+                assertEquals(20, plan.at("/initial_rate/duration_ms").intValue());
+                assertEquals(0.25, plan.at("/initial_rate/rate_scale").doubleValue());
             }
         }
     }

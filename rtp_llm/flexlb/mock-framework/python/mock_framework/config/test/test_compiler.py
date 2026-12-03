@@ -21,7 +21,12 @@ def test_shipped_cases_compile_and_reference_existing_inputs(path, registry):
     for phase in case.phases:
         for step in phase.steps:
             if step.definition.name == "frontend/start/playback":
-                assert (case.shared_root / step.args["requests_file"]).is_file()
+                source = Path(step.args["requests_file"])
+                if source.parts[0] == "data":
+                    assert (case.shared_root / source).is_file()
+                # Case-local cached inputs are provisioned outside the checkout.
+                elif source.parts[0] != ".cache":
+                    assert (case.directory / source).is_file()
 
 
 def test_compiles_without_java_catalog_and_read_can_have_no_assertion(
@@ -34,6 +39,7 @@ def test_compiles_without_java_catalog_and_read_can_have_no_assertion(
     }
     steps = case.phases[0].steps
     assert all(isinstance(s, Step) for s in steps)
+    assert all(s.timeout == "30s" for s in steps)
     assert steps[1].expect is None
     assert steps[1].args["targets"] == Reference("leader", ())
     assert steps[3].expect.comparisons["gte"] == Reference("tps", ())
@@ -48,7 +54,10 @@ def test_compiles_without_java_catalog_and_read_can_have_no_assertion(
         lambda d: d["phases"][0].update(parallel=True),
         lambda d: d["phases"][0]["steps"][0].update(run="background"),
         lambda d: d["phases"][0]["steps"][0].update(interface="frontend/traffic/run"),
-        lambda d: d["phases"][0]["steps"][0].update(within="-1s"),
+        lambda d: d["phases"][0].update(timeout="10s"),
+        lambda d: d["phases"][0]["steps"][0].update(within="1s"),
+        lambda d: d["phases"][0]["steps"][0].update(timeout="-1s"),
+        lambda d: d["phases"][0]["steps"][0].update(timeout=None),
         lambda d: d["phases"][0]["steps"][1]["args"].update(
             targets={"ref": "leader.nodes"}
         ),
@@ -230,6 +239,24 @@ def test_component_config_file_rejects_missing_empty_or_remote_paths(
         compile_data(case_data)
 
 
+@pytest.mark.parametrize("reference", ["sibling", "absolute", "symlink"])
+def test_component_config_rejects_paths_outside_its_case(
+    reference, case_data, compile_data, tmp_path, tmp_path_factory
+):
+    outside = tmp_path_factory.mktemp("other_case") / "prefill.yaml"
+    outside.write_text("a_b_c: 128\n")
+    if reference == "sibling":
+        config = f"../{outside.parent.name}/{outside.name}"
+    elif reference == "absolute":
+        config = str(outside)
+    else:
+        config = "prefill.yaml"
+        (tmp_path / config).symlink_to(outside)
+    case_data["environment"]["prefill"]["config"] = config
+    with pytest.raises(ConfigError, match=r"prefill\.config: .*Case directory"):
+        compile_data(case_data)
+
+
 def test_nullable_reference_preserves_both_possible_types():
     from mock_framework.config.validation import compatible
 
@@ -388,7 +415,7 @@ def test_registered_actions_are_functions_and_compiled_steps_share_only_the_defi
         "interface": "extension/queue",
         "args": {"threshold": 1},
         "expect": None,
-        "within": None,
+        "timeout": "30s",
         "wait_after": "0s",
         "background": False,
     }

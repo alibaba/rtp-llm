@@ -72,6 +72,33 @@ def test_only_engine_changes_publish_discovery_with_an_isolated_snapshot(
     assert not (tmp_path / "topology-history.json").exists()
 
 
+def test_replacing_rpc_publishes_one_complete_engine_topology(tmp_path):
+    topology = EndpointRegistry(tmp_path)
+    original = {
+        "id": "prefill-0",
+        "role": "prefill",
+        "control": "control",
+        "rpc": "original",
+    }
+    decode = {
+        "id": "decode-0",
+        "role": "decode",
+        "control": "decode-control",
+        "rpc": "decode-rpc",
+    }
+    for node in (original, decode):
+        topology.register(node["id"], node["role"], node["control"], node)
+    published = []
+    topology.set_discovery_publisher(published.append)
+
+    with pytest.raises(ExecutionError, match="RPC address"):
+        topology.replace_rpc_address(original["id"], decode["rpc"])
+    topology.replace_rpc_address(original["id"], "proxy")
+    expected = [{**original, "rpc": "proxy"}, decode]
+    assert published == [expected]
+    assert topology.list_active_endpoints() == expected
+
+
 @pytest.mark.parametrize("field", ["id", "role"])
 def test_topology_rejects_endpoint_without_identity_field(tmp_path, field):
     topology = EndpointRegistry(tmp_path)

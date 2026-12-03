@@ -18,6 +18,9 @@ import org.flexlb.mock.protocol.MultimodalProtocol;
  * Owns media admission, prepares inputs and publishes results after Forward completes.
  */
 final class VitPreparation implements AutoCloseable {
+    // Matches the original media limit in DSV4.1 load_image_source.
+    private static final long MAX_DOWNLOAD_BYTES = 10L * 1024 * 1024;
+
     private final VitConfig config;
     private final VitCache cache;
     private final VitScheduler scheduler;
@@ -197,8 +200,6 @@ final class VitPreparation implements AutoCloseable {
             catch(IllegalArgumentException error) { throw MultimodalProtocol.invalid("Invalid image URL"); }
             if(uri.getHost()==null || (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())))
                 throw MultimodalProtocol.invalid("Image download requires an HTTP(S) URL");
-            // DSV4.1 load_image_source caps original media at 10 MiB, even when the generic file limit is disabled.
-            final long maxBytes=config.maxFileSizeKb()>0 ? Math.min(10L*1024*1024,config.maxFileSizeKb()*1024L) : 10L*1024*1024;
             for(int attempt=0; ; attempt++) {
                 check(deadline);
                 var message=HttpRequest.newBuilder(uri).timeout(Duration.ofNanos(Math.max(1,deadline-System.nanoTime())));
@@ -209,10 +210,10 @@ final class VitPreparation implements AutoCloseable {
                 config.downloadHeaders().forEach(message::setHeader);
                 var output=new ByteArrayOutputStream();
                 var future=client.sendAsync(message.GET().build(),info->{
-                    if(info.headers().firstValueAsLong("Content-Length").orElse(-1)>maxBytes)
+                    if(info.headers().firstValueAsLong("Content-Length").orElse(-1)>MAX_DOWNLOAD_BYTES)
                         throw MultimodalProtocol.invalid("Image exceeds download byte limit");
                     return HttpResponse.BodySubscribers.ofByteArrayConsumer(chunk->chunk.ifPresent(bytes->{
-                        if(output.size()+(long)bytes.length>maxBytes) throw MultimodalProtocol.invalid("Image exceeds download byte limit");
+                        if(output.size()+(long)bytes.length>MAX_DOWNLOAD_BYTES) throw MultimodalProtocol.invalid("Image exceeds download byte limit");
                         output.writeBytes(bytes);
                     }));
                 });

@@ -102,9 +102,13 @@ class VitDownloadTest {
         try(var threads=Executors.newVirtualThreadPerTaskExecutor()) {
             server.setExecutor(threads);server.createContext("/",exchange->{
                 String path=exchange.getRequestURI().getPath();
-                byte[] bytes=path.equals("/large")?new byte[2048]:path.equals("/bad")?new byte[]{1,2,3}:image;
+                byte[] bytes=path.equals("/bad")?new byte[]{1,2,3}:image;
                 try {
                     int status=path.equals("/missing")?404:"present".equals(exchange.getRequestHeaders().getFirst("X-Media-Test"))?200:403;
+                    if (path.equals("/large")) {
+                        exchange.sendResponseHeaders(status, 10L * 1024 * 1024 + 1);
+                        return;
+                    }
                     exchange.sendResponseHeaders(status,bytes.length);
                     if(path.equals("/timeout")) stalled.await();
                     exchange.getResponseBody().write(bytes);
@@ -184,22 +188,22 @@ class VitDownloadTest {
         } finally { server.stop(0); }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 0, 11000})
-    void dsvSourceLimitStillAppliesWhenGenericFileLimitIsLargerOrDisabled(int maxFileSizeKb) throws Exception {
+    @Test void chunkedDownloadExceedingTenMiBIsRejected() throws Exception {
         byte[] bytes = Arrays.copyOf(png(), 10 * 1024 * 1024 + 1);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
-                exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes);
+                exchange.sendResponseHeaders(200, 0); exchange.getResponseBody().write(bytes);
             }
         }); server.start();
-        try (var node = VitNode.start(config(1, 0, maxFileSizeKb), 0, 0)) {
+        try (var node = VitNode.start(config(1, 0), 0, 0)) {
             var channel = VitTest.channel(node);
             try {
                 var rpc = MultimodalRpcServiceGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
-                assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class,
-                    () -> rpc.remoteMultimodalEmbedding(input(server, "/image"))).getStatus().getCode());
+                var error = assertThrows(StatusRuntimeException.class,
+                    () -> rpc.remoteMultimodalEmbedding(input(server, "/image")));
+                assertEquals(Status.Code.INVALID_ARGUMENT, error.getStatus().getCode());
+                assertTrue(error.getStatus().getDescription().contains("Image exceeds download byte limit"));
             } finally { channel.shutdownNow().awaitTermination(2, TimeUnit.SECONDS); }
         } finally { server.stop(0); }
     }
@@ -223,14 +227,11 @@ class VitDownloadTest {
         } finally { server.stop(0); }
     }
 
-    private VitConfig config(int concurrency,int waiting) throws Exception { return config(concurrency, waiting, 1); }
-
-    private VitConfig config(int concurrency,int waiting,int maxFileSizeKb) throws Exception {
+    private VitConfig config(int concurrency,int waiting) throws Exception {
         var json=new ObjectMapper();
         var settings = new java.util.HashMap<String, Object>(Map.of(
             "patch_size", 14, "downsample_ratio", 3, "min_pixels", 0, "max_image_tokens", 1024, "hidden_size", 4,
             "vit_concurrency", concurrency, "vit_max_queue_size", waiting, "gpu_max_batch_size", 4, "gpu_batch_wait_ms", 0));
-        settings.put("mm_image_max_file_size_kb", maxFileSizeKb);
         settings.put("download_headers", "{\"X-Media-Test\":\"present\"}");
         settings.put("mock.compute.forward.expression", "5");
         return VitConfig.load(json.valueToTree(Map.of("id", "v", "component_role", "vit",

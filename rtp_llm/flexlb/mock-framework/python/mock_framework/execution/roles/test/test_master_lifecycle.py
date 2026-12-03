@@ -2,21 +2,17 @@ import asyncio
 import json
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import yaml
 from mock_framework.config import compile_case
-from mock_framework.execution import ExecutionError
 from mock_framework.execution.launch import local_launch, prepare_launch
 from mock_framework.execution.processes import ProcessIdentity, ProcessSupervisor
-from mock_framework.execution.roles.master import master_port
 from mock_framework.execution.runner import run_case
-from mock_framework.execution.step.step_registry import StepRegistry, register_step
+from mock_framework.execution.step.step_registry import StepRegistry
 from mock_framework.execution.test.helpers import FRAMEWORK
-from mock_framework.execution.test.helpers.zookeeper import command as zookeeper_command
-from mock_framework.execution.transport import invoke
+from mock_framework.execution.test.helpers.master import master_configuration
 
 
 def step(name, interface, **values):
@@ -56,7 +52,7 @@ time.sleep(120)
         id="master_lifecycle",
         describe="Master lifecycle",
         environment={"master": {"deployment": {"replicas": replicas}, "config": {}}},
-        phases=[dict(id="lifecycle", describe="lifecycle", timeout="15s", steps=steps)],
+        phases=[dict(id="lifecycle", describe="lifecycle", steps=steps)],
     )
     path = tmp_path / "case.yaml"
     path.write_text(yaml.safe_dump(document))
@@ -234,257 +230,6 @@ async def _wait_file(path):
         await asyncio.sleep(0.01)
 
 
-@dataclass(frozen=True)
-class Empty:
-    pass
-
-
-@register_step("test/frontend_progress", effect="read")
-async def progress(ctx, args: Empty) -> int:
-    successes = 0
-    for node in ctx.runtime.topology.list_active_endpoints():
-        if node["role"] == "frontend":
-            value = await invoke(node["control"], "worker/state", {"sequence": 1}, 1)
-            successes += value["outcomes"]["success"]
-    return successes
-
-
-def test_real_master_replacement_with_uninterrupted_frontend_plan(tmp_path):
-    from mock_framework.execution.test.test_master import configuration
-
-    root = FRAMEWORK
-    java = str(Path(os.environ["JAVA_HOME"]) / "bin/java")
-    classpath = os.pathsep.join(
-        [
-            str(root / "java/master/target/classes"),
-            (root / "java/master/target/dependencies.txt").read_text().strip(),
-        ]
-    )
-    config = configuration()
-    config["FLEXLB_CONFIG"] = json.dumps(
-        {
-            "scheduler": {
-                "type": "QUEUE",
-                "decision": {
-                    "type": "FIXED_WINDOW",
-                    "maxRequests": 2,
-                    "maxCollectionWaitMs": 20,
-                },
-            },
-            "dispatcher": {"type": "BATCH"},
-            "requestLifecycle": {"request": {"timeoutMs": 5000}},
-            "grpcServer": {
-                "executorCoreSize": 4,
-                "executorMaxSize": 8,
-                "executorQueueSize": 64,
-                "shutdownQuietPeriodMs": 10,
-            },
-        }
-    )
-    engine = {
-        "engine": "rtp",
-        "config": {
-            "mock.scheduler.mode": "group",
-            "seq_size_per_block": 16,
-            "test_block_num": 256,
-            "reserve_block_ratio": 0,
-            "max_seq_len": 4096,
-            "mock.compute.forward.expression": "1 + batchSize",
-        },
-    }
-    from mock_framework.execution.test.helpers.input import write_inputs
-
-    source = tmp_path / "traffic.mckidx"
-    write_inputs(
-        source,
-        ((3, 0, {"max_output_tokens": 3}, 50, []) for _ in range(800)),
-        chains=[(1, 0, 3)],
-    )
-    steps = [
-        step(
-            "leader",
-            "master/list/addresses",
-            args={"is_leader": True},
-            expect={"count": 1},
-        ),
-        step(
-            "traffic",
-            "frontend/start/playback",
-            args={
-                "requests_file": source.name,
-                "qps": 8,
-                "total_concurrency": 32,
-                "queue_capacity": 64,
-                "request_timeout": "5s",
-                "drain_timeout": "5s",
-            },
-            wait_after="4s",
-        ),
-        step("before", "test/frontend_progress", expect={"gte": 1}),
-        step(
-            "stop_primary",
-            "master/stop",
-            args={"targets": {"ref": "steps.leader"}},
-            wait_after="10s",
-        ),
-        step(
-            "survivor",
-            "master/list/addresses",
-            args={"is_leader": True},
-            expect={"count": 1},
-        ),
-        step(
-            "after_first",
-            "test/frontend_progress",
-            expect={"gte": {"ref": "steps.before"}},
-        ),
-        step("replacement", "master/start", within="60s", wait_after="3s"),
-        step("before_second", "test/frontend_progress"),
-        step(
-            "stop_survivor",
-            "master/stop",
-            args={"targets": {"ref": "steps.survivor"}},
-            wait_after="10s",
-        ),
-        step(
-            "new_leader",
-            "master/list/addresses",
-            args={"is_leader": True},
-            expect={"eq": {"ref": "steps.replacement"}},
-        ),
-        step(
-            "after_second",
-            "test/frontend_progress",
-            expect={"gte": {"ref": "steps.before_second"}},
-            wait_after="3s",
-        ),
-        step(
-            "steady",
-            "test/frontend_progress",
-            expect={"gte": {"ref": "steps.after_second"}},
-        ),
-        step("engines", "master/list/engines"),
-        step("collected", "frontend/stop/playback"),
-    ]
-    document = dict(
-        id="master_ha",
-        describe="Native Master replacement during one Frontend plan",
-        environment={
-            "master": {"deployment": {"replicas": 2}, "config": config},
-            "prefill": engine,
-            "decode": engine,
-            "frontend": {"deployment": {"replicas": 2}, "config": {}},
-        },
-        phases=[dict(id="replace", describe="replace", timeout="150s", steps=steps)],
-    )
-    path = tmp_path / "case.yaml"
-    path.write_text(yaml.safe_dump(document))
-    registry = StepRegistry.standard()
-    registry.register(progress)
-    case = compile_case(path, registry)
-    try:
-        master_port(3)
-    except ExecutionError as error:
-        if "enable loopback aliases" in str(error):
-            pytest.skip(str(error))
-        raise
-    components = {
-        "master": {
-            "command": [
-                java,
-                "-XX:ActiveProcessorCount=2",
-                "-cp",
-                classpath,
-                "org.flexlb.MasterMain",
-            ],
-            "startup_timeout": "60s",
-        },
-        "frontend": {
-            "command": [
-                java,
-                "-XX:ActiveProcessorCount=2",
-                "-jar",
-                str(root / "java/frontend/target/mock-frontend-1.0-SNAPSHOT-all.jar"),
-            ]
-        },
-    }
-    for role in ("prefill", "decode"):
-        components[role] = {
-            "command": [
-                java,
-                "-XX:ActiveProcessorCount=2",
-                "-cp",
-                str(
-                    root / "java/engine/target/mock-engine-service-1.0-SNAPSHOT-all.jar"
-                ),
-                "org.flexlb.mock.engine.EngineMain",
-            ]
-        }
-    recipe = {
-        "components": components,
-        "zookeeper": {"command": zookeeper_command(root, java)},
-    }
-    if os.environ.get("PROMETHEUS_BIN"):
-        recipe["prometheus"] = {
-            "binary": os.environ["PROMETHEUS_BIN"],
-            "scrape_interval": "250ms",
-        }
-    output = tmp_path / "result"
-    result = asyncio.run(run_case(case, prepare_launch(recipe, case, tmp_path), output))
-    assert result["status"] == "PASS", result
-    values = {
-        v["step_id"]: v["result"] for v in logs(output) if v["event"] == "step_finished"
-    }
-    assert values["leader"] != values["survivor"] != values["replacement"]
-    assert (
-        values["before"]
-        < values["after_first"]
-        <= values["before_second"]
-        < values["after_second"]
-        < values["steady"]
-    )
-    assert values["engines"] == {
-        values["replacement"][0]: [
-            json.loads((output / "components/prefill-0/endpoints.json").read_text())[
-                "rpc"
-            ]
-        ]
-    }
-    assert all(
-        v["done"] and not v["errors"] and v["issued"] == v["finished"]
-        for v in values["collected"].values()
-    )
-    masters = [
-        json.loads(path.read_text())
-        for path in sorted(output.glob("components/master-*/endpoints.json"))
-    ]
-    assert (
-        len(masters) == 3
-        and len({v["rpc"] for v in masters}) == 3
-        and len({v["control"] for v in masters}) == 3
-    )
-    effective_configs = [
-        json.loads(
-            (output / f"components/{node['id']}/effective-config.json").read_text()
-        )
-        for node in masters
-    ]
-    for key in ("deployment_id", "FLEXLB_CONFIG", "server_port"):
-        assert all(
-            config[key] == effective_configs[0][key] for config in effective_configs
-        )
-    assert json.loads((output / "topology.json").read_text()) == []
-    assert all(
-        not (output / f"components/{node}/ready.json").exists()
-        for node in ("master-0", "master-1")
-    )
-    if "prometheus" in recipe:
-        collection = json.loads((output / "prometheus/collection.json").read_text())
-        assert not {"master-0", "master-1"} & collection["targets"].keys()
-        assert "master-2" in collection["targets"] and collection["complete"]
-    assert_reaped(output)
-
-
 def test_kill_and_restore_keep_addresses_and_preserve_each_launch_artifact(tmp_path):
     case, launch = generic(
         tmp_path,
@@ -548,10 +293,8 @@ def test_kill_and_restore_keep_addresses_and_preserve_each_launch_artifact(tmp_p
 def test_native_restart_preserves_address_and_refreshes_only_current_discovery(
     tmp_path,
 ):
-    from mock_framework.execution.test.test_master import configuration
-
     root = FRAMEWORK
-    config = configuration()
+    config = master_configuration()
     config["FLEXLB_CONFIG"] = json.dumps(
         json.loads(config["FLEXLB_CONFIG"])
         | {"grpcServer": {"shutdownQuietPeriodMs": 5000}}
@@ -573,7 +316,6 @@ def test_native_restart_preserves_address_and_refreshes_only_current_discovery(
             dict(
                 id="lifecycle",
                 describe="restart",
-                timeout="120s",
                 steps=[
                     step(
                         "a",
@@ -602,7 +344,7 @@ def test_native_restart_preserves_address_and_refreshes_only_current_discovery(
                         "restored",
                         "master/restart",
                         args={"targets": {"ref": "steps.a"}},
-                        within="60s",
+                        timeout="60s",
                         wait_after="2s",
                     ),
                     step(

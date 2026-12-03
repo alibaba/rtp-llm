@@ -56,20 +56,47 @@ def args():
     }
 
 
-def test_start_requires_collecting_previous_playback(monkeypatch):
+def test_start_is_allowed_once_even_after_collecting_playback(monkeypatch):
     calls = []
 
     async def invoke(url, operation, args, timeout):
-        calls.append(url)
+        calls.append(operation)
+        if operation == "frontend/stop":
+            return {
+                "frontends": {"http://c:1": state(), "http://c:2": state()},
+                "errors": [],
+            }
         return {"accepted": True}
 
     monkeypatch.setattr(frontend_runtime, "invoke", invoke)
     ctx = context()
-    start = StepRegistry.standard().get("frontend/start/playback")
+    registry = StepRegistry.standard()
+    start = registry.get("frontend/start/playback")
+    stop = registry.get("frontend/stop/playback")
     assert asyncio.run(start.run_with_raw_args(ctx, args()))
-    with pytest.raises(ExecutionError, match="previous"):
+    with pytest.raises(ExecutionError, match="only once"):
         asyncio.run(start.run_with_raw_args(ctx, args()))
-    assert len(calls) == 1
+    assert asyncio.run(stop.run_with_raw_args(ctx, {}))
+    with pytest.raises(ExecutionError, match="only once"):
+        asyncio.run(start.run_with_raw_args(ctx, args()))
+    assert calls == ["frontend/start", "frontend/stop"]
+
+
+@pytest.mark.parametrize(("key", "rate"), [("qps", 1300), ("speed", 1.5)])
+def test_set_rate_delegates_to_java_without_custom_events(monkeypatch, key, rate):
+    ctx = context()
+
+    async def invoke(url, operation, args, timeout):
+        assert operation == "frontend/set_rate"
+        assert args == {key: rate}
+        assert not ctx.events
+        return {"accepted": True}
+
+    monkeypatch.setattr(frontend_runtime, "invoke", invoke)
+    ctx.runtime.frontends.pending = True
+    step = StepRegistry.standard().get("frontend/set/playback_rate")
+    assert asyncio.run(step.run_with_raw_args(ctx, {key: rate}))
+    assert not ctx.events
 
 
 def test_unknown_start_response_is_still_cleaned_up(monkeypatch):
@@ -336,7 +363,7 @@ def test_replay_speed_replaces_qps_and_is_forwarded_without_timestamp_conversion
 
 
 @pytest.mark.parametrize("rate", [{"qps": 10}, {"replay_speed": 2}])
-def test_warmup_is_forwarded_with_either_rate(monkeypatch, rate):
+def test_initial_rate_is_forwarded_in_milliseconds(monkeypatch, rate):
     ctx = context()
     calls = []
 
@@ -347,18 +374,25 @@ def test_warmup_is_forwarded_with_either_rate(monkeypatch, rate):
     monkeypatch.setattr(ctx.runtime.frontends, "start_playback", start)
     values = args()
     values.pop("qps")
-    values.update(rate, warmup={"duration": "1.25s", "rate_scale": 0.25})
+    values.update(rate, initial_rate={"duration": "1.25s", "rate_scale": 0.25})
     assert asyncio.run(
         StepRegistry.standard()
         .get("frontend/start/playback")
         .run_with_raw_args(ctx, values)
     )
-    assert calls[0]["warmup"] == {"duration_ms": 1250, "rate_scale": 0.25}
+    assert calls[0]["initial_rate"] == {"duration_ms": 1250, "rate_scale": 0.25}
     assert all(calls[0][name] == value for name, value in rate.items())
 
 
+def test_playback_rejects_removed_warmup_field():
+    with pytest.raises(ConfigError, match="warmup"):
+        StepRegistry.standard().get("frontend/start/playback").build_arguments(
+            args() | {"warmup": {"duration": "1s", "rate_scale": 0.5}}
+        )
+
+
 @pytest.mark.parametrize(
-    "warmup",
+    "initial_rate",
     [
         {"duration": "0s", "rate_scale": 0.25},
         {"duration": "1us", "rate_scale": 0.25},
@@ -369,10 +403,10 @@ def test_warmup_is_forwarded_with_either_rate(monkeypatch, rate):
         {"duration": "1s", "qps": 1},
     ],
 )
-def test_invalid_warmup_fails_at_python_boundary(warmup):
+def test_invalid_initial_rate_fails_at_python_boundary(initial_rate):
     with pytest.raises(ConfigError):
         StepRegistry.standard().get("frontend/start/playback").build_arguments(
-            args() | {"warmup": warmup}
+            args() | {"initial_rate": initial_rate}
         )
 
 

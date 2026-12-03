@@ -7,8 +7,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ..execution.step.step import Expect, Reference, Step
+from ..execution.step.step import DEFAULT_STEP_TIMEOUT, Expect, Reference, Step
 from ..execution.step.step_registry import StepRegistry
+from ..role_config_path import resolve_role_config_path
 from .master_config import validate_master_config
 from .validation import (
     ConfigError,
@@ -27,7 +28,6 @@ from .yaml_loader import load_yaml
 class Phase:
     id: str
     describe: str
-    timeout: str
     steps: tuple[Step, ...]
 
 
@@ -54,7 +54,6 @@ class CompiledCase:
                 {
                     "id": phase.id,
                     "describe": phase.describe,
-                    "timeout": phase.timeout,
                     "steps": tuple(step.to_dict() for step in phase.steps),
                 }
                 for phase in self.phases
@@ -181,7 +180,7 @@ def _compile_step(raw, registry, ids, previous):
             "interface",
             "args",
             "expect",
-            "within",
+            "timeout",
             "wait_after",
             "background",
         },
@@ -194,9 +193,8 @@ def _compile_step(raw, registry, ids, previous):
     args = _argument(raw.get("args", {}), definition.args, previous, step_id + ".args")
     if not _has_reference(args):
         definition.build_arguments(args)
-    within = raw.get("within")
-    if within is not None:
-        duration(within, positive=True)
+    timeout = raw.get("timeout", DEFAULT_STEP_TIMEOUT)
+    duration(timeout, positive=True)
     wait_after = raw.get("wait_after", "0s")
     duration(wait_after)
     expect = (
@@ -221,7 +219,7 @@ def _compile_step(raw, registry, ids, previous):
         describe=description,
         args=args,
         expect=expect,
-        within=within,
+        timeout=timeout,
         wait_after=wait_after,
         background=background,
         definition=definition,
@@ -229,21 +227,15 @@ def _compile_step(raw, registry, ids, previous):
 
 
 def _compile_phase(raw, registry, ids, previous):
-    fields(
-        raw,
-        {"id", "describe", "timeout", "steps"},
-        {"id", "describe", "timeout", "steps"},
-        where="phase",
-    )
+    fields(raw, {"id", "describe", "steps"}, {"id", "describe", "steps"}, where="phase")
     phase_id = _register_id(raw["id"], ids)
     description = text(raw["describe"], "phase.describe")
-    duration(raw["timeout"], positive=True)
     if not isinstance(raw["steps"], list) or not raw["steps"]:
         raise ConfigError("steps must be a nonempty list")
     steps = []
     for step in raw["steps"]:
         steps.append(_compile_step(step, registry, ids, previous))
-    return Phase(phase_id, description, raw["timeout"], tuple(steps))
+    return Phase(phase_id, description, tuple(steps))
 
 
 def compile_case(
@@ -352,12 +344,10 @@ def _compile_deployment(raw, role):
 
 def _load_role_config(raw, role, directory):
     if isinstance(raw, str):
-        value = text(raw, f"{role}.config")
-        if "://" in value or directory is None:
-            raise ConfigError(
-                f"{role}.config: expected a local file relative to the Case directory"
-            )
-        source = (Path(directory) / value).resolve()
+        try:
+            source = resolve_role_config_path(raw, directory, f"{role}.config")
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
         try:
             raw = load_yaml(source)
         except ConfigError as error:

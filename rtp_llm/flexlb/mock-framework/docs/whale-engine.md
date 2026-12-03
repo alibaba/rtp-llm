@@ -5,7 +5,7 @@ description: 在 Whale 上构建并部署 FlexLB Mock Prefill、Decode、ViT，�
 
 # 在 Whale 上部署 Mock Engine
 
-P/D/V 共用一个 Mock Engine 镜像，每个 Pod 启动一个 JVM。Master 使用 FlexLB 镜像，Frontend 使用与节点架构匹配的完整 RTP 镜像。
+P/D/V 共用一个 Mock Engine 镜像，默认每个 Pod 启动一个 JVM。Master 使用 FlexLB 镜像，Frontend 使用与节点架构匹配的完整 RTP 镜像。
 
 ## 1. 构建 CI 镜像
 
@@ -34,6 +34,8 @@ a1 ci job summary "$DADI_JOB_ID" --run "$RUN_ID" --repo foundation_models/RTP-LL
 
 P/D/V 的资源候选绑定同一个 CI 镜像，按实际节点架构选择资源。启动命令用 `/bin/bash /home/admin/whale_start.sh`，脚本会直接启动 Engine JAR。Master 和 Frontend 沿用各自镜像的启动命令。模板保存共用入口和资源候选，本部署的容量、公式和并发写在 zone。
 
+需要在一个 Pod 内运行多个 DP 时，按[单 Pod 运行多个 Mock DP](#单-pod-运行多个-mock-dp)准备资源候选。
+
 ### 创建无 GPU 的 Mock P/D/V
 
 1. **模板先提供 GPU=0 的候选。** 在推理角色的资源候选中添加一项供 P/D 共用，在 ViT 的资源候选中另加一项。两项都绑定 Mock Engine 镜像，GPU 数量（`resource_tag.gpu_amount`）填 `0`，CPU、内存、磁盘和节点架构按目标资源池配置。
@@ -52,14 +54,19 @@ P/D/V 的资源候选绑定同一个 CI 镜像，按实际节点架构选择资�
 | Master                 | `PY_MASTER`                           | `7001 /health`           | VIP 注册 HTTP 端口，原生 Master gRPC 端口为 HTTP + 2。                    |
 | Frontend               | `PY_FRONT_APP`                        | `20550 /frontend_health` | 入口 VIP 注册 Frontend HTTP 端口。                                        |
 
-## 4. 配置 zone 并发布
+## 4. Mock Engine 配置参考
 
-1. 用正式字段设置 zone 类型、端口、资源和副本。平台根据角色及端口配置提供 `ROLE_TYPE`、`START_PORT`，以 Carbon 启动计划为准。P/D/V 的 JVM 堆用 `JAVA_TOOL_OPTIONS` 设置。
-2. 在 `zone_process_setting.process_info.envs` 写业务参数。P/D 配 `MAX_SEQ_LEN`、`CONCURRENCY_LIMIT` 及下文的 CP、容量、性能参数。多模态 P/D 的 `IMAGE_TOKEN_ID` 取目标模型的图像 token ID。V 配 `PATCH_SIZE`、`DOWNSAMPLE_RATIO`、`HIDDEN_SIZE`、`MIN_PIXELS`、`MAX_IMAGE_TOKENS`，取实际模型的媒体配置。
-3. 在 Whale 的部署页保存目标 zone 配置，检查启动命令、镜像、资源覆盖和 ENV 的差异。修改 zone 配置后提交当前部署。更换服务配置版本时，在发布页面选中对应版本和目标部署。
-4. 回读 Carbon 启动计划、镜像、健康探针和 VIP 注册端口。确认各角色就绪、`engine_started` 日志中的 `effective_config` 与预期一致，再从 Frontend 发一条真实请求。滚动更新后观察成功率、TTFT 和 Prefill 复用率回稳。
+在 Whale 部署页打开对应 Role 的 Zone 配置，在「环境变量」中填写下文所需的参数，保存并发布。等各角色就绪后，通过 Frontend 发一条请求确认能正常返回。
 
-## CP 与 block size
+### 启动配置和环境变量写法
+
+- Whale 根据角色和端口配置提供 `ROLE_TYPE`、`START_PORT`。P/D/V 需要调整 JVM 堆大小时，在对应 Zone 的环境变量里设置 `JAVA_TOOL_OPTIONS`。
+- real 参数沿用 `server_args` 声明的环境变量名。例如 `concurrency_limit` 写作 `CONCURRENCY_LIMIT`。ViT 的合批参数 `gpu_max_batch_size`、`gpu_batch_wait_ms` 分别使用 `VIT_GPU_MAX_BATCH_SIZE`、`VIT_GPU_BATCH_WAIT_MS`。
+- Mock 专用参数把点号换成下划线并转成大写。例如 `mock.scheduler.mode` 写作 `MOCK_SCHEDULER_MODE`。以 `MOCK_COMPUTE_`、`MOCK_ENGINE_`、`MOCK_CACHE_`、`MOCK_VIT_` 或 `MOCK_MULTIMODAL_` 开头的变量须由当前角色声明，否则 Engine 会启动失败。
+
+各角色的参数、必填项和默认值见 [组件配置参考](component-config.md#engine-配置规则)。
+
+### CP 与 block size
 
 使用支持显式 Prefill CP 的 Frontend。默认让 Frontend 和 Mock Prefill 的 `SEQ_SIZE_PER_BLOCK`（**CP 前的基础块大小**）及 `PREFILL_CP_SIZE` 分别对齐，Frontend 额外设 `PREFILL_CP_KV_CACHE_SHARDED=1`。两端按基础块滚动哈希，每组取最后一个 key，Master 的路由跨度为基础块大小 × CP。Mock P/D 的 `CACHE_KEY_HASH_SEED` 与 Frontend 生效值对齐。
 
@@ -73,15 +80,15 @@ P/D/V 的资源候选绑定同一个 CI 镜像，按实际节点架构选择资�
 
 Mock 的基础块默认 64，Prefill CP 默认 1。CP 大于 1 时，`CP_FORCE_SINGLE_PREFILL` 默认开启，设为 `0` 可同轮接纳多个 Prefill。Mock Decode 固定 CP1，基础块按目标 Decode 填写。
 
-Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1、DP 为 1。Whale 资源规格按单 JVM 实际需求配置。
+Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1，每个 JVM 的 DP 上报为 1。
 
-## KV 容量
+### KV 容量
 
-### 1. 取 Real 单实例的 token 容量
+#### 1. 取 Real 单实例的 token 容量
 
 分别选一个目标 Prefill 和 Decode 实例，读取各自 `/worker_status` 返回的 `total_kv_cache`。这个值是按完整序列口径统计的 KV token 总容量，已计入实际启用的 CP。直接用它作为目标容量，无需再乘 CP 或 TP，也无需把各 rank 或各副本相加。对齐 Device 容量时，确认取值的统计范围只包含 Device。
 
-### 2. 换算 Mock 的 Device 块数
+#### 2. 换算 Mock 的 Device 块数
 
 用 **Mock 对应角色的逻辑块大小**作除数。先用目标 token 数除以每块 token 数，向上取整得到可用 Device 块数，再加 1 填入 `TEST_BLOCK_NUM`。加的 1 是保留的 null block，`TEST_BLOCK_NUM` 至少为 2。
 
@@ -94,7 +101,7 @@ Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1、DP 为 1
 
 例如 Real 单个 Prefill 实例的 Device 容量为 **524,288 token**，Mock Prefill 配 CP4、基础块 128。每个逻辑块是 `128 × 4 = 512` token，可用 Device 块数是 `524,288 ÷ 512 = 1024`，所以填 `TEST_BLOCK_NUM=1025`。
 
-### 3. 按需配置缓存保留和复用
+#### 3. 按需配置缓存保留和复用
 
 `MOCK_CACHE_TOTAL_BLOCKS` 默认等于可用 Device 块数，单位也是逻辑块。这个值不含 null block，至少等于 `TEST_BLOCK_NUM - 1`。沿用上面的 CP4 例子，省略它时统一缓存最多保留 1024 块。若要模拟保留 4096 块（2,097,152 token），填 `MOCK_CACHE_TOTAL_BLOCKS=4096`。缓存命中后仍要取得 Device 驻留额度才能进入计算。
 
@@ -108,9 +115,9 @@ Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1、DP 为 1
 
 这三个 `ENABLE_*` 参数使用默认值时可省略。
 
-## 性能模拟
+### 性能模拟
 
-每个 P/D/V zone 必填 `MOCK_COMPUTE_FORWARD_EXPRESSION`。结果为**每个 Forward batch 的毫秒数**。按目标模型、负载和角色校准。下列公式仅展示写法。
+每个 P/D/V zone 必填 `MOCK_COMPUTE_FORWARD_EXPRESSION`。结果为**每个 Forward batch 的毫秒数**。按目标模型、负载和角色校准。下表给出写法示例，可用变量见 [Forward 耗时公式](component-config.md#forward-耗时公式)。
 
 | 角色    | Forward 公式示例                         | 同时配置                                                                                                                                                                   |
 | ------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -122,13 +129,21 @@ Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1、DP 为 1
 - **输出长度。** Decode 可配 `MOCK_COMPUTE_OUTPUT_MEAN_TOKENS`、`MOCK_COMPUTE_OUTPUT_STDDEV_PERCENT` 和 `MOCK_COMPUTE_OUTPUT_SEED`。例如均值 1000、百分比 10 对应标准差 100 token。Decode 每条请求采样一次，首个 Prefill token 计入总长。
   采样长度满足 `min_new_tokens`，最终受请求的 `max_new_tokens` 和剩余上下文容量限制。百分比和种子默认 0。未配置均值或请求开启 `ignore_eos` 时，生成到有效上限。
 
-### Prefill 轮间开销
+#### Prefill 轮间开销
 
 在 Prefill zone 设置 `MOCK_ENGINE_PREFILL_OVERHEAD_MS`。Case YAML 使用 `mock.engine.prefill.overhead.ms`。取非负整数，单位 ms，默认 `0`。例如 `MOCK_ENGINE_PREFILL_OVERHEAD_MS=7` 表示一轮输出提交后，至少再等 7 ms 才能开始下一轮组批。首轮可立即开始，空闲时间已经超过该间隔时，新请求也可立即启动。
 
 等待期间到达的请求可以进入下一批。在持续有流量时，增加开销通常会延长轮次间隔，也可能增大 Batch 和 Running。实际影响取决于到达率、缓存命中和每批计算量。Forward 公式与 Forward 耗时指标的口径保持一致，额外等待体现在轮次间隔和 Wall TPS 中。校准时在相近的单 P 负载下同时比较 Batch、轮次间隔、Wall TPS 和 TTFT。
 
-完整 ENV、默认值和公式变量见 [组件配置参考](component-reference.md#engine-配置规则)。
+### 单 Pod 运行多个 Mock DP
+
+Prefill 和 Decode 可在 TP1、PP1 下用 `DP_SIZE` 在同一个 Pod 中启动多个独立 JVM。以 Decode DP8 为例：
+
+1. 确认服务绑定的模板版本提供对应的 P/D 资源候选。Decode DP8 选用 GPU=0、TP=1、PP=1、DP=8 的规格，CPU 和内存按整个 Pod 的 8 个 JVM 配置。缺少规格时，在模板的新版本里补候选并让服务关联该版本。
+2. 创建部署时，为 Decode zone 选中 DP8 规格。Whale 会保存该 zone 的 `resource_tag.dp_size=8`，Carbon 据此下发 `DP_SIZE=8`。创建时选好后，无需再编辑 Decode zone 的环境变量。
+3. 使用支持多 DP 发现的 Mock Master 镜像，在 `MODEL_SERVICE_CONFIG.role_endpoints` 中，给对应的 `prefill_endpoint` 或 `decode_endpoint` 增加 `"mock_dp_per_pod": 8`，数值和该角色的 `DP_SIZE` 一致。省略或填 `1` 沿用原有发现。多 DP endpoint 使用 HTTP VIP 发现，保留 `multi_engine_num` 默认值和按地址推导的 worker status 端口。
+
+每个 JVM 的 HTTP 端口是 `START_PORT + rank × 10`，gRPC 端口是 HTTP 加 1。若平台提供 `WORKER_INFO_PORT_NUM`，多 DP 模式要求它为 `10`。每个 VIP 的 Pod 必须采用同一端口布局。任一 JVM 退出时整组退出，由平台恢复 Pod。
 
 ### Mock Prefill 连接 Real ViT
 
@@ -141,3 +156,9 @@ Mock 的 WorkerStatus 上报 Prefill TP 为 CP size、Decode TP 为 1、DP 为 1
 Prefill 使用 `split_size` 和 feature hash 计算输入长度和缓存 key。Real ViT 缓存未命中时会解析图片
 并计算特征。该调用只回传元数据，Real ViT 可以保留已有的 RDMA 配置。实验延迟包含等待视觉结果的时间，
 省去 embedding 搬运。若使用 Mock Frontend，其自身的 ViT 查询仍要求 Mock 专用 RPC。
+
+### 发布后排查
+
+角色未就绪时，查看 Carbon 启动计划中的镜像、启动命令、资源覆盖、环境变量和健康探针。核对生效参数时，可检查 zone 配置数据中的 `zone_process_setting.process_info.envs` 和 `engine_started` 日志中的 `effective_config`。
+
+角色已就绪但请求不通时，核对 VIP 注册端口。滚动更新后，可观察成功率、TTFT 和 Prefill 复用率是否回稳。

@@ -141,7 +141,8 @@ def load_experiment_view(directory):
         return identity
 
     windows, events, annotations = {}, [], {}
-    processes, playback, master_queries = {}, [], []
+    processes, master_queries = {}, []
+    playback = None
     role_names = ("frontend", "master", "prefill", "decode", "vit", "zookeeper")
     for number, event in read_json_lines("events.jsonl"):
         try:
@@ -162,9 +163,7 @@ def load_experiment_view(directory):
                         if k in event
                     }
             elif kind == "frontend_result":
-                playback.append(
-                    {"time": event["recorded_at"], "result": event["result"]}
-                )
+                playback = {"time": event["recorded_at"], "result": event["result"]}
             elif kind == "metric_window":
                 a, b = event["start"], event["end"]
                 if (
@@ -180,22 +179,24 @@ def load_experiment_view(directory):
                 "phase_started",
                 "phase_finished",
                 "step_started",
+                "step_action_finished",
                 "step_finished",
             ):
                 name = (
                     event["phase_id"] if kind.startswith("phase_") else event["step_id"]
                 )
+                recorded_at = milliseconds(event["recorded_at"])
                 events.append(
                     {
-                        "time": milliseconds(event["recorded_at"]),
+                        "time": recorded_at,
                         "text": f"{name} · {kind}"
                         + (" · " + str(event["status"]) if "status" in event else ""),
                     }
                 )
-                if kind == "step_started":
+                if kind in ("step_started", "step_action_finished"):
                     annotations[name] = {
                         "step_id": name,
-                        "time": milliseconds(event["recorded_at"]),
+                        "time": recorded_at,
                         "text": steps.get(name, {}).get("describe", name),
                     }
                 elif kind == "step_finished" and name in annotations:

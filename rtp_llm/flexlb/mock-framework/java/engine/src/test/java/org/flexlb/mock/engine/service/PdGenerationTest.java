@@ -38,6 +38,24 @@ import static org.junit.jupiter.api.Assertions.*;
 class PdGenerationTest {
     @TempDir Path directory;
 
+    @Test void stopWordsDoNotChangeMockOutputLength() throws Exception {
+        try (var prefill = node("prefill", 16, 1); var decode = node("decode", 32, 1)) {
+            var rpc = RpcServiceGrpc.newBlockingStub(prefill.channel).withDeadlineAfter(4, TimeUnit.SECONDS);
+            for (int outputLength : List.of(1, 3)) {
+                var request = input(decode, outputLength, 4, outputLength, 3000, true).toBuilder();
+                // The mock emits the last prompt token first. Matching it must not end the stream early.
+                request.getGenerateConfigBuilder().setStopWordsList(IntMatrix.newBuilder()
+                    .addRows(IntVector.newBuilder().addValues(4)));
+                var responses = rpc.generateStreamCall(request.build());
+                GenerateOutputsPB last = null;
+                while (responses.hasNext()) last = responses.next();
+                assertNotNull(last);
+                assertTrue(last.getFlattenOutput().getFinished(0));
+                assertEquals(outputLength, last.getFlattenOutput().getAuxInfo(0).getOutputLen());
+            }
+        }
+    }
+
     @Test void shardedPrefillTransfersSemanticInputToUnshardedDecode() throws Exception {
         try(var p=node("prefill",16,1,Map.of("settings",Map.of("prefill_cp_size",4)));
             var d=node("decode",32,1,Map.of("settings",Map.of("prefill_cp_size",4)))) {
@@ -52,8 +70,10 @@ class PdGenerationTest {
             var ps=rpc.getCacheStatus(query);
             var ds=RpcServiceGrpc.newBlockingStub(d.channel).withDeadlineAfter(2,TimeUnit.SECONDS).getCacheStatus(query);
             var base=org.flexlb.mock.protocol.MultimodalProtocol.computePromptKeys(org.flexlb.mock.protocol.MultimodalProtocol.text(request), 2, 0, 1).keys();
-            assertEquals(Set.of(base.get(3),base.get(7)),Set.copyOf(ps.getCacheKeysMap().keySet()));
-            assertTrue(ds.getCacheKeysMap().keySet().containsAll(base));
+            assertEquals(Set.of(base.get(3),base.get(7)),Set.copyOf(ps.getCacheKeyListList()));
+            assertTrue(ds.getCacheKeyListList().containsAll(base));
+            assertEquals(0, ps.getCacheKeysCount());
+            assertEquals(0, ds.getCacheKeysCount());
             assertEquals(8,ps.getBlockSize());assertEquals(128,ps.getTotalKvCache());
             assertEquals(2,ds.getBlockSize());assertEquals(64,ds.getTotalKvCache());
         }
@@ -101,7 +121,7 @@ class PdGenerationTest {
             var keys = org.flexlb.mock.protocol.MultimodalProtocol.computePromptKeys(new org.flexlb.mock.protocol.MultimodalProtocol.Prepared(prepared,
                 List.of(new Span(1, List.of(rowHash)))), 2, 0, 1).keys();
             var cached = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).build());
-            assertTrue(cached.getCacheKeysMap().keySet().containsAll(keys));
+            assertTrue(cached.getCacheKeyListList().containsAll(keys));
             assertEquals(6, calls.size());
             for(var item:List.of(Map.entry(p,6),Map.entry(d,5))) {
                 try(var stream=java.net.URI.create((String)item.getKey().node.endpoints().get("metrics")).toURL().openStream()) {
@@ -153,7 +173,7 @@ class PdGenerationTest {
             var prepared = new MultimodalProtocol.Prepared(expanded, List.of(new Span(1, List.of(131, -92))));
             var keys = MultimodalProtocol.computePromptKeys(prepared, 2, 0, 1).keys();
             var cached = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).build());
-            assertTrue(cached.getCacheKeysMap().keySet().containsAll(keys));
+            assertTrue(cached.getCacheKeyListList().containsAll(keys));
         } finally {
             vision.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
         }
@@ -173,7 +193,7 @@ class PdGenerationTest {
             var rpc = RpcServiceGrpc.newBlockingStub(p.channel).withDeadlineAfter(4, TimeUnit.SECONDS);
             var cached = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).build());
             var expected = MultimodalProtocol.computePromptKeys(MultimodalProtocol.text(request), 2, 0, 1).keys();
-            assertTrue(cached.getCacheKeysMap().keySet().containsAll(expected));
+            assertTrue(cached.getCacheKeyListList().containsAll(expected));
             assertEquals(42, RpcMessages.sampledToken(request));
 
             var malformed = request.toBuilder().setRequestId(203)
@@ -294,7 +314,6 @@ class PdGenerationTest {
         try (var p = node("prefill", 16, 1); var d = node("decode", 16, 1)) {
             var modes = List.<java.util.function.Consumer<GenerateConfigPB.Builder>>of(
                 g -> g.setPrefillOnly(true),
-                g -> g.getStopWordsListBuilder().addRowsBuilder().addValues(1),
                 g -> g.setSpEdit(true), g -> g.setSpInputLookup(true),
                 g -> g.setReturnLogits(true), g -> g.setNumBeams(2), g -> g.setAdapterName(com.google.protobuf.StringValue.of("adapter")));
             long id = 1000;
@@ -766,6 +785,39 @@ class PdGenerationTest {
             await(() -> p.status().getAvailableKvCache() == 16 && d.status().getAvailableKvCache() == 16);
             assertEquals(1, metric(p, "rtp_llm_model_forward_seconds_count", "role=\"prefill\""));
             assertTrue(metric(p, "rtp_llm_model_forward_seconds_sum", "role=\"prefill\"") >= 1);
+            assertEquals(0, metric(p, "rtp_llm_forward_tokens_total", "kind=\"output\""));
+        }
+    }
+
+    @Test
+    void acceptedDecodeCancelKeepsPrefillResourcesUntilRunningForwardFinishes() throws Exception {
+        long requestId = 2300;
+        try (var p = node("prefill", 8, 1500); var d = node("decode", 8, 1)) {
+            var request = input(d, requestId, 5, 4, 5000, true);
+            assertEquals(1, enqueue(p, 2300, request).getSuccessesCount());
+            await(() -> p.status().getRunningTaskInfoList().stream()
+                .anyMatch(task -> task.getRequestId() == requestId && !task.getIsWaiting()));
+
+            var cancel = CancelRequestPB.newBuilder()
+                .setRequestId(requestId)
+                .setPrefillAddress(p.node.rpcAddress())
+                .build();
+            var decode = RpcServiceGrpc.newBlockingStub(d.channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+            assertEquals(CancelStatusPB.CANCEL_STATUS_ACCEPTED, decode.cancel(cancel).getStatus());
+
+            // At the 500 ms preemption budget the forward still owns its KV.
+            TimeUnit.MILLISECONDS.sleep(500);
+            var running = p.status();
+            assertTrue(running.getAvailableKvCache() < 16);
+            assertTrue(running.getFinishedTaskListList().stream().noneMatch(task -> task.getRequestId() == requestId));
+
+            await(() -> p.status().getAvailableKvCache() == 16 && d.status().getAvailableKvCache() == 16);
+            var finished = p.status().getFinishedTaskListList().stream()
+                .filter(task -> task.getRequestId() == requestId)
+                .findFirst().orElseThrow();
+            assertEquals(8429, finished.getErrorInfo().getErrorCode());
+            assertEquals(PriorityPreemptionProgressPB.PRIORITY_PREEMPTION_CANCELED,
+                finished.getPriorityPreemptionProgress());
             assertEquals(0, metric(p, "rtp_llm_forward_tokens_total", "kind=\"output\""));
         }
     }

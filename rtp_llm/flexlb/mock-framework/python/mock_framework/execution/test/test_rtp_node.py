@@ -71,7 +71,6 @@ def test_runner_starts_isolated_packaged_rtp_nodes_and_native_frontend_reads_the
             {
                 "id": "observe",
                 "describe": "测试客户端在此期间读取原生状态",
-                "timeout": "15s",
                 "steps": [
                     {
                         "id": "addresses",

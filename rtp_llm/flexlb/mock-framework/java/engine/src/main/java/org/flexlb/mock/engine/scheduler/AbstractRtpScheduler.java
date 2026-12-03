@@ -19,6 +19,7 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
     private final KvCacheManager cache;
     private final RtpMetrics metrics;
     private final Map<String, GenerateStream> active = new LinkedHashMap<>();
+    private final NavigableMap<Long, Integer> deadlineCounts = new TreeMap<>();
     protected final ArrayDeque<GenerateStream> waiting = new ArrayDeque<>();
     private final Set<GenerateStream> running = new LinkedHashSet<>();
     private final Set<GenerateStream> notifications = new LinkedHashSet<>();
@@ -52,6 +53,7 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
         if (active.containsKey(input.identity())) throw new RequestFailure(DUPLICATE, "Active request identity already exists");
         var stream = new GenerateStream(input, Objects.requireNonNull(listener));
         active.put(input.identity(), stream);
+        if (input.deadline() != Long.MAX_VALUE) deadlineCounts.merge(input.deadline(), 1, Integer::sum);
         metrics.started();
         if (prefill()) waiting.addLast(stream);
         else stream.phase = Phase.CAPACITY;
@@ -256,8 +258,7 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
     @Override public QueueSnapshot queues() { return queueSnapshot(false); }
 
     @Override public long nextDeadline() {
-        return active.values().stream().filter(stream -> !stream.state.terminating())
-            .mapToLong(stream -> stream.input.deadline()).min().orElse(Long.MAX_VALUE);
+        return deadlineCounts.isEmpty() ? Long.MAX_VALUE : deadlineCounts.firstKey();
     }
 
     @Override public List<Task> tasks() {
@@ -286,6 +287,9 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
                 if (uncachedLimit > 0 && uncached >= uncachedLimit) continue;
                 if (stream.lease == null && capped && initialized >= config.maxInitedKvStreams()) continue;
                 if (workTokens(stream) <= 0 || !fitsPrefill(admitted, stream)) continue;
+                // Admission uses the known prefix; preparing KV may reveal more reuse for later candidates.
+                if (config.maxBatchKvLen() > 0 && !admitted.isEmpty()
+                        && uncached + uncachedTokens(stream) >= config.maxBatchTokens()) continue;
                 if (!reserve(stream)) continue;
                 admitted.add(stream);
                 queue.remove(stream); running.add(stream); selected.add(stream);
@@ -326,6 +330,7 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
         for (var stream : selected) {
             sum += stream.input.tokens(); longest = Math.max(longest, stream.input.tokens());
         }
+        if (config.maxBatchKvLen() > 0) return sum < config.maxBatchKvLen();
         // Native prefill-only means max_new_tokens == 0; this Mock currently accepts positive output lengths only.
         long budget = (long) config.maxBatchTokens() - 1;
         return sum <= budget && longest * (selected.size() + 1L) <= budget;
@@ -410,6 +415,8 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
         removeWaiting(stream);
         running.remove(stream);
         stream.preparation = null;
+        if (stream.input.deadline() != Long.MAX_VALUE)
+            deadlineCounts.computeIfPresent(stream.input.deadline(), (deadline, count) -> count == 1 ? null : count - 1);
         stream.state.finish(failure);
     }
 
@@ -435,8 +442,7 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
     private boolean liveForDelivery(GenerateStream stream) { synchronized (lock) { return live(stream); } }
 
     private boolean canReuseLocalKv(GenerateStream stream) {
-        return config.reuseCache() && config.deviceCache() && stream.input.reuse()
-            && (prefill() || !config.disableDecodeFirstReuse());
+        return config.reuseCache() && config.deviceCache() && stream.input.reuse();
     }
 
     private Batch completedBatch(Work work) {

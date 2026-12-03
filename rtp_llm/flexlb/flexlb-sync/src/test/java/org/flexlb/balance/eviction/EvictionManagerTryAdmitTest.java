@@ -1,5 +1,6 @@
 package org.flexlb.balance.eviction;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
 import org.flexlb.balance.scheduler.RequestRegistry;
@@ -240,6 +241,26 @@ class EvictionManagerTryAdmitTest {
                         org.flexlb.balance.scheduler.SchedulingTestConfig
                                 .newConfig()); // default=QUEUE+FIFO
         assertFalse(tryAdmit(ctx, new CompletableFuture<>()));
+        assertZeroSideEffect();
+    }
+
+    @Test
+    void legacyPrefillQueuedVictimStageDoesNotEnableDecodePreemption() throws Exception {
+        FlexlbConfig config = SchedulingTestConfig.newConfig();
+        SchedulingTestConfig.usePriorityQueue(config);
+        var preemption =
+                new ObjectMapper()
+                        .readValue(
+                                "{\"allowedVictimStages\":[\"PREFILL_QUEUED\"]}",
+                                PreemptionConfig.class);
+        config.priorityOrdering().setPreemption(preemption);
+        BalanceContext context = ctx(70);
+        when(context.getConfig()).thenReturn(config);
+        blockedEndpoint = mock(DecodeEndpoint.class);
+        CompletableFuture<Response> future = new CompletableFuture<>();
+
+        assertFalse(tryAdmit(context, future));
+        assertFalse(future.isDone());
         assertZeroSideEffect();
     }
 

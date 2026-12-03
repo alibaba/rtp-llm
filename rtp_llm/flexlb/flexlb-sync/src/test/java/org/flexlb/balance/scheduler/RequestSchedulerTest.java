@@ -102,7 +102,9 @@ class RequestSchedulerTest {
         context.getRequest().setNumBeams(generation.getNumBeams());
         var future = new CompletableFuture<Response>();
         when(lifecycle.register(context)).thenReturn(future);
-        when(router.select(context))
+        when(lifecycle.claimAdmissionHandle(context.getRequestId(), future))
+                .thenReturn(mock(AdmissionHandle.class));
+        when(router.select(context, null))
                 .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
         var scheduler =
                 new RequestScheduler(
@@ -115,6 +117,7 @@ class RequestSchedulerTest {
                         new PlacementAvailability());
         try {
             assertSame(future, scheduler.submit(context));
+            verify(router, timeout(1_000)).select(context, null);
             verify(router, never()).select(context);
             assertTrue(BatchDeliveryStrategy.requiresClientRoute(context));
             assertFalse(future.isDone());
@@ -293,7 +296,6 @@ class RequestSchedulerTest {
         when(configService.loadBalanceConfig()).thenReturn(config);
         DefaultRouter router = mockRouter();
         EndpointRegistry endpointRegistry = mock(EndpointRegistry.class);
-        when(endpointRegistry.getEndpointCount(RoleType.PREFILL)).thenReturn(1);
         AtomicInteger availableSlots = new AtomicInteger();
         RequestRegistry lifecycle = mock(RequestRegistry.class);
         BalanceContext context = context(config, 899L);

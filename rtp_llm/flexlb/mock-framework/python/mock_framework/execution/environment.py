@@ -49,18 +49,30 @@ class EndpointRegistry:
                 or endpoint.get("control") != control
             ):
                 raise ExecutionError("Instance endpoints differ from assigned identity")
-            if (
-                not isinstance(endpoint.get("rpc"), str)
-                or not endpoint["rpc"]
-                or any(node["rpc"] == endpoint["rpc"] for node in self._active.values())
-            ):
-                raise ExecutionError(
-                    "Instance RPC address is missing or already active"
-                )
+            self._validate_rpc_address(instance_id, endpoint.get("rpc"))
             self._active[instance_id] = copy.deepcopy(endpoint)
         self.publish_topology(
             engine_changed=endpoint is not None and role in ENGINE_ROLES
         )
+
+    def _validate_rpc_address(self, instance_id, rpc_address):
+        if (
+            not isinstance(rpc_address, str)
+            or not rpc_address
+            or any(
+                node["id"] != instance_id and node["rpc"] == rpc_address
+                for node in self._active.values()
+            )
+        ):
+            raise ExecutionError("Instance RPC address is missing or already active")
+
+    def replace_rpc_address(self, instance_id, rpc_address):
+        endpoint = self._active.get(instance_id)
+        if endpoint is None:
+            raise ExecutionError(f"Unknown active instance: {instance_id}")
+        self._validate_rpc_address(instance_id, rpc_address)
+        endpoint["rpc"] = rpc_address
+        self.publish_topology(engine_changed=endpoint["role"] in ENGINE_ROLES)
 
     def retire(self, instance_id):
         if instance_id not in self._active:

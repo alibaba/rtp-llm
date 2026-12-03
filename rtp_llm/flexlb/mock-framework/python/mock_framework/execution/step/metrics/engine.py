@@ -17,6 +17,21 @@ async def query_cache_hit_rate(
     )
 
 
+@register_step("engine/query/prefill_wait_latency", effect="read", unit="s")
+async def query_prefill_wait_latency(
+    ctx: StepContext, args: MetricArgs
+) -> float | list[float]:
+    """Query the request-weighted Prefill wait latency in seconds."""
+    return await metrics.query_counter(
+        ctx,
+        args,
+        "prefill",
+        "rtp_llm_wait_latency_us_sum",
+        "rtp_llm_wait_latency_us_count",
+        unit_divisor=1_000_000,
+    )
+
+
 @register_step("engine/query/prefill_tps", effect="read", unit="tokens/s")
 async def query_prefill_tps(ctx: StepContext, args: MetricArgs) -> float | list[float]:
     return await metrics.query_gauge(ctx, args, "prefill", "rtp_llm_context_tps")

@@ -45,7 +45,6 @@ a1 ci job summary "$IMAGE_JOB_ID" --run "$IMAGE_RUN_ID" --repo "$CI_REPO" -f jso
 | `github_source_repo`、`github_commit` | 源码仓地址和已推送的 40 位提交 SHA。                                                                                                       |
 | `pre-jobs`                            | 设为 `["mock-ci-case"]`，选择 Mock Case 测试范围。                                                                                         |
 | `mock-cases`                          | 选择 Case 和 runner，默认 `["basic"]`。每项可填 `<id>`、`<id>@8-32Gi` 或 `<id>@32-256Gi`。省略规格时用 `8-32Gi`，同一 Case ID 只能选一次。 |
-| `mock-scrape-interval`                | 本次运行的 Prometheus 采集间隔，默认 `1s`。单独跑 HA 或 perf 时可传 `4s`。                                                                 |
 | `mock-case-image`                     | 第 1 步产出的完整环境镜像地址，或兼容的已有镜像。                                                                                          |
 | `cancel-in-progress`                  | 设为 `false`，避免这次触发取消同一配方分支上已在运行的 CI。                                                                                |
 
@@ -56,7 +55,7 @@ PARAMS_FILE=$(mktemp)
 cat > "$PARAMS_FILE" <<EOF
 {
   "pre-jobs": "[\"mock-ci-case\"]",
-  "mock-cases": "[\"basic\", \"master_ha_failover@32-256Gi\"]",
+  "mock-cases": "[\"basic\", \"master_rolling@32-256Gi\"]",
   "github_source_repo": "${SOURCE_REPO:?}",
   "github_commit": "${SOURCE_SHA:?}",
   "mock-case-image": "${CASE_IMAGE:?}",
@@ -69,7 +68,7 @@ a1 ci pipeline run 1346 --repo "$CI_REPO" --branch "$RECIPE_REF" \
 
 同一次运行会先执行一次 `mock-ci-case-build`。共享构建验证 Case 文件并按 runner 规格分组，随后为每个 Case 展开独立 Job。各 Job 可以并行，独立上传报告。新增 Case 后直接传它的 ID 即可。
 
-Case Job 把 Java 运行包解到结果目录旁的 `<输出目录>.runtime`，包内 classpath 使用相对路径。启动配置生成时通过 `--runtime-root` 指定解包位置，并通过 `--scrape-interval` 设置采样间隔。运行包留在 Job 工作区。报告目录保存 `exit-code`、生成的 `launch.yaml` 和 Case 的 `result/` 目录。
+Case Job 把 Java 运行包解到结果目录旁的 `<输出目录>.runtime`，包内 classpath 使用相对路径。启动配置生成时通过 `--runtime-root` 指定解包位置，Prometheus 使用框架默认的 1 秒采集间隔。运行包留在 Job 工作区。报告目录保存 `exit-code`、生成的 `launch.yaml` 和 Case 的 `result/` 目录。
 
 ## 3. 下载和查看 Case 报告
 

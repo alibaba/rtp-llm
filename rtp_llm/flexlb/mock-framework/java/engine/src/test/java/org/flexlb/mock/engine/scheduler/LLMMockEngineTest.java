@@ -11,6 +11,8 @@ import org.flexlb.mock.engine.config.RtpConfig;
 import org.flexlb.mock.engine.execution.LLMMockEngine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.flexlb.mock.engine.cache.KvCacheManager.Ready;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -50,7 +52,7 @@ public class LLMMockEngineTest {
                 assertEquals(96, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getAvailableKvCache());
                 lease.publish(List.of(1L, -2L), 32); lease.close();
                 var snapshot = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).setLatestCacheVersion(-1).build());
-                assertEquals(Set.of(1L, -2L), Set.copyOf(snapshot.getCacheKeysMap().keySet()));
+                assertEquals(Set.of(1L, -2L), Set.copyOf(snapshot.getCacheKeyListList()));
                 assertEquals(16, snapshot.getBlockSize()); assertEquals(128, snapshot.getAvailableKvCache());
                 try (var extra = assertInstanceOf(Ready.class, node.cacheManager().prepare(112, List.of())).lease()) {
                     assertTrue(extra.publish(List.of(10L, 11L, 12L, 13L, 14L, 15L, 16L), 112));
@@ -58,10 +60,10 @@ public class LLMMockEngineTest {
                 assertEquals(9, node.cacheManager().itemCount()); // Logical cache now exceeds eight device blocks.
                 assertEquals(128, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getTotalKvCache());
                 snapshot = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).setLatestCacheVersion(-1).build());
-                assertEquals(9, snapshot.getCacheKeysCount());
+                assertEquals(9, snapshot.getCacheKeyListCount());
                 var pinned = assertInstanceOf(Ready.class, node.cacheManager().prepare(16, List.of(1L))).lease();
                 var unchanged = rpc.getCacheStatus(CacheVersionPB.newBuilder().setNeedCacheKeys(true).setLatestCacheVersion(snapshot.getVersion()).build());
-                assertEquals(snapshot.getVersion(), unchanged.getVersion()); assertEquals(0, unchanged.getCacheKeysCount());
+                assertEquals(snapshot.getVersion(), unchanged.getVersion()); assertEquals(0, unchanged.getCacheKeyListCount());
                 assertEquals(112, unchanged.getAvailableKvCache()); pinned.close();
             } finally { channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS); }
         }
@@ -75,6 +77,21 @@ public class LLMMockEngineTest {
                 assertEquals(RoleTypePB.ROLE_TYPE_DECODE, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getRoleType());
                 var error = assertThrows(StatusRuntimeException.class, () -> rpc.enqueueBatch(EnqueueBatchRequestPB.getDefaultInstance()));
                 assertEquals(Status.Code.UNIMPLEMENTED, error.getStatus().getCode());
+            } finally { channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS); }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 4096", "1024, 1024", "8192, 4096"})
+    void prefillReportsMasterBatchBudgetWithinBothFifoLimits(int kvBudget, int expected) throws Exception {
+        var root = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(configuration("prefill"));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) root.path("component").path("config"))
+            .put("max_batch_kv_len", kvBudget);
+        try (var node = LLMMockEngine.start(RtpConfig.load(root))) {
+            var channel = ManagedChannelBuilder.forTarget(node.rpcAddress()).usePlaintext().build();
+            try {
+                var rpc = RpcServiceGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+                assertEquals(expected, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getMaxBatchTokensSize());
             } finally { channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS); }
         }
     }

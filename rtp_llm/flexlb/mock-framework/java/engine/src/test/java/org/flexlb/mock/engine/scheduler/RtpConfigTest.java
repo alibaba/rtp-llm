@@ -62,10 +62,9 @@ class RtpConfigTest {
     @Test void normalizesRecognizedNativeEnvValuesAndKeepsAnImmutableRequestedConfiguration() throws Exception {
         var root = root(); var config = (ObjectNode) root.path("component").path("config");
         config.remove("seq_size_per_block"); config.put("SEQ_SIZE_PER_BLOCK", "32").put("REUSE_CACHE", "on")
-            .put("PREFILL_CP_SIZE", "2").put("DISABLE_DECODE_FIRST_MALLOC_DEVICE_REUSE", "true");
+            .put("PREFILL_CP_SIZE", "2");
         var parsed = load(root);
         assertEquals(32, parsed.physicalBlockSize()); assertTrue(parsed.reuseCache()); assertEquals(2, parsed.cpSize());
-        assertTrue(parsed.disableDecodeFirstReuse());
         assertEquals(2, parsed.business().path("prefill_cp_size").intValue());
         assertFalse(parsed.business().has("PREFILL_CP_SIZE"));
         ((ObjectNode) parsed.business()).removeAll(); assertFalse(parsed.business().isEmpty());
