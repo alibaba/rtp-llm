@@ -26,22 +26,22 @@ class Nvfp4WeightViews:
         self.tp_rank = pc.get_ffn_tp_rank() if pure_tp else 0
 
     def cutlass_quant_scales(self):
-        weights = self.weights
-        for name in (W.moe_w1_i_s, W.moe_w2_i_s):
-            scale = weights[name]
-            if (
-                not bool(torch.isfinite(scale).all())
-                or not bool((scale > 0).all())
-                or not bool((scale == scale.flatten()[0]).all())
-            ):
+        quant_scales = []
+        for input_name, outer_name, block_scale in (
+            (W.moe_w1_i_s, W.moe_w1_s2, self.block_scales[0]),
+            (W.moe_w2_i_s, W.moe_w2_s2, self.block_scales[1]),
+        ):
+            input_scale = self.weights[input_name].reshape(-1)
+            if not bool((torch.isfinite(input_scale) & (input_scale > 0)).all()):
                 raise ValueError(
-                    "CUTLASS online NVFP4 requires uniform finite positive activation scales"
+                    "CUTLASS NVFP4 requires finite positive activation scales"
                 )
-        return [
-            weights[W.moe_w1_i_s].reciprocal().min(),
-            self.block_scales[0],
-            weights[W.moe_w1_i_s].reshape(-1) * weights[W.moe_w1_s2].reshape(-1),
-            weights[W.moe_w2_i_s].reciprocal().min(),
-            self.block_scales[1],
-            weights[W.moe_w2_i_s].reshape(-1) * weights[W.moe_w2_s2].reshape(-1),
-        ]
+            # FlashInfer selects shared or per-expert quantization from the
+            # rank of each projection's activation scale tensor.
+            if bool((input_scale == input_scale[0]).all()):
+                input_global_scale = input_scale[0].reciprocal()
+            else:
+                input_global_scale = input_scale.reciprocal()
+            gemm_alpha = input_scale * self.weights[outer_name].reshape(-1)
+            quant_scales.extend((input_global_scale, block_scale, gemm_alpha))
+        return quant_scales

@@ -50,10 +50,38 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
                 )
                 self.assertEqual(views.tp_size, 2 if ep_size == 1 else 1)
                 self.assertEqual(views.tp_rank, rank if ep_size == 1 else 0)
-        weights[W.moe_w1_i_s] = torch.tensor([1.0, 2.0])
-        weights[W.moe_w2_i_s] = torch.ones(2)
-        with self.assertRaisesRegex(ValueError, "uniform finite positive"):
+
+    def test_cutlass_scales_keep_each_projection_independent(self):
+        weights = {
+            W.moe_w1: torch.zeros(2, 16, 16, dtype=torch.uint8),
+            W.moe_w2: torch.zeros(2, 16, 16, dtype=torch.uint8),
+            W.moe_s1: torch.ones(2, 16, 16).to(torch.float8_e4m3fn),
+            W.moe_s2: torch.ones(2, 16, 16).to(torch.float8_e4m3fn),
+            W.moe_w1_s2: torch.tensor([[8.0], [16.0]]),
+            W.moe_w2_s2: torch.tensor([2.0, 4.0]),
+            W.moe_w1_i_s: torch.tensor([[0.5], [0.5]]),
+            W.moe_w2_i_s: torch.tensor([0.25, 1.0]),
+        }
+        views = Nvfp4WeightViews(SimpleNamespace(ep_size=2, ep_rank=1), None, weights)
+        fc1_input, fc1_block, fc1_alpha, fc2_input, fc2_block, fc2_alpha = (
             views.cutlass_quant_scales()
+        )
+        torch.testing.assert_close(fc1_input, torch.tensor(2.0))
+        torch.testing.assert_close(fc1_alpha, torch.tensor([4.0, 8.0]))
+        torch.testing.assert_close(fc2_input, torch.tensor([4.0, 1.0]))
+        torch.testing.assert_close(fc2_alpha, torch.tensor([0.5, 4.0]))
+        self.assertIs(fc1_block, views.block_scales[0])
+        self.assertIs(fc2_block, views.block_scales[1])
+
+        weights[W.moe_w1_i_s][1] = 0.125
+        torch.testing.assert_close(
+            views.cutlass_quant_scales()[0], torch.tensor([2.0, 8.0])
+        )
+        for invalid in (0.0, -1.0, float("inf"), float("nan")):
+            with self.subTest(scale=invalid):
+                weights[W.moe_w2_i_s][1] = invalid
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    views.cutlass_quant_scales()
 
     def test_marlin_layout_requires_matching_strategy_before_loading(self):
         import sys
@@ -419,6 +447,7 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
             values[sn] = CudaImpl.swizzle_blockscale(torch.stack(sf))
             values[an] = torch.stack(a)
             values[ins] = torch.full((E,), 32 / 2688.0, device="cuda")
+        values[W.moe_w2_i_s][1::2] *= 2
         ex = CutlassNvfp4Executor(
             SimpleNamespace(
                 ep_size=1,
