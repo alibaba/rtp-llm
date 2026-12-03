@@ -380,6 +380,7 @@ bool CostSchedulerGraphState::init(
         _context->addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                             replayBeginUs);
     }
+    _locks = CostSchedulerKernelInternal::ProjectionLocks(_requestCount);
     _allowedLoopCount = static_cast<size_t>(_config.maxLoopCount);
     _weights.reset(new double[_weightCount]);
     _bestNodeIndexes.reset(new uint32_t[_requestCount]);
@@ -654,6 +655,7 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    _locks.materialize(_weights.get(), range.first, range.second);
     worker.forwardValue = CostSchedulerKernelInternal::forwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
@@ -761,11 +763,11 @@ bool CostSchedulerGraphState::runProjection(size_t workerIndex, size_t iteration
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
-    if (!CostSchedulerKernelInternal::projectRequestRange(
+    if (!CostSchedulerKernelInternal::projectWithLocks(
             _weights.get(), _requestCount, _nodeCount, range.first, range.second,
             worker.projectionWorkspace.get(), _candidateNodeIndexes.get(),
             _gradientSpans.data(), _gradientSpans.size(), _stepAlpha,
-            _config.initialWeightSeed)) {
+            _config.initialWeightSeed, _replayingLocks && _recordedLockCounts.empty() ? nullptr : &_locks)) {
         fail();
         return false;
     }
@@ -834,9 +836,30 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
                           ? "max_loop_count"
                           : "time_budget";
     }
+    if (!_replayingLocks || !_recordedLockCounts.empty()) {
+        size_t target = _replayingLocks ? _recordedLockCounts[iteration] :
+            _locks.target(_actualLoopCount, _config.maxLoopCount, _config.minLoopCount,
+                          _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !shouldContinue());
+        _locks.apply(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target);
+        if (_replayInfo) {
+            _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(target);
+            _locks.materialize(_weights.get(), 0, _nodeCount);
+            _locks.finishMaterialization();
+            if (shouldContinue()) _weightsBeforeUpdate.assign(_weights.get(), _weights.get() + _weightCount);
+        }
+    }
     _context->recordCostOptimizerProgress(_actualLoopCount,
                                           static_cast<size_t>(_config.maxLoopCount),
                                           _stopReason == "time_budget");
+    return true;
+}
+
+bool CostSchedulerGraphState::setReplayLockCounts(const std::vector<size_t> &counts)
+{
+    if (!counts.empty() && (counts.size() != static_cast<size_t>(_config.maxLoopCount) ||
+        counts.back() != _requestCount || !std::is_sorted(counts.begin(), counts.end()))) return false;
+    _replayingLocks = true;
+    _recordedLockCounts = counts;
     return true;
 }
 
@@ -856,6 +879,7 @@ bool CostSchedulerGraphState::runFinalRow(size_t workerIndex)
         return true;
     }
     auto &worker = *_workers[workerIndex];
+    _locks.materialize(_weights.get(), range.first, range.second);
     worker.finalForwardValue = CostSchedulerKernelInternal::forwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
