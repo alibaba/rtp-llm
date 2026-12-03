@@ -139,7 +139,8 @@ class CheckpointTest(unittest.TestCase):
         repo.commit_step(2, torch.full((8, 96), 2.0))
         after = backend._client.get(key)
         updated = backend._client._positions[key.hash()]
-        self.assertEqual({key.hash()}, set(backend._client._positions))
+        self.assertEqual({key.hash(), backend._key(repo.prefix, metadata=True).hash()}, set(backend._client._positions))
+        self.assertEqual({key.hash()}, set(backend._client._written_keys))
         self.assertEqual(generation, updated.generation)
         self.assertGreater(updated.count, count)
         self.assertGreater(updated.length, length)
@@ -154,6 +155,145 @@ class CheckpointTest(unittest.TestCase):
         print({"single_query_cache_keys": 1, "generation_preserved": True,
                "chunks_before": count, "chunks_after": updated.count}, flush=True)
 
+    def test_cold_head_uses_only_internal_metadata_and_detects_legacy_overwrite(self):
+        backend = self.backend()
+        name = "head-query/lineage/blob"
+        backend.put(name, b"payload-a", write_mode=WriteMode.OVERWRITE)
+        reopened = self.backend()
+        with patch.object(reopened._client, "get", wraps=reopened._client.get) as payload_get:
+            self.assertEqual(9, reopened.head(name).size_bytes)
+            self.assertIsNone(reopened.head("head-query/lineage/missing"))
+            self.assertEqual(0, payload_get.call_count)
+        # A writer from the previous release changes the payload without updating the index.
+        _, frames = backend._frames(name, b"a longer legacy overwrite")
+        backend._append(backend._key(name), frames)
+        with patch.object(reopened._client, "get", wraps=reopened._client.get) as payload_get:
+            self.assertEqual(25, reopened.head(name).size_bytes)
+            self.assertEqual(1, payload_get.call_count)
+        self.assertEqual(b"a longer legacy overwrite", reopened.get(name))
+        backend.on_session_complete("head-query/lineage")
+        self.assertIsNone(backend._client._get(backend._key(name, metadata=True)))
+
+    def test_metadata_append_failure_and_partial_index_fall_back_to_validated_payload(self):
+        for phase in ("before_append", "partial_index", "lost_ack"):
+            with self.subTest(phase=phase):
+                backend = self.backend()
+                name = "index-" + phase + "/session/object"
+                backend.put(name, b"old", write_mode=WriteMode.OVERWRITE)
+                original = backend._append
+
+                def fail_index(key, frames, *, internal=False):
+                    if not internal:
+                        return original(key, frames)
+                    if phase == "partial_index":
+                        original(key, frames[:1], internal=True)
+                    elif phase == "lost_ack":
+                        original(key, frames, internal=True)
+                    raise ConnectionError("metadata acknowledgement unavailable")
+
+                with patch.object(backend, "_append", side_effect=fail_index):
+                    with self.assertRaises(CheckpointStorageError):
+                        backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
+                cold = self.backend()
+                self.assertEqual(11, cold.head(name).size_bytes)
+                self.assertEqual(b"new payload", cold.get(name))
+                backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
+                self.assertEqual(1, len(backend._client._written_keys))
+                with patch.object(cold._client, "get", side_effect=AssertionError("payload GET from indexed head")):
+                    self.assertEqual(11, cold.head(name).size_bytes)
+                backend.on_session_complete(backend._session(name))
+                for internal in (False, True):
+                    self.assertIsNone(backend._client._get(backend._key(name, metadata=internal)))
+
+    def test_partial_native_metadata_publication_retries_without_an_extra_logical_key(self):
+        backend = self.backend()
+        name = "partial-native-index/session/object"
+        backend.put(name, b"old", write_mode=WriteMode.OVERWRITE)
+        index_hash = backend._key(name, metadata=True).hash()
+        original = backend._client._reserve_and_write
+        failures = []
+
+        def interrupt_index(targets, requests, all_nodes, deadline):
+            if requests[0].key_hash == index_hash and len(failures) < 2:
+                failures.append(True)
+                replies = original(targets[:1], requests[:1], all_nodes, deadline)
+                return replies + [None] * (len(requests) - 1)
+            return original(targets, requests, all_nodes, deadline)
+
+        with patch.object(backend._client, "_reserve_and_write", side_effect=interrupt_index):
+            with self.assertRaises(CheckpointStorageError):
+                backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
+        self.assertIn(index_hash, backend._client._pending)
+        cold = self.backend()
+        self.assertEqual(11, cold.head(name).size_bytes)
+        self.assertEqual(b"new payload", cold.get(name))
+        backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
+        self.assertNotIn(index_hash, backend._client._pending)
+        self.assertEqual(1, len(backend._client._written_keys))
+        with patch.object(cold._client, "get", side_effect=AssertionError("metadata-only head read payload")):
+            self.assertEqual(11, cold.head(name).size_bytes)
+        backend.on_session_complete(backend._session(name))
+
+    def test_delete_failure_still_attempts_both_payload_and_metadata_streams(self):
+        backend = self.backend()
+        name = "delete-index/session/object"
+        backend.put(name, b"payload", write_mode=WriteMode.OVERWRITE)
+        original = backend._client._delete
+        attempts = []
+
+        def fail_metadata(key):
+            attempts.append(key.hash())
+            if key.hash() == backend._key(name, metadata=True).hash():
+                raise ConnectionError("metadata node unavailable")
+            return original(key)
+
+        with patch.object(backend._client, "_delete", side_effect=fail_metadata):
+            with self.assertRaises(CheckpointStorageError):
+                backend.on_session_complete(backend._session(name))
+        self.assertEqual({backend._key(name).hash(), backend._key(name, metadata=True).hash()}, set(attempts))
+        self.assertIsNone(backend._client._get(backend._key(name)))
+        backend.on_session_complete(backend._session(name))
+        self.assertIsNone(backend._client._get(backend._key(name, metadata=True)))
+
+    def test_partial_delete_and_index_eviction_preserve_other_object_metadata(self):
+        backend = self.backend()
+        first, second = "partial-index/session/one", "partial-index/session/two"
+        backend.put(first, b"first", write_mode=WriteMode.OVERWRITE)
+        backend.put(second, b"second", write_mode=WriteMode.OVERWRITE)
+        backend.delete([first])
+        cold = self.backend()
+        with patch.object(cold._client, "get", side_effect=AssertionError("indexed head fetched payload")):
+            self.assertIsNone(cold.head(first))
+            self.assertEqual(6, cold.head(second).size_bytes)
+        backend._client._delete(backend._key(first, metadata=True))
+        self.assertEqual(6, cold.head(second).size_bytes)
+        backend.put(first, b"recreated", write_mode=WriteMode.OVERWRITE)
+        with patch.object(cold._client, "get", side_effect=AssertionError("rebuilt head fetched payload")):
+            self.assertEqual(9, cold.head(first).size_bytes)
+            self.assertEqual(6, cold.head(second).size_bytes)
+        backend.on_session_complete(backend._session(first))
+
+    def test_snapshot_exception_and_close_release_all_session_buffers(self):
+        backend = self.backend()
+        backend.put("one/session/object", b"one", write_mode=WriteMode.OVERWRITE)
+        backend.put("two/session/object", b"two", write_mode=WriteMode.OVERWRITE)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with backend.read_snapshot():
+                self.assertEqual(b"one", backend.get("one/session/object"))
+                self.assertEqual(b"two", backend.get("two/session/object"))
+                self.assertEqual(2, len(backend._read_snapshot))
+                raise RuntimeError("interrupted")
+        self.assertIsNone(backend._read_snapshot)
+        with backend.read_snapshot():
+            backend.get("one/session/object")
+            self.assertTrue(backend._read_snapshot)
+            backend.close()
+            self.assertEqual({}, backend._read_snapshot)
+        self.assertIsNone(backend._read_snapshot)
+        with self.assertRaises(CheckpointStorageError):
+            with backend.read_snapshot():
+                pass
+
     def test_probe_and_load_read_one_prefix_each_and_refresh_between_calls(self):
         backend = self.backend()
         lineage = _lineage("read-snapshot")
@@ -163,13 +303,15 @@ class CheckpointTest(unittest.TestCase):
         with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
             self.assertIsNotNone(repo.probe_latest_manifest())
             self.assertEqual(1, reads.call_count)
-            self.assertIsNotNone(repo.load_latest_state())
+            loaded = repo.load_latest_state()
+            self.assertTrue(torch.equal(torch.ones((8, 96)), loaded.video_target_rows))
             self.assertEqual(2, reads.call_count)
             self.assertIsNone(backend._read_snapshot)
         repo.commit_step(2, torch.full((8, 96), 2.0))
         with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
             loaded = repo.load_latest_state()
             self.assertEqual(2, loaded.completed_steps)
+            self.assertTrue(torch.equal(torch.full((8, 96), 2.0), loaded.video_target_rows))
             self.assertEqual(1, reads.call_count)
 
     def test_native_tensor_io_bypasses_default_packing_and_owns_output(self):

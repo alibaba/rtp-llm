@@ -333,3 +333,15 @@ H3 提交 `45029ae08f4264db90f889488af1977f39d2b1f5` 将 ODPS 清理队列持有
 正常异步恢复窗口内，客户端和服务端的有效载荷、QPS、延迟均取得正值，服务端预算持续为 99,857,989,632 字节。最终回读大盘版本 117，原有 226 张指标图的查询、标题和类型与发布前一致，新增 9 张缓存图仍在。Whale 最终回读三节点均为 WT_READY / SVT_AVAILABLE、ready_for_cur_version=true、offline=false，运行服务版本 6；资源模板为每节点 8 CPU / 32 GiB、无 GPU，maxInstancePerHost=1。
 
 当前生产目标：在与 H3 相同的 NA61 机房，仅保留 `na61_navi_cache` 一个部署，资源账号为 `flink-search-porsche`（Themis 节点 4694）。标准规格为 10 台 × 16 CPU / 120 GiB，每台至少预留 5 GiB 运行内存，`NAVI_SCHED_CACHE_EXECUTION_RESERVE_BYTES=5368709120`，缓存预算上限单台 115 GiB、总计 1150 GiB。内存读取仍使用 autil 的容器规格，无需在应用内硬编码 120 GiB。EA119、EA120 部署已删除；其历史 96 GiB 压测记录不能作为当前 NA61 标准规格验收。平台配置、实际容器内存、VIP/GIG 连接及本机房恢复与压测均须逐项核验。
+
+## H3 对象 head 与内部元数据索引
+
+对外仍由一个结构化 key 表示一个视频请求的 payload append 流。SPI 为这个逻辑请求维护一条内部对象元数据流，沿用现有 key 结构，以 attributes.internal_stream=object_metadata_v1 与 payload 区分，tenant、namespace 和 root 保持相同。内部索引不计入客户端“本客户端未删除 Key 数”和业务写入 Key 大小，原生网络吞吐与服务端实际占用仍包含索引字节。
+
+每次 put 或 put_tensors 先等待 payload append 成功，再向小索引追加对象名、版本、大小及业务元数据，并在同一追加内写入 payload generation、末块 hash、块数和长度的 watermark。head 读取这个小索引，通过全节点 LIST 验证 watermark 对应当前目录前缀，然后返回对象元数据。索引和 watermark 不完整、历史客户端写入使其落后、索引被淘汰时，当前 read_snapshot 内回退一次 payload 前缀解析。旧缓存可继续读写。索引缺失后，写入会根据现有 payload 重建索引，避免将未索引的历史对象误判为不存在。
+
+head 的元数据不代替 get 的内容校验。get 仍读取 payload 流，并验证原生块内容 hash、前后链及 SPI 记录完整性。partial delete 会追加 payload 删除记录并更新内部索引。整会话回收同时尝试 payload 和内部索引，任一失败均可重试。数据先完成而索引应答失败的 put 会报告失败，已经写入的数据可由后续读取或幂等重试发现。
+
+同一次仓库 probe 或 load 使用 read_snapshot 复用前缀，作用域退出、异常退出或 backend.close 都释放已缓存的会话数据。独立的下次 probe/load 重新读取，能够观察新的 append。显式创建的跨会话作用域会暂存所访问的会话，调用方应按单次仓库操作使用该作用域。
+
+133 的三个原生存储进程上，四步合成 checkpoint 的原实现探测与加载共读取 20 次 payload 前缀，实际 payload GET 回复合计 47,055,880 字节。修复后读取 2 次，共 4,705,588 payload 字节及 20,871 元数据字节，恢复 tensor 和 conditioning 与预期逐字节一致。独立冷 head 只读取 20,871 元数据字节，payload GET 次数为 0。该样本耗时分别为 1,222.43、133.48 和 9.95 毫秒，属于隔离合成状态的单次测量。

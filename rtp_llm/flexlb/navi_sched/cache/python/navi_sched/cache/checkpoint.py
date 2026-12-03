@@ -20,6 +20,7 @@ from whitemodel.checkpoint.spi import (
 )
 
 from . import NaviSchedCacheClient, NaviSchedCacheClientConfig, NaviSchedCacheKey
+from . import _navi_sched_cache_core as core
 
 import torch
 
@@ -100,12 +101,14 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         # H3 paths begin with case/lineage; the remaining path is an object name.
         return "/".join(name.split("/")[:2])
 
-    def _key(self, name):
+    def _key(self, name, *, metadata=False):
         key = NaviSchedCacheKey()
         key.tenant_id = self._tenant
         key.namespace_name = "h3-checkpoint-spi-v2"
         key.key = self._session(name)
         key.attributes = {"root": self._root}
+        if metadata:
+            key.attributes = {"root": self._root, "internal_stream": "object_metadata_v1"}
         return key
 
     @staticmethod
@@ -136,19 +139,109 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             frames.append(b"".join((b"NSC2", struct.pack(">II", len(encoded), len(payload)), encoded, payload)))
         return header, tuple(frames)
 
-    def _append(self, key, frames):
+    def _append(self, key, frames, *, internal=False):
         if self._read_snapshot is not None:
             self._read_snapshot.clear()
-        self._client._retry_pending(key)
+        if internal:
+            pending = self._client._pending.get(key.hash())
+            if pending is not None:
+                self._client._append_payloads_impl(key, pending[0], pending[0])
+            append = lambda: self._client._append_payloads_impl(key, frames, frames)
+        else:
+            self._client._retry_pending(key)
+            if key.hash() not in self._client._positions:
+                self._client._get(key)
+            append = lambda: self._client._append_blocks(key, frames)
+        previous = self._position(self._client._positions.get(key.hash()))
         try:
-            self._client._append_blocks(key, frames)
+            append()
         except ConnectionError:
-            self._client._append_blocks(key, frames)
+            append()
+        return previous
+
+    @staticmethod
+    def _position(position):
+        return ({"generation": position.generation, "last_hash": position.last_hash,
+                 "count": position.count, "length": position.length} if position is not None else None)
+
+    def _index_slot(self, name):
+        return self._session(name) + "/_navi_index/objects/" + hashlib.sha256(name.encode()).hexdigest()
+
+    def _index_watermark(self, name):
+        return self._session(name) + "/_navi_index/watermark"
+
+    def _publish_metadata(self, name, headers, previous):
+        index_key = self._key(name, metadata=True)
+        try:
+            index = self._objects(name, metadata=True)
+            watermark = index.get(self._index_watermark(name))
+            old = json.loads(watermark[1]) if watermark is not None else None
+        except (CheckpointCorruptError, ValueError, TypeError):
+            old = None
+        if old != previous:
+            # A legacy writer or index eviction can leave earlier objects unindexed.
+            # Rebuild a complete small index before claiming that an absent object is missing.
+            headers = [record for record, _ in self._objects(name).values()] if previous is not None else headers
+            self._client._delete(index_key)
+        frames = []
+        for header in headers:
+            frames.extend(self._frames(self._index_slot(header["key"]), self._encode_header(header))[1])
+        current = self._position(self._client._positions[self._key(name).hash()])
+        frames.extend(self._frames(self._index_watermark(name), self._encode_header(current))[1])
+        self._append(index_key, tuple(frames), internal=True)
+
+    def _catalog_matches(self, name, position):
+        key = self._key(name)
+        nodes = self._client._nodes()
+        replies = self._client._call(nodes, [self._client._request(core._Action.LIST, key.hash()) for _ in nodes],
+                                     time.monotonic() + self._client._config.timeout_ms / 3000)
+        if any(reply is None or reply.status != 0 or reply.key_hash != key.hash() for reply in replies):
+            return False
+        chunks = {chunk.chain_hash: chunk for reply in replies for chunk in reply.chunks}
+        if any(chunk.generation != position["generation"] or chunk.index >= position["count"] for chunk in chunks.values()):
+            return False
+        tip, offset = position["last_hash"], position["length"]
+        for index in reversed(range(position["count"])):
+            chunk = chunks.get(tip)
+            if (chunk is None or chunk.key_hash != key.hash() or chunk.index != index
+                    or chunk.offset + chunk.length != offset or chunk.chain_hash != chunk.calculate_hash()):
+                return False
+            tip, offset = chunk.previous_hash, chunk.offset
+        return offset == 0 and tip == core._prefix_root(key.hash(), position["generation"])
+
+    def _metadata_head(self, name):
+        index = self._objects(name, metadata=True)
+        watermark = index.get(self._index_watermark(name))
+        if watermark is None:
+            return False, None
+        position = json.loads(watermark[1])
+        if not isinstance(position, dict):
+            return False, None
+        check_key = ("catalog", self._session(name), tuple(sorted(position.items())))
+        if self._read_snapshot is not None and check_key in self._read_snapshot:
+            current = self._read_snapshot[check_key]
+        else:
+            current = self._catalog_matches(name, position)
+            if self._read_snapshot is not None:
+                self._read_snapshot[check_key] = current
+        if not current:
+            return False, None
+        value = index.get(self._index_slot(name))
+        if value is None:
+            return True, None
+        header = json.loads(value[1])
+        if (not isinstance(header, dict) or header.get("key") != name or header.get("format") != 2
+                or type(header.get("deleted")) is not bool or type(header.get("size")) is not int
+                or header["size"] < 0 or not re.fullmatch(r"[0-9a-f]{32}", header.get("version", ""))
+                or not isinstance(header.get("metadata"), dict)):
+            raise CheckpointCorruptError("Invalid object metadata index")
+        return True, None if header["deleted"] else self._meta(name, header)
 
     @contextmanager
     def read_snapshot(self):
         # Keep the lock and view scoped to a single repository probe/load.
         with self._lock:
+            self._check_open()
             previous = self._read_snapshot
             if previous is None:
                 self._read_snapshot = {}
@@ -157,16 +250,17 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             finally:
                 self._read_snapshot = previous
 
-    def _objects(self, name):
-        session = self._session(name)
+    def _objects(self, name, *, metadata=False):
+        session = (self._session(name), metadata)
         if self._read_snapshot is None:
-            return self._load_objects(name)
+            return self._load_objects(name, metadata=metadata)
         if session not in self._read_snapshot:
-            self._read_snapshot[session] = self._load_objects(name)
+            self._read_snapshot[session] = self._load_objects(name, metadata=metadata)
         return self._read_snapshot[session]
 
-    def _load_objects(self, name):
-        raw = self._client.get(self._key(name))
+    def _load_objects(self, name, *, metadata=False):
+        raw = (self._client._get(self._key(name, metadata=True)) if metadata
+               else self._client.get(self._key(name)))
         objects = {}
         if raw is None:
             return objects
@@ -239,7 +333,8 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             if write_mode != WriteMode.OVERWRITE:
                 raise CheckpointStorageError("NaviCache does not provide atomic IF_ABSENT", retryable=False)
             header, frames = self._frames(name, bytes(data), content_type=content_type, metadata=metadata)
-            self._append(self._key(name), frames)
+            previous = self._append(self._key(name), frames)
+            self._publish_metadata(name, [header], previous)
             return self._meta(name, header)
 
     def get(self, key: str) -> bytes:
@@ -255,6 +350,12 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         with self._lock, self._errors("head"):
             self._check_open()
             name = normalize_relative_key(key)
+            try:
+                indexed, result = self._metadata_head(name)
+                if indexed:
+                    return result
+            except (CheckpointCorruptError, ValueError, TypeError, KeyError):
+                pass
             value = self._objects(name).get(name)
             return self._meta(name, value[0]) if value is not None else None
 
@@ -285,7 +386,8 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             digest = digest.hexdigest()
             record, frames = self._frames(name, segments, content_type="application/x-navi-tensors",
                                           metadata={"sha256": digest})
-            self._append(self._key(name), frames)
+            previous = self._append(self._key(name), frames)
+            self._publish_metadata(name, [record], previous)
             meta = self._meta(name, record)
             return meta, {"format": "navi-tensors-v1", "bytes": record["size"], "sha256": digest}
 
@@ -347,20 +449,34 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                 self._client._retry_pending(key)
                 objects = self._objects(session)
                 if not objects or not (set(objects) - names):
-                    self._client.delete(key)
+                    self._delete_streams(session)
                 else:
-                    frames = tuple(frame for name in sorted(names & set(objects))
-                                   for frame in self._frames(name, b"", deleted=True)[1])
+                    records = [self._frames(name, b"", deleted=True) for name in sorted(names & set(objects))]
+                    frames = tuple(frame for _, parts in records for frame in parts)
                     if frames:
-                        self._append(key, frames)
+                        previous = self._append(key, frames)
+                        self._publish_metadata(session, [header for header, _ in records], previous)
             return len(keys)
+
+    def _delete_streams(self, name):
+        if self._read_snapshot is not None:
+            self._read_snapshot.clear()
+        failure = None
+        for internal in (False, True):
+            try:
+                if internal:
+                    self._client._delete(self._key(name, metadata=True))
+                else:
+                    self._client.delete(self._key(name))
+            except Exception as error:
+                failure = error
+        if failure is not None:
+            raise failure
 
     def on_session_complete(self, session_prefix: str):
         with self._lock, self._errors("session complete"):
             self._check_open()
-            if self._read_snapshot is not None:
-                self._read_snapshot.clear()
-            self._client.delete(self._key(normalize_relative_key(session_prefix)))
+            self._delete_streams(normalize_relative_key(session_prefix))
 
     def close(self):
         with self._lock, self._errors("close"):
@@ -369,3 +485,5 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                     self._client.close()
                 finally:
                     self._closed = True
+                    if self._read_snapshot is not None:
+                        self._read_snapshot.clear()
