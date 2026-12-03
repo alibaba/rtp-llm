@@ -147,6 +147,7 @@ class MemorySpecTest(unittest.TestCase):
         client = NaviSchedCacheClient.__new__(NaviSchedCacheClient)
         client._config = SimpleNamespace(max_nodes_per_key=3)
         client._random = random.Random(19)
+        client._file_bindings = {}
         client._placement_nodes = {"key": {("host", 1), ("host", 2), ("host", 3)}}
         nodes = [SimpleNamespace(host="host", port=index, available_bytes=capacity)
                  for index, capacity in enumerate([-1, 996, 997, 998, 999, 1000])]
