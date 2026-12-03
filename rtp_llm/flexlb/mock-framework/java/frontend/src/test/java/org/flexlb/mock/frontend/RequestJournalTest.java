@@ -27,7 +27,7 @@ class RequestJournalTest {
             first.scheduleFailure = io.grpc.Status.UNAVAILABLE;
             backup.output = (id, response) -> response.onNext(BackendRpcTransportTest.token(id, 1, false));
             var call = frontend.send(BackendRpcTransportTest.request(100), Duration.ofSeconds(8));
-            call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            call.firstToken.get(2, TimeUnit.SECONDS);
             PlaybackTest.eventually(() -> {
                 try { return Files.readString(path).contains("\"FIRST_TOKEN\""); } catch (IOException e) { return false; }
             });

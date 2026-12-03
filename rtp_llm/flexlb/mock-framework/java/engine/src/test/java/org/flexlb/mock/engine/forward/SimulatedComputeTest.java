@@ -18,7 +18,7 @@ class SimulatedComputeTest {
             assertEquals(SimulatedCompute.State.COMPLETED, result.state());
             assertTrue(result.elapsedNanos() >= result.sample().planned().toNanos());
             assertFalse(execution.cancel());
-            assertEquals(0, compute.activeCount());
+            assertEquals(0, compute.active.size());
         }
     }
 
@@ -27,7 +27,7 @@ class SimulatedComputeTest {
             var execution = compute.submit(sample(Duration.ofHours(1).toNanos()));
             assertTrue(execution.cancel()); assertFalse(execution.cancel());
             assertEquals(SimulatedCompute.State.CANCELLED, execution.completion().toCompletableFuture().get(2, TimeUnit.SECONDS).state());
-            assertEquals(0, compute.activeCount());
+            assertEquals(0, compute.active.size());
         }
     }
 
@@ -43,7 +43,7 @@ class SimulatedComputeTest {
             }
             CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
             assertTrue(counters.stream().allMatch(count -> count.get() == 1));
-            assertEquals(0, compute.activeCount());
+            assertEquals(0, compute.active.size());
         }
     }
 
@@ -72,7 +72,7 @@ class SimulatedComputeTest {
         compute.close(); compute.close();
         for (var execution : pending)
             assertEquals(SimulatedCompute.State.CANCELLED, execution.completion().toCompletableFuture().get(2, TimeUnit.SECONDS).state());
-        assertEquals(0, compute.activeCount());
+        assertEquals(0, compute.active.size());
         assertThrows(IllegalStateException.class, () -> compute.submit(sample(0)));
     }
 

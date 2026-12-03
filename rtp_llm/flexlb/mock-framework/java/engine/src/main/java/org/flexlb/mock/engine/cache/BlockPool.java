@@ -8,8 +8,6 @@ import java.util.*;
 public final class BlockPool {
     private final int capacity;
 
-    private final int[] referenced = new int[Kind.values().length];
-
     private int allocated, active, cachedActive;
     private long generation;
 
@@ -42,8 +40,6 @@ public final class BlockPool {
         return new Snapshot(capacity, capacity - allocated, capacity - active, active);
     }
 
-    public synchronized int referencedBlocks(Kind kind) { return referenced[kind.ordinal()]; }
-
     public synchronized long generation() { return generation; }
 
     synchronized int cachedActiveBlocks() { return cachedActive; }
@@ -51,7 +47,7 @@ public final class BlockPool {
     private Reference add(Block block, Kind kind) {
         if (block.refs[kind.ordinal()] == Integer.MAX_VALUE) throw new IllegalStateException("Block reference overflow");
         boolean cached = isCachedActive(block);
-        if (block.refs[kind.ordinal()]++ == 0) referenced[kind.ordinal()]++;
+        block.refs[kind.ordinal()]++;
         if (kind != Kind.CACHE && block.activeRefs++ == 0) active++;
         if (!cached && isCachedActive(block)) cachedActive++;
         block.totalRefs++;
@@ -67,7 +63,7 @@ public final class BlockPool {
         reference.closed = true;
         var block = reference.block;
         boolean cached = isCachedActive(block);
-        if (--block.refs[reference.kind.ordinal()] == 0) referenced[reference.kind.ordinal()]--;
+        block.refs[reference.kind.ordinal()]--;
         boolean increased = false;
         if (reference.kind != Kind.CACHE && --block.activeRefs == 0) { active--; increased = true; }
         if (cached && !isCachedActive(block)) cachedActive--;

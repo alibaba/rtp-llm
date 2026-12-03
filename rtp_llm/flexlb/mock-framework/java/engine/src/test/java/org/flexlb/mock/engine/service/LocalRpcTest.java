@@ -9,8 +9,8 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
 import org.flexlb.mock.engine.config.RtpConfig;
 import org.flexlb.mock.engine.execution.LLMMockEngine;
 import org.flexlb.mock.engine.scheduler.LLMMockEngineTest;
@@ -92,7 +92,7 @@ class LocalRpcTest {
 
     @Test void cacheStatusPreservesVersionedKeysAndLiveCapacityOnTheWire() throws Exception {
         try (var node = LLMMockEngine.start(config("1"))) {
-            try (var seed = assertInstanceOf(Ready.class, node.cacheManager().prepare(4, List.of())).lease()) {
+            try (var seed = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node).prepare(4, List.of())).lease()) {
                 assertTrue(seed.publish(List.of(Long.MIN_VALUE, Long.MAX_VALUE), 4));
             }
             var channel = ManagedChannelBuilder.forTarget(node.rpcAddress()).usePlaintext().build();
@@ -105,7 +105,7 @@ class LocalRpcTest {
                 assertEquals(2, first.getBlockSize());
                 assertEquals(16, first.getTotalKvCache());
                 assertEquals(16, first.getAvailableKvCache());
-                try (var held = assertInstanceOf(Ready.class, node.cacheManager().prepare(2, List.of())).lease()) {
+                try (var held = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node).prepare(2, List.of())).lease()) {
                     assertNotNull(held);
                     var unchanged = rpc.getCacheStatus(query.toBuilder().setLatestCacheVersion(first.getVersion()).build());
                     assertEquals(first.getVersion(), unchanged.getVersion());

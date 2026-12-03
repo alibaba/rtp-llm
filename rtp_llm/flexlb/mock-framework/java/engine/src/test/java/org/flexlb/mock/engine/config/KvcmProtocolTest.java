@@ -10,8 +10,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.BooleanSupplier;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
 import org.flexlb.mock.engine.execution.LLMMockEngine;
 import org.flexlb.mock.engine.scheduler.LLMMockEngineTest;
 import org.junit.jupiter.api.Test;
@@ -35,11 +35,11 @@ class KvcmProtocolTest {
                 assertEquals("QT_PREFIX_MATCH",registered.path("default_query_type").asText());
                 assertEquals(16,registered.path("block_size").intValue());
                 assertEquals("FP16",registered.path("model_deployment").path("dtype").asText());
-                try(var lease = assertInstanceOf(Ready.class, node.cacheManager().prepare(32,List.of())).lease()) { lease.publish(List.of(11L,22L),32); }
+                try(var lease = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node).prepare(32,List.of())).lease()) { lease.publish(List.of(11L,22L),32); }
                 await(() -> meta.has("EVENT_BLOCK_ADD"));
                 var adds = meta.requests.stream().flatMap(r -> r.path("events").findValues("block_add").stream()).toList();
                 assertTrue(adds.stream().anyMatch(a -> a.path("block_key").asText().equals("22")));
-                try(var lease = assertInstanceOf(Ready.class, node.cacheManager().prepare(128,List.of())).lease()) { await(() -> meta.has("EVENT_BLOCK_DELETE")); }
+                try(var lease = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node).prepare(128,List.of())).lease()) { await(() -> meta.has("EVENT_BLOCK_DELETE")); }
                 meta.expire.set(true); await(() -> meta.registrations.get() >= 2);
                 meta.expireItem.set(true); await(() -> meta.registrations.get() >= 3);
             }

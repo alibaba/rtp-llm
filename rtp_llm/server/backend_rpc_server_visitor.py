@@ -156,7 +156,9 @@ class BackendRPCServerVisitor:
         )
 
         host_args = HostServiceArgs.create_from_env()
-        self._prefill_has_decode_routing = bool(host_args.decode_domain or host_args.master_domain)
+        self._prefill_has_decode_routing = bool(
+            host_args.decode_domain or host_args.master_domain
+        )
         self.backend_role_list = self.get_backend_role_list(
             self.pd_sep_config, host_args, vit_separation
         )
@@ -473,7 +475,13 @@ class BackendRPCServerVisitor:
                 cache_key_block_size=self._cache_key_block_size(),
                 input=input,
                 request_id=input.request_id,
-                input_pb=trans_input(input),
+                input_pb=(
+                    trans_input(input)
+                    if self.host_service.requires_generate_input(
+                        self.host_service.get_master_addr()
+                    )
+                    else None
+                ),
                 **route_args,
             )
             if (
@@ -564,7 +572,13 @@ class BackendRPCServerVisitor:
                     cache_key_block_size=self._cache_key_block_size(),
                     input=input,
                     request_id=input.request_id,
-                    input_pb=trans_input(input),
+                    input_pb=(
+                        trans_input(input)
+                        if self.host_service.requires_generate_input(
+                            self.host_service.get_master_addr()
+                        )
+                        else None
+                    ),
                     **route_args,
                 )
         except BaseException:
@@ -786,7 +800,8 @@ class BackendRPCServerVisitor:
                     if addr.ip and addr.role in (RoleType.DECODE, RoleType.PDFUSION)
                 ),
                 None,
-            ) != RoleType.DECODE
+            )
+            != RoleType.DECODE
         ):
             return
         vit_addrs = [
@@ -1282,7 +1297,9 @@ class BackendRPCServerVisitor:
         return stream_with_aux_info()
 
     @torch.inference_mode()
-    async def batch_enqueue(self, inputs: list[GenerateInput]) -> list[GenerateOutputs | FtRuntimeException]:
+    async def batch_enqueue(
+        self, inputs: list[GenerateInput]
+    ) -> list[GenerateOutputs | FtRuntimeException]:
         if not inputs:
             return []
         for input in inputs:

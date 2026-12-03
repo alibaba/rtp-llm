@@ -62,7 +62,7 @@ struct StreamUpdateInfo {
     const torch::Tensor token_logprobs{};
     const torch::Tensor top_logprob_token_ids{};
     const torch::Tensor top_logprobs{};
-    int32_t             logprobs_offset = 0;
+    int32_t             logprobs_offset      = 0;
     int                 kv_ready_token_count = -1;
 };
 
@@ -91,7 +91,7 @@ struct StreamSpecUpdateInfo {
     torch::Tensor token_logprobs;
     torch::Tensor top_logprob_token_ids;
     torch::Tensor top_logprobs;
-    int32_t       logprobs_offset = 0;
+    int32_t       logprobs_offset      = 0;
     int           kv_ready_token_count = -1;
 };
 
@@ -214,8 +214,8 @@ public:
     bool updateKvCacheBlocks(const torch::Tensor& src_batch_indices);
     void updateWithoutLock(const StreamUpdateInfo& update_info,
                            bool                    update_processor = true,
-                           RecordedTokenTiming*    timings = nullptr,
-                           size_t                  timing_count = 0);
+                           RecordedTokenTiming*    timings          = nullptr,
+                           size_t                  timing_count     = 0);
     int  writebackKVReadyTokenCount() const {
         return writeback_kv_ready_token_count_;
     }
@@ -238,10 +238,10 @@ public:
     // Observe Engine release and Connector lease completion during cancellation.
     bool hasPendingLocalCleanup() const;
     // Callbacks may run on the Engine or transport thread and should only enqueue work.
-    void                 onLocalCleanupProgress(std::function<void()> callback);
-    int                  nextNeedBlockNums(int reserve_step) const;
-    int                  estimateInitialNeedBlocks(const std::string& pool_tag = {}) const;
-    int                  estimatePeakNeedBlocks(int remaining_tokens, const std::string& pool_tag = {}) const;
+    void onLocalCleanupProgress(std::function<void()> callback);
+    int  nextNeedBlockNums(int reserve_step) const;
+    int  estimateInitialNeedBlocks(const std::string& pool_tag = {}) const;
+    int  estimatePeakNeedBlocks(int remaining_tokens, const std::string& pool_tag = {}) const;
     // Scheduler boundary: commit pending output work, then expose reclaimed
     // history through the allocator's real available-block count for admission.
     void                 drainLinearHistoryForAdmission();
@@ -746,10 +746,10 @@ public:
     using LinearReplayWindow = rtp_llm::LinearReplayWindow;
     using LinearReplayRound  = rtp_llm::LinearReplayRound;
 
-    absl::StatusOr<LinearReplayRound> prepareLinearReplayRound();
-    void publishLinearReplayWindow(std::shared_ptr<const LinearReplayWindow> window);
+    absl::StatusOr<LinearReplayRound>      prepareLinearReplayRound();
+    void                                   publishLinearReplayWindow(std::shared_ptr<const LinearReplayWindow> window);
     std::shared_ptr<LinearReplayBlockHold> linearReplayStateBlockHold() const;
-    void clearLinearReplayWindow();
+    void                                   clearLinearReplayWindow();
 
     // Per-stream CUDA state used to prepare the next MTP decode step while host
     // bookkeeping may still be in flight. It carries accept_len/tokens,
@@ -1063,8 +1063,8 @@ protected:
     bool         consumerFinishedWithoutLock() const;
     virtual bool consumerReadyWithoutLock() const;
 
-    int estimateKVNeedBlocks(int remaining_tokens, int target_batch_size, const std::string& pool_tag = {}) const;
-    bool                     reportUpdateErrorWithoutLock(const std::optional<ErrorInfo>& error_info);
+    int  estimateKVNeedBlocks(int remaining_tokens, int target_batch_size, const std::string& pool_tag = {}) const;
+    bool reportUpdateErrorWithoutLock(const std::optional<ErrorInfo>& error_info);
     bool prepareUpdateWithoutLock(const std::optional<ErrorInfo>& error_info, bool force_update_info);
     std::optional<ErrorInfo> updateNormalLogitProcessorStatus(const StreamUpdateInfo& update_info);
     std::optional<ErrorInfo> updateLogitProcessorStatus(const torch::Tensor& new_tokens, int32_t num_new_tokens);
@@ -1130,15 +1130,25 @@ protected:
     size_t                             iter_count_    = 0;
     size_t                             sp_iter_count_ = 0;
     std::vector<int32_t>               speculative_accepted_tokens_per_pos_;
-    size_t                             last_output_pos_      = 0;
-    int                                initial_reuse_length_ = 0;
-    int                                writeback_first_use_length_ = 0;
-    int                                reuse_length_         = 0;
-    int                                local_reuse_length_   = 0;
-    int                                device_reuse_length_  = 0;
-    int                                remote_reuse_length_  = 0;
-    int                                host_reuse_length_    = 0;
-    int                                disk_reuse_length_    = 0;
+    size_t                             last_output_pos_ = 0;
+    // WorkerStatus reads concurrently with cache matching; speculative copies keep value semantics.
+    struct InitialReuseLength {
+        std::atomic<int> tokens{0};
+        InitialReuseLength() = default;
+        InitialReuseLength(const InitialReuseLength& other): tokens(other.tokens.load(std::memory_order_relaxed)) {}
+        InitialReuseLength& operator=(const InitialReuseLength& other) {
+            tokens.store(other.tokens.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+    };
+    InitialReuseLength initial_reuse_length_;
+    int                writeback_first_use_length_ = 0;
+    int                reuse_length_               = 0;
+    int                local_reuse_length_         = 0;
+    int                device_reuse_length_        = 0;
+    int                remote_reuse_length_        = 0;
+    int                host_reuse_length_          = 0;
+    int                disk_reuse_length_          = 0;
     // Chunked prefill normally gates on RUNNING so admission-time calls keep whole-segment
     // semantics. Prefill warmup explicitly opts in because it bypasses the scheduler.
     int  chunk_size_          = 0;
@@ -1146,13 +1156,13 @@ protected:
     bool chunk_advanced_      = false;
     bool warmup_chunk_window_ = false;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
-    bool    prefill_independent_block_pools_ = false;
+    bool    prefill_independent_block_pools_    = false;
     int     prefill_writeback_first_use_length_ = 0;
-    int64_t prefill_total_reuse_len_  = 0;
-    int64_t prefill_local_reuse_len_  = 0;
-    int64_t prefill_remote_reuse_len_ = 0;
-    int64_t prefill_memory_reuse_len_ = 0;
-    int64_t prefill_disk_reuse_len_   = 0;
+    int64_t prefill_total_reuse_len_            = 0;
+    int64_t prefill_local_reuse_len_            = 0;
+    int64_t prefill_remote_reuse_len_           = 0;
+    int64_t prefill_memory_reuse_len_           = 0;
+    int64_t prefill_disk_reuse_len_             = 0;
     // TOOD(xinfei.sxf) fix state
     bool done_                  = false;
     bool released_              = false;
@@ -1240,7 +1250,7 @@ protected:
     std::shared_ptr<RecordedRequest> recorded_request_;
 
     // prefill TP size queried from prefill server (used for asymmetric TP)
-    int prefill_tp_size_ = -1;
+    int prefill_tp_size_                = -1;
     int writeback_kv_ready_token_count_ = 0;
     // Effective Prefill KV-cache CP size; independent from TP size.
     int         prefill_cp_size_ = -1;

@@ -21,7 +21,7 @@ class PromptCacheKeysTest {
             for (int cpSize : List.of(1, 2, 4)) {
                 var prefillKeys = original.toPrefillKeys(cpSize);
                 assertEquals(8, prefillKeys.physicalBlockSize());
-                assertEquals(8 * cpSize, prefillKeys.tokensPerKey());
+                assertEquals(8 * cpSize, prefillKeys.tokensPerKey);
                 assertEquals(new PromptCacheKeys(8, tokens, media, 41, cpSize).keys(), prefillKeys.keys());
             }
         }

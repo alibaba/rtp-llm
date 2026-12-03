@@ -1,7 +1,6 @@
 package org.flexlb.mock.engine.service;
 
 import org.flexlb.mock.protocol.grpc.MockDecodeServiceGrpc;
-import org.flexlb.mock.protocol.grpc.MockEngineProtocol.DecodeFrame;
 import org.flexlb.mock.engine.scheduler.TaskHistory;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,8 +9,8 @@ import io.grpc.stub.StreamObserver;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
 import org.flexlb.mock.protocol.Role;
 import org.flexlb.mock.engine.*;
 import org.flexlb.mock.engine.cache.KvCacheManager;

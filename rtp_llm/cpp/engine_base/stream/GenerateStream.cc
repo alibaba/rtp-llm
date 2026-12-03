@@ -652,7 +652,7 @@ int GenerateStream::nextChunkBoundaryToken() const {
 }
 
 int GenerateStream::initialReuseLength() const {
-    return __atomic_load_n(&initial_reuse_length_, __ATOMIC_RELAXED);
+    return initial_reuse_length_.tokens.load(std::memory_order_relaxed);
 }
 
 void GenerateStream::setReuseLength(int reuse_length) {
@@ -707,7 +707,7 @@ void GenerateStream::setInitialReuseLength(int initial_reuse_length) {
     // connector reuse lengths are accounted in canonical block tokens
     // (seq_size_per_block * cp_size), which can legitimately exceed the
     // rank-local sequence length.
-    __atomic_store_n(&initial_reuse_length_, initial_reuse_length, __ATOMIC_RELAXED);
+    initial_reuse_length_.tokens.store(initial_reuse_length, std::memory_order_relaxed);
 }
 
 void GenerateStream::setWritebackFirstUseLength(int length) {
@@ -730,12 +730,12 @@ void GenerateStream::setPrefillReuseLength(int64_t total,
                                            bool    independent_pools,
                                            int     writeback_first_use_len) {
     prefill_writeback_first_use_length_ = writeback_first_use_len;
-    prefill_independent_block_pools_ = independent_pools;
-    prefill_total_reuse_len_         = total;
-    prefill_local_reuse_len_         = local;
-    prefill_remote_reuse_len_        = remote;
-    prefill_memory_reuse_len_        = memory;
-    prefill_disk_reuse_len_          = disk;
+    prefill_independent_block_pools_    = independent_pools;
+    prefill_total_reuse_len_            = total;
+    prefill_local_reuse_len_            = local;
+    prefill_remote_reuse_len_           = remote;
+    prefill_memory_reuse_len_           = memory;
+    prefill_disk_reuse_len_             = disk;
 }
 
 bool GenerateStream::prefillUsesIndependentBlockPools() const {
