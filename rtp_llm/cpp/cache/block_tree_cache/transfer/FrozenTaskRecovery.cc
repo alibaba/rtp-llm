@@ -97,13 +97,12 @@ void logReleased(const FrozenTask& task, bool forced) noexcept {
     const auto snapshot = task.snapshot();
     const auto duration_ms = std::max<int64_t>(0, snapshot.released_at_us - snapshot.frozen_at_us) / 1000;
     try {
-        const auto description = task.debugString();
         if (forced) {
             RTP_LLM_LOG_WARNING("FrozenTask recovery forced release after timeout frozen_duration_ms=%lld %s",
-                                static_cast<long long>(duration_ms), description.c_str());
+                                static_cast<long long>(duration_ms), task.debugString().c_str());
         } else {
-            RTP_LLM_LOG_INFO("FrozenTask recovery released frozen_duration_ms=%lld %s",
-                             static_cast<long long>(duration_ms), description.c_str());
+            RTP_LLM_LOG_DEBUG("FrozenTask recovery released frozen_duration_ms=%lld %s",
+                              static_cast<long long>(duration_ms), task.debugString().c_str());
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FrozenTask release logging failed: forced=%d frozen_duration_ms=%lld error=%s\n",

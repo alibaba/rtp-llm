@@ -289,7 +289,7 @@ private:
             const char* state_name = state == State::BUFFER_SAFE ? "BUFFER_SAFE" :
                                      state == State::RUNNING ? "RUNNING" :
                                      state == State::REJECTED ? "REJECTED" : "UNKNOWN";
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=registry_%s trace=%s registry=%s state=%s result=%s",
+            RTP_LLM_LOG_DEBUG("transfer_lifecycle event=registry_%s trace=%s registry=%s state=%s result=%s",
                               event, trace_id.c_str(), epoch_.c_str(), state_name, result);
         } catch (...) {
             // In particular, logging must not interrupt the safety callback.
@@ -298,7 +298,7 @@ private:
 
     void logQuery(const std::string& trace_id, State state) const noexcept {
         try {
-            if (!Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_INFO)) {
+            if (!Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
                 return;
             }
             const auto previous = logged_query_states_.find(trace_id);

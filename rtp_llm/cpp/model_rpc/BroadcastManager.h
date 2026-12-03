@@ -269,7 +269,7 @@ private:
             try {
                 if (rank >= worker_contexts_.size() || !worker_contexts_[rank]
                     || !worker_contexts_[rank]->request.has_mem_request()
-                    || !Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_INFO)) {
+                    || !Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
                     return;
                 }
                 const auto& ctx = worker_contexts_[rank];
@@ -281,7 +281,7 @@ private:
                 // Do not read gRPC-owned status until a successful CQ event.
                 const int grpc_code = cq_received && cq_ok ? static_cast<int>(ctx->status.error_code()) : -1;
                 const auto grpc_message = cq_received && cq_ok ? ctx->status.error_message() : std::string{};
-                RTP_LLM_LOG_INFO("transfer_lifecycle event=%s trace=%llu request=%lld rank=%zu addr=%s "
+                RTP_LLM_LOG_DEBUG("transfer_lifecycle event=%s trace=%llu request=%lld rank=%zu addr=%s "
                                  "mono_us=%lld deadline_wall_us=%lld cq_received=%d cq_ok=%d grpc_code=%d "
                                  "grpc_message=\"%s\" dispatch_error=\"%s\"",
                                  event, static_cast<unsigned long long>(request.transfer_trace_id()),

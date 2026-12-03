@@ -1697,7 +1697,7 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request,
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: unsupported request type");
         return false;
     }
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
                       request.mem_request().transfer_trace_id(), request.mem_request().transfer_request_id(),
                       parallelism_config_.tp_rank, request.mem_request().timeout_ms());
     if (!block_tree_cache_) {
@@ -1744,7 +1744,7 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request,
     transfer_task.setWorkflow(request.mem_request().transfer_workflow_id(), request.mem_request().transfer_parent_id());
     const auto status = block_tree_cache_->executeTransfer(std::move(transfer_task));
     BlockTransferRequestConverter::encodeTransferResult(*memory_response, status);
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
                       request.mem_request().transfer_trace_id(), parallelism_config_.tp_rank,
                       static_cast<int64_t>(status.status.code()), status.buffer_safe);
     if (!status.ok()) {

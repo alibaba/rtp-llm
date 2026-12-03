@@ -273,8 +273,10 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
         cpp_logs = self.output / (label + "_cpp")
         cpp_logs.mkdir(parents=True, exist_ok=True)
         config = self.root / (label + "_alog.conf")
+        # Freeze and release records are used as evidence by the smoke checks.
+        log_level = "DEBUG"
         config.write_text(
-            "alog.rootLogger=INFO, engineAppender\n"
+            f"alog.rootLogger={log_level}, engineAppender\n"
             "alog.max_msg_len=2048000\n"
             "alog.appender.engineAppender=FileAppender\n"
             f"alog.appender.engineAppender.fileName={cpp_logs}/engine-%p.log\n"
@@ -291,7 +293,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
                 # Per-process files avoid TP ranks interleaving long freeze
                 # records in their shared stdout stream.
                 "FT_SERVER_TEST": "0",
-                "LOG_LEVEL": "INFO",
+                "LOG_LEVEL": log_level,
                 **self.remote_env,
                 **(
                     {"kmonitorEnableLogFileSink": "true"}
@@ -313,7 +315,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
         )
         response = requests.post(
             f"http://127.0.0.1:{server.port}/set_log_level",
-            json={"log_level": "INFO"},
+            json={"log_level": log_level},
             timeout=10,
         )
         response.raise_for_status()
