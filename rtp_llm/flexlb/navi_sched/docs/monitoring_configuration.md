@@ -51,3 +51,19 @@
 All=None 的可选选择器会被当前数据源移除。图例不得引用此时未返回的 deployment_name/hippo_role；缓存视图将这些维度 groupBy=false，保留具体值筛选，选择多个 Deployment 时聚合到所选 App/Host。App 使用仅缓存查询必要的固定 wildcard 分组 anchor，后续具体 App 约束仍必须保留并实测单选、多选及不存在的 App，防止 anchor 覆盖选择。不要把所有页面恢复一套固定 filters。
 
 `repair_cache_query_grouping` 可对既有面板执行这一范围明确的修复，不改变量、容器或其他业务面板，不添加尚未验证的新指标。变更后逐项检查所有非固定 groupBy 维度都有真实图例字段、无占位符/同名曲线，并回读实际生效 query。发布使用当前 version 和所有 targets 的 hash 双重检查，防止覆盖并发修改。v140 的实际 filters 变更已证明只看生成器源码不能证明线上配置仍相同；此处不推断是谁或哪个进程发布。
+
+## 公共可选选择器分组修复
+
+公共工具为 `scripts/monitoring_dashboard.py`，不依赖 cache 或其他应用；`--input saved-dashboard.json --output candidate.json` 只生成候选，不发布。它只处理图例已经引用、groupBy=true 且自定义 All=None 会删除原筛选的维度：插入必要的 `wildcard(*)` 分组 anchor，原具体选择器保持在后方。不要替换原选择器，也不要给图例未引用的维度增加分组。
+
+原 Agent/Master 的 Deployment、预测 bucket_id 和 residual_bucket 是需要区分的曲线维度，All 时仍须返回真实标签，不能把不同 bucket 平均成一条曲线。与之不同，实例分位最大值等明确聚合的视图只命名所选 App，不命名已聚合的 Host/Deployment，公共修复不得改变它们。
+
+验证必须按每个代表 metric 实际出现的 Host/Deployment 选择正例，不能拿 Agent 的 Host 去验证 Master 后把空结果视为成功。对 bucket/residual 验证 All 下独立标签及单/多选在同 Host 下的原始数值子集一致；单选、集合与不存在值都要排除串选。覆盖结构审计中的全部 targets；历史窗口没有指标或仅一个真实 Host/Deployment 时明确记录边界，不冒充两真实实例测试。保留面板原采样、聚合函数、线数上限和图例文本。
+
+### App 的 All 范围与未初始化边界
+
+App 候选源保持 `suggest_tagv(navi_sched.role.alive,hippo_app)(1h-ago)(default)`，包含原调度应用及 cache 客户端/服务端。App 的自定义 All 值使用 null，让 Grafana 原生展开实际 options；All 表示这些 NaviSched 候选，不表示全公司 ASI 应用。索引可包含当前原始查询窗口没有心跳的历史应用，验证应要求真实活跃应用不遗漏、All 展开恰等完整候选，不能强令索引集合等于原始活跃序列集合。
+
+App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步。空 options 原生展开 `()`，查询保留 `^()$` 并返回空；不得因空 options 删除 App 限制、退回全公司扫描。固定缓存 App 分组 anchor 可以保留，但必须以实际单/多选、不存在与空候选证明后续 regexp 约束仍生效。容器 All App/All Host 查询也须实际验证，不得只通过单 App 或有限 Host 推断全选可用。
+
+只读审计脚本在隔离 templateSrv 中按同一查询窗口执行已有 App query，填入正常 options 后再测原生 All；不能硬编码候选应用或更改用户 UI 模型。枚举失败应停止该轮查询，不能使用空值撤销筛选。公共 CLI 同时修复该范围和必要图例分组，Bazel 工具/单测为 `navi_sched_monitoring_dashboard` / `navi_sched_monitoring_dashboard_test`。

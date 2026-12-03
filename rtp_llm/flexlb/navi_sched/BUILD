@@ -1854,3 +1854,18 @@ py_test(
     main = "test/vllm/VLLMLoggingTest.py",
     python_version = "PY3",
 )
+
+py_binary(
+    name = "navi_sched_monitoring_dashboard",
+    srcs = ["scripts/monitoring_dashboard.py"],
+    main = "scripts/monitoring_dashboard.py",
+    python_version = "PY3",
+)
+
+py_test(
+    name = "navi_sched_monitoring_dashboard_test",
+    srcs = ["test/test_monitoring_dashboard.py"],
+    data = ["scripts/monitoring_dashboard.py"],
+    main = "test/test_monitoring_dashboard.py",
+    python_version = "PY3",
+)
