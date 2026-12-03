@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.quant_config import ModelOptFp4Config
 from rtp_llm.model_loader.ffn_weight import MoeConfig
 from rtp_llm.model_loader.tensor_source import TensorSource
@@ -18,8 +19,10 @@ from rtp_llm.models.qwen4_exp.moe_nvfp4 import (
     validate_nvfp4_manifest,
 )
 from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
-from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP
+from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP, Qwen4ExpMTPWeight
+from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
 from rtp_llm.models.qwen4_exp.test.config_fixture import qwen4_config
+from rtp_llm.ops import HWKernelConfig, ParallelismConfig
 from rtp_llm.utils.model_weight import W
 
 
@@ -211,6 +214,9 @@ class Qwen4Nvfp4Test(unittest.TestCase):
         draft_experts = "mtp.layers.0.mlp.experts."
         keys[draft_experts + "gate_up_proj"] = "draft.safetensors"
         keys[draft_experts + "down_proj"] = "draft.safetensors"
+        anchor = "layers.0.attn_hyper_connection.hc_norm.weight"
+        keys["model.language_model." + anchor] = "target.safetensors"
+        keys["mtp." + anchor] = "draft.safetensors"
         keys[
             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
         ] = "ple.safetensors"
@@ -232,6 +238,28 @@ class Qwen4Nvfp4Test(unittest.TestCase):
             self.assertIsNone(draft.quant_config)
             self.assertFalse(draft.quant_algo.isQuant())
             self.assertEqual(draft.dense_weight_dtype, "bf16")
+            for cls, config, stacked in (
+                (Qwen4ExpWeight, target, False),
+                (Qwen4ExpMTPWeight, draft, True),
+            ):
+                weight = cls(
+                    model_config=config,
+                    parallelism_config=ParallelismConfig(),
+                    hw_kernel_config=HWKernelConfig(),
+                    kv_cache_config=KVCacheConfig(),
+                )
+                weight._process_meta({}, keys)
+                for expert_weight in weight._create_moe_expert_weights(
+                    MoeConfig(expert_num=12)
+                ):
+                    self.assertEqual(expert_weight.stacked_ckpt_keys, stacked)
+                    if not stacked:
+                        packed = Qwen4Nvfp4MoeWeight(expert_weight, target.quant_config)
+                        for component in packed.sub_weights.values():
+                            for descriptor in component.weights:
+                                self.assertIn(
+                                    component._ckpt_name(descriptor, 0, 0), keys
+                                )
             draft.quantization = '{"method":"modelopt_fp4","bits":4,"group_size":16}'
             with self.assertRaisesRegex(ValueError, "empty draft quantization"):
                 Qwen4ExpMTP._post_build_model_config(draft)
