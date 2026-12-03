@@ -10,7 +10,9 @@ namespace {
 // Do not install EXPECT_FATAL_FAILURE's assertion interceptor in the exec child:
 // it would hide the very assertion that the helper must propagate to the parent.
 bool inDeathTestChild() {
-    return !::testing::GTEST_FLAG(internal_run_death_test).empty();
+    using namespace ::testing;
+    using namespace ::testing::internal;
+    return !GTEST_FLAG(internal_run_death_test).empty();
 }
 void nonfatalProbe() {
     withDecodePublicationStartup([] { EXPECT_TRUE(false) << "startup-nonfatal-probe"; });
