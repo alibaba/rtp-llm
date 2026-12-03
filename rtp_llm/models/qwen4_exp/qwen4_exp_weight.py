@@ -308,8 +308,10 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
                 f"Qwen4ExpWeight: cannot determine prefix, no non-mtp key ending "
                 f"with {_PREFIX_ANCHOR!r} in {len(weight_keys)} ckpt keys"
             )
-        if self._contains(weight_keys, "layers.0.mlp.experts.gate_up_proj"):
-            self._has_stacked_ckpt = True
+        # A split NVFP4 target can share a checkpoint with a stacked BF16 MTP.
+        self._has_stacked_ckpt = (
+            self.prefix + "layers.0.mlp.experts.gate_up_proj" in weight_keys
+        )
 
     def _create_ffn_weight(self):
         weights = super()._create_ffn_weight()
