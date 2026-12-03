@@ -73,7 +73,7 @@ The 2026-12-04 isolated verification used base `a72c82bd`, heartbeat patch
 `4f111db6`, KMonitor patch `3580e29a`, and a separately recorded 29-file baseline
 overlay. The repaired unstripped core SHA is `1125fe744d4ad4d8ad3bdacc97d61e8a4868c4f267d17cb718f556a03700bb71`
 (BuildID `e427c803687f7266ea4082bf202e132747fcd40d`). Real 1,500-session waves
-closed in 6.53 and 10.13 seconds within the fixed 30-second bound, returning
+closed in 6.53 and 10.12 seconds within the fixed 30-second bound, returning
 socket FDs from 1,504 to the warm baseline 4, with no TCP_CLOSE FDs. A new client
 read all 1,500 previously written 4 KiB payloads with matching hashes while the
 same StoreR stayed running. One eventpoll/eventfd pair beyond the single-stream

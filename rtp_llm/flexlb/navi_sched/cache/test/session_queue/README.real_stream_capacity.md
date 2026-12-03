@@ -62,4 +62,3 @@ all socket FD types, TCP states and TCP tables must return to that warm baseline
 The second wave reads the first wave's committed data from the same StoreR and
 must not grow total FD or non-socket FD counts. Total FD, thread and RSS retention
 is reported separately; it is not hidden by the socket cleanup assertion.
-
