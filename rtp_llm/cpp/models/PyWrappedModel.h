@@ -92,6 +92,9 @@ public:
     GptModelOutputs       forward(const GptModelInputs& inputs) override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
     void                  releaseBuffers() override;
+    bool                  hasHeldEagerAttn() const override {
+        return has_held_eager_attn_;
+    }
     py::object&           getPyModel() {
         return py_model_;
     }
@@ -191,6 +194,7 @@ private:
     py::object                 py_model_;
     py::object                 py_forward_method_;
     py::object                 held_attn_pyobj_;
+    bool                       has_held_eager_attn_{false};
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};

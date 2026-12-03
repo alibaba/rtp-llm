@@ -5509,4 +5509,79 @@ TEST_F(MtpCacheSnapshotCapacityTest, FullAndReplayGroupsNeedNoProposalReserve) {
     EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
 }
 
+TEST_F(MtpExecutorTest, testDrainDecodeFollowerEventSynchronizesAndResetsEvent) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 1;
+    auto components               = createMtpExecutorComponents(test_config);
+    ASSERT_FALSE(components.executor->decode_follower_forward_done_.has_value());
+
+    // Draining / finishing with no pending follower event is an idempotent no-op.
+    components.executor->drainDecodeFollowerEvent();
+    EXPECT_TRUE(components.executor->finish().ok());
+    EXPECT_FALSE(components.executor->decode_follower_forward_done_.has_value());
+
+    auto stream = cuda_graph::graphGetStreamFromPool(/*is_high_priority=*/true);
+    {
+        cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(stream));
+        auto gpu  = torch::full({64}, 42, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        auto host = torch::zeros({64}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        host.copy_(gpu, /*non_blocking=*/true);
+        components.executor->decode_follower_forward_done_.emplace(cuda_graph::makeGraphEvent());
+        components.executor->decode_follower_forward_done_->record(stream);
+
+        EXPECT_TRUE(components.executor->finish().ok());
+        EXPECT_FALSE(components.executor->decode_follower_forward_done_.has_value());
+        EXPECT_EQ(host[0].item<int32_t>(), 42);
+        EXPECT_EQ(host[63].item<int32_t>(), 42);
+    }
+
+    // Destructor must also drain any pending follower event cleanly.
+    auto gpu2  = torch::full({16}, 77, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    auto host2 = torch::zeros({16}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    {
+        cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(stream));
+        host2.copy_(gpu2, /*non_blocking=*/true);
+        components.executor->decode_follower_forward_done_.emplace(cuda_graph::makeGraphEvent());
+        components.executor->decode_follower_forward_done_->record(stream);
+    }
+    components.executor.reset();
+    EXPECT_EQ(host2[0].item<int32_t>(), 77);
+    EXPECT_EQ(host2[15].item<int32_t>(), 77);
+}
+
+TEST_F(MtpExecutorTest, testHasAnyHeldEagerAttnDetectsAnyOwnedModel) {
+    struct EagerAttnMockModel: public FakeModel {
+        bool held = false;
+
+        bool hasHeldEagerAttn() const override {
+            return held;
+        }
+        void releaseBuffers() override {
+            held = false;
+        }
+    };
+
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 1;
+    auto components               = createMtpExecutorComponents(test_config);
+    EXPECT_FALSE(components.executor->hasAnyHeldEagerAttn());
+
+    auto  target_model = std::make_unique<EagerAttnMockModel>();
+    auto* target_ptr   = target_model.get();
+    components.executor->setTargetModel(std::move(target_model));
+    EXPECT_FALSE(components.executor->hasAnyHeldEagerAttn());
+
+    target_ptr->held = true;
+    EXPECT_TRUE(components.executor->hasAnyHeldEagerAttn());
+    components.executor->releaseAllModelBuffers();
+    EXPECT_FALSE(components.executor->hasAnyHeldEagerAttn());
+
+    auto draft_model  = std::make_shared<EagerAttnMockModel>();
+    draft_model->held = true;
+    components.executor->draft_model_ = draft_model;
+    EXPECT_TRUE(components.executor->hasAnyHeldEagerAttn());
+    components.executor->releaseAllModelBuffers();
+    EXPECT_FALSE(components.executor->hasAnyHeldEagerAttn());
+}
+
 }  // namespace rtp_llm

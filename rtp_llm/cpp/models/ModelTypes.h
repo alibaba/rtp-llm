@@ -266,6 +266,9 @@ public:
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
+    virtual bool                       hasHeldEagerAttn() const {
+        return false;
+    }
     virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
     virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
                                                                            int64_t /*valid_tokens*/) {

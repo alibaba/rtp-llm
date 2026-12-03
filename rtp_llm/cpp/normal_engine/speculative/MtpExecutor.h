@@ -3,6 +3,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -46,8 +47,10 @@ public:
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
                          int32_t                                        kv_cache_group_num = 1,
                          bool                                           warm_up            = false);
+    ~MtpExecutor() override;
 
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
+    absl::Status finish() override;
     bool         updateEplbConfig(const EPLBConfig& config) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
@@ -302,6 +305,8 @@ private:
                                int64_t              model_forward_us);
 
     GptModelOutputs forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role);
+    bool            hasAnyHeldEagerAttn() const;
+    void            drainDecodeFollowerEvent();
 
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
@@ -386,6 +391,10 @@ private:
 
     // Test seam for the host transaction control transport.
     std::function<bool(bool)> speculative_target_status_reducer_for_test_;
+    // Tracks the previous pipelined TP-follower decode round so the follower
+    // can stay one round ahead of GPU completion while retiring buffers safely.
+    std::optional<torch::Event> decode_follower_forward_done_;
+
     std::function<void()>     before_model_forward_;
     std::function<void()>     after_model_forward_;
     bool                      profile_work_started_ = false;

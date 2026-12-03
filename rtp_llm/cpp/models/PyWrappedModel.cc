@@ -163,8 +163,9 @@ CudaGraphState& PyWrappedModel::selectGraphState(const torch_ext::PyAttentionInp
 void PyWrappedModel::cleanupAfterConstructionFailure() noexcept {
     try {
         py::gil_scoped_acquire gil;
-        held_attn_pyobj_   = py::object();
-        py_forward_method_ = py::object();
+        held_attn_pyobj_     = py::object();
+        has_held_eager_attn_ = false;
+        py_forward_method_   = py::object();
         generation_prefill_graph_runner_.reset();
         graph_runner_.reset();
         if (py_model_ && py::hasattr(py_model_, "close")) {
@@ -191,6 +192,7 @@ void PyWrappedModel::releaseBuffers() {
         py::gil_scoped_acquire gil;
         held_attn_pyobj_ = py::object();
     }
+    has_held_eager_attn_ = false;
     // TensorHolder release point (PyWrappedModel): advances model-internal
     // host staging buffers from tensorHoldHostAndToCuda()/holdInputsHostBuffers().
     buffer_holder_.release();
@@ -310,8 +312,9 @@ torch::Tensor PyWrappedModel::snapshotMtpIndexerTopk(int64_t batch_size) {
 PyWrappedModel::~PyWrappedModel() {
     try {
         py::gil_scoped_acquire gil;
-        held_attn_pyobj_   = py::object();
-        py_forward_method_ = py::object();
+        held_attn_pyobj_     = py::object();
+        has_held_eager_attn_ = false;
+        py_forward_method_   = py::object();
         if (hidden_state_capture_publisher_) {
             hidden_state_capture_publisher_->flushAndClose();
             hidden_state_capture_publisher_.reset();
@@ -1370,8 +1373,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
                               py_model_inputs.attention_inputs.is_target_verify,
                               py_model_inputs.attention_inputs.is_prefill);
-            held_attn_pyobj_ = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
-            auto outputs     = py_forward_method_(py_model_inputs, held_attn_pyobj_);
+            held_attn_pyobj_     = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+            has_held_eager_attn_ = held_attn_pyobj_.ptr() != nullptr && !held_attn_pyobj_.is_none();
+            auto outputs         = py_forward_method_(py_model_inputs, held_attn_pyobj_);
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 
