@@ -24,6 +24,17 @@ class Glm54PdvProfileTest(unittest.TestCase):
         self.configs = role_configs("/checkpoint with spaces", frontend_concurrency=1)
         self.ports = dict(zip(ROLES, (19080, 19480, 19680, 21280)))
 
+    def test_vit_transport_is_explicit_and_shared_across_roles(self):
+        for mode in ("grpc", "rdma"):
+            configs = role_configs("/model", mm_transport_mode=mode)
+            for role in ROLES:
+                self.assertEqual(flags(configs[role])["--mm_transport_mode"], mode)
+            # ViT transport must not silently alter the independent KV link.
+            for role in ("prefill", "decode"):
+                self.assertEqual(flags(configs[role])["--cache_store_rdma_mode"], "0")
+        with self.assertRaises(ValueError):
+            role_configs("/model", mm_transport_mode="auto")
+
     def test_formal_p_d_and_graph_args(self):
         p = flags(self.configs["prefill"])
         d = flags(self.configs["decode"])
@@ -94,10 +105,14 @@ class Glm54PdvProfileTest(unittest.TestCase):
             self.configs, devices, self.ports, "/some/python", "127.0.0.1"
         )
         group = deployment["route"]["role_endpoints"][0]
-        for role in ("prefill", "decode", "vit"):
+        for role in ("prefill", "vit"):
             self.assertEqual(
                 group[role + "_endpoint"]["address"], f"127.0.0.1:{self.ports[role]}"
             )
+        self.assertEqual(
+            group["decode_endpoint"]["address"],
+            "127.0.0.1:19480,127.0.0.1:19489,127.0.0.1:19498,127.0.0.1:19507",
+        )
         self.assertIn(
             "/checkpoint with spaces", deployment["roles"]["decode"]["command"]
         )

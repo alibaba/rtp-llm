@@ -52,14 +52,16 @@ def smoke_task(path):
     return TaskInfo(**payload, taskinfo_rel_path=str(path))
 
 
-def runtime_proof(output_dir, responses):
+def runtime_proof(output_dir, responses, mm_transport_mode="grpc"):
+    rdma_reads = 0
     capture_counts = Counter()
     cp_ranks = set()
     for role_log in ROLE_LOGS:
-        for path in (output_dir / role_log).rglob("engine.log*"):
+        for path in (output_dir / role_log).rglob("*.log*"):
             with path.open(errors="replace") as log:
                 for line in log:
                     if role_log == "prefill_logs":
+                        rdma_reads += int("[MM-RDMA-HIT]" in line)
                         if (
                             "GLM5.4 CP prefix reuse: supported=1" in line
                             and "checkpoint_pages=2" in line
@@ -92,11 +94,15 @@ def runtime_proof(output_dir, responses):
         "speculative_responses": speculative,
         "max_verify_rows": max(DECODE_BUCKETS) * (MTP_STEPS + 1),
         "vit_shared_gpu": "last Decode rank",
+        "mm_transport_mode": mm_transport_mode,
+        "prefill_rdma_reads": rdma_reads,
         "checkpoint": "native BF16-on-load mock",
     }
     (output_dir / "glm54_optimized_runtime_proof.json").write_text(
         json.dumps(evidence, indent=2) + "\n"
     )
+    if mm_transport_mode == "rdma" and rdma_reads == 0:
+        raise AssertionError("No actual ViT RDMA read observed in Prefill logs")
     if not expected.issubset(capture_counts):
         raise AssertionError(
             f"Missing Decode CUDA Graph buckets: {sorted(expected - capture_counts.keys())}"
@@ -116,6 +122,7 @@ def runtime_proof(output_dir, responses):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-info", required=True)
+    parser.add_argument("--mm-transport-mode", choices=("grpc", "rdma"), default="grpc")
     args = parser.parse_args()
     if torch.version.cuda is None or not torch.version.cuda.startswith("13."):
         raise RuntimeError("GLM5.4 optimized smoke requires CUDA 13")
@@ -132,6 +139,7 @@ def main():
         prefill_chunk_size=CHUNK_SIZE,
         gpu_kv_mb=4096,
         source_fp32_linear=False,
+        mm_transport_mode=args.mm_transport_mode,
     )
     envs = {
         role: [f"{key}={value}" for key, value in cfg.env.items()]
@@ -159,7 +167,7 @@ def main():
     verify_prefill_chunks(
         output_dir, task.query_result, responses, CHUNK_SIZE, mtp=True
     )
-    runtime_proof(output_dir, responses)
+    runtime_proof(output_dir, responses, args.mm_transport_mode)
 
 
 if __name__ == "__main__":

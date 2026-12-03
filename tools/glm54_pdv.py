@@ -60,8 +60,11 @@ def role_configs(
     prefill_l2_mb=8192,
     frontend_concurrency=DECODE_BATCH,
     source_fp32_linear=True,
+    mm_transport_mode="grpc",
 ):
     """Build the serving policy. The BF16-on-load smoke changes weight mode."""
+    if mm_transport_mode not in ("grpc", "rdma"):
+        raise ValueError("mm_transport_mode must be grpc or rdma")
     if not 1 <= frontend_concurrency <= DECODE_BATCH:
         raise ValueError(
             "frontend concurrency must be between 1 and the Decode capacity"
@@ -78,6 +81,7 @@ def role_configs(
     checkpoint = os.fspath(checkpoint)
     common = {
         "model_type": "glm_5",
+        "mm_transport_mode": mm_transport_mode,
         "checkpoint_path": checkpoint,
         "tokenizer_path": os.fspath(tokenizer) if tokenizer is not None else checkpoint,
         "act_type": "BF16",
@@ -250,7 +254,7 @@ def reserved_ports(configs, ports):
     return used
 
 
-def service_route(host, ports):
+def service_route(host, ports, decode_dp=DECODE_DP):
     address = ipaddress.IPv4Address(host)
     if address.is_unspecified:
         raise ValueError("advertise a reachable IPv4 address instead of 0.0.0.0")
@@ -258,7 +262,10 @@ def service_route(host, ports):
     for role in ("prefill", "decode", "vit"):
         group[role + "_endpoint"] = {
             "type": "IP_PORT_LIST",
-            "address": f"{address}:{ports[role]}",
+            "address": ",".join(
+                f"{address}:{ports[role] + rank * PORTS_PER_RANK}"
+                for rank in range(decode_dp if role == "decode" else 1)
+            ),
             "protocol": "http",
             "path": "/",
         }
@@ -271,7 +278,7 @@ def service_route(host, ports):
 
 def plan(configs, devices, ports, python, host):
     reserved_ports(configs, ports)
-    route = service_route(host, ports)
+    route = service_route(host, ports, configs["decode"].processes)
     return {
         "route": route,
         "roles": {
@@ -452,6 +459,12 @@ def main():
         action="store_true",
         help="print the effective plan without starting processes",
     )
+    parser.add_argument(
+        "--mm-transport-mode",
+        choices=("grpc", "rdma"),
+        default="grpc",
+        help="ViT embedding transport for all roles; independent of P/D KV transfer",
+    )
     args = parser.parse_args()
     try:
         configs = role_configs(
@@ -464,6 +477,7 @@ def main():
             prefill_l2_mb=args.prefill_l2_mb,
             frontend_concurrency=args.frontend_concurrency,
             source_fp32_linear=not args.bf16_onload,
+            mm_transport_mode=args.mm_transport_mode,
         )
         devices = devices_for_roles(
             args.prefill_devices.split(","),
