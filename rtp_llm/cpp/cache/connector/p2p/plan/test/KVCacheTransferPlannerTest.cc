@@ -339,6 +339,70 @@ TEST(PlannerPipeline, RejectsMissingDecodeDraftLayers) {
     }
 }
 
+TEST(PlannerPipeline, WireHandoffRequiresMainAndIndexPoolsWithDecodeLocalDraftWindow) {
+    const std::string main_tag   = "m3pro_kv";
+    const std::string index_tag  = "m3pro_index_k";
+    const std::string window_tag = "m3pro_dspark_window";
+    const auto        group      = makeMlaFullGroup();
+    auto make_payload = [&](const std::vector<int>&         cuts,
+                            int                             tp_size,
+                            bool                            prefill,
+                            const std::vector<std::string>& main_tags,
+                            const std::string&              draft_tag) {
+        const auto method = prefill ? CPRotateMethod::ALL_GATHER : CPRotateMethod::DISABLED;
+        auto       layout = pipeline(cuts, makeLayout(tp_size, method, prefill, {{draft_tag, group}}));
+        P2PPipelineLayoutPB payload;
+        payload.set_worker_count(layout.worker_count);
+        for (auto& stage : layout.stages) {
+            auto* metadata = payload.add_stages();
+            metadata->set_main_layer_begin(stage.main_layer_begin);
+            metadata->set_main_layer_count(stage.main_layer_count);
+            for (const auto worker : stage.worker_indices) {
+                metadata->add_worker_indices(worker);
+            }
+            for (const auto& tag : main_tags) {
+                stage.main_shards.groups.emplace(tag, stage.main_shards.groups.at(draft_tag));
+            }
+            encodeP2PShardLayout(stage.main_shards, metadata->mutable_main_shards());
+            for (int layer = 0; layer < stage.main_layer_count; ++layer) {
+                auto* layer_metadata = metadata->add_layers();
+                for (const auto& tag : main_tags) {
+                    layer_metadata->add_tags(tag);
+                }
+            }
+            if (&stage == &layout.stages.back()) {
+                auto draft = makeLayout(tp_size, method, prefill, {{draft_tag, group}});
+                encodeP2PShardLayout(draft, metadata->mutable_draft_shards());
+                metadata->add_layers()->add_tags(draft_tag);
+            }
+        }
+        return payload.SerializeAsString();
+    };
+
+    const auto prefill = make_payload({1, 1}, 4, true, {main_tag, index_tag}, main_tag);
+    const auto decode  = make_payload({2}, 1, false, {main_tag, index_tag}, window_tag);
+    const auto plan    = planP2PPipelineTransfer(prefill, decode, "request");
+    ASSERT_TRUE(plan.ok()) << plan.error.ToString();
+    EXPECT_EQ(plan.plan.forTag(main_tag).size(), 8u);
+    EXPECT_EQ(plan.plan.forTag(index_tag).size(), 8u);
+    EXPECT_TRUE(plan.plan.forTag(window_tag).empty());
+
+    for (const auto& [published_tag, missing_tag] : {std::pair{index_tag, main_tag}, std::pair{main_tag, index_tag}}) {
+        const auto incomplete = make_payload({1, 1}, 4, true, {published_tag}, published_tag);
+        const auto result     = planP2PPipelineTransfer(incomplete, decode, "request");
+        EXPECT_FALSE(result.ok());
+        EXPECT_TRUE(result.plan.routes.empty());
+        EXPECT_NE(result.error.ToString().find("PP source is missing global layer 0 tag=" + missing_tag),
+                  std::string::npos);
+    }
+
+    const auto wrong_layer = make_payload({2}, 1, false, {main_tag, index_tag, window_tag}, window_tag);
+    const auto result      = planP2PPipelineTransfer(prefill, wrong_layer, "request");
+    EXPECT_FALSE(result.ok());
+    EXPECT_TRUE(result.plan.routes.empty());
+    EXPECT_NE(result.error.ToString().find("PP source is missing global layer 0 tag=" + window_tag), std::string::npos);
+}
+
 TEST(PlannerPipeline, UsesExplicitWorkerIndicesInRoutesAndDigest) {
     const auto src = pipeline({8}, mlaLayout(1));
     auto       dst = pipeline({3, 5}, mlaLayout(2));

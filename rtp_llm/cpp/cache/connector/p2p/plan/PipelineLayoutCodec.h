@@ -141,32 +141,26 @@ inline PlanResult planP2PPipelineTransfer(const std::string& prefill_payload,
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                           "missing or invalid P2P PP peer layout")};
     }
-    // Coordinator-only pools (e.g. the DSpARK draft window) exist on the
-    // decode side alone and never receive prefill KV. Feeding them to the
-    // stage planner would demand a source layer that the prefill layout
-    // cannot have, so exclude any decode tag the prefill never announces.
-    std::vector<std::string> prefill_tags;
+    // The DSpARK window can be a Decode-local draft pool. All other tags must
+    // match a Prefill producer on each transferred layer.
+    const std::string draft_window_tag = "m3pro_dspark_window";
     for (const auto& stage : prefill->stages) {
         for (const auto& tags : stage.layer_tags) {
-            for (const auto& tag : tags) {
-                if (std::find(prefill_tags.begin(), prefill_tags.end(), tag) == prefill_tags.end()) {
-                    prefill_tags.push_back(tag);
-                }
+            if (std::find(tags.begin(), tags.end(), draft_window_tag) != tags.end()) {
+                return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
             }
         }
     }
-    std::vector<std::string> excluded_tags;
     for (const auto& stage : decode->stages) {
-        for (const auto& tags : stage.layer_tags) {
-            for (const auto& tag : tags) {
-                if (std::find(prefill_tags.begin(), prefill_tags.end(), tag) == prefill_tags.end()
-                    && std::find(excluded_tags.begin(), excluded_tags.end(), tag) == excluded_tags.end()) {
-                    excluded_tags.push_back(tag);
-                }
+        const auto main_layer_count = static_cast<size_t>(stage.main_layer_count);
+        for (size_t layer = 0; layer < std::min(main_layer_count, stage.layer_tags.size()); ++layer) {
+            const auto& tags = stage.layer_tags[layer];
+            if (std::find(tags.begin(), tags.end(), draft_window_tag) != tags.end()) {
+                return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
             }
         }
     }
-    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key, excluded_tags);
+    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key, {draft_window_tag});
 }
 
 }  // namespace rtp_llm
