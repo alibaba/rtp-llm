@@ -127,7 +127,7 @@ get 返回最长已验证的 bytes 前缀；miss 返回 None。单实例支持�
 
 服务端逐项配置服务域、监听端口、执行预留和 TTL。客户端通过 VIPServer 域和 jmenv 配置 GIG 订阅。客户端配置含副本数、块大小、超时和批次上限。缺少生产发现配置时明确失败，不自动切换固定 IP。
 
-packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖生成平台 wheel；不在用户安装时重新编译整套 Navi。运行依赖与 ABI/平台须由安装产物测试验证。
+packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖生成平台 wheel；不在用户安装时重新编译整套 Navi。原生构建使用 packaging/build_native.py，自动校验和应用通用 KMonitor 退出补丁，并生成相邻的 _native_build.json。wheel 打包强制核对二进制、生产原生源码和 SDK 补丁指纹，缺失或不一致时拒绝打包；strip 后的二进制指纹也随 wheel 保存。运行依赖与 ABI/平台须由安装产物测试验证。
 
 ## 视频生成的 value 和后续 SGLang 适配
 
@@ -226,7 +226,7 @@ test/test_pressure.py 额外覆盖真实服务进程中的容量淘汰、TTL 过
 
 在框架源码映射下构建 //aios/navi_sched/cache:python/navi_sched/cache/_navi_sched_cache_core.so；C++ 测试为 cache_protocol_test、cache_storage_test、cache_operation_test，所有 Bazel 命令按仓库规范指定 ABI。开发容器验证使用既有受控 GCC/release/new_abi/py312 配置及共享构建锁，没有发布现有集群。
 
-packaging/build_wheel.py 接收 --native、可重复的 --runtime-lib 和 --output，生成 Linux CPython 3.12 平台 wheel。Python 专项入口为 test/test_python.py、test/test_vip.py、test/test_cli.py；后者从实际安装产物执行命令行和模块入口。
+packaging/build_wheel.py 接收 --native、可重复的 --runtime-lib 和 --output，生成 Linux CPython 3.12 平台 wheel；默认读取原生文件旁的 _native_build.json，也可用 --native-build-info 指定。Python 专项入口为 test/test_python.py、test/test_vip.py、test/test_cli.py；后者从实际安装产物执行命令行和模块入口。test/test_native_provenance.py 覆盖错用旧二进制、遗漏 SDK 补丁和源码变更后复用旧构建的拒绝路径。
 
 安装后设置上述逐项环境变量，用 navi-sched-cache-server 独立运行。客户端可直接 NaviSchedCacheClient() 从环境初始化；程序化配置对象保留给 cache 自己的嵌入与测试。H3 只使用其 SPI、后端名称和命名空间 URI。
 

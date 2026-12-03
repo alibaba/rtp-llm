@@ -20,4 +20,4 @@ include = ["navi_sched.cache*"]
 namespaces = true
 
 [tool.setuptools.package-data]
-"navi_sched.cache" = ["*.so", "*.so.*"]
+"navi_sched.cache" = ["*.so", "*.so.*", "_native_build.json"]
