@@ -170,6 +170,14 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
     def _index_watermark(self, name):
         return self._session(name) + "/_navi_index/watermark"
 
+    @staticmethod
+    def _metadata_header(header, value):
+        result = dict(header)
+        if header["content_type"].split(";", 1)[0].strip().lower() == "application/json" and len(value) <= 64 * 1024:
+            result["inline_hex"] = value.hex()
+            result["inline_sha256"] = hashlib.sha256(value).hexdigest()
+        return result
+
     def _publish_metadata(self, name, headers, previous):
         index_key = self._key(name, metadata=True)
         try:
@@ -181,7 +189,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         if old != previous:
             # A legacy writer or index eviction can leave earlier objects unindexed.
             # Rebuild a complete small index before claiming that an absent object is missing.
-            headers = [record for record, _ in self._objects(name).values()] if previous is not None else headers
+            headers = [self._metadata_header(record, value) for record, value in self._objects(name).values()] if previous is not None else headers
             self._client._delete(index_key)
         frames = []
         for header in headers:
@@ -209,7 +217,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             tip, offset = chunk.previous_hash, chunk.offset
         return offset == 0 and tip == core._prefix_root(key.hash(), position["generation"])
 
-    def _metadata_head(self, name):
+    def _metadata_record(self, name):
         index = self._objects(name, metadata=True)
         watermark = index.get(self._index_watermark(name))
         if watermark is None:
@@ -235,7 +243,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                 or header["size"] < 0 or not re.fullmatch(r"[0-9a-f]{32}", header.get("version", ""))
                 or not isinstance(header.get("metadata"), dict)):
             raise CheckpointCorruptError("Invalid object metadata index")
-        return True, None if header["deleted"] else self._meta(name, header)
+        return True, None if header["deleted"] else header
 
     @contextmanager
     def read_snapshot(self):
@@ -332,15 +340,30 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             name = normalize_relative_key(key)
             if write_mode != WriteMode.OVERWRITE:
                 raise CheckpointStorageError("NaviCache does not provide atomic IF_ABSENT", retryable=False)
-            header, frames = self._frames(name, bytes(data), content_type=content_type, metadata=metadata)
+            value = bytes(data)
+            header, frames = self._frames(name, value, content_type=content_type, metadata=metadata)
             previous = self._append(self._key(name), frames)
-            self._publish_metadata(name, [header], previous)
+            self._publish_metadata(name, [self._metadata_header(header, value)], previous)
             return self._meta(name, header)
 
     def get(self, key: str) -> bytes:
         with self._lock, self._errors("get"):
             self._check_open()
             name = normalize_relative_key(key)
+            payload_cached = self._read_snapshot is not None and (self._session(name), False) in self._read_snapshot
+            if not payload_cached:
+                try:
+                    indexed, header = self._metadata_record(name)
+                    if indexed and header is None:
+                        raise CheckpointNotFoundError(name)
+                    if indexed and "inline_hex" in header:
+                        value = bytes.fromhex(header["inline_hex"])
+                        if (len(value) > 64 * 1024 or len(value) != header["size"]
+                                or hashlib.sha256(value).hexdigest() != header.get("inline_sha256")):
+                            raise CheckpointCorruptError("Invalid inline checkpoint control record")
+                        return value
+                except (CheckpointCorruptError, ValueError, TypeError, KeyError):
+                    pass
             value = self._objects(name).get(name)
             if value is None:
                 raise CheckpointNotFoundError(name)
@@ -351,9 +374,9 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
             self._check_open()
             name = normalize_relative_key(key)
             try:
-                indexed, result = self._metadata_head(name)
+                indexed, header = self._metadata_record(name)
                 if indexed:
-                    return result
+                    return self._meta(name, header) if header is not None else None
             except (CheckpointCorruptError, ValueError, TypeError, KeyError):
                 pass
             value = self._objects(name).get(name)

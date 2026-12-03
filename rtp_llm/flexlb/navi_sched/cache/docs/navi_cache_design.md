@@ -347,3 +347,25 @@ head 的元数据不代替 get 的内容校验。get 仍读取 payload 流，并
 同一次仓库 probe 或 load 使用 read_snapshot 复用前缀，作用域退出、异常退出或 backend.close 都释放已缓存的会话数据。独立的下次 probe/load 重新读取，能够观察新的 append。显式创建的跨会话作用域会暂存所访问的会话，调用方应按单次仓库操作使用该作用域。
 
 133 的三个原生存储进程上，四步合成 checkpoint 的原实现探测与加载共读取 20 次 payload 前缀，实际 payload GET 回复合计 47,055,880 字节。修复后读取 2 次，共 4,705,588 payload 字节及 20,871 元数据字节，恢复 tensor 和 conditioning 与预期逐字节一致。独立冷 head 只读取 20,871 元数据字节，payload GET 次数为 0。该样本耗时分别为 1,222.43、133.48 和 9.95 毫秒，属于隔离合成状态的单次测量。
+
+## 正常写入与恢复的读取触发点
+
+H3 调用 get/get_json 时指定的是单个对象路径。payload 存储仍是一条会话 append 流，普通大对象 get 会取得并解码该会话的完整正确前缀，再返回指定对象。当前改动尚未实现按大对象所在 chunk 区间选择性下载。
+
+原来的正常 commit_step 在写入 tensor、commit 和 step pointer 后，会 get_json(latest.json) 检查步数单调性。旧 provider 的 get_json 也会下载整个会话前缀。因此即使 GPU 完全没有故障，四步正常生成也会发生四次大前缀回读。
+
+新索引对不超过 64 KiB、content_type 为 application/json 的控制对象保存完整原始字节及 SHA-256，并绑定对象版本和 payload watermark。get/get_json 通过同样的目录水位检查后返回这些字节，验证其长度和摘要。大对象或旧索引没有内联字节时继续使用原有 payload 解析。索引写入不确定、部分写入、旧客户端覆盖和索引淘汰均不能让旧控制对象被当作新版本返回。
+
+三个原生存储进程上的调用栈跟踪覆盖了以下路径。
+
+| 触发路径 | 新实现的非空 payload 前缀读取 | 原因 |
+| --- | --- | --- |
+| 新请求正常 commit_base 和四次 commit_step | 0 | latest 等控制 JSON 从小索引读取 |
+| 请求启动 probe_latest_manifest | 0 | 控制 JSON 与对象 head 使用元数据索引 |
+| worker load_latest_state | 1 | 读取并校验 tensor 所在会话前缀，scope 内复用 |
+| 冷客户端续写已有会话 | 1 | 恢复现有 generation、末块 hash、块数和长度 |
+| 旧客户端混写后的冷续写与完整索引重建 | 2 | 一次获取续写位置，一次解析对象以重建索引 |
+| 正常完成通知成功后再 purge_session | 0 | 两条流已删除，后续只有未命中的目录查询 |
+| 没有成功完成通知的普通 purge_session | 1 | 根据当前对象集合保留未要求删除的对象 |
+
+原控制读取方式的同一组正常四步写入，实测下载 5,887,553 payload 字节；新实现为 0 payload 字节和 375,072 元数据字节。四步恢复的原实现为 20 次完整前缀、47,061,640 payload 字节，新实现为 1 次完整前缀、2,353,082 payload 字节加 67,334 元数据字节。恢复 tensor 的 SHA-256 及 conditioning 字节均相同。以上是隔离合成状态的真实原生传输测量，未声称代表生产模型或 1,500 worker 并发性能。

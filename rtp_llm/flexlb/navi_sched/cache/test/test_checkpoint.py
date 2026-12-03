@@ -281,7 +281,8 @@ class CheckpointTest(unittest.TestCase):
             with backend.read_snapshot():
                 self.assertEqual(b"one", backend.get("one/session/object"))
                 self.assertEqual(b"two", backend.get("two/session/object"))
-                self.assertEqual(2, len(backend._read_snapshot))
+                self.assertIn(("one/session", False), backend._read_snapshot)
+                self.assertIn(("two/session", False), backend._read_snapshot)
                 raise RuntimeError("interrupted")
         self.assertIsNone(backend._read_snapshot)
         with backend.read_snapshot():
@@ -294,7 +295,91 @@ class CheckpointTest(unittest.TestCase):
             with backend.read_snapshot():
                 pass
 
-    def test_probe_and_load_read_one_prefix_each_and_refresh_between_calls(self):
+    def test_normal_base_and_step_commits_do_not_fetch_payload_chunks(self):
+        backend = self.backend()
+        repo = DenoiseCheckpointRepository(backend, _lineage("no-recovery"))
+        payload_hash = backend._key(repo.prefix).hash()
+        original = backend._client._call
+        payload_reads = []
+
+        def observe(nodes, requests, deadline):
+            payload_reads.extend(request for request in requests
+                                 if request.action == core._Action.GET and request.key_hash == payload_hash)
+            return original(nodes, requests, deadline)
+
+        with patch.object(backend._client, "_call", side_effect=observe):
+            _base(repo)
+            for step in range(1, 5):
+                repo.commit_step(step, torch.full((8, 96), float(step)))
+        self.assertEqual([], payload_reads)
+        loaded = repo.load_latest_state()
+        self.assertTrue(torch.equal(torch.full((8, 96), 4.0), loaded.video_target_rows))
+
+    def test_inline_controls_refresh_on_overwrite_and_fall_back_after_legacy_write(self):
+        backend = self.backend()
+        name = "inline-control/session/latest.json"
+        backend.put_json(name, {"step": 1})
+        cold = self.backend()
+        with patch.object(cold._client, "get", side_effect=AssertionError("inline JSON fetched payload")):
+            self.assertEqual({"step": 1}, cold.get_json(name))
+        backend.put_json(name, {"step": 2})
+        with patch.object(cold._client, "get", side_effect=AssertionError("new JSON fetched payload")):
+            self.assertEqual({"step": 2}, cold.get_json(name))
+        _, frames = backend._frames(name, b'{"step":3}', content_type="application/json")
+        backend._append(backend._key(name), frames)
+        self.assertEqual({"step": 3}, cold.get_json(name))
+        backend.put_json(name, {"step": 4})
+        with patch.object(cold._client, "get", side_effect=AssertionError("rebuilt JSON fetched payload")):
+            self.assertEqual({"step": 4}, cold.get_json(name))
+        backend.delete([name])
+        with self.assertRaises(CheckpointNotFoundError):
+            cold.get_json(name)
+
+    def test_inline_control_publication_failure_never_returns_an_old_index_value(self):
+        for phase in ("before_append", "partial_index", "lost_ack"):
+            with self.subTest(phase=phase):
+                backend = self.backend()
+                name = "inline-failure-" + phase + "/session/latest.json"
+                backend.put_json(name, {"step": 1})
+                append = backend._append
+
+                def fail_index(key, frames, *, internal=False):
+                    if not internal:
+                        return append(key, frames)
+                    if phase == "partial_index":
+                        append(key, frames[:1], internal=True)
+                    elif phase == "lost_ack":
+                        append(key, frames, internal=True)
+                    raise ConnectionError("index update uncertain")
+
+                with patch.object(backend, "_append", side_effect=fail_index):
+                    with self.assertRaises(CheckpointStorageError):
+                        backend.put_json(name, {"step": 2})
+                cold = self.backend()
+                self.assertEqual({"step": 2}, cold.get_json(name))
+                backend.put_json(name, {"step": 2})
+                with patch.object(cold._client, "get", side_effect=AssertionError("inline retry fetched payload")):
+                    self.assertEqual({"step": 2}, cold.get_json(name))
+                backend.on_session_complete(backend._session(name))
+
+    def test_inline_hash_and_size_limit_preserve_payload_validation(self):
+        backend = self.backend()
+        name = "inline-integrity/session/control.json"
+        backend.put_json(name, {"correct": True})
+        index = backend._objects(name, metadata=True)
+        header = json.loads(index[backend._index_slot(name)][1])
+        header["inline_hex"] = b'{"wrong":true}'.hex()
+        _, frames = backend._frames(backend._index_slot(name), backend._encode_header(header))
+        backend._append(backend._key(name, metadata=True), frames, internal=True)
+        self.assertEqual({"correct": True}, self.backend().get_json(name))
+        large = {"text": "x" * (64 * 1024)}
+        backend.put_json(name, large)
+        cold = self.backend()
+        with patch.object(cold._client, "get", wraps=cold._client.get) as payload_reads:
+            self.assertEqual(large, cold.get_json(name))
+            self.assertEqual(1, payload_reads.call_count)
+
+    def test_probe_uses_inline_controls_and_load_reads_one_fresh_prefix(self):
         backend = self.backend()
         lineage = _lineage("read-snapshot")
         repo = DenoiseCheckpointRepository(backend, lineage)
@@ -302,10 +387,10 @@ class CheckpointTest(unittest.TestCase):
         repo.commit_step(1, torch.ones((8, 96)))
         with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
             self.assertIsNotNone(repo.probe_latest_manifest())
-            self.assertEqual(1, reads.call_count)
+            self.assertEqual(0, reads.call_count)
             loaded = repo.load_latest_state()
             self.assertTrue(torch.equal(torch.ones((8, 96)), loaded.video_target_rows))
-            self.assertEqual(2, reads.call_count)
+            self.assertEqual(1, reads.call_count)
             self.assertIsNone(backend._read_snapshot)
         repo.commit_step(2, torch.full((8, 96), 2.0))
         with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
