@@ -46,7 +46,8 @@ def is_supported(
         batch > 0
         and raw_keys.shape[1] == 128
         and raw_keys.dtype == torch.bfloat16
-        and raw_keys.is_contiguous()
+        and raw_keys.stride(1) == 1
+        and raw_keys.stride(0) >= 128
         and all(t.device == device and t.is_contiguous() for t in tensors)
         and positions.shape == (batch,)
         and positions.dtype == torch.int32
@@ -127,6 +128,7 @@ def write_decode_key_(
         ROTARY=64,
         EPS=norm_eps,
         HAS_VALID=valid is not None,
+        RAW_STRIDE=raw_keys.stride(0),
         num_warps=4,
     )
 
@@ -276,7 +278,7 @@ def write_target_window_with_undo_(
     if rope_cos.shape != (batch * query_len, 64) or rope_sin.shape != rope_cos.shape:
         raise ValueError("QSA target writer requires one RoPE row per packed token")
     if not is_supported(
-        raw_keys[:batch].contiguous(),
+        raw_keys[:batch],
         prefixes,
         rope_cos[:batch].contiguous(),
         rope_sin[:batch].contiguous(),
@@ -413,7 +415,7 @@ def write_draft_window_with_undo_(
     ):
         raise ValueError("QSA draft writer requires packed one-to-four-row geometry")
     if not is_supported(
-        raw_keys[:batch].contiguous(),
+        raw_keys[:batch],
         prefixes,
         rope_cos[:batch].contiguous(),
         rope_sin[:batch].contiguous(),

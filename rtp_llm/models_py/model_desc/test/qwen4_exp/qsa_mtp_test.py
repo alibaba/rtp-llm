@@ -1,4 +1,5 @@
 import math
+import weakref
 from unittest import TestCase, main, skipUnless
 from unittest.mock import patch
 
@@ -12,6 +13,65 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import build_qsa_rope
 
 
 class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for target verification")
+    def test_target_metadata_cache_respects_input_ownership_and_graph_replay(self):
+        self.kv_base = self.kv_base.cuda()
+        self.state_base = self.state_base.cuda()
+        self.indexer.k_norm_gamma = self.indexer.k_norm_gamma.cuda()
+        context = self._target_verify_context()
+        shared = {}
+        object.__setattr__(context, "metadata_cache", shared)
+        indexer = self._decode_indexer()
+
+        def plan():
+            return context._target_verify_geometry(
+                indexer=indexer, token_count=4, device=self.kv_base.device
+            )
+
+        # All sparse layers share this forward's immutable length snapshot.
+        eager = plan()
+        self.assertIs(plan().visible_lengths, eager.visible_lengths)
+        shared.clear()  # A new eager invocation owns a fresh metadata dictionary.
+        self.assertIsNot(plan().visible_lengths, eager.visible_lengths)
+        inputs = context.main_inputs
+        host_prefix = inputs.prefix_lengths.cpu()
+        host_length = inputs.input_lengths.cpu()
+        for group in (inputs, context.indexer_kv_inputs, context.indexer_state_inputs):
+            group.is_cuda_graph = group.is_s_padded = True
+            group.input_lengths = host_length
+            group.prefix_lengths = host_prefix
+        prefix = host_prefix.cuda()
+        inputs.prefix_lengths_device = prefix.view_as(prefix)
+        captured_prefix = weakref.ref(inputs.prefix_lengths_device)
+        first = plan()
+        inputs.prefix_lengths_device = prefix.view_as(prefix)
+        self.assertIs(plan().visible_lengths, first.visible_lengths)
+        del first
+        self.assertIsNotNone(captured_prefix())
+
+        # Equal-valued distinct buffers can vary independently after capture.
+        prefix2 = prefix.clone()
+        shared.clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            inputs.prefix_lengths_device = prefix
+            a = plan().visible_lengths
+            inputs.prefix_lengths_device = prefix2
+            b = plan().visible_lengths
+        table = context.indexer_kv_inputs.kv_cache_kernel_block_id_device
+        state = context.indexer_state_inputs.kv_cache_block_id_device
+        for p, q, active in ((1, 4, True), (5, 2, False), (3, 6, True)):
+            prefix.fill_(p)
+            prefix2.fill_(q)
+            table.fill_(3 if active else 0)
+            state.zero_()
+            graph.replay()
+            offsets = torch.arange(1, 5, dtype=torch.int32, device="cuda")[None, :]
+            for actual, expected in ((a, p), (b, q)):
+                torch.testing.assert_close(
+                    actual, (offsets + expected) * int(active), rtol=0, atol=0
+                )
+
     @skipUnless(torch.cuda.is_available(), "CUDA is required for target verification")
     def test_eager_fake_target_verify_preserves_reserved_pages_and_returns_padding(
         self,

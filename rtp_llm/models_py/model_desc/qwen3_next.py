@@ -61,6 +61,7 @@ from rtp_llm.models_py.triton_kernels.fla.chunk import (
 )
 from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
+    try_fused_recurrent_gdn_verify,
 )
 from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
 from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
@@ -720,6 +721,9 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
 
 
 class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
+    # Set by Qwen4 when it enables the fused target-verify recurrent path.
+    _qwen4_layer_idx: Optional[int] = None
+
     @staticmethod
     def _is_target_verify(
         attn_inputs: PyAttentionInputs, attn_meta: Qwen3NextMetadata
@@ -889,9 +893,26 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 scale=None,
             )
         else:
-            # NVIDIA CUDA and unsupported ROCm inputs retain the original path.
+            layer_idx = self._qwen4_layer_idx
+            fla_block_map = self._get_fla_block_map(attn_inputs)
+            if is_target_verify and layer_idx is not None:
+                fused_out = try_fused_recurrent_gdn_verify(
+                    query,
+                    key,
+                    value,
+                    a,
+                    b,
+                    self.alog,
+                    self.dt_bias,
+                    ssm_states,
+                    fla_block_map,
+                    attn_inputs.sequence_lengths_plus_1_device,
+                    seq_size_per_block,
+                )
+                if fused_out is not None:
+                    return fused_out.flatten(0, 1)
+
             g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
-            # contiguous is applied by fused_recurrent_gated_delta_rule.
             g = g.view(batch, seq, self.local_num_v_heads)
             beta = beta.view(batch, seq, self.local_num_v_heads)
             core_attn_out, _ = fused_recurrent_gated_delta_rule(
@@ -903,7 +924,7 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 scale=None,
                 initial_state=ssm_states,
                 inplace_final_state=True,
-                block_map=self._get_fla_block_map(attn_inputs),
+                block_map=fla_block_map,
                 seq_size_per_block=seq_size_per_block,
                 sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
                 use_qk_l2norm_in_kernel=True,

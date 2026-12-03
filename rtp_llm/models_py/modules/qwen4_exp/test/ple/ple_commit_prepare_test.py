@@ -292,6 +292,53 @@ class PLECommitPrepareTest(unittest.TestCase):
                     )
                     owner.finish_speculative_target_commit(False)
 
+    @unittest.skipUnless(
+        torch.cuda.get_device_capability() == (12, 0), "fused metadata requires SM120"
+    )
+    def test_graph_boundary_slot_matches_reference_across_independent_tables(self):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+            begin_accepted_pair_resolution,
+        )
+
+        owner, stage, accepted, _, _ = self.transaction_fixture(batch=7)
+        transaction = owner.active_transaction
+        transaction.graph_key = 1
+        # Include negative and zero prefixes, exact page alignment, crossings,
+        # different state/context strides, and slots parked on a final page.
+        stage.prefixes.copy_(
+            torch.tensor([-1, 0, 127, 128, 129, 255, 256], device="cuda")
+        )
+        stage.state_pool = stage.state_pool.repeat(3, 1, 1)
+        stage.ctx_pool = stage.ctx_pool.repeat(3, 1)
+        table = torch.arange(1, 22, device="cuda", dtype=torch.int32).reshape(7, 3)
+        stage.state_inputs.kv_cache_block_id_device = table.repeat_interleave(2, dim=1)[
+            :, ::2
+        ]
+        stage.ctx_inputs.kv_cache_block_id_device = table.flip(1).repeat_interleave(
+            3, dim=1
+        )[:, ::3]
+        stage.state_inputs.kv_cache_block_id_device[2, 0] = 0
+        stage.ctx_inputs.kv_cache_block_id_device[5, 1] = 1000
+        for n in (2, 3, 4):
+            accepted.fill_(n)
+            resolution = begin_accepted_pair_resolution(transaction, accepted.int())
+            _, state_rows, ctx_rows = resolution.pending[0]
+            golden = owner._prepare_boundary_slots(
+                stage, resolution.accepted, state_rows, ctx_rows, 4, graph_capture=True
+            )[0]
+            result = owner._prepare_boundary_slots(
+                stage,
+                resolution.accepted,
+                state_rows,
+                ctx_rows,
+                4,
+                graph_capture=True,
+                resolved_slot=resolution.boundary_slot,
+            )[0]
+            resolution.verify()
+            for field, expected in vars(golden).items():
+                self.assertTrue(torch.equal(expected, vars(result)[field]), field)
+
     def test_rollback_retry_refreshes_distinct_boundary_and_final_pages(self):
         owner, stage, _, _, _ = self.transaction_fixture(batch=3)
         stage.state_pool = stage.state_pool.repeat(2, 1, 1)

@@ -26,7 +26,8 @@ class AcceptedPairResolution:
 
     The payload layout is [combined flag, accept-range flag, state verdict
     flags (4), ctx verdict flags (4), state blocks (B), ctx blocks (B),
-    accepted (B)]. Block and accepted values are clamped in the payload so a
+    accepted (B), optionally one boundary slot (count and two block IDs per row)].
+    Block and accepted values are clamped in the payload so a
     speculative gather cannot read out of bounds before the verdict lands.
     """
 
@@ -53,7 +54,14 @@ class AcceptedPairResolution:
 
     @property
     def accepted(self):
-        return self.payload[10 + 2 * self.batch :]
+        return self.payload[10 + 2 * self.batch : 10 + 3 * self.batch]
+
+    @property
+    def boundary_slot(self):
+        start = 10 + 3 * self.batch
+        if self.payload.numel() == start:
+            return None
+        return self.payload[start:].view(3, self.batch).unbind(0)
 
     @property
     def pending(self):
@@ -171,7 +179,13 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     ):
         return None
     batch = accept_len.numel()
-    payload = torch.empty(10 + 3 * batch, device=accept_len.device, dtype=torch.int64)
+    single_boundary = (
+        transaction.graph_key is not None and transaction.query_len <= stage.page_size
+    )
+    fields = 6 if single_boundary else 3
+    payload = torch.empty(
+        10 + fields * batch, device=accept_len.device, dtype=torch.int64
+    )
     _resolve_accepted_pair[(1,)](
         accept_len,
         prefix,
@@ -188,6 +202,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         stage.state_pool.shape[0],
         stage.ctx_pool.shape[0],
         triton.next_power_of_2(batch),
+        BOUNDARY=single_boundary,
         num_warps=4,
     )
     pinned, event = _verdict_channel(accept_len.device)

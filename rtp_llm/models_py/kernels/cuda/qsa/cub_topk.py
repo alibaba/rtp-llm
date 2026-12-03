@@ -141,12 +141,25 @@ def try_cub_draft_qsa_tokens(scores, visible, row_lengths, cu):
 
     Fixed four-lane input rows and packed output rows have a bijection even
     for empty requests. Inactive rows fill the output padding with -1.
+    Supports both 8K (2144 cols) and 16K+ (2145..8192 cols) draft capacities
+    up to Batch 16 (64 fixed lanes).
     """
     if not (
-        is_supported(scores, visible)
-        and scores.shape[1] == 2144
+        scores.is_cuda
+        and torch.version.hip is None
+        and torch.version.git_version == _TORCH_GIT
+        and scores.dtype == torch.float32
+        and scores.ndim == 2
+        and (scores.shape[1] == 2144 or 2144 < scores.shape[1] <= 8192)
+        and scores.is_contiguous()
+        and visible.dtype == torch.int32
+        and visible.shape == (scores.shape[0],)
+        and visible.device == scores.device
+        and visible.is_contiguous()
+        and not (scores.requires_grad or visible.requires_grad)
+        and torch.cuda.get_device_capability(scores.device) == (12, 0)
         and row_lengths.ndim == cu.ndim == 1
-        and 1 <= row_lengths.numel() <= 8
+        and 1 <= row_lengths.numel() <= 16
         and scores.shape[0] == 4 * row_lengths.numel()
         and cu.numel() == row_lengths.numel() + 1
         and all(

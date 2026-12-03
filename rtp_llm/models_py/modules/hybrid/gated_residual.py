@@ -291,6 +291,24 @@ class GatedResidual(nn.Module):
             w_inj=w_inj,
         )
 
+    def _project_down_inject(self, normed):
+        merged = self.merged_down_inject
+        if (
+            merged is not None
+            and normed.is_contiguous()
+            and normed.dtype == merged.dtype
+            and normed.device == merged.device
+            and 1 <= normed.numel() // self.hc_hidden_size <= 32
+        ):
+            from rtp_llm.models_py.triton_kernels.gated_residual.down import (
+                down_inject_epilogue,
+            )
+
+            return down_inject_epilogue(
+                F.linear(normed, merged), self.mix_down.shape[0], self.hc_mult
+            )
+        return None
+
     def _forward_normed(
         self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
@@ -326,21 +344,9 @@ class GatedResidual(nn.Module):
                         return mixed, hyper_input, inject_weights
 
         inject_weights = None
-        merged = self.merged_down_inject
-        if (
-            merged is not None
-            and normed.is_contiguous()
-            and normed.dtype == merged.dtype
-            and normed.device == merged.device
-            and 1 <= normed.numel() // self.hc_hidden_size <= 32
-        ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.down import (
-                down_inject_epilogue,
-            )
-
-            mix, inject_weights = down_inject_epilogue(
-                F.linear(normed, merged), self.mix_down.shape[0], self.hc_mult
-            )
+        projected = self._project_down_inject(normed)
+        if projected is not None:
+            mix, inject_weights = projected
         else:
             down = (
                 dense_projection(normed, self.mix_down, self.down_projection)

@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/attention_input_metadata.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_draft_top1.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #include <ATen/ops/_scaled_mm.h>
 #endif
@@ -345,8 +346,9 @@ std::optional<std::string> PyWrappedModel::takeDeferredHiddenStateCaptureError()
 // Helper function to build PyAttentionInputs from GptModelInputs
 torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
-    deferred_context_total_kv_length_ = false;
     torch_ext::PyAttentionInputs py_attn_inputs;
+    // Single tracked source of the deferred host scalar (see materialize...()).
+    context_total_kv_length_pending_ = false;
     if (const auto* replay = inputs.targetLinearReplay()) {
         py_attn_inputs.linear_replay = *replay;
     }
@@ -441,32 +443,30 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
 
     if (context_batch_size > 0 && py_attn_inputs.input_lengths.is_cuda()) {
         py_attn_inputs.total_tokens = inputs.combo_tokens.defined() ? static_cast<int>(inputs.combo_tokens.numel()) : 0;
-        // Must match cu_kv_seqlens_device's definition (input_lengths +
-        // prefix_lengths): the CUDA graph padding fill copies this scalar into
-        // the cu_kv_seqlens tail, and a prefix-less value makes the array
-        // non-monotonic whenever prefix reuse / target verify is active.
+        // Eager consumers need the exact sum(input_lengths + prefix_lengths),
+        // which must also match cu_kv_seqlens_device's definition: the CUDA
+        // graph padding fill copies this scalar into the host cu_kv_seqlens
+        // tail, and a prefix-less value makes the array non-monotonic whenever
+        // prefix reuse / target verify is active.
+        // A CUDA prefix tensor would force a stream sync (item()) here. When a
+        // CUDA graph may consume this batch, defer it: graphs declaring
+        // skipsHostBlockTableMirrorD2H() (or the device-length contract's QSA
+        // replay) read cu_kv_seqlens_device instead. Every other consumer
+        // resolves it through materializeContextTotalKvLength() before use.
         // prefix_lengths here is a source tensor (never a deferred H2D copy),
-        // so summing it is safe; item() adds one stream sync on this path.
-#if USING_CUDA
-        if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.is_target_verify
-            && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0
-            && py_attn_inputs.prefix_lengths.is_cuda()) {
-            py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
-            deferred_context_total_kv_length_      = true;
-        } else {
-            int64_t prefix_sum = 0;
-            if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
-                prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
-            }
-            py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
-        }
-#else
+        // so summing it is safe.
         int64_t prefix_sum = 0;
         if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
-            prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
+            context_total_kv_length_pending_ =
+                enable_cuda_graph_ && py_attn_inputs.prefix_lengths.is_cuda() && !inputs.warmup
+                && !inputs.is_fake_stream
+                && (inputs.is_target_verify
+                    || (graph_device_kv_length_ && graph_runner_ != nullptr && is_prefill_cuda_graph_mode_));
+            if (!context_total_kv_length_pending_) {
+                prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
+            }
         }
         py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
-#endif
         py_attn_inputs.cu_seqlens              = torch::empty({0}, host_i32);
         py_attn_inputs.cu_seqlens_device       = torch::empty({batch_size + 1}, cuda_i32);
         py_attn_inputs.cu_kv_seqlens_device    = torch::empty({batch_size + 1}, cuda_i32);
@@ -547,6 +547,30 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     }
 
     return py_attn_inputs;
+}
+
+// Publishes the scalar resolved into the wrapper's attention inputs to a
+// PyModelInputs snapshot that was copied before the deferral was resolved.
+static void syncContextTotalKvLength(PyModelInputs& snapshot, const torch_ext::PyAttentionInputs& source) {
+    snapshot.attention_inputs.context_total_kv_length = source.context_total_kv_length;
+    for (auto& [tag, tagged_inputs] : snapshot.attention_inputs_by_tag) {
+        (void)tag;
+        tagged_inputs.context_total_kv_length = source.context_total_kv_length;
+    }
+}
+
+void PyWrappedModel::materializeContextTotalKvLength() {
+    if (!context_total_kv_length_pending_) {
+        return;
+    }
+    RTP_LLM_PROFILE_SCOPE("py_model.materialize_context_kv_length");
+    const auto prefix_sum                     = attention_inputs_.prefix_lengths.sum().item<int64_t>();
+    attention_inputs_.context_total_kv_length = attention_inputs_.total_tokens + prefix_sum;
+    for (auto& [tag, inputs] : attention_inputs_by_tag_) {
+        (void)tag;
+        inputs.context_total_kv_length = attention_inputs_.context_total_kv_length;
+    }
+    context_total_kv_length_pending_ = false;
 }
 
 static void calculatePaddingOffsetDeviceAware(torch_ext::PyAttentionInputs& py_attn_inputs) {
@@ -987,26 +1011,16 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     auto& state           = selectGraphState(attention_inputs_);
     if (moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
-        if (deferred_context_total_kv_length_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
-            if (attention_inputs_.prefix_lengths.defined() && attention_inputs_.prefix_lengths.numel() > 0) {
-                const int full_kv =
-                    attention_inputs_.total_tokens
-                    + static_cast<int>(attention_inputs_.prefix_lengths.sum().item<int64_t>());
-                attention_inputs_.context_total_kv_length                = full_kv;
-                py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                for (auto& [tag, tagged_inputs] : attention_inputs_by_tag_) {
-                    (void)tag;
-                    tagged_inputs.context_total_kv_length = full_kv;
-                }
-                for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                    (void)tag;
-                    tagged_inputs.context_total_kv_length = full_kv;
-                }
-            }
-            deferred_context_total_kv_length_ = false;
+        // Graphs that need the host block-table mirrors also read the host
+        // scalar; the rest consume device lengths and keep it deferred.
+        if (context_total_kv_length_pending_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
+            materializeContextTotalKvLength();
+            syncContextTotalKvLength(py_model_inputs, attention_inputs_);
         }
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
+    } else {
+        materializeContextTotalKvLength();
     }
     prepared_guard.commit();
 }
@@ -1040,6 +1054,18 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
 }
 
 GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
+    return forwardImpl(inputs, false);
+}
+
+GptModelOutputs PyWrappedModel::forwardMtpDraft(const GptModelInputs& inputs, int steps) {
+    if (!supportsMtpDraftGraph(steps) || inputs.is_fake_stream || inputs.warmup || inputs.skip_lm_head
+        || inputs.capture_hidden_states) {
+        return {};
+    }
+    return forwardImpl(inputs, true);
+}
+
+GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs& inputs, bool whole_mtp_draft) {
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
 
     // Establish the cleanup guard before touching inputs: both the performance
@@ -1152,8 +1178,13 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             && generation_prefill_graph_runner_ != nullptr && !is_generation_prefill_runner) {
             generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::MIXED_PREFILL_DECODE_NOT_SUPPORTED;
         }
-        const bool can_run_graph = moe_forward_allows_graph_ && !capture_hidden_states && enable_cuda_graph_
-                                   && graph_runner != nullptr && graph_runner->canRun(py_model_inputs, graph_state);
+        const bool graph_matches_call =
+            graph_runner != nullptr && ((graph_runner->mtpDraftSteps() > 0) == whole_mtp_draft);
+        const bool can_run_graph = graph_matches_call && moe_forward_allows_graph_ && !capture_hidden_states
+                                   && enable_cuda_graph_ && graph_runner->canRun(py_model_inputs, graph_state);
+        if (whole_mtp_draft && !can_run_graph) {
+            return {};  // no forward or KV-cache mutation; executor uses its original loop
+        }
         // The eager Python instance retains this wrapper's SEED/REUSE role and
         // shares its request-local TopK buffer with the graph clones. Batches
         // outside the captured buckets must use that same role eagerly.
@@ -1172,41 +1203,34 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 py_model_inputs.attention_inputs.is_prefill,
                 graph_state.current_real_graph_bs);
             py_model_inputs.attention_inputs.is_s_padded = true;
-            if (deferred_context_total_kv_length_) {
-                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)
-                    && py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
-                    }
+            if (context_total_kv_length_pending_) {
+                // PREPARE and FORWARD eligibility may differ, so decide against
+                // the graph actually replayed. Host-mirror graphs get the exact
+                // scalar; device-length graphs consume cu_kv_seqlens_device.
+                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)) {
+                    materializeContextTotalKvLength();
+                    syncContextTotalKvLength(py_model_inputs, attention_inputs_);
                 }
-                deferred_context_total_kv_length_ = false;
+                context_total_kv_length_pending_ = false;
             }
             py_model_outputs = graph_runner->forward(py_model_inputs, graph_state);
+            if (whole_mtp_draft) {
+                auto            draft = graph_runner->mtpDraftOutputs(graph_state);
+                GptModelOutputs result;
+                result.draft_token_ids = std::move(draft.draft_token_ids);
+                result.draft_probs     = std::move(draft.draft_probs);
+                return result;
+            }
             if (is_generation_prefill_runner) {
                 generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
             }
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
         } else {
-            if (deferred_context_total_kv_length_) {
-                if (py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
-                    }
-                }
-                deferred_context_total_kv_length_ = false;
-            }
+            // PREPARE and FORWARD eligibility may differ (e.g. hidden-state
+            // capture). Never publish the deferred scalar to an eager backend.
+            materializeContextTotalKvLength();
+            py_model_inputs.attention_inputs        = attention_inputs_;
+            py_model_inputs.attention_inputs_by_tag = attention_inputs_by_tag_;
             py::gil_scoped_acquire gil;
             RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
@@ -1376,7 +1400,11 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
                         "native LM head requires floating-point weights");
 #if USING_CUDA
             if (kernel.scalar_type() == torch::kBFloat16) {
-                logits = torch_ext::cublas_gemm_bf16_bf16_fp32(hidden.to(torch::kBFloat16), kernel);
+                if (bf16_logits_) {
+                    logits = torch::mm(hidden.to(torch::kBFloat16), kernel.t());
+                } else {
+                    logits = torch_ext::cublas_gemm_bf16_bf16_fp32(hidden.to(torch::kBFloat16), kernel);
+                }
             } else
 #endif
             {
@@ -1408,6 +1436,33 @@ torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input
                           .reshape({rows, cols * (int64_t)tp_size});
     cudaCheckLastError();
     return transposed;
+}
+
+std::pair<torch::Tensor, torch::Tensor> PyWrappedModel::sampleMtpDraftTop1(const torch::Tensor& local_logits,
+                                                                           bool                 fp32_probs) {
+    RTP_LLM_PROFILE_SCOPE("py_model.mtp_sharded_top1");
+#if USING_CUDA
+    const auto vocab      = description_.output_vocab_size > 0 ? description_.output_vocab_size :
+                                                                 local_logits.size(1) * device_props_.tp_size;
+    auto       candidates = mtpDraftLocalTop1(local_logits, device_props_.tp_size, device_props_.tp_rank, vocab);
+    if (device_props_.tp_size > 1 && local_logits.size(0) > 0) {
+        execAllGather({{candidates}});
+    }
+    auto          tokens = mtpDraftGlobalTop1(candidates);
+    torch::Tensor probs;
+    if (!mtp_point_mass_) {
+        probs = torch::zeros({local_logits.size(0), static_cast<int64_t>(vocab)},
+                             fp32_probs ? local_logits.options().dtype(torch::kFloat32) : local_logits.options());
+        probs.scatter_(-1, tokens, 1.0);
+    }
+    if (tokens.size(0) > 0) {
+        execMappingDraft2Target({tokens, weights_.d2t_map, static_cast<int>(tokens.size(0)), 0, 1});
+    }
+    // Mapping and scatter take int64 indices; the MTP stream owns int32 proposal IDs.
+    return {tokens.to(torch::kInt32), probs};
+#else
+    TORCH_CHECK(false, "MTP sharded top1 requires CUDA");
+#endif
 }
 
 GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
@@ -1493,6 +1548,45 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             }
         }
         printTorchTensorData(logits, "logits");
+#if USING_CUDA
+        if (inputs.is_target_verify && inputs.target_greedy_tokens_requested && !need_all_logits && !check_nan_
+            && pp_size_ == 1 && device_props_.tp_size > 1 && logits.scalar_type() == torch::kBFloat16
+            && !custom_output_enabled_ && !inputs.capture_hidden_states) {
+            const auto vocab =
+                description_.output_vocab_size ? description_.output_vocab_size : description_.vocab_size;
+            // The two TP peers exchange the other half's rows of their original vocabulary shard.
+            // Each owner now has complete rows and can reproduce the sampler's rounded FP32
+            // softmax, including NaNs and near ties, without reading a flag back to the CPU.
+            const int  rank = device_props_.tp_rank;
+            const auto rows = logits.size(0);
+            if (device_props_.tp_size == 2 && rows >= 2 && rows % 2 == 0 && logits.is_contiguous() && vocab > 0
+                && vocab <= logits.size(1) * 2) {
+                RTP_LLM_PROFILE_SCOPE("py_model.mtp_target_row_split");
+                const auto half      = rows / 2;
+                auto       peer_rows = logits.narrow(0, (1 - rank) * half, half);
+                auto       exchange  = torch::empty_like(logits);
+                execAllGather({{exchange}, ParallelMode::TP, {peer_rows}, false});
+                auto peer          = exchange.narrow(0, (1 - rank) * half, half);
+                auto own           = logits.narrow(0, rank * half, half);
+                auto dense         = rank == 0 ? torch::cat({own, peer}, 1) : torch::cat({peer, own}, 1);
+                auto probabilities = torch::softmax(dense.narrow(1, 0, vocab).to(torch::kFloat32).contiguous(), -1);
+                auto tokens        = probabilities.argmax(-1, true);
+                outputs.target_greedy_tokens = torch::empty({rows, 1}, tokens.options());
+                execAllGather({{outputs.target_greedy_tokens}, ParallelMode::TP, {tokens}, false});
+                outputs.hidden_states     = last_hidden;
+                outputs.all_hidden_states = merged_eagle3_hidden.defined() ? merged_eagle3_hidden : hidden;
+                return outputs;
+            }
+        }
+#endif
+        if (mtp_sharded_top1_ && !need_all_logits) {
+            auto [tokens, probs]      = sampleMtpDraftTop1(logits, true);
+            outputs.draft_top1_tokens = tokens;
+            outputs.draft_top1_probs  = probs;
+            outputs.hidden_states     = last_hidden;
+            outputs.all_hidden_states = merged_eagle3_hidden.defined() ? merged_eagle3_hidden : hidden;
+            return outputs;
+        }
         if (device_props_.tp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(tp_sync_logits)");
             logits = tpSyncEmbeddingOrLogits(logits);
@@ -1505,6 +1599,9 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
                                     logits.dim() > 1 ? logits.size(1) : -1);
             logits = logits.narrow(1, 0, description_.output_vocab_size).contiguous();
         }
+        // Promote after TP gather so the collective transfers half as many
+        // bytes, while preserving the sampler's existing FP32 interface.
+        logits = logits.to(torch::kFloat32);
         if (check_nan_) {
             RTP_LLM_CHECK_WITH_INFO(!torch::isnan(last_hidden).any().item<bool>(), "NAN detected in last_hidden");
             RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
@@ -1547,10 +1644,24 @@ GptModelOutputs PyWrappedModel::forwardPostLayersLastHidden(torch::Tensor hidden
     torch::Tensor last_hidden = hidden;
     auto          logits      = computeLogits(last_hidden);
     printTorchTensorData(logits, "logits");
+    // Compact output has historically retained padding. Preserve that contract
+    // when a padded vocabulary is present, and when callers request all logits.
+    if (mtp_sharded_top1_ && !inputs.need_all_logits
+        && (description_.output_vocab_size == 0
+            || description_.output_vocab_size == static_cast<size_t>(logits.size(1) * device_props_.tp_size))) {
+        GptModelOutputs outputs;
+        auto [tokens, probs]      = sampleMtpDraftTop1(logits, true);
+        outputs.draft_top1_tokens = tokens;
+        outputs.draft_top1_probs  = probs;
+        outputs.hidden_states     = last_hidden;
+        outputs.all_hidden_states = last_hidden;
+        return outputs;
+    }
     if (device_props_.tp_size > 1) {
         RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayersLastHidden(tp_sync_logits)");
         logits = tpSyncEmbeddingOrLogits(logits);
     }
+    logits = logits.to(torch::kFloat32);
     if (check_nan_) {
         RTP_LLM_CHECK_WITH_INFO(!torch::isnan(last_hidden).any().item<bool>(), "NAN detected in last_hidden");
         RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");

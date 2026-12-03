@@ -56,6 +56,9 @@ def _qsa_paged_score_kernel(
     n_mask = rn < max_ctx_len
 
     T = tl.load(ctx_ptr + row)
+    if blk * BN >= T:
+        tl.store(out_ptr + row * max_ctx_len + rn, float("-inf"), mask=n_mask)
+        return
     in_context = n_mask & (rn < T)
 
     bi = rn // block_size
@@ -74,6 +77,15 @@ def _qsa_paged_score_kernel(
     )
     slot = physical_bt.to(tl.int64) * block_size + ei
 
+    k = (
+        tl.load(
+            pool_ptr + slot[:, None] * D + rd[None, :],
+            mask=has_block[:, None],
+            other=0.0,
+        )
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
     acc = tl.zeros((BN,), dtype=tl.float32)
     for h in tl.static_range(H):
         qh = (
@@ -82,16 +94,6 @@ def _qsa_paged_score_kernel(
             .to(tl.float32)
         )
         w_h = tl.load(w_ptr + row * H + h)
-
-        k = (
-            tl.load(
-                pool_ptr + slot[:, None] * D + rd[None, :],
-                mask=has_block[:, None],
-                other=0.0,
-            )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
         dot = tl.sum(qh[None, :] * k, axis=1)
         # The model contract is ``weight * relu(dot)``.  Applying ReLU after
         # the multiply happens to agree for the released positive dequant

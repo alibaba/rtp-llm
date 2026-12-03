@@ -344,6 +344,13 @@ models_py_test(
 )
 
 models_py_test(
+    name = "draft_decode_opt_test",
+    src = "qsa/draft_decode_opt_test.py",
+    gpu = "RTX_5000_PRO_CU13",
+    deps = _REFERENCE_DEPS,
+)
+
+models_py_test(
     name = "qsa_target_prepare_test",
     src = "qsa/qsa_target_prepare_test.py",
     gpu = "RTX_5000_PRO_CU13",
@@ -353,6 +360,14 @@ models_py_test(
 models_py_test(
     name = "tp_registered_input_test",
     src = "distributed/tp_registered_input_test.py",
+    deps = _REFERENCE_DEPS,
+)
+
+models_py_test(
+    name = "tp_target_reduce_integration_test",
+    src = "distributed/tp_target_reduce_integration_test.py",
+    gpu = "RTX_5000_PRO_CU13",
+    gpus = 2,
     deps = _REFERENCE_DEPS,
 )
 
@@ -401,6 +416,13 @@ models_py_test(
 models_py_test(
     name = "gdn_norm_quant_test",
     src = "gdn/gdn_norm_quant_test.py",
+    gpu = "RTX_5000_PRO_CU13",
+    deps = _REFERENCE_DEPS,
+)
+
+models_py_test(
+    name = "gdn_target_verify_test",
+    src = "gdn/gdn_target_verify_test.py",
     gpu = "RTX_5000_PRO_CU13",
     deps = _REFERENCE_DEPS,
 )
@@ -514,6 +536,7 @@ test_suite(
         ":indexer_rope_triton_test",
         ":main_qk_cache_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:main_qk_norm_rope_test",
+        ":draft_decode_opt_test",
         ":mtp_embedding_norm_test",
         "//rtp_llm/models_py/kernels/cuda/test:qwen4_mtp_norm_test",
         ":pd_cache_store_test",
@@ -561,6 +584,7 @@ test_suite(
     tests = [
         ":gdn_composition_test",
         ":gdn_norm_quant_test",
+        ":gdn_target_verify_test",
         "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:norm_quant_test",
         "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:norm_test",
         "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:prefill_test",
@@ -573,6 +597,7 @@ test_suite(
     tests = [
         ":cpu_target_status_test",
         ":tp_registered_input_test",
+        ":tp_target_reduce_integration_test",
     ],
 )
 

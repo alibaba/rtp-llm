@@ -40,6 +40,12 @@ void registerExecCtxOps(pybind11::module& m);
 namespace rtp_llm::test {
 
 struct PyWrappedModelTestPeer {
+    static void installDeviceLengthGraph(PyWrappedModel& model, std::unique_ptr<GraphBase> runner) {
+        model.enable_cuda_graph_      = true;
+        model.graph_device_kv_length_ = true;
+        model.graph_runner_           = std::move(runner);
+    }
+
     static void replaceContextParallelProcessor(PyWrappedModel&                            model,
                                                 std::unique_ptr<IContextParallelProcessor> processor) {
         model.context_parallel_processor_ = std::move(processor);
@@ -57,11 +63,17 @@ struct PyWrappedModelTestPeer {
                                             bool                 need_all_logits) {
         GptModelInputs inputs;
         inputs.lm_output_indexes = indexes;
+        inputs.need_all_logits   = need_all_logits;
         if (compact) {
             return model.forwardPostLayersLastHidden(hidden, inputs);
         }
         return model.forwardPostLayers(
             hidden, true, need_all_logits, indexes, hidden.size(0), inputs, torch::Tensor(), true);
+    }
+
+    static std::pair<torch::Tensor, torch::Tensor>
+    sampleMtpDraftTop1(PyWrappedModel& model, const torch::Tensor& logits, bool fp32_probs) {
+        return model.sampleMtpDraftTop1(logits, fp32_probs);
     }
 
     static bool generationPrefillCudaGraphReady(const PyWrappedModel& model) {
@@ -70,6 +82,38 @@ struct PyWrappedModelTestPeer {
 };
 
 namespace {
+
+// Admit at PREPARE, then reject at FORWARD to exercise the late eager
+// fallback without requiring a captured model computation in this fixture.
+class DeviceLengthFallbackGraph final: public GraphBase {
+public:
+    explicit DeviceLengthFallbackGraph(bool admit_prepare): GraphBase(py::none()), admit_prepare_(admit_prepare) {}
+    void           initCapture() override {}
+    PyModelOutputs forward(const PyModelInputs&, CudaGraphState&) override {
+        throw std::runtime_error("fallback fixture must not execute a graph");
+    }
+    void setPositionEncoding(torch::Tensor) override {}
+    void setTokenTypeEmbedding(torch::Tensor) override {}
+    void setInputEmbeddingScalar(float) override {}
+    bool canRun(const PyModelInputs&, CudaGraphState&, CudaGraphCheckMode mode) override {
+        return admit_prepare_ && mode == CudaGraphCheckMode::PREPARE;
+    }
+    bool captureSessionMayBeDirty() const override {
+        return false;
+    }
+    // A device-length graph reads cu_kv_seqlens_device, not host block-table
+    // mirrors, so it keeps the host KV total deferred while it is prepared.
+    bool skipsHostBlockTableMirrorD2H(const CudaGraphState&) const override {
+        return true;
+    }
+    void prepareAttentionInputs(const PyModelInputs& inputs, CudaGraphState&, bool) override {
+        RTP_LLM_CHECK_WITH_INFO(inputs.attention_inputs.context_total_kv_length == inputs.attention_inputs.total_tokens,
+                                "host prefix sum was materialized before graph selection");
+    }
+
+private:
+    bool admit_prepare_;
+};
 
 constexpr int    kLayerId        = 0;
 constexpr size_t kPhysicalBlocks = 8;
@@ -662,21 +706,25 @@ Scenario makeScenario(const std::string& name) {
             {2, 2, 8});
         return {std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
     }
-    if (name == "cuda_lengths_host_prefix") {
+    if (name.find("cuda_lengths_host_prefix") == 0) {
         auto config           = makeCacheConfig({{"full", 128, 256}});
         auto layout           = makeLayout(config);
         auto inputs           = makeInputs({1, 3, 4},
                                            {501, 502, 503},
-                                           std::vector<int64_t>(24, 0),
-                                           8,
-                                           std::vector<int32_t>(24, 1),
+                                 std::vector<int64_t>(24, 0),
+                                 8,
+                                 std::vector<int32_t>(24, 1),
                                            {"full"},
-                                           8,
-                                           128,
-                                           256);
+                                 8,
+                                 128,
+                                 256);
         inputs.input_lengths  = inputs.input_lengths.cuda();
         inputs.prefix_lengths = pinnedTensor({128, 256, 512}, {3});
         inputs.pd_separation  = false;
+        if (name.find("graph_") != std::string::npos) {
+            inputs.prefix_lengths   = inputs.prefix_lengths.cuda();
+            inputs.is_target_verify = true;
+        }
         Scenario scenario{
             std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
         return scenario;
@@ -1060,10 +1108,10 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
 
     RTP_LLM_CHECK_WITH_INFO(forward_count > 0, "forward_count must be positive");
 
-    const bool cacheless_warmup = scenario_name == "cacheless_warmup";
-    const auto input_scenario   = cacheless_warmup ? "multi_tag" : scenario_name;
-    auto       scenario         = makeScenario(input_scenario);
-    auto                cache_store = std::make_shared<RecordingCacheStore>();
+    const bool          cacheless_warmup = scenario_name == "cacheless_warmup";
+    const auto          input_scenario   = cacheless_warmup ? "multi_tag" : scenario_name;
+    auto                scenario         = makeScenario(input_scenario);
+    auto                cache_store      = std::make_shared<RecordingCacheStore>();
     FakeMetricsReporter fake_metrics_reporter;
     const auto&         metrics_reporter = fake_metrics_reporter.reporter();
     auto                manager          = std::make_shared<KVCacheManager>(scenario.manager_config,
@@ -1138,6 +1186,12 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
                              /*allow_cuda_graph=*/true,
                              /*track_cache_store_completion=*/false,
                              enable_cache_store);
+        if (scenario_name.find("cuda_lengths_host_prefix_graph_") == 0) {
+            PyWrappedModelTestPeer::installDeviceLengthGraph(
+                model,
+                std::make_unique<DeviceLengthFallbackGraph>(scenario_name.find("graph_forward_fallback")
+                                                            != std::string::npos));
+        }
         TestContextParallelProcessor* test_cp_processor = nullptr;
         if (scenario.replace_cp_processor) {
             auto processor = std::make_unique<TestContextParallelProcessor>(
@@ -1175,8 +1229,14 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
         }
         if (scenario_name.find("cuda_lengths_host_prefix") == 0) {
             scenario.inputs.prefix_lengths = pinnedTensor({256, 128, 384}, {3});
+            if (scenario_name.find("graph_") != std::string::npos) {
+                scenario.inputs.prefix_lengths = scenario.inputs.prefix_lengths.cuda();
+            }
             (void)model.forward(scenario.inputs);
             scenario.inputs.prefix_lengths = pinnedTensor({0, 0, 0}, {3});
+            if (scenario_name.find("graph_") != std::string::npos) {
+                scenario.inputs.prefix_lengths = scenario.inputs.prefix_lengths.cuda();
+            }
             (void)model.forward(scenario.inputs);
         }
         capture_stats = model.hiddenStateCaptureStats();
@@ -1207,9 +1267,7 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
 
 py::dict runDirtyGenerationPrefillCaptureScenario(py::object py_model) {
     static std::once_flag runtime_once;
-    std::call_once(runtime_once, []() {
-        initRuntime(/*device_id=*/0);
-    });
+    std::call_once(runtime_once, []() { initRuntime(/*device_id=*/0); });
 
     bool                          saw_dirty_capture_error = false;
     size_t                        available_before        = 0;
@@ -1279,9 +1337,7 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
                                              const std::string&                        expected_error_substring,
                                              const std::vector<std::pair<bool, bool>>& forward_flags) {
     static std::once_flag runtime_once;
-    std::call_once(runtime_once, []() {
-        initRuntime(/*device_id=*/0);
-    });
+    std::call_once(runtime_once, []() { initRuntime(/*device_id=*/0); });
 
     auto config  = makeCacheConfig({{"full", 4, 64}});
     auto layout  = makeLayout(config);
@@ -1463,9 +1519,9 @@ runCustomOutput(py::object py_model, py::object handler, torch::Tensor indexes, 
         model.prepareAttentionInputs(inputs);
         model.updateKVCacheKernelBlockId(inputs);
     }
-    const auto outputs            = compact_output ? PyWrappedModelTestPeer::forwardPostLayersLastHidden(
+    const auto outputs      = compact_output ? PyWrappedModelTestPeer::forwardPostLayersLastHidden(
                                               model, torch::ones({2, width}, lm_head->kernel.options()), inputs) :
-                                                     model.forward(inputs);
+                                               model.forward(inputs);
     result["graph_status"]  = generationPrefillCudaGraphStatusString(outputs.generation_prefill_cuda_graph_status);
     result["custom_output"] = outputs.custom_output;
     result["custom_output_error"] = outputs.custom_output_error;
@@ -1509,11 +1565,14 @@ py::object makeNativeLmHead(py::object                   py_model,
                             std::optional<torch::Tensor> scales,
                             int                          tp_size,
                             int                          tp_rank,
-                            size_t                       vocab_size) {
+                            size_t                       vocab_size,
+                            bool                         mtp_draft,
+                            std::optional<torch::Tensor> d2t_map) {
     if (!isRuntimeInitialized()) {
         initRuntime(kernel.get_device());
     }
-    auto                weights = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
+    auto weights     = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
+    weights->d2t_map = d2t_map.value_or(torch::Tensor());
     GptModelDescription description;
     description.data_type                    = DataType::TYPE_BF16;
     description.norm_type                    = NormType::rmsnorm;
@@ -1527,20 +1586,47 @@ py::object makeNativeLmHead(py::object                   py_model,
     params.parallelism_config.tp_size    = tp_size;
     params.parallelism_config.tp_rank    = tp_rank;
     params.parallelism_config.local_rank = kernel.get_device();
-    auto model                           = std::make_shared<PyWrappedModel>(params, std::move(py_model));
+    params.model_id                      = mtp_draft ? 1 : 0;
+    params.sp_config.type                = mtp_draft ? SP_TYPE_MTP : SP_TYPE_NONE;
+    if (mtp_draft) {
+        py_model.attr("prepare_mtp_draft_graph_step") = py::cpp_function([]() {});
+    }
+    std::shared_ptr<PyWrappedModel> model;
+    {
+        // Match production engine worker threads: constructor attribute probes
+        // must acquire the GIL themselves.
+        py::gil_scoped_release release;
+        model = std::make_shared<PyWrappedModel>(params, std::move(py_model));
+    }
     return py::cpp_function(
-        [model](const torch::Tensor& hidden, const torch::Tensor& indexes, bool compact, bool need_all_logits) {
+        [model](const torch::Tensor& hidden,
+                const torch::Tensor& indexes,
+                bool                 compact,
+                bool                 need_all_logits,
+                bool                 sample_local_logits,
+                bool                 fp32_probs) {
+            if (sample_local_logits) {
+                auto [tokens, probs] = PyWrappedModelTestPeer::sampleMtpDraftTop1(*model, hidden, fp32_probs);
+                py::dict result;
+                result["tokens"] = tokens;
+                result["probs"]  = probs;
+                return result;
+            }
             auto outputs = PyWrappedModelTestPeer::nativePostLayers(*model, hidden, indexes, compact, need_all_logits);
             py::dict result;
             result["logits"]        = outputs.logits;
             result["all_logits"]    = outputs.all_logits;
             result["hidden_states"] = outputs.hidden_states;
+            result["tokens"]        = outputs.draft_top1_tokens;
+            result["probs"]         = outputs.draft_top1_probs;
             return result;
         },
         py::arg("hidden"),
         py::arg("indexes"),
-        py::arg("compact")         = false,
-        py::arg("need_all_logits") = false);
+        py::arg("compact")             = false,
+        py::arg("need_all_logits")     = false,
+        py::arg("sample_local_logits") = false,
+        py::arg("fp32_probs")          = true);
 }
 
 py::object
@@ -1610,7 +1696,9 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("scales")     = torch::Tensor(),
           py::arg("tp_size")    = 1,
           py::arg("tp_rank")    = 0,
-          py::arg("vocab_size") = 0);
+          py::arg("vocab_size") = 0,
+          py::arg("mtp_draft")  = false,
+          py::arg("d2t_map")    = torch::Tensor());
     m.def(
         "convert_native_lm_head",
         [](torch::Tensor kernel, std::optional<torch::Tensor> scales, bool mixed_quantization) {

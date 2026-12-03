@@ -52,7 +52,8 @@ class MainQkCacheWrite:
             CACHE=self.cache,
             SF=self.scales,
             QUERY=self.lengths.shape[1],
-            TW=self.table.stride(0),
+            TW=self.table.shape[1],
+            TABLE_ROW_STRIDE=self.table.stride(0),
             CP=65536,
             CKV=32768,
             SP=256,
@@ -82,7 +83,7 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         and qkv.is_contiguous()
         and not qkv.requires_grad
         and torch.cuda.get_device_capability(qkv.device) == (12, 0)
-        and 4 <= rows <= 32
+        and 4 <= rows <= 64
         and norm.head_num in (3, 6, 12)
         and norm.kv_head_num == 1
         and norm.size_per_head == 256

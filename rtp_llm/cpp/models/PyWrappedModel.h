@@ -15,6 +15,7 @@
 #include <string>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -91,7 +92,11 @@ public:
 
     GptModelOutputs       forward(const GptModelInputs& inputs) override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
-    void                  releaseBuffers() override;
+    bool                  supportsMtpDraftGraph(int steps) const override {
+        return steps > 0 && graph_runner_ && graph_runner_->mtpDraftSteps() == steps;
+    }
+    GptModelOutputs            forwardMtpDraft(const GptModelInputs& inputs, int steps) override;
+    void                       releaseBuffers() override;
     py::object&           getPyModel() {
         return py_model_;
     }
@@ -114,6 +119,8 @@ public:
 
 private:
     friend struct test::PyWrappedModelTestPeer;
+
+    GptModelOutputs forwardImpl(const GptModelInputs& inputs, bool whole_mtp_draft);
 
     std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs);
 
@@ -139,16 +146,17 @@ private:
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
 
     // Methods absorbed from GptModel
-    torch::Tensor   computeLogits(const torch::Tensor& hidden);
-    torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
-    GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
-                                      const bool            has_context_request,
-                                      const bool            need_all_logits,
-                                      const torch::Tensor&  lm_output_indexes,
-                                      size_t                token_num,
-                                      const GptModelInputs& inputs,
-                                      torch::Tensor         merged_eagle3_hidden,
-                                      bool                  skip_final_layernorm = false);
+    torch::Tensor                           computeLogits(const torch::Tensor& hidden);
+    torch::Tensor                           tpSyncEmbeddingOrLogits(const torch::Tensor& input);
+    std::pair<torch::Tensor, torch::Tensor> sampleMtpDraftTop1(const torch::Tensor& local_logits, bool fp32_probs);
+    GptModelOutputs                         forwardPostLayers(torch::Tensor         hidden,
+                                                              const bool            has_context_request,
+                                                              const bool            need_all_logits,
+                                                              const torch::Tensor&  lm_output_indexes,
+                                                              size_t                token_num,
+                                                              const GptModelInputs& inputs,
+                                                              torch::Tensor         merged_eagle3_hidden,
+                                                              bool                  skip_final_layernorm = false);
     // CP gather-last-hidden exit: `hidden` is already the lm_output_indexes-selected,
     // post-final-layernorm rows produced by handleOutputsLastHidden, so this runs
     // lm_head directly (no index_select, no final layernorm — matching the existing
@@ -159,6 +167,7 @@ private:
     GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
     CudaGraphState& selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
     void            cleanupAfterConstructionFailure() noexcept;
+    void            materializeContextTotalKvLength();
 
     // Member variables (formerly inherited from GptModel)
     const rtp_llm::ExecProperties                   device_props_;
@@ -176,7 +185,6 @@ private:
     mutable std::vector<int64_t>                    cached_kv_cache_payload_rows_;
     mutable torch::Tensor                           cached_decode_zeros_device_;
     mutable torch::Tensor                           cached_decode_arange_device_;
-    bool                                            deferred_context_total_kv_length_{false};
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;
     bool                                            has_py_mtp_last_hidden_getter_ = false;
@@ -204,6 +212,18 @@ private:
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
+    // Keep BF16 LM-head outputs in BF16 through TP communication. The public
+    // logits returned to samplers remain FP32. Read once before graph capture.
+    bool bf16_logits_{true};
+    bool mtp_sharded_top1_{false};
+    bool mtp_point_mass_{false};
+    // Models explicitly declaring the device-length graph contract may also defer
+    // the prefill-graph host scalar. Target-verify batches may defer it for any
+    // CUDA graph. context_total_kv_length_pending_ is the single tracked source of
+    // this deferral: it is resolved by materializeContextTotalKvLength() for eager
+    // fallbacks and for graphs that do not skipsHostBlockTableMirrorD2H().
+    bool graph_device_kv_length_{false};
+    bool context_total_kv_length_pending_{false};
 
     std::unique_ptr<HiddenStateCapturePublisher> hidden_state_capture_publisher_;
 
@@ -267,6 +287,35 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     check_nan_(params.profile_debug_logging_config.check_nan) {
 
     c10::InferenceMode inference_guard(true);
+
+    if (const char* value = std::getenv("RTP_LLM_BF16_LOGITS")) {
+        const std::string policy(value);
+        TORCH_CHECK(policy == "0" || policy == "1", "RTP_LLM_BF16_LOGITS must be 0 or 1");
+        bf16_logits_ = policy == "1";
+    }
+    RTP_LLM_LOG_INFO("BF16 LM-head output / TP gather enabled: %d (sampler logits remain FP32)", bf16_logits_);
+
+    if (const char* value = std::getenv("RTP_LLM_MTP_POINT_MASS")) {
+        const std::string policy(value);
+        TORCH_CHECK(policy == "0" || policy == "1", "RTP_LLM_MTP_POINT_MASS must be 0 or 1");
+        mtp_point_mass_ = policy == "1" && params.sp_config.type == SP_TYPE_MTP && params.model_id > 0
+                          && dspark_model_role_ == DSparkModelRole::NONE && pp_size_ == 1;
+    }
+    RTP_LLM_LOG_INFO("MTP point-mass draft enabled: %d (model_id=%zu)", mtp_point_mass_, params.model_id);
+
+    bool enable_mtp_sharded_top1 = true;
+    if (const char* value = std::getenv("RTP_LLM_MTP_SHARDED_TOP1")) {
+        const std::string policy(value);
+        TORCH_CHECK(policy == "0" || policy == "1", "RTP_LLM_MTP_SHARDED_TOP1 must be 0 or 1");
+        enable_mtp_sharded_top1 = policy == "1";
+    }
+#if USING_CUDA
+    mtp_sharded_top1_ = enable_mtp_sharded_top1 && params.sp_config.type == SP_TYPE_MTP && params.model_id > 0
+                        && dspark_model_role_ == DSparkModelRole::NONE && pp_size_ == 1 && device_props_.tp_size > 1
+                        && !check_nan_;
+#else
+    (void)enable_mtp_sharded_top1;
+#endif
 
     const auto& generation_prefill_cuda_graph_buckets =
         params.hw_kernel_config.generation_prefill_capture_token_buckets;
@@ -370,7 +419,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // probe, and CP processor construction has completed.
     auto cleanup_on_failure = [](PyWrappedModel* model) noexcept { model->cleanupAfterConstructionFailure(); };
     std::unique_ptr<PyWrappedModel, decltype(cleanup_on_failure)> construction_guard(this, cleanup_on_failure);
-    torch_ext::PyModelInitResources                               init_resources;
+    // Engine worker threads enter this constructor without the Python GIL.
+    if (mtp_sharded_top1_) {
+        mtp_sharded_top1_ = py::hasattr(py_instance, "prepare_mtp_draft_graph_step");
+    }
+    RTP_LLM_LOG_INFO("MTP sharded top1 enabled: %d (model_id=%zu)", mtp_sharded_top1_, params.model_id);
+    torch_ext::PyModelInitResources init_resources;
 
     if (params.kv_cache_layer_layout.has_value()) {
         // The layout carries the published per-group specs, including page geometry.
@@ -386,6 +440,11 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
+#if USING_CUDA
+    graph_device_kv_length_ = enable_cuda_graph_ && py::hasattr(py_model_, "cuda_graph_uses_device_kv_length")
+                              && py_model_.attr("cuda_graph_uses_device_kv_length")().cast<bool>();
+    RTP_LLM_LOG_INFO("[graph-device-kv-length] enabled=%d", static_cast<int>(graph_device_kv_length_));
+#endif
     // MtpExecutor passes use_spec_decoding only to its target wrapper. The
     // normal and draft wrappers may share the same Python class, but must not
     // activate target transactions.
@@ -571,6 +630,34 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 
         auto graph_runner =
             std::make_unique<CudaGraphRunner>(graph_params, py_instance, forward_method, params.metrics_reporter);
+        const char* mtp_loop_env = std::getenv("RTP_LLM_MTP_DRAFT_LOOP_GRAPH");
+        if (mtp_loop_env && std::string(mtp_loop_env) == "1" && params.model_id == 1
+            && mtp_indexer_role_ == MtpIndexerRole::NORMAL
+            && graph_params.role == CudaGraphRole::DECODE && params.sp_config.gen_num_per_cycle > 1 && !check_nan_
+            && py::hasattr(py_instance, "prepare_mtp_draft_graph_step")) {
+            graph_runner->configureMtpDraftLoop(
+                params.sp_config.gen_num_per_cycle - 1, [this](const torch::Tensor& hidden) {
+                    auto logits = computeLogits(hidden);
+                    if (mtp_sharded_top1_) {
+                        auto [tokens, probs] = sampleMtpDraftTop1(logits, false);
+                        return std::make_pair(tokens.to(torch::kInt32).reshape({tokens.size(0)}), probs);
+                    }
+                    if (device_props_.tp_size > 1) {
+                        logits = tpSyncEmbeddingOrLogits(logits);
+                    }
+                    if (description_.output_vocab_size > 0) {
+                        logits = logits.narrow(1, 0, description_.output_vocab_size).contiguous();
+                    }
+                    // Match FastTopKSampler::forward(top_k=1). One-hot values
+                    // are exact in either logit dtype; assembling the proposals
+                    // promotes them with the first proposal's FP32 distribution.
+                    auto tokens = torch::argmax(logits, -1, true);
+                    auto probs =
+                        mtp_point_mass_ ? torch::Tensor() : torch::zeros_like(logits).scatter_(-1, tokens, 1.0);
+                    execMappingDraft2Target({tokens, weights_.d2t_map, static_cast<int>(tokens.size(0)), 0, 1});
+                    return std::make_pair(tokens.to(torch::kInt32).reshape({tokens.size(0)}), probs);
+                });
+        }
         {
             void* nccl_comm = cuda_graph::getGraphCaptureTpNcclComm();
             cuda_graph::register_graph_capture_nccl_comm(nccl_comm,

@@ -41,6 +41,7 @@ def select_decode_tokens(
     *,
     indexer: Any,
     rope_config: Any,
+    raw_query: bool = False,
 ) -> torch.Tensor:
     """Write/score one ordinary text decode token per request.
 
@@ -81,30 +82,15 @@ def select_decode_tokens(
         )
     if q.device != raw_keys.device:
         raise RuntimeError("qwen4_exp QSA decode q/raw keys must share a device")
-    # The draft projection yields a strided raw-key view.  The fixed-shape
-    # writer accepts contiguous rows, and this copy is captured in Graph.
-    raw_keys = raw_keys.contiguous()
+    # Row-strided views with contiguous elements (e.g. merged QKV/indexer slices)
+    # are consumed directly by the Triton writer; non-unit inner strides still copy.
+    if raw_keys.stride(1) != 1 or raw_keys.stride(0) < head_dim:
+        raw_keys = raw_keys.contiguous()
 
     # Device-input eager batches share one immutable metadata snapshot across
     # sparse layers. Host-input/Graph batches read their existing host mirror.
     host_lengths = self.host_values(sequence_lengths)
     host_max_compressed = (max(host_lengths) + 1) // ratio
-    # Replay refreshes this device tensor before launching the captured graph.
-    # Reading the pinned mirror inside capture would freeze an H2D dependency.
-    length_source = (
-        self.main_inputs.sequence_lengths_plus_1_device
-        if graph_decode
-        else sequence_lengths
-    )
-    sequence_lengths = cached_step_value(
-        self,
-        ("decode_lengths", graph_decode, tensor_signature(length_source), q.device),
-        lambda: (
-            length_source - 1
-            if graph_decode
-            else length_source.to(device=q.device, dtype=torch.int32, non_blocking=True)
-        ).contiguous(),
-    )
     invalid_lengths = any(length < 0 for length in host_lengths)
     if invalid_lengths:
         raise RuntimeError("qwen4_exp QSA sequence_lengths must be non-negative")
@@ -116,69 +102,6 @@ def select_decode_tokens(
             "qwen4_exp QSA ordinary decode position ids do not match the "
             f"configured index_factor={index_factor}: got {actual} values "
             f"for batch={batch_size}"
-        )
-    # The MTP draft transports the engine's absolute positions, whose
-    # bookkeeping intentionally differs from the logical cache rows, so
-    # only non-draft decodes can be validated against sequence_lengths.
-    decode_logical_positions = None if self.is_mtp_draft else sequence_lengths
-    get_frequency = getattr(indexer, "rope_inv_freq", None)
-    frequency = get_frequency(rope_config) if callable(get_frequency) else None
-    prepared = None
-    position_state = self.positions(ratio, checks)
-    if graph_decode and self.is_mtp_draft:
-        from rtp_llm.models_py.modules.qwen4_exp.qsa.draft_decode_positions import (
-            try_prepare_decode_positions,
-        )
-
-        prepared = try_prepare_decode_positions(
-            sequence_lengths, position_ids, frequency, rope_config
-        )
-    if position_state is not None:
-        current_cos, current_sin = position_state.rope(rope_config)
-    elif prepared is not None:
-        (
-            current_cos,
-            current_sin,
-            rope_cos,
-            rope_sin,
-            visible_token_lengths,
-            compressed_lengths,
-        ) = prepared
-    elif graph_decode and self.is_mtp_draft:
-        if not is_qsa_rope_style(rope_config, "Base"):
-            raise RuntimeError("qwen4_exp draft Graph requires text-only Base RoPE")
-        # MTP's text position generator repeats one scalar across its
-        # axes. Eager checks equality; Graph capture cannot synchronize.
-        current_cos, current_sin = build_base_rope(
-            position_ids,
-            rope_config,
-            token_count=batch_size,
-            dtype=raw_keys.dtype,
-            device=raw_keys.device,
-            validate_position_axes=False,
-            inv_freq=frequency,
-        )
-    elif graph_decode:
-        # Graph capture uses the engine's canonical text
-        # positions. The C++ graph owner refreshes lengths before replay.
-        current_cos, current_sin = cached_text_rope(
-            self,
-            sequence_lengths,
-            rope_config,
-            indexer,
-            token_count=batch_size,
-            dtype=raw_keys.dtype,
-            device=raw_keys.device,
-        )
-    else:
-        current_cos, current_sin = build_qsa_rope(
-            position_ids,
-            rope_config,
-            token_count=batch_size,
-            dtype=raw_keys.dtype,
-            device=raw_keys.device,
-            logical_positions=decode_logical_positions,
-            checks=checks,
         )
 
     kv_tokens_per_block = int(self.indexer_kv_cache.seq_size_per_block)
@@ -223,17 +146,156 @@ def select_decode_tokens(
         device=q.device,
     )
 
-    active = state_table.ne(0).any(dim=1) if self.main_inputs.is_s_padded else None
+    frequency = indexer.rope_inv_freq(rope_config)
+    prepared = None
+    prepared_masked = False
+    object.__setattr__(self, "_decode_main_kv_lens", None)
+    position_state = self.positions(ratio, checks)
+    if graph_decode and self.is_mtp_draft and position_state is None:
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.draft_decode_positions import (
+            try_prepare_decode_positions,
+        )
+
+        main_block_table = self.main_inputs.kv_cache_kernel_block_id_device
+        can_fuse_main = (
+            main_block_table is not None
+            and main_block_table.is_cuda
+            and main_block_table.device == q.device
+            and main_block_table.dtype == torch.int32
+            and main_block_table.ndim == 2
+            and main_block_table.shape[0] == batch_size
+            and main_block_table.shape[1] > 0
+            and main_block_table.stride(1) == 1
+        )
+        fused_prep = try_prepare_decode_positions(
+            self.main_inputs.sequence_lengths_plus_1_device,
+            position_ids,
+            frequency,
+            rope_config,
+            sub_one=True,
+            state_table=state_table if self.main_inputs.is_s_padded else None,
+            main_table=(
+                main_block_table
+                if (self.main_inputs.is_s_padded and can_fuse_main)
+                else None
+            ),
+            compute_main_kv_lens=can_fuse_main,
+        )
+        if fused_prep is not None:
+            (
+                sequence_lengths,
+                current_cos,
+                current_sin,
+                rope_cos,
+                rope_sin,
+                visible_token_lengths,
+                compressed_lengths,
+                main_kv_lens,
+            ) = fused_prep
+            prepared = True
+            prepared_masked = True
+            if main_kv_lens is not None:
+                object.__setattr__(
+                    self,
+                    "_decode_main_kv_lens",
+                    (
+                        self.main_inputs,
+                        batch_size,
+                        main_block_table,
+                        main_kv_lens.view(batch_size, 1),
+                    ),
+                )
 
     if prepared is None:
-        visible, compressed, _, block_starts = cached_query_geometry(
-            self, sequence_lengths, 1, ratio
+        # Replay refreshes this device tensor before launching the captured graph.
+        # Reading the pinned mirror inside capture would freeze an H2D dependency.
+        length_source = (
+            self.main_inputs.sequence_lengths_plus_1_device
+            if graph_decode
+            else sequence_lengths
         )
-        visible_token_lengths = visible.reshape(-1)
-        compressed_lengths = compressed.reshape(-1)
-    if active is not None:
-        visible_token_lengths = torch.where(active, visible_token_lengths, 0)
-        compressed_lengths = torch.where(active, compressed_lengths, 0)
+        sequence_lengths = cached_step_value(
+            self,
+            ("decode_lengths", graph_decode, tensor_signature(length_source), q.device),
+            lambda: (
+                length_source - 1
+                if graph_decode
+                else length_source.to(
+                    device=q.device, dtype=torch.int32, non_blocking=True
+                )
+            ).contiguous(),
+        )
+        # The MTP draft transports the engine's absolute positions, whose
+        # bookkeeping intentionally differs from the logical cache rows, so
+        # only non-draft decodes can be validated against sequence_lengths.
+        decode_logical_positions = None if self.is_mtp_draft else sequence_lengths
+        if graph_decode and self.is_mtp_draft:
+            from rtp_llm.models_py.modules.qwen4_exp.qsa.draft_decode_positions import (
+                try_prepare_decode_positions,
+            )
+
+            prepared = try_prepare_decode_positions(
+                sequence_lengths, position_ids, frequency, rope_config
+            )
+        if position_state is not None:
+            current_cos, current_sin = position_state.rope(rope_config)
+        elif prepared is not None:
+            (
+                current_cos,
+                current_sin,
+                rope_cos,
+                rope_sin,
+                visible_token_lengths,
+                compressed_lengths,
+            ) = prepared
+        elif graph_decode and self.is_mtp_draft:
+            if not is_qsa_rope_style(rope_config, "Base"):
+                raise RuntimeError("qwen4_exp draft Graph requires text-only Base RoPE")
+            # MTP's text position generator repeats one scalar across its
+            # axes. Eager checks equality; Graph capture cannot synchronize.
+            current_cos, current_sin = build_base_rope(
+                position_ids,
+                rope_config,
+                token_count=batch_size,
+                dtype=raw_keys.dtype,
+                device=raw_keys.device,
+                validate_position_axes=False,
+                inv_freq=frequency,
+            )
+        elif graph_decode:
+            # Graph capture uses the engine's canonical text
+            # positions. The C++ graph owner refreshes lengths before replay.
+            current_cos, current_sin = cached_text_rope(
+                self,
+                sequence_lengths,
+                rope_config,
+                indexer,
+                token_count=batch_size,
+                dtype=raw_keys.dtype,
+                device=raw_keys.device,
+            )
+        else:
+            current_cos, current_sin = build_qsa_rope(
+                position_ids,
+                rope_config,
+                token_count=batch_size,
+                dtype=raw_keys.dtype,
+                device=raw_keys.device,
+                logical_positions=decode_logical_positions,
+                checks=checks,
+            )
+
+    if not prepared_masked:
+        active = state_table.ne(0).any(dim=1) if self.main_inputs.is_s_padded else None
+        if prepared is None:
+            visible, compressed, _, block_starts = cached_query_geometry(
+                self, sequence_lengths, 1, ratio
+            )
+            visible_token_lengths = visible.reshape(-1)
+            compressed_lengths = compressed.reshape(-1)
+        if active is not None:
+            visible_token_lengths = torch.where(active, visible_token_lengths, 0)
+            compressed_lengths = torch.where(active, compressed_lengths, 0)
     compressed_capacity = int(kv_table.shape[1]) * kv_entries_per_block
     exceeds_capacity = host_max_compressed > compressed_capacity
     if exceeds_capacity:
@@ -317,6 +379,7 @@ def select_decode_tokens(
         )
         object.__setattr__(self, "_side_cache_undo", undo)
     else:
+        raw_keys = raw_keys.contiguous()
         cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device=q.device)
         self._write_indexer_cache_transactional(
             raw_keys,
@@ -336,9 +399,29 @@ def select_decode_tokens(
             rope_is_token_aligned=True,
         )
 
-    rotated_q = apply_partial_rope(
-        q, current_cos.unsqueeze(1), current_sin.unsqueeze(1)
-    )
+    rotated_q = None
+    if raw_query:
+        from rtp_llm.models_py.kernels.cuda.qsa.indexer_norm_rope import (
+            try_indexer_norm_rope,
+        )
+
+        rotated_q = try_indexer_norm_rope(
+            q,
+            current_cos,
+            current_sin,
+            indexer.q_norm_gamma,
+            float(indexer.norm_eps),
+        )
+        if rotated_q is None:
+            from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
+                exact_head_rms_norm,
+            )
+
+            q = exact_head_rms_norm(q, indexer.q_norm_gamma, float(indexer.norm_eps))
+    if rotated_q is None:
+        rotated_q = apply_partial_rope(
+            q, current_cos.unsqueeze(1), current_sin.unsqueeze(1)
+        )
     get_weights = getattr(indexer, "score_weights", None)
     score_weights = get_weights(batch_size, q.device) if callable(get_weights) else None
     if score_weights is None:

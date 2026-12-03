@@ -24,6 +24,25 @@ from .qsa_selection import select_qsa_paged_tokens
 from .step_metadata import cached_step_value, tensor_signature
 
 
+def _prefill_indexer_host_mirror(host, device_tensor, metadata_cache):
+    """Use C++'s CPU source or take one batch-local snapshot of the live table."""
+    if (
+        host is not None
+        and host.device.type == "cpu"
+        and host.dtype == device_tensor.dtype
+        and host.shape == device_tensor.shape
+    ):
+        return host
+    if metadata_cache is None:
+        return None
+    # The forward owns its layout and shares these read-only input tensors
+    # across QSA layers. Holding the tensor as the key also owns its storage.
+    key = ("qsa_prefill_indexer_host_mirror", device_tensor)
+    if key not in metadata_cache:
+        metadata_cache[key] = device_tensor.cpu()
+    return metadata_cache[key]
+
+
 def write_prefill_indexer_cache(
     self,
     raw_keys: torch.Tensor,
@@ -202,6 +221,7 @@ def write_prefill_indexer_cache(
 
         if self._side_cache_undo is not None:
             raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
+        metadata_cache = None if self.main_inputs.is_cuda_graph else self.metadata_cache
         try:
             fused_result = write_zero_prefix_prefill(
                 raw_keys,
@@ -217,20 +237,34 @@ def write_prefill_indexer_cache(
                 page_size=kv_tokens_per_block,
                 norm_eps=float(indexer.norm_eps),
                 emit_dense_keys=True,
-                host_cu_seqlens=(
-                    getattr(self.main_inputs, "cu_seqlens", None)
-                    if not self.main_inputs.is_cuda_graph
-                    else None
+                host_cu_seqlens=_prefill_indexer_host_mirror(
+                    (
+                        getattr(self.main_inputs, "cu_seqlens", None)
+                        if not self.main_inputs.is_cuda_graph
+                        else None
+                    ),
+                    cu_seqlens,
+                    metadata_cache,
                 ),
-                host_kv_table=(
-                    getattr(self.indexer_kv_inputs, "kv_cache_kernel_block_id", None)
-                    if not self.main_inputs.is_cuda_graph
-                    else None
+                host_kv_table=_prefill_indexer_host_mirror(
+                    (
+                        getattr(
+                            self.indexer_kv_inputs, "kv_cache_kernel_block_id", None
+                        )
+                        if not self.main_inputs.is_cuda_graph
+                        else None
+                    ),
+                    kv_table,
+                    metadata_cache,
                 ),
-                host_state_table=(
-                    getattr(self.indexer_state_inputs, "kv_cache_block_id", None)
-                    if not self.main_inputs.is_cuda_graph
-                    else None
+                host_state_table=_prefill_indexer_host_mirror(
+                    (
+                        getattr(self.indexer_state_inputs, "kv_cache_block_id", None)
+                        if not self.main_inputs.is_cuda_graph
+                        else None
+                    ),
+                    state_table,
+                    metadata_cache,
                 ),
             )
         except ValueError:

@@ -178,7 +178,10 @@ grpc::Status PrefillResultStore::fillStartLoadResponsePayload(const SideChannelD
             }
             TensorPbConvert::torchToPb((*payload->mutable_tensors())[name].mutable_tensor(), tensor);
         };
-        fill_tensor("propose_probs", data.propose_probs);
+        payload->set_propose_token_ids_are_point_mass(data.propose_token_ids_are_point_mass);
+        if (!data.propose_token_ids_are_point_mass) {
+            fill_tensor("propose_probs", data.propose_probs);
+        }
         fill_tensor("propose_hidden", data.propose_hidden);
         for (const auto& [name, tensor] : data.first_token_tensors) {
             if (!tensor.defined() || !tensor.device().is_cpu()) {

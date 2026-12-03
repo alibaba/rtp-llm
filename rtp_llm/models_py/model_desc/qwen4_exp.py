@@ -1,3 +1,4 @@
+import os
 import weakref
 from collections.abc import Mapping
 from typing import Any, Dict, Optional
@@ -96,6 +97,12 @@ class Qwen4ExpAttention(Qwen3NextAttention):
     writes and hands request-local token selections to sparse GQA FMHA.
     """
 
+    is_mtp_draft: bool = False
+    # Packed draft projections, installed by prepare_draft_bf16_projections.
+    _draft_merged_qkv_gate_idx: Optional[torch.Tensor] = None
+    _draft_merged_widths: Optional[tuple] = None
+    _draft_merged_sources: Optional[tuple] = None
+
     def __init__(
         self,
         attn_config: AttentionConfigs,
@@ -182,7 +189,22 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             and (self.qsa_indexer.n_heads, self.qsa_indexer.head_dim) == (4, 128)
             and hidden_states.ndim == 2
             and hidden_states.shape[1] == 2560
-            and hidden_states.shape[0] in range(4, 33, 4)
+            and hidden_states.shape[0] in range(4, 65, 4)
+            and not hidden_states.requires_grad
+            and not any(
+                name in self.qsa_indexer.__dict__
+                for name in ("project", "project_raw", "split_projected")
+            )
+        )
+        raw_draft_decode = (
+            self.is_mtp_draft
+            and not bool(qsa_runtime.main_inputs.is_prefill)
+            and not bool(qsa_runtime.main_inputs.is_target_verify)
+            and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+            and (self.qsa_indexer.n_heads, self.qsa_indexer.head_dim) == (4, 128)
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 2560
+            and 1 <= hidden_states.shape[0] <= 32
             and not hidden_states.requires_grad
             and not any(
                 name in self.qsa_indexer.__dict__
@@ -190,7 +212,11 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             )
         )
         raw_query = (
-            (bool(qsa_runtime.main_inputs.is_target_verify) or raw_draft)
+            (
+                bool(qsa_runtime.main_inputs.is_target_verify)
+                or raw_draft
+                or raw_draft_decode
+            )
             and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
@@ -227,6 +253,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 raw_keys,
                 indexer=self.qsa_indexer,
                 rope_config=self.qsa_rope_config,
+                **({"raw_query": True} if raw_query else {}),
             )
         if self.is_mtp_draft and bool(qsa_runtime.main_inputs.is_cuda_graph):
             return qsa_runtime.select_draft_graph_tokens(
@@ -398,7 +425,53 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 )
 
                 prepared = None
+                precomputed_qkv = None
+                merged_w = self._draft_merged_qkv_gate_idx
+                is_draft_decode_merged = (
+                    not bool(qsa_runtime.main_inputs.is_prefill)
+                    and not bool(qsa_runtime.main_inputs.is_target_verify)
+                    and 1 <= hidden_states.shape[0] <= 32
+                )
+                is_draft_extend_merged = (
+                    bool(qsa_runtime.main_inputs.is_prefill)
+                    and bool(getattr(qsa_runtime.main_inputs, "is_cuda_graph", False))
+                    and not bool(qsa_runtime.main_inputs.is_target_verify)
+                    and 1 <= hidden_states.shape[0] <= 64
+                    and os.getenv("RTP_QWEN4_DRAFT_EXTEND_MERGED_PROJ", "1") != "0"
+                )
                 if (
+                    merged_w is not None
+                    and self.is_mtp_draft
+                    and self.qk_fuse_norm is not None
+                    and (is_draft_decode_merged or is_draft_extend_merged)
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[1] == merged_w.shape[1]
+                    and hidden_states.is_contiguous()
+                    and not hidden_states.requires_grad
+                    and self._draft_merged_sources
+                    == (self.qkv_proj, self.gate, self.qsa_indexer)
+                    and not (
+                        self.qkv_proj._forward_pre_hooks
+                        or self.qkv_proj._forward_hooks
+                        or self.gate._forward_pre_hooks
+                        or self.gate._forward_hooks
+                        or torch.nn.modules.module._global_forward_pre_hooks
+                        or torch.nn.modules.module._global_forward_hooks
+                    )
+                    and not any(
+                        name in self.qsa_indexer.__dict__
+                        for name in ("project", "project_raw", "split_projected")
+                    )
+                ):
+                    qkv_w, gate_w, _ = self._draft_merged_widths
+                    merged_out = torch.nn.functional.linear(hidden_states, merged_w)
+                    precomputed_qkv = merged_out[:, :qkv_w]
+                    gate = merged_out[:, qkv_w : qkv_w + gate_w]
+                    projected_qk = merged_out[:, qkv_w + gate_w :]
+                    prepared = (gate, projected_qk)
+                elif (
                     type(self.qsa_indexer) is Qwen4ExpQSAIndexer
                     and hidden_states.ndim == 2
                     and (
@@ -444,7 +517,33 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         cu_seqlens=qsa_runtime.main_inputs.cu_seqlens_device,
                     )
                 else:
-                    set_selected(selected)
+                    if (
+                        type(self) is Qwen4ExpAttention
+                        and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+                        and type(fmha_impl) is _sparse_gqa_backend.SparseGqaFmhaImpl
+                        and (
+                            bool(qsa_runtime.main_inputs.is_target_verify)
+                            or (
+                                self.is_mtp_draft
+                                and (
+                                    not bool(qsa_runtime.main_inputs.is_prefill)
+                                    or bool(qsa_runtime.main_inputs.is_cuda_graph)
+                                )
+                            )
+                        )
+                        and int(self.qsa_indexer.token_budget) == 2048
+                        and int(self.qsa_indexer.compress_ratio) == 4
+                        and "_qsa_selected_indices" not in self.__dict__
+                    ):
+                        set_selected(selected, packed_qsa_decode=True)
+                    else:
+                        set_selected(selected)
+                    decode_kv_lens = qsa_runtime._decode_main_kv_lens
+                    if (
+                        decode_kv_lens is not None
+                        and type(fmha_impl) is _sparse_gqa_backend.SparseGqaFmhaImpl
+                    ):
+                        fmha_impl._qsa_decode_visible_lengths = decode_kv_lens
                 fused_gate_forward = getattr(
                     fmha_impl, "forward_with_output_gate", None
                 )
@@ -454,7 +553,11 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         all_reduce,
                     )
 
-                    qkv = self.qkv_proj(hidden_states)
+                    qkv = (
+                        precomputed_qkv
+                        if precomputed_qkv is not None
+                        else self.qkv_proj(hidden_states)
+                    )
                     norm_gate_forward = getattr(
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
@@ -539,6 +642,9 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             self.self_attn.prefill_gdn = Qwen4Sm120GdnPrefill(
                 native.linear_attn_config, native.parallelism_config, native.weights
             )
+            decode_gdn = getattr(self.self_attn, "decode_gdn", None)
+            if decode_gdn is not None:
+                decode_gdn._qwen4_layer_idx = layer_idx
             from rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm import (
                 Qwen4PrefillGatedNorm,
             )
@@ -604,6 +710,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     def _build_residual_modules(
         self, config: ModelConfig, weights: Dict[str, torch.Tensor]
     ) -> None:
+        is_mtp = bool(getattr(config, "is_mtp", False))
         self.attn_hyper_connection = GatedResidual(
             weights[W.qwen4_hc_attn_norm],
             weights[W.qwen4_hc_attn_mix_down],
@@ -612,6 +719,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             hc_mult=config.hc_mult,
             norm_eps=config.layernorm_eps,
             role=getattr(self, "_execution_role", "PDFUSION"),
+            is_mtp=is_mtp,
             weight_scales=tuple(
                 weights.get(name + FP8_STORAGE_SCALE_SUFFIX)
                 for name in (
@@ -629,6 +737,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             hc_mult=config.hc_mult,
             norm_eps=config.layernorm_eps,
             role=getattr(self, "_execution_role", "PDFUSION"),
+            is_mtp=is_mtp,
             weight_scales=tuple(
                 weights.get(name + FP8_STORAGE_SCALE_SUFFIX)
                 for name in (
@@ -734,7 +843,10 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             hidden_states, hyper_states, inject_weights = self.mlp_hyper_connection(
                 hyper_states
             )
-        hidden_states = self.mlp(hidden_states)
+        if isinstance(self.mlp, Qwen4MoeLayer) and attn_meta.is_target_verify:
+            hidden_states = self.mlp(hidden_states, is_target_verify=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
         return hyper_states, hidden_states, inject_weights
 
 
@@ -748,6 +860,7 @@ class Qwen4ExpModel(Qwen35Model):
     """
 
     _decoder_layer_cls = Qwen4ExpDecoderLayer
+    _warming_fused_ar = None
     # Regions that are not a layer's attention region. Every one must be listed or
     # `_attention_tag` sees more than one candidate and raises -- full-attention
     # layers own three regions once the indexer is enabled.
@@ -910,6 +1023,10 @@ class Qwen4ExpModel(Qwen35Model):
         status = self.__dict__.get("_cpu_target_status")
         if status is not None:
             status.close()
+        workspaces = self.__dict__.get("_fused_graph_workspaces", [])
+        while workspaces:
+            workspaces[-1].close()
+            workspaces.pop()
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.close()
@@ -1090,19 +1207,36 @@ class Qwen4ExpModel(Qwen35Model):
         if hook is not None:
             hook(phase, int(self.parallelism_config.get_attn_tp_rank()))
 
+    def cuda_graph_uses_device_kv_length(self) -> bool:
+        """QSA replay uses fixed storage and device cumulative KV lengths.
+
+        Eager/prefill backends retain their exact host total. The native wrapper
+        restores it on fallback, before constructing an eager attention impl.
+        """
+        return torch.version.hip is None and bool(
+            getattr(self.config, "enable_qwen4_qsa", False)
+        )
+
     def on_cuda_graph_warmup(self, inputs: PyModelInputs) -> None:
         """Release eager-only state after each graph warmup forward."""
         if get_primary_attention_inputs(inputs).is_target_verify:
+            from rtp_llm.models_py.modules.qwen4_exp.moe.fused_workspace import prepare
+
+            prepare(self, inputs)
             self._ple_coordinator().clear_speculative_target_graph_capture()
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Retain model-owned tensors for this captured graph instance."""
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
+        if self.__dict__.get("_warming_fused_ar") is not None:
+            from rtp_llm.models_py.modules.qwen4_exp.moe.fused_workspace import finish
+
+            finish(self)
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.finish_graph_capture()
-        return self._ple_coordinator().save_speculative_target_graph_capture(graph_key)
+        self._ple_coordinator().save_speculative_target_graph_capture(graph_key)
 
     def on_cuda_graph_replay(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Activate the model state belonging to the graph that just replayed."""
@@ -1291,6 +1425,7 @@ class Qwen4ExpModel(Qwen35Model):
             hc_mult=model_config.hc_mult,
             norm_eps=model_config.layernorm_eps,
             role=getattr(self.parallelism_config, "role_type", "PDFUSION"),
+            is_mtp=bool(getattr(model_config, "is_mtp", False)),
             weight_scales=(
                 weights.global_weights.get(
                     W.qwen4_hc_mixer_mix_down + FP8_STORAGE_SCALE_SUFFIX
@@ -1431,7 +1566,28 @@ class Qwen4ExpModel(Qwen35Model):
         )
 
         pending_injection = None
-        defer_residual = (
+        is_mtp = bool(getattr(getattr(self, "config", None), "is_mtp", False))
+        fuse_small_mixer = (
+            (
+                (not is_mtp and getattr(attn_meta, "is_target_verify", False))
+                or (
+                    is_mtp
+                    and not self.ple_layers
+                    and len(self.layers) == 1
+                    and isinstance(self.layers[0], Qwen4ExpDecoderLayer)
+                )
+            )
+            and isinstance(self.hyper_connection_mixer, GatedResidual)
+            and self.hyper_connection_mixer.down_projection is None
+            and hyper_states.is_cuda
+            and torch.version.hip is None
+            and hyper_states.ndim == 2
+            and hyper_states.shape[1] == 10240
+            and 1 <= hyper_states.shape[0] <= 64
+            and hyper_states.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(hyper_states.device) == (12, 0)
+        )
+        defer_residual = fuse_small_mixer or (
             not is_cuda_graph
             and hyper_states.is_cuda
             and torch.version.hip is None
@@ -1441,6 +1597,11 @@ class Qwen4ExpModel(Qwen35Model):
             and hyper_states.dtype == torch.bfloat16
             and torch.cuda.get_device_capability(hyper_states.device) == (12, 0)
         )
+        if (
+            torch.nn.modules.module._global_forward_pre_hooks
+            or torch.nn.modules.module._global_forward_hooks
+        ):
+            defer_residual = False
         qsa_metadata_cache = {}
         for i, decoder_layer in enumerate(self.layers):
             if str(i) in self.ple_layers:
@@ -1495,7 +1656,14 @@ class Qwen4ExpModel(Qwen35Model):
                 attn_meta=attn_meta,
                 qsa_runtime=qsa_runtime,
             )
-            if defer_residual and isinstance(decoder_layer, Qwen4ExpDecoderLayer):
+            if (
+                defer_residual
+                and isinstance(decoder_layer, Qwen4ExpDecoderLayer)
+                and isinstance(decoder_layer.attn_hyper_connection, GatedResidual)
+                and not decoder_layer._forward_pre_hooks
+                and not decoder_layer._forward_hooks
+                and "forward" not in decoder_layer.__dict__
+            ):
                 hyper_states, pending_output, pending_gate = (
                     decoder_layer.forward_deferred(
                         hyper_states,
@@ -1516,18 +1684,20 @@ class Qwen4ExpModel(Qwen35Model):
                 )
             publish_layer_side_caches(self.kv_cache, i, side_cache_writers)
 
-        # PLE and MTP/global-mixer consumers observe the materialized BF16 stream.
-        if pending_injection is not None:
-            hyper_states = inject_into_residual(hyper_states, *pending_injection)
-
-        if getattr(self, "_capture_mtp_target_hidden", False):
-            # The pre-collapse stream is the MTP input. Return it as a
-            # first-class output: graph replay does not rerun Python, so a
-            # mutable model attribute alone would expose the capture-time rows.
-            self._mtp_target_hidden_states = hyper_states
+        if fuse_small_mixer and pending_injection is not None:
+            hidden_states, hyper_states, _ = (
+                self.hyper_connection_mixer.forward_with_injection(
+                    hyper_states, *pending_injection
+                )
+            )
         else:
-            self._mtp_target_hidden_states = None
-        hidden_states, _, _ = self.hyper_connection_mixer(hyper_states)
+            if pending_injection is not None:
+                hyper_states = inject_into_residual(hyper_states, *pending_injection)
+            hidden_states, _, _ = self.hyper_connection_mixer(hyper_states)
+        # Graph replay must expose the materialized BF16 stream to MTP.
+        self._mtp_target_hidden_states = (
+            hyper_states if getattr(self, "_capture_mtp_target_hidden", False) else None
+        )
         if self._mtp_target_hidden_states is not None:
             return PyModelOutputs(hidden_states, self._mtp_target_hidden_states)
         return PyModelOutputs(hidden_states)

@@ -62,9 +62,8 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
     RTP_LLM_CHECK_WITH_INFO(tensor.dim() == (block_table ? 3 : 1)
                                 && tensor.size(0) == static_cast<int64_t>(rows.size()),
                             "cache payload row count must match its group tags (groups)");
-    if (rows.size() <= 1) {
-        return tensor;
-    }
+    // The caller supplies a permutation; only the exact identity permutation
+    // can reuse the source tensor (a merely sorted non-identity list could not).
     bool is_identity = true;
     for (size_t i = 0; i < rows.size(); ++i) {
         if (rows[i] != static_cast<int64_t>(i)) {
@@ -76,6 +75,8 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
         return tensor;
     }
     if (tensor.is_cuda()) {
+        // ATen keeps the pinned source alive for the async copy. index_select
+        // follows it on the same stream, while the CPU can publish TP metadata.
         auto host_idx = torch::empty({static_cast<int64_t>(rows.size())},
                                      torch::TensorOptions(torch::kInt64).pinned_memory(true));
         std::memcpy(host_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
@@ -236,6 +237,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
+    encode_flag(inputs.target_greedy_tokens_requested, GptModelInputControlFlag::kControlTargetGreedyTokens);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
@@ -283,8 +285,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
 
 torch::Tensor makeModelInputShapeHintsTensor(const GptModelInputs& inputs) {
     const auto shape_hints = getModelInputShapeHints(inputs);
-    auto tensor =
-        torch::empty({static_cast<int64_t>(shape_hints.size())}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
+    auto       tensor      = torch::empty({static_cast<int64_t>(shape_hints.size())},
+                               torch::TensorOptions(torch::kInt64).pinned_memory(true));
     std::copy(shape_hints.begin(), shape_hints.end(), tensor.data_ptr<int64_t>());
     return tensor;
 }
@@ -361,8 +363,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     // skips the init and falls back to NCCL automatically inside execBroadcastCpu.
 
     // first sync stage: shape hints
-    auto shape_hints_t   = makeModelInputShapeHintsTensor(inputs);
-    auto shape_hints_ptr = shape_hints_t.data_ptr<int64_t>();
+    auto shape_hints_t                                     = makeModelInputShapeHintsTensor(inputs);
+    auto shape_hints_ptr                                   = shape_hints_t.data_ptr<int64_t>();
     shape_hints_ptr[GptModelInputIndex::recordExecutionId] = inputs.record_execution_id;
 
     // CPU broadcast: routed through CpuTpBroadcaster (UDS) when intra-node;
@@ -387,22 +389,23 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
             value >= 0, "tpSyncModelInputs received negative %s shape hint: %lld", name, static_cast<long long>(value));
         return value;
     };
-    const auto control_flags         = static_cast<uint32_t>(shape_hints_ptr[GptModelInputIndex::modelControlFlags]);
-    auto       has_flag              = [&](GptModelInputControlFlag flag) { return (control_flags & flag) != 0; };
-    inputs.need_all_logits           = has_flag(GptModelInputControlFlag::kControlNeedAllLogits);
-    inputs.need_all_hidden_states    = has_flag(GptModelInputControlFlag::kControlNeedAllHiddenStates);
-    inputs.skip_lm_head              = shape_hints_ptr[GptModelInputIndex::skipLmHead];
-    inputs.capture_hidden_states     = shape_hints_ptr[GptModelInputIndex::captureHiddenStates];
-    inputs.need_moe_gating           = has_flag(GptModelInputControlFlag::kControlNeedMoeGating);
-    inputs.warmup                    = has_flag(GptModelInputControlFlag::kControlWarmup);
-    inputs.skip_run                  = has_flag(GptModelInputControlFlag::kControlSkipRun);
-    inputs.shutdown                  = has_flag(GptModelInputControlFlag::kControlShutdown);
-    inputs.is_fake_stream            = has_flag(GptModelInputControlFlag::kControlFakeStream);
-    inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
-    inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
-    inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
-    inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
-    inputs.use_opaque_kv_cache_store = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
+    const auto control_flags      = static_cast<uint32_t>(shape_hints_ptr[GptModelInputIndex::modelControlFlags]);
+    auto       has_flag           = [&](GptModelInputControlFlag flag) { return (control_flags & flag) != 0; };
+    inputs.need_all_logits        = has_flag(GptModelInputControlFlag::kControlNeedAllLogits);
+    inputs.need_all_hidden_states = has_flag(GptModelInputControlFlag::kControlNeedAllHiddenStates);
+    inputs.skip_lm_head           = shape_hints_ptr[GptModelInputIndex::skipLmHead];
+    inputs.capture_hidden_states  = shape_hints_ptr[GptModelInputIndex::captureHiddenStates];
+    inputs.need_moe_gating        = has_flag(GptModelInputControlFlag::kControlNeedMoeGating);
+    inputs.warmup                 = has_flag(GptModelInputControlFlag::kControlWarmup);
+    inputs.skip_run               = has_flag(GptModelInputControlFlag::kControlSkipRun);
+    inputs.shutdown               = has_flag(GptModelInputControlFlag::kControlShutdown);
+    inputs.is_fake_stream         = has_flag(GptModelInputControlFlag::kControlFakeStream);
+    inputs.is_middle_chunk_only   = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
+    inputs.is_target_verify       = has_flag(GptModelInputControlFlag::kControlTargetVerify);
+    inputs.target_greedy_tokens_requested = has_flag(GptModelInputControlFlag::kControlTargetGreedyTokens);
+    inputs.is_draft_extend                = has_flag(GptModelInputControlFlag::kControlDraftExtend);
+    inputs.pd_separation                  = has_flag(GptModelInputControlFlag::kControlPdSeparation);
+    inputs.use_opaque_kv_cache_store      = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     inputs.kv_block_stride_bytes =
         static_cast<size_t>(checkedHint(GptModelInputIndex::kvBlockStrideBytes, "kvBlockStrideBytes"));
     inputs.kv_scale_stride_bytes =
@@ -428,8 +431,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     const auto engram_width    = checkedHint(GptModelInputIndex::engramTokenWindowWidth, "engramTokenWindowWidth");
     const auto mm_features_num = checkedHint(GptModelInputIndex::mmFeaturesNum, "mmFeaturesNum");
     if (mm_features_num) {
-        mm_features_shape_t =
-            torch::empty({mm_features_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
+        mm_features_shape_t = torch::empty({mm_features_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         mm_features_shape_ptr = mm_features_shape_t.data_ptr<int64_t>();
         for (int64_t i = 0; i < mm_features_num; ++i) {
             mm_features_shape_ptr[i] =
@@ -552,13 +554,13 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.prefix_lengths       = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                {context_batch_size},
                                          pickAlloc(GptModelInputDeviceBit::kDeviceBitPrefixLengths));
-        const auto publish_count = checkedHint(GptModelInputIndex::cacheStorePublishStartTokens,
-                                               "cacheStorePublishStartTokens");
-        inputs.cache_store_publish_start_tokens = publish_count ?
-            allocBuf(rtp_llm::DataType::TYPE_INT32, {publish_count}) :
-            torch::Tensor();
+        const auto publish_count =
+            checkedHint(GptModelInputIndex::cacheStorePublishStartTokens, "cacheStorePublishStartTokens");
+        inputs.cache_store_publish_start_tokens =
+            publish_count ? allocBuf(rtp_llm::DataType::TYPE_INT32, {publish_count}) : torch::Tensor();
         const auto final_count = checkedHint(GptModelInputIndex::p2pFinalPrefill, "p2pFinalPrefill");
-        inputs.p2p_final_prefill = final_count ? allocBuf(rtp_llm::DataType::TYPE_BOOL, {final_count}) : torch::Tensor();
+        inputs.p2p_final_prefill =
+            final_count ? allocBuf(rtp_llm::DataType::TYPE_BOOL, {final_count}) : torch::Tensor();
         if (max_kernel_blocks != 0) {
             // kv_cache_kernel_block_id residency follows the producer (rank 0): device only when
             // RTP_LLM_DEVICE_INPUT publishes it to CUDA. Follow the root bitmap so the packed-buffer
@@ -615,10 +617,13 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.lm_output_indexes     = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                 {checkedHint(GptModelInputIndex::lmOutputIndexes, "lmOutputIndexes")},
                                             pickAlloc(GptModelInputDeviceBit::kDeviceBitLmOutputIndexes));
-        const auto deadline_length = checkedHint(GptModelInputIndex::requestDeadlineMsLength, "requestDeadlineMsLength");
+        const auto deadline_length =
+            checkedHint(GptModelInputIndex::requestDeadlineMsLength, "requestDeadlineMsLength");
         inputs.request_deadline_ms = deadline_length ?
-            allocBuf(rtp_llm::DataType::TYPE_INT64, {deadline_length},
-                     pickAlloc(GptModelInputDeviceBit::kDeviceBitRequestDeadlineMs)) : torch::Tensor();
+                                         allocBuf(rtp_llm::DataType::TYPE_INT64,
+                                                  {deadline_length},
+                                                  pickAlloc(GptModelInputDeviceBit::kDeviceBitRequestDeadlineMs)) :
+                                         torch::Tensor();
         if (combo_position_ids_size) {
             inputs.combo_position_ids = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                  {combo_position_ids_size},

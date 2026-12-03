@@ -1,5 +1,7 @@
 """SM120 CUTLASS NVFP4 MoE with BF16 input and fused activation quantization."""
 
+import os
+
 import torch
 from flashinfer import ActivationType
 from flashinfer.fused_moe import cutlass_fused_moe
@@ -47,7 +49,21 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             )
         )
         quant_config = config.model_config.quant_config
-        checker.check(quant_config is not None and not quant_config.is_quanted())
+        # Qwen4's validated ModelOpt export uses the same prepared packed
+        # weights/scales as the online path. Keep other prequantized formats
+        # excluded: their layout and scale contracts have not been validated.
+        checker.check(
+            quant_config is not None
+            and (
+                not quant_config.is_quanted()
+                or (
+                    config.model_config.model_type in ("qwen4_exp", "qwen4_exp_mtp")
+                    and config.model_config._qwen4_nvfp4_source
+                    and quant_config.bits == 4
+                    and quant_config.group_size() == 16
+                )
+            )
+        )
         checker.check(not config.has_redundant_experts)
         checker.check(not config.model_config.eplb_config.enable_eplb())
         checker.check(config.tp_size == config.ep_size or tensor_parallel)
@@ -63,6 +79,28 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
         self.quant_scales = prepared.cutlass_quant_scales()
         self.ep_size, self.ep_rank = prepared.ep_size, prepared.ep_rank
         self.tp_size, self.tp_rank = prepared.tp_size, prepared.tp_rank
+
+        self.sm120_prefill = None
+        pinned = os.getenv("RTP_QWEN4_PREFILL_NVFP4_LIBRARY")
+        if (
+            pinned
+            and str(config.parallelism_config.role_type).rsplit(".", 1)[-1] == "PREFILL"
+            and config.model_config.model_type == "qwen4_exp"
+            and config.model_config._qwen4_nvfp4_source
+            and self.ep_size == 2
+            and self.tp_size == 1
+            and self.w1.shape == (256, 1280, 160)
+            and self.w2.shape == (256, 2560, 40)
+            and self.w1.is_cuda
+            and torch.version.cuda == "13.0"
+            and torch.cuda.get_device_name(self.w1.device)
+            == "NVIDIA RTX PRO 5000 72GB Blackwell"
+        ):
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_prefill import (
+                Sm120Prefill073,
+            )
+
+            self.sm120_prefill = Sm120Prefill073(pinned, self.w1.device)
 
     @property
     def local_num_experts(self):
@@ -88,6 +126,37 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
                 "CUTLASS NVFP4 requires global expert IDs and output router weighting"
             )
         expert_x = payload.expert_x
+        if extra_expert_args and "sm120_verify_runner" in extra_expert_args:
+            output = extra_expert_args["sm120_verify_runner"](self, payload)
+            if output is not None:
+                return CombineForwardPayload(fused_expert_output=output)
+        if (
+            self.sm120_prefill is not None
+            and expert_x.ndim == 2
+            and expert_x.dtype == torch.bfloat16
+            and expert_x.is_contiguous()
+            and expert_x.shape[0] >= 128
+            and expert_x.shape[1] == 2560
+            and self.w1.ndim == self.w2.ndim == 3
+            and self.w1.shape[0] == self.w2.shape[0]
+            and self.w1.shape[2] * 16 == expert_x.shape[1]
+            and self.w2.shape[1] == expert_x.shape[1]
+            and self.w1.shape[1] == 32 * self.w2.shape[2]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            output = self.sm120_prefill(
+                expert_x,
+                payload.expert_topk_ids.to(torch.int32),
+                payload.expert_topk_weights.to(torch.float32),
+                self.w1,
+                self.w2,
+                self.quant_scales,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+            )
+            return CombineForwardPayload(fused_expert_output=output)
         output = cutlass_fused_moe(
             input=expert_x,
             input_sf=None,

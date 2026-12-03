@@ -248,6 +248,7 @@ def _merge_sparse_paged_splits_kernel(
     HEADS: tl.constexpr,
     QUERIES: tl.constexpr,
     WITH_GATE: tl.constexpr,
+    GATE_ROW_STRIDE: tl.constexpr = 0,
 ):
     row = tl.program_id(0).to(tl.int64)
     splits = tl.arange(0, NUM_SPLITS)
@@ -267,7 +268,9 @@ def _merge_sparse_paged_splits_kernel(
         head = (row // QUERIES) % HEADS
         query = row % QUERIES
         offset = ((batch * QUERIES + query) * HEADS + head) * D + rd
-        gate = tl.load(gate_ptr + offset).to(tl.float32)
+        gate_row_stride = GATE_ROW_STRIDE if GATE_ROW_STRIDE > 0 else (HEADS * D)
+        gate_offset = (batch * QUERIES + query) * gate_row_stride + head * D + rd
+        gate = tl.load(gate_ptr + gate_offset).to(tl.float32)
         sigmoid = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
         out = out.to(tl.bfloat16).to(tl.float32) * sigmoid
     else:
@@ -292,6 +295,8 @@ def sparse_paged_gqa_attn(
     fp16_pv: bool = False,
     validate_selected: bool = True,
     _validated_plan=None,
+    packed_qsa_tail: bool = False,
+    skip_empty_verify_tiles: bool = False,
 ) -> torch.Tensor:
     """Attend to request-local token indices in a paged main MHA cache.
 
@@ -316,15 +321,22 @@ def sparse_paged_gqa_attn(
     if q.dim() != 4 or q.dtype != torch.bfloat16 or not q.is_cuda:
         raise ValueError("q must be a rank-4 BF16 CUDA tensor")
     batch, q_heads, query_len, head_dim = q.shape
-    if output_gate is not None and not (
-        output_gate.shape == (batch, query_len, q_heads, head_dim)
-        and output_gate.dtype == torch.bfloat16
-        and output_gate.device == q.device
-        and output_gate.is_contiguous()
-    ):
-        raise ValueError(
-            "QSA output gate must be contiguous BF16 [B,S,H,D] on the query device"
+    if output_gate is not None:
+        gate_row_ok = output_gate.is_contiguous() or (
+            query_len == 1
+            and output_gate.stride(2) == head_dim
+            and output_gate.stride(3) == 1
+            and output_gate.stride(0) >= q_heads * head_dim
         )
+        if not (
+            output_gate.shape == (batch, query_len, q_heads, head_dim)
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.device == q.device
+            and gate_row_ok
+        ):
+            raise ValueError(
+                "QSA output gate must be contiguous BF16 [B,S,H,D] on the query device"
+            )
     if q_heads <= 0 or head_dim <= 0 or head_dim & (head_dim - 1):
         raise ValueError("query heads must be positive and head_dim a power of two")
     if page_size <= 0 or page_size & (page_size - 1):
@@ -449,17 +461,21 @@ def sparse_paged_gqa_attn(
             cache_blocks=cache_blocks,
         )
 
-    q = q.contiguous()
+    if q.stride(-1) != 1:
+        q = q.contiguous()
     block_table = block_table.contiguous()
     kv_lens = kv_lens.contiguous()
     selected = selected.contiguous()
-    output = torch.empty_like(q)
     if batch == 0 or query_len == 0:
-        return output
+        return torch.empty(
+            (batch, q_heads, query_len, head_dim), device=q.device, dtype=q.dtype
+        )
 
     selected_width = int(selected.shape[2]) - int(selected_has_count)
     if selected_width == 0:
-        output.zero_()
+        output = torch.zeros(
+            (batch, q_heads, query_len, head_dim), device=q.device, dtype=q.dtype
+        )
         if output_gate is not None:
             output = output * torch.sigmoid(output_gate.transpose(1, 2))
         return output
@@ -476,7 +492,7 @@ def sparse_paged_gqa_attn(
         from rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa import chunk_paged_gqa
 
         return chunk_paged_gqa(
-            q,
+            q.contiguous(),
             kv_cache,
             block_table,
             kv_lens,
@@ -490,21 +506,40 @@ def sparse_paged_gqa_attn(
         preferred_splits,
     )
 
+    use_packed_tail = bool(
+        packed_qsa_tail and not selected_has_count and selected_width == 2051
+    )
     tuned_splits = preferred_splits(
-        q, kv_cache, selected, page_size=page_size, block_k=block_k
+        q,
+        kv_cache,
+        selected,
+        page_size=page_size,
+        block_k=block_k,
+        packed_qsa_tail=use_packed_tail,
     )
     if tuned_splits is not None:
         splits = tuned_splits
 
-    partial = (
-        torch.empty(
+    if splits > 1:
+        output = (
+            torch.empty(
+                (batch, query_len, q_heads, head_dim), device=q.device, dtype=q.dtype
+            ).transpose(1, 2)
+            if output_gate is not None
+            else torch.empty(
+                (batch, q_heads, query_len, head_dim), device=q.device, dtype=q.dtype
+            )
+        )
+        partial = torch.empty(
             (batch, q_heads, query_len, splits, head_dim + 2),
             dtype=torch.float32,
             device=q.device,
         )
-        if splits > 1
-        else output
-    )
+    else:
+        output = torch.empty(
+            (batch, q_heads, query_len, head_dim), device=q.device, dtype=q.dtype
+        )
+        partial = output
     grouped = False
     from rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha import (
         grouped_sparse_paged_split,
@@ -523,6 +558,7 @@ def sparse_paged_gqa_attn(
         block_k=block_k,
         scale=scale_view,
         selected_has_count=selected_has_count,
+        packed_qsa_tail=use_packed_tail,
     )
     if grouped:
         grouped_sparse_paged_split(
@@ -537,6 +573,8 @@ def sparse_paged_gqa_attn(
             scale=scale_view,
             selected_has_count=selected_has_count,
             fp16_pv=fp16_pv,
+            packed_qsa_tail=use_packed_tail,
+            skip_empty_verify_tiles=skip_empty_verify_tiles,
         )
     if not grouped:
         _sparse_paged_online_split_kernel[(query_len * splits, batch, q_heads)](
@@ -569,12 +607,11 @@ def sparse_paged_gqa_attn(
             BLOCKS_PER_SPLIT=triton.cdiv(selected_width, block_k * splits),
         )
     if splits > 1:
-        if output_gate is not None:
-            # The owner consumes [B,S,H,D]. Store that layout directly, while
-            # retaining the public attention result's logical [B,H,S,D] shape.
-            output = torch.empty(
-                (batch, query_len, q_heads, head_dim), device=q.device, dtype=q.dtype
-            ).transpose(1, 2)
+        gate_row_stride = (
+            int(output_gate.stride(0))
+            if (output_gate is not None and query_len == 1)
+            else q_heads * head_dim
+        )
         _merge_sparse_paged_splits_kernel[(batch * q_heads * query_len,)](
             partial,
             output,
@@ -584,6 +621,7 @@ def sparse_paged_gqa_attn(
             HEADS=q_heads,
             QUERIES=query_len,
             WITH_GATE=output_gate is not None,
+            GATE_ROW_STRIDE=gate_row_stride,
         )
     elif output_gate is not None:
         output = output * torch.sigmoid(output_gate.transpose(1, 2))

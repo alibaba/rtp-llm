@@ -45,8 +45,10 @@ class QSARuntimeFixture:
             mrope_dim1=1,
             mrope_dim2=1,
             mrope_dim3=0,
+            indexer_is_neox_style=True,
             mrope_interleaved=True,
             base=10_000,
+            scale=1.0,
         )
         self.indexer = SimpleNamespace(
             head_dim=self.D,
@@ -175,6 +177,7 @@ class QSARuntimeFixture:
             token_budget=8,
             k_norm_gamma=self.indexer.k_norm_gamma,
             norm_eps=self.indexer.norm_eps,
+            rope_inv_freq=lambda _config: None,
         )
 
     @staticmethod

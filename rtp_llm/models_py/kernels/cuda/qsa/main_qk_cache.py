@@ -25,6 +25,7 @@ def _main_qk_norm_rope_cache(
     SF,
     QUERY: tl.constexpr,
     TW: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr,
     CP: tl.constexpr,
     CKV: tl.constexpr,
     SP: tl.constexpr,
@@ -63,9 +64,9 @@ def _main_qk_norm_rope_cache(
     # while its remainder is negative. Inactive warmup rows must not write
     # that negative token offset into the dummy page or its scales.
     page_in_table = (length > 0) & (page >= 0) & (page < TW)
-    physical = tl.load(TABLE + (row // QUERY) * TW + page, page_in_table, other=0).to(
-        tl.int64
-    )
+    physical = tl.load(
+        TABLE + (row // QUERY) * TABLE_ROW_STRIDE + page, page_in_table, other=0
+    ).to(tl.int64)
     valid_page = page_in_table & (physical >= 0) & (physical < PAGES)
     frequency = lane
     axis = tl.where(

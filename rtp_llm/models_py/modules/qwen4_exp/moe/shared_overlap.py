@@ -5,6 +5,7 @@ The routed TP reduction stays on the original stream. The unsharded shared
 branch retains its BF16 output and original fused sigmoid-scale-add boundary.
 """
 
+import os
 from functools import lru_cache
 
 import torch
@@ -24,6 +25,10 @@ class Qwen4MoeLayer(GenericMoeLayer):
 
     _shared_stream = None
     _reused_shared_stream = None
+    _verify_rows = (8, 16, 32, 64)
+    _bf16_verify_overlap = False
+    _verify_expert_args = None
+    _fused_ar = None
 
     def prepare_shared_expert_overlap(self) -> None:
         """Allocate streams only for the explicitly qualified Qwen4 layout."""
@@ -45,9 +50,25 @@ class Qwen4MoeLayer(GenericMoeLayer):
         pc = self.parallelism_config
         role = str(getattr(pc, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
         shared = self.shared_expert
+        if type(shared) is not DenseMLP:
+            return
+        projections = (shared.up_proj, shared.down_proj, self.shared_expert_gate)
+        # FP8 shared experts may keep their (1, hidden) gate in BF16/F16; the
+        # BF16 source layout needs all three projections to be BF16 linears.
+        fp8_shared = (
+            self.config._qwen4_full_fp8_nvfp4
+            and type(shared.up_proj) is Fp8Linear
+            and type(shared.down_proj) is Fp8Linear
+            and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
+        )
+        bf16_shared = self.config._qwen4_nvfp4_source and all(
+            type(projection) is CudaF16Linear
+            and projection.weight.dtype == torch.bfloat16
+            for projection in projections
+        )
         if not (
             role == "DECODE"
-            and getattr(self.config, "_qwen4_full_fp8_nvfp4", False)
+            and (fp8_shared or bf16_shared)
             and pc.tp_size == 2
             and pc.ep_size == 2
             and pc.dp_size == 1
@@ -55,13 +76,9 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and not self.use_ep_shared_allreduce
             and not self.use_unified_tp_allreduce
             and not self.config.eplb_config.enable_eplb()
-            and type(shared) is DenseMLP
             and type(self.fused_moe) is FusedMoe
             and type(self.fused_moe.router) is PureTpRouterNvfp4Cutlass
             and type(self.fused_moe.fused_experts) is CutlassNvfp4Executor
-            and type(shared.up_proj) is Fp8Linear
-            and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
             and tuple(shared.up_proj.weight.shape) == (1280, 2560)
             and tuple(shared.down_proj.weight.shape) == (2560, 640)
             and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
@@ -71,22 +88,43 @@ class Qwen4MoeLayer(GenericMoeLayer):
             == (12, 0)
         ):
             return
-        self._shared_stream = torch.cuda.Stream(device=shared.up_proj.weight.device)
+        self._bf16_verify_overlap = bf16_shared and not self.config.is_mtp
+        if bf16_shared and self.top_k == 10:
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_verify import (
+                prepare_verify_runner,
+            )
+
+            runner = prepare_verify_runner(
+                self.fused_moe.fused_experts, draft=not self._bf16_verify_overlap
+            )
+            if runner is not None:
+                self._verify_expert_args = {"sm120_verify_runner": runner}
+                if self._bf16_verify_overlap and os.getenv(
+                    "RTP_QWEN4_SM120_NVFP4_LIBRARY"
+                ):
+                    self._verify_rows = (8, 12, 16, 24, 32, 48, 64)
         self._reused_shared_stream = _shared_stream_for_device(
             shared.up_proj.weight.device.index
+        )
+        self._shared_stream = (
+            self._reused_shared_stream
+            if self._bf16_verify_overlap
+            else torch.cuda.Stream(device=shared.up_proj.weight.device)
         )
         self._shared_input_ready = torch.cuda.Event()
         self._shared_output_ready = torch.cuda.Event()
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, *, is_target_verify: bool = False
+    ) -> torch.Tensor:
         stream = self._shared_stream
-        # Larger shapes did not improve in the complete TP2 consumer. Keep
-        # their established schedule and each layer's distinct event pair.
-        if (
-            self._reused_shared_stream is not None
-            and hidden_states.ndim == 2
-            and hidden_states.shape[0] in (1, 4)
-        ):
+        rows = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+        if self._bf16_verify_overlap:
+            if not is_target_verify or rows not in self._verify_rows:
+                return super().forward(hidden_states)
+        elif not 1 <= rows <= 32:
+            return super().forward(hidden_states)
+        elif self._reused_shared_stream is not None and rows in (1, 4):
             stream = self._reused_shared_stream
         if not (
             stream is not None
@@ -94,8 +132,6 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and hidden_states.is_cuda
             and hidden_states.device == stream.device
             and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim == 2
-            and 1 <= hidden_states.shape[0] <= 32
             and hidden_states.shape[1] == 2560
             and hidden_states.is_contiguous()
         ):
@@ -103,6 +139,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
 
         main = torch.cuda.current_stream(hidden_states.device)
         capturing = torch.cuda.is_current_stream_capturing()
+        fused_ar = self._fused_ar if capturing and is_target_verify else None
         self._shared_input_ready.record(main)
         try:
             with torch.cuda.stream(stream):
@@ -114,12 +151,21 @@ class Qwen4MoeLayer(GenericMoeLayer):
                     gate = self.shared_expert_gate(hidden_states)
                 finally:
                     self._shared_output_ready.record(stream)
-            experts = self._forward_routed(hidden_states)
+            if fused_ar is not None and fused_ar.rows == rows:
+                experts = self._forward_routed(
+                    hidden_states, fused_ar.args, fuse_reduce=True
+                )
+            elif self._verify_expert_args is not None:
+                experts = self._forward_routed(hidden_states, self._verify_expert_args)
+            else:
+                experts = self._forward_routed(hidden_states)
         finally:
             # Also join on an exception: callers may release/reuse the input.
             self._shared_output_ready.wait(main)
         if not capturing:
             shared.record_stream(main)
             gate.record_stream(main)
+        if fused_ar is not None and fused_ar.rows == rows:
+            return fused_ar.merge(experts, shared, gate, main)
         self.sigmoid_gate_scale_add(gate, shared, experts)
         return experts

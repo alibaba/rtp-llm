@@ -650,20 +650,19 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
             }
             auto sp_output_buffer = getSPOutputBuffer();
             if (sp_output_buffer) {
-                auto propose_probs_cpu =
-                    sp_output_buffer->all_probs.defined() ?
-                        (sp_output_buffer->all_probs.is_cuda() ? sp_output_buffer->all_probs.cpu() :
-                                                                 sp_output_buffer->all_probs) :
-                        torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32));
+                side_data.propose_token_ids_are_point_mass =
+                    !side_data.propose_tokens.empty() && sp_output_buffer->token_ids_are_point_mass;
+                if (!side_data.propose_token_ids_are_point_mass && sp_output_buffer->all_probs.defined()) {
+                    side_data.propose_probs = sp_output_buffer->all_probs.cpu().contiguous();
+                }
                 auto propose_hidden_cpu =
                     sp_output_buffer->hidden_states.defined() ?
                         (sp_output_buffer->hidden_states.is_cuda() ? sp_output_buffer->hidden_states.cpu() :
                                                                      sp_output_buffer->hidden_states) :
                         torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat16));
                 // Keep D2H at publication time; the store must not retain GPU storage.
-                side_data.propose_probs   = propose_probs_cpu.contiguous();
                 side_data.propose_hidden  = propose_hidden_cpu.contiguous();
-                const size_t probs_bytes  = side_data.propose_probs.nbytes();
+                const size_t probs_bytes  = side_data.propose_probs.defined() ? side_data.propose_probs.nbytes() : 0;
                 const size_t hidden_bytes = side_data.propose_hidden.nbytes();
                 // Tensor payload only; excludes protobuf metadata and transport framing.
                 RTP_LLM_LOG_INFO("[MTP_PD_TENSOR_BYTES] unique_key=%s propose_hidden_bytes=%zu "
