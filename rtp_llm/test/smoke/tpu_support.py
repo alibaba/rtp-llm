@@ -28,8 +28,12 @@ def is_tpu_card(gpu_card: str) -> bool:
     return str(gpu_card or "").strip().lower().startswith(("tv", "tpu"))
 
 
+def _env_str(name: str, default: str = "") -> str:
+    return os.environ[name] if name in os.environ else default
+
+
 def _flag_on(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY
+    return _env_str(name).strip().lower() in _TRUTHY
 
 
 def build_epd_service_route_json(prefill_port: int, decode_port: int, vit_port: int, *, service_id: str = "test") -> str:
@@ -59,13 +63,13 @@ def build_vit_server_cmd(
 
 def _stage_from_oss(model_id: str) -> Optional[Path]:
     from rtp_llm.tpu import _oss_io
-    url = os.environ.get(_oss_io.manifest_env_name(model_id), "").strip() or os.environ.get("TPU_MODEL_MANIFEST_URL", "").strip()
+    url = _env_str(_oss_io.manifest_env_name(model_id)).strip() or _env_str("TPU_MODEL_MANIFEST_URL").strip()
     root, manifest = _oss_io.cache_root(None), None
     if url:
         manifest = json.loads(_oss_io.fetch_bytes(url).decode("utf-8"))
     elif (oss_cfg := _oss_io.oss_direct_config()) is not None:
         ak_id, ak_sec, bucket, endpoint, int_ep = oss_cfg
-        wp, now = f"{os.environ.get('TPU_OSS_MODEL_PREFIX', 'models').strip('/') or 'models'}/{model_id}/worker/", int(time.time())
+        wp, now = f"{_env_str('TPU_OSS_MODEL_PREFIX', 'models').strip('/') or 'models'}/{model_id}/worker/", int(time.time())
         keys = _oss_io.list_oss_objects(ak_id, ak_sec, bucket, endpoint, wp, internal_endpoint=int_ep)
         manifest = {"model_id": model_id, "files": {k[len(wp) :]: _oss_io.sign_oss_v1_url(ak_id, ak_sec, bucket, endpoint, k, now=now) for k in sorted(keys) if k.startswith(wp)}}
     if manifest is None:
@@ -74,7 +78,8 @@ def _stage_from_oss(model_id: str) -> Optional[Path]:
     wdir.mkdir(parents=True, exist_ok=True)
     mpath.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
     os.environ["TPU_MODEL_MANIFEST_URL"] = str(mpath)
-    for rel, entry in sorted((manifest.get("files") or {}).items()):
+    files_map = (manifest["files"] if "files" in manifest else None) or {}
+    for rel, entry in sorted(files_map.items()):
         clean = str(rel).lstrip("/")
         if clean and ".." not in Path(clean).parts and not clean.endswith(".safetensors") and (not (dst := wdir / clean).is_file() or dst.stat().st_size <= 0):
             _oss_io.download_single_file(str(entry["url"] if type(entry) is dict else entry), dst, allow_range=False)
@@ -94,10 +99,13 @@ def _rewrite_sp(args_str: str, old_path: str, new_path: str) -> str:
 def stage_tpu_task_model(task_info: Any, smoke_args: Any) -> Any:
     from rtp_llm.tpu import _oss_io
     old_path, base_name = str(task_info.model_path or ""), Path(str(task_info.model_path or "")).name
-    model_id = os.environ.get("TPU_SMOKE_MODEL_ID", "").strip() or _MODEL_ID_ALIASES.get(base_name.lower(), base_name)
-    roots = [r for r in (os.environ.get("TPU_SMOKE_MODEL_ROOT", "").strip(), "/dev/shm/models", "/tmp/tpu_smoke_models") if r]
+    base_key = base_name.lower()
+    model_id = _env_str("TPU_SMOKE_MODEL_ID").strip() or (
+        _MODEL_ID_ALIASES[base_key] if base_key in _MODEL_ID_ALIASES else base_name
+    )
+    roots = [r for r in (_env_str("TPU_SMOKE_MODEL_ROOT").strip(), "/dev/shm/models", "/tmp/tpu_smoke_models") if r]
     resolved: Optional[Path] = (
-        (Path(ov) if ((ov := os.environ.get("TPU_CI_MODEL_DIR", "").strip()) and Path(ov).is_dir()) else None)
+        (Path(ov) if ((ov := _env_str("TPU_CI_MODEL_DIR").strip()) and Path(ov).is_dir()) else None)
         or next((Path(r) / n for r in roots for n in dict.fromkeys(x for x in (base_name, model_id) if x) if (Path(r) / n).is_dir()), None)
         or ((fuse / "worker") if (model_id and (fuse := _oss_io.resolve_fuse_model_root(model_id)) is not None) else None)
         or (_stage_from_oss(model_id) if model_id else None)
@@ -119,7 +127,8 @@ def _free_port() -> int:
 
 
 def _merge_engine_cfg(env_dict: Dict[str, str], updates: Dict[str, Any]) -> None:
-    env_dict["TPU_ENGINE_CONFIG"] = json.dumps({**(json.loads(env_dict["TPU_ENGINE_CONFIG"]) if env_dict.get("TPU_ENGINE_CONFIG") else {}), **updates}, separators=(",", ":"))
+    prev = json.loads(env_dict["TPU_ENGINE_CONFIG"]) if ("TPU_ENGINE_CONFIG" in env_dict and env_dict["TPU_ENGINE_CONFIG"]) else {}
+    env_dict["TPU_ENGINE_CONFIG"] = json.dumps({**prev, **updates}, separators=(",", ":"))
 
 
 def _wait_health(port: int, proc: subprocess.Popen[Any], timeout_s: float) -> None:
@@ -143,7 +152,8 @@ def _wait_health(port: int, proc: subprocess.Popen[Any], timeout_s: float) -> No
 @contextlib.contextmanager
 def tpu_multi_port_worker_context(smoke_args: Any, envs: Dict[str, Dict[str, str]], model_type: str = "", *, enabled: bool = True) -> Iterator[Dict[str, int]]:
     del smoke_args
-    wpy, wsite = os.environ.get("TPU_WORKER_PYTHON", "").strip() or os.environ.get("TPU_CI_PY312_PYTHON", "").strip(), os.environ.get("TPU_CI_PY312_SITE", "").strip()
+    wpy = _env_str("TPU_WORKER_PYTHON").strip() or _env_str("TPU_CI_PY312_PYTHON").strip()
+    wsite = _env_str("TPU_CI_PY312_SITE").strip()
     if not enabled or not _flag_on("SMOKE_TPU_MULTI_PORT_WORKERS"):
         if enabled and wpy:
             for r, e in envs.items():
@@ -155,15 +165,18 @@ def tpu_multi_port_worker_context(smoke_args: Any, envs: Dict[str, Dict[str, str
     p_port, d_port = _free_port(), _free_port()
     while d_port == p_port:
         d_port = _free_port()
-    runner = os.environ.get("TPU_WORKER_RUNNER", "").strip() or _MODEL_TYPE_TO_RUNNER.get(str(model_type or "").strip(), "qwen35")
+    mt_key = str(model_type or "").strip()
+    runner = _env_str("TPU_WORKER_RUNNER").strip() or (
+        _MODEL_TYPE_TO_RUNNER[mt_key] if mt_key in _MODEL_TYPE_TO_RUNNER else "qwen35"
+    )
     wenv = {k: v for k, v in _oss_io.clean_proxy_env(os.environ).items() if k not in _OSS_SECRET_ENVS}
     if wsite:
-        wenv["PYTHONPATH"] = f"{wsite}{os.pathsep}{wenv['PYTHONPATH']}" if wenv.get("PYTHONPATH") else wsite
-    (out_dir := Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", tempfile.gettempdir()))).mkdir(parents=True, exist_ok=True)
+        wenv["PYTHONPATH"] = f"{wsite}{os.pathsep}{wenv['PYTHONPATH']}" if ("PYTHONPATH" in wenv and wenv["PYTHONPATH"]) else wsite
+    (out_dir := Path(_env_str("TEST_UNDECLARED_OUTPUTS_DIR", tempfile.gettempdir()))).mkdir(parents=True, exist_ok=True)
     with (out_dir / "tpu_multi_port_worker.log").open("w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen([wpy or sys.executable, "-m", "rtp_llm.tpu.worker.multi_port_server", "--host", "127.0.0.1", "--prefill-port", str(p_port), "--decode-port", str(d_port), "--runner", runner], env=wenv, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            to = float(os.environ.get("SMOKE_TPU_WORKER_HEALTH_TIMEOUT_S", "180"))
+            to = float(_env_str("SMOKE_TPU_WORKER_HEALTH_TIMEOUT_S", "180"))
             for role, port in (("prefill", p_port), ("decode", d_port)):
                 _wait_health(port, proc, to)
                 if role in envs:
@@ -185,15 +198,16 @@ def verify_tpu_ple_placement(worker_ports: Dict[str, int]) -> None:
         return
     from rtp_llm.tpu import protocol
     for role, expected in (("prefill", "cpu"), ("decode", "tpu")):
-        if not (port := int(worker_ports.get(role, 0))):
+        if not (port := int(worker_ports[role] if role in worker_ports else 0)):
             raise RuntimeError(f"PLE placement check missing worker port for role={role}")
         client = protocol.WorkerClient("127.0.0.1", port, timeout=10.0)
         try:
             raw = client.state()
         finally:
             client.close()
-        payload = raw.get("state") if type(raw) is dict and type(raw.get("state")) is dict else raw
-        actual = str(((payload.get("weights") if type(payload) is dict else None) or {}).get("ple_placement") or "").strip().lower()
+        payload = raw["state"] if type(raw) is dict and "state" in raw and type(raw["state"]) is dict else raw
+        weights = (payload["weights"] if (type(payload) is dict and "weights" in payload) else None) or {}
+        actual = str((weights["ple_placement"] if (type(weights) is dict and "ple_placement" in weights) else None) or "").strip().lower()
         if actual != expected:
             raise RuntimeError(f"TPU {role} weights.ple_placement={actual!r} != expected {expected!r}")
     logging.info("[TPU-SMOKE] ple_placement verified: prefill=cpu decode=tpu")

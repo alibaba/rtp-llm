@@ -12,7 +12,7 @@ import numpy as np
 
 @contextlib.contextmanager
 def patch_sys_modules(mapping: Mapping[str, Any]):
-    saved = {k: sys.modules.get(k) for k in mapping}
+    saved = {k: sys.modules[k] if k in sys.modules else None for k in mapping}
     try:
         for k, v in mapping.items():
             sys.modules[k] = v
@@ -95,7 +95,7 @@ class FakeJax:
         return FakeQ38Array(np.ascontiguousarray(host), device)
 
     def jit(self, fn: Any, **kw: Any) -> Any:
-        dev = kw.get("device")
+        dev = kw["device"] if "device" in kw else None
 
         def _wrap(*a: Any, **k: Any) -> Any:
             out = fn(*a, **k)

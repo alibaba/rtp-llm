@@ -26,6 +26,7 @@ from rtp_llm.tpu.engine.proxy.async_forward import (
     CFG_ASYNC_PIPELINE_DEPTH,
     MODE_V1,
     AsyncForwardConsumer,
+    AsyncStepStats,
     is_decode_payload,
     resolve_pipeline_depth,
 )
@@ -83,7 +84,9 @@ def test_pipelined_depth2_overlap_and_dspark_async_routing() -> None:
     drained = cons.drain()
     assert len(drained) == 2 and drained[0]["hidden_states"][0][:2] == bytes([2, 0x3F]) and drained[1][WIRE_HIDDEN_SKIPPED_KEY] is True and "hidden_states" not in drained[1]
     st = cons.status()
+    last_stats = cons.last_step_stats()
     assert st["max_in_flight_observed"] == 2 and st["pipelined_steps"] >= 2 and st["in_flight_depth"] == 0
+    assert type(last_stats) is AsyncStepStats and st["last_step"] == last_stats.to_dict()
 
     c2 = FakeWorkerClient(max_in_flight=2, device_handles=True)
     cons2 = AsyncForwardConsumer(lambda: c2, cfg={CFG_ASYNC_FORWARD: "1", CFG_ASYNC_PIPELINE_DEPTH: "2"})

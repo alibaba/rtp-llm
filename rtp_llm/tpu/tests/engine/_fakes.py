@@ -36,6 +36,7 @@ class FakeParallelismConfig:
         world_size: int = 1,
         world_rank: int = 0,
         local_rank: int = 0,
+        local_world_size: int = 1,
         tp_rank: int = 0,
         dp_rank: int = 0,
         pp_rank: int = 0,
@@ -49,6 +50,7 @@ class FakeParallelismConfig:
         self.world_size = world_size
         self.world_rank = world_rank
         self.local_rank = local_rank
+        self.local_world_size = local_world_size
         self.tp_rank = tp_rank
         self.dp_rank = dp_rank
         self.pp_rank = pp_rank
@@ -67,7 +69,7 @@ class FakeQwen4ExpHost:
             ckpt_path=ckpt_path,
             model_type="qwen4_exp",
             mm_model_config=SimpleNamespace(is_multimodal=False, include_sep_tokens=False),
-            language_model_only=bool(raw.get("language_model_only", False)),
+            language_model_only=bool(raw["language_model_only"] if "language_model_only" in raw else False),
         )
         cls._parse_mm_config(raw, cfg)
         return cfg
@@ -252,7 +254,7 @@ class FakeWorkerClient(p.WorkerClient):
             return self._respond_fn(inp)
         if self.hidden_wire is not None:
             return {"hidden_states": self.hidden_wire, **({p.AUX_HIDDEN_STATES_KEY: self.aux_wire} if self.aux_wire is not None else {})}
-        n = sum(inp.get(p.INPUT_Q_LENS) or []) or len(inp.get(p.INPUT_TOKEN_IDS) or []) or 1
+        n = sum((inp[p.INPUT_Q_LENS] if p.INPUT_Q_LENS in inp else None) or []) or len((inp[p.INPUT_TOKEN_IDS] if p.INPUT_TOKEN_IDS in inp else None) or []) or 1
         return {"hidden_states": (_BF16_1_0 * n * self.hidden_dim, "bfloat16", [n, self.hidden_dim])}
 
     def send_request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
@@ -260,7 +262,7 @@ class FakeWorkerClient(p.WorkerClient):
         params = dict(params or {})
         self.calls.append((method, params))
         if self.handlers is not None:
-            handler = self.handlers.get(method)
+            handler = self.handlers[method] if method in self.handlers else None
             assert handler is not None, f"unexpected RPC method {method!r}"
             if method == p.METHOD_FORWARD_SUBMIT:
                 self.pending_submits += 1
@@ -287,13 +289,13 @@ class FakeWorkerClient(p.WorkerClient):
             self.submits.append(inp)
             self.pending[h] = (inp, self._respond_fn(inp) if self._respond_fn is not None else None)
             self.max_observed = max(self.max_observed, len(self.pending))
-            rows = len(inp.get(p.INPUT_TOKEN_IDS) or [1])
-            return {"handle": h, "in_flight": len(self.pending), "queue_ahead": len(self.pending) - 1, "shape": [rows, self.hidden_dim], "dtype": "bfloat16", "bucket": f"seq{rows}", "mode": inp.get(p.INPUT_MODE, p.MODE_DECODE), **({p.DEVICE_HIDDEN_HANDLE_KEY: h} if self._device_handles else {})}
+            rows = len((inp[p.INPUT_TOKEN_IDS] if p.INPUT_TOKEN_IDS in inp else None) or [1])
+            return {"handle": h, "in_flight": len(self.pending), "queue_ahead": len(self.pending) - 1, "shape": [rows, self.hidden_dim], "dtype": "bfloat16", "bucket": f"seq{rows}", "mode": inp[p.INPUT_MODE] if p.INPUT_MODE in inp else p.MODE_DECODE, **({p.DEVICE_HIDDEN_HANDLE_KEY: h} if self._device_handles else {})}
         if method == p.METHOD_FORWARD_FETCH:
             h = int(params["handle"])
             inp, pre = self.pending.pop(h)
             base = {"ready": True, "handle": h, "in_flight": len(self.pending), "unconfirmed": len(self.pending), **({p.DEVICE_HIDDEN_HANDLE_KEY: h} if self._device_handles else {})}
-            if inp.get("skip_wire_hidden"):
+            if "skip_wire_hidden" in inp and inp["skip_wire_hidden"]:
                 return {**base, p.WIRE_HIDDEN_SKIPPED_KEY: True, "timings_us": {"enqueue_to_ready_us": 100, "d2h_to_wire_us": 0}}
             if pre is not None:
                 return {**base, "timings_us": {}, **pre}
@@ -318,7 +320,7 @@ class FakeWorkerClient(p.WorkerClient):
         if method == p.METHOD_MTP_COMMIT_AND_PROPOSE:
             inp = dict(params["inputs"])
             acc, k = inp[p.MTP_INPUT_ACCEPTED_TOKENS], int(inp[p.MTP_INPUT_NUM_TOKENS])
-            return {"draft_tokens": [[7 + i + j for j in range(k)] for i in range(len(acc))], "first_proposal": [7 + i for i in range(len(acc))], "kv_lens_after": [int(x) + len(acc[i]) + k - 1 for i, x in enumerate(inp[p.MTP_INPUT_DRAFT_KV_LENS])], "hidden_lens": [len(r) for r in acc], "wire_hiddens_skipped": bool(inp.get(p.MTP_INPUT_SKIP_WIRE_HIDDENS, False))}
+            return {"draft_tokens": [[7 + i + j for j in range(k)] for i in range(len(acc))], "first_proposal": [7 + i for i in range(len(acc))], "kv_lens_after": [int(x) + len(acc[i]) + k - 1 for i, x in enumerate(inp[p.MTP_INPUT_DRAFT_KV_LENS])], "hidden_lens": [len(r) for r in acc], "wire_hiddens_skipped": bool(inp[p.MTP_INPUT_SKIP_WIRE_HIDDENS] if p.MTP_INPUT_SKIP_WIRE_HIDDENS in inp else False)}
         if method == p.METHOD_MTP_ROUND_SUBMIT:
             inp = dict(params["inputs"])
             self._seq += 1
@@ -361,7 +363,7 @@ class SpawnFakeClient:
     def health(self):
         self.health_calls += 1
         self._counter["health"] += 1
-        mode, pid = self.behavior.get("health", "ok"), self.behavior.get("health_pid", 4242)
+        mode, pid = (self.behavior["health"] if "health" in self.behavior else "ok"), (self.behavior["health_pid"] if "health_pid" in self.behavior else 4242)
         if mode == "ok" or (mode == "raise_then_ok" and self._counter["health"] > 2):
             return {"pid": pid, "jax_version": "0.11.2", "devices": 1, "protocol_version": 1}
         raise p.WorkerError(f"conn refused ({self.host}:{self.port})")
@@ -369,9 +371,9 @@ class SpawnFakeClient:
     def init(self, config, timeout=None):
         del timeout
         self.init_configs.append(dict(config))
-        if self.behavior.get("init") == "raise":
+        if ("init" in self.behavior and self.behavior["init"] == "raise"):
             raise p.WorkerRemoteError("init failed on worker: RuntimeError: boom in jax init")
-        if self.behavior.get("init") == "die_after_reply":
+        if ("init" in self.behavior and self.behavior["init"] == "die_after_reply"):
             FakePopen.instances[0].exit_code = 1
         return {"runner": "Qwen3Runner", "protocol_version": 1, "kv_pool": None, "state": {}}
 
@@ -463,9 +465,10 @@ def ensure_ops_stub(repo_root: Path) -> None:
             sys.modules[ql_name] = ql
     if "rtp_llm.ops" in sys.modules or (repo_root / "rtp_llm" / "libs" / "libth_transformer_config.so").exists():
         return
-    b = repo_root / "bazel-bin"
-    if b.is_dir() and any(next(b.glob(pat), None) is not None for pat in ("libth_transformer_config.so", "*/libth_transformer_config.so", "*/*/libth_transformer_config.so")):
-        return
+    if not (os.environ.get("TEST_SRCDIR") or os.environ.get("RUNFILES_DIR")):
+        b = repo_root / "bazel-bin"
+        if b.is_dir() and any(next(b.glob(pat), None) is not None for pat in ("libth_transformer_config.so", "*/libth_transformer_config.so", "*/*/libth_transformer_config.so")):
+            return
     ops = types.ModuleType("rtp_llm.ops")
     ops.__getattr__ = lambda _n: None
     sys.modules["rtp_llm.ops"] = ops
@@ -474,10 +477,10 @@ def ensure_ops_stub(repo_root: Path) -> None:
 class FakeGptBase:
     def __init__(self, model_config=None, parallelism_config=None, weight=None, **kw):
         self.model_config, self.parallelism_config, self.weight = model_config, parallelism_config, weight
-        self.max_generate_batch_size = kw.get("max_generate_batch_size")
-        self.fmha_config = kw.get("fmha_config")
-        self.hw_kernel_config = kw.get("py_hw_kernel_config")
-        self.device_resource_config = kw.get("device_resource_config")
+        self.max_generate_batch_size = kw["max_generate_batch_size"] if "max_generate_batch_size" in kw else None
+        self.fmha_config = kw["fmha_config"] if "fmha_config" in kw else None
+        self.hw_kernel_config = kw["py_hw_kernel_config"] if "py_hw_kernel_config" in kw else None
+        self.device_resource_config = kw["device_resource_config"] if "device_resource_config" in kw else None
 
     def _disable_capture_context(self):
         pass
@@ -486,6 +489,7 @@ class FakeGptBase:
 class FakeOutputs:
     def __init__(self, hidden_states=None, mtp_target_hidden_states=None):
         self.hidden_states, self.mtp_target_hidden_states, self.pp_intermediates = hidden_states, mtp_target_hidden_states, {}
+        self.logits, self.sampled_tokens, self.sampled_probs = None, None, None
 
 
 class FakeWriter:
@@ -543,7 +547,7 @@ def tp1_parallel_cfg(**ov: Any) -> SimpleNamespace:
 
 
 def kv_cache_cfg(**ov: Any) -> SimpleNamespace:
-    return SimpleNamespace(**{"seq_size_per_block": 128, "kernel_seq_size_per_block": 128, "test_block_num": 64, "reuse_cache": False, "enable_memory_cache": False, "enable_disk_cache": False, "enable_remote_cache": False, **ov})
+    return SimpleNamespace(**{"seq_size_per_block": 128, "kernel_seq_size_per_block": 128, "test_block_num": 64, "linear_pool_blocks": 0, "swa_pool_blocks": 0, "memory_cache_size_mb": 0, "disk_cache_paths": "", "reuse_cache": False, "enable_memory_cache": False, "enable_disk_cache": False, "enable_remote_cache": False, **ov})
 
 
 def tp1_model_cfg(**cache_ov: Any) -> SimpleNamespace:
@@ -555,8 +559,30 @@ def bf16_wire(tensor) -> Tuple[bytes, str, List[int]]:
     return (bytes(tensor.detach().to(torch.bfloat16).contiguous().view(torch.uint8).reshape(-1).tolist()), "bfloat16", [int(d) for d in tensor.shape])
 
 
-def make_py_inputs(input_ids, attention_inputs, *, combo_position_ids=None, input_hiddens=None, multimodal_inputs=None, embedding_inputs=None) -> SimpleNamespace:
-    return SimpleNamespace(input_ids=input_ids, attention_inputs=attention_inputs, combo_position_ids=combo_position_ids, input_hiddens=input_hiddens, multimodal_inputs=multimodal_inputs, embedding_inputs=embedding_inputs, capture_hidden_states=False, need_all_logits=False, need_all_hidden_states=False)
+def make_py_inputs(
+    input_ids,
+    attention_inputs,
+    *,
+    combo_position_ids=None,
+    input_hiddens=None,
+    multimodal_inputs=None,
+    embedding_inputs=None,
+    compute_lm_head: bool = False,
+    return_sampled_tokens: bool = False,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        input_ids=input_ids,
+        attention_inputs=attention_inputs,
+        combo_position_ids=combo_position_ids,
+        input_hiddens=input_hiddens,
+        multimodal_inputs=multimodal_inputs,
+        embedding_inputs=embedding_inputs,
+        capture_hidden_states=False,
+        need_all_logits=False,
+        need_all_hidden_states=False,
+        compute_lm_head=compute_lm_head,
+        return_sampled_tokens=return_sampled_tokens,
+    )
 
 
 class EnvSandbox:

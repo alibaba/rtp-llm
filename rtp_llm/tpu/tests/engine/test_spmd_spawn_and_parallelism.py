@@ -97,7 +97,7 @@ def test_multihost_spmd_resolution_validation_and_spawn_routing(tmp_path: Path) 
 
 def test_parallelism_composition_tp_group_and_cuda_graph_projection(monkeypatch) -> None:
     def _pns(*, prefill_cp_size=1, cp_method="DISABLED", **ov):
-        return tp1_parallel_cfg(local_rank=ov.get("world_rank", 0), prefill_cp_config=SimpleNamespace(prefill_cp_size=prefill_cp_size, method=cp_method), **ov)
+        return tp1_parallel_cfg(local_rank=ov["world_rank"] if "world_rank" in ov else 0, prefill_cp_config=SimpleNamespace(prefill_cp_size=prefill_cp_size, method=cp_method), **ov)
 
     for pp, cp, tp, dp, ep, method, world, role, exp_p, exp_d in (
         (1, 1, 8, 1, 1, "DISABLED", 8, None, "tp", "tp"),
@@ -198,3 +198,20 @@ def test_worker_spawn_locks_singleton_and_tpu_config_env(tmp_path: Path, monkeyp
             tpu_config.get_active_tpu_config()
     finally:
         tpu_config.reset_active_tpu_config()
+
+
+def test_resolve_tpu_parallel_config_clamps_local_world_size_to_world_size() -> None:
+    cfg1 = tpu_pc.resolve_tpu_parallel_config(FakeParallelismConfig(world_size=1, local_world_size=4))
+    cfg2 = tpu_pc.resolve_tpu_parallel_config(FakeParallelismConfig(world_size=2, local_world_size=4))
+    assert cfg1.local_world_size == 1
+    assert cfg2.local_world_size == 2
+
+
+def test_b8_glm5_mtp_spec_and_pp_pipeline_routing() -> None:
+    import rtp_llm.tpu.engine as tpu_engine
+
+    assert "glm_5_tpu_mtp" not in [s[0] for s in tpu_engine._TPU_MODEL_SPECS]
+    assert "glm_5_tpu_mtp" not in spawn.MODEL_TYPE_TO_RUNNER
+    extra: dict = {}
+    assert spawn.resolve_runner_for_model_type("qwen_3_tpu", pp_size=2, extra_init_config=extra) == "pipeline"
+    assert extra["inner_runner"] == spawn.MODEL_TYPE_TO_RUNNER["qwen_3_tpu"]

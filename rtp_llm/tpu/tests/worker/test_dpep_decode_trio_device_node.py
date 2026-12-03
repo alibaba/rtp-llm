@@ -28,7 +28,7 @@ class _TpuAsyncSubstRunner(rb.GenericAsyncRunnerMixin):
         )
         self.ensure_future_token_map(sharding_or_device=self._rep_sh)
 
-    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, Dict[str, Any]]:
+    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, ad.ForwardMeta]:
         import jax
         import jax.numpy as jnp
 
@@ -41,7 +41,7 @@ class _TpuAsyncSubstRunner(rb.GenericAsyncRunnerMixin):
         else:
             resolved = tids_in
         tids = [int(t) for t in resolved]
-        cap = bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN, False))
+        cap = bool(inputs[INPUT_CAPTURE_AUX_HIDDEN] if INPUT_CAPTURE_AUX_HIDDEN in inputs else False)
         res = self.eng.decode(
             tids,
             [int(p) for p in inputs["positions"]],
@@ -51,10 +51,10 @@ class _TpuAsyncSubstRunner(rb.GenericAsyncRunnerMixin):
             return_aux=cap,
         )
         hid, aux = res if cap else (res, None)
-        if inputs.get("slot_indices") is not None:
+        if "slot_indices" in inputs and inputs["slot_indices"] is not None:
             self.update_device_future_map(
                 jax.device_put(jnp.asarray(inputs["slot_indices"], jnp.int32), self._rep_sh),
-                jnp.argmax(jnp.asarray(hid, jnp.float32) @ self.eng.dec_w["embed"].T, axis=-1).astype(jnp.int32),
+                jnp.argmax(jnp.asarray(hid, jnp.float32) @ self.eng.dec_w.embed.T, axis=-1).astype(jnp.int32),
                 sharding_or_device=self._rep_sh,
             )
         return hid, aux, ad.make_forward_meta(len(tids), int(hid.shape[0]), int(hid.shape[1]), mode="DECODE")

@@ -145,18 +145,35 @@ class TpuSupportTest(unittest.TestCase):
         for rel in _GOLDEN_PATHS:
             data = json.loads((_SMOKE_DIR / rel).read_text(encoding="utf-8"))
             self.assertIn("model_type", data)
-            self.assertTrue(data.get("query_result"))
+            self.assertTrue(data["query_result"])
+            for entry in data["query_result"]:
+                res = entry["result"]
+                self.assertIsInstance(res, dict)
+                self.assertTrue(res, f"{rel} has empty result payload")
+                self.assertTrue(
+                    "choices" in res or "response" in res,
+                    f"{rel} result missing both 'choices' and 'response': {sorted(res)}",
+                )
 
-        epd = json.loads((_SMOKE_DIR / "data/model/qwen_4_exp_tpu/cpep_dpep_epd.json").read_text(encoding="utf-8"))
-        image_urls = [
-            part["image_url"]["url"]
-            for entry in epd["query_result"]
-            for msg in entry.get("query", {}).get("messages", [])
-            for part in (msg.get("content") if type(msg.get("content")) is list else [])
-            if type(part) is dict and part.get("type") == "image_url"
-        ]
-        self.assertGreaterEqual(len(image_urls), 1)
-        self.assertTrue(all(u.endswith("1.jpeg") for u in image_urls))
+        for vl_rel in (
+            "data/model/qwen_3_5_tpu/qwen35_35b_full_feature.json",
+            "data/model/qwen_4_exp_tpu/cpep_dpep_epd.json",
+        ):
+            vl_data = json.loads((_SMOKE_DIR / vl_rel).read_text(encoding="utf-8"))
+            image_urls = [
+                part["image_url"]["url"]
+                for entry in vl_data["query_result"]
+                if "messages" in entry["query"]
+                for msg in entry["query"]["messages"]
+                for part in (msg["content"] if type(msg["content"]) is list else [])
+                if type(part) is dict and part["type"] == "image_url"
+            ]
+            self.assertGreaterEqual(len(image_urls), 1)
+            for u in image_urls:
+                self.assertFalse(u.startswith("rtp_llm/test/smoke/"), f"duplicate smoke prefix in {vl_rel}: {u}")
+                self.assertEqual(u, "data/model/qwen_vl/1.jpeg")
+                if (_SMOKE_DIR / u).exists():
+                    self.assertTrue((_SMOKE_DIR / u).is_file())
 
     def test_suites_tpu_bzl_configs_are_valid_and_aligned(self) -> None:
         bzl_src = (_SMOKE_DIR / "suites_tpu.bzl").read_text(encoding="utf-8")
@@ -164,6 +181,8 @@ class TpuSupportTest(unittest.TestCase):
         self.assertIn("def _q38_pd_core(", bzl_src)
         self.assertIn("data/model/qwen_4_exp_tpu/cpep_dpep_epd.json", bzl_src)
         self.assertNotIn("--sp_quantization nvfp4", bzl_src)
+        self.assertNotIn("qwen4_vit", bzl_src)
+        self.assertNotIn("MODEL_TYPE=qwen4_vit", bzl_src)
         self.assertIn('name = "tpu_e2e_smoke_suite", tags = ["manual"], tests = [qwen35_vit, qwen35_pd, qwen38_pd]', bzl_src)
         self.assertIn('name = "smoke_tpu", tags = ["manual"], tests = [":tpu_e2e_smoke_suite", qwen38_epd]', bzl_src)
 

@@ -434,3 +434,154 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
     ):
         assert pack_nvfp4_to_tpu_rhs(fake_arr, allow_native_fp4=True) is fake_arr
         assert pack_nvfp4_to_tpu_rhs(fake_arr, allow_native_fp4=False) is fake_arr
+
+
+def _cpu_ragged_all_to_all_fn(jnp: Any, lax: Any) -> Any:
+    """Pure-JAX ``all_gather`` simulator for ``jax.lax.ragged_all_to_all`` on CPU."""
+
+    def _impl(
+        operand: Any,
+        output: Any,
+        input_offsets: Any,
+        send_sizes: Any,
+        output_offsets: Any,
+        recv_sizes: Any,
+        *,
+        axis_name: str,
+    ) -> Any:
+        me = lax.axis_index(axis_name)
+        all_op = lax.all_gather(operand, axis_name, axis=0)
+        all_in = lax.all_gather(input_offsets, axis_name, axis=0)
+        all_sz = lax.all_gather(send_sizes, axis_name, axis=0)
+        all_out = lax.all_gather(output_offsets, axis_name, axis=0)
+        recv_ok = jnp.all(all_sz[:, me] == recv_sizes)
+        max_send, out_cap = int(operand.shape[0]), int(output.shape[0])
+        k = jnp.arange(max_send, dtype=jnp.int32)
+        out = output
+        for src in range(int(all_op.shape[0])):
+            cnt = jnp.where(recv_ok, jnp.minimum(all_sz[src, me], recv_sizes[src]), jnp.int32(0))
+            src_off, dst_off = all_in[src, me], all_out[src, me]
+            valid = k < cnt
+            src_idx = jnp.clip(src_off + k, 0, max(0, max_send - 1))
+            dst_idx = jnp.where(valid, dst_off + k, out_cap)
+            out = out.at[dst_idx].set(all_op[src, src_idx], mode="drop")
+        return out
+
+    return _impl
+
+
+def test_nvfp4_ep_moe_tpu_mocked_ragged_a2a_and_fallback() -> None:
+    """Verify ``nvfp4_ep_moe_forward`` TPU-mocked ``ragged_a2a`` and allgather fallback branches."""
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.modules.moe import ep_moe
+    from rtp_llm.tpu.worker.runtime import spmd_mesh as spmd
+
+    rng = np.random.default_rng(20261203)
+    mesh4 = Mesh(np.array(devs[:4]), axis_names=("ep",))
+    t_glob, ep_h, ep_i, ep_e, topk = 8, 64, 32, 8, 2
+    ew13_q, es13, ew2_q, es2, ew13_ref, ew2_ref = [], [], [], [], [], []
+    for e in range(ep_e):
+        gw, gs, gs2, _ = _make_nvfp4_tensor(rng, (ep_i, ep_h), scale_2_val=0.2 + 0.03 * e)
+        uw, us, us2, _ = _make_nvfp4_tensor(rng, (ep_i, ep_h), scale_2_val=0.4)
+        dw, ds, ds2, _ = _make_nvfp4_tensor(rng, (ep_h, ep_i), scale_2_val=0.3)
+        q13, sc13 = concat_gate_up_nvfp4(gw, gs, gs2, uw, us, us2, to_bf16_u16=False)
+        ew13_q.append(q13)
+        es13.append(sc13)
+        ew2_q.append(pack_nvfp4_kn_u8_np(dw))
+        es2.append(fold_nvfp4_g16_scales_np(ds, ds2, to_bf16_u16=False))
+        ew13_ref.append(
+            np.concatenate(
+                [dequant_nvfp4_g16_np(gw, gs, gs2).T, dequant_nvfp4_g16_np(uw, us, us2).T],
+                axis=-1,
+            )
+        )
+        ew2_ref.append(dequant_nvfp4_g16_np(dw, ds, ds2).T)
+
+    x_bf16 = jnp.asarray(rng.normal(0.0, 0.4, (t_glob, ep_h)).astype(np.float32), dtype=jnp.bfloat16)
+    x_np = np.asarray(x_bf16, dtype=np.float32)
+    gate = rng.normal(0.0, 0.2, (ep_e, ep_h)).astype(np.float32)
+    logits = x_np @ gate.T
+    top_ids = np.argsort(-logits, axis=-1, kind="stable")[:, :topk].astype(np.int32)
+    top_l = np.take_along_axis(logits, top_ids, axis=-1)
+    top_e = np.exp(top_l - np.max(top_l, axis=-1, keepdims=True))
+    top_w = (top_e / np.sum(top_e, axis=-1, keepdims=True)).astype(np.float32)
+    routed_ref = np.zeros_like(x_np)
+    for t_i in range(t_glob):
+        for k_i in range(topk):
+            eid = int(top_ids[t_i, k_i])
+            gu = x_np[t_i] @ ew13_ref[eid]
+            gp, up = gu[:ep_i], gu[ep_i:]
+            routed_ref[t_i] += ((gp / (1.0 + np.exp(-gp))) * up @ ew2_ref[eid]) * top_w[t_i, k_i]
+
+    sh_x = NamedSharding(mesh4, P("ep", None))
+    sh_e = NamedSharding(mesh4, P("ep"))
+    args = (
+        jax.device_put(x_bf16, sh_x),
+        jax.device_put(jnp.asarray(top_w, dtype=jnp.float32), sh_x),
+        jax.device_put(jnp.asarray(top_ids, dtype=jnp.int32), sh_x),
+        jax.device_put(jnp.asarray(np.stack(ew13_q)), sh_e),
+        jax.device_put(jnp.asarray(np.stack(es13)), sh_e),
+        jax.device_put(jnp.asarray(np.stack(ew2_q)), sh_e),
+        jax.device_put(jnp.asarray(np.stack(es2)), sh_e),
+    )
+    specs = (P("ep", None), P("ep", None), P("ep", None), P("ep"), P("ep"), P("ep"), P("ep"))
+
+    orig_sched = ep_moe.ragged_a2a_schedule
+    sched_calls: list[int] = []
+
+    def _spy_sched(*a: Any, **k: Any) -> Any:
+        sched_calls.append(1)
+        return orig_sched(*a, **k)
+
+    def _call_nvfp4_ep(hx: Any, tw: Any, ti: Any, w13: Any, s13: Any, w2: Any, s2: Any) -> Any:
+        return nvfp4_ep_moe_forward(hx, tw, ti, w13, s13, w2, s2, ep_axis="ep", ep_size=4, sharded_tokens=True)
+
+    with (
+        patch.object(jax, "default_backend", lambda: "tpu"),
+        patch.object(jax.lax, "ragged_all_to_all", None, create=True),
+        patch.object(ep_moe, "ragged_a2a_schedule", _spy_sched),
+    ):
+        got_fallback = spmd.shard_map_compat(
+            jax, _call_nvfp4_ep, mesh=mesh4, in_specs=specs, out_specs=P("ep", None)
+        )(*args)
+    assert sched_calls == []
+    assert rel_l2(np.asarray(got_fallback, dtype=np.float32), routed_ref) < 5e-3
+
+    sched_calls.clear()
+    r2a_calls: list[int] = []
+    real_backend = str(jax.default_backend())
+    r2a_impl = jax.lax.ragged_all_to_all if real_backend == "tpu" else _cpu_ragged_all_to_all_fn(jnp, jax.lax)
+
+    def _spy_r2a(*a: Any, **k: Any) -> Any:
+        r2a_calls.append(1)
+        return r2a_impl(*a, **k)
+
+    with (
+        patch.object(jax, "default_backend", lambda: "tpu"),
+        patch.object(jax.lax, "ragged_all_to_all", _spy_r2a, create=True),
+        patch.object(ep_moe, "ragged_a2a_schedule", _spy_sched),
+    ):
+        got_r2a = spmd.shard_map_compat(
+            jax, _call_nvfp4_ep, mesh=mesh4, in_specs=specs, out_specs=P("ep", None)
+        )(*args)
+    assert len(sched_calls) == 1
+    assert len(r2a_calls) == 3
+    assert rel_l2(np.asarray(got_r2a, dtype=np.float32), routed_ref) < 5e-3
+
+    # t_loc=0 empty-token guard for both fallback and ragged_a2a paths
+    empty_args = (
+        jax.device_put(jnp.zeros((0, ep_h), dtype=jnp.bfloat16), sh_x),
+        jax.device_put(jnp.zeros((0, topk), dtype=jnp.float32), sh_x),
+        jax.device_put(jnp.zeros((0, topk), dtype=jnp.int32), sh_x),
+        args[3], args[4], args[5], args[6],
+    )
+    fn_nv_empty = spmd.shard_map_compat(
+        jax, _call_nvfp4_ep, mesh=mesh4, in_specs=specs, out_specs=P("ep", None)
+    )
+    with patch.object(jax, "default_backend", lambda: "tpu"), patch.object(jax.lax, "ragged_all_to_all", None, create=True):
+        got_empty_fb = fn_nv_empty(*empty_args)
+    with patch.object(jax, "default_backend", lambda: "tpu"), patch.object(jax.lax, "ragged_all_to_all", _spy_r2a, create=True):
+        got_empty_r2a = fn_nv_empty(*empty_args)
+    assert got_empty_fb.shape == (0, ep_h) and got_empty_fb.dtype == jnp.float32
+    assert got_empty_r2a.shape == (0, ep_h) and got_empty_r2a.dtype == jnp.float32

@@ -571,6 +571,17 @@ class NonCudaMultiRankStartupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _get_local_world_size(configs)
 
+    def test_get_local_world_size_clamps_to_world_size(self):
+        from rtp_llm.start_backend_server import _get_local_world_size
+
+        for ws in (1, 2):
+            configs = PyEnvConfigs()
+            configs.parallelism_config.world_size = ws
+            configs.parallelism_config.local_world_size = 4
+            with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}, clear=False):
+                self.assertEqual(_get_local_world_size(configs), ws)
+                self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], str(ws))
+
     def test_multi_rank_start_rejects_zero_spawned_processes(self):
         from rtp_llm.start_backend_server import multi_rank_start
 

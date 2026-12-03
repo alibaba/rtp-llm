@@ -49,12 +49,12 @@ def test_dspark_jax_commit_propose_noncausal_and_server_roundtrip() -> None:
     _, jnp, _ = require_jax(1)
     cfg = ds.DsparkConfig.small_test_config(num_layers=2, target_layer_ids=(0, 1))
     w1, w2, w3 = (ds.random_dspark_weights_jax(cfg, seed=s, dtype_str="float32") for s in (11, 11, 12))
-    assert np.array_equal(np.asarray(w1["fc"]), np.asarray(w2["fc"])) and not np.array_equal(np.asarray(w1["fc"]), np.asarray(w3["fc"]))
+    assert np.array_equal(np.asarray(w1.fc), np.asarray(w2.fc)) and not np.array_equal(np.asarray(w1.fc), np.asarray(w3.fc))
     pool = ds.DsparkJaxPool(2, 8, 4, cfg.num_kv_heads, cfg.head_dim, dtype_str="float32")
     proposer, rng = ds.DsparkJaxProposer(cfg, w1, pool), np.random.default_rng(5)
     feat = jnp.asarray(rng.standard_normal((5, cfg.aux_feature_dim)).astype(np.float32))
     main_x = proposer.commit_forward(_phase_inputs([1, 2, 3, 4, 5], [3, 2], [5, 8], [[0, 1, 2], [3, 4, 5]], positions=[5, 6, 7, 10, 11]), feat)
-    np.testing.assert_allclose(np.asarray(main_x), np.asarray(feat @ w1["fc"].T), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(main_x), np.asarray(feat @ w1.fc.T), atol=1e-4)
     assert np.count_nonzero(np.asarray(pool.layers[0])[0, 0]) == 0 and np.count_nonzero(np.asarray(pool.layers[0])[1, 1]) > 0
     with pytest.raises(ValueError):
         proposer.commit_forward(_phase_inputs([1, 2], [2], [0], [[0]]), jnp.zeros((3, cfg.aux_feature_dim)))

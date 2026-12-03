@@ -56,6 +56,7 @@ from rtp_llm.tpu.worker.models.qwen38 import (
     pd_kv_wire,
     prefix_ckpt,
     qsa_ops,
+    qsa_paged_attn,
     runner as q38r,
     weights_pools,
 )
@@ -233,20 +234,29 @@ def test_qwen38_1m_yarn_qsa_fp8_kv_and_tiled_topk(tmp_path: Path) -> None:
     np.testing.assert_allclose(np.asarray(c_full), np.concatenate([np.asarray(c_p0), np.asarray(c_p1)]), atol=1e-6)
     np.testing.assert_allclose(np.asarray(s_full), np.concatenate([np.asarray(s_p0), np.asarray(s_p1)]), atol=1e-6)
 
-    # 2. Tiled QSA top-k scan matches dense top-k exactly
+    # 2. QSA paged FP8 SAL top-k scan matches dequantized dense ReLU top-k
     rng = np.random.default_rng(101)
-    q_len, n_blk, n_h, d_idx, k_top = 12, 32, 2, 8, 4
+    q_len, n_pages, pb, c_rat, d_idx, n_h, k_top = 12, 16, 8, 2, 8, 2, 4
+    n_blk = n_pages * pb
     qir = jnp.asarray(rng.normal(0.0, 0.5, (q_len, n_h, d_idx)).astype(np.float32))
-    blk_rot = jnp.asarray(rng.normal(0.0, 0.5, (n_blk, d_idx)).astype(np.float32))
-    bok = jnp.ones((n_blk,), jnp.bool_)
-    bseq = jnp.zeros((n_blk,), jnp.int32)
-    bpe = jnp.arange(n_blk, dtype=jnp.int32) * 2 + 1
+    blk_rot = jnp.asarray(rng.normal(0.0, 0.5, (n_pages, pb, d_idx)).astype(np.float32))
+    qif, qis = qsa_paged_attn.quantize_indexer_blocks_fp8(jnp, jax.lax, blk_rot)
+    pt = jnp.arange(n_pages, dtype=jnp.int32)
+    ckv = qsa_paged_attn.pack_page_table_to_sal(jnp, jax.lax, qif, qis, pt, p_max=n_pages, pb=pb, di=d_idx)
     pq = jnp.arange(q_len, dtype=jnp.int32) * 4 + 20
     vq = jnp.ones((q_len,), jnp.bool_)
     sq = jnp.zeros((q_len,), jnp.int32)
-    dense_sel = np.asarray(qsa_ops._tiled_topk_scan(jnp, jax.lax, qir, blk_rot, bok, bseq, bpe, pq, vq, sq, k_top=k_top, d_idx=d_idx, force_tiled=False))
-    tiled_sel = np.asarray(qsa_ops._tiled_topk_scan(jnp, jax.lax, qir, blk_rot, bok, bseq, bpe, pq, vq, sq, k_top=k_top, d_idx=d_idx, force_tiled=True))
-    np.testing.assert_array_equal(tiled_sel, dense_sel)
+    kv_lens = jnp.array([n_blk * c_rat], dtype=jnp.int32)
+    tiled_sel = np.asarray(qsa_paged_attn._cpu_fp8_topk_from_sal(
+        jnp, jax.lax, qir, ckv, pq, sq, vq, kv_lens, s_max=1, p_max=n_pages, pb=pb, c_rat=c_rat, k_top=k_top, di=d_idx,
+    ))
+    deq = np.asarray(qsa_paged_attn._unpack_sal_to_f32(jnp, jax.lax, ckv, s_max=1, n_blk=n_blk, di=d_idx))[0]
+    raw = np.einsum("qhd,kd->qhk", np.asarray(qir, np.float32), deq)
+    scores = np.maximum(raw, 0.0).sum(axis=1) * (d_idx ** -0.5)
+    causal = (np.arange(n_blk)[None, :] < ((np.asarray(pq) + 1) // c_rat)[:, None])
+    masked = np.where(causal, scores, -1e9)
+    dense_sel = np.argsort(-masked, axis=-1, kind="stable")[:, :k_top].astype(np.int32)
+    np.testing.assert_array_equal(np.sort(tiled_sel, axis=-1), np.sort(dense_sel, axis=-1))
 
     # 3. qsa_fp8_kv=True prefill+decode parity vs BF16 + no dense blk_hit materialization in _qsa_tp_forward JAXPR
     cfg = qck.q38_config(_text={"rope_parameters": dict(qck.YARN_1M_RP)})
@@ -528,3 +538,309 @@ def test_qwen38_prefix_ckpt_kv_write_invalidation_boundary_split_and_continuatio
         blob0 = r_ref.kv_read([0], None, tag="qsa_kv")
         r_ref.kv_write([0], None, blob0, tag="qsa_kv")
         assert r_ref.prefix_ckpt.lookup((0,)) is None
+
+
+def test_mtp_geometric_draft_warmup_and_fused_bridge_zero_recompile(tmp_path: Path) -> None:
+    """Verify MTP geometric pps warmup (_run + _propose_fn) and fused bridge <=2 H2Ds + 0 glue recompiles."""
+    jax, jnp, devs = require_jax(2)
+    from rtp_llm.tpu.worker.models.qwen38 import mtp_bridge
+
+    cfg = qck.q38_config(_text={"max_position_embeddings": 4096})
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_mtp_bridge"), cfg, seed=91)
+    jw, lm_w = mtp_exec._load_mtp_weights(cfg, ckpt, fp8_weights=False, trunk_embed=None)
+    face = mtp_exec.Qwen38MtpFace(
+        cfg, jw, lm_w, num_pages=64, page_tokens=16, n=2, ep=False,
+        buckets=(2,), q_buckets=(1, 4), devices=devs[:2], propose_steps=(3,),
+    )
+    assert face.valid_pps_buckets() == (8, 32, 64)
+    assert face._pps_for([100], 3) == 8
+    assert face._pps_for([400], 3) == 32
+    assert face._pps_for([900], 3) == 64
+
+    face.warmup()
+    step_keys = [k for k in face._layer_exec._jitted if k[0] == "mtp_step"]
+    prop_keys = [k for k in face._layer_exec._jitted if k[0] == "mtp_propose"]
+    assert {8, 32, 64}.issubset({int(k[3]) for k in step_keys})
+    assert {8, 32, 64}.issubset({int(k[3]) for k in prop_keys})
+
+    listening, events, dur_events = [False], [], []
+    jax.monitoring.register_event_listener(lambda n, **_kw: events.append(n) if (listening[0] and ("compile" in n or "/jax/core/" in n)) else None)
+    jax.monitoring.register_event_duration_secs_listener(lambda n, s, **_kw: dur_events.append((n, float(s))) if (listening[0] and ("compile" in n or "/jax/core/" in n)) else None)
+
+    rng = np.random.default_rng(91)
+    face.kv_write_draft([50, 20, 1, 10], face.kv_read_draft([50, 20, 1, 10], "draft_kv"), "draft_kv")
+    # 1. Zero runtime recompiles for commit+propose across kv_len 100..900 after warmup().
+    listening[0] = True
+    try:
+        for root_p, dkl in ((50, 100), (20, 400), (1, 900)):
+            n_pg = (dkl + 16 + 15) // 16 + 1
+            bt = list(range(root_p, min(64, root_p + n_pg)))
+            h1 = rng.normal(0.0, 0.2, (1, cfg.hc_dim)).astype(np.float32)
+            comm = face.commit([[7]], h1, [bt], [dkl])
+            prop = face.propose([7], seed_hiddens=comm.last_hidden, block_tables=[bt], draft_kv_lens=[dkl + 1], num_tokens=4)
+            assert len(prop.draft_tokens[0]) == 4
+    finally:
+        listening[0] = False
+    assert events == [] and dur_events == [], f"unexpected MTP draft/commit compiles: {events} {dur_events}"
+
+    # 2. Warm bridge once for (cb=2, cqb=4, bucket=2, pps=8), then vary len(dst_ix) -> <=2 H2Ds + 0 recompiles.
+    from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
+
+    bt2 = [[1, 2, 3], [10, 11, 12]]
+    h_buf = face._place_repl(rng.normal(0.0, 0.2, (8, cfg.hc_dim)).astype(np.float32))
+    res0, f0, _, _ = mtp_bridge.commit_and_propose_device(
+        face, [[1, 2], [3, 4, 5]], mtp_mod.DevicePairedHiddens(tensor=h_buf, rows=list(range(5))), bt2, [4, 4], 4,
+    )
+    assert res0.draft_ids_device.shape == (2, 4) and f0.shape == (2,)
+    g_cnt0, l_cnt0 = len(face._greedy_jits), len(face._layer_exec._jitted) + len(face._layer_exec._compiled)
+
+    h2d_counts: list[int] = []
+    cur_h2d = [0]
+    orig_repl = face._place_repl
+    orig_sharded = face._put_sharded
+
+    def _cnt_repl(arr: object) -> object:
+        cur_h2d[0] += 1
+        return orig_repl(arr)
+
+    def _cnt_sh(arr: object) -> object:
+        cur_h2d[0] += 1
+        return orig_sharded(arr)
+
+    events.clear()
+    dur_events.clear()
+    with patch.object(face, "_place_repl", side_effect=_cnt_repl), patch.object(face, "_put_sharded", side_effect=_cnt_sh):
+        listening[0] = True
+        try:
+            for acc in ([[1, 2], [3]], [[1, 2, 3], [4]], [[1, 2, 3, 4], [5, 6, 7]]):
+                cur_h2d[0] = 0
+                n_tok = sum(len(x) for x in acc)
+                res, f_tok, _, _ = mtp_bridge.commit_and_propose_device(
+                    face, acc, mtp_mod.DevicePairedHiddens(tensor=h_buf, rows=list(range(n_tok))), bt2, [4, 4], 4,
+                )
+                assert res.draft_ids_device.shape == (2, 4) and f_tok.shape == (2,)
+                h2d_counts.append(cur_h2d[0])
+        finally:
+            listening[0] = False
+        # Varying len(fin) (batch=1 vs 2) must also keep _greedy_jits / _layer_exec / bridge JITs constant.
+        cur_h2d[0] = 0
+        res1, f1, _, _ = mtp_bridge.commit_and_propose_device(
+            face, [[1, 2]], mtp_mod.DevicePairedHiddens(tensor=h_buf, rows=[0, 1]), [bt2[0]], [4], 4,
+        )
+        assert res1.draft_ids_device.shape == (1, 4) and f1.shape == (1,)
+        h2d_counts.append(cur_h2d[0])
+
+    assert all(c <= 2 for c in h2d_counts), f"expected <=2 H2Ds per round, got {h2d_counts}"
+    assert len(face._greedy_jits) == g_cnt0 and (len(face._layer_exec._jitted) + len(face._layer_exec._compiled)) == l_cnt0
+    assert events == [] and dur_events == [], f"unexpected bridge compiles on varying dst_ix: {events} {dur_events}"
+
+
+def test_qwen38_mtp_face_draft_kv_import_recycle_and_pool_lock_concurrency(tmp_path: Path) -> None:
+    """Verify Qwen38MtpFace draft KV import -> decode -> recycle -> re-import and _pool_lock/_SafeLayerReadyGroup."""
+    import threading
+    from rtp_llm.tpu.worker.models.qwen38 import mtp_bridge
+    from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
+    from rtp_llm.tpu.worker.runtime import pd_wire
+
+    jax, _, devs = require_jax(1)
+    cfg = qck.q38_config(_text={"max_position_embeddings": 4096})
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_mtp_import_recycle"), cfg, seed=93)
+    jw, lm_w = mtp_exec._load_mtp_weights(cfg, ckpt, fp8_weights=False, trunk_embed=None)
+    pt = 16
+    face = mtp_exec.Qwen38MtpFace(
+        cfg, jw, lm_w, num_pages=64, page_tokens=pt, n=1, ep=False,
+        buckets=(1, 2), q_buckets=(1, 4), devices=devs[:1], propose_steps=(3,),
+    )
+    face.warmup(pps=8)
+    rng = np.random.default_rng(93)
+    h1 = rng.normal(0.0, 0.2, (1, cfg.hc_dim)).astype(np.float32)
+
+    # 1. Without kv_write_draft import, dkl=40 on unseen root=1 must raise MtpDeviceError.
+    with pytest.raises(mtp_exec.MtpDeviceError, match="new draft seq \\(root 1\\) kv_len=40 != 0"):
+        face.commit([[5]], h1, [[1, 2, 3]], [40])
+
+    # 2. Import draft_kv, draft_indexer_kv, draft_indexer_state for [1, 2, 3], then commit dkl=40.
+    c = int(cfg.indexer_compress_ratio)
+    dkl = 41 if (40 % c) == 0 else 40
+    kv_blob = face.kv_read_draft([1, 2, 3], "draft_kv")
+    ikv_blob = face.kv_read_draft([1, 2, 3], "draft_indexer_kv")
+    st_arr = np.full((3, 2 * c, int(cfg.indexer_head_dim)), 1.75, dtype=np.float32)
+    ist_blob = pd_wire.pack_opaque_blocks(st_arr, dtype="float32")
+    assert face.kv_write_draft([1, 2, 3], kv_blob, "draft_kv") == len(kv_blob)
+    assert face.kv_write_draft([1, 2, 3], ikv_blob, "draft_indexer_kv") == len(ikv_blob)
+    assert face.kv_write_draft([1, 2, 3], ist_blob, "draft_indexer_state") == len(ist_blob)
+    assert 1 in face._imported_pages and 1 not in face._seqs
+
+    face._pending_idx_state_tails = [3]
+    comm = face.commit([[5]], h1, [[1, 2, 3]], [dkl])
+    assert comm.last_hidden.shape == (1, cfg.hc_dim)
+    assert face._seqs[1].kv_len == dkl + 1
+    assert 1 not in face._imported_pages
+    tail_pg_np = np.asarray(jax.device_get(face._pools[3]))[3]
+    assert np.isclose(float(np.max(np.abs(tail_pg_np))), 1.75, atol=1e-4)
+
+    # 3. Block recycling: root=1 had smaller kv_len=20 from previous seq; kv_write_draft clears stale _seqs/_tables.
+    face._seqs[1].kv_len = 20
+    face._tables[1] = [1, 2]
+    assert face.kv_write_draft([1, 2, 3], kv_blob, "draft_kv") == len(kv_blob)
+    assert 1 not in face._seqs and 1 not in face._tables and 1 in face._imported_pages
+    comm2 = face.commit([[6]], h1, [[1, 2, 3]], [dkl])
+    assert comm2.last_hidden.shape == (1, cfg.hc_dim) and face._seqs[1].kv_len == dkl + 1 and 1 not in face._imported_pages
+
+    # 4. _SafeLayerReadyGroup refresh on deleted buffer + concurrent _pool_lock serialization vs commit_and_propose_device.
+    fake_runner = SimpleNamespace(qwen38_config=cfg, _store=None, pools=None, _mtp_device_obj=face)
+    grp = pd_kv_wire.kv_wire_layers(fake_runner, "draft_kv")[0]
+    assert type(grp) is pd_kv_wire._SafeLayerReadyGroup and grp._lock is face._pool_lock
+    grp.block_until_ready()
+
+    class _DeletedArr:
+        def block_until_ready(self) -> None:
+            raise RuntimeError("Array has been deleted")
+
+    safe_grp = pd_kv_wire._SafeLayerReadyGroup([_DeletedArr()], "draft_kv", 0, lambda _li: list(face._pools), lock=face._pool_lock)
+    safe_grp.block_until_ready()
+
+    h_buf = face._place_repl(rng.normal(0.0, 0.2, (4, cfg.hc_dim)).astype(np.float32))
+    kv1 = face.kv_read_draft([20], "draft_kv")
+    errs: list[BaseException] = []
+
+    def _writer_worker() -> None:
+        try:
+            for _ in range(12):
+                face.kv_write_draft([20], kv1, "draft_kv")
+                face.kv_read_draft([20], "draft_kv")
+                pd_kv_wire.kv_wire_layers(fake_runner, "draft_kv")[0].block_until_ready()
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    def _compute_worker() -> None:
+        try:
+            for step in range(8):
+                mtp_bridge.commit_and_propose_device(
+                    face, [[1 + (step % 5)]], mtp_mod.DevicePairedHiddens(tensor=h_buf, rows=[0]),
+                    [[10, 11, 12]], [step], 4,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    t_w = threading.Thread(target=_writer_worker)
+    t_c = threading.Thread(target=_compute_worker)
+    t_w.start()
+    t_c.start()
+    t_w.join(30.0)
+    t_c.join(30.0)
+    assert not errs, f"concurrent draft KV IO/compute errors: {errs}"
+
+
+def test_reuse_3080_multi_length_shared_root_and_prefill_mtp_chunking(tmp_path: Path) -> None:
+    """Verify shared-root multi-length prefix reuse, tail kv_write_draft, prefill MTP chunking, skip_greedy, bf16 sampling, and slice pool sync."""
+    from rtp_llm.tpu.worker.models.qwen38 import mtp_bridge
+    from rtp_llm.tpu.worker.modules.base import sampling as mod_sampling
+    from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
+
+    jax, jnp, devs = require_jax(1)
+    cfg = qck.q38_config(_text={"max_position_embeddings": 4096})
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_mtp_reuse_chunk"), cfg, seed=97)
+    jw, lm_w = mtp_exec._load_mtp_weights(cfg, ckpt, fp8_weights=False, trunk_embed=None)
+    pt, rng = 16, np.random.default_rng(97)
+
+    # 1. reuse_3080 multi-length shared-root prefix reuse + partial tail kv_write_draft.
+    face = mtp_exec.Qwen38MtpFace(cfg, jw, lm_w, num_pages=64, page_tokens=pt, n=1, ep=False, buckets=(1, 2), q_buckets=(1, 4, 16), devices=devs[:1], propose_steps=(2,))
+    h_60 = rng.normal(0.0, 0.2, (60, cfg.hc_dim)).astype(np.float32)
+    face.commit([list(range(1, 61))], h_60, [[1, 2, 3, 4]], [0])
+    # Shorter reuse (dkl=24) sharing root=1 must NOT break subsequent longer reuse (dkl=48).
+    h_1 = rng.normal(0.0, 0.2, (1, cfg.hc_dim)).astype(np.float32)
+    c_short = face.commit([[7]], h_1, [[1, 2, 5, 6]], [24])
+    p_short = face.propose([7], seed_hiddens=c_short.last_hidden, block_tables=[[1, 2, 5, 6]], draft_kv_lens=[25], num_tokens=2)
+    assert len(p_short.draft_tokens[0]) == 2
+    c_long = face.commit([[8]], h_1, [[1, 2, 3, 7]], [48])
+    assert c_long.last_hidden.shape == (1, cfg.hc_dim)
+
+    # Tail-only kv_write_draft: pages [10, 11] computed, page 12 imported -> dkl=40 succeeds; uncovered page 13 fails.
+    face.commit([list(range(1, 33))], h_60[:32], [[10, 11]], [0])
+    with pytest.raises(mtp_exec.MtpDeviceError):
+        face.commit([[9]], h_1, [[10, 11, 13]], [40])
+    blob12 = face.kv_read_draft([12], "draft_kv")
+    face.kv_write_draft([12], blob12, "draft_kv")
+    c_tail = face.commit([[9]], h_1, [[10, 11, 12]], [40])
+    assert c_tail.last_hidden.shape == (1, cfg.hc_dim)
+    with pytest.raises(mtp_exec.MtpDeviceError):
+        face.commit([[9]], h_1, [[10, 11, 13]], [42])
+
+    # 2. Prefill MTP large-chunk (cqb=128) vs small-chunk (cqb=16) parity + skip_greedy + last_only_rows.
+    face_big = mtp_exec.Qwen38MtpFace(cfg, jw, lm_w, num_pages=64, page_tokens=pt, n=1, ep=False, buckets=(1,), q_buckets=(1, 4), devices=devs[:1])
+    face_ref = mtp_exec.Qwen38MtpFace(cfg, jw, lm_w, num_pages=64, page_tokens=pt, n=1, ep=False, buckets=(1,), q_buckets=(1, 16), devices=devs[:1])
+    h_128 = rng.normal(0.0, 0.2, (128, cfg.hc_dim)).astype(np.float32)
+    toks_128 = [list(range(10, 138))]
+    bt_128 = [list(range(1, 10))]
+    c_ref = face_ref.commit(toks_128, h_128, bt_128, [0])
+    with patch.object(face_big, "_greedy", side_effect=AssertionError("skip_greedy must not call _greedy")):
+        c_big = face_big.commit(toks_128, h_128, bt_128, [0], skip_greedy=True)
+        h_128_dev = face_big._place_repl(h_128)
+        c_last, pair_np = mtp_bridge.commit_fast(
+            face_big, toks_128, mtp_mod.DevicePairedHiddens(h_128_dev), [list(range(20, 29))], [0],
+            skip_greedy=True, last_only_rows=True,
+        )
+    assert c_big.first_proposal == [0] and pair_np is not None and pair_np[0].shape == (1, cfg.hidden_size)
+    np.testing.assert_allclose(c_big.hiddens[0], c_ref.hiddens[0], atol=3e-2)
+    np.testing.assert_allclose(c_last.last_hidden, c_ref.last_hidden, atol=3e-2)
+    np.testing.assert_allclose(pair_np[0], c_ref.hiddens[0][-1:], atol=3e-2)
+    np.testing.assert_allclose(pair_np[1], c_ref.multi_hiddens[0][-1:], atol=3e-2)
+
+    # 3. sampling.py bf16/uint16 parity vs float32 reference.
+    lm_f32 = rng.normal(0.0, 0.2, (64, cfg.hidden_size)).astype(np.float32)
+    lm_bf = jnp.asarray(lm_f32, jnp.bfloat16)
+    lm_u16 = jax.lax.bitcast_convert_type(lm_bf, jnp.uint16)
+    x_h = jnp.asarray(rng.normal(0.0, 0.2, (3, cfg.hidden_size)).astype(np.float32), jnp.bfloat16)
+    exp_ids = np.argmax(np.asarray(x_h, np.float32) @ np.asarray(lm_bf, np.float32).T, axis=-1)
+    np.testing.assert_array_equal(np.asarray(mod_sampling.greedy_sample_chunked_jax(x_h, lm_bf, chunk_rows=16)), exp_ids)
+    np.testing.assert_array_equal(np.asarray(mod_sampling.greedy_sample_chunked_jax(x_h, lm_u16, chunk_rows=16)), exp_ids)
+
+    # 4. Multi-device DP slice pool sync parity when >=2 devices available.
+    if len(devs) >= 2:
+        face_dp = mtp_exec.Qwen38MtpFace(cfg, jw, lm_w, num_pages=64, page_tokens=pt, n=2, ep=False, buckets=(2,), q_buckets=(1, 4), devices=devs[:2])
+        h_2 = rng.normal(0.0, 0.2, (2, cfg.hc_dim)).astype(np.float32)
+        c_dp = face_dp.commit([[3], [4]], h_2, [[1, 2], [3, 4]], [0, 0])
+        c_s0 = face_ref.commit([[3]], h_2[:1], [[40, 41]], [0])
+        c_s1 = face_ref.commit([[4]], h_2[1:], [[42, 43]], [0])
+        np.testing.assert_allclose(c_dp.hiddens[0], c_s0.hiddens[0], atol=1e-4)
+        np.testing.assert_allclose(c_dp.hiddens[1], c_s1.hiddens[0], atol=1e-4)
+
+
+def test_device_only_aux_future_and_runner_verify_pd_decode_guards() -> None:
+    """Verify DeviceOnlyAuxFuture zero-D2H aux behavior and runner verify/is_pd_decode boundary-split guards."""
+    import threading
+    from rtp_llm.tpu.protocol import INPUT_IS_TARGET_VERIFY, INPUT_MODE, MODE_PREFILL
+    from rtp_llm.tpu.worker.models.qwen38 import mtp_bridge, prefix_ckpt, runner as q38r
+    from rtp_llm.tpu.worker.runtime import async_chain, bf16_wire
+
+    class _ArrFut(async_chain.DeviceFuture):
+        _future_kind = "custom"
+        def __init__(self, arr: Any, forbid_d2h: bool = False) -> None:
+            self.array, self._forbid = arr, forbid_d2h
+        def is_ready(self) -> bool: return True
+        def block_until_ready(self) -> None: return None
+        def device_get(self) -> Any:
+            if self._forbid:
+                raise AssertionError("aux device_get forbidden")
+            return self.array
+
+    s_np = bf16_wire.as_bf16_u16(np.array([[2.0, 4.0]], dtype=np.float32))
+    a_np = np.ones((3, 8), dtype=np.uint16)
+    a_fut = _ArrFut(a_np, forbid_d2h=True)
+    fut = mtp_bridge.DeviceOnlyAuxFuture(_ArrFut(s_np), a_fut, lt_idx=[2], total_tokens=3)
+    assert fut.aux_wire(3) is None and fut.aux_device is a_fut
+    got = fut.device_get()
+    assert got.shape == (3, 2) and np.array_equal(got[2], s_np[0]) and np.array_equal(got[0], np.zeros((2,), dtype=np.uint16))
+
+    fake_r = q38r.Qwen38Runner.__new__(q38r.Qwen38Runner)
+    fake_r.config, fake_r.kv_page_tokens = {"reuse_cache": True}, 16
+    fake_r._spmd_cfg = SimpleNamespace(is_pd_decode=True)
+    fake_r._rs_pool_lock = threading.RLock()
+    with patch.object(prefix_ckpt, "should_split_at_page_boundary", side_effect=AssertionError("split must be guarded off")), \
+         patch.object(q38r.spmd_runner.TpuSpmdRunner, "forward_dispatch", return_value=("ok", None)):
+        assert fake_r.forward_dispatch({INPUT_MODE: MODE_PREFILL}) == ("ok", None)
+    fake_r._spmd_cfg = SimpleNamespace(is_pd_decode=False)
+    with patch.object(prefix_ckpt, "should_split_at_page_boundary", side_effect=AssertionError("verify split must be guarded off")), \
+         patch.object(q38r.spmd_runner.TpuSpmdRunner, "forward_dispatch", return_value=("ok_v", None)):
+        assert fake_r.forward_dispatch({INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True}) == ("ok_v", None)

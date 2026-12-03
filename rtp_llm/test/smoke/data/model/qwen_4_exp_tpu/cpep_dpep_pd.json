@@ -19,7 +19,9 @@
         },
         "prompt": "用一句话介绍你自己。"
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "a_prefill_short",
         "label": "p1"
@@ -35,7 +37,9 @@
         },
         "prompt": "List the three primary colors in one short sentence."
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "c_stream",
         "label": "s1",
@@ -52,7 +56,9 @@
         },
         "prompt": "请记住这个词：苹果。请用一句话复述你记住的词。"
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "d_concurrent2",
         "label": "ra",
@@ -71,7 +77,9 @@
         },
         "prompt": "请记住这个词：香蕉。请用一句话复述你记住的词。"
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "d_concurrent2",
         "label": "rb",
@@ -90,7 +98,9 @@
         },
         "prompt": "用一句话解释什么是递归。"
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "d_determinism",
         "label": "r1",
@@ -108,7 +118,9 @@
         },
         "prompt": "用一句话解释什么是递归。"
       },
-      "result": {},
+      "result": {
+        "response": ""
+      },
       "tpu": {
         "scenario": "d_determinism",
         "label": "r2",

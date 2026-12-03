@@ -120,7 +120,7 @@ class MiniRunner:
         token_ids = [int(t) for t in inputs["token_ids"]]
         seq_lens = [int(s) for s in inputs["seq_lens"]]
         block_tables = inputs["block_tables"]
-        q_lens = [int(q) for q in (inputs.get("q_lens") or [1] * len(seq_lens))]
+        q_lens = [int(q) for q in ((inputs["q_lens"] if "q_lens" in inputs else None) or [1] * len(seq_lens))]
         num_seqs, total_tokens = len(seq_lens), len(token_ids)
         if (
             any(not 0 <= t < _VOCAB for t in token_ids)
@@ -137,7 +137,7 @@ class MiniRunner:
             total_tokens,
             bucket_rows,
             _HIDDEN,
-            mode=inputs.get("mode", "decode"),
+            mode=inputs["mode"] if "mode" in inputs else "decode",
             num_seqs=num_seqs,
             bucket=f"seq{bucket_rows}",
         )
@@ -169,7 +169,8 @@ class MiniRunner:
 
     def forward_sync(self, inputs: Dict[str, Any]) -> Tuple[bytes, str, List[int]]:
         res = self.dispatch_fn(inputs)
-        return ad.hidden_to_wire(res.hidden.device_get(), res.meta[ad.META_TOTAL_TOKENS])
+        assert res.meta is not None
+        return ad.hidden_to_wire(res.hidden.device_get(), res.meta.total_tokens)
 
     def rebuild(self) -> None:
         init = SimFuture()
@@ -264,7 +265,7 @@ def test_poison_reset_races_wire_and_protocol_v2() -> None:
     assert entered.wait(5.0) and c2.reset() == []
     release.set()
     th.join(timeout=5.0)
-    assert type(out.get("err")) is ad.ChainStateError and c2.stats()["reserved"] == 0
+    assert type(out["err"] if "err" in out else None) is ad.ChainStateError and c2.stats()["reserved"] == 0
 
     host = np.arange(8 * _HIDDEN, dtype=np.uint16).reshape(8, _HIDDEN)
     data, dt, shp = ad.hidden_to_wire(host, 3)
@@ -349,7 +350,7 @@ def test_device_spec_cache_async_spec_pipeline_and_skip_wire_hidden(monkeypatch:
 
     def _spec_dispatch(inp: Dict[str, Any]) -> ad.SpecDispatchResult:
         idx = len(seen_handles)
-        seen_handles.append(inp.get("round_id"))
+        seen_handles.append(inp["round_id"] if "round_id" in inp else None)
         return ad.SpecDispatchResult(
             round_future=ad.SpecRoundFuture(
                 draft_tokens=[[11 + idx, 12 + idx]],
@@ -376,3 +377,46 @@ def test_device_spec_cache_async_spec_pipeline_and_skip_wire_hidden(monkeypatch:
     f1, f2 = pipe.fetch(r1, timeout_s=5.0), pipe.fetch(r2, timeout_s=5.0)
     assert f1["ready"] and f1["result"]["draft_tokens"] == [[11, 12]] and f1["result"]["wire_hiddens_skipped"] is True
     assert f2["ready"] and f2["result"]["draft_tokens"] == [[12, 13]] and pipe.stats()["host_sync_count"] == 0
+
+
+def test_forward_meta_and_spec_step_meta_typed_contracts() -> None:
+    from types import MappingProxyType
+
+    fm = ad.make_forward_meta(2, 4, _HIDDEN, mode="prefill", num_seqs=1, prefix_hit_tokens=[4, 8])
+    assert type(fm) is ad.ForwardMeta and fm.prefix_hit_tokens == (4, 8) and ad.wire_shape(fm) == [2, _HIDDEN]
+    assert ad.normalize_meta(fm) is fm
+    mapped = ad.normalize_meta(
+        MappingProxyType(
+            {
+                ad.META_TOTAL_TOKENS: 2,
+                ad.META_BUCKET_ROWS: 4,
+                ad.META_HIDDEN_SIZE: _HIDDEN,
+                ad.META_DTYPE: "bfloat16",
+                ad.RESULT_PREFIX_HIT_TOKENS: [3, 5],
+            }
+        )
+    )
+    assert type(mapped) is ad.ForwardMeta and mapped.prefix_hit_tokens == (3, 5)
+
+    cache = ad.DeviceSpecStateCache(max_entries=4)
+    h4 = np.arange(4 * _HIDDEN, dtype=np.float32).reshape(4, _HIDDEN)
+    cache.put(1, hidden=h4, meta=fm)
+    assert np.array_equal(cache.get_device_tensor(1, prefer_aux=False), h4[:2])
+
+    spec_meta = ad.SpecStepMeta(first_dev="tok0", total_tokens=1)
+    pipe = ad.AsyncSpecPipeline(
+        lambda _inp: ad.SpecDispatchResult(
+            round_future=ad.SpecRoundFuture(draft_tokens=[[1]], kv_lens_after=[2], hidden_lens=[1], skip_wire_hiddens=True),
+            batch=1,
+            num_tokens=1,
+            device_hidden=h4,
+            meta=spec_meta,
+        ),
+        spec_cache=cache,
+        max_in_flight=2,
+    )
+    sh = pipe.submit({"round_id": 9})
+    entry = cache.get(sh)
+    assert entry is not None and entry.meta == spec_meta
+    assert np.array_equal(cache.get_device_tensor(sh, prefer_aux=False), h4[:1])
+    assert pipe.fetch(sh, timeout_s=5.0)["ready"] is True

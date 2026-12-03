@@ -142,7 +142,7 @@ def test_rpa_kv_bf16_fp8_scale_planes_over_worker_server_loopback(
         accepts_kv_tag = True
 
         def init(self) -> None:
-            self.kv = _Pool(fill=bool(self.config.get("fill", False)))
+            self.kv = _Pool(fill=bool(self.config["fill"] if "fill" in self.config else False))
 
         def kv_read(self, blocks: List[int], layers: Optional[List[int]] = None, tag: Optional[str] = None) -> bytes:
             wt = pw.parse_wire_tag(tag, ("default",), default_tag="default")
@@ -209,3 +209,18 @@ def test_rpa_kv_bf16_fp8_scale_planes_over_worker_server_loopback(
     finally:
         p_srv.close()
         d_srv.close()
+
+
+def test_spmd_wire_geom_head_slicing_and_validation() -> None:
+    from types import SimpleNamespace
+    from rtp_llm.tpu.worker.runtime import spmd_mesh
+
+    pool = SimpleNamespace(num_pages=4, num_layers=2, num_kv_heads=1, head_dim=128, block_shape=lambda: (16, 1, 2, 128))
+    assert pw._spmd_wire_geom(pool, [0], [0], 0, 2, True)[7:] == (1, 0, 2)
+    assert pw._spmd_wire_geom(pool, [0], [0], 1, 2, True)[7:] == (1, 1, 2)
+    with pytest.raises(ValueError, match="invalid TP slice"):
+        pw._spmd_wire_geom(pool, [0], [0], 0, 4, True)
+    with pytest.raises(spmd_mesh.ParallelConfigError, match="matching tp_size"):
+        spmd_mesh.validate_kv_transition("cp", "dp_tp", 1, 2)
+    assert spmd_mesh.validate_kv_transition("single", "dp_tp", 1, 2) == spmd_mesh.KV_LAYOUT_PAGE_SHARDED
+    assert spmd_mesh.validate_kv_transition("cp_ep", "dp_tp_ep", 2, 2) == spmd_mesh.KV_LAYOUT_PAGE_SHARDED

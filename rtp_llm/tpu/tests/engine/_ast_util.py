@@ -48,10 +48,13 @@ def exec_nodes(source_path: Path, namespace: Dict[str, Any], skip_register_calls
 def base_face_namespace(**overrides: Any) -> Dict[str, Any]:
     """Build standard namespace required to ``exec_nodes`` ``base.py`` and ``registry.py``."""
     from rtp_llm.tpu import protocol as p
+    from rtp_llm.tpu.engine.models.draft_outputs import decode_target_outputs, draft_forward_via_commit
     from rtp_llm.tpu.engine.proxy.kv_sync import resolve_engine_role
 
     ns: Dict[str, Any] = {
         "__name__": "models_base_under_test",
+        "decode_target_outputs": decode_target_outputs,
+        "draft_forward_via_commit": draft_forward_via_commit,
         "Mapping": Mapping,
         "json": json,
         "logging": logging,
@@ -115,7 +118,7 @@ def base_face_namespace(**overrides: Any) -> Dict[str, Any]:
 
 def load_registry_namespace(*, post_overrides: Optional[Dict[str, Any]] = None, **overrides: Any) -> Dict[str, Any]:
     """Load flat ``engine/models/base.py`` + ``registry.py`` via AST with stubbed host models and weights."""
-    q4 = overrides.get("Qwen4Exp", _DefaultQwen4ExpStub)
+    q4 = overrides["Qwen4Exp"] if "Qwen4Exp" in overrides else _DefaultQwen4ExpStub
     defaults: Dict[str, Any] = {
         "DeepSeekV2": object,
         "DeepSeekV41": object,
@@ -125,7 +128,7 @@ def load_registry_namespace(*, post_overrides: Optional[Dict[str, Any]] = None, 
         "Qwen35Dense": object,
         "Qwen35Moe": object,
         "Qwen4Exp": q4,
-        "Qwen4ExpMTP": overrides.get("Qwen4ExpMTP", type("Qwen4ExpMTP", (q4,), {})),
+        "Qwen4ExpMTP": overrides["Qwen4ExpMTP"] if "Qwen4ExpMTP" in overrides else type("Qwen4ExpMTP", (q4,), {}),
         "TpuDsparkDraftDsv41Weight": object,
         "TpuDsv32Weight": object,
         "TpuDsv41Weight": object,
@@ -178,17 +181,27 @@ def load_proxy_class(proxy_path: Optional[Path] = None, extra_ns: Optional[Dict[
         "resolve_enabled": resolve_enabled,
         "TensorPayload": SimpleNamespace,
         "AUX_HIDDEN_STATES_KEY": p.AUX_HIDDEN_STATES_KEY,
+        "DEVICE_HIDDEN_HANDLE_KEY": p.DEVICE_HIDDEN_HANDLE_KEY,
         "INPUT_BLOCK_TABLES": p.INPUT_BLOCK_TABLES,
+        "INPUT_CACHE_DEVICE_HIDDEN": p.INPUT_CACHE_DEVICE_HIDDEN,
+        "INPUT_COMPUTE_LM_HEAD": p.INPUT_COMPUTE_LM_HEAD,
         "INPUT_CU_SEQLENS": p.INPUT_CU_SEQLENS,
         "INPUT_IS_TARGET_VERIFY": p.INPUT_IS_TARGET_VERIFY,
+        "INPUT_LAST_TOKEN_ONLY": p.INPUT_LAST_TOKEN_ONLY,
         "INPUT_MODE": p.INPUT_MODE,
         "INPUT_POSITIONS": p.INPUT_POSITIONS,
         "INPUT_Q_LENS": p.INPUT_Q_LENS,
+        "INPUT_RETURN_SAMPLED_TOKENS": p.INPUT_RETURN_SAMPLED_TOKENS,
         "INPUT_SEQ_LENS": p.INPUT_SEQ_LENS,
+        "INPUT_SKIP_WIRE_HIDDEN": p.INPUT_SKIP_WIRE_HIDDEN,
         "INPUT_TOKEN_IDS": p.INPUT_TOKEN_IDS,
         "MTP_INPUT_SEED_HIDDENS": p.MTP_INPUT_SEED_HIDDENS,
         "MODE_DECODE": p.MODE_DECODE,
         "MODE_PREFILL": p.MODE_PREFILL,
+        "OUTPUT_LOGITS": p.OUTPUT_LOGITS,
+        "OUTPUT_SAMPLED_PROBS": p.OUTPUT_SAMPLED_PROBS,
+        "OUTPUT_SAMPLED_TOKENS": p.OUTPUT_SAMPLED_TOKENS,
+        "WIRE_HIDDEN_SKIPPED_KEY": p.WIRE_HIDDEN_SKIPPED_KEY,
         "WorkerClient": p.WorkerClient,
         "WorkerRemoteError": p.WorkerRemoteError,
         "WorkerRequestError": p.WorkerRequestError,

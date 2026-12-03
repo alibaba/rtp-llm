@@ -92,3 +92,28 @@ def test_gqa_rpa_mode_drop_inplace_scatter_and_xla_input_output_alias() -> None:
     pr /= pr.sum(axis=-1, keepdims=True)
     np.testing.assert_allclose(np.asarray(out)[:3], np.einsum("tkgs,skd->tkgd", pr, v_np).reshape(3, qh, hd), rtol=1e-4, atol=1e-4)
     np.testing.assert_array_equal(np.asarray(out)[3], np.zeros((qh, hd), np.float32))
+
+
+def test_gqa_rpa_rejects_mismatched_kv_dtype() -> None:
+    import pytest
+
+    jax, jnp, _ = require_jax(1)
+    max_t, qh, kvh, hd, total_pages, page_size = 4, 4, 2, 8, 6, 4
+    q_bf16 = jnp.zeros((max_t, qh, hd), jnp.bfloat16)
+    k_f32 = jnp.zeros((max_t, kvh, hd), jnp.float32)
+    v_f32 = jnp.zeros((max_t, kvh, hd), jnp.float32)
+    k_bf16 = jnp.zeros((max_t, kvh, hd), jnp.bfloat16)
+    v_bf16 = jnp.zeros((max_t, kvh, hd), jnp.bfloat16)
+    kv_bf16 = jnp.zeros((total_pages, page_size, kvh, 2, hd), jnp.bfloat16)
+    kl = jnp.asarray([2, 0], jnp.int32)
+    pi = jnp.asarray([1, -1, -1, -1], jnp.int32)
+    cq = jnp.asarray([0, 2, 2], jnp.int32)
+    ds = jnp.asarray([0, 0, 1], jnp.int32)
+
+    for upd in (True, False):
+        with pytest.raises(ValueError, match="kv_cache\\.dtype"):
+            gqa_rpa.rpa_paged_attention_jax(q_bf16, k_f32, v_bf16, kv_bf16, kl, pi, cq, ds, update_kv_cache=upd)
+        with pytest.raises(ValueError, match="kv_cache\\.dtype"):
+            gqa_rpa.rpa_paged_attention_jax(q_bf16, k_bf16, v_f32, kv_bf16, kl, pi, cq, ds, update_kv_cache=upd)
+        out, _ = gqa_rpa.rpa_paged_attention_jax(q_bf16, k_bf16, v_bf16, kv_bf16, kl, pi, cq, ds, update_kv_cache=upd)
+        assert out.dtype == jnp.bfloat16

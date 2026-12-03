@@ -206,3 +206,29 @@ def test_strict_32dev_rank1_non_addressable_placement_across_subsystems() -> Non
 
 def callable_check_ok(fn: object) -> bool:
     return type(fn) is types.FunctionType
+
+
+def test_spmd_mesh_ep_default_infers_visible_devices_and_auto_ep() -> None:
+    """Verify spmd_mesh does not silently default to ep=2 on 8-core MoE when visible_devices=None or ep_size is None."""
+    with fj.patch_sys_modules({"jax": fj.FakeMultiHostJax([fj.FakeMultiHostDevice(i, 0) for i in range(8)])}):
+        p_vis = spmd_mesh.resolve_parallel_mode({"prefill_parallel_mode": "cp_ep"}, is_moe=True, visible_devices=8)
+        p_none = spmd_mesh.resolve_parallel_mode({"prefill_parallel_mode": "cp_ep"}, is_moe=True, visible_devices=None)
+        p_tp_auto = spmd_mesh.resolve_parallel_mode({"tp_size": 2, "prefill_cp_size": 1}, is_moe=True, visible_devices=None)
+        p_cptp_auto = spmd_mesh.resolve_parallel_mode({"prefill_parallel_mode": "cp_tp_ep", "tp_size": 2}, is_moe=True, visible_devices=None)
+        assert p_vis.prefill_ep_size == 8
+        assert p_none.prefill_ep_size == 8
+        assert p_tp_auto.prefill_mode == "tp_ep" and p_tp_auto.prefill_ep_size == 2
+        assert p_cptp_auto.prefill_mode == "cp_tp_ep" and p_cptp_auto.prefill_cp_size == 4 and p_cptp_auto.prefill_ep_size == 8
+
+    # Without jax in sys.modules, defaults to jax_local_device_ids count or 8 rather than ep=2.
+    fake_none = types.SimpleNamespace()
+    with fj.patch_sys_modules({"jax": fake_none}):
+        import sys as _sys
+        _sys.modules.pop("jax", None)
+        p_ids = spmd_mesh.resolve_parallel_mode(
+            {"prefill_parallel_mode": "cp_ep", "jax_local_device_ids": "0,1,2,3,4,5,6,7"},
+            is_moe=True,
+            visible_devices=None,
+        )
+        p_def = spmd_mesh.resolve_parallel_mode({"prefill_parallel_mode": "cp_ep"}, is_moe=True, visible_devices=None)
+        assert p_ids.prefill_ep_size == 8 and p_def.prefill_ep_size == 8

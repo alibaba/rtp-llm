@@ -74,7 +74,7 @@
                             {
                                 "type": "image_url",
                                 "image_url": {
-                                    "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                                    "url": "data/model/qwen_vl/1.jpeg"
                                 }
                             },
                             {
@@ -140,7 +140,7 @@
                             {
                                 "type": "image_url",
                                 "image_url": {
-                                    "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                                    "url": "data/model/qwen_vl/1.jpeg"
                                 }
                             },
                             {

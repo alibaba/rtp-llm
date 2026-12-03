@@ -16,7 +16,7 @@ from rtp_llm.tpu import protocol
 from rtp_llm.tpu.worker.multi_node_pipeline import _load_runner_class
 from rtp_llm.tpu.worker.multi_node_spmd import SpmdCoordinatorRunner
 from rtp_llm.tpu.worker.runtime import async_chain as ad
-from rtp_llm.tpu.worker.runtime import distributed
+from rtp_llm.tpu.worker.runtime import distributed, spmd_mesh, spmd_runner
 from rtp_llm.tpu.worker.server import RunnerBase, WorkerServer
 
 
@@ -65,7 +65,7 @@ class _LockstepMockRunner(RunnerBase):
     ) -> None:
         cfg = dict(config or {})
         super().__init__(cfg)
-        self.rank = int(cfg.get("jax_process_id", 0))
+        self.rank = int(cfg["jax_process_id"] if "jax_process_id" in cfg else 0)
         self.role = role or f"rank{self.rank}"
         self.init_cfg = cfg
         self.fail_init = fail_init
@@ -113,7 +113,7 @@ class _LockstepMockRunner(RunnerBase):
         )
 
     def _dispatch_async(self, inputs):
-        if self.reject_mode == "pre" or inputs.get("reject_peer_pre") and self.role == "peer1":
+        if self.reject_mode == "pre" or ("reject_peer_pre" in inputs and inputs["reject_peer_pre"]) and self.role == "peer1":
             raise ad.PreEnqueueError(f"{self.role} pre-enqueue reject")
         if self.reject_mode == "post":
             raise ad.PostEnqueueError(f"{self.role} post-enqueue fail")
@@ -128,7 +128,7 @@ class _LockstepMockRunner(RunnerBase):
     def _dispatch_mtp_round(self, inputs):
         with self.events_lock:
             self.events.append(("mtp_round_submit", self.rank))
-        if inputs.get("fail_mtp_rank") == self.rank:
+        if ("fail_mtp_rank" in inputs and inputs["fail_mtp_rank"] == self.rank):
             raise ad.PreEnqueueError(f"rank {self.rank} mtp_round_submit reject")
         num_tokens = int(inputs[protocol.MTP_INPUT_NUM_TOKENS])
         acc = inputs[protocol.MTP_INPUT_ACCEPTED_TOKENS]
@@ -160,7 +160,7 @@ class _LockstepMockRunner(RunnerBase):
             self.on_init(self.role, self.init_cfg)
         with self.events_lock:
             self.events.append(("init_enter", self.rank, dict(self.init_cfg)))
-        if self.fail_init or self.init_cfg.get("fail_init_rank") == self.rank:
+        if self.fail_init or ("fail_init_rank" in self.init_cfg and self.init_cfg["fail_init_rank"] == self.rank):
             raise RuntimeError(f"simulated init failure on {self.role}")
         if self.init_barrier is not None:
             self.init_barrier.wait(timeout=5.0)
@@ -171,10 +171,10 @@ class _LockstepMockRunner(RunnerBase):
         return {"rank": self.rank, "role": self.role, "seq": self.seq}
 
     def forward(self, inputs):
-        if inputs.get("fail_rank") == self.rank:
+        if ("fail_rank" in inputs and inputs["fail_rank"] == self.rank):
             raise RuntimeError(f"simulated forward failure on rank {self.rank}")
         with self.events_lock:
-            self.events.append(("forward", self.rank, list(inputs.get("token_ids", []))))
+            self.events.append(("forward", self.rank, list(inputs["token_ids"] if "token_ids" in inputs else [])))
         return {
             "hidden_states": (b"\x00\x00\x80\x3f\x00\x00\x00\x40", "float32", [1, 2]),
             "rank": self.rank,
@@ -355,7 +355,7 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
         def _fake_ensure(cfg):
             barrier.wait()
             dist_done["ok"] = True
-            init_order.append(("dist", int(cfg.get("jax_process_id", 0))))
+            init_order.append(("dist", int(cfg["jax_process_id"] if "jax_process_id" in cfg else 0)))
 
         peer_srv = ServerHandle(lambda cfg: _LockstepMockRunner(cfg, role="peer1"), distributed_cli={})
         local_ok = _LockstepMockRunner(
@@ -392,7 +392,7 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
         peer1_done = threading.Event()
 
         def _rank_crash(cfg):
-            pid = int(cfg.get("jax_process_id", 0))
+            pid = int(cfg["jax_process_id"] if "jax_process_id" in cfg else 0)
             if pid == 2:
                 raise RuntimeError("peer2 immediate pre-barrier crash")
             dist_barrier.wait(timeout=5.0)
@@ -603,6 +603,187 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
             cli.close()
             coord_srv.close()
             peer_srv.close()
+
+    def _make_kv_pool(self, *, num_ranks: int = 4, pages_per_rank: int = 3, num_pages: int | None = None):
+        import jax
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        devs = jax.devices()[:1]
+        mesh = Mesh(np.asarray(devs, dtype=object), ("dp",))
+        repl_sh = NamedSharding(mesh, P())
+        with patch.object(spmd_mesh, "make_sharding", return_value=repl_sh):
+            return spmd_runner.SpmdKvPool(
+                num_layers=1,
+                num_ranks=num_ranks,
+                pages_per_rank=pages_per_rank,
+                page_size=16,
+                num_kv_heads=2,
+                head_dim=128,
+                mesh=mesh,
+                outer_axis="dp" if num_ranks > 1 else None,
+                num_pages=num_pages,
+            )
+
+    def _pool_snapshot(self, pool):
+        return (
+            dict(pool._seq_rank_by_root),
+            dict(pool._rank_block_map),
+            dict(pool._block_loc_map),
+            list(pool._rank_next_page),
+            [set(s) for s in pool._rank_used_pages],
+            [np.asarray(l).copy() for l in pool.layers],
+        )
+
+    def test_spmd_kv_pool_balanced_ranks_and_free_blocks_reuse(self):
+        pool = self._make_kv_pool(num_ranks=4, pages_per_rank=2)
+        # Sequential single-sequence prefills (slot_indices=None or [0]) with strided roots balance across 4 ranks.
+        assigned_ranks = []
+        for idx, bt in enumerate(([0, 1], [4, 5], [8, 9], [12, 13])):
+            ranks, loc_bt = pool.assign_seq_pages([bt], slot_indices=[0] if idx % 2 else None)
+            assigned_ranks.append(ranks[0])
+            self.assertEqual(len(loc_bt[0]), 2)
+        self.assertEqual(sorted(assigned_ranks), [0, 1, 2, 3])
+        for r in range(4):
+            self.assertEqual(len(pool._rank_used_pages[r]), 2)
+
+        # Existing sequences stay pinned to their owner rank on subsequent decode calls.
+        dec_ranks, _ = pool.assign_seq_pages([[0, 1], [4, 5], [8, 9], [12, 13]])
+        self.assertEqual(dec_ranks, assigned_ranks)
+
+        # Consecutive roots in a single batch also distribute evenly across ranks.
+        pool2 = self._make_kv_pool(num_ranks=4, pages_per_rank=2)
+        batch_ranks, _ = pool2.assign_seq_pages([[0], [1], [2], [3]])
+        self.assertEqual(batch_ranks, [0, 1, 2, 3])
+
+        # Freeing one sequence's blocks releases rank capacity for reuse and allows cross-rank migration.
+        r_zero = assigned_ranks[0]
+        pool.free_blocks([0, 1])
+        self.assertEqual(len(pool._rank_used_pages[r_zero]), 0)
+        self.assertNotIn(0, pool._seq_rank_by_root)
+        reused_ranks, _ = pool.assign_seq_pages([[20, 21]])
+        self.assertEqual(reused_ranks, [r_zero])
+        self.assertEqual(len(pool._rank_used_pages[r_zero]), 2)
+
+        # Cross-rank mover warms/executes cleanly when root pin is cleared and another rank has lower load.
+        pool_mv = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
+        r0, _ = pool_mv.assign_seq_pages([[1]])
+        pool_mv._seq_rank_by_root.pop(1, None)
+        r1, _ = pool_mv.assign_seq_pages([[1]])
+        self.assertNotEqual(r0[0], r1[0])
+        self.assertEqual(len(pool_mv._rank_used_pages[r0[0]]), 0)
+        self.assertEqual(len(pool_mv._rank_used_pages[r1[0]]), 1)
+        pool_mv.free_blocks([1])
+        self.assertEqual(pool_mv._block_loc_map, {})
+
+    def test_spmd_kv_pool_capacity_precheck_raises_pre_enqueue_zero_mutation(self):
+        pool = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
+        pool.assign_seq_pages([[10, 11], [20]])
+        snap = self._pool_snapshot(pool)
+
+        # Batch where row 0 fits (rank 1 has 1 free) but row 1 overflows: must fail before mutating anything.
+        with self.assertRaises(ad.PreEnqueueError):
+            pool.check_capacity_for_batch([[30], [40, 41]])
+        with self.assertRaises(ad.PreEnqueueError):
+            pool.assign_seq_pages([[30], [40, 41]])
+        after = self._pool_snapshot(pool)
+        self.assertEqual(after[:5], snap[:5])
+        for a, b in zip(after[5], snap[5]):
+            np.testing.assert_array_equal(a, b)
+
+        # Existing pinned root growing beyond pages_per_rank raises PreEnqueueError with zero partial allocation.
+        with self.assertRaises(ad.PreEnqueueError):
+            pool.assign_seq_pages([[10, 11, 12]])
+        self.assertEqual(self._pool_snapshot(pool)[:5], snap[:5])
+
+        # Direct _alloc_local exhaustion also raises PreEnqueueError (not ValueError).
+        with self.assertRaises(ad.PreEnqueueError):
+            pool._alloc_local(0, 99)
+
+        # Single-rank pool validates full batch before mutating _block_loc_map and honors num_pages cap.
+        pool1 = self._make_kv_pool(num_ranks=1, pages_per_rank=4, num_pages=2)
+        pool1.assign_seq_pages([[0]])
+        snap1 = dict(pool1._block_loc_map)
+        with self.assertRaises(ad.PreEnqueueError):
+            pool1.assign_seq_pages([[1], [99]])
+        self.assertEqual(pool1._block_loc_map, snap1)
+        with self.assertRaises(ad.PreEnqueueError):
+            pool1.assign_seq_pages([[1, 2]])
+        self.assertEqual(pool1._block_loc_map, snap1)
+
+    def test_spmd_kv_pool_batch_concurrency_slots_fit_warm_mv_and_shared_block_guard(self):
+        # 1. Uneven prior load + [unpinned, ..., pinned] and sequential decode batch keep 1 row/rank.
+        for batch in ([[100], [101], [102], [0]], [[0], [1], [2]], [[0], [1], [2], [3]]):
+            pool = self._make_kv_pool(num_ranks=4, pages_per_rank=8)
+            r0, _ = pool.assign_seq_pages([[0]], slot_indices=None)
+            pool.assign_seq_pages([[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]], slot_indices=None)
+            planned = pool.check_capacity_for_batch(batch, slot_indices=None)
+            self.assertEqual(len(set(planned)), len(batch))
+            self.assertEqual(planned[batch.index([0])], r0[0])
+            assigned, _ = pool.assign_seq_pages(batch, slot_indices=None)
+            self.assertEqual(assigned, planned)
+
+        # 2. slot_indices + batch_bucket honoring, colliding slots, sentinels/short lists, and shared roots.
+        p_slot = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+        snap_s = self._pool_snapshot(p_slot)
+        self.assertEqual(p_slot.check_capacity_for_batch([[10], [20], [30], [40]], [3, 2, 1, 0], 4), [3, 2, 1, 0])
+        self.assertEqual(self._pool_snapshot(p_slot)[:5], snap_s[:5])
+        self.assertEqual(p_slot.assign_seq_pages([[10], [20], [30], [40]], [3, 2, 1, 0], 4)[0], [3, 2, 1, 0])
+        for slots, bb in (([0, 1, 2, 3], 8), ([0, 4, 8, 12], 4), ([0, 0, 0, 0], 4)):
+            p_col = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+            self.assertEqual(sorted(p_col.assign_seq_pages([[10], [20], [30], [40]], slots, bb)[0]), [0, 1, 2, 3])
+        p_short = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+        self.assertEqual(len(set(p_short.assign_seq_pages([[10], [20], [30]], [-1, 1], 4)[0])), 3)
+        p_shared = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+        sr_ranks, _ = p_shared.assign_seq_pages([[7], [7], [8]], [0, 0, 0], 4)
+        self.assertEqual(sr_ranks[0], sr_ranks[1])
+        self.assertNotEqual(sr_ranks[2], sr_ranks[0])
+
+        # 3. fit_check prefers rank with enough free pages after free_blocks reuse.
+        p_fit = self._make_kv_pool(num_ranks=4, pages_per_rank=3)
+        self.assertEqual(p_fit.assign_seq_pages([[0, 4], [1, 11, 12], [2, 21, 22], [3, 31, 32]])[0], [0, 1, 2, 3])
+        p_fit.free_blocks([2, 21])
+        self.assertEqual(p_fit.assign_seq_pages([[50, 51]], slot_indices=[0], batch_bucket=4)[0], [2])
+
+        # 4. _warm_mv fresh & post-prefill (pad_pg % num_ranks == 1) both trigger cross-rank migration.
+        for prefill_first in (False, True):
+            p_mv = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
+            r_pre = p_mv.assign_seq_pages([[1]], None, batch_bucket=2)[0] if prefill_first else None
+            r_a, _ = p_mv.assign_seq_pages([[1]], [0], batch_bucket=2)
+            p_mv._seq_rank_by_root.pop(1, None)
+            r_b, _ = p_mv.assign_seq_pages([[1]], [1], batch_bucket=2)
+            self.assertNotEqual(r_b[0], r_pre[0] if prefill_first else r_a[0])
+            self.assertIsNotNone(p_mv._mover_cache[1])
+            p_mv.free_blocks([1])
+            self.assertEqual(p_mv._block_loc_map, {})
+
+        # 5. Intra-batch cross-rank shared non-root block raises PreEnqueueError with zero mutation.
+        p_dup = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+        p_dup.assign_seq_pages([[0]])
+        for bad in ([[10, 5], [11, 5]], [[0, 5], [11, 5]]):
+            snap_d = self._pool_snapshot(p_dup)
+            with self.assertRaises(ad.PreEnqueueError):
+                p_dup.check_capacity_for_batch(bad)
+            with self.assertRaises(ad.PreEnqueueError):
+                p_dup.assign_seq_pages(bad)
+            self.assertEqual(self._pool_snapshot(p_dup)[:5], snap_d[:5])
+
+    def test_spmd_plan_and_runner_dict_lookup_defaults(self):
+        plan = spmd_runner.resolve_spmd_plan(
+            {"is_first_stage": False, "enable_cuda_graph": False, "decode_jit": True},
+            is_moe=False,
+            visible_devices=1,
+        )
+        self.assertFalse(plan.is_first_stage)
+        self.assertTrue(plan.is_last_stage)
+        self.assertFalse(plan.enable_cuda_graph)
+        runner = spmd_runner.TpuSpmdRunner({})
+        front, order, orig_cu = runner.parse_forward_front(
+            {"cu_q_lens": [0, 1], "kv_lens": [3], "block_tables": [[0]]}
+        )
+        self.assertIsNone(order)
+        self.assertEqual(orig_cu, [0, 1])
+        self.assertEqual(front.mode, "decode")
+        self.assertEqual(runner.base_state_panel()["pp_size"], 1)
 
 
 if __name__ == "__main__":

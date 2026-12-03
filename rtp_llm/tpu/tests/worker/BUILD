@@ -57,6 +57,35 @@ py_test(
     deps = [test_requirement("pytest")],
 )
 
+py_test(
+    name = "worker_glm53_cpu_test",
+    timeout = "long",
+    srcs = [
+        "catalog.py",
+        "lane_main.py",
+        "test_glm53_pd_and_weights.py",
+    ],
+    args = ["--focus-file=test_glm53_pd_and_weights.py"],
+    data = [
+        ":worker_test_data",
+        "//rtp_llm:utils/backend_registry.py",
+        "//rtp_llm/tpu:engine_test_data",
+        "//rtp_llm/tpu/tests:_lane_main.py",
+    ],
+    env = {
+        "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=8",
+    },
+    legacy_create_init = 0,
+    main = "lane_main.py",
+    tags = [
+        "cpu",
+        "manual",
+        "tpu-contract",
+    ],
+    deps = [test_requirement("pytest")],
+)
+
 # Isolated per-file TPU device lane executing catalog.DEVICE_FILES.
 py_test(
     name = "worker_device_remote_test",
@@ -74,9 +103,10 @@ py_test(
         "BUILD.bzl",
     ],
     exec_properties = _TPU_EXEC_PROPS_4GPU,
+    env = {"RTP_TPU_NODE": "1"},
     legacy_create_init = 0,
     main = "lane_main.py",
-    tags = ["manual"],
+    tags = ["manual", "exclusive-if-local"],
     deps = [test_requirement("pytest")],
 )
 
@@ -102,9 +132,10 @@ _FP8_FOCUS_REMOTE_TESTS = [
             "//rtp_llm/tpu/tests:_lane_main.py",
         ],
         exec_properties = _TPU_EXEC_PROPS_4GPU,
+        env = {"RTP_TPU_NODE": "1"},
         legacy_create_init = 0,
         main = "lane_main.py",
-        tags = ["manual"],
+        tags = ["manual", "exclusive-if-local"],
         deps = [test_requirement("pytest")],
     )
     for target_name, focus_src in _FP8_FOCUS_REMOTE_TESTS

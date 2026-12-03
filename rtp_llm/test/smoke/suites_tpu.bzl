@@ -103,12 +103,12 @@ def tpu_suites():
         name = "qwen38_epd_trio",
         task_info = "data/model/qwen_4_exp_tpu/cpep_dpep_epd.json",
         smoke_args = {
-            "vit": "--model_type qwen4_vit --act_type BF16 --role_type VIT --vit_separation 1 --vit_server_count 1 --tp_size 1 --world_size 1 --warm_up 0",
+            "vit": "--act_type BF16 --role_type VIT --vit_separation 1 --vit_server_count 1 --tp_size 1 --world_size 1 --warm_up 0",
             "prefill": "--role_type PREFILL --vit_separation 2 " + _Q38_EPD_FLAGS,
             "decode": "--role_type DECODE " + _Q38_EPD_FLAGS,
         },
         envs = {
-            "vit": ["ROLE_TYPE=VIT", "VIT_SEPARATION=1", "MODEL_TYPE=qwen4_vit"],
+            "vit": ["ROLE_TYPE=VIT", "VIT_SEPARATION=1"],
             "prefill": ["TPU_ENGINE_CONFIG=" + _Q38_PD_ECFG, "TPU_WORKER_INIT_CONFIG=" + _Q38_EPD_P_WCFG],
             "decode": ["TPU_ENGINE_CONFIG=" + _Q38_PD_ECFG, "TPU_WORKER_INIT_CONFIG=" + _Q38_EPD_D_WCFG],
         },

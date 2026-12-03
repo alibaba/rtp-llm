@@ -20,10 +20,10 @@ class _FakeStageRunner(RunnerBase):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
-        lr = config.get("layer_range") or [0, 2]
+        lr = (config["layer_range"] if "layer_range" in config else None) or [0, 2]
         self.start_layer, self.end_layer = int(lr[0]), int(lr[1])
-        self.is_first = bool(config.get("is_first_stage", True))
-        self.is_last = bool(config.get("is_last_stage", True))
+        self.is_first = bool(config["is_first_stage"] if "is_first_stage" in config else True)
+        self.is_last = bool(config["is_last_stage"] if "is_last_stage" in config else True)
         self.initialized = False
         self.closed = False
 
@@ -51,13 +51,13 @@ class _FakeStageRunner(RunnerBase):
 
     def forward_stage(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         if self.is_first:
-            n = len(inputs.get("token_ids") or [1, 2])
+            n = len((inputs["token_ids"] if "token_ids" in inputs else None) or [1, 2])
             return {
                 "hidden_states": wire_bf16((n, 4), b"\x00\x3f"),
                 "residual": wire_bf16((n, 4), b"\x40\x3f"),
                 "stage_carry": {"step": 1},
             }
-        assert "hidden_states" in inputs and "residual" in inputs and inputs.get("stage_carry") == {"step": 1}
+        assert "hidden_states" in inputs and "residual" in inputs and (inputs["stage_carry"] if "stage_carry" in inputs else None) == {"step": 1}
         _, _, shp = inputs["hidden_states"]
         return {"hidden_states": wire_bf16((shp[0], shp[1]))}
 
@@ -263,3 +263,50 @@ def test_pipeline_coordinator_e2e_and_error_gang_shutdown(tmp_path: Any) -> None
         with pytest.raises(RuntimeError, match="stage1 init boom"):
             r1.init()
     assert recorded[-1] == ["connect", "health", "init", ("gang_shutdown", 5.0), "close"] and r1.stage0_runner.initialized
+
+
+def test_b7_b8_two_stage_pipeline_lt_idx_and_dspark_routing() -> None:
+    from types import SimpleNamespace
+    from rtp_llm.tpu.worker.runtime import async_chain, bf16_wire
+
+    class _FullStage0:
+        hidden_size = 4
+
+        def forward_stage(self, inp: Dict[str, Any]) -> Dict[str, Any]:
+            assert protocol.INPUT_LAST_TOKEN_ONLY not in inp
+            n = len(inp["token_ids"])
+            return {"hidden_states": wire_bf16((n, 4), b"\x00\x3f"), "residual": wire_bf16((n, 4), b"\x40\x3f")}
+
+    class _FullStage1:
+        def forward_stage(self, inp: Dict[str, Any]) -> Dict[str, Any]:
+            assert protocol.INPUT_LAST_TOKEN_ONLY not in inp
+            _, _, shp = inp["hidden_states"]
+            return {"hidden_states": wire_bf16((shp[0], shp[1]), b"\x00\x3f"), protocol.AUX_HIDDEN_STATES_KEY: wire_bf16((shp[0], shp[1]), b"\x40\x3f")}
+
+    pipe = mnp.TwoStageAsyncPipeline()
+    try:
+        with pytest.raises(async_chain.PreEnqueueError, match="dspark_phase"):
+            pipe.submit(_FullStage0(), _FullStage1(), {"token_ids": [1], "dspark_phase": "propose"}, ("residual",), hidden_size=4)
+        fut, meta = pipe.submit(
+            _FullStage0(), _FullStage1(),
+            {"token_ids": [1, 2, 3, 4], "cu_seqlens": [0, 2, 4], "seq_lens": [0, 0], protocol.INPUT_LAST_TOKEN_ONLY: True},
+            ("residual",), hidden_size=4,
+        )
+        assert meta.total_tokens == 2 and fut.device_get().shape == (2, 4)
+        aux_w = fut.aux_wire(2)
+        assert aux_w is not None and bf16_wire.wire_to_bf16_u16(aux_w[0], aux_w[2]).shape == (2, 4)
+
+        seen: List[Dict[str, Any]] = []
+        coord = mnp.PipelineCoordinatorRunner({"num_layers": 4, "dspark_on_stage0": False})
+        coord.stage0_runner = _FakeStageRunner({"layer_range": [0, 2]})
+        coord.stage1_client = SimpleNamespace(forward=lambda d: (seen.append(d) or {"hidden_states": wire_bf16((len(d["token_ids"]), 4))}))
+        coord._pp_async = pipe
+        dfut, _, dmeta = coord._dispatch_step({"token_ids": [5, 6], "seq_lens": [1, 1], "dspark_phase": "propose"})
+        assert dmeta.mode is None and dmeta.bucket == "dspark_propose" and dfut.device_get().shape == (2, 4) and seen[0]["dspark_phase"] == "propose"
+        chain = async_chain.AsyncForwardChain(lambda inp: async_chain.DispatchResult(*coord._dispatch_step(inp)), max_in_flight=2)
+        h_d = chain.submit({"token_ids": [5, 6], "seq_lens": [1, 1], "dspark_phase": "propose"})
+        ack = async_chain.build_submit_ack(h_d, chain)
+        assert protocol.validate_submit_ack(ack).bucket == "dspark_propose"
+        chain.fetch(h_d)
+    finally:
+        pipe.close()
