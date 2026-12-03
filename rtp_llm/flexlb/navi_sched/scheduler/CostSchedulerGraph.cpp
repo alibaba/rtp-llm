@@ -868,7 +868,7 @@ bool CostSchedulerGraphState::runFinalRow(size_t workerIndex)
     return true;
 }
 
-bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
+bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool replayAdoptedGreedy)
 {
     const auto finalizeBeginUs = autil::TimeUtility::monotonicTimeUs();
     const auto optimizationEndUs = autil::TimeUtility::monotonicTimeUs();
@@ -908,12 +908,15 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
             ++initialNodeRequests[_bestNodeIndexes[i]];
         }
     }
+    using DiscreteStart = CostSchedulerKernelInternal::DiscreteStart;
+    const auto start = replayRefinementEvaluations < 0 ? DiscreteStart::Compare
+        : (replayAdoptedGreedy ? DiscreteStart::Greedy : DiscreteStart::Original);
     if (refinementBudget != 0 &&
         !CostSchedulerKernelInternal::refineDiscreteAssignment(
             *_context, _costs.get(), _bestNodeIndexes.get(), _requestTokenCounts.get(),
             _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator,
             _config.lambda, _config.latencyWeightConcavity, _bestLoss, refinementBudget,
-            maxEvaluations, refinementStats)) {
+            maxEvaluations, refinementStats, start)) {
         fail();
         _context->fail("scheduler_error");
         return false;
@@ -939,7 +942,7 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
             "evaluations=%lu moves=%lu budget_exhausted=%d "
             "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s",
             _context->_scheduleId, _context->getScheduleTimeUs(), _requestCount,
-            _nodeCount, refinementBudget, refinementStats.evaluations,
+            _nodeCount, refinementBudget, _context->_discreteSearchEvaluations,
             refinementStats.moves, refinementStats.budgetExhausted, initialLoss,
             _bestLoss, _actualLoopCount, _stopReason.c_str());
         for (size_t i = 0; i < _nodeCount; ++i) {
@@ -962,7 +965,7 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
                                _bestNodeIndexes.get(), _requestCount,
                                autil::TimeUtility::monotonicTimeUs() - _runBeginUs,
                                _actualLoopCount, _stopReason, refinementStats.evaluations,
-                               refinementStats.moves);
+                               refinementStats.moves, refinementStats.adoptedGreedy);
         _replayInfo->finish(*_context, _costs.get(), _weights.get(), _requestCount,
                             _nodeCount);
     }
