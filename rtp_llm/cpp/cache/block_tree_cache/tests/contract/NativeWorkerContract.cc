@@ -123,6 +123,34 @@ void boundedBatchesKeepResultOrder() {
             "out-of-order completion must preserve result indexes and physical safety");
 }
 
+void businessCompletionRequiresSeparateBufferProof() {
+    std::atomic<unsigned>                               released{0};
+    std::promise<std::shared_ptr<TransferBufferSafety>> physical;
+    PerRankWorkerIO                                     io{
+        [](const TransferTask&) { return true; },
+        [&](const TransferTask& batch, TransferAsyncContext::DoneCallback done) {
+            physical.set_value(batch.completionProof());
+            auto result         = TransferResult(TransferStatus::DISK_IO_ERROR);
+            result.block_errors = {CacheCopyError::IO_FAILED};
+            result.buffer_safe  = false;
+            done(std::move(result));
+        },
+    };
+    PerRankBlockTransferEngine engine({}, PerRankWorkerOptions{1, 1, 1, 0}, std::move(io));
+    TransferTask               task({copy(0, 0)}, 2s);
+    task.setCompletionProof(std::make_shared<TransferBufferSafety>([&] { ++released; }));
+    auto receipt = engine.execute(std::move(task));
+    receipt->waitDone();
+    const auto result = receipt->result();
+    require(!result.buffer_safe && result.status.code() == ErrorCode::TRANSFER_COMPLETION_UNKNOWN
+                && result.block_errors == std::vector<CacheCopyError>{CacheCopyError::IO_FAILED} && released == 0,
+            "an unproven physical failure must preserve block errors and protect the buffers");
+    auto proof = physical.get_future().get();
+    proof->report(true);
+    proof->report(true);
+    require(released == 1, "late evidence may release the logical buffers exactly once");
+}
+
 void admissionRetainsCapacityUntilCompletion() {
     RecordedIo io;
     PerRankBlockTransferEngine engine({}, PerRankWorkerOptions{1, 1, 1, 0}, io.worker());
@@ -196,6 +224,7 @@ void queuedDeadlineDoesNotRevokeSubmittedIo() {
 int main() {
     try {
         boundedBatchesKeepResultOrder();
+        businessCompletionRequiresSeparateBufferProof();
         admissionRetainsCapacityUntilCompletion();
         expiredWorkDoesNotReachIo();
         queuedDeadlineDoesNotRevokeSubmittedIo();

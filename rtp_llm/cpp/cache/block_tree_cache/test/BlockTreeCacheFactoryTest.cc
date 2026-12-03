@@ -30,6 +30,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcCopyExecutor.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpTransferBackend.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -40,6 +41,10 @@
 namespace rtp_llm {
 
 namespace {
+
+const RtpTransferBackend& rtpBackend(const TransferWorkLoop& owner) {
+    return dynamic_cast<const RtpTransferBackend&>(*owner.backend_);
+}
 
 // value == nullptr removes the variable for the guard's lifetime.
 class ScopedEnvVar {
@@ -2441,9 +2446,9 @@ TEST_F(BlockTreeCacheFactoryTest, DiskStagingBlockCountPropagatesAndValidates) {
         ASSERT_NE(cache, nullptr);
         const auto& loops = cache->transfer_dispatcher_->per_rank_engine_->load_loops_;
         ASSERT_EQ(loops.size(), 3u);
-        EXPECT_EQ(loops[0]->staging_.pools[1]->capacity(), 2u);
-        EXPECT_EQ(loops[1]->staging_.pools[1]->capacity(), 1u);
-        EXPECT_EQ(loops[2]->staging_.pools[1]->capacity(), 1u);
+        EXPECT_EQ(rtpBackend(*loops[0]).staging_.pools[1]->capacity(), 2u);
+        EXPECT_EQ(rtpBackend(*loops[1]).staging_.pools[1]->capacity(), 1u);
+        EXPECT_EQ(rtpBackend(*loops[2]).staging_.pools[1]->capacity(), 1u);
     }
 
     if (CrcCopyWorkspace::available()) {
@@ -3068,7 +3073,9 @@ void expectCrcServiceCreated(const BlockTreeCachePtr& cache, bool expected) {
     ASSERT_EQ(engine->load_loops_.size(), engine->transferWorkerCount());
     ASSERT_EQ(engine->evict_loops_.size(), engine->transferWorkerCount());
     for (size_t i = 0; i < engine->transferWorkerCount(); ++i) {
-        check(engine->load_loops_[i]->crc_.get(), engine->evict_loops_[i]->crc_.get(), engine->crcSlotCount());
+        check(rtpBackend(*engine->load_loops_[i]).crc_.get(),
+              rtpBackend(*engine->evict_loops_[i]).crc_.get(),
+              engine->crcSlotCount());
     }
 }
 
@@ -3183,8 +3190,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             ASSERT_EQ(owners->size(), cache->config().transfer_worker_count);
             for (const auto& owner : *owners) {
                 ASSERT_NE(owner, nullptr);
-                ASSERT_NE(owner->crc_, nullptr);
-                for (const auto& entry : owner->crc_->slots_) {
+                ASSERT_NE(rtpBackend(*owner).crc_, nullptr);
+                for (const auto& entry : rtpBackend(*owner).crc_->slots_) {
                     ASSERT_EQ(entry.second.size(), engine->crcSlotCount());
                     for (const auto& slot : entry.second) {
                         ASSERT_NE(slot.copy, nullptr);
@@ -3219,7 +3226,7 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             ASSERT_EQ(engine->evict_loops_.size(), cache->config().transfer_worker_count);
             for (const auto& owner : engine->load_loops_) {
                 ASSERT_NE(owner, nullptr);
-                for (const auto& pool : owner->staging_.pools) {
+                for (const auto& pool : rtpBackend(*owner).staging_.pools) {
                     ASSERT_NE(pool, nullptr);
                     EXPECT_EQ(pool->stride_bytes_, staging_stride);
                     staging_bytes += pool->block_count_ * pool->stride_bytes_;
@@ -3229,7 +3236,7 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             }
             EXPECT_EQ(staging_bytes, 2 * cache->config().device_disk_staging_block_count * staging_stride);
             for (const auto& owner : engine->evict_loops_) {
-                for (const auto& pool : owner->staging_.pools)
+                for (const auto& pool : rtpBackend(*owner).staging_.pools)
                     EXPECT_EQ(pool, nullptr);
             }
         }
@@ -3437,9 +3444,9 @@ size_t crcDeviceBytes(const BlockTreeCachePtr& cache) {
                     bytes += slot.copy->deviceMemoryBytes();
     };
     for (const auto& loop : engine->load_loops_)
-        append(loop->crc_.get());
+        append(rtpBackend(*loop).crc_.get());
     for (const auto& loop : engine->evict_loops_)
-        append(loop->crc_.get());
+        append(rtpBackend(*loop).crc_.get());
     return bytes;
 }
 

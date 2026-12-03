@@ -129,7 +129,7 @@ BlockTreeCache::~BlockTreeCache() {
     BTC_LOG_INFO("load tickets closed, draining cache tasks...");
     task_pool_->stopAdmission();
     if (transfer_dispatcher_) {
-        transfer_dispatcher_->cancelPendingStagingTransfers();
+        transfer_dispatcher_->cancelPendingTransfers();
     }
     task_pool_->waitForIdle();
     // Task-body idleness does not imply asynchronous RPC/transfer completion.

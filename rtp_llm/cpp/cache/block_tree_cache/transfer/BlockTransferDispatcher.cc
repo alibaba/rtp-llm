@@ -277,6 +277,10 @@ void BlockTransferDispatcher::runTransfer(TransferTask         task,
 }
 
 void BlockTransferDispatcher::cancelPendingStagingTransfers() const {
+    cancelPendingTransfers();
+}
+
+void BlockTransferDispatcher::cancelPendingTransfers() const {
     if (transport_.cancel_pending)
         transport_.cancel_pending();
 }

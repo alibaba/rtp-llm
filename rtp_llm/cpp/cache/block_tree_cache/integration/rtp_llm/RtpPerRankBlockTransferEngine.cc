@@ -1,5 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
 
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpTransferBackend.h"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -134,7 +136,9 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
                      static_cast<const void*>(this),
                      group_sets_.empty() ? nullptr : static_cast<const void*>(group_sets_.front().get()));
     RTP_LLM_CHECK(transfer_worker_count <= std::numeric_limits<size_t>::max() / (2 * btc_crc_slot_count));
-    validate_batch_ = [this](const TransferTask& task) {
+    PerRankWorkerIO io;
+    io.observer = metrics_reporter;
+    io.validate = [this](const TransferTask& task) {
         const auto descriptors = task.descriptors();
         const auto& first = descriptors.front();
         const auto group = first.group_set_id;
@@ -186,8 +190,8 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
                                crc_groups, direction, max_descriptors_per_batch_, crc_slot_count_, world_rank) :
                             nullptr;
     };
-    host_rows_ = TransferWorkLoop::allocateRankHostRows(group_sets_);
-    initializeLoops(transfer_queue_max_size, [&](TransferOperation operation, size_t worker, size_t capacity) {
+    host_rows_      = RtpTransferBackend::allocateRankHostRows(group_sets_);
+    io.make_backend = [&](TransferOperation operation, size_t worker, size_t) {
         std::array<std::shared_ptr<HostStagingBlockPool>, 2> staging;
         const bool load = operation == TransferOperation::LOAD;
         if (load) {
@@ -196,23 +200,21 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
             staging = makeLoadStaging(
                 group_sets_, staging_blocks, max_descriptors_per_batch_, enable_disk_cache, world_rank, worker);
         }
-        return std::make_unique<TransferWorkLoop>(group_sets_,
-                                                  make_crc(load ? CrcCopyDirection::LOAD : CrcCopyDirection::EVICT),
-                                                  disk_io_executor_.get(),
-                                                  operation,
-                                                  max_descriptors_per_batch_,
-                                                  capacity,
-                                                  std::move(staging[0]),
-                                                  metrics_reporter,
-                                                  world_rank,
-                                                  worker,
-                                                  std::move(staging[1]),
-                                                  host_rows_);
-    });
+        return std::make_unique<RtpTransferBackend>(group_sets_,
+                                                    make_crc(load ? CrcCopyDirection::LOAD : CrcCopyDirection::EVICT),
+                                                    disk_io_executor_.get(),
+                                                    operation,
+                                                    std::move(staging[0]),
+                                                    metrics_reporter,
+                                                    world_rank,
+                                                    std::move(staging[1]),
+                                                    host_rows_);
+    };
     // Warm both disk pools before owners or business producers can submit.
     if (disk_io_executor_)
         disk_io_executor_->start();
-    startLoops();
+    initializeWorkerIO({max_descriptors_per_batch, transfer_worker_count, transfer_queue_max_size, world_rank},
+                       std::move(io));
     RTP_LLM_LOG_INFO("BlockTree WorkLoop transfer: owners_per_direction=%zu C=%zu total_crc_slots_per_device=%zu M=%zu "
                      "resident_batch_budget_per_direction=%zu staging_swa_reference_blocks_per_rank=%zu "
                      "staging_private_to_load_owners=1",

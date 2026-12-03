@@ -106,7 +106,6 @@ BTC_NATIVE_HEADERS = [
     "transfer/BlockTransferDispatcher.h",
     "transfer/CompletionStage.h",
     "transfer/FrozenTask.h",
-    "transfer/HostStagingLease.h",
     "transfer/MultiRankBlockTransferEngine.h",
     "transfer/PerRankBlockTransferEngine.h",
     "transfer/PolledTransfer.h",
