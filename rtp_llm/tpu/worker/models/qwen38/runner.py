@@ -13,7 +13,7 @@ from rtp_llm.tpu.protocol import (
     INPUT_POSITIONS, INPUT_Q_LENS, INPUT_SEQ_LENS, INPUT_SKIP_WIRE_HIDDEN, INPUT_TOKEN_IDS, MODE_DECODE,
     MODE_PREFILL, MTP_INPUT_ACCEPTED_TOKENS, MTP_INPUT_DRAFT_BLOCK_TABLES, MTP_INPUT_DRAFT_KV_LENS,
     MTP_INPUT_NUM_TOKENS, MTP_INPUT_PAIRED_HIDDENS, MTP_INPUT_SEED_HIDDENS, MTP_INPUT_SEED_TOKENS,
-    MTP_INPUT_SKIP_WIRE_HIDDENS,
+    MTP_INPUT_SKIP_WIRE_HIDDENS, WorkerRequestError,
 )
 from rtp_llm.tpu.worker.modules.base import multimodal
 from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
@@ -103,7 +103,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
     reuse_cache = property(lambda s: bool(batch_meta.resolve_flag(s.config, "reuse_cache", default=False).value))
     page_size = property(lambda s: int(s.kv_page_tokens) if s.kv_page_tokens is not None else DEFAULT_KV_PAGE_TOKENS)
-    tp_size = property(lambda s: max(int(s._spmd_cfg.prefill_tp_size), int(s._spmd_cfg.decode_tp_size)) if s._spmd_cfg is not None else int(s.config.get("tp_size") or 1))
+    tp_size = property(lambda s: max(int(s._spmd_cfg.prefill_tp_size), int(s._spmd_cfg.decode_tp_size)) if s._spmd_cfg is not None else int((s.config["tp_size"] if "tp_size" in s.config else None) or 1))
 
     @property
     def kv(self) -> Any:
@@ -116,15 +116,15 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
     @property
     def prefix_ckpt(self) -> prefix_ckpt.Qwen38PrefixCkptStore:
         if self._prefix_ckpt_obj is None:
-            raw_max = self.config.get("prefix_ckpt_max_entries")
+            raw_max = self.config["prefix_ckpt_max_entries"] if "prefix_ckpt_max_entries" in self.config else None
             self._prefix_ckpt_obj = prefix_ckpt.Qwen38PrefixCkptStore(max_entries=(int(raw_max) if raw_max is not None else 512))
         return self._prefix_ckpt_obj
 
     def init_plan(self) -> None:
-        if type(mp := self.config.get("model_path")) is not str or not mp:
+        if type(mp := (self.config["model_path"] if "model_path" in self.config else None)) is not str or not mp:
             raise ValueError("init config requires model_path (str)")
         self.model_path, cfg = mp, qcfg.Qwen38FlashNextConfig.from_checkpoint(mp)
-        if (hack := self.config.get("hack_layer_num")) is not None:
+        if (hack := (self.config["hack_layer_num"] if "hack_layer_num" in self.config else None)) is not None:
             if type(hack) is not int or not (1 <= hack <= cfg.num_hidden_layers):
                 raise ValueError(f"hack_layer_num out of [1, {cfg.num_hidden_layers}]: {hack!r}")
             if hack < cfg.num_hidden_layers:
@@ -133,16 +133,16 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         self.qwen38_config, self.features = cfg, qcfg.parse_init_config(self.config)
         self._spmd_cfg = qcfg.parse_spmd_config(self.config, segment_rs=self.features.segment_rs, segment_rs_ep=bool(self.features.segment_rs_ep))
         self.mtp_enabled = cfg.mtp_num_hidden_layers > 0 and self.features.mtp_num_blocks is not None
-        if type(raw := self.config.get("pools")) is not dict or sorted(set(raw) - set(_POOL_TAGS)) or any(raw.get(t) is None for t in _POOL_TAGS):
+        if type(raw := (self.config["pools"] if "pools" in self.config else None)) is not dict or sorted(set(raw) - set(_POOL_TAGS)) or any(t not in raw or raw[t] is None for t in _POOL_TAGS):
             raise ValueError(f"invalid or incomplete pools dict: {raw!r}")
         pm = {t: (raw[t] if type(raw[t]) is dict else {"value": raw[t]}) for t in _POOL_TAGS}
         pf = runner_base.positive_pool_field
-        self.state_slots = pf(TAG_GDN_STATE, "slots", pm[TAG_GDN_STATE].get("slots"))
-        self.kv_num_blocks = pf(TAG_QSA_KV, "num_blocks", pm[TAG_QSA_KV].get("num_blocks"))
-        self.kv_page_tokens = pf(TAG_QSA_KV, "page_size", pm[TAG_QSA_KV].get("page_size"), DEFAULT_KV_PAGE_TOKENS)
-        self.indexer_num_blocks = pf(TAG_INDEXER_K, "num_blocks", pm[TAG_INDEXER_K].get("num_blocks"))
-        self.ple_conv_slots = pf(TAG_PLE_CONV, "slots", pm[TAG_PLE_CONV].get("slots"))
-        self.draft_num_blocks = pf(TAG_DRAFT_KV, "num_blocks", pm[TAG_DRAFT_KV].get("num_blocks"))
+        self.state_slots = pf(TAG_GDN_STATE, "slots", pm[TAG_GDN_STATE]["slots"] if "slots" in pm[TAG_GDN_STATE] else None)
+        self.kv_num_blocks = pf(TAG_QSA_KV, "num_blocks", pm[TAG_QSA_KV]["num_blocks"] if "num_blocks" in pm[TAG_QSA_KV] else None)
+        self.kv_page_tokens = pf(TAG_QSA_KV, "page_size", pm[TAG_QSA_KV]["page_size"] if "page_size" in pm[TAG_QSA_KV] else None, DEFAULT_KV_PAGE_TOKENS)
+        self.indexer_num_blocks = pf(TAG_INDEXER_K, "num_blocks", pm[TAG_INDEXER_K]["num_blocks"] if "num_blocks" in pm[TAG_INDEXER_K] else None)
+        self.ple_conv_slots = pf(TAG_PLE_CONV, "slots", pm[TAG_PLE_CONV]["slots"] if "slots" in pm[TAG_PLE_CONV] else None)
+        self.draft_num_blocks = pf(TAG_DRAFT_KV, "num_blocks", pm[TAG_DRAFT_KV]["num_blocks"] if "num_blocks" in pm[TAG_DRAFT_KV] else None)
         self.state_pool_bytes = cfg.state_pool_bytes(self.state_slots)
         self._slot_cfg = slot_lifecycle.SlotLifecycleConfig(state_slots=int(self.state_slots), enable_prefill_lru_evict=True)
         async_tap = bool(
@@ -152,12 +152,12 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         )
         self.prefix_tap_spec = prefix_ckpt.AsyncPrefixTapSpec(
             enabled=async_tap, page_size=int(self.kv_page_tokens),
-            stride_pages=int(self.config.get("prefix_ckpt_stride_pages") or 1), chunk_size_gdn=64,
+            stride_pages=int((self.config["prefix_ckpt_stride_pages"] if "prefix_ckpt_stride_pages" in self.config else None) or 1), chunk_size_gdn=64,
         )
         self._init_async_runner(self.config, chain_name="qwen38_async_chain", capacity=int(self.state_slots or 64), row_width=max(1, int(cfg.mtp_num_hidden_layers) + 1), reset_fn=self._on_async_reset_cb)
         if any((self.features.decode_jit, self.features.prefill_jit, self.features.segment_jit, self.features.segment_rs)):
             self.decode_buckets, rp, max_pos = list(self.features.decode_buckets), cfg.rope_parameters, int(cfg.max_position_embeddings)
-            if str(rp.get("rope_type", "default")) == "yarn":
+            if str(rp["rope_type"] if "rope_type" in rp else "default") == "yarn":
                 max_pos = max(max_pos, int(float(rp["original_max_position_embeddings"]) * float(rp["factor"])))
             cap_toks = min(int(self.kv_num_blocks) * int(self.kv_page_tokens), max_pos)
             self.decode_pages_per_seq = int(self.features.decode_pages_per_seq or max(1, -(-cap_toks // int(self.kv_page_tokens))))
@@ -188,7 +188,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         pub_ev = peer_clone.begin_peer_publish(pub_key) if pub_key is not None else None
         try:
             if qwp.has_checkpoint_shards(self.model_path):
-                verify = bool(self.config.get("verify_weights", False))
+                verify = bool(self.config["verify_weights"] if "verify_weights" in self.config else False)
                 cloned = (
                     qwl.try_clone_qwen38_peer(self.model_path, self.qwen38_config, target_devs=self.devices, fp8_weights=fp8_w, ep_sz=int(spmd.dp_decode_rs), projection_merged=proj_m, ple_placement=self.features.ple_placement, defer_tpu_ple=defer_ple, verify=verify, quant_mode=q_mode, dense_fp8_weights=dense_fp8, ple_dtype=ple_dt)
                     if (spmd.is_pd_decode and rs_init and not verify and spmd.dp_decode_ep and spmd.dp_decode_rs is not None)
@@ -217,7 +217,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         distributed.sync_global_devices_if_multihost("qwen38_init_device_ready")
 
     def _ple_prefix(self, slot: int, fresh: bool = False) -> Any:
-        if fresh or not (hist := self._ple_history.get(int(slot))):
+        if fresh or not (hist := (self._ple_history[int(slot)] if int(slot) in self._ple_history else None)):
             return None
         return qbt._np().asarray(hist[-(self.qwen38_config.ngram_size - 1) :], dtype=qbt._np().int64)
 
@@ -225,7 +225,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         self._layer_exec = self.layer_exec = self._decode_rs.layer_exec if self._decode_rs is not None else (self._prefill_spmd.layer_exec if self._prefill_spmd is not None else None)
 
     def _warmup_long_pps(self) -> Tuple[int, ...]:
-        raw = self.config.get("decode_warmup_long_pps")
+        raw = self.config["decode_warmup_long_pps"] if "decode_warmup_long_pps" in self.config else None
         if raw is not None:
             vals = raw if type(raw) in (list, tuple, set) else (raw,)
             return tuple(int(v) for v in vals if int(v) > 64)
@@ -303,9 +303,11 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
     def _rs_can_share_scan_pack(self, sc: peer_clone.SpmdScanWeightsPack) -> bool:
         rs = self._decode_rs
+        if rs is None or rs._disengages or rs._mesh is None:
+            return False
+        exp_ep = rs._n if rs._ep_active else 1
         return bool(
-            rs is not None and not rs._disengages and (rs._ep_active or rs._n == 1) and rs._mesh is not None
-            and int(sc.ep_sz) == rs._n and int(sc.tp_sz) == 1
+            int(sc.ep_sz) == exp_ep and int(sc.tp_sz) == 1
             and sc.dev_key == tuple(spmd_mesh.device_id(d, i) for i, d in enumerate(rs._mesh.devices.flat))
         )
 
@@ -343,7 +345,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
     def state(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
-            "runner": self.name, "model_path": self.config.get("model_path"), "plan_ready": bool(self._plan_ready),
+            "runner": self.name, "model_path": (self.config["model_path"] if "model_path" in self.config else None), "plan_ready": bool(self._plan_ready),
             "weights_ready": bool(self.weights_ready), "mtp_enabled": bool(self.mtp_enabled), "reuse_cache": bool(self.reuse_cache),
             "supports_device_lm_head": True, "supports_device_sampling": True,
             "features": self.features.as_dict() if self.features is not None else None, "pending": [],
@@ -373,7 +375,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         return out
 
     def _apply_host_subst(self, inputs: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
-        sub, raw = self.token_substitutor, inputs.get(INPUT_TOKEN_IDS)
+        sub, raw = self.token_substitutor, (inputs[INPUT_TOKEN_IDS] if INPUT_TOKEN_IDS in inputs else None)
         if sub is None or not sub.enabled or not raw or not any(int(t) < 0 for t in raw):
             return inputs, None
         hmap = self._host_future_token_map
@@ -401,17 +403,18 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
     def _build_segment_batch(self, inputs: Mapping[str, Any], mode: str) -> qbt.SegmentBatch:
         toks, slens, cu_q = [int(t) for t in inputs[INPUT_TOKEN_IDS]], [int(s) for s in inputs[INPUT_SEQ_LENS]], [int(c) for c in inputs[INPUT_CU_SEQLENS]]
-        qlens = [int(q) for q in inputs[INPUT_Q_LENS]] if inputs.get(INPUT_Q_LENS) is not None else [cu_q[i + 1] - cu_q[i] for i in range(len(slens))]
-        pos_1d, rope_from_pos = _mrope_positions_slice(inputs.get(INPUT_POSITIONS), len(toks), slens, qlens)
+        qlens = [int(q) for q in inputs[INPUT_Q_LENS]] if (INPUT_Q_LENS in inputs and inputs[INPUT_Q_LENS] is not None) else [cu_q[i + 1] - cu_q[i] for i in range(len(slens))]
+        pos_1d, rope_from_pos = _mrope_positions_slice(inputs[INPUT_POSITIONS] if INPUT_POSITIONS in inputs else None, len(toks), slens, qlens)
         mrope_arr = multimodal.parse_mrope_positions(inputs, len(toks))
         rope_pos = tuple(tuple(int(v) for v in row) for row in mrope_arr.tolist()) if mrope_arr is not None else rope_from_pos
         mm_feats, mm_locs = multimodal.decode_mm_features(inputs)
-        text_mask, mm_extra, raw_pc = multimodal.parse_text_tokens_mask(inputs, len(toks)), multimodal.decode_mm_extra_input(inputs), inputs.get("prefill_chunk")
+        text_mask, mm_extra, raw_pc = multimodal.parse_text_tokens_mask(inputs, len(toks)), multimodal.decode_mm_extra_input(inputs), (inputs["prefill_chunk"] if "prefill_chunk" in inputs else None)
         pc_ov = None if raw_pc in (None, 0, False, "", "0") else qcfg._pos_int(raw_pc, "prefill_chunk")
+        is_part = bool(("is_partial_batch" in inputs and inputs["is_partial_batch"]) or ("partial_batch" in inputs and inputs["partial_batch"]))
         return qbt.SegmentBatch(
             tuple(toks), tuple(pos_1d), tuple(slens), tuple(qlens), tuple(cu_q),
             tuple(tuple(int(b) for b in r) for r in inputs[INPUT_BLOCK_TABLES]), mode,
-            prefill_chunk_override=pc_ov, partial_batch=bool(inputs.get("is_partial_batch") or inputs.get("partial_batch")),
+            prefill_chunk_override=pc_ov, partial_batch=is_part,
             rope_positions=rope_pos, mm_features=(tuple(mm_feats) if mm_feats else None),
             mm_feature_locs=(tuple(mm_locs) if mm_feats else None), text_tokens_mask=(tuple(text_mask) if text_mask is not None else None),
             mm_extra_input=(tuple(tuple(x) for x in mm_extra) if mm_extra else None),
@@ -443,15 +446,15 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         self, inputs: Mapping[str, Any], batch: qbt.SegmentBatch
     ) -> Tuple[List[int], List[Optional[str]], List[Dict[str, int]], Set[int], bool]:
         rids: List[Any] = list(batch_meta.explicit_row_request_ids(inputs))
-        by_tag, cbt = self.resolve_tail_blocks(inputs, _STATE_TAGS, len(batch.seq_lens)), inputs.get(INPUT_CACHE_BLOCK_TABLES)
+        by_tag, cbt = self.resolve_tail_blocks(inputs, _STATE_TAGS, len(batch.seq_lens)), (inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None)
         cbt_present = type(cbt) is dict and bool(cbt)
         row_tails = [{t: int(b) for t in _STATE_TAGS if (b := by_tag[t][s]) is not None} for s in range(len(batch.seq_lens))]
         if (not cbt_present) and (not rids or all(r is None for r in rids)):
             return [i + 1 for i in range(len(batch.seq_lens))], [], row_tails, set(), False
 
         alloc = self._decode_rs._alloc if self._decode_rs is not None else None
-        is_part = bool(inputs.get("is_partial_batch") or inputs.get("partial_batch"))
-        is_dec = str(inputs.get(INPUT_MODE, MODE_DECODE)) == MODE_DECODE or bool(inputs.get(INPUT_IS_TARGET_VERIFY))
+        is_part = bool(("is_partial_batch" in inputs and inputs["is_partial_batch"]) or ("partial_batch" in inputs and inputs["partial_batch"]))
+        is_dec = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE) == MODE_DECODE or bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
         if (not is_part) and is_dec and rids and all(r is not None for r in rids):
             slot_lifecycle.gc_inactive_slots(
                 self._slot_book, is_partial=False, is_decode_like=True, rids=rids, slots=(),
@@ -465,23 +468,23 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
             rid, tails, fresh = (rids[s] if s < len(rids) else None), row_tails[s], (int(batch.seq_lens[s]) == 0)
             rk, sl = (str(rid) if rid is not None else None), None
             rkeys.append(rk)
-            has_staged = (not fresh) and any((b := tails.get(t)) is not None and (b in self._staged[t] if ls is None else any((b, int(l)) in self._staged[t] for l in ls)) for t, ls in specs)
+            has_staged = (not fresh) and any((t in tails and (b := tails[t]) is not None) and (b in self._staged[t] if ls is None else any((b, int(l)) in self._staged[t] for l in ls)) for t, ls in specs)
             if has_staged:
-                sl = self._rec_rid_to_slot.get(rk) if rk is not None else None
+                sl = (self._rec_rid_to_slot[rk] if rk in self._rec_rid_to_slot else None) if rk is not None else None
                 if sl is None or sl in used:
                     sl = self._alloc_rec_slot(used, allow_lru_evict=True, alloc=alloc)
                 any_mat, cont = (any_mat | pd_kv_wire.materialize_staged(self, sl, tails, inputs, s)), True
             else:
-                sl = self._rec_rid_to_slot.get(rk) if rk is not None else None
+                sl = (self._rec_rid_to_slot[rk] if rk in self._rec_rid_to_slot else None) if rk is not None else None
                 if sl is None and not fresh:
                     if type(cbt) is dict:
                         sl = next(
                             (
                                 s0
                                 for tag in _STATE_TAGS
-                                if type(rows := cbt.get(tag)) in (list, tuple) and s < len(rows) and type(rows[s]) in (list, tuple)
+                                if tag in cbt and type(rows := cbt[tag]) in (list, tuple) and s < len(rows) and type(rows[s]) in (list, tuple)
                                 for b in reversed(rows[s])
-                                if b is not None and int(b) >= 0 and (s0 := self._blk_to_slot.get((tag, int(b)))) is not None
+                                if b is not None and int(b) >= 0 and (tag, int(b)) in self._blk_to_slot and (s0 := self._blk_to_slot[(tag, int(b))]) is not None
                                 and s0 not in used and (is_dec or s0 not in self._slot_bt or self._slot_bt[s0][1] == int(batch.seq_lens[s]))
                             ),
                             None,
@@ -522,12 +525,12 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         return slots, rkeys, row_tails, fzero, True
 
     def forward_dispatch(self, inputs: Dict[str, Any]) -> Tuple[Any, async_chain.ForwardMeta]:
-        mode = str(inputs.get(INPUT_MODE, MODE_DECODE))
+        mode = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
         is_pd_decode = bool(self._spmd_cfg is not None and self._spmd_cfg.is_pd_decode)
-        if not bool(inputs.get(INPUT_IS_TARGET_VERIFY)) and not is_pd_decode and (
+        if not bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY]) and not is_pd_decode and (
             prefix_ckpt.should_split_at_page_boundary(self, inputs, mode) or (
                 self.reuse_cache and mode == MODE_PREFILL and int(self.kv_page_tokens) < 64
-                and prefix_ckpt.has_block_boundary_crossing(inputs.get(INPUT_SEQ_LENS, ()), inputs.get(INPUT_CU_SEQLENS, ()), int(self.kv_page_tokens), mode=mode)
+                and prefix_ckpt.has_block_boundary_crossing(inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else (), inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else (), int(self.kv_page_tokens), mode=mode)
             )
         ):
             inputs_sub, _ = self._apply_host_subst(inputs)
@@ -548,7 +551,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         try:
             batch_meta.validate_forward_batch(inputs, (batch_meta.PoolGeometry(self.kv_page_tokens, self.kv_num_blocks),), error=ValueError)
             batch_meta.explicit_row_request_ids(inputs)
-            mode = str(inputs.get(INPUT_MODE, MODE_DECODE))
+            mode = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
             batch = self._build_segment_batch(inputs, mode)
             self._ensure_executors()
             q_all = qbt.validate_segment_batch(batch, state_slots=int(self.state_slots), ple_slots=int(self.ple_conv_slots), kv_num_blocks=int(self.kv_num_blocks), page_tokens=int(self.kv_page_tokens), ple_layers=self.qwen38_config.ple_layers)
@@ -558,8 +561,8 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
             raise async_chain.PreEnqueueError(f"forward_dispatch host validation failed: {exc}") from exc
 
         slots, rkeys, row_tails, fzero, tagged = self._resolve_slots(inputs, batch)
-        raw_batch, capture = batch, bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN))
-        is_enum = (not batch.partial_batch) and bool(inputs.get(INPUT_IS_TARGET_VERIFY))
+        raw_batch, capture = batch, bool(INPUT_CAPTURE_AUX_HIDDEN in inputs and inputs[INPUT_CAPTURE_AUX_HIDDEN])
+        is_enum = (not batch.partial_batch) and bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
         out, used_spmd_prefill = None, False
         with self._profiler_step(inputs), self._rs_pool_lock:
             if fzero:
@@ -600,14 +603,14 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                         self._decode_rs.disengage()
                     if self._decode_rs._alloc is not None:
                         self._decode_rs._alloc.request_rebuild()
-                want_lm = bool(inputs.get(INPUT_COMPUTE_LM_HEAD))
-                is_tv = bool(inputs.get(INPUT_IS_TARGET_VERIFY))
-                last_only_req = bool(inputs.get(INPUT_LAST_TOKEN_ONLY)) and not is_tv
-                skip_wire = bool(inputs.get(INPUT_SKIP_WIRE_HIDDEN))
+                want_lm = bool(INPUT_COMPUTE_LM_HEAD in inputs and inputs[INPUT_COMPUTE_LM_HEAD])
+                is_tv = bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
+                last_only_req = bool(INPUT_LAST_TOKEN_ONLY in inputs and inputs[INPUT_LAST_TOKEN_ONLY]) and not is_tv
+                skip_wire = bool(INPUT_SKIP_WIRE_HIDDEN in inputs and inputs[INPUT_SKIP_WIRE_HIDDEN])
                 last_only = last_only_req and not capture
                 last_only_sample = last_only_req and (
                     (skip_wire and want_lm)
-                    or (not want_lm and (not capture or bool(inputs.get(INPUT_CACHE_DEVICE_HIDDEN))))
+                    or (not want_lm and (not capture or bool(INPUT_CACHE_DEVICE_HIDDEN in inputs and inputs[INPUT_CACHE_DEVICE_HIDDEN])))
                 )
                 tf_sig = inspect.signature(self._prefill_spmd.try_forward).parameters
                 tf_kw: Dict[str, Any] = {"capture_aux": capture, "last_only": last_only}
@@ -645,7 +648,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
         is_pd_decode = bool(self._spmd_cfg is not None and self._spmd_cfg.is_pd_decode)
         if self.reuse_cache and not is_pd_decode:
-            if mode == MODE_PREFILL and not is_enum and not bool(inputs.get(INPUT_IS_TARGET_VERIFY)):
+            if mode == MODE_PREFILL and not is_enum and not bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY]):
                 if not (self._prefill_spmd is not None and self._prefill_spmd._last_tap_future is not None):
                     with self._rs_pool_lock:
                         prefix_ckpt.maybe_save_step_checkpoints(self.prefix_ckpt, self, raw_batch, slots, int(self.kv_page_tokens))
@@ -654,7 +657,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
         meta = async_chain.make_forward_meta(
             len(batch.token_ids), len(batch.token_ids), self.qwen38_config.hidden_size,
-            mode=mode, num_seqs=len(batch.seq_lens), skip_wire_hidden=bool(inputs.get(INPUT_SKIP_WIRE_HIDDEN, False)),
+            mode=mode, num_seqs=len(batch.seq_lens), skip_wire_hidden=bool(INPUT_SKIP_WIRE_HIDDEN in inputs and inputs[INPUT_SKIP_WIRE_HIDDEN]),
         )
         return mtp_bridge.build_qwen38_step_output(self, out, inputs, batch, meta, capture=capture, mode=mode)
 
@@ -739,13 +742,11 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                 if overlap:
                     rs.disengage()
                     if al is not None:
-                        for b in written_blocks or ():
-                            al._pages._fwd.pop(int(b), None)
+                        al._pages.unmap_pages(written_blocks or ())
                         al.request_rebuild()
             elif rs is not None and rs._alloc is not None:
                 al = rs._alloc
-                for b in written_blocks or ():
-                    al._pages._fwd.pop(int(b), None)
+                al._pages.unmap_pages(written_blocks or ())
                 al.request_rebuild()
             if tag in (TAG_QSA_KV, "qsa_kv", "full") and layers is not None:
                 for li in (int(l) for l in layers):
@@ -808,9 +809,10 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
             return res
 
     def release_request(self, request_id: Any) -> bool:
+        mtp_rel = self._mtp_device_obj.release_request(request_id) if self._mtp_device_obj is not None else False
         with self._staged_lock:
             alloc = self._decode_rs._alloc if self._decode_rs is not None else None
-            return slot_lifecycle.release_request(self._slot_book, request_id, ple_history=self._ple_history, alloc=alloc)
+            return slot_lifecycle.release_request(self._slot_book, request_id, ple_history=self._ple_history, alloc=alloc) or mtp_rel
 
     def _mtp_device_face(self) -> bool:
         return batch_meta.resolve_flag(self.config, "mtp_device", default=bool(self.mtp_enabled)).value
@@ -824,7 +826,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         return self._mtp_device_obj
 
     def _draft_idx_state_tails(self, inputs: Mapping[str, Any], n_rows: int) -> Optional[List[Optional[int]]]:
-        if type(inputs.get(INPUT_CACHE_BLOCK_TABLES)) is not dict:
+        if INPUT_CACHE_BLOCK_TABLES not in inputs or type(inputs[INPUT_CACHE_BLOCK_TABLES]) is not dict:
             return None
         return [v if (v := batch_meta.cache_block_tail(inputs, "indexer_state", i)) is not None else batch_meta.cache_block_tail(inputs, "draft_indexer_state", i) for i in range(n_rows)]
 
@@ -843,33 +845,56 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         return mtp_mod.MtpRunnerMixin._wrap_mtp_inputs(self, inputs)
 
     def mtp_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        face, raw_s = self._require_mtp_proposer("mtp_propose"), inputs.get(MTP_INPUT_SEED_HIDDENS)
+        face = self._require_mtp_proposer("mtp_propose")
+        raw_s = inputs[MTP_INPUT_SEED_HIDDENS] if MTP_INPUT_SEED_HIDDENS in inputs else None
         if not mtp_mod._is_jax_array(raw_s):
             mtp_mod.validate_hidden_wire_width(raw_s, self.qwen38_config.hc_dim, MTP_INPUT_SEED_HIDDENS, "seed_hiddens")
         mtp_mod.validate_mtp_wire_keys(inputs, (MTP_INPUT_SEED_TOKENS, MTP_INPUT_NUM_TOKENS, MTP_INPUT_DRAFT_BLOCK_TABLES, MTP_INPUT_DRAFT_KV_LENS), "mtp_propose")
+        bts = inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]
         face._pending_idx_state_tails = self._draft_idx_state_tails(inputs, len(inputs[MTP_INPUT_SEED_TOKENS]))
-        return mtp_mod.MtpRunnerMixin.mtp_propose(self, inputs)
+        rids = mtp_bridge.extract_mtp_request_ids(inputs, len(bts))
+        try:
+            with face.request_ids_scope(rids):
+                return mtp_mod.MtpRunnerMixin.mtp_propose(self, inputs)
+        except MtpDeviceError as exc:
+            raise WorkerRequestError(str(exc)) from exc
 
     def mtp_commit(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        face, raw_p, bts = self._require_mtp_proposer("mtp_commit"), inputs.get(MTP_INPUT_PAIRED_HIDDENS), inputs.get(MTP_INPUT_DRAFT_BLOCK_TABLES)
+        face = self._require_mtp_proposer("mtp_commit")
+        raw_p = inputs[MTP_INPUT_PAIRED_HIDDENS] if MTP_INPUT_PAIRED_HIDDENS in inputs else None
+        bts = inputs[MTP_INPUT_DRAFT_BLOCK_TABLES] if MTP_INPUT_DRAFT_BLOCK_TABLES in inputs else None
         mtp_mod.validate_mtp_wire_keys(inputs, (MTP_INPUT_ACCEPTED_TOKENS, MTP_INPUT_PAIRED_HIDDENS, MTP_INPUT_DRAFT_BLOCK_TABLES, MTP_INPUT_DRAFT_KV_LENS), "mtp_commit")
         if not mtp_mod._is_jax_array(raw_p) and type(raw_p) is not mtp_mod.DevicePairedHiddens:
             mtp_mod.validate_hidden_wire_width(raw_p, self.qwen38_config.hc_dim, MTP_INPUT_PAIRED_HIDDENS, "paired_hiddens")
         face._pending_idx_state_tails = tails = self._draft_idx_state_tails(inputs, len(bts))
-        use_fast = "_prep_commit" in dir(face) and (bool(inputs.get("skip_greedy")) or bool(inputs.get("last_only_rows")) or max(len(r) for r in inputs[MTP_INPUT_ACCEPTED_TOKENS]) > max(face.q_buckets))
-        res = mtp_bridge.runner_mtp_commit(self, face, inputs) if use_fast else mtp_mod.MtpRunnerMixin.mtp_commit(self, inputs)
-        face.record_idx_state_blocks(bts, tails)
-        return res
+        use_fast = "_prep_commit" in dir(face) and (bool("skip_greedy" in inputs and inputs["skip_greedy"]) or bool("last_only_rows" in inputs and inputs["last_only_rows"]) or max(len(r) for r in inputs[MTP_INPUT_ACCEPTED_TOKENS]) > max(face.q_buckets))
+        rids = mtp_bridge.extract_mtp_request_ids(inputs, len(bts))
+        try:
+            with face.request_ids_scope(rids):
+                res = mtp_bridge.runner_mtp_commit(self, face, inputs) if use_fast else mtp_mod.MtpRunnerMixin.mtp_commit(self, inputs)
+                face.record_idx_state_blocks(bts, tails, request_ids=rids)
+                return res
+        except MtpDeviceError as exc:
+            raise WorkerRequestError(str(exc)) from exc
 
     def mtp_round_dispatch(self, inputs: Dict[str, Any]) -> async_chain.SpecDispatchResult:
         face, bts = self._require_mtp_proposer("mtp_round_dispatch"), inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]
         face._pending_idx_state_tails = tails = self._draft_idx_state_tails(inputs, len(bts))
-        out = mtp_mod.MtpRunnerMixin.mtp_round_dispatch(self, inputs)
-        face.record_idx_state_blocks(bts, tails)
-        return out
+        rids = mtp_bridge.extract_mtp_request_ids(inputs, len(bts))
+        try:
+            with face.request_ids_scope(rids):
+                out = mtp_mod.MtpRunnerMixin.mtp_round_dispatch(self, inputs)
+                face.record_idx_state_blocks(bts, tails, request_ids=rids)
+                return out
+        except MtpDeviceError as exc:
+            raise async_chain.PreEnqueueError(str(exc)) from exc
 
     def mtp_commit_and_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        return self.mtp_round_dispatch({**inputs, MTP_INPUT_SKIP_WIRE_HIDDENS: bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, False))}).round_future.materialize()
+        skip_w = bool(inputs[MTP_INPUT_SKIP_WIRE_HIDDENS]) if MTP_INPUT_SKIP_WIRE_HIDDENS in inputs else False
+        try:
+            return self.mtp_round_dispatch({**inputs, MTP_INPUT_SKIP_WIRE_HIDDENS: skip_w}).round_future.materialize()
+        except (MtpDeviceError, async_chain.PreEnqueueError) as exc:
+            raise WorkerRequestError(str(exc)) from exc
 
     def close(self) -> None:
         self._stop_env_profiler()

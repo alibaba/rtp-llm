@@ -33,7 +33,7 @@ from .batch_types import (
 )
 from .config import Qwen38FlashNextConfig, SpmdPrefillError
 from .pools_store import sync_device_pools
-from .weights_pools import build_spmd_scan_weights, share_scan_cache_for_prefill
+from .weights_pools import build_spmd_scan_weights, share_scan_cache_for_prefill, validate_scan_build_layers
 
 DEFAULT_PREFILL_Q_BUCKETS: Tuple[int, ...] = (512, 1024, 2048, 4096)
 
@@ -68,7 +68,7 @@ def _raw_ple_mode(tbl: Any) -> Optional[str]:
 def _prepare_ple_host(ex: Any, batch: Any, t_pad: int, slots: Sequence[int]) -> Any:
     np = _np()
     jax, jnp, plyrs, tr = ex._jax, ex._jnp, ex._ple_layers, len(batch.token_ids)
-    _pfx = lambda sl, fresh=True: None if fresh else (np.asarray(h, dtype=np.int64) if (h := ex._history.get(int(sl))) else None)
+    _pfx = lambda sl, fresh=True: None if fresh else (np.asarray(h, dtype=np.int64) if (int(sl) in ex._history and (h := ex._history[int(sl)])) else None)
     if plyrs:
         ple_toks = ple_batch_token_ids(batch, ex.cfg.eos_token_id)
         metas = [_ple_meta_of(ex._layers[l].ple_lookup) for l in plyrs]
@@ -162,7 +162,7 @@ class Qwen38SpmdPrefill:
         c_rat = max(1, int(cfg.indexer_compress_ratio))
         pb = max(1, self._page_tokens // c_rat)
         max_pos = int(cfg.max_position_embeddings)
-        if str(cfg.rope_parameters.get("rope_type", "default")) == "yarn":
+        if str(cfg.rope_parameters["rope_type"] if "rope_type" in cfg.rope_parameters else "default") == "yarn":
             max_pos = max(max_pos, int(float(cfg.rope_parameters["original_max_position_embeddings"]) * float(cfg.rope_parameters["factor"])))
         p_align = max(16, 128 // math.gcd(128, pb))
         max_pos_pages = max(1, -(-max_pos // self._page_tokens))
@@ -273,8 +273,7 @@ class Qwen38SpmdPrefill:
             else:
                 reused.embed_bf16 = self._embed_bf16
             return reused
-        if self._layers and ((b0 := self._layers[0].bound) is None or int(b0.w13_q.size) == 0 or int(b0.w2_q.size) == 0):
-            raise SpmdPrefillError("unstacked MoE buffers released and cached scan pack topology mismatch")
+        validate_scan_build_layers(self._layers, SpmdPrefillError, "unstacked MoE buffers released and cached scan pack topology mismatch")
         dense_fp8 = bool(self._dense_fp8_weights) if self._dense_fp8_weights is not None else bool(self.weights.dw.plan.dense_fp8)
         sc = build_spmd_scan_weights(
             self.cfg, self._layers, self._mixer, jax=self._jax, lax=self._lax, jnp=self._jnp, mesh=self._mesh,
@@ -537,7 +536,7 @@ class Qwen38SpmdPrefill:
         np = _np()
         jax, jnp, tr, n_ple = self._jax, self._jnp, len(batch.token_ids), len(self._ple_layers)
         ple_toks = ple_batch_token_ids(batch, self.cfg.eos_token_id)
-        _pfx = lambda sl, fresh=True: None if fresh else (np.asarray(h, dtype=np.int64) if (h := self._history.get(int(sl))) else None)
+        _pfx = lambda sl, fresh=True: None if fresh else (np.asarray(h, dtype=np.int64) if (int(sl) in self._history and (h := self._history[int(sl)])) else None)
         n_h = self._layers[self._ple_layers[0]].ple_lookup.n_heads if "n_heads" in dir(self._layers[self._ple_layers[0]].ple_lookup) else max(1, int(self.cfg.ngram_size) - 1) * int(self.cfg.heads_per_ngram)
         hids_np = np.zeros((n_ple, t_pad, n_h), dtype=np.int32)
         for pi, l in enumerate(self._ple_layers):
@@ -557,7 +556,7 @@ class Qwen38SpmdPrefill:
         raise SpmdPrefillError(f"token count {t_real} exceeds max prefill bucket {self._q_buckets[-1]}")
 
     def _zero_mm(self, t_pad: int) -> Tuple[Any, Any]:
-        cached = self._zero_mm_cache.get(int(t_pad))
+        cached = self._zero_mm_cache[int(t_pad)] if int(t_pad) in self._zero_mm_cache else None
         if cached is not None:
             return cached
         np, jax = _np(), self._jax
@@ -772,7 +771,7 @@ class Qwen38SpmdPrefill:
                     raise SpmdPrefillError(f"runtime compile forbidden after warmup: missing {nk!r}")
             if self._pool_ax is not None and str(jax.default_backend()) == "tpu":
                 for gk in grp_keys:
-                    b_tag = self._compiled_backend_by_key.get(gk)
+                    b_tag = self._compiled_backend_by_key[gk] if gk in self._compiled_backend_by_key else None
                     if gk not in self._layer_exec._compiled or (b_tag is not None and b_tag != "tpu"):
                         raise SpmdPrefillError(f"runtime compile forbidden after warmup: uncompiled {gk!r}")
 
@@ -793,7 +792,7 @@ class Qwen38SpmdPrefill:
             def _verify_donated(gk_v: Any, st_tree: Any, g_args: Any) -> None:
                 if gk_v not in self._verified_donated_groups:
                     if self._pool_ax is not None and str(jax.default_backend()) == "tpu":
-                        compiled = self._layer_exec._compiled.get(gk_v) or self._layer_exec.compile_key(gk_v, self._layer_exec._jitted[gk_v], g_args)
+                        compiled = (self._layer_exec._compiled[gk_v] if gk_v in self._layer_exec._compiled else None) or self._layer_exec.compile_key(gk_v, self._layer_exec._jitted[gk_v], g_args)
                         if compiled is not None and "memory_analysis" in dir(compiled):
                             shard_bytes = sum(int(a.addressable_shards[0].data.nbytes) for a in jax.tree_util.tree_leaves(st_tree) if a.addressable_shards)
                             pool_sharding.verify_donated_alias_bytes(compiled, shard_bytes)
@@ -863,7 +862,7 @@ class Qwen38SpmdPrefill:
                 hist.extend(int(t) for t in ple_toks[max(lo, hi - keep) : hi])
                 del hist[:-keep]
         if n_seq == 1 and (not _is_warmup) and tap_stride is not None and taps_by_gdn and self._prefix_ckpt_store is not None and batch.block_tables[0]:
-            pre_hist_prefix = tuple(self._history.get(sl0, ())) if prev > 0 else ()
+            pre_hist_prefix = tuple(self._history[sl0] if sl0 in self._history else ()) if prev > 0 else ()
             step_tok = int(tap_tok) if tap_tok is not None else int(self._tap_spec.tap_token_stride)
             n_taps = min(
                 [int(arr.shape[0]) for arr in taps_by_gdn.values()]

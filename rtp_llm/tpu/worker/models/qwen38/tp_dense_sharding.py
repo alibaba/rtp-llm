@@ -295,7 +295,7 @@ def quantize_2d_fp8_sharded(
         out_sp = (P(), P(), P())
     in_sp = P(*spec_t)
     key = ("tp_q2d", n_out, n_in, spec_t, tp, str(w_sharded.dtype), id(mesh))
-    fn = scache.get(key) if scache is not None else None
+    fn = scache[key] if (scache is not None and key in scache) else None
     if fn is None:
         lax = jax.lax
         reduce_tp = (spec_t == (None, "tp")) and tp > 1
@@ -395,7 +395,7 @@ def shard_layer_dense_tp(
 def _stack_on_mesh(arrs: Sequence[Any], spec: Any, mesh: Any, jax: Any, jnp: Any, scache: Dict[Any, Any]) -> Any:
     sh = jax.sharding.NamedSharding(mesh, spec)
     key = ("tp_stk", len(arrs), tuple(arrs[0].shape), str(arrs[0].dtype), repr(spec), id(mesh))
-    fn = scache.get(key)
+    fn = scache[key] if key in scache else None
     if fn is None:
         fn = scache[key] = jax.jit(lambda *xs: jnp.stack(xs, axis=0), out_shardings=sh)
     return fn(*arrs)

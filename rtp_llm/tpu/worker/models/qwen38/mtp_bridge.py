@@ -25,13 +25,218 @@ __all__ = [
     "build_qwen38_step_output",
     "commit_and_propose_device",
     "commit_fast",
+    "copy_draft_pool_pages",
+    "cow_resolve_table",
+    "enter_draft_seqs",
+    "evacuate_cow_pages",
+    "extract_mtp_request_ids",
     "get_pack_fn",
     "get_single_bridge_fn",
+    "kv_write_draft_cleanup",
     "merge_pools_slices",
     "mtp_seq_attn_chunked",
+    "record_idx_state_blocks_on_face",
+    "release_draft_request",
     "resolve_qwen38_lm_head",
     "runner_mtp_commit",
 ]
+
+
+def extract_mtp_request_ids(inputs: Mapping[str, Any], n: int) -> Optional[List[Optional[str]]]:
+    if batch_meta.INPUT_REQUEST_IDS not in inputs or inputs[batch_meta.INPUT_REQUEST_IDS] is None:
+        return None
+    raw = inputs[batch_meta.INPUT_REQUEST_IDS]
+    if type(raw) not in (list, tuple) or len(raw) != int(n):
+        raise ValueError(f"{batch_meta.INPUT_REQUEST_IDS} must be list of length {n}, got {raw!r}")
+    return [None if v is None else str(v) for v in raw]
+
+
+def _alloc_free_draft_page(face: Any, exclude: set) -> Optional[int]:
+    active = {int(p) for tbl in face._tables.values() for p in tbl}
+    hard_used = exclude | active | face._imported_pages | face._cow_targets
+    soft_used = hard_used | set(face._page_cov)
+    for used in (soft_used, hard_used):
+        for cand in range(int(face.num_pages) - 1, -1, -1):
+            if cand not in used:
+                return cand
+    return None
+
+
+def copy_draft_pool_pages(face: Any, pairs: Sequence[Tuple[int, int]]) -> None:
+    if not pairs:
+        return
+    np, jax = qbt._np(), face._jax
+    src_np = np.asarray([int(s) for s, _ in pairs], dtype=np.int32)
+    dst_np = np.asarray([int(d) for _, d in pairs], dtype=np.int32)
+    fn = face._copy_page_fn
+    if fn is None:
+        fn = face._copy_page_fn = jax.jit(
+            lambda *ps_ix: tuple(p.at[ps_ix[-1]].set(p[ps_ix[-2]]) for p in ps_ix[:-2]),
+            donate_argnums=(0, 1, 2, 3),
+            out_shardings=(face._repl,) * 4,
+        )
+    face._pools[:] = list(fn(*face._pools, face._place_repl(src_np), face._place_repl(dst_np)))
+    for s_p, d_p in pairs:
+        si, di = int(s_p), int(d_p)
+        if si in face._page_cov:
+            face._page_cov[di] = face._page_cov[si]
+        if si in face._idx_state_meta:
+            face._idx_state_meta[di] = face._idx_state_meta[si]
+        if si in face._staged_idx_state:
+            face._staged_idx_state[di] = face._staged_idx_state[si].copy()
+
+
+def evacuate_cow_pages(face: Any, incoming_pages: Sequence[int]) -> None:
+    inc_set = {int(b) for b in incoming_pages}
+    hits = inc_set & face._cow_targets
+    if not hits:
+        return
+    mv: List[Tuple[int, int]] = []
+    repl: List[Tuple[Any, int, int, int]] = []
+    excl = set(inc_set)
+    for (k, ext_p), cow_p in list(face._cow_pages.items()):
+        if cow_p not in hits:
+            continue
+        new_p = _alloc_free_draft_page(face, excl)
+        if new_p is None:
+            raise face._err_cls(f"draft COW pool exhausted evacuating page {cow_p}")
+        excl.add(new_p)
+        mv.append((cow_p, new_p))
+        repl.append((k, ext_p, cow_p, new_p))
+    copy_draft_pool_pages(face, mv)
+    for k, ext_p, old_p, new_p in repl:
+        face._cow_pages[(k, ext_p)] = new_p
+        face._cow_targets.add(new_p)
+        if k in face._tables:
+            face._tables[k] = [new_p if int(x) == old_p else int(x) for x in face._tables[k]]
+    still = set(face._cow_pages.values())
+    for _, _, old_p, _ in repl:
+        if old_p not in still:
+            face._cow_targets.discard(old_p)
+            face._page_cov.pop(old_p, None)
+            face._idx_state_meta.pop(old_p, None)
+            face._staged_idx_state.pop(old_p, None)
+
+
+def cow_resolve_table(face: Any, seq_key: Any, tbl: Sequence[int], dkl_i: int) -> List[int]:
+    eff = [face._cow_pages[(seq_key, int(b))] if (seq_key, int(b)) in face._cow_pages else int(b) for b in tbl]
+    if dkl_i <= 0 or type(seq_key) is not tuple:
+        return eff
+    ppt = max(1, int(face.page_tokens))
+    need_pages = min(len(eff), (dkl_i + ppt - 1) // ppt)
+    pairs: List[Tuple[int, int]] = []
+    excl = set(eff) | {int(b) for b in tbl}
+    for idx in range(need_pages):
+        ext_p, cur_p = int(tbl[idx]), eff[idx]
+        if (seq_key, ext_p) in face._cow_pages:
+            continue
+        if not any(k != seq_key and cur_p in otbl for k, otbl in face._tables.items()):
+            continue
+        cow_p = _alloc_free_draft_page(face, excl)
+        if cow_p is not None:
+            excl.add(cow_p)
+            pairs.append((cur_p, cow_p))
+            face._cow_pages[(seq_key, ext_p)] = cow_p
+            face._cow_targets.add(cow_p)
+            eff[idx] = cow_p
+        elif idx == need_pages - 1 and (dkl_i % ppt) != 0:
+            raise face._err_cls(f"draft COW pool exhausted for shared page {cur_p}")
+    if pairs:
+        copy_draft_pool_pages(face, pairs)
+    return eff
+
+
+def release_draft_request(face: Any, request_id: Any) -> bool:
+    seq_key = ("rid", str(request_id))
+    with face._pool_lock:
+        had = (seq_key in face._seqs) or (seq_key in face._tables)
+        face._seqs.pop(seq_key, None)
+        face._tables.pop(seq_key, None)
+        face._jit_owned.discard(seq_key)
+        drop_keys = [ck for ck in face._cow_pages if ck[0] == seq_key]
+        freed = [face._cow_pages.pop(ck) for ck in drop_keys]
+        if freed:
+            still = set(face._cow_pages.values())
+            for cp in freed:
+                if cp not in still:
+                    face._cow_targets.discard(cp)
+                    face._page_cov.pop(cp, None)
+                    face._idx_state_meta.pop(cp, None)
+                    face._staged_idx_state.pop(cp, None)
+        return had or bool(freed)
+
+
+def kv_write_draft_cleanup(face: Any, blocks: Sequence[int]) -> None:
+    b_ints = [int(b) for b in blocks]
+    evacuate_cow_pages(face, b_ints)
+    b_set = set(b_ints)
+    for k in [rk for rk, rtbl in face._tables.items() if type(rk) is tuple and rtbl and int(rtbl[0]) in b_set]:
+        release_draft_request(face, k[1])
+
+
+def enter_draft_seqs(
+    face: Any, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int],
+    request_ids: Optional[Sequence[Any]] = None,
+) -> Tuple[List[Any], List[List[int]]]:
+    with face._pool_lock:
+        np = qbt._np()
+        if len(block_tables) != len(draft_kv_lens) or not block_tables:
+            raise face._err_cls("block_tables/draft_kv_lens empty or length mismatch")
+        rids = request_ids if request_ids is not None else face._current_request_ids()
+        d_idx, tails, face._pending_idx_state_tails, seqs, eff_tables = int(face._pools[3].shape[-1]), face._pending_idx_state_tails, None, [], []
+        for row_i, (tbl, dkl) in enumerate(zip(block_tables, draft_kv_lens)):
+            if not tbl or any(not 0 <= int(b) < face.num_pages for b in tbl):
+                raise face._err_cls("draft block_table invalid")
+            evacuate_cow_pages(face, tbl)
+            root, dkl_i = int(tbl[0]), int(dkl)
+            rid_i = rids[row_i] if (rids is not None and row_i < len(rids)) else None
+            seq_key: Any = ("rid", str(rid_i)) if rid_i is not None else root
+            st = face._seqs[seq_key] if seq_key in face._seqs else None
+            probe_tbl = [face._cow_pages[(seq_key, int(b))] if (seq_key, int(b)) in face._cow_pages else int(b) for b in tbl]
+            all_cov, imported = face._is_prefix_covered(probe_tbl, dkl_i), (root in face._imported_pages)
+            tail_i = tails[row_i] if (tails is not None and row_i < len(tails)) else None
+            if st is None:
+                if dkl_i != 0 and not imported and not all_cov:
+                    raise face._err_cls(f"new draft seq (root {root}) kv_len={dkl} != 0")
+                st = face._seqs[seq_key] = face._seq_cls(dkl_i, np.zeros((0, d_idx), np.float32))
+            else:
+                if dkl_i > st.kv_len and not imported and not all_cov:
+                    raise face._err_cls(f"draft seq (root {root}) kv_len {dkl} > pool {st.kv_len}")
+                if 0 < dkl_i <= st.kv_len and not imported and not all_cov:
+                    raise face._err_cls(f"draft seq (root {root}) kv_len={dkl} prefix uncovered")
+                st.kv_len = dkl_i
+            eff_tbl = cow_resolve_table(face, seq_key, tbl, dkl_i)
+            for b in tbl:
+                face._imported_pages.discard(int(b))
+            if dkl_i > 0:
+                face._materialize_staged_idx_state(eff_tbl, dkl_i, tail_i)
+            face._tables[seq_key] = eff_tbl
+            face._jit_owned.add(seq_key)
+            seqs.append(st)
+            eff_tables.append(eff_tbl)
+        return seqs, eff_tables
+
+
+def record_idx_state_blocks_on_face(
+    face: Any, block_tables: Sequence[Sequence[int]], state_tails: Optional[Sequence[Optional[int]]],
+    request_ids: Optional[Sequence[Any]] = None,
+) -> None:
+    with face._pool_lock:
+        rids = request_ids if request_ids is not None else face._current_request_ids()
+        for i, tbl in enumerate(block_tables):
+            if not tbl:
+                continue
+            rid_i = rids[i] if (rids is not None and i < len(rids)) else None
+            seq_key: Any = ("rid", str(rid_i)) if rid_i is not None else int(tbl[0])
+            st = face._seqs[seq_key] if seq_key in face._seqs else None
+            if st is None:
+                continue
+            etbl = face._tables[seq_key] if seq_key in face._tables else tbl
+            tpg = int(etbl[min(len(etbl) - 1, max(0, st.kv_len - 1) // face.page_tokens)])
+            info = (seq_key, tpg, int(st.kv_len))
+            face._idx_state_meta[tpg] = info
+            if state_tails is not None and i < len(state_tails) and state_tails[i] is not None:
+                face._idx_state_meta[int(state_tails[i])] = info
 
 
 class DeviceOnlyAuxFuture(async_chain.MultiTensorFuture):
@@ -334,7 +539,8 @@ def runner_mtp_commit(runner: Any, face: Any, inputs: Mapping[str, Any]) -> Dict
     bts, dkl = wrapped[MTP_INPUT_DRAFT_BLOCK_TABLES], [int(x) for x in wrapped[MTP_INPUT_DRAFT_KV_LENS]]
     raw_p = wrapped[MTP_INPUT_PAIRED_HIDDENS]
     mm_kw = mtp_mod._extract_commit_mm_kwargs(wrapped)
-    skip_greedy, last_only_rows = bool(wrapped.get("skip_greedy", False)), bool(wrapped.get("last_only_rows", False))
+    skip_greedy = bool(wrapped["skip_greedy"]) if "skip_greedy" in wrapped else False
+    last_only_rows = bool(wrapped["last_only_rows"]) if "last_only_rows" in wrapped else False
     res, pair_np = commit_fast(face, acc, raw_p, bts, dkl, **mm_kw, skip_greedy=skip_greedy, last_only_rows=last_only_rows)
     if last_only_rows and pair_np is not None:
         last_s_np, last_m_np = pair_np
@@ -363,7 +569,7 @@ def _slice_batch(arr: Any, batch: int) -> Any:
 
 def get_pack_fn(face: Any, cb: int, cqb: int, expect: int) -> Any:
     key = ("dev_pack_pad", int(cb), int(cqb), int(expect))
-    fn = face._greedy_jits.get(key)
+    fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
         xp, n_rows = face._xp, int(cb) * int(cqb)
 
@@ -381,7 +587,7 @@ def get_pack_fn(face: Any, cb: int, cqb: int, expect: int) -> Any:
 
 def _get_upd_last_pad_fn(face: Any, cb: int, cqb: int, hidden: int, expect: int) -> Any:
     key = ("dev_upd_last_pad", int(cb), int(cqb), int(hidden), int(expect))
-    fn = face._greedy_jits.get(key)
+    fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
         xp, cb_i, h_i, e_i = face._xp, int(cb), int(hidden), int(expect)
 
@@ -402,7 +608,7 @@ def _get_upd_last_pad_fn(face: Any, cb: int, cqb: int, hidden: int, expect: int)
 
 def get_single_bridge_fn(face: Any, cb: int, cqb: int, bucket: int, pps: int, *, with_propose: bool) -> Any:
     key = ("mtp_bridge_single", int(cb), int(cqb), int(bucket), int(pps), bool(with_propose))
-    fn = face._greedy_jits.get(key)
+    fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
         xp, n_ranks = face._xp, int(face._n)
         cb_i, cqb_i, b_i, pp_i = int(cb), int(cqb), int(bucket), int(pps)
@@ -444,7 +650,7 @@ def get_single_bridge_fn(face: Any, cb: int, cqb: int, bucket: int, pps: int, *,
 
 def _get_post_bridge_fn(face: Any, cb: int, bucket: int, pps: int, expect: int, *, with_propose: bool) -> Any:
     key = ("mtp_bridge_post", int(cb), int(bucket), int(pps), int(expect), bool(with_propose))
-    fn = face._greedy_jits.get(key)
+    fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
         xp, np, n_ranks = face._xp, qbt._np(), int(face._n)
         cb_i, b_i, b_loc = int(cb), int(bucket), int(bucket) // n_ranks
@@ -625,8 +831,8 @@ def _select_rows_for_lm_head(sample: Any, inputs: Mapping[str, Any], batch: Any,
     total_toks = len(batch.token_ids)
     if int(sample.shape[0]) == n_seq:
         return sample
-    is_tv = bool(inputs.get(INPUT_IS_TARGET_VERIFY))
-    if mode == MODE_PREFILL and not bool(inputs.get(INPUT_NEED_ALL_LOGITS)) and not is_tv and total_toks > n_seq > 0:
+    is_tv = bool(inputs[INPUT_IS_TARGET_VERIFY]) if INPUT_IS_TARGET_VERIFY in inputs else False
+    if mode == MODE_PREFILL and not (bool(inputs[INPUT_NEED_ALL_LOGITS]) if INPUT_NEED_ALL_LOGITS in inputs else False) and not is_tv and total_toks > n_seq > 0:
         idx = [int(batch.cu_q[i + 1]) - 1 for i in range(n_seq)]
         if mtp_mod._is_jax_array(sample):
             import jax.numpy as jnp
@@ -663,8 +869,8 @@ def build_qwen38_step_output(
     if aux is not None and tuple(aux.shape)[1] != runner.qwen38_config.hc_dim:
         raise ValueError(f"aux width != {runner.qwen38_config.hc_dim}")
     n_seq, total_toks = len(batch.seq_lens), len(batch.token_ids)
-    want_lm = bool(inputs.get(INPUT_COMPUTE_LM_HEAD))
-    want_sampled = bool(inputs.get(INPUT_RETURN_SAMPLED_TOKENS))
+    want_lm = bool(inputs[INPUT_COMPUTE_LM_HEAD]) if INPUT_COMPUTE_LM_HEAD in inputs else False
+    want_sampled = bool(inputs[INPUT_RETURN_SAMPLED_TOKENS]) if INPUT_RETURN_SAMPLED_TOKENS in inputs else False
     if want_lm:
         sample_lm = _select_rows_for_lm_head(sample, inputs, batch, mode)
         lm_w, out_sharding = resolve_qwen38_lm_head(runner)
@@ -679,13 +885,13 @@ def build_qwen38_step_output(
             aux,
             logits=logits_out,
             sampled_tokens=sampled_out,
-            skip_aux_wire=bool(inputs.get(INPUT_CACHE_DEVICE_HIDDEN)),
+            skip_aux_wire=(bool(inputs[INPUT_CACHE_DEVICE_HIDDEN]) if INPUT_CACHE_DEVICE_HIDDEN in inputs else False),
         )
         return fut, None, meta
     if aux is None:
         sample, meta = runner._slice_last_token(sample, inputs, meta)
-    elif mode == MODE_PREFILL and bool(inputs.get(INPUT_CACHE_DEVICE_HIDDEN)) and bool(inputs.get(INPUT_LAST_TOKEN_ONLY)):
-        lt_inputs = {**inputs, INPUT_CAPTURE_AUX_HIDDEN: False} if inputs.get(INPUT_CAPTURE_AUX_HIDDEN) else inputs
+    elif mode == MODE_PREFILL and (bool(inputs[INPUT_CACHE_DEVICE_HIDDEN]) if INPUT_CACHE_DEVICE_HIDDEN in inputs else False) and (bool(inputs[INPUT_LAST_TOKEN_ONLY]) if INPUT_LAST_TOKEN_ONLY in inputs else False):
+        lt_inputs = {**inputs, INPUT_CAPTURE_AUX_HIDDEN: False} if (INPUT_CAPTURE_AUX_HIDDEN in inputs and inputs[INPUT_CAPTURE_AUX_HIDDEN]) else inputs
         lt_idx = batch_meta.last_token_indices(lt_inputs, total_toks)
         sample, _ = runner._slice_last_token(sample, lt_inputs, meta)
         return DeviceOnlyAuxFuture(sample, aux, lt_idx=lt_idx, total_tokens=total_toks), None, meta

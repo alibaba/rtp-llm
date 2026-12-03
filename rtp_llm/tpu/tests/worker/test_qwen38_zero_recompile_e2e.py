@@ -478,7 +478,7 @@ def test_runner_multichunk_ple_history_and_zero_jax_monitoring_slice_compile(tmp
 
         def _on_dur(name: str, _secs: float, **kw: Any) -> None:
             if listening[0] and "compile" in str(name).lower():
-                dur_events.append((str(name), str(kw.get("fun_name", ""))))
+                dur_events.append((str(name), str(kw["fun_name"] if "fun_name" in kw else "")))
 
         jax.monitoring.register_event_listener(_on_event)
         jax.monitoring.register_event_duration_secs_listener(_on_dur)
@@ -810,7 +810,7 @@ def test_qsa_ring_taps_non_divisible_stride_cp_ep_and_tp_ep(tmp_path: Path) -> N
 def _attach_compile_monitor(jax: Any) -> tuple[list[bool], list[str], list[tuple[str, str]]]:
     listening, events, dur_events = [False], [], []
     jax.monitoring.register_event_listener(lambda n, *_a, **_kw: events.append(str(n)) if (listening[0] and "compile" in str(n).lower()) else None)
-    jax.monitoring.register_event_duration_secs_listener(lambda n, _s, **kw: dur_events.append((str(n), str(kw.get("fun_name", "")))) if (listening[0] and "compile" in str(n).lower()) else None)
+    jax.monitoring.register_event_duration_secs_listener(lambda n, _s, **kw: dur_events.append((str(n), str(kw["fun_name"] if "fun_name" in kw else ""))) if (listening[0] and "compile" in str(n).lower()) else None)
     return listening, events, dur_events
 
 

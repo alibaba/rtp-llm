@@ -138,7 +138,7 @@ def place_group(
         from rtp_llm.tpu.worker.kernels.nvfp4_moe.quantize import pack_nvfp4_to_tpu_rhs
 
         key = ("nv4_rhs", tuple(x.shape), str(x.dtype), id(dev) if dev is not None else -1)
-        fn = _REQUANT_CACHE.get(key)
+        fn = _REQUANT_CACHE[key] if key in _REQUANT_CACHE else None
         if fn is None:
             _run = lambda arr: pack_nvfp4_to_tpu_rhs(arr, allow_native_fp4=True)
             fn = jax.jit(_run, device=dev) if dev is not None else jax.jit(_run)
@@ -155,7 +155,7 @@ def place_group(
             si, qls, sls = pmap[k], [f[k] for f in gflats], [f[pmap[k]] for f in gflats]
             if len(devs) == ep_sz:
                 addr = list(stk_ep.addressable_devices)
-                loc_pairs = [(d, rank_by_id.get(spmd_mesh.device_id(d, idx), idx)) for idx, d in enumerate(addr)]
+                loc_pairs = [(d, rank_by_id[did] if (did := spmd_mesh.device_id(d, idx)) in rank_by_id else idx) for idx, d in enumerate(addr)]
                 rsh = [jax.sharding.SingleDeviceSharding(d) for d, _ in loc_pairs]
                 n_loc, qbs, sbs = len(loc_pairs), None, None
                 qd, sd = [], []
@@ -330,8 +330,8 @@ def build_tp_dense_scan_pack(
     m_raw, m_rb = flatten_fn(mixer)
     m_fl = tuple(place_repl(x, devs, repl_sh, jax, jnp) for x in m_raw)
     c_specs = tuple(c_sp_ov[k] if k in c_sp_ov else (P(None, *ep_axes) if (ep_sz > 1 and k in c_ep_set) else P()) for k in range(len(c_st)))
-    g_specs = tuple(g_sp_ov.get(k, P()) for k in range(len(g_st)))
-    q_specs = tuple(q_sp_ov.get(k, P()) for k in range(len(q_st)))
+    g_specs = tuple(g_sp_ov[k] if k in g_sp_ov else P() for k in range(len(g_st)))
+    q_specs = tuple(q_sp_ov[k] if k in q_sp_ov else P() for k in range(len(q_st)))
     fp8_c, fp8_g, fp8_q = tp_pack.fp8_c_stack, tp_pack.fp8_g_stack, tp_pack.fp8_q_stack
     return SpmdScanWeightsPack(
         dev_key=dev_key, ep_sz=int(ep_sz), tp_sz=int(tp_sz), pre_stacked=True,

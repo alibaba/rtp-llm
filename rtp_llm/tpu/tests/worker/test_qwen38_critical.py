@@ -844,3 +844,128 @@ def test_device_only_aux_future_and_runner_verify_pd_decode_guards() -> None:
     with patch.object(prefix_ckpt, "should_split_at_page_boundary", side_effect=AssertionError("verify split must be guarded off")), \
          patch.object(q38r.spmd_runner.TpuSpmdRunner, "forward_dispatch", return_value=("ok_v", None)):
         assert fake_r.forward_dispatch({INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True}) == ("ok_v", None)
+
+
+def test_b12_mtp_rid_cow_wrap_and_pd_open_blk_pos0_and_rs_migrate_and_ep_false(tmp_path: Path) -> None:
+    """Verify B12 fixes: MTP rid COW+cleanup+error wrap, absent rope open_blk_pos0, RsAlloc lazy migrate, ep=False scan reuse."""
+    from rtp_llm.tpu.protocol import INPUT_SEQ_LENS, WorkerRequestError
+    from rtp_llm.tpu.worker.models.qwen38 import decode_rs, rs_layout, weights_pools as qwl
+    from rtp_llm.tpu.worker.runtime import async_chain, batch_meta
+
+    _, jnp, devs = require_jax(2)
+    cfg = qck.q38_config(_text={"max_position_embeddings": 4096})
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_b12"), cfg, seed=107)
+
+    with patch.object(k_gmm, "fused_moe_gmm", qck.ep_jax_gmm):
+        # 1. MTP per-request_id keying, COW on shared [0, dkl) pages, release_request, and error wrapping.
+        r = q38r.Qwen38Runner(qck.q38_runner_cfg(
+            ckpt, decode_jit=False, segment_jit=False, mtp_enabled=True, mtp_num_blocks=32, mtp_segment_jit=True, mtp_q_buckets=[1, 6],
+        ))
+        r.init()
+        face = r._mtp_face()
+        rng = np.random.default_rng(107)
+        h_20 = encode_bf16_wire(rng.normal(0.0, 0.2, (20, cfg.hc_dim)).astype(np.float32))
+        h_1 = encode_bf16_wire(rng.normal(0.0, 0.2, (1, cfg.hc_dim)).astype(np.float32))
+        r.mtp_commit({
+            MTP_INPUT_ACCEPTED_TOKENS: [list(range(1, 21))],
+            MTP_INPUT_PAIRED_HIDDEN_LENS: [20],
+            MTP_INPUT_PAIRED_HIDDENS: h_20,
+            MTP_INPUT_DRAFT_KV_LENS: [0],
+            MTP_INPUT_DRAFT_BLOCK_TABLES: [[1, 2]],
+            batch_meta.INPUT_REQUEST_IDS: [101],
+        })
+        assert ("rid", "101") in face._seqs and face._seqs[("rid", "101")].kv_len == 20
+        r.mtp_commit_and_propose({
+            MTP_INPUT_ACCEPTED_TOKENS: [[21]],
+            MTP_INPUT_PAIRED_HIDDEN_LENS: [1],
+            MTP_INPUT_PAIRED_HIDDENS: h_1,
+            MTP_INPUT_DRAFT_KV_LENS: [20],
+            MTP_INPUT_DRAFT_BLOCK_TABLES: [[1, 2]],
+            MTP_INPUT_NUM_TOKENS: 2,
+            batch_meta.INPUT_REQUEST_IDS: [102],
+        })
+        assert ("rid", "102") in face._seqs and face._seqs[("rid", "102")].kv_len == 22
+        assert ("rid", "101") in face._seqs and face._seqs[("rid", "101")].kv_len == 20
+        assert (("rid", "102"), 2) in face._cow_pages and face._tables[("rid", "102")][1] != 2
+        with pytest.raises(WorkerRequestError):
+            r.mtp_commit({
+                MTP_INPUT_ACCEPTED_TOKENS: [[7]],
+                MTP_INPUT_PAIRED_HIDDEN_LENS: [1],
+                MTP_INPUT_PAIRED_HIDDENS: h_1,
+                MTP_INPUT_DRAFT_KV_LENS: [24],
+                MTP_INPUT_DRAFT_BLOCK_TABLES: [[1, 9]],
+                batch_meta.INPUT_REQUEST_IDS: [103],
+            })
+        with pytest.raises(async_chain.PreEnqueueError):
+            r.mtp_round_dispatch({
+                MTP_INPUT_ACCEPTED_TOKENS: [[7]],
+                MTP_INPUT_PAIRED_HIDDEN_LENS: [1],
+                MTP_INPUT_PAIRED_HIDDENS: h_1,
+                MTP_INPUT_DRAFT_KV_LENS: [24],
+                MTP_INPUT_DRAFT_BLOCK_TABLES: [[1, 9]],
+                MTP_INPUT_NUM_TOKENS: 2,
+                batch_meta.INPUT_REQUEST_IDS: [104],
+            })
+        assert r.release_request(102) is True
+        assert ("rid", "102") not in face._seqs and not face._cow_targets
+
+        # Authoritative dkl sync when dkl_i < st.kv_len (no request_id)
+        face.commit([list(range(1, 21))], np.zeros((20, cfg.hc_dim), np.float32), [[10, 11]], [0])
+        assert face._seqs[10].kv_len == 20
+        prop_sh = face.propose([7], seed_hiddens=np.zeros((1, cfg.hc_dim), np.float32), block_tables=[[10, 11]], draft_kv_lens=[8], num_tokens=3)
+        assert prop_sh.kv_lens_after == [10] and face._seqs[10].kv_len == 10
+
+        # 2. PRRT_kwDOK-Fkic6-_KPm: absent rope payload preserves (prev // c) * c open_blk_pos0
+        r._ensure_executors()
+        st = r._store
+        l0 = int(cfg.gdn_layers[0])
+        r._staged["linear"][(5, l0)] = (np.zeros_like(np.asarray(st.gdn_recurrent[l0][0])), np.zeros_like(np.asarray(st.gdn_conv[l0][0])))
+        st.mrope_delta[1], st.has_mrope_delta[1] = np.int32(9), True
+        assert pd_kv_wire.materialize_staged(r, 1, {"linear": 5}, {INPUT_SEQ_LENS: [35]}, 0) is True
+        c_rat = int(cfg.indexer_compress_ratio)
+        exp_pos0 = (35 // c_rat) * c_rat
+        assert list(st.open_blk_pos0[1]) == [exp_pos0, exp_pos0, exp_pos0]
+        assert int(st.mrope_delta[1]) == 0 and bool(st.has_mrope_delta[1]) is False
+
+        # 3. PRRT_kwDOK-Fkic6-_ILw & _GIU: ep=False on n=2 shares scan pack + fail-closed when lw.bound is None
+        r_ep0 = q38r.Qwen38Runner(qck.q38_runner_cfg(
+            ckpt, decode_jit=True, segment_jit=False, segment_rs=2, segment_rs_ep=False,
+            prefill_parallel_mode="cp", cp_size=2, prefill_token_buckets=[16], decode_buckets=[2],
+        ))
+        r_ep0.init()
+        sc_ep0 = r_ep0._prefill_spmd._scan_pack
+        assert r_ep0._rs_can_share_scan_pack(sc_ep0) is True
+        assert qwl.share_scan_cache_for_rs(sc_ep0, r_ep0._decode_rs, r_ep0._decode_rs._P, "b") is not None
+        r_ep0._release_unstacked_moe_buffers()
+        r_ep0.on_async_reset([])
+        r_ep0._ensure_executors()
+        r_ep0._decode_rs.ensure_weights_placed()
+        r_ep0._seg_weights._spmd_scan_cache = None
+        for lw in r_ep0._decode_rs._layers:
+            lw.bound = None
+        r_ep0._decode_rs._weights_ready = False
+        with pytest.raises(qcfg.SegmentExecError, match="unstacked MoE buffers released"):
+            r_ep0._decode_rs.ensure_weights_placed()
+
+    # 4. PRRT_kwDOK-Fkic6-_KaA: _PageBook.translate lazy claim migrates external KV + needs_rebuild stays armed on skip
+    q_l = int(cfg.full_attn_layers[0])
+    np_store = SimpleNamespace(
+        qsa_k={q_l: np.zeros((16, 16, cfg.num_key_value_heads, cfg.head_dim), np.float32)},
+        qsa_v={q_l: np.zeros((16, 16, cfg.num_key_value_heads, cfg.head_dim), np.float32)},
+        indexer={q_l: np.zeros((16, 1, cfg.indexer_head_dim), np.float32)},
+        zero_slot=lambda _s: None,
+    )
+    alloc = rs_layout.RsAlloc(cfg, np_store, n=2, kv_num_blocks=16, page_tokens=16, state_slots=8, buckets=(2,))
+    b0 = qck.q38_batch([1, 2], [0, 0], [0, 0], [1, 1], [0, 1, 2], [[0], [4]], "decode")
+    alloc.prepare_batch(b0)
+    alloc.request_rebuild()
+    assert alloc._pages.needs_rebuild is True
+    alloc._pages._geom = (0, 4)
+    alloc._pages._free = [[1, 2, 3], [5, 6, 7]]
+    alloc._pages._fwd.clear()
+    np_store.qsa_k[q_l][5] = 3.25
+    b_unmapped = qck.q38_batch([9], [16], [16], [1], [0, 1], [[5]], "decode")
+    out_b, _ = alloc.prepare_batch(b_unmapped)
+    w2 = int(out_b.block_tables[0][0])
+    assert w2 != 5 and alloc._pages.needs_rebuild is True
+    assert np.allclose(np_store.qsa_k[q_l][w2], 3.25)

@@ -667,12 +667,17 @@ def _rewrap_scan(
     return weights_fp8.rewrap_scan_pack(cache, mesh, P, ep_spec, jax, expected_ep, expected_tp)
 
 
+def validate_scan_build_layers(
+    layers: Sequence[Any], error_cls: Any, msg: str = "unstacked MoE buffers released and cached scan pack unavailable",
+) -> None:
+    if any(lw.bound is None or int(lw.bound.w13_q.size) == 0 or int(lw.bound.w2_q.size) == 0 for lw in layers):
+        raise error_cls(msg)
+
+
 def share_scan_cache_for_rs(cache: SpmdScanWeightsPack, rs: Any, P: Any, rs_axis: str = "b") -> Optional[SpmdScanWeightsPack]:
     if rs._ep_active:
         return _rewrap_scan(cache, rs._mesh, P, P(None, rs_axis, None), rs._jax, rs._n, 1)
-    if rs._n == 1:
-        return _rewrap_scan(cache, rs._mesh, P, P(), rs._jax, 1, 1)
-    return None
+    return _rewrap_scan(cache, rs._mesh, P, P(), rs._jax, 1, 1)
 
 
 def share_scan_cache_for_prefill(
@@ -718,5 +723,5 @@ __all__ = [
     "Qwen38DeviceWeights", "SpmdScanWeightsPack", "_slice_per_layer_scan_weights",
     "build_spmd_scan_weights", "device_leaf_plan", "flatten_segment_layer", "load_qwen38_device_weights",
     "make_dense_bound", "quantize_2d_fp8", "reblock_moe_shard_to_per_channel", "segment_pool_order",
-    "share_scan_cache_for_prefill", "share_scan_cache_for_rs", "try_clone_qwen38_peer",
+    "share_scan_cache_for_prefill", "share_scan_cache_for_rs", "try_clone_qwen38_peer", "validate_scan_build_layers",
 ]

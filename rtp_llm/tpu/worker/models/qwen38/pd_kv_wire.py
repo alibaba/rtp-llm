@@ -6,7 +6,7 @@ from contextlib import nullcontext
 import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from rtp_llm.tpu.protocol import INPUT_CACHE_BLOCK_TABLES
+from rtp_llm.tpu.protocol import INPUT_CACHE_BLOCK_TABLES, INPUT_SEQ_LENS
 from rtp_llm.tpu.worker.runtime import bf16_wire, kv_pools, pd_wire, spmd_mesh
 
 from . import pool_sharding, qsa_paged_attn, slot_lifecycle
@@ -44,7 +44,7 @@ def _snapshot_rows_device(arr: Any, idx_np: Any, *, cast_bf16: bool = False) -> 
     )
     ck = (id(jax), tuple(int(d) for d in arr.shape), arr_dt, sh, out_sh, mode)
     with _IDX_FP8_WRITE_JITS_LOCK:
-        fn = _ROW_SLICE_JITS.get(ck)
+        fn = _ROW_SLICE_JITS[ck] if ck in _ROW_SLICE_JITS else None
         if fn is None:
             def _slice(a: Any, ix: Any) -> Any:
                 sub = a[ix]
@@ -154,7 +154,7 @@ def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: M
         rs = runner._decode_rs
         direct_stacked = rs is not None and rs._stacked is not None and rs._layout is not None and sl in rs._layout.slot_map
         slot_coord: Tuple[int, ...] = rs._layout.slot_map[sl] if direct_stacked else (int(sl),)
-        if (bl := tails.get("linear")) is not None:
+        if (bl := (tails["linear"] if "linear" in tails else None)) is not None:
             for l in cfg.gdn_layers:
                 li = int(l)
                 if (pr := runner._staged["linear"].pop((bl, li), None)) is not None:
@@ -167,32 +167,32 @@ def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: M
                         rec_tgts.append((st.gdn_recurrent, li))
                         conv_tgts.append((st.gdn_conv, li))
                     touched = True
-        if (bk := tails.get("ple_conv_state")) is not None:
+        if (bk := (tails["ple_conv_state"] if "ple_conv_state" in tails else None)) is not None:
             for l in cfg.ple_layers:
                 li = int(l)
                 if (v := runner._staged["ple_conv_state"].pop((bk, li), None)) is not None and li in st.ple_conv:
                     ple_rows.append(np.asarray(v))
                     ple_tgts.append((rs._stacked, ("ple_conv", li)) if direct_stacked else (st.ple_conv, li))
                     touched = True
-        if (bk := tails.get("indexer_state")) is not None:
+        if (bk := (tails["indexer_state"] if "indexer_state" in tails else None)) is not None:
             for l in cfg.full_attn_layers:
                 li = int(l)
                 if (v := runner._staged["indexer_state"].pop((bk, li), None)) is not None and li in st.ring:
                     ring_rows.append(np.asarray(v))
                     ring_tgts.append((rs._stacked, ("ring", li)) if direct_stacked else (st.ring, li))
                     touched = True
-        if (bc := tails.get("ple_ngram_ctx")) is not None and (hist := runner._staged["ple_ngram_ctx"].pop(bc, None)) is not None:
+        if (bc := (tails["ple_ngram_ctx"] if "ple_ngram_ctx" in tails else None)) is not None and (hist := runner._staged["ple_ngram_ctx"].pop(bc, None)) is not None:
             runner._ple_history[sl] = list(hist)
             touched = True
-        if (br := tails.get("indexer_rope_positions")) is not None:
+        if (br := (tails["indexer_rope_positions"] if "indexer_rope_positions" in tails else None)) is not None:
             for l in cfg.full_attn_layers:
                 rv = runner._staged["indexer_rope_positions"].pop((br, int(l)), None)
                 if rope_arr is None and rv is not None:
                     rope_arr = rv
-        cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
+        cbt = inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None
         if type(cbt) is dict:
             for tag, lyrs in staged_specs(cfg):
-                rows = cbt.get(tag)
+                rows = cbt[tag] if tag in cbt else None
                 if type(rows) in (list, tuple) and row_idx < len(rows):
                     for b in rows[row_idx]:
                         if b is not None and int(b) >= 0:
@@ -222,7 +222,12 @@ def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: M
             st.mrope_delta[sl] = np.int32(int(rnp[1, 0])) if has_magic else np.int32(0)
             st.has_mrope_delta[sl] = bool(int(rnp[1, 1])) if has_magic else False
     elif touched and st is not None and 0 <= sl < st.state_slots:
-        st.open_blk_pos0[sl], st.mrope_delta[sl], st.has_mrope_delta[sl] = 0, np.int32(0), False
+        c = max(1, int(cfg.indexer_compress_ratio))
+        slens = inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else ()
+        prev = int(slens[row_idx]) if 0 <= row_idx < len(slens) else 0
+        st.open_blk_pos0[sl] = (prev // c) * c
+        st.mrope_delta[sl] = np.int32(0)
+        st.has_mrope_delta[sl] = False
     return touched
 
 
@@ -275,12 +280,13 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
     nb = pd_wire.validate_linear_blocks(blocks, unique=True)
     if base == "linear":
         nl = pd_wire.validate_layer_indices(layers, cfg.gdn_layers, base)
-        sdt, cdt = str(runner.config.get("ssm_state_dtype") or "float32"), str(runner.config.get("conv_state_dtype") or "bfloat16")
+        sdt = str((runner.config["ssm_state_dtype"] if "ssm_state_dtype" in runner.config else None) or "float32")
+        cdt = str((runner.config["conv_state_dtype"] if "conv_state_dtype" in runner.config else None) or "bfloat16")
         nk, nv = cfg.linear_num_key_heads, cfg.linear_num_value_heads
         dk, dv, km1 = cfg.linear_key_head_dim, cfg.linear_value_head_dim, cfg.linear_conv_kernel_dim - 1
         z_key = (nv, dk, dv, int(cfg.gdn_conv_dim), km1, nk, int(wt.tp_rank), int(wt.tp_size), sdt, cdt)
         with _IDX_FP8_WRITE_JITS_LOCK:
-            zero_blk = _ZERO_LINEAR_BLK_CACHE.get(z_key)
+            zero_blk = _ZERO_LINEAR_BLK_CACHE[z_key] if z_key in _ZERO_LINEAR_BLK_CACHE else None
             if zero_blk is None:
                 if wt.tp_size <= 1:
                     z_sw = np.zeros((nv, dv, dk), np.float32)
@@ -298,7 +304,7 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
         with _lock_ctx(runner, "_rs_pool_lock"):
             runner._sync_store_to_pools(tag=base)
             with _lock_ctx(runner, "_staged_lock"):
-                slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot.get(("linear", b))) for b in nb]
+                slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[("linear", b)] if ("linear", b) in runner._blk_to_slot else None) for b in nb]
                 staged_lin = runner._staged["linear"]
                 for l in nl:
                     need_i: List[int] = []
@@ -354,9 +360,9 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
             with _lock_ctx(runner, "_staged_lock"):
                 for b in nb:
                     if b in runner._staged[base]:
-                        src = runner._staged[base].get(b)
-                    elif (sl := _touch_runner_slot(runner, runner._blk_to_slot.get((base, b)))) is not None:
-                        src = runner._ple_history.get(sl)
+                        src = runner._staged[base][b]
+                    elif (sl := _touch_runner_slot(runner, runner._blk_to_slot[(base, b)] if (base, b) in runner._blk_to_slot else None)) is not None:
+                        src = runner._ple_history[sl] if sl in runner._ple_history else None
                     else:
                         src = None
                     hist_srcs.append(list(src[-keep:]) if src else [])
@@ -368,7 +374,7 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
         with _lock_ctx(runner, "_rs_pool_lock"):
             runner._sync_store_to_pools(tag=base)
             with _lock_ctx(runner, "_staged_lock"):
-                slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot.get((base, b))) for b in nb]
+                slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[(base, b)] if (base, b) in runner._blk_to_slot else None) for b in nb]
                 for l in nl:
                     need_i_p: List[int] = []
                     need_sl_p: List[int] = []
@@ -408,11 +414,11 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
                 for l in nl:
                     rows_rp = []
                     for b in nb:
-                        if (srp := runner._staged[base].get((b, l))) is not None:
+                        if (srp := (runner._staged[base][(b, l)] if (b, l) in runner._staged[base] else None)) is not None:
                             rows_rp.append(np.ascontiguousarray(srp, np.int32))
                         else:
                             arr_rp = np.zeros(esh, np.int32)
-                            sl = _touch_runner_slot(runner, next((v for tk in (base, "indexer_state", "linear") if (v := runner._blk_to_slot.get((tk, b))) is not None), None))
+                            sl = _touch_runner_slot(runner, next((runner._blk_to_slot[(tk, b)] for tk in (base, "indexer_state", "linear") if (tk, b) in runner._blk_to_slot and runner._blk_to_slot[(tk, b)] is not None), None))
                             if sl is not None and st is not None and 0 <= sl < st.state_slots:
                                 arr_rp[0] = st.open_blk_pos0[sl]
                                 if int(arr_rp.shape[0]) >= 2:
@@ -427,12 +433,12 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
     with _lock_ctx(runner, "_rs_pool_lock"):
         runner._sync_store_to_pools(tag=base)
         with _lock_ctx(runner, "_staged_lock"):
-            slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot.get((base, b))) for b in nb]
+            slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[(base, b)] if (base, b) in runner._blk_to_slot else None) for b in nb]
             for l in nl:
                 need_i_r: List[int] = []
                 need_sl_r: List[int] = []
                 for bi, b in enumerate(nb):
-                    if (rg := runner._staged[base].get((b, l))) is not None:
+                    if (rg := (runner._staged[base][(b, l)] if (b, l) in runner._staged[base] else None)) is not None:
                         idx_staged[(bi, l)] = np.array(rg, copy=True)
                     elif st is not None and l in st.ring and slots_by_idx[bi] is not None:
                         need_i_r.append(bi)
@@ -480,7 +486,7 @@ def _write_indexer_on_device(
         return
     fp8_a, scl_a = pools.indexer_fp8(lyr), pools.indexer_scale(lyr)
     sh_i, sh_f, sh_s = pd_wire.arr_sharding(idx_a), pd_wire.arr_sharding(fp8_a), pd_wire.arr_sharding(scl_a)
-    ix_dev = idx_cache.get(sh_i)
+    ix_dev = idx_cache[sh_i] if sh_i in idx_cache else None
     if ix_dev is None:
         ix_dev = spmd_mesh.put_replicated_for_array(jax, idx_a, idx_np)
         idx_cache[sh_i] = ix_dev
@@ -489,7 +495,7 @@ def _write_indexer_on_device(
     val_dev = spmd_mesh.put_replicated_for_array(jax, idx_a, val_host)
     ck = (id(jax), is_bf16, tuple(int(d) for d in idx_a.shape), str(idx_a.dtype), sh_i, sh_f, sh_s)
     with _IDX_FP8_WRITE_JITS_LOCK:
-        fn = _IDX_FP8_WRITE_JITS.get(ck)
+        fn = _IDX_FP8_WRITE_JITS[ck] if ck in _IDX_FP8_WRITE_JITS else None
         if fn is None:
             def _body(ia: Any, fa: Any, sa: Any, ix: Any, raw_v: Any) -> Tuple[Any, Any, Any]:
                 v = jax.lax.bitcast_convert_type(raw_v, jnp.bfloat16) if is_bf16 else raw_v
@@ -563,7 +569,8 @@ def kv_wire_write(runner: Any, blocks: List[int], layers: Optional[List[int]], p
     nb = pd_wire.validate_linear_blocks(blocks, unique=True)
     if base == "linear":
         nl = pd_wire.validate_layer_indices(layers, cfg.gdn_layers, base)
-        sdt, cdt = str(runner.config.get("ssm_state_dtype") or "float32"), str(runner.config.get("conv_state_dtype") or "bfloat16")
+        sdt = str((runner.config["ssm_state_dtype"] if "ssm_state_dtype" in runner.config else None) or "float32")
+        cdt = str((runner.config["conv_state_dtype"] if "conv_state_dtype" in runner.config else None) or "bfloat16")
         tb = len(nl) * len(nb)
         if len(mv) % tb:
             raise ValueError(f"linear payload size {len(mv)} not divisible by {tb}")
@@ -581,7 +588,7 @@ def kv_wire_write(runner: Any, blocks: List[int], layers: Optional[List[int]], p
                     sr = np.ascontiguousarray(sw.astype(np.float32).swapaxes(-1, -2))
                     cr = np.ascontiguousarray(cw.astype(np.float32).T)
                     if wt.tp_size > 1:
-                        cs, cc = runner._staged["linear"].get((b, l), (np.zeros((nv, dk, dv), np.float32), np.zeros((cfg.gdn_conv_dim, km1), np.float32)))
+                        cs, cc = runner._staged["linear"][(b, l)] if (b, l) in runner._staged["linear"] else (np.zeros((nv, dk, dv), np.float32), np.zeros((cfg.gdn_conv_dim, km1), np.float32))
                         sr, cr = pd_wire.reassemble_linear_tp_shard(
                             cs, cc, sr, cr, wt.tp_rank, wt.tp_size, num_k_heads=nk, num_v_heads=nv, k_dim=dk, v_dim=dv, conv_channel_first=True,
                         )
@@ -650,11 +657,11 @@ def kv_wire_layers(runner: Any, tag: Optional[str]) -> Dict[int, kv_pools.LayerR
                 return {0: _SafeLayerReadyGroup(list(face._pools), TAG_DRAFT_KV, 0, lambda _li, _f=face: list(_f._pools), lock=face._pool_lock)}
         if base == "linear":
             lyrs = cfg.gdn_layers
-            pick = lambda li: (st.gdn_recurrent.get(li), st.gdn_conv.get(li)) if st is not None else ((pl.recurrent(li), pl.conv(li)) if pl is not None else ())
+            pick = lambda li: (st.gdn_recurrent[li] if li in st.gdn_recurrent else None, st.gdn_conv[li] if li in st.gdn_conv else None) if st is not None else ((pl.recurrent(li), pl.conv(li)) if pl is not None else ())
             return {int(l): kv_pools.LayerReadyGroup([a for a in pick(int(l)) if a is not None]) for l in lyrs}
         if base in ("ple_conv_state", "ple_ngram_ctx"):
             lyrs = cfg.ple_layers
-            pick = lambda li: (st.ple_conv.get(li),) if st is not None else ((pl.ple_conv(li),) if pl is not None else ())
+            pick = lambda li: (st.ple_conv[li] if li in st.ple_conv else None,) if st is not None else ((pl.ple_conv(li),) if pl is not None else ())
             return {int(l): kv_pools.LayerReadyGroup([a for a in pick(int(l)) if a is not None]) for l in lyrs}
         lyrs = cfg.full_attn_layers
         has_fp8_st = st is not None and "indexer_fp8" in dir(st) and "indexer_scale" in dir(st)
@@ -662,9 +669,11 @@ def kv_wire_layers(runner: Any, tag: Optional[str]) -> Dict[int, kv_pools.LayerR
 
         def _pick_idx(li: int) -> Tuple[Any, ...]:
             if st is not None:
+                idx_v = st.indexer[li] if li in st.indexer else None
+                ring_v = st.ring[li] if li in st.ring else None
                 if base == "indexer_kv" and has_fp8_st:
-                    return (st.indexer.get(li), st.indexer_fp8.get(li), st.indexer_scale.get(li), st.ring.get(li))
-                return (st.indexer.get(li), st.ring.get(li))
+                    return (idx_v, st.indexer_fp8[li] if li in st.indexer_fp8 else None, st.indexer_scale[li] if li in st.indexer_scale else None, ring_v)
+                return (idx_v, ring_v)
             if pl is not None:
                 if base == "indexer_kv" and has_fp8_pl:
                     return (pl.indexer(li), pl.indexer_fp8(li), pl.indexer_scale(li))
@@ -684,11 +693,11 @@ def kv_wire_layers(runner: Any, tag: Optional[str]) -> Dict[int, kv_pools.LayerR
         arrs = list(desc.get_arrays(li))
         if st is not None:
             if desc.tag == TAG_QSA_KV:
-                extras: Tuple[Any, ...] = (st.qsa_k.get(li), st.qsa_v.get(li))
+                extras: Tuple[Any, ...] = (st.qsa_k[li] if li in st.qsa_k else None, st.qsa_v[li] if li in st.qsa_v else None)
             elif "indexer_fp8" in dir(st) and "indexer_scale" in dir(st):
-                extras = (st.indexer.get(li), st.indexer_fp8.get(li), st.indexer_scale.get(li))
+                extras = (st.indexer[li] if li in st.indexer else None, st.indexer_fp8[li] if li in st.indexer_fp8 else None, st.indexer_scale[li] if li in st.indexer_scale else None)
             else:
-                extras = (st.indexer.get(li),)
+                extras = (st.indexer[li] if li in st.indexer else None,)
             arrs.extend(ex for ex in extras if ex is not None and not any(ex is a for a in arrs))
         return arrs
 

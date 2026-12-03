@@ -79,12 +79,16 @@ def copy_pool_arrays(
     return upd
 
 
-def _migrate_store_pages(cfg: Any, store: Any, sources: Sequence[int], targets: Sequence[int], is_np: bool) -> None:
-    if not sources:
+def _migrate_store_pages(cfg: Any, store: Any, sources: Sequence[int], targets: Sequence[int], is_np: Optional[bool] = None) -> None:
+    if not sources or store is None:
         return
-    owners = [(tbl, int(l)) for l in cfg.full_attn_layers for tbl in (store.qsa_k, store.qsa_v, store.indexer)]
-    upd = copy_pool_arrays([tbl[l] for tbl, l in owners], sources, targets, is_np=is_np)
-    if not is_np:
+    owners = [(tbl, int(l)) for l in cfg.full_attn_layers for tbl in (store.qsa_k, store.qsa_v, store.indexer) if int(l) in tbl]
+    if not owners:
+        return
+    arrs = [tbl[l] for tbl, l in owners]
+    np_flag = (type(arrs[0]) is _np().ndarray) if is_np is None else bool(is_np)
+    upd = copy_pool_arrays(arrs, sources, targets, is_np=np_flag)
+    if not np_flag:
         for (tbl, l), v in zip(owners, upd):
             tbl[l] = v
 
@@ -772,7 +776,20 @@ class _PageBook:
                 self._fwd[int(e)] = w
         return old, self._fwd
 
-    def translate(self, batch: SegmentBatch, b_loc: Optional[int], release: bool = True) -> SegmentBatch:
+    def unmap_pages(self, pages: Sequence[int]) -> None:
+        for p_raw in pages:
+            w = self._fwd.pop(int(p_raw), None)
+            if w is not None and self._free is not None and self._geom is not None:
+                p0, t = self._geom
+                r = (int(w) - p0) // t
+                if 0 <= r < len(self._free) and int(w) not in self._free[r]:
+                    bisect.insort(self._free[r], int(w))
+        self.needs_rebuild = True
+
+    def translate(
+        self, batch: SegmentBatch, b_loc: Optional[int], release: bool = True,
+        *, lazy_mv: Optional[List[Tuple[int, int]]] = None,
+    ) -> SegmentBatch:
         if self._geom is None:
             return batch
         p0, t = self._geom
@@ -791,7 +808,10 @@ class _PageBook:
                 elif (w := (self._fwd[p] if p in self._fwd else None)) is not None:
                     out_r.append(w)
                 elif b_loc is not None and (w2 := self._claim(s // b_loc, p)) is not None:
-                    out_r.append(self._fwd.setdefault(p, w2))
+                    self._fwd[p] = w2
+                    if w2 != p and lazy_mv is not None:
+                        lazy_mv.append((p, w2))
+                    out_r.append(w2)
                 else:
                     out_r.append(p)
             rows.append(tuple(out_r))
@@ -857,14 +877,14 @@ class RsAlloc:
         q_all = [int(batch.cu_q[s + 1]) - int(batch.cu_q[s]) for s in range(len(batch.seq_lens))]
         pps_g = _pps_g(max((int(p) + int(q) for p, q in zip(batch.seq_lens, q_all)), default=1), self._pt)
         probe = _rs_form_ok(self._cfg, batch, q_all, n=self._n, slots=slots, kv_num_blocks=self._kv, page_tokens=self._pt, buckets=self._buckets, pps_grain=pps_g, live_map={}, skip_tail=True)
-        self._pages.needs_rebuild = False
         if probe is None or (b_loc := self._b_loc(len(batch.seq_lens))) is None:
             return
         geo = probe[3]
         refs = [(int(p), s // b_loc) for s, row in enumerate(batch.block_tables) for p in row[: probe[2]] if int(p) != self._kv - 1 and int(p) >= geo.p0]
         old_f, new_f = self._pages.rebuild(geo.p0, geo.tail_pages, refs)
+        self._pages.needs_rebuild = False
         if mv := [(old_f[e] if e in old_f else e, w) for e, w in new_f.items() if (old_f[e] if e in old_f else e) != w]:
-            _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv], is_np=False)
+            _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv])
 
     def prepare_batch(
         self, batch: SegmentBatch, *, skip_zero_slots: bool = False, spmd_prefill: Any = None,
@@ -903,17 +923,32 @@ class RsAlloc:
                 if sl in fresh:
                     self._store.zero_slot(sl)
         self._maybe_rebuild(batch, slots)
-        out = self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=is_enum)
+        lazy_mv: List[Tuple[int, int]] = []
+        out = self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=is_enum, lazy_mv=lazy_mv)
+        mv: List[Tuple[int, int]] = []
+        cow_ext: Set[int] = set()
         if self._cow_pop:
-            mv = [(bk, int(w)) for rr, tr in zip(batch.block_tables, out.block_tables) for e, w in zip(rr, tr) if (bk := self._cow_pop.pop(int(e), None)) is not None and bk != int(w)]
-            if mv:
-                _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv], is_np=False)
+            for rr, tr in zip(batch.block_tables, out.block_tables):
+                for e, w in zip(rr, tr):
+                    if (bk := self._cow_pop.pop(int(e), None)) is not None:
+                        cow_ext.add(int(e))
+                        if bk != int(w):
+                            mv.append((bk, int(w)))
+        for src, dst in lazy_mv:
+            if src != dst and src not in cow_ext:
+                mv.append((src, dst))
+        if mv:
+            _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv])
         return out, slots
 
     def rebuild_and_translate(self, batch: SegmentBatch, slots: Sequence[int], *, enumerating: bool = False) -> SegmentBatch:
         self._maybe_rebuild(batch, slots)
         rel = (not bool(batch.partial_batch)) and (str(batch.mode) == "decode" or bool(enumerating))
-        return self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=rel)
+        lazy_mv: List[Tuple[int, int]] = []
+        out = self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=rel, lazy_mv=lazy_mv)
+        if lazy_mv:
+            _migrate_store_pages(self._cfg, self._store, [a for a, _ in lazy_mv], [b for _, b in lazy_mv])
+        return out
 
     def state(self) -> Dict[str, Any]:
         fwd = self._pages.fwd()

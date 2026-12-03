@@ -216,7 +216,7 @@ def run_prefill_warmup_plan(
             if gk in stage2_built:
                 ex._compiled_backend_by_key[gk] = cur_backend
             if gk not in ex._verified_donated_groups:
-                if is_tpu and (comp := stage2_built.get(gk)) is not None and "memory_analysis" in dir(comp):
+                if is_tpu and gk in stage2_built and (comp := stage2_built[gk]) is not None and "memory_analysis" in dir(comp):
                     shard_bytes = sum(int(a.addressable_shards[0].data.nbytes) for a in jax.tree_util.tree_leaves(st_tree) if a.addressable_shards)
                     pool_sharding.verify_donated_alias_bytes(comp, shard_bytes)
                 ex._verified_donated_groups.add(gk)
@@ -436,16 +436,16 @@ def run_mtp_warmup_plan(
     )
     if face._aot is not None:
         for lkey, akey, sp in commit_aot_splits:
-            if (comp := built.get(lkey)) is not None:
+            if lkey in built and (comp := built[lkey]) is not None:
                 face._aot.register_compiled(akey, comp, sp.head, sp.stable, sp.tail)
         for pkey, sp in propose_aot_splits:
-            if (comp := built.get(pkey)) is not None:
+            if pkey in built and (comp := built[pkey]) is not None:
                 face._aot.register_compiled(pkey, comp, sp.head, sp.stable, sp.tail)
     def _wrap_upd(comp_fn: Any, jit_fn: Any, sa_shape: Tuple[int, ...]) -> Any:
         return lambda ls, lm, sa, mo, fin2d: comp_fn(ls, lm, sa, mo, fin2d) if tuple(sa.shape) == sa_shape else jit_fn(ls, lm, sa, mo, fin2d)
 
     for bkey, bfn, bargs in bridge_jobs:
-        comp = built.get(bkey)
+        comp = built[bkey] if bkey in built else None
         if comp is None:
             continue
         if type(bkey) is tuple and bkey[0] == "dev_upd_last_pad":
@@ -496,9 +496,11 @@ def run_runner_spmd_warmup(
     if runner._decode_rs is not None and (spmd.enable_cuda_graph or spmd.aot_dispatch):
         runner._decode_rs.ensure_weights_placed()
         runner._release_unstacked_moe_buffers()
-        n_rs, raw_bks = runner._decode_rs._n, runner.config.get("decode_buckets") or runner.features.segment_jit_buckets
+        n_rs = runner._decode_rs._n
+        raw_bks = (runner.config["decode_buckets"] if "decode_buckets" in runner.config else None) or runner.features.segment_jit_buckets
         bks = tuple(sorted({max(n_rs, ((int(b) + n_rs - 1) // n_rs) * n_rs) for b in raw_bks})) if raw_bks else (tuple(b for b in runner._decode_rs._buckets if b % n_rs == 0)[:2] or (n_rs,))
-        q_lad, c_modes = ((1, int(runner.config.get("gen_num_per_cycle", 3) or 3) + 1), (False, True)) if cap_aux else ((1,), (False,))
+        gen_c = int((runner.config["gen_num_per_cycle"] if "gen_num_per_cycle" in runner.config else None) or 3)
+        q_lad, c_modes = ((1, gen_c + 1), (False, True)) if cap_aux else ((1,), (False,))
         runner._decode_rs.warmup(bks, q_ladder=q_lad, capture_aux_modes=c_modes, workers=pc_w)
     runner._release_unstacked_moe_buffers()
     trim_fn("after_warmup")

@@ -28,7 +28,7 @@ from .batch_types import (
     moe_forward_qwen38,
     slice_batch_mm_fields,
 )
-from .config import Qwen38FlashNextConfig
+from .config import Qwen38FlashNextConfig, SegmentExecError
 from .qsa_ops import _qsa_project
 from .rs_layout import (
     _BUCKETS, _MAX_SCORE, _MODE_SPLIT, _PAGE_KINDS, _RS_AXIS, RsAlloc, _RsLayout, _bucket_pps,
@@ -38,7 +38,8 @@ from .rs_layout import (
 )
 from .rs_rollback import RsVerifyRollback, _gdn_core_step, _gdn_step, build_ragged_pad_batch, can_capture_tok0, pack_q_lens_stack
 from .weights_pools import (
-    _slice_per_layer_scan_weights, build_spmd_scan_weights, segment_pool_order, share_scan_cache_for_rs,
+    _slice_per_layer_scan_weights, build_spmd_scan_weights, segment_pool_order,
+    share_scan_cache_for_rs, validate_scan_build_layers,
 )
 
 
@@ -280,10 +281,13 @@ class Qwen38RegimeSDecode:
             return
         np, P, sh_c = _np(), self._P, self._weights._spmd_scan_cache
         dense_fp8 = bool(self._dense_fp8_weights) if self._dense_fp8_weights is not None else bool(self._weights.dw.plan.dense_fp8)
-        sc = (share_scan_cache_for_rs(sh_c, self, P, _RS_AXIS) if sh_c is not None else None) or build_spmd_scan_weights(
-            self._cfg, self._layers, self._mixer, jax=self._jax, lax=self._jax.lax, jnp=self._xp, mesh=self._mesh,
-            cp_sz=self._n, tp_sz=1, ep_sz=(self._n if self._ep_active else 1), P=P, ep_axes=(_RS_AXIS, None), dense_fp8_weights=dense_fp8,
-        )
+        sc = share_scan_cache_for_rs(sh_c, self, P, _RS_AXIS) if sh_c is not None else None
+        if sc is None:
+            validate_scan_build_layers(self._layers, SegmentExecError, "unstacked MoE buffers released and cached scan pack unavailable/topology mismatch")
+            sc = build_spmd_scan_weights(
+                self._cfg, self._layers, self._mixer, jax=self._jax, lax=self._jax.lax, jnp=self._xp, mesh=self._mesh,
+                cp_sz=self._n, tp_sz=1, ep_sz=(self._n if self._ep_active else 1), P=P, ep_axes=(_RS_AXIS, None), dense_fp8_weights=dense_fp8,
+            )
         emb = sc.embed_bf16 if sc.embed_bf16 is not None else spmd_mesh.put_host_array_to_global_sharding(self._jax, self._embed_f32, np.shape(self._embed_f32), self._repl, dtype=self._xp.bfloat16)
         self._ple_on_device, self._ple_tbls, self._ple_dev_meta = self._resolve_ple_dev()
         self._scan_pack, self._weights_ready, self._emb_stable, self._m_flat_stable = sc, True, emb, sc.m_flat
@@ -559,7 +563,7 @@ class Qwen38RegimeSDecode:
     def _gather_pair_rows(self, arr: Any, aux: Any, row_tup: Tuple[int, ...]) -> Tuple[Any, Any]:
         has_aux = aux is not None
         ck = (tuple(int(d) for d in arr.shape), str(arr.dtype), (tuple(int(d) for d in aux.shape), str(aux.dtype)) if has_aux else None, row_tup)
-        g_fn = self._row_gather_cache.get(ck)
+        g_fn = self._row_gather_cache[ck] if ck in self._row_gather_cache else None
         if g_fn is None:
             if len(self._row_gather_cache) >= 64:
                 self._row_gather_cache.clear()
@@ -834,7 +838,7 @@ class Qwen38RegimeSDecode:
         n_warm, pad_p = min(32, int(self._kv_num_blocks)), int(self._pad_page)
         zc: Dict[Any, Any] = {}
         for kind in ("qsa_k", "qsa_v", "indexer"):
-            tbl = self._store._by_kind.get(kind)
+            tbl = self._store._by_kind[kind] if kind in self._store._by_kind else None
             if not tbl:
                 continue
             for lyr, arr in list(tbl.items()):
@@ -846,7 +850,7 @@ class Qwen38RegimeSDecode:
                 else:
                     sh = arr.sharding
                     ck = (tuple(int(d) for d in arr.shape), str(arr.dtype), id(sh))
-                    fn = zc.get(ck)
+                    fn = zc[ck] if ck in zc else None
                     if fn is None:
                         def _z(a: Any, _nw: int = n_warm, _pp: int = pad_p) -> Any:
                             out = a.at[:_nw].set(0) if _nw > 0 else a

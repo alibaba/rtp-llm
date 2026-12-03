@@ -149,7 +149,8 @@ def test_exec_disk_cache_roundtrip_invalidation_budget_and_corrupt_fallback(monk
     assert mgr.setup()
     assert compile_cache.active_scope_dir() == mgr.scope_dir()
     assert compile_cache.active_scope_key() == mgr.scope_key()
-    assert mgr.applied_jax_knobs().get("jax_persistent_cache_enable_xla_caches") == "all"
+    knobs = mgr.applied_jax_knobs()
+    assert ("jax_persistent_cache_enable_xla_caches" in knobs and knobs["jax_persistent_cache_enable_xla_caches"] == "all")
 
 
 def test_aot_register_compiled_and_layer_compile_parallel_disk_cache(monkeypatch, tmp_path: Path) -> None:
@@ -435,7 +436,7 @@ def test_wired_prefill_decode_rs_zero_recompile_and_verify_weights_default(tmp_p
         orig_load = weights_pools.load_qwen38_device_weights
 
         def _spy_load(*args, **kwargs):
-            seen_verify.append(bool(kwargs.get("verify", True)))
+            seen_verify.append(bool(kwargs["verify"] if "verify" in kwargs else True))
             return orig_load(*args, **kwargs)
 
         with patch.object(weights_pools, "load_qwen38_device_weights", side_effect=_spy_load):

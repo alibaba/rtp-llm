@@ -195,7 +195,7 @@ def _match_ok(m: sbind.WeightMatch, cfg: Any) -> bool:
     if m.pattern.layers in ("root", "mtp_root"):
         return True
     lyrs = (
-        tuple(range(int((cfg.vision_config or {}).get("depth") or 0)))
+        tuple(range(int((cfg.vision_config["depth"] if (cfg.vision_config and "depth" in cfg.vision_config) else None) or 0)))
         if m.pattern.layers == "vision"
         else {
             "gdn": cfg.gdn_layers, "full": cfg.full_attn_layers,

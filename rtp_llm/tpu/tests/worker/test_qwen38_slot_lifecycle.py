@@ -67,8 +67,8 @@ def test_prefill_100_plus_requests_lru_eviction_and_active_protection() -> None:
         assert sl in delta.bound_slots
 
         # Post-forward pd_kv_wire.kv_wire_read still resolves _blk_to_slot and touches LRU.
-        assert state.blk_to_slot.get(("linear", i)) == sl
-        assert state.blk_to_slot.get(("ple_conv_state", i)) == sl
+        assert ("linear", i) in state.blk_to_slot and state.blk_to_slot[("linear", i)] == sl
+        assert ("ple_conv_state", i) in state.blk_to_slot and state.blk_to_slot[("ple_conv_state", i)] == sl
         slc.touch_slot(state, sl, is_prefill=True)
 
     assert all(ev == () for ev in evicted_log[:63])
@@ -212,7 +212,7 @@ def test_chunked_prefill_slot_affinity_release_and_fresh_block_reuse() -> None:
     sl0, ev0 = slc.alloc_rec_slot(state, cfg, set(), allow_lru_evict=True, ple_history=ple_hist, alloc=alloc)
     assert sl0 == 1 and ev0 == ()
     for chunk_idx, kv_len in enumerate((4096, 8192, 12288)):
-        sl = state.rec_rid_to_slot.get(rid, sl0)
+        sl = state.rec_rid_to_slot[rid] if rid in state.rec_rid_to_slot else sl0
         assert sl == 1
         slc.bind_slot_blocks(state, sl, {"linear": 100 + chunk_idx}, ple_history=ple_hist, alloc=alloc)
         state.rec_rid_to_slot[rid] = sl

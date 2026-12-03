@@ -273,12 +273,12 @@ def build_resident_sharded_pools(
     scr_i32 = spmd_mesh.put_host_array_to_global_sharding(jax_mod, _np().asarray(int(scratch_page), _np().int32), (), repl_sh)
     gk = (id(jax_mod), shard_b, len(row_indices_by_rank), len(row_indices_by_rank[0]) if len(row_indices_by_rank) > 0 else 0)
     sk = (id(jax_mod), shard_b, len(slot_rows), len(slot_rows[0]) if len(slot_rows) > 0 else 0)
-    gather_page = _BUILD_STACK_JITS.get(("pg", gk))
+    gather_page = _BUILD_STACK_JITS[("pg", gk)] if ("pg", gk) in _BUILD_STACK_JITS else None
     if gather_page is None:
         gather_page = jax_mod.jit(lambda p, ix, sc: _gather_page_rows_impl(jnp, p, ix, sc), out_shardings=shard_b)
         if len(_BUILD_STACK_JITS) < 64:
             _BUILD_STACK_JITS[("pg", gk)] = gather_page
-    gather_slot = _BUILD_STACK_JITS.get(("sl", sk))
+    gather_slot = _BUILD_STACK_JITS[("sl", sk)] if ("sl", sk) in _BUILD_STACK_JITS else None
     if gather_slot is None:
         gather_slot = jax_mod.jit(lambda p, ix: _gather_slot_rows_impl(jnp, p, ix), out_shardings=shard_b)
         if len(_BUILD_STACK_JITS) < 64:
@@ -330,7 +330,7 @@ def unstack_pool_to_store_on_device(
             )
             tgt_sh = aliased_cur.sharding
             uk = (id(jax_mod), bool(is_page), tgt_sh, tuple(int(d) for d in aliased_cur.shape), str(aliased_cur.dtype))
-            fn = _UNSTACK_SCATTER_JITS.get(uk)
+            fn = _UNSTACK_SCATTER_JITS[uk] if uk in _UNSTACK_SCATTER_JITS else None
             if fn is None:
                 fn = (
                     jax_mod.jit(lambda c, s, ix, sc: _scatter_page_rows_impl(jnp, c, s, ix, sc), out_shardings=tgt_sh)
@@ -348,7 +348,7 @@ def unstack_pool_to_store_on_device(
         else:
             loc_repl = NamedSharding(cur_sh.mesh, P()) if spmd_mesh._is_named_sharding(cur_sh) else cur_sh
             uk = (id(jax_mod), bool(is_page), cur_sh, tuple(int(d) for d in cur.shape), str(cur.dtype))
-            fn = _UNSTACK_SCATTER_JITS.get(uk)
+            fn = _UNSTACK_SCATTER_JITS[uk] if uk in _UNSTACK_SCATTER_JITS else None
             if fn is None:
                 fn = (
                     jax_mod.jit(lambda c, s, ix, sc: _scatter_page_rows_impl(jnp, c, s, ix, sc), out_shardings=cur_sh)
@@ -431,7 +431,7 @@ def batch_scatter_staged_groups(
         spec_meta = tuple((g_i, l_p, tuple(int(d) for d in a.shape), str(a.dtype)) for (g_i, l_p, _, _, _), a in zip(grp, t_arrs))
         p_meta = tuple((tuple(int(d) for d in p.shape), str(p.dtype)) for p in pays_g)
         ck = (id(jax_mod), is_stacked, spec_meta, p_meta, out_shs)
-        fn = _STAGED_SCATTER_JITS.get(ck)
+        fn = _STAGED_SCATTER_JITS[ck] if ck in _STAGED_SCATTER_JITS else None
         if fn is None:
             g_pos = tuple((g_i, l_p) for g_i, l_p, _, _, _ in grp)
 
@@ -589,7 +589,7 @@ def incremental_admit(
     def _get_admit_fn(st_arr: Any, raw_arr: Any, cap: int) -> Any:
         raw_sh = pd_wire.arr_sharding(raw_arr)
         ck = (id(jax_mod), tuple(int(d) for d in st_arr.shape), str(st_arr.dtype), tuple(int(d) for d in raw_arr.shape), str(raw_arr.dtype), int(cap), shard_b, raw_sh)
-        fn = _ADMIT_JITS.get(ck)
+        fn = _ADMIT_JITS[ck] if ck in _ADMIT_JITS else None
         if fn is None:
             def _body(st_a: Any, raw_a: Any, rk_i: Any, loc_i: Any, glb_i: Any) -> Any:
                 vals = raw_a[jnp.clip(glb_i, 0, max(1, int(raw_a.shape[0])) - 1)].astype(st_a.dtype)

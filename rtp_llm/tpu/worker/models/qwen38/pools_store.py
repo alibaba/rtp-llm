@@ -78,9 +78,10 @@ def _read_local_shards_row(jax_mod: Any, arr: Any, s: int, cache: Dict[Any, Any]
         if not (start <= s < stop and (s - start) % step == 0):
             continue
         tail = sh.index[1:]
-        if tail in seen_tail:
+        tail_key = tuple((sl.start, sl.stop, sl.step) if type(sl) is slice else sl for sl in tail)
+        if tail_key in seen_tail:
             continue
-        seen_tail.add(tail)
+        seen_tail.add(tail_key)
         piece = _slice_shard_row_np(jax_mod, sh.data, sh.device, (s - start) // step, cache)
         if all(sl == slice(None) for sl in tail):
             return np.array(piece, copy=True), True

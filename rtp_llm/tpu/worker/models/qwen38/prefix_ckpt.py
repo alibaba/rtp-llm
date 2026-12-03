@@ -251,10 +251,10 @@ class Qwen38PrefixCkptStore:
         if not key:
             return None
         with self._lock:
-            if (hit := self._entries.get(key)) is not None:
+            if (hit := (self._entries[key] if key in self._entries else None)) is not None:
                 self._entries.move_to_end(key)
                 return hit.clone()
-            disk_path = self._disk_index.get(key) if self._enable_disk_cache else None
+            disk_path = (self._disk_index[key] if key in self._disk_index else None) if self._enable_disk_cache else None
             if disk_path is None and self._enable_disk_cache:
                 disk_path = self._disk_path_for(key)
         if disk_path is None:
@@ -352,7 +352,7 @@ def invalidate_overwritten_blocks(
 def _slot_device_of(store: Any, fallback: Optional[Callable[[int], Any]]) -> Callable[[int], Any]:
     def _dev(li: int) -> Any:
         for tbl in (store.gdn_conv, store.gdn_recurrent, store.ple_conv, store.ring):
-            if (arr := tbl.get(li)) is not None and (d := pd_wire.arr_device(arr)) is not None:
+            if li in tbl and (arr := tbl[li]) is not None and (d := pd_wire.arr_device(arr)) is not None:
                 return d
         return fallback(li) if fallback is not None else None
     return _dev
@@ -391,7 +391,7 @@ def should_split_at_page_boundary(runner: Any, inputs: Mapping[str, Any], mode: 
     """Return False when spmd_prefill_active + async tap/chunked mode (avoids 128-tok micro-splitting)."""
     if str(mode) != MODE_PREFILL or runner is None:
         return False
-    if bool(inputs.get(INPUT_IS_TARGET_VERIFY)):
+    if INPUT_IS_TARGET_VERIFY in inputs and bool(inputs[INPUT_IS_TARGET_VERIFY]):
         return False
     r_dir = dir(runner)
     if "_spmd_cfg" in r_dir and runner._spmd_cfg is not None and bool(runner._spmd_cfg.is_pd_decode):
@@ -413,18 +413,18 @@ def should_split_at_page_boundary(runner: Any, inputs: Mapping[str, Any], mode: 
         tap_explicit = bool(runner.prefix_tap_spec.enabled)
     elif cfg_map is not None:
         if "async_prefix_tap" in cfg_map:
-            tap_explicit = _parse_bool_opt(cfg_map.get("async_prefix_tap"))
+            tap_explicit = _parse_bool_opt(cfg_map["async_prefix_tap"])
         elif "enable_async_prefix_tap" in cfg_map:
-            tap_explicit = _parse_bool_opt(cfg_map.get("enable_async_prefix_tap"))
+            tap_explicit = _parse_bool_opt(cfg_map["enable_async_prefix_tap"])
     stride_pages = 0
     if "prefix_tap_spec" in r_dir and type(runner.prefix_tap_spec) is AsyncPrefixTapSpec:
         stride_pages = int(runner.prefix_tap_spec.stride_pages)
-    elif cfg_map is not None and cfg_map.get("prefix_ckpt_stride_pages") is not None:
+    elif cfg_map is not None and "prefix_ckpt_stride_pages" in cfg_map and cfg_map["prefix_ckpt_stride_pages"] is not None:
         stride_pages = int(cfg_map["prefix_ckpt_stride_pages"])
-    in_chunk = inputs.get("prefill_chunk")
+    in_chunk = inputs["prefill_chunk"] if "prefill_chunk" in inputs else None
     cfg_chunk = (
         int(cfg_map["prefill_chunk"])
-        if (cfg_map is not None and type(cfg_map.get("prefill_chunk")) is int)
+        if (cfg_map is not None and "prefill_chunk" in cfg_map and type(cfg_map["prefill_chunk"]) is int)
         else 0
     )
     feat_chunk = (
@@ -635,7 +635,7 @@ def snapshot_slot_checkpoint(owner: Any, slot: int) -> PrefixCheckpoint:
     sync_before_snapshot_or_restore(owner)
     sl = int(slot)
     snap = owner._store.snapshot_slot(sl)
-    hist = tuple(int(t) for t in (owner._ple_history.get(sl) or ()))
+    hist = tuple(int(t) for t in ((owner._ple_history[sl] if sl in owner._ple_history else None) or ()))
     return PrefixCheckpoint(
         gdn_conv=snap.gdn_conv, gdn_recurrent=snap.gdn_recurrent, ple_conv=snap.ple_conv,
         ple_history=hist, qsa_ring=snap.qsa_ring, open_blk_pos0=snap.open_blk_pos0,
@@ -726,7 +726,7 @@ def plan_boundary_split_forward(runner: Any, inputs: Mapping[str, Any], mode: st
     batch_meta.validate_forward_batch(inputs, (batch_meta.PoolGeometry(page_size, num_blocks),), error=ValueError)
     token_ids, seq_lens = [int(t) for t in inputs[INPUT_TOKEN_IDS]], [int(s) for s in inputs[INPUT_SEQ_LENS]]
     cu_q, block_tables = [int(c) for c in inputs[INPUT_CU_SEQLENS]], [[int(b) for b in row] for row in inputs[INPUT_BLOCK_TABLES]]
-    total_tokens, raw_pos, positions_all = int(cu_q[-1]), inputs.get(INPUT_POSITIONS), None
+    total_tokens, raw_pos, positions_all = int(cu_q[-1]), (inputs[INPUT_POSITIONS] if INPUT_POSITIONS in inputs else None), None
     if raw_pos is not None:
         pos_list = [int(p) for p in raw_pos]
         if len(pos_list) == total_tokens:
@@ -737,13 +737,14 @@ def plan_boundary_split_forward(runner: Any, inputs: Mapping[str, Any], mode: st
     decode_mm_features(inputs)
     parse_text_tokens_mask(inputs, total_tokens)
     decode_mm_extra_input(inputs)
-    raw_pc = inputs.get("prefill_chunk")
+    raw_pc = inputs["prefill_chunk"] if "prefill_chunk" in inputs else None
     if raw_pc not in (None, 0, False, "", "0") and (type(raw_pc) is not int or raw_pc < 1):
         raise ValueError(f"prefill_chunk must be positive int, got {raw_pc!r}")
-    capture_aux = bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN))
-    last_only, rids = bool(inputs.get(INPUT_LAST_TOKEN_ONLY)) and not capture_aux, batch_meta.explicit_row_request_ids(inputs)
-    raw_single_rid, raw_q_lens = inputs.get(INPUT_REQUEST_ID), inputs.get(INPUT_Q_LENS)
-    raw_cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
+    capture_aux = bool(INPUT_CAPTURE_AUX_HIDDEN in inputs and inputs[INPUT_CAPTURE_AUX_HIDDEN])
+    last_only, rids = bool(INPUT_LAST_TOKEN_ONLY in inputs and inputs[INPUT_LAST_TOKEN_ONLY]) and not capture_aux, batch_meta.explicit_row_request_ids(inputs)
+    raw_single_rid = inputs[INPUT_REQUEST_ID] if INPUT_REQUEST_ID in inputs else None
+    raw_q_lens = inputs[INPUT_Q_LENS] if INPUT_Q_LENS in inputs else None
+    raw_cbt = inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None
     q_lens_norm = tuple(int(q) for q in raw_q_lens) if raw_q_lens is not None else None
     steps: List[Tuple[bool, Dict[str, Any]]] = []
     for i, seq_len in enumerate(seq_lens):

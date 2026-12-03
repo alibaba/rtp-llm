@@ -2,6 +2,7 @@
 """Qwen3.8-Flash-Next compiled MTP proposer (NVFP4/FP8 EP, MM commit, 1D YaRN RoPE, multi-host, p=5)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import threading
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
@@ -109,7 +110,7 @@ def resolve_mtp_segment_jit(
         raise RuntimeError("mtp_jit requires mtp_device=True")
     if not batch_meta.resolve_flag(cfg_map, MTP_SEGMENT_JIT_CONFIG_KEY, default=False).value:
         return False
-    if not mtp_enabled or not device_on or not segment_jit_on or (cfg_map is not None and cfg_map.get(_MTP_JIT_KEY) is not None and not jit_on):
+    if not mtp_enabled or not device_on or not segment_jit_on or (cfg_map is not None and _MTP_JIT_KEY in cfg_map and cfg_map[_MTP_JIT_KEY] is not None and not jit_on):
         raise MtpSegmentJitError(f"{MTP_SEGMENT_JIT_CONFIG_KEY} invalid gate combination")
     return True
 
@@ -211,6 +212,7 @@ class Qwen38MtpFace:
     """Compiled DP/EP MTP draft proposer supporting NVFP4/FP8, MM commit, and multi-host SPMD."""
 
     _err_cls = MtpDeviceError
+    _seq_cls = DraftDevSeq
 
     def __init__(
         self, cfg: qcfg.Qwen38FlashNextConfig, jw_raw: Qwen38MtpWeights, lm_head: Any, *,
@@ -277,6 +279,10 @@ class Qwen38MtpFace:
         self._precompile_workers: int = 0
         self._aot = aot_compile.AotDispatcher() if bool(aot_on) else None
         self._layer_exec = self.layer_exec = layer_compile.CompiledLayerExecutor(jax=jax, aot_dispatcher=self._aot, label="qwen38_mtp")
+        self._cow_pages: Dict[Tuple[Any, int], int] = {}
+        self._cow_targets: Set[int] = set()
+        self._req_tls = threading.local()
+        self._copy_page_fn: Any = None
         self._pool_lock = threading.RLock()
         self._clone_pools_fn = jax.jit(lambda *ps: tuple(jnp.array(p, copy=True) for p in ps), out_shardings=(self._repl,) * 4)
 
@@ -299,7 +305,7 @@ class Qwen38MtpFace:
         exp_ids = {id(mb[0]), id(mb[1])} | {id(mb[k]) for k in (2, 3) if int(mb[k].shape[0]) > 0}
         emb_id, sc_dt = id(jw_raw.embed), (jnp.bfloat16 if is_tpu else jnp.float32)
         rank_by_id = {spmd_mesh.device_id(d, i): i for i, d in enumerate(self._devices)}
-        loc_pairs = [(d, rank_by_id.get(spmd_mesh.device_id(d, i), i)) for i, d in enumerate(self._shard_b.addressable_devices)]
+        loc_pairs = [(d, rank_by_id[did] if (did := spmd_mesh.device_id(d, i)) in rank_by_id else i) for i, d in enumerate(self._shard_b.addressable_devices)]
         addr_r = list(self._repl.addressable_devices)
         pack_nv4 = None
         if self._is_nvfp4:
@@ -346,7 +352,7 @@ class Qwen38MtpFace:
     def _get_idx_scatter_fn(self, c: int) -> Any:
         p3 = self._pools[3]
         key = ("idx_scatter", int(c), tuple(int(d) for d in p3.shape), p3.dtype)
-        fn = self._greedy_jits.get(key)
+        fn = self._greedy_jits[key] if key in self._greedy_jits else None
         if fn is None:
             lax = self._lax
             fn = self._jax.jit(
@@ -382,7 +388,7 @@ class Qwen38MtpFace:
         for i in range(min(len(tbl), end_pg)):
             bi = int(tbl[i])
             cov = min(ppt, end_kv - i * ppt)
-            if int(dkl) == 0 or cov > self._page_cov.get(bi, 0):
+            if int(dkl) == 0 or cov > (self._page_cov[bi] if bi in self._page_cov else 0):
                 self._page_cov[bi] = cov
         if int(dkl) == 0:
             for i in range(end_pg, len(tbl)):
@@ -397,56 +403,45 @@ class Qwen38MtpFace:
             return False
         for i in range(need_pages):
             need = ppt if i + 1 < need_pages else (dkl - i * ppt)
-            if self._page_cov.get(int(tbl[i]), 0) < need:
+            bi = int(tbl[i])
+            if (self._page_cov[bi] if bi in self._page_cov else 0) < need:
                 return False
         return True
 
-    def _enter(self, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int]) -> List[DraftDevSeq]:
-        with self._pool_lock:
-            np = qbt._np()
-            if len(block_tables) != len(draft_kv_lens) or not block_tables:
-                raise MtpDeviceError("block_tables/draft_kv_lens empty or length mismatch")
-            d_idx, tails, self._pending_idx_state_tails, seqs = int(self._pools[3].shape[-1]), self._pending_idx_state_tails, None, []
-            for row_i, (tbl, dkl) in enumerate(zip(block_tables, draft_kv_lens)):
-                if not tbl or any(not 0 <= int(b) < self.num_pages for b in tbl):
-                    raise MtpDeviceError("draft block_table invalid")
-                root, dkl_i = int(tbl[0]), int(dkl)
-                st = self._seqs.get(root)
-                all_cov = self._is_prefix_covered(tbl, dkl_i)
-                tail_i = tails[row_i] if (tails is not None and row_i < len(tails)) else None
-                if st is None:
-                    if dkl_i != 0 and root not in self._imported_pages and not all_cov:
-                        raise MtpDeviceError(f"new draft seq (root {root}) kv_len={dkl} != 0")
-                    for b in tbl:
-                        self._imported_pages.discard(int(b))
-                    st = self._seqs[root] = DraftDevSeq(dkl_i, np.zeros((0, d_idx), np.float32))
-                    if dkl_i > 0:
-                        self._materialize_staged_idx_state(tbl, dkl_i, tail_i)
-                elif dkl_i > st.kv_len:
-                    if root not in self._imported_pages and not all_cov:
-                        raise MtpDeviceError(f"draft seq (root {root}) kv_len {dkl} > pool {st.kv_len}")
-                    for b in tbl:
-                        self._imported_pages.discard(int(b))
-                    st.kv_len = dkl_i
-                    self._materialize_staged_idx_state(tbl, dkl_i, tail_i)
-                elif dkl_i < st.kv_len:
-                    for b in tbl:
-                        self._imported_pages.discard(int(b))
-                self._tables[root] = [int(b) for b in tbl]
-                self._jit_owned.add(root)
-                seqs.append(st)
-            return seqs
+    @contextmanager
+    def request_ids_scope(self, request_ids: Optional[Sequence[Any]]) -> Any:
+        stack = self._req_tls.stack if "stack" in dir(self._req_tls) else []
+        self._req_tls.stack = stack
+        stack.append(request_ids)
+        try:
+            yield
+        finally:
+            stack.pop()
 
-    def record_idx_state_blocks(self, block_tables: Sequence[Sequence[int]], state_tails: Optional[Sequence[Optional[int]]]) -> None:
-        with self._pool_lock:
-            for i, tbl in enumerate(block_tables):
-                if not tbl or (st := self._seqs.get(root := int(tbl[0]))) is None:
-                    continue
-                tpg = int(tbl[min(len(tbl) - 1, max(0, st.kv_len - 1) // self.page_tokens)])
-                info = (root, tpg, int(st.kv_len))
-                self._idx_state_meta[tpg] = info
-                if state_tails is not None and i < len(state_tails) and state_tails[i] is not None:
-                    self._idx_state_meta[int(state_tails[i])] = info
+    def _current_request_ids(self) -> Optional[Sequence[Any]]:
+        stack = self._req_tls.stack if "stack" in dir(self._req_tls) else None
+        return stack[-1] if stack else None
+
+    def release_request(self, request_id: Any) -> bool:
+        return mtp_bridge.release_draft_request(self, request_id)
+
+    def _enter_with_tables(
+        self, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int],
+        request_ids: Optional[Sequence[Any]] = None,
+    ) -> Tuple[List[DraftDevSeq], List[List[int]]]:
+        return mtp_bridge.enter_draft_seqs(self, block_tables, draft_kv_lens, request_ids=request_ids)
+
+    def _enter(
+        self, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int],
+        request_ids: Optional[Sequence[Any]] = None,
+    ) -> List[DraftDevSeq]:
+        return self._enter_with_tables(block_tables, draft_kv_lens, request_ids=request_ids)[0]
+
+    def record_idx_state_blocks(
+        self, block_tables: Sequence[Sequence[int]], state_tails: Optional[Sequence[Optional[int]]],
+        *, request_ids: Optional[Sequence[Any]] = None,
+    ) -> None:
+        mtp_bridge.record_idx_state_blocks_on_face(self, block_tables, state_tails, request_ids=request_ids)
 
     def kv_read_draft(self, blocks: Sequence[int], tag: str, *, tp_rank: int = 0, tp_size: int = 1) -> bytes:
         with self._pool_lock:
@@ -462,7 +457,7 @@ class Qwen38MtpFace:
             for i, bi in enumerate(int(b) for b in blocks):
                 if bi in self._staged_idx_state:
                     out[i, :c] = self._staged_idx_state[bi][:c]
-                elif (info := self._idx_state_meta.get(bi)) is not None and info[2] > 0 and (info[2] % c) != 0:
+                elif (info := (self._idx_state_meta[bi] if bi in self._idx_state_meta else None)) is not None and info[2] > 0 and (info[2] % c) != 0:
                     sub_lo = (((info[2] - 1) % pt) // c) * c
                     out[i, :c] = np.frombuffer(pd_wire.read_device_blocks(self._pools[3], np.asarray([info[1]], np.int32)), dtype=np.float32).reshape(pt, di)[sub_lo : sub_lo + c]
             return pd_wire.pack_opaque_blocks(out, dtype="float32")
@@ -472,6 +467,7 @@ class Qwen38MtpFace:
             np, idx_np = qbt._np(), qbt._np().asarray(blocks, qbt._np().int32)
             c, di, pt = int(self.cfg.indexer_compress_ratio), int(self.cfg.indexer_head_dim), self.page_tokens
             if tag == "draft_kv":
+                mtp_bridge.kv_write_draft_cleanup(self, blocks)
                 self._pools[0], self._pools[1] = pd_wire.write_mha_pair_rpa_bf16(self._pools[0], self._pools[1], idx_np, payload, tp_rank, tp_size)
                 for b in blocks:
                     bi = int(b)
@@ -479,7 +475,7 @@ class Qwen38MtpFace:
                     self._tables.pop(bi, None)
                     self._idx_state_meta.pop(bi, None)
                     self._imported_pages.add(bi)
-                    self._page_cov[bi] = max(self._page_cov.get(bi, 0), max(1, int(self.page_tokens)))
+                    self._page_cov[bi] = max(self._page_cov[bi] if bi in self._page_cov else 0, max(1, int(self.page_tokens)))
             elif tag == "draft_indexer_kv":
                 unp = pd_wire.unpack_opaque_blocks(payload, count=len(blocks), elem_shape=(pt // c, di), dtype="bfloat16")
                 self._pools[2] = pd_wire.write_device_blocks(self._pools[2], idx_np, np.ascontiguousarray(unp, np.float32).tobytes(), (pt // c, di), count=len(blocks))
@@ -495,7 +491,7 @@ class Qwen38MtpFace:
         if self._aot is not None:
             return self._aot.call(key, fn, dyn, stable, pools)
         lkey = ("mtp_step", *key[1:]) if (type(key) is tuple and len(key) == 4 and key[0] == "mtp_dp_ep") else key
-        if (comp := self._layer_exec._compiled.get(lkey)) is not None:
+        if (comp := (self._layer_exec._compiled[lkey] if lkey in self._layer_exec._compiled else None)) is not None:
             if type(lkey) is tuple and lkey and lkey[0] == "mtp_propose":
                 exp_meta = _mtp_layout(int(lkey[1]) // self._n, 1, int(lkey[3]))[-1]
                 if int(dyn[0].shape[1]) != exp_meta:
@@ -662,11 +658,12 @@ class Qwen38MtpFace:
         if not acc or any(not r for r in acc):
             raise MtpDeviceError("invalid commit accepted_tokens")
         tables, dkl = [[int(b) for b in r] for r in block_tables], [int(k) for k in draft_kv_lens]
-        seqs, seq_base, cu = self._enter(tables, dkl), [], 0
+        seqs, eff_tables = self._enter_with_tables(tables, dkl)
+        seq_base, cu = [], 0
         for q_i in ql:
             seq_base.append(cu)
             cu += q_i
-        return acc, batch, expect, ql, tables, dkl, seqs, seq_base
+        return acc, batch, expect, ql, eff_tables, dkl, seqs, seq_base
 
     def _next_commit_chunk(
         self, offs: Sequence[int], ql: Sequence[int], dkl: Sequence[int], tables: Sequence[Sequence[int]],
@@ -742,13 +739,13 @@ class Qwen38MtpFace:
             if n_tok < 1 or seed.shape != (batch, expect):
                 raise MtpDeviceError("invalid propose args")
             tables, dkl = [[int(b) for b in r] for r in bt], [int(k) for k in dkl_raw]
-            seqs, cur = self._enter(tables, dkl), [int(t) for t in seed_tokens]
+            (seqs, eff_tables), cur = self._enter_with_tables(tables, dkl), [int(t) for t in seed_tokens]
             if steps == 0:
                 return mtp_mod.MtpProposalResult(np.asarray([[t] for t in cur], np.int64), np.zeros((batch, 0, expect), np.float32), list(dkl), None)
             bucket, pps = self._pick_bucket(batch), self._pps_for(dkl, steps)
             cur_m = np.zeros((bucket, expect), np.float32)
             cur_m[:batch] = seed
-            meta0 = self._pack_ranks(bucket, 1, pps, cur, dkl, dkl, [1] * batch, tables, 0)
+            meta0 = self._pack_ranks(bucket, 1, pps, cur, dkl, dkl, [1] * batch, eff_tables, 0)
             out = self._exec_propose(bucket, steps, pps, self._put_sharded(meta0), self._put_sharded(cur_m), skip_topk, return_logits)
             toks_np = spmd_mesh.to_host_np(self._jax, out[0], dtype=np.int64)[:batch]
             shs_np = spmd_mesh.to_host_np(self._jax, out[1], dtype=np.float32)[:batch]
@@ -951,9 +948,10 @@ def load_mtp_face_for_runner(runner: Any, *, num_pages: int, page_tokens: int, g
     jw_raw, lm_head = _load_mtp_weights(runner.qwen38_config, runner.model_path, fp8_weights=(bool(runner.features.fp8_weights) if runner.features is not None else True), trunk_embed=(dw.main_leaf("model.embed_tokens") if (dw is not None and "model.embed_tokens" in dw) else None))
     use_dp = bool(spmd is not None and spmd.dp_decode_rs is not None and spmd.mtp_dp_ep and len(rdevs) >= int(spmd.dp_decode_rs))
     n_dp = int(spmd.dp_decode_rs) if use_dp else 1
-    bks = (tuple(sorted({max(n_dp, ((int(b) + n_dp - 1) // n_dp) * n_dp) for b in rcfg["decode_buckets"] if int(b) >= 1})) or _BUCKETS) if rcfg.get("decode_buckets") else _BUCKETS
-    gen_n = int(rcfg.get("gen_num_per_cycle") or 3)
-    qbks = (1, min(16, max(4, gen_n + 1))) if rcfg.get("decode_buckets") else _Q_BUCKETS
+    has_dec_bks = "decode_buckets" in rcfg and bool(rcfg["decode_buckets"])
+    bks = (tuple(sorted({max(n_dp, ((int(b) + n_dp - 1) // n_dp) * n_dp) for b in rcfg["decode_buckets"] if int(b) >= 1})) or _BUCKETS) if has_dec_bks else _BUCKETS
+    gen_n = int((rcfg["gen_num_per_cycle"] if "gen_num_per_cycle" in rcfg else None) or 3)
+    qbks = (1, min(16, max(4, gen_n + 1))) if has_dec_bks else _Q_BUCKETS
     face = Qwen38MtpFace(
         runner.qwen38_config, jw_raw, lm_head, num_pages=num_pages, page_tokens=page_tokens, n=n_dp,
         ep=bool(spmd.dp_decode_ep) if use_dp else False, gmm_fn=gmm_fn,

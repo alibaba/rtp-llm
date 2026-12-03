@@ -581,7 +581,7 @@ def test_pd_prefill_releases_moe_before_scan_w_and_drops_scan_pack_stacks(tmp_pa
                 for b in dw._experts.values()
             )
             bounds_cleared = bool(kw) and len(head_groups) >= 1 and bool(sc.c_stack)
-            observed_before_stack.append((experts_cleared, bounds_cleared, bool(kw.get("drop_scan_stacks"))))
+            observed_before_stack.append((experts_cleared, bounds_cleared, bool("drop_scan_stacks" in kw and kw["drop_scan_stacks"])))
             return orig_build(sc, head_groups, scan_groups, tail_groups, **kw)
 
         with patch.object(prefill_scan_weights, "build_prefill_layer_and_scan_weights", side_effect=_spy_build):

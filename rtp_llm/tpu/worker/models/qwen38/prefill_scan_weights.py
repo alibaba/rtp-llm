@@ -100,7 +100,7 @@ def _slice_single_layer(
 ) -> Any:
     sh = jax.sharding.NamedSharding(mesh, per_layer_sp)
     key = ("s1", tuple(arr.shape), str(arr.dtype), repr(sh.spec), int(slot_idx))
-    fn = jit_cache.get(key)
+    fn = jit_cache[key] if key in jit_cache else None
     if fn is None:
         idx_i = int(slot_idx)
         fn = jit_cache[key] = jax.jit(lambda a, _i=idx_i: a[_i], out_shardings=sh)
@@ -121,13 +121,13 @@ def _slice_scan_axis(
     if arith is not None:
         lo, hi, step = arith
         key = ("sr", tuple(arr.shape), str(arr.dtype), repr(sh.spec), lo, hi, step)
-        fn = jit_cache.get(key)
+        fn = jit_cache[key] if key in jit_cache else None
         if fn is None:
             fn = jit_cache[key] = jax.jit(lambda a, _lo=lo, _hi=hi, _st=step: a[_lo:_hi:_st], out_shardings=sh)
         return fn(arr)
     ix_tup = tuple(int(v) for v in indices)
     key = ("si", tuple(arr.shape), str(arr.dtype), repr(sh.spec), ix_tup)
-    fn = jit_cache.get(key)
+    fn = jit_cache[key] if key in jit_cache else None
     if fn is None:
         ix_d = jax.device_put(jnp.asarray(ix_tup, dtype=jnp.int32))
         fn = jit_cache[key] = jax.jit(lambda a, _ix=ix_d: a[_ix], out_shardings=sh)
@@ -242,7 +242,7 @@ def build_prefill_layer_and_scan_weights(
     ):
         for f_idx, (arr, sp) in enumerate(zip(stack_tup, sp_tup)):
             aid = id(arr)
-            ref_counts[aid] = ref_counts.get(aid, 0) + 1
+            ref_counts[aid] = (ref_counts[aid] if aid in ref_counts else 0) + 1
             tasks.append((-_arr_nbytes(arr), kind, f_idx, arr, sp))
     tasks.sort(key=lambda t: (t[0], t[1], t[2]))
 

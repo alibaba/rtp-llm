@@ -73,7 +73,7 @@ def unbind_slot(
     """Unbind ``slot`` from block maps, rid maps, LRU, PLE history, and optional RsAlloc."""
     sl = int(slot)
     for tag, blk in state.slot_blks.pop(sl, {}).items():
-        if state.blk_to_slot.get((tag, blk)) == sl:
+        if (tag, blk) in state.blk_to_slot and state.blk_to_slot[(tag, blk)] == sl:
             state.blk_to_slot.pop((tag, blk), None)
     bt_meta = state.slot_bt.pop(sl, None)
     state.slot_lru.pop(sl, None)
@@ -104,18 +104,18 @@ def bind_slot_blocks(
     sl = int(slot)
     if fresh and ple_history is not None:
         ple_history.pop(sl, None)
-    old = state.slot_blks.get(sl, {})
+    old = state.slot_blks[sl] if sl in state.slot_blks else {}
     cur = dict(old)
     for tag, old_blk in old.items():
-        if tails.get(tag) != old_blk and state.blk_to_slot.get((tag, old_blk)) == sl:
+        if (tag not in tails or tails[tag] != old_blk) and (tag, old_blk) in state.blk_to_slot and state.blk_to_slot[(tag, old_blk)] == sl:
             state.blk_to_slot.pop((tag, old_blk), None)
     superseded: List[int] = []
     for tag, raw_blk in tails.items():
         blk = int(raw_blk)
-        prev_sl = state.blk_to_slot.get((tag, blk))
+        prev_sl = state.blk_to_slot[(tag, blk)] if (tag, blk) in state.blk_to_slot else None
         if prev_sl is not None and int(prev_sl) != sl:
-            prev_blks = state.slot_blks.get(int(prev_sl))
-            if prev_blks is not None and prev_blks.get(tag) == blk:
+            prev_blks = state.slot_blks[int(prev_sl)] if int(prev_sl) in state.slot_blks else None
+            if prev_blks is not None and tag in prev_blks and prev_blks[tag] == blk:
                 prev_blks.pop(tag, None)
                 if not prev_blks:
                     superseded.append(int(prev_sl))
@@ -199,7 +199,7 @@ def gc_inactive_slots(
         elif cbt_present:
             keep = set(bound)
             for sl in [int(k) for k in list(state.slot_blks) if int(k) not in keep]:
-                unbind_slot(state, sl, ple_history=ple_history, alloc=alloc, meta=state.slot_bt.get(sl))
+                unbind_slot(state, sl, ple_history=ple_history, alloc=alloc, meta=(state.slot_bt[sl] if sl in state.slot_bt else None))
                 unbound.append(sl)
     active = tuple(
         sorted(
