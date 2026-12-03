@@ -1,4 +1,5 @@
 load("//:def.bzl", "copts")
+load("//bazel:arch_select.bzl", "exec_batch_copy_link_deps")
 
 CUDA_ONLY = select({
     "@//:using_cuda": [],
@@ -183,7 +184,6 @@ cc_test(
         ":online_tree_scheduler",
         ":tree_benchmark_runner",
         ":tree_workload_generator",
-        "//:rtp_compute_ops",
         "//rtp_llm/cpp/cache:coordinator_cache_manager",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
         "@com_google_googletest//:gtest",
@@ -191,7 +191,7 @@ cc_test(
     ] + select({
         "@//:using_cuda": ["//3rdparty:cuda_driver"],
         "//conditions:default": [],
-    }),
+    }) + exec_batch_copy_link_deps(),
     tags = ["L20_CU13"],
 )
 
@@ -213,7 +213,6 @@ cc_binary(
         ":benchmark_cli",
         ":transfer_benchmark_runner",
         ":tree_benchmark_runner",
-        "//:rtp_compute_ops",
         "//rtp_llm/cpp/cache:coordinator_cache_manager",
     ] + select({
         "@//:using_cuda": [
@@ -221,7 +220,7 @@ cc_binary(
             "@local_config_cuda//cuda:cudart",
         ],
         "//conditions:default": [],
-    }),
+    }) + exec_batch_copy_link_deps(),
 )
 
 py_library(
