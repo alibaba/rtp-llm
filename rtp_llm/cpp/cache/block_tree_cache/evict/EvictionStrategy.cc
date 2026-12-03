@@ -30,7 +30,7 @@ WatermarkEvictionStrategy::WatermarkEvictionStrategy(Tier                       
                                                      EvictionBatchLimits                  limits,
                                                      size_t                               group_set_count,
                                                      const BlockTreeCacheMetricsReporter& metrics):
-    EvictionStrategy(metrics),
+    metrics_(metrics),
     source_(source),
     target_(target),
     limits_(limits),

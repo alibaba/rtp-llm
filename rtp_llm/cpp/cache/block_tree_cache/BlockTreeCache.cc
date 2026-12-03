@@ -403,30 +403,16 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
     return resident_prefix_length;
 }
 
-int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
+size_t BlockTreeCache::evictForGroupSet(ReusableGroupLocation requesting_member, size_t num_blocks) {
     CacheLockGuard lock(mutex_,
                         "force_drop",
                         CacheStageContext::forLock(metrics_reporter_.get(), "force_drop", Tier::DEVICE, Tier::NONE));
     if (!config_.isTierEnabled(Tier::DEVICE)) {
         return 0;
     }
-    const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);
-    if (location == nullptr) {
-        return 0;
-    }
-    const size_t initial_free =
-        tree_->groupSets()[location->group_set_id]->devicePools()[location->member_group_id]->freeBlocksNum();
-    const size_t freed =
-        evictor_
-            .batchDropLocked(location->group_set_id, Tier::DEVICE, num_blocks, initial_free, location->member_group_id)
-            .freed;
-    RTP_LLM_LOG_DEBUG("tag=%.*s group_set[%zu] freed %zu/%zu device blocks",
-                      static_cast<int>(group_tag.size()),
-                      group_tag.data(),
-                      location->group_set_id,
-                      freed,
-                      num_blocks);
-    return static_cast<int>(freed);
+    const auto [group_set_id, member_group_id] = requesting_member;
+    const size_t initial_free = groupSets().at(group_set_id)->devicePools().at(member_group_id)->freeBlocksNum();
+    return evictor_.batchDropLocked(group_set_id, Tier::DEVICE, num_blocks, initial_free, member_group_id).freed;
 }
 
 BlockIndicesType BlockTreeCache::matchedBlocksForGroup(std::string_view                      group_tag,
