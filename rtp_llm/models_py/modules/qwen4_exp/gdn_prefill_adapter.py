@@ -41,6 +41,13 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
             and sm120_dsl_available()
         )
         if not supported:
+            workspace = attn_meta.prefill_workspace
+            if workspace is not None and not (
+                self.local_num_v_heads == 24
+                and self.head_k_dim == self.head_v_dim == 128
+                and workspace.matches(mixed_qkv.device, mixed_qkv.shape[0])
+            ):
+                workspace = None
             return super()._fla(
                 mixed_qkv,
                 b,
@@ -49,6 +56,7 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
                 seq_size_per_block,
                 attn_inputs,
                 attn_meta,
+                state_workspace=workspace,
             )
         lengths = tuple(int(n) for n in host_lengths.tolist())
         prefixes = tuple(int(n) for n in host_prefixes.tolist())

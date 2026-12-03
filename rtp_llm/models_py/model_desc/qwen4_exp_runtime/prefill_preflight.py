@@ -12,6 +12,9 @@ from typing import NamedTuple
 import torch
 
 from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_workspace import (
+    PrefillWorkspace,
+)
 from rtp_llm.utils.hot_hook_runtime import runtime as hot_hook_runtime
 
 
@@ -207,14 +210,14 @@ def _has_local_forward_hooks(model):
 
 def prefill_geometry_scope(model, inputs, fmha_impl):
     if model.kv_cache is None:
-        return nullcontext(True)
+        return nullcontext((True, None))
     attn_inputs = get_primary_attention_inputs(inputs)
     if (
         not attn_inputs.is_prefill
         or attn_inputs.is_target_verify
         or attn_inputs.is_cuda_graph
     ):
-        return nullcontext(True)
+        return nullcontext((True, None))
     config = model.config
     # Only target QSA shares Prefill metadata across layers. Hooks can change
     # inference tensors between layers without updating a version counter.
@@ -226,21 +229,21 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
         or torch.nn.modules.module._global_forward_pre_hooks
         or _has_local_forward_hooks(model)
     ):
-        return nullcontext(False)
+        return nullcontext((False, None))
     if (
         fmha_impl is None
         or torch.version.hip is not None
         or not inputs.input_ids.is_cuda
         or torch.cuda.get_device_capability(inputs.input_ids.device) != (12, 0)
     ):
-        return nullcontext(True)
+        return nullcontext((True, None))
     from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
     from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import (
         SparseGqaFmhaImpl,
     )
 
     if type(model) is not Qwen4ExpModel:
-        return nullcontext(True)
+        return nullcontext((True, None))
 
     entries = []
     host_values = {}
@@ -253,7 +256,7 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
             or impl.is_target_verify
             or impl.attn_inputs.is_cuda_graph
         ):
-            return nullcontext(True)
+            return nullcontext((True, None))
         bases = impl.attn_inputs.prefix_lengths
         lengths = impl.attn_inputs.input_lengths
         if (
@@ -264,27 +267,25 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
             or bases.dtype not in (torch.int32, torch.int64)
             or lengths.dtype not in (torch.int32, torch.int64)
         ):
-            return nullcontext(True)
+            return nullcontext((True, None))
         if not _host_values(bases, host_values)[1]:
             continue
         cache = model.kv_cache.get_layer_cache(index, model._attention_tag(index))
         entries.append((impl, cache.kv_cache_base, bases, lengths))
-    geometry = main_geometry_preflight(entries, host_values)
-    rows = inputs.input_ids.numel()
-    if (
-        entries
-        and 32768 < rows <= 65536
-        and torch.is_inference_mode_enabled()
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        return _large_prefill_scope(geometry, inputs.input_ids.device, rows)
-    return geometry
+    return _checked_prefill_scope(entries, host_values, inputs.input_ids)
 
 
 @contextmanager
-def _large_prefill_scope(geometry, device, rows):
-    from rtp_llm.models_py.utils.memory import prefill_workspace_scope
-
-    with geometry as shared, prefill_workspace_scope(device, rows):
-        with torch.profiler.record_function("qwen4.large_prefill_workspace"):
-            yield shared
+def _checked_prefill_scope(entries, host_values, input_ids):
+    with main_geometry_preflight(entries, host_values) as shared:
+        rows = input_ids.numel()
+        if (
+            entries
+            and 32768 < rows <= 65536
+            and torch.is_inference_mode_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            with torch.profiler.record_function("qwen4.large_prefill_workspace"):
+                yield shared, PrefillWorkspace(input_ids.device, rows)
+        else:
+            yield shared, None

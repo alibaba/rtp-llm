@@ -119,6 +119,27 @@ class Qwen4ExpDecoderLayerTest(TestCase):
         with self.assertRaisesRegex(ValueError, "gated residual features"):
             self._run(torch.randn(3, _HIDDEN))
 
+    def test_prefill_workspace_is_explicit_for_gdn_and_routed_experts(self):
+        hyper_states = torch.randn(3, self.hc_hidden)
+        layer, attention, _ = self._run(hyper_states)
+        meta = qwen3_next.Qwen3NextMetadata()
+        workspace = object()
+        for active in (workspace, None):
+            meta.prefill_workspace = active
+            with (
+                patch.object(attention, "forward", wraps=attention.forward) as attn,
+                patch.object(
+                    layer.mlp.fused_moe, "forward", wraps=layer.mlp.fused_moe.forward
+                ) as experts,
+            ):
+                layer(hyper_states, None, attn_meta=meta)
+            self.assertIs(attn.call_args.kwargs["attn_meta"].prefill_workspace, active)
+            extra = experts.call_args.kwargs.get("extra_expert_args")
+            if active is None:
+                self.assertIsNone(extra)
+            else:
+                self.assertIs(extra["prefill_workspace"], active)
+
     def test_linear_layer_forwards_the_configured_norm_activation(self):
         # Qwen4-Exp checkpoints gate the GDN output norm with output_gate_type
         # ("sigmoid"); the layer must forward it instead of the silu default.

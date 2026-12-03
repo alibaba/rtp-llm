@@ -1,5 +1,7 @@
 """SM120 CUTLASS NVFP4 MoE with BF16 input and fused activation quantization."""
 
+from typing import NamedTuple
+
 import torch
 from flashinfer import ActivationType
 from flashinfer.fused_moe import cutlass_fused_moe
@@ -23,6 +25,12 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.nvfp4_parallelism import 
 from rtp_llm.models_py.modules.factory.fused_moe.utils.nvfp4_weights import (
     Nvfp4WeightViews,
 )
+
+
+class CutlassNvfp4PrefillTiling(NamedTuple):
+    min_rows: int
+    tile_rows: int
+    top_k: int
 
 
 class CutlassNvfp4Executor(FusedMoeExpertExecutor):
@@ -68,6 +76,7 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
         self.quant_scales = prepared.cutlass_quant_scales()
         self.ep_size, self.ep_rank = prepared.ep_size, prepared.ep_rank
         self.tp_size, self.tp_rank = prepared.tp_size, prepared.tp_rank
+        self.prefill_tiling: CutlassNvfp4PrefillTiling | None = None
 
     @property
     def local_num_experts(self):
@@ -97,17 +106,15 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
         scales = payload.expert_topk_weights.to(torch.float32)
         dtype = payload.expert_x_origin_dtype or torch.bfloat16
         rows = expert_x.size(0)
+        tiling = self.prefill_tiling
         if (
-            rows > 32768
-            and expert_x.shape == (rows, 2560)
+            tiling is not None
+            and rows >= tiling.min_rows
+            and expert_x.shape == (rows, self.w2.shape[1])
             and expert_x.is_cuda
             and torch.version.hip is None
             and expert_x.dtype == dtype == torch.bfloat16
-            and ids.shape == scales.shape == (rows, 10)
-            and self.ep_size == 2
-            and self.tp_size == 1
-            and self.w1.shape == (256, 1280, 160)
-            and self.w2.shape == (256, 2560, 40)
+            and ids.shape == scales.shape == (rows, tiling.top_k)
             and expert_x.is_contiguous()
             and ids.is_contiguous()
             and scales.is_contiguous()
@@ -116,7 +123,17 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             and torch.cuda.get_device_capability(expert_x.device) == (12, 0)
             and not torch.cuda.is_current_stream_capturing()
         ):
-            output = self._tiled_prefill(expert_x, ids, scales, dtype)
+            workspace = (
+                extra_expert_args.get("prefill_workspace")
+                if extra_expert_args
+                else None
+            )
+            if workspace is not None and not workspace.matches(expert_x.device, rows):
+                workspace = None
+            tile_rows = 12288 if workspace is not None else tiling.tile_rows
+            output = self._tiled_prefill(
+                expert_x, ids, scales, dtype, tile_rows, workspace
+            )
         else:
             output = cutlass_fused_moe(
                 input=expert_x,
@@ -138,17 +155,9 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
                 output = output[0]
         return CombineForwardPayload(fused_expert_output=output)
 
-    def _tiled_prefill(self, expert_x, ids, scales, dtype):
+    def _tiled_prefill(self, expert_x, ids, scales, dtype, tile_rows, shared):
         rows = expert_x.size(0)
-        # Routing and the EP combine are outside this local expert operation.
-        # Every tile retains all ten routes for its tokens. Its exclusive
-        # scratch is reused in stream order.
-        from rtp_llm.models_py.utils.memory import current_prefill_workspace
-
-        shared = current_prefill_workspace(expert_x.device, rows)
-        # Four 12K tiles keep the shared buffer close to the adjacent
-        # GDN FP32 chunk state. Each token retains all expert routes.
-        tile_rows = 12288 if shared is not None else 24576
+        # Keep all routes for each token and reuse scratch in stream order.
         size = cutlass_fused_moe_workspace_size(
             tile_rows,
             expert_x.shape[1],

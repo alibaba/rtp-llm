@@ -728,7 +728,15 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             hidden_states, hyper_states, inject_weights = self.mlp_hyper_connection(
                 hyper_states
             )
-        hidden_states = self.mlp(hidden_states)
+        if (
+            isinstance(self.mlp, Qwen4MoeLayer)
+            and attn_meta.prefill_workspace is not None
+        ):
+            hidden_states = self.mlp(
+                hidden_states, prefill_workspace=attn_meta.prefill_workspace
+            )
+        else:
+            hidden_states = self.mlp(hidden_states)
         return hyper_states, hidden_states, inject_weights
 
 
@@ -1259,9 +1267,15 @@ class Qwen4ExpModel(Qwen35Model):
         try:
             from .qwen4_exp_runtime.prefill_preflight import prefill_geometry_scope
 
-            with prefill_geometry_scope(self, inputs, fmha_impl) as share_qsa_metadata:
+            with prefill_geometry_scope(self, inputs, fmha_impl) as (
+                share_qsa_metadata,
+                prefill_workspace,
+            ):
                 outputs = self._forward_with_ple_prefetch(
-                    inputs, fmha_impl, share_qsa_metadata=share_qsa_metadata
+                    inputs,
+                    fmha_impl,
+                    share_qsa_metadata=share_qsa_metadata,
+                    prefill_workspace=prefill_workspace,
                 )
             return outputs
         finally:
@@ -1279,6 +1293,7 @@ class Qwen4ExpModel(Qwen35Model):
         fmha_impl: Any = None,
         *,
         share_qsa_metadata: bool = True,
+        prefill_workspace=None,
     ) -> PyModelOutputs:
         attention_inputs = get_attention_inputs_value(inputs)
         has_side_caches = bool(self.ple_layers) or any(
@@ -1371,6 +1386,8 @@ class Qwen4ExpModel(Qwen35Model):
         attn_meta = self._build_attn_meta(
             inputs, layer_input_states.device, is_cuda_graph
         )
+        if prefill_workspace is not None:
+            attn_meta.prefill_workspace = prefill_workspace
 
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)

@@ -84,34 +84,34 @@ class PrefillGeometryScopeTest(unittest.TestCase):
             "_has_local_forward_hooks",
             side_effect=AssertionError("unexpected module scan"),
         ):
-            with prefill_geometry_scope(model, inputs, None) as share:
-                self.assertFalse(share)
+            with prefill_geometry_scope(model, inputs, None) as result:
+                self.assertEqual(result, (False, None))
             model.config.enable_qwen4_qsa = True
             model.config.is_mtp = True
-            with prefill_geometry_scope(model, inputs, None) as share:
-                self.assertFalse(share)
+            with prefill_geometry_scope(model, inputs, None) as result:
+                self.assertEqual(result, (False, None))
             attn.is_cuda_graph = True
             inputs.attention_inputs = attn
-            with prefill_geometry_scope(model, inputs, None) as share:
-                self.assertTrue(share)
+            with prefill_geometry_scope(model, inputs, None) as result:
+                self.assertEqual(result, (True, None))
 
         attn.is_cuda_graph = False
         inputs.attention_inputs = attn
         model.config.is_mtp = False
-        with prefill_geometry_scope(model, inputs, None) as share:
-            self.assertTrue(share)
+        with prefill_geometry_scope(model, inputs, None) as result:
+            self.assertEqual(result, (True, None))
         model[0] = torch.nn.Sequential(torch.nn.Identity())
         model[0].add_module("optional", None)
         leaf = model[0][0]
         for register in (leaf.register_forward_pre_hook, leaf.register_forward_hook):
             with register(lambda *_: None):
-                with prefill_geometry_scope(model, inputs, None) as share:
-                    self.assertFalse(share)
+                with prefill_geometry_scope(model, inputs, None) as result:
+                    self.assertEqual(result, (False, None))
         with patch.object(leaf, "forward", leaf.forward):
-            with prefill_geometry_scope(model, inputs, None) as share:
-                self.assertFalse(share)
-        with prefill_geometry_scope(model, inputs, None) as share:
-            self.assertTrue(share)
+            with prefill_geometry_scope(model, inputs, None) as result:
+                self.assertEqual(result, (False, None))
+        with prefill_geometry_scope(model, inputs, None) as result:
+            self.assertEqual(result, (True, None))
 
 
 class PrefillPreflightTest(unittest.TestCase):
@@ -146,6 +146,34 @@ class PrefillPreflightTest(unittest.TestCase):
             lengths,
             cache.device,
         )
+
+    @torch.inference_mode()
+    def test_large_prefill_workspace_is_local_to_each_forward(self):
+        impl, cache, bases, _ = self.fixture()
+        page_size = 128
+        impl.attn_configs.kernel_tokens_per_block = page_size
+        pages = 258
+        cache = cache.new_empty((pages, 2, 1, page_size, 16))
+        impl.attn_inputs.kv_cache_kernel_block_id_device = torch.arange(
+            1, pages, dtype=torch.int32, device=cache.device
+        ).view(1, -1)
+
+        def scope(rows):
+            lengths = torch.tensor([rows], dtype=torch.int32)
+            return prefill_preflight._checked_prefill_scope(
+                [(impl, cache, bases, lengths)], {}, cache.new_empty(rows)
+            )
+
+        with scope(32768) as result:
+            self.assertEqual(result, (True, None))
+        with scope(32769) as (shared, first):
+            self.assertTrue(shared)
+            self.assertIsNone(first.buffer)
+            first.bytes(64)
+        with scope(32769) as (_, second):
+            self.assertIsNot(first, second)
+            self.assertIsNone(second.buffer)
+            self.assertNotEqual(first.buffer.data_ptr(), second.bytes(64).data_ptr())
 
     def test_preflight_and_fmha_share_current_host_uploads(self):
         impl, cache, _, _ = self.fixture()

@@ -10,6 +10,9 @@ from rtp_llm.device.device_impl import CudaImpl
 from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
     quantize_expert_to_nvfp4,
 )
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_workspace import (
+    PrefillWorkspace,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     ExpertForwardPayload,
 )
@@ -18,6 +21,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
 )
 from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.cutlass_nvfp4_executor import (
     CutlassNvfp4Executor,
+    CutlassNvfp4PrefillTiling,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.nvfp4_weights import (
     Nvfp4WeightViews,
@@ -88,13 +92,25 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
                     ),
                 )
 
-                def run():
+                def run(workspace=None):
+                    extra = (
+                        {"prefill_workspace": workspace}
+                        if workspace is not None
+                        else None
+                    )
                     return executor.execute(
-                        payload, "SiGLU", None, None, False, None
+                        payload, "SiGLU", None, None, False, extra
                     ).fused_expert_output
 
-                with patch.object(backend, "cutlass_fused_moe_workspace_size", None):
+                with patch.object(
+                    backend, "cutlass_fused_moe", wraps=backend.cutlass_fused_moe
+                ) as unconfigured:
                     expected = run()
+                    self.assertEqual(unconfigured.call_count, 1)
+                    self.assertNotIn("workspace_buffer", unconfigured.call_args.kwargs)
+                executor.prefill_tiling = CutlassNvfp4PrefillTiling(
+                    min_rows=32769, tile_rows=24576, top_k=10
+                )
                 with patch.object(
                     backend, "cutlass_fused_moe", wraps=backend.cutlass_fused_moe
                 ) as calls:
@@ -108,29 +124,59 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
                 )
 
                 if rows <= 65536:
-                    from rtp_llm.models_py.utils.memory import (
-                        current_prefill_workspace,
-                        prefill_workspace_scope,
-                    )
-
                     device = payload.expert_x.device
-                    with prefill_workspace_scope(device, rows), patch.object(
+                    workspace = PrefillWorkspace(device, rows)
+                    with patch.object(
                         backend, "cutlass_fused_moe", wraps=backend.cutlass_fused_moe
                     ) as shared_calls:
-                        first, second = run(), run()
+                        first, second = run(workspace), run(workspace)
                         calls_per_layer = (rows + 12287) // 12288
                         self.assertEqual(shared_calls.call_count, 2 * calls_per_layer)
                         addresses = {
                             call.kwargs["workspace_buffer"].data_ptr()
                             for call in shared_calls.call_args_list
                         }
-                        self.assertEqual(len(addresses), 1)
+                        self.assertEqual(addresses, {workspace.buffer.data_ptr()})
                         self.assertNotEqual(first.data_ptr(), second.data_ptr())
                         self.assertTrue(torch.equal(first, expected))
                         self.assertTrue(torch.equal(second, expected))
                         with torch.cuda.stream(torch.cuda.Stream(device=device)):
-                            self.assertIsNone(current_prefill_workspace(device, rows))
-                    self.assertIsNone(current_prefill_workspace(device, rows))
+                            self.assertFalse(workspace.matches(device, rows))
+                        self.assertFalse(workspace.matches(device, rows + 1))
+
+    def test_qwen4_opts_in_only_for_the_qualified_cutlass_layout(self):
+        from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
+        from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import FusedMoe
+        from rtp_llm.models_py.modules.qwen4_exp.moe.shared_overlap import Qwen4MoeLayer
+
+        layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
+        torch.nn.Module.__init__(layer)
+        executor = CutlassNvfp4Executor.__new__(CutlassNvfp4Executor)
+        fused_moe = FusedMoe(None, executor, 512)
+        with patch.object(GenericMoeLayer, "_create_fused_moe", return_value=fused_moe):
+            for top_k, ep_size, tp_size, hidden in (
+                (10, 2, 1, 2560),
+                (8, 2, 1, 2560),
+                (10, 1, 1, 2560),
+                (10, 2, 2, 2560),
+                (10, 2, 1, 2048),
+            ):
+                with self.subTest(top_k=top_k, ep=ep_size, tp=tp_size, hidden=hidden):
+                    layer.top_k = top_k
+                    executor.ep_size = ep_size
+                    executor.tp_size = tp_size
+                    executor.w1 = torch.empty(256, 1280, 160, device="meta")
+                    executor.w2 = torch.empty(256, hidden, 40, device="meta")
+                    executor.prefill_tiling = None
+                    self.assertIs(
+                        layer._create_fused_moe({}, None, 0, False), fused_moe
+                    )
+                    expected = (
+                        CutlassNvfp4PrefillTiling(32769, 24576, 10)
+                        if (top_k, ep_size, tp_size, hidden) == (10, 2, 1, 2560)
+                        else None
+                    )
+                    self.assertEqual(executor.prefill_tiling, expected)
 
     def test_shared_weight_views_do_not_require_cutlass_activation_scales(self):
         weights = {
