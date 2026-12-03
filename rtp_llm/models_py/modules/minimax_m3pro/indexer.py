@@ -664,24 +664,25 @@ def index_block_scores_out(
         and all(type(n) is int and 0 <= n < 2**31 for n in (init_blocks, local_blocks))
         and _msa_supports_score_layout(out)
     ):
-        from fmha_sm100 import sparse_main_scores
-
-        # A 32-row group keeps large prefills within the CUDA grid Y limit.
-        return sparse_main_scores(
-            *tensors,
-            qk_scale=qk_scale,
-            init_blocks=init_blocks,
-            local_blocks=local_blocks,
-            query_group=32 if queries > 65535 else query_group,
-            query_tile=8 if native_prefill else None,
-        )
+        try:
+            from fmha_sm100 import sparse_main_scores
+        except ImportError:
+            pass
+        else:
+            # A 32-row group keeps large prefills within the CUDA grid Y limit.
+            return sparse_main_scores(
+                *tensors,
+                qk_scale=qk_scale,
+                init_blocks=init_blocks,
+                local_blocks=local_blocks,
+                query_group=32 if queries > 65535 else query_group,
+                query_tile=8 if native_prefill else None,
+            )
 
     if query_group is not None:
         from .quad_query_native import quad_query_scores_out
 
-        complete_store = decode_shared_output or (
-            native_prefill and out.is_contiguous()
-        )
+        complete_store = (decode_shared_output or native_prefill) and out.is_contiguous()
         return quad_query_scores_out(
             *tensors,
             qk_scale=qk_scale,
@@ -947,21 +948,24 @@ def index_score_topk_shared(
         use_small_decode_topk = (
             is_decode
             and 0 < scores.shape[0] <= 8
-            # Keep the single-CTA scan within the measured width range.
-            and (
-                _SMALL_DECODE_TOPK_MIN_SCORE_WIDTH
-                <= scores.shape[1]
-                <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH
-            )
+            and scores.shape[1] >= _SMALL_DECODE_TOPK_MIN_SCORE_WIDTH
             and query_batch_ids.dtype
             == query_positions.dtype
             == sequence_lengths.dtype
             == torch.int32
-            and hasattr(_rtp_llm_ops, "topk_v3_k128_small_decode")
+            and query_batch_ids.is_contiguous()
+            and query_positions.is_contiguous()
+            and sequence_lengths.is_contiguous()
             and torch.cuda.get_device_capability(scores.device) == (10, 3)
         )
+        decode_topk = None
         if use_small_decode_topk:
-            _rtp_llm_ops.topk_v3_k128_small_decode(
+            if scores.shape[1] <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH:
+                decode_topk = getattr(_rtp_llm_ops, "topk_v3_k128_small_decode", None)
+            else:
+                decode_topk = getattr(_rtp_llm_ops, "topk_v3_k128_adaptive_decode", None)
+        if decode_topk is not None:
+            decode_topk(
                 scores,
                 query_batch_ids,
                 query_positions,

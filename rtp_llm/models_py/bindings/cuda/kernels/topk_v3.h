@@ -49,4 +49,13 @@ void topk_v3_k128_small_decode(const torch::Tensor& scores,
                                torch::Tensor& output_indices,
                                torch::Tensor& output_values);
 
+// For wide score buffers, select single-CTA or cluster at replay time using
+// each row's actual number of visible pages.
+void topk_v3_k128_adaptive_decode(const torch::Tensor& scores,
+                                  const torch::Tensor& batch_ids,
+                                  const torch::Tensor& positions,
+                                  const torch::Tensor& sequence_lengths,
+                                  torch::Tensor& output_indices,
+                                  torch::Tensor& output_values);
+
 }  // namespace torch_ext

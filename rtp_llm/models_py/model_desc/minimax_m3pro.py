@@ -34,7 +34,7 @@ from rtp_llm.models_py.modules.minimax_m3pro.moe import (
 from rtp_llm.models_py.modules.minimax_m3pro.runtime_metadata import (
     build_runtime_metadata,
 )
-from rtp_llm.ops import DeviceResourceConfig, MoeConfig, ParallelismConfig
+from rtp_llm.ops import DeviceResourceConfig, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
 
@@ -91,6 +91,16 @@ class MiniMaxM3ProModel(GptModelBase):
         )
         enable_cuda_graph = bool(
             py_hw_kernel_config is not None and py_hw_kernel_config.enable_cuda_graph
+        )
+        # Eager PDFUSION can mix Prefill and Decode across DP peers, but all
+        # peers still enter the same expert collectives and must agree on chunks.
+        self._plan_eager_pdfusion_moe = (
+            parallelism_config.role_type == RoleType.PDFUSION
+            and parallelism_config.dp_size > 1
+            and parallelism_config.dp_size == parallelism_config.ep_size
+            and parallelism_config.ep_size == parallelism_config.world_size
+            and not enable_cuda_graph
+            and not self._mtp_aux_capture_layer_ids
         )
         self._gc_decode = moe_config.moe_strategy in ("gc_moe", "gc_moe_se")
         gc_workspaces = {}
@@ -281,9 +291,8 @@ class MiniMaxM3ProModel(GptModelBase):
                 cache_writer(layer_idx)
 
         main_inputs = inputs.attention_inputs[MAIN_KV_TAG]
-        is_prefill = bool(main_inputs.is_prefill) and not bool(
-            getattr(main_inputs, "is_target_verify", False)
-        )
+        is_target_verify = bool(getattr(main_inputs, "is_target_verify", False))
+        is_prefill = bool(main_inputs.is_prefill) and not is_target_verify
         if self._gc_decode and is_prefill:
             raise ValueError("M3Pro GC MoE requires a decode or target-verify forward")
         if (
@@ -384,7 +393,8 @@ class MiniMaxM3ProModel(GptModelBase):
                 ),
                 verified_cp_capacity=self._verified_cp_moe_capacity,
             )
-            if is_prefill
+            if (is_prefill or self._plan_eager_pdfusion_moe)
+            and not is_target_verify
             and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
             else None
         )

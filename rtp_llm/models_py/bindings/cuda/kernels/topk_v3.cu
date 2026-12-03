@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace torch_ext {
 namespace {
@@ -45,6 +46,7 @@ constexpr uint32_t kCluster2LongBatchLimit = 144;
 constexpr uint32_t kM3ProTopK = 128;
 constexpr uint32_t kM3ProBlockTokens = 16;
 constexpr uint32_t kM3ProSmallDecodeRows = 8;
+constexpr uint32_t kM3ProSingleCtaMaxVisibleBlocks = 16384;
 
 bool uniform_plan_uses_cluster(uint32_t batch, uint32_t seq_len) {
     struct Candidate {
@@ -350,7 +352,7 @@ struct SmallDecodeTopKParams {
     uint32_t score_width;
 };
 
-template <bool kAlignedInput>
+template <bool kAlignedInput, bool kAdaptive = false>
 __global__ __launch_bounds__(kBlockSize, kOccupancy)
 void small_decode_topk128(const __grid_constant__ SmallDecodeTopKParams params) {
     const uint32_t row = blockIdx.x;
@@ -366,9 +368,15 @@ void small_decode_topk128(const __grid_constant__ SmallDecodeTopKParams params) 
     const uint32_t blocks = min(params.score_width,
                                 static_cast<uint32_t>((visible_tokens + kM3ProBlockTokens - 1)
                                                       / kM3ProBlockTokens));
+    const bool use_cluster = kAdaptive && blocks > kM3ProSingleCtaMaxVisibleBlocks;
+    // Every CTA in the row's cluster reads the same replay-time causal bound.
+    if (!use_cluster && blockIdx.y != 0) {
+        return;
+    }
     const float* scores = params.scores + static_cast<int64_t>(row) * params.stride;
+    using ClusterSmem = std::conditional_t<kAdaptive, Cluster8::Smem, Register1::Smem>;
     __shared__ impl::MaxSmem<
-        Register1::Smem, Register2::Smem, Register4::Smem, Streaming::Smem> smem;
+        Register1::Smem, Register2::Smem, Register4::Smem, Streaming::Smem, ClusterSmem> smem;
     __shared__ int32_t raw_indices[kM3ProTopK];
     int32_t index = -1;
     if (blocks <= kM3ProTopK) {
@@ -376,11 +384,10 @@ void small_decode_topk128(const __grid_constant__ SmallDecodeTopKParams params) 
             index = static_cast<int32_t>(threadIdx.x);
         }
     } else {
-        if (threadIdx.x < kM3ProTopK) {
+        if (blockIdx.y == 0 && threadIdx.x < kM3ProTopK) {
             raw_indices[threadIdx.x] = -1;
         }
-        __syncthreads();
-        const TopKProblem problem{
+        TopKProblem problem{
             .in = scores,
             .out = raw_indices,
             .raw_out = nullptr,
@@ -389,16 +396,27 @@ void small_decode_topk128(const __grid_constant__ SmallDecodeTopKParams params) 
             .seq_len = blocks,
             .page_bits = 0,
         };
-        if (blocks <= kReg1MaxSeqLen) {
-            Register1::forward<false, kAlignedInput>(problem, &smem);
-        } else if (blocks <= kReg2MaxSeqLen) {
-            Register2::forward<false, kAlignedInput>(problem, &smem);
-        } else if (blocks <= kReg4MaxSeqLen) {
-            Register4::forward<false, kAlignedInput>(problem, &smem);
+        if (use_cluster) {
+            const auto cluster = cooperative_groups::this_cluster();
+            problem.out = cluster.map_shared_rank(raw_indices, 0);
+            Cluster8::forward<false, kAlignedInput>(problem, &smem);
+            cluster.sync();
+            if (blockIdx.y != 0) {
+                return;
+            }
         } else {
-            Streaming::forward<false, kAlignedInput>(problem, &smem);
+            __syncthreads();
+            if (blocks <= kReg1MaxSeqLen) {
+                Register1::forward<false, kAlignedInput>(problem, &smem);
+            } else if (blocks <= kReg2MaxSeqLen) {
+                Register2::forward<false, kAlignedInput>(problem, &smem);
+            } else if (blocks <= kReg4MaxSeqLen) {
+                Register4::forward<false, kAlignedInput>(problem, &smem);
+            } else {
+                Streaming::forward<false, kAlignedInput>(problem, &smem);
+            }
+            __syncthreads();
         }
-        __syncthreads();
         if (threadIdx.x < kM3ProTopK) {
             index = raw_indices[threadIdx.x];
         }
@@ -556,7 +574,8 @@ void topk_v3_k128(const torch::Tensor& scores,
                 "M3Pro TopK128 launch failed: ", cudaGetErrorString(error));
 }
 
-void topk_v3_k128_small_decode(const torch::Tensor& scores,
+template <bool kAdaptive>
+static void launch_small_decode_topk128(const torch::Tensor& scores,
                                const torch::Tensor& batch_ids,
                                const torch::Tensor& positions,
                                const torch::Tensor& sequence_lengths,
@@ -597,14 +616,43 @@ void topk_v3_k128_small_decode(const torch::Tensor& scores,
     const bool aligned_input =
         (reinterpret_cast<uintptr_t>(params.scores) % kVectorAlignment == 0) &&
         ((params.stride * sizeof(float)) % kVectorAlignment == 0);
-    if (aligned_input) {
-        small_decode_topk128<true><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+    cudaError_t error;
+    if constexpr (kAdaptive) {
+        error = aligned_input
+                    ? launch_cluster(small_decode_topk128<true, true>, params,
+                                     scores.size(0), Cluster8::kClusterSize, stream)
+                    : launch_cluster(small_decode_topk128<false, true>, params,
+                                     scores.size(0), Cluster8::kClusterSize, stream);
     } else {
-        small_decode_topk128<false><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+        if (aligned_input) {
+            small_decode_topk128<true><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+        } else {
+            small_decode_topk128<false><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+        }
+        error = cudaGetLastError();
     }
-    const cudaError_t error = cudaGetLastError();
     TORCH_CHECK(error == cudaSuccess,
                 "M3Pro small Decode TopK128 launch failed: ", cudaGetErrorString(error));
+}
+
+void topk_v3_k128_small_decode(const torch::Tensor& scores,
+                               const torch::Tensor& batch_ids,
+                               const torch::Tensor& positions,
+                               const torch::Tensor& sequence_lengths,
+                               torch::Tensor& output_indices,
+                               torch::Tensor& output_values) {
+    launch_small_decode_topk128<false>(scores, batch_ids, positions, sequence_lengths,
+                                       output_indices, output_values);
+}
+
+void topk_v3_k128_adaptive_decode(const torch::Tensor& scores,
+                                  const torch::Tensor& batch_ids,
+                                  const torch::Tensor& positions,
+                                  const torch::Tensor& sequence_lengths,
+                                  torch::Tensor& output_indices,
+                                  torch::Tensor& output_values) {
+    launch_small_decode_topk128<true>(scores, batch_ids, positions, sequence_lengths,
+                                      output_indices, output_values);
 }
 
 }  // namespace torch_ext

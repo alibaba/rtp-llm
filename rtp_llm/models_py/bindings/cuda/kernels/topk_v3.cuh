@@ -81,7 +81,10 @@ template<uint32_t kBits>
 SGL_DEVICE uint32_t extract_coarse_bin(float x) {
     static_assert(0 < kBits && kBits < 15);
     const auto     hx   = cast<fp16_t>(x);
-    const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hx);
+    uint16_t bits = *reinterpret_cast<const uint16_t*>(&hx);
+    // Comparisons in the collect pass treat both zeros as equal.
+    if (bits == 0x8000u)
+        bits = 0;
     if ((bits & 0x7fffu) > 0x7c00u)
         return (1u << kBits) - 1u;
     const uint16_t key = (bits & 0x8000) ? ~bits : bits | 0x8000;
@@ -109,12 +112,16 @@ SGL_DEVICE float coarse_bin_lower_bound(uint32_t bin) {
     // range-checked at once: `key` and `key - 1` both land in the finite band
     // [0x0401, 0xFBFF] -- every boundary a finite-score threshold produces.
     // fp16 rounds to nearest, so the fp32 boundary is the midpoint between the
-    // fp16 values at `key` and `key - 1`. (Verified bit-exact against the slow
-    // path for every bin of kBits 10 and 12, and measured faster than either
-    // per-key dispatch or an ordered-bit decrement trick -- the two conversions
-    // are independent and issue in parallel.)
+    // fp16 values at `key` and `key - 1`. At negative aligned boundaries,
+    // the upper half encoding is odd and the midpoint rounds into the lower
+    // bin. The first float in the upper bin is one FP32 step higher.
+    // Both half zeros belong to this bin. The negative midpoint against
+    // the smallest half subnormal still rounds to zero.
+    if (key == 0x8000u)
+        return -0x1p-25f;
     if (key - 0x0401u <= 0xFBFFu - 0x0401u && bin < (1u << kBits)) {
-        return 0.5f * (to_finite_val(key) + to_finite_val(key - 1));
+        const float midpoint = 0.5f * (to_finite_val(key) + to_finite_val(key - 1));
+        return key < 0x8000u ? nextafterf(midpoint, FLT_MAX) : midpoint;
     }
     // Slow path: an edge of `bin` touches the +/-inf keys or NaN key space.
     // The ordered-key line is: [0, 0x03FF) negative-NaN space, 0x03FF = -inf,
@@ -142,7 +149,8 @@ SGL_DEVICE float coarse_bin_lower_bound(uint32_t bin) {
             return FLT_MAX;
         return to_finite_val(okey);
     };
-    return 0.5f * (to_val(key) + to_val(key - 1));
+    const float midpoint = 0.5f * (to_val(key) + to_val(key - 1));
+    return key == 0x0400u ? nextafterf(midpoint, FLT_MAX) : midpoint;
 }
 
 SGL_DEVICE uint32_t warp_inclusive_sum(uint32_t lane_id, uint32_t val) {
