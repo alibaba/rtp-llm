@@ -449,6 +449,11 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
             )
         for layer_id in ple_ids:
             idx = layer_id - 1  # upstream ids are 1-based
+            preserve_fp8 = bool(
+                getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
+            ) or layer_id in getattr(
+                self.model_config, "_qwen4_nvfp4_fp8_ple_layers", ()
+            )
             weights = layer_weights[idx]
             weights.extend(
                 AtomicWeight(
@@ -474,12 +479,11 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
                             self.prefix
                             + "layers.{i}.ple.ple_embedding.ngram_embedding.weight_scale"
                         )
-                        if getattr(self.model_config, "_qwen4_fp8_source", False)
+                        if preserve_fp8
+                        or getattr(self.model_config, "_qwen4_fp8_source", False)
                         else None
                     ),
-                    preserve_fp8=bool(
-                        getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
-                    ),
+                    preserve_fp8=preserve_fp8,
                 )
             )
 

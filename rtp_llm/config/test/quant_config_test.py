@@ -70,6 +70,21 @@ class QuantConfigTest(unittest.TestCase):
         self.assertTrue(config.is_quanted())
         self.assertEqual(config.exclude_modules, {"model.layers.*.mlp", "lm_head"})
 
+    def test_qwen4_modelopt_export_can_omit_input_scale_flag(self):
+        quantization_config = self._flat_modelopt_config()
+        del quantization_config["with_input_scale"]
+        config_json = {
+            "model_type": "qwen4_exp",
+            "quantization_config": quantization_config,
+        }
+        self.assertTrue(self._load_config(config_json).is_quanted())
+
+        for value in (False, None):
+            with self.subTest(with_input_scale=value):
+                quantization_config["with_input_scale"] = value
+                with self.assertRaisesRegex(ValueError, "with_input_scale"):
+                    self._load_config(config_json)
+
     def test_mixed_attention_prefers_text_config_and_supports_top_level(self):
         cases = [
             ({"full_attention_interval": 4}, True),

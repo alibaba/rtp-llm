@@ -10,6 +10,22 @@ from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
 from rtp_llm.model_loader.per_group_fp4_quant_weight import PerGroupFp4Weight
 from rtp_llm.utils.model_weight import W
 
+_PLE_SCALE_PATH = (
+    "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.weight_scale"
+)
+
+
+def nvfp4_excludes_mtp(quant):
+    return "mtp.*" in (set(quant.get("ignore") or ()) | set(quant.get("exclude") or ()))
+
+
+def nvfp4_fp8_ple_layers(configured_ple_layers, weight_map):
+    return tuple(
+        layer_id
+        for layer_id in configured_ple_layers
+        if _PLE_SCALE_PATH.format(layer_id - 1) in weight_map
+    )
+
 
 def validate_nvfp4_manifest(config, weight_map):
     quant = config.get("quantization_config") or {}
@@ -18,13 +34,23 @@ def validate_nvfp4_manifest(config, weight_map):
         or str(quant.get("quant_algo", "")).upper() != "NVFP4"
         or type(quant.get("group_size")) is not int
         or quant["group_size"] != 16
-        or quant.get("with_input_scale") is not True
+        or quant.get("with_input_scale", config.get("model_type") == "qwen4_exp")
+        is not True
     ):
         raise ValueError("Qwen4 NVFP4 requires ModelOpt group-16 quantization")
     text = config["text_config"]
     prefixes = [("model.language_model", int(text["num_hidden_layers"]))]
     if any(name.startswith("mtp.") for name in weight_map):
-        prefixes.append(("mtp", 1))
+        if nvfp4_excludes_mtp(quant):
+            if any(
+                f"mtp.layers.0.mlp.experts.{projection}" not in weight_map
+                for projection in ("gate_up_proj", "down_proj")
+            ):
+                raise ValueError(
+                    "Qwen4 unquantized MTP requires both stacked expert tensors"
+                )
+        else:
+            prefixes.append(("mtp", 1))
     expected = {
         f"{prefix}.layers.{layer}.mlp.experts.{expert}.{projection}_proj.weight"
         for prefix, layers in prefixes
@@ -42,8 +68,14 @@ def validate_nvfp4_manifest(config, weight_map):
     }
     if experts != expected:
         raise ValueError("Qwen4 NVFP4 requires complete split expert projections")
+    ple_scales = {
+        _PLE_SCALE_PATH.format(layer_id - 1)
+        for layer_id in nvfp4_fp8_ple_layers(text.get("ple_layer_ids", ()), weight_map)
+    }
     for suffix in (".weight_scale", ".weight_scale_2", ".input_scale"):
         actual = {name for name in weight_map if name.endswith(suffix)}
+        if suffix == ".weight_scale":
+            actual -= ple_scales
         if actual != {name.removesuffix(".weight") + suffix for name in expected}:
             raise ValueError("Qwen4 NVFP4 scales must cover exactly the routed experts")
 

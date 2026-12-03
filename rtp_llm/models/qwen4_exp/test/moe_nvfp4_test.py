@@ -51,8 +51,8 @@ def dequantize_nvfp4(weight, scale, scale_2, dtype):
     )
 
 
-def _config():
-    config = qwen4_config()
+def _config(num_layers=48):
+    config = qwen4_config(num_layers)
     config["text_config"]["mtp"] = {
         "hybrid": True,
         "num_hidden_layers": 1,
@@ -194,6 +194,56 @@ class Qwen4Nvfp4Test(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate_nvfp4_manifest(config, bad)
+
+    def test_nvfp4_checkpoint_with_bf16_stacked_mtp(self):
+        config_json = _config(4)
+        config_json["text_config"]["num_experts"] = 12
+        quant = config_json["quantization_config"]
+        del quant["with_input_scale"]
+        quant["ignore"] = ["mtp.*"]
+        keys = {
+            f"model.language_model.layers.{layer}.mlp.experts.{expert}.{projection}_proj.{suffix}": "model.safetensors"
+            for layer in range(4)
+            for expert in range(12)
+            for projection in ("gate", "up", "down")
+            for suffix in ("weight", "weight_scale", "weight_scale_2", "input_scale")
+        }
+        draft_experts = "mtp.layers.0.mlp.experts."
+        keys[draft_experts + "gate_up_proj"] = "draft.safetensors"
+        keys[draft_experts + "down_proj"] = "draft.safetensors"
+        keys[
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+        ] = "ple.safetensors"
+
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "config.json").write_text(json.dumps(config_json))
+            Path(root, "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": keys})
+            )
+            target = Qwen4Exp.create_config(root)
+            draft = Qwen4ExpMTP.create_config(root)
+            for model, config in ((Qwen4Exp, target), (Qwen4ExpMTP, draft)):
+                config.init_precision_config(None, "BF16")
+                model._post_build_model_config(config)
+                model._validate_checkpoint(config)
+            self.assertTrue(target.quant_config.is_quanted())
+            self.assertTrue(target.quant_algo.isModelOptFP4())
+            self.assertEqual(target._qwen4_nvfp4_fp8_ple_layers, (2,))
+            self.assertIsNone(draft.quant_config)
+            self.assertFalse(draft.quant_algo.isQuant())
+            self.assertEqual(draft.dense_weight_dtype, "bf16")
+            draft.quantization = '{"method":"modelopt_fp4","bits":4,"group_size":16}'
+            with self.assertRaisesRegex(ValueError, "empty draft quantization"):
+                Qwen4ExpMTP._post_build_model_config(draft)
+
+        for name in (
+            draft_experts + "down_proj",
+            "model.language_model.layers.0.mlp.experts.0.up_proj.input_scale",
+        ):
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                validate_nvfp4_manifest(
+                    config_json, {k: v for k, v in keys.items() if k != name}
+                )
 
     def test_fused_outer_scale_mismatch_is_rejected(self):
         class Source(TensorSource):

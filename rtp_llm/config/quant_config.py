@@ -393,7 +393,11 @@ class QuantizationConfig(ABC):
                         "invalid flat ModelOpt quantization config: "
                         f"group_size must be integer 16, got {group_size!r}"
                     )
-                with_input_scale = quant_config.get("with_input_scale")
+                # Qwen4's loader verifies input scales from the tensor index.
+                # Some ModelOpt exports omit the flag despite writing the scales.
+                with_input_scale = quant_config.get(
+                    "with_input_scale", config_json.get("model_type") == "qwen4_exp"
+                )
                 if with_input_scale is not True:
                     raise ValueError(
                         "invalid flat ModelOpt quantization config: "

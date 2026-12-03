@@ -74,7 +74,9 @@ class Qwen4Exp(Qwen35Moe):
 
     @staticmethod
     def _validate_checkpoint(config: ModelConfig) -> None:
-        if getattr(config, "_qwen4_nvfp4_source", False):
+        if getattr(config, "_qwen4_nvfp4_source", False) or getattr(
+            config, "_qwen4_bf16_mtp_source", False
+        ):
             from rtp_llm.models.qwen4_exp.moe_nvfp4 import validate_nvfp4_manifest
 
             root = Path(config.ckpt_path)
@@ -255,7 +257,7 @@ class Qwen4Exp(Qwen35Moe):
 
     @staticmethod
     def _set_ple_weight_size_estimate(config: ModelConfig) -> None:
-        """Account for the TP-sharded BF16 PLE tensors omitted by generic formulas."""
+        """Account for the TP-sharded PLE tensors omitted by generic formulas."""
         ngram_size = int(config._qwen4_ngram_size)
         vocab_base = int(config._qwen4_ngram_vocab_size_base)
         embed_dim = int(config._qwen4_ple_embed_dim)
@@ -270,11 +272,27 @@ class Qwen4Exp(Qwen35Moe):
                 f"ngram_heads={ngram_heads}"
             )
 
+        if getattr(config, "_qwen4_nvfp4_source", False) and not hasattr(
+            config, "_qwen4_nvfp4_fp8_ple_layers"
+        ):
+            from rtp_llm.models.qwen4_exp.moe_nvfp4 import nvfp4_fp8_ple_layers
+
+            index_path = Path(config.ckpt_path) / "model.safetensors.index.json"
+            config._qwen4_nvfp4_fp8_ple_layers = (
+                nvfp4_fp8_ple_layers(
+                    config._qwen4_ple_layer_ids,
+                    json.loads(index_path.read_text())["weight_map"],
+                )
+                if index_path.is_file()
+                else ()
+            )
+
         # The checkpoint chooses a nearby prime for every head and pads the
         # concatenated table to split_ngram_parts. The generic estimator is
         # intentionally approximate, so use the config's nominal base here;
         # for the released checkpoint the difference is below 0.001%.
-        table_params = vocab_base * embed_dim
+        table_params_per_layer = vocab_base * embed_dim
+        table_params = table_params_per_layer * ple_layers
         hc_hidden = int(config.hc_mult) * int(config.hidden_size)
         auxiliary_bf16_params = (
             hc_hidden * embed_dim  # key projection
@@ -282,15 +300,17 @@ class Qwen4Exp(Qwen35Moe):
             + hc_hidden * int(config._qwen4_ple_conv_kernel_size)
             + 3 * hc_hidden  # norm key/query/conv
         )
-        table_params *= ple_layers
         auxiliary_bf16_params *= ple_layers
         metadata_params = ple_layers * (ngram_size + 2 * ngram_heads)
         config._extra_weight_param_count = (
             table_params + auxiliary_bf16_params + metadata_params
         )
-        table_bytes = float(
-            table_params * (1 if getattr(config, "_qwen4_full_fp8_nvfp4", False) else 2)
+        fp8_layers = (
+            ple_layers
+            if getattr(config, "_qwen4_full_fp8_nvfp4", False)
+            else len(getattr(config, "_qwen4_nvfp4_fp8_ple_layers", ()))
         )
+        table_bytes = float(2 * table_params - fp8_layers * table_params_per_layer)
         replicated_bytes = float(auxiliary_bf16_params * 2 + metadata_params * 8)
         config._extra_weight_bytes = table_bytes + replicated_bytes
         # Size/parameter APIs describe the full checkpoint independently of

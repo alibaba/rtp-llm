@@ -8,7 +8,7 @@ from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
 from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
-from rtp_llm.ops import HybridAttentionType, RopeStyle
+from rtp_llm.ops import HybridAttentionType, QuantAlgo, RopeStyle
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 
 _MTP_PREFIX = "mtp."
@@ -109,6 +109,19 @@ class Qwen4ExpMTP(Qwen4Exp):
 
     @staticmethod
     def _configure_precision_recipe(config: ModelConfig) -> None:
+        if getattr(config, "_qwen4_bf16_mtp_source", False):
+            if config.quantization:
+                raise ValueError(
+                    "Qwen4 BF16 MTP requires an empty draft quantization override"
+                )
+            # Generic precision initialization reads the target's packed
+            # quantization config even when the checkpoint excludes the draft.
+            config.quant_config = None
+            config.quant_algo = QuantAlgo()
+            config._qwen4_dense_storage = "source_bf16"
+            config.dense_weight_dtype = "bf16"
+            config.expert_weight_dtype = ""
+            return
         Qwen4Exp._configure_precision_recipe(config)
         if not config.is_mtp:
             return
@@ -269,6 +282,12 @@ class Qwen4ExpMTP(Qwen4Exp):
         config.num_layers = 1
         config.moe_layer_index = [0]
         config.is_mtp = True
+        if config._qwen4_nvfp4_source:
+            from rtp_llm.models.qwen4_exp.moe_nvfp4 import nvfp4_excludes_mtp
+
+            if nvfp4_excludes_mtp(root_config["quantization_config"]):
+                config._qwen4_bf16_mtp_source = True
+                config._qwen4_nvfp4_source = False
         cls._configure_precision_recipe(config)
         config.hybrid_attention_config.enable_hybrid_attention = True
         config.hybrid_attention_config.hybrid_attention_types = [
