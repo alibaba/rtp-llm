@@ -8,8 +8,6 @@ from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
     supports_mqa_logits,
     has_fp8_paged_mqa_logits,
     has_fp8_mqa_logits,
-    _sched_cache,
-    _num_sms_cache,
     _get_num_sms,
 )
 from typing import Optional

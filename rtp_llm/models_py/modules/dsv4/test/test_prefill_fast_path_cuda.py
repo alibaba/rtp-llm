@@ -136,6 +136,7 @@ class PrefillFastPathCudaTest(_PrefillForwardTestBase):
         attn = AttentionFP8.__new__(AttentionFP8)
         nn.Module.__init__(attn)
         attn.layer_id = 0
+        attn.cache_layer_id = 0
         attn.head_dim = KV_HEAD_DIM
         attn.n_heads = 1
         attn.dim = KV_HEAD_DIM
@@ -249,6 +250,7 @@ class PrefillFastPathCudaTest(_PrefillForwardTestBase):
         attn = AttentionFP8.__new__(AttentionFP8)
         nn.Module.__init__(attn)
         attn.layer_id, attn.head_dim, attn.dim = 0, KV_HEAD_DIM, KV_HEAD_DIM
+        attn.cache_layer_id = 0
         attn.n_heads, attn.window_size, attn.compress_ratio = heads, window, ratio
         attn.softmax_scale, attn.tp_size, attn._cp_ctx = 1.0, 1, None
         attn.attn_sink = torch.zeros(heads, device=device)
@@ -639,6 +641,7 @@ class PrefillFastPathCudaTest(_PrefillForwardTestBase):
                     attn = AttentionFP8.__new__(AttentionFP8)
                     nn.Module.__init__(attn)
                     attn.layer_id = 0
+                    attn.cache_layer_id = 0
                     attn.compress_ratio = 0
                     attn.window_size = 4
                     attn._kv_cache = cache
@@ -749,6 +752,7 @@ class PrefillFastPathCudaTest(_PrefillForwardTestBase):
                 attn = AttentionFP8.__new__(AttentionFP8)
                 nn.Module.__init__(attn)
                 attn.layer_id = 0
+                attn.cache_layer_id = 0
                 attn.compress_ratio = ratio
                 attn.window_size = 4
                 attn._cp_ctx = None
@@ -930,6 +934,7 @@ class PrefillFastPathCudaTest(_PrefillForwardTestBase):
         attn = AttentionFP8.__new__(AttentionFP8)
         nn.Module.__init__(attn)
         attn.layer_id = 0
+        attn.cache_layer_id = 0
         attn.compress_ratio = 4
         attn.rope_head_dim = 64
         attn.window_size = 4

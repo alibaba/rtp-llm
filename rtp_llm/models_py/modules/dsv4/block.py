@@ -11,6 +11,7 @@ from typing import Callable, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from rtp_llm.models_py.distributed.rank_layout import RankLayout
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv4 import _profiler
 from rtp_llm.models_py.modules.dsv4.chunk_env import chunked_moe_enabled
@@ -19,6 +20,7 @@ from rtp_llm.models_py.modules.dsv4.fp8.attention import (
     CommitOnlyAttentionFP8,
 )
 from rtp_llm.models_py.modules.dsv4.hc import build_hc_unit
+from rtp_llm.models_py.modules.factory.fused_moe.defs.decode_plan import DecodeMoePlan
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     ChunkedFp8Fp4MoeLayer,
 )
@@ -100,20 +102,30 @@ class Block(nn.Module):
         ep_rank: int = 0,
         world_size: Optional[int] = None,
         world_rank: Optional[int] = None,
+        moe_tp_size: int = 1,
+        moe_tp_rank: int = 0,
+        moe_cp_enabled: bool = False,
+        moe_cp_size: int = 1,
         max_tokens_per_rank: int = 8192,
         is_decode_role: bool = False,
         moe_strategy: str = "auto",
         fp8_kv_cache: bool = False,
         commit_only: bool = False,
         n_physical_experts: Optional[int] = None,
+        attn_workspace: Optional[object] = None,
+        moe_workspace: Optional[object] = None,
+        cache_layer_id: Optional[int] = None,
+        moe_rank_layout: Optional[RankLayout] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
+        self.cache_layer_id = layer_id if cache_layer_id is None else cache_layer_id
         self.fp8_kv_cache = fp8_kv_cache
 
         attn_cls = CommitOnlyAttentionFP8 if commit_only else AttentionFP8
         self.attn = attn_cls(
             layer_id=layer_id,
+            cache_layer_id=self.cache_layer_id,
             dim=dim,
             n_heads=n_heads,
             q_lora_rank=q_lora_rank,
@@ -138,6 +150,7 @@ class Block(nn.Module):
             layer_weights=layer_weights,
             tp_size=tp_size,
             tp_rank=tp_rank,
+            attn_workspace=attn_workspace,
         )
         self._cp_sync_after_attn_done = False
         if commit_only:
@@ -179,7 +192,24 @@ class Block(nn.Module):
             model_type="deepseek_v4",
             moe_w1_layout="gate_up",
             record_function_scope=_profiler.moe_record_function_scope,
+            moe_cp_enabled=moe_cp_enabled,
+            moe_cp_size=moe_cp_size,
+            moe_tp_size=moe_tp_size,
+            moe_tp_rank=moe_tp_rank,
+            attn_tp_size=tp_size,
+            moe_workspace=moe_workspace,
+            moe_rank_layout=moe_rank_layout,
+            allow_collective_fp8_fp4=True,
+            stabilize_small_batch_routing=True,
         )
+        try:
+            self.attn.oom_defrag_retry = bool(self.ffn.requires_oom_defrag_retry)
+        except AttributeError:
+            self.attn.oom_defrag_retry = False
+        try:
+            self.defrag_on_large_prefill = bool(self.ffn.defrag_on_large_prefill)
+        except AttributeError:
+            self.defrag_on_large_prefill = False
         # Framework loader already casts norms to bf16 (compute_dtype) and
         # hc_* tensors to fp32 (descriptor data_type); pass refs straight
         # into ``RMSNorm`` at construction time.  Norms here see 2D inputs
@@ -374,6 +404,8 @@ class Block(nn.Module):
         expert_load: Optional[ExpertLoadContext],
         kv_cache=None,
         attn_fn=None,
+        *,
+        decode_plan: Optional[DecodeMoePlan] = None,
     ) -> torch.Tensor:
         """Decode-only block forward — mirrors prefill ``forward`` but
         delegates attention to ``Attention.forward_decode``. Prefill
@@ -423,6 +455,7 @@ class Block(nn.Module):
             input_ids=input_ids,
             is_decode_forward=True,
             expert_load=expert_load,
+            **({"decode_plan": decode_plan} if decode_plan is not None else {}),
         )
         x = self.ffn_hc.post(ffn_out, residual, post, comb)
         return x

@@ -574,11 +574,12 @@ class ModelLoader:
         collector_delivery_count = 0
         materialized_count = 0
 
-        load_config = (
-            self._load_config.with_target_device(device)
-            if hasattr(self._load_config, "with_target_device")
-            else self._load_config
-        )
+        try:
+            with_target_device = self._load_config.with_target_device
+        except AttributeError:
+            load_config = self._load_config
+        else:
+            load_config = with_target_device(device)
 
         def materialize(weight_info, tensor_source):
             tensors = weight_info.weight.load(
@@ -738,11 +739,10 @@ class ModelLoader:
         """Place boundary globals by layer range so full-range drafts keep both ends."""
         if name in (W.embedding, W.positional_embedding):
             return 0 in self._load_config.layer_range
-        tail_globals = (
-            self._weights_info.tail_stage_global_weight_names
-            if self._weights_info is not None
-            else ()
-        )
+        try:
+            tail_globals = self._weights_info.tail_stage_global_weight_names
+        except AttributeError:
+            tail_globals = ()
         if (
             name in (W.lm_head, W.lm_head_b)
             or name.startswith("final_layernorm.")
