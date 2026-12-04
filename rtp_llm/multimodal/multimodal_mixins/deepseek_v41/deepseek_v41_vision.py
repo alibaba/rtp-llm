@@ -1712,6 +1712,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             return None
         groups = [self._image_group(data) for data in data_list]
         payload = []
+        resize_tables = {}
         output_tokens = 0
         for group in groups:
             items = []
@@ -1725,8 +1726,12 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     rgb = image.rgb
                     if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
                         return None
-                    if image.resize_tables is not None:
-                        target = tuple(image.resize_tables.target_hw)
+                    tables = image.resize_tables
+                    if tables is not None:
+                        target = tables.target_hw
+                        resize_tables[(tables.source_hw, target, tables.patch_size)] = (
+                            tables
+                        )
                     else:
                         h, w = rgb.shape[:2]
                         target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
@@ -1766,7 +1771,9 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     self._isolated_executor = IsolatedVisionExecutor(spec)
                 executor = self._isolated_executor
             return executor.prepare(
-                payload, output_tokens * self.image_start.numel() * 2
+                payload,
+                output_tokens * self.image_start.numel() * 2,
+                resize_tables=resize_tables,
             )
         except Exception:
             self._executor_failure()

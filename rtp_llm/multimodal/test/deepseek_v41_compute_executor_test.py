@@ -114,6 +114,20 @@ class FixedPolicyTest(unittest.TestCase):
             self.assertEqual(sorted(i for part in parts for i in part), list(range(n)))
             self.assertTrue(all(part == sorted(part) for part in parts))
 
+    def test_isolated_rgb_forwards_one_table_per_geometry(self):
+        from dataclasses import replace
+
+        image = self.images[0]
+        tables = v.prepare_resize_tables((8, 8), (4, 4), patch_size=2)
+        resized = replace(image, resize_tables=tables)
+        self.model._isolated_executor = executor = mock.Mock()
+        self.model._prepare_isolated_batch(
+            [[resized, image], [resized]], [v.MMUrlType.IMAGE] * 2
+        )
+        supplied = executor.prepare.call_args.kwargs["resize_tables"]
+        self.assertEqual(list(supplied), [((8, 8), (4, 4), 2)])
+        self.assertIs(next(iter(supplied.values())), tables)
+
     def test_weights_are_padded_and_transposed_on_load(self):
         state = {k: torch.randn_like(t) for k, t in self.model.state_dict().items()}
         self.model.load_state_dict(state)
@@ -371,6 +385,55 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
                 patches.contiguous().view(torch.uint8).numpy().tobytes(),
             )
             batch.close()
+
+    def test_resize_table_tail_roundtrip_in_reused_slot(self):
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.vision_executor_isolation import (
+            _read_resize_tables,
+        )
+
+        client = self.make_client()
+        # Both axes resized, only horizontal, only vertical, and pad without resizing.
+        geometries = [
+            ((7, 9), (8, 12)),
+            ((1, 3), (2, 4)),
+            ((3, 1), (4, 2)),
+            ((2, 2), (2, 2)),
+        ]
+        for pairs in (geometries, geometries[:1]):
+            originals = {
+                (source, target, 2): v.prepare_resize_tables(
+                    source, target, patch_size=2
+                )
+                for source, target in pairs
+            }
+            group = [
+                (torch.full((*source, 3), 197, dtype=torch.uint8), target)
+                for source, target in pairs
+            ]
+            batch = client.prepare([group], 32, resize_tables=originals)
+            msg = client._control.send.call_args.args[0]
+            shm = client._buffers[batch.batch_id][0]
+            pixel_bytes = sum(rgb.numel() for rgb, _ in group)
+            self.assertEqual(bytes(shm.buf[:pixel_bytes]), b"\xc5" * pixel_bytes)
+            restored = _read_resize_tables(shm, msg["resize_tables"])
+            self.assertEqual(restored.keys(), originals.keys())
+            for key, tables in restored.items():
+                self.assertEqual(
+                    (tables.source_hw, tables.target_hw, tables.patch_size), key
+                )
+                for name in ("horizontal", "vertical"):
+                    expected = getattr(originals[key], name)
+                    actual = getattr(tables, name)
+                    if expected is None:
+                        self.assertIsNone(actual)
+                    else:
+                        for src, dst in zip(expected, actual):
+                            self.assertEqual(dst.dtype, torch.int32)
+                            self.assertTrue(torch.equal(src, dst))
+                            self.assertEqual(dst.data_ptr() % 4, 0)
+                self.assertIs(tables.normalization, originals[key].normalization)
+            batch.close()
+        self.assertEqual(client.buffer_stats()["allocations"], 2)
 
     def test_import_rejects_failed_generation_and_accepts_replacement(self):
         client = self.make_client()

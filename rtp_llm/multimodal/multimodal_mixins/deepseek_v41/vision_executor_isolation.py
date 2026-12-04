@@ -115,6 +115,57 @@ def _pack_inputs(groups):
     return chunks, layout, offset
 
 
+def _append_resize_tables(chunks, offset, tables_by_geometry):
+    """Append int32 tables after the contiguous RGB/patch payload."""
+    layouts = {}
+    for key, tables in tables_by_geometry.items():
+        axes = []
+        for axis in (tables.horizontal, tables.vertical):
+            if axis is None:
+                axes.append(None)
+                continue
+            bounds, weights = axis
+            padding = -offset % np.dtype(np.int32).itemsize
+            if padding:
+                chunks.append(memoryview(bytes(padding)))
+                offset += padding
+            axes.append((offset, tuple(weights.shape)))
+            # bounds is [out_size, 2]; weights is [out_size, taps].
+            for tensor in (bounds, weights):
+                chunk = memoryview(tensor.contiguous().numpy()).cast("B")
+                chunks.append(chunk)
+                offset += len(chunk)
+        layouts[key] = tuple(axes)
+    return layouts, offset
+
+
+def _read_resize_tables(shm, layouts):
+    """CPU views borrow the batch's input mapping until child disposal."""
+    import torch
+
+    from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
+        ResizeTables,
+        _normalization_lut,
+    )
+
+    def read_axis(axis):
+        if axis is None:
+            return None
+        offset, (rows, taps) = axis
+        bounds = np.ndarray((rows, 2), np.int32, buffer=shm.buf, offset=offset)
+        weights = np.ndarray(
+            (rows, taps), np.int32, buffer=shm.buf, offset=offset + bounds.nbytes
+        )
+        return torch.from_numpy(bounds), torch.from_numpy(weights)
+
+    return {
+        key: ResizeTables(
+            *key, read_axis(horizontal), read_axis(vertical), _normalization_lut()
+        )
+        for key, (horizontal, vertical) in layouts.items()
+    }
+
+
 def _write_inputs(shm, chunks):
     """Write resident shm outside the GIL, including short and oversized iovecs."""
     from collections import deque
@@ -230,7 +281,7 @@ def _child_main(control, execution, spec):
             )
             model.load_checkpoint(spec["checkpoint"])
         uploader = _RegisteredRGBInputs(torch, device)
-        resize_tables = lru_cache(maxsize=128)(prepare_resize_tables)
+        fallback_tables = lru_cache(maxsize=128)(prepare_resize_tables)
         execution.send({"ok": True, "pid": os.getpid()})
     except Exception as error:
         execution.send({"ok": False, "error": repr(error)})
@@ -263,34 +314,42 @@ def _child_main(control, execution, spec):
             entry["uploaded"] = bool(layout) and all(
                 kind == "rgb" for kind, _, _, _ in layout
             )
+            table_layouts = msg["resize_tables"]
+            if table_layouts or not entry["uploaded"]:
+                entry["input"] = shared_memory.SharedMemory(name=msg["input"])
+            batch_tables = (
+                _read_resize_tables(entry["input"], table_layouts)
+                if table_layouts
+                else {}
+            )
             images = []
             if entry["uploaded"]:
                 with torch.inference_mode(), cuda_graph_gate.operation():
                     tensors = uploader.upload(msg["input"], layout)
-                for tensor, (_, _, shape, target) in zip(tensors, layout):
-                    tables = resize_tables(
-                        shape[:2], target, patch_size=spec["processor"]["patch_size"]
-                    )
-                    images.append(vision.UploadedImage(tensor, tables))
-            else:
-                entry["input"] = shared_memory.SharedMemory(name=msg["input"])
-                for kind, offset, shape, target in layout:
-                    dtype = np.uint16 if kind == "patch" else np.uint8
+            for i, (kind, offset, shape, target) in enumerate(layout):
+                if entry["uploaded"]:
+                    tensor = tensors[i]
+                else:
                     array = np.ndarray(
-                        shape, dtype=dtype, buffer=entry["input"].buf, offset=offset
+                        shape,
+                        dtype=np.uint16 if kind == "patch" else np.uint8,
+                        buffer=entry["input"].buf,
+                        offset=offset,
                     )
                     tensor = torch.from_numpy(array)
-                    if kind == "patch":
-                        images.append(
-                            vision._RuntimeImage(tensor.view(torch.bfloat16), *target)
-                        )
-                    else:
-                        tables = prepare_resize_tables(
-                            shape[:2],
-                            target,
-                            patch_size=spec["processor"]["patch_size"],
-                        )
-                        images.append(vision._DecodedImage(tensor, tables))
+                if kind == "patch":
+                    images.append(
+                        vision._RuntimeImage(tensor.view(torch.bfloat16), *target)
+                    )
+                    continue
+                patch_size = spec["processor"]["patch_size"]
+                tables = batch_tables.get((shape[:2], target, patch_size))
+                if tables is None:
+                    tables = fallback_tables(shape[:2], target, patch_size=patch_size)
+                image_type = (
+                    vision.UploadedImage if entry["uploaded"] else vision._DecodedImage
+                )
+                images.append(image_type(tensor, tables))
             groups, offset = [], 0
             for size in msg["sizes"]:
                 groups.append(images[offset : offset + size])
@@ -307,7 +366,7 @@ def _child_main(control, execution, spec):
             if entry.get("uploaded"):
                 with cuda_graph_gate.operation():
                     torch.cuda.synchronize(device)
-            array = tensor = tensors = images = groups = tables = None
+            array = tensor = tensors = images = groups = tables = batch_tables = None
             dispose(entry)
             raise
 
@@ -556,10 +615,13 @@ class IsolatedVisionExecutor:
                     self._failed = True
                 raise
 
-    def prepare(self, groups, output_bytes):
+    def prepare(self, groups, output_bytes, *, resize_tables=None):
         started = time.perf_counter()
         sizes = [len(group) for group in groups]
         chunks, layout, input_bytes = _pack_inputs(groups)
+        table_layouts, input_bytes = _append_resize_tables(
+            chunks, input_bytes, resize_tables or {}
+        )
         batch_id = uuid.uuid4().hex
         required = [max(1, input_bytes), max(1, output_bytes)]
         with self._state_lock:
@@ -593,6 +655,7 @@ class IsolatedVisionExecutor:
                     input=owned[0].name,
                     output=owned[1].name,
                     layout=layout,
+                    resize_tables=table_layouts,
                     sizes=sizes,
                 )
             )
