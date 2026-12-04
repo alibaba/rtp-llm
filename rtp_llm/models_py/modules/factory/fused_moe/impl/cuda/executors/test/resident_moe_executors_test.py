@@ -14,6 +14,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import deep_gemm
 import torch
 
 from rtp_llm.models_py.kernels.cuda.quant_layouts import FP4_BLOCK, FP8_BLOCK
@@ -481,13 +482,13 @@ def _mega_executor(cfg: SimpleNamespace) -> MegaMoeSEExecutor:
     return executor
 
 
-def _run_mega_transforms(executor, layer_weights, deep_gemm, inter: int) -> list:
+def _run_mega_transforms(executor, layer_weights, inter: int) -> list:
     """The weight-transforming half of MegaMoE-SE's setup_weights, unchanged between the paths."""
     adapt_split_moe_weights(
         layer_weights, _MEGA_INTER, executor.cfg.n_shared_experts, _CHECKPOINT_NAMES
     )
     executor._transform_routed_weights(layer_weights, inter)
-    executor._setup_shared_expert_weights(layer_weights, deep_gemm, _MEGA_DIM, inter)
+    executor._setup_shared_expert_weights(layer_weights, _MEGA_DIM, inter)
     return [
         executor._mega_l1_w,
         executor._mega_l1_sf,
@@ -506,8 +507,6 @@ class MegaMoeSEResidentTest(_ResidentCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        import deep_gemm
-
         for name in (
             "transform_weights_for_mega_moe",
             "transform_sf_into_required_layout",
@@ -530,8 +529,6 @@ class MegaMoeSEResidentTest(_ResidentCase):
         self.assertNotEqual(keys[0], keys[1])
 
     def test_routed_and_shared_transforms_replay_after_a_restart(self):
-        import deep_gemm
-
         cfg = _mega_cfg()
         inter = _mega_intermediate_size(cfg)
         self.assertEqual(inter, _MEGA_INTER)  # the shapes below assume no padding
@@ -541,7 +538,7 @@ class MegaMoeSEResidentTest(_ResidentCase):
         cold_executor = _mega_executor(cfg)
         cold = [
             _digest(tensor)
-            for tensor in _run_mega_transforms(cold_executor, layer, deep_gemm, inter)
+            for tensor in _run_mega_transforms(cold_executor, layer, inter)
         ]
         manager.finalize()
         self._assert_published()
@@ -555,24 +552,18 @@ class MegaMoeSEResidentTest(_ResidentCase):
         hot_executor = _mega_executor(cfg)
         hot = [
             _digest(tensor)
-            for tensor in _run_mega_transforms(
-                hot_executor, hot_layer, deep_gemm, inter
-            )
+            for tensor in _run_mega_transforms(hot_executor, hot_layer, inter)
         ]
         restarted.finalize()  # every published result was asked for exactly once
         self.assertEqual(hot, cold)
         del cold_executor, hot_executor
 
     def test_a_plain_dict_runs_both_transforms_unchanged(self):
-        import deep_gemm
-
         cfg = _mega_cfg()
         inter = _mega_intermediate_size(cfg)
         torch.manual_seed(20261112)
         executor = _mega_executor(cfg)
-        outputs = _run_mega_transforms(
-            executor, _mega_layer_weights(inter), deep_gemm, inter
-        )
+        outputs = _run_mega_transforms(executor, _mega_layer_weights(inter), inter)
         self.assertEqual(len(outputs), 8)
         self.assertTrue(all(tensor.is_cuda for tensor in outputs))
 

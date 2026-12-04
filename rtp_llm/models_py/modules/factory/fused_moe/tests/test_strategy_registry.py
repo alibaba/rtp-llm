@@ -110,6 +110,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
             strategy_type.check_conditions(checker, config)
             self.assertFalse(checker.all_passed())
 
+    @patch.dict(sys.modules, deep_gemm=SimpleNamespace())
     def test_native_shared_recipe_rejects_missing_quantization_metadata(self):
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se import (
             MegaMoeSEExecutor,
@@ -127,6 +128,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
             MegaMoeSEExecutor.check_conditions(checker, config)
         self.assertFalse(checker.all_passed())
 
+    @patch.dict(sys.modules, deep_gemm=SimpleNamespace())
     def test_prepared_and_native_fp4_use_the_same_executor(self):
         from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe import (
@@ -171,6 +173,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             registry.get_strategy(config)
 
+    @patch.dict(sys.modules, deep_gemm=SimpleNamespace())
     def test_fp8_recipes_reuse_native_executors_and_check_the_fp8_kernel(self):
         from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe import (
@@ -215,6 +218,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
                     )
                     fp4_shared_capability.assert_not_called()
 
+    @patch.dict(sys.modules, deep_gemm=SimpleNamespace())
     def test_all_mega_recipes_use_the_public_registry_once(self):
         from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES, MegaMoeExecutionPolicy
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe import (
@@ -244,13 +248,10 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
             ), patch(
                 "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se._mega_moe_se_available",
                 return_value=True,
-            ), patch.dict(
-                "sys.modules",
-                {
-                    "deep_gemm": SimpleNamespace(
-                        transform_shared_expert_weights_for_mega_moe_fused=MagicMock(),
-                    )
-                },
+            ), patch(
+                "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors."
+                "mega_moe_se.deep_gemm.transform_shared_expert_weights_for_mega_moe_fused",
+                create=True,
             ):
                 chosen = registry.get_strategy(config)
                 self.assertEqual(chosen.strategy_name, name)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import deep_gemm
 import torch
 
 from rtp_llm.config.mega_moe import FP8_MEGA_MOE_STRATEGIES
@@ -88,7 +89,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         self._setup_shared_expert(layer_weights)
         self.maybe_warmup_fused_shared_jit_once()
 
-    def _setup_shared_expert_weights(self, layer_weights, deep_gemm, D, inter):
+    def _setup_shared_expert_weights(self, layer_weights, D, inter):
         cfg = self.cfg
         group = (
             f"fp8_fp4.mega_moe_se.shared:e{cfg.n_shared_experts}:d{D}"
@@ -109,12 +110,10 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
                 f"{group}.l2_sf",
             ),
             consumed_names=(W.ffn_w13, W.ffn_s13, W.ffn_w2, W.ffn_s2),
-            builder=lambda: self._build_shared_expert_weights(
-                layer_weights, deep_gemm, D, inter
-            ),
+            builder=lambda: self._build_shared_expert_weights(layer_weights, D, inter),
         )
 
-    def _build_shared_expert_weights(self, layer_weights, deep_gemm, D, inter):
+    def _build_shared_expert_weights(self, layer_weights, D, inter):
         w13_fp8 = layer_weights.pop(W.ffn_w13)
         w13_scale = layer_weights.pop(W.ffn_s13)
         w2_fp8 = layer_weights.pop(W.ffn_w2)
@@ -140,10 +139,10 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             )
 
         w13_sf_int = self._shared_expert_sf_to_int(
-            deep_gemm, w13_scale, 2 * shared_inter, D, self.cfg.shared_fp8_block_size
+            w13_scale, 2 * shared_inter, D, self.cfg.shared_fp8_block_size
         )
         w2_sf_int = self._shared_expert_sf_to_int(
-            deep_gemm, w2_scale, D, shared_inter, self.cfg.shared_fp8_block_size
+            w2_scale, D, shared_inter, self.cfg.shared_fp8_block_size
         )
         del w13_scale, w2_scale
         (se_l1_w, se_l1_sf), (se_l2_w, se_l2_sf) = (
@@ -157,7 +156,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         return se_l1_w, se_l1_sf, se_l2_w, se_l2_sf
 
     @staticmethod
-    def _shared_expert_sf_to_int(deep_gemm, scale, mn, k, block_size):
+    def _shared_expert_sf_to_int(scale, mn, k, block_size):
         if block_size not in _SHARED_RECIPES:
             raise ValueError(f"MegaMoESE unsupported shared block size {block_size}")
         if scale.dtype == torch.int32:
@@ -200,14 +199,12 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         )
 
     def _setup_shared_expert(self, layer_weights):
-        import deep_gemm
-
         inter = _mega_intermediate_size(self.cfg)
         if inter != self.cfg.moe_inter_dim:
             raise RuntimeError(
                 "MegaMoE-SE does not support padded routed intermediate sizes"
             )
-        self._setup_shared_expert_weights(layer_weights, deep_gemm, self.cfg.dim, inter)
+        self._setup_shared_expert_weights(layer_weights, self.cfg.dim, inter)
         self._num_shared_experts = self.cfg.n_shared_experts
         self._setup_buffer_and_warmup()
 
@@ -246,8 +243,6 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         )
 
     def _block_m(self, tokens: int) -> int:
-        import deep_gemm
-
         args = (
             self.cfg.ep_size,
             self.cfg.physical_expert_num,
@@ -268,8 +263,6 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         )
 
     def _run_kernel(self, y, tokens, expert_load=None):
-        import deep_gemm
-
         kwargs = (
             {"assume_all_topk_valid": True}
             if self._fp8_routed
@@ -320,8 +313,6 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
 
     @staticmethod
     def _transform_fp4_batch(l1, l2):
-        import deep_gemm
-
         return deep_gemm.transform_weights_for_mega_moe_fused(l1, l2)
 
     def setup_shared_expert_from_fp8(
@@ -381,8 +372,6 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
             )
 
     def _run_kernel(self, y, tokens, expert_load=None):
-        import deep_gemm
-
         deep_gemm.fp8_fp4_mega_moe_fused(
             y,
             self._shared_l1_w,
