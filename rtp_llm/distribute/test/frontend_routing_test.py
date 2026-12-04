@@ -101,21 +101,16 @@ class FrontendRoutingTest(unittest.TestCase):
                 )
                 store.assert_not_called()
 
-    def test_warmup_without_local_serving_rank_keeps_resolution_error(self):
-        from rtp_llm.start_server import (
-            StartupRealWarmupAddressResolutionError,
-            _get_startup_real_warmup_grpc_addresses,
-        )
+    def test_node_without_serving_rank_keeps_heartbeat_frontend(self):
+        from rtp_llm.start_server import _iter_serving_world_ranks
 
-        with (
-            patch(
-                "rtp_llm.distribute.distributed_server.socket.gethostbyname",
-                return_value="127.0.0.1",
-            ),
-            patch("rtp_llm.distribute.distributed_server.TCPStore") as store,
-            self.assertRaises(StartupRealWarmupAddressResolutionError),
-        ):
-            _get_startup_real_warmup_grpc_addresses(self.config())
+        config = self.config()
+        with patch(
+            "rtp_llm.distribute.distributed_server.socket.gethostbyname",
+            return_value="127.0.0.1",
+        ), patch("rtp_llm.distribute.distributed_server.TCPStore") as store:
+            self.assertEqual(get_dp_rpc_addresses(config), [])
+            self.assertEqual(list(_iter_serving_world_ranks(config)), [2])
         store.assert_not_called()
 
     def test_routes_only_local_tp_groups_and_preserves_local_members(self):
@@ -295,6 +290,50 @@ class FrontendRoutingTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "cannot change"):
                     network.resolve_world_info(world, pc, gang)
+
+    def test_serving_clients_keep_local_stage_zero_addresses(self):
+        from rtp_llm.frontend.frontend_app import FrontendApp
+        from rtp_llm.frontend.frontend_worker import FrontendWorker
+        from rtp_llm.server.backend_rpc_server_visitor import (
+            create_backend_rpc_server_visitor,
+        )
+
+        config = self.config(dp=4, local_size=4, world_rank=4)
+        model_config = SimpleNamespace(
+            ckpt_path="unused",
+            tokenizer_path="unused",
+            model_type="unused",
+            max_seq_len=1024,
+            attn_config=SimpleNamespace(tokens_per_block=16),
+        )
+        expected = ["127.0.0.1:8001", "127.0.0.1:8021"]
+        with (
+            patch(
+                "rtp_llm.distribute.distributed_server.socket.gethostbyname",
+                return_value="127.0.0.1",
+            ),
+            patch("rtp_llm.distribute.distributed_server.TCPStore") as store,
+            patch("rtp_llm.frontend.frontend_worker.TokenizerFactory.create"),
+            patch("rtp_llm.frontend.frontend_worker.Pipeline") as pipeline,
+            patch("rtp_llm.frontend.frontend_app.FrontendServer"),
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.BackendRPCServerVisitor"
+            ) as visitor,
+        ):
+            FrontendWorker(config, model_config, special_tokens=None)
+            self.assertEqual(pipeline.call_args.kwargs["addresses"], expected)
+            for pp_size in (1, 2):
+                with self.subTest(pp=pp_size):
+                    app_config = self.config(
+                        pp=pp_size, dp=4, local_size=4, world_rank=4
+                    )
+                    app = FrontendApp(app_config)
+                    app._init_grpc_client()
+                    client = app.grpc_client
+                    self.assertEqual(client.dp_addresses, expected)
+            create_backend_rpc_server_visitor(config, model_config)
+            self.assertEqual(visitor.call_args.kwargs["addresses"], expected)
+            store.assert_not_called()
 
 
 if __name__ == "__main__":

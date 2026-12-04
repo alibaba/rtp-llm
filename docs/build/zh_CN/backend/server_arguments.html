@@ -773,42 +773,38 @@ document.write(`
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_mode</span></code></p></td>
-<td><p>EPLB mode</p></td>
+<td><p>启动模式。STATS 采集计数。EPLB 和 ALL 在周期为正时可以重排专家。非 NONE 模式要求 EP 等于总进程数、PP=1，且关闭 FFN 分离。</p></td>
 <td><p>&quot;NONE&quot;</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--balance_method</span></code></p></td>
-<td><p>EPLB load balancing method.</p></td>
-<td><p>&quot;mix&quot;</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--redundant_expert</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--redundant_expert</span></code></p></td>
 <td><p>Number of redundant experts.</p></td>
 <td><p>0</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_update_time</span></code></p></td>
-<td><p>EPLB execution cycle.</p></td>
-<td><p>5000</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_update_time</span></code></p></td>
+<td><p>按模型步数计算的重排周期。设为 0 可关闭重排。</p></td>
+<td><p>0</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_balance_layer_per_step</span></code></p></td>
-<td><p>Number of layers updated per EPLB update.</p></td>
-<td><p>1</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_force_repack</span></code></p></td>
-<td><p>Globally repack EPLB experts.</p></td>
-<td><p>False</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_stats_window_size</span></code></p></td>
-<td><p>EPLB statistics window size.</p></td>
-<td><p>10</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_control_step</span></code></p></td>
-<td><p>(DEBUG) EPLB synchronization control parameter cycle.</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_stats_window_size</span></code></p></td>
+<td><p>按步数计算的统计窗口。启用重排时，取值范围为 1 至重排周期。</p></td>
 <td><p>100</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_test_mode</span></code></p></td>
-<td><p>(DEBUG) Enables ExpertBalancer test mode</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_rearrange_after_prefill</span></code></p></td>
+<td><p>计入 PDFUSION 的 prefill 统计，在下一次 decode 时重排。</p></td>
 <td><p>False</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--fake_balance_expert</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_rearrange_p2p_groups</span></code></p></td>
+<td><p>跨域重排专家时使用的 P2P 分组数。</p></td>
+<td><p>1</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_metrics_report_interval</span></code></p></td>
+<td><p>负载指标的上报周期，独立于重排。设为 0 可关闭上报。默认 prefill 每 100 步、decode/fusion 每 1000 步上报一次。</p></td>
+<td><p>-1</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_metrics_snapshot_max_files</span></code></p></td>
+<td><p>每个实例循环保留的专家计数快照数。设为 0 可关闭快照。</p></td>
+<td><p>0</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--fake_balance_expert</span></code></p></td>
 <td><p>(DEBUG) Enables expert pseudo-balancing mechanism.</p></td>
 <td><p>False</p></td>
 </tr>

@@ -92,6 +92,20 @@ def _build_variant(source_path):
     return None
 
 
+def _python_source_digest(source_path):
+    """Identify patched Python sources independently of action paths and mtimes."""
+    root = Path(source_path)
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root).as_posix().encode()
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
+
+
 def _cache_key(package_name, version, source_path, record_hash):
     # The interpreter ABI is part of the build identity too: a host can serve
     # jobs running different Python versions from the same pip variant (the
@@ -107,6 +121,10 @@ def _cache_key(package_name, version, source_path, record_hash):
     # Wheel patches change RECORD while keeping the version and repo name.
     if record_hash is not None:
         key += f"__{record_hash}"
+    if package_name == "flashinfer":
+        # Wheel patches retain the upstream version. Reusing an older stable
+        # copy would hide the patched CuTe kernels from the very tests using it.
+        key += "__" + _python_source_digest(source_path)
     return key
 
 

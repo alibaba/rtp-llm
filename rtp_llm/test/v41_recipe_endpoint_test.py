@@ -22,7 +22,7 @@ from rtp_llm.frontend.frontend_server import FrontendServer
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
     IMAGE_PLACEHOLDER,
     V41ImageProcessorConfig,
-    preprocess_image,
+    _preprocess_rgb_image,
 )
 from rtp_llm.openai.api_datatype import ChatCompletionRequest
 from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
@@ -53,6 +53,9 @@ class CharacterTokenizer:
 def make_renderer():
     renderer = DeepseekV41Renderer.__new__(DeepseekV41Renderer)
     renderer.tokenizer = CharacterTokenizer()
+    renderer.prompt_tokenizer = SimpleNamespace(
+        encode=lambda prompt: renderer.tokenizer.encode(prompt.text)
+    )
     renderer.think_mode = False
     renderer.generate_env_config = GenerateEnvConfig()
     renderer.think_start_tag = "<think>"
@@ -281,7 +284,7 @@ class EndpointAsyncPreparationTest(unittest.IsolatedAsyncioTestCase):
 
         def prepare_image(*args, **kwargs):
             preparation_threads.append(threading.get_ident())
-            return preprocess_image(*args, **kwargs)
+            return _preprocess_rgb_image(*args, **kwargs)
 
         def check_loop():
             self.assertIs(asyncio.get_running_loop(), loop)
@@ -349,7 +352,7 @@ class EndpointAsyncPreparationTest(unittest.IsolatedAsyncioTestCase):
             "rtp_llm.multimodal.multimodal_util.get_bytes_io_from_url",
             side_effect=slow_download,
         ), patch(
-            "rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor.preprocess_image",
+            "rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor._preprocess_rgb_image",
             side_effect=prepare_image,
         ):
             sse = await server.chat_completion(

@@ -361,7 +361,7 @@ bool waitForRegistryEvent(Predicate predicate) {
     return predicate();
 }
 
-class PrefillBatchCaptureTest: public DeviceTestBase {
+class BatchCaptureTest: public DeviceTestBase {
 protected:
     class OneSlotModel: public MockModel {
     public:
@@ -398,10 +398,9 @@ protected:
         std::vector<std::weak_ptr<GenerateStream>> batch_streams;
     };
 
-    void SetUp() override {
-        DeviceTestBase::SetUp();
+    void startEngine(LocalRpcServer& server, RoleType role) {
         CustomConfig config;
-        config.role_type = RoleType::PREFILL;
+        config.role_type = role;
         ModelConfig model_config;
         RuntimeConfig runtime_config;
         KVCacheConfig cache_config;
@@ -417,10 +416,9 @@ protected:
         engine_ = std::make_shared<CountingEngine>(params, nullptr);
         ASSERT_NE(model_, nullptr);
         ASSERT_TRUE(engine_->startLoop().ok());
-        server_.engine_ = engine_;
-        server_.maga_init_params_.pd_sep_config.role_type = RoleType::PREFILL;
-        server_.meta_ = std::make_shared<RpcServerRuntimeMeta>();
-        server_.cancel_registry_ = std::make_shared<PDCancelRegistry>(server_.meta_);
+        server.engine_ = engine_;
+        server.maga_init_params_.pd_sep_config.role_type = role;
+        server.meta_ = std::make_shared<RpcServerRuntimeMeta>();
     }
 
     static GenerateInputPB capture(int64_t id) {
@@ -439,15 +437,16 @@ protected:
 
     OneSlotModel* model_ = nullptr;
     std::shared_ptr<CountingEngine> engine_;
-    PrefillRpcServer server_;
 };
 
-TEST_F(PrefillBatchCaptureTest, BatchGenerateCallPreservesBackpressureAndReleasesRejectedStream) {
+TEST_F(BatchCaptureTest, FusionBatchPreservesBackpressureAndReleasesRejectedStream) {
+    LocalRpcServer server;
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PDFUSION));
     BatchGenerateInputPB batch;
     *batch.add_inputs() = capture(301);
     *batch.add_inputs() = capture(302);
     BatchGenerateOutputsPB response;
-    ASSERT_TRUE(server_.BatchGenerateCall(nullptr, &batch, &response).ok());
+    ASSERT_TRUE(server.BatchGenerateCall(nullptr, &batch, &response).ok());
     EXPECT_EQ(model_->requests, (std::vector<int64_t>{301, 302}));
     ASSERT_EQ(response.results_size(), 2);
     ASSERT_TRUE(response.results(0).has_final_output());
@@ -460,36 +459,42 @@ TEST_F(PrefillBatchCaptureTest, BatchGenerateCallPreservesBackpressureAndRelease
     EXPECT_EQ(response.results(1).error_info().error_message(), "capture slot occupied");
 
     ASSERT_EQ(engine_->batch_streams.size(), 2u);
-    const auto& registry = server_.cancel_registry_;
-    const auto handle = registry->find(302);
-    ASSERT_NE(handle, nullptr);
-    EXPECT_TRUE(handle->local_done.load());
-    EXPECT_TRUE(waitForRegistryEvent([&] {
-        std::lock_guard<std::mutex> lock(registry->mutex_);
-        return !handle->stream && engine_->batch_streams[1].expired();
-    }));
+    EXPECT_TRUE(engine_->batch_streams[1].expired());
 }
 
-TEST_F(PrefillBatchCaptureTest, BatchGenerateCallHonorsEarlyCancelWithoutCreatingStreamOrRequestingQuota) {
+TEST_F(BatchCaptureTest, PrefillEnqueueBatchHonorsEarlyCancelWithoutCreatingStreamOrRequestingQuota) {
+    PrefillRpcServer server;
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PREFILL));
+    server.cancel_registry_ = std::make_shared<PDCancelRegistry>(server.meta_);
     CancelRequestPB cancel;
     cancel.set_request_id(302);
     cancel.set_cancel_error_code(static_cast<int64_t>(ErrorCode::CANCELLED));
     cancel.set_cancel_error_message("cancel arrived before batch");
     CancelResponsePB ack;
-    ASSERT_TRUE(server_.Cancel(nullptr, &cancel, &ack).ok());
+    ASSERT_TRUE(server.Cancel(nullptr, &cancel, &ack).ok());
     ASSERT_EQ(ack.status(), CANCEL_STATUS_TOMBSTONED);
 
     const auto holder = capture(301);
     const auto stream = engine_->makeStream(QueryConverter::transQuery(&holder));
     ASSERT_TRUE(stream->hasHiddenStateCaptureReservation());
-    BatchGenerateInputPB batch;
-    *batch.add_inputs() = capture(302);
-    BatchGenerateOutputsPB response;
-    ASSERT_TRUE(server_.BatchGenerateCall(nullptr, &batch, &response).ok());
-    ASSERT_EQ(response.results_size(), 1);
-    ASSERT_TRUE(response.results(0).has_error_info());
-    EXPECT_EQ(response.results(0).error_info().error_code(), ErrorCodePB::CANCELLED);
-    EXPECT_EQ(response.results(0).error_info().error_message(), "cancel arrived before batch");
+    EnqueueBatchRequestPB batch;
+    auto* slot = batch.add_dp_slots();
+    slot->set_dp_rank(0);
+    auto* item = slot->add_requests()->mutable_input();
+    *item = capture(302);
+    auto* config = item->mutable_generate_config();
+    config->set_prefill_only(false);
+    config->set_max_new_tokens(2);
+    config->set_can_use_pd_separation(true);
+
+    EnqueueBatchResponsePB response;
+    ASSERT_TRUE(server.EnqueueBatch(nullptr, &batch, &response).ok());
+    EXPECT_EQ(response.successes_size(), 0);
+    ASSERT_EQ(response.errors_size(), 1);
+    EXPECT_EQ(response.errors(0).request_id(), 302);
+    EXPECT_EQ(response.errors(0).error_info().error_code(), static_cast<int64_t>(ErrorCode::CANCELLED));
+    EXPECT_EQ(response.errors(0).error_info().error_message(), "cancel arrived before batch");
+    EXPECT_TRUE(server.batch_entries_.empty());
     EXPECT_EQ(engine_->made, (std::vector<int64_t>{301}));
     EXPECT_TRUE(engine_->batch_streams.empty());
     EXPECT_EQ(model_->requests, (std::vector<int64_t>{301}));
