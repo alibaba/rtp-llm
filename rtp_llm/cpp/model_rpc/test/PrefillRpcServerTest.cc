@@ -419,6 +419,33 @@ TEST_F(PrefillRpcServerTest, AllocateNegotiatesPrefillCompletionPerAttempt) {
     }
 }
 
+TEST_F(PrefillRpcServerTest, TailExtensionRequiresDecodeToAcknowledgeTheSameWidth) {
+    TestDecodeRpcServer legacy_decode(false);
+    ASSERT_TRUE(legacy_decode.start());
+    GenerateInputPB request;
+    request.set_request_id(42);
+    request.add_token_ids(1);
+    auto context    = makeContext(&request);
+    auto connection = resource_.rpc_pool.getReadyConnection("127.0.0.1:" + std::to_string(legacy_decode.listenPort()),
+                                                            std::chrono::seconds(1));
+    ASSERT_TRUE(connection.ok());
+    context->grpc_connection = *connection;
+    TestPrefillRpcServer server;
+    auto&                cfg              = server.maga_init_params_.sp_config;
+    cfg.type                              = SP_TYPE_DSPARK;
+    cfg.gen_num_per_cycle                 = 5;
+    cfg.sp_dspark_confidence_mode         = "bounded";
+    cfg.sp_dspark_verify_mode             = "packed";
+    cfg.sp_dspark_verify_budget           = 3.4;
+    cfg.sp_dspark_ngram_mode              = "tail_extend";
+    cfg.sp_dspark_verify_max_draft_tokens = 7;
+    EXPECT_EQ(server.buildAllocateRequest(*context).dspark_tail_verify_width(), 7u);
+    server.remoteAllocateResourceForTest(*context);
+    EXPECT_EQ(context->error_info.code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(context->error_info.ToString().find("prefill=7, decode=0"), std::string::npos);
+    context->closeGrpcStream();
+}
+
 TEST_F(PrefillRpcServerTest, waitStreamBeforeRunUsesEachServerTimeout) {
     TestPrefillRpcServer first_server;
     first_server.setPrefillMaxWaitTimeoutForTest(1);

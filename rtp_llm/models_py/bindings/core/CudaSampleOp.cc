@@ -99,8 +99,11 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
 
     if (!point_mass) {
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(0) == batch_size, "draft_probs_d shape[0] mismatch");
-        RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(1) == num_speculative_tokens,
-                                "draft_probs_d shape[1] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(
+            params.draft_probs_d.size(1)
+                    == (params.draft_probability_steps < 0 ? num_speculative_tokens : params.draft_probability_steps)
+                && params.draft_probs_d.size(1) <= num_speculative_tokens,
+            "draft_probs_d shape[1] mismatch");
         RTP_LLM_CHECK_WITH_INFO(params.target_probs_indices_d.defined()
                                     || params.draft_probs_d.size(2) == target_vocab_size,
                                 "draft_probs_d shape[2] mismatch");
@@ -777,7 +780,8 @@ void rejectionSampling(const RejectionSamplingParams& params) {
             config.target_vocab_size,
             draft_compact_width,
             static_cast<int>(params.draft_probs_d.size(2)),
-            stream));
+            stream,
+            params.draft_probability_steps));
         draft_probs = aligned_draft_probs.data_ptr<float>();
     }
     check_cuda_value(invokeRejectionSampling(
@@ -803,7 +807,8 @@ void rejectionSampling(const RejectionSamplingParams& params) {
         compact ? accept_target_probs.data_ptr<float>() : nullptr,
         compact ? accept_draft_probs.data_ptr<float>() : nullptr,
         params.output_verified_draft_lengths_d.defined() ? params.output_verified_draft_lengths_d.data_ptr<int32_t>() :
-                                                           nullptr));
+                                                           nullptr,
+        compact ? config.num_speculative_tokens : params.draft_probability_steps));
 }
 
 bool rejectionSamplingSupportsFinalize() {
@@ -1335,6 +1340,7 @@ hipError_t invokeRejectionSampling(DType*      draft_probs,
 namespace rtp_llm {
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.draft_probability_steps < 0, "mixed neural/ngram rejection is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.output_verified_draft_lengths_d.defined(),
@@ -1667,6 +1673,7 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
 }
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.draft_probability_steps < 0, "mixed neural/ngram rejection is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(false, "rejection sampling is not supported on this device");

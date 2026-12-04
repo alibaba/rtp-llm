@@ -188,9 +188,8 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
     RTP_LLM_CHECK_WITH_INFO(
         new_batch_size <= max_batch_size_, "too many batches, expect < %d, found %d", max_batch_size_, new_batch_size);
 
-    if (seq_length_ + num_new_tokens > max_token_num) {
-        num_new_tokens = max_token_num - seq_length_;
-    }
+    // A preceding async round may already have reached the output limit.
+    num_new_tokens                 = std::min(num_new_tokens, std::max(0, max_token_num - seq_length_));
     const bool commits_first_token = seq_length_ == input_length && num_new_tokens > 0;
 
     // # NOTE: new tokens indicate num of newly genearted tokens
@@ -205,7 +204,7 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
         if (is_beam_search) {
             return (new_tokens_ptr + max_num_new_tokens * batch_idx)[seq_length_ + token_idx];
         } else {
-            return (new_tokens_ptr + num_new_tokens * batch_idx)[token_idx];
+            return (new_tokens_ptr + max_num_new_tokens * batch_idx)[token_idx];
         }
     };
 
@@ -223,7 +222,7 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
             if (batch_size_ != new_batch_size && i > 0) {
                 memcpy(data(i), data(0), sizeof(int) * seq_length_);
             }
-            memcpy(data(i) + seq_length_, new_tokens_ptr + i * num_new_tokens, sizeof(int) * num_new_tokens);
+            memcpy(data(i) + seq_length_, new_tokens_ptr + i * max_num_new_tokens, sizeof(int) * num_new_tokens);
         }
     }
     batch_size_ = new_batch_size;

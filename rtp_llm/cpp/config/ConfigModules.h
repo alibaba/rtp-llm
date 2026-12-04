@@ -429,7 +429,7 @@ struct SpeculativeExecutionConfig {
     // accepts fractional averages; adaptive uses an integral cold-start budget.
     // The -1 sentinel requests the full gamma width.
     double sp_dspark_verify_budget = -1.0;
-    // Derived at engine startup for fractional fixed budgets. Index B stores the draft rows for B requests.
+    // Index B stores the exact live draft count for fractional budgets and fixed-budget ngram extension.
     std::vector<int64_t> sp_dspark_draft_rows_by_batch;
     // dense preserves the legacy physical width; packed computes only each
     // selected prefix and its anchor in DeepSeek V4.1 decode.
@@ -437,6 +437,12 @@ struct SpeculativeExecutionConfig {
     // fixed uses the configured budget; adaptive chooses it from historical
     // confidence and measured GPU round times before sampling the next round.
     std::string sp_dspark_verify_budget_mode = "fixed";
+    // Largest decode batch supported by the fused bounded-prefix planner for eight positions.
+    static constexpr int kNgramMaxDecodeBatch = 256;
+    std::string          sp_dspark_ngram_mode = "off";
+    // Zero selects the neural width when off and eight candidates for tail extension.
+    int64_t     sp_dspark_verify_max_draft_tokens = 0;
+    int64_t     verifyDraftWidth() const;
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
 

@@ -56,6 +56,9 @@ public:
     virtual std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs);
 
+    // Start prompt-only speculative state while the decode rank fetches KV pages.
+    virtual void stageDSparkNgramPrompt(const std::shared_ptr<GenerateStream>&) {}
+
     virtual std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input);
 
     virtual absl::Status stop() = 0;

@@ -82,6 +82,34 @@ TEST_F(RtpLLMSpeculativeMetricsTest, SkipsUnsetDecisionAndEmptyAcceptance) {
     expectSnapshot({});
 }
 
+TEST_F(RtpLLMSpeculativeMetricsTest, NgramLookupRowsReportZeroAndOmitIneligibleRounds) {
+    RtpLLMSpeculativeEngineMetricsCollector collector;
+    report(collector, "0");
+    collector.ngram_ready_rows         = 0;
+    collector.ngram_pending_rows       = 2;
+    collector.ngram_max_pending_rounds = 7;
+    collector.ngram_missing_lease_rows = 1;
+    report(collector, "1");
+
+    auto rank1 = latencySamples();
+    rank1.insert({{"rtp_llm_sp_ngram_ready_rows", {0}},
+                  {"rtp_llm_sp_ngram_pending_rows", {2}},
+                  {"rtp_llm_sp_ngram_max_pending_rounds", {7}},
+                  {"rtp_llm_sp_ngram_missing_lease_rows", {1}}});
+    expectSnapshot({{"0", latencySamples()}, {"1", rank1}});
+}
+
+TEST_F(RtpLLMSpeculativeMetricsTest, ReportsMeasuredNgramTailTokensIncludingZero) {
+    RtpLLMSpeculativeEngineMetricsCollector collector;
+    collector.ngram_tail_tokens = DSparkNgramTailTokenCounts{4, 1, 0};
+    report(collector);
+    auto expected = latencySamples();
+    expected.insert({{"rtp_llm_sp_ngram_tail_selected_tokens", {4}},
+                     {"rtp_llm_sp_ngram_tail_attempted_tokens", {1}},
+                     {"rtp_llm_sp_ngram_tail_accepted_tokens", {0}}});
+    expectSnapshot({{"0", expected}});
+}
+
 TEST_F(RtpLLMSpeculativeMetricsTest, ReportsZeroDecisionBeforeAcceptanceIsReady) {
     RtpLLMSpeculativeEngineMetricsCollector collector;
     collector.verify_budget           = 0;

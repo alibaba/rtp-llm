@@ -170,6 +170,99 @@ TEST(DSparkSamplerTest, TwoRoundResidualHistoryPreservesConditionalAcceptance) {
     }
 }
 
+TEST(DSparkSamplerTest, EmptyDraftWidthReturnsOneTargetBonusPerRequest) {
+    const c10::cuda::CUDAGuard guard(0);
+    const auto                 ints   = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    const auto                 floats = ints.dtype(torch::kFloat32);
+    const auto                 target = torch::tensor({2, 1}, ints).view({2, 1});
+    auto                       tokens = torch::empty_like(target), lengths = torch::empty({2}, ints);
+    execRejectionSampling({torch::empty({2, 0, 3}, floats),
+                           torch::empty({2, 0}, ints),
+                           torch::zeros({2, 1}, floats),
+                           torch::full({2, 1, 3}, 1.0f / 3.0f, floats),
+                           target,
+                           tokens,
+                           lengths,
+                           torch::ones({2}, ints.dtype(torch::kBool))});
+    EXPECT_TRUE(torch::equal(tokens, target));
+    EXPECT_TRUE(torch::equal(lengths, torch::ones_like(lengths)));
+}
+
+TEST(DSparkSamplerTest, MixedNeuralAndNgramRejectionMatchesExplicitOneHot) {
+    const auto    ints   = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    const auto    floats = ints.dtype(torch::kFloat32);
+    constexpr int batch = 4, neural = 5, vocab = 4;
+    for (int width : {7, 8}) {
+        auto ids = torch::ones({batch, width}, ints);
+        ids.select(0, 3).fill_(2);
+        auto target_ids   = torch::zeros({batch * (width + 1), 1}, ints);
+        auto target_probs = torch::tensor({0.5f, 0.25f, 0.25f, 0.0f}, floats)
+                                .view({1, 1, vocab})
+                                .expand({batch, width + 1, vocab})
+                                .contiguous();
+        auto q = torch::tensor({0.25f, 0.5f, 0.25f, 0.0f}, floats)
+                     .view({1, 1, vocab})
+                     .expand({batch, neural, vocab})
+                     .contiguous();
+        // Different q in the last row detects treating a [B,N,V] allocation as [B,W,V].
+        q.select(0, 3).zero_().select(1, 2).fill_(1.0f);
+        auto q_tail = torch::zeros({batch, width - neural, vocab}, floats);
+        q_tail.scatter_(2, ids.narrow(1, neural, width - neural).unsqueeze(-1).to(torch::kLong), 1.0f);
+        auto full     = torch::cat({q, q_tail}, 1);
+        auto uniforms = torch::zeros({batch, width + 1}, floats);
+        uniforms.select(0, 0).select(0, neural).fill_(0.8f);  // reject first tail, resample residual
+        uniforms.select(0, 1).select(0, 1).fill_(0.8f);       // reject neural q=0.5, p=0.25
+        uniforms.select(0, 3).select(0, 0).fill_(0.4f);       // reject row-dependent neural q=1
+        uniforms.select(1, width).fill_(0.75f);
+        const auto valid   = torch::tensor({width, width, neural, width}, ints);
+        const auto sampled = torch::tensor({true, true, false, true}, ints.dtype(torch::kBool));
+        auto run = [&](const torch::Tensor& probabilities, int neural_steps, bool compact_target, bool compact_draft) {
+            auto target_indices = torch::Tensor(), draft_indices = torch::Tensor();
+            auto target_p = target_probs, draft_p = probabilities;
+            if (compact_target) {
+                const auto support = torch::tensor({2, 0, 1}, ints).view({1, 1, 3});
+                target_indices     = support.expand({batch, width + 1, 3}).contiguous();
+                target_p           = target_probs.gather(2, target_indices.to(torch::kLong));
+                if (compact_draft) {
+                    draft_indices = support.expand({batch, probabilities.size(1), 3}).contiguous();
+                    draft_p       = probabilities.gather(2, draft_indices.to(torch::kLong));
+                }
+            }
+            auto tokens = torch::empty({batch, width + 1}, ints), lengths = torch::empty({batch}, ints);
+            execRejectionSampling({draft_p,
+                                   ids,
+                                   uniforms,
+                                   target_p,
+                                   target_ids,
+                                   tokens,
+                                   lengths,
+                                   sampled,
+                                   false,
+                                   false,
+                                   {},
+                                   true,
+                                   valid,
+                                   draft_indices,
+                                   target_indices,
+                                   {},
+                                   neural_steps});
+            return std::make_pair(tokens.cpu(), lengths.cpu());
+        };
+        for (bool compact_target : {false, true}) {
+            for (bool compact_draft : {false, true}) {
+                if (compact_draft && !compact_target)
+                    continue;
+                const auto expected = run(full, -1, compact_target, compact_draft);
+                const auto mixed    = run(q, neural, compact_target, compact_draft);
+                EXPECT_TRUE(torch::equal(mixed.first, expected.first));
+                EXPECT_TRUE(torch::equal(mixed.second, expected.second));
+                EXPECT_TRUE(torch::equal(mixed.second, torch::tensor({neural + 1, 2, 1, 1}, torch::kInt32)));
+                EXPECT_NE(mixed.first[0][neural].item<int>(), 1);
+            }
+        }
+    }
+}
+
 TEST(DSparkSamplerTest, CompactRejectionMatchesDenseForAcceptedAndRejectedTokens) {
     const c10::cuda::CUDAGuard guard(0);
     const auto                 ints           = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
@@ -1880,6 +1973,38 @@ TEST(DSparkPrefixPlannerTest, MatchesIndependentFrontierForAllSmallDyadicInputs)
                 EXPECT_TRUE(lengths.is_contiguous());
                 EXPECT_TRUE(torch::equal(lengths.cpu(), expected));
                 EXPECT_EQ(lengths.sum().item<int64_t>(), budget);
+            }
+        }
+    }
+}
+
+TEST(DSparkPrefixPlannerTest, NgramMissesNeverConsumeBudgetEvenAtZeroConfidence) {
+    for (auto device : {torch::kCPU, torch::kCUDA}) {
+        const auto ints = torch::TensorOptions().device(device).dtype(torch::kInt32);
+        for (int width : {7, 8}) {
+            const int tail_width = width - 5;
+            for (int hits : {0, tail_width}) {
+                SamplerOutput draft;
+                draft.token_ids        = torch::ones({3, 5}, ints);
+                draft.confidence_rates = torch::zeros({3, 5}, ints.dtype(torch::kFloat));
+                draft.all_probs        = torch::rand({3, 5, 4}, ints.dtype(torch::kFloat));
+                const auto original_q  = draft.all_probs;
+                const auto hit_lengths = torch::tensor({0, hits, hits ? 1 : 0}, ints);
+                SpeculativeSampler::appendDSparkNgramTail(draft,
+                                                          torch::zeros({3, tail_width}, ints),
+                                                          hit_lengths,
+                                                          torch::ones({3, tail_width}, ints.dtype(torch::kFloat)));
+                ASSERT_TRUE(draft.all_probs.is_same(original_q));
+                ASSERT_EQ(draft.token_ids.size(1), width);
+                auto order = torch::arange(3, ints.dtype(torch::kInt64));
+                for (int k = 0; k <= 15; ++k) {
+                    // With every prefix score zero, eligible positions fill in stable request order.
+                    auto actual = SpeculativeSampler::buildValidDraftLengths(
+                        draft.confidence_rates, order, k, draft.candidate_lengths);
+                    const int first  = std::min(5, k);
+                    const int second = std::min(5 + hits, k - first);
+                    ASSERT_TRUE(torch::equal(actual, torch::tensor({first, second, k - first - second}, ints)));
+                }
             }
         }
     }

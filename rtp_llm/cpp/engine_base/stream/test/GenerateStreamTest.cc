@@ -29,6 +29,30 @@ using namespace std;
 
 namespace rtp_llm {
 
+TEST(CompleteTokenIdsTest, LastSpeculativePacketClipsEachRowToLimitAtOneMillionTokens) {
+    constexpr int context = 1 << 20, width = 8, limit = context - 3 * width;
+    auto          input    = std::make_shared<GenerateInput>();
+    input->input_ids       = torch::tensor({1}, torch::kInt32);
+    input->generate_config = std::make_shared<GenerateConfig>();
+    CompleteTokenIds history(2, 2, context, 64);
+    history.init(input);
+    history.setSeqLength(limit - 2);
+    // Accepting all eight drafts plus a bonus leaves only two user-visible tokens.
+    auto packet  = torch::arange(2 * (width + 1), torch::kInt32).view({2, width + 1});
+    int  invalid = -1;
+    ASSERT_TRUE(history.update(packet, 0, width + 1, 1, limit, 100, false, 1, invalid));
+    EXPECT_EQ(history.seqLength(), limit);
+    for (int row = 0; row < 2; ++row) {
+        EXPECT_EQ(history.data(row)[limit - 2], row * (width + 1));
+        EXPECT_EQ(history.data(row)[limit - 1], row * (width + 1) + 1);
+        EXPECT_EQ(history.data(row)[limit], 0);
+    }
+    // An already submitted packet cannot write past a tightened limit or rewind history.
+    ASSERT_TRUE(history.update(packet, 0, width + 1, 1, limit - 1, 100, false, 1, invalid));
+    EXPECT_EQ(history.seqLength(), limit);
+    EXPECT_EQ(history.data(1)[limit], 0);
+}
+
 TEST(CompleteTokenIdsTest, RowHashIdentityPreservesCopiedReuseBoundaries) {
     auto input             = std::make_shared<GenerateInput>();
     input->input_ids       = torch::arange(16, torch::kInt32);
@@ -348,6 +372,71 @@ TEST_F(GenerateStreamTest, PublishedVerifiedDraftCountPrecedesTerminalWindowClip
     auto output = stream->nextOutput(1);
     ASSERT_TRUE(output.ok());
     EXPECT_EQ(output.value().generate_outputs[0].aux_info.speculative_verified_draft_tokens, 5);
+}
+
+TEST_F(GenerateStreamTest, TailPacketClipsHistoryAndLogprobsAtFirstEligibleStopAtLengthLimit) {
+    autil::EnvGuard       perf("PERF_TEST", "0");
+    GenerateStreamBuilder builder;
+    ResourceContext       context;
+    context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+    ASSERT_TRUE(context.cache_manager->init());
+    const auto selected = torch::tensor({{-1.f, -2.f, -3.f, -4.f}}, torch::kFloat32);
+    struct Case {
+        std::vector<int>              packet;
+        std::vector<std::vector<int>> stops;
+        int                           minimum;
+        bool                          ignore_eos;
+        int                           expected;
+    };
+    for (const auto& test : std::vector<Case>{{{17, 0, 19, 20}, {}, 0, false, 2},
+                                              {{17, 18, 19, 20}, {{19}, {17, 18}}, 0, false, 2},
+                                              {{0, 18, 19, 20}, {{18}}, 2, false, 2},
+                                              {{17, 0, 19, 20}, {{0}}, 0, true, 3}}) {
+        for (bool tail : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "tail=" << tail << " first=" << test.packet.front()
+                                              << " minimum=" << test.minimum << " ignore_eos=" << test.ignore_eos);
+            auto config             = std::make_shared<GenerateConfig>();
+            config->return_logprobs = true;
+            config->top_logprobs    = 1;
+            config->max_new_tokens  = 3;
+            config->min_new_tokens  = test.minimum;
+            config->ignore_eos      = test.ignore_eos;
+            config->stop_words_list = test.stops;
+            auto stream             = builder.createContextStream({1}, config, context);
+            stream->generate_status_->status.store(StreamState::RUNNING);
+            auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+            buffer->tokens = torch::zeros({1, 1}, torch::kInt32);
+            stream->setSPOutputBuffer(buffer);
+
+            const auto           tokens = torch::tensor(test.packet, torch::kInt32).unsqueeze(0);
+            StreamSpecUpdateInfo update{tokens, 4, -1, {}, {}};
+            update.clip_at_first_stop    = tail;
+            update.token_logprobs        = selected;
+            update.top_logprob_token_ids = tokens.unsqueeze(2);
+            update.top_logprobs          = selected.unsqueeze(2);
+            stream->specUpdate(update);
+            ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+            if (tail) {
+                // A submitted second round sees the previous GenerateDone before the scheduler commits FINISHED.
+                stream->specUpdate(update);
+                ASSERT_FALSE(stream->hasError());
+            }
+            const int count = tail ? test.expected : 3;
+            EXPECT_EQ(stream->outputTokenLen(), count);
+            EXPECT_EQ(stream->getLatestTokens(count),
+                      (std::vector<int>{test.packet.begin(), test.packet.begin() + count}));
+            EXPECT_EQ(buffer->tokens.data_ptr<int>()[0], test.packet[count - 1]);
+            auto result = stream->nextOutput(1);
+            ASSERT_TRUE(result.ok());
+            const auto& output = result.value().generate_outputs.front();
+            EXPECT_EQ(output.logprobs_count, count);
+            EXPECT_TRUE(torch::equal(output.output_ids, tokens.narrow(1, 0, count)));
+            ASSERT_TRUE(output.token_logprobs && output.top_logprob_token_ids && output.top_logprobs);
+            EXPECT_TRUE(torch::equal(*output.token_logprobs, selected[0].narrow(0, 0, count)));
+            EXPECT_TRUE(torch::equal(*output.top_logprob_token_ids, tokens[0].narrow(0, 0, count).unsqueeze(1)));
+            EXPECT_TRUE(torch::equal(*output.top_logprobs, selected[0].narrow(0, 0, count).unsqueeze(1)));
+        }
+    }
 }
 
 TEST_F(GenerateStreamTest, SpeculativeEndpointBookkeepingIsDecodeOnly) {

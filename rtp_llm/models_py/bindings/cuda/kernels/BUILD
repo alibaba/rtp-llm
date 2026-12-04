@@ -334,6 +334,18 @@ cc_library(
 )
 
 cc_library(
+    name = "dspark_ngram",
+    srcs = ["dspark_ngram.cu"],
+    hdrs = ["dspark_ngram.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "dspark_confidence",
     srcs = ["dspark_confidence.cu"],
     hdrs = ["dspark_confidence.h"],

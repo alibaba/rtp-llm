@@ -316,6 +316,45 @@ class DSparkConfidenceArgumentsTest(TestCase):
                     "bounded" if size >= 15 else "off",
                 )
 
+    def test_ngram_pickle_and_integer_capture_use_exact_eligible_budget(self):
+        from rtp_llm.config.engine_config import (
+            EngineConfig,
+            dspark_draft_rows_by_batch,
+        )
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark"],
+            {
+                "GEN_NUM_PER_CIRCLE": "5",
+                "SP_DSPARK_NGRAM_MODE": "tail_extend",
+                "SP_DSPARK_VERIFY_MAX_DRAFT_TOKENS": "7",
+                "SP_DSPARK_VERIFY_MODE": "packed",
+                "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+            },
+        )
+        configs.sp_config = pickle.loads(pickle.dumps(configs.sp_config))
+        self.assertEqual(configs.sp_config.sp_dspark_ngram_mode, "tail_extend")
+        self.assertEqual(configs.sp_config.sp_dspark_verify_max_draft_tokens, 7)
+        # KVCM includes this serialized draft description in its instance identity.
+        old_config = type(configs.sp_config).__new__(type(configs.sp_config))
+        old_config.__setstate__(configs.sp_config.__getstate__()[:17])
+        self.assertEqual(old_config.sp_dspark_ngram_mode, "off")
+        self.assertEqual(len(old_config.__getstate__()), 17)
+        self.assertEqual(configs.sp_config.to_string(), old_config.to_string())
+        configs.concurrency_config.concurrency_limit = 4
+        engine = EngineConfig.create(configs)
+        engine.runtime_config.max_generate_batch_size = 4
+        for budget, rows in (
+            (0, [0, 0, 0, 0, 0]),
+            (5, [0, 5, 10, 15, 20]),
+            (3.4, [0, 4, 7, 11, 14]),
+        ):
+            engine.sp_config.sp_dspark_verify_budget = budget
+            self.assertEqual(dspark_draft_rows_by_batch(engine), rows)
+            self.assertEqual(engine.sp_config.to_string(), old_config.to_string())
+
     def test_fixed_draft_rows_follow_final_worker_config_after_pickle(self):
         from rtp_llm.config.engine_config import (
             EngineConfig,

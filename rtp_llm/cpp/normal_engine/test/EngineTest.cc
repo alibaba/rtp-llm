@@ -45,6 +45,49 @@ class NormalEngineTest: public DeviceTestBase {
 public:
 };
 
+TEST_F(NormalEngineTest, TailPromptMustLeaveSpaceForHandoffAndTheVerifyReserve) {
+    CustomConfig config;
+    config.role_type                       = RoleType::DECODE;
+    auto engine                            = createMockEngine(config, false);
+    engine->sp_config.sp_dspark_ngram_mode = "tail_extend";
+    engine->model_config_.max_seq_len      = 64;
+    engine->reserve_step_                  = 24;
+    const int limit                        = engine->model_config_.max_seq_len - engine->reserve_step_;
+    ASSERT_GT(limit, 1);
+    for (const int len : {limit - 1, limit, limit + 1}) {
+        auto input                             = std::make_shared<GenerateInput>();
+        input->input_ids                       = torch::zeros({len}, torch::kInt32);
+        input->generate_config                 = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens = 8;
+        auto stream                            = engine->makeStream(input);
+        EXPECT_EQ(stream->hasError(), len >= limit);
+        if (len >= limit) {
+            EXPECT_EQ(stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, NgramCapsActiveDecodeBatchIndependentlyOfAdmissionSlots) {
+    EngineInitParams params;
+    auto&            spec      = params.sp_config;
+    spec.type                  = SP_TYPE_DSPARK;
+    spec.sp_dspark_verify_mode = "packed";
+    spec.sp_dspark_ngram_mode  = "tail_extend";
+    spec.sp_dspark_draft_rows_by_batch.resize(281);
+    params.pd_sep_config.role_type                = RoleType::DECODE;
+    params.concurrency_config.concurrency_limit   = 280;
+    params.runtime_config.max_generate_batch_size = 280;
+    params.hw_kernel_config.enable_cuda_graph     = false;
+    EXPECT_EQ(NormalEngine::fractionalDSparkBatchLimit(params).value(), 256);
+
+    params.hw_kernel_config.enable_cuda_graph          = true;
+    params.hw_kernel_config.decode_capture_batch_sizes = {1, 88, 200};
+    EXPECT_EQ(NormalEngine::fractionalDSparkBatchLimit(params).value(), 200);
+    spec.sp_dspark_ngram_mode                 = "off";
+    params.hw_kernel_config.enable_cuda_graph = false;
+    EXPECT_EQ(NormalEngine::fractionalDSparkBatchLimit(params).value(), 280);
+}
+
 TEST_F(NormalEngineTest, DecodeFifoQueuesRequestsBeyondFractionalCaptureCapacity) {
     CustomConfig config;
     config.role_type = RoleType::DECODE;
@@ -906,6 +949,27 @@ TEST_F(NormalEngineTest, testPrefillAsyncRechecksPreparedCancellationAndTimeout)
         }
         EXPECT_FALSE(c->hasPendingAsyncBookkeeping());
         EXPECT_TRUE(engine.getScheduler().empty());
+    }
+}
+
+TEST_F(NormalEngineTest, testRejectNgramTailWithoutProposalModel) {
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up              = false;
+    params.sp_config.type                      = SP_TYPE_DSPARK;
+    params.sp_config.gen_num_per_cycle         = 5;
+    params.sp_config.sp_dspark_ngram_mode      = "tail_extend";
+    params.sp_config.sp_dspark_verify_mode     = "packed";
+    params.sp_config.sp_dspark_confidence_mode = "bounded";
+    params.sp_config.sp_dspark_verify_budget   = 3.5;
+    try {
+        NormalEngine engine(params, nullptr);
+        FAIL() << "tail extension without a proposal model must fail initialization";
+    } catch (const std::exception& error) {
+        EXPECT_NE(std::string(error.what()).find("DSpARK ngram tail requires a DSpARK proposal model"),
+                  std::string::npos);
     }
 }
 

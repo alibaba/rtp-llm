@@ -49,6 +49,8 @@ DSparkPackedTargetLayout prepareDSparkPackedTargetVerifyModelInput(int          
 // Plan confidence prefixes and materialize packed verification inputs
 // together. The host-known budget fixes every output shape; the identity
 // permutation must have been frozen before sampling this round's drafts.
+// With candidate_lengths, the caller guarantees enough real prefixes to fill
+// the budget (tail lookups always retain every neural candidate).
 // Unsupported CUDA geometries retain the existing planner/packing path.
 DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int                         propose_step,
                                                                     const DSparkRoundState&     round_state,
@@ -59,8 +61,9 @@ DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int         
                                                                     int64_t                     total_draft_budget,
                                                                     TensorHolder&               host_holder,
                                                                     torch::Tensor&              valid_draft_lengths,
-                                                                    torch::Tensor* owned_proposals     = nullptr,
-                                                                    bool           force_packed_layout = false);
+                                                                    torch::Tensor*       owned_proposals     = nullptr,
+                                                                    bool                 force_packed_layout = false,
+                                                                    const torch::Tensor& candidate_lengths   = {});
 
 torch::Tensor expandDSparkPositionIds(const torch::Tensor& position_bases, int64_t width);
 

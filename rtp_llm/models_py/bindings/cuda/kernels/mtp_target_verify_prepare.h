@@ -26,9 +26,9 @@ struct MtpDSparkBudgetedVerifyInputs {
 };
 
 // One launch computes bounded confidence lengths and both packed/dense verify
-// outputs. Supports CUDA FP32 [B,G] rates, 2 <= B <= 128, 1 <= G <= 8, and
-// B*G <= 1024. Integer sources follow tryMtpDSparkVerifyPrepare's int32/stride
-// contract. Zero budget is supported; full budget retains the dense fallback.
+// outputs for CUDA FP32 [B,G] rates, 2 <= B <= 256 and 1 <= G <= 8.
+// Integer sources follow tryMtpDSparkVerifyPrepare's int32/stride contract.
+// Zero budget selects anchors only. Full budget requires allow_full_budget.
 // The pre-proposal identity permutation is copied into kernel arguments; no
 // host pointer or upload survives this call. A captured graph therefore keeps
 // that permutation, while all device input contents may change on replay.
@@ -44,7 +44,8 @@ MtpDSparkBudgetedVerifyInputs tryMtpDSparkBudgetedVerifyPrepare(const torch::Ten
                                                                 int64_t                     total_draft_budget,
                                                                 cudaStream_t                stream,
                                                                 bool                        copy_proposals    = false,
-                                                                bool                        allow_full_budget = false);
+                                                                bool                        allow_full_budget = false,
+                                                                const torch::Tensor&        candidate_lengths = {});
 
 // Assemble both page tables directly from device snapshots and pinned host
 // suffixes. Returns false without launching for unsupported layouts/devices.
