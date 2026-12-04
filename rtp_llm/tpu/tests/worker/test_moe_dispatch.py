@@ -605,3 +605,81 @@ def test_tokamax_fused_moe_removed_inside_shard_map_and_fused_rs_shapes() -> Non
             mesh=mesh2, in_specs=(P("ep", None), P("ep", None), P("ep", None), P("ep", None, None), P("ep", None, None)), out_specs=P("ep", None),
         )(h_in, tw_in, ti_in, w13_in, w2_in)
     assert seen_rs == [((16, 128), (16, 4), (8, 4), True)]
+
+
+def test_tpu_inf_moe_lowtok_ep8_passes_zero_experts_start_with_local_routing_table() -> None:
+    """Verify local routing_table(loc_ids, wts, e_loc) passes experts_start=0 across ep=8 ranks 0..7."""
+    jax, jnp, devs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.kernels import moe_dispatch
+
+    e_loc, ep_size, topk, t_all, h_dim, inter = 32, 8, 8, 16, 128, 256
+    num_experts = e_loc * ep_size
+    mesh8 = Mesh(np.array(devs[:ep_size]), axis_names=("ep",))
+    sh_x, sh_e = NamedSharding(mesh8, P("ep", None)), NamedSharding(mesh8, P("ep", None, None))
+    sh_s = NamedSharding(mesh8, P("ep", None, None, None))
+
+    h_in = jax.device_put(jnp.ones((t_all, h_dim), jnp.bfloat16), sh_x)
+    # Route tokens across all 8 ranks (0..255), specifically exercising ranks 4..7 (exp_start >= 128).
+    ti_np = ((np.arange(t_all)[:, None] * 17 + np.arange(topk)[None, :] * e_loc) % num_experts).astype(np.int32)
+    tw_np = np.full((t_all, topk), 1.0 / topk, dtype=np.float32)
+    ti_in = jax.device_put(jnp.asarray(ti_np), sh_x)
+    tw_in = jax.device_put(jnp.asarray(tw_np), sh_x)
+    w13_in = jax.device_put(jnp.zeros((num_experts, h_dim, 2 * inter), jnp.float8_e4m3fn), sh_e)
+    w2_in = jax.device_put(jnp.zeros((num_experts, inter, h_dim), jnp.float8_e4m3fn), sh_e)
+    s13_in = jax.device_put(jnp.ones((num_experts, 1, 1, 2 * inter), jnp.float32), sh_s)
+    s2_in = jax.device_put(jnp.ones((num_experts, 1, 1, h_dim), jnp.float32), sh_s)
+
+    seen_rt_e_loc: List[int] = []
+    seen_calls: List[tuple[Any, Any, Any, tuple[int, ...], int]] = []
+
+    def _fake_routing_table(loc_ids: Any, wts: Any, n_loc: int) -> Any:
+        seen_rt_e_loc.append(int(n_loc))
+        lanes = ((int(n_loc) + 127) // 128) * 128
+        hits_s = jnp.zeros((int(loc_ids.shape[0]), lanes), dtype=jnp.float32)
+        for slot in range(int(loc_ids.shape[1])):
+            lid = loc_ids[:, slot]
+            valid = (lid >= 0) & (lid < int(n_loc))
+            safe_lid = jnp.where(valid, lid, jnp.int32(0))
+            hits_s = hits_s.at[jnp.arange(int(loc_ids.shape[0])), safe_lid].add(jnp.where(valid, wts[:, slot], 0.0))
+        return hits_s
+
+    def _fake_moe_lowtok(
+        h_all: Any, rt_or_lg: Any, w1: Any, _s1: Any, w2_: Any, _s2: Any,
+        *, experts_start: Any = 0, topk: Any = None, from_logits: bool = False,
+    ) -> Any:
+        seen_calls.append((experts_start, topk, from_logits, tuple(rt_or_lg.shape), int(w1.shape[0])))
+        gid = experts_start + jnp.arange(int(w1.shape[0]), dtype=jnp.int32)
+        oob = jnp.any((gid < 0) | (gid >= int(rt_or_lg.shape[1])))
+        safe_gid = jnp.clip(gid, 0, int(rt_or_lg.shape[1]) - 1)
+        rank_wt = jnp.sum(rt_or_lg[:, safe_gid], axis=1, keepdims=True)
+        return jnp.where(oob, jnp.nan, jnp.broadcast_to(rank_wt.astype(h_all.dtype), h_all.shape))
+
+    fake_lt = SimpleNamespace(routing_table=_fake_routing_table, moe_lowtok=_fake_moe_lowtok)
+    spec_lt = _spec(
+        model_key="qwen35", phase="decode", dtype="fp8", total_tokens=t_all,
+        hidden_size=h_dim, moe_inter=inter, num_experts=num_experts, topk=topk, ep_size=ep_size,
+    )
+    disp = AdaptiveMoeDispatcher(avail=_ALL_AVAIL)
+    assert disp.select(spec_lt).backend == "tpu_inf_moe_lowtok"
+
+    with patch.object(moe_dispatch, "import_tpu_inference", return_value=fake_lt):
+        y_out = spmd.shard_map_compat(
+            jax,
+            lambda hx, wx, ix, w1, s1, w2_, s2: disp.forward(
+                MoeForwardInputs(h_local=hx, w13=w1, w2=w2_, s13=s1, s2=s2, topk_weights=wx, topk_ids=ix), spec_lt
+            ),
+            mesh=mesh8,
+            in_specs=(P("ep", None), P("ep", None), P("ep", None), P("ep", None, None), P("ep", None, None, None), P("ep", None, None), P("ep", None, None, None)),
+            out_specs=P("ep", None),
+        )(h_in, tw_in, ti_in, w13_in, s13_in, w2_in, s2_in)
+
+    assert seen_rt_e_loc == [e_loc]
+    assert len(seen_calls) == 1
+    exp_start_arg, topk_arg, from_logits_arg, rt_shape, n_loc = seen_calls[0]
+    assert topk_arg is None and from_logits_arg is False
+    assert rt_shape == (t_all, 128) and n_loc == e_loc
+    assert int(exp_start_arg) == 0
+    y_np = np.asarray(y_out, dtype=np.float32)
+    assert y_np.shape == (t_all, h_dim) and np.all(np.isfinite(y_np))
+    np.testing.assert_allclose(y_np, 1.0, atol=1e-2)

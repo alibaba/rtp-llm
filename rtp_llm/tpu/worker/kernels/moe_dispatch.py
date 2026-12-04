@@ -318,7 +318,7 @@ def _run_tpu_inf_moe_lowtok(inputs: MoeForwardInputs, spec: MoeDispatchSpec) -> 
         ids = lax.all_gather(inputs.topk_ids.astype(jnp.int32), spec.ep_axis, axis=0, tiled=True) if use_ep else inputs.topk_ids.astype(jnp.int32)
         wts = lax.all_gather(inputs.topk_weights.astype(jnp.float32), spec.ep_axis, axis=0, tiled=True) if use_ep else inputs.topk_weights.astype(jnp.float32)
         loc_ids = jnp.where((ids >= exp_start) & (ids < exp_start + e_loc), ids - exp_start, jnp.int32(-1)) if use_ep else ids
-        out = lt_mod.moe_lowtok(h_in, lt_mod.routing_table(loc_ids, wts, e_loc), inputs.w13, s13_4, inputs.w2, s2_4, experts_start=exp_start, topk=None)
+        out = lt_mod.moe_lowtok(h_in, lt_mod.routing_table(loc_ids, wts, e_loc), inputs.w13, s13_4, inputs.w2, s2_4, experts_start=0, topk=None)
     return (lax.psum_scatter(out, spec.ep_axis, scatter_dimension=0, tiled=True) if use_ep else out).astype(h_loc.dtype)
 
 
