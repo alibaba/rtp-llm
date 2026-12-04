@@ -413,6 +413,11 @@ struct PyModelInputs {
     // Fixed-address int32 [layers, local_experts] accumulators; undefined when monitoring is disabled.
     torch::Tensor expert_token_counts;
 
+    // Optional aliases to host metadata retained by the input owner. Encoder
+    // scheduling can consume these without synchronizing device tensors.
+    torch::Tensor input_ids_host;
+    torch::Tensor text_tokens_mask_host;
+
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
     }

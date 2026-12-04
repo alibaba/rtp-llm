@@ -91,6 +91,23 @@ public:
                    MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL);
     ~PyWrappedModel();
 
+    bool usePooledEmbeddingForward(const py::object& handler) {
+        // Graph replay produces full token rows. Its scorer must use the full-output contract.
+        if (enable_cuda_graph_ || !py::hasattr(handler, "score_pooled_rows")
+            || !py::hasattr(py_model_, "get_pooled_embedding_forward")) {
+            return false;
+        }
+        auto forward = py_model_.attr("get_pooled_embedding_forward")(handler);
+        if (forward.is_none()) {
+            return false;
+        }
+        // A pooled encoder may build its own ragged attention plan from CPU lengths.
+        pooled_host_attention_lengths_ =
+            py::getattr(forward, "uses_host_attention_lengths", py::bool_(false)).cast<bool>();
+        py_forward_method_ = std::move(forward);
+        return true;
+    }
+
     GptModelOutputs      forward(const GptModelInputs& inputs) override;
     const torch::Tensor& proposalLogitsBuffer() const {
         return proposal_logits_buffer_;
@@ -125,7 +142,9 @@ private:
                                                            bool                  defer_device_metadata = false);
     torch_ext::PyEmbeddingInputs    buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs   buildPyMultimodalInputs(const GptModelInputs& inputs);
-    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs& inputs, const torch::Tensor& prepared_position_ids = torch::Tensor());
+    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs& inputs,
+                                                             const torch::Tensor&  prepared_position_ids,
+                                                             const torch::Tensor&  prepared_type_ids);
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                                    const GptModelInputs&         inputs);
     GptModelOutputs                 callForwardPostLayers(torch::Tensor         hidden_states,
@@ -201,9 +220,12 @@ private:
     int                                dspark_capacity_query_width_{0};
     std::vector<DSparkCudaGraphBudget> dspark_graph_budgets_;
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
-    py::object                         py_model_;
-    py::object                         py_forward_method_;
-    py::object                         held_attn_pyobj_;
+    py::object                 py_model_;
+    py::object                 py_forward_method_;
+    bool                       pooled_host_attention_lengths_ = false;
+    bool                       prepare_attention_in_forward_  = false;
+    bool                       use_host_multimodal_locs_      = false;
+    py::object                 held_attn_pyobj_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};
@@ -428,6 +450,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                  dspark_model_role_ == DSparkModelRole::COMMIT  ? "forward_commit" :
                                                                                   "forward";
     py_forward_method_         = py_model_.attr(forward_method);
+    prepare_attention_in_forward_ =
+        py::getattr(py_model_, "prepare_attention_in_forward", py::bool_(false)).cast<bool>();
+    use_host_multimodal_locs_ = py::getattr(py_model_, "use_host_multimodal_locs", py::bool_(false)).cast<bool>();
+
     // NormalExecutor's cache-backed decode warmup does not set
     // use_spec_decoding, so identify target verification from the model too.
     const bool is_target_verify_decode = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
