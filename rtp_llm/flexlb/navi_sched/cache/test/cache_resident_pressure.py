@@ -195,9 +195,12 @@ def child(args,c):
                     try:
                         key=owned_key(sdk,c,args.index,index)
                         if args.worker=='cleanup_known':
-                            infos=client.list_files(key)
-                            result['previous_live_roots']+=int(bool(infos))
-                            result['previous_visible_bytes']+=sum(info.total_bytes for info in infos)
+                            try:
+                                infos=client.list_files(key)
+                                result['previous_live_roots']+=int(bool(infos))
+                                result['previous_visible_bytes']+=sum(info.size_bytes for info in infos)
+                            except Exception as error:
+                                result['errors'].append(dict(index=index,stage='previous_catalog_statistics',reason=safe_error(error)))
                         h.cleanup_root(client,key,result['samples_ms']['delete']);deleted+=1
                     except Exception as error:result['errors'].append(dict(index=index,cleanup_error=safe_error(error)))
                 result['delete_wall_seconds']=time.monotonic()-tick
