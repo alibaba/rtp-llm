@@ -9,6 +9,8 @@ import resource
 import re
 import subprocess
 import sys
+import tempfile
+import traceback
 import time
 
 HELPER=Path(__file__).with_name('cache_bounded_pressure.py')
@@ -131,7 +133,32 @@ def safe_error(error):
     value=str(error)
     return value if value in {'cache_miss','content_hash_mismatch','worker_rss_limit','append_length',
         'resident_root_hints','controller_channel_closed','foreign_cleanup_progress','cleanup_bounds',
-        'checkpoint_module_identity','checkpoint_import_identity','process_memory_unavailable'} else type(error).__name__
+        'checkpoint_module_identity','checkpoint_import_identity','process_memory_unavailable',
+        'spi_put_size','spi_head_payload_GET','spi_head_size','spi_head_metadata_observation',
+        'spi_delete_head','spi_delete_get','spi_session_files_remaining','spi_session_flat_remaining'} else type(error).__name__
+
+
+def failure(error, **fields):
+    frames=[dict(file=Path(f.filename).name,line=f.lineno,function=f.name)for f in traceback.extract_tb(error.__traceback__)]
+    return dict(reason=safe_error(error),traceback=frames,**fields)
+
+
+def artifact_folder(run_id, candidates=None):
+    if candidates is None:
+        # Exact installed Ray2.58 formula: RAY_TMPDIR, then Linux TMPDIR,
+        # otherwise /tmp; all three denote the system temp root, append /ray.
+        system_temp=os.environ.get('RAY_TMPDIR',os.environ.get('TMPDIR','/tmp'))
+        candidates=[Path(system_temp)/'ray'/'session_latest'/'logs']
+    root=next((Path(p)for p in candidates if Path(p).is_dir()),None)
+    if root is not None:
+        folder=root/('navi-cache-resident-'+run_id);folder.mkdir(mode=0o700)
+        exposure='existing_ray_session_logs_not_yet_platform_verified'
+    else:
+        folder=Path(tempfile.mkdtemp(prefix='navi-cache-resident-'+run_id+'-'))
+        exposure='explicit_private_temp_stdout_report_is_primary'
+    atomic(folder/'sentinel.json',dict(run_id=run_id,pid=os.getpid(),scope='test-owned-pressure-artifacts'))
+    print('NAVI_CACHE_RESIDENT_ARTIFACT='+json.dumps(dict(directory_name=folder.name,exposure=exposure,sentinel='sentinel.json')),flush=True)
+    return folder
 
 
 def command_wait():
@@ -157,7 +184,7 @@ def child(args,c):
                     result['samples_ms']['read'].append((time.perf_counter()-tick)*1000)
                     h.verify_bytes(actual,expected);result['read_bytes']+=len(actual);result['completed']+=1
                     rss_guard(c)
-            except Exception as error:result['errors'].append(dict(reason=safe_error(error)))
+            except Exception as error:result['errors'].append(failure(error))
         else:
             progress=folder/f'writer_{args.index}.progress.json'
             try:
@@ -188,7 +215,7 @@ def child(args,c):
                         if old['run_id']!=c['run_id'] or old['writer']!=args.index:raise RuntimeError('foreign_cleanup_progress')
                         attempted=old['attempted']
                         if not 0<=attempted<=c['keys_per_writer']:raise RuntimeError('cleanup_bounds')
-            except Exception as error:result['errors'].append(dict(reason=safe_error(error)))
+            except Exception as error:result['errors'].append(failure(error))
             finally:
                 tick=time.monotonic()
                 for index in range(attempted):
@@ -290,12 +317,9 @@ def main():
         try:return child(args,c)
         except Exception as error:
             atomic(args.output,dict(pid=os.getpid(),mode=args.worker,worker=args.index,errors=[dict(reason=safe_error(error))],samples_ms=dict(append=[],read=[],delete=[]),written_bytes=0,read_bytes=0,completed=0));return 1
-    from ray._private.utils import get_ray_temp_dir
-    log_root=Path(get_ray_temp_dir())/'session_latest'/'logs'
-    if not log_root.is_dir():raise RuntimeError('ray_session_log_root_unavailable')
-    folder=log_root/('navi-cache-resident-'+c['run_id']);folder.mkdir(mode=0o700)
-    atomic(folder/'sentinel.json',dict(run_id=c['run_id'],pid=os.getpid(),scope='test-owned-pressure-artifacts'))
-    print('NAVI_CACHE_RESIDENT_ARTIFACT='+json.dumps(dict(directory_name=folder.name,base='ray_session_latest/logs',sentinel='sentinel.json')),flush=True)
+    try:folder=artifact_folder(c['run_id'])
+    except Exception as error:
+        h.emit_report(dict(status='FAILED',run_id=c['run_id'],groups=[],entry_failure=failure(error),cache_operations_started=False));return 1
     started=time.monotonic();work_deadline=started+760;cleanup_deadline=started+865
     report=dict(status='RUNNING',run_id=c['run_id'],groups=[],capacity={},cgroup_highwater_before=h.cgroup_highwater())
     writers=[];readers=[];joined_writers=False
@@ -307,7 +331,7 @@ def main():
         report['parent_memory_before_children']=process_memory()
         print('NAVI_CACHE_RESIDENT_PARENT_MEMORY='+json.dumps(report['parent_memory_before_children']),flush=True)
     except Exception as error:
-        report.update(status='FAILED',error_type=safe_error(error));atomic(folder/'summary.json',report);h.emit_report(report);return 1
+        report.update(status='FAILED',entry_failure=failure(error));atomic(folder/'summary.json',report);h.emit_report(report);return 1
     with h.new_client(sdk)as observer:
         probe=h.make_key(sdk,c,'observer',0,0)
         try:
@@ -352,7 +376,7 @@ def main():
             if any(w['remaining_root_placement_hints']for w in values):raise RuntimeError('writer_placement_hints_remaining')
             phase(report,'ORIGINAL_WRITERS_ALL_ROOTS_DELETED')
             report['status']='PASS'
-        except Exception as error:report.update(status='FAILED',error_type=type(error).__name__)
+        except Exception as error:report.update(status='FAILED',controller_failure=failure(error))
         finally:
             if readers:
                 values,failed,killed=wait_all(readers,min(time.monotonic(),work_deadline));report['groups'].append(group('aborted_readers',values,failed,killed))
@@ -373,4 +397,10 @@ def main():
     return int(report['status']!='PASS')
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    try:exit_code=main()
+    except Exception as error:
+        h.emit_report(dict(status='FAILED',run_id='unbound_entry_failure',groups=[],entry_failure=failure(error),
+                           cache_operations_started='unknown_unexpected_entry_failure'))
+        exit_code=1
+    raise SystemExit(exit_code)
