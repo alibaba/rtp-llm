@@ -1837,6 +1837,7 @@ bool NaviSchedAgentImpl::reportObservedExecutionStep(double elapsedMs,
         decodeTokens < 0) {
         return false;
     }
+    _agentBatchR->recordExecutedTokens(prefillTokens, decodeTokens);
     _agentBatchR->recordBackendExecutionStep(
         {static_cast<int64_t>(std::llround(elapsedMs * 1000.0)),
          prefillTokens == 0 && decodeTokens > 0});
@@ -2101,8 +2102,9 @@ bool NaviSchedAgentImpl::onUpdated()
     if (!_agentReportR) {
         return false;
     }
+    _agentReportR->setTokenThroughputSource(_agentBatchR->getTokenCapacitySource());
     if (!_agentReportR->setExecutionUtilizationSource(
-            _agentBatchR->getExecutionUtilizationSource(),
+            _agentBatchR->getWindowExecutionUtilizationSource(),
             _agentBatchR->getExecutionBusyUtilizationSource())) {
         return false;
     }
@@ -2298,9 +2300,15 @@ void NaviSchedAgentImpl::reportMetrics() const
     reportMetric("agent.requests_running", executionState.runningRequests);
     reportMetric("agent.running_batch_request_count", executionState.batchRequestCount);
     const auto executionUtilization = _agentBatchR->getExecutionUtilizationSnapshot();
-    if (executionUtilization.utilization >= 0.0) {
+    reportMetric("agent.execution_window_input_tokens", executionUtilization.windowInputTokens);
+    reportMetric("agent.execution_window_output_tokens", executionUtilization.windowOutputTokens);
+    reportMetric("agent.execution_window_total_tokens",
+                 executionUtilization.windowInputTokens + executionUtilization.windowOutputTokens);
+    reportMetric("agent.execution_token_throughput", executionUtilization.tokenThroughput);
+    reportMetric("agent.execution_token_capacity", executionUtilization.tokenCapacity);
+    if (executionUtilization.windowUtilization >= 0.0) {
         reportMetric("agent.prefill_effective_execution_utilization_pct",
-                     executionUtilization.utilization * 100.0);
+                     executionUtilization.windowUtilization * 100.0);
         reportMetric("agent.execution_busy_window_pct",
                      executionUtilization.busyWindow * 100.0);
         reportMetric("agent.execution_capacity_ema",

@@ -14,11 +14,11 @@
 
 namespace navi_sched {
 
-static const int32_t NAVI_SCHED_AGENT_UPDATE_VERSION = 28;
+static const int32_t NAVI_SCHED_AGENT_UPDATE_VERSION = 30;
 static const int32_t NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION = 26;
 // The collector graph selects the ordered envelope format.
-static const int32_t NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION = 29;
-static const int32_t NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION = 27;
+static const int32_t NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION = 31;
+static const int32_t NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION = 29;
 static const int32_t NAVI_SCHED_AGENT_UPDATE_LEGACY_BATCH_VERSION = 13;
 static const size_t NAVI_SCHED_AGENT_UPDATE_MAX_BATCH_SIZE = 8;
 static const std::string AGENT_UPDATE_TO_MASTER_TYPE_ID = "NaviSchedAgentUpdateType";
@@ -56,6 +56,8 @@ public:
     AgentPendingCacheToMasterDataPtr pendingCache;
     AgentLatencyToMasterDataPtr latency;
     NaviSchedWorkloadSnapshotPtr workload;
+    // Estimated tokens/s at full occupancy, normalized by the Agent window busy time.
+    double tokenThroughput = -1.0;
     double executionUtilization = -1.0;
     double executionBusyUtilization = -1.0;
     std::string latencyModelFingerprint;

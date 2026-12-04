@@ -189,6 +189,7 @@ public:
             const std::vector<size_t> &commonPrefixes) const override;
         bool tryMatchAssignedCacheBatch(const std::vector<NaviSchedScheduleItem> &requests,
                                         int64_t blockSize, int64_t *counts) const override;
+        double getTokenThroughput() const override;
         double getExecutionUtilization() const override;
         double getExecutionBusyUtilization() const override;
         std::shared_ptr<const LatencyInfo> getLatencyInfo() const;
@@ -210,6 +211,7 @@ public:
         friend class MasterDispatchHandle;
         friend class ::NaviSchedResourceTest;
         friend class ::NaviSchedClusterTest;
+        std::atomic<double> _tokenThroughput{-1.0};
         std::atomic<double> _executionUtilization{-1.0};
         std::atomic<double> _executionBusyUtilization{-1.0};
         struct RuntimeState {
