@@ -141,6 +141,24 @@ class EmbedingTest(TestCase):
         with self.assertRaises(RuntimeError):
             rtp_llm_ops.embedding(out_3, ids, w, None, None, short_mask)
 
+        # embedding_bert must reject position/type tables whose width differs from the token table
+        # (e.g. a column-sharded table paired with a replicated token embedding).
+        pos_ids = torch.tensor([0, 1, 2], dtype=torch.int32)
+        type_ids = torch.zeros(3, dtype=torch.int32)
+        rtp_llm_ops.embedding_bert(
+            out_3, ids, w, pos_ids, pos_tbl, type_ids, type_tbl, 1.0
+        )
+        narrow_pos_tbl = torch.randn(16, hidden_size // 2, dtype=torch.bfloat16)
+        narrow_type_tbl = torch.randn(4, hidden_size // 2, dtype=torch.bfloat16)
+        with self.assertRaises(RuntimeError):
+            rtp_llm_ops.embedding_bert(
+                out_3, ids, w, pos_ids, narrow_pos_tbl, type_ids, type_tbl, 1.0
+            )
+        with self.assertRaises(RuntimeError):
+            rtp_llm_ops.embedding_bert(
+                out_3, ids, w, pos_ids, pos_tbl, type_ids, narrow_type_tbl, 1.0
+            )
+
 
 class EmbeddingCacheUnitTest(TestCase):
     def setUp(self) -> None:

@@ -1038,6 +1038,30 @@ class ReplicatedGlobalVocabSplitTest(unittest.TestCase):
                     lm_split = lm_desc._split(lm_src, load_config)[W.lm_head]
                     emb_split = emb_desc._split(emb_src, load_config)[W.embedding]
 
+                    # Bert position/type tables must follow the token table's layout, otherwise
+                    # embedding_bert would index a column-sharded table with replicated rows.
+                    for table_name, ckpt_name in (
+                        (W.positional_embedding, "embeddings.position_embeddings.weight"),
+                        (W.token_type_embedding, "embeddings.token_type_embeddings.weight"),
+                    ):
+                        table_desc = AtomicWeight(
+                            table_name,
+                            [CkptWeightInfo(ckpt_name)],
+                            lambda tensors: tensors[0],
+                        )
+                        table_split = table_desc._split(emb_src, load_config)[
+                            table_name
+                        ]
+                        if replicated:
+                            torch.testing.assert_close(
+                                table_split, emb_src, rtol=0, atol=0
+                            )
+                        else:
+                            self.assertEqual(
+                                tuple(table_split.shape),
+                                (vocab_size, hidden_size // 2),
+                            )
+
                     if replicated:
                         self.assertEqual(weights_info.lm_head_tp_size, 1)
                         self.assertEqual(weights_info.embedding_tp_size, 1)

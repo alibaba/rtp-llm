@@ -462,7 +462,7 @@ class AtomicWeight(WeightModule):
             tp = load_config.lm_head_tp_size
             tp_rank = load_config.lm_head_tp_rank
         elif (
-            self.name in [W.embedding]
+            self.name in (W.embedding, W.positional_embedding, W.token_type_embedding)
             and load_config.embedding_tp_size is not None
         ):
             tp = load_config.embedding_tp_size
@@ -678,7 +678,7 @@ class AtomicWeight(WeightModule):
         if self.name in [W.lm_head]:
             tp_for_skip = load_config.lm_head_tp_size
         elif (
-            self.name in [W.embedding]
+            self.name in (W.embedding, W.positional_embedding, W.token_type_embedding)
             and load_config.embedding_tp_size is not None
         ):
             tp_for_skip = load_config.embedding_tp_size

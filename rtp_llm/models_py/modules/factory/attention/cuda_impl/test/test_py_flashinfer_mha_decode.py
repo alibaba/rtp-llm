@@ -147,8 +147,17 @@ class TestPyFlashinferWorkspacePlanning(unittest.TestCase):
 
             new_ws = py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(w1, ws, fake_float_plan, sibling_wrappers=(w2,))
             self.assertEqual((calls, new_ws.numel(), w1.reset_calls, w2.reset_calls), (2, 256 * 1024 * 1024, 1, 1))
+            no_growth_calls = 0
+
+            def no_growth_plan() -> None:
+                nonlocal no_growth_calls
+                no_growth_calls += 1
+                raise RuntimeError("Buffer overflow when allocating memory for batch_prefill_tmp_v with size 147849216 and alignment 16, but only 134217728 bytes available in AlignedAllocator.")
+
+            w_no_growth = FakeWrapper(ws)
             with self.assertRaises(RuntimeError):
-                py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(FakeWrapper(ws), ws, fake_float_plan, allow_growth=False)
+                py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(w_no_growth, ws, no_growth_plan, allow_growth=False)
+            self.assertEqual((no_growth_calls, w_no_growth.reset_calls), (1, 0))
 
             int_calls = 0
 

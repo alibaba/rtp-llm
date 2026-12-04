@@ -1605,10 +1605,21 @@ TEST_F(PPBatchStreamProcessorTest, VerifyModelInputUsesCurrentAnchorAndPreserves
             TensorHolder holder;
             auto         ordinary = processor.gatherModelInput(groups, holder);
             ASSERT_TRUE(ordinary.ok());
+            {
+                // A multimodal prefill mask has one entry per prompt token (or one per request when gathered
+                // for decode); fillTargetVerifyModelInput must drop it because verify rows are generated text.
+                auto masked             = ordinary.value();
+                masked.text_tokens_mask = torch::ones({masked.combo_tokens.numel()}, torch::kInt32);
+                processor.fillTargetVerifyModelInput(groups.allStreams(), masked);
+                EXPECT_FALSE(masked.text_tokens_mask.defined());
+                EXPECT_TRUE(masked.is_target_verify);
+            }
             std::unordered_map<RequestId, int32_t> history_lengths;
             auto verified = processor.gatherExecutionPlan(groups, {}, false, history_lengths, holder);
             ASSERT_TRUE(verified.ok());
             const auto& input = verified->model_input;
+            // Verify rows are generated text; no per-prompt-token multimodal mask may reach the embedding lookup.
+            EXPECT_FALSE(input.text_tokens_mask.defined());
             EXPECT_FALSE(verified->draft_next_position_ids.defined());
             EXPECT_EQ(tensorToVector<int32_t>(verified->sampling_plan.token_ids),
                       (std::vector<int32_t>{1, 2, 10, 3, 4, 5, 20}));
@@ -2994,6 +3005,7 @@ TEST_F(PPBatchStreamProcessorTest, MtpProposalInputRetainsFinalSequencePrefix) {
         input.prefix_lengths = intTensor({0, 2, 4});
         input.lm_output_indexes = intTensor({1, 4, 8});
         input.combo_position_ids = torch::arange(9, torch::kInt32);
+        input.text_tokens_mask = torch::ones({9}, torch::kInt32);
         input.kv_cache_block_id = torch::arange(24, torch::kInt32).reshape({2, 3, 4});
         auto expected_kv = torch::tensor({{{0, 1, 2, 3}, {4, 5, 6, 7}},
                                           {{12, 13, 14, 15}, {16, 17, 18, 19}}}, torch::kInt32);
@@ -3017,6 +3029,7 @@ TEST_F(PPBatchStreamProcessorTest, MtpProposalInputRetainsFinalSequencePrefix) {
         EXPECT_EQ(tensorToVector<int32_t>(input.input_lengths), (std::vector<int32_t>{1, 1}));
         EXPECT_EQ(tensorToVector<int32_t>(input.sequence_lengths), (std::vector<int32_t>{2, 5}));
         EXPECT_EQ(tensorToVector<int32_t>(input.combo_position_ids), (std::vector<int32_t>{2, 5}));
+        EXPECT_FALSE(input.text_tokens_mask.defined());
         EXPECT_TRUE(torch::equal(input.last_hidden_states, expected_hidden));
         EXPECT_TRUE(torch::equal(input.kv_cache_block_id, expected_kv));
         EXPECT_TRUE(torch::equal(input.kv_cache_kernel_block_id, expected_kv));

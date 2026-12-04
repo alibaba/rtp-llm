@@ -108,6 +108,9 @@ void embeddingBert(at::Tensor& output,
     const int hidden_size = weight.size(1);
     CHECK_EQ(output.size(0), tokens);
     CHECK_EQ(output.size(1), hidden_size);
+    // Position/type tables must be as wide as the (possibly replicated) token table.
+    CHECK_EQ(position_encoding.size(1), hidden_size);
+    CHECK_EQ(token_type_embedding.size(1), hidden_size);
     if (tokens == 0) {
         return;
     }

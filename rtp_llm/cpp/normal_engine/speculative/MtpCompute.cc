@@ -418,6 +418,8 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     torch::Tensor&                               hidden_states_d_t,
                                     TensorHolder&                                host_holder) {
     model_input.is_target_verify = false;
+    // Verify-row combo_tokens replace the prefill rows; a stale per-prefill-token mask would mismatch.
+    model_input.text_tokens_mask = torch::Tensor();
     if (layout == DraftInputLayout::COMPACT) {
         if (speculative_sampler_output.accept_len_cpu.defined()
             && speculative_sampler_output.accept_len_cpu.is_pinned()) {

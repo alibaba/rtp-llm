@@ -290,6 +290,29 @@ class FlashInferAllReduceUnitTest(unittest.TestCase):
         comm4._hidden_dim, comm4._max_num_tokens = 3072, 682
         self.assertFalse(comm4.should_use(_FakeP2pTensor(shape=(8192, 3072), ptr=0x2000)))
 
+    def test_flashinfer_exposes_qwen4_target_reduce_interface(self):
+        from rtp_llm.models_py.modules.qwen4_exp import tp_reduce
+
+        communicator = _make_communicator()
+        tensor = _FakeTensor()
+        self.assertIs(communicator.cpp_small_enabled, False)
+        self.assertIs(communicator.should_use_registered_graph_input(tensor), False)
+
+        parallelism = SimpleNamespace(
+            role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2
+        )
+        config = SimpleNamespace(is_mtp=False, hidden_size=2560)
+        with patch.object(tp_reduce, "get_all_reduce", return_value=communicator):
+            self.assertIsNone(tp_reduce.prepare_target_reduce(config, parallelism))
+            with patch.object(
+                tp_reduce.collective_torch, "all_reduce", return_value="reduced"
+            ) as all_reduce:
+                self.assertEqual(
+                    tp_reduce.all_reduce_target_graph(tensor, collective.Group.TP),
+                    "reduced",
+                )
+                all_reduce.assert_called_once_with(tensor, collective.Group.TP)
+
     def test_p2p_workspace_lifecycle_and_failure_cleanup(self):
         fake_ops = MagicMock()
         fake_ops.barrier_buffer_bytes.return_value = 32768

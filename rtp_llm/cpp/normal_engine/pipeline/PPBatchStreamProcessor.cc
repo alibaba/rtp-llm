@@ -1122,6 +1122,7 @@ void PPBatchStreamProcessor::prepareDraftDecodeAfterPrefill(GptModelInputs&     
     draft_input.request_id              = torch::Tensor();
     draft_input.request_pd_separation   = torch::Tensor();
     draft_input.cache_keys              = torch::Tensor();
+    draft_input.text_tokens_mask        = torch::Tensor();
     if (draft_input.combo_position_ids.defined()) {
         const auto position_id_len_factor = model_input_gatherer_config_.position_id_len_factor;
         const auto positions =

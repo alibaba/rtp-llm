@@ -182,8 +182,14 @@ class _CudaIpcTRTLLMWorkspace:
 
 class FlashInferAllReduce:
     supports_residual_rmsnorm: bool = True
+    # qwen4_exp/tp_reduce.py probes the IPC-communicator interface on whichever backend
+    # get_all_reduce() returns; FlashInfer never owns the C++ small-IPC or registered graph input.
+    cpp_small_enabled: bool = False
     _p2p_workspace: Optional[_P2pAllReduceWorkspace] = None
     _p2p_init_attempted: bool = False
+
+    def should_use_registered_graph_input(self, tensor: torch.Tensor) -> bool:
+        return False
 
     def __init__(self, group: ProcessGroup, device: torch.device, *, single_node: bool, force_enable: bool = False) -> None:
         self.group, self.device, self.world_size, self.rank = group, device, dist.get_world_size(group), dist.get_rank(group)
