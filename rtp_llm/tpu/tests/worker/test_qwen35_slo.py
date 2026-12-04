@@ -38,7 +38,7 @@ def test_slo_fix1_gdn_pool_zero_h2d_and_zero_prepare_bs16(tmp_path) -> None:
     runner.init()
     assert runner._executor.gdn_pool is not None and any(k[0] == "decode_pool" for k in runner._executor._layer_exec._jitted)
     assert not any(k[0] == "decode_mq" or (k[0] == "decode" and k[1] not in ("embed", "final_norm")) for k in runner._executor._layer_exec._jitted)
-    rids, bts = list(range(101, 117)), [[i + 1] for i in range(16)]
+    rids, bts = list(range(101, 117)), [[(i // 8) * 32 + (i % 8) + 1] for i in range(16)]
     for step in range(2):
         runner.forward(qck.q35_req([((i * 7 + step * 3 + 5) % 80) + 1 for i in range(16)], [step] * 16, list(range(17)), bts, MODE_DECODE, **{INPUT_Q_LENS: [1] * 16, "request_ids": rids}))
     assert all(type(runner._gdn_state_cycle()._states[rt_meta.rid_key(rid)].conv) is pools_mod._PoolSlotView for rid in rids)
@@ -303,9 +303,8 @@ def test_slo_zero_hlo_bucketed_sampling_gather_pd_wire_migrate_defer_and_preshar
             kv_arr = rt_pd.write_device_blocks(kv_arr, ix, raw, (4, 8))
             assert rt_pd.read_device_blocks(kv_arr, ix) == raw
     assert guard.report.passed and not guard.report.compile_events and len(mod_sampling._COMPILED_CACHE) == n_sc and len(mod_sampling._AUX_JIT_CACHE) == n_aux
-    # migrate_kv_slots cap=32/64/128 zero-compile + defer_ids=True bucketed + SpecRoundFuture host slice
+    # spmd_write_full_layers preshard + defer_ids=True bucketed + SpecRoundFuture host slice
     pool_m = pools_mod.SpmdKvPool([jax.device_put(jnp.zeros((256, 2, 4, 2, 128), jnp.bfloat16), NamedSharding(mesh, P("dp", None, "tp")))], num_blocks=256, pages_per_rank=128, page_tokens=2, kv_shards=2, tp_size=4, layer_indices=(1,), layout="page_sharded", prefill_mesh=mesh, decode_mesh=mesh, prefill_spec=P("dp", None, "tp"), decode_spec=P("dp", None, "tp"), local_shape=(128, 2, 1, 2, 128), num_kv_heads=4)
-    batching_mod.prewarm_kv_migrate(pool_m)
     ckpt = qck.write_q35_ckpt(str(tmp_path / "slo_zh"), _slo_cfg(num_layers=2, mtp_layers=1), shards=1)
     cfg = q35.Qwen35Config.from_dir(ckpt)
     prop = smtp_mod.load_spmd_mtp_proposer(cfg, ckpt, None, num_pages=64, page_tokens=8, devices=[d0])
@@ -314,7 +313,6 @@ def test_slo_zero_hlo_bucketed_sampling_gather_pd_wire_migrate_defer_and_preshar
     kvw_mod.prewarm_full_kv_wire(None, draft_pool=prop.pool)
     ph_bkt, n_pj = {bp: jax.device_put(jnp.zeros((bp, cfg.hidden_size), jnp.bfloat16), d0) for bp in (4, 8, 16)}, len(prop._step_jits)
     with ZeroRecompileGuard(jax, strict=True, label="mig_and_defer") as g2:
-        for nm in (17, 33, 65): batching_mod.migrate_kv_slots(pool_m, [(0, i, 1, i) for i in range(nm)])
         for nb in (1, 3, 15, 45):
             ix_d = np.arange(nb, dtype=np.int32)
             raw_d = (np.arange(nb * int(np.prod(prop.pool.kv_pages.shape[1:])), dtype=np.uint16).reshape(nb, *prop.pool.kv_pages.shape[1:]) % 0x3F00 + 0x3F80).tobytes()
@@ -332,7 +330,7 @@ def test_slo_zero_hlo_bucketed_sampling_gather_pd_wire_migrate_defer_and_preshar
     assert P(None, None, "tp", None) in seen_sh and P(None, None, "tp", None, None) in seen_sh
     seen_full_sh, orig_pt = [], rt_mesh.put_to_target
     with patch.object(rt_mesh, "put_to_target", side_effect=lambda jx, ha, tg, **kw: (seen_full_sh.append(tg.spec if tg is not None and "spec" in dir(tg) else tg), orig_pt(jx, ha, tg, **kw))[1]):
-        _ = kvw_mod.spmd_write_full_layers(pool_m, None, [0], [0], np.zeros((1, 2, 4, 2, 128), np.uint16).tobytes(), wait_for_completion=True)
+        _ = kvw_mod.spmd_write_full_layers(pool_m, [0], [0], np.zeros((1, 2, 4, 2, 128), np.uint16).tobytes(), wait_for_completion=True)
     assert P(None, None, "tp") in seen_full_sh
 
 
@@ -365,28 +363,20 @@ def test_slo_r5_linear_wire_shard_map_meshes_and_lock_release(tmp_path) -> None:
         h_g = 2 * cfg.num_key_value_heads
         kvp = pools_mod.SpmdKvPool([rt_mesh.shard_array(jnp.zeros((16, 4, h_g // 2, 2, 128), jnp.bfloat16), mesh, tuple(p_sp))], num_blocks=16, pages_per_rank=16 // dp_s, page_tokens=4, kv_shards=dp_s, tp_size=tp_s, layer_indices=(1,), layout="page_sharded" if dp_s > 1 else "head_sharded", prefill_mesh=mesh, decode_mesh=mesh, prefill_spec=p_sp, decode_spec=p_sp, local_shape=(16 // dp_s, 4, (h_g // 2) // tp_s, 2, 128), num_kv_heads=cfg.num_key_value_heads)
         kvw_mod.prewarm_full_kv_wire(kvp, buckets=(1, 4))
-        om = batching_mod.RequestOwnerMap(dp_s, 16 // dp_s, allow_lru_evict=False)
         rows = [pools_mod.GdnStackStates(1, 1, [rng.standard_normal((1, cdim, km1)).astype(np.float32)], [rng.standard_normal((1, nv, dk, dv)).astype(np.float32)]) for _ in range(2)]
         slots, kv_pl = ([0, (16 // dp_s) + 1] if dp_s > 1 else [0, 5]), (np.arange(2 * 4 * h_g * 128, dtype=np.uint16).reshape(2, 4, h_g // 2, 2, 128) % 0x3F00 + 0x3F80).tobytes()
         with ZeroRecompileGuard(jax, strict=True, label=f"r5_{dp_s}_{tp_s}") as gr:
             gp = pools_mod.scatter_gdn_pool_host(gp, slots, rows, cfg, mesh, jax, jnp, bucket_k=2)
-            assert kvw_mod.spmd_write_full_layers(kvp, om, [1, 2], [0], kv_pl, wait_for_completion=True) == len(kv_pl)
+            assert kvw_mod.spmd_write_full_layers(kvp, [1, 2], [0], kv_pl, wait_for_completion=True) == len(kv_pl)
             c_got, r_got = pools_mod.read_gdn_pool_slots_host(gp, slots, mesh, jax, jnp)
             assert pools_mod.read_gdn_pool_slots_host(gp, slots[:1], mesh, jax, jnp)[0].shape[0] == 1 and pools_mod.read_gdn_pool_slots_host(gp, [0, 1, 2], mesh, jax, jnp)[0].shape[0] == 3
-        assert gr.report.passed and not gr.report.compile_events and kvw_mod.spmd_read_full_layers(kvp, om, [1, 2], [0]) == kv_pl
+        assert gr.report.passed and not gr.report.compile_events and kvw_mod.spmd_read_full_layers(kvp, [1, 2], [0]) == kv_pl
         for idx_s, row in enumerate(rows):
             for a, b in ((c_got[idx_s, 0], row.conv[0][0]), (r_got[idx_s, 0], row.recurrent[0][0])): np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
         if dp_s == 8:
-            om_l2 = batching_mod.RequestOwnerMap(8, 2, allow_lru_evict=False)
-            om_l2.pack_dp_batch([("blk", 1001)], [1], [2], [[1, 2]], None, None, 8, 2, kv_pool=kvp, owners=[2])
-            om_l2.local_page(5, 5, protected=(5,))
-            assert om_l2.preferred_rank_for([1, 5]) == 5
-            om_l2.pack_dp_batch([("blk", 1002), ("blk", 1003)], [9, 11], [10, 12], [[1, 5], [6]], None, None, 8, 2, kv_pool=kvp, owners=[2, 0])
-            assert sum(len(om_l2._h2l[r]) for r in range(8)) == 4 and {1, 5}.issubset(om_l2._h2l[2]) and 6 in om_l2._h2l[0] and 2 in {b for r in range(8) for b in om_l2._h2l[r]}
-            om_rb = batching_mod.RequestOwnerMap(4, 2, allow_lru_evict=False)
-            for r_i, b_i in ((0, 10), (0, 11), (1, 12), (2, 13), (2, 14), (3, 15)): om_rb.local_page(r_i, b_i)
-            assert batching_mod.rebalance_rank_slots(kvp, om_rb, 0, 1, {10}, reserved_by_rank={1: {20}, 3: {15}}) == 1
-            assert 11 in om_rb._h2l[3] and 11 not in om_rb._h2l[1] and 11 not in om_rb._h2l[0]
+            assert batching_mod.select_dp_batch_ranks([[0, 1], [4, 5]], [4, 4], [1, 1], 4, 8, 2, {"decode_buckets": [8]}) == (8, [0, 2])
+            pk_st = batching_mod.pack_dp_batch_stateless([1, 2], [4, 4], [[0, 1], [4, 5]], 8, 2, num_ranks=8, pages_per_rank=2, page_size=4)
+            assert pk_st.owners == [0, 2] and pk_st.block_tables_local[0][:2].tolist() == [0, 1] and pk_st.block_tables_local[2][:2].tolist() == [0, 1]
         fn_a = pools_mod._cached_admit_host_fn(jax, jnp, 1, 2, gp.conv[0].sharding, gp.rec[0].sharding)
         sh_rep, sh_cs, sh_rs = pools_mod._host_admit_shardings(mesh, gp.conv[0].sharding, gp.rec[0].sharding)
         assert "all-to-all" not in fn_a.lower(gp.conv, gp.rec, jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh_rep), jax.ShapeDtypeStruct((2, 1, cdim, km1), jnp.float32, sharding=sh_cs), jax.ShapeDtypeStruct((2, 1, nv, dk, dv), jnp.float32, sharding=sh_rs)).compile().as_text()

@@ -1,5 +1,6 @@
 """TpuProxyModel: TPU proxy implementing the C++ PyWrappedModel forward contract."""
 
+import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,9 +13,10 @@ from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModel
 from ...protocol import (
     AUX_HIDDEN_STATES_KEY, DEVICE_HIDDEN_HANDLE_KEY, INPUT_CACHE_DEVICE_HIDDEN, INPUT_COMPUTE_LM_HEAD,
     INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN, METHOD_KV_FREE, METHOD_RELEASE_REQUEST,
-    MODE_DECODE, MODE_PREFILL, SubmitAck, TensorPayload, WIRE_HIDDEN_SKIPPED_KEY,
+    MODE_DECODE, MODE_PREFILL, SYNC_DEBUG_LOG_PREFIX, SubmitAck, TensorPayload, WIRE_HIDDEN_SKIPPED_KEY,
     WorkerClient, WorkerRemoteError, WorkerRequestError,
 )
+from ..config.engine_config import resolve_sync_debug
 from .async_forward import AsyncForwardConsumer, resolve_enabled
 from .kv_sync import NativePdBridge, proxy_forward_store_hook
 
@@ -61,6 +63,7 @@ class TpuProxyModel(GptModelBase):
     supports_device_sampling: bool = False
     _max_prefill_tokens: Optional[int] = None
     _suppress_tp_store_hook: bool = False
+    sync_debug: bool = False
 
     def __init__(
         self, config, parallelism_config, weight, max_generate_batch_size: int,
@@ -91,7 +94,14 @@ class TpuProxyModel(GptModelBase):
         if max_prefill_tokens is not None and int(max_prefill_tokens) <= 0:
             raise ValueError(f"max_prefill_tokens must be positive, got {max_prefill_tokens!r}")
         self._max_prefill_tokens = None if max_prefill_tokens is None else int(max_prefill_tokens)
-        self._client = self._async_forward = self._forward_transport = None
+        self._client = self._fetch_client = self._async_forward = self._forward_transport = None
+        self._owns_client = True
+        self.sync_debug = resolve_sync_debug()
+        if self.sync_debug:
+            logging.getLogger(__name__).warning(
+                "%s sync_debug=True enabled on TpuProxyModel: forcing in_flight=1 and allowing sync forward",
+                SYNC_DEBUG_LOG_PREFIX,
+            )
         self._suppress_tp_store_hook = False
         self._draft_kv_models: List["TpuProxyModel"] = []
         self._dev_handles_by_rpc: Dict[int, int] = {}
@@ -127,26 +137,46 @@ class TpuProxyModel(GptModelBase):
                 return tpb
         return 128
 
+    @property
+    def exports_pd_prefill_kv_in_forward(self) -> bool:
+        return self._native_pd_bridge is not None and bool(self._native_pd_bridge.enabled) and self._native_pd_bridge.role == "PREFILL"
+
+    @property
+    def supports_async_forward(self) -> bool:
+        return self._resolve_forward_transport() == self.TRANSPORT_ASYNC_CONSUMER
+
     def _resolve_forward_transport(self) -> str:
         if self._forward_transport is not None:
             return self._forward_transport
         bridge, async_gate = self._native_pd_bridge, resolve_enabled()
+        eff_sync_debug = bool(self.sync_debug) if "sync_debug" in dir(self) else resolve_sync_debug()
         from rtp_llm.tpu.engine.proxy.parallel import resolve_proxy_transport
 
-        transport, warning = resolve_proxy_transport(self, async_gate=async_gate, transport_v1_direct=self.TRANSPORT_V1_DIRECT, transport_v1_bridge=self.TRANSPORT_V1_BRIDGE, transport_async_consumer=self.TRANSPORT_ASYNC_CONSUMER)
+        transport, warning = resolve_proxy_transport(self, async_gate=async_gate, transport_v1_direct=self.TRANSPORT_V1_DIRECT, transport_v1_bridge=self.TRANSPORT_V1_BRIDGE, transport_async_consumer=self.TRANSPORT_ASYNC_CONSUMER, sync_debug=eff_sync_debug)
         if warning:
             print(warning, flush=True)
         self._forward_transport = transport
-        print(f"[tpu-proxy] forward transport resolved: {transport} (bridge={'absent' if bridge is None else ('enabled' if bool(bridge.enabled) else 'present')}, async_gate={int(async_gate)})", flush=True)
+        print(f"[tpu-proxy] forward transport resolved: {transport} (bridge={'absent' if bridge is None else ('enabled' if bool(bridge.enabled) else 'present')}, async_gate={int(async_gate)}, sync_debug={int(eff_sync_debug)})", flush=True)
         return transport
 
     def _ensure_async_consumer(self) -> "AsyncForwardConsumer":
         bridge = self._native_pd_bridge
+        eff_sync_debug = bool(self.sync_debug) if "sync_debug" in dir(self) else resolve_sync_debug()
         if bridge is not None and bool(bridge.enabled):
-            self._async_forward = self._async_forward or AsyncForwardConsumer(lambda: self._native_pd_bridge)
+            if self._async_forward is None:
+                if "_ensure_fetch_conn" in dir(bridge):
+                    self._async_forward = AsyncForwardConsumer(lambda: self._native_pd_bridge, fetch_client_getter=lambda: self._native_pd_bridge._ensure_fetch_conn(), sync_debug=eff_sync_debug)
+                else:
+                    self._async_forward = AsyncForwardConsumer(lambda: self._native_pd_bridge, sync_debug=eff_sync_debug)
         else:
             self._client = self._client or WorkerClient(*self._worker_addr)
-            self._async_forward = self._async_forward or AsyncForwardConsumer(lambda: self._client)
+            if self._async_forward is None:
+                if "_owns_client" in dir(self) and bool(self._owns_client) and type(self._client) is WorkerClient:
+                    fc = self._fetch_client if ("_fetch_client" in dir(self) and self._fetch_client is not None) else WorkerClient(*self._worker_addr)
+                    self._fetch_client = fc
+                    self._async_forward = AsyncForwardConsumer(lambda: self._client, fetch_client_getter=lambda: self._fetch_client, sync_debug=eff_sync_debug)
+                else:
+                    self._async_forward = AsyncForwardConsumer(lambda: self._client, sync_debug=eff_sync_debug)
         return self._async_forward
 
     def _record_dev_handle(self, res: Any) -> None:
@@ -196,8 +226,11 @@ class TpuProxyModel(GptModelBase):
         if not drafts:
             return False
         return all(
-            not ("mtp_commit_and_propose_batch" in dir(d) and d.mtp_commit_and_propose_batch is None)
-            and "_dspark_phase" not in dir(d)
+            "_dspark_phase" not in dir(d)
+            and (
+                not ("mtp_commit_and_propose_batch" in dir(d) and d.mtp_commit_and_propose_batch is None)
+                or ("supports_draft_kv_sync" in dir(d) and bool(d.supports_draft_kv_sync))
+            )
             for d in drafts
         )
 
@@ -250,9 +283,10 @@ class TpuProxyModel(GptModelBase):
 
     def _client_forward(self, payload: dict) -> dict:
         transport, bridge = self._resolve_forward_transport(), self._native_pd_bridge
+        eff_sync_debug = bool(self.sync_debug) if "sync_debug" in dir(self) else resolve_sync_debug()
         from rtp_llm.tpu.engine.proxy.async_forward import is_decode_payload
 
-        if transport != self.TRANSPORT_ASYNC_CONSUMER and is_decode_payload(payload):
+        if transport != self.TRANSPORT_ASYNC_CONSUMER and is_decode_payload(payload) and not eff_sync_debug:
             raise WorkerRequestError(f"TPU decode is async-only; synchronous transport {transport!r} is forbidden for decode")
         if transport == self.TRANSPORT_V1_BRIDGE:
             assert bridge is not None
@@ -563,13 +597,12 @@ class TpuProxyModel(GptModelBase):
             return False
         return True
 
-    def _forward_chunked_prefill(
+    def _build_chunked_prefill_specs(
         self, inputs: PyModelInputs, attn: Any, raw_attn: Any, token_ids: List[int],
         seq_lens: List[int], q_lens: List[int], blocks: List[List[int]], *,
         positions_override: Optional[List[int]] = None, rids_override: Optional[List[Optional[int]]] = None,
         cbt_override: Optional[Dict[str, List[List[int]]]] = None, hiddens_override: Any = None,
-        call_store_hook: bool = True,
-    ) -> PyModelOutputs:
+    ) -> List[Tuple[Any, bool]]:
         assert self._max_prefill_tokens is not None
         cap, total = int(self._max_prefill_tokens), len(token_ids)
         if self._has_multimodal_features(inputs.multimodal_inputs) and (total > cap or any(int(q) > cap for q in q_lens)):
@@ -579,7 +612,7 @@ class TpuProxyModel(GptModelBase):
             raise WorkerRequestError(f"max_prefill_tokens={cap} < page_size={ps}; cannot page-align chunked prefill")
         stride = (cap // ps) * ps if ps > 0 and cap >= ps else cap
         from rtp_llm.tpu.engine.proxy.mixed_pd import (
-            build_forward_payload, dispatch_forward_payload, extract_cache_block_tables,
+            ChunkedPayloadSpec, build_forward_payload, extract_cache_block_tables,
             extract_explicit_request_ids, log_prefix_reuse_if_hit,
         )
         from rtp_llm.tpu.engine.proxy.multimodal import normalize_1d_positions
@@ -597,11 +630,7 @@ class TpuProxyModel(GptModelBase):
         need_all_lg = self._input_need_all_logits(inputs)
         drafts = self._draft_kv_models if "_draft_kv_models" in dir(self) else ()
         skip_wire = self._should_skip_wire_hidden(inputs, want_lm, drafts)
-        h_parts: List[torch.Tensor] = []
-        aux_parts: List[Optional[torch.Tensor]] = []
-        logits_parts: List[Optional[torch.Tensor]] = []
-        sampled_parts: List[Optional[torch.Tensor]] = []
-        probs_parts: List[Optional[torch.Tensor]] = []
+        spec_pairs: List[Tuple[ChunkedPayloadSpec, bool]] = []
         bat_seqs: List[Tuple[int, int, int]] = []
         bat_tokens, tok_off = 0, 0
 
@@ -614,13 +643,7 @@ class TpuProxyModel(GptModelBase):
             )
             if skip_wire:
                 pl[INPUT_SKIP_WIRE_HIDDEN] = True
-            out = dispatch_forward_payload(self, pl, raw_attn, inputs, attn, MODE_PREFILL, sub_qs, PyModelOutputs, store_hook=no_store)
-            h_parts.append(out.hidden_states)
-            aux_parts.append(out.mtp_target_hidden_states)
-            if sub_lm:
-                logits_parts.append(out.logits)
-                sampled_parts.append(out.sampled_tokens)
-                probs_parts.append(out.sampled_probs)
+            spec_pairs.append((ChunkedPayloadSpec(payload=pl, raw_attn=raw_attn, mode=MODE_PREFILL, q_lens=list(sub_qs), store_hook=no_store), sub_lm))
 
         def _flush() -> None:
             nonlocal bat_seqs, bat_tokens
@@ -633,35 +656,44 @@ class TpuProxyModel(GptModelBase):
             _emit(token_ids[s0:e0], positions[s0:e0], [blocks[i] for i in idxs], [int(seq_lens[i]) for i in idxs], [int(q_lens[i]) for i in idxs], sub_r, sub_c, hiddens[s0:e0] if has_h else None, sub_lm=want_lm, sub_sm=want_sm)
             bat_seqs, bat_tokens = [], 0
 
-        prev_suppress = self._suppress_tp_store_hook
-        self._suppress_tp_store_hook = True
-        try:
-            for i, q in enumerate(q_lens):
-                q_i, s_i = int(q), int(seq_lens[i])
-                if q_i <= cap:
-                    if bat_seqs and bat_tokens + q_i > cap:
-                        _flush()
-                    bat_seqs.append((i, tok_off, q_i))
-                    bat_tokens += q_i
-                else:
+        for i, q in enumerate(q_lens):
+            q_i, s_i = int(q), int(seq_lens[i])
+            if q_i <= cap:
+                if bat_seqs and bat_tokens + q_i > cap:
                     _flush()
-                    sub_r = [rids[i]] if rids is not None else None
-                    sub_c = {t: [rows[i]] for t, rows in cbt.items()} if cbt else None
-                    off = 0
-                    while off < q_i:
-                        c_len = min(stride, q_i - off)
-                        is_final = (off + c_len) >= q_i
-                        _emit(token_ids[tok_off + off : tok_off + off + c_len], positions[tok_off + off : tok_off + off + c_len], [blocks[i]], [s_i + off], [c_len], sub_r, sub_c, hiddens[tok_off + off : tok_off + off + c_len] if has_h else None, sub_lm=(want_lm and (is_final or (need_all_lg and not want_sm))), sub_sm=(want_sm and is_final))
-                        off += c_len
-                tok_off += q_i
-            _flush()
-        finally:
-            self._suppress_tp_store_hook = prev_suppress
+                bat_seqs.append((i, tok_off, q_i))
+                bat_tokens += q_i
+            else:
+                _flush()
+                sub_r = [rids[i]] if rids is not None else None
+                sub_c = {t: [rows[i]] for t, rows in cbt.items()} if cbt else None
+                off = 0
+                while off < q_i:
+                    c_len = min(stride, q_i - off)
+                    is_final = (off + c_len) >= q_i
+                    _emit(token_ids[tok_off + off : tok_off + off + c_len], positions[tok_off + off : tok_off + off + c_len], [blocks[i]], [s_i + off], [c_len], sub_r, sub_c, hiddens[tok_off + off : tok_off + off + c_len] if has_h else None, sub_lm=(want_lm and (is_final or (need_all_lg and not want_sm))), sub_sm=(want_sm and is_final))
+                    off += c_len
+            tok_off += q_i
+        _flush()
+        return spec_pairs
+
+    @staticmethod
+    def _assemble_chunked_outputs(outs: List[PyModelOutputs], spec_pairs: List[Tuple[Any, bool]]) -> PyModelOutputs:
+        h_parts: List[torch.Tensor] = []
+        aux_parts: List[Optional[torch.Tensor]] = []
+        logits_parts: List[Optional[torch.Tensor]] = []
+        sampled_parts: List[Optional[torch.Tensor]] = []
+        probs_parts: List[Optional[torch.Tensor]] = []
+        for out, (_, sub_lm) in zip(outs, spec_pairs):
+            h_parts.append(out.hidden_states)
+            aux_parts.append(out.mtp_target_hidden_states)
+            if sub_lm:
+                logits_parts.append(out.logits)
+                sampled_parts.append(out.sampled_tokens)
+                probs_parts.append(out.sampled_probs)
         has_aux = [a is not None for a in aux_parts]
         if any(has_aux) and not all(has_aux):
             raise RuntimeError("inconsistent mtp_target_hidden_states across chunked prefill substeps")
-        if call_store_hook and (int(self._tp_size or 1) <= 1 or int(self._world_size or 1) <= 1 or int(self._tp_rank) == 0):
-            proxy_forward_store_hook(self, raw_attn, mode=MODE_PREFILL)
         hidden = torch.cat(h_parts, dim=0).contiguous()
         out = PyModelOutputs(hidden, mtp_target_hidden_states=torch.cat(aux_parts, dim=0).contiguous()) if (all(has_aux) and aux_parts) else PyModelOutputs(hidden)
         if logits_parts and all(x is not None for x in logits_parts):
@@ -672,8 +704,31 @@ class TpuProxyModel(GptModelBase):
             out.sampled_probs = torch.cat([x for x in probs_parts if x is not None], dim=0).contiguous()
         return out
 
+    def _forward_chunked_prefill(
+        self, inputs: PyModelInputs, attn: Any, raw_attn: Any, token_ids: List[int],
+        seq_lens: List[int], q_lens: List[int], blocks: List[List[int]], *,
+        positions_override: Optional[List[int]] = None, rids_override: Optional[List[Optional[int]]] = None,
+        cbt_override: Optional[Dict[str, List[List[int]]]] = None, hiddens_override: Any = None,
+        call_store_hook: bool = True,
+    ) -> PyModelOutputs:
+        from rtp_llm.tpu.engine.proxy.mixed_pd import pipeline_chunked_payloads
+        spec_pairs = self._build_chunked_prefill_specs(
+            inputs, attn, raw_attn, token_ids, seq_lens, q_lens, blocks,
+            positions_override=positions_override, rids_override=rids_override,
+            cbt_override=cbt_override, hiddens_override=hiddens_override,
+        )
+        prev_suppress = self._suppress_tp_store_hook
+        self._suppress_tp_store_hook = True
+        try:
+            outs = pipeline_chunked_payloads(self, [sp for sp, _ in spec_pairs], inputs, attn, PyModelOutputs)
+        finally:
+            self._suppress_tp_store_hook = prev_suppress
+        if call_store_hook and (int(self._tp_size or 1) <= 1 or int(self._world_size or 1) <= 1 or int(self._tp_rank) == 0):
+            proxy_forward_store_hook(self, raw_attn, mode=MODE_PREFILL)
+        return self._assemble_chunked_outputs(outs, spec_pairs)
+
     def _forward_mixed_budget_split(self, inputs: PyModelInputs, attn: Any, raw_attn: Any, token_ids: List[int], prefs: List[int], seqs: List[int], inps: List[int]) -> PyModelOutputs:
-        from rtp_llm.tpu.engine.proxy.mixed_pd import _merge_outputs, build_forward_payload, dispatch_forward_payload, extract_cache_block_tables, extract_explicit_request_ids, log_prefix_reuse_if_hit
+        from rtp_llm.tpu.engine.proxy.mixed_pd import ChunkedPayloadSpec, _merge_outputs, build_forward_payload, extract_cache_block_tables, extract_explicit_request_ids, log_prefix_reuse_if_hit, pipeline_chunked_payloads
         from rtp_llm.tpu.engine.proxy.multimodal import extract_multimodal_payload, normalize_1d_positions, normalize_mrope_positions
         from rtp_llm.tpu.engine.proxy.parallel import encode_hiddens_wire
         num_dec, num_ctx = len(seqs), len(inps) - len(seqs)
@@ -705,10 +760,10 @@ class TpuProxyModel(GptModelBase):
             raise WorkerRequestError(f"input_hiddens row count {hiddens.size(0)} != total_tokens {total}")
         dec_cbt = extract_cache_block_tables(raw_attn, self._kv_cache_tag, start=0, stop=num_dec)
         ctx_cbt = extract_cache_block_tables(raw_attn, self._kv_cache_tag, start=num_dec, stop=num_dec + num_ctx)
-        out_pre = self._forward_chunked_prefill(
+        pre_pairs = self._build_chunked_prefill_specs(
             inputs, attn, raw_attn, token_ids[num_dec:], ctx_s, ctx_q, ctx_b,
             positions_override=all_pos[num_dec:], rids_override=ctx_r, cbt_override=ctx_cbt,
-            hiddens_override=(hiddens[num_dec:] if has_h else None), call_store_hook=True,
+            hiddens_override=(hiddens[num_dec:] if has_h else None),
         )
         dec_hw = encode_hiddens_wire(hiddens[:num_dec], WorkerRequestError) if has_h else None
         dec_mm = extract_multimodal_payload(inputs, total, token_offset=0, token_limit=num_dec, precomputed_mrope=full_mrope)
@@ -722,7 +777,17 @@ class TpuProxyModel(GptModelBase):
         drafts = self._draft_kv_models if "_draft_kv_models" in dir(self) else ()
         if self._should_skip_wire_hidden(inputs, want_lm, drafts):
             dec_pl[INPUT_SKIP_WIRE_HIDDEN] = True
-        out_dec = dispatch_forward_payload(self, dec_pl, raw_attn, inputs, attn, MODE_DECODE, dec_q, PyModelOutputs)
+        dec_spec = ChunkedPayloadSpec(payload=dec_pl, raw_attn=raw_attn, mode=MODE_DECODE, q_lens=dec_q)
+        prev_suppress = self._suppress_tp_store_hook
+        self._suppress_tp_store_hook = True
+        try:
+            all_outs = pipeline_chunked_payloads(self, [sp for sp, _ in pre_pairs] + [dec_spec], inputs, attn, PyModelOutputs)
+        finally:
+            self._suppress_tp_store_hook = prev_suppress
+        out_pre = self._assemble_chunked_outputs(all_outs[:-1], pre_pairs)
+        out_dec = all_outs[-1]
+        if int(self._tp_size or 1) <= 1 or int(self._world_size or 1) <= 1 or int(self._tp_rank) == 0:
+            proxy_forward_store_hook(self, raw_attn, mode=MODE_PREFILL)
         return _merge_outputs(out_dec, out_pre, PyModelOutputs)
 
     def _prepare_step_payload(
@@ -746,12 +811,12 @@ class TpuProxyModel(GptModelBase):
         if mode == MODE_DECODE and not bool(attn.is_target_verify):
             n, seq_lens, q_lens = len(seqs) or len(prefs), seqs, [1] * (len(seqs) or len(prefs))
         else:
-            n, q_lens = len(inps), inps
-            src_seq = prefs if (prefs or mode == MODE_PREFILL) else seqs
-            seq_lens = src_seq[:n] + [0] * max(0, n - len(src_seq))
+            n = len(inps) or len(seqs) or len(prefs)
+            q_lens = inps if len(inps) == n else [1] * n
+            seq_lens = seqs[:n] if (bool(attn.is_target_verify) and len(prefs) < n and len(seqs) >= n) else ((prefs if (prefs or mode == MODE_PREFILL) else seqs)[:n] + [0] * max(0, n - len(prefs if (prefs or mode == MODE_PREFILL) else seqs)))
         assert sum(q_lens) == total, f"q_lens sum {sum(q_lens)} != token count {total} (mode={mode})"
         blocks = attn.kv_cache_kernel_block_id.tolist() if attn.kv_cache_kernel_block_id is not None else [[] for _ in range(n)]
-        if mode == MODE_PREFILL and self._max_prefill_tokens is not None and (total > self._max_prefill_tokens or any(int(q) > self._max_prefill_tokens for q in q_lens)):
+        if mode == MODE_PREFILL and not bool(attn.is_target_verify) and self._max_prefill_tokens is not None and (total > self._max_prefill_tokens or any(int(q) > self._max_prefill_tokens for q in q_lens)):
             if not allow_mixed:
                 raise WorkerRequestError(f"TPU forward_submit prefill tokens {total} (q_lens={q_lens}) exceeds max_prefill_tokens={self._max_prefill_tokens}")
             return self._forward_chunked_prefill(inputs, attn, raw_attn, token_ids, seq_lens, q_lens, blocks), None, None, "", [], []

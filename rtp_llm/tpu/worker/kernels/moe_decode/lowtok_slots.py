@@ -11,7 +11,7 @@ from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import (
 )
 
 MAX_WEIGHT_PREFETCH_DISTANCE = 2
-_I_BLOCKS = (256, 128)
+_I_BLOCKS = (1024, 512, 256, 128)
 _VMEM_RESERVE = 8 << 20
 _DTYPE_BYTES = {
     "float4_e2m1fn": 1, "int8": 1, "uint8": 1, "float8_e4m3fn": 1, "float8_e5m2": 1, "float8_e8m0fnu": 1,
@@ -21,8 +21,28 @@ _DTYPE_BYTES = {
 
 __all__ = [
     "MAX_WEIGHT_PREFETCH_DISTANCE", "WeightSlots", "fit_weight_slots",
-    "nbuf_for", "plan_lowtok_decode_ring",
+    "nbuf_for", "plan_lowtok_decode_ring", "shared_tile_width",
 ]
+
+
+def shared_tile_width(shared_inter: int, *, target: int = 256) -> int:
+    """Choose shared-expert tile width along ``i_s`` dividing ``shared_inter`` in ``_LANE`` blocks."""
+    s = _check_int(shared_inter, "shared_inter")
+    if s <= 0:
+        raise ValueError(f"shared_inter must be > 0, got {s}")
+    if s <= target or (s % _LANE) != 0:
+        return s
+    for cand in (target, _LANE):
+        if s % cand == 0:
+            return cand
+    return s
+
+
+def _shared_vmem_bytes(h: int, i_s: int, wt: int, shared_i_block: Optional[int] = None) -> int:
+    w_s = shared_tile_width(i_s) if shared_i_block is None else _check_int(shared_i_block, "shared_i_block")
+    if w_s <= 0 or (i_s % w_s) != 0 or (w_s < i_s and (w_s % _LANE) != 0):
+        raise ValueError(f"shared_i_block={w_s} must divide shared_inter={i_s} in {_LANE}-lane blocks")
+    return (2 if w_s < i_s else 1) * _unit_bytes(h, w_s, wt)
 
 
 def _dtype_itemsize(dt: Any) -> int:
@@ -74,11 +94,12 @@ def _token_rows_bytes(m: int, h: int, route_lanes: int, n_ranks: int, wt: int, q
 def _decode_ring_vmem_estimate(
     m: int, hidden: int, inter: int, shared_inter: int, experts: int, *,
     n_ranks: int, wt: int, nbuf: int, i_block: Optional[int], q_block: int, include_reserve: bool,
+    shared_i_block: Optional[int] = None,
 ) -> int:
     w = inter if i_block is None else i_block
     rows = _token_rows_bytes(m, hidden, experts + (-experts) % _LANE, n_ranks, wt, q_block, 2)
     live = (2 if nbuf >= 2 else 1) * m * 2 * w * 4
-    return (_VMEM_RESERVE if include_reserve else 0) + live + _unit_bytes(hidden, shared_inter, wt) + rows + nbuf * _unit_bytes(hidden, w, wt)
+    return (_VMEM_RESERVE if include_reserve else 0) + live + _shared_vmem_bytes(hidden, shared_inter, wt, shared_i_block) + rows + nbuf * _unit_bytes(hidden, w, wt)
 
 
 def fit_weight_slots(
@@ -87,6 +108,7 @@ def fit_weight_slots(
     q_block: int = 512, row_tile: int = _LEGACY_ROW_TILE,
     max_distance: int = MAX_WEIGHT_PREFETCH_DISTANCE, vmem_fraction: float = _VMEM_FRACTION,
     include_reserve: Optional[bool] = None, info: Any = None, limit: Optional[int] = None,
+    shared_i_block: Optional[int] = None,
 ) -> WeightSlots:
     """Walk prefetch `distance` down 1 slot at a time until VMEM fits (`tokamax` port)."""
     max_d = _check_int(max_distance, "max_distance")
@@ -109,6 +131,7 @@ def fit_weight_slots(
         est = _decode_ring_vmem_estimate(
             m, hidden, inter, shared_inter, experts, n_ranks=n_ranks, wt=int(weight_itemsize),
             nbuf=nbuf, i_block=i_block, q_block=q_blk, include_reserve=use_reserve,
+            shared_i_block=shared_i_block,
         )
         slots = WeightSlots(distance=distance, nbuf=nbuf, vmem_bytes=est, limit=eff_limit)
         if slots.fits:
@@ -118,12 +141,19 @@ def fit_weight_slots(
 
 
 def _lowtok_token_side_bytes(
-    m: int, h: int, i_s: int, route_lanes: int, n_ranks: int, wt: int, q_block: int, *, in_kernel_topk: bool
+    m: int, h: int, i_s: int, route_lanes: int, n_ranks: int, wt: int, q_block: int, *, in_kernel_topk: bool,
+    shared_i_block: Optional[int] = None, scatter_rows: bool = True,
 ) -> int:
     """Everything the fused low-token call declares except the routed weight ring."""
     extra_wtab = (m * route_lanes * 4 + route_lanes * 4) if in_kernel_topk else 0
-    rows = _token_rows_bytes(m, h, route_lanes, n_ranks, wt, q_block, 2 if m % 16 == 0 else 4)
-    return _unit_bytes(h, i_s, wt) + rows + extra_wtab
+    wire_b = 2 if m % 16 == 0 else 4
+    rows = _token_rows_bytes(m, h, route_lanes, n_ranks, wt, q_block, wire_b)
+    if scatter_rows and n_ranks > 1:
+        r_loc = max(1, m // n_ranks)
+        w_sc = 2 if r_loc % 16 == 0 else 4
+        out_r = r_loc if r_loc % 16 == 0 else -(-r_loc // 8) * 8
+        rows += max(0, 2 * n_ranks * out_r * h * w_sc - 2 * m * h * wire_b)
+    return _shared_vmem_bytes(h, i_s, wt, shared_i_block) + rows + extra_wtab
 
 
 def _ring_vmem_cost(tok_bytes: int, h: int, w: int, wt: int, m: int, parts: int) -> int:
@@ -135,6 +165,7 @@ def plan_lowtok_decode_ring(
     i_block: Optional[int] = None, w13_parts: Optional[int] = None, q_block: int = 512,
     vmem_fraction: float = _VMEM_FRACTION, vmem_capacity: Optional[int] = None,
     route_lanes: Optional[int] = None, in_kernel_topk: bool = False,
+    shared_i_block: Optional[int] = None, scatter_rows: bool = True,
 ) -> Tuple[Optional[int], int]:
     """Choose `(ib, w13_parts)` for `fused_moe_decode_lowtok` under `vmem_fraction`."""
     wt = _dtype_itemsize(weight_dtype)
@@ -148,7 +179,10 @@ def plan_lowtok_decode_ring(
     if vmem_fraction >= 1.0:
         budget = min(budget, cap - _VMEM_RESERVE)
     rlanes = (experts + (-experts) % _LANE) if route_lanes is None else int(route_lanes)
-    tok_bytes = _lowtok_token_side_bytes(m, h, i_s, rlanes, n_ranks, wt, q_block, in_kernel_topk=in_kernel_topk)
+    tok_bytes = _lowtok_token_side_bytes(
+        m, h, i_s, rlanes, n_ranks, wt, q_block, in_kernel_topk=in_kernel_topk,
+        shared_i_block=shared_i_block, scatter_rows=scatter_rows,
+    )
     parts_hint = w13_parts if w13_parts in (None, 1, 2) else None
 
     if i_block is not None:

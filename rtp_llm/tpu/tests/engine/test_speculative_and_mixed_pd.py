@@ -482,10 +482,10 @@ def test_draft_kv_sync_forwarding_filtering_timeout_and_glm53_opt_out() -> None:
 
     ns = load_registry_namespace(torch=torch, TpuProxyModel=_ProxyCls, QwenV3=FakeGptBase, WorkerClient=protocol.WorkerClient)
     q38_draft_cls = ns["TpuMtpDraftQwen38ProxyModel"]
+    glm5_draft_cls = ns["TpuMtpDraftGlm5ProxyModel"]
     glm53_draft_cls = ns["TpuMtpDraftGlm53ProxyModel"]
-    assert _ProxyCls.supports_draft_kv_sync is False
-    assert q38_draft_cls.supports_draft_kv_sync is True
-    assert glm53_draft_cls.supports_draft_kv_sync is False
+    assert _ProxyCls.supports_draft_kv_sync is False and glm5_draft_cls.supports_draft_kv_sync is False
+    assert q38_draft_cls.supports_draft_kv_sync is True and glm53_draft_cls.supports_draft_kv_sync is True
 
     proxy_mc = SimpleNamespace(attn_config=SimpleNamespace(tokens_per_block=128))
     target = make_proxy_stub(_ProxyCls, kv_tag="full", _native_pd_tags=("full", "indexer_kv", "indexer_state", "linear", "ple_conv_state", "ple_ngram_ctx"))
@@ -494,14 +494,17 @@ def test_draft_kv_sync_forwarding_filtering_timeout_and_glm53_opt_out() -> None:
         kv_cache_tag="full", native_pd_tags=("full", "indexer_kv", "indexer_state"),
         native_pd_tag_map={"full": "draft_kv", "indexer_kv": "draft_indexer_kv", "indexer_state": "draft_indexer_state"},
     )
-    draft_glm = glm53_draft_cls(
+    draft_glm5 = glm5_draft_cls(
         proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9792),
         kv_cache_tag="default", native_pd_tags=("default", "indexer_kv"),
     )
+    draft_glm53 = glm53_draft_cls(
+        proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9793),
+        kv_cache_tag="default", native_pd_tags=("default", "indexer_kv"),
+        native_pd_tag_map={"default": "draft_mla_kv", "indexer_kv": "draft_indexer_kv"},
+    )
 
-    target_calls: List[tuple] = []
-    q38_calls: List[tuple] = []
-    glm_calls: List[tuple] = []
+    target_calls, q38_calls, glm5_calls, glm53_calls = [], [], [], []
 
     class _RecBridge:
         def __init__(self, sink: List[tuple], sleep_step: float = 0.0) -> None:
@@ -516,19 +519,21 @@ def test_draft_kv_sync_forwarding_filtering_timeout_and_glm53_opt_out() -> None:
                 time.sleep(self._sleep)
             self._sink.append(("import", rid, dict(blocks), timeout_ms, kw["tags"] if "tags" in kw else None))
 
-    target.kv_cache, draft_q38.kv_cache, draft_glm.kv_cache = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    target.kv_cache = draft_q38.kv_cache = draft_glm5.kv_cache = draft_glm53.kv_cache = SimpleNamespace()
     target._native_pd_bridge = _RecBridge(target_calls)
     draft_q38._native_pd_bridge = _RecBridge(q38_calls)
-    draft_glm._native_pd_bridge = _RecBridge(glm_calls)
+    draft_glm5._native_pd_bridge = _RecBridge(glm5_calls)
+    draft_glm53._native_pd_bridge = _RecBridge(glm53_calls)
 
     target.register_draft_kv_model(draft_q38)
     target.register_draft_kv_model(draft_q38)
-    target.register_draft_kv_model(draft_glm)
+    target.register_draft_kv_model(draft_glm5)
+    target.register_draft_kv_model(draft_glm53)
     target.register_draft_kv_model(target)
-    assert target._draft_kv_models == [draft_q38]
+    assert target._draft_kv_models == [draft_q38, draft_glm53]
 
     all_blocks = {
-        "full": [1, 2], "indexer_kv": [1, 2], "indexer_state": [1, 2],
+        "full": [1, 2], "default": [1, 2], "indexer_kv": [1, 2], "indexer_state": [1, 2],
         "linear": [1, 2], "ple_conv_state": [1, 2], "ple_ngram_ctx": [1, 2],
     }
     target.on_kv_cache_loaded(101, all_blocks, 5000)
@@ -537,7 +542,8 @@ def test_draft_kv_sync_forwarding_filtering_timeout_and_glm53_opt_out() -> None:
     assert q38_calls[0][0] == "import" and q38_calls[0][1] == 101
     assert q38_calls[0][2] == {"full": [1, 2], "indexer_kv": [1, 2], "indexer_state": [1, 2]}
     assert 1 <= q38_calls[0][3] <= 5000
-    assert glm_calls == []
+    assert glm5_calls == []
+    assert len(glm53_calls) == 1 and glm53_calls[0][2] == {"default": [1, 2], "indexer_kv": [1, 2]}
 
     # Export with timeout_ms=0 must pass 0 through unchanged and filter tags.
     target.on_kv_cache_export(102, all_blocks, 0)
@@ -545,7 +551,7 @@ def test_draft_kv_sync_forwarding_filtering_timeout_and_glm53_opt_out() -> None:
     assert q38_calls[1][2] == {"full": [1, 2], "indexer_kv": [1, 2], "indexer_state": [1, 2]}
 
     # Elapsed > timeout_ms must clamp rem_ms to >= 1.
-    mono_vals = iter([100.0, 105.0, 105.0, 105.0])
+    mono_vals = iter([100.0, 105.0, 105.0, 105.0, 105.0, 105.0])
     with patch.object(time, "monotonic", lambda: next(mono_vals)):
         target.on_kv_cache_loaded(103, all_blocks, 50)
     assert q38_calls[2][3] == 1
@@ -577,9 +583,9 @@ def test_rtp_llm_op_and_model_factory_draft_kv_wiring_and_non_tpu_safety() -> No
     proxy_mc = SimpleNamespace(attn_config=SimpleNamespace(tokens_per_block=128))
     real_target = _ProxyCls(proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9790), kv_cache_tag="full")
     real_q38 = ns["TpuMtpDraftQwen38ProxyModel"](proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9791), kv_cache_tag="full")
-    real_glm = ns["TpuMtpDraftGlm53ProxyModel"](proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9792), kv_cache_tag="default")
+    real_glm5 = ns["TpuMtpDraftGlm5ProxyModel"](proxy_mc, tp1_parallel_cfg(), None, max_generate_batch_size=4, worker_addr=("127.0.0.1", 9792), kv_cache_tag="default")
     real_target.register_draft_kv_model(real_q38)
-    real_target.register_draft_kv_model(real_glm)
+    real_target.register_draft_kv_model(real_glm5)
     assert real_target._draft_kv_models == [real_q38]
 
     if not op_path.is_file() or not mf_path.is_file():

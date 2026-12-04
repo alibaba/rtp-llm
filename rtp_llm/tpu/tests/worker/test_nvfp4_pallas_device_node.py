@@ -156,7 +156,7 @@ def test_tpu7x_ep_nvfp4_moe_forward_and_bf16_ple_device_lookup(tmp_path: Path) -
     n_ranks = len(use_devs)
     refs = weight_patterns.load_shard_refs(ckpt_dir)
     ple_lyr = ple_cfg.ple_layers[0]
-    put = sbind.DevicePutFace(jax, lax, jnp, use_devs)
+    put = sbind.DevicePutFace(jax, jax.lax, jnp, use_devs)
     tbl_dev = qple.stream_ple_table_to_device(
         ckpt_dir, refs, ple_cfg, ple_lyr, use_devs, put, verify=True, ple_dtype="BF16"
     )

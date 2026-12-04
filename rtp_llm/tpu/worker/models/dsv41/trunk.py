@@ -18,19 +18,7 @@ from .config import (
     _mval, compute_p_max,
 )
 from .dsa_paged_attn import decode_produce_compressed_kv, decode_select_topk, select_paged_topk_prefill, write_global_kv_and_csa_first
-from .dp_pages import (
-    _MIGRATE_CACHE,
-    _alloc_local_page,
-    _dp_pack_slots,
-    _record_block_owner,
-    allocate_decode_dp_pages,
-    allocate_prefill_dp_pages,
-    migrate_all_dp_pages_device,
-    migrate_dp_pages_device,
-    release_spmd_blocks,
-    resolve_decode_bucket_tokens,
-    warm_dp_migrate_cache,
-)
+from .dp_pages import pack_dp_rank_slots, resolve_decode_bucket_tokens, resolve_dsv41_dp_ranks
 from .spmd_plan import (
     Dsv41SpmdPlan, Dsv41SpmdPools, _dsv41_phase_axes, _layer_spec_tree, _spmd_layer_step,
     build_dsv41_spmd_plan, init_spmd_pools, shard_stage_weights,
@@ -193,26 +181,33 @@ def prepare_spmd_inputs(
             if hi > lo:
                 seq_ids_np[lo:hi] = s
                 seq_start_np[lo] = True
-        slots_s = [int(slot_indices[s]) if (slot_indices is not None and s < len(slot_indices)) else s for s in range(n_seq)]
-        dp_mod = max(1, int(mc.decode_dp_size))
-        owner_s = [sl % dp_mod if kv_ranks > 1 else 0 for sl in slots_s]
-        owner_arr = np.zeros((sm,), dtype=np.int32)
-        for s in range(n_seq):
-            owner_arr[s] = owner_s[s]
+        del slot_indices
         bt_arr = np.full((sm, pm), -1, dtype=np.int32)
+        total_cap = max(1, ppr) * max(1, kv_ranks)
         if block_tables is not None:
             bta = np.asarray(block_tables, dtype=np.int32)
             if bta.ndim == 1:
                 bta = bta[None, :]
-            moves = allocate_prefill_dp_pages(plan, bta, owner_s, prev_s, bt_arr, n_seq, pm, ppr, kv_ranks)
-        else:
-            moves = []
+            bt_rows: List[Sequence[int]] = []
             for s in range(n_seq):
-                own_r = owner_s[s]
+                row_b = bta[s] if s < bta.shape[0] else bta[0]
+                if len(row_b) > pm and any(int(b) >= 0 for b in row_b[pm:]):
+                    raise achain.PreEnqueueError(f"prefill seq={s} block_table has active blocks beyond limit={pm} (row_len={len(row_b)})")
+                bt_rows.append(row_b)
+                for j in range(min(pm, len(row_b))):
+                    if (b := int(row_b[j])) >= 0:
+                        if b >= total_cap:
+                            raise achain.PreEnqueueError(f"prefill seq={s} block_id {b} exceeds spmd capacity {total_cap}")
+                        bt_arr[s, j] = b
+            owner_s = resolve_dsv41_dp_ranks(bt_rows, prev_s, q_len_s, bs, kv_ranks, ppr) if kv_ranks > 1 else [0] * n_seq
+        else:
+            owner_s = [0] * n_seq
+            for s in range(n_seq):
                 for j in range(min(pm, ppr)):
-                    bt_arr[s, j] = (own_r * ppr + j) if kv_ranks > 1 else j
-        if moves:
-            migrate_all_dp_pages_device(pools, moves)
+                    bt_arr[s, j] = j
+        owner_arr = np.zeros((sm,), dtype=np.int32)
+        for s in range(n_seq):
+            owner_arr[s] = owner_s[s]
         kv_lens_arr, prev_lens_arr = np.zeros((sm,), dtype=np.int32), np.zeros((sm,), dtype=np.int32)
         for s in range(n_seq):
             prev_lens_arr[s] = prev_s[s]
@@ -273,12 +268,13 @@ def prepare_spmd_inputs(
 
     mesh, dp_sz = plan.decode_mesh, max(1, int(mc.decode_dp_size))
     row_ax = "dp" if dp_sz > 1 else None
-    slots = list(range(n_tok)) if slot_indices is None else [int(s) for s in np.asarray(slot_indices, np.int32).reshape(-1)]
-    rloc, b_pr, b_pad = _dp_pack_slots(slots, dp_sz, int(bucket_size or n_tok))
-    if strict_bucket and bucket_size is not None and int(b_pad) != int(bucket_size):
-        raise ValueError(f"{phase} padded batch size t_pad={b_pad} != selected bucket_size={bucket_size}")
     bt_2d = np.tile(np.arange(ppr, dtype=np.int32)[None, :], (n_tok, 1)) if block_tables is None else np.asarray(block_tables, dtype=np.int32)
     bt_2d = bt_2d[None, :] if bt_2d.ndim == 1 else bt_2d
+    dec_seq_lens = [int(seq_lens[i]) for i in range(n_tok)] if seq_lens is not None else [int(pos_np[i]) for i in range(n_tok)]
+    ranks = resolve_dsv41_dp_ranks([bt_2d[i] for i in range(n_tok)], dec_seq_lens, [1] * n_tok, bs, kv_ranks, ppr) if block_tables is not None else [0] * n_tok
+    rloc, b_pr, b_pad = pack_dp_rank_slots(ranks, dp_sz, int(bucket_size or n_tok))
+    if strict_bucket and bucket_size is not None and int(b_pad) != int(bucket_size):
+        raise achain.PreEnqueueError(f"{phase} padded batch size t_pad={b_pad} != selected bucket_size={bucket_size}")
     zbuf = _get_zero_bufs(plan, "decode", b_pad, params, mesh, row_ax, dp_sz, ppr, bs, 2, fmap_len)
     use_mm_dec = bool(is_first_stage and (mm_embeds is not None or (has_mm_embeds and hidden_in is not None)))
     x_src = np.asarray(hidden_in, np.float32) if (not is_first_stage) else (np.zeros((n_tok,), np.int32) if token_ids is None else np.maximum(np.asarray(token_ids, np.int32).reshape(-1), 0))
@@ -290,6 +286,7 @@ def prepare_spmd_inputs(
     mm_m_src = (np.asarray(mm_mask, dtype=bool).reshape(-1) if mm_mask is not None else val_np) if use_mm_dec else None
     mm_e_p = np.zeros((b_pad, int(params.hidden_size)), np.float32) if use_mm_dec else None
     mm_m_p = np.zeros((b_pad,), dtype=bool) if use_mm_dec else None
+    total_cap = max(1, ppr) * max(1, kv_ranks)
     for i, (r, lr) in enumerate(rloc):
         dst = r * b_pr + lr
         pidx[i], pos_p[dst], val_p[dst], x_p[dst] = dst, pos_np[i], bool(val_np[i]), x_src[i]
@@ -297,9 +294,15 @@ def prepare_spmd_inputs(
             c_p[dst] = c_src[i]
         if mm_e_p is not None and mm_e_src is not None and mm_m_p is not None and mm_m_src is not None:
             mm_e_p[dst], mm_m_p[dst] = mm_e_src[i], bool(mm_m_src[i])
-    moves = allocate_decode_dp_pages(plan, bt_2d, rloc, b_pr, bt_p, ppr, kv_ranks)
-    if moves:
-        migrate_all_dp_pages_device(pools, moves)
+        row_b = bt_2d[i]
+        act_end = max(0, (dec_seq_lens[i] + bs) // bs)
+        if act_end > ppr or (len(row_b) > ppr and any(int(b) >= 0 for b in row_b[ppr:act_end])):
+            raise achain.PreEnqueueError(f"decode seq={i} block_table has active blocks beyond limit={ppr} (row_len={len(row_b)})")
+        for j, b_raw in enumerate(row_b[:ppr]):
+            if (b := int(b_raw)) >= 0:
+                if b >= total_cap:
+                    raise achain.PreEnqueueError(f"decode seq={i} block_id {b} exceeds spmd capacity {total_cap}")
+                bt_p[dst, j] = (b % ppr) if kv_ranks > 1 else b
     sh1_spec, sh2_spec = (row_ax,) if row_ax else (), (row_ax, None) if row_ax else ()
     mm_e_d = sp.shard_array(mm_e_p, mesh, sh2_spec) if mm_e_p is not None else zbuf.mm_emb
     mm_m_d = sp.shard_array(mm_m_p, mesh, sh1_spec) if mm_m_p is not None else zbuf.mm_mask
@@ -821,7 +824,9 @@ class Dsv41Tp20JitRuntime:
                     )
             self.warmup_buckets.append(("prefill", int(b)))
         cap_opts = [self.capture_layer_ids, ()] if self.capture_layer_ids else [()]
+        kvr = int(pools.kv_ranks)
         for b in self.cfg.decode_buckets:
+            bt_w = np.repeat((np.arange(b, dtype=np.int32) % kvr)[:, None] * ppr, ppr, axis=1) if kvr > 1 else np.zeros((b, ppr), np.int32)
             for caps in cap_opts:
                 run_spmd_stage_step(
                     self.plan, phase="decode", params=self.params,
@@ -829,7 +834,7 @@ class Dsv41Tp20JitRuntime:
                     hidden_in=None if self.is_first_stage else np.zeros((b, hc * hid), np.float32),
                     stage_carry=None if self.is_first_stage else np.full((b, hc), 1.0 / hc, np.float32),
                     positions=np.zeros((b,), np.int32), valid_mask=np.zeros((b,), dtype=bool),
-                    block_tables=np.zeros((b, ppr), np.int32), slot_indices=np.arange(b, dtype=np.int32),
+                    block_tables=bt_w, slot_indices=np.arange(b, dtype=np.int32),
                     is_first_stage=self.is_first_stage, is_last_stage=self.is_last_stage,
                     capture_layer_ids=caps, future_map=(future_map if self.has_future_map else None),
                     jit_cache=self._jit_cache, aot_disp=self._aot, bucket_size=b, compile_counter=self._on_compile,
@@ -839,10 +844,6 @@ class Dsv41Tp20JitRuntime:
         pools.v = [sp.zero_array_preserving_sharding(a) for a in pools.v]
         if pools.global_pools is not None:
             pools.global_pools = tuple([sp.zero_array_preserving_sharding(a) for a in g] for g in pools.global_pools)  # type: ignore[assignment]
-        warm_dp_migrate_cache(pools)
-        self.plan.dp_block_map.clear()
-        self.plan.dp_by_rank.clear()
-        self.plan.dp_used.clear()
         self.warmup_done = True
         if arm_guard or self.cfg.assert_no_runtime_compile:
             self._assert_no_runtime_compile = True
@@ -862,8 +863,17 @@ class Dsv41Tp20JitRuntime:
             align = math.lcm(max(1, int(mc.prefill_cp_size)), max(1, int(mc.prefill_tp_size)))
             b_sz = self.contract.pick_bucket(n, align=align)
         else:
-            eff_n = resolve_decode_bucket_tokens(n, slot_indices, int(mc.decode_dp_size))
-            b_sz = bm.pick_bucket(eff_n, self.cfg.decode_buckets, label="decode_batch")
+            b_sz = pick_step_bucket_size(
+                phase,
+                positions,
+                slot_indices,
+                mc,
+                self.contract,
+                self.cfg.decode_buckets,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                pools=self.plan.spmd_pools,
+            )
         c0 = self.compile_count
         jax_mod = sbind.require_worker_jax()[0]
 
@@ -927,11 +937,38 @@ def resolve_direct_step_contract(plan: Dsv41SpmdPlan, cfg_map: Any, block_size: 
     return contract, dec_b, c_mgr
 
 
-def pick_step_bucket_size(phase: str, positions: Any, slot_indices: Optional[Any], mc: sp.ParallelModeConfig, contract: PrefillContractSpec, decode_buckets: Sequence[int]) -> int:
+def pick_step_bucket_size(
+    phase: str,
+    positions: Any,
+    slot_indices: Optional[Any],
+    mc: sp.ParallelModeConfig,
+    contract: PrefillContractSpec,
+    decode_buckets: Sequence[int],
+    *,
+    block_tables: Optional[Any] = None,
+    seq_lens: Optional[Sequence[int]] = None,
+    pools: Optional[Dsv41SpmdPools] = None,
+) -> int:
+    del slot_indices
     n = max(1, len(positions))
     if phase == "prefill":
         return contract.pick_bucket(n, align=math.lcm(max(1, int(mc.prefill_cp_size)), max(1, int(mc.prefill_tp_size))))
-    return bm.pick_bucket(resolve_decode_bucket_tokens(n, slot_indices, int(mc.decode_dp_size)), decode_buckets, label="decode_batch")
+    ppr_i = 1 if pools is None else int(pools.blocks_per_rank)
+    kvr_i = 1 if pools is None else int(pools.kv_ranks)
+    bs_i = 16 if pools is None else int(pools.block_size)
+    if block_tables is not None:
+        import numpy as np
+        bt_2d = np.asarray(block_tables, dtype=np.int32)
+        bt_2d = bt_2d[None, :] if bt_2d.ndim == 1 else bt_2d
+        pos_list = [int(x) for x in positions]
+        dec_sl = [int(seq_lens[i]) for i in range(n)] if seq_lens is not None else pos_list
+        ranks = resolve_dsv41_dp_ranks([bt_2d[i] for i in range(n)], dec_sl, [1] * n, bs_i, kvr_i, ppr_i)
+    else:
+        ranks = [0] * n
+    eff_n = resolve_decode_bucket_tokens(n, ranks, int(mc.decode_dp_size))
+    if decode_buckets and eff_n > max(decode_buckets):
+        raise achain.PreEnqueueError(f"decode_batch={eff_n} exceeds max bucket {max(decode_buckets)}")
+    return bm.pick_bucket(eff_n, decode_buckets, label="decode_batch")
 
 
 def run_multibatch_prefill(step_fn: Callable[..., Dsv41StepOutput], *, cu_q: Sequence[int], token_ids: Optional[Any], hidden_in: Optional[Any], stage_carry: Optional[Any], positions: Any, block_tables: Any, slot_indices: Optional[Any], image_mask: Optional[Any] = None) -> Dsv41StepOutput:

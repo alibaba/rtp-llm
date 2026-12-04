@@ -2,7 +2,10 @@
 """Unified EP MoE dispatch, GMM, lowtok decode, W4A8/FP8 prefill, shared expert, and chunked apply."""
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import LowtokDecodeOpts
 
 __all__ = [
     "MOE_CHUNK_KEY", "MoeChunkError", "check_chunk_width", "chunked_moe_apply",
@@ -137,18 +140,22 @@ def _check_lowtok_ring_eligible(
     if (tile := pick_lowtok_tile_cfg(hidden, inter)) is None:
         return False
     g1 = s13_shape[1]
-    if (w_dtype_name == "float8_e4m3fn" and g1 != 1) or (g1 > 1 and (hidden % g1 or (hidden // g1) < 128)):
+    if g1 < 1 or (g1 > 1 and (hidden % g1 or (hidden // g1) < 128)):
         return False
-    from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import _ROW_TILE, align_rows
-    from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_slots import plan_lowtok_decode_ring
+    from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import _LANE, _ROW_TILE, _VMEM_FRACTION, align_rows, vmem_budget_limit
+    from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_slots import _lowtok_token_side_bytes, _unit_bytes, plan_lowtok_decode_ring
     try:
         from jax.experimental.pallas import tpu as pltpu
         cap = int(pltpu.get_tpu_info().vmem_capacity_bytes)
     except Exception:
         cap = _DEFAULT_MOCK_VMEM_BYTES
+    m, h, i_d, n_exp, ep_s = align_rows(int(total_tokens), _ROW_TILE), int(hidden), int(inter), int(n_loc_experts), int(ep_size)
+    qb = min(tile[1], h // g1) if g1 > 1 else tile[1]
     try:
-        plan_lowtok_decode_ring(align_rows(int(total_tokens), _ROW_TILE), int(hidden), int(inter), int(inter), int(n_loc_experts), int(ep_size), "int8", q_block=(min(tile[1], hidden // g1) if g1 > 1 else tile[1]), vmem_capacity=cap, in_kernel_topk=True)
-        return True
+        plan_lowtok_decode_ring(m, h, i_d, i_d, n_exp, ep_s, "int8", q_block=qb, vmem_capacity=cap, in_kernel_topk=True)
+        budget = vmem_budget_limit(vmem_fraction=_VMEM_FRACTION, vmem_capacity_bytes=cap)
+        tok_bytes = _lowtok_token_side_bytes(m, h, i_d, n_exp + (-n_exp) % _LANE, ep_s, 1, qb, in_kernel_topk=True)
+        return tok_bytes + _unit_bytes(h, 128, 1) <= budget
     except (ValueError, TypeError):
         return False
 
@@ -182,11 +189,17 @@ def select_decode_moe_regime(
 
 def lowtok_ep_moe_decode_shared(
     rank: Any, h_loc: Any, router_logits_loc: Any, w13: Any, w2: Any, s13: Any, s2: Any,
-    sw1: Any, sw1s: Any, sw2: Any, sw2s: Any, shared_gate_w: Any, *, topk: int, ep_axis: str, ep_size: int,
+    sw1: Any, sw1s: Any, sw2: Any, sw2s: Any, shared_gate_w: Any, *, topk: Optional[int] = None, ep_axis: str, ep_size: int,
     n_loc_experts: int, n_chunk: Optional[int] = None, q_block: Optional[int] = None, pack_logits_ag: bool = True,
-    zero_non_rank0_shared: bool = True, jnp: Any = None, lax: Any = None,
+    zero_non_rank0_shared: bool = True, topk_w_loc: Any = None, topk_ids_loc: Any = None, routed_scale: float = 1.0,
+    jnp: Any = None, lax: Any = None, lowtok_opts: Optional[LowtokDecodeOpts] = None,
 ) -> Any:
     """Execute ``fused_moe_decode_lowtok(..., scatter_rows=True)`` with packed AG and rank-0 shared mask."""
+    if (topk_w_loc is None) != (topk_ids_loc is None):
+        raise ValueError("topk_w_loc and topk_ids_loc must both be provided or both omitted")
+    use_topk = topk_w_loc is not None
+    if not use_topk and (router_logits_loc is None or topk is None):
+        raise ValueError("Either (router_logits_loc, topk) or (topk_w_loc, topk_ids_loc) is required")
     jnp, lax = _jnp_lax(jnp, lax)
     from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_fused import fused_moe_decode_lowtok
     f32, bf16 = jnp.float32, jnp.bfloat16
@@ -194,13 +207,27 @@ def lowtok_ep_moe_decode_shared(
     cfg = pick_lowtok_tile_cfg(hidden, inter)
     nc = int(n_chunk) if n_chunk is not None else (cfg[0] if cfg is not None else 512)
     qb = int(q_block) if q_block is not None else (cfg[1] if cfg is not None else 256)
-    h_bf, lg_f32 = jnp.asarray(h_loc, bf16), jnp.asarray(router_logits_loc, f32)
-    n_exp, t_all = int(lg_f32.shape[1]), t_loc * ep_s
-    if pack_logits_ag:
-        pk = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(h_bf, jnp.uint16), lax.bitcast_convert_type(lg_f32, jnp.uint16).reshape(t_loc, 2 * n_exp)], axis=1), ep_axis, axis=0, tiled=True)
-        h_all, lg_all = lax.bitcast_convert_type(pk[:, :hidden], bf16), lax.bitcast_convert_type(pk[:, hidden:].reshape(t_all, n_exp, 2), f32).reshape(t_all, n_exp)
+    h_bf, t_all = jnp.asarray(h_loc, bf16), t_loc * ep_s
+    if use_topk:
+        kk = int(topk_ids_loc.shape[1])
+        tw_f, ti_i = jnp.asarray(topk_w_loc, f32), jnp.asarray(topk_ids_loc, jnp.int32)
+        if pack_logits_ag:
+            pk = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(h_bf, jnp.uint16), lax.bitcast_convert_type(tw_f, jnp.uint16).reshape(t_loc, 2 * kk), lax.bitcast_convert_type(ti_i, jnp.uint16).reshape(t_loc, 2 * kk)], axis=1), ep_axis, axis=0, tiled=True)
+            h_all = lax.bitcast_convert_type(pk[:, :hidden], bf16)
+            w_all = lax.bitcast_convert_type(pk[:, hidden : hidden + 2 * kk].reshape(t_all, kk, 2), f32).reshape(t_all, kk)
+            id_all = lax.bitcast_convert_type(pk[:, hidden + 2 * kk :].reshape(t_all, kk, 2), jnp.int32).reshape(t_all, kk)
+        else:
+            h_all, w_all, id_all = lax.all_gather(h_bf, ep_axis, axis=0, tiled=True), lax.all_gather(tw_f, ep_axis, axis=0, tiled=True), lax.all_gather(ti_i, ep_axis, axis=0, tiled=True)
+        route_kw = {"topk_weights": w_all, "topk_ids": id_all, "routed_scale": float(routed_scale), "router_logits": None, "topk": None}
     else:
-        h_all, lg_all = lax.all_gather(h_bf, ep_axis, axis=0, tiled=True), lax.all_gather(lg_f32, ep_axis, axis=0, tiled=True)
+        lg_f32 = jnp.asarray(router_logits_loc, f32)
+        n_exp = int(lg_f32.shape[1])
+        if pack_logits_ag:
+            pk = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(h_bf, jnp.uint16), lax.bitcast_convert_type(lg_f32, jnp.uint16).reshape(t_loc, 2 * n_exp)], axis=1), ep_axis, axis=0, tiled=True)
+            h_all, lg_all = lax.bitcast_convert_type(pk[:, :hidden], bf16), lax.bitcast_convert_type(pk[:, hidden:].reshape(t_all, n_exp, 2), f32).reshape(t_all, n_exp)
+        else:
+            h_all, lg_all = lax.all_gather(h_bf, ep_axis, axis=0, tiled=True), lax.all_gather(lg_f32, ep_axis, axis=0, tiled=True)
+        route_kw = {"router_logits": lg_all, "topk": int(topk), **({"routed_scale": float(routed_scale)} if routed_scale != 1.0 else {})}
     r_i32 = jnp.asarray(rank, jnp.int32).reshape(())
     s13_4, s2_4 = _scale_4d(s13, jnp), _scale_4d(s2, jnp)
     sw1s_r, sw2s_r = jnp.asarray(sw1s, f32).reshape(1, -1), jnp.asarray(sw2s, f32).reshape(1, -1)
@@ -210,8 +237,8 @@ def lowtok_ep_moe_decode_shared(
     sg_w = None if shared_gate_w is None else jnp.asarray(shared_gate_w, bf16).reshape(hidden, 1)
     return fused_moe_decode_lowtok(
         r_i32.reshape(1), h_all, w13, w2, s13_4.astype(f32), s2_4.astype(f32), sw1, sw1s_r, sw2, sw2s_r, sg_w,
-        router_logits=lg_all, topk=int(topk), n_ranks=ep_s, expert_start=r_i32.reshape(1) * jnp.int32(n_loc_experts),
-        scatter_rows=True, n_chunk=nc, q_block=qb,
+        n_ranks=ep_s, expert_start=r_i32.reshape(1) * jnp.int32(n_loc_experts),
+        scatter_rows=True, n_chunk=nc, q_block=qb, ep_axis=ep_axis, lowtok_opts=lowtok_opts, **route_kw,
     )
 
 
@@ -413,9 +440,21 @@ def fp8_ep_moe_prefill_ragged(
     _, s_eid, s_tok, s_wt, n_ranks, send_sz, in_off, out_off, recv_sz, recv_off, back_off = ragged_a2a_schedule(jnp, lax, topk_ids, topk_w, e_loc=e_loc, ep_axis=ep_axis)
     x_q, x_sc_f32 = quantize_act_fp8(h_loc, jnp=jnp)
     x_sc, buf_cap = x_sc_f32.astype(bf16), n_ranks * n_pair
-    recv_xq = lax.ragged_all_to_all(x_q[s_tok], jnp.zeros((buf_cap, h_dim), f8), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
-    recv_xs = lax.ragged_all_to_all(x_sc[s_tok], jnp.ones((buf_cap, 1), bf16), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
-    recv_eid = lax.ragged_all_to_all(s_eid, jnp.zeros((buf_cap,), i32), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
+    if (h_dim % 4) == 0:
+        w_q32 = h_dim // 4
+        w_pad = ((w_q32 + 2 + 31) // 32) * 32
+        pk_in = jnp.zeros((n_pair, w_pad), jnp.uint32)
+        pk_in = pk_in.at[:, :w_q32].set(lax.bitcast_convert_type(x_q[s_tok].reshape(n_pair, w_q32, 4), jnp.uint32))
+        pk_in = pk_in.at[:, w_q32].set(lax.bitcast_convert_type(x_sc[s_tok, 0], jnp.uint16).astype(jnp.uint32))
+        pk_in = pk_in.at[:, w_q32 + 1].set(lax.bitcast_convert_type(s_eid, jnp.uint32))
+        recv_pk = lax.ragged_all_to_all(pk_in, jnp.zeros((buf_cap, w_pad), jnp.uint32), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
+        recv_xq = lax.bitcast_convert_type(lax.bitcast_convert_type(recv_pk[:, :w_q32], jnp.uint8).reshape(buf_cap, h_dim), f8)
+        recv_xs = lax.bitcast_convert_type(recv_pk[:, w_q32 : w_q32 + 1].astype(jnp.uint16), bf16)
+        recv_eid = lax.bitcast_convert_type(recv_pk[:, w_q32 + 1], i32)
+    else:
+        recv_xq = lax.ragged_all_to_all(x_q[s_tok], jnp.zeros((buf_cap, h_dim), f8), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
+        recv_xs = lax.ragged_all_to_all(x_sc[s_tok], jnp.ones((buf_cap, 1), bf16), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
+        recv_eid = lax.ragged_all_to_all(s_eid, jnp.zeros((buf_cap,), i32), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
     total_recv = jnp.sum(recv_sz, dtype=i32)
     cap_eff = _ragged_prefill_m_cap(buf_cap, n_ranks, m_cap)
     mid_cap = min(buf_cap, ((cap_eff * 2 + 127) // 128) * 128) if m_cap is None else buf_cap

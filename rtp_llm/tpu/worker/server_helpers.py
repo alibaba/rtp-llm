@@ -102,10 +102,31 @@ def _has_decode_rows(inputs: Dict[str, Any]) -> bool:
     return any(q <= 0 for q in q_lens) or any(q == 1 and int(s) > 0 for q, s in zip(q_lens, seq_lens))
 
 
-def _is_sync_disallowed(inputs: Dict[str, Any], *, runner_has_async: bool = False) -> bool:
+def _apply_sync_debug_init(config: Dict[str, Any]) -> bool:
+    raw = config[protocol.CFG_SYNC_DEBUG] if protocol.CFG_SYNC_DEBUG in config else False
+    sync_debug = raw.strip().lower() in ("1", "true", "yes", "on") if type(raw) is str else bool(raw)
+    if sync_debug:
+        config[protocol.CFG_SYNC_DEBUG] = True
+        config["async_max_in_flight"] = 1
+        config["async_token_subst"] = False
+        LOGGER.warning(
+            "%s sync_debug=True active on WorkerServer: forcing async_max_in_flight=1, async_token_subst=False, allowing sync forward RPC",
+            protocol.SYNC_DEBUG_LOG_PREFIX,
+        )
+        return True
+    config.setdefault("async_max_in_flight", 2)
+    config.setdefault("async_token_subst", True)
+    return False
+
+
+def _is_sync_disallowed(inputs: Dict[str, Any], *, runner_has_async: bool = False, sync_debug: bool = False) -> bool:
+    if sync_debug:
+        return False
     if "dspark_phase" in inputs and inputs["dspark_phase"] is not None:
         return bool(runner_has_async)
     mode = inputs[protocol.INPUT_MODE] if protocol.INPUT_MODE in inputs else None
+    if runner_has_async and mode in (protocol.MODE_DECODE, protocol.MODE_MIXED, protocol.MODE_PREFILL):
+        return True
     return (
         mode == protocol.MODE_DECODE
         or (mode is None and protocol.INPUT_TOKEN_IDS in inputs)
@@ -252,3 +273,18 @@ def _publish_kernel_gate_config(config: Dict[str, Any]) -> None:
     if "router_topk_weights_f32" in config and config["router_topk_weights_f32"] is not None:
         from rtp_llm.tpu.worker.kernels import router as router_pkg
         router_pkg.configure(topk_weights_f32=config["router_topk_weights_f32"])
+    shard_cfg: Dict[str, Any] = {}
+    for cfg_key, arg_name in (
+        ("shard_cache_dir", "cache_dir"), ("shard_cache_bytes", "max_bytes"),
+        ("shard_cache_min_free_bytes", "min_free_bytes"), ("peer_shard_base_urls", "peer_base_urls"),
+        ("allow_shm_shard_cache", "allow_shm"), ("shard_lru_port", "serve_port"),
+        ("ple_allow_lru", "ple_allow_lru"), ("ple_pin_lru", "ple_pin"),
+        ("trunk_allow_lru", "trunk_allow_lru"), ("trunk_allow_lru_write", "trunk_allow_lru_write"),
+    ):
+        if cfg_key in config and config[cfg_key] is not None:
+            shard_cfg[arg_name] = config[cfg_key]
+    if shard_cfg:
+        from rtp_llm.tpu.worker.weights import remote_cache as _rc
+        _rc.configure_shard_cache(**shard_cfg)
+        if "serve_port" in shard_cfg:
+            _rc.maybe_start_shard_lru_server()

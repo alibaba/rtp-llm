@@ -205,7 +205,11 @@ def test_c3_multi_seq_c1_c2_c4_c8_parity(tmp_path: Path) -> None:
             )
 
             seq_specs = [
-                (i + 1, tuple(range(10 + i * 5, 16 + i * 5)), (2 * i + 1, 2 * i + 2))
+                (
+                    i + 1,
+                    tuple(range(10 + i * 5, 16 + i * 5)),
+                    ((1 + i, 2 + i) if i % 2 == 0 else (24 + i, 25 + i)),
+                )
                 for i in range(8)
             ]
             # Build independent c=1 reference runners (sharing read-only sw_ms weights, isolated stores).
@@ -271,7 +275,7 @@ def test_c3_non_mod8_blocks_and_layout_stability(tmp_path: Path) -> None:
     # 1. Direct rs_form_compatible unit checks across all failure & retention reasons.
     lay0 = rs_layout.build_direct_layout_bucketed(
         n=8, bucket=8, kv_num_blocks=64, page_tokens=16,
-        seq_pages=[[9, 10], [17, 18], [7, 8], [1, 2]], slots=[1, 2, 3, 4], grain=8,
+        seq_pages=[[9, 10], [17, 18], [25, 26], [1, 2]], slots=[1, 2, 3, 4], grain=8,
     )
     assert lay0 is not None
     assert rs_layout.rs_form_compatible(None, [1], 8, 8, 2) == rs_layout.RsFormCheck(False, "no_layout")
@@ -283,7 +287,7 @@ def test_c3_non_mod8_blocks_and_layout_stability(tmp_path: Path) -> None:
     # Join retaining unchanged slots from prev_layout.
     lay1 = rs_layout.build_direct_layout_bucketed(
         n=8, bucket=8, kv_num_blocks=64, page_tokens=16,
-        seq_pages=[[9, 10], [7, 8], [1, 2], [21, 22]], slots=[1, 3, 4, 5], prev_layout=lay0, grain=8,
+        seq_pages=[[9, 10], [25, 26], [1, 2], [21, 22]], slots=[1, 3, 4, 5], prev_layout=lay0, grain=8,
     )
     assert lay1 is not None
     for kept in (1, 3, 4):
@@ -298,7 +302,7 @@ def test_c3_non_mod8_blocks_and_layout_stability(tmp_path: Path) -> None:
             gmm_fn=qck.ep_jax_gmm, ep=True, alloc=False, native_pool=True,
             buckets=(8,), devices=devs[:8], ple_history=hist._ple_history,
         )
-        cases = [(1, (9, 10)), (2, (17, 18)), (3, (7, 8))]
+        cases = [(1, (9, 10)), (2, (17, 18)), (3, (25, 26))]
         refs: Dict[int, Tuple[Any, Any, Tuple[int, ...]]] = {}
         for sid, bt in cases:
             toks = tuple(range(1 + sid, 21 + sid))
@@ -321,7 +325,7 @@ def test_c3_non_mod8_blocks_and_layout_stability(tmp_path: Path) -> None:
         snap_map = dict(rs._layout.slot_map)
 
         # Drop slot 2 and reorder [3, 1]: must NOT trigger disengage() or re-layout!
-        b_drop = qck.q38_batch([53, 51], [21, 21], [21, 21], [1, 1], [0, 1, 2], [(7, 8), (9, 10)], "decode")
+        b_drop = qck.q38_batch([53, 51], [21, 21], [21, 21], [1, 1], [0, 1, 2], [(25, 26), (9, 10)], "decode")
         out_drop = np.asarray(rs.try_forward(b_drop, [1, 1], [3, 1]))
         hist.advance(b_drop, [3, 1])
         assert rs._disengages == dis_after_first
@@ -370,7 +374,7 @@ def test_c3_zero_host_d2h_and_bounded_compile_rss(tmp_path: Path) -> None:
         )
         # Seed 2 sequences sharing prefix page 1 (read-only shared) with distinct tail pages.
         _prefill_seed_sequence(pf, store, hist, (1, 2, 3, 4, 5), (1, 2), 1)
-        _prefill_seed_sequence(pf, store, hist, (1, 2, 3, 4, 6), (1, 3), 2)
+        _prefill_seed_sequence(pf, store, hist, (1, 2, 3, 4, 6), (33, 34), 2)
         qsa_lyr = int(cfg.full_attn_layers[0])
         pfx_before = np.asarray(jax.device_get(store.qsa_k[qsa_lyr]))[1].copy()
 
@@ -380,16 +384,16 @@ def test_c3_zero_host_d2h_and_bounded_compile_rss(tmp_path: Path) -> None:
             seen_shape_pairs: set[Tuple[int, int]] = set()
             for p_cnt in range(1, 21):
                 # Map 20 distinct seq_lens spanning 1..16 pages (using pt=4).
-                # When n_pg == 1, sequences must use disjoint tail pages (2 vs 3) since write pages cannot be shared.
+                # When n_pg == 1, sequences must use disjoint tail pages (2 on rank 0 vs 33 on rank 1).
                 n_pg = min(16, max(1, (p_cnt * 16 + 19) // 20))
                 seq_len = (n_pg - 1) * 4 + (p_cnt % 4) + (1 if n_pg > 1 else 0)
                 seq_len = max(1, min(seq_len, n_pg * 4 - 1))
                 if n_pg == 1:
                     bt1: Tuple[int, ...] = (2,)
-                    bt2: Tuple[int, ...] = (3,)
+                    bt2: Tuple[int, ...] = (33,)
                 else:
                     bt1 = (1, 2) + tuple(10 + k for k in range(2, n_pg))
-                    bt2 = (1, 3) + tuple(30 + k for k in range(2, n_pg))
+                    bt2 = (33, 34) + tuple(42 + k for k in range(2, n_pg))
                 batch = qck.q38_batch([7, 8], [seq_len, seq_len], [seq_len, seq_len], [1, 1], [0, 1, 2], [bt1, bt2], "decode")
                 out = rs.try_forward(batch, [1, 1], [1, 2])
                 assert out is not None
@@ -457,7 +461,7 @@ def test_c3_zero_recompile_pps_ladder_and_pinned_p_dim(tmp_path: Path) -> None:
             for kv_len in (200, 600, 2000, 6000):
                 n_pg = (kv_len + 128) // 128
                 bt1 = tuple(1 + i for i in range(n_pg))
-                bt2 = tuple(60 + i for i in range(n_pg))
+                bt2 = tuple(64 + i for i in range(n_pg))
                 batch = qck.q38_batch([7, 8], [kv_len, kv_len], [kv_len, kv_len], [1, 1], [0, 1, 2], [bt1, bt2], "decode")
                 out = rs.try_forward(batch, [1, 1], [1, 2])
                 assert out is not None and rs._layout is not None
@@ -493,27 +497,27 @@ def test_c3_zero_disengage_concurrent_kv_wire_and_runner_locks(tmp_path: Path) -
         assert r.supports_concurrent_kv_io is True
         assert r._staged_lock is not None and r._rs_pool_lock is not None
 
-        cbt_a = {t: [[1], [2]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
+        cbt_a = {t: [[1], [17]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
         r.forward({
             INPUT_TOKEN_IDS: [1, 2, 3, 4], INPUT_POSITIONS: [0, 1, 0, 1], INPUT_SEQ_LENS: [0, 0],
-            INPUT_Q_LENS: [2, 2], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_BLOCK_TABLES: [[1], [2]],
+            INPUT_Q_LENS: [2, 2], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_BLOCK_TABLES: [[1], [17]],
             INPUT_CACHE_BLOCK_TABLES: cbt_a, INPUT_REQUEST_IDS: [101, 102], INPUT_MODE: MODE_PREFILL,
         })
         r._decode_rs.warmup((2,), q_ladder=(1,), capture_aux_modes=(False,))
         r.forward({
             INPUT_TOKEN_IDS: [5, 6], INPUT_POSITIONS: [2, 2], INPUT_SEQ_LENS: [2, 2],
-            INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [2]],
+            INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [17]],
             INPUT_CACHE_BLOCK_TABLES: cbt_a, INPUT_REQUEST_IDS: [101, 102], INPUT_MODE: MODE_DECODE,
         })
         assert r._decode_rs is not None and r._decode_rs._stacked is not None
         dis0 = r._decode_rs._disengages
 
-        # 1. Disjoint LOADING_CACHE kv_wire_write for incoming req_c (pages [10, 11], tail 10) -> 0 disengages & on-device FP8 indexer_kv.
+        # 1. Disjoint LOADING_CACHE kv_wire_write for incoming req_c (pages [26, 27], tail 26) -> 0 disengages & on-device FP8 indexer_kv.
         blobs = {t: r.kv_read([1], None, tag=t) for t in ("qsa_kv", "indexer_kv", "linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
         with patch.object(pd_kv_wire, "put_rows", side_effect=AssertionError("indexer_kv must quantize on-device")):
-            assert r.kv_write([10], None, blobs["indexer_kv"], tag="indexer_kv") == len(blobs["indexer_kv"])
+            assert r.kv_write([26], None, blobs["indexer_kv"], tag="indexer_kv") == len(blobs["indexer_kv"])
         for t in ("qsa_kv", "linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions"):
-            assert r.kv_write([10], None, blobs[t], tag=t) == len(blobs[t])
+            assert r.kv_write([26], None, blobs[t], tag=t) == len(blobs[t])
         assert r._decode_rs._disengages == dis0
 
         # 2. materialize_staged issues <= 4 stacked H2Ds + 1 scatter JIT per group and 0 disengages.
@@ -541,13 +545,13 @@ def test_c3_zero_disengage_concurrent_kv_wire_and_runner_locks(tmp_path: Path) -
             scatter_calls.append(len(groups))
             return orig_scatter(jm, groups, coord)
 
-        cbt_c = {t: [[10]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
+        cbt_c = {t: [[26]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
         with patch.object(pd_kv_wire, "materialize_staged", side_effect=_wrap_mat), \
              patch.object(spmd_mesh, "put_host_array_to_global_sharding", side_effect=_count_put), \
              patch.object(pool_sharding, "batch_scatter_staged_groups", side_effect=_count_scatter):
             r.forward({
                 INPUT_TOKEN_IDS: [9], INPUT_POSITIONS: [2], INPUT_SEQ_LENS: [2],
-                INPUT_Q_LENS: [1], INPUT_CU_SEQLENS: [0, 1], INPUT_BLOCK_TABLES: [[10]],
+                INPUT_Q_LENS: [1], INPUT_CU_SEQLENS: [0, 1], INPUT_BLOCK_TABLES: [[26]],
                 INPUT_CACHE_BLOCK_TABLES: cbt_c, INPUT_REQUEST_IDS: [103], INPUT_MODE: MODE_DECODE,
                 "is_partial_batch": True,
             })
@@ -560,7 +564,7 @@ def test_c3_zero_disengage_concurrent_kv_wire_and_runner_locks(tmp_path: Path) -
 
         def _bg_write() -> None:
             try:
-                for p in (15, 16):
+                for p in (15, 29):
                     r.kv_write([p], None, blobs["qsa_kv"], tag="qsa_kv")
                     r.kv_write([p], None, blobs["indexer_kv"], tag="indexer_kv")
             except BaseException as exc:  # noqa: BLE001
@@ -575,14 +579,14 @@ def test_c3_zero_disengage_concurrent_kv_wire_and_runner_locks(tmp_path: Path) -
             th.start()
             r.forward({
                 INPUT_TOKEN_IDS: [11, 12], INPUT_POSITIONS: [3, 4], INPUT_SEQ_LENS: [3, 4],
-                INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [10, 11]],
-                INPUT_CACHE_BLOCK_TABLES: {t: [[1], [10]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")},
+                INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [26, 27]],
+                INPUT_CACHE_BLOCK_TABLES: {t: [[1], [26]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")},
                 INPUT_REQUEST_IDS: [101, 103], INPUT_MODE: MODE_DECODE,
             })
             r.forward({
                 INPUT_TOKEN_IDS: [13, 14], INPUT_POSITIONS: [4, 5], INPUT_SEQ_LENS: [4, 5],
-                INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1, 3], [10, 11]],
-                INPUT_CACHE_BLOCK_TABLES: {t: [[1], [10]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")},
+                INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1, 3], [26, 27]],
+                INPUT_CACHE_BLOCK_TABLES: {t: [[1], [26]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")},
                 INPUT_REQUEST_IDS: [101, 103], INPUT_MODE: MODE_DECODE,
             })
             th.join()
@@ -609,16 +613,16 @@ def test_c3_pd_native_4stream_concurrent_kv_write_and_fp8_parity(tmp_path: Path)
         r = q38r.Qwen38Runner(rcfg)
         r.init()
         assert r.supports_concurrent_kv_io is True
-        cbt_a = {t: [[1], [2]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
+        cbt_a = {t: [[1], [20]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")}
         r.forward({
             INPUT_TOKEN_IDS: [1, 2, 3, 4, 5, 6], INPUT_POSITIONS: [0, 1, 2, 0, 1, 2], INPUT_SEQ_LENS: [0, 0],
-            INPUT_Q_LENS: [3, 3], INPUT_CU_SEQLENS: [0, 3, 6], INPUT_BLOCK_TABLES: [[1], [2]],
+            INPUT_Q_LENS: [3, 3], INPUT_CU_SEQLENS: [0, 3, 6], INPUT_BLOCK_TABLES: [[1], [20]],
             INPUT_CACHE_BLOCK_TABLES: cbt_a, INPUT_REQUEST_IDS: [201, 202], INPUT_MODE: MODE_PREFILL,
         })
         r._decode_rs.warmup((2,), q_ladder=(1,), capture_aux_modes=(False,))
         r.forward({
             INPUT_TOKEN_IDS: [7, 8], INPUT_POSITIONS: [3, 3], INPUT_SEQ_LENS: [3, 3],
-            INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [2]],
+            INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[1], [20]],
             INPUT_CACHE_BLOCK_TABLES: cbt_a, INPUT_REQUEST_IDS: [201, 202], INPUT_MODE: MODE_DECODE,
         })
         assert r._decode_rs is not None and r._decode_rs._stacked is not None
@@ -687,7 +691,7 @@ def test_c3_pd_native_4stream_concurrent_kv_write_and_fp8_parity(tmp_path: Path)
                 r.forward({
                     INPUT_TOKEN_IDS: [20 + step_i, 30 + step_i], INPUT_POSITIONS: [4 + step_i, 4 + step_i],
                     INPUT_SEQ_LENS: [4 + step_i, 4 + step_i], INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2],
-                    INPUT_BLOCK_TABLES: [[1, 3], [2, 4]], INPUT_CACHE_BLOCK_TABLES: cbt_a,
+                    INPUT_BLOCK_TABLES: [[1, 3], [20, 21]], INPUT_CACHE_BLOCK_TABLES: cbt_a,
                     INPUT_REQUEST_IDS: [201, 202], INPUT_MODE: MODE_DECODE,
                 })
             for th in workers:
@@ -910,3 +914,57 @@ def test_c3_decode_rs_n8_pool_axis_b_warmup_zero_read_slot_no_allgather(tmp_path
     q0 = int(cfg.full_attn_layers[0])
     q_arr = np.asarray(jax.device_get(store.qsa_k[q0]))
     assert np.all(q_arr[:32] == 0.0) and np.all(q_arr[rs._pad_page] == 0.0)
+
+
+def test_decode_rs_capture_tok0_rw1_and_p_free_snapshot_gather(tmp_path: Path) -> None:
+    """Verify capture_tok0=True warmup, rw1_no_mtp fixed-mask zeroing, copy_pool_arrays, and P()-free snapshot/gather."""
+    jax, jnp, devs = require_jax(2)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    cfg = qck.q38_config()
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_p3_dr"), cfg, seed=181)
+    with patch.object(k_gmm, "fused_moe_gmm", qck.ep_jax_gmm):
+        _, _, sw, _, _, _, hist = qck.make_q38_stack(ckpt, cfg=cfg, n=1, pages=64, pt=16, slots=16, need_rs=False)
+        mesh2 = Mesh(np.asarray(devs[:2], dtype=object), ("b",))
+        store = pools_store.Qwen38PoolStore(
+            cfg, jnp, state_slots=16, ple_slots=16, kv_num_blocks=64, page_tokens=16,
+            arrays=None, put=jax.device_put, device_of=sw.device_of, jax_mod=jax, mesh=mesh2, pool_axis="b",
+        )
+        rs = decode_rs.Qwen38RegimeSDecode(
+            cfg, store, sw, hist.prefix, n=2, kv_num_blocks=64, page_tokens=16, state_slots=16, ple_slots=16,
+            gmm_fn=qck.ep_jax_gmm, ep=True, alloc=True, native_pool=True, buckets=(2,), devices=devs[:2], ple_history=hist._ple_history,
+        )
+        rs.warmup((2,), q_ladder=(1, 4), capture_aux_modes=(False, True), pps_ladder=(2,))
+        b0, sl0 = rs.prepare_batch(qck.q38_batch([11], [4], [4], [1], [0, 1], [(1, 2)], "decode"), [1])
+        rs.try_forward(b0, [1], sl0, capture_aux=False)
+        n_exec0 = int(rs._layer_exec.stats()["unique_executables"])
+        v4 = qck.q38_batch([12, 13, 14, 15], [5, 6, 7, 8], [5], [4], [0, 4], [(1, 2)], "decode")
+        b_v, sl_v = rs.prepare_batch(v4, sl0, enumerating=True)
+        out_s, out_a = rs.try_forward(b_v, [4], sl_v, capture_aux=True, enumerating=True)
+        assert tuple(out_s.shape) == (4, int(cfg.hidden_size)) and tuple(out_a.shape) == (4, int(cfg.hc_dim))
+        assert int(rs._layer_exec.stats()["unique_executables"]) == n_exec0
+        mz0 = len(rs._mask_zero_cache)
+        fn_z0 = rs._get_mask_zero_fn((2, 2, 4), "float32", rs._shard_b)
+        assert len(rs._mask_zero_cache) == mz0 + 1 and rs._get_mask_zero_fn((2, 2, 4), "float32", rs._shard_b) is fn_z0
+
+        arr_b = jax.device_put(jnp.arange(4 * 6, dtype=jnp.float32).reshape(4, 6), NamedSharding(mesh2, P("b")))
+        aux_b = jax.device_put(jnp.arange(4 * 8, dtype=jnp.float32).reshape(4, 8), NamedSharding(mesh2, P("b")))
+        g0 = len(rs._row_gather_cache)
+        gs0, ga0 = rs._gather_pair_rows(arr_b, aux_b, (3, 1))
+        assert len(rs._row_gather_cache) == g0 + 1
+        gs1, ga1 = rs._gather_pair_rows(arr_b, aux_b, (1, 3))
+        assert len(rs._row_gather_cache) == g0 + 1
+        np.testing.assert_allclose(np.asarray(jax.device_get(gs0)), np.asarray(jax.device_get(arr_b))[[3, 1]])
+        np.testing.assert_allclose(np.asarray(jax.device_get(gs1)), np.asarray(jax.device_get(arr_b))[[1, 3]])
+        np.testing.assert_allclose(np.asarray(jax.device_get(ga0)), np.asarray(jax.device_get(aux_b))[[3, 1]])
+        np.testing.assert_allclose(np.asarray(jax.device_get(ga1)), np.asarray(jax.device_get(aux_b))[[1, 3]])
+
+        snap_s, snap_dt = pd_kv_wire._snapshot_rows_device(arr_b, np.asarray([2, 0, 3], np.int32), cast_bf16=False)
+        assert type(snap_s) is tuple and snap_s[0] == "shards"
+        np.testing.assert_allclose(pd_kv_wire._snapshot_to_host_np(snap_s, snap_dt), np.asarray(jax.device_get(arr_b))[[2, 0, 3]])
+
+        rs_layout._COPY_POOL_JITS.clear()
+        rs_layout.copy_pool_arrays([arr_b], [0, 1], [2, 3], is_np=False)
+        c_cnt = len(rs_layout._COPY_POOL_JITS)
+        upd = rs_layout.copy_pool_arrays([arr_b], [1, 0], [3, 2], is_np=False)
+        assert len(rs_layout._COPY_POOL_JITS) == c_cnt and np.allclose(np.asarray(jax.device_get(upd[0]))[[3, 2]], np.asarray(jax.device_get(arr_b))[[1, 0]])

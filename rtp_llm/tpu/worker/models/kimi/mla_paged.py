@@ -392,6 +392,7 @@ def run_chunked_prefill_forward(
     seq_a = [[] for _ in range(n_seq)]
     last_h: Any = [None] * n_seq
     last_a: Any = [None] * n_seq
+    is_jax = False
     for items in chunks:
         c_toks, c_slens, c_cu, c_bts, c_slots, c_lt = [], [], [0], [], [], []
         for s_idx, lo, take, kv_off, _ in items:
@@ -402,28 +403,34 @@ def run_chunked_prefill_forward(
             c_slots.append(kda_slots[s_idx])
             c_lt.append(len(c_toks) - 1)
         hc, ac, _ = step_fn(c_toks, c_slens, c_cu, c_bts, c_slots, c_lt if last_only else None)
-        hh = spmd_mesh.to_host_np(jax, hc)
-        ah = spmd_mesh.to_host_np(jax, ac) if ac is not None else None
+        if type(hc).__module__.startswith(("jax", "jaxlib")):
+            is_jax = True
+            hh, ah = hc, ac
+        else:
+            hh = np.asarray(hc)
+            ah = np.asarray(ac) if ac is not None else None
         for j, (s_idx, _lo, _take, _kvo, is_fin) in enumerate(items):
             if last_only:
                 if is_fin:
-                    last_h[s_idx] = hh[j : j + 1]
+                    last_h[s_idx] = (hh, (j, j + 1))
                     if ah is not None:
-                        last_a[s_idx] = ah[j : j + 1]
+                        last_a[s_idx] = (ah, (j, j + 1))
             else:
-                seq_h[s_idx].append(hh[c_cu[j] : c_cu[j + 1]])
+                seq_h[s_idx].append((hh, (c_cu[j], c_cu[j + 1])))
                 if ah is not None:
-                    seq_a[s_idx].append(ah[c_cu[j] : c_cu[j + 1]])
-    if last_only:
-        h_np = np.concatenate([x for x in last_h if x is not None], axis=0)
-        a_np = np.concatenate([x for x in last_a if x is not None], axis=0) if capture_aux else None
-    else:
-        h_np = np.concatenate([np.concatenate(p, axis=0) for p in seq_h if p], axis=0)
-        a_np = np.concatenate([np.concatenate(p, axis=0) for p in seq_a if p], axis=0) if capture_aux else None
+                    seq_a[s_idx].append((ah, (c_cu[j], c_cu[j + 1])))
+    h_parts = [x for x in last_h if x is not None] if last_only else [it for p in seq_h if p for it in p]
+    a_parts = ([x for x in last_a if x is not None] if last_only else [it for p in seq_a if p for it in p]) if capture_aux else []
+    out_rows = sum(hi - lo for _, (lo, hi) in h_parts)
+    if is_jax:
+        h_fut = async_chain.ChunkedTensorFuture(h_parts, hidden_size=int(hidden_size))
+        a_fut = async_chain.ChunkedTensorFuture(a_parts, hidden_size=int(hidden_size)) if (capture_aux and a_parts) else None
+        return h_fut, a_fut, async_chain.make_forward_meta(total_tokens=out_rows, bucket_rows=out_rows, hidden_size=int(hidden_size), mode="prefill")
+    h_cat = np.concatenate([np.asarray(arr)[lo:hi] for arr, (lo, hi) in h_parts], axis=0)
+    a_cat = np.concatenate([np.asarray(arr)[lo:hi] for arr, (lo, hi) in a_parts], axis=0) if (capture_aux and a_parts) else None
     rep_sp = spmd_mesh.make_sharding(mesh, ())
-    h_dev = jax.device_put(h_np, rep_sp)
-    a_dev = jax.device_put(a_np, rep_sp) if a_np is not None else None
-    out_rows = int(h_np.shape[0])
+    h_dev = jax.device_put(h_cat, rep_sp)
+    a_dev = jax.device_put(a_cat, rep_sp) if a_cat is not None else None
     return h_dev, a_dev, async_chain.make_forward_meta(total_tokens=out_rows, bucket_rows=out_rows, hidden_size=int(hidden_size), mode="prefill")
 
 

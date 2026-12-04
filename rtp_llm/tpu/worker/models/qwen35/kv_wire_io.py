@@ -11,7 +11,6 @@ import numpy as np
 from rtp_llm.tpu.protocol import (
     INPUT_CACHE_DEVICE_HIDDEN, INPUT_COMPUTE_LM_HEAD, INPUT_NEED_ALL_LOGITS, INPUT_RETURN_SAMPLED_TOKENS, MODE_PREFILL,
 )
-from rtp_llm.tpu.worker.models.qwen35.batching import RequestOwnerMap, rebalance_rank_slots
 from rtp_llm.tpu.worker.models.qwen35.config import _m
 from rtp_llm.tpu.worker.models.qwen35.pools import SpmdKvPool
 from rtp_llm.tpu.worker.modules.base import sampling as mod_sampling
@@ -33,70 +32,14 @@ def wire_bucket_cap(n: int) -> int:
     return 1 << (cnt - 1).bit_length()
 
 
-def _resolve_flat_slots(
-    pool: SpmdKvPool, om: Optional[RequestOwnerMap], blocks: Sequence[int], *, allocate: bool, stripe_cp: bool = False
-) -> np.ndarray:
-    ppr, kv_sh = int(pool.pages_per_rank), int(pool.kv_shards)
-    if kv_sh <= 1 or om is None:
-        return np.asarray([int(b) for b in blocks], dtype=np.int32)
-    pos = [int(raw_b) for raw_b in blocks if int(raw_b) > 0]
-    prot = tuple(pos)
-    if allocate and stripe_cp:
-        out_cp: List[int] = []
-        for raw_b in blocks:
-            b = int(raw_b)
-            if b <= 0:
-                out_cp.append(max(0, b))
-            else:
-                r_ex = om.rank_of_block(b)
-                r_blk = r_ex if r_ex is not None else ((b - 1) % kv_sh)
-                out_cp.append(r_blk * ppr + int(om.local_page(r_blk, b, protected=prot)))
-        return np.asarray(out_cp, dtype=np.int32)
-    fb_def = next((r for b in pos if (r := om.rank_of_block(b)) is not None), (pos[0] % kv_sh if pos else 0))
-    if not allocate:
-        fb = fb_def
-    else:
-        cap_ppr = min(ppr, int(om.pages_per_rank))
-        uniq_pos = list(dict.fromkeys(pos))
-        if len(uniq_pos) > cap_ppr:
-            raise ValueError(f"Rank KV local page pool capacity ({cap_ppr}) < {len(uniq_pos)} blocks")
-        counts = [sum(1 for b in uniq_pos if b in om._h2l[r]) for r in range(kv_sh)]
-        if uniq_pos and max(counts) == len(uniq_pos):
-            fb = counts.index(len(uniq_pos))
-        else:
-            if (cap_ppr - len(om._h2l[fb_def])) >= (len(uniq_pos) - counts[fb_def]):
-                fb = fb_def
-            else:
-                fb = max(
-                    range(kv_sh),
-                    key=lambda r: (
-                        (cap_ppr - len(om._h2l[r])) >= (len(uniq_pos) - counts[r]),
-                        counts[r]
-                        if (cap_ppr - len(om._h2l[r])) >= (len(uniq_pos) - counts[r])
-                        else ((cap_ppr - len(om._h2l[r])) - (len(uniq_pos) - counts[r])),
-                        cap_ppr - len(om._h2l[r]),
-                        -((r - (pos[0] % kv_sh if pos else 0)) % kv_sh),
-                    ),
-                )
-            drop = [b for b in uniq_pos if (rc := om.rank_of_block(b)) is not None and rc != fb]
-            if drop:
-                om.release_blocks(drop)
-            need_fb = sum(1 for b in uniq_pos if b not in om._h2l[fb])
-            if (deficit := need_fb - (cap_ppr - len(om._h2l[fb]))) > 0:
-                rebalance_rank_slots(pool, om, fb, deficit, set(uniq_pos), max_cap=cap_ppr)
+def _resolve_flat_slots(pool: SpmdKvPool, blocks: Sequence[int]) -> np.ndarray:
+    cap = int(pool.num_blocks)
     out: List[int] = []
     for raw_b in blocks:
         b = int(raw_b)
-        found = -1
-        for r in range(kv_sh):
-            if b in om._h2l[r]:
-                found = r * ppr + int(om._h2l[r][b])
-                break
-        if found >= 0:
-            out.append(found)
-        else:
-            lp = int(om.local_page(fb, b, protected=prot)) if allocate else (b % ppr)
-            out.append(fb * ppr + lp)
+        if not 0 <= b < cap:
+            raise ValueError(f"full block {b} out of range [0, {cap})")
+        out.append(b)
     return np.asarray(out, dtype=np.int32)
 
 
@@ -207,7 +150,6 @@ def _get_scatter_jit(jax_mod: Any, pool_sh: Any, h0: int, lh2: int, hd: int, ful
 
 def spmd_read_full_layers(
     pool: SpmdKvPool,
-    om: Optional[RequestOwnerMap],
     blocks: Sequence[int],
     lyr_idxs: Optional[Sequence[int]],
     *,
@@ -226,7 +168,7 @@ def spmd_read_full_layers(
     gather = _get_gather_jit(jax, rep_sh, h0, lh2, hd, full_fast)
     pool_lock = pool._io_lock if "_io_lock" in dir(pool) else nullcontext()
     with pool_lock:
-        flat_slots = _resolve_flat_slots(pool, om, nb, allocate=False)
+        flat_slots = _resolve_flat_slots(pool, nb)
         padded_idx = np.full((cap,), int(pool.num_blocks), dtype=np.int32)
         padded_idx[:n_b] = flat_slots
         idx_dev = rt_mesh.put_to_target(jax, padded_idx, rep_sh)
@@ -246,7 +188,6 @@ def spmd_read_full_layers(
 
 def spmd_write_full_layers(
     pool: SpmdKvPool,
-    om: Optional[RequestOwnerMap],
     blocks: Sequence[int],
     lyr_idxs: Optional[Sequence[int]],
     payload: bytes,
@@ -257,6 +198,7 @@ def spmd_write_full_layers(
     stripe_cp: bool = False,
     wait_for_completion: bool = True,
 ) -> int:
+    del stripe_cp
     import jax
 
     nb, nl, ps, h_g, pk, da, hd, lh2, h0, h_pad, pool_sh, rep_sh = _full_geom(
@@ -288,7 +230,7 @@ def spmd_write_full_layers(
         upd_devs.append(rt_mesh.put_to_target(jax, sub_np, upd_sh))
     pool_lock = pool._io_lock if "_io_lock" in dir(pool) else nullcontext()
     with pool_lock:
-        flat_slots = _resolve_flat_slots(pool, om, nb, allocate=True, stripe_cp=stripe_cp)
+        flat_slots = _resolve_flat_slots(pool, nb)
         padded_idx = np.full((cap,), int(pool.num_blocks), dtype=np.int32)
         padded_idx[:n_b] = flat_slots
         idx_dev = rt_mesh.put_to_target(jax, padded_idx, rep_sh)
@@ -297,8 +239,8 @@ def spmd_write_full_layers(
             new_arr = scatter(pool._layers[li], idx_dev, upd_devs[idx])
             pool.replace_layer(li, new_arr)
             updated.append(new_arr)
-    if wait_for_completion and updated:
-        jax.block_until_ready(updated)
+        if wait_for_completion and updated:
+            jax.block_until_ready(updated)
     return exp
 
 

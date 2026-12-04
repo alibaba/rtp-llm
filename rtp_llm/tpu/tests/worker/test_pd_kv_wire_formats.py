@@ -224,3 +224,503 @@ def test_spmd_wire_geom_head_slicing_and_validation() -> None:
         spmd_mesh.validate_kv_transition("cp", "dp_tp", 1, 2)
     assert spmd_mesh.validate_kv_transition("single", "dp_tp", 1, 2) == spmd_mesh.KV_LAYOUT_PAGE_SHARDED
     assert spmd_mesh.validate_kv_transition("cp_ep", "dp_tp_ep", 2, 2) == spmd_mesh.KV_LAYOUT_PAGE_SHARDED
+
+
+def test_pd_wire_read_lock_and_sync_kv_write_completion_kv_wait_ready() -> None:
+    """Verify TagWireDesc.read_lock guards pre_read+kv_read and _sync_kv_write_completion dispatches kv_wait_ready."""
+    import contextlib
+    from rtp_llm.tpu.worker import server_helpers as sh
+
+    events: List[str] = []
+
+    @contextlib.contextmanager
+    def _rlock():
+        events.append("enter_read_lock")
+        try:
+            yield
+        finally:
+            events.append("exit_read_lock")
+
+    arr = np.arange(4 * 2 * 4, dtype=np.float32).reshape(4, 2, 4)
+    desc = pw.TagWireDesc(
+        "full", lambda: 4, lambda: (0, 1), lambda l: (arr,), lambda l, a: None,
+        pre_read=lambda ls: events.append(f"pre_read:{list(ls)}"), read_lock=_rlock,
+    )
+    adp = pw.PdKvWireAdapter((desc,), default_tag="full")
+    raw = adp.kv_read([1, 2], [0], tag="full")
+    assert len(raw) == 2 * 2 * 4 * 4
+    assert events == ["enter_read_lock", "pre_read:[0]", "exit_read_lock", "enter_read_lock", "exit_read_lock"]
+
+    wait_calls: List[Tuple[Optional[List[int]], Optional[str]]] = []
+
+    class _WaitTagRunner(RunnerBase):
+        accepts_kv_tag = True
+
+        def kv_wait_ready(self, layers: Optional[List[int]] = None, *, tag: Optional[str] = None) -> None:
+            wait_calls.append((layers, tag))
+
+    class _WaitNoTagRunner(RunnerBase):
+        accepts_kv_tag = False
+
+        def kv_wait_ready(self, layers: Optional[List[int]] = None, *, tag: Optional[str] = None) -> None:
+            wait_calls.append((layers, tag))
+
+    sh._sync_kv_write_completion(_WaitTagRunner({}), [0, 1], "full")
+    sh._sync_kv_write_completion(_WaitNoTagRunner({}), [0], "full")
+    assert wait_calls == [([0, 1], "full"), ([0], None)]
+
+    class _WriteAndWaitRunner(_WaitTagRunner):
+        def kv_write(self, blocks: List[int], layers: Optional[List[int]], payload: bytes, tag: Optional[str] = None) -> int:
+            return len(payload)
+
+    srv = ServerHandle(_WriteAndWaitRunner)
+    pw.bind_server_kv_wire(srv.server)
+    try:
+        cli = srv.client()
+        cli.init({})
+        ack = cli.send_request("kv_write", {"blocks": [0], "layers": [1], "payload": b"abcd", "tag": "full", "wait_for_completion": True})
+        assert ack["written"] == 4 and ack["completed"] is True
+        assert wait_calls[-1] == ([1], "full")
+        cli.close()
+    finally:
+        srv.close()
+
+
+def test_pd_wire_pre_write_blocks_receives_blocks_and_layers() -> None:
+    """Verify TagWireDesc.pre_write_blocks receives (blocks, layers) before set_arrays and supersedes pre_write."""
+    seen: List[Tuple[str, List[int], List[int]]] = []
+    arr = np.zeros((4, 2, 4), dtype=np.float32)
+
+    def _set_arr(lyr: int, arrs: Tuple[np.ndarray, ...]) -> None:
+        seen.append(("set", [lyr], [int(arrs[0].shape[0])]))
+
+    desc = pw.TagWireDesc(
+        "full", lambda: 4, lambda: (0, 1), lambda l: (arr,), _set_arr,
+        pre_write=lambda ls: seen.append(("pre_write", [], list(ls))),
+        pre_write_blocks=lambda bs, ls: seen.append(("pre_write_blocks", list(bs), list(ls))),
+        post_write=lambda bs, ls: seen.append(("post_write", list(bs), list(ls))),
+        write_lock=lambda: __import__("contextlib").nullcontext(),
+    )
+    adp = pw.PdKvWireAdapter((desc,), default_tag="full")
+    raw = np.ones((2, 2, 4), dtype=np.float32).tobytes() * 2
+    adp.kv_write([1, 3], [0, 1], raw, tag="full")
+    assert seen == [
+        ("pre_write_blocks", [1, 3], [0]), ("set", [0], [4]), ("post_write", [1, 3], [0]),
+        ("pre_write_blocks", [1, 3], [1]), ("set", [1], [4]), ("post_write", [1, 3], [1]),
+    ]
+
+
+def test_pd_kv_wire_row_slice_jit_bucketing_and_cache_cap() -> None:
+    """Assert power-of-2 bucketing (len=3,15 -> 4,16), 0 runtime compiles post-prewarm, and OrderedDict LRU >256 without lambda."""
+    from unittest.mock import patch
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, SingleDeviceSharding
+    from rtp_llm.tpu.worker.models.qwen38 import pd_kv_wire
+
+    jax, jnp, devs = require_jax(4)
+    pd_kv_wire._ROW_SLICE_JITS.clear()
+    arr_single = jax.device_put(jnp.arange(32 * 4, dtype=jnp.float32).reshape(32, 4), SingleDeviceSharding(devs[0]))
+    arr_sharded = jax.device_put(
+        jnp.arange(32 * 4, dtype=jnp.bfloat16).reshape(32, 4),
+        NamedSharding(Mesh(np.asarray(devs[:4], dtype=object), ("cp",)), P("cp", None)),
+    )
+    warmed = pd_kv_wire.prewarm_row_slice_jits([(arr_single, True), (arr_sharded, False)], caps=(1, 2, 4, 8, 16))
+    assert warmed > 0
+
+    exp_single = np.asarray(jax.device_get(arr_single))
+    exp_sharded = np.asarray(jax.device_get(jax.lax.bitcast_convert_type(arr_sharded, jnp.uint16)))
+    events, dur_events, listening = [], [], [True]
+    jax.monitoring.register_event_listener(lambda n, *_a, **_kw: events.append(str(n)) if (listening[0] and "compile" in str(n).lower()) else None)
+    jax.monitoring.register_event_duration_secs_listener(lambda n, _s, **kw: dur_events.append((str(n), str(kw["fun_name"] if "fun_name" in kw else ""))) if (listening[0] and "compile" in str(n).lower()) else None)
+    try:
+        for idx_list in ([0, 1, 2], list(range(15))):
+            idx_np = np.asarray(idx_list, dtype=np.int32)
+            s_one, dt_one = pd_kv_wire._snapshot_rows_device(arr_single, idx_np, cast_bf16=True)
+            h_one = pd_kv_wire._snapshot_to_host_np(s_one, dt_one)
+            assert h_one.shape == (len(idx_list), 4) and h_one.dtype == np.uint16
+            np.testing.assert_array_equal(h_one, pw.f32_to_bf16_u16(exp_single[idx_np]))
+
+            s_sh, dt_sh = pd_kv_wire._snapshot_rows_device(arr_sharded, idx_np, cast_bf16=False)
+            h_sh = pd_kv_wire._snapshot_to_host_np(s_sh, dt_sh)
+            assert h_sh.shape == (len(idx_list), 4) and h_sh.dtype == np.uint16
+            np.testing.assert_array_equal(h_sh, exp_sharded[idx_np])
+    finally:
+        listening[0] = False
+    assert events == [] and dur_events == [], f"unexpected compiles on len=3,15: {events} {dur_events}"
+    loc_caps = {k[4] for k in pd_kv_wire._ROW_SLICE_JITS if type(k) is tuple and k[0] == "local_sh"}
+    assert loc_caps.issubset({1, 2, 4, 8, 16}) and {4, 8, 16}.issubset(loc_caps)
+
+    pd_kv_wire._ROW_SLICE_JITS.clear()
+    jit_calls: List[str] = []
+    orig_jit = jax.jit
+
+    def _spy_jit(fn, *args, **kwargs):
+        jit_calls.append(fn.__name__)
+        return orig_jit(fn, *args, **kwargs)
+
+    with patch.object(jax, "jit", _spy_jit):
+        for i in range(300):
+            pd_kv_wire._get_row_slice_jit(("cap_test", i), jax, "raw", dev=devs[0])
+        assert len(pd_kv_wire._ROW_SLICE_JITS) == 300 and len(jit_calls) == 300
+        assert set(jit_calls) == {"_slice_raw"} and "<lambda>" not in jit_calls
+        for i in range(300):
+            pd_kv_wire._get_row_slice_jit(("cap_test", i), jax, "raw", dev=devs[0])
+        assert len(jit_calls) == 300
+
+        pd_kv_wire._ROW_SLICE_JITS.clear()
+        with patch.object(pd_kv_wire, "_ROW_SLICE_JITS_MAX", 4):
+            for i in range(4):
+                pd_kv_wire._get_row_slice_jit(("lru", i), jax, "raw", dev=devs[0])
+            pd_kv_wire._get_row_slice_jit(("lru", 0), jax, "raw", dev=devs[0])
+            pd_kv_wire._get_row_slice_jit(("lru", 4), jax, "raw", dev=devs[0])
+            assert list(pd_kv_wire._ROW_SLICE_JITS.keys()) == [("lru", 2), ("lru", 3), ("lru", 0), ("lru", 4)]
+    pd_kv_wire._ROW_SLICE_JITS.clear()
+
+
+def test_pd_wire_kv_read_releases_read_lock_before_d2h() -> None:
+    """Assert prewarm_kv_gather covers unseen len=15->16 with 0 compiles and kv_read releases read_lock before D2H."""
+    import contextlib
+    import threading
+    from unittest.mock import patch
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    jax, jnp, devs = require_jax(2)
+    sh = NamedSharding(Mesh(np.asarray(devs[:1], dtype=object), ("x",)), P())
+    rng = np.random.default_rng(71)
+    k_np = (rng.integers(1, 0x3F00, size=(20, 2, 2, 128), dtype=np.uint16) + 0x3F80)
+    v_np = (rng.integers(1, 0x3F00, size=(20, 2, 2, 128), dtype=np.uint16) + 0x4000)
+    k_arr = jax.device_put(jax.lax.bitcast_convert_type(jnp.asarray(k_np), jnp.bfloat16), sh)
+    v_arr = jax.device_put(jax.lax.bitcast_convert_type(jnp.asarray(v_np), jnp.bfloat16), sh)
+    idx_arr = jax.device_put(jnp.asarray(rng.integers(0, 200, size=(20, 2, 8), dtype=np.uint8)), sh)
+
+    pw._GATHER_JIT_CACHE.clear()
+    warmed_cnt = pw.prewarm_kv_gather([k_arr, v_arr, idx_arr], caps=(1, 2, 4, 8, 16))
+    assert warmed_cnt == 10
+    got_raw = np.asarray(jax.device_get(pw._gather_arr_raw(idx_arr, jnp.array([2, 5, 7], jnp.int32), jax, jnp)))
+    assert got_raw.shape == (3, 2, 8) and np.array_equal(got_raw[1], np.asarray(idx_arr)[5])
+
+    events, dur_events, listening = [], [], [True]
+    jax.monitoring.register_event_listener(lambda n, *_a, **_kw: events.append(str(n)) if (listening[0] and "compile" in str(n).lower()) else None)
+    jax.monitoring.register_event_duration_secs_listener(lambda n, _s, **kw: dur_events.append((str(n), str(kw["fun_name"] if "fun_name" in kw else ""))) if (listening[0] and "compile" in str(n).lower()) else None)
+    try:
+        batched = pw.read_device_blocks_batch([k_arr, v_arr, idx_arr], np.arange(15, dtype=np.int32))
+    finally:
+        listening[0] = False
+    assert events == [] and dur_events == [], f"unexpected compiles on unseen len=15: {events} {dur_events}"
+    assert [a.shape for a in batched] == [(15, 2, 2, 128), (15, 2, 2, 128), (15, 2, 8)]
+    np.testing.assert_array_equal(batched[0], k_np[:15])
+    np.testing.assert_array_equal(batched[1], v_np[:15])
+
+    for use_mha, tag_name in ((False, "idx"), (True, "full")):
+        tls = threading.local()
+        orig_gather = pw._gather_arr_raw
+        orig_finish = pw._finish_device_blocks_host
+        barrier = threading.Barrier(4, timeout=5.0)
+        lock_state_inside_gather: List[bool] = []
+        lock_state_inside_d2h: List[bool] = []
+        state_mu = threading.Lock()
+
+        @contextlib.contextmanager
+        def _tracked_rlock():
+            tls.held = True
+            try:
+                yield
+            finally:
+                tls.held = False
+
+        def _gather_spy(*a, **kw):
+            with state_mu:
+                lock_state_inside_gather.append(bool(tls.held if "held" in dir(tls) else False))
+            return orig_gather(*a, **kw)
+
+        def _d2h_spy(*a, **kw):
+            with state_mu:
+                lock_state_inside_d2h.append(bool(tls.held if "held" in dir(tls) else False))
+            barrier.wait()
+            return orig_finish(*a, **kw)
+
+        if use_mha:
+            desc = pw.TagWireDesc("qsa_kv", lambda: 20, lambda: (0, 1, 2, 3), lambda l: (k_arr, v_arr), lambda l, a: None, mha_pair_wire=True, read_lock=_tracked_rlock)
+            adp = pw.PdKvWireAdapter((desc,), aliases={"full": "qsa_kv"}, default_tag="qsa_kv")
+        else:
+            desc = pw.TagWireDesc("idx", lambda: 20, lambda: (0, 1, 2, 3), lambda l: (idx_arr,), lambda l, a: None, read_lock=_tracked_rlock)
+            adp = pw.PdKvWireAdapter((desc,), default_tag="idx")
+
+        results: List[bytes] = []
+        errs: List[BaseException] = []
+        with patch.object(pw, "_gather_arr_raw", _gather_spy), patch.object(pw, "_finish_device_blocks_host", _d2h_spy):
+            def _worker(lyr_id: int):
+                try:
+                    results.append(adp.kv_read([1, 3, 5], [lyr_id], tag=tag_name))
+                except BaseException as exc:  # noqa: BLE001
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(li,)) for li in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+        assert not errs, f"concurrent kv_read raised: {errs}"
+        assert lock_state_inside_gather and all(lock_state_inside_gather)
+        assert lock_state_inside_d2h == [False, False, False, False]
+        assert len(results) == 4 and all(r == results[0] and len(r) > 0 for r in results)
+
+    from types import SimpleNamespace
+    from rtp_llm.tpu.worker.models.qwen38 import pd_kv_wire
+
+    held_q38: Dict[str, bool] = {"staged": False, "rs": False}
+    seen_snap_locks: List[Tuple[str, bool, bool]] = []
+
+    class _TrackLock:
+        def __init__(self, name: str) -> None:
+            self._name = name
+        def __enter__(self):
+            held_q38[self._name] = True
+            return self
+        def __exit__(self, *_a):
+            held_q38[self._name] = False
+
+    fake_cfg = SimpleNamespace(
+        full_attn_layers=(0,), gdn_layers=(1,), ple_layers=(), indexer_compress_ratio=16, indexer_head_dim=8,
+        linear_num_key_heads=1, linear_num_value_heads=1, linear_key_head_dim=4, linear_value_head_dim=4,
+        linear_conv_kernel_dim=2, gdn_conv_dim=12,
+    )
+    fake_store = SimpleNamespace(
+        indexer={0: idx_arr},
+        gdn_recurrent={1: jax.device_put(jnp.ones((4, 1, 4, 4), jnp.float32), sh)},
+        gdn_conv={1: jax.device_put(jnp.ones((4, 12, 1), jnp.float32), sh)},
+    )
+    fake_runner = SimpleNamespace(
+        qwen38_config=fake_cfg, config={}, _store=fake_store, pools=SimpleNamespace(kv_num_blocks=20),
+        _staged={"linear": {}}, _blk_to_slot={("linear", 1): 1},
+        _staged_lock=_TrackLock("staged"), _rs_pool_lock=_TrackLock("rs"),
+        _sync_store_to_pools=lambda **_kw: None, _pd_kv_wire_adapter=lambda: None,
+    )
+    orig_snap = pd_kv_wire._snapshot_rows_device
+    orig_host = pd_kv_wire._snapshot_to_host_np
+
+    def _spy_snap(*a, **kw):
+        seen_snap_locks.append(("snap", held_q38["staged"], held_q38["rs"]))
+        return orig_snap(*a, **kw)
+
+    def _spy_host(*a, **kw):
+        seen_snap_locks.append(("host", held_q38["staged"], held_q38["rs"]))
+        return orig_host(*a, **kw)
+
+    with patch.object(pd_kv_wire, "_snapshot_rows_device", _spy_snap), patch.object(pd_kv_wire, "_snapshot_to_host_np", _spy_host):
+        assert len(pd_kv_wire.kv_wire_read(fake_runner, [1, 2, 3], [0], "indexer_kv")) > 0
+        assert len(pd_kv_wire.kv_wire_read(fake_runner, [1], [1], "linear")) > 0
+    assert seen_snap_locks == [
+        ("snap", False, True), ("host", False, False),
+        ("snap", True, True), ("snap", True, True), ("host", False, False), ("host", False, False),
+    ]
+
+
+def test_pd_kv_wire_linear_roundtrip_len1_and_len4() -> None:
+    """Assert kv_wire_read('linear') -> kv_wire_write('linear') -> materialize_staged exact parity for len=1 & len=4."""
+    import threading
+    from types import SimpleNamespace
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import _qwen_test_ckpt as qck
+    from rtp_llm.tpu.worker.models.qwen38 import pd_kv_wire, pools_store, slot_lifecycle
+    from rtp_llm.tpu.worker.runtime import bf16_wire
+
+    jax, jnp, devs = require_jax(8)
+    mesh = Mesh(np.asarray(devs, dtype=object).reshape(8, 1), ("cp", "tp"))
+    cfg = qck.q38_config(_text={"linear_num_value_heads": 8, "num_attention_heads": 8, "indexer_compress_ratio": 4})
+    slots_n, kv_n, pt_n = 16, 32, 128
+
+    def _mk_r() -> SimpleNamespace:
+        pl = pools_store.Qwen38DevicePools(cfg, state_slots=slots_n, ple_conv_slots=slots_n, kv_num_blocks=kv_n, page_tokens=pt_n, devices=devs, mesh=mesh, pool_axis="cp")
+        r = SimpleNamespace(
+            qwen38_config=cfg, config={"ssm_state_dtype": "float32", "conv_state_dtype": "bfloat16"},
+            pools=pl, kv_page_tokens=pt_n, state_slots=slots_n,
+            _staged_lock=threading.RLock(), _rs_pool_lock=threading.RLock(), _decode_rs=None, _ple_history={},
+            _staged={t: {} for t in pd_kv_wire._STATE_TAGS}, _slot_book=slot_lifecycle.make_slot_book_state(),
+            _sync_store_to_pools=lambda **_kw: None, _sync_pools_to_store=lambda *_a, **_kw: None,
+        )
+        r._blk_to_slot, r._slot_blks, r._rec_rid_to_slot = r._slot_book.blk_to_slot, r._slot_book.slot_blks, r._slot_book.rec_rid_to_slot
+        r._store = pools_store.Qwen38PoolStore(
+            cfg, jnp, state_slots=slots_n, ple_slots=slots_n, kv_num_blocks=kv_n, page_tokens=pt_n,
+            arrays=pools_store.adopt_device_pools(pl, cfg, jax.device_put, lambda _: devs[0], jax_mod=jax),
+            put=jax.device_put, device_of=lambda _: devs[0], jax_mod=jax, mesh=mesh, pool_axis="cp",
+        )
+        return r
+
+    src_r, dst_r = _mk_r(), _mk_r()
+    rng, sh_cp, exp_rec, exp_conv = np.random.default_rng(142), NamedSharding(mesh, P("cp")), {}, {}
+    for l in cfg.gdn_layers:
+        r_np = rng.standard_normal((slots_n, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim)).astype(np.float32)
+        c_np = rng.standard_normal((slots_n, cfg.gdn_conv_dim, cfg.linear_conv_kernel_dim - 1)).astype(np.float32)
+        exp_rec[l], exp_conv[l] = r_np, c_np
+        src_r._store.gdn_recurrent[l] = jax.device_put(jnp.asarray(r_np), sh_cp)
+        src_r._store.gdn_conv[l] = jax.device_put(jnp.asarray(c_np), sh_cp)
+    pd_kv_wire._ROW_SLICE_JITS.clear()
+    assert pd_kv_wire.prewarm_row_slice_jits(
+        [(src_r._store.gdn_recurrent[l], False) for l in cfg.gdn_layers] + [(src_r._store.gdn_conv[l], True) for l in cfg.gdn_layers]
+    ) > 0
+    src_slots, blk_ids = [1, 3, 7, 15], [100, 101, 102, 103]
+    for sl, blk in zip(src_slots, blk_ids):
+        src_r._blk_to_slot[("linear", blk)] = sl
+
+    for sub_blks, sub_slots, dst_sl in (([103], [15], 5), ([100], [1], 6), (blk_ids, src_slots, 9)):
+        payload = pd_kv_wire.kv_wire_read(src_r, sub_blks, list(cfg.gdn_layers), "linear")
+        for idx_t, (tgt_blk, src_sl) in enumerate(zip(sub_blks, sub_slots)):
+            assert pd_kv_wire.kv_wire_write(dst_r, sub_blks, list(cfg.gdn_layers), payload, "linear") == len(payload)
+            dst_r._store.open_blk_pos0[dst_sl] = np.array([11, 22, 33], dtype=np.int32)
+            assert pd_kv_wire.materialize_staged(dst_r, dst_sl, {"linear": tgt_blk}, {INPUT_CACHE_BLOCK_TABLES: {"linear": [sub_blks]}}, 0, preserve_unstaged=(idx_t == 0)) is True
+            assert (dst_r._store.open_blk_pos0[dst_sl].tolist() == [11, 22, 33]) if idx_t == 0 else (dst_r._store.open_blk_pos0[dst_sl].tolist() == [0, 0, 0])
+            for l in cfg.gdn_layers:
+                np.testing.assert_array_equal(np.asarray(jax.device_get(dst_r._store.gdn_recurrent[l]))[dst_sl], exp_rec[l][src_sl])
+                exp_c_bf16 = bf16_wire.bf16_u16_to_f32(bf16_wire.f32_to_bf16_u16(exp_conv[l][src_sl]))
+                np.testing.assert_array_equal(np.asarray(jax.device_get(dst_r._store.gdn_conv[l]))[dst_sl], exp_c_bf16)
+
+
+def test_pd_wire_kv_read_safe_against_concurrent_donate_and_qwen38_ready_groups() -> None:
+    """kv_read holds read_lock across gather + copy_to_host_async, survives concurrent donate_argnums=(0,), and releases before D2H wait."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.models.qwen38 import pd_kv_wire
+
+    jax, jnp, devs = require_jax(2)
+    sh = NamedSharding(Mesh(np.asarray(devs[:1], dtype=object), ("x",)), P())
+    donate_fn = jax.jit(lambda x: x + 1, donate_argnums=(0,), out_shardings=sh)
+    rs_lock = threading.RLock()
+    orig_gather = pw._gather_device_blocks_async
+    orig_finish = pw._finish_device_blocks_host
+
+    for use_mha, use_fp8 in ((False, False), (True, False), (True, True)):
+        if use_fp8:
+            k_arr = jax.device_put(jnp.full((8, 2, 2, 128), 1.5, jnp.float8_e4m3fn), sh)
+            v_arr = jax.device_put(jnp.full((8, 2, 2, 128), -0.5, jnp.float8_e4m3fn), sh)
+            arrs_box = [k_arr, v_arr]
+        else:
+            k_np = (np.arange(8 * 2 * 2 * 128, dtype=np.uint16).reshape(8, 2, 2, 128) % 0x3F00) + 0x3F80
+            v_np = k_np + 1
+            k_arr = jax.device_put(jax.lax.bitcast_convert_type(jnp.asarray(k_np), jnp.bfloat16), sh)
+            v_arr = jax.device_put(jax.lax.bitcast_convert_type(jnp.asarray(v_np), jnp.bfloat16), sh)
+            arrs_box = [k_arr, v_arr] if use_mha else [k_arr]
+
+        desc = pw.TagWireDesc(
+            "qsa_kv" if use_mha else "idx", lambda: 8, lambda: (0,),
+            (lambda _l: tuple(arrs_box)), (lambda _l, _a: None),
+            mha_pair_wire=use_mha, read_lock=lambda: rs_lock,
+        )
+        adp = pw.PdKvWireAdapter((desc,), aliases={"full": "qsa_kv"} if use_mha else {}, default_tag=("qsa_kv" if use_mha else "idx"))
+        expected = adp.kv_read([1, 3], [0], tag=("full" if use_mha else "idx"))
+
+        gather_locks: List[bool] = []
+        finish_locks: List[bool] = []
+        entered_finish, release_finish = threading.Event(), threading.Event()
+        async_calls: List[int] = []
+
+        def _gather_probe(arrs, idx_np, **kw):
+            got_other = [False]
+            def _probe():
+                acq = rs_lock.acquire(blocking=False)
+                if acq:
+                    rs_lock.release()
+                got_other[0] = not acq
+            th = threading.Thread(target=_probe)
+            th.start()
+            th.join(timeout=3.0)
+            gather_locks.append(got_other[0])
+            res = orig_gather(arrs, idx_np, **kw)
+            for fut in res[3]:
+                orig_c2h = fut.copy_to_host_async
+                def _c2h_spy(_fn=orig_c2h):
+                    async_calls.append(1)
+                    return _fn()
+                with patch.object(fut, "copy_to_host_async", _c2h_spy):
+                    fut.copy_to_host_async()
+            return res
+
+        def _finish_probe(*a, **kw):
+            acq = rs_lock.acquire(blocking=False)
+            if acq:
+                rs_lock.release()
+            finish_locks.append(acq)
+            entered_finish.set()
+            assert release_finish.wait(timeout=5.0)
+            return orig_finish(*a, **kw)
+
+        out_box: List[bytes] = []
+        err_box: List[BaseException] = []
+        with patch.object(pw, "_gather_device_blocks_async", _gather_probe), patch.object(pw, "_finish_device_blocks_host", _finish_probe):
+            def _reader():
+                try:
+                    out_box.append(adp.kv_read([1, 3], [0], tag=("full" if use_mha else "idx")))
+                except BaseException as exc:  # noqa: BLE001
+                    err_box.append(exc)
+
+            rt = threading.Thread(target=_reader)
+            rt.start()
+            assert entered_finish.wait(timeout=5.0)
+            with rs_lock:
+                old_buf = arrs_box[0]
+                arrs_box[0] = donate_fn(old_buf)
+                assert old_buf.is_deleted()
+            release_finish.set()
+            rt.join(timeout=5.0)
+        assert not err_box, f"kv_read failed across concurrent donate: {err_box}"
+        assert gather_locks == [True] and finish_locks == [True]
+        assert len(async_calls) >= len(arrs_box)
+        assert out_box == [expected]
+
+    live_gdn = jax.device_put(jnp.ones((2, 2), jnp.float32), sh)
+    live_conv = jax.device_put(jnp.ones((2, 2), jnp.float32), sh)
+    live_ple = jax.device_put(jnp.ones((2, 2), jnp.float32), sh)
+    stale_gdn = donate_fn(jax.device_put(jnp.ones((2, 2), jnp.float32), sh))
+    fake_store = SimpleNamespace(gdn_recurrent={0: live_gdn}, gdn_conv={0: live_conv}, ple_conv={1: live_ple})
+    fake_runner = SimpleNamespace(
+        qwen38_config=SimpleNamespace(gdn_layers=(0,), ple_layers=(1,), full_attn_layers=()),
+        _store=fake_store, pools=SimpleNamespace(), _rs_pool_lock=rs_lock, _pd_kv_wire_adapter=lambda: None,
+    )
+    lin_grps = pd_kv_wire.kv_wire_layers(fake_runner, "linear")
+    ple_grps = pd_kv_wire.kv_wire_layers(fake_runner, "ple_conv_state")
+    assert type(lin_grps[0]) is pd_kv_wire._SafeLayerReadyGroup and lin_grps[0]._lock is rs_lock
+    assert type(ple_grps[1]) is pd_kv_wire._SafeLayerReadyGroup and ple_grps[1]._lock is rs_lock
+    del stale_gdn
+    old_gdn = fake_store.gdn_recurrent[0]
+    fake_store.gdn_recurrent[0] = donate_fn(old_gdn)
+    assert old_gdn.is_deleted()
+    lin_grps[0].arrays = [old_gdn, live_conv]
+    lin_grps[0].block_until_ready()
+
+
+def test_qwen38_mtp_enter_resets_kv_len_and_mtp_commit_timeout() -> None:
+    """Qwen38MtpFace._enter resets st.kv_len when dkl_i < st.kv_len and WorkerClient.mtp_commit forwards timeout."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from rtp_llm.tpu import protocol
+    from rtp_llm.tpu.worker.models.qwen38 import mtp_exec
+
+    face = object.__new__(mtp_exec.Qwen38MtpFace)
+    face._pool_lock = threading.RLock()
+    face.num_pages = 8
+    face.page_tokens = 128
+    face._pools = [None, None, None, SimpleNamespace(shape=(8, 16, 4))]
+    face._pending_idx_state_tails = None
+    face._seqs = {0: mtp_exec.DraftDevSeq(64, np.ones((2, 4), np.float32))}
+    face._page_cov = {0: 64, 1: 32, 3: 16}
+    face._imported_pages = {0, 1}
+    face._tables = {0: [0, 1]}
+    face._jit_owned = set()
+    face._cow_pages, face._cow_targets, face._req_tls = {}, set(), threading.local()
+
+    seqs_part = face._enter([[0, 1]], [16])
+    assert seqs_part[0].kv_len == 16 and face._page_cov[0] == 64
+
+    seqs_zero = face._enter([[0]], [0])
+    assert seqs_zero[0].kv_len == 0
+    assert 0 not in face._page_cov and 1 not in face._page_cov and face._page_cov[3] == 16
+    assert seqs_zero[0].idx_state.shape == (0, 4)
+
+    assert protocol.METHOD_TIMEOUT_S[protocol.METHOD_MTP_COMMIT] == 300.0
+    cli = protocol.WorkerClient("127.0.0.1", 1)
+    sent: List[Tuple[str, Dict[str, object], Optional[float]]] = []
+    with patch.object(cli, "send_request", side_effect=lambda m, p=None, timeout=None: sent.append((m, dict(p or {}), timeout)) or {"ok": True}):
+        cli.mtp_commit({"k": 1}, timeout=42.5, omit_outputs=True)
+    assert sent == [(protocol.METHOD_MTP_COMMIT, {"inputs": {"k": 1}, "omit_outputs": True}, 42.5)]

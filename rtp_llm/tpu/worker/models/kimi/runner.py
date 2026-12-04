@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.protocol import (
@@ -44,7 +45,6 @@ from rtp_llm.tpu.worker.models.kimi.exec_spmd import KimiSpmdEngine, whole_step_
 from rtp_llm.tpu.worker.models.kimi.mtp import KimiMtpSpmdExecutor, _load_or_random_mtp_head
 from rtp_llm.tpu.worker.models.kimi.slot_lifecycle import (
     _active_tp,
-    _alloc_slot,
     _arr_np_dt,
     _bind_kda_blk,
     _conv_tp_bytes,
@@ -357,13 +357,13 @@ def run_spmd_numeric_forward(
     )
     expected_rows = len(lt_idx) if (last_only and lt_idx is not None) else int(plan.total_tokens)
     jax = require_worker_jax()
-    h_np = spmd_mesh.to_host_np(jax, hidden)[:expected_rows]
+    h_np = (hidden.device_get() if async_chain.DeviceFuture in type(hidden).__mro__ else spmd_mesh.to_host_np(jax, hidden))[:expected_rows]
     data, dt, shape = bf16_wire.hidden_to_wire(h_np, expected_rows)
     if len(shape) != 2 or shape[0] != expected_rows:
         raise RuntimeError(f"SPMD trunk output {shape} != ({expected_rows}, {runner.kimi_config.hidden_size})")
     out: Dict[str, Any] = {"hidden_states": (data, dt, shape)}
     if aux_dev is not None:
-        a_np = spmd_mesh.to_host_np(jax, aux_dev)[:expected_rows]
+        a_np = (aux_dev.device_get() if async_chain.DeviceFuture in type(aux_dev).__mro__ else spmd_mesh.to_host_np(jax, aux_dev))[:expected_rows]
         out[AUX_HIDDEN_STATES_KEY] = bf16_wire.hidden_to_wire(a_np, expected_rows)
     return out
 

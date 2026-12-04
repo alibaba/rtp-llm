@@ -574,7 +574,7 @@ def _mesh_layer_core_fns(geometry: Any, *, kernels: Any, token_bucket: int, seq_
 class Glm5TrunkJitController:
     def __init__(self, glm5_cfg: Glm5Config, runner_weights: Any, num_blocks: Mapping[str, int], *, jit_cfg: Glm5TrunkJitConfig, layers: Optional[Sequence[int]] = None, max_num_batched_tokens: int = 4096, gmm_fn: Any = None, prebound_jw: Optional[Glm5StageWeights] = None, is_first_stage: bool = True, is_last_stage: bool = True) -> None:
         self.glm5_cfg, self.runner_weights, self.geometry = glm5_cfg, runner_weights, glm5_cfg.to_family_geometry()
-        self.num_blocks, self.layers, self.max_num_batched_tokens = {str(k): int(v) for k, v in num_blocks.items()}, (list(range(glm5_cfg.num_hidden_layers)) if layers is None else [int(l) for l in layers]), _pow2_ceil(max_batched_tokens)
+        self.num_blocks, self.layers, self.max_num_batched_tokens = {str(k): int(v) for k, v in num_blocks.items()}, (list(range(glm5_cfg.num_hidden_layers)) if layers is None else [int(l) for l in layers]), _pow2_ceil(max_num_batched_tokens)
         self.parity, self.k_scale, self.k_scale_policy, self.hidden_mode, self.bucket_p = bool(jit_cfg.parity), float(jit_cfg.k_scale), str(jit_cfg.k_scale_policy), jit_cfg.hidden_mode, resolve_bucket_p(jit_cfg.bucket_p, int(num_blocks[TAG_MLA_KV]))
         self.moe_chunk, self.moe_dtype, self.kernel_backend, self._gmm_fn, self._prebound_jw, self.is_first_stage, self.is_last_stage = jit_cfg.moe_chunk, str(jit_cfg.moe_dtype), jit_cfg.kernel_backend, gmm_fn, prebound_jw, bool(is_first_stage), bool(is_last_stage)
         self._jw: Optional[Glm5StageWeights] = None

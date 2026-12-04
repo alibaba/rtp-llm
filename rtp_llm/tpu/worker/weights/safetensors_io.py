@@ -270,6 +270,12 @@ def pread_exact(fd: int, offset: int, num_bytes: int, label: str = "shard") -> b
     return data
 
 
+class _ShardLruHttpServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def _serve_shard_lru_dir(
     cache_dir: str | Path, *, host: str = "0.0.0.0", port: int = 0, meta_suf: Tuple[str, ...] = (".lock", ".lease", ".part", ".tmp"),
 ) -> Tuple[Any, threading.Thread, str]:
@@ -328,9 +334,7 @@ def _serve_shard_lru_dir(
         def do_GET(self) -> None:
             self._serve(True)
 
-    srv = http.server.ThreadingHTTPServer((host, int(port)), _Handler)
-    srv.daemon_threads = True
-    srv.allow_reuse_address = True
+    srv = _ShardLruHttpServer((host, int(port)), _Handler)
     th = threading.Thread(target=srv.serve_forever, name="tpu-shard-lru-srv", daemon=True)
     th.start()
     atexit.register(srv.shutdown)
@@ -880,7 +884,8 @@ def read_local_spans_batch(
 def read_tensors_batch(
     model_dir: str, refs: Sequence[TensorRef], *, max_workers: int = _DEFAULT_LOCAL_IO_WORKERS,
     native_bf16: bool = False, bf16_as_u16: bool = False, allow_lru: bool = False,
-    copy_bytes: bool = False, error: ErrorFactory = CheckpointError,
+    allow_lru_write: bool = True, pin_lru: bool = False, copy_bytes: bool = False,
+    error: ErrorFactory = CheckpointError,
 ) -> Dict[str, Any]:
     ref_list = list(refs)
     if not ref_list:
@@ -910,17 +915,15 @@ def read_tensors_batch(
             local_by_sh = {}
     if local_by_sh:
         loc_spans = {s: [(r.abs_start, r.num_bytes) for r in items] for s, items in local_by_sh.items()}
-        raw_loc = read_local_spans_batch(
-            local_paths, loc_spans, copy_bytes=copy_bytes, max_workers=max(1, int(max_workers)), error=error
-        )
+        raw_loc = read_local_spans_batch(local_paths, loc_spans, copy_bytes=copy_bytes, max_workers=max(1, int(max_workers)), error=error)
         for s, items in local_by_sh.items():
             for ref, raw in zip(items, raw_loc[s]):
                 out[ref.name] = decode_raw_tensor(ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error)
     if remote_by_sh:
         spans = {s: [(r.abs_start, r.num_bytes) for r in items] for s, items in remote_by_sh.items()}
         raw_by = rc.read_remote_batch(
-            model_dir, spans, allow_lru=allow_lru, copy_bytes=copy_bytes,
-            max_workers=max(rc._DEFAULT_IO_WORKERS, int(max_workers)), error=error,
+            model_dir, spans, allow_lru=allow_lru, allow_lru_write=allow_lru_write, pin_lru=pin_lru,
+            copy_bytes=copy_bytes, max_workers=max(rc._DEFAULT_IO_WORKERS, int(max_workers)), error=error,
         )
         for s in list(remote_by_sh):
             for ref, raw in zip(remote_by_sh[s], raw_by.pop(s)):
@@ -929,12 +932,7 @@ def read_tensors_batch(
 
 
 def probe_tpu_compiler_options(
-    jax: Any,
-    jnp: Any,
-    candidates: Sequence[Tuple[str, str]],
-    cache_key: str,
-    *,
-    verify_combined: bool = False,
+    jax: Any, jnp: Any, candidates: Sequence[Tuple[str, str]], cache_key: str, *, verify_combined: bool = False,
 ) -> Dict[str, str]:
     cached = _TPU_OPTS_CACHE[cache_key] if cache_key in _TPU_OPTS_CACHE else None
     if cached is not None:
@@ -969,25 +967,20 @@ def read_proc_rss_kb() -> int:
 
 
 def trim_host_memory(
-    tag: str = "",
-    *,
-    min_rss_kb: int = 0,
-    force: bool = True,
-    log_prefix: str = "",
-    include_elapsed: bool = False,
+    tag: str = "", *, min_rss_kb: int = 0, force: bool = True, log_prefix: str = "", include_elapsed: bool = False,
 ) -> int:
-    rss_kb = read_proc_rss_kb() if (min_rss_kb > 0 or log_prefix) else 0
-    if force or rss_kb == 0 or rss_kb >= min_rss_kb:
+    pre_rss_kb = read_proc_rss_kb() if (min_rss_kb > 0 or log_prefix) else 0
+    trimmed = force or pre_rss_kb == 0 or pre_rss_kb >= min_rss_kb
+    if trimmed:
         gc.collect()
         if sys.platform == "linux":
             try:
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
             except OSError:
                 pass
+    rss_kb = read_proc_rss_kb() if trimmed else pre_rss_kb
     if log_prefix:
         sfx = f" elapsed={time.monotonic() - _START_MONO:.1f}s" if include_elapsed else ""
-        print(
-            f"[{log_prefix}] {tag} rss_gib={rss_kb / (1024.0 * 1024.0):.2f}{sfx}",
-            flush=True,
-        )
+        pre_sfx = f" pre_rss_gib={pre_rss_kb / (1024.0 * 1024.0):.2f}" if trimmed else ""
+        print(f"[{log_prefix}] {tag} rss_gib={rss_kb / (1024.0 * 1024.0):.2f}{pre_sfx}{sfx}", flush=True)
     return rss_kb

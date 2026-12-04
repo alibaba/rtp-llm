@@ -489,3 +489,29 @@ def test_read_slot_row_host_fallbacks_and_pre_post_alias_warmup() -> None:
     finally:
         listening[0] = False
     assert comp_events == []
+
+
+@pytest.mark.parametrize(
+    "seq_pages,slots,expect_ok,expected_ranks",
+    [
+        ([[1], [9]], [1, 2], True, (0, 1)),
+        ([[1, 2], [9, 10]], [1, 2], True, (0, 1)),
+        ([[1, 8], [9]], [1, 2], False, ()),
+        ([[1], [2]], [1, 2], False, ()),
+    ],
+)
+def test_try_incremental_layout_stateless_rank_and_fail_closed(
+    seq_pages: List[List[int]], slots: List[int], expect_ok: bool, expected_ranks: Tuple[int, ...]
+) -> None:
+    """Verify try_incremental_layout derives rank from pages and fails closed on mixed rank or rank overflow."""
+    from rtp_llm.tpu.worker.models.qwen38 import rs_layout
+
+    lay0 = rs_layout.build_direct_layout_bucketed(2, 2, 16, 16, [[0], [8]], [1, 2], min_local_pages=4)
+    assert lay0 is not None
+    res = ps.try_incremental_layout(lay0, seq_pages, slots, [{row[-1]} for row in seq_pages])
+    if not expect_ok:
+        assert res is None
+    else:
+        assert res is not None
+        lay_new, _, _ = res
+        assert tuple(lay_new.slot_map[sl][0] for sl in slots) == expected_ranks

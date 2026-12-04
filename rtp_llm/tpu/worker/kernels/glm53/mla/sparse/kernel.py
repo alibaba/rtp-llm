@@ -404,8 +404,9 @@ def prepare_gather_indices(
 
         scattered_page_ids = (flat_element_index * 104729) % total_num_pages
         scattered_token_offset = (flat_element_index * 15485863) % page_size
-        page_ids = jnp.where(is_padding, scattered_page_ids, page_ids)
-        token_offset = jnp.where(is_padding, scattered_token_offset, token_offset)
+        invalid = is_padding | (page_ids < 0) | (page_ids >= total_num_pages)
+        page_ids = jnp.where(invalid, scattered_page_ids, page_ids)
+        token_offset = jnp.where(invalid, scattered_token_offset, token_offset)
         physical_indices = page_ids * page_size + token_offset
     else:
         total_tokens = total_num_pages * page_size

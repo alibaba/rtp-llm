@@ -16,7 +16,7 @@ from rtp_llm.tpu.protocol import (
     MODE_DECODE,
     MODE_PREFILL,
 )
-from rtp_llm.tpu.worker.runtime import batch_meta, bf16_wire, pd_wire
+from rtp_llm.tpu.worker.runtime import async_chain, batch_meta, bf16_wire, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.models.kimi.config import KDA_STATE_SLOTS_INPUT
 from rtp_llm.tpu.worker.models.kimi.ops import validate_sharded_pool_divisibility
 from rtp_llm.tpu.worker.models.kimi.weights import KimiDevicePools
@@ -154,47 +154,48 @@ def _alloc_slot(
     extra: Set[int],
     bt: Sequence[int],
     *,
-    cap_pr: Optional[int] = None,
-    active: Optional[Set[int]] = None,
+    seq_len: Optional[int] = None,
+    q_len: int = 1,
+    protected_slots: Optional[Set[int]] = None,
     allow_prefill_lru: bool = False,
     live_rks: Optional[Set[str]] = None,
 ) -> int:
     pools = _req_pools(runner)
     cap = int(pools.binding.kda_state.num_slots)
     used = set(book.values()) | set(runner._kda_blk_to_slot.values()) | set(extra) | {0}
-    bal = active if active is not None else (set(book.values()) | set(extra))
-    protected = set(extra) | (set(active) if active is not None else set())
+    protected = set(extra) | (set(protected_slots) if protected_slots is not None else set())
     live_set = set() if live_rks is None else set(live_rks)
     pp = runner.parallel_plan
     is_dp_sharded = pp is not None and pp.mode_cfg.uses_dp and pp.kv_layout == "page_sharded" and int(pp.mode_cfg.decode_dp_size) > 1
     if is_dp_sharded:
         dp = int(pp.mode_cfg.decode_dp_size)
         nb = int(pools.binding.mla_latent.num_blocks)
+        pt = int(pools.binding.mla_latent.page_tokens)
         validate_sharded_pool_divisibility(dp, nb, num_slots=cap, pool_sharded=True, context="_alloc_slot")
         ppr, spr = nb // dp, cap // dp
-        cnts = [sum(1 for s in bal if s > 0 and min(dp - 1, s // spr) == r) for r in range(dp)]
-        pref_r = min(dp - 1, int(bt[0]) // ppr) if bt else -1
-        order = (
-            ([pref_r] if (pref_r >= 0 and (cap_pr is None or cnts[pref_r] < cap_pr)) else [])
-            + ([r for r in range(dp) if cnts[r] < cap_pr] if cap_pr is not None else [])
-            + sorted(range(dp), key=lambda x: (cnts[x], x))
-        )
-        for rk in dict.fromkeys(order):
-            lo_s, hi_s = max(1, rk * spr), min(cap, (rk + 1) * spr)
-            hit = next((s for s in range(lo_s, hi_s) if s not in used), None)
-            if hit is not None:
-                return hit
+        rk = spmd_mesh.resolve_dp_seq_ranks(
+            [bt],
+            ([int(seq_len)] if seq_len is not None else None),
+            ([int(q_len)] if seq_len is not None else None),
+            pt,
+            dp,
+            ppr,
+            num_blocks=nb,
+            exc_type=async_chain.PreEnqueueError,
+        )[0]
+        lo_s, hi_s = max(1, rk * spr), min(cap, (rk + 1) * spr)
+        hit = next((s for s in range(lo_s, hi_s) if s not in used), None)
+        if hit is not None:
+            return hit
+        if allow_prefill_lru:
+            ev0 = _evict_lru_prefill_slot(runner, book, protected, live_set, prefer_range=(lo_s, hi_s))
+            if ev0 is not None:
+                return ev0
+        raise RuntimeError(f"kimi kda_state slots exhausted on rank {rk} (state_slots={cap}, range=[{lo_s},{hi_s}))")
     hit = next((s for s in range(1, cap) if s not in used), None)
     if hit is not None:
         return hit
     if allow_prefill_lru:
-        if is_dp_sharded and bt:
-            dp = int(pp.mode_cfg.decode_dp_size)
-            nb = int(pools.binding.mla_latent.num_blocks)
-            rk0 = min(dp - 1, int(bt[0]) // max(1, nb // dp))
-            ev0 = _evict_lru_prefill_slot(runner, book, protected, live_set, prefer_range=(max(1, rk0 * (cap // dp)), min(cap, (rk0 + 1) * (cap // dp))))
-            if ev0 is not None:
-                return ev0
         ev = _evict_lru_prefill_slot(runner, book, protected, live_set)
         if ev is not None:
             return ev
@@ -239,10 +240,7 @@ def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str
             for sl_u in [s for s, bs in runner._kda_slot_to_blks.items() if s not in book_slots and not (bs & live_blks)]:
                 _unbind_kda_slot(runner, sl_u)
     given = list((inputs[KDA_STATE_SLOTS_INPUT] if KDA_STATE_SLOTS_INPUT in inputs else None) or ()) if has_sl else []
-    pp = runner.parallel_plan
-    dp = int(pp.mode_cfg.decode_dp_size) if (pp is not None and pp.mode_cfg.uses_dp) else 1
     act_r = [r for r in rids if r is not None]
-    cap_pr = ((len(act_r) + dp - 1) // dp) if (dp > 1 and sum(1 for r in act_r if str(r) not in book) >= dp) else None
     act_s = {book[str(r)] for r in act_r if str(r) in book}
     slots: List[Optional[int]] = []
     used_b: Set[int] = set()
@@ -257,6 +255,8 @@ def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str
             continue
         rk = str(rid) if rid is not None else None
         bt = tuple(int(b) for b in (tables[i] if i < len(tables) else ()))
+        q_inc = (int(cu_q[i + 1]) - int(cu_q[i])) if i + 1 < len(cu_q) else 1
+        seq_l = int(seq_lens[i]) if i < len(seq_lens) else 0
         if has_sl:
             if i >= len(given) or given[i] is None:
                 continue
@@ -272,7 +272,8 @@ def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str
             if has_st:
                 sl = (
                     _alloc_slot(
-                        runner, book, used_b, bt, cap_pr=cap_pr, active=act_s, allow_prefill_lru=is_prefill_only, live_rks=live_rks
+                        runner, book, used_b, bt, seq_len=seq_l, q_len=q_inc,
+                        protected_slots=act_s, allow_prefill_lru=is_prefill_only, live_rks=live_rks,
                     )
                     if (sl_found is None or sl_found in used_b)
                     else sl_found
@@ -282,10 +283,11 @@ def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str
                 churn.discard(sl)
             elif sl_found is None or (is_fr and sl_found in used_b):
                 sl = _alloc_slot(
-                    runner, book, used_b, bt, cap_pr=cap_pr, active=act_s, allow_prefill_lru=is_prefill_only, live_rks=live_rks
+                    runner, book, used_b, bt, seq_len=seq_l, q_len=q_inc,
+                    protected_slots=act_s, allow_prefill_lru=is_prefill_only, live_rks=live_rks,
                 )
                 runner._kda_skip_zero_slots.discard(sl)
-                if not is_fr and int(seq_lens[i]) > 0:
+                if not is_fr and seq_l > 0:
                     churn.add(sl)
             else:
                 sl = sl_found
@@ -298,8 +300,7 @@ def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str
                     lru.move_to_end(rk)
                 else:
                     lru.pop(rk, None)
-            q_inc = (int(cu_q[i + 1]) - int(cu_q[i])) if i + 1 < len(cu_q) else 1
-            runner._kda_wire_meta[rk] = (tail, int(seq_lens[i]) + q_inc)
+            runner._kda_wire_meta[rk] = (tail, seq_l + q_inc)
         if tail is not None:
             _bind_kda_blk(runner, tail, sl)
         used_b.add(sl)

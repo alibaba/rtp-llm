@@ -13,10 +13,12 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import (
-    _LANE, _ROW_TILE, _VMEM_FRACTION, _coeff_from_topk, _pad_route_logits,
+    _LANE, _ROW_TILE, _VMEM_FRACTION, LowtokDecodeOpts, _coeff_from_topk, _pad_route_logits,
     ring_units_for_w13_parts, select_topk_table, vmem_budget_limit,
 )
-from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_slots import plan_lowtok_decode_ring, prep_lowtok_w4_inputs
+from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_slots import (
+    plan_lowtok_decode_ring, prep_lowtok_w4_inputs, shared_tile_width,
+)
 
 __all__ = ["fused_moe_decode_lowtok"]
 
@@ -30,9 +32,10 @@ def _advance(idx, part, by, units):
 def _fused_lowtok_kernel(
     meta_ref, rank_ref, x_ref, route_in_ref, shared_gate_ref, w1_hbm, w2_hbm, w1_scale_hbm, w2_scale_hbm,
     shared_w1_hbm, shared_w1_scale_hbm, shared_w2_hbm, shared_w2_scale_hbm, out_ref, *scratch,
-    m: int, h: int, i: int, experts: int, parts: int, n_ranks: int, weight_dtype, act_q_dtype,
+    m: int, h: int, i: int, i_s: int, w_s: int, n_sblk: int, s_bufs: int,
+    experts: int, parts: int, n_ranks: int, weight_dtype, act_q_dtype,
     rows: Optional[int], ib: Optional[int], n_chunk: int, q_block: int,
-    topk: Optional[int], routed_scale: float, g1: int, g2: int, cast_w: bool,
+    topk: Optional[int], routed_scale: float, g1: int, g2: int, cast_w: bool, ep_axis: Optional[str] = None,
 ):
     if topk is None:
         coeff_ref, estart = route_in_ref, jnp.int32(0)
@@ -41,7 +44,7 @@ def _fused_lowtok_kernel(
         estart = meta_ref[0]
     (
         w13_buf, w2_buf, s13_buf, s2_buf, h_acc, sw1_v, sw1s_v, sw2_v, sw2s_v, xq_ref, xs_ref,
-        acc_ref, acc_bf16, recv, red, ids_ref, w13_sem, w2_sem, shared_sem, a2a_send, a2a_recv, ag_send, ag_recv,
+        acc_ref, acc_bf16, recv, red, ids_ref, w13_sem, w2_sem, shared_sem, sw2s_sem, a2a_send, a2a_recv, ag_send, ag_recv,
     ) = scratch
     w = i if ib is None else ib
     nblk = 1 if ib is None else i // ib
@@ -49,15 +52,32 @@ def _fused_lowtok_kernel(
     qmax = float(jnp.finfo(act_q_dtype).max)
     lane_128 = lax.broadcasted_iota(jnp.int32, (m, _LANE), 1)
     barrier = pltpu.get_barrier_semaphore()
+    dev_id = (lambda d: {ep_axis: jnp.int32(d)}) if ep_axis is not None else (lambda d: (jnp.int32(d),))
     for d in range(n_ranks):
-        pl.semaphore_signal(barrier, inc=1, device_id=(jnp.int32(d),), device_id_type=pl.DeviceIdType.MESH)
-    shared_cp = [
-        pltpu.make_async_copy(shared_w1_hbm, sw1_v, shared_sem.at[0]),
-        pltpu.make_async_copy(shared_w2_hbm, sw2_v, shared_sem.at[1]),
-        pltpu.make_async_copy(shared_w1_scale_hbm, sw1s_v, shared_sem.at[2]),
-        pltpu.make_async_copy(shared_w2_scale_hbm, sw2s_v, shared_sem.at[3]),
-    ]
-    for cp in shared_cp:
+        pl.semaphore_signal(barrier, inc=1, device_id=dev_id(d), device_id_type=pl.DeviceIdType.MESH)
+
+    def _gu_copies(w_src, s_src, w_dst, s_dst, sem_row, gcol, ucol, width):
+        return (
+            pltpu.make_async_copy(w_src.at[:, pl.ds(gcol, width)], w_dst.at[:, pl.ds(0, width)], sem_row.at[0]),
+            pltpu.make_async_copy(w_src.at[:, pl.ds(ucol, width)], w_dst.at[:, pl.ds(width, width)], sem_row.at[1]),
+            pltpu.make_async_copy(s_src.at[:, pl.ds(gcol, width)], s_dst.at[:, pl.ds(0, width)], sem_row.at[2]),
+            pltpu.make_async_copy(s_src.at[:, pl.ds(ucol, width)], s_dst.at[:, pl.ds(width, width)], sem_row.at[3]),
+        )
+
+    def sh_copies(sb):
+        slot = sb % s_bufs
+        if n_sblk == 1:
+            return (
+                pltpu.make_async_copy(shared_w1_hbm, sw1_v.at[0], shared_sem.at[0, 0]),
+                pltpu.make_async_copy(shared_w1_scale_hbm, sw1s_v.at[0], shared_sem.at[0, 1]),
+                pltpu.make_async_copy(shared_w2_hbm, sw2_v.at[0], shared_sem.at[0, 2]),
+            )
+        gcol, ucol = pl.multiple_of(sb * w_s, w_s), pl.multiple_of(i_s + sb * w_s, w_s)
+        return (*_gu_copies(shared_w1_hbm, shared_w1_scale_hbm, sw1_v.at[slot], sw1s_v.at[slot], shared_sem.at[slot], gcol, ucol, w_s), pltpu.make_async_copy(shared_w2_hbm.at[pl.ds(gcol, w_s), :], sw2_v.at[slot], shared_sem.at[slot, 4]))
+
+    sw2s_cp = pltpu.make_async_copy(shared_w2_scale_hbm, sw2s_v, sw2s_sem.at[0])
+    sw2s_cp.start()
+    for cp in sh_copies(jnp.int32(0)):
         cp.start()
     acc_ref[...] = jnp.zeros((m, h), jnp.float32)
     for k in range(0, h, q_block):
@@ -145,13 +165,7 @@ def _fused_lowtok_kernel(
                 pltpu.make_async_copy(s1_ref, s13_buf.at[0], w13_sem.at[0, 1]),
             )
         else:
-            gcol, ucol = pl.multiple_of(b_off + slot * half, half), pl.multiple_of(i + b_off + slot * half, half)
-            w13_cp = (
-                pltpu.make_async_copy(w1_hbm.at[e, :, pl.ds(gcol, half)], w13_buf.at[slot, :, pl.ds(0, half)], w13_sem.at[slot, 0]),
-                pltpu.make_async_copy(w1_hbm.at[e, :, pl.ds(ucol, half)], w13_buf.at[slot, :, pl.ds(half, half)], w13_sem.at[slot, 1]),
-                pltpu.make_async_copy(s1_ref.at[:, pl.ds(gcol, half)], s13_buf.at[slot, :, pl.ds(0, half)], w13_sem.at[slot, 2]),
-                pltpu.make_async_copy(s1_ref.at[:, pl.ds(ucol, half)], s13_buf.at[slot, :, pl.ds(half, half)], w13_sem.at[slot, 3]),
-            )
+            w13_cp = _gu_copies(w1_hbm.at[e], s1_ref, w13_buf.at[slot], s13_buf.at[slot], w13_sem.at[slot], pl.multiple_of(b_off + slot * half, half), pl.multiple_of(i + b_off + slot * half, half), half)
         wrow = pl.multiple_of(b_off, w)
         w2_cp = (
             pltpu.make_async_copy(w2_hbm.at[e, pl.ds(wrow, w)], w2_buf.at[0], w2_sem.at[0, 0]),
@@ -159,41 +173,46 @@ def _fused_lowtok_kernel(
         )
         return w13_cp, w2_cp
 
-    def start_u(b_idx, part):
+    def _run_u(b_idx, part, wait: bool):
         w13_cp, w2_cp = blk_copies(b_idx, part)
         @pl.when(part < parts)
-        def _s13():
+        def _u13():
             for c in w13_cp:
-                c.start()
+                c.wait() if wait else c.start()
         @pl.when(part == parts)
-        def _s2():
+        def _u2():
             for c in w2_cp:
-                c.start()
-
-    def wait_u(b_idx, part):
-        w13_cp, w2_cp = blk_copies(b_idx, part)
-        @pl.when(part < parts)
-        def _w13():
-            for c in w13_cp:
-                c.wait()
-        @pl.when(part == parts)
-        def _w2():
-            for c in w2_cp:
-                c.wait()
+                c.wait() if wait else c.start()
 
     @pl.when(count > 0)
     def _prime():
         for ahead in range(units_per_blk - 1):
             @pl.when(ahead < total_units)
             def _p(ahead=ahead):
-                start_u(jnp.int32(0), jnp.int32(ahead))
+                _run_u(jnp.int32(0), jnp.int32(ahead), False)
 
-    for cp in shared_cp:
-        cp.wait()
+    sw2s_cp.wait()
     scoeff = jnp.max(shared_gate_ref[...], axis=1, keepdims=True)
-    s_gu = first_mm(sw1_v) * sw1s_v[...]
-    i_s = s_gu.shape[1] // 2
-    down_accum(jnp.where(scoeff != 0, jax.nn.silu(s_gu[:, :i_s]) * s_gu[:, i_s:] * scoeff, 0.0), sw2_v, sw2s_v[...])
+    sw2s_arr = sw2s_v[...]
+
+    def _sh_body(sb, _):
+        slot = sb % s_bufs
+        if n_sblk > 1:
+            @pl.when(sb + 1 < n_sblk)
+            def _pf_sh():
+                for cp in sh_copies(sb + 1):
+                    cp.start()
+        for cp in sh_copies(sb):
+            cp.wait()
+        s_gu = first_mm(sw1_v.at[slot]) * sw1s_v[slot]
+        s_mid = jnp.where(scoeff != 0, jax.nn.silu(s_gu[:, :w_s]) * s_gu[:, w_s:] * scoeff, 0.0)
+        down_accum(s_mid, sw2_v.at[slot], sw2s_arr)
+        return None
+
+    if n_sblk == 1:
+        _sh_body(jnp.int32(0), None)
+    else:
+        lax.fori_loop(0, n_sblk, _sh_body, None)
 
     def route_coeff(e):
         g = estart + e
@@ -207,8 +226,8 @@ def _fused_lowtok_kernel(
             e = ids_ref[b_idx] if ib is None else ids_ref[b_idx // nblk]
             @pl.when(u + units_per_blk - 1 < total_units)
             def _pf():
-                start_u(*_advance(b_idx, part, units_per_blk - 1, units_per_blk))
-            wait_u(b_idx, part)
+                _run_u(*_advance(b_idx, part, units_per_blk - 1, units_per_blk), False)
+            _run_u(b_idx, part, True)
             if parts == 2:
                 @pl.when(part == 0)
                 def _g():
@@ -246,7 +265,7 @@ def _fused_lowtok_kernel(
         cps = [
             pltpu.make_async_remote_copy(
                 send_slice(d), recv.at[me], a2a_send.at[d], a2a_recv,
-                device_id=(jnp.int32(d),), device_id_type=pl.DeviceIdType.MESH,
+                device_id=dev_id(d), device_id_type=pl.DeviceIdType.MESH,
             )
             for d in range(n_ranks)
         ]
@@ -271,7 +290,7 @@ def _fused_lowtok_kernel(
     gathers = [
         pltpu.make_async_remote_copy(
             red, out_ref.at[:, pl.ds(col, chunk)], ag_send.at[d], ag_recv,
-            device_id=(jnp.int32(d),), device_id_type=pl.DeviceIdType.MESH,
+            device_id=dev_id(d), device_id_type=pl.DeviceIdType.MESH,
         )
         for d in range(n_ranks)
     ]
@@ -289,13 +308,18 @@ def fused_moe_decode_lowtok(
     i_block: Optional[int] = None, n_chunk: int = 512, q_block: int = 512,
     router_logits=None, topk: Optional[int] = None,
     w13_parts: Optional[int] = None, vmem_fraction: Optional[float] = None, interpret: bool = False,
+    ep_axis: Optional[str] = None, lowtok_opts: Optional[LowtokDecodeOpts] = None,
+    shared_i_block: Optional[int] = None,
 ):
-    """Fused MoE decode with `_ROW_TILE=8`, 3-unit `w13_parts` ring, in-kernel top-k, and 0.75 VMEM cap."""
+    """Fused MoE decode with `_ROW_TILE=8`, 3-unit `w13_parts` ring, tiled `shared_w1/w2`, and 0.75 VMEM cap."""
     tokens, h = hidden.shape
     experts, i, _ = w2.shape
-    frac = _VMEM_FRACTION if vmem_fraction is None else float(vmem_fraction)
+    row_tile = int(lowtok_opts.row_tile) if lowtok_opts is not None else _ROW_TILE
+    eff_vf = lowtok_opts.vmem_fraction if (vmem_fraction is None and lowtok_opts is not None) else vmem_fraction
+    frac = _VMEM_FRACTION if eff_vf is None else float(eff_vf)
+    eff_parts = w13_parts if (w13_parts is not None or lowtok_opts is None) else (None if lowtok_opts.use_w13_parts_ring else 1)
     if not (0.0 < frac <= 1.0):
-        raise ValueError(f"vmem_fraction must be in (0, 1], got {vmem_fraction!r}")
+        raise ValueError(f"vmem_fraction must be in (0, 1], got {eff_vf!r}")
     if (topk_weights is None) != (topk_ids is None):
         raise ValueError("topk_weights and topk_ids must both be provided or both omitted")
     if router_logits is not None:
@@ -308,7 +332,7 @@ def fused_moe_decode_lowtok(
     elif topk_weights is None:
         raise ValueError("Either (topk_weights, topk_ids) or (router_logits, topk) is required")
     rows = tokens // n_ranks if scatter_rows else None
-    pad = (-tokens) % _ROW_TILE
+    pad = (-tokens) % row_tile
     m = tokens + pad
     if pad:
         hidden = jnp.pad(hidden, ((0, pad), (0, 0)))
@@ -335,15 +359,21 @@ def fused_moe_decode_lowtok(
     else:
         sgd = jnp.dot(hidden, shared_gate_weight.astype(hidden.dtype), preferred_element_type=jnp.float32)
         shared_gate = jnp.broadcast_to(jax.nn.sigmoid(sgd), (m, 128))
-    i_s = shared_w2.shape[0]
+    i_s = int(shared_w2.shape[0])
+    w_s = shared_tile_width(i_s) if shared_i_block is None else int(shared_i_block)
+    if w_s <= 0 or (i_s % w_s) != 0 or (w_s < i_s and (w_s % _LANE) != 0):
+        raise ValueError(f"shared_i_block={w_s} must divide i_s={i_s} in {_LANE}-lane blocks")
+    n_sblk = i_s // w_s
+    s_bufs = 2 if n_sblk > 1 else 1
     weight_dtype = w1.dtype
     s1_in, s2_in, g1, g2, g1_pad, g2_pad, cast_w, act_q_dt, sw_dt, q_blk = prep_lowtok_w4_inputs(
         w1, w1_scale, w2, w2_scale, shared_w1, q_block, interpret, jax, jnp,
     )
     cap = (64 << 20) if interpret else int(pltpu.get_tpu_info().vmem_capacity_bytes)
     ib, parts = plan_lowtok_decode_ring(
-        m, h, i, i_s, experts, n_ranks, act_q_dt, i_block=i_block, w13_parts=w13_parts, q_block=q_blk,
+        m, h, i, i_s, experts, n_ranks, act_q_dt, i_block=i_block, w13_parts=eff_parts, q_block=q_blk,
         vmem_fraction=frac, vmem_capacity=cap, route_lanes=rlanes, in_kernel_topk=(k_arg is not None),
+        shared_i_block=w_s, scatter_rows=bool(rows is not None),
     )
     w = i if ib is None else ib
     half, chunk = w // parts, h // n_ranks
@@ -364,9 +394,11 @@ def fused_moe_decode_lowtok(
     VMEM, DMA = pltpu.VMEM, pltpu.SemaphoreType.DMA
     out = pl.pallas_call(
         functools.partial(
-            _fused_lowtok_kernel, m=m, h=h, i=i, experts=experts, parts=parts, n_ranks=n_ranks,
+            _fused_lowtok_kernel, m=m, h=h, i=i, i_s=i_s, w_s=w_s, n_sblk=n_sblk, s_bufs=s_bufs,
+            experts=experts, parts=parts, n_ranks=n_ranks,
             weight_dtype=weight_dtype, act_q_dtype=act_q_dt, rows=rows, ib=ib, n_chunk=n_chunk,
             q_block=q_blk, topk=k_arg, routed_scale=float(routed_scale), g1=g1, g2=g2, cast_w=cast_w,
+            ep_axis=ep_axis,
         ),
         out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -376,16 +408,16 @@ def fused_moe_decode_lowtok(
             scratch_shapes=[
                 *topk_sc, VMEM((parts, h, 2 * half), weight_dtype), VMEM((1, w, h), weight_dtype),
                 VMEM((parts, g1_pad, 2 * half), jnp.float32), VMEM((1, g2_pad, h), jnp.float32),
-                VMEM((m, h_cols), jnp.float32), VMEM((h, 2 * i_s), sw_dt), VMEM((1, 2 * i_s), jnp.float32),
-                VMEM((i_s, h), sw_dt), VMEM((1, h), jnp.float32), VMEM((m, h), act_q_dt),
+                VMEM((m, h_cols), jnp.float32), VMEM((s_bufs, h, 2 * w_s), sw_dt), VMEM((s_bufs, 1, 2 * w_s), jnp.float32),
+                VMEM((s_bufs, w_s, h), sw_dt), VMEM((1, h), jnp.float32), VMEM((m, h), act_q_dt),
                 VMEM((h // q_blk, m, 128), jnp.float32), VMEM((m, h), jnp.float32),
                 VMEM(acc_bf16_shape, wire), VMEM(recv_shape, wire), VMEM(red_shape, wire),
                 pltpu.SMEM((experts,), jnp.int32), DMA((parts, w13_sem_w)), DMA((1, 2)),
-                DMA((4,)), DMA((n_ranks,)), DMA(()), DMA((n_ranks,)), DMA(()),
+                DMA((s_bufs, 3 if n_sblk == 1 else 5)), DMA((1,)), DMA((n_ranks,)), DMA(()), DMA((n_ranks,)), DMA(()),
             ],
         ),
         compiler_params=pltpu.CompilerParams(**comp_kw),
-        name=f"fused_moe_decode_lowtok{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}-i_{i}-p_{parts}{f'-ib_{ib}' if ib else ''}",
+        name=f"fused_moe_decode_lowtok{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}-i_{i}-p_{parts}{f'-ib_{ib}' if ib else ''}-isb_{w_s}",
         **pallas_kw,
     )(
         meta, rank.reshape(1).astype(jnp.int32), hidden, route_in, shared_gate,

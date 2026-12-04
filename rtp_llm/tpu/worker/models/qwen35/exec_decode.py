@@ -14,8 +14,8 @@ from rtp_llm.tpu.worker.runtime import aot_compile as rt_aot, batch_meta as rt_m
 from rtp_llm.tpu.worker.runtime.spmd_runner import SpmdPlanSpec, SpmdStepExecutor
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.batching import (
-    RequestOwnerMap, SpmdForwardOutput, decode_bucket_of, permute_mixed_inputs, permute_mrope_positions,
-    resolve_decode_buckets, resolve_fixed_pages_per_seq, resolve_mixed_batch_plan, select_dp_batch_plan, unpermute_mixed_output,
+    SpmdForwardOutput, decode_bucket_of, pack_dp_batch_stateless, permute_mixed_inputs, permute_mrope_positions,
+    resolve_decode_buckets, resolve_fixed_pages_per_seq, resolve_mixed_batch_plan, select_dp_batch_ranks, unpermute_mixed_output,
 )
 from rtp_llm.tpu.worker.models.qwen35.config import (
     LAYER_FULL, LAYER_LINEAR, _m, local_qwen35_config, mrope_cos_sin_device, resolve_qwen35_prefill_contract, rope_cos_sin_device,
@@ -135,7 +135,6 @@ class Qwen35SpmdExecutor:
         self.tp_size = max(1, int(self.mode_cfg.prefill_tp_size), int(self.mode_cfg.decode_tp_size))
         self.local_cfg = local_qwen35_config(self.cfg, self.tp_size)
         self._reuse_cache = bool(rt_meta.resolve_flag(cfg_map, "reuse_cache", default=False).value)
-        self.owner_map = RequestOwnerMap(kv_pool.kv_shards, kv_pool.pages_per_rank, allow_lru_evict=not self._reuse_cache)
         self.pages_per_seq = resolve_fixed_pages_per_seq(self.cfg, kv_pool.pages_per_rank, kv_pool.page_tokens, cfg_map)
         w_sb.require_worker_jax()
         pools_map = _m(cfg_map, "pools")
@@ -255,14 +254,15 @@ class Qwen35SpmdExecutor:
 
     def _norm_keys(self, seq_keys: Any, block_tables: Sequence[Sequence[int]], n: int) -> List[Any]:
         bt = lambda i: block_tables[i] if i < len(block_tables) else ()
+        blk_key = lambda row, i: ("blk", int(row[0])) if (row and int(row[0]) > 0) else ("seq", i)
         if seq_keys is None:
-            return [self.owner_map.key_for(bt(i)) for i in range(n)]
+            return [blk_key(bt(i), i) for i in range(n)]
         out: List[Any] = []
         for i, k in enumerate(seq_keys):
             if type(k) is int and k > 0:
                 out.append(("blk", k))
             elif k is None:
-                out.append(self.owner_map.key_for(bt(i)))
+                out.append(blk_key(bt(i), i))
             else:
                 out.append(k)
         return out
@@ -722,17 +722,19 @@ class Qwen35SpmdExecutor:
         mesh, dp_s, dax, tok_sh, bt_sh = self._dec_sharding()
         n_s, q_v = len(seq_lens), max(1, int(q_max))
         keys = self._norm_keys(seq_keys, block_tables, n_s)
+        q_cnt = [int(cu_q[i + 1]) - int(cu_q[i]) for i in range(n_s)] if (q_v > 1 and cu_q is not None) else [1] * n_s
         if dp_s > 1:
-            bb, dp_owners = select_dp_batch_plan(self.owner_map, keys, dp_s, cfg_map, block_tables=block_tables)
-        else:
-            bb, dp_owners = decode_bucket_of(max(1, n_s), resolve_decode_buckets(cfg_map, dp_size=1)), None
-        pps = self.pages_per_seq
-        kv_lock = self.kv._io_lock if (self.kv is not None and "_io_lock" in dir(self.kv)) else nullcontext()
-        with kv_lock:
-            pk = self.owner_map.pack_dp_batch(
-                keys, ([0] * n_s if q_v > 1 else token_ids), seq_lens, block_tables, gdn_st, hidden_in, bb, pps,
-                kv_pool=self.kv, owners=dp_owners, dp_sharded=(dp_s > 1),
+            bb, dp_owners = select_dp_batch_ranks(
+                block_tables, seq_lens, q_cnt, self.kv.page_tokens, dp_s, self.kv.pages_per_rank, cfg_map, num_blocks=self.kv.num_blocks,
             )
+        else:
+            bb, dp_owners = decode_bucket_of(max(1, n_s), resolve_decode_buckets(cfg_map, dp_size=1)), [0] * n_s
+        pps = self.pages_per_seq
+        pk = pack_dp_batch_stateless(
+            ([0] * n_s if q_v > 1 else token_ids), seq_lens, block_tables, bb, pps,
+            num_ranks=self.kv.kv_shards, pages_per_rank=self.kv.pages_per_rank, page_size=self.kv.page_tokens,
+            dp_sharded=(dp_s > 1), num_blocks=self.kv.num_blocks, owners=dp_owners,
+        )
         with self._gdn_pool_lock:
             g_slots, has_d, slot_d, rb_d = self._prepare_decode_pool_inputs(
                 keys, pk.owners, pk.orig_to_slot, bb, dp_s, gdn_st, gdn_cycle, cfg_map, mesh, tok_sh, jax, jnp,

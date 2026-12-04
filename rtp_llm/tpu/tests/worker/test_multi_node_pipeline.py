@@ -178,9 +178,11 @@ def test_pipeline_coordinator_e2e_and_error_gang_shutdown(tmp_path: Any) -> None
                 st["pools"]["target"]["num_blocks"],
                 st["pools"]["draft_kv"]["num_blocks"],
             ) == (2, [0, 1, 2, 3], 4, True, True, 12, 8)
-            payload = protocol.TensorPayload.from_wire(
-                c0.forward({"token_ids": [10, 11], "mode": protocol.MODE_PREFILL})["hidden_states"]
-            )
+            with pytest.raises(protocol.WorkerRequestError, match="async-only"):
+                c0.forward({"token_ids": [10, 11], "mode": protocol.MODE_PREFILL})
+            pp_ack = c0.forward_submit({"token_ids": [10, 11], "mode": protocol.MODE_PREFILL})
+            pp_res = c0.forward_fetch(pp_ack["handle"], block=True)
+            payload = protocol.TensorPayload.from_wire(pp_res["hidden_states"])
             assert payload.shape == [2, 4] and payload.data == b"\x80\x3f" * 8
             assert c0.mtp_propose(mtp_propose_req([1, 2], wire_bf16((2, 4)), [[0], [1]], [0, 0], 3))["draft_tokens"] == [
                 [7, 7, 7],

@@ -13,6 +13,7 @@ import numpy as np
 
 from _test_helpers import ServerHandle
 from rtp_llm.tpu import protocol
+from rtp_llm.tpu.worker.modules.speculative.mtp import DevicePairedHiddens
 from rtp_llm.tpu.worker.multi_node_pipeline import _load_runner_class
 from rtp_llm.tpu.worker.multi_node_spmd import SpmdCoordinatorRunner
 from rtp_llm.tpu.worker.runtime import async_chain as ad
@@ -21,6 +22,8 @@ from rtp_llm.tpu.worker.server import RunnerBase, WorkerServer
 
 
 class _SimFuture(ad.DeviceFuture):
+    _future_kind = "host"
+
     def __init__(self, arr: np.ndarray, ready_ev: threading.Event | None = None) -> None:
         self._arr = arr
         self._ready_ev = ready_ev
@@ -108,9 +111,16 @@ class _LockstepMockRunner(RunnerBase):
         )
         self.spec_pipeline = ad.AsyncSpecPipeline(
             dispatch_fn=self._dispatch_mtp_round,
+            spec_cache=self.async_chain.spec_cache,
             max_in_flight=2,
             name=f"mock-spec-{self.role}",
         )
+
+    def _record_spec_inputs(self, op: str, inputs: dict) -> None:
+        if (ph := (inputs[protocol.MTP_INPUT_PAIRED_HIDDENS] if protocol.MTP_INPUT_PAIRED_HIDDENS in inputs else None)) is not None and type(ph) is DevicePairedHiddens:
+            self.events.append(("paired", op, self.rank, int(np.asarray(ph.tensor)[0, 0])))
+        if (sh := (inputs[protocol.MTP_INPUT_SEED_HIDDENS] if protocol.MTP_INPUT_SEED_HIDDENS in inputs else None)) is not None and type(sh).__module__ == "numpy":
+            self.events.append(("seed", op, self.rank, int(np.asarray(sh)[0, 0])))
 
     def _dispatch_async(self, inputs):
         if self.reject_mode == "pre" or ("reject_peer_pre" in inputs and inputs["reject_peer_pre"]) and self.role == "peer1":
@@ -128,6 +138,7 @@ class _LockstepMockRunner(RunnerBase):
     def _dispatch_mtp_round(self, inputs):
         with self.events_lock:
             self.events.append(("mtp_round_submit", self.rank))
+            self._record_spec_inputs("mtp_round_submit", inputs)
         if ("fail_mtp_rank" in inputs and inputs["fail_mtp_rank"] == self.rank):
             raise ad.PreEnqueueError(f"rank {self.rank} mtp_round_submit reject")
         num_tokens = int(inputs[protocol.MTP_INPUT_NUM_TOKENS])
@@ -182,9 +193,9 @@ class _LockstepMockRunner(RunnerBase):
         }
 
     def mtp_propose(self, inputs):
-        del inputs
         with self.events_lock:
             self.events.append(("mtp_propose", self.rank))
+            self._record_spec_inputs("mtp_propose", inputs)
         return {
             "draft_tokens": [[10, 11]],
             "draft_hiddens": _wire_f32_zero([1, 1, 1]),
@@ -192,9 +203,9 @@ class _LockstepMockRunner(RunnerBase):
         }
 
     def mtp_commit(self, inputs):
-        del inputs
         with self.events_lock:
             self.events.append(("mtp_commit", self.rank))
+            self._record_spec_inputs("mtp_commit", inputs)
         return {
             "hidden_lens": [1],
             "hiddens": _wire_f32_zero([1, 1]),
@@ -206,6 +217,7 @@ class _LockstepMockRunner(RunnerBase):
         num_tokens = int(inputs[protocol.MTP_INPUT_NUM_TOKENS])
         with self.events_lock:
             self.events.append(("mtp_commit_and_propose", self.rank, num_tokens))
+            self._record_spec_inputs("mtp_commit_and_propose", inputs)
         return {
             "hidden_lens": [1],
             "hiddens": _wire_f32_zero([1, 1]),
@@ -299,9 +311,8 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
                     self.assertNotIn("spmd_peer_addrs", peer_cfg)
                     self.assertEqual(peer_cfg["jax_process_id"], rank)
 
-            fwd = cli.forward({"token_ids": [1, 2, 3], "mode": "prefill"})
-            self.assertEqual(fwd["rank"], 0)
-            self.assertEqual(sorted(e[1] for e in _LockstepMockRunner.events if e[0] == "forward"), [0, 1, 2])
+            with self.assertRaises(protocol.WorkerRequestError):
+                cli.forward({"token_ids": [1, 2, 3], "mode": "prefill"})
 
             sub = cli.forward_submit({"token_ids": [9]})
             ack = cli.forward_fetch(sub["handle"], block=True, timeout_ms=2000)
@@ -453,8 +464,8 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
                 self.assertEqual(res_wait, {"written": 8, "bytes": 8, "completed": True})
                 self.assertEqual(local_runner.kv_writes[-1], ([1, 2], [0], "ple", False))
                 self.assertEqual(peer_runner.kv_writes[-1], ([1, 2], [0], "ple", False))
-                self.assertEqual(local_runner.kv_layers_calls, ["ple"])
-                self.assertEqual(peer_runner.kv_layers_calls, ["ple"])
+                self.assertEqual(local_runner.kv_waits, [([0], "ple")])
+                self.assertEqual(peer_runner.kv_waits, [([0], "ple")])
 
                 r_res = cli.kv_read([1, 2], [0], tag="ple")
                 self.assertEqual(r_res, b"data-ple")
@@ -463,8 +474,9 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
 
                 coord = coord_srv.server._runner
                 self.assertEqual(len(coord.kv_layers(tag="ple")), 2)
+                self.assertEqual(local_runner.kv_layers_calls, ["ple"])
                 self.assertIsNone(coord.kv_wait_ready(["h1"], tag="ple"))
-                self.assertEqual(local_runner.kv_waits, [(["h1"], "ple")])
+                self.assertEqual(local_runner.kv_waits, [([0], "ple"), (["h1"], "ple")])
         finally:
             cli.close()
             coord_srv.close()
@@ -596,7 +608,8 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
                     [ev for ev in lifecycle if ev[0] == "rank0"],
                     [("rank0", "init"), ("rank0", "close"), ("rank0", "init")],
                 )
-                self.assertEqual(cli.forward({"token_ids": [1, 2], "mode": "prefill"})["role"], "rank0")
+                with self.assertRaises(protocol.WorkerRequestError):
+                    cli.forward({"token_ids": [1, 2], "mode": "prefill"})
                 sub = cli.forward_submit({"token_ids": [3]})
                 self.assertTrue(cli.forward_fetch(sub["handle"], block=True, timeout_ms=2000)["ready"])
         finally:
@@ -625,147 +638,54 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
             )
 
     def _pool_snapshot(self, pool):
-        return (
-            dict(pool._seq_rank_by_root),
-            dict(pool._rank_block_map),
-            dict(pool._block_loc_map),
-            list(pool._rank_next_page),
-            [set(s) for s in pool._rank_used_pages],
-            [np.asarray(l).copy() for l in pool.layers],
+        return [np.asarray(l).copy() for l in pool.layers]
+
+    def test_spmd_kv_pool_stateless_rank_mapping_and_trailing_zero_guard(self):
+        pool = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
+        # Stateless (bid // ppr, bid % ppr) ignores slot_indices / batch_bucket.
+        ranks, loc_bt = pool.assign_seq_pages(
+            [[0, 1], [4, 5], [8, 9], [12, 13]],
+            slot_indices=[3, 2, 1, 0],
+            batch_bucket=4,
         )
+        self.assertEqual(ranks, [0, 1, 2, 3])
+        self.assertEqual(loc_bt, [[0, 1], [0, 1], [0, 1], [0, 1]])
+        for bid, exp in ((0, (0, 0)), (5, (1, 1)), (11, (2, 3)), (15, (3, 3))):
+            self.assertEqual(pool.block_loc(bid, allocate=True), exp)
+            self.assertEqual(pool.block_loc(bid, allocate=False), exp)
 
-    def test_spmd_kv_pool_balanced_ranks_and_free_blocks_reuse(self):
-        pool = self._make_kv_pool(num_ranks=4, pages_per_rank=2)
-        # Sequential single-sequence prefills (slot_indices=None or [0]) with strided roots balance across 4 ranks.
-        assigned_ranks = []
-        for idx, bt in enumerate(([0, 1], [4, 5], [8, 9], [12, 13])):
-            ranks, loc_bt = pool.assign_seq_pages([bt], slot_indices=[0] if idx % 2 else None)
-            assigned_ranks.append(ranks[0])
-            self.assertEqual(len(loc_bt[0]), 2)
-        self.assertEqual(sorted(assigned_ranks), [0, 1, 2, 3])
-        for r in range(4):
-            self.assertEqual(len(pool._rank_used_pages[r]), 2)
+        # Trailing 0 padding (NULL_BLOCK_IDX) beyond ceil((seq_len + q_len) / page_size) is ignored.
+        tz_ranks, tz_loc = pool.assign_seq_pages(
+            [[4, 5, 0, 0], [8, 0, 0, 0]],
+            seq_lens=[17, 1],
+            q_lens=[1, 1],
+        )
+        self.assertEqual(tz_ranks, [1, 2])
+        self.assertEqual(tz_loc, [[0, 1, 0, 0], [0, 0, 0, 0]])
+        pool.free_blocks([0, 4, 8])
 
-        # Existing sequences stay pinned to their owner rank on subsequent decode calls.
-        dec_ranks, _ = pool.assign_seq_pages([[0, 1], [4, 5], [8, 9], [12, 13]])
-        self.assertEqual(dec_ranks, assigned_ranks)
-
-        # Consecutive roots in a single batch also distribute evenly across ranks.
-        pool2 = self._make_kv_pool(num_ranks=4, pages_per_rank=2)
-        batch_ranks, _ = pool2.assign_seq_pages([[0], [1], [2], [3]])
-        self.assertEqual(batch_ranks, [0, 1, 2, 3])
-
-        # Freeing one sequence's blocks releases rank capacity for reuse and allows cross-rank migration.
-        r_zero = assigned_ranks[0]
-        pool.free_blocks([0, 1])
-        self.assertEqual(len(pool._rank_used_pages[r_zero]), 0)
-        self.assertNotIn(0, pool._seq_rank_by_root)
-        reused_ranks, _ = pool.assign_seq_pages([[20, 21]])
-        self.assertEqual(reused_ranks, [r_zero])
-        self.assertEqual(len(pool._rank_used_pages[r_zero]), 2)
-
-        # Cross-rank mover warms/executes cleanly when root pin is cleared and another rank has lower load.
-        pool_mv = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
-        r0, _ = pool_mv.assign_seq_pages([[1]])
-        pool_mv._seq_rank_by_root.pop(1, None)
-        r1, _ = pool_mv.assign_seq_pages([[1]])
-        self.assertNotEqual(r0[0], r1[0])
-        self.assertEqual(len(pool_mv._rank_used_pages[r0[0]]), 0)
-        self.assertEqual(len(pool_mv._rank_used_pages[r1[0]]), 1)
-        pool_mv.free_blocks([1])
-        self.assertEqual(pool_mv._block_loc_map, {})
-
-    def test_spmd_kv_pool_capacity_precheck_raises_pre_enqueue_zero_mutation(self):
+    def test_spmd_kv_pool_mixed_rank_and_oob_fail_closed_zero_mutation(self):
         pool = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
-        pool.assign_seq_pages([[10, 11], [20]])
         snap = self._pool_snapshot(pool)
-
-        # Batch where row 0 fits (rank 1 has 1 free) but row 1 overflows: must fail before mutating anything.
-        with self.assertRaises(ad.PreEnqueueError):
-            pool.check_capacity_for_batch([[30], [40, 41]])
-        with self.assertRaises(ad.PreEnqueueError):
-            pool.assign_seq_pages([[30], [40, 41]])
-        after = self._pool_snapshot(pool)
-        self.assertEqual(after[:5], snap[:5])
-        for a, b in zip(after[5], snap[5]):
+        for bad, seq_lens, q_lens in (
+            ([[0, 2]], None, None),          # active pages span rank 0 and rank 1
+            ([[0], [4]], None, None),        # out-of-range block_id 4 >= num_pages=4
+            ([[-1], [0, 3]], [16, 17], [1, 1]),  # second row spans rank 0 and rank 1
+            ([[0, 2, 0]], [17], [1]),        # active len=2 includes block 2 on rank 1
+        ):
+            with self.assertRaises(ad.PreEnqueueError):
+                pool.check_capacity_for_batch(bad, seq_lens=seq_lens, q_lens=q_lens)
+            with self.assertRaises(ad.PreEnqueueError):
+                pool.assign_seq_pages(bad, seq_lens=seq_lens, q_lens=q_lens)
+        for a, b in zip(self._pool_snapshot(pool), snap):
             np.testing.assert_array_equal(a, b)
 
-        # Existing pinned root growing beyond pages_per_rank raises PreEnqueueError with zero partial allocation.
-        with self.assertRaises(ad.PreEnqueueError):
-            pool.assign_seq_pages([[10, 11, 12]])
-        self.assertEqual(self._pool_snapshot(pool)[:5], snap[:5])
-
-        # Direct _alloc_local exhaustion also raises PreEnqueueError (not ValueError).
-        with self.assertRaises(ad.PreEnqueueError):
-            pool._alloc_local(0, 99)
-
-        # Single-rank pool validates full batch before mutating _block_loc_map and honors num_pages cap.
+        # Single-rank pool validates num_pages cap and rejects OOB before any side effects.
         pool1 = self._make_kv_pool(num_ranks=1, pages_per_rank=4, num_pages=2)
-        pool1.assign_seq_pages([[0]])
-        snap1 = dict(pool1._block_loc_map)
-        with self.assertRaises(ad.PreEnqueueError):
-            pool1.assign_seq_pages([[1], [99]])
-        self.assertEqual(pool1._block_loc_map, snap1)
-        with self.assertRaises(ad.PreEnqueueError):
-            pool1.assign_seq_pages([[1, 2]])
-        self.assertEqual(pool1._block_loc_map, snap1)
-
-    def test_spmd_kv_pool_batch_concurrency_slots_fit_warm_mv_and_shared_block_guard(self):
-        # 1. Uneven prior load + [unpinned, ..., pinned] and sequential decode batch keep 1 row/rank.
-        for batch in ([[100], [101], [102], [0]], [[0], [1], [2]], [[0], [1], [2], [3]]):
-            pool = self._make_kv_pool(num_ranks=4, pages_per_rank=8)
-            r0, _ = pool.assign_seq_pages([[0]], slot_indices=None)
-            pool.assign_seq_pages([[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]], slot_indices=None)
-            planned = pool.check_capacity_for_batch(batch, slot_indices=None)
-            self.assertEqual(len(set(planned)), len(batch))
-            self.assertEqual(planned[batch.index([0])], r0[0])
-            assigned, _ = pool.assign_seq_pages(batch, slot_indices=None)
-            self.assertEqual(assigned, planned)
-
-        # 2. slot_indices + batch_bucket honoring, colliding slots, sentinels/short lists, and shared roots.
-        p_slot = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
-        snap_s = self._pool_snapshot(p_slot)
-        self.assertEqual(p_slot.check_capacity_for_batch([[10], [20], [30], [40]], [3, 2, 1, 0], 4), [3, 2, 1, 0])
-        self.assertEqual(self._pool_snapshot(p_slot)[:5], snap_s[:5])
-        self.assertEqual(p_slot.assign_seq_pages([[10], [20], [30], [40]], [3, 2, 1, 0], 4)[0], [3, 2, 1, 0])
-        for slots, bb in (([0, 1, 2, 3], 8), ([0, 4, 8, 12], 4), ([0, 0, 0, 0], 4)):
-            p_col = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
-            self.assertEqual(sorted(p_col.assign_seq_pages([[10], [20], [30], [40]], slots, bb)[0]), [0, 1, 2, 3])
-        p_short = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
-        self.assertEqual(len(set(p_short.assign_seq_pages([[10], [20], [30]], [-1, 1], 4)[0])), 3)
-        p_shared = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
-        sr_ranks, _ = p_shared.assign_seq_pages([[7], [7], [8]], [0, 0, 0], 4)
-        self.assertEqual(sr_ranks[0], sr_ranks[1])
-        self.assertNotEqual(sr_ranks[2], sr_ranks[0])
-
-        # 3. fit_check prefers rank with enough free pages after free_blocks reuse.
-        p_fit = self._make_kv_pool(num_ranks=4, pages_per_rank=3)
-        self.assertEqual(p_fit.assign_seq_pages([[0, 4], [1, 11, 12], [2, 21, 22], [3, 31, 32]])[0], [0, 1, 2, 3])
-        p_fit.free_blocks([2, 21])
-        self.assertEqual(p_fit.assign_seq_pages([[50, 51]], slot_indices=[0], batch_bucket=4)[0], [2])
-
-        # 4. _warm_mv fresh & post-prefill (pad_pg % num_ranks == 1) both trigger cross-rank migration.
-        for prefill_first in (False, True):
-            p_mv = self._make_kv_pool(num_ranks=2, pages_per_rank=2)
-            r_pre = p_mv.assign_seq_pages([[1]], None, batch_bucket=2)[0] if prefill_first else None
-            r_a, _ = p_mv.assign_seq_pages([[1]], [0], batch_bucket=2)
-            p_mv._seq_rank_by_root.pop(1, None)
-            r_b, _ = p_mv.assign_seq_pages([[1]], [1], batch_bucket=2)
-            self.assertNotEqual(r_b[0], r_pre[0] if prefill_first else r_a[0])
-            self.assertIsNotNone(p_mv._mover_cache[1])
-            p_mv.free_blocks([1])
-            self.assertEqual(p_mv._block_loc_map, {})
-
-        # 5. Intra-batch cross-rank shared non-root block raises PreEnqueueError with zero mutation.
-        p_dup = self._make_kv_pool(num_ranks=4, pages_per_rank=4)
-        p_dup.assign_seq_pages([[0]])
-        for bad in ([[10, 5], [11, 5]], [[0, 5], [11, 5]]):
-            snap_d = self._pool_snapshot(p_dup)
+        self.assertEqual(pool1.assign_seq_pages([[0, 1]]), ([0], [[0, 1]]))
+        for bad in ([[1], [99]], [[1, 2]]):
             with self.assertRaises(ad.PreEnqueueError):
-                p_dup.check_capacity_for_batch(bad)
-            with self.assertRaises(ad.PreEnqueueError):
-                p_dup.assign_seq_pages(bad)
-            self.assertEqual(self._pool_snapshot(p_dup)[:5], snap_d[:5])
+                pool1.assign_seq_pages(bad)
 
     def test_spmd_plan_and_runner_dict_lookup_defaults(self):
         plan = spmd_runner.resolve_spmd_plan(
@@ -784,6 +704,74 @@ class SpmdCoordinatorRunnerTest(unittest.TestCase):
         self.assertEqual(orig_cu, [0, 1])
         self.assertEqual(front.mode, "decode")
         self.assertEqual(runner.base_state_panel()["pp_size"], 1)
+
+        for extra in ({}, {protocol.INPUT_MODE: protocol.MODE_PREFILL}):
+            tv_front, _, _ = runner.parse_forward_front(
+                {
+                    protocol.INPUT_Q_LENS: [4],
+                    protocol.INPUT_CU_SEQLENS: [0, 4],
+                    protocol.INPUT_SEQ_LENS: [17],
+                    protocol.INPUT_BLOCK_TABLES: [[0]],
+                    protocol.INPUT_IS_TARGET_VERIFY: True,
+                    **extra,
+                }
+            )
+            self.assertEqual(tv_front.mode, "decode")
+            self.assertEqual(list(tv_front.q_lens), [4])
+
+    def test_spmd_coordinator_spec_pipeline_lazy_resolve_and_setter(self):
+        from rtp_llm.tpu.worker.multi_node_spmd import _SpmdSpecPipelineProxy
+        from rtp_llm.tpu.worker.runtime import async_chain as ad
+
+        local_r = _LockstepMockRunner({}, role="rank0")
+        local_r.mtp_round_dispatch = lambda _inp: ad.SpecDispatchResult(round_future=ad.SpecRoundFuture(materialize_fn=lambda: {"draft_tokens": [[1]]}, ready_probe_fn=lambda: True), batch=1, num_tokens=1)
+        coord = SpmdCoordinatorRunner({"spmd_peer_addrs": ["127.0.0.1:19999"], "jax_num_processes": 2}, local_runner_factory=lambda lc: local_r)
+        resolved = ad.resolve_runner_spec_pipeline(coord)
+        self.assertIsInstance(resolved, _SpmdSpecPipelineProxy)
+        self.assertIsNotNone(local_r.spec_pipeline)
+        coord2 = SpmdCoordinatorRunner({"spmd_peer_addrs": ["127.0.0.1:19999"], "jax_num_processes": 2}, local_runner_factory=lambda lc: _LockstepMockRunner(lc))
+        raw_pipe = ad.AsyncSpecPipeline(lambda _inp: None, max_in_flight=2, name="raw_spec")
+        coord2.spec_pipeline = raw_pipe
+        self.assertIsInstance(coord2.spec_pipeline, _SpmdSpecPipelineProxy)
+
+    def test_spmd_per_rank_spec_cache_and_peer_handle_resolution(self):
+        local_r = _LockstepMockRunner({"jax_process_id": 0}, role="rank0")
+        peer_runners = [_LockstepMockRunner({"jax_process_id": i}, role=f"peer{i}") for i in (1, 2)]
+        peers = [ServerHandle(lambda cfg, r=pr: r, distributed_cli={}) for pr in peer_runners]
+        coords: list[SpmdCoordinatorRunner] = []
+        host_srv = ServerHandle(lambda cfg: coords.append(SpmdCoordinatorRunner(cfg, local_runner_factory=lambda lc: local_r)) or coords[-1], distributed_cli={})
+        cli = host_srv.client(timeout=5.0)
+        try:
+            with patch.object(distributed, "ensure_jax_distributed_initialized", lambda c=None, **kw: None):
+                cli.init({"spmd_peer_addrs": [p.addr for p in peers], "jax_num_processes": 3})
+            coord = coords[0]
+            self.assertTrue(coord.manages_peer_device_handles and not RunnerBase({}).manages_peer_device_handles)
+            self.assertIs(coord.spec_cache, local_r.async_chain.spec_cache)
+            self.assertIs(coord.async_chain.spec_cache, local_r.async_chain.spec_cache)
+            self.assertIs(coord.spec_pipeline.spec_cache, local_r.async_chain.spec_cache)
+            self.assertIs(ad.resolve_runner_spec_cache(coord), local_r.async_chain.spec_cache)
+            next(peer_runners[0].async_chain._handle_seq)  # divergent handle id on peer1 (2 vs rank0/peer2 1)
+            sub = cli.forward_submit({"token_ids": [1], protocol.INPUT_CACHE_DEVICE_HIDDEN: True, protocol.INPUT_SKIP_WIRE_HIDDEN: True})
+            hdl = int(sub[protocol.DEVICE_HIDDEN_HANDLE_KEY])
+            self.assertEqual(coord._async_proxy._peer_handles[hdl], [2, 1])
+            mtp_base = {protocol.MTP_INPUT_ACCEPTED_TOKENS: [[1]], protocol.MTP_INPUT_PAIRED_HIDDEN_LENS: [1], protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE: hdl, protocol.MTP_INPUT_DRAFT_KV_LENS: [1], protocol.MTP_INPUT_DRAFT_BLOCK_TABLES: [[0]], protocol.MTP_INPUT_NUM_TOKENS: 2}
+            rsub = cli.mtp_round_submit(mtp_base)
+            self.assertTrue(cli.mtp_round_fetch(rsub["handle"], block=True, timeout_ms=2000)["ready"])
+            self.assertTrue(cli.forward_fetch(sub["handle"], block=True, timeout_ms=2000)[protocol.WIRE_HIDDEN_SKIPPED_KEY])
+            next(local_r.async_chain._handle_seq)
+            next(peer_runners[1].async_chain._handle_seq)
+            sub2 = cli.forward_submit({"token_ids": [2], protocol.INPUT_CACHE_DEVICE_HIDDEN: True, protocol.INPUT_SKIP_WIRE_HIDDEN: True})
+            self.assertTrue(cli.forward_fetch(sub2["handle"], block=True, timeout_ms=2000)[protocol.WIRE_HIDDEN_SKIPPED_KEY])
+            self.assertEqual(cli.mtp_commit_and_propose({**mtp_base, protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE: int(sub2[protocol.DEVICE_HIDDEN_HANDLE_KEY])})["draft_tokens"], [[15, 16]])
+            for op in ("mtp_round_submit", "mtp_commit_and_propose"):
+                self.assertEqual(sorted(e for e in _LockstepMockRunner.events if e[0] == "paired" and e[1] == op), [("paired", op, 0, 1), ("paired", op, 1, 2), ("paired", op, 2, 3)])
+            with self.assertRaises(protocol.WorkerRemoteError):
+                cli.mtp_commit_and_propose({**mtp_base, protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE: 999})
+        finally:
+            cli.close()
+            host_srv.close()
+            for p in peers:
+                p.close()
 
 
 if __name__ == "__main__":

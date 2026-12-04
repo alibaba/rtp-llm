@@ -364,9 +364,9 @@ class Qwen38MtpFace:
         return fn
 
     def _materialize_staged_idx_state(self, tbl: Sequence[int], dkl: int, state_blk: Optional[int]) -> None:
-        c, pt = int(self.cfg.indexer_compress_ratio), self.page_tokens
         if dkl <= 0 or not self._staged_idx_state:
             return
+        c, pt = int(self.cfg.indexer_compress_ratio), self.page_tokens
         if dkl % c == 0:
             if state_blk is not None:
                 self._staged_idx_state.pop(int(state_blk), None)
@@ -714,11 +714,12 @@ class Qwen38MtpFace:
         propose_steps: Optional[Sequence[int]] = None, include_propose_modes: Sequence[bool] = (False, True),
         workers: int = 0,
     ) -> List[Tuple[int, int, int]]:
+        aot_compile.prewarm_tpu_wheel_imports()
         with self._pool_lock:
             eff_w = int(workers) if int(workers) > 0 else int(self._precompile_workers)
             return list(warmup_plan.run_mtp_warmup_plan(
                 self, pps=pps, pps_ladder=pps_ladder, propose_steps=propose_steps,
-                include_propose_modes=include_propose_modes, include_prefill_q_buckets=True,
+                include_propose_modes=include_propose_modes, include_prefill_q_buckets=(self._pd_role != "decode"),
                 bridge_prewarm_fn=_prewarm_mtp_bridge_jobs, workers=eff_w,
             ).warmed)
 
@@ -826,7 +827,9 @@ def _load_mtp_weights(cfg: qcfg.Qwen38FlashNextConfig, model_dir: str, *, fp8_we
             if pr.q is None or pr.scale is None:
                 raise qwp.Qwen38WeightError(f"MTP expert bundle incomplete for {base!r}")
             brefs.extend((pr.q, pr.scale))
-    arrs = stio.read_tensors_batch(model_dir, brefs, native_bf16=True, allow_lru=ple_device.resolve_ple_allow_lru(), error=qwp.Qwen38WeightError)
+    from rtp_llm.tpu.worker.weights import remote_cache as _rc
+    t_lru, t_write = _rc.resolve_trunk_lru_policy(ple_allow_lru=ple_device.resolve_ple_allow_lru())
+    arrs = stio.read_tensors_batch(model_dir, brefs, native_bf16=True, allow_lru=t_lru, allow_lru_write=t_write, error=qwp.Qwen38WeightError)
     flat = {qwp.map_weight_name(r.name, cfg).runner_key: arrs.pop(r.name) for r in main_refs}
     if cfg.is_nvfp4:
         from rtp_llm.tpu.worker.kernels.nvfp4_moe.quantize import validate_nvfp4_scales
@@ -957,7 +960,7 @@ def load_mtp_face_for_runner(runner: Any, *, num_pages: int, page_tokens: int, g
         ep=bool(spmd.dp_decode_ep) if use_dp else False, gmm_fn=gmm_fn,
         aot_on=bool(spmd is not None and (spmd.aot_dispatch or spmd.enable_cuda_graph)),
         buckets=bks, q_buckets=qbks, devices=rdevs or None,
-        propose_steps=tuple(sorted({max(1, gen_n - 1), max(1, gen_n)})),
+        propose_steps=tuple(sorted({1, max(1, gen_n - 1), max(1, gen_n)})),
     )
     if spmd is not None:
         face._pd_role = "prefill" if spmd.is_pd_prefill else ("decode" if spmd.is_pd_decode else "both")

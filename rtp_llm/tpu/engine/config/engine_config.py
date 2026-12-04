@@ -110,9 +110,54 @@ def project_cuda_graph_to_fragment(fragment: Dict[str, Any], hw_kernel_config: A
     return project_cuda_graph_flags(fragment, hw_kernel_config, active_engine_config(engine_cfg), disable_jit_when_false=disable_jit_when_false)
 
 
+_SHARD_CACHE_INIT_KEYS = (
+    "shard_cache_dir", "shard_cache_bytes", "shard_cache_min_free_bytes", "peer_shard_base_urls",
+    "allow_shm_shard_cache", "shard_lru_port", "ple_allow_lru", "ple_pin_lru",
+    "trunk_allow_lru", "trunk_allow_lru_write",
+)
+
+
+def _strict_sync_debug_bool(val: Any) -> bool:
+    t = type(val)
+    if t is bool:
+        return val
+    if t in (int, float):
+        return bool(val)
+    if t is str:
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def resolve_sync_debug(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Resolve typed TPUConfig ``sync_debug`` flag (env_key=None; never reads os.environ)."""
+    if cfg is not None and "sync_debug" in cfg and cfg["sync_debug"] is not None:
+        return _strict_sync_debug_bool(cfg["sync_debug"])
+    try:
+        from .tpu_config import get_active_tpu_config
+        tpu_cfg = get_active_tpu_config()
+    except Exception:
+        tpu_cfg = None
+    if tpu_cfg is not None:
+        eng = tpu_cfg.engine_config
+        if "sync_debug" in eng and eng["sync_debug"] is not None:
+            return _strict_sync_debug_bool(eng["sync_debug"])
+        wcfg = tpu_cfg.worker_init_config
+        if "sync_debug" in wcfg and wcfg["sync_debug"] is not None:
+            return _strict_sync_debug_bool(wcfg["sync_debug"])
+    return False
+
+
 def project_host_config_to_fragment(fragment: Dict[str, Any], *, parallelism_config: Any = None, hw_kernel_config: Any = None, engine_cfg: Optional[Dict[str, Any]] = None, disable_jit_when_false: Optional[bool] = None) -> Dict[str, Any]:
     cfg_map = active_engine_config(engine_cfg)
     project_parallelism_to_fragment(fragment, parallelism_config, cfg_map)
     project_cuda_graph_to_fragment(fragment, hw_kernel_config, cfg_map, disable_jit_when_false=disable_jit_when_false)
-    fragment.setdefault("async_max_in_flight", 2)
+    for k in _SHARD_CACHE_INIT_KEYS:
+        if k in cfg_map and cfg_map[k] is not None:
+            fragment.setdefault(k, cfg_map[k])
+    if resolve_sync_debug(cfg_map):
+        fragment["sync_debug"] = True
+        fragment["async_max_in_flight"] = 1
+        fragment["async_token_subst"] = False
+    else:
+        fragment.setdefault("async_max_in_flight", 2)
     return fragment

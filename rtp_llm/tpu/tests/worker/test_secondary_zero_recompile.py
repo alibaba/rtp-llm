@@ -252,7 +252,7 @@ def test_kimi_eight_device_three_regimes_and_negative_control(tmp_path: Path) ->
     )
     precomputed: Dict[str, Tuple[Dict[str, Any], np.ndarray]] = {}
     for idx, case in enumerate(cases):
-        blk_off = idx * 8
+        blk_off = ((idx % 4) * 32 + (idx // 4) * 8) if idx < 8 else 48
         req, seeds = _case_tokens_and_tables(case, page_size=page_size, vocab=32, seed_base=11 + idx * 3, block_offset=blk_off, req_id_base=1000 + idx * 16)
         _seed_prefix_if_needed(r_ref, seeds)
         _seed_prefix_if_needed(r_spmd, seeds)
@@ -360,7 +360,7 @@ def test_kimi_eight_device_three_regimes_and_negative_control(tmp_path: Path) ->
             INPUT_SEQ_LENS: [0, 0, 0, 0],
             INPUT_Q_LENS: [4, 4, 4, 4],
             INPUT_MODE: MODE_PREFILL,
-            INPUT_BLOCK_TABLES: [[10 + b_idx * 4 + j] for j in range(4)],
+            INPUT_BLOCK_TABLES: [[32 + b_idx], [64 + b_idx * 2], [65 + b_idx * 2], [96 + b_idx]],
             "request_ids": [2000 + b_idx * 4 + j for j in range(4)],
         })
     assert r_lru._kda_wire_book.get("100") == slot_v
@@ -381,74 +381,25 @@ def test_kimi_eight_device_three_regimes_and_negative_control(tmp_path: Path) ->
 
     # Negative control: adding an unwarmed bucket after warmup triggers RuntimeCompileError
     with pytest.raises(RuntimeCompileError):
-        r_spmd._spmd_engine.cuda_graph_config = dataclasses.replace(
-            r_spmd._spmd_engine.cuda_graph_config,
-            prefill_token_buckets=(16, 32, 64),
-        )
+        r_spmd._spmd_engine.cuda_graph_config = dataclasses.replace(r_spmd._spmd_engine.cuda_graph_config, prefill_token_buckets=(16, 32, 64))
         r_spmd._spmd_engine._prefill_bounds = None
-        r_spmd.forward({
-            INPUT_TOKEN_IDS: [((k % 30) + 1) for k in range(40)],
-            INPUT_POSITIONS: list(range(40)),
-            INPUT_CU_SEQLENS: [0, 40],
-            INPUT_SEQ_LENS: [0],
-            INPUT_Q_LENS: [40],
-            INPUT_MODE: MODE_PREFILL,
-            INPUT_BLOCK_TABLES: [[10, 11, 12]],
-            "request_ids": [9999],
-        })
-
+        r_spmd.forward({INPUT_TOKEN_IDS: [((k % 30) + 1) for k in range(40)], INPUT_POSITIONS: list(range(40)), INPUT_CU_SEQLENS: [0, 40], INPUT_SEQ_LENS: [0], INPUT_Q_LENS: [40], INPUT_MODE: MODE_PREFILL, INPUT_BLOCK_TABLES: [[10, 11, 12]], "request_ids": [9999]})
 
 def test_qwen3_eight_device_three_regimes_and_negative_control(tmp_path: Path) -> None:
     jax, _jnp, _devs = require_jax(8)
     from rtp_llm.tpu.worker.models import qwen3 as q3
-
-    ckpt = _write_qwen3_ckpt(tmp_path / "qwen3_ckpt", num_layers=2, num_heads=8, num_kv_heads=4, head_dim=8)
-    q_buckets = [16, 32]
-    page_size = 16
-    base_cfg = {
-        "model_path": str(ckpt),
-        "num_blocks": 128,
-        "page_size": page_size,
-        "max_model_len": 128,
-        "prefill_seq_capacity": 8,
-        "enable_cuda_graph": True,
-        "aot_dispatch": True,
-        "assert_no_runtime_compile": True,
-        "dspark_target_layer_ids": [1],
-    }
-    r_ref = q3.Qwen3Runner({
-        **base_cfg,
-        "device_indices": [0],
-        "prefill_parallel_mode": "single",
-        "decode_parallel_mode": "single",
-        "prefill_token_buckets": [16, 32, 128],
-        "decode_buckets": [1],
-    })
-    r_spmd = q3.Qwen3Runner({
-        **base_cfg,
-        "device_indices": list(range(8)),
-        "prefill_parallel_mode": "cp_tp",
-        "decode_parallel_mode": "dp_tp",
-        "cp_size": 4,
-        "dp_size": 4,
-        "tp_size": 2,
-        "prefill_token_buckets": q_buckets,
-        "decode_buckets": [4],
-    })
+    ckpt, q_buckets, page_size = _write_qwen3_ckpt(tmp_path / "qwen3_ckpt", num_layers=2, num_heads=8, num_kv_heads=4, head_dim=8), [16, 32], 16
+    base_cfg = {"model_path": str(ckpt), "num_blocks": 128, "page_size": page_size, "max_model_len": 128, "prefill_seq_capacity": 8, "enable_cuda_graph": True, "aot_dispatch": True, "assert_no_runtime_compile": True, "dspark_target_layer_ids": [1]}
+    r_ref = q3.Qwen3Runner({**base_cfg, "device_indices": [0], "prefill_parallel_mode": "single", "decode_parallel_mode": "single", "prefill_token_buckets": [16, 32, 128], "decode_buckets": [1]})
+    r_spmd = q3.Qwen3Runner({**base_cfg, "device_indices": list(range(8)), "prefill_parallel_mode": "cp_tp", "decode_parallel_mode": "dp_tp", "cp_size": 4, "dp_size": 4, "tp_size": 2, "prefill_token_buckets": q_buckets, "decode_buckets": [4]})
     r_ref.init()
     r_spmd.init()
     assert r_spmd.state()["compile_guard"]["armed"] is True
 
-    cases = build_standard_three_regime_cases(
-        q_buckets=q_buckets, page_size=page_size, s_max=4, small_t=5, hit_lens=(0, 8, 21), long_tokens=70,
-    )
+    cases = build_standard_three_regime_cases(q_buckets=q_buckets, page_size=page_size, s_max=4, small_t=5, hit_lens=(0, 8, 21), long_tokens=70)
     precomputed: Dict[str, Tuple[Dict[str, Any], np.ndarray]] = {}
     for idx, case in enumerate(cases):
-        blk_off = idx * 8
-        req, seeds = _case_tokens_and_tables(
-            case, page_size=page_size, vocab=64, seed_base=101 + idx * 5, block_offset=blk_off,
-            include_request_ids=False, cap_aux=(idx % 2 == 1),
-        )
+        req, seeds = _case_tokens_and_tables(case, page_size=page_size, vocab=64, seed_base=101 + idx * 5, block_offset=idx * 8, include_request_ids=False, cap_aux=(idx % 2 == 1))
         _seed_prefix_if_needed(r_ref, seeds, include_request_ids=False)
         _seed_prefix_if_needed(r_spmd, seeds, include_request_ids=False)
         ref_out = r_ref.forward(dict(req))
@@ -459,124 +410,46 @@ def test_qwen3_eight_device_three_regimes_and_negative_control(tmp_path: Path) -
         req, _ = precomputed[case.name]
         out = r_spmd.forward(dict(req))
         h_np = wire_f32(out["hidden_states"])
-        if req.get(INPUT_CAPTURE_AUX_HIDDEN):
-            return (h_np, wire_f32(out[AUX_HIDDEN_STATES_KEY]))
-        return (h_np,)
+        return (h_np, wire_f32(out[AUX_HIDDEN_STATES_KEY])) if req.get(INPUT_CAPTURE_AUX_HIDDEN) else (h_np,)
 
     def _parity(case: RegimeProbeCase, out: Tuple[np.ndarray, ...]) -> bool:
         req, ref_arr = precomputed[case.name]
-        eff_lo = bool(case.last_only and not req.get(INPUT_CAPTURE_AUX_HIDDEN))
-        exp_rows = len(case.q_lens) if eff_lo else sum(int(q) for q in case.q_lens)
-        h_np = out[0]
-        if tuple(h_np.shape) != (exp_rows, 64) or cos_sim(h_np, ref_arr) < 0.99:
-            return False
-        if req.get(INPUT_CAPTURE_AUX_HIDDEN):
-            return tuple(out[1].shape) == (exp_rows, 64)
-        return True
+        exp_rows = len(case.q_lens) if (case.last_only and not req.get(INPUT_CAPTURE_AUX_HIDDEN)) else sum(int(q) for q in case.q_lens)
+        if tuple(out[0].shape) != (exp_rows, 64) or cos_sim(out[0], ref_arr) < 0.99: return False
+        return (not req.get(INPUT_CAPTURE_AUX_HIDDEN)) or tuple(out[1].shape) == (exp_rows, 64)
 
     eng = r_spmd._spmd_engine
-    spec = eng.prefill_contract
-    summary = run_three_regime_verification(
-        step_fn=_step,
-        cases=cases,
-        parity_fn=_parity,
-        jax_mod=jax,
-        layer_exec=eng.layer_exec,
-        contract=spec,
-        strict=True,
-    )
+    summary = run_three_regime_verification(step_fn=_step, cases=cases, parity_fn=_parity, jax_mod=jax, layer_exec=eng.layer_exec, contract=eng.prefill_contract, strict=True)
     _assert_summary(summary, model_name="qwen3", expected_cases=len(cases))
 
-    # Regression 4: Decode step with num_seqs != rb (e.g. num_seqs=1,2,3,4 in rb=1, tot=4) under outer ZeroRecompileGuard
     with ZeroRecompileGuard(jax, layer_exec=eng.layer_exec, strict=True, label="qwen3.decode_future_map") as q3_dec_guard:
         for n_dec in (2, 1, 3, 4):
-            dec_out = r_spmd.forward({
-                INPUT_TOKEN_IDS: [7 + i for i in range(n_dec)],
-                INPUT_POSITIONS: [4 + i for i in range(n_dec)],
-                INPUT_CU_SEQLENS: list(range(n_dec + 1)),
-                INPUT_SEQ_LENS: [4 + i for i in range(n_dec)],
-                INPUT_Q_LENS: [1] * n_dec,
-                INPUT_MODE: MODE_DECODE,
-                INPUT_BLOCK_TABLES: [[i] for i in range(n_dec)],
-            })
-            dec_h = wire_f32(dec_out["hidden_states"])
+            dec_h = wire_f32(r_spmd.forward({INPUT_TOKEN_IDS: [7 + i for i in range(n_dec)], INPUT_POSITIONS: [4 + i for i in range(n_dec)], INPUT_CU_SEQLENS: list(range(n_dec + 1)), INPUT_SEQ_LENS: [4 + i for i in range(n_dec)], INPUT_Q_LENS: [1] * n_dec, INPUT_MODE: MODE_DECODE, INPUT_BLOCK_TABLES: [[i * eng.pages_per_rank] for i in range(n_dec)]})["hidden_states"])
             assert dec_h.shape == (n_dec, 64) and check_output_finite(dec_h)
     assert q3_dec_guard.report is not None and q3_dec_guard.report.passed
 
-    # Negative control: unwarmed prefill bucket triggers RuntimeCompileError under armed ZeroRecompileGuard
     with pytest.raises(RuntimeCompileError):
         eng.prefill_contract = dataclasses.replace(eng.prefill_contract, q_buckets=(16, 32, 64), q_chunk=64)
         eng.q_chunk = 64
-        r_spmd.forward({
-            INPUT_TOKEN_IDS: [((k % 60) + 1) for k in range(40)],
-            INPUT_POSITIONS: list(range(40)),
-            INPUT_CU_SEQLENS: [0, 40],
-            INPUT_SEQ_LENS: [0],
-            INPUT_Q_LENS: [40],
-            INPUT_MODE: MODE_PREFILL,
-            INPUT_BLOCK_TABLES: [[10, 11, 12]],
-        })
+        r_spmd.forward({INPUT_TOKEN_IDS: [((k % 60) + 1) for k in range(40)], INPUT_POSITIONS: list(range(40)), INPUT_CU_SEQLENS: [0, 40], INPUT_SEQ_LENS: [0], INPUT_Q_LENS: [40], INPUT_MODE: MODE_PREFILL, INPUT_BLOCK_TABLES: [[10, 11, 12]]})
 
 
 def test_glm53_eight_device_three_regimes_mtp_and_negative_controls(tmp_path: Path) -> None:
     jax, _jnp, _devs = require_jax(8)
     from rtp_llm.tpu.worker.models import glm53 as g53
-
-    ckpt = ghlp.make_synth_glm53_ckpt(tmp_path / "glm53_ckpt", form="mixed", n_heads=8, seed=91)
-    q_buckets = [16, 32]
-    page_size = g53.PAGE_SIZE
-    kv_groups = {"mla_kv": 32, "indexer_kv": 32}
-    base_cfg = {
-        "model_path": str(ckpt),
-        "kv_groups": kv_groups,
-        "page_size": page_size,
-        "max_seq_len": 2048,
-        "max_prefill_seqs": 4,
-        "jax_trunk": True,
-        "glm53_warmup_buckets": True,
-        "mtp_enabled": True,
-        "aot_dispatch": True,
-        "assert_no_runtime_compile": True,
-        "prefill_chunk_oversized": True,
-        "kv_pool_layout": "page_sharded",
-    }
-    r_ref = g53.Glm53Runner({
-        **base_cfg,
-        "device_indices": [0],
-        "prefill_parallel_mode": "single",
-        "decode_parallel_mode": "single",
-        "prefill_token_buckets": [16, 32, 128],
-        "decode_buckets": [1],
-    })
-    r_spmd = g53.Glm53Runner({
-        **base_cfg,
-        "device_indices": list(range(8)),
-        "prefill_parallel_mode": "cp_tp_ep",
-        "decode_parallel_mode": "dp_tp_ep",
-        "cp_size": 4,
-        "dp_size": 4,
-        "tp_size": 2,
-        "ep_size": 8,
-        "prefill_token_buckets": q_buckets,
-        "decode_buckets": [4],
-        "enable_cuda_graph": True,
-    })
+    ckpt, q_buckets, page_size = ghlp.make_synth_glm53_ckpt(tmp_path / "glm53_ckpt", form="mixed", n_heads=8, seed=91), [16, 32], g53.PAGE_SIZE
+    base_cfg = {"model_path": str(ckpt), "kv_groups": {"mla_kv": 128, "indexer_kv": 128}, "page_size": page_size, "max_seq_len": 2048, "max_prefill_seqs": 4, "jax_trunk": True, "glm53_warmup_buckets": True, "mtp_enabled": True, "aot_dispatch": True, "assert_no_runtime_compile": True, "prefill_chunk_oversized": True, "kv_pool_layout": "page_sharded"}
+    r_ref = g53.Glm53Runner({**base_cfg, "device_indices": [0], "prefill_parallel_mode": "single", "decode_parallel_mode": "single", "prefill_token_buckets": [16, 32, 128], "decode_buckets": [1]})
+    r_spmd = g53.Glm53Runner({**base_cfg, "device_indices": list(range(8)), "prefill_parallel_mode": "cp_tp_ep", "decode_parallel_mode": "dp_tp_ep", "cp_size": 4, "dp_size": 4, "tp_size": 2, "ep_size": 8, "prefill_token_buckets": q_buckets, "decode_buckets": [4], "enable_cuda_graph": True})
     r_ref.init()
     r_spmd.init()
     st = r_spmd.state()
-    assert st["compile_guard"]["armed"] is True
-    assert st["mtp"]["draft_jit"]["compile_guard"]["armed"] is True
+    assert st["compile_guard"]["armed"] is True and st["mtp"]["draft_jit"]["compile_guard"]["armed"] is True
 
-    cases = build_standard_three_regime_cases(
-        q_buckets=q_buckets, page_size=page_size, s_max=4, small_t=5, hit_lens=(0, 8, 21), long_tokens=70,
-    )
+    cases = build_standard_three_regime_cases(q_buckets=q_buckets, page_size=page_size, s_max=4, small_t=5, hit_lens=(0, 8, 21), long_tokens=70)
     precomputed: Dict[str, Tuple[Dict[str, Any], np.ndarray]] = {}
     for idx, case in enumerate(cases):
-        blk_off = idx * 2
-        req, seeds = _case_tokens_and_tables(
-            case, page_size=page_size, vocab=64, seed_base=211 + idx * 7, block_offset=blk_off,
-            kv_lens_key=INPUT_SEQ_LENS, include_q_lens=True, include_request_ids=False, cap_aux=(idx % 2 == 1),
-        )
+        req, seeds = _case_tokens_and_tables(case, page_size=page_size, vocab=64, seed_base=211 + idx * 7, block_offset=idx * 2, kv_lens_key=INPUT_SEQ_LENS, include_q_lens=True, include_request_ids=False, cap_aux=(idx % 2 == 1))
         _seed_prefix_if_needed(r_ref, seeds, kv_lens_key=INPUT_SEQ_LENS, include_q_lens=True, include_request_ids=False)
         _seed_prefix_if_needed(r_spmd, seeds, kv_lens_key=INPUT_SEQ_LENS, include_q_lens=True, include_request_ids=False)
         ref_out = r_ref.forward(dict(req))
@@ -609,7 +482,7 @@ def test_glm53_eight_device_three_regimes_mtp_and_negative_controls(tmp_path: Pa
         parity_fn=_parity,
         jax_mod=jax,
         layer_exec=trunk._layer_exec,
-        count_executables=lambda: len(trunk._jitted) + len(trunk._kv_mig_cache),
+        count_executables=lambda: len(trunk._jitted),
         contract=spec,
         strict=True,
     )
@@ -621,77 +494,47 @@ def test_glm53_eight_device_three_regimes_mtp_and_negative_controls(tmp_path: Pa
     jx4_f32 = _jnp.ones((4, 512), _jnp.float32) * 0.05
     jx4_bf16 = _jnp.ones((4, 512), _jnp.bfloat16) * 0.05
     jx16_bf16 = _jnp.ones((16, 512), _jnp.bfloat16) * 0.05
-    with ZeroRecompileGuard(
-        jax,
-        layer_exec=draft_ctrl._layer_exec,
-        count_executables=lambda: len(draft_ctrl._jitted) + len(draft_ctrl._mig_cache),
-        strict=True,
-        label="glm53.mtp_round",
-    ) as mtp_guard:
+    with ZeroRecompileGuard(jax, layer_exec=draft_ctrl._layer_exec, count_executables=lambda: len(draft_ctrl._jitted), strict=True, label="glm53.mtp_round") as mtp_guard:
         r_m1 = r_spmd._mtp_proposer.commit_and_propose([[3, 5]], np.ones((2, 512), np.float32) * 0.05, [[20]], [0], 2)
         r_m2 = r_spmd._mtp_proposer.commit_and_propose([[7]], np.ones((1, 512), np.float32) * 0.05, [[21]], [2], 2)
-        r_mix = r_spmd._mtp_proposer.commit_and_propose([[3, 5], [7]], np.ones((3, 512), np.float32) * 0.05, [[22], [23]], [0, 0], 2)
-        r_mix_jax = r_spmd._mtp_proposer.commit_and_propose([[3, 5], [7]], jax_mix_h, [[22], [23]], [0, 0], 2)
-        r_pf_4 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3, 4]], jx4_f32, [[26], [27]], [0, 0], 2)
-        r_pf_ord_f32 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3], [4]], jx4_f32, [[26], [27], [28]], [0, 0, 0], 2)
-        r_pf_ord_bf16 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3], [4]], jx4_bf16, [[26], [27], [28]], [0, 0, 0], 2)
-        r_pf_3_1_bf16 = r_spmd._mtp_proposer.commit_and_propose([[1, 2, 3], [4]], jx4_bf16, [[26], [27]], [0, 0], 2)
-        r_pf_16bf = r_spmd._mtp_proposer.commit_and_propose([[1] * 8, [2] * 8], jx16_bf16, [[28], [29]], [0, 0], 2)
+        r_mix = r_spmd._mtp_proposer.commit_and_propose([[3, 5], [7]], np.ones((3, 512), np.float32) * 0.05, [[70], [102]], [0, 0], 2)
+        r_mix_jax = r_spmd._mtp_proposer.commit_and_propose([[3, 5], [7]], jax_mix_h, [[70], [102]], [0, 0], 2)
+        r_pf_4 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3, 4]], jx4_f32, [[6], [38]], [0, 0], 2)
+        r_pf_ord_f32 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3], [4]], jx4_f32, [[6], [38], [70]], [0, 0, 0], 2)
+        r_pf_ord_bf16 = r_spmd._mtp_proposer.commit_and_propose([[1, 2], [3], [4]], jx4_bf16, [[6], [38], [70]], [0, 0, 0], 2)
+        r_pf_3_1_bf16 = r_spmd._mtp_proposer.commit_and_propose([[1, 2, 3], [4]], jx4_bf16, [[6], [38]], [0, 0], 2)
+        r_pf_16bf = r_spmd._mtp_proposer.commit_and_propose([[1] * 8, [2] * 8], jx16_bf16, [[38], [70]], [0, 0], 2)
         r_k3 = r_spmd._mtp_proposer.commit_and_propose([[3]], np.ones((1, 512), np.float32) * 0.05, [[25]], [0], 3)
         r_k3_dev, r_k3_first, _, _ = r_spmd._mtp_proposer.commit_and_propose_device([[3]], np.ones((1, 512), np.float32) * 0.05, [[25]], [0], 3)
         from rtp_llm.tpu.worker.modules.speculative import mtp as _mtp_mod
         r_log = r_spmd._mtp_proposer.propose([4], _mtp_mod.DraftKVState(block_tables=[[21]], draft_kv_lens=[5], seed_hiddens=r_m2.last_hidden), 3, return_logits=True)
-    assert mtp_guard.report is not None and mtp_guard.report.passed
-    assert len(mtp_guard.report.compile_events) == 0 and mtp_guard.report.executable_delta == 0
-    assert check_output_finite(r_m1.hiddens) and check_output_finite(r_m2.hiddens)
-    assert check_output_finite(r_mix.hiddens) and r_mix.hidden_lens == [2, 1] and len(r_mix.draft_tokens) == 2
-    assert check_output_finite(r_mix_jax.hiddens) and r_mix_jax.hidden_lens == [2, 1] and len(r_mix_jax.draft_tokens) == 2
-    assert check_output_finite(r_pf_4.hiddens) and r_pf_4.hidden_lens == [2, 2] and len(r_pf_4.draft_tokens) == 2
-    assert check_output_finite(r_pf_ord_f32.hiddens) and r_pf_ord_f32.hidden_lens == [2, 1, 1] and len(r_pf_ord_f32.draft_tokens) == 3
-    assert check_output_finite(r_pf_ord_bf16.hiddens) and r_pf_ord_bf16.hidden_lens == [2, 1, 1] and len(r_pf_ord_bf16.draft_tokens) == 3
-    assert check_output_finite(r_pf_3_1_bf16.hiddens) and r_pf_3_1_bf16.hidden_lens == [3, 1] and len(r_pf_3_1_bf16.draft_tokens) == 2
-    assert check_output_finite(r_pf_16bf.hiddens) and r_pf_16bf.hidden_lens == [8, 8] and len(r_pf_16bf.draft_tokens) == 2
+        _, _aux_pf, _, _ = r_spmd._jax_trunk.forward_device(list(range(1, 13)), list(range(12)), g53.build_step_meta({"cu_seqlens": [0, 12], "kv_lens": [12], "block_tables": [[0]]}, num_blocks=r_spmd.num_blocks, page_size=page_size), mode="prefill", capture_aux_hidden=True, last_token_indices=[11])
+        r_dph_pf = r_spmd._mtp_proposer.commit_and_propose([[12]], _mtp_mod.DevicePairedHiddens(_aux_pf, rows=[11]), [[25]], [12], 3)
+        _, _aux_tv, _, _ = r_spmd._jax_trunk.forward_device([12, 13, 14, 15], [12, 13, 14, 15], g53.build_step_meta({"cu_seqlens": [0, 4], "kv_lens": [16], "block_tables": [[0]]}, num_blocks=r_spmd.num_blocks, page_size=page_size), mode="decode", capture_aux_hidden=True)
+        r_dph_tv = r_spmd._mtp_proposer.commit_and_propose([[12, 13]], _mtp_mod.DevicePairedHiddens(_aux_tv, rows=[0, 1]), [[25]], [13], 3)
+    assert check_output_finite(r_dph_pf.hiddens) and check_output_finite(r_dph_tv.hiddens) and len(r_dph_pf.draft_tokens[0]) == 3 and len(r_dph_tv.draft_tokens[0]) == 3
+    assert mtp_guard.report is not None and mtp_guard.report.passed and not mtp_guard.report.compile_events and mtp_guard.report.executable_delta == 0
+    for rr, exp_hl, exp_dt in ((r_m1, [2], 1), (r_m2, [1], 1), (r_mix, [2, 1], 2), (r_mix_jax, [2, 1], 2), (r_pf_4, [2, 2], 2), (r_pf_ord_f32, [2, 1, 1], 3), (r_pf_ord_bf16, [2, 1, 1], 3), (r_pf_3_1_bf16, [3, 1], 2), (r_pf_16bf, [8, 8], 2)):
+        assert check_output_finite(rr.hiddens) and rr.hidden_lens == exp_hl and len(rr.draft_tokens) == exp_dt
     assert check_output_finite(r_k3.hiddens) and len(r_k3.draft_tokens[0]) == 3 and r_k3.kv_lens_after == [3]
     assert tuple(r_k3_dev.draft_ids_device.shape) == (4, 3) and r_k3_dev.kv_lens_after == [3] and r_k3.draft_tokens[0][0] == r_k3.first_proposal[0] and int(jax.device_get(r_k3_first)[0]) == r_k3.first_proposal[0]
-    assert len(r_log.draft_tokens[0]) == 3 and r_log.step_logits is not None and len(r_log.step_logits) == 3
-    assert len(r_m1.draft_tokens[0]) == 2 and r_m2.kv_lens_after == [4]
-    assert len(r_spmd.mtp_propose(mtp_propose_req([4], encode_bf16_wire(r_m2.last_hidden), [[21]], [5], 2))["draft_tokens"][0]) == 2
+    from rtp_llm.tpu.worker.runtime.async_spec_pipeline import validate_mtp_propose_result
+    assert len(r_log.draft_tokens[0]) == 3 and r_log.step_hiddens.shape == (1, 2, 512) and r_log.step_logits is not None and len(r_log.step_logits) == 3 and len(r_m1.draft_tokens[0]) == 2 and r_m2.kv_lens_after == [4]
+    for k_req in (1, 2, 3):
+        prop_res = r_spmd.mtp_propose(mtp_propose_req([4], encode_bf16_wire(r_m2.last_hidden), [[21]], [5], k_req))
+        validate_mtp_propose_result(prop_res, 1, k_req)
+        assert len(prop_res["draft_tokens"][0]) == k_req and prop_res["draft_hiddens"][2] == [1, k_req - 1, 512]
 
     # Regression 3b: pd_role="decode" DP MTP multi-token & 1-token commit_and_propose under armed ZeroRecompileGuard (NumPy & JAX float32/bfloat16)
-    r_dec_mtp = g53.Glm53Runner({
-        **base_cfg,
-        "device_indices": [0, 1, 2, 3],
-        "pd_role": "decode",
-        "prefill_parallel_mode": "single",
-        "decode_parallel_mode": "dp_ep",
-        "dp_size": 4,
-        "ep_size": 4,
-        "tp_size": 1,
-        "prefill_token_buckets": q_buckets,
-        "decode_buckets": [4],
-        "kv_groups": {"mla_kv": 16, "indexer_kv": 16},
-    })
+    r_dec_mtp = g53.Glm53Runner({**base_cfg, "device_indices": [0, 1, 2, 3], "pd_role": "decode", "prefill_parallel_mode": "single", "decode_parallel_mode": "dp_ep", "dp_size": 4, "ep_size": 4, "tp_size": 1, "prefill_token_buckets": q_buckets, "decode_buckets": [4], "kv_groups": {"mla_kv": 16, "indexer_kv": 16}})
     r_dec_mtp.init()
     dec_ctrl = r_dec_mtp._mtp_proposer.draft_ctrl
-    assert r_dec_mtp.state()["mtp"]["draft_jit"]["compile_guard"]["armed"] is True
-    assert ("decode", 4, "bfloat16") in dec_ctrl._warmed_perm_keys
-    assert ("commit_unperm_last", "decode", 4, "bfloat16") in dec_ctrl._layer_exec.compiled_keys()
-    dec_jx_h = _jnp.ones((3, 512), _jnp.float32) * 0.05
-    dec_bf_h = _jnp.ones((4, 512), _jnp.bfloat16) * 0.05
-    dec_f32_sd_h = _jnp.ones((4, 512), _jnp.float32) * 0.05
-    dec_seed_h = _jnp.ones((2, 512), _jnp.float32) * 0.05
-    dec_seed_t = _jnp.asarray([1, 2], _jnp.int32)
+    assert r_dec_mtp.state()["mtp"]["draft_jit"]["compile_guard"]["armed"] is True and ("decode", 4, "bfloat16") in dec_ctrl._warmed_perm_keys and ("commit_unperm_last", "decode", 4, "bfloat16") in dec_ctrl._layer_exec.compiled_keys()
+    dec_jx_h, dec_bf_h, dec_f32_sd_h, dec_seed_h, dec_seed_t = _jnp.ones((3, 512), _jnp.float32) * 0.05, _jnp.ones((4, 512), _jnp.bfloat16) * 0.05, _jnp.ones((4, 512), _jnp.float32) * 0.05, _jnp.ones((2, 512), _jnp.float32) * 0.05, _jnp.asarray([1, 2], _jnp.int32)
     from rtp_llm.tpu.worker.runtime import spmd_mesh as _spmd_m
     _rep_dec = _spmd_m.make_sharding(dec_ctrl._meshes.for_phase("decode"), ())
-    _bf_rep = _spmd_m.put_to_target(jax, dec_bf_h, _rep_dec)
-    _inv_dec = jax.device_put(np.asarray([1, 0, 2, 3], np.int32), _rep_dec)
-    with ZeroRecompileGuard(
-        jax,
-        layer_exec=dec_ctrl._layer_exec,
-        count_executables=lambda: len(dec_ctrl._jitted) + len(dec_ctrl._mig_cache),
-        strict=True,
-        label="glm53.pd_decode_mtp",
-    ) as dec_mtp_guard:
+    _bf_rep, _inv_dec = _spmd_m.put_to_target(jax, dec_bf_h, _rep_dec), jax.device_put(np.asarray([1, 0, 2, 3], np.int32), _rep_dec)
+    with ZeroRecompileGuard(jax, layer_exec=dec_ctrl._layer_exec, count_executables=lambda: len(dec_ctrl._jitted), strict=True, label="glm53.pd_decode_mtp") as dec_mtp_guard:
         d_np = r_dec_mtp._mtp_proposer.commit_and_propose([[1, 2], [3]], np.ones((3, 512), np.float32) * 0.05, [[0], [4]], [0, 0], 2)
         d_jx = r_dec_mtp._mtp_proposer.commit_and_propose([[1, 2], [3]], dec_jx_h, [[0], [4]], [0, 0], 2)
         d_bf = r_dec_mtp._mtp_proposer.commit_and_propose([[1, 2], [3, 4]], dec_bf_h, [[0], [4]], [0, 0], 2)
@@ -701,50 +544,69 @@ def test_glm53_eight_device_three_regimes_mtp_and_negative_controls(tmp_path: Pa
         p_ids, p_hid, _ = dec_ctrl.propose_steps([1, 2], [0, 0], dec_seed_h, [[0], [4]], 2, seed_tokens_dev=dec_seed_t)
         p_bf_ids, p_bf_hid, _ = dec_ctrl.propose_steps([1, 2, 3, 4], [0, 0, 0, 0], dec_bf_h, [[0], [4], [8], [12]], 2)
         _unperm_bf = dec_ctrl._layer_exec.run_stage(("commit_unperm_last", "decode", 4, "bfloat16"), lambda: (lambda a, ix: a[ix]), (_bf_rep, _inv_dec), out_shardings=_rep_dec)
-    assert dec_mtp_guard.report is not None and dec_mtp_guard.report.passed
-    assert len(dec_mtp_guard.report.compile_events) == 0 and dec_mtp_guard.report.executable_delta == 0
-    assert check_output_finite(d_np.hiddens) and d_np.hidden_lens == [2, 1] and len(d_np.draft_tokens) == 2
-    assert check_output_finite(d_jx.hiddens) and d_jx.hidden_lens == [2, 1] and len(d_jx.draft_tokens) == 2
-    assert check_output_finite(d_bf.hiddens) and d_bf.hidden_lens == [2, 2] and len(d_bf.draft_tokens) == 2
-    assert check_output_finite(d_bf_1tok.hiddens) and d_bf_1tok.hidden_lens == [1, 1, 1, 1] and len(d_bf_1tok.draft_tokens) == 4
-    assert check_output_finite(d_f32_sd.hiddens) and d_f32_sd.hidden_lens == [1, 1, 1, 1] and len(d_f32_sd.draft_tokens) == 4
-    assert check_output_finite(d_bf_perm.hiddens) and d_bf_perm.hidden_lens == [3, 1] and len(d_bf_perm.draft_tokens) == 2
-    assert check_output_finite(np.asarray(jax.device_get(p_hid))) and p_ids.shape[1] == 2
-    assert check_output_finite(np.asarray(jax.device_get(p_bf_hid))) and p_bf_ids.shape == (4, 2)
-    assert check_output_finite(np.asarray(jax.device_get(_unperm_bf), np.float32))
+    assert dec_mtp_guard.report is not None and dec_mtp_guard.report.passed and not dec_mtp_guard.report.compile_events and dec_mtp_guard.report.executable_delta == 0
+    for dr, exp_hl, exp_dt in ((d_np, [2, 1], 2), (d_jx, [2, 1], 2), (d_bf, [2, 2], 2), (d_bf_1tok, [1, 1, 1, 1], 4), (d_f32_sd, [1, 1, 1, 1], 4), (d_bf_perm, [3, 1], 2)):
+        assert check_output_finite(dr.hiddens) and dr.hidden_lens == exp_hl and len(dr.draft_tokens) == exp_dt
+    assert check_output_finite(np.asarray(jax.device_get(p_hid))) and p_ids.shape[1] == 2 and check_output_finite(np.asarray(jax.device_get(p_bf_hid))) and p_bf_ids.shape == (4, 2) and check_output_finite(np.asarray(jax.device_get(_unperm_bf), np.float32))
 
-    # Negative control 1: default without prefill_chunk_oversized still rejects oversized prompt (bug17)
-    r_strict = g53.Glm53Runner({
-        **base_cfg,
-        "device_indices": [0],
-        "prefill_parallel_mode": "single",
-        "decode_parallel_mode": "single",
-        "prefill_token_buckets": [16, 32],
-        "decode_buckets": [1],
-        "mtp_enabled": False,
-        "prefill_chunk_oversized": False,
-        "async_max_in_flight": 2,
-        "kv_groups": {"mla_kv": 16, "indexer_kv": 16},
+    # Regression 3c: pd_role="decode" & PDFUSION Target Verify (MODE_PREFILL + is_target_verify=True, q_len=4 / ragged [3,4]) route via decode phase with 0 recompiles
+    from rtp_llm.tpu.protocol import INPUT_COMPUTE_LM_HEAD, INPUT_IS_TARGET_VERIFY, INPUT_RETURN_SAMPLED_TOKENS, OUTPUT_LOGITS, OUTPUT_SAMPLED_TOKENS
+    from rtp_llm.tpu.worker.runtime.async_spec_pipeline import validate_mtp_commit_and_propose_result
+    dec_trunk = r_dec_mtp._jax_trunk
+    assert dec_trunk is not None
+    with ZeroRecompileGuard(
+        jax,
+        layer_exec=dec_trunk._layer_exec,
+        count_executables=lambda: len(dec_trunk._jitted),
+        strict=True,
+        label="glm53.pd_decode_target_verify",
+    ) as dec_tv_guard:
+        for tv_toks, tv_pos, tv_sl, tv_ql, tv_cu, tv_bt in (
+            ([1, 2, 3, 4], [4, 5, 6, 7], [4], [4], [0, 4], [[0]]),
+            ([1, 2, 3, 4, 5, 6, 7, 8], [4, 5, 6, 7, 4, 5, 6, 7], [4, 4], [4, 4], [0, 4, 8], [[0], [4]]),
+            ([1, 2, 3, 4, 5, 6, 7], [4, 5, 6, 7, 4, 5, 6], [4, 4], [4, 3], [0, 4, 7], [[0], [4]]),
+        ):
+            tv_out = r_dec_mtp.forward({
+                INPUT_TOKEN_IDS: tv_toks, INPUT_POSITIONS: tv_pos, INPUT_SEQ_LENS: tv_sl,
+                INPUT_Q_LENS: tv_ql, INPUT_CU_SEQLENS: tv_cu, INPUT_BLOCK_TABLES: tv_bt,
+                INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True,
+                INPUT_CAPTURE_AUX_HIDDEN: True,
+            })
+            assert check_output_finite(wire_f32(tv_out["hidden_states"])) and tv_out["hidden_states"][2] == [len(tv_toks), 512]
+        d_reg = r_dec_mtp.forward({
+            INPUT_TOKEN_IDS: [9, 10], INPUT_POSITIONS: [8, 8], INPUT_SEQ_LENS: [8, 8],
+            INPUT_Q_LENS: [1, 1], INPUT_CU_SEQLENS: [0, 1, 2], INPUT_BLOCK_TABLES: [[0], [4]],
+            INPUT_MODE: MODE_DECODE,
+        })
+        assert check_output_finite(wire_f32(d_reg["hidden_states"])) and d_reg["hidden_states"][2] == [2, 512]
+    assert dec_tv_guard.report is not None and dec_tv_guard.report.passed and dec_tv_guard.report.executable_delta == 0
+    tv_logits = r_dec_mtp.forward({
+        INPUT_TOKEN_IDS: [1, 2, 3, 4], INPUT_POSITIONS: [4, 5, 6, 7], INPUT_SEQ_LENS: [4],
+        INPUT_Q_LENS: [4], INPUT_CU_SEQLENS: [0, 4], INPUT_BLOCK_TABLES: [[0]],
+        INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True, INPUT_COMPUTE_LM_HEAD: True,
     })
+    assert dec_trunk._last_guard_report is not None and dec_trunk._last_guard_report.passed
+    assert tv_logits[OUTPUT_LOGITS][2] == [4, 64]
+    tv_toks = r_dec_mtp.forward({
+        INPUT_TOKEN_IDS: [1, 2, 3, 4], INPUT_POSITIONS: [4, 5, 6, 7], INPUT_SEQ_LENS: [4],
+        INPUT_Q_LENS: [4], INPUT_CU_SEQLENS: [0, 4], INPUT_BLOCK_TABLES: [[0]],
+        INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True, INPUT_COMPUTE_LM_HEAD: True, INPUT_RETURN_SAMPLED_TOKENS: True,
+    })
+    assert dec_trunk._last_guard_report is not None and dec_trunk._last_guard_report.passed
+    assert tv_toks[OUTPUT_SAMPLED_TOKENS][2] == [4]
+
+    with ZeroRecompileGuard(jax, layer_exec=trunk._layer_exec, count_executables=lambda: len(trunk._jitted), strict=True, label="glm53.pdfusion_tv") as pdf_tv_guard:
+        pdf_tv = r_spmd.forward({INPUT_TOKEN_IDS: [1, 2, 3, 4], INPUT_POSITIONS: [4, 5, 6, 7], INPUT_SEQ_LENS: [4], INPUT_Q_LENS: [4], INPUT_CU_SEQLENS: [0, 4], INPUT_BLOCK_TABLES: [[20]], INPUT_MODE: MODE_PREFILL, INPUT_IS_TARGET_VERIFY: True})
+        assert check_output_finite(wire_f32(pdf_tv["hidden_states"])) and pdf_tv["hidden_states"][2] == [4, 512]
+    assert pdf_tv_guard.report is not None and pdf_tv_guard.report.passed and pdf_tv_guard.report.executable_delta == 0
+    for k_cmp in (1, 3):
+        cmp_res = r_spmd.mtp_commit_and_propose({"accepted_tokens": [[3]], "paired_hiddens": encode_bf16_wire(np.ones((1, 512), np.float32) * 0.05), "draft_block_tables": [[21]], "draft_kv_lens": [2], "num_tokens": k_cmp})
+        validate_mtp_commit_and_propose_result(cmp_res, 1, k_cmp)
+        assert cmp_res["draft_hiddens"][2] == [1, k_cmp - 1, 512]
+    r_strict = g53.Glm53Runner({**base_cfg, "device_indices": [0], "prefill_parallel_mode": "single", "decode_parallel_mode": "single", "prefill_token_buckets": [16, 32], "decode_buckets": [1], "mtp_enabled": False, "prefill_chunk_oversized": False, "async_max_in_flight": 2, "kv_groups": {"mla_kv": 16, "indexer_kv": 16}})
     r_strict.init()
     with pytest.raises(async_chain.PreEnqueueError):
-        r_strict.forward({
-            INPUT_TOKEN_IDS: list(range(1, 41)),
-            INPUT_POSITIONS: list(range(40)),
-            INPUT_CU_SEQLENS: [0, 40],
-            "kv_lens": [0],
-            INPUT_MODE: MODE_PREFILL,
-            INPUT_BLOCK_TABLES: [[0]],
-        })
-
-    # Negative control 2: unwarmed bucket under armed guard triggers RuntimeCompileError
+        r_strict.forward({INPUT_TOKEN_IDS: list(range(1, 41)), INPUT_POSITIONS: list(range(40)), INPUT_CU_SEQLENS: [0, 40], "kv_lens": [0], INPUT_MODE: MODE_PREFILL, INPUT_BLOCK_TABLES: [[0]]})
     with pytest.raises(RuntimeCompileError):
         trunk.plan = dataclasses.replace(trunk.plan, prefill_token_buckets=(16, 32, 64), q_chunk=64)
-        r_spmd.forward({
-            INPUT_TOKEN_IDS: [((k % 60) + 1) for k in range(40)],
-            INPUT_POSITIONS: list(range(40)),
-            INPUT_CU_SEQLENS: [0, 40],
-            "kv_lens": [0],
-            INPUT_MODE: MODE_PREFILL,
-            INPUT_BLOCK_TABLES: [[24]],
-        })
+        r_spmd.forward({INPUT_TOKEN_IDS: [((k % 60) + 1) for k in range(40)], INPUT_POSITIONS: list(range(40)), INPUT_CU_SEQLENS: [0, 40], "kv_lens": [0], INPUT_MODE: MODE_PREFILL, INPUT_BLOCK_TABLES: [[24]]})

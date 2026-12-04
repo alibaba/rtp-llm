@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -176,6 +177,7 @@ class ZeroRecompileGuard:
         self._label = str(label)
         self._mon: Any = None
         self._reg_ev = self._reg_dur = self._active = False
+        self._owner_tid: int = 0
         self._events: List[str] = []
         self._durations: List[Tuple[str, str, float]] = []
         self._exec_before: Optional[int] = None
@@ -191,11 +193,11 @@ class ZeroRecompileGuard:
         return total if seen else None
 
     def _on_event(self, name: str, *_args: Any, **_kwargs: Any) -> None:
-        if self._active and "compile" in str(name).lower():
+        if self._active and threading.get_ident() == self._owner_tid and "compile" in str(name).lower():
             self._events.append(str(name))
 
     def _on_duration(self, name: str, secs: float, **kwargs: Any) -> None:
-        if self._active and "compile" in str(name).lower():
+        if self._active and threading.get_ident() == self._owner_tid and "compile" in str(name).lower():
             self._durations.append((str(name), str(kwargs["fun_name"]) if "fun_name" in kwargs else "", float(secs)))
 
     def __enter__(self) -> "ZeroRecompileGuard":
@@ -204,6 +206,7 @@ class ZeroRecompileGuard:
             import jax as _jax
             jm = _jax
         self._exec_before = self._snapshot_executables()
+        self._owner_tid = threading.get_ident()
         self._events, self._durations, self._reg_ev, self._reg_dur, self._active = [], [], False, False, True
         self._mon = jm.monitoring if (jm is not None and "monitoring" in dir(jm)) else None
         if self._mon is not None:

@@ -266,11 +266,6 @@ def test_qwen35_ring_q_cp8_and_gdn_multiseq_parity(tmp_path) -> None:
     r_ref.init()
     r_cp8.init()
 
-    om_cp = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=8)
-    _, bt_stripe = q35.sync_kv_block_locs(om_cp, [[10 + i for i in range(8)]], ["stripe-check"], 8, 1, stripe_cp=True)
-    ranks_used = [int(v) // 8 for v in bt_stripe[0]]
-    assert sorted(ranks_used) == list(range(8)) and ranks_used == [((10 + i - 1) % 8) for i in range(8)]
-
     toks_a = [((i * 7 + 3) % 95) + 1 for i in range(96)]
     p_cold_ref = r_ref.forward(qck.q35_req(toks_a[:64], [0], [0, 64], [[1, 2, 3, 4]], MODE_PREFILL, **{INPUT_Q_LENS: [64], "request_ids": [1]}))
     p_cold_cp8 = r_cp8.forward(qck.q35_req(toks_a[:64], [0], [0, 64], [[1, 2, 3, 4]], MODE_PREFILL, **{INPUT_Q_LENS: [64], "request_ids": [1]}))
@@ -640,7 +635,7 @@ def test_qwen35_cp8_uncapped_over_ppr_mixed_unpermute_and_smax_split(tmp_path) -
             seq_keys=[("k", 1), ("rid", 202), ("k", 3)], mode=MODE_MIXED, last_only=True,
         )
         assert o_last.hidden_bf16_bucket.shape == (64, int(ex.cfg.hidden_size))
-        np.testing.assert_allclose(np.asarray(o_last.hidden_bf16_bucket[:51], np.float32), np.asarray(o_full.hidden[:51], np.float32), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(np.asarray(o_last.hidden_bf16_bucket, np.float32)[:51], np.asarray(o_full.hidden, np.float32)[:51], atol=1e-4, rtol=1e-4)
 
         # n_r=4 > S_max=2 split with both last_only=False and last_only=True + linear page_taps preservation
         r_cp8.forward(
@@ -746,99 +741,54 @@ def test_qwen35_ps16_1200tok_all_linear_ckpts_zero_gdn_and_wire_128(tmp_path) ->
     wire_rep = wire_guard.report
     assert wire_rep.passed and len(wire_rep.compile_events) == 0 and wire_rep.executable_delta == 0
 
-    om_ovf = q35.RequestOwnerMap(num_ranks=2, pages_per_rank=4)
-    with pytest.raises(ValueError, match="capacity"):
-        kv_wire_io._resolve_flat_slots(r_tp2.kv, om_ovf, list(range(1, 10)), allocate=True)
-    assert all(len(om_ovf._h2l[r]) == 0 for r in range(2))
+    with pytest.raises(ValueError, match="out of range"):
+        kv_wire_io._resolve_flat_slots(r_tp2.kv, [r_tp2.kv.num_blocks])
 
 
-def test_qwen35_dp_decode_preferred_rank_bucket_bounds_and_skew() -> None:
-    """Verify pack_dp_batch loud bounds guards, select_dp_batch_plan/bucket, skew spill, and >max(buckets) ValueError."""
+def test_qwen35_dp_decode_stateless_rank_bounds_and_overflow() -> None:
+    """Verify stateless pack_dp_batch_stateless and select_dp_batch_ranks guards."""
     from rtp_llm.tpu.worker.models.qwen35 import batching as q35_batching
 
-    # 1. Loud bounds guards on pack_dp_batch (r=7 & r=2<7 explicit owners=[r, r], >capacity, bad geometry, OOB rank)
-    for r_bad, bad_bts, bad_keys in (
-        (7, [[7], [15]], [("rid", 1), ("rid", 2)]),
-        (2, [[2], [10]], [("rid", 3), ("rid", 4)]),
-    ):
-        om_b = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=8)
-        om_b.local_page(r_bad, bad_bts[0][0], protected=(bad_bts[0][0], bad_bts[1][0]))
-        om_b.local_page(r_bad, bad_bts[1][0], protected=(bad_bts[0][0], bad_bts[1][0]))
-        with pytest.raises(ValueError, match="slot overflow"):
-            om_b.pack_dp_batch(bad_keys, [1, 2], [4, 4], bad_bts, None, None, 8, 2, owners=[r_bad, r_bad])
-        assert om_b._owners == {} and om_b._rr == 0
-    om_cap = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=8)
-    with pytest.raises(ValueError, match="exceeds capacity"):
-        om_cap.pack_dp_batch([("rid", i) for i in range(9)], [1] * 9, [2] * 9, [[1]] * 9, None, None, 8, 2)
-    assert om_cap._owners == {} and om_cap._rr == 0
-    with pytest.raises(ValueError, match="multiple"):
-        q35.RequestOwnerMap(num_ranks=8, pages_per_rank=8).pack_dp_batch([("rid", 5)], [1], [2], [[1]], None, None, 10, 2)
-    with pytest.raises(ValueError, match="out of range"):
-        q35.RequestOwnerMap(num_ranks=8, pages_per_rank=8).pack_dp_batch([("rid", 6)], [1], [2], [[1]], None, None, 8, 2, owners=[8])
+    # 1. Input & capacity guards on pack_dp_batch_stateless and select_dp_batch_ranks
+    for bad_bts in ([[56], [57]], [[16], [17]]):
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError, match="slot overflow"):
+            q35_batching.pack_dp_batch_stateless([1, 2], [4, 4], bad_bts, 8, 2, num_ranks=8, pages_per_rank=8, page_size=16)
+    with pytest.raises(q35_batching.Q35KvPoolExhaustedError):
+        q35_batching.select_dp_batch_ranks([[1]] * 9, [2] * 9, [1] * 9, 16, 8, 8, {"decode_buckets": [8]})
+    with pytest.raises(q35_batching.Q35KvPoolExhaustedError):
+        q35_batching.pack_dp_batch_stateless([1], [2], [[1]], 10, 2, num_ranks=8, pages_per_rank=8, page_size=16)
+    with pytest.raises(q35_batching.Q35KvPoolExhaustedError):
+        q35_batching.pack_dp_batch_stateless([1], [2], [[1]], 8, 2, num_ranks=8, pages_per_rank=8, page_size=16, owners=[8])
 
-    # 2. select_dp_batch_bucket/plan honors block_tables (bb=16 for r=7 collision) & least-loaded unpreferred placement
-    om = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=16)
-    for b in (7, 15, 23, 31, 39, 47, 55, 63, 71, 8):
-        om.local_page(0 if b == 8 else 7, b, protected=(b,))
+    # 2. Stateless select_dp_batch_ranks derives (bid // ppr, bid % ppr), ignores slot_indices, & honors trailing-0 slice
     with patch.object(q35_batching, "resolve_decode_buckets", return_value=(8, 16)):
-        bb2, ow2 = q35_batching.select_dp_batch_plan(om, [("rid", 11), ("rid", 12)], 8, {"decode_buckets": [8, 16]}, block_tables=[[7], [15]])
-        assert bb2 == 16 and ow2 == [7, 7]
-        assert q35_batching.select_dp_batch_bucket(om, [("rid", 11), ("rid", 12)], 8, {"decode_buckets": [8, 16]}, block_tables=[[7], [15]]) == 16
-        bb_ll, ow_ll = q35_batching.select_dp_batch_plan(om, [("rid", 13), ("rid", 14)], 8, {"decode_buckets": [8, 16]}, block_tables=[[8], [99]])
-        assert bb_ll == 8 and ow_ll == [0, 1]
-        # 3 reqs on rank 7 with buckets=(8, 16) spills 3rd req cleanly
-        bb3, ow3 = q35_batching.select_dp_batch_plan(om, [("rid", 21), ("rid", 22), ("rid", 23)], 8, {"decode_buckets": [8, 16]}, block_tables=[[7], [15], [23]])
-        assert bb3 == 16 and ow3.count(7) == 2 and len(set(ow3)) == 2
-        pk3 = om.pack_dp_batch([("rid", 21), ("rid", 22), ("rid", 23)], [1, 2, 3], [4, 5, 6], [[7], [15], [23]], None, None, bb3, 2, owners=ow3)
-        assert len(set(pk3.orig_to_slot)) == 3 and all(0 <= s < 16 for s in pk3.orig_to_slot) and om._rr == 1
-        # n_s > max(buckets) raises ValueError without mutating _owners
-        snap = dict(om._owners)
-        with pytest.raises(ValueError):
-            q35_batching.select_dp_batch_plan(om, [("rid", 100 + i) for i in range(17)], 8, {"decode_buckets": [8, 16]})
-        assert om._owners == snap
+        bb2, ow2 = q35_batching.select_dp_batch_ranks([[7], [15]], [2, 2], [1, 1], 16, 8, 16, {"decode_buckets": [8, 16]})
+        assert bb2 == 16 and ow2 == [0, 0]
+        # Rank 1 blocks [16..31] + trailing 0 beyond active_end=1 -> rank 1, local pages [0, 7]
+        pk_tz = q35_batching.pack_dp_batch_stateless(
+            [11, 12], [5, 18], [[20, 0, 0], [16, 23, 0]], 16, 3, num_ranks=8, pages_per_rank=16, page_size=16
+        )
+        assert pk_tz.owners == [1, 1] and pk_tz.block_tables_local[pk_tz.orig_to_slot[0]].tolist() == [4, -1, -1]
+        assert pk_tz.block_tables_local[pk_tz.orig_to_slot[1]].tolist() == [0, 7, -1]
+        # Mixed-rank active pages or >max_per_rank fail closed with Q35KvPoolExhaustedError
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError, match="multiple DP ranks"):
+            q35_batching.select_dp_batch_ranks([[7, 16]], [17], [1], 16, 8, 16, {"decode_buckets": [8, 16]})
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError, match="exceeds max bucket"):
+            q35_batching.select_dp_batch_ranks([[7], [15], [2]], [2, 2, 2], [1, 1, 1], 16, 8, 16, {"decode_buckets": [8, 16]})
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError, match="exceeds max bucket"):
+            q35_batching.select_dp_batch_ranks([[i] for i in range(17)], [2] * 17, [1] * 17, 16, 8, 16, {"decode_buckets": [8, 16]})
 
-    # 3. Natural buckets=(8, 16, 32, 64) for dp=8: 9 reqs preferring rank 7 exceed 64 (max_per_r=8) -> spills 9th cleanly
-    om_nat = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=16)
-    blks9 = [7 + 8 * i for i in range(9)]
-    for b in blks9:
-        om_nat.local_page(7, b, protected=blks9)
-    keys9 = [("rid", 300 + i) for i in range(9)]
-    bb9, ow9 = q35_batching.select_dp_batch_plan(om_nat, keys9, 8, {"decode_buckets": [8, 16]}, block_tables=[[b] for b in blks9])
-    assert bb9 == 64 and ow9.count(7) == 8 and ow9[8] == 0
-    pk9 = om_nat.pack_dp_batch(keys9, list(range(9)), [5] * 9, [[b] for b in blks9], None, None, bb9, 2, owners=ow9)
-    assert len(set(pk9.orig_to_slot)) == 9 and all(0 <= s < 64 for s in pk9.orig_to_slot)
-    with pytest.raises(ValueError):
-        q35_batching.select_dp_batch_plan(om_nat, [("rid", 400 + i) for i in range(65)], 8, {"decode_buckets": [8, 16]})
-    assert len(om_nat._owners) == 9
+    # 3. Natural buckets=(8, 16, 32, 64) for dp=8: >8 on one rank exceeds 64; 8 distinct ranks fit in 8
+    bb_sp, ow_sp = q35_batching.select_dp_batch_ranks([[16 * r] for r in range(8)], [5] * 8, [1] * 8, 16, 8, 16, {"decode_buckets": [8, 16]})
+    assert bb_sp == 8 and ow_sp == list(range(8))
+    pk_sp = q35_batching.pack_dp_batch_stateless(list(range(8)), [5] * 8, [[16 * r] for r in range(8)], bb_sp, 2, num_ranks=8, pages_per_rank=16, page_size=16, owners=ow_sp)
+    assert pk_sp.orig_to_slot == list(range(8))
 
-    # 4. Direct ensure_seq_blocks_on_owners shared-prefix multi-rank spill, (rd, bi) dedup, -1 pad, and rollback
-    jax, jnp, _ = require_jax(8)
-    from types import SimpleNamespace
-
-    mesh_d = jax.sharding.Mesh(jax.devices()[:8], ("dp",))
-    sh_d = jax.sharding.NamedSharding(mesh_d, jax.sharding.PartitionSpec("dp", None, None, None, None))
-    kv_a = jax.device_put(jnp.zeros((32, 2, 1, 2, 128), jnp.bfloat16), sh_d)
-    om_s = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=4)
-    lp7 = om_s.local_page(7, 31, protected=(31,))
-    kv_a = jax.jit(lambda a, p: a.at[7 * 4 + p].set(jnp.bfloat16(42.5)), donate_argnums=(0,), out_shardings=sh_d)(kv_a, lp7)
-    pool_s = SimpleNamespace(kv_shards=8, pages_per_rank=4, decode_mesh=mesh_d, tp_size=1, local_shape=(4, 2, 1, 2, 128), _layers=[kv_a.reshape(32, 2, 1, 2, 128)])
-    pool_s.replace_layer = lambda i, v: pool_s._layers.__setitem__(i, v)
-    assert q35_batching.ensure_seq_blocks_on_owners(pool_s, om_s, [[31], [31], [31]], [7, 0, 1], (31,)) == 2
-    arr_m = np.asarray(jax.device_get(pool_s._layers[0].reshape(8, 4, 2, 1, 2, 128)))
-    assert all(np.all(arr_m[r, om_s._h2l[r][31]] == 42.5) for r in (7, 0, 1))
-    om_d = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=4)
-    om_d.local_page(7, 31, protected=(31,))
-    assert q35_batching.ensure_seq_blocks_on_owners(pool_s, om_d, [[31], [31]], [0, 0], (31,)) == 1
-    assert om_d._h2l[7] == {} and om_d._l2h[7] == {} and om_d._lru[7] == []
-    pk_pad = om_s.pack_dp_batch([("rid", 99)], [1], [2], [[31, -1]], None, None, 8, 2, owners=[7])
-    assert pk_pad.block_tables_local[pk_pad.orig_to_slot[0]].tolist() == [lp7, -1]
-    om_e = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=1)
-    om_e.local_page(7, 31, protected=(31,))
-    om_e.local_page(0, 8, protected=(8,))
-    snap_e = ({r: dict(om_e._h2l[r]) for r in range(8)}, {r: dict(om_e._l2h[r]) for r in range(8)}, {r: list(om_e._lru[r]) for r in range(8)})
-    with pytest.raises(ValueError, match="exhausted"):
-        om_e.pack_dp_batch([("rid", 1), ("rid", 2), ("rid", 3)], [1, 2, 3], [2, 2, 2], [[31], [8], [31]], None, None, 16, 2, kv_pool=pool_s, owners=[1, 0, 0])
-    assert om_e._owners == {} and om_e._rr == 0 and ({r: dict(om_e._h2l[r]) for r in range(8)}, {r: dict(om_e._l2h[r]) for r in range(8)}, {r: list(om_e._lru[r]) for r in range(8)}) == snap_e
+    # 4. -1 pad preserved, OOB rejected
+    pk_pad = q35_batching.pack_dp_batch_stateless([1], [2], [[31, -1]], 8, 2, num_ranks=8, pages_per_rank=4, page_size=16)
+    assert pk_pad.owners == [7] and pk_pad.block_tables_local[pk_pad.orig_to_slot[0]].tolist() == [3, -1]
+    with pytest.raises(q35_batching.Q35KvPoolExhaustedError, match="out of range"):
+        q35_batching.pack_dp_batch_stateless([1], [2], [[32]], 8, 2, num_ranks=8, pages_per_rank=4, page_size=16)
 
 
 def test_qwen35_8dev_dp_decode_preferred_rank_slot_isolation_and_skew_zero_recompile(tmp_path) -> None:
@@ -869,13 +819,13 @@ def test_qwen35_8dev_dp_decode_preferred_rank_slot_isolation_and_skew_zero_recom
         r_ref.forward(qck.q35_req(toks_b, [0], [0, sl_b], [[b]], MODE_PREFILL, **{INPUT_Q_LENS: [sl_b], "request_ids": [5000 + b]}))
     raw_kv = {b: r_ref.kv_read([b], full_ls, tag="full") for b in blks}
 
-    # Seed shared-prefix 2-page requests on rank 7: prefix block 31 (16 toks) + distinct tails 8 (sl=18) and 39 (sl=19)
+    # Seed shared-prefix 2-page requests on rank 1 (pages 31, 25, 27 all in [16..31])
     pfx_toks = [((i * 11 + 3) % 90) + 1 for i in range(19)]
-    r_ref.forward(qck.q35_req(pfx_toks[:18], [0], [0, 18], [[31, 8]], MODE_PREFILL, **{INPUT_Q_LENS: [18], "request_ids": [5031]}))
-    r_ref.forward(qck.q35_req(pfx_toks[:19], [0], [0, 19], [[31, 39]], MODE_PREFILL, **{INPUT_Q_LENS: [19], "request_ids": [5039]}))
-    raw_pfx = {(31, 8): r_ref.kv_read([31, 8], full_ls, tag="full"), (31, 39): r_ref.kv_read([31, 39], full_ls, tag="full")}
-    assert r_dp.kv_write([31, 8], full_ls, raw_pfx[(31, 8)], tag="full") == len(raw_pfx[(31, 8)])
-    assert r_dp.kv_write([39], full_ls, r_ref.kv_read([39], full_ls, tag="full"), tag="full") > 0
+    r_ref.forward(qck.q35_req(pfx_toks[:18], [0], [0, 18], [[31, 25]], MODE_PREFILL, **{INPUT_Q_LENS: [18], "request_ids": [5031]}))
+    r_ref.forward(qck.q35_req(pfx_toks[:19], [0], [0, 19], [[31, 27]], MODE_PREFILL, **{INPUT_Q_LENS: [19], "request_ids": [5039]}))
+    raw_pfx = {(31, 25): r_ref.kv_read([31, 25], full_ls, tag="full"), (31, 27): r_ref.kv_read([31, 27], full_ls, tag="full")}
+    assert r_dp.kv_write([31, 25], full_ls, raw_pfx[(31, 25)], tag="full") == len(raw_pfx[(31, 25)])
+    assert r_dp.kv_write([27], full_ls, r_ref.kv_read([27], full_ls, tag="full"), tag="full") > 0
     for b in blks:
         assert r_dp.kv_write([b], full_ls, raw_kv[b], tag="full") == len(raw_kv[b])
 
@@ -893,21 +843,21 @@ def test_qwen35_8dev_dp_decode_preferred_rank_slot_isolation_and_skew_zero_recom
     ex = r_dp._executor
     n_dec0, n_lex_dec0 = len(ex._decode_jitted), ex._layer_exec.executable_count("decode")
     with ZeroRecompileGuard(jax, layer_exec=ex._layer_exec, strict=False, label="decode") as guard:
-        # Case A ([28/32] repro): bs=2 ([7], [15]) & bs=4 (shared prefix [31, 8], [31, 39], [4], [5]) on rank 7 -> bb=16
-        assert q35_batching.select_dp_batch_bucket(ex.owner_map, [("rid", 7001), ("rid", 7002)], 8, {"decode_buckets": [8, 16, 32]}, block_tables=[[7], [15]]) == 16
+        # Case A: bs=2 ([7], [15] on rank 0 -> bb=16) & bs=4 ([31, 25], [31, 27] on rank 1 + [4], [5] on rank 0 -> bb=16)
+        assert q35_batching.select_dp_batch_ranks([[7], [15]], [5, 9], [1, 1], 16, 8, 16, {"decode_buckets": [8, 16, 32]}) == (16, [0, 0])
         refs_2 = _ref_decode([([7], 5, raw_kv[7]), ([15], 9, raw_kv[15])], [11, 22])
         out_2 = r_dp.forward(qck.q35_req([11, 22], [5, 9], [0, 1, 2], [[7], [15]], MODE_DECODE, **{INPUT_Q_LENS: [1, 1], "request_ids": [7001, 7002]}))
         got_2 = decode_bf16_wire(out_2["hidden_states"])
         assert check_output_finite(got_2) and cos_sim(got_2[0], refs_2[0]) >= 0.9999 and cos_sim(got_2[1], refs_2[1]) >= 0.9999
 
-        refs_4 = _ref_decode([([31, 8], 18, raw_pfx[(31, 8)]), ([31, 39], 19, raw_pfx[(31, 39)]), ([4], 6, raw_kv[4]), ([5], 7, raw_kv[5])], [13, 17, 19, 23])
+        refs_4 = _ref_decode([([31, 25], 18, raw_pfx[(31, 25)]), ([31, 27], 19, raw_pfx[(31, 27)]), ([4], 6, raw_kv[4]), ([5], 7, raw_kv[5])], [13, 17, 19, 23])
         out_4 = r_dp.forward(
-            qck.q35_req([13, 17, 19, 23], [18, 19, 6, 7], [0, 1, 2, 3, 4], [[31, 8], [31, 39], [4], [5]], MODE_DECODE, **{INPUT_Q_LENS: [1] * 4, "request_ids": [7011, 7012, 7013, 7014]})
+            qck.q35_req([13, 17, 19, 23], [18, 19, 6, 7], [0, 1, 2, 3, 4], [[31, 25], [31, 27], [4], [5]], MODE_DECODE, **{INPUT_Q_LENS: [1] * 4, "request_ids": [7011, 7012, 7013, 7014]})
         )
         got_4 = decode_bf16_wire(out_4["hidden_states"])
         assert check_output_finite(got_4) and all(cos_sim(got_4[j], refs_4[j]) >= 0.9999 for j in range(4))
 
-        # Case B (r < 7 silent overwrite repro): bs=4 with 2 reqs on rank 3 ([3], [11]) + rank 4 ([4]) + rank 5 ([5])
+        # Case B: 4 requests all on rank 0 ([3], [11], [4], [5]) -> bucket 32 with 0 recompiles
         r_dp.kv_write([4], full_ls, raw_kv[4], tag="full")
         r_dp.kv_write([5], full_ls, raw_kv[5], tag="full")
         refs_r3 = _ref_decode([([b], seq_lens_map[b], raw_kv[b]) for b in (3, 11, 4, 5)], [29, 31, 37, 41])
@@ -917,41 +867,29 @@ def test_qwen35_8dev_dp_decode_preferred_rank_slot_isolation_and_skew_zero_recom
         got_r3 = decode_bf16_wire(out_r3["hidden_states"])
         assert check_output_finite(got_r3) and all(cos_sim(got_r3[j], refs_r3[j]) >= 0.9999 for j in range(4))
 
-        # Case C (rank-skew overflow beyond max_bucket=16): 3 reqs preferring rank 7 ([7], [15], [23]) -> spills cleanly + migrates KV
-        for b in (7, 15, 23):
-            r_dp.kv_write([b], full_ls, raw_kv[b], tag="full")
-        refs_sk = _ref_decode([([b], seq_lens_map[b], raw_kv[b]) for b in (7, 15, 23)], [43, 47, 53])
-        with patch.object(q35_batching, "resolve_decode_buckets", return_value=(8, 16)), patch.object(q35_dec, "resolve_decode_buckets", return_value=(8, 16)):
-            out_sk = r_dp.forward(
-                qck.q35_req([43, 47, 53], [5, 9, 10], [0, 1, 2, 3], [[7], [15], [23]], MODE_DECODE, **{INPUT_Q_LENS: [1, 1, 1], "request_ids": [7201, 7202, 7203]})
-            )
-        got_sk = decode_bf16_wire(out_sk["hidden_states"])
-        assert check_output_finite(got_sk) and all(cos_sim(got_sk[j], refs_sk[j]) >= 0.9999 for j in range(3))
-        assert ex.owner_map.rank_of_block(7) == 7 and ex.owner_map.rank_of_block(23) not in (None, 7)
-        assert 23 not in ex.owner_map._h2l[7] and 23 not in ex.owner_map._lru[7]
+        # Case C: fail-closed on rank-overflow and mixed-rank without KV mutation
+        snap_kv0 = np.asarray(jax.device_get(ex.kv.layers[0])).copy()
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError):
+            with patch.object(q35_batching, "resolve_decode_buckets", return_value=(8, 16)), patch.object(q35_dec, "resolve_decode_buckets", return_value=(8, 16)):
+                r_dp.forward(
+                    qck.q35_req([43, 47, 53], [5, 9, 10], [0, 1, 2, 3], [[7], [15], [3]], MODE_DECODE, **{INPUT_Q_LENS: [1, 1, 1], "request_ids": [7201, 7202, 7203]})
+                )
+        with pytest.raises(q35_batching.Q35KvPoolExhaustedError):
+            r_dp.forward(qck.q35_req([43], [18], [0, 1], [[31, 7]], MODE_DECODE, **{INPUT_Q_LENS: [1], "request_ids": [7204]}))
+        np.testing.assert_array_equal(np.asarray(jax.device_get(ex.kv.layers[0])), snap_kv0)
 
-        # Case D: shared-prefix multi-rank spill (buckets=(8,16) 4-req + unpatched default 10-req [8,16,32,64])
-        tails10 = [8 * (k + 2) for k in range(10)]
-        r_ref.forward(qck.q35_req(pfx_toks[:16], [0], [0, 16], [[31]], MODE_PREFILL, **{INPUT_Q_LENS: [16], "request_ids": [7300]}))
-        raw31 = r_ref.kv_read([31], full_ls, tag="full")
-        r_dp.kv_write([31], full_ls, raw31, tag="full")
-        refs_10 = []
-        for k, tb in enumerate(tails10):
-            r_ref.kv_write([31], full_ls, raw31, tag="full")
-            r_ref.forward(qck.q35_req([20 + k], [16], [0, 1], [[31, tb]], MODE_DECODE, **{INPUT_Q_LENS: [1], "request_ids": [7400 + k]}))
-            raw_tb = r_ref.kv_read([tb], full_ls, tag="full")
-            r_dp.kv_write([tb], full_ls, raw_tb, tag="full")
-            refs_10.append(_ref_decode([([31, tb], 17, raw31 + raw_tb)], [30 + k])[0])
-        with patch.object(q35_batching, "resolve_decode_buckets", return_value=(8, 16)), patch.object(q35_dec, "resolve_decode_buckets", return_value=(8, 16)):
-            out_4s = r_dp.forward(qck.q35_req([30 + k for k in range(4)], [17] * 4, list(range(5)), [[31, tb] for tb in tails10[:4]], MODE_DECODE, **{INPUT_Q_LENS: [1] * 4, "request_ids": [7350 + k for k in range(4)]}))
-        got_4s = decode_bf16_wire(out_4s["hidden_states"])
-        assert check_output_finite(got_4s) and all(cos_sim(got_4s[k], refs_10[k]) >= 0.9999 for k in range(4))
-        ex.owner_map.release_blocks([31])
-        r_dp.kv_write([31], full_ls, raw31, tag="full")
-        out_10 = r_dp.forward(qck.q35_req([30 + k for k in range(10)], [17] * 10, list(range(11)), [[31, tb] for tb in tails10], MODE_DECODE, **{INPUT_Q_LENS: [1] * 10, "request_ids": [7310 + k for k in range(10)]}))
+        # Case D: 10-req distributed decode across 8 ranks (max 2/rank -> bb=16) matches ref parity
+        blks10 = [3, 19, 35, 51, 67, 83, 99, 115, 4, 23]
+        for b in blks10:
+            if b not in raw_kv:
+                r_ref.forward(qck.q35_req([((i * 5 + b) % 90) + 1 for i in range(6)], [0], [0, 6], [[b]], MODE_PREFILL, **{INPUT_Q_LENS: [6], "request_ids": [7500 + b]}))
+                raw_kv[b] = r_ref.kv_read([b], full_ls, tag="full")
+                seq_lens_map[b] = 6
+            r_dp.kv_write([b], full_ls, raw_kv[b], tag="full")
+        refs_10 = _ref_decode([([b], seq_lens_map[b], raw_kv[b]) for b in blks10], [30 + k for k in range(10)])
+        out_10 = r_dp.forward(qck.q35_req([30 + k for k in range(10)], [seq_lens_map[b] for b in blks10], list(range(11)), [[b] for b in blks10], MODE_DECODE, **{INPUT_Q_LENS: [1] * 10, "request_ids": [7310 + k for k in range(10)]}))
         got_10 = decode_bf16_wire(out_10["hidden_states"])
         assert check_output_finite(got_10) and all(cos_sim(got_10[k], refs_10[k]) >= 0.9999 for k in range(10))
-        assert sum(1 for r in range(8) if 31 in ex.owner_map._h2l[r]) >= 3 and 31 in ex.owner_map._h2l[7]
 
     rep = guard.report
     assert rep.executable_delta == 0
@@ -978,7 +916,7 @@ def test_qwen35_decode_zero_post_boot_recompile_with_async_subst(tmp_path) -> No
     with ZeroRecompileGuard(jax, layer_exec=ex._layer_exec, strict=True, label="decode_async") as guard:
         for step, n_s in enumerate((1, 2, 3, 4, 9)):
             toks = [-1 if (step > 0 and i == 0) else (10 + i) for i in range(n_s)]
-            bts = [[1 + step * 10 + i] for i in range(n_s)]
+            bts = [[(i % 8) * 8 + step + 1] for i in range(n_s)]
             req = qck.q35_req(toks, [1 + step] * n_s, list(range(n_s + 1)), bts, MODE_DECODE, **{
                 INPUT_Q_LENS: [1] * n_s, "request_ids": [9000 + i for i in range(n_s)], "slot_indices": list(range(n_s)),
             })

@@ -320,11 +320,15 @@ class StrictAtSetter:
         owner = self._owner
 
         class _Setter:
-            def set(self, val: Any) -> StrictMultiHostArray:
+            def set(self, val: Any, mode: Optional[str] = None) -> StrictMultiHostArray:
                 arr = owner._host_np.copy()
                 i = idx._host_np if type(idx) is StrictMultiHostArray else np.asarray(idx)
                 v = val._host_np if type(val) is StrictMultiHostArray else np.asarray(val)
-                arr[i] = v
+                if mode == "drop" and i.ndim == 1 and v.ndim >= 1:
+                    valid = (i >= 0) & (i < arr.shape[0])
+                    arr[i[valid]] = v[valid]
+                else:
+                    arr[i] = v
                 return StrictMultiHostArray(
                     arr,
                     sharding=owner.sharding,

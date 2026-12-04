@@ -146,7 +146,8 @@ def select_qmm_tuned(n_batch: int, n_out: int, n_in: int, x_q_dtype_name: str, *
     obs_cands = [c for c in (4096, 2048, 1024, 512, 256, 128) if c <= min(4096 if quant_act else 2048, max(256, _next_mult(n_out, 128)))]
     in_lim = (int(n_in) if int(n_in) % 128 == 0 else _next_mult(n_in, 128)) if quant_act else 16384
     ibs_cands = [c for c in (16384, 12288, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256, 128) if c <= min(in_lim, max(128, _next_mult(n_in, 128)))]
-    best, best_cost, denom_vol = None, float("inf"), float(max(1, int(n_batch) * int(n_out) * int(n_in)))
+    eff_batch = _next_mult(n_batch, 16) if int(n_batch) < 128 else int(n_batch)
+    best, best_cost, denom_vol = None, float("inf"), float(max(1, eff_batch * int(n_out) * int(n_in)))
     for bbs in bbs_cands:
         p_batch = _next_mult(n_batch, bbs)
         nb = p_batch // bbs
@@ -176,9 +177,9 @@ def quantized_linear_tpu(
 ) -> Optional[Any]:
     """Per-channel FP8 linear via Pallas ``quantized_matmul_kernel`` on TPU; returns ``None`` if unadmitted."""
     import jax, jax.numpy as jnp
-    from rtp_llm.tpu.worker.kernels.fp8.quantized_matmul import kernel as qm_kernel, tuned_block_sizes as tbs
     if str(jax.default_backend()) != "tpu":
         return None
+    from rtp_llm.tpu.worker.kernels.fp8.quantized_matmul import kernel as qm_kernel, tuned_block_sizes as tbs
     m_dim, k_dim, n_dim = int(x.shape[0]), int(x.shape[1]), int(w_q.shape[0])
     if m_dim <= 0 or k_dim <= 0 or n_dim <= 0:
         return None

@@ -15,6 +15,7 @@ from rtp_llm.tpu.worker.weights import (
     peer_clone,
     ple_device,
     quant_bind as qbind,
+    remote_cache as rcache,
     safetensors_io as stio,
     spec_bind as sbind,
 )
@@ -164,11 +165,12 @@ class Qwen38DeviceWeights:
         tdevs = tuple(devices) if devices is not None else self.devices
         pf_handle = self._ple_prefetch_handle
         allow_lru = ple_device.resolve_ple_allow_lru()
+        pin_lru = ple_device.resolve_ple_pin_lru(allow_lru=allow_lru) if allow_lru else False
         for l in cfg.ple_layers:
             self.ple_table[l] = ple_device.stream_ple_table_to_device(
                 model_dir, refs, cfg, l, tdevs, put, verify=verify,
                 ple_dtype=self.plan.ple_dtype, preserve_device_order=preserve_device_order,
-                allow_lru=allow_lru, prefetch_handle=pf_handle,
+                allow_lru=allow_lru, pin_lru=pin_lru, prefetch_handle=pf_handle,
             )
         self.ple_placement, self._pending_tpu_ple, self._ple_prefetch_handle = PLE_PLACEMENT_TPU, None, None
         return True
@@ -283,9 +285,11 @@ def load_qwen38_device_weights(
         raise Qwen38WeightDeviceError("missing root leaves")
 
     allow_lru = ple_device.resolve_ple_allow_lru()
+    pin_lru = ple_device.resolve_ple_pin_lru(allow_lru=allow_lru) if allow_lru else False
+    trunk_lru, trunk_lru_write = rcache.resolve_trunk_lru_policy(ple_allow_lru=allow_lru)
 
     def _fetch(l: int, mrefs: Any, irefs: Any, erefs: Any, spool: Any) -> Tuple[Any, Any]:
-        arrs = stio.read_tensors_batch(model_dir, [r for _, r in mrefs] + [r for _, r in irefs] + list(erefs), bf16_as_u16=True, allow_lru=allow_lru, error=Qwen38WeightError)
+        arrs = stio.read_tensors_batch(model_dir, [r for _, r in mrefs] + [r for _, r in irefs] + list(erefs), bf16_as_u16=True, allow_lru=trunk_lru, allow_lru_write=trunk_lru_write, error=Qwen38WeightError)
         if not erefs:
             return arrs, None
         if cfg.is_nvfp4:
@@ -304,26 +308,28 @@ def load_qwen38_device_weights(
     main: Dict[str, Any] = {}
     i64: Dict[str, Any] = {}
     experts: Dict[int, qbind.DeviceMoeBound] = {}
-    pf, inflight_r, sync_window = min(10, max(1, len(specs))), deque(), 3
+    pf, inflight_r, sync_window = min(4, max(1, len(specs))), deque(), 3
     r_fut = None
     ple_prefetch: Optional[ple_device.PleShardPrefetchHandle] = None
-    want_ple_prefetch = bool(defer_tpu_ple and ple_place == PLE_PLACEMENT_TPU and cfg.ple_layers and allow_lru)
+    want_ple_prefetch = bool(
+        defer_tpu_ple and ple_place == PLE_PLACEMENT_TPU and cfg.ple_layers and (allow_lru or bool(rcache.resolve_peer_base_urls()))
+    )
 
     def _maybe_start_ple_prefetch() -> None:
         nonlocal ple_prefetch
         if want_ple_prefetch and ple_prefetch is None:
             ple_prefetch = ple_device.prefetch_ple_shards(
-                model_dir, refs, cfg, cfg.ple_layers, allow_lru=allow_lru, ple_dtype=ple_dt,
+                model_dir, refs, cfg, cfg.ple_layers, allow_lru=allow_lru, pin_lru=pin_lru, keep_in_memory=(not allow_lru), ple_dtype=ple_dt,
             )
 
     with ThreadPoolExecutor(max_workers=pf, thread_name_prefix="q38-fetch") as pool, ThreadPoolExecutor(max_workers=16, thread_name_prefix="q38-stack") as spool:
-        it, pend = iter(specs), deque()
+        it, pend, layer_step = iter(specs), deque(), 0
         try:
             for _, sp in zip(range(pf), it):
                 pend.append((sp, pool.submit(_fetch, *sp, spool)))
             r_fut = pool.submit(
                 stio.read_tensors_batch, model_dir, [r for _, r in rlist],
-                bf16_as_u16=True, allow_lru=allow_lru, error=Qwen38WeightError,
+                bf16_as_u16=True, allow_lru=trunk_lru, allow_lru_write=trunk_lru_write, error=Qwen38WeightError,
             )
             if len(specs) <= pf:
                 _maybe_start_ple_prefetch()
@@ -370,6 +376,10 @@ def load_qwen38_device_weights(
                     inflight_r.append(cur_r)
                     if len(inflight_r) >= sync_window:
                         sbind.block_ready_tree(inflight_r.popleft())
+                del larrs, stk
+                layer_step += 1
+                if layer_step % 16 == 0:
+                    stio.trim_host_memory(f"q38-load-l{l}", force=True)
             while inflight_r:
                 sbind.block_ready_tree(inflight_r.popleft())
             rarrs = r_fut.result()
@@ -384,11 +394,13 @@ def load_qwen38_device_weights(
                 r_fut.cancel()
     for k, r in rlist:
         main[k] = _put_bf16(rarrs.pop(r.name), 0)
+    del rarrs
     ple_tbl, pend_ple = ple_device.prepare_ple_tables(
         model_dir, refs, cfg, cfg.ple_layers, devs, put,
         ple_placement=ple_place, defer_tpu_ple=defer_tpu_ple, verify=verify, ple_dtype=ple_dt,
-        allow_lru=allow_lru, prefetch_handle=ple_prefetch,
+        allow_lru=allow_lru, pin_lru=pin_lru, prefetch_handle=ple_prefetch,
     )
+    stio.trim_host_memory("q38-load-done", force=True)
     if {k for k, _, _ in plan.main_leaves} != set(main) or {k for k, _ in plan.host_leaves} != set(i64) or {l for l, _, _ in plan.expert_layers} != set(experts):
         if ple_prefetch is not None:
             ple_prefetch.cancel()

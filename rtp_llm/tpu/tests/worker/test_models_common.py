@@ -714,3 +714,132 @@ def test_qwen3_wave1b_aot_multichunk_dspark_reset_and_8chip(caplog) -> None:
                 ru.init()
     assert ru.config["cp_size"] == 2 and ru.config["prefill_cp_size"] == 2 and ru.config["dp_size"] == 2 and ru.config["tp_size"] == 4
     assert ru._spmd_plan.mode.prefill_mode == "cp_tp" and "8-chip topology rewrite" in caplog.text
+
+
+def test_linear_qmm_small_batch_sampling_sharding_key_and_cp_gather_fastpath() -> None:
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.modules.attention import mla_dsa
+    from rtp_llm.tpu.worker.modules.base import linear as mod_linear, sampling as mod_sampling
+
+    for m in (1, 4, 5, 8, 16):
+        bbs, obs, ibs, _ = mod_linear.select_qmm_tuned(m, 6144, 6144, "float8_e4m3fn", tpu_version=7)
+        assert bbs == 16 and obs >= 1024 and ibs >= 2048, (m, bbs, obs, ibs)
+
+    mod_sampling.reset_sampling_compile_cache()
+    mesh = Mesh(np.array(devs[:4]), ("dp",))
+    h = jax.device_put(jnp.ones((2, 8), jnp.bfloat16), NamedSharding(mesh, P()))
+    w = jax.device_put(jnp.ones((16, 8), jnp.bfloat16), NamedSharding(mesh, P()))
+    mod_sampling.compiled_greedy_sample_chunked(h, w, out_sharding=NamedSharding(mesh, P()))
+    n_after_first = len(mod_sampling._COMPILED_CACHE)
+    mod_sampling.compiled_greedy_sample_chunked(h, w, out_sharding=NamedSharding(mesh, P()))
+    assert len(mod_sampling._COMPILED_CACHE) == n_after_first
+
+    pool_u8 = jax.device_put(np.arange(16 * 2 * 8, dtype=np.uint8).reshape(16, 2, 8), NamedSharding(mesh, P("dp", None, None)))
+    bt = jax.device_put(np.array([[0, 4, 8, 12, 1, 5, 9, -1]], np.int32), NamedSharding(mesh, P()))
+    out_ag = spmd_mesh.shard_map_compat(
+        jax, lambda p, b: mla_dsa.mla_cp_gather_kv(pool=p, page_indices=b, kv_axis="dp", ppr=4),
+        mesh=mesh, in_specs=(P("dp", None, None), P()), out_specs=P(),
+    )(pool_u8, bt)
+    exp = np.where(np.asarray(bt)[..., None, None] >= 0, np.asarray(pool_u8)[np.clip(np.asarray(bt), 0, 15)], 0)
+    np.testing.assert_array_equal(np.asarray(out_ag), exp)
+    bt_sm = jax.device_put(np.array([[3, 15, -1]], np.int32), NamedSharding(mesh, P()))
+    out_ps = spmd_mesh.shard_map_compat(
+        jax, lambda p, b: mla_dsa.mla_cp_gather_kv(pool=p, page_indices=b, kv_axis="dp", ppr=4),
+        mesh=mesh, in_specs=(P("dp", None, None), P()), out_specs=P(),
+    )(pool_u8, bt_sm)
+    exp_sm = np.where(np.asarray(bt_sm)[..., None, None] >= 0, np.asarray(pool_u8)[np.clip(np.asarray(bt_sm), 0, 15)], 0)
+    np.testing.assert_array_equal(np.asarray(out_ps), exp_sm)
+
+
+def test_select_jax_sample_rows_cp_mesh_indivisible_bs1_and_bs3() -> None:
+    jax, jnp, devs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.modules.base import sampling as mod_sampling
+    from rtp_llm.tpu.worker.runtime import runner_base
+
+    mesh = Mesh(np.array(devs[:8]).reshape(8, 1), ("cp", "tp"))
+    host = np.arange(16 * 8, dtype=np.float32).reshape(16, 8)
+    arr = jax.device_put(jnp.asarray(host, dtype=jnp.bfloat16), NamedSharding(mesh, P("cp", None)))
+    lm = jax.device_put(jnp.ones((32, 8), dtype=jnp.bfloat16), NamedSharding(mesh, P()))
+    rep = NamedSharding(mesh, P())
+    mod_sampling.reset_sampling_compile_cache()
+    runner_base._SAMPLE_ROW_SELECT_CACHE.clear()
+
+    sel1 = runner_base.select_rows_for_lm_head(arr, {}, n_seq=1, total_toks=16, cu_q=[0, 12], mode="prefill")
+    assert tuple(int(d) for d in sel1.shape) == (1, 8)
+    np.testing.assert_allclose(np.asarray(sel1, dtype=np.float32), host[[11]], rtol=0, atol=0)
+    tok1 = mod_sampling.compiled_greedy_sample_chunked(sel1, lm, out_sharding=rep)
+    assert tuple(int(d) for d in tok1.shape) == (1,)
+
+    sel3 = runner_base.select_rows_for_lm_head(arr, {}, n_seq=3, total_toks=16, cu_q=[0, 4, 9, 15], mode="prefill")
+    assert tuple(int(d) for d in sel3.shape) == (3, 8)
+    np.testing.assert_allclose(np.asarray(sel3, dtype=np.float32), host[[3, 8, 14]], rtol=0, atol=0)
+    tok3 = mod_sampling.compiled_greedy_sample_chunked(sel3, lm, out_sharding=rep)
+    assert tuple(int(d) for d in tok3.shape) == (3,)
+
+
+@pytest.mark.parametrize("n_act", [0, 8, 32, 160])
+def test_mla_cp_gather_kv_active_page_only_zero_all_gather(n_act: int) -> None:
+    jax, _, devs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.modules.attention import mla_dsa
+
+    n_pg, s_b, p_b, cp = 40, 16, 32, 8
+    mesh, rng = Mesh(np.array(devs[:8]).reshape(cp, 1), ("cp", "tp")), np.random.default_rng(7 + n_act)
+    p_nps = (rng.integers(0, 251, (cp * n_pg, 4, 8), np.uint8), rng.integers(0, 251, (cp * n_pg, 2, 8), np.uint8), rng.integers(0, 100000, (cp * n_pg, 2, 8), np.uint32))
+    bt_np = np.full((s_b, p_b), -1, dtype=np.int32)
+    if n_act > 0:
+        bt_np.reshape(-1)[:n_act] = rng.integers(0, cp * n_pg, size=(n_act,), dtype=np.int32)
+    sh_p = NamedSharding(mesh, P("cp", None, None))
+    p0, p1, p2 = (jax.device_put(a, sh_p) for a in p_nps)
+    bt = jax.device_put(bt_np, NamedSharding(mesh, P()))
+    grp_fn = jax.jit(spmd_mesh.shard_map_compat(
+        jax, lambda a, b, c, ix: mla_dsa.mla_cp_gather_kv_group((a, b, c), page_indices=ix, kv_axis="cp", ppr=n_pg),
+        mesh=mesh, in_specs=(P("cp", None, None), P("cp", None, None), P("cp", None, None), P()), out_specs=(P(), P(), P()),
+    ))
+    assert "all-gather(" not in grp_fn.lower(p0, p1, p2, bt).compile().as_text()
+    for got, ref_p in zip(grp_fn(p0, p1, p2, bt), p_nps):
+        np.testing.assert_array_equal(np.asarray(got), np.where(bt_np[..., None, None] >= 0, ref_p[np.clip(bt_np, 0, cp * n_pg - 1)], 0))
+
+
+@pytest.mark.parametrize("n_act,exp_cap", [(0, 8), (8, 8), (32, 32), (160, 512)])
+def test_mla_cp_gather_kv_group_consume_fn_compact_parity(n_act: int, exp_cap: int) -> None:
+    jax, jnp, devs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.modules.attention import mla_dsa
+
+    n_pg, s_b, p_b, cp = 40, 16, 32, 8
+    mesh, rng = Mesh(np.array(devs[:8]).reshape(cp, 1), ("cp", "tp")), np.random.default_rng(17 + n_act)
+    p_nps = (rng.integers(0, 251, (cp * n_pg, 4, 8), np.uint8), rng.integers(0, 100000, (cp * n_pg, 2, 8), np.uint32))
+    bt_np = np.full((s_b, p_b), -1, dtype=np.int32)
+    if n_act > 0:
+        vals = rng.integers(0, cp * n_pg, size=(n_act,), dtype=np.int32)
+        if n_act >= 4:
+            vals[2] = vals[0]
+        bt_np.reshape(-1)[:n_act] = vals
+    bt_np[0, -1] = 0x7FFFFFFF
+    sh_p = NamedSharding(mesh, P("cp", None, None))
+    p0, p1 = (jax.device_put(a, sh_p) for a in p_nps)
+    bt = jax.device_put(bt_np, NamedSharding(mesh, P()))
+    seen_caps = []
+
+    def _consume(c_pools, c_bt):
+        seen_caps.append(int(c_pools[0].shape[0]))
+        return tuple(mla_dsa.mla_cp_gather_kv(pool=cp_a, page_indices=c_bt) for cp_a in c_pools)
+
+    fn_compact = jax.jit(spmd_mesh.shard_map_compat(
+        jax, lambda a, b, ix: mla_dsa.mla_cp_gather_kv_group((a, b), page_indices=ix, kv_axis="cp", ppr=n_pg, consume_fn=_consume),
+        mesh=mesh, in_specs=(P("cp", None, None), P("cp", None, None), P()), out_specs=(P(), P()),
+    ))
+    fn_ref = jax.jit(spmd_mesh.shard_map_compat(
+        jax, lambda a, b, ix: mla_dsa.mla_cp_gather_kv_group((a, b), page_indices=ix, kv_axis="cp", ppr=n_pg),
+        mesh=mesh, in_specs=(P("cp", None, None), P("cp", None, None), P()), out_specs=(P(), P()),
+    ))
+    assert "all-gather(" not in fn_compact.lower(p0, p1, bt).compile().as_text()
+    assert sorted(set(seen_caps)) == [8, 32, 128, s_b * p_b]
+    for got, ref in zip(fn_compact(p0, p1, bt), fn_ref(p0, p1, bt)):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+    assert exp_cap in seen_caps
+    c0, r_bt = mla_dsa.mla_cp_gather_kv_group((p0,), page_indices=bt, kv_axis=None, consume_fn=lambda ps, ix: (ps[0], ix))
+    assert c0 is p0 and np.array_equal(np.asarray(r_bt), np.where((bt_np >= 0) & (bt_np < cp * n_pg), bt_np, -1))

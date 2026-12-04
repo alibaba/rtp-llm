@@ -100,7 +100,7 @@ def test_canonical_device_ordering_submesh_selection_and_global_sharding_put() -
     j_mod, jnp_mod, lax_mod = fj.make_jax_modules(fake_jax)
     j_mod.process_count = fake_jax.process_count
     j_mod.default_backend = fake_jax.default_backend
-    with fj.patch_sys_modules({"jax": j_mod, "jax.numpy": jnp_mod, "jax.lax": lax_mod}):
+    with fj.patch_sys_modules({"jax": j_mod, "jax.numpy": jnp_mod, "jax.lax": lax_mod, "jax.sharding": j_mod.sharding}):
         mesh = spmd_mesh.build_stage_mesh(devs2, (2, 4), ("dp", "tp"), pp_size=1, pp_rank=0, ring_order=False)
         assert mesh.devices.shape == (2, 4) and mesh.axis_names == ("dp", "tp")
 
@@ -124,7 +124,7 @@ def test_strict_32dev_rank1_non_addressable_placement_across_subsystems() -> Non
     j_mod, jnp_mod, lax_mod = fj.make_jax_modules(fake_jax)
     assert len(all_devs) == 32 and len(local_devs) == 8 and {d.process_index for d in local_devs} == {1}
 
-    with fj.patch_sys_modules({"jax": j_mod, "jax.numpy": jnp_mod, "jax.lax": lax_mod}):
+    with fj.patch_sys_modules({"jax": j_mod, "jax.numpy": jnp_mod, "jax.lax": lax_mod, "jax.sharding": j_mod.sharding}):
         # 1. spmd_mesh helpers on strict non-addressable sharded arrays
         assert spmd_mesh.ensure_local_device(fake_jax, all_devs[0]).process_index == 1
         mesh = fake_jax.sharding.Mesh(np.asarray(all_devs, dtype=object).reshape(4, 8), ("dp", "tp"))
@@ -232,3 +232,64 @@ def test_spmd_mesh_ep_default_infers_visible_devices_and_auto_ep() -> None:
         )
         p_def = spmd_mesh.resolve_parallel_mode({"prefill_parallel_mode": "cp_ep"}, is_moe=True, visible_devices=None)
         assert p_ids.prefill_ep_size == 8 and p_def.prefill_ep_size == 8
+
+
+def test_zero_copy_mesh_alias_handles_set_ordered_addressable_devices() -> None:
+    """Verify zero_copy_mesh_alias succeeds with zero device_put fallback when addressable_devices is set/permuted."""
+    devs = [fj.FakeMultiHostDevice(i, 0) for i in range(8)]
+    fake_jax = fj.FakeMultiHostJax(devs, local_process_index=0)
+    j_mod, jnp_mod, lax_mod = fj.make_jax_modules(fake_jax)
+
+    class _SetNamedSharding(fj.FakeNamedSharding):
+        def __init__(self, mesh: fj.FakeMesh, spec: tuple[object, ...]) -> None:
+            super().__init__(mesh, spec, local_process_index=0)
+            self._ordered = list(self.addressable_devices)
+            self.addressable_devices = set(reversed(self._ordered))
+
+        def addressable_devices_indices_map(self, full_shape: tuple[int, ...]) -> dict[object, tuple[slice, ...]]:
+            orig, self.addressable_devices = self.addressable_devices, self._ordered
+            try:
+                return super().addressable_devices_indices_map(full_shape)
+            finally:
+                self.addressable_devices = orig
+
+    j_mod.sharding = types.SimpleNamespace(
+        Mesh=fj.FakeMesh, NamedSharding=_SetNamedSharding, PartitionSpec=lambda *a: tuple(a),
+    )
+    with fj.patch_sys_modules({"jax": j_mod, "jax.numpy": jnp_mod, "jax.lax": lax_mod, "jax.sharding": j_mod.sharding}):
+        m_cp = fj.FakeMesh(np.asarray(devs, dtype=object), ("cp",))
+        m_tp = fj.FakeMesh(np.asarray(devs, dtype=object), ("tp",))
+        arr = fj.FakeMultiHostArray(np.arange(32, dtype=np.float32).reshape(16, 2), sharding=_SetNamedSharding(m_cp, ("cp",)))
+        arr.addressable_shards = [
+            fj.FakeShard(d, (slice(2 * i, 2 * (i + 1)), slice(None)), np.arange(i * 4, (i + 1) * 4, dtype=np.float32).reshape(2, 2))
+            for i, d in enumerate(devs)
+        ]
+        aliased = spmd_mesh.zero_copy_mesh_alias(arr, m_tp, ("tp",))
+        assert fake_jax.device_put_calls == []
+        assert len(fake_jax.make_array_calls) == 1
+        np.testing.assert_array_equal(np.asarray(aliased), np.arange(32, dtype=np.float32).reshape(16, 2))
+
+    from _test_helpers import require_jax
+
+    jax, jnp, rdevs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    m1 = Mesh(np.asarray(rdevs, dtype=object), ("cp",))
+    m2 = Mesh(np.asarray(rdevs, dtype=object), ("tp",))
+    host = np.arange(64, dtype=np.float32).reshape(16, 4)
+    arr_cp = jax.device_put(jnp.asarray(host), NamedSharding(m1, P("cp")))
+    comp_events: list[str] = []
+    listening = [True]
+    jax.monitoring.register_event_listener(
+        lambda name, **_kw: comp_events.append(name) if (listening[0] and ("compile" in name or "device_put" in name)) else None
+    )
+    try:
+        with patch.object(jax, "device_put", side_effect=AssertionError("unexpected fallback to jax.device_put")):
+            arr_tp = spmd_mesh.zero_copy_mesh_alias(arr_cp, m2, ("tp",))
+    finally:
+        listening[0] = False
+    assert comp_events == []
+    assert [s.data.unsafe_buffer_pointer() for s in arr_tp.addressable_shards] == [
+        s.data.unsafe_buffer_pointer() for s in arr_cp.addressable_shards
+    ]
+    np.testing.assert_array_equal(np.asarray(jax.device_get(arr_tp)), host)

@@ -215,3 +215,25 @@ def test_b8_glm5_mtp_spec_and_pp_pipeline_routing() -> None:
     extra: dict = {}
     assert spawn.resolve_runner_for_model_type("qwen_3_tpu", pp_size=2, extra_init_config=extra) == "pipeline"
     assert extra["inner_runner"] == spawn.MODEL_TYPE_TO_RUNNER["qwen_3_tpu"]
+
+
+def test_engine_config_projects_shard_cache_keys_to_worker_fragment() -> None:
+    from rtp_llm.tpu.engine.config import engine_config
+
+    frag = engine_config.project_host_config_to_fragment(
+        {},
+        engine_cfg={
+            "shard_cache_dir": "/dev/shm/liukan_w8/shard_lru",
+            "allow_shm_shard_cache": True,
+            "shard_lru_port": 19850,
+            "ple_allow_lru": False,
+            "ple_pin_lru": False,
+            "trunk_allow_lru": True,
+            "trunk_allow_lru_write": False,
+            "peer_shard_base_urls": "http://192.0.2.118:19850",
+        },
+    )
+    assert frag["shard_cache_dir"] == "/dev/shm/liukan_w8/shard_lru"
+    assert frag["allow_shm_shard_cache"] is True and frag["shard_lru_port"] == 19850
+    assert frag["ple_allow_lru"] is False and frag["trunk_allow_lru_write"] is False
+    assert frag["peer_shard_base_urls"] == "http://192.0.2.118:19850"

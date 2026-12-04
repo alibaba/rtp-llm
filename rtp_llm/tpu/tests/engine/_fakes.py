@@ -226,7 +226,7 @@ class FakeWorkerClient(p.WorkerClient):
         handlers: Optional[Dict[str, Callable[[Dict[str, Any]], Any]]] = None,
         *,
         respond_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
-        max_in_flight: int = 1,
+        max_in_flight: int = 2,
         proto_v2: bool = True,
         hidden_dim: int = 4,
         hidden_wire: Optional[Tuple[bytes, str, List[int]]] = None,
@@ -472,6 +472,8 @@ def ensure_ops_stub(repo_root: Path) -> None:
     ops = types.ModuleType("rtp_llm.ops")
     ops.__getattr__ = lambda _n: None
     sys.modules["rtp_llm.ops"] = ops
+    if "rtp_llm" in sys.modules:
+        sys.modules["rtp_llm"].ops = ops
 
 
 class FakeGptBase:

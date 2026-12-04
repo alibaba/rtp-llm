@@ -289,13 +289,11 @@ class RsVerifyRollback:
             rlay = _build_direct_layout(n, max(s_bk, max(1, -(-len(ord_s) // n)) * n), rs._kv_num_blocks, pt, seq_ps, ord_s)
             assert rlay is not None
             rs._engage(rlay)
-            rs._live_map.update(rlay.slot_map)
             try:
                 self._replay_q1(rs, rlay, rlay.bucket, s_pps, rejected, t_ov)
                 rs.adopt_to_store()
             finally:
                 rs._stacked = rs._layout = None
-                rs._live_map.clear()
 
 
 def can_capture_tok0(jax_mod: Any, stacked: Optional[Mapping[Tuple[str, int], Any]], n: int) -> bool:

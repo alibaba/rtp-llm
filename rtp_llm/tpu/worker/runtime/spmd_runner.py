@@ -151,7 +151,6 @@ class SpmdKvPool:
         self.tp_axis = tp_axis if self.tp_size > 1 else None
         self.pspec = P(self.outer_axis, None, None, self.tp_axis, None)
         self.sharding = spmd_mesh.make_sharding(mesh, tuple(self.pspec))
-        self._mover_cache: Tuple[Any, Any] = (None, None)
         self.layers: List[Any] = []
         self.reset_layers()
 
@@ -172,187 +171,61 @@ class SpmdKvPool:
     def replace_all(self, arrs: Sequence[Any]) -> None:
         self.layers = list(arrs)
 
-    def _alloc_local(self, r: int, bid: int) -> int:
-        if (r, bid) in self._rank_block_map:
-            return self._rank_block_map[(r, bid)]
-        used = self._rank_used_pages[r]
-        ppr = self.pages_per_rank
-        start = self._rank_next_page[r] % ppr
-        cand = next(((start + off) % ppr for off in range(ppr) if (start + off) % ppr not in used), None)
-        if cand is None:
-            raise PreEnqueueError(f"SpmdKvPool rank {r} exhausted (pages_per_rank={ppr}, bid={bid})")
-        used.add(cand)
-        self._rank_block_map[(r, bid)] = cand
-        self._rank_next_page[r] = (cand + 1) % ppr
-        return cand
-
     def block_loc(self, block_id: int, *, allocate: bool = False) -> Tuple[int, int]:
+        del allocate
         bid = int(block_id)
-        if bid in self._block_loc_map:
-            return self.physical_loc(*self._block_loc_map[bid])
-        if self.num_ranks <= 1 and not 0 <= bid < self.pages_per_rank:
-            raise ValueError(f"SpmdKvPool block_id={bid} out of range [0, {self.pages_per_rank})")
-        r = 0 if self.num_ranks <= 1 else (bid // self.pages_per_rank) % self.num_ranks
-        lp = bid if self.num_ranks <= 1 else (self._alloc_local(r, bid) if allocate else (bid % self.pages_per_rank))
-        if allocate:
-            self._block_loc_map[bid] = (r, lp)
-        return self.physical_loc(r, lp)
+        if not 0 <= bid < self.num_pages:
+            raise ValueError(f"SpmdKvPool block_id={bid} out of range [0, {self.num_pages})")
+        if self.num_ranks <= 1:
+            return self.physical_loc(0, bid)
+        return self.physical_loc(bid // self.pages_per_rank, bid % self.pages_per_rank)
 
-    def _plan_seq_pages(
+    def check_capacity_for_batch(
         self,
         block_tables: Sequence[Sequence[int]],
         slot_indices: Optional[Sequence[int]] = None,
         batch_bucket: Optional[int] = None,
+        *,
+        seq_lens: Optional[Sequence[int]] = None,
+        q_lens: Optional[Sequence[int]] = None,
     ) -> List[int]:
+        del slot_indices, batch_bucket
         if not block_tables:
             return []
-        if self.num_ranks == 1:
-            seen = set(self._block_loc_map)
-            for row in block_tables:
-                for b in row:
-                    bi = int(b)
-                    if not 0 <= bi < self.pages_per_rank:
-                        raise PreEnqueueError(f"SpmdKvPool block_id={bi} out of range [0, {self.pages_per_rank})")
-                    seen.add(bi)
-            if len(seen) > self.num_pages:
-                raise PreEnqueueError(f"SpmdKvPool exhausted (num_pages={self.num_pages})")
-            return [0] * len(block_tables)
-        n = len(block_tables)
-        raw_eff = max(n, self.num_ranks) if batch_bucket is None else max(int(batch_bucket), self.num_ranks)
-        eff = ((raw_eff + self.num_ranks - 1) // self.num_ranks) * self.num_ranks
-        sim_bids: List[set] = [set() for _ in range(self.num_ranks)]
-        for rk, bi in self._rank_block_map:
-            sim_bids[rk].add(bi)
-        sim_loc: Dict[int, int] = {bi: loc[0] for bi, loc in self._block_loc_map.items()}
-        total_used, sim_seq_rank, batch_bid_rank = len(sim_loc), {}, {}
-        batch_rank_counts, ranks = [0] * self.num_ranks, [-1] * n
-
-        def _slot_rank(i: int, fallback: int) -> int:
-            if slot_indices is not None and i < len(slot_indices) and slot_indices[i] is not None:
-                sv = int(slot_indices[i])
-                if sv >= 0:
-                    return spmd_mesh.dp_kv_rank_for_slot(sv % eff, eff, self.num_ranks)
-            return fallback
-
-        def _apply_row(r: int, row: Sequence[int]) -> None:
-            nonlocal total_used
-            for b in row:
-                bi = int(b)
-                if bi < 0:
-                    raise PreEnqueueError(f"SpmdKvPool invalid negative block_id={bi}")
-                if bi in batch_bid_rank and batch_bid_rank[bi] != r:
-                    raise PreEnqueueError(
-                        f"SpmdKvPool block_id={bi} shared across different ranks in batch ({batch_bid_rank[bi]} vs {r})"
-                    )
-                batch_bid_rank[bi] = r
-                if bi not in sim_bids[r]:
-                    if len(sim_bids[r]) >= self.pages_per_rank:
-                        raise PreEnqueueError(
-                            f"SpmdKvPool rank {r} exhausted (pages_per_rank={self.pages_per_rank}, bid={bi})"
-                        )
-                    if bi not in sim_loc:
-                        if total_used >= self.num_pages:
-                            raise PreEnqueueError(f"SpmdKvPool exhausted (num_pages={self.num_pages}, bid={bi})")
-                        total_used += 1
-                    elif sim_loc[bi] != r:
-                        sim_bids[sim_loc[bi]].discard(bi)
-                    sim_bids[r].add(bi)
-                    sim_loc[bi] = r
-
-        for i, row in enumerate(block_tables):
-            if row and (root := int(row[0])) in self._seq_rank_by_root:
-                r = self._seq_rank_by_root[root]
-                ranks[i] = r
-                batch_rank_counts[r] += 1
-                _apply_row(r, row)
-        for i, row in enumerate(block_tables):
-            if ranks[i] != -1:
-                continue
-            if not row:
-                base_r = _slot_rank(i, i % self.num_ranks)
-                r = min(
-                    range(self.num_ranks),
-                    key=lambda rk: (batch_rank_counts[rk], len(sim_bids[rk]), (rk - base_r) % self.num_ranks),
-                )
-            else:
-                root = int(row[0])
-                if root in sim_seq_rank:
-                    r = sim_seq_rank[root]
-                else:
-                    base_r, uniq_bids = _slot_rank(i, root % self.num_ranks), {int(b) for b in row}
-                    r = min(
-                        range(self.num_ranks),
-                        key=lambda rk: (
-                            0 if len(sim_bids[rk]) + len(uniq_bids - sim_bids[rk]) <= self.pages_per_rank else 1,
-                            batch_rank_counts[rk],
-                            len(sim_bids[rk]),
-                            (rk - base_r) % self.num_ranks,
-                        ),
-                    )
-                    sim_seq_rank[root] = r
-                _apply_row(r, row)
-            batch_rank_counts[r] += 1
-            ranks[i] = r
-        return ranks
-
-    def check_capacity_for_batch(
-        self, block_tables: Sequence[Sequence[int]], slot_indices: Optional[Sequence[int]] = None,
-        batch_bucket: Optional[int] = None,
-    ) -> List[int]:
-        return self._plan_seq_pages(block_tables, slot_indices=slot_indices, batch_bucket=batch_bucket)
+        return spmd_mesh.resolve_dp_seq_ranks(
+            block_tables,
+            seq_lens,
+            q_lens,
+            self.page_size,
+            self.num_ranks,
+            self.pages_per_rank,
+            num_blocks=self.num_pages,
+            exc_type=PreEnqueueError,
+        )
 
     def assign_seq_pages(
-        self, block_tables: Sequence[Sequence[int]], slot_indices: Optional[Sequence[int]] = None,
+        self,
+        block_tables: Sequence[Sequence[int]],
+        slot_indices: Optional[Sequence[int]] = None,
         batch_bucket: Optional[int] = None,
+        *,
+        seq_lens: Optional[Sequence[int]] = None,
+        q_lens: Optional[Sequence[int]] = None,
     ) -> Tuple[List[int], List[List[int]]]:
         n = len(block_tables)
         if not n:
             return [], []
-        ranks = self.check_capacity_for_batch(block_tables, slot_indices, batch_bucket)
-        if self.num_ranks == 1:
-            for bid in (int(b) for row in block_tables for b in row):
-                if bid not in self._block_loc_map:
-                    self._block_loc_map[bid] = (0, bid)
-            return ranks, [[int(b) for b in row] for row in block_tables]
-        import jax
-
-        local_tables: List[List[int]] = []
-        for r, row in zip(ranks, block_tables):
-            if row:
-                root = int(row[0])
-                if root not in self._seq_rank_by_root:
-                    self._seq_rank_by_root[root] = r
-            loc_row: List[int] = []
-            for bid in row:
-                bi = int(bid)
-                lp = self._alloc_local(r, bi)
-                prev = self._block_loc_map[bi] if bi in self._block_loc_map else None
-                if prev is not None and prev != (r, lp):
-                    pr, pl = self.physical_loc(*prev)
-                    dr, dl = self.physical_loc(r, lp)
-                    if self._mover_cache[0] != self.sharding:
-                        mv_fn = jax.jit(
-                            lambda a, sr, sp, tr, tp_: a.at[tr, tp_].set(a[sr, sp]),
-                            donate_argnums=(0,),
-                            out_shardings=self.sharding,
-                        )
-                        self._mover_cache = (self.sharding, mv_fn)
-                    self.layers = [self._mover_cache[1](arr, pr, pl, dr, dl) for arr in self.layers]
-                    self._rank_block_map.pop((prev[0], bi), None)
-                    self._rank_used_pages[prev[0]].discard(prev[1])
-                self._block_loc_map[bi] = (r, lp)
-                loc_row.append(lp)
-            local_tables.append(loc_row)
-        if self.physical_ranks == 1:
-            return [0] * n, [[r * self.pages_per_rank + p for p in row] for r, row in zip(ranks, local_tables)]
-        return ranks, local_tables
+        ranks = self.check_capacity_for_batch(
+            block_tables, slot_indices, batch_bucket, seq_lens=seq_lens, q_lens=q_lens
+        )
+        if self.num_ranks == 1 or self.physical_ranks == 1:
+            return ([0] * n if self.physical_ranks == 1 else ranks), [[int(b) for b in row] for row in block_tables]
+        ppr = self.pages_per_rank
+        return ranks, [[(int(b) % ppr) if int(b) >= 0 else int(b) for b in row] for row in block_tables]
 
     def free_blocks(self, block_ids: Sequence[int]) -> None:
-        for bid in (int(b) for b in block_ids):
-            if (loc := self._block_loc_map.pop(bid, None)) is not None:
-                self._rank_block_map.pop((loc[0], bid), None)
-                self._rank_used_pages[loc[0]].discard(loc[1])
-            self._seq_rank_by_root.pop(bid, None)
+        del block_ids
+        return None
 
     def reset_layers(self) -> None:
         import jax
@@ -366,11 +239,6 @@ class SpmdKvPool:
             out_shardings=self.sharding,
         )
         self.layers = [alloc() for _ in range(self.num_layers)]
-        self._seq_rank_by_root: Dict[int, int] = {}
-        self._rank_block_map: Dict[Tuple[int, int], int] = {}
-        self._block_loc_map: Dict[int, Tuple[int, int]] = {}
-        self._rank_next_page: List[int] = [0] * self.num_ranks
-        self._rank_used_pages: List[set] = [set() for _ in range(self.num_ranks)]
 
     def remap_to_mesh(self, mesh: Any, *, outer_axis: Optional[str], tp_axis: Optional[str]) -> None:
         import jax
@@ -570,9 +438,12 @@ class TpuSpmdRunner(pd_wire.GenericPdKvWireMixin, TpuModelRunnerBase):
             cu_eff = [0]
             for q in q_lens:
                 cu_eff.append(cu_eff[-1] + q)
+        is_tv = INPUT_IS_TARGET_VERIFY in inputs and bool(inputs[INPUT_IS_TARGET_VERIFY])
         mode = str(
-            (inputs[INPUT_MODE] if INPUT_MODE in inputs else None)
-            or (MODE_DECODE if (all(q == 1 for q in q_lens) or bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])) else MODE_PREFILL)
+            MODE_DECODE
+            if is_tv
+            else (inputs[INPUT_MODE] if INPUT_MODE in inputs else None)
+            or (MODE_DECODE if all(q == 1 for q in q_lens) else MODE_PREFILL)
         ).lower()
         return (
             batch_meta.ForwardFront(dict(inputs), mode, tok_ids, pos, cu_eff, seq_lens, bt, q_lens, len(seq_lens), len(tok_ids)),
@@ -581,9 +452,9 @@ class TpuSpmdRunner(pd_wire.GenericPdKvWireMixin, TpuModelRunnerBase):
         )
 
     def resolve_tail_blocks(
-        self, inputs: Mapping[str, Any], tags: Sequence[str], num_seqs: int
+        self, inputs: Mapping[str, Any], tags: Sequence[str], num_seqs: int, *, page_size: Optional[int] = None
     ) -> Dict[str, List[Optional[int]]]:
-        return {tag: [batch_meta.cache_block_tail(inputs, tag, i) for i in range(num_seqs)] for tag in tags}
+        return {tag: [batch_meta.cache_block_tail(inputs, tag, i, page_size=page_size) for i in range(num_seqs)] for tag in tags}
 
     def finish_forward_resp(
         self, resp: Dict[str, Any], order: Optional[Sequence[int]], orig_cu: Sequence[int], inputs: Mapping[str, Any]
@@ -615,12 +486,19 @@ class TpuSpmdRunner(pd_wire.GenericPdKvWireMixin, TpuModelRunnerBase):
         sharding_or_device: Any = None, hidden_sharding: Any = None, chunk_rows: int = 4096,
         resolve_buckets: Optional[Sequence[int]] = None, warm_rows: bool = False,
         hidden_dtypes: Optional[Sequence[Any]] = None, prewarm_pad_rows: bool = False,
+        prewarm_logits: bool = False, gather_buckets: Optional[Sequence[int]] = None,
+        slice_sources: Optional[Sequence[int]] = None, warm_alias: bool = True, warm_future_map: bool = True,
+        future_map_buckets: Optional[Sequence[int]] = None, gather_max_rows: Optional[int] = None,
+        gather_sharding: Optional[str] = None, greedy_buckets: Optional[Sequence[int]] = None,
     ) -> Tuple[int, ...]:
         """Pre-warm bucketed greedy sampling, future-token map updates, and input token resolution."""
         return prewarm_sampling_and_future_map(
             self, buckets, lm_head=lm_head, hidden_size=hidden_size, sharding_or_device=sharding_or_device,
             hidden_sharding=hidden_sharding, chunk_rows=chunk_rows, resolve_buckets=resolve_buckets,
             warm_rows=warm_rows, hidden_dtypes=hidden_dtypes, prewarm_pad_rows=prewarm_pad_rows,
+            prewarm_logits=prewarm_logits, gather_buckets=gather_buckets, slice_sources=slice_sources,
+            warm_alias=warm_alias, warm_future_map=warm_future_map, future_map_buckets=future_map_buckets,
+            gather_max_rows=gather_max_rows, gather_sharding=gather_sharding, greedy_buckets=greedy_buckets,
         )
 
     def base_state_panel(self, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -707,11 +585,11 @@ def _pad_2d_to_bucket(jax: Any, arr: Any, bucket: int, *, out_sharding: Any = No
     n_cur = int(arr.shape[0])
     if arr.ndim == 2 and n_cur == bucket:
         return arr
-    if arr.ndim == 2 and n_cur > bucket:
-        from rtp_llm.tpu.worker.modules.base import sampling
+    from rtp_llm.tpu.worker.modules.base import sampling
 
-        return sampling._slice_rows(jax, arr, bucket)
-    out_sh = _out_sharding_for(jax, out_sharding)
+    if arr.ndim == 2 and n_cur > bucket:
+        return sampling._slice_rows(jax, arr, bucket, out_sharding=out_sharding)
+    out_sh = sampling.aligned_row_sharding(jax, _out_sharding_for(jax, out_sharding), bucket)
     sh_id = _sharding_key(out_sh)
     ck = ("pad_2d", tuple(int(d) for d in arr.shape), arr.dtype, int(bucket), sh_id)
     if ck not in _PAD_2D_JIT_CACHE:
@@ -743,100 +621,129 @@ def _broadcast_rows_to_width(jax: Any, arr: Any, row_width: int, *, out_sharding
     return _BCAST_ROWS_JIT_CACHE[ck](arr)
 
 
+def _dev_fill_buf(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, fill_val: int, sharding: Any) -> Any:
+    if sharding is not None:
+        return jax.jit(lambda _s=shape, _d=dtype, _v=fill_val: jnp.full(_s, _v, dtype=_d) if _v else jnp.zeros(_s, dtype=_d), out_shardings=sharding)()
+    return jnp.full(shape, fill_val, dtype=dtype) if fill_val else jnp.zeros(shape, dtype=dtype)
+
+
 def prewarm_sampling_and_future_map(
-    runner: Any,
-    buckets: Optional[Sequence[int]] = None,
-    *,
-    lm_head: Any = None,
-    hidden_size: Optional[int] = None,
-    sharding_or_device: Any = None,
-    hidden_sharding: Any = None,
-    chunk_rows: int = 4096,
-    resolve_buckets: Optional[Sequence[int]] = None,
-    warm_rows: bool = False,
-    hidden_dtypes: Optional[Sequence[Any]] = None,
-    prewarm_pad_rows: bool = False,
+    runner: Any, buckets: Optional[Sequence[int]] = None, *, lm_head: Any = None, hidden_size: Optional[int] = None,
+    sharding_or_device: Any = None, hidden_sharding: Any = None, chunk_rows: int = 4096,
+    resolve_buckets: Optional[Sequence[int]] = None, warm_rows: bool = False, hidden_dtypes: Optional[Sequence[Any]] = None,
+    prewarm_pad_rows: bool = False, prewarm_logits: bool = False, gather_buckets: Optional[Sequence[int]] = None,
+    slice_sources: Optional[Sequence[int]] = None, warm_alias: bool = True, warm_future_map: bool = True,
+    future_map_buckets: Optional[Sequence[int]] = None, gather_max_rows: Optional[int] = None,
+    gather_sharding: Optional[str] = None, greedy_buckets: Optional[Sequence[int]] = None,
 ) -> Tuple[int, ...]:
     """Pre-warm ``compiled_greedy_sample_chunked`` and future-map helpers across active buckets."""
-    import numpy as np
+    from rtp_llm.tpu.worker.modules.base import sampling
+    from . import runner_base
 
     jax = require_worker_jax("spmd_runner", "prewarm_sampling_and_future_map")
     import jax.numpy as jnp
 
     eff_buckets = resolve_future_map_buckets(runner, buckets)
+    greedy_b = eff_buckets if greedy_buckets is None else tuple(sorted({int(b) for b in greedy_buckets if int(b) > 0}))
     out_sharding = _out_sharding_for(jax, sharding_or_device)
+    tok_sh, tok_div, tok_ax = None, 1, None
+    if spmd_mesh._is_named_sharding(out_sharding):
+        for ax in ("cp", "dp"):
+            if ax in out_sharding.mesh.axis_names and int(out_sharding.mesh.shape[ax]) > 1:
+                tok_ax, tok_div = ax, int(out_sharding.mesh.shape[ax])
+                tok_sh = jax.sharding.NamedSharding(out_sharding.mesh, jax.sharding.PartitionSpec(ax, None))
+                break
     ready_vals: List[Any] = []
-    if lm_head is not None:
-        from rtp_llm.tpu.worker.modules.base import sampling
 
+    def _push(val: Any) -> None:
+        ready_vals.append(val)
+        if len(ready_vals) >= 8:
+            jax.block_until_ready(ready_vals)
+            ready_vals.clear()
+
+    b_set = set(eff_buckets)
+    src_set = sorted({int(s) for s in (slice_sources or ()) if int(s) > 0} | (b_set if prewarm_logits else set()))
+    if lm_head is not None:
         lm_arr = jnp.asarray(lm_head)
         h_dim = int(lm_arr.shape[1]) if hidden_size is None else int(hidden_size)
-        if hidden_dtypes is not None:
-            h_dts = tuple(hidden_dtypes)
-        elif lm_arr.dtype in (jnp.bfloat16, jnp.uint16):
-            h_dts = (jnp.float32, jnp.bfloat16)
-        else:
-            h_dts = (jnp.float32,)
+        h_dts = tuple(hidden_dtypes) if hidden_dtypes is not None else ((jnp.float32, jnp.bfloat16) if lm_arr.dtype in (jnp.bfloat16, jnp.uint16) else (jnp.float32,))
         h_target = hidden_sharding if hidden_sharding is not None else out_sharding
         put_target = h_target if h_target is not None else (lm_arr.sharding if lm_arr.committed else None)
-        b_set = set(eff_buckets)
         max_pad_b = min(max(eff_buckets), 32) if (prewarm_pad_rows and eff_buckets) else 0
+        dec_gather = {b for b in eff_buckets if b >= tok_div and b % tok_div == 0} if tok_ax == "dp" else set()
+        g_set = sorted({int(g) for g in (gather_buckets or ()) if int(g) > 0} | dec_gather)
+        sh_specs: List[Tuple[Any, int]] = []
+        seen_sh: set = set()
+        for sh_c, d_c in ((put_target, 1), (out_sharding, 1), (tok_sh, tok_div)):
+            if (sk := sampling._sharding_key(sh_c)) not in seen_sh and (sh_c is not None or not sh_specs):
+                seen_sh.add(sk)
+                sh_specs.append((sh_c, d_c))
         for h_dt in h_dts:
-            for b in eff_buckets:
-                dummy_h = jnp.zeros((b, h_dim), dtype=h_dt)
-                if put_target is not None:
-                    dummy_h = jax.device_put(dummy_h, put_target)
-                ready_vals.append(
-                    sampling.compiled_greedy_sample_chunked(
-                        dummy_h, lm_arr, chunk_rows=chunk_rows, buckets=eff_buckets, out_sharding=out_sharding
-                    )
-                )
-            for n_r in range(1, max_pad_b):
-                if n_r in b_set:
+            for sh_in, div_in in sh_specs:
+                is_tok = tok_sh is not None and sampling._sharding_key(sh_in) == sampling._sharding_key(tok_sh)
+                gb_in = [b for b in greedy_b if b % div_in == 0]
+                src_in = [s for s in src_set if s % div_in == 0]
+                g_in = [g for g in g_set if g % div_in == 0]
+                pad_in = [] if is_tok else [n for n in range(1, max_pad_b) if n not in b_set]
+                max_r = max((0, *gb_in, *src_in, *g_in, *pad_in))
+                if max_r <= 0:
                     continue
-                b_tgt = _pick_future_bucket(n_r, eff_buckets)
-                dummy_nr = jnp.zeros((n_r, h_dim), dtype=h_dt)
-                if put_target is not None:
-                    dummy_nr = jax.device_put(dummy_nr, put_target)
-                ready_vals.append(_pad_2d_to_bucket(jax, dummy_nr, b_tgt, out_sharding=put_target))
+                buf_max = _dev_fill_buf(jax, jnp, (max_r, h_dim), h_dt, 0, sh_in)
+                _sl = lambda n, _bm=buf_max, _sh=sh_in: sampling._slice_rows(jax, _bm, n, out_sharding=_sh)
+                for b in gb_in:
+                    dh = _sl(b)
+                    _push(sampling.compiled_greedy_sample_chunked(dh, lm_arr, chunk_rows=chunk_rows, buckets=eff_buckets, out_sharding=out_sharding, return_bucketed=prewarm_logits))
+                    if prewarm_logits:
+                        _push(sampling.compiled_lm_head_logits(dh, lm_arr, buckets=eff_buckets, out_sharding=out_sharding, return_bucketed=True))
+                    if is_tok and warm_alias:
+                        _push(spmd_mesh.zero_copy_mesh_alias(dh, out_sharding.mesh, ()))
+                for src_b in src_in:
+                    ds = _sl(src_b)
+                    for tgt_b in eff_buckets:
+                        if src_b > tgt_b:
+                            _push(runner_base._slice_jax_prefix_rows(ds, tgt_b, out_sharding=out_sharding))
+                            if warm_alias and is_tok and tgt_b % div_in == 0:
+                                _push(runner_base._slice_jax_prefix_rows(ds, tgt_b))
+                if not (gather_sharding == "tok" and tok_sh is not None and not is_tok):
+                    g_cap = 32 if gather_max_rows is None else max(1, int(gather_max_rows))
+                    for gb in g_in:
+                        dg = _sl(gb)
+                        if is_tok and warm_alias:
+                            _push(spmd_mesh.zero_copy_mesh_alias(dg, out_sharding.mesh, ()))
+                        for nb in (n for n in sampling.DEFAULT_SAMPLE_BUCKETS if n <= min(gb, g_cap)):
+                            _push(sampling.compiled_gather_rows_bucketed(dg, [0] * nb, out_sharding=out_sharding))
+                for n_r in pad_in:
+                    _push(_pad_2d_to_bucket(jax, _sl(n_r), _pick_future_bucket(n_r, eff_buckets), out_sharding=put_target))
+                if ready_vals:
+                    jax.block_until_ready(ready_vals)
+                    ready_vals.clear()
     subst = runner.token_substitutor
-    if subst is not None and subst.enabled:
+    if warm_future_map and subst is not None and subst.enabled and eff_buckets:
         runner.ensure_future_token_map(sharding_or_device)
-        rw = int(subst.layout.row_width)
-        for b in eff_buckets:
-            slots_pad = np.full((b,), -1, dtype=np.int32)
-            toks_pad = np.zeros((b,), dtype=np.int32)
-            sl_d = (
-                spmd_mesh.put_to_target(jax, slots_pad, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(slots_pad, jnp.int32)
-            )
-            tk_d = (
-                spmd_mesh.put_to_target(jax, toks_pad, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(toks_pad, jnp.int32)
-            )
-            ready_vals.append(
-                runner.update_device_future_map(sl_d, tk_d, sharding_or_device=sharding_or_device)
-                if sharding_or_device is not None
-                else runner.update_device_future_map(sl_d, tk_d)
-            )
-            if (warm_rows or rw > 1) and rw > 1:
-                rw_d = _broadcast_rows_to_width(jax, tk_d, rw, out_sharding=out_sharding)
-                ready_vals.append(
-                    runner.update_device_future_map(sl_d, rw_d, sharding_or_device=sharding_or_device)
-                    if sharding_or_device is not None
-                    else runner.update_device_future_map(sl_d, rw_d)
-                )
-        res_buckets = resolve_future_map_buckets(runner, resolve_buckets) if resolve_buckets is not None else eff_buckets
+        fm_buckets = resolve_future_map_buckets(runner, future_map_buckets) if future_map_buckets is not None else eff_buckets
+        rw, max_b, max_eff = int(subst.layout.row_width), max(fm_buckets), max(eff_buckets)
+        rw_set = ({rw, rw - 1} if rw > 2 else ({rw} if rw > 1 else ())) if (warm_rows or rw > 1) else ()
+        res_buckets = resolve_future_map_buckets(runner, resolve_buckets) if resolve_buckets is not None else fm_buckets
+        sl1_srcs = sorted({s for s in (16, 24, 32, 40, 64, 80, 96, 128, 256) if s <= max_eff})
+        sl_max = _dev_fill_buf(jax, jnp, (max_b,), jnp.int32, -1, out_sharding)
+        tk_max = _dev_fill_buf(jax, jnp, (max((max_b, *sl1_srcs)),), jnp.int32, 0, out_sharding)
+        id_max = _dev_fill_buf(jax, jnp, (max(res_buckets),), jnp.int32, 0, out_sharding)
+        for b in fm_buckets:
+            sl_d = sampling._slice_rows(jax, sl_max, b, out_sharding=out_sharding)
+            tk_d = sampling._slice_rows(jax, tk_max, b, out_sharding=out_sharding)
+            _push(runner.update_device_future_map(sl_d, tk_d, sharding_or_device=sharding_or_device) if sharding_or_device is not None else runner.update_device_future_map(sl_d, tk_d))
+            for r_w in rw_set:
+                row_shs = (out_sharding, tok_sh) if (tok_ax == "dp" and tok_sh is not None and b % tok_div == 0) else (out_sharding,)
+                for r_sh in row_shs:
+                    rw_d = _broadcast_rows_to_width(jax, tk_d, r_w, out_sharding=r_sh)
+                    _push(runner.update_device_future_map(sl_d, rw_d, sharding_or_device=sharding_or_device) if sharding_or_device is not None else runner.update_device_future_map(sl_d, rw_d))
+        for s1 in sl1_srcs:
+            s_buf = sampling._slice_rows(jax, tk_max, s1, out_sharding=out_sharding)
+            for b in eff_buckets:
+                if s1 > b:
+                    _push(sampling._slice_rows(jax, s_buf, b, out_sharding=out_sharding))
         for rb in res_buckets:
-            ids_pad = np.zeros((rb,), dtype=np.int32)
-            id_d = (
-                spmd_mesh.put_to_target(jax, ids_pad, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(ids_pad, jnp.int32)
-            )
-            ready_vals.append(runner.resolve_device_input_ids(id_d))
+            _push(runner.resolve_device_input_ids(sampling._slice_rows(jax, id_max, rb, out_sharding=out_sharding)))
     if ready_vals:
         jax.block_until_ready(ready_vals)
     return eff_buckets

@@ -15,38 +15,46 @@ LOGGER = logging.getLogger("rtp_llm.tpu.worker.spmd_async_proxy")
 _SUBMIT_FAIL_GRACE_S = 0.5
 
 
+def _peer_handle(coord: Any, raw_handle: Any, peer_idx: int) -> int:
+    hdl = int(raw_handle)
+    for proxy in (coord._async_proxy, coord._spec_proxy):
+        if proxy is not None:
+            with proxy._map_lock:
+                peers = proxy._peer_handles[hdl] if hdl in proxy._peer_handles else None
+            if peers is not None and 0 <= peer_idx < len(peers):
+                return int(peers[peer_idx])
+    return hdl
+
+
+def _peer_inputs_for_rank(coord: Any, inputs: Dict[str, Any], peer_idx: int) -> Dict[str, Any]:
+    p_hdl = inputs[protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE] if protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE in inputs else None
+    s_hdl = inputs[protocol.MTP_INPUT_SEED_HIDDENS_HANDLE] if protocol.MTP_INPUT_SEED_HIDDENS_HANDLE in inputs else None
+    if p_hdl is None and s_hdl is None:
+        return inputs
+    out = dict(inputs)
+    for h_key, t_key, hdl in ((protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE, protocol.MTP_INPUT_PAIRED_HIDDENS, p_hdl), (protocol.MTP_INPUT_SEED_HIDDENS_HANDLE, protocol.MTP_INPUT_SEED_HIDDENS, s_hdl)):
+        if hdl is not None:
+            out[h_key] = _peer_handle(coord, hdl, peer_idx)
+            if t_key in out and type(out[t_key]) is not tuple:
+                out.pop(t_key, None)
+    return out
+
+
 def _peer_mtp_commit_and_propose(client: Any, inputs: Dict[str, Any]) -> Dict[str, Any]:
     return client.send_request(protocol.METHOD_MTP_COMMIT_AND_PROPOSE, {"inputs": inputs, "omit_outputs": True})
-
 
 def _peer_mtp_round_submit(client: Any, inputs: Dict[str, Any]) -> Dict[str, Any]:
     return client.send_request(protocol.METHOD_MTP_ROUND_SUBMIT, {"inputs": inputs})
 
-
-def _peer_mtp_round_fetch(
-    client: Any, peer_handle: int, *, block: bool, timeout_ms: int, probe_only: bool = False
-) -> Dict[str, Any]:
-    params: Dict[str, Any] = {
-        ad.FETCH_PARAM_HANDLE: int(peer_handle), ad.FETCH_PARAM_BLOCK: bool(block),
-        ad.FETCH_PARAM_TIMEOUT_MS: int(timeout_ms), "omit_outputs": True,
-    }
-    if probe_only:
-        params["probe_only"] = True
+def _peer_mtp_round_fetch(client: Any, peer_handle: int, *, block: bool, timeout_ms: int, probe_only: bool = False) -> Dict[str, Any]:
+    params: Dict[str, Any] = {ad.FETCH_PARAM_HANDLE: int(peer_handle), ad.FETCH_PARAM_BLOCK: bool(block), ad.FETCH_PARAM_TIMEOUT_MS: int(timeout_ms), "omit_outputs": True}
+    if probe_only: params["probe_only"] = True
     return client.send_request(protocol.METHOD_MTP_ROUND_FETCH, params)
 
-
-def _peer_forward_fetch(
-    client: Any, peer_handle: int, *, block: bool, timeout_ms: int, probe_only: bool = False
-) -> Dict[str, Any]:
+def _peer_forward_fetch(client: Any, peer_handle: int, *, block: bool, timeout_ms: int, probe_only: bool = False) -> Dict[str, Any]:
     if not probe_only:
         return client.forward_fetch(peer_handle, block=block, timeout_ms=timeout_ms, omit_outputs=True)
-    return client.send_request(
-        protocol.METHOD_FORWARD_FETCH,
-        {
-            ad.FETCH_PARAM_HANDLE: int(peer_handle), ad.FETCH_PARAM_BLOCK: False,
-            ad.FETCH_PARAM_TIMEOUT_MS: 0, "omit_outputs": True, "probe_only": True,
-        },
-    )
+    return client.send_request(protocol.METHOD_FORWARD_FETCH, {ad.FETCH_PARAM_HANDLE: int(peer_handle), ad.FETCH_PARAM_BLOCK: False, ad.FETCH_PARAM_TIMEOUT_MS: 0, "omit_outputs": True, "probe_only": True})
 
 
 class _SpmdHandleProxyMixin:
@@ -81,13 +89,13 @@ class _SpmdHandleProxyMixin:
             self._ready_peers.pop(handle, None)
             self._ready_local.pop(handle, None)
 
-    def _submit_lockstep(
-        self, op_name: str, local_submit: Callable[[], int], peer_submit: Callable[[Any], Dict[str, Any]],
-        *, peer_reset_method: Optional[str] = None,
-    ) -> int:
+    def _submit_lockstep(self, op_name: str, local_submit: Callable[[], int], peer_submit: Any, *, peer_reset_method: Optional[str] = None) -> int:
         self._coord._require_not_tainted(op_name)
         executor = self._coord._ensure_executor()
-        futs = [executor.submit(local_submit)] + [executor.submit(peer_submit, c) for c in self._coord._clients]
+        peer_fns = peer_submit if type(peer_submit) is list else [peer_submit for _ in self._coord._clients]
+        if len(peer_fns) != len(self._coord._clients):
+            raise RuntimeError(f"{op_name}: expected {len(self._coord._clients)} peers, got {len(peer_fns)}")
+        futs = [executor.submit(local_submit)] + [executor.submit(fn, c) for c, fn in zip(self._coord._clients, peer_fns)]
         rank_by_fut = {fut: rank for rank, fut in enumerate(futs)}
         remaining, results_by_rank, failed_ranks, first_exc = set(futs), {}, set(), None
         while remaining and first_exc is None:
@@ -205,42 +213,26 @@ class _SpmdAsyncChainProxy(_SpmdHandleProxyMixin, ad.AsyncForwardChain):
     """AsyncForwardChain adapter that mirrors submit/fetch/reset lockstep across SPMD peers."""
 
     def __init__(self, coordinator: Any, local_chain: ad.AsyncForwardChain) -> None:
-        super().__init__(name=f"spmd:{local_chain.name}", max_in_flight=local_chain.max_in_flight, dispatch_fn=lambda _inputs: None)
+        super().__init__(name=f"spmd:{local_chain.name}", max_in_flight=local_chain.max_in_flight, dispatch_fn=lambda _inputs: None, spec_cache=local_chain.spec_cache)
         self._init_proxy_maps(coordinator, local_chain)
 
     def submit(self, inputs: Dict[str, Any]) -> int:
         window = int((inputs[protocol.INPUT_CLIENT_WINDOW] if protocol.INPUT_CLIENT_WINDOW in inputs else protocol.DEFAULT_CLIENT_WINDOW) or protocol.DEFAULT_CLIENT_WINDOW)
-        return self._submit_lockstep(
-            "forward_submit", lambda: self._local.submit(inputs),
-            lambda c: c.forward_submit(inputs, client_window=window), peer_reset_method=protocol.METHOD_FORWARD_RESET,
-        )
+        peer_fns = [(lambda c, pi=i: c.forward_submit(_peer_inputs_for_rank(self._coord, inputs, pi), client_window=window)) for i in range(len(self._coord._clients))]
+        return self._submit_lockstep("forward_submit", lambda: self._local.submit(inputs), peer_fns, peer_reset_method=protocol.METHOD_FORWARD_RESET)
 
     def fetch(self, handle: int, timeout_s: Optional[float] = None) -> Dict[str, Any]:
         timeout_ms = ad.FETCH_TIMEOUT_MS_DEFAULT if timeout_s is None else max(1, int(round(float(timeout_s) * 1000.0)))
-        return self._fetch_lockstep(
-            "forward_fetch", handle, lambda: self._local.fetch(handle, timeout_s=timeout_s),
-            lambda c, ph: _peer_forward_fetch(c, ph, block=True, timeout_ms=timeout_ms),
-        )
+        return self._fetch_lockstep("forward_fetch", handle, lambda: self._local.fetch(handle, timeout_s=timeout_s), lambda c, ph: _peer_forward_fetch(c, ph, block=True, timeout_ms=timeout_ms))
 
     def try_fetch(self, handle: int) -> Dict[str, Any]:
-        return self._try_fetch_lockstep(
-            "forward_fetch(nonblock)", handle,
-            lambda: self._local.probe_ready(handle),
-            lambda c, ph: _peer_forward_fetch(c, ph, block=False, timeout_ms=0, probe_only=True),
-            lambda: self._local.fetch(handle, timeout_s=None),
-            lambda c, ph: _peer_forward_fetch(c, ph, block=True, timeout_ms=ad.FETCH_TIMEOUT_MS_DEFAULT),
-        )
+        return self._try_fetch_lockstep("forward_fetch(nonblock)", handle, lambda: self._local.probe_ready(handle), lambda c, ph: _peer_forward_fetch(c, ph, block=False, timeout_ms=0, probe_only=True), lambda: self._local.fetch(handle, timeout_s=None), lambda c, ph: _peer_forward_fetch(c, ph, block=True, timeout_ms=ad.FETCH_TIMEOUT_MS_DEFAULT))
 
     def probe_ready(self, handle: int) -> Dict[str, Any]:
-        return self._probe_lockstep(
-            "forward_probe", handle, lambda: self._local.probe_ready(handle),
-            lambda c, ph: _peer_forward_fetch(c, ph, block=False, timeout_ms=0, probe_only=True),
-        )
+        return self._probe_lockstep("forward_probe", handle, lambda: self._local.probe_ready(handle), lambda c, ph: _peer_forward_fetch(c, ph, block=False, timeout_ms=0, probe_only=True))
 
     def reset(self) -> List[int]:
-        results = self._coord._fanout_all(
-            lambda: self._local.reset(), lambda client: client.send_request(protocol.METHOD_FORWARD_RESET), op_name="forward_reset",
-        )
+        results = self._coord._fanout_all(lambda: self._local.reset(), lambda client: client.send_request(protocol.METHOD_FORWARD_RESET), op_name="forward_reset")
         self._clear_maps()
         return list(results[0])
 
@@ -253,48 +245,26 @@ class _SpmdSpecPipelineProxy(_SpmdHandleProxyMixin, ad.AsyncSpecPipeline):
     """AsyncSpecPipeline adapter mirroring mtp_round_submit/fetch/reset lockstep across SPMD peers."""
 
     def __init__(self, coordinator: Any, local_pipe: ad.AsyncSpecPipeline) -> None:
-        super().__init__(
-            dispatch_fn=lambda _inputs: ad.SpecDispatchResult(round_future={}, batch=0, num_tokens=0),
-            max_in_flight=local_pipe.max_in_flight, name=f"spmd:{local_pipe.name}",
-        )
+        super().__init__(dispatch_fn=lambda _inputs: ad.SpecDispatchResult(round_future={}, batch=0, num_tokens=0), spec_cache=local_pipe.spec_cache, max_in_flight=local_pipe.max_in_flight, name=f"spmd:{local_pipe.name}")
         self._init_proxy_maps(coordinator, local_pipe)
 
     def submit(self, inputs: Dict[str, Any]) -> int:
-        return self._submit_lockstep(
-            "mtp_round_submit", lambda: self._local.submit(inputs),
-            lambda c: _peer_mtp_round_submit(c, inputs), peer_reset_method=protocol.METHOD_FORWARD_RESET,
-        )
+        peer_fns = [(lambda c, pi=i: _peer_mtp_round_submit(c, _peer_inputs_for_rank(self._coord, inputs, pi))) for i in range(len(self._coord._clients))]
+        return self._submit_lockstep("mtp_round_submit", lambda: self._local.submit(inputs), peer_fns, peer_reset_method=protocol.METHOD_FORWARD_RESET)
 
     def fetch(self, handle: int, timeout_s: Optional[float] = 30.0, poll_interval_s: float = 0.0005) -> Dict[str, Any]:
         timeout_ms = ad.FETCH_TIMEOUT_MS_DEFAULT if timeout_s is None else max(1, int(round(float(timeout_s) * 1000.0)))
-        return self._fetch_lockstep(
-            "mtp_round_fetch", handle, lambda: self._local.fetch(handle, timeout_s=timeout_s, poll_interval_s=poll_interval_s),
-            lambda c, ph: _peer_mtp_round_fetch(c, ph, block=True, timeout_ms=timeout_ms),
-        )
+        return self._fetch_lockstep("mtp_round_fetch", handle, lambda: self._local.fetch(handle, timeout_s=timeout_s, poll_interval_s=poll_interval_s), lambda c, ph: _peer_mtp_round_fetch(c, ph, block=True, timeout_ms=timeout_ms))
 
     def try_fetch(self, handle: int) -> Dict[str, Any]:
-        return self._try_fetch_lockstep(
-            "mtp_round_fetch(nonblock)", handle,
-            lambda: self._local.probe_ready(handle),
-            lambda c, ph: _peer_mtp_round_fetch(c, ph, block=False, timeout_ms=0, probe_only=True),
-            lambda: self._local.fetch(handle, timeout_s=None),
-            lambda c, ph: _peer_mtp_round_fetch(c, ph, block=True, timeout_ms=ad.FETCH_TIMEOUT_MS_DEFAULT),
-        )
+        return self._try_fetch_lockstep("mtp_round_fetch(nonblock)", handle, lambda: self._local.probe_ready(handle), lambda c, ph: _peer_mtp_round_fetch(c, ph, block=False, timeout_ms=0, probe_only=True), lambda: self._local.fetch(handle, timeout_s=None), lambda c, ph: _peer_mtp_round_fetch(c, ph, block=True, timeout_ms=ad.FETCH_TIMEOUT_MS_DEFAULT))
 
     def probe_ready(self, handle: int) -> Dict[str, Any]:
-        return self._probe_lockstep(
-            "mtp_round_probe", handle, lambda: self._local.probe_ready(handle),
-            lambda c, ph: _peer_mtp_round_fetch(c, ph, block=False, timeout_ms=0, probe_only=True),
-        )
+        return self._probe_lockstep("mtp_round_probe", handle, lambda: self._local.probe_ready(handle), lambda c, ph: _peer_mtp_round_fetch(c, ph, block=False, timeout_ms=0, probe_only=True))
 
     def reset(self) -> List[int]:
         if self._coord._clients:
-            results = self._coord._fanout_all(
-                lambda: self._local.reset(),
-                lambda client: client.send_request(protocol.METHOD_FORWARD_RESET),
-                op_name="spec_pipeline_reset",
-            )
-            dropped = list(results[0])
+            dropped = list(self._coord._fanout_all(lambda: self._local.reset(), lambda client: client.send_request(protocol.METHOD_FORWARD_RESET), op_name="spec_pipeline_reset")[0])
         else:
             dropped = list(self._local.reset())
         self._clear_maps()

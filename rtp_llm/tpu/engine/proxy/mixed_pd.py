@@ -157,6 +157,69 @@ def fetch_forward_payload(
     return decode_target_outputs(model, result, outputs_cls)
 
 
+@dataclass(frozen=True)
+class ChunkedPayloadSpec:
+    """One chunk or split sub-batch payload dispatched via ``pipeline_chunked_payloads``."""
+
+    payload: Any
+    raw_attn: Any
+    mode: str
+    q_lens: List[int]
+    store_hook: Any = proxy_forward_store_hook
+
+
+def pipeline_chunked_payloads(
+    model: Any,
+    specs: Sequence[ChunkedPayloadSpec],
+    inputs: Any,
+    attn: Any,
+    outputs_cls: Any,
+    *,
+    window: Optional[int] = None,
+) -> List[Any]:
+    """Execute multi-payload chunks/splits via depth >= 2 submit-ahead FIFO pipelining."""
+    if not specs:
+        return []
+    sync_debug = bool(model.sync_debug) if "sync_debug" in dir(model) else False
+    tp_distributed = int(model._tp_size or 1) > 1 and int(model._world_size or 1) > 1
+    af = model._ensure_async_consumer() if "_ensure_async_consumer" in dir(model) else None
+    af_enabled = bool(af._enabled) if (af is not None and "_enabled" in dir(af)) else True
+    can_pipeline = (
+        not sync_debug
+        and not tp_distributed
+        and len(specs) > 1
+        and af is not None
+        and af_enabled
+        and "submit_async" in dir(af)
+        and "fetch_async" in dir(af)
+    )
+    if not can_pipeline:
+        return [
+            (
+                dispatch_forward_payload(model, sp.payload, sp.raw_attn, inputs, attn, sp.mode, sp.q_lens, outputs_cls)
+                if sp.store_hook is proxy_forward_store_hook
+                else dispatch_forward_payload(
+                    model, sp.payload, sp.raw_attn, inputs, attn, sp.mode, sp.q_lens, outputs_cls, store_hook=sp.store_hook
+                )
+            )
+            for sp in specs
+        ]
+    depth = max(2, int(window) if window is not None else int(af.pipeline_depth))
+    pending: List[Tuple[int, ForwardFetchContext, Any]] = []
+    outputs: List[Any] = []
+    for sp in specs:
+        ack, ctx = submit_forward_payload(
+            model, sp.payload, sp.raw_attn, inputs, attn, sp.mode, sp.q_lens, client_window=depth
+        )
+        pending.append((ack.handle, ctx, sp.store_hook))
+        if len(pending) >= depth:
+            h, pctx, shook = pending.pop(0)
+            outputs.append(fetch_forward_payload(model, h, pctx, outputs_cls, block=True, store_hook=shook))
+    for h, pctx, shook in pending:
+        outputs.append(fetch_forward_payload(model, h, pctx, outputs_cls, block=True, store_hook=shook))
+    return outputs
+
+
 def dispatch_forward_payload(
     model: Any, payload: Dict[str, Any], raw_attn: Any, inputs: Any, attn: Any,
     mode: str, q_lens: List[int], outputs_cls: Any, *, store_hook: Any = proxy_forward_store_hook,
@@ -243,6 +306,9 @@ def forward_mixed_pd(
     dec_pl = build_forward_payload(model, token_ids[:num_dec], all_pos[:num_dec], dec_b, dec_s, dec_q, MODE_DECODE, rids=dec_r, cache_block_tables=extract_cache_block_tables(raw_attn, primary_tag, start=0, stop=num_dec), hiddens_wire=dec_hw, mm_extra=extract_multimodal_payload(inputs, total, token_offset=0, token_limit=num_dec, precomputed_mrope=full_mrope))
     ctx_pl["is_partial_batch"] = True
     dec_pl["is_partial_batch"] = True
-    out_pre = dispatch_forward_payload(model, ctx_pl, raw_attn, inputs, attn, MODE_PREFILL, ctx_q, outputs_cls)
-    out_dec = dispatch_forward_payload(model, dec_pl, raw_attn, inputs, attn, MODE_DECODE, dec_q, outputs_cls)
+    specs = [
+        ChunkedPayloadSpec(payload=ctx_pl, raw_attn=raw_attn, mode=MODE_PREFILL, q_lens=ctx_q),
+        ChunkedPayloadSpec(payload=dec_pl, raw_attn=raw_attn, mode=MODE_DECODE, q_lens=dec_q),
+    ]
+    out_pre, out_dec = pipeline_chunked_payloads(model, specs, inputs, attn, outputs_cls)
     return _merge_outputs(out_dec, out_pre, outputs_cls)

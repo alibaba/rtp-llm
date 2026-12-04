@@ -157,6 +157,7 @@ def load_proxy_class(proxy_path: Optional[Path] = None, extra_ns: Optional[Dict[
     from rtp_llm.tpu import protocol as p
     from rtp_llm.tpu.engine.proxy.async_forward import AsyncForwardConsumer, resolve_enabled
 
+    from rtp_llm.tpu.engine.config.engine_config import resolve_sync_debug
     path = proxy_path or (Path(__file__).resolve().parents[2] / "engine" / "proxy" / "tpu_proxy_model.py")
     definition = next(
         n
@@ -164,6 +165,7 @@ def load_proxy_class(proxy_path: Optional[Path] = None, extra_ns: Optional[Dict[
         if type(n) is ast.ClassDef and n.name == "TpuProxyModel"
     )
     ns: Dict[str, Any] = {
+        "logging": logging,
         "os": os,
         "threading": threading,
         "Any": Any,
@@ -181,6 +183,8 @@ def load_proxy_class(proxy_path: Optional[Path] = None, extra_ns: Optional[Dict[
         "NativePdBridge": SimpleNamespace,
         "AsyncForwardConsumer": AsyncForwardConsumer,
         "resolve_enabled": resolve_enabled,
+        "resolve_sync_debug": resolve_sync_debug,
+        "SYNC_DEBUG_LOG_PREFIX": p.SYNC_DEBUG_LOG_PREFIX,
         "TensorPayload": SimpleNamespace,
         "AUX_HIDDEN_STATES_KEY": p.AUX_HIDDEN_STATES_KEY,
         "DEVICE_HIDDEN_HANDLE_KEY": p.DEVICE_HIDDEN_HANDLE_KEY,

@@ -13,7 +13,7 @@ from rtp_llm.tpu.worker.core.prefill_contract import (
 )
 from rtp_llm.tpu.worker.modules.base import multimodal, ple as ple_mod
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
-from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh
+from rtp_llm.tpu.worker.runtime import aot_compile, async_chain, layer_compile, spmd_mesh
 from rtp_llm.tpu.worker.weights import ple_device, spec_bind as sbind
 from rtp_llm.tpu.worker.weights.peer_clone import SpmdScanWeightsPack
 
@@ -445,7 +445,12 @@ class Qwen38SpmdPrefill:
                     lambda hc, xs: (lambda r: (r[0], (r[1], r[2])))(_step_group(hc, xs[0], xs[1], xs[2], xs[3])),
                     h, (st_stk, grp_w, p_sl_g, p_sc_g),
                 )
-                return h_out, tuple(jax.tree_util.tree_map(lambda a, _k=k: a[_k], st_out_stk) for k in range(sk)), tap_out_stk
+                tap_out = (
+                    tuple(jax.tree_util.tree_map(lambda a, _k=k: a[_k], tap_out_stk) for k in range(sk))
+                    if tap_out_stk
+                    else ()
+                )
+                return h_out, tuple(jax.tree_util.tree_map(lambda a, _k=k: a[_k], st_out_stk) for k in range(sk)), tap_out
 
             tap_sp_list: List[Any] = []
             if tap_stride is not None:
@@ -468,9 +473,7 @@ class Qwen38SpmdPrefill:
                         tap_sp_list.extend((gdn_h_sp, gdn_c_sp))
                     elif need_ring_taps:
                         tap_sp_list.append(P())
-            if sk > 1:
-                tap_sp_list = [P(None, *tuple(sp)) if tuple(sp) else P() for sp in tap_sp_list]
-            tap_sp = tuple(tap_sp_list)
+            tap_sp = (tuple(tap_sp_list),) * sk if (sk > 1 and tap_sp_list) else tuple(tap_sp_list)
             return spmd_mesh.shard_map_compat(jax, _body, mesh=self._mesh, in_specs=(sh_t, st_sp, grp_w_specs, meta_sp), out_specs=(sh_t, st_sp, tap_sp))
 
         return key, self._layer_exec.get_or_build(key, _build, donate_argnums=(1,))
@@ -580,14 +583,14 @@ class Qwen38SpmdPrefill:
 
     def try_forward(
         self, batch: Any, q_all: Any, slots: Sequence[int], capture_aux: bool = False, *,
-        last_only: bool = False, last_only_sample: Optional[bool] = None, return_device: bool = False,
+        last_only: bool = False, last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True,
     ) -> Any:
         del q_all
-        return None if (str(batch.mode) != "prefill" or not batch.seq_lens) else self.forward(batch, slots, capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device)
+        return None if (str(batch.mode) != "prefill" or not batch.seq_lens) else self.forward(batch, slots, capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device)
 
     def forward(
         self, batch: Any, slots: Sequence[int], *, capture_aux: bool = False, last_only: bool = False,
-        last_only_sample: Optional[bool] = None, return_device: bool = False, _is_warmup: bool = False, _reset_tap: bool = True,
+        last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True, _is_warmup: bool = False, _reset_tap: bool = True,
     ) -> Any:
         if _reset_tap:
             self._last_tap_future = None
@@ -613,6 +616,7 @@ class Qwen38SpmdPrefill:
             if cur_pack:
                 groups.append(cur_pack)
             outs = []
+            out_rows_meta: List[Tuple[int, int]] = []
             for idxs in groups:
                 slices = [(int(batch.cu_q[s]), int(batch.cu_q[s + 1])) for s in idxs]
                 mm_f = slice_batch_mm_fields(batch, slices)
@@ -625,7 +629,7 @@ class Qwen38SpmdPrefill:
                         mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
                         mm_extra_input=mm_f.mm_extra_input,
                     )
-                    outs.append(self.forward(sub, [slots[s0]], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, _is_warmup=_is_warmup, _reset_tap=False))
+                    outs.append(self.forward(sub, [slots[s0]], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup, _reset_tap=False))
                 else:
                     toks_p = tuple(t for lo, hi in slices for t in batch.token_ids[lo:hi])
                     pos_p = tuple(p for lo, hi in slices for p in batch.positions[lo:hi])
@@ -640,9 +644,18 @@ class Qwen38SpmdPrefill:
                         mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
                         mm_extra_input=mm_f.mm_extra_input,
                     )
-                    outs.append(self._forward_single(sub, [slots[s] for s in idxs], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, _is_warmup=_is_warmup))
+                    outs.append(self._forward_single(sub, [slots[s] for s in idxs], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup))
+                n_tok_g = sum(hi - lo for lo, hi in slices)
+                s_rows = len(idxs) if ((last_only and not capture_aux) or (capture_aux and last_only_sample)) else n_tok_g
+                out_rows_meta.append((s_rows, n_tok_g))
             if len(outs) == 1:
                 return outs[0]
+            if return_device and not crop_device:
+                if capture_aux:
+                    hf = async_chain.ChunkedTensorFuture([(o[0], (0, sr)) for o, (sr, _) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hidden_size))
+                    af = async_chain.ChunkedTensorFuture([(o[1], (0, ar)) for o, (_, ar) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hc_dim))
+                    return hf, af
+                return async_chain.ChunkedTensorFuture([(o, (0, sr)) for o, (sr, _) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hidden_size))
             if capture_aux:
                 h_l = [o[0] for o in outs]
                 a_l = [o[1] for o in outs]
@@ -656,6 +669,7 @@ class Qwen38SpmdPrefill:
             sl0, prev0, bt0 = int(slots[0]), int(batch.seq_lens[0]), batch.block_tables[0]
             last_out = None
             chunks = []
+            chunk_lens: List[int] = []
             for lo in range(0, tr, self._q_chunk):
                 hi = min(tr, lo + self._q_chunk)
                 mm_f = slice_batch_mm_fields(batch, [(lo, hi)])
@@ -669,14 +683,23 @@ class Qwen38SpmdPrefill:
                 is_last = hi == tr
                 res = self._forward_single(
                     sub, sl0, capture_aux=capture_aux, last_only=(last_only and not capture_aux and is_last),
-                    last_only_sample=last_only_sample, return_device=return_device, _is_warmup=_is_warmup,
+                    last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup,
                 )
                 if last_only and not capture_aux:
                     last_out = res
                 else:
                     chunks.append(res)
+                    chunk_lens.append(hi - lo)
             if last_only and not capture_aux:
                 return last_out
+            if return_device and not crop_device:
+                if capture_aux:
+                    af = async_chain.ChunkedTensorFuture([(o[1], (0, cl)) for o, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hc_dim))
+                    if last_only_sample:
+                        return chunks[-1][0], af
+                    hf = async_chain.ChunkedTensorFuture([(o[0], (0, cl)) for o, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hidden_size))
+                    return hf, af
+                return async_chain.ChunkedTensorFuture([(c, (0, cl)) for c, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hidden_size))
             if capture_aux:
                 h_parts = [o[0] for o in chunks]
                 a_parts = [o[1] for o in chunks]
@@ -687,11 +710,11 @@ class Qwen38SpmdPrefill:
                 return cat_h(h_parts, 0), cat_a(a_parts, 0)
             cat_c = np.concatenate if type(chunks[0]) is np.ndarray else self._jnp.concatenate
             return cat_c(chunks, 0)
-        return self._forward_single(batch, int(slots[0]), capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, _is_warmup=_is_warmup)
+        return self._forward_single(batch, int(slots[0]), capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup)
 
     def _forward_single(
         self, batch: Any, sls: Any, *, capture_aux: bool = False, last_only: bool = False,
-        last_only_sample: Optional[bool] = None, return_device: bool = False, _is_warmup: bool = False,
+        last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True, _is_warmup: bool = False,
     ) -> Any:
         last_only = bool(last_only) and not bool(capture_aux)
         sample_last = bool(last_only_sample) if (capture_aux and last_only_sample is not None) else last_only
@@ -798,21 +821,21 @@ class Qwen38SpmdPrefill:
                             pool_sharding.verify_donated_alias_bytes(compiled, shard_bytes)
                     self._verified_donated_groups.add(gk_v)
 
-            def _record_taps(grp: layer_compile.LayerGroupSpec, t_seq: Any, scan_idx: Optional[int] = None) -> None:
+            def _record_taps(grp: layer_compile.LayerGroupSpec, t_seq: Any) -> None:
                 if tap_stride is None or not t_seq:
                     return
                 t_pos = 0
                 for idx in grp.layer_indices:
                     gdn_on, ple_on = self._layer_sigs[idx]
                     if ple_on and int(self._scan_pack.n_ple) > 0:
-                        conv_taps_by_ple[int(idx)] = t_seq[t_pos] if scan_idx is None else t_seq[t_pos][scan_idx]
+                        conv_taps_by_ple[int(idx)] = t_seq[t_pos]
                         t_pos += 1
                     if gdn_on:
-                        taps_by_gdn[int(idx)] = t_seq[t_pos] if scan_idx is None else t_seq[t_pos][scan_idx]
-                        conv_taps_by_gdn[int(idx)] = t_seq[t_pos + 1] if scan_idx is None else t_seq[t_pos + 1][scan_idx]
+                        taps_by_gdn[int(idx)] = t_seq[t_pos]
+                        conv_taps_by_gdn[int(idx)] = t_seq[t_pos + 1]
                         t_pos += 2
                     elif need_ring:
-                        ring_taps_by_qsa[int(idx)] = t_seq[t_pos] if scan_idx is None else t_seq[t_pos][scan_idx]
+                        ring_taps_by_qsa[int(idx)] = t_seq[t_pos]
                         t_pos += 1
 
             def _run_unrolled(grps: Sequence[layer_compile.LayerGroupSpec], metas: Sequence[Any], hc: Any) -> Any:
@@ -839,7 +862,8 @@ class Qwen38SpmdPrefill:
                 h, new_scan_st, scan_taps = self._layer_exec.call_executable(gk, scan_args)
                 for k_s, grp in enumerate(self._scan_groups):
                     self._set_group_store_state(grp, new_scan_st[k_s])
-                    _record_taps(grp, scan_taps, scan_idx=k_s)
+                    if scan_taps:
+                        _record_taps(grp, scan_taps[k_s])
             if self._tail_groups:
                 h = _run_unrolled(self._tail_groups, self._grp_slot_meta[nh:], h)
 
@@ -902,6 +926,8 @@ class Qwen38SpmdPrefill:
 
             return sampling._slice_rows(jax, smp, n_seq)
         if return_device:
+            if not crop_device:
+                return (smp, aux) if capture_aux else smp
             return (smp[:tr], aux[:tr]) if capture_aux else smp[:tr]
         smp_np = spmd_mesh.to_host_np(jax, smp)[:tr]
         return (smp_np, spmd_mesh.to_host_np(jax, aux)[:tr]) if capture_aux else smp_np
@@ -910,11 +936,7 @@ class Qwen38SpmdPrefill:
         self, buckets: Optional[Sequence[int]] = None, *, capture_aux: Any = False,
         last_only_modes: Sequence[bool] = (False, True), workers: int = 0,
     ) -> List[int]:
-        try:
-            from jax.experimental.pallas import tpu as _pltpu
-            del _pltpu
-        except Exception:  # noqa: BLE001
-            pass
+        aot_compile.prewarm_tpu_wheel_imports()
         return list(warmup_plan.run_prefill_warmup_plan(
             self, buckets, capture_aux=capture_aux, last_only_modes=last_only_modes, workers=workers,
         ).buckets)

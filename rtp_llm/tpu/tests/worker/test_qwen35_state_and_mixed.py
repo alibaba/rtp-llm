@@ -136,9 +136,7 @@ def test_qwen35_gdn_state_isolation_invariants_and_4dev_mixed_pd_parity(tmp_path
     assert c_lru.state_summary()["keys"] == [5, 12]
 
     assert q35.Qwen35Runner.supports_mixed_pd_step is True
-    om = q35.RequestOwnerMap(num_ranks=2, pages_per_rank=4)
-    om.owner_for("req-1", preferred_rank=0)
-    fake_ex = SimpleNamespace(owner_map=om, kv=SimpleNamespace(kv_shards=2, pages_per_rank=4))
+    fake_ex = SimpleNamespace(kv=SimpleNamespace(kv_shards=2, pages_per_rank=4))
     fr = SimpleNamespace(
         _gdn_cycle=q35.GdnRequestStateCycle(4, _NL),
         _last_request_state_plan=object(),
@@ -146,7 +144,7 @@ def test_qwen35_gdn_state_isolation_invariants_and_4dev_mixed_pd_parity(tmp_path
         _executor=fake_ex,
     )
     q35.on_qwen35_async_reset(fr, [1])
-    assert fr._gdn_cycle is None and fr._future_token_ids_map is None and fake_ex.owner_map is not om
+    assert fr._gdn_cycle is None and fr._future_token_ids_map is None
 
     rev_plan = q35.resolve_mixed_batch_plan([0, 4, 0, 2], [0, 3, 4, 6, 7], [[10], [20], [30], [40]], mode=MODE_MIXED, seq_keys=[10, 20, 30, 40])
     assert rev_plan.is_mixed and rev_plan.perm == (1, 3, 0, 2) and rev_plan.inv_perm == (2, 0, 3, 1)
@@ -183,8 +181,10 @@ def test_qwen35_zero_recompile_fixed_caps_warmup_reuse_and_cp_parity(tmp_path) -
     long_cfg = qck.q35_config(_text={"max_position_embeddings": 8192})
     pps_long = q35.resolve_fixed_pages_per_seq(long_cfg, pages_per_rank=600, page_tokens=16)
     assert pps_long == 512 and pps_long > 256
-    om_long = q35.RequestOwnerMap(num_ranks=1, pages_per_rank=600)
-    _, bt_many = q35.sync_kv_block_locs(om_long, [list(range(1, 301))], ["req-long"], pps_long, 1)
+    bt_many = q35.pack_dp_batch_stateless(
+        [1], [300 * 16 - 1], [list(range(1, 301))], 1, pps_long,
+        num_ranks=1, pages_per_rank=600, page_size=16, dp_sharded=False,
+    ).block_tables_local
     assert bt_many.shape == (1, 512) and int(bt_many[0, 299]) == 300 and int(bt_many[0, 300]) == -1
 
     # 2. Zero-recompile across varying n_r, has_mrope, is_mixed + real warmup + KV zeroing + MTP bf16
@@ -199,7 +199,6 @@ def test_qwen35_zero_recompile_fixed_caps_warmup_reuse_and_cp_parity(tmp_path) -
     assert runner._cudagraph_warmed == [1, 2]
     for arr in ex.kv.layers:
         np.testing.assert_array_equal(np.asarray(jax.device_get(arr)), 0)
-    assert len(ex.owner_map._owners) == 0
 
     n_pre0, n_dec0 = len(ex._prefill_jitted), len(ex._decode_jitted)
     n_lp0, n_ld0 = ex._layer_exec.executable_count("prefill"), ex._layer_exec.executable_count("decode")
@@ -362,15 +361,11 @@ def test_qwen35_pd_prefix_cache_cpep_dpep_rank_coherence_and_split_kv(tmp_path) 
     dec = qck.q35_req([25], [8], [0, 1], [[1, 2, 3]], MODE_DECODE, **{INPUT_Q_LENS: [1], INPUT_CACHE_BLOCK_TABLES: {"full": [[1, 2, 3]], "linear": [[-1, 2, 3]]}, "request_ids": [301]})
     assert cos_sim(r_d.forward(dict(dec))["hidden_states"], r_ref.forward(dict(dec))["hidden_states"]) >= 0.999
 
-    # Multi-rank KV migration preserves wire bytes bit-for-bit when a sequence spans ranks 0 and 1
-    om = r_d._executor.owner_map
-    assert om.num_ranks == 2
-    om.local_page(0, 5, protected=(5, 6))
-    om.local_page(1, 6, protected=(5, 6))
+    # Mixed-rank decode request (block 1 on rank 0, block 9 on rank 1) fails closed with Q35KvPoolExhaustedError; wire I/O stays lossless
+    with pytest.raises(q35.Q35KvPoolExhaustedError, match="multiple DP ranks"):
+        r_d.forward(qck.q35_req([25], [8], [0, 1], [[1, 9]], MODE_DECODE, **{INPUT_Q_LENS: [1], "request_ids": [302]}))
     raw_56 = r_d.kv_read([1, 2], full_ls, tag="full")
     r_d.kv_write([5, 6], full_ls, raw_56, tag="full")
-    owners, _ = q35.sync_kv_block_locs(om, [[5, 6]], [("rid", 999)], r_d._executor.pages_per_seq, 1, kv_pool=r_d.kv)
-    assert owners == [0] and om.rank_of_block(5) == 0 and om.rank_of_block(6) == 0
     assert r_d.kv_read([5, 6], full_ls, tag="full") == raw_56
 
 
@@ -488,35 +483,28 @@ def test_qwen35_multirank_overlapping_copy_blocks_chain_and_swap(tmp_path) -> No
         pools=qck.q35_pools(num_blocks=8, page_size=4, slots=8), prefill_token_buckets=[4, 8], decode_buckets=[2], reuse_cache=True,
     ))
     r_d.init()
-    om = r_d._executor.owner_map
     assert r_d.kv.kv_shards == 2
     full_ls = list(r_d._executor.stage_full_attn_layers)
-    om.local_page(0, 1, protected=(1, 2, 3))
-    om.local_page(1, 2, protected=(1, 2, 3))
-    om.local_page(0, 3, protected=(1, 2, 3))
-    assert om.rank_of_block(1) == 0 and om.rank_of_block(2) == 1 and om.rank_of_block(3) == 0
+    # With num_blocks=8, kv_shards=2 (ppr=4): blocks 1, 2 live on rank 0; block 4 lives on rank 1
 
     b_sz = len(r_d.kv_read([1], full_ls, tag="full"))
     p1 = np.full((b_sz // 2,), 0x3FC0, dtype=np.uint16).tobytes()
     p2 = np.full((b_sz // 2,), 0x4010, dtype=np.uint16).tobytes()
     p3 = np.full((b_sz // 2,), 0x4070, dtype=np.uint16).tobytes()
     r_d.kv_write([1], full_ls, p1, tag="full")
-    r_d.kv_write([2], full_ls, p2, tag="full")
-    r_d.kv_write([3], full_ls, p3, tag="full")
-
-    # Overlapping chain [1, 2] -> [2, 3] across distinct ranks
-    assert r_d.copy_blocks([1, 2], [2, 3], layers=full_ls) == {"copied_blocks": 2, "completed": True}
-    assert r_d.kv_read([2], full_ls, tag="full") == p1
-    assert r_d.kv_read([3], full_ls, tag="full") == p2
-
-    # Overlapping swap [1, 2] -> [2, 1] across distinct ranks
-    om.release_blocks([1, 2])
-    om.local_page(0, 1, protected=(1, 2))
-    om.local_page(1, 2, protected=(1, 2))
-    r_d.kv_write([1], full_ls, p1, tag="full")
+    r_d.kv_write([4], full_ls, p2, tag="full")
     r_d.kv_write([2], full_ls, p3, tag="full")
-    assert r_d.copy_blocks([1, 2], [2, 1], layers=full_ls) == {"copied_blocks": 2, "completed": True}
-    assert r_d.kv_read([2], full_ls, tag="full") == p1
+
+    # Overlapping chain [1, 4] -> [4, 2] across distinct ranks
+    assert r_d.copy_blocks([1, 4], [4, 2], layers=full_ls) == {"copied_blocks": 2, "completed": True}
+    assert r_d.kv_read([4], full_ls, tag="full") == p1
+    assert r_d.kv_read([2], full_ls, tag="full") == p2
+
+    # Overlapping swap [1, 4] -> [4, 1] across distinct ranks
+    r_d.kv_write([1], full_ls, p1, tag="full")
+    r_d.kv_write([4], full_ls, p3, tag="full")
+    assert r_d.copy_blocks([1, 4], [4, 1], layers=full_ls) == {"copied_blocks": 2, "completed": True}
+    assert r_d.kv_read([4], full_ls, tag="full") == p1
     assert r_d.kv_read([1], full_ls, tag="full") == p3
 
 
@@ -542,9 +530,7 @@ def test_qwen35_precompile_buckets_8dev_rpa_contract_and_sharded_gdn_zeros(tmp_p
 
     # Negative control: kv_len=0, q_len=1 (legacy decode warmup bug) must fail loudly
     with pytest.raises(ValueError, match="Require 0 < q_len=1 <= kv_len=0"):
-        _assert_rpa_active_contract(
-            np.array([0], np.int32), np.array([0], np.int32), np.array([0, 1], np.int32), np.array([1, 1, 1], np.int32),
-        )
+        _assert_rpa_active_contract(np.array([0], np.int32), np.array([0], np.int32), np.array([0, 1], np.int32), np.array([1, 1, 1], np.int32))
     import importlib.util
     from rtp_llm.tpu.worker.kernels._whl_loader import import_tpu_inference
 
@@ -561,12 +547,7 @@ def test_qwen35_precompile_buckets_8dev_rpa_contract_and_sharded_gdn_zeros(tmp_p
             ref_rpa(q_bad, k_bad, k_bad, kv_bad, jnp.array([0], jnp.int32), jnp.array([0], jnp.int32), jnp.array([0, 1], jnp.int32), jnp.array([1, 1, 1], jnp.int32))
         ref_rpa(q_bad, k_bad, k_bad, kv_bad, jnp.array([1], jnp.int32), jnp.array([0], jnp.int32), jnp.array([0, 1], jnp.int32), jnp.array([1, 1, 1], jnp.int32))
 
-    cfg_4l = qck.q35_config(_text={
-        "num_hidden_layers": 4,
-        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-        "num_experts": 8,
-        "mtp_num_hidden_layers": 0,
-    })
+    cfg_4l = qck.q35_config(_text={"num_hidden_layers": 4, "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"], "num_experts": 8, "mtp_num_hidden_layers": 0})
     ckpt = qck.write_q35_ckpt(str(tmp_path / "precompile_8dev"), cfg_4l, shards=1)
     active_calls, violations = [], []
 
@@ -607,26 +588,11 @@ def test_qwen35_precompile_buckets_8dev_rpa_contract_and_sharded_gdn_zeros(tmp_p
         jax.debug.callback(lambda qp, qs, qv, kvl, _b=bpr: _cp_cb(qp, qs, qv, kvl, _b), args[4], args[5], args[6], args[9])
         return orig_cp_attn(*args, **kwargs)
 
-    runner = q35.Qwen35Runner(
-        _rcfg(
-            ckpt,
-            device_indices=list(range(8)),
-            prefill_parallel_mode="cp_ep",
-            decode_parallel_mode="dp_ep",
-            cp_size=8,
-            dp_size=8,
-            ep_size=8,
-            kv_pool_layout="page_sharded",
-            pools=qck.q35_pools(num_blocks=64, page_size=16, slots=16),
-            decode_buckets=[8, 16, 32],
-            prefill_token_buckets=[64],
-            enable_cuda_graph=True,
-            reuse_cache=True,
-            aot_dispatch=True,
-            layer_jit=True,
-            gmm_rhs_pre=True,
-        )
-    )
+    runner = q35.Qwen35Runner(_rcfg(
+        ckpt, device_indices=list(range(8)), prefill_parallel_mode="cp_ep", decode_parallel_mode="dp_ep",
+        cp_size=8, dp_size=8, ep_size=8, kv_pool_layout="page_sharded", pools=qck.q35_pools(num_blocks=64, page_size=16, slots=16),
+        decode_buckets=[8, 16, 32], prefill_token_buckets=[64], enable_cuda_graph=True, reuse_cache=True, aot_dispatch=True, layer_jit=True, gmm_rhs_pre=True,
+    ))
     with patch.object(mod_rpa, "resolve_rpa_fn", return_value=_wrapped_rpa), patch.object(
         mod_cp_attn, "cp_paged_attn_local", side_effect=_wrapped_cp
     ):
@@ -677,12 +643,7 @@ def test_qwen35_gdn_in_zero_recompile_and_cold_prefill_cache(tmp_path) -> None:
     from rtp_llm.tpu.worker.models.qwen35 import pools as q35_pools
 
     jax, jnp, devs = require_jax(8)
-    cfg_4l = qck.q35_config(_text={
-        "num_hidden_layers": 4,
-        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-        "num_experts": 8,
-        "mtp_num_hidden_layers": 0,
-    })
+    cfg_4l = qck.q35_config(_text={"num_hidden_layers": 4, "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"], "num_experts": 8, "mtp_num_hidden_layers": 0})
 
     # Non-hashable sharding key and FakeJax compatibility (no isinstance/getattr/hasattr/setattr)
     unhashable_sh = {"mock_sharding": [1, 2]}
@@ -730,24 +691,15 @@ def test_qwen35_gdn_in_zero_recompile_and_cold_prefill_cache(tmp_path) -> None:
         jnp.zeros = lambda *a, **k: (zeros_calls.__setitem__(0, zeros_calls[0] + 1) or orig_z(*a, **k))
 
         for m, dax in ((mesh_dec, "dp"), (mesh_pre, None)):
-            for mode_name, st, sls in (
-                ("none", None, ()),
-                ("cold_fresh", st_cold, (0, 1)),
-                ("partial_np", st_part, (0, 2)),
-                ("partial_jax", st_part_jax, (0, 2)),
-            ):
+            for mode_name, st, sls in (("none", None, ()), ("cold_fresh", st_cold, (0, 1)), ("partial_np", st_part, (0, 2)), ("partial_jax", st_part_jax, (0, 2))):
                 q35_pools._prepare_per_layer_gdn_in(st, 8, 3, sls, cfg_4l, 1, m, jax, jnp, dp_ax=dax)
                 e0, z0 = len(events), zeros_calls[0]
                 for _ in range(5):
-                    c_out, r_out, h_out = q35_pools._prepare_per_layer_gdn_in(
-                        st, 8, 3, sls, cfg_4l, 1, m, jax, jnp, dp_ax=dax
-                    )
+                    c_out, r_out, h_out = q35_pools._prepare_per_layer_gdn_in(st, 8, 3, sls, cfg_4l, 1, m, jax, jnp, dp_ax=dax)
                 assert len(events) == e0, f"{mode_name} ({dax}) re-lowered/compiled: {events[e0:]}"
                 assert zeros_calls[0] == z0, f"{mode_name} ({dax}) re-traced jnp.zeros"
                 if mode_name.startswith("partial"):
-                    np.testing.assert_array_equal(
-                        np.asarray(jax.device_get(h_out)), np.array([True, False, True, False, False, False, False, False])
-                    )
+                    np.testing.assert_array_equal(np.asarray(jax.device_get(h_out)), np.array([True, False, True, False, False, False, False, False]))
                     np.testing.assert_allclose(np.asarray(jax.device_get(c_out[0]))[2], 2.5)
                     np.testing.assert_allclose(np.asarray(jax.device_get(r_out[0]))[2], 1.5)
                     np.testing.assert_array_equal(np.asarray(jax.device_get(c_out[1])), 0.0)
@@ -827,34 +779,18 @@ def test_qwen35_bug1a_zero_padded_cbt_loud_read_and_tp_ep_parity(tmp_path) -> No
         r_p.kv_read([5], None, tag="linear")
 
 
-def test_qwen35_bug1b_rank_balance_and_reuse_evict_guard(tmp_path) -> None:
-    """Verify Bug 1B stripe_cp balances j=0 across 8 ranks (>32 prompts) and reuse_cache=True fails loudly on overflow."""
+def test_qwen35_bug1b_stateless_oob_guard(tmp_path) -> None:
+    """Verify stateless DP/CP block bounds fail closed with Q35KvPoolExhaustedError."""
     require_jax(2)
-    om = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=16, allow_lru_evict=False)
-    ranks_j0 = [
-        int(q35.sync_kv_block_locs(om, [[k + 1, k + 41]], [("rid", k)], 2, 1, stripe_cp=True)[1][0, 0]) // 16
-        for k in range(40)
-    ]
-    assert [ranks_j0.count(r) for r in range(8)] == [5] * 8
-    _, bt_re = q35.sync_kv_block_locs(om, [[1, 41]], [("rid", 99)], 2, 1, stripe_cp=True)
-    assert int(bt_re[0, 0]) // 16 == 0 and om.rank_of_block(1) == 0
-
-    om_ev = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=4, allow_lru_evict=False)
-    for k in range(16):
-        q35.sync_kv_block_locs(om_ev, [[k + 1, k + 17]], [("rid", k)], 2, 1, stripe_cp=True)
-    with pytest.raises(ValueError, match="allow_lru_evict=False"):
-        q35.sync_kv_block_locs(om_ev, [[33]], [("rid", 100)], 1, 1, stripe_cp=True)
-    om_lru = q35.RequestOwnerMap(num_ranks=8, pages_per_rank=2, allow_lru_evict=True)
-    assert [om_lru.local_page(0, b) for b in (1, 9, 17)] == [1, 0, 1]
-
     ckpt = qck.write_q35_ckpt(str(tmp_path / "b1b"), qck.q35_config(), shards=1)
     r_reuse = q35.Qwen35Runner(_rcfg(ckpt, device_indices=[0, 1], pools=qck.q35_pools(num_blocks=4, page_size=8, slots=8), prefill_parallel_mode="cp_ep", decode_parallel_mode="dp_ep", cp_size=2, dp_size=2, ep_size=2, kv_pool_layout="page_sharded", reuse_cache=True))
     r_reuse.init()
-    assert r_reuse._executor.owner_map.allow_lru_evict is False
-    for b in (1, 2, 3, 4):
-        r_reuse.forward(qck.q35_req([b] * 4, [0], [0, 4], [[b]], MODE_PREFILL, **{INPUT_Q_LENS: [4], "request_ids": [b]}))
-    with pytest.raises(ValueError, match="allow_lru_evict=False"):
-        r_reuse.forward(qck.q35_req([5] * 4, [0], [0, 4], [[5]], MODE_PREFILL, **{INPUT_Q_LENS: [4], "request_ids": [5]}))
+    for b in (0, 1, 2, 3):
+        r_reuse.forward(qck.q35_req([b + 1] * 4, [0], [0, 4], [[b]], MODE_PREFILL, **{INPUT_Q_LENS: [4], "request_ids": [b + 1]}))
+    with pytest.raises(q35.Q35KvPoolExhaustedError, match="out of range"):
+        r_reuse.forward(qck.q35_req([5] * 4, [0], [0, 4], [[4]], MODE_PREFILL, **{INPUT_Q_LENS: [4], "request_ids": [5]}))
+    with pytest.raises(q35.Q35KvPoolExhaustedError, match="multiple DP ranks"):
+        r_reuse.forward(qck.q35_req([5], [8], [0, 1], [[0, 2]], MODE_DECODE, **{INPUT_Q_LENS: [1], "request_ids": [6]}))
 
 
 @pytest.mark.parametrize("draft_steps", [1, 4])
@@ -867,10 +803,7 @@ def test_qwen35_decode_async_mtp_future_map_zero_recompile_and_parity(tmp_path, 
     pools = qck.q35_pools(mtp=16, num_blocks=64, page_size=8, slots=16)
     common_8 = dict(device_indices=list(range(8)), prefill_parallel_mode="cp_ep", decode_parallel_mode="dp_ep", cp_size=8, dp_size=8, ep_size=8, kv_pool_layout="page_sharded", pools=pools, prefill_token_buckets=[8, 16])
     ref_r = q35.Qwen35Runner(_rcfg(ckpt, **common_8, decode_buckets=[8], async_max_in_flight=None, async_token_subst=False))
-    run = q35.Qwen35Runner(_rcfg(
-        ckpt, **common_8, mtp_num_blocks=16, decode_buckets=[4, 8], gen_num_per_cycle=n_tok,
-        async_max_in_flight=2, async_token_subst=True, enable_cuda_graph=True, reuse_cache=True,
-    ))
+    run = q35.Qwen35Runner(_rcfg(ckpt, **common_8, mtp_num_blocks=16, decode_buckets=[4, 8], gen_num_per_cycle=n_tok, async_max_in_flight=2, async_token_subst=True, enable_cuda_graph=True, reuse_cache=True))
     ref_r.init()
     run.init()
     assert run.async_enabled and run.async_chain.max_in_flight >= 2 and run.token_substitutor.enabled
@@ -947,53 +880,92 @@ def test_b11_qwen35_and_batch_meta_regressions(tmp_path) -> None:
     assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [16]}, 16) is False
     assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [32, 32]}, 16) is True
     assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [32, 8]}, 16) is False
-    with pytest.raises(WorkerRequestError, match="uniform"):
-        bm.prefill_chunk_rounds([0, 32, 40], [0, 0], 16)
+    for fn_chk in (lambda: bm.prefill_chunk_rounds([0, 32, 40], [0, 0], 16), lambda: qb.pages_per_seq_bucket_of(300, max_cap=256)):
+        with pytest.raises((WorkerRequestError, ValueError)):
+            fn_chk()
 
-    with pytest.raises(ValueError, match="exceeds max_cap"):
-        qb.pages_per_seq_bucket_of(300, max_cap=256)
-
-    # KFR/J_o + Huz + HsV: dp_sharded=False packs bucket < num_ranks with rank*ppr+lp and release_key drops live_blocks.
-    om = qb.RequestOwnerMap(num_ranks=8, pages_per_rank=4, allow_lru_evict=False)
-    pk = om.pack_dp_batch([("rid", 1)], [5], [2], [[1, 9]], None, None, 4, 2, owners=[2], dp_sharded=False)
-    assert pk.orig_to_slot == [0] and pk.block_tables_local[0].tolist() == [8 + om.local_page(2, 1), 8 + om.local_page(2, 9)]
-    assert om.live_blocks() == {1, 9} and om.release_key(("rid", 1)) is True and om.live_blocks() == set()
+    # KFR/J_o: dp_sharded=False keeps global block IDs across ranks
+    pk = qb.pack_dp_batch_stateless([1], [16], [[9, 10]], 4, 2, num_ranks=8, pages_per_rank=4, page_size=16, dp_sharded=False)
+    assert pk.orig_to_slot == [0] and pk.owners == [2] and pk.block_tables_local[0].tolist() == [9, 10]
 
     # KH1: kv_shards=8 with dp=1 decode_mesh does NOT shard decode axis 0 on "dp".
     jax, jnp, _ = require_jax(8)
     devs = jax.devices()[:8]
-    pre_m, dec_m = Mesh(np.array(devs), ("cp",)), Mesh(np.array(devs).reshape(1, 8), ("dp", "tp"))
-    qcfg = qck.q35_config()
-    fake_w = SimpleNamespace(prefill_mesh=pre_m, decode_mesh=dec_m, mode_cfg=SimpleNamespace(uses_dp=False, uses_cp=True, prefill_cp_size=8, decode_dp_size=1, prefill_tp_size=1, decode_tp_size=8), tp_size=8)
-    kvp = qp.build_spmd_kv_pool(qcfg, 32, 8, [3], fake_w)
+    pre_m, dec_m, qcfg = Mesh(np.array(devs), ("cp",)), Mesh(np.array(devs).reshape(1, 8), ("dp", "tp")), qck.q35_config()
+    kvp = qp.build_spmd_kv_pool(qcfg, 32, 8, [3], SimpleNamespace(prefill_mesh=pre_m, decode_mesh=dec_m, mode_cfg=SimpleNamespace(uses_dp=False, uses_cp=True, prefill_cp_size=8, decode_dp_size=1, prefill_tp_size=1, decode_tp_size=8), tp_size=8))
     assert kvp.prefill_spec == P("cp", None, "tp") and kvp.decode_spec == P(None, None, "tp")
 
     # KK5: Q35SpmdMtpProposer rejects mm_features on commit & commit_and_propose.
     prop = object.__new__(qsm.Q35SpmdMtpProposer)
-    with pytest.raises(WorkerRequestError, match="multimodal"):
-        prop.commit([[1]], np.zeros((1, 4), np.float32), [[1]], [0], mm_features=[1])
-    with pytest.raises(WorkerRequestError, match="multimodal"):
-        prop.commit_and_propose([[1]], np.zeros((1, 4), np.float32), [[1]], [0], 2, mm_features=[1])
+    for fn_mm in (lambda: prop.commit([[1]], np.zeros((1, 4), np.float32), [[1]], [0], mm_features=[1]), lambda: prop.commit_and_propose([[1]], np.zeros((1, 4), np.float32), [[1]], [0], 2, mm_features=[1])):
+        with pytest.raises(WorkerRequestError, match="multimodal"):
+            fn_mm()
 
     # H7B + Huz runner release_request + free_blocks; F_j active-batch eviction guard.
     ckpt = qck.write_q35_ckpt(str(tmp_path / "b11_h7b"), qck.q35_config(), shards=1)
     run = q35.Qwen35Runner(_rcfg(ckpt, pools=qck.q35_pools(num_blocks=64, page_size=8, slots=8), prefill_token_buckets=[8], decode_buckets=[1], reuse_cache=True))
     run.init()
     assert run._gdn_cycle._max_prefix >= 256
-    run._executor.owner_map.pack_dp_batch([("rid", 71), ("rid", 72)], [1, 2], [2, 2], [[1, 2], [2, 3]], None, None, 2, 2)
-    assert run.release_request(71) is True and 1 not in run._executor.owner_map._h2l[0] and 2 in run._executor.owner_map.live_blocks()
-    run.free_blocks([2, 3])
+    run.forward(qck.q35_req([1, 2], [0], [0, 2], [[1, 2]], MODE_PREFILL, **{INPUT_Q_LENS: [2], "request_ids": [71]}))
+    assert run.release_request(71) is True
+    assert run.free_blocks([2, 3]) >= 0
     cyc_f = qsm.GdnRequestStateCycle(1, 1, lambda xs, axis=0: jnp.concatenate(xs, axis=axis), jnp.zeros)
     cyc_f.incoming({INPUT_MODE: MODE_PREFILL, INPUT_SEQ_LENS: [0, 0], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_TOKEN_IDS: [1, 2, 3, 4], "request_ids": [1, 2]})
     with pytest.raises(RuntimeError, match="capacity=1"):
         cyc_f.outgoing({INPUT_MODE: MODE_PREFILL, INPUT_SEQ_LENS: [0, 0], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_TOKEN_IDS: [1, 2, 3, 4], "request_ids": [1, 2]}, SimpleNamespace(_is_spmd_stacked=False, num_seqs=2, conv=[np.zeros((2, 4, 2))], recurrent=[np.zeros((2, 2, 4, 4))]))
 
     # KNC: ep=1, tp=2 per-expert BF16 + FP8 sharding along P(None, None, "tp") & P(None, "tp", None).
-    tp_m = Mesh(np.array(devs[:2]), ("tp",))
-    ne, hm, im = int(qcfg.num_experts), int(qcfg.hidden_size), int(qcfg.moe_intermediate_size)
+    tp_m, ne, hm, im = Mesh(np.array(devs[:2]), ("tp",)), int(qcfg.num_experts), int(qcfg.hidden_size), int(qcfg.moe_intermediate_size)
     buf = {f"model.layers.0.mlp.experts.{e}.{k}_proj.weight": np.ones((hm, im) if k == "down" else (im, hm), np.float32) for e in range(ne) for k in ("gate", "up", "down")}
     src_m = type("_Src", (dict,), {"tensor_spec": lambda _s, _k: SimpleNamespace(dtype="bfloat16")})(buf)
     for is_fp8 in (False, True):
         w13, s13, w2, s2 = qw._pack_experts_layer(src_m, "model.layers.0", buf, qcfg, is_fp8, 1, 2, jax, jnp, devs[0], tp_m, None)
         assert w13.sharding.spec == P(None, None, "tp") and w2.sharding.spec == P(None, "tp", None)
         assert (s13 is None and s2 is None) if not is_fp8 else (s13.sharding.spec == P(None, None, None, "tp") and s2.sharding.spec == P(None, "tp", None, None))
+
+
+def test_qwen35_lock_order_spmd_write_full_layers_and_draft_copy_blocks() -> None:
+    """Verify spmd_write_full_layers keeps pool._io_lock across block_until_ready and copy_blocks holds _draft_lock."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.models.qwen35 import kv_wire_io, pools, runner as q35_runner
+
+    jax, jnp, devs = require_jax(1)
+    mesh = Mesh(np.array(devs[:1]).reshape(1, 1), ("dp", "tp"))
+    sh_kv, sh_rep = NamedSharding(mesh, P("dp", None, "tp")), NamedSharding(mesh, P())
+    events: list[str] = []
+
+    class _TrackLock:
+        def __init__(self, label: str) -> None:
+            self._label, self.held = label, False
+
+        def __enter__(self):
+            events.append(f"{self._label}:enter")
+            self.held = True
+            return self
+
+        def __exit__(self, *_a):
+            self.held = False
+            events.append(f"{self._label}:exit")
+
+    pool_lock = _TrackLock("pool_io")
+    layer_arr = jax.device_put(jnp.zeros((4, 2, 1, 2, 16), dtype=jnp.bfloat16), sh_kv)
+    pool = pools.SpmdKvPool([layer_arr], num_blocks=4, pages_per_rank=4, page_tokens=2, kv_shards=1, tp_size=1, layer_indices=(1,), layout="page_sharded", prefill_mesh=mesh, decode_mesh=mesh, prefill_spec=P("dp", None, "tp"), decode_spec=P("dp", None, "tp"), local_shape=(4, 2, 1, 2, 16), num_kv_heads=1)
+    pool._io_lock = pool_lock
+    raw_u16 = np.zeros((1, 2, 1, 2, 16), dtype=np.uint16).tobytes()
+    with patch.object(kv_wire_io, "_get_scatter_jit", return_value=lambda arr, _ix, _u: (events.append("scatter"), arr)[1]), patch.object(jax, "block_until_ready", side_effect=lambda x: events.append(f"bur:{pool_lock.held}")):
+        kv_wire_io.spmd_write_full_layers(pool, [0], [0], raw_u16, wait_for_completion=True)
+    assert events == ["pool_io:enter", "scatter", "bur:True", "pool_io:exit"]
+
+    draft_lock, copy_events = _TrackLock("draft_lock"), []
+    r = q35_runner.Qwen35Runner({})
+    r.qwen35_config = SimpleNamespace()
+    r._executor = SimpleNamespace(stage_full_attn_layers=(0,), stage_gdn_layers=())
+    r.kv = SimpleNamespace(num_blocks=4)
+    r._mtp_proposer = SimpleNamespace(
+        pool=SimpleNamespace(kv_pages=jax.device_put(jnp.zeros((4, 2, 2, 16), dtype=jnp.bfloat16), sh_rep), layers=[0], num_pages=4),
+        _pool_lock=draft_lock,
+    )
+    orig_jit = jax.jit
+    with patch.object(jax, "jit", side_effect=lambda fn, **kw: lambda *a, **k: (copy_events.append(("copy", draft_lock.held)), orig_jit(fn, **kw)(*a, **k))[1]):
+        assert r.copy_blocks([0], [1], layers=[0], tag="draft") == {"copied_blocks": 1, "completed": True}
+    assert copy_events == [("copy", True)] and events[-2:] == ["draft_lock:enter", "draft_lock:exit"]

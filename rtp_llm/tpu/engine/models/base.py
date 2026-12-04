@@ -263,11 +263,17 @@ def cross_check_tpu_glm5_moe_state(request: Optional[TpuGlm5MoeRequest], runner_
 
 
 def _default_worker_init_fragment() -> Dict[str, Any]:
+    from rtp_llm.tpu.engine.config.engine_config import resolve_sync_debug
     from rtp_llm.tpu.engine.config.tpu_config import get_active_tpu_config
     frag = dict(get_active_tpu_config().to_worker_init_fragment())
     if not _mv(frag, "jit_cache_dir") and _mv(frag, "jit_cache") is not False and (env_dir := (_mv(os.environ, "JAX_COMPILATION_CACHE_DIR", "") or "").strip()):
         frag["jit_cache_dir"] = os.path.expanduser(env_dir)
-    frag.setdefault("async_max_in_flight", 2)
+    if resolve_sync_debug(frag):
+        frag["sync_debug"] = True
+        frag["async_max_in_flight"] = 1
+        frag["async_token_subst"] = False
+    else:
+        frag.setdefault("async_max_in_flight", 2)
     return frag
 
 
@@ -494,7 +500,10 @@ def _resolve_max_prefill_tokens(default_buckets: Optional[Tuple[int, ...]] = Non
 
 def _align_tpu_scheduler_chunk_size(model_cls: Any, engine_config: Any, model_config: Any) -> None:
     hw_cfg = engine_config.hw_kernel_config if (engine_config is not None and "hw_kernel_config" in dir(engine_config)) else None
-    if (max_prefill := _resolve_max_prefill_tokens(model_cls._default_prefill_token_buckets, hw_cfg, _default_worker_init_fragment())) is None:
+    par_cfg = engine_config.parallelism_config if (engine_config is not None and "parallelism_config" in dir(engine_config)) else None
+    kv_cfg = engine_config.kv_cache_config if (engine_config is not None and "kv_cache_config" in dir(engine_config)) else None
+    def_buckets = model_cls._effective_default_prefill_buckets(par_cfg, model_config, kv_cfg)
+    if (max_prefill := _resolve_max_prefill_tokens(def_buckets, hw_cfg, _default_worker_init_fragment())) is None:
         return
     if model_config is not None:
         model_config._tpu_max_prefill_tokens = max_prefill
@@ -508,7 +517,6 @@ def _align_tpu_scheduler_chunk_size(model_cls: Any, engine_config: Any, model_co
     if fifo is None:
         return
     attn = model_config.attn_config if (model_config is not None and "attn_config" in dir(model_config)) else None
-    kv_cfg = engine_config.kv_cache_config if (engine_config is not None and "kv_cache_config" in dir(engine_config)) else None
     block_sz = int((attn.tokens_per_block if (attn is not None and "tokens_per_block" in dir(attn)) else 0) or 0) or int((kv_cfg.seq_size_per_block if (kv_cfg is not None and "seq_size_per_block" in dir(kv_cfg)) else 0) or 0)
     if (aligned_cap := (max_prefill // block_sz) * block_sz if block_sz > 0 else max_prefill) <= 0:
         raise ValueError(f"TPU preflight: max(prefill_token_buckets)={max_prefill} < block_size={block_sz}")
@@ -544,9 +552,14 @@ class TpuEngineFaceBase:
             super(TpuEngineFaceBase, cls).configure_engine_config(engine_config, model_config)
         _align_tpu_scheduler_chunk_size(cls, engine_config, model_config)
 
+    @classmethod
+    def _effective_default_prefill_buckets(cls, parallelism_config: Any = None, model_config: Any = None, kv_cache_config: Any = None) -> Optional[Tuple[int, ...]]:
+        del parallelism_config, model_config, kv_cache_config
+        return cls._default_prefill_token_buckets
+
     def _resolved_max_prefill_tokens(self) -> Optional[int]:
         fb = self.model_config._tpu_max_prefill_tokens if (self.hw_kernel_config is None and self.model_config is not None and "_tpu_max_prefill_tokens" in dir(self.model_config)) else None
-        return _resolve_max_prefill_tokens(self._default_prefill_token_buckets, self.hw_kernel_config, _default_worker_init_fragment(), fallback_cap=fb)
+        return _resolve_max_prefill_tokens(self._effective_default_prefill_buckets(self.parallelism_config, self.model_config, self.kv_cache_config), self.hw_kernel_config, _default_worker_init_fragment(), fallback_cap=fb)
 
     def _get_device_str(self) -> str:
         return "cpu"
@@ -712,7 +725,14 @@ class TpuEngineFaceBase:
             raise RuntimeError(f"KV page mismatch: kernel_seq_size_per_block={kp} != seq_size_per_block={ep}")
 
     def _check_kv_capacity(self, worker_blocks: Any, *, tag: str = "") -> None:
-        if worker_blocks is not None and (eb := self.kv_cache_config.test_block_num or 0) and (eb - 1) >= int(worker_blocks):
+        if worker_blocks is None or not (eb := self.kv_cache_config.test_block_num or 0):
+            return
+        pc = self.parallelism_config if "parallelism_config" in dir(self) else None
+        dp_size = int(pc.dp_size or 1) if (pc is not None and "dp_size" in dir(pc)) else 1
+        if dp_size > 1:
+            if int(eb) != int(worker_blocks):
+                raise RuntimeError(f"KV pool capacity mismatch{f' ({tag})' if tag else ''} for dp_size={dp_size}: engine test_block_num={eb} != worker num_blocks={worker_blocks}")
+        elif (eb - 1) >= int(worker_blocks):
             raise RuntimeError(f"KV pool capacity insufficient{f' ({tag})' if tag else ''}: engine test_block_num={eb} (allocatable {eb - 1}) >= worker num_blocks={worker_blocks}")
 
     @staticmethod

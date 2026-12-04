@@ -372,7 +372,13 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         self._compile_cache[key] = fn
         return fn
 
-    def _route_dp(self, bts: Sequence[Sequence[int]]) -> Tuple[int, List[int], List[List[int]]]:
+    def _route_dp(
+        self,
+        bts: Sequence[Sequence[int]],
+        *,
+        seq_lens: Optional[Sequence[int]] = None,
+        q_lens: Optional[Sequence[int]] = None,
+    ) -> Tuple[int, List[int], List[List[int]]]:
         norm_bts = [[int(x) for x in r] for r in bts]
         for row in norm_bts:
             for b in row:
@@ -380,7 +386,10 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
                     raise ValueError(f"MTP draft block id {b} out of range [0, {self.num_blocks})")
         if self.dp_size <= 1:
             return choose_bucket(max(1, len(norm_bts)), self.decode_buckets, align=1), list(range(len(norm_bts))), norm_bts
-        ranks = [min(self.dp_size - 1, r[0] // self._kv_ppr) if r else (i % self.dp_size) for i, r in enumerate(norm_bts)]
+        ranks = spmd_mesh.resolve_dp_seq_ranks(
+            norm_bts, seq_lens, q_lens, self.page_size, self.dp_size, self._kv_ppr,
+            num_blocks=self.num_blocks, exc_type=async_chain.PreEnqueueError,
+        )
         bb, dst = _pack_dp_ranks(ranks, self.dp_size, self.decode_buckets)
         return bb, dst, norm_bts
 
@@ -443,8 +452,9 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
             is_dev = type(raw_s) is mod_mtp.DevicePairedHiddens or pd_wire.is_jax_array(raw_s)
             h_dim = int((raw_s.tensor if type(raw_s) is mod_mtp.DevicePairedHiddens else raw_s).shape[-1]) if is_dev else int(_wire_u16(raw_s).shape[1])
             return {"draft_tokens": [[t] for t in st], "draft_hiddens": (b"", "bfloat16", [len(st), 0, h_dim]), "kv_lens_after": list(kvl)}
-        bb, dst, lt = self._route_dp([[int(b) for b in r] for r in inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]])
-        mp, steps = max(1, max((len(r) for r in lt), default=1)), nt - 1
+        steps = nt - 1
+        bb, dst, lt = self._route_dp([[int(b) for b in r] for r in inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]], seq_lens=kvl, q_lens=[steps] * len(kvl))
+        mp = max(1, max((len(r) for r in lt), default=1))
         tp, pp, ep = z((bb,), i32), z((bb,), i32), z((bb,), i32)
         vp, pgp = z((bb,), np.bool_), z((bb, mp), i32)
         for i, d in enumerate(dst):
@@ -466,7 +476,7 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         acc = [[int(t) for t in r] for r in inputs[MTP_INPUT_ACCEPTED_TOKENS]]
         kvl = [int(x) for x in inputs[MTP_INPUT_DRAFT_KV_LENS]]
         ql = [len(r) for r in acc]
-        bb, dst, lt = self._route_dp([[int(b) for b in r] for r in inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]])
+        bb, dst, lt = self._route_dp([[int(b) for b in r] for r in inputs[MTP_INPUT_DRAFT_BLOCK_TABLES]], seq_lens=kvl, q_lens=ql)
         mq = choose_bucket(max(ql, default=1), (1, 2, 4, 8, 16))
         mp = max(1, max((len(r) for r in lt), default=1))
         tp, pp = z((bb * mq,), i32), z((bb * mq,), i32)

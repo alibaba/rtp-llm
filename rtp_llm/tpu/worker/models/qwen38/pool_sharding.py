@@ -473,38 +473,52 @@ def try_incremental_layout(
     """Admit new slots/pages into ``prev_layout`` preserving resident offsets & pinned ``local_pages``."""
     if prev_layout is None or not prev_layout._is_direct:
         return None
-    n_i, bucket, b_loc = int(prev_layout.n), int(prev_layout.bucket), int(prev_layout.local_bucket)
-    if len(slots) < 1 or len(slots) > bucket or len({int(s) for s in slots}) != len(slots):
+    n_i, bucket, b_loc, kv_nb = int(prev_layout.n), int(prev_layout.bucket), int(prev_layout.local_bucket), int(prev_layout.kv_num_blocks)
+    if len(slots) < 1 or len(slots) > bucket or len(seq_pages) != len(slots) or len({int(s) for s in slots}) != len(slots):
         return None
+    if n_i > 1 and (kv_nb < n_i or kv_nb % n_i != 0):
+        return None
+    ppr = (kv_nb // n_i) if n_i > 1 else kv_nb
+    seq_ranks: List[int] = []
+    for ps in seq_pages:
+        if not ps:
+            return None
+        r_set: Set[int] = set()
+        for p in ps:
+            pi = int(p)
+            if not 0 <= pi < kv_nb:
+                return None
+            r_set.add((pi // ppr) if n_i > 1 else 0)
+        if len(r_set) != 1:
+            return None
+        r = next(iter(r_set))
+        if not 0 <= r < n_i:
+            return None
+        seq_ranks.append(r)
     smap: Dict[int, Tuple[int, int]] = {}
     used_lanes: List[Set[int]] = [set() for _ in range(n_i)]
     rank_counts: List[int] = [0] * n_i
     admit_slots: List[Tuple[int, int, int]] = []
-    for sl_raw in slots:
-        sl = int(sl_raw)
+    for s, sl_raw in enumerate(slots):
+        sl, r = int(sl_raw), seq_ranks[s]
         if sl in prev_layout.slot_map:
             pr, pj = int(prev_layout.slot_map[sl][0]), int(prev_layout.slot_map[sl][1])
-            if not (0 <= pr < n_i and 1 <= pj <= b_loc) or pj in used_lanes[pr] or rank_counts[pr] >= b_loc:
+            if pr != r or not (1 <= pj <= b_loc) or pj in used_lanes[r] or rank_counts[r] >= b_loc:
                 return None
-            smap[sl] = (pr, pj)
-            used_lanes[pr].add(pj)
-            rank_counts[pr] += 1
+            smap[sl] = (r, pj)
+            used_lanes[r].add(pj)
+            rank_counts[r] += 1
     prev_unused = {int(k): (int(v[0]), int(v[1])) for k, v in prev_layout.slot_map.items() if int(k) not in smap}
     unused_lanes_by_rank: List[Set[int]] = [set() for _ in range(n_i)]
     for pr_u, pj_u in prev_unused.values():
         if 0 <= pr_u < n_i and 1 <= pj_u <= b_loc:
             unused_lanes_by_rank[pr_u].add(pj_u)
     for s, sl_raw in enumerate(slots):
-        sl = int(sl_raw)
+        sl, r = int(sl_raw), seq_ranks[s]
         if sl in smap:
             continue
-        pref_r = s // b_loc
-        free_cands = [rx for rx in range(n_i) if rank_counts[rx] < b_loc]
-        if not free_cands:
+        if rank_counts[r] >= b_loc:
             return None
-        clean_cands = [rx for rx in free_cands if any(j not in used_lanes[rx] and j not in unused_lanes_by_rank[rx] for j in range(1, b_loc + 1))]
-        pool_r = clean_cands if clean_cands else free_cands
-        r = pref_r if pref_r in pool_r else min(pool_r, key=lambda rx: rank_counts[rx])
         pj = next((j for j in range(1, b_loc + 1) if j not in used_lanes[r] and j not in unused_lanes_by_rank[r]), None)
         if pj is None:
             pj = next((j for j in range(1, b_loc + 1) if j not in used_lanes[r]), b_loc + 1)

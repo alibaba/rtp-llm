@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
 
 from ...protocol import (
-    AUX_HIDDEN_STATES_KEY, DEFAULT_CLIENT_WINDOW, DEVICE_HIDDEN_HANDLE_KEY, FETCH_TIMEOUT_MS_DEFAULT,
-    INPUT_MODE, MAX_CLIENT_WINDOW, METHOD_FORWARD_RESET, METHOD_FORWARD_SUBMIT, MODE_DECODE, MODE_MIXED,
-    PROTOCOL_VERSION_V2, WIRE_HIDDEN_SKIPPED_KEY, FetchAck, SubmitAck, WorkerError, WorkerRemoteError,
-    WorkerRequestError, validate_fetch_ack, validate_submit_ack,
+    AUX_HIDDEN_STATES_KEY, CFG_SYNC_DEBUG, DEFAULT_ASYNC_CLIENT_WINDOW, DEFAULT_CLIENT_WINDOW,
+    DEVICE_HIDDEN_HANDLE_KEY, FETCH_TIMEOUT_MS_DEFAULT, INPUT_MODE, MAX_CLIENT_WINDOW, METHOD_FORWARD_RESET,
+    METHOD_FORWARD_SUBMIT, MODE_DECODE, MODE_MIXED, PROTOCOL_VERSION_V2, SYNC_DEBUG_LOG_PREFIX,
+    WIRE_HIDDEN_SKIPPED_KEY, FetchAck, SubmitAck, WorkerError, WorkerRemoteError, WorkerRequestError,
+    validate_fetch_ack, validate_submit_ack,
 )
+from ..config.engine_config import resolve_sync_debug
 
 __all__ = [
     "CFG_ASYNC_FORWARD", "CFG_ASYNC_PIPELINE_DEPTH", "CFG_FETCH_TIMEOUT_MS", "MODE_OFF", "MODE_PROBING",
@@ -104,14 +106,23 @@ class AsyncForwardConsumer:
         cfg: Optional[Dict[str, Any]] = None,
         fetch_client_getter: Optional[Callable[[], Any]] = None,
         pipeline_depth: Optional[int] = None,
+        sync_debug: Optional[bool] = None,
     ) -> None:
         if client_getter is None:
             raise TypeError("client_getter must not be None")
         self._client_getter = client_getter
         self._fetch_client_getter = fetch_client_getter if fetch_client_getter is not None else client_getter
         self._enabled = resolve_enabled(cfg)
+        self._sync_debug = bool(sync_debug) if sync_debug is not None else resolve_sync_debug(cfg)
         self._fetch_timeout_ms = resolve_fetch_timeout_ms(cfg)
-        self._pipeline_depth = resolve_pipeline_depth(cfg) if pipeline_depth is None else max(1, min(int(pipeline_depth), MAX_CLIENT_WINDOW))
+        if self._sync_debug:
+            self._pipeline_depth = DEFAULT_CLIENT_WINDOW
+            _LOGGER.warning(
+                "%s sync_debug=True enabled on AsyncForwardConsumer: forcing pipeline_depth=1 and allowing sync/v1 forward",
+                SYNC_DEBUG_LOG_PREFIX,
+            )
+        else:
+            self._pipeline_depth = resolve_pipeline_depth(cfg) if pipeline_depth is None else max(1, min(int(pipeline_depth), MAX_CLIENT_WINDOW))
         self._lock, self._mode, self._reason = threading.RLock(), (MODE_PROBING if self._enabled else MODE_OFF), None
         self._recent: Deque[AsyncStepStats] = deque(maxlen=32)
         self._last: Optional[AsyncStepStats] = None
@@ -151,7 +162,7 @@ class AsyncForwardConsumer:
     def status(self) -> Dict[str, Any]:
         with self._lock:
             return {
-                "mode": self._mode, "enabled": self._enabled, "reason": self._reason,
+                "mode": self._mode, "enabled": self._enabled, "sync_debug": self._sync_debug, "reason": self._reason,
                 "fetch_timeout_ms": self._fetch_timeout_ms, "pipeline_depth": self._pipeline_depth,
                 "in_flight_depth": len(self._in_flight), "max_in_flight_observed": self._max_in_flight_observed,
                 "pipelined_steps": self._pipelined_steps, "last_device_hidden_handle": self._last_device_hidden_handle,
@@ -179,11 +190,11 @@ class AsyncForwardConsumer:
         is_dec = is_decode_payload(payload)
         if not self._enabled:
             raise WorkerRequestError("TPU decode is async-only; async_forward cannot be disabled for submit_async")
-        eff_win = max(DEFAULT_CLIENT_WINDOW, min(int(client_window) if client_window is not None else max(2, self._pipeline_depth), MAX_CLIENT_WINDOW))
+        eff_win = max(DEFAULT_CLIENT_WINDOW, min(int(client_window) if client_window is not None else (DEFAULT_CLIENT_WINDOW if self._sync_debug else max(DEFAULT_ASYNC_CLIENT_WINDOW, self._pipeline_depth)), MAX_CLIENT_WINDOW))
         with self._lock:
             self._probe_if_needed_locked()
             if self._mode == MODE_V1:
-                raise WorkerError(f"TPU decode is async-only; submit_async requires protocol v2 ({self._reason})")
+                raise WorkerError(f"TPU full-async mode forbids synchronous v1 fallback; submit_async requires protocol v2 ({self._reason})")
             client, t0 = self._client_getter(), time.monotonic()
             try:
                 raw_ack = client.forward_submit(payload, client_window=eff_win)
@@ -191,8 +202,8 @@ class AsyncForwardConsumer:
             except WorkerRemoteError as exc:
                 if _is_capability_miss(exc):
                     self._set_mode(MODE_V1, f"forward_submit unsupported on worker: {exc}")
-                    if is_dec:
-                        raise WorkerError(f"TPU decode is async-only; forward_submit unsupported on worker: {exc}") from exc
+                    if not self._sync_debug or is_dec:
+                        raise WorkerError(f"TPU full-async mode requires forward_submit on worker: {exc}") from exc
                 raise
             self._in_flight.append((ack, t0))
             if len(self._in_flight) > self._max_in_flight_observed:
@@ -307,20 +318,22 @@ class AsyncForwardConsumer:
     def forward(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         is_dec = is_decode_payload(payload)
         if not self._enabled:
-            if is_dec:
+            if is_dec and not self._sync_debug:
                 raise WorkerRequestError("TPU decode is async-only; async_forward cannot be disabled for decode")
             return self._client_getter().forward(payload)
         with self._lock:
             self._probe_if_needed_locked()
             if self._mode == MODE_V1:
-                if is_dec:
-                    raise WorkerError(f"TPU decode is async-only; synchronous v1 fallback is forbidden ({self._reason})")
+                if not self._sync_debug:
+                    raise WorkerError(
+                        f"TPU full-async mode forbids synchronous v1 fallback across all phases ({self._reason})"
+                    )
                 return self._client_getter().forward(payload)
-            win = max(2, self._pipeline_depth) if self._in_flight else DEFAULT_CLIENT_WINDOW
+            win = DEFAULT_CLIENT_WINDOW if self._sync_debug else max(DEFAULT_ASYNC_CLIENT_WINDOW, self._pipeline_depth)
             try:
                 ack = self.submit_async(payload, client_window=win)
             except WorkerRemoteError:
-                if self._mode == MODE_V1 and not is_dec:
+                if self._mode == MODE_V1 and self._sync_debug:
                     return self._client_getter().forward(payload)
                 raise
             res: Dict[str, Any] = {}

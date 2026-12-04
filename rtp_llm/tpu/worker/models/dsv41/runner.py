@@ -87,11 +87,9 @@ from .trunk import (
     Dsv41StepOutput,
     Dsv41StepPrep,
     Dsv41Tp20JitRuntime,
-    _record_block_owner,
     _reorder_rows,
     ensure_stage_plan_for_tp20,
     pick_step_bucket_size,
-    release_spmd_blocks,
     resolve_direct_step_contract,
     resolve_tp20_jit_config,
     run_spmd_stage_step,
@@ -261,18 +259,10 @@ def _spmd_arr(pools: Dsv41SpmdPools, pk: str, li: int, val: Any = None) -> Any:
 
 
 def _spmd_locs(plan: Dsv41SpmdPlan, pools: Dsv41SpmdPools, blocks: Sequence[int]) -> Tuple[List[int], List[int]]:
+    del plan
     ppr, kvr = int(pools.blocks_per_rank), int(pools.kv_ranks)
     nb = pdw.validate_block_ids(blocks, ppr * kvr, "spmd block")
-    ranks, locals_ = [], []
-    for b in nb:
-        if b in plan.dp_block_map:
-            phys = int(plan.dp_block_map[b])
-            ranks.append(phys // ppr if kvr > 1 else 0)
-            locals_.append(phys % ppr)
-        else:
-            ranks.append(b // ppr if kvr > 1 else 0)
-            locals_.append(b % ppr)
-    return ranks, locals_
+    return [b // ppr if kvr > 1 else 0 for b in nb], [b % ppr for b in nb]
 
 
 def _spmd_target(arr: Any) -> Tuple[Any, Any, Any]:
@@ -339,8 +329,6 @@ def _spmd_write(plan: Dsv41SpmdPlan, blocks: List[int], layers: Optional[List[in
                 rj, pj = jax.device_put(r_np, tgt), jax.device_put(p_np, tgt)
                 upd = aot.step_jit(jax, donate_argnums=(0,), out_shardings=sh)(lambda a, r_i, p_i, v: a.at[r_i, p_i].set(v))(arr, rj, pj, t) if mesh is not None else arr.at[rj, pj].set(t)
                 _spmd_arr(pools, pk, li, upd)
-        for b, r, p in zip(blocks, ri, pi):
-            _record_block_owner(plan, int(b), int(r), int(p), ppr)
         return exp
     segs = []
     for _, pk, li in entries:
@@ -361,8 +349,6 @@ def _spmd_write(plan: Dsv41SpmdPlan, blocks: List[int], layers: Optional[List[in
         rj, pj = jax.device_put(r_np, tgt), jax.device_put(p_np, tgt)
         upd = aot.step_jit(jax, donate_argnums=(0,), out_shardings=sh)(lambda a, r_i, p_i, v: a.at[r_i, p_i].set(v))(arr, rj, pj, t) if mesh is not None else arr.at[rj, pj].set(t)
         _spmd_arr(pools, pk, li, upd)
-    for b, r, p in zip(blocks, ri, pi):
-        _record_block_owner(plan, int(b), int(r), int(p), ppr)
     return exp
 
 
@@ -616,15 +602,14 @@ class Dsv41Runner(Dsv41PdKvWireMixin, TpuSpmdRunner):
             if b > int(_mval(cfg_map, "direct_warmup_max_q", 128)):
                 continue
             run_spmd_stage_step(plan, phase="prefill", params=self.params, token_ids=np.zeros((b,), np.int32) if is_f else None, hidden_in=None if is_f else np.zeros((b, hc * hid), np.float32), stage_carry=None if is_f else np.full((b, hc), 1.0 / hc, np.float32), positions=np.arange(b, dtype=np.int32), valid_mask=np.zeros((b,), dtype=bool), block_tables=np.zeros((sm, pm), np.int32), slot_indices=np.arange(sm, dtype=np.int32), is_first_stage=is_f, is_last_stage=is_l, capture_layer_ids=self._aux_capture_layer_ids or (), jit_cache=self._direct_jit_cache, bucket_size=b, s_max=sm, p_max=pm, last_only=False)
+        kvr = int(pools.kv_ranks)
         for b in self._direct_decode_buckets:
-            run_spmd_stage_step(plan, phase="decode", params=self.params, token_ids=np.zeros((b,), np.int32) if is_f else None, hidden_in=None if is_f else np.zeros((b, hc * hid), np.float32), stage_carry=None if is_f else np.full((b, hc), 1.0 / hc, np.float32), positions=np.zeros((b,), np.int32), valid_mask=np.zeros((b,), dtype=bool), block_tables=np.zeros((b, ppr), np.int32), slot_indices=np.arange(b, dtype=np.int32), is_first_stage=is_f, is_last_stage=is_l, capture_layer_ids=self._aux_capture_layer_ids or (), future_map=fmap, jit_cache=self._direct_jit_cache, bucket_size=b, s_max=sm, p_max=pm)
+            bt_w = np.repeat((np.arange(b, dtype=np.int32) % kvr)[:, None] * ppr, ppr, axis=1) if kvr > 1 else np.zeros((b, ppr), np.int32)
+            run_spmd_stage_step(plan, phase="decode", params=self.params, token_ids=np.zeros((b,), np.int32) if is_f else None, hidden_in=None if is_f else np.zeros((b, hc * hid), np.float32), stage_carry=None if is_f else np.full((b, hc), 1.0 / hc, np.float32), positions=np.zeros((b,), np.int32), valid_mask=np.zeros((b,), dtype=bool), block_tables=bt_w, slot_indices=np.arange(b, dtype=np.int32), is_first_stage=is_f, is_last_stage=is_l, capture_layer_ids=self._aux_capture_layer_ids or (), future_map=fmap, jit_cache=self._direct_jit_cache, bucket_size=b, s_max=sm, p_max=pm)
         pools.k = [sp.zero_array_preserving_sharding(a) for a in pools.k]
         pools.v = [sp.zero_array_preserving_sharding(a) for a in pools.v]
         if pools.global_pools is not None:
             pools.global_pools = tuple([sp.zero_array_preserving_sharding(a) for a in g] for g in pools.global_pools)  # type: ignore[assignment]
-        plan.dp_block_map.clear()
-        plan.dp_by_rank.clear()
-        plan.dp_used.clear()
 
     def _init_dspark(self, cfg_map: Mapping[str, Any], *, dry_run: bool) -> None:
         if (self.stage is not None and not self.stage.is_last_stage) or (spec := build_dsv41_dspark_pool_spec(cfg_map, int(self.block_size or 128), head_dim=int(self.params.head_dim))) is None:
@@ -664,10 +649,7 @@ class Dsv41Runner(Dsv41PdKvWireMixin, TpuSpmdRunner):
         return DsaForwardMeta.from_protocol_inputs(inputs, {t: s.geometry for t, s in self.pools.tag_specs.items()}, self.pools.num_blocks_by_tag)
 
     def zero_blocks(self, updates: Sequence[Tuple[str, int]]) -> Dict[str, List[int]]:
-        res = self.pools.zero_blocks(updates)
-        if self._spmd_plan is not None and TAG_SWA in res:
-            release_spmd_blocks(self._spmd_plan, res[TAG_SWA])
-        return res
+        return self.pools.zero_blocks(updates)
 
     def on_async_reset(self, dropped_handles: List[int]) -> None:
         super().on_async_reset(dropped_handles)
@@ -839,7 +821,17 @@ class Dsv41Runner(Dsv41PdKvWireMixin, TpuSpmdRunner):
             b_kw: Dict[str, Any] = {}
             if self._direct_contract is not None and self._direct_decode_buckets is not None:
                 b_kw = {
-                    "bucket_size": pick_step_bucket_size(kw["phase"], kw["positions"], _mval(kw, "slot_indices"), self._spmd_plan.mode_cfg, self._direct_contract, self._direct_decode_buckets),
+                    "bucket_size": pick_step_bucket_size(
+                        kw["phase"],
+                        kw["positions"],
+                        kw["slot_indices"] if "slot_indices" in kw else None,
+                        self._spmd_plan.mode_cfg,
+                        self._direct_contract,
+                        self._direct_decode_buckets,
+                        block_tables=kw["block_tables"] if "block_tables" in kw else None,
+                        seq_lens=kw["seq_lens"] if "seq_lens" in kw else None,
+                        pools=self._spmd_plan.spmd_pools,
+                    ),
                     "s_max": self._direct_contract.s_max,
                     "p_max": self._direct_contract.p_max,
                     "strict_bucket": True,
@@ -906,7 +898,7 @@ class Dsv41Runner(Dsv41PdKvWireMixin, TpuSpmdRunner):
             )
             return self._pack_wire(agg, p.up_aux, inputs, already_last_sliced=p.last_only)
 
-        res = _exec(phase=p.phase, token_ids=p.toks, hidden_in=p.h_in, stage_carry=p.c_in, positions=p.pos, block_tables=p.bt, slot_indices=p.slots, has_mm_embeds=p.has_mm, mm_embeds=p.mm_embeds, mm_mask=p.mm_mask, future_map=fmap, image_mask=p.img_mask, return_device=return_device)
+        res = _exec(phase=p.phase, token_ids=p.toks, hidden_in=p.h_in, stage_carry=p.c_in, positions=p.pos, block_tables=p.bt, slot_indices=p.slots, seq_lens=p.seq_lens, has_mm_embeds=p.has_mm, mm_embeds=p.mm_embeds, mm_mask=p.mm_mask, future_map=fmap, image_mask=p.img_mask, return_device=return_device)
         if return_device:
             assert type(res) is Dsv41DeviceStepResult
             self._update_future_tokens(inputs, p.slots, int(p.pos.size), res.hidden_dev, res.prep.packed_idx)

@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ... import protocol
 from ..._spmd_parse import parse_bool_flag, parse_local_device_ids, parse_peer_addrs
 from ...protocol import WorkerClient
-from ..config.engine_config import cfg_bool, cfg_float, cfg_int, cfg_str, cfg_value
+from ..config.engine_config import cfg_bool, cfg_float, cfg_int, cfg_str, cfg_value, resolve_sync_debug
 
 LOGGER = logging.getLogger("rtp_llm.tpu.engine.runtime.spawn")
 DEFAULT_WORKER_PYTHON = "/opt/rtp-llm/worker-venv/bin/python"
@@ -491,6 +491,14 @@ class TpuWorkerSpawner:
             cfg["kv_pool"] = kv_pool
         if extra:
             cfg.update(extra)
+        if resolve_sync_debug(cfg):
+            cfg["sync_debug"] = True
+            cfg["async_max_in_flight"] = 1
+            cfg["async_token_subst"] = False
+            LOGGER.warning(
+                "%s sync_debug=True enabled via typed TPUConfig: forcing async_max_in_flight=1, async_token_subst=False",
+                protocol.SYNC_DEBUG_LOG_PREFIX,
+            )
         return cfg
 
     def wait_health(self) -> Dict[str, Any]:

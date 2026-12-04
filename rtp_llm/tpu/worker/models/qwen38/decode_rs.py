@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 from rtp_llm.tpu.worker.modules.attention import gdn_kda
 from rtp_llm.tpu.worker.modules.base import linear as lin_mod, multimodal, norms, ple as ple_mod, rope as rope_mod
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
-from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh
+from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh, spmd_runner
 from rtp_llm.tpu.worker.weights import ple_device, quant_bind as qbind, spec_bind as sbind
 from rtp_llm.tpu.worker.weights.peer_clone import SpmdScanWeightsPack
 
@@ -31,7 +31,7 @@ from .batch_types import (
 from .config import Qwen38FlashNextConfig, SegmentExecError
 from .qsa_ops import _qsa_project
 from .rs_layout import (
-    _BUCKETS, _MAX_SCORE, _MODE_SPLIT, _PAGE_KINDS, _RS_AXIS, RsAlloc, _RsLayout, _bucket_pps,
+    _BUCKETS, _MAX_SCORE, _MODE_SPLIT, _PAGE_KINDS, _RS_AXIS, _RsLayout, _bucket_pps,
     _build_stacked_pools, _meta_layout, _pack_ple, _pack_rs_meta, _padded_slot_rows, _pps_g, _rs_form_ok,
     _slot_rows_of, _smalls, _unstack_pool_to_table, _unstack_row_indices,
     bucket_direct_local_pages, segment_rope_meta,
@@ -200,13 +200,13 @@ class Qwen38RegimeSDecode:
         self._kv_num_blocks, self._page_tokens = int(kv_num_blocks), int(page_tokens)
         self._state_slots, self._ple_slots, self._pad_page = int(state_slots), int(ple_slots), int(kv_num_blocks) - 1
         self._buckets = tuple(int(b) for b in buckets) if buckets is not None else _BUCKETS
+        del alloc
         self._aot_on, self._cuda_graph_on, self._native_pool = (bool(aot_on) or bool(cuda_graph_on)), bool(cuda_graph_on), bool(native_pool)
         self._steps = self._disengages = 0
         self._layout: Optional[_RsLayout] = None
         self._stacked: Optional[Dict[Tuple[str, int], Any]] = None
         self._slot_rows: Optional[List[List[int]]] = None
         self._scan_pack: Optional[SpmdScanWeightsPack] = None
-        self._live_map: Dict[int, Tuple[int, int]] = {}
         self._order = segment_pool_order(cfg)
         self._layers = [weights.layer(i) for i in range(cfg.num_hidden_layers)]
         self._embed_f32, self._mixer = weights.embed(), weights.mixer()
@@ -223,12 +223,14 @@ class Qwen38RegimeSDecode:
                 min(self._kv_num_blocks, max(65, (self._kv_num_blocks + self._n - 1) // self._n)),
                 grain=self._page_bucket_grain,
             )
-            if (self._native_pool and not alloc)
+            if self._native_pool
             else 0
         )
         self._direct_shape_lru: OrderedDict[Tuple[int, int, int, int], Set[Any]] = OrderedDict()
         self._warmed_direct_shapes: Set[Tuple[int, int, int, int]] = set()
-        self._row_gather_cache: Dict[Tuple[int, int, Tuple[int, ...]], Any] = {}
+        self._row_gather_cache: Dict[Any, Any] = {}
+        self._shard_row_gather_cache: Dict[Any, Any] = {}
+        self._mask_zero_cache: Dict[Any, Any] = {}
         self._verify_rb, self._ep_req = RsVerifyRollback(), (bool(ep) and self._n >= 2)
         self._layer_w: Tuple[Any, ...] = ()
         self._layer_w_specs: Tuple[Any, ...] = ()
@@ -257,7 +259,6 @@ class Qwen38RegimeSDecode:
             self._gmm_fn = fused_moe_gmm
         self._ep_gmm_fn = qbind.make_ep_gmm(self._gmm_fn, jax, lax, jnp, self._n, self._e_l, is_nvfp4=bool(cfg.is_nvfp4)) if (self._ep_active and self._gmm_fn is not None) else None
         self._aot = aot_compile.AotDispatcher() if self._aot_on else None
-        self._alloc = RsAlloc(cfg, store, n=self._n, kv_num_blocks=self._kv_num_blocks, page_tokens=self._page_tokens, state_slots=self._state_slots, buckets=self._buckets) if alloc else None
         self._layer_exec = self.layer_exec = layer_compile.CompiledLayerExecutor(jax=jax, aot_dispatcher=self._aot, extra_compiler_options=_qwen38_tpu_step_opts(jax, jnp), label="qwen38_decode")
 
     def _store_table(self, key: Tuple[str, int]) -> Dict[int, Any]:
@@ -560,17 +561,110 @@ class Qwen38RegimeSDecode:
     def _gather_batch_rows(self, arr: Any, row_tup: Tuple[int, ...]) -> Any:
         return self._gather_pair_rows(arr, None, row_tup)[0]
 
+    def _gather_local_shards(self, arr: Any, row_tup: Tuple[int, ...]) -> Any:
+        np = _np()
+        shards = list(arr.addressable_shards)
+        n_rows = int(arr.shape[0])
+        ranges = []
+        for s_i, sh in enumerate(shards):
+            sl0 = sh.index[0]
+            if type(sl0) is not slice:
+                return None
+            st, sp, step = sl0.indices(n_rows)
+            if step != 1 or sp <= st:
+                return None
+            ranges.append((s_i, st, sp, sh))
+        by_shard: Dict[int, List[Tuple[int, int]]] = {}
+        for pos, g_idx in enumerate(row_tup):
+            gi = int(g_idx)
+            owner = next((s_i for s_i, st, sp, _ in ranges if st <= gi < sp), -1)
+            if owner < 0:
+                return None
+            by_shard.setdefault(owner, []).append((pos, gi - ranges[owner][1]))
+        out_np = np.empty((len(row_tup),) + tuple(int(d) for d in arr.shape[1:]), dtype=np.dtype(str(arr.dtype)))
+        pieces = []
+        for s_i, items in by_shard.items():
+            sh = ranges[s_i][3]
+            dev = spmd_mesh.ensure_local_device(self._jax, sh.device)
+            s_ck = (tuple(int(d) for d in sh.data.shape), str(arr.dtype), len(items), id(dev))
+            s_fn = self._shard_row_gather_cache[s_ck] if s_ck in self._shard_row_gather_cache else None
+            if s_fn is None:
+                if len(self._shard_row_gather_cache) >= 64:
+                    self._shard_row_gather_cache.clear()
+                s_fn = self._jax.jit(lambda x, ix: x[ix])
+                self._shard_row_gather_cache[s_ck] = s_fn
+            ix_dev = self._jax.device_put(np.asarray([li for _, li in items], np.int32), dev)
+            sub = s_fn(sh.data, ix_dev)
+            if "copy_to_host_async" in dir(sub):
+                sub.copy_to_host_async()
+            pieces.append((items, sub))
+        for items, sub in pieces:
+            sub_np = np.asarray(self._jax.device_get(sub))
+            for k, (pos, _) in enumerate(items):
+                out_np[pos] = sub_np[k]
+        return self._jax.device_put(out_np, self._repl)
+
     def _gather_pair_rows(self, arr: Any, aux: Any, row_tup: Tuple[int, ...]) -> Tuple[Any, Any]:
         has_aux = aux is not None
-        ck = (tuple(int(d) for d in arr.shape), str(arr.dtype), (tuple(int(d) for d in aux.shape), str(aux.dtype)) if has_aux else None, row_tup)
+        if not row_tup:
+            return arr[:0], (aux[:0] if has_aux else None)
+        addr_ok = spmd_mesh.is_fully_addressable(arr) and (not has_aux or spmd_mesh.is_fully_addressable(aux))
+        if addr_ok:
+            shards = list(arr.addressable_shards)
+            if len(shards) == 1:
+                ck: Any = ("local1", tuple(int(d) for d in arr.shape), str(arr.dtype), (tuple(int(d) for d in aux.shape), str(aux.dtype)) if has_aux else None, len(row_tup), spmd_runner._sharding_key(arr.sharding))
+                g_fn = self._row_gather_cache[ck] if ck in self._row_gather_cache else None
+                if g_fn is None:
+                    if len(self._row_gather_cache) >= 64:
+                        self._row_gather_cache.clear()
+                    g_fn = self._jax.jit((lambda x, y, ix: (x[ix], y[ix])) if has_aux else (lambda x, ix: (x[ix], None)))
+                    self._row_gather_cache[ck] = g_fn
+                dev = spmd_mesh.ensure_local_device(self._jax, shards[0].device)
+                ix_arr = self._jax.device_put(_np().asarray(row_tup, _np().int32), dev)
+                return g_fn(arr, aux, ix_arr) if has_aux else g_fn(arr, ix_arr)
+            s_out = self._gather_local_shards(arr, row_tup)
+            a_out = self._gather_local_shards(aux, row_tup) if has_aux else None
+            if s_out is not None and (not has_aux or a_out is not None):
+                ck = ("addr_n", tuple(int(d) for d in arr.shape), str(arr.dtype), (tuple(int(d) for d in aux.shape), str(aux.dtype)) if has_aux else None, len(row_tup), spmd_runner._sharding_key(arr.sharding))
+                if len(self._row_gather_cache) >= 64 and ck not in self._row_gather_cache:
+                    self._row_gather_cache.clear()
+                self._row_gather_cache.setdefault(ck, True)
+                return s_out, a_out
+        out_sh = self._shard_b if len(row_tup) % self._n == 0 else self._repl
+        ck = ("spmd", tuple(int(d) for d in arr.shape), str(arr.dtype), (tuple(int(d) for d in aux.shape), str(aux.dtype)) if has_aux else None, len(row_tup), spmd_runner._sharding_key(out_sh))
         g_fn = self._row_gather_cache[ck] if ck in self._row_gather_cache else None
         if g_fn is None:
             if len(self._row_gather_cache) >= 64:
                 self._row_gather_cache.clear()
-            ix_arr = spmd_mesh.put_host_array_to_global_sharding(self._jax, _np().asarray(row_tup, _np().int32), (len(row_tup),), self._repl)
-            g_fn = self._jax.jit((lambda x, y, _ix=ix_arr: (x[_ix], y[_ix])) if has_aux else (lambda x, _ix=ix_arr: (x[_ix], None)), out_shardings=((self._repl, self._repl) if has_aux else (self._repl, None)))
+            g_fn = self._jax.jit((lambda x, y, ix: (x[ix], y[ix])) if has_aux else (lambda x, ix: (x[ix], None)), out_shardings=((out_sh, out_sh) if has_aux else (out_sh, None)))
             self._row_gather_cache[ck] = g_fn
-        return g_fn(arr, aux) if has_aux else g_fn(arr)
+        ix_arr = spmd_mesh.put_host_array_to_global_sharding(self._jax, _np().asarray(row_tup, _np().int32), (len(row_tup),), self._repl)
+        return g_fn(arr, aux, ix_arr) if has_aux else g_fn(arr, ix_arr)
+
+    def _get_mask_zero_fn(self, shape: Tuple[int, ...], dt_str: str, sh: Any) -> Any:
+        ck = (tuple(int(d) for d in shape), dt_str, spmd_runner._sharding_key(sh))
+        fn = self._mask_zero_cache[ck] if ck in self._mask_zero_cache else None
+        if fn is None:
+            xp = self._xp
+            def _zmask(a: Any, m: Any) -> Any:
+                return xp.where(m.reshape(m.shape + (1,) * (a.ndim - 2)), xp.zeros((), a.dtype), a)
+            fn = self._jax.jit(_zmask, out_shardings=sh) if sh is not None else _zmask
+            self._mask_zero_cache[ck] = fn
+        return fn
+
+    def _prewarm_mask_zero(self, pm_sds: Mapping[Tuple[str, int], Any]) -> None:
+        done: Set[Any] = set()
+        for k, sds in pm_sds.items():
+            if k[0] in _PAGE_KINDS:
+                continue
+            shp, dt_s = tuple(int(d) for d in sds.shape), str(sds.dtype)
+            if (shp, dt_s) in done:
+                continue
+            done.add((shp, dt_s))
+            fn = self._get_mask_zero_fn(shp, dt_s, self._shard_b)
+            if "lower" in dir(fn):
+                m_sds = self._jax.ShapeDtypeStruct(shp[:2], self._xp.bool_, sharding=self._shard_b)
+                fn.lower(sds, m_sds).compile()
 
     def _run_whole(
         self, bucket: int, q: int, pps: int, meta_stack: Any, ple_np: Any, *,
@@ -618,12 +712,8 @@ class Qwen38RegimeSDecode:
         return (sample, aux, tok0_snaps) if cap_t0 else ((sample, aux) if capture_aux else sample)
 
     def prepare_batch(self, batch: SegmentBatch, slots: Sequence[int], *, skip_zero_slots: bool = False, spmd_prefill: Any = None, enumerating: bool = False) -> Tuple[SegmentBatch, List[int]]:
-        if self._alloc is None:
-            return batch, list(slots)
-        out, out_slots = self._alloc.prepare_batch(batch, skip_zero_slots=skip_zero_slots, spmd_prefill=spmd_prefill, enumerating=enumerating, fallback_slots=slots, verify_slots=self._verify_rb.pending_slots())
-        if self._alloc.released_slots:
-            self._verify_rb.drop_slots(self._alloc.released_slots)
-        return out, out_slots
+        del skip_zero_slots, spmd_prefill, enumerating
+        return batch, list(slots)
 
     def _try_forward_ragged(self, batch: SegmentBatch, q_all: Sequence[int], slots: Sequence[int], *, capture_aux: bool, enumerating: bool, future_token_map: Any = None) -> Optional[Any]:
         q_pad, pt, c = max(int(q) for q in q_all), self._page_tokens, int(self._cfg.indexer_compress_ratio)
@@ -649,7 +739,7 @@ class Qwen38RegimeSDecode:
                 rope_positions=mm_f.rope_positions, mm_features=mm_f.mm_features, mm_feature_locs=mm_f.mm_feature_locs,
                 text_tokens_mask=mm_f.text_tokens_mask, mm_extra_input=mm_f.mm_extra_input,
             )
-            if (str(sub.mode) == "prefill" and min(slens) == 0) or _rs_form_ok(self._cfg, sub, [qv] * len(idxs), n=self._n, slots=sub_sl, kv_num_blocks=self._kv_num_blocks, buckets=eff_bks, page_tokens=self._page_tokens, pps_grain=_pps_g(max(p + qv for p in slens), self._page_tokens), direct_pages=True, min_local_pages=self._min_direct_local_pages) is None:
+            if (str(sub.mode) == "prefill" and min(slens) == 0) or _rs_form_ok(self._cfg, sub, [qv] * len(idxs), n=self._n, slots=sub_sl, kv_num_blocks=self._kv_num_blocks, buckets=eff_bks, page_tokens=self._page_tokens, pps_grain=_pps_g(max(p + qv for p in slens), self._page_tokens), min_local_pages=self._min_direct_local_pages) is None:
                 return None
             planned.append((qv, idxs, sub, [qv] * len(idxs), sub_sl))
         r_ch: List[Any] = [None] * len(q_all)
@@ -712,69 +802,46 @@ class Qwen38RegimeSDecode:
         raw_batch: Any = None, enumerating: bool = False, _skip_rb: bool = False, future_token_map: Any = None,
         _orig_q_all: Optional[Sequence[int]] = None, _orig_batch: Any = None,
     ) -> Optional[Any]:
-        np, alloc = _np(), self._alloc
-        if alloc is not None and alloc._step_bypass:
-            self.disengage()
-            return None
-        direct_pages = alloc is None
-        if not _skip_rb and direct_pages and len(batch.seq_lens) > 1 and len({int(q) for q in q_all}) > 1 and all(int(q) >= 1 for q in q_all):
+        if not _skip_rb and len(batch.seq_lens) > 1 and len({int(q) for q in q_all}) > 1 and all(int(q) >= 1 for q in q_all):
             return self._try_forward_ragged(batch, q_all, slots, capture_aux=capture_aux, enumerating=enumerating, future_token_map=future_token_map)
         if not _skip_rb:
             self._verify_rb.before_step(self, batch, slots, enumerating=enumerating)
         pps_g, eff_bks = _pps_g(max((int(p) + int(q) for p, q in zip(batch.seq_lens, q_all)), default=1), self._page_tokens), self._effective_buckets()
         geom = _rs_form_ok(
             self._cfg, batch, q_all, n=self._n, slots=slots, kv_num_blocks=self._kv_num_blocks, buckets=eff_bks,
-            page_tokens=self._page_tokens, layout=self._layout, pps_grain=pps_g, live_map=(self._live_map if alloc is not None else None),
-            fresh_slots=(None if alloc is None else alloc.fresh_slots), released_slots=(None if alloc is None else alloc.released_slots),
-            direct_pages=direct_pages, page_bucket_grain=self._page_bucket_grain, min_local_pages=self._min_direct_local_pages,
+            page_tokens=self._page_tokens, layout=self._layout, pps_grain=pps_g,
+            page_bucket_grain=self._page_bucket_grain, min_local_pages=self._min_direct_local_pages,
         )
-        if geom is None and self._native_pool and direct_pages and self._stacked is not None and self._layout is not None:
+        if geom is None and self._native_pool and self._stacked is not None and self._layout is not None:
             geom = self._try_incremental_admit(batch, q_all, slots, eff_bks, pps_g)
         if geom is None:
             prev_lay = self._layout
             self.disengage()
             rb = raw_batch if raw_batch is not None else batch
-            if alloc is not None:
-                alloc.request_rebuild()
-                if rb.seq_lens and min(int(p) for p in rb.seq_lens) > 0:
-                    batch = alloc.rebuild_and_translate(rb, slots, enumerating=enumerating)
-                    geom = _rs_form_ok(self._cfg, batch, q_all, n=self._n, slots=slots, kv_num_blocks=self._kv_num_blocks, buckets=eff_bks, page_tokens=self._page_tokens, pps_grain=pps_g, live_map=self._live_map, fresh_slots=alloc.fresh_slots, released_slots=alloc.released_slots, page_bucket_grain=self._page_bucket_grain)
-            elif rb.seq_lens and (str(rb.mode) != "prefill" or min(int(p) for p in rb.seq_lens) > 0):
+            if rb.seq_lens and (str(rb.mode) != "prefill" or min(int(p) for p in rb.seq_lens) > 0):
                 batch = rb
                 geom = _rs_form_ok(
                     self._cfg, rb, q_all, n=self._n, slots=slots, kv_num_blocks=self._kv_num_blocks,
-                    buckets=eff_bks, page_tokens=self._page_tokens, pps_grain=pps_g, direct_pages=True,
+                    buckets=eff_bks, page_tokens=self._page_tokens, pps_grain=pps_g,
                     prev_layout=prev_lay, page_bucket_grain=self._page_bucket_grain, min_local_pages=self._min_direct_local_pages,
                 )
             if geom is None:
-                if alloc is not None:
-                    alloc.clear_step_pre_verify()
                 return None
         bucket, q, pps, layout = geom
         if self._stacked is None:
             self._engage(layout)
-        binds = [layout.slot_map[g] for g in sorted(alloc.fresh_slots) if g in layout.slot_map] if (alloc is not None and alloc.fresh_slots) else []
-        if binds:
-            ri = spmd_mesh.put_host_array_to_global_sharding(self._jax, np.asarray([r for r, _ in binds], np.int32), (len(binds),), self._repl)
-            ji = spmd_mesh.put_host_array_to_global_sharding(self._jax, np.asarray([j for _, j in binds], np.int32), (len(binds),), self._repl)
-            if self._stacked is not None:
-                self._stacked = {k: (a if k[0] in _PAGE_KINDS else a.at[ri, ji].set(0)) for k, a in self._stacked.items()}
         meta_s = _pack_rs_meta(layout, q, pps, batch, slots, self._pad_page, store=self._store, compress_ratio=int(self._cfg.indexer_compress_ratio), advance_store=False)
         mm_emb_s, mm_mask_s = _pack_rs_mm(batch, slots, layout, bucket, q, int(self._cfg.hidden_size))
         self.ensure_weights_placed()
         ple_np = _pack_ple(self._cfg, self._layers, self._ple_prefix, batch, slots, bucket, q, self._n, on_device=self._ple_on_device, layout=layout)
         if enumerating and q > 1:
             self._verify_rb.snapshot(self, batch, slots, layout, bucket, q, pps)
-            if alloc is not None:
-                alloc.record_verify_slots(slots, q, batch=(raw_batch if raw_batch is not None else (None if alloc._step_pre_verify else batch)))
-        if alloc is not None:
-            alloc.clear_step_pre_verify()
         adv_b = _orig_batch if _orig_batch is not None else batch
         for s_i in range(len(adv_b.seq_lens)):
             rp_s, _ = self._store.resolve_seq_rope_positions(adv_b, s_i, int(slots[s_i]))
             self._store.advance_seq_rope_state(adv_b, s_i, int(slots[s_i]), rp_s, compress_ratio=int(self._cfg.indexer_compress_ratio))
         has_mm = mm_emb_s is not None and mm_mask_s is not None
-        has_fresh = bool(binds) or any(int(v) == 0 for v in batch.seq_lens)
+        has_fresh = any(int(v) == 0 for v in batch.seq_lens)
         cap_t0 = enumerating and q > 1 and _orig_q_all is None and can_capture_tok0(self._jax, self._stacked, self._n)
         ql_stack = pack_q_lens_stack(layout, slots, _orig_q_all) if _orig_q_all is not None else None
         res = self._run_whole(
@@ -812,7 +879,7 @@ class Qwen38RegimeSDecode:
     def adopt_to_store(self) -> None:
         if self._stacked is None or self._layout is None:
             return
-        srows = self._slot_rows if self._alloc is None else _slot_rows_of(self._live_map, self._layout.n, self._layout.local_slots)
+        srows = self._slot_rows
         assert srows is not None
         if self._native_pool:
             pool_sharding.unstack_pool_to_store_on_device(
@@ -827,7 +894,6 @@ class Qwen38RegimeSDecode:
         if self._stacked is not None:
             self.adopt_to_store()
             self._stacked = self._layout = None
-            self._live_map.clear()
             self._disengages += 1
 
     def _zero_warmup_kv_and_scratch(self) -> None:
@@ -849,7 +915,7 @@ class Qwen38RegimeSDecode:
                         arr[pad_p] = 0
                 else:
                     sh = arr.sharding
-                    ck = (tuple(int(d) for d in arr.shape), str(arr.dtype), id(sh))
+                    ck = (tuple(int(d) for d in arr.shape), str(arr.dtype), spmd_runner._sharding_key(sh))
                     fn = zc[ck] if ck in zc else None
                     if fn is None:
                         def _z(a: Any, _nw: int = n_warm, _pp: int = pad_p) -> Any:
@@ -863,11 +929,7 @@ class Qwen38RegimeSDecode:
         self, buckets: Optional[Sequence[int]] = None, *, q_ladder: Sequence[int] = (1,),
         capture_aux_modes: Sequence[bool] = (False,), workers: int = 0, pps_ladder: Optional[Sequence[int]] = None,
     ) -> List[Tuple[int, int, int, bool]]:
-        try:
-            from jax.experimental.pallas import tpu as _pltpu
-            del _pltpu
-        except Exception:  # noqa: BLE001
-            pass
+        aot_compile.prewarm_tpu_wheel_imports()
         return list(warmup_plan.run_decode_rs_warmup_plan(
             self, buckets, q_ladder=q_ladder, capture_aux_modes=capture_aux_modes,
             workers=workers, pps_ladder=pps_ladder,
@@ -885,7 +947,7 @@ class Qwen38RegimeSDecode:
             "steps": self._steps, "n": self._n, "layout": self._layout.as_dict() if self._layout else None,
             "geometries": [{"bucket": k[0], "q": k[1], "pps": k[2], "first_step_s": round(v, 1)} for k, v in sorted(self._compiled.items())],
             "backend": "jax", "native_pool": self._native_pool, "disengages": self._disengages,
-            "alloc": self._alloc.state() if self._alloc is not None else None, "whole_step": self.whole_stats(),
+            "alloc": None, "whole_step": self.whole_stats(),
             "ep": {"requested": self._ep_req, "active": self._ep_active, "reason": self._ep_reason, "e_total": self._e_total, "e_local": self._e_l, "ep_weight_layers_placed": []},
         }
 

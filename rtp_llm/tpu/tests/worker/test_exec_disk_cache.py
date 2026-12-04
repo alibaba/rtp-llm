@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
+import sys
 import threading
 from unittest.mock import patch
 
@@ -12,47 +14,22 @@ import numpy as np
 import pytest
 
 from _qwen_test_ckpt import (
-    NVFP4_QCFG,
-    build_q38_nvfp4_raw_ckpt,
-    ep_jax_gmm,
-    make_q38_stack,
-    q35_config,
-    q38_batch,
-    q38_config,
-    q38_nvfp4_config,
-    q38_runner_cfg,
-    write_q38_ckpt,
-    write_q38_raw_safetensors,
+    NVFP4_QCFG, build_q38_nvfp4_raw_ckpt, ep_jax_gmm, make_q38_stack, q35_config, q38_batch, q38_config,
+    q38_nvfp4_config, q38_runner_cfg, write_q38_ckpt, write_q38_raw_safetensors,
 )
 from _test_helpers import cos_sim, require_jax
 from rtp_llm.tpu.protocol import (
-    INPUT_BLOCK_TABLES,
-    INPUT_CACHE_BLOCK_TABLES,
-    INPUT_CU_SEQLENS,
-    INPUT_MODE,
-    INPUT_POSITIONS,
-    INPUT_Q_LENS,
-    INPUT_SEQ_LENS,
-    INPUT_TOKEN_IDS,
-    MODE_DECODE,
+    INPUT_BLOCK_TABLES, INPUT_CACHE_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_MODE, INPUT_POSITIONS, INPUT_Q_LENS,
+    INPUT_SEQ_LENS, INPUT_TOKEN_IDS, MODE_DECODE,
 )
 from rtp_llm.tpu.worker.kernels import gmm as k_gmm
 from rtp_llm.tpu.worker.models.qwen35 import weights as q35w
 from rtp_llm.tpu.worker.models.qwen38 import (
-    config as qcfg,
-    decode_rs,
-    mtp_bridge,
-    mtp_exec,
-    pools_store,
-    prefill_scan_weights,
-    prefill_spmd,
-    qsa_paged_attn,
-    runner as q38r,
-    warmup_plan,
-    weights_fp8,
-    weights_pools,
+    batch_types, config as qcfg, decode_rs, mtp_bridge, mtp_exec, pools_store, prefill_scan_weights, prefill_spmd,
+    qsa_paged_attn, runner as q38r, warmup_plan, weights_fp8, weights_pools,
 )
 from rtp_llm.tpu.worker.modules.base import sampling as mod_sampling
+from rtp_llm.tpu.worker.modules.moe import ep_moe
 from rtp_llm.tpu.worker.runtime import aot_compile, async_spec_pipeline, compile_cache, exec_disk_cache, layer_compile, spmd_mesh, spmd_runner
 from rtp_llm.tpu.worker.weights import peer_clone, ple_device, ple_mmap, quant_bind as w_qb, remote_cache as rc, safetensors_io as stio, spec_bind as sbind
 
@@ -186,46 +163,28 @@ def test_aot_register_compiled_and_layer_compile_parallel_disk_cache(monkeypatch
         x_sds = jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x)
         entries.append((("stage", b), _make_fn(b), (x_sds, w_dev)))
 
-    # Cold run: parallel lower + compile + save; each key traced exactly once (no double trace).
-    kept1 = aot_compile.precompile_bucket_ladder(
-        entries, workers=0, label="ut_cold", exec_cache=cache
-    )
-    assert kept1 is not None and len(kept1) == 2
-    assert trace_counts == {2: 1, 4: 1}
+    kept1 = aot_compile.precompile_bucket_ladder(entries, workers=0, label="ut_cold", exec_cache=cache)
+    assert kept1 is not None and len(kept1) == 2 and trace_counts == {2: 1, 4: 1}
     assert cache.stats().saves == 2 and cache.stats().misses == 2
 
     # Warm run: disk cache hit skips BOTH fn.lower() and lo.compile() -> trace_counts unchanged!
-    entries2 = [
-        (("stage", b), _make_fn(b), (jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x), w_dev))
-        for b in (2, 4)
-    ]
-    kept2 = aot_compile.precompile_bucket_ladder(
-        entries2, workers=0, label="ut_warm", exec_cache=cache
-    )
-    assert kept2 is not None and len(kept2) == 2
-    assert kept2[0][0] is None and kept2[1][0] is None
-    assert trace_counts == {2: 1, 4: 1}
-    assert cache.stats().hits == 2
+    entries2 = [(("stage", b), _make_fn(b), (jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x), w_dev)) for b in (2, 4)]
+    kept2 = aot_compile.precompile_bucket_ladder(entries2, workers=0, label="ut_warm", exec_cache=cache)
+    assert kept2 is not None and len(kept2) == 2 and kept2[0][0] is None and kept2[1][0] is None
+    assert trace_counts == {2: 1, 4: 1} and cache.stats().hits == 2
 
     # AotDispatcher.register_compiled via CompiledLayerExecutor.precompile_stage_jobs -> zero jit_calls!
     model_d = tmp_path / "lc_model"
     model_d.mkdir(parents=True, exist_ok=True)
     (model_d / "config.json").write_text('{"hidden_size":4}', encoding="utf-8")
-    cm = compile_cache.CompileCacheManager(
-        model_dir=str(model_d), buckets=[2, 4], pages_per_seq=4, num_layers=2, root=str(tmp_path / "lc_root")
-    )
+    cm = compile_cache.CompileCacheManager(model_dir=str(model_d), buckets=[2, 4], pages_per_seq=4, num_layers=2, root=str(tmp_path / "lc_root"))
     assert cm.setup()
     aot_disp = aot_compile.AotDispatcher()
     ex = layer_compile.CompiledLayerExecutor(jax=jax, aot_dispatcher=aot_disp, compile_cache_mgr=cm, label="ut_lc")
-    jobs = []
-    for b in (2, 4):
-        fn = _make_fn(b)
-        x_sds = jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x)
-        jobs.append(
-            layer_compile.StagePrecompileJob(
-                ("stage", b), fn, (x_sds, w_dev), aot_split=layer_compile.StageAotSplit((x_sds,), w_dev, ())
-            )
-        )
+    jobs = [
+        layer_compile.StagePrecompileJob(("stage", b), _make_fn(b), (x_sds, w_dev), aot_split=layer_compile.StageAotSplit((x_sds,), w_dev, ()))
+        for b in (2, 4) for x_sds in (jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x),)
+    ]
     built = ex.precompile_stage_jobs(jobs, workers=2)
     assert len(built) == 2 and aot_disp.has_active_plan(("stage", 2)) and aot_disp.has_active_plan(("stage", 4))
     x_real = jax.device_put(np.ones((2, 4), np.float32) * 3.0, sh_x)
@@ -245,10 +204,7 @@ def test_aot_register_compiled_and_layer_compile_parallel_disk_cache(monkeypatch
                 raise RuntimeError("simulated non-threadsafe trace")
             return self._real.lower(*args)
 
-    fb_entries = [
-        (("fb", b), _ThreadFailFn(_make_fn(b)), (jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x), w_dev))
-        for b in (2, 4)
-    ]
+    fb_entries = [(("fb", b), _ThreadFailFn(_make_fn(b)), (jax.ShapeDtypeStruct((b, 4), jnp.float32, sharding=sh_x), w_dev)) for b in (2, 4)]
     kept_fb = aot_compile.precompile_bucket_ladder(fb_entries, workers=2, label="ut_fb", use_exec_disk_cache=False)
     assert kept_fb is not None and len(kept_fb) == 2
 
@@ -325,52 +281,24 @@ def test_exec_disk_cache_invalidates_on_shard_map_partition_spec_layouts(monkeyp
         cache = exec_disk_cache.ExecDiskCache(scope_dir=str(tmp_path / "pspec_scope"), scope_key="pspec_s1")
         mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("cp", "tp", "ep"))
         x_repl = jax.device_put(np.ones((4, 4), np.float32), NamedSharding(mesh, jax_p(None, None)))
-        specs = (
-            jax_p("tp"),
-            jax_p("tp", None),
-            jax_p(None, "tp"),
-            jax_p(None, ("tp", "ep")),
-        )
+        specs = (jax_p("tp"), jax_p("tp", None), jax_p(None, "tp"), jax_p(None, ("tp", "ep")))
         assert len({repr(exec_disk_cache._canon_sig(s)) for s in specs}) == 4
         assert exec_disk_cache._canon_sig(jax_p(None, ("tp", "ep"))) == exec_disk_cache._canon_sig(PartitionSpec(None, ("tp", "ep")))
         assert exec_disk_cache._sharding_sig(NamedSharding(mesh, jax_p("tp"))) != exec_disk_cache._sharding_sig(NamedSharding(mesh, jax_p(None, "tp")))
         if "unreduced" in dir(jax_p()):
-            ur_a = jax_p("tp", unreduced={"cp"})
-            ur_b = jax_p("tp", unreduced={"ep"})
-            assert exec_disk_cache._canon_sig(ur_a) != exec_disk_cache._canon_sig(jax_p("tp"))
-            assert exec_disk_cache._canon_sig(ur_a) != exec_disk_cache._canon_sig(ur_b)
+            assert exec_disk_cache._canon_sig(jax_p("tp", unreduced={"cp"})) not in (exec_disk_cache._canon_sig(jax_p("tp")), exec_disk_cache._canon_sig(jax_p("tp", unreduced={"ep"})))
 
-        def _make_sm(in_sp, out_sp):
-            sm = spmd_mesh.shard_map_compat(jax, lambda x: x + 1.0, mesh=mesh, in_specs=(in_sp,), out_specs=out_sp)
-            return aot_compile.step_jit(jax)(sm)
-
+        _make_sm = lambda isp, osp: aot_compile.step_jit(jax)(spmd_mesh.shard_map_compat(jax, lambda x: x + 1.0, mesh=mesh, in_specs=(isp,), out_specs=osp))
         fns_out = [_make_sm(jax_p(None, None), sp) for sp in specs]
         keys_out = [exec_disk_cache.build_exec_cache_key(scope_key="pspec_s1", logical_key=("sm", 1), fn=f, sample_args=(x_repl,)) for f in fns_out]
-        assert len(set(keys_out)) == 4
-        assert keys_out[3] == exec_disk_cache.build_exec_cache_key(
-            scope_key="pspec_s1", logical_key=("sm", 1), fn=_make_sm(PartitionSpec(None, None), PartitionSpec(None, ("tp", "ep"))), sample_args=(x_repl,),
-        )
-
-        # in_specs layout changes with matching sample_args also produce distinct digests.
-        x_in_specs = [jax.device_put(np.ones((4, 4), np.float32), NamedSharding(mesh, sp)) for sp in specs]
-        keys_in = [
-            exec_disk_cache.build_exec_cache_key(
-                scope_key="pspec_s1", logical_key=("sm_in", 1), fn=_make_sm(sp, jax_p(None, None)), sample_args=(xi,),
-            )
-            for sp, xi in zip(specs, x_in_specs)
-        ]
-        assert len(set(keys_in)) == 4
-
-        # Disk cache miss/hit isolation across P('tp'), P(None, 'tp'), and P(None, ('tp', 'ep')).
-        comp0 = fns_out[0].lower(x_repl).compile()
-        assert cache.save(("sm", 1), fns_out[0], (x_repl,), comp0) is True
+        assert len(set(keys_out)) == 4 and keys_out[3] == exec_disk_cache.build_exec_cache_key(scope_key="pspec_s1", logical_key=("sm", 1), fn=_make_sm(PartitionSpec(None, None), PartitionSpec(None, ("tp", "ep"))), sample_args=(x_repl,))
+        assert len({exec_disk_cache.build_exec_cache_key(scope_key="pspec_s1", logical_key=("sm_in", 1), fn=_make_sm(sp, jax_p(None, None)), sample_args=(jax.device_put(np.ones((4, 4), np.float32), NamedSharding(mesh, sp)),)) for sp in specs}) == 4
+        assert cache.save(("sm", 1), fns_out[0], (x_repl,), fns_out[0].lower(x_repl).compile()) is True
         assert cache.load(("sm", 1), _make_sm(PartitionSpec(None, None), PartitionSpec("tp")), (x_repl,)) is not None
-        for alt_fn in fns_out[1:]:
-            assert cache.load(("sm", 1), alt_fn, (x_repl,)) is None
+        assert all(cache.load(("sm", 1), alt, (x_repl,)) is None for alt in fns_out[1:])
         kept = aot_compile.precompile_bucket_ladder([(("sm", 1), fns_out[3], (x_repl,))], workers=1, label="ut_pspec", exec_cache=cache)
         assert kept is not None and kept[0][1](x_repl).shape == (4, 16)
-        assert cache.load(("sm", 1), fns_out[0], (x_repl,))(x_repl).shape == (8, 4)
-        assert cache.load(("sm", 1), fns_out[3], (x_repl,))(x_repl).shape == (4, 16)
+        assert cache.load(("sm", 1), fns_out[0], (x_repl,))(x_repl).shape == (8, 4) and cache.load(("sm", 1), fns_out[3], (x_repl,))(x_repl).shape == (4, 16)
     finally:
         jax.config.update("jax_enable_compilation_cache", prev_cc)
 
@@ -588,10 +516,7 @@ def test_wired_prefill_decode_rs_zero_recompile_and_verify_weights_default(tmp_p
         dw = weights_pools.load_qwen38_device_weights(ckpt, cfg, devices=devs4, ple_placement="cpu", verify=False)
         sw = weights_pools.DeviceLeafSegmentWeights(dw, cfg, projection_merged=True)
         mesh4 = jax.sharding.Mesh(np.asarray(devs4, dtype=object).reshape(4, 1, 1), ("cp", "tp", "ep"))
-        store = pools_store.Qwen38PoolStore(
-            cfg, jnp, state_slots=8, ple_slots=8, kv_num_blocks=64, page_tokens=16,
-            arrays=None, put=jax.device_put, device_of=sw.device_of, jax_mod=jax, mesh=mesh4, pool_axis="cp",
-        )
+        store = pools_store.Qwen38PoolStore(cfg, jnp, state_slots=8, ple_slots=8, kv_num_blocks=64, page_tokens=16, arrays=None, put=jax.device_put, device_of=sw.device_of, jax_mod=jax, mesh=mesh4, pool_axis="cp")
         spmd_cp = qcfg.parse_spmd_config({"prefill_parallel_mode": "cp_ep", "prefill_token_buckets": [16, 32]}, visible_devices=4)
         pf = prefill_spmd.Qwen38SpmdPrefill(cfg, sw, store, spmd_cp, devices=devs4, gmm_fn=ep_jax_gmm)
         warmed_pf = pf.warmup((16, 32), capture_aux=(False,))
@@ -610,10 +535,7 @@ def test_wired_prefill_decode_rs_zero_recompile_and_verify_weights_default(tmp_p
         assert pf.stats()["recompile_guard"]["last_passed"] is True
 
         hist = {s: [] for s in range(8)}
-        rs = decode_rs.Qwen38RegimeSDecode(
-            cfg, store, sw, (lambda _sl, *, fresh=False: None), n=4, kv_num_blocks=64, page_tokens=16, state_slots=8, ple_slots=8,
-            gmm_fn=ep_jax_gmm, ep=True, buckets=(4,), aot_on=True, devices=devs4, ple_history=hist,
-        )
+        rs = decode_rs.Qwen38RegimeSDecode(cfg, store, sw, (lambda _sl, *, fresh=False: None), n=4, kv_num_blocks=64, page_tokens=16, state_slots=8, ple_slots=8, gmm_fn=ep_jax_gmm, ep=True, buckets=(4,), aot_on=True, devices=devs4, ple_history=hist)
         warmed_rs = rs.warmup((4,), q_ladder=(1,), capture_aux_modes=(False,))
         assert (4, 1, 8, False) in warmed_rs
         assert rs._warmed_direct_shapes and rs._aot is not None and rs._aot.stats()["jit_calls"] == 0
@@ -678,26 +600,18 @@ def test_wired_mtp_device_warmup_bridge_prefill_buckets_and_lru_guardrails(monke
         pk_before = int(pk_fn._cache_size())
 
         # Prefill q_len=40 exercises cqb=128 + batch=1 upd_last_pad without triggering new compiles.
-        comm_pf, last_pair = mtp_bridge.commit_fast(
-            face, [list(range(1, 41))], np.zeros((40, cfg.hc_dim), np.float32), [[1, 2, 3]], [0], last_only_rows=True,
-        )
+        comm_pf, last_pair = mtp_bridge.commit_fast(face, [list(range(1, 41))], np.zeros((40, cfg.hc_dim), np.float32), [[1, 2, 3]], [0], last_only_rows=True)
         assert len(comm_pf.first_proposal) == 1 and last_pair is not None
         assert upd_fn is face._greedy_jits[("dev_upd_last_pad", 1, 128, int(cfg.hidden_size), int(cfg.hc_dim))]
         assert int(pk_fn._cache_size()) == pk_before
         assert face._aot.stats()["jit_calls"] == 0 and face._aot.stats()["aot_calls"] > aot_before
 
-        # Reset KV & also verify commit_and_propose_device path stays zero-JIT after warm_both role.
-        face_both = mtp_exec.Qwen38MtpFace(
-            cfg, jw, lm_w, num_pages=32, page_tokens=16, n=2, ep=False, aot_on=True,
-            buckets=(2,), q_buckets=(1, 4), devices=devs[:2], propose_steps=(3,), gmm_fn=ep_jax_gmm,
-        )
+        face_both = mtp_exec.Qwen38MtpFace(cfg, jw, lm_w, num_pages=32, page_tokens=16, n=2, ep=False, aot_on=True, buckets=(2,), q_buckets=(1, 4), devices=devs[:2], propose_steps=(3,), gmm_fn=ep_jax_gmm)
         face_both.warmup(pps=8, propose_steps=(3,))
         assert face_both._aot is not None
         prop_res = face_both.propose([7], np.zeros((1, cfg.hc_dim), np.float32), [[4, 5]], [0], num_tokens=4)
         assert prop_res.draft_tokens.shape == (1, 4) and face_both._aot.stats()["jit_calls"] == 0
-        round_res, first_toks, _, _ = face_both.commit_and_propose_device(
-            [list(range(1, 3))], np.zeros((2, cfg.hc_dim), np.float32), [[4, 5]], [0], 2,
-        )
+        round_res, first_toks, _, _ = face_both.commit_and_propose_device([list(range(1, 3))], np.zeros((2, cfg.hc_dim), np.float32), [[4, 5]], [0], 2)
         assert round_res.draft_ids_device is not None and first_toks is not None and round_res.draft_tokens is not None
 
     # Verify ple_device.resolve_ple_allow_lru guardrail: /dev/shm must disable LRU, explicit non-shm obeys free headroom.
@@ -742,40 +656,24 @@ def test_qsa_configurable_p_buckets_and_fp8_scan_weights_parity(monkeypatch, tmp
     for prev in (0, 128, 2048):
         pos_q = jnp.arange(prev, prev + t_loc, dtype=jnp.int32)
         kvl = jnp.array([prev + t_loc], jnp.int32)
-        ref = np.asarray(qsa_paged_attn.qsa_paged_attn_forward(
-            jax, jnp, jax.lax, off_cfg, q_r, q_i, qk, qv, qi_f, qi_s, pt, pos_q, seq_q, val_q, kvl, jnp.int32(t_loc),
-            ring_axis=None, ring_size=1, rank_i32=jnp.int32(0), blocks_per_rank=n_phys,
-        ))
-        got = np.asarray(qsa_paged_attn.qsa_paged_attn_forward(
-            jax, jnp, jax.lax, lat_cfg, q_r, q_i, qk, qv, qi_f, qi_s, pt, pos_q, seq_q, val_q, kvl, jnp.int32(t_loc),
-            ring_axis=None, ring_size=1, rank_i32=jnp.int32(0), blocks_per_rank=n_phys,
-        ))
+        ref = np.asarray(qsa_paged_attn.qsa_paged_attn_forward(jax, jnp, jax.lax, off_cfg, q_r, q_i, qk, qv, qi_f, qi_s, pt, pos_q, seq_q, val_q, kvl, jnp.int32(t_loc), ring_axis=None, ring_size=1, rank_i32=jnp.int32(0), blocks_per_rank=n_phys))
+        got = np.asarray(qsa_paged_attn.qsa_paged_attn_forward(jax, jnp, jax.lax, lat_cfg, q_r, q_i, qk, qv, qi_f, qi_s, pt, pos_q, seq_q, val_q, kvl, jnp.int32(t_loc), ring_axis=None, ring_size=1, rank_i32=jnp.int32(0), blocks_per_rank=n_phys))
         np.testing.assert_allclose(got, ref, atol=1e-4, rtol=1e-4)
 
-    # 2. weights_fp8.place_group + build_tp_dense_scan_pack + prefill_scan_weights pipelined transfer parity.
     cfg = q38_config()
     ckpt = write_q38_ckpt(str(tmp_path / "q38_fp8_scan"), cfg, seed=97)
     devs4 = devs[:4]
     dw = weights_pools.load_qwen38_device_weights(ckpt, cfg, devices=devs4, ple_placement="cpu", verify=False)
     sw = weights_pools.DeviceLeafSegmentWeights(dw, cfg, projection_merged=True)
     mesh4 = Mesh(np.asarray(devs4, dtype=object).reshape(4, 1, 1), ("cp", "tp", "ep"))
-    ep_sh = NamedSharding(mesh4, P("cp", "tp"))
-    stk_ep = NamedSharding(mesh4, P(None, "cp", "tp"))
-    repl_sh = NamedSharding(mesh4, P())
+    ep_sh, stk_ep, repl_sh = NamedSharding(mesh4, P("cp", "tp")), NamedSharding(mesh4, P(None, "cp", "tp")), NamedSharding(mesh4, P())
     n_lyr, n_exp, hid, inter = 2, int(cfg.num_experts), int(cfg.hidden_size), int(cfg.moe_intermediate_size)
     e_l = n_exp // 4
     w_q = rng.normal(0.0, 0.1, (n_lyr, n_exp, hid, inter)).astype(np.float32)
     w_s = rng.uniform(0.1, 1.0, (n_lyr, n_exp, 1, 1, inter)).astype(np.float32)
-    gflats = [[w_q[li], w_s[li]] for li in range(n_lyr)]
-    out_ep = weights_fp8.place_group(
-        gflats, {0, 1}, ((0, 1),), cp_sz=4, tp_sz=1, ep_sz=4, e_l=e_l, devs=devs4,
-        ep_sh=ep_sh, repl_sh=repl_sh, stk_ep=stk_ep, jax=jax, lax=jax.lax, jnp=jnp,
-        scache={}, reblock=True,
-    )
-    got_q = np.asarray(jax.device_get(out_ep[0])).reshape(n_lyr, n_exp, hid, inter)
-    got_s = np.asarray(jax.device_get(out_ep[1])).reshape(n_lyr, n_exp, inter)
-    np.testing.assert_allclose(got_q, w_q, atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(got_s, w_s.reshape(n_lyr, n_exp, inter), atol=1e-5, rtol=1e-5)
+    out_ep = weights_fp8.place_group([[w_q[li], w_s[li]] for li in range(n_lyr)], {0, 1}, ((0, 1),), cp_sz=4, tp_sz=1, ep_sz=4, e_l=e_l, devs=devs4, ep_sh=ep_sh, repl_sh=repl_sh, stk_ep=stk_ep, jax=jax, lax=jax.lax, jnp=jnp, scache={}, reblock=True)
+    np.testing.assert_allclose(np.asarray(jax.device_get(out_ep[0])).reshape(n_lyr, n_exp, hid, inter), w_q, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(jax.device_get(out_ep[1])).reshape(n_lyr, n_exp, inter), w_s.reshape(n_lyr, n_exp, inter), atol=1e-5, rtol=1e-5)
 
     wa_t = jnp.asarray(rng.normal(0.0, 0.25, (256, 256)).astype(np.float32), jnp.bfloat16)
     wb_t = jnp.asarray(rng.normal(0.0, 0.25, (256, 256)).astype(np.float32), jnp.bfloat16)
@@ -783,24 +681,14 @@ def test_qsa_configurable_p_buckets_and_fp8_scan_weights_parity(monkeypatch, tmp
     qb_1, sb_1 = weights_fp8.quantize_2d_fp8(wb_t, jax=jax, jnp=jnp, device=devs4[0])
     pair_q = weights_fp8._quant_pair_2d_fp8(wa_t, wb_t, jax=jax, jnp=jnp, device=devs4[0])
     assert pair_q is not None and len(pair_q) == 6
-    np.testing.assert_allclose(np.asarray(pair_q[0], np.float32), np.asarray(qa_1, np.float32), atol=0.0, rtol=0.0)
-    np.testing.assert_allclose(np.asarray(pair_q[1], np.float32), np.asarray(sa_1, np.float32), atol=0.0, rtol=0.0)
-    np.testing.assert_allclose(np.asarray(pair_q[2], np.float32), np.asarray(qb_1, np.float32), atol=0.0, rtol=0.0)
-    np.testing.assert_allclose(np.asarray(pair_q[3], np.float32), np.asarray(sb_1, np.float32), atol=0.0, rtol=0.0)
+    for idx_q, ref_q in enumerate((qa_1, sa_1, qb_1, sb_1)):
+        np.testing.assert_allclose(np.asarray(pair_q[idx_q], np.float32), np.asarray(ref_q, np.float32), atol=0.0, rtol=0.0)
     layers = [sw.layer(i) for i in range(cfg.num_hidden_layers)]
-    sc = weights_fp8.build_tp_dense_scan_pack(
-        cfg, layers, sw.mixer(),
-        flatten_fn=weights_pools.flatten_segment_layer, make_bound_fn=weights_pools.make_dense_bound,
-        jax=jax, lax=jax.lax, jnp=jnp, mesh=mesh4, cp_sz=4, tp_sz=1, ep_sz=4, P=P, ep_axes=("cp", "tp"),
-        dense_fp8=False, devs=devs4, dev_key=tuple(spmd_mesh.device_id(d, i) for i, d in enumerate(devs4)),
-        is_tpu=False, is_nvfp4=False,
-    )
+    sc = weights_fp8.build_tp_dense_scan_pack(cfg, layers, sw.mixer(), flatten_fn=weights_pools.flatten_segment_layer, make_bound_fn=weights_pools.make_dense_bound, jax=jax, lax=jax.lax, jnp=jnp, mesh=mesh4, cp_sz=4, tp_sz=1, ep_sz=4, P=P, ep_axes=("cp", "tp"), dense_fp8=False, devs=devs4, dev_key=tuple(spmd_mesh.device_id(d, i) for i, d in enumerate(devs4)), is_tpu=False, is_nvfp4=False)
     assert len(sc.c_stack) > 0
     l_sigs = tuple((bool(x), bool(y)) for x, y in zip(sc.is_gdn, sc.has_ple))
     head_g, scan_g, tail_g = prefill_scan_weights.split_longest_scan_groups(layer_compile.plan_layer_groups(l_sigs))
-    layer_w, _layer_sp, scan_w, _scan_sp = prefill_scan_weights.build_prefill_layer_and_scan_weights(
-        sc, head_g, scan_g, tail_g, mesh=mesh4, P=P, jax=jax, jnp=jnp, drop_scan_stacks=True,
-    )
+    layer_w, _layer_sp, scan_w, _scan_sp = prefill_scan_weights.build_prefill_layer_and_scan_weights(sc, head_g, scan_g, tail_g, mesh=mesh4, P=P, jax=jax, jnp=jnp, drop_scan_stacks=True)
     assert len(layer_w) == cfg.num_hidden_layers and (scan_w is None if not scan_g else len(scan_w) > 0)
     assert sc.c_stack == () and sc.g_stack == () and sc.q_stack == () and sc.p_stack == ()
     assert all(not a.is_deleted() for a in sc.m_flat if a is not None and "is_deleted" in dir(a))
@@ -816,10 +704,7 @@ def test_prefill_zero_recompile_guard_enforced_and_bucket_mapped(tmp_path: Path)
         dw = weights_pools.load_qwen38_device_weights(ckpt, cfg, devices=devs4, ple_placement="cpu", verify=False)
         sw = weights_pools.DeviceLeafSegmentWeights(dw, cfg, projection_merged=True)
         mesh4 = jax.sharding.Mesh(np.asarray(devs4, dtype=object).reshape(4, 1, 1), ("cp", "tp", "ep"))
-        store = pools_store.Qwen38PoolStore(
-            cfg, jnp, state_slots=8, ple_slots=8, kv_num_blocks=64, page_tokens=16,
-            arrays=None, put=jax.device_put, device_of=sw.device_of, jax_mod=jax, mesh=mesh4, pool_axis="cp",
-        )
+        store = pools_store.Qwen38PoolStore(cfg, jnp, state_slots=8, ple_slots=8, kv_num_blocks=64, page_tokens=16, arrays=None, put=jax.device_put, device_of=sw.device_of, jax_mod=jax, mesh=mesh4, pool_axis="cp")
         spmd_b = qcfg.parse_spmd_config({"prefill_parallel_mode": "cp_ep", "prefill_token_buckets": [16, 32]}, visible_devices=4)
         pf = prefill_spmd.Qwen38SpmdPrefill(cfg, sw, store, spmd_b, devices=devs4, gmm_fn=ep_jax_gmm)
         assert pf.warmup((12,), capture_aux=(False,)) == [16]
@@ -920,8 +805,8 @@ def test_qwen38_runner_decode_async_zero_recompile_across_n_seq(tmp_path: Path, 
             r.forward({
                 INPUT_TOKEN_IDS: [10 + i for i in range(n_seq)], INPUT_SEQ_LENS: [4] * n_seq,
                 INPUT_CU_SEQLENS: list(range(n_seq + 1)), INPUT_POSITIONS: [4] * n_seq, INPUT_Q_LENS: [1] * n_seq,
-                INPUT_BLOCK_TABLES: [[i + 1] for i in range(n_seq)],
-                INPUT_CACHE_BLOCK_TABLES: {t: [[i + 1] for i in range(n_seq)] for t in cbt_keys},
+                INPUT_BLOCK_TABLES: [[i * 16 + 1] for i in range(n_seq)],
+                INPUT_CACHE_BLOCK_TABLES: {t: [[i * 16 + 1] for i in range(n_seq)] for t in cbt_keys},
                 "request_ids": [100 + i for i in range(n_seq)], INPUT_MODE: MODE_DECODE,
             })
             assert set(mod_sampling._COMPILED_CACHE) == sam_b and set(mod_sampling._AUX_JIT_CACHE) == aux_b
@@ -957,5 +842,141 @@ def test_qwen38_mtp_draft_pps_bucket_aligned_with_valid_buckets(tmp_path: Path) 
             face, [list(range(1, 701))], np.zeros((700, cfg.hc_dim), np.float32), [list(range(32))], [0],
         )
         assert len(res.first_proposal) == 1 and face._aot.stats()["jit_calls"] == 0
+
+
+def test_exec_disk_cache_default_16g_and_decode_role_skips_prefill_q_buckets(monkeypatch) -> None:
+    """Verify ExecDiskCache defaults to 16 GiB (overridable) and PD decode skips unused prefill_q_buckets."""
+    from rtp_llm.tpu.worker.models.qwen38 import warmup_plan
+    from rtp_llm.tpu.worker.runtime import exec_disk_cache
+
+    assert exec_disk_cache._DEFAULT_MAX_BYTES == 16 * (1 << 30)
+    monkeypatch.delenv(exec_disk_cache.EXEC_DISK_MAX_BYTES_ENV, raising=False)
+    assert exec_disk_cache.ExecDiskCache(enabled=False)._max_cache_bytes == 16 * (1 << 30)
+    monkeypatch.setenv(exec_disk_cache.EXEC_DISK_MAX_BYTES_ENV, str(4 * (1 << 30)))
+    assert exec_disk_cache.ExecDiskCache(enabled=False)._max_cache_bytes == 4 * (1 << 30)
+
+    seen_flags = []
+    with patch.object(warmup_plan, "run_mtp_warmup_plan", side_effect=lambda *a, **kw: seen_flags.append(kw["include_prefill_q_buckets"]) or type("_R", (), {"warmed": ()})()):
+        for role, expected in (("decode", False), ("prefill", True), ("both", True)):
+            fake_face = type("_F", (), {"_pd_role": role, "_pool_lock": threading.Lock(), "_precompile_workers": 1})()
+            mtp_exec.Qwen38MtpFace.warmup(fake_face)
+            assert seen_flags[-1] is expected
+
+
+def test_ple_table_device_sharded_for_mesh_matches_set_ordered_addressable_devices() -> None:
+    """PleTableDevice.sharded_for_mesh must map shards by device_id even when len(addr_devs) == len(shards)."""
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.weights import ple_device
+
+    fake_devs = [type("_Dev", (), {"id": i})() for i in range(4)]
+    fake_shards = [type("_Sh", (), {"device_id": i, "data": np.full((2, 4), float(i), np.float32)})() for i in range(4)]
+    tbl_fake = ple_device.PleTableDevice(
+        fake_shards, fake_devs, num_rows=8, rows_per_rank=2, packed_rows_per_rank=2, pack_rows=1,
+        head_dim=4, scale=1.0, scale_name="s", split_parts=1, real_jax=True, ple_dtype="BF16",
+    )
+    rev_order = [fake_devs[2], fake_devs[0], fake_devs[3], fake_devs[1]]
+    captured = {}
+
+    class _FakeSharding:
+        def __init__(self, mesh, spec) -> None:
+            self.mesh, self.spec, self.addressable_devices = mesh, spec, set(rev_order)
+
+    class _FakeJax:
+        def make_array_from_single_device_arrays(self, shape, sharding, arrays):
+            captured.update({"shape": shape, "addr": list(sharding.addressable_devices), "arrays": list(arrays)})
+            return ("sharded", shape)
+
+    fake_mesh = type("_Mesh", (), {"devices": np.array(fake_devs, dtype=object)})()
+    fake_sh = _FakeSharding(fake_mesh, P("dp", None))
+    assert tbl_fake.sharded_for_mesh(_FakeJax(), fake_mesh, fake_sh) == ("sharded", (4, 2, 4))
+    assert [int(a.device_id) for a in captured["arrays"]] == [int(d.id) for d in captured["addr"]]
+
+    raw = np.arange(32, dtype=np.float32).reshape(4, 2, 4)
+    shards_real = [jax.device_put(raw[i : i + 1], devs[i]) for i in range(4)]
+    tbl_real = ple_device.PleTableDevice(
+        shards_real, devs[:4], num_rows=8, rows_per_rank=2, packed_rows_per_rank=2, pack_rows=1,
+        head_dim=4, scale=1.0, scale_name="s", split_parts=1, real_jax=True, jax_mod=jax, lax_mod=jax.lax, jnp_mod=jnp, ple_dtype="BF16",
+    )
+    mesh = Mesh(np.array(devs[:4]), ("b",))
+    arr_sh = tbl_real.sharded_for_mesh(jax, mesh, NamedSharding(mesh, P("b", None, None)))
+    assert arr_sh is not None
+    np.testing.assert_allclose(np.asarray(jax.device_get(arr_sh)), raw)
+
+
+def _load_temp_rtp_mod(monkeypatch, name: str, path: Path, src: str):
+    path.write_text(src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_exec_disk_cache_invalidates_on_deep_module_chain_and_referenced_constants(monkeypatch, tmp_path: Path) -> None:
+    """Nested depth>=4 module chain + referenced scalar/tuple/nested constants invalidate keys; unreferenced globals do not."""
+    jax, _, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    compile_cache.reset_active_scope()
+    exec_disk_cache.reset_default_cache()
+    monkeypatch.setenv(exec_disk_cache.EXEC_DISK_CACHE_ENV, "1")
+    prev_cc = jax.config.jax_enable_compilation_cache
+    jax.config.update("jax_enable_compilation_cache", False)
+    try:
+        mod_b = _load_temp_rtp_mod(
+            monkeypatch, "rtp_llm._ut_depth_b", tmp_path / "ut_depth_b.py",
+            "SCALAR_SCALE = 2\nTUPLE_CFG = (1, 'v1', b'\\x01', True, 0.5, frozenset((7,)))\nNESTED_OFFSET = 5\nUNRELATED_CONST = 999\n"
+            "def unrelated_fn(z):\n    return z + 100.0\n"
+            "def helper_with_default(z, *, k=24):\n    return (z + float(k)) * float(SCALAR_SCALE)\n"
+            "def g3(z):\n    def _inner(v):\n        return v + float(NESTED_OFFSET)\n"
+            "    return _inner(helper_with_default(z)) + float(TUPLE_CFG[0])\n",
+        )
+        mod_a = _load_temp_rtp_mod(
+            monkeypatch, "rtp_llm._ut_depth_a", tmp_path / "ut_depth_a.py",
+            "import sys\nmod_b = sys.modules['rtp_llm._ut_depth_b']\ndef g2(z):\n    return mod_b.g3(z)\n",
+        )
+        g1 = lambda z: mod_a.g2(z)
+        mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("cp", "tp"))
+        sh = NamedSharding(mesh, P("cp", None))
+        x0 = jax.device_put(np.ones((4, 2), np.float32), sh)
+        traces = [0]
+
+        def _body(x):
+            traces[0] += 1
+            return g1(x)
+
+        jf = jax.jit(spmd_mesh.shard_map_compat(jax, _body, mesh=mesh, in_specs=(P("cp", None),), out_specs=P("cp", None)))
+        cache = exec_disk_cache.ExecDiskCache(scope_dir=str(tmp_path / "deep_scope"), scope_key="deep_s1")
+        k0 = exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("deep", 1), fn=jf, sample_args=(x0,))
+        kept0 = aot_compile.precompile_bucket_ladder([(("deep", 1), jf, (x0,))], workers=1, label="ut_deep_cold", exec_cache=cache)
+        assert kept0 is not None and traces[0] == 1 and cache.stats().saves == 1
+        kept_hit = aot_compile.precompile_bucket_ladder([(("deep", 1), jf, (x0,))], workers=1, label="ut_deep_hit", exec_cache=cache)
+        assert kept_hit is not None and kept_hit[0][0] is None and traces[0] == 1 and cache.stats().hits == 1
+
+        mod_b.UNRELATED_CONST = 7777
+        mod_b.unrelated_fn = lambda z: z - 55.0
+        mod_b.EXTRA_UNREF = (9, 8)
+        assert exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("deep", 1), fn=jf, sample_args=(x0,)) == k0
+        assert cache.load(("deep", 1), jf, (x0,)) is not None
+
+        def _mut_b(sc=2, tp=(1, "v1", b"\x01", True, 0.5, frozenset((7,))), no=5, k=24):
+            mod_b.SCALAR_SCALE, mod_b.TUPLE_CFG, mod_b.NESTED_OFFSET = sc, tp, no
+            mod_b.helper_with_default.__kwdefaults__["k"] = k
+
+        for mut_kw in ({"k": 32}, {"sc": 3}, {"tp": (1, "v2", b"\x01", False, 0.5, frozenset((8,)))}, {"no": 9}):
+            _mut_b(**mut_kw)
+            assert exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("deep", 1), fn=jf, sample_args=(x0,)) != k0
+            assert cache.load(("deep", 1), jf, (x0,)) is None
+            _mut_b()
+            assert exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("deep", 1), fn=jf, sample_args=(x0,)) == k0
+
+        jf_moe = jax.jit(lambda x: batch_types.moe_forward_qwen38(None, None, None, None, None, None, None, None, None, None, None, x))
+        km_base = exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("moe", 1), fn=jf_moe, sample_args=(x0,))
+        monkeypatch.setitem(ep_moe.select_decode_moe_regime.__kwdefaults__, "lowtok_max_tokens", 32)
+        assert exec_disk_cache.build_exec_cache_key(scope_key="deep_s1", logical_key=("moe", 1), fn=jf_moe, sample_args=(x0,)) != km_base
+    finally:
+        jax.config.update("jax_enable_compilation_cache", prev_cc)
 
 

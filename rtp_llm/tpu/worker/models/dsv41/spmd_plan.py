@@ -107,9 +107,6 @@ class Dsv41SpmdPlan:
     ffn_meta: Dict[int, qbind.BoundFfnMeta] = field(default_factory=dict)
     mhc_comb_gated: bool = False
     router_topk: str = "sort"
-    dp_block_map: Dict[int, int] = field(default_factory=dict)
-    dp_by_rank: Dict[Tuple[int, int], int] = field(default_factory=dict)
-    dp_used: Dict[int, Dict[int, int]] = field(default_factory=dict)
     spmd_exec: Optional[SpmdStepExecutor] = None
     layer_exec: Optional[lcomp.CompiledLayerExecutor] = None
     prefill_q_buckets: Tuple[int, ...] = DEFAULT_PREFILL_Q_BUCKETS
@@ -429,9 +426,6 @@ def init_spmd_pools(plan: Dsv41SpmdPlan, params: Dsv41ModelParams, *, blocks_per
         max_ml = int(plan.max_model_len or (ppr * bs))
         plan.prefill_p_max = compute_p_max(max_ml, bs, kv_num_blocks=ppr * kv_ranks)
     plan.zero_buf_cache.clear()
-    plan.dp_block_map.clear()
-    plan.dp_by_rank.clear()
-    plan.dp_used.clear()
     return pools
 
 

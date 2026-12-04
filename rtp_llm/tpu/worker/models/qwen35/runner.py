@@ -24,8 +24,8 @@ from rtp_llm.tpu.worker.runtime import (
 from rtp_llm.tpu.worker.runtime.spmd_runner import TpuSpmdRunner
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.batching import (
-    RequestOwnerMap, SpmdForwardOutput, decode_bucket_of, decode_jit_enabled, prewarm_kv_migrate,
-    resolve_decode_buckets, resolve_fixed_pages_per_seq, resolve_mixed_batch_plan,
+    SpmdForwardOutput, decode_bucket_of, decode_jit_enabled,
+    resolve_decode_buckets, resolve_fixed_pages_per_seq, resolve_mixed_batch_plan, select_dp_batch_ranks,
 )
 from rtp_llm.tpu.worker.models.qwen35.config import (
     DEFAULT_DECODE_BUCKETS, DEFAULT_KV_PAGE_TOKENS, LAYER_FULL, Q_CHUNK, TAG_DRAFT_KV, TAG_FULL_ATTN_KV, TAG_GDN_STATE,
@@ -71,14 +71,9 @@ def parse_qwen35_wire_tag(tag: Optional[str]) -> Tuple[str, int, int, int]:
 
 
 class _KvWireView:
-    def __init__(self, pool: SpmdKvPool, owner_map: RequestOwnerMap, blocks: Sequence[int] = ()) -> None:
+    def __init__(self, pool: SpmdKvPool) -> None:
         from jax.sharding import NamedSharding, PartitionSpec as P
-        self._p, self._om = pool, owner_map
-        self._prot = tuple(int(b) for b in blocks if int(b) > 0)
-        self._fb = next(
-            (r for b in blocks if (r := owner_map.rank_of_block(int(b))) is not None),
-            (int(blocks[0]) % pool.kv_shards if blocks and pool.kv_shards > 1 else 0),
-        )
+        self._p = pool
         self.mesh, self.num_pages, self.num_layers = pool.decode_mesh, pool.num_blocks, len(pool.layer_indices)
         _, ps, hg, pk, da = pool.local_shape
         self.num_kv_heads, self.head_dim = pool.num_kv_heads, da
@@ -96,12 +91,13 @@ class _KvWireView:
         return self._layers
 
     def block_loc(self, b: int, allocate: bool = False) -> Tuple[int, int]:
+        del allocate
+        bid = int(b)
+        if not 0 <= bid < self.num_pages:
+            raise ValueError(f"full block {bid} out of range [0, {self.num_pages})")
         if self._p.kv_shards <= 1:
-            return (0, int(b))
-        for r in range(self._p.kv_shards):
-            if int(b) in self._om._h2l[r]:
-                return (r, self._om._h2l[r][int(b)])
-        return (self._fb, self._om.local_page(self._fb, int(b), protected=self._prot) if allocate else int(b) % self._p.pages_per_rank)
+            return (0, bid)
+        return (bid // self._p.pages_per_rank, bid % self._p.pages_per_rank)
 
     def replace_layer(self, lyr: int, arr: Any) -> None:
         self._layers[int(lyr)] = arr
@@ -112,36 +108,30 @@ _FULL_COPY_CACHE: Dict[Tuple[int, Any], Tuple[Any, Any]] = {}
 
 
 def _copy_spmd_full_blocks(
-    pool: SpmdKvPool, om: RequestOwnerMap, srcs: Sequence[int], dsts: Sequence[int], lyr_idxs: Sequence[int], prot: Tuple[int, ...],
+    pool: SpmdKvPool, srcs: Sequence[int], dsts: Sequence[int], lyr_idxs: Sequence[int],
 ) -> None:
     import jax
     import numpy as np
 
     pool_lock = pool._io_lock if "_io_lock" in dir(pool) else nullcontext()
     with pool_lock:
-        pre_view = _KvWireView(pool, om, prot)
-        src_locs = [pre_view.block_loc(s, allocate=False) for s in srcs]
-        rep = jax.sharding.NamedSharding(pre_view.mesh, jax.sharding.PartitionSpec())
-        ck = (id(jax), pre_view.sharding)
+        view = _KvWireView(pool)
+        src_locs, dst_locs = [view.block_loc(s) for s in srcs], [view.block_loc(d) for d in dsts]
+        rep = jax.sharding.NamedSharding(view.mesh, jax.sharding.PartitionSpec())
+        ck = (id(jax), view.sharding)
         if (pair := _m(_FULL_COPY_CACHE, ck)) is None:
-            pair = (jax.jit(lambda a, ri, pi: a[ri, pi]), jax.jit(lambda a, ri, pi, v: a.at[ri, pi].set(v), out_shardings=pre_view.sharding))
+            pair = (jax.jit(lambda a, ri, pi: a[ri, pi]), jax.jit(lambda a, ri, pi, v: a.at[ri, pi].set(v), out_shardings=view.sharding))
             if len(_FULL_COPY_CACHE) < 32:
                 _FULL_COPY_CACHE[ck] = pair
         gather, scatter = pair
         sr, sp = jax.device_put(np.asarray([r for r, _ in src_locs], np.int32), rep), jax.device_put(np.asarray([p for _, p in src_locs], np.int32), rep)
-        snaps = [gather(pre_view.layers[li], sr, sp) for li in lyr_idxs]
+        snaps = [gather(view.layers[li], sr, sp) for li in lyr_idxs]
         jax.block_until_ready(snaps)
-        if moving := [(d, rs) for (rs, _), d in zip(src_locs, dsts) if om.rank_of_block(d) != rs]:
-            om.release_blocks([d for d, _ in moving])
-            for d, rs in moving:
-                om.local_page(rs, d, protected=prot)
-        post_view = _KvWireView(pool, om, prot)
-        dst_locs = [post_view.block_loc(d, allocate=True) for d in dsts]
         dr, dp = jax.device_put(np.asarray([r for r, _ in dst_locs], np.int32), rep), jax.device_put(np.asarray([p for _, p in dst_locs], np.int32), rep)
-        updated = [scatter(post_view.layers[li], dr, dp, snap) for li, snap in zip(lyr_idxs, snaps)]
+        updated = [scatter(view.layers[li], dr, dp, snap) for li, snap in zip(lyr_idxs, snaps)]
         jax.block_until_ready(updated)
         for li, val in zip(lyr_idxs, updated):
-            post_view.replace_layer(li, val)
+            view.replace_layer(li, val)
 
 
 class _SafeLayerReadyGroup(rt_pd.LayerReadyGroup):
@@ -227,7 +217,7 @@ class Qwen35PdKvWireMixin(rt_pd.PdKvWireMixinBase):
         pool = self._req_kv_pool()
         lays = pool.layer_indices if layers is None else tuple(int(l) for l in layers)
         rt_pd.validate_layer_indices(lays, pool.layer_indices, "qwen35")
-        return spmd_read_full_layers(pool, self._executor.owner_map, list(blocks), [pool.layer_indices.index(l) for l in lays], tp_rank=tpr, tp_size=tps, slice_heads=(tps > 1))
+        return spmd_read_full_layers(pool, list(blocks), [pool.layer_indices.index(l) for l in lays], tp_rank=tpr, tp_size=tps, slice_heads=(tps > 1))
 
     def _kv_wire_write(self, blocks: Sequence[int], layers: Optional[Sequence[int]], payload: bytes, tag: Optional[str], *, wait_for_completion: bool = False) -> int:
         if type(payload) not in (bytes, bytearray, memoryview):
@@ -281,7 +271,7 @@ class Qwen35PdKvWireMixin(rt_pd.PdKvWireMixinBase):
         pool = self._req_kv_pool()
         lays = pool.layer_indices if layers is None else tuple(int(l) for l in layers)
         rt_pd.validate_layer_indices(lays, pool.layer_indices, "qwen35")
-        return spmd_write_full_layers(pool, self._executor.owner_map, list(blocks), [pool.layer_indices.index(l) for l in lays], bytes(mv), tp_rank=tpr, tp_size=tps, slice_heads=(tps > 1), stripe_cp=(self._executor._pd_role == "prefill"), wait_for_completion=wait_for_completion)
+        return spmd_write_full_layers(pool, list(blocks), [pool.layer_indices.index(l) for l in lays], bytes(mv), tp_rank=tpr, tp_size=tps, slice_heads=(tps > 1), stripe_cp=(self._executor._pd_role == "prefill"), wait_for_completion=wait_for_completion)
 
     def kv_write(self, blocks: List[int], layers: Optional[List[int]], payload: bytes, tag: Optional[str] = None, *, wait_for_completion: bool = False) -> int:
         return self._kv_wire_write(blocks, layers, payload, self._default_kv_tag if tag is None else tag, wait_for_completion=wait_for_completion)
@@ -371,9 +361,6 @@ class Qwen35MtpMixin(mod_mtp.MtpRunnerMixin):
 
 def on_qwen35_async_reset(runner: Any, _pending_ids: Any) -> None:
     runner._gdn_cycle = runner._last_request_state_plan = runner._future_token_ids_map = None
-    if (ex := runner._executor) is not None and ex.kv is not None:
-        reuse = runner.reuse_cache if "reuse_cache" in dir(runner) else (ex._reuse_cache if "_reuse_cache" in dir(ex) else False)
-        ex.owner_map = RequestOwnerMap(ex.kv.kv_shards, ex.kv.pages_per_rank, allow_lru_evict=not bool(reuse))
 
 
 def run_boundary_split_forward(
@@ -541,6 +528,12 @@ def dispatch_qwen35_step(runner: Any, inputs: Mapping[str, Any], *, hidden_in: A
         ha = dec_w(sr["hidden_states"])
         aa = dec_w(sr[AUX_HIDDEN_STATES_KEY]) if AUX_HIDDEN_STATES_KEY in sr else None
         return rt_async.MultiTensorFuture(ha, aa), None, rt_async.make_forward_meta(int(ha.shape[0]), int(ha.shape[0]), int(ha.shape[1]), mode=mode, num_seqs=len(sl))
+    if all_decode and runner._executor is not None and runner._executor.mode_cfg.uses_dp and int(runner._executor.kv.kv_shards) > 1:
+        select_dp_batch_ranks(
+            bts, sl, [1] * len(sl), runner._executor.kv.page_tokens,
+            int(runner._executor.mode_cfg.decode_dp_size), runner._executor.kv.pages_per_rank,
+            runner.config, num_blocks=runner._executor.kv.num_blocks,
+        )
     cyc = runner._gdn_state_cycle()
     inc = cyc.incoming(eff)
     runner._last_request_state_plan = cyc.last_plan
@@ -725,7 +718,6 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             klock = self.kv._io_lock if "_io_lock" in dir(self.kv) else nullcontext()
             with klock, self._draft_lock():
                 prewarm_full_kv_wire(self.kv, draft_pool=(None if self._mtp_proposer is None else self._mtp_proposer.pool))
-            prewarm_kv_migrate(self.kv)
         if self._executor is not None and self._executor._p_gdn > 0 and dec_b:
             self._executor.prewarm_gdn_pool_decode(dec_b, self._executor._warmed_verify_qs, cfg_map=self.config)
 
@@ -842,15 +834,12 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         if not srcs:
             return {"copied_blocks": 0, "completed": True}
         if sel_full:
-            om = self._executor.owner_map
-            prot = tuple(dict.fromkeys([*srcs, *dsts]))
             lyr_idxs = [self.kv.layer_indices.index(l) for l in sel_full]
             if self.kv.kv_shards > 1:
-                _copy_spmd_full_blocks(self.kv, om, srcs, dsts, lyr_idxs, prot)
+                _copy_spmd_full_blocks(self.kv, srcs, dsts, lyr_idxs)
             else:
                 with (self.kv._io_lock if "_io_lock" in dir(self.kv) else nullcontext()):
-                    view = _KvWireView(self.kv, om, prot)
-                    rt_kv.copy_spmd_blocks(view, srcs, dsts, lyr_idxs)
+                    rt_kv.copy_spmd_blocks(_KvWireView(self.kv), srcs, dsts, lyr_idxs)
             if self._gdn_cycle is not None:
                 with (self._executor._gdn_pool_lock if "_gdn_pool_lock" in dir(self._executor) else nullcontext()):
                     self._gdn_cycle.invalidate_blocks(dsts)
@@ -871,33 +860,19 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         ids = [int(b) for b in block_ids if int(b) >= 0]
         if not ids:
             return 0
-        cyc, om = self._gdn_cycle, (None if self._executor is None else self._executor.owner_map)
+        cyc = self._gdn_cycle
         glock = self._executor._gdn_pool_lock if (self._executor is not None and "_gdn_pool_lock" in dir(self._executor)) else nullcontext()
         if tag is not None and parse_qwen35_wire_tag(tag)[0] == "linear":
             with glock:
                 return cyc.invalidate_blocks((), linear_blocks=ids) if cyc is not None else 0
-        klock = self.kv._io_lock if (self.kv is not None and "_io_lock" in dir(self.kv)) else nullcontext()
-        with klock:
-            freed = om.release_blocks(ids) if om is not None else 0
         with glock:
-            inv = cyc.invalidate_blocks(ids) if cyc is not None else 0
-        return int(freed + inv)
+            return int(cyc.invalidate_blocks(ids) if cyc is not None else 0)
 
     def release_request(self, request_id: int) -> bool:
         rid, cyc = int(request_id), self._gdn_cycle
         glock = self._executor._gdn_pool_lock if (self._executor is not None and "_gdn_pool_lock" in dir(self._executor)) else nullcontext()
         with glock:
             ok = cyc.release_request(rid) if cyc is not None else False
-        om = None if self._executor is None else self._executor.owner_map
-        if om is not None:
-            klock = self.kv._io_lock if (self.kv is not None and "_io_lock" in dir(self.kv)) else nullcontext()
-            with klock:
-                keys = (("rid", rid), rt_meta.rid_key(rid), ("blk", rid))
-                rel_blks = om.blocks_for_keys(keys)
-                for rk in keys:
-                    ok = om.release_key(rk) | ok
-                if drop := (rel_blks - om.live_blocks()):
-                    om.release_blocks(sorted(drop))
         return bool(ok)
 
     def _validate_inputs(self, inputs: Mapping[str, Any]) -> Tuple[int, bool]:
@@ -948,10 +923,10 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             _persist_reuse_checkpoints(cycle, inputs, out, sl, cu, bts, self.kv_page_tokens, sks)
         jax_m = w_sb.require_worker_jax()[0]
         n_rows = int(out.real_seqs if (all_dec or out.is_last_only) else out.real_tokens)
-        host_h = rt_mesh.to_host_np(jax_m, out.hidden)
+        host_h = out.hidden.device_get() if rt_async.DeviceFuture in type(out.hidden).__mro__ else rt_mesh.to_host_np(jax_m, out.hidden)
         resp: Dict[str, Any] = {"hidden_states": rt_bf16.hidden_to_wire(host_h, n_rows)}
         if cap_aux and out.pre_norm_hidden is not None:
-            host_a = rt_mesh.to_host_np(jax_m, out.pre_norm_hidden)
+            host_a = out.pre_norm_hidden.device_get() if rt_async.DeviceFuture in type(out.pre_norm_hidden).__mro__ else rt_mesh.to_host_np(jax_m, out.pre_norm_hidden)
             resp[AUX_HIDDEN_STATES_KEY] = rt_bf16.hidden_to_wire(host_a, n_rows)
         return resp
 

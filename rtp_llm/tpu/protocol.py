@@ -107,7 +107,7 @@ METHODS = (
     MethodSpec(METHOD_RELEASE_REQUEST, 30.0, '{"released": bool}（释放请求级状态）'),
     MethodSpec(METHOD_STATE, 10.0, "runner 几何/加载状态（引擎侧握手校验）"),
     MethodSpec(METHOD_MTP_PROPOSE, 120.0, "投机 draft 提案"),
-    MethodSpec(METHOD_MTP_COMMIT, 120.0, "verify 后的 draft prefill 提交"),
+    MethodSpec(METHOD_MTP_COMMIT, 300.0, "verify 后的 draft prefill 提交"),
     MethodSpec(METHOD_MTP_COMMIT_AND_PROPOSE, 120.0, "融合 draft commit+propose 轮次（支持设备端 hidden 复用）"),
     MethodSpec(METHOD_MTP_ROUND_SUBMIT, 120.0, "异步提交融合 MTP commit+propose 轮次，返回 handle"),
     MethodSpec(METHOD_MTP_ROUND_FETCH, 120.0, "异步取回 MTP 轮次结果（免 dispatch 锁）"),
@@ -178,8 +178,16 @@ FETCH_PARAM_HANDLE = "handle"
 FETCH_PARAM_BLOCK = "block"
 FETCH_PARAM_TIMEOUT_MS = "timeout_ms"
 DEFAULT_CLIENT_WINDOW = 1
+DEFAULT_ASYNC_CLIENT_WINDOW = 2
 MAX_CLIENT_WINDOW = 4
 FETCH_TIMEOUT_MS_DEFAULT = 30000
+CFG_SYNC_DEBUG = "sync_debug"
+SYNC_DEBUG_LOG_PREFIX = "[TPU-SYNC-DEBUG]"
+
+
+def default_client_window(*, sync_debug: bool = False) -> int:
+    """Return default async client_window (2 under full-async, 1 when sync_debug=True)."""
+    return DEFAULT_CLIENT_WINDOW if sync_debug else DEFAULT_ASYNC_CLIENT_WINDOW
 
 DTYPE_ITEMSIZE = {
     "bool": 1, "uint8": 1, "int8": 1,
@@ -753,11 +761,13 @@ class WorkerClient:
             params["omit_outputs"] = True
         return self.send_request(METHOD_MTP_PROPOSE, params)
 
-    def mtp_commit(self, inputs: Dict[str, Any], *, omit_outputs: bool = False) -> Dict[str, Any]:
+    def mtp_commit(
+        self, inputs: Dict[str, Any], timeout: Optional[float] = None, *, omit_outputs: bool = False
+    ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"inputs": inputs}
         if omit_outputs:
             params["omit_outputs"] = True
-        return self.send_request(METHOD_MTP_COMMIT, params)
+        return self.send_request(METHOD_MTP_COMMIT, params, timeout=timeout)
 
     def mtp_commit_and_propose(
         self, inputs: Dict[str, Any], timeout: Optional[float] = None, *, omit_outputs: bool = False

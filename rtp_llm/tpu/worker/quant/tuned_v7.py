@@ -103,6 +103,24 @@ for _nb in (64, 128, 256, 512, 1024, 2048, 4096):
         if _nb <= 128:
             V7_TUNED.setdefault((_nb, _no, _ni, "bfloat16", _F8), (_bbs, _obs_b, _ibs))
 
+_GLM53_TILES: Dict[Tuple[int, int], Tuple[int, int]] = {
+    (1536, 5120): (512, 5120), (576, 5120): (640, 5120), (2048, 1536): (2048, 1536),
+    (4096, 1536): (2048, 1536), (2048, 512): (2048, 512), (4096, 512): (2048, 512),
+    (5120, 1024): (1024, 1024), (5120, 2048): (1024, 2048), (5120, 4096): (1024, 4096),
+    (3072, 5120): (1024, 5120), (6144, 5120): (1024, 5120), (12288, 5120): (1024, 5120),
+    (5120, 1536): (1024, 1536), (5120, 3072): (1024, 3072), (5120, 6144): (1024, 3072),
+    (512, 5120): (512, 5120), (1024, 5120): (1024, 5120), (2048, 5120): (1024, 5120),
+    (5120, 256): (1024, 256), (5120, 512): (1024, 512),
+}
+for _nb in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+    _bbs = min(512, _nb) if _nb >= 128 else _nb
+    for (_no, _ni), (_obs, _ibs) in _GLM53_TILES.items():
+        _ibs_b = min(_ibs, 2048) if (_nb >= 256 and _ni >= 4096 and _obs >= 1024) else _ibs
+        _bbs_b = min(_bbs, 256) if (_nb >= 512 and _obs >= 2048 and _ibs_b >= 2048) else _bbs
+        V7_TUNED.setdefault((_nb, _no, _ni, _F8, _F8), (_bbs_b, _obs, _ibs_b))
+        if _nb <= 128:
+            V7_TUNED.setdefault((_nb, _no, _ni, "bfloat16", _F8), (_bbs_b, _obs, _ibs_b))
+
 
 def lookup(n_batch: int, n_out: int, n_in: int, x_q_dtype: str, w_q_dtype: str) -> Optional[TunedEntry]:
     key = (n_batch, n_out, n_in, x_q_dtype, w_q_dtype)

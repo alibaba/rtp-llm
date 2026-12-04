@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.modules.base import sampling as mod_sampling
-from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh
+from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.weights import ple_device
 
-from . import mtp_bridge, pool_sharding
+from . import mtp_bridge, pd_kv_wire, pool_sharding, rs_rollback
 from .batch_types import SegmentBatch, _np, _ple_meta_of
 from .pools_store import sync_device_pools
 from .rs_layout import (
@@ -229,8 +229,6 @@ def run_prefill_warmup_plan(
                 jax.block_until_ready(slice_warmed)
     finally:
         np = _np()
-        if "warmup_slot_io" in dir(ex.store):
-            ex.store.warmup_slot_io(0)
         if ex._pool_ax is not None:
             for grp in (*ex._head_groups, *ex._scan_groups, *ex._tail_groups):
                 ex._set_group_store_state(grp, ex._get_group_store_state(grp))
@@ -294,7 +292,7 @@ def run_decode_rs_warmup_plan(
     seen_keys, grp_keys, stage_keys, warmed = set(), set(), set(), []
     use_disk_cache = str(jax.default_backend()) != "cpu"
     put_b = lambda a: spmd_mesh.put_host_array_to_global_sharding(jax, a, _np().shape(a), ex._shard_b)
-    did_pool_warm = False
+    did_pool_warm = cap_t0_ok = False
     try:
         for b in valid_b:
             b_loc = b // ex._n
@@ -308,11 +306,12 @@ def run_decode_rs_warmup_plan(
                     xp=xp, shard_put=put_b, native=ex._native_pool, jax_mod=jax,
                     mesh=ex._mesh, shard_b=ex._shard_b, store_by_kind=ex._store._by_kind,
                 )
-                if ex._native_pool and ex._alloc is None:
+                if ex._native_pool:
                     pool_sharding.incremental_admit(
                         jax, ex._mesh, ex._shard_b, pm_warm, ex._store._by_kind, ex._order,
                         [(0, 0, ex._pad_page)], [(0, 0, 0)],
                     )
+                cap_t0_ok = rs_rollback.can_capture_tok0(jax, pm_warm, ex._n)
                 del pm_warm
             pm_sds = {
                 (kind, lyr): jax.ShapeDtypeStruct((lay.n, lay.local_pages if kind in _PAGE_KINDS else lay.local_slots) + tuple(int(d) for d in ex._store._by_kind[kind][lyr].shape[1:]), ex._store._by_kind[kind][lyr].dtype, sharding=ex._shard_b)
@@ -335,15 +334,17 @@ def run_decode_rs_warmup_plan(
                         seen_keys.add(ek)
                         stage_keys.add(ek)
                         all_jobs.append(layer_compile.StagePrecompileJob(ek, efn, (md_sds, ex._emb_stable), aot_split=layer_compile.StageAotSplit((md_sds,), ex._emb_stable, ())))
+                    cap_t0_modes = (False, True) if (qq > 1 and True in (bool(c) for c in capture_aux_modes) and cap_t0_ok) else (False,)
                     for hf_m in (False, True):
-                        for grp in ex._layer_groups:
-                            w_g, sp_g, p_geom, p_sl_g, p_sc_g = meta_by_sig[grp.sig]
-                            gk, gfn = ex._get_group_fn(grp.sig, sp_g, b, qq, pp, p_dim, s_dim, p_geom, has_fresh=hf_m)
-                            tracked.add(gk)
-                            if gk not in seen_keys:
-                                seen_keys.add(gk)
-                                grp_keys.add(gk)
-                                all_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_sds, ex._group_state_rs(grp, pm_sds), w_g, (md_sds, pd_sds, p_sl_g, p_sc_g))))
+                        for cap_t0 in cap_t0_modes:
+                            for grp in ex._layer_groups:
+                                w_g, sp_g, p_geom, p_sl_g, p_sc_g = meta_by_sig[grp.sig]
+                                gk, gfn = ex._get_group_fn(grp.sig, sp_g, b, qq, pp, p_dim, s_dim, p_geom, has_fresh=hf_m, capture_tok0=cap_t0)
+                                tracked.add(gk)
+                                if gk not in seen_keys:
+                                    seen_keys.add(gk)
+                                    grp_keys.add(gk)
+                                    all_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_sds, ex._group_state_rs(grp, pm_sds), w_g, (md_sds, pd_sds, p_sl_g, p_sc_g))))
                     for cap in (bool(c) for c in capture_aux_modes):
                         fk, ffn = ex._get_final_fn(b, qq, cap)
                         tracked.add(fk)
@@ -503,8 +504,38 @@ def run_runner_spmd_warmup(
         q_lad, c_modes = ((1, gen_c + 1), (False, True)) if cap_aux else ((1,), (False,))
         runner._decode_rs.warmup(bks, q_ladder=q_lad, capture_aux_modes=c_modes, workers=pc_w)
     runner._release_unstacked_moe_buffers()
+    prewarm_runner_kv_wire(runner)
     trim_fn("after_warmup")
     return pub_ev
+
+
+def prewarm_runner_kv_wire(runner: Any) -> None:
+    """Precompile bucketed pd_wire / pd_kv_wire gather kernels for zero runtime kv_read compiles."""
+    if runner.pools is None or runner.qwen38_config is None:
+        return
+    p, st, cfg = runner.pools, runner._store, runner.qwen38_config
+    caps = (1, 2, 4, 8, 16, 32, 64)
+    kv_arrs: List[Any] = []
+    row_specs: List[Tuple[Any, bool]] = []
+    for l in cfg.full_attn_layers:
+        li = int(l)
+        k_a, v_a = p.kv(li)
+        idx_a = st.indexer[li] if st is not None else p.indexer(li)
+        kv_arrs.extend((k_a, v_a, idx_a))
+        row_specs.append((idx_a, True))
+        if st is not None and li in st.ring:
+            row_specs.append((st.ring[li], False))
+    sdt = str((runner.config["ssm_state_dtype"] if "ssm_state_dtype" in runner.config else None) or "float32")
+    cdt = str((runner.config["conv_state_dtype"] if "conv_state_dtype" in runner.config else None) or "bfloat16")
+    for l in cfg.gdn_layers:
+        li = int(l)
+        rec_a, conv_a = (st.gdn_recurrent[li], st.gdn_conv[li]) if st is not None else (p.recurrent(li), p.conv(li))
+        row_specs.extend(((rec_a, sdt == "bfloat16"), (conv_a, cdt == "bfloat16")))
+    for l in cfg.ple_layers:
+        li = int(l)
+        row_specs.append((st.ple_conv[li] if st is not None else p.ple_conv(li), True))
+    pd_wire.prewarm_kv_gather(kv_arrs, caps=caps)
+    pd_kv_wire.prewarm_row_slice_jits(row_specs, caps=caps)
 
 
 def prewarm_runner_future_map(runner: Any) -> None:

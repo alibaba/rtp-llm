@@ -861,3 +861,98 @@ def test_capture_aux_hidden_mixed_split_chunked_need_all_logits_and_dup_seed_map
     assert len(draft_dup._pending_seed_hiddens_map[(7, 5, 99)]) == 1
     popped = _pop_pending_seed_hiddens(draft_dup, [[7]], [5], [99])
     assert popped is not None and popped[2] == [1, 4]
+
+
+def test_mtp_draft_proxy_prefill_role_disables_commit_and_seed_shape():
+    """Verify PREFILL draft proxy disables mtp_commit_and_propose_batch (preventing kickoff hang) + extract_seed_hidden_shape."""
+    from rtp_llm.tpu.engine.models.base import extract_seed_hidden_shape
+
+    cfg = _make_cfg()
+    par_p = FakeParallelismConfig(tp_size=1, world_size=1, role_type="PREFILL")
+    par_d = FakeParallelismConfig(tp_size=1, world_size=1, role_type="DECODE")
+    d_pre = TpuMtpDraftProxyBase(cfg, par_p, weight=None, max_generate_batch_size=4, gen_num_per_circle=3)
+    d_dec = TpuMtpDraftProxyBase(cfg, par_d, weight=None, max_generate_batch_size=4, gen_num_per_circle=3)
+    assert d_pre.mtp_commit_and_propose_batch is None
+    assert d_dec.mtp_commit_and_propose_batch is not None and "__call__" in dir(d_dec.mtp_commit_and_propose_batch)
+
+    assert extract_seed_hidden_shape({p.MTP_INPUT_SEED_HIDDENS: (b"abcd", "bfloat16", (2, 4))}) == [2, 4]
+    assert extract_seed_hidden_shape({p.MTP_INPUT_SEED_HIDDENS: np.zeros((3, 5), dtype=np.float32)}) == [3, 5]
+    assert extract_seed_hidden_shape({p.MTP_INPUT_SEED_HIDDENS: b"raw"}) is None
+    assert extract_seed_hidden_shape({}) is None
+
+
+def test_mtp_commit_and_propose_batch_handle_populates_paired_hidden_rows():
+    """Verify paired_handle != None populates MTP_INPUT_PAIRED_HIDDEN_ROWS whenever sum(acc_lens) != B * verify_width."""
+    cfg = _make_cfg()
+    par_d = FakeParallelismConfig(tp_size=1, world_size=1, role_type="DECODE")
+    draft = TpuMtpDraftProxyBase(cfg, par_d, weight=None, max_generate_batch_size=4, gen_num_per_circle=5)
+    seen_payloads = []
+
+    class _Client:
+        def mtp_commit_and_propose(self, payload):
+            seen_payloads.append(dict(payload))
+            b_cnt = len(payload[p.MTP_INPUT_ACCEPTED_TOKENS])
+            return {"draft_tokens": [[10, 11, 12, 13, 14] for _ in range(b_cnt)]}
+
+    draft._native_pd_bridge = None
+    draft._client = _Client()
+
+    draft._pending_target_dev_handle = 701
+    toks1, fb1 = draft.mtp_commit_and_propose_batch(
+        torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        torch.empty((0, 0), dtype=torch.bfloat16),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        5,
+    )
+    assert fb1 is False and toks1.shape == (1, 5)
+    assert seen_payloads[0][p.MTP_INPUT_PAIRED_HIDDENS_HANDLE] == 701
+    assert seen_payloads[0][p.MTP_INPUT_PAIRED_HIDDEN_ROWS] == [0, 1]
+
+    draft._pending_target_dev_handle = 702
+    toks2, fb2 = draft.mtp_commit_and_propose_batch(
+        torch.tensor([[1, 2, 3, 4, 5, 6], [10, 20, 30, 40, 50, 60]], dtype=torch.int32),
+        torch.tensor([2, 3], dtype=torch.int32),
+        torch.empty((0, 0), dtype=torch.bfloat16),
+        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+        torch.tensor([4, 5], dtype=torch.int32),
+        5,
+    )
+    assert fb2 is False and toks2.shape == (2, 5)
+    assert seen_payloads[1][p.MTP_INPUT_PAIRED_HIDDEN_ROWS] == [0, 1, 6, 7, 8]
+
+    draft._pending_target_dev_handle = 703
+    _, fb3 = draft.mtp_commit_and_propose_batch(
+        torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.int32),
+        torch.tensor([6], dtype=torch.int32),
+        torch.empty((0, 0), dtype=torch.bfloat16),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        5,
+    )
+    assert fb3 is False and p.MTP_INPUT_PAIRED_HIDDEN_ROWS not in seen_payloads[2]
+
+
+def test_target_verify_bypasses_chunked_prefill_and_preserves_q_lens():
+    """Verify F5: target verify bypasses max_prefill_tokens chunking and preserves q_lens when is_prefill=False."""
+    cfg = _make_cfg()
+    par1 = FakeParallelismConfig(tp_size=1, world_size=1)
+    target = TpuProxyModel(cfg, par1, weight=None, max_generate_batch_size=4, max_prefill_tokens=4)
+
+    for is_pre in (True, False):
+        attn_tv = SimpleNamespace(
+            is_prefill=is_pre, is_target_verify=True,
+            input_lengths=torch.tensor([6], dtype=torch.int32),
+            prefix_lengths=torch.tensor([17] if is_pre else [], dtype=torch.int32),
+            sequence_lengths=torch.tensor([] if is_pre else [17], dtype=torch.int32),
+            kv_cache_kernel_block_id=torch.tensor([[0]], dtype=torch.int32),
+            kv_cache_block_id=torch.tensor([[0]], dtype=torch.int32),
+            cache_store_inputs=None, cache_store_writer=None,
+        )
+        in_tv = make_py_inputs(torch.arange(6, dtype=torch.int32), attn_tv, compute_lm_head=True, return_sampled_tokens=True)
+        pl, _, _, mode, q_lens, seq_lens = target._prepare_step_payload(in_tv, allow_mixed=True)
+        assert pl is not None and pl[p.INPUT_IS_TARGET_VERIFY] is True
+        assert q_lens == [6] and seq_lens == [17] and pl[p.INPUT_Q_LENS] == [6]
+        assert pl[p.INPUT_POSITIONS] == [17, 18, 19, 20, 21, 22]
+        assert mode == p.MODE_DECODE

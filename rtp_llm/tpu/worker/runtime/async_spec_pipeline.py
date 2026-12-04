@@ -209,7 +209,7 @@ class DeviceSpecStateCache:
             self._hits += 1
             return entry
 
-    def get_device_tensor(self, handle: int, *, prefer_aux: bool = True, rows: Optional[Sequence[int]] = None) -> Any:
+    def get_device_tensor(self, handle: int, *, prefer_aux: bool = True, rows: Optional[Sequence[int]] = None, slice_to_total: bool = True) -> Any:
         entry = self.get(handle)
         if entry is None:
             raise KeyError(f"device_hidden_handle {handle} not found in DeviceSpecStateCache")
@@ -225,7 +225,7 @@ class DeviceSpecStateCache:
             import numpy as np
             return np.asarray(tensor)[np.asarray(row_idx, dtype=np.int64)]
         tot = entry.meta.total_tokens if entry.meta is not None else None
-        if tot is not None and len(tensor.shape) >= 2 and int(tot) < int(tensor.shape[0]):
+        if slice_to_total and tot is not None and len(tensor.shape) >= 2 and int(tot) < int(tensor.shape[0]):
             return tensor[: int(tot)]
         return tensor
 
@@ -233,9 +233,15 @@ class DeviceSpecStateCache:
         """Resolve paired_hiddens_handle / seed_hiddens_handle into device tensors with zero D2H."""
         out, prefer_aux = dict(inputs), bool(inputs[MTP_INPUT_USE_AUX_HIDDEN] if MTP_INPUT_USE_AUX_HIDDEN in inputs else True)
         if (p_hdl := (out[MTP_INPUT_PAIRED_HIDDENS_HANDLE] if MTP_INPUT_PAIRED_HIDDENS_HANDLE in out else None)) is not None and (MTP_INPUT_PAIRED_HIDDENS not in out or out[MTP_INPUT_PAIRED_HIDDENS] is None):
-            dev_t = self.get_device_tensor(int(p_hdl), prefer_aux=prefer_aux, rows=None)
+            p_rows = out[MTP_INPUT_PAIRED_HIDDEN_ROWS] if MTP_INPUT_PAIRED_HIDDEN_ROWS in out else None
+            dev_t = self.get_device_tensor(int(p_hdl), prefer_aux=prefer_aux, rows=None, slice_to_total=False)
+            if p_rows is None and (entry := self.get(int(p_hdl))) is not None and entry.meta is not None and len(dev_t.shape) >= 2 and int(entry.meta.total_tokens) < int(dev_t.shape[0]):
+                if _is_jax_obj(dev_t):
+                    p_rows = list(range(int(entry.meta.total_tokens)))
+                else:
+                    dev_t = dev_t[: int(entry.meta.total_tokens)]
             from rtp_llm.tpu.worker.modules.speculative.mtp import DevicePairedHiddens
-            out[MTP_INPUT_PAIRED_HIDDENS] = DevicePairedHiddens(dev_t, rows=(out[MTP_INPUT_PAIRED_HIDDEN_ROWS] if MTP_INPUT_PAIRED_HIDDEN_ROWS in out else None))
+            out[MTP_INPUT_PAIRED_HIDDENS] = DevicePairedHiddens(dev_t, rows=p_rows)
         if (s_hdl := (out[MTP_INPUT_SEED_HIDDENS_HANDLE] if MTP_INPUT_SEED_HIDDENS_HANDLE in out else None)) is not None and (MTP_INPUT_SEED_HIDDENS not in out or out[MTP_INPUT_SEED_HIDDENS] is None):
             out[MTP_INPUT_SEED_HIDDENS] = self.get_device_tensor(int(s_hdl), prefer_aux=prefer_aux, rows=(out[MTP_INPUT_PAIRED_HIDDEN_ROWS] if MTP_INPUT_PAIRED_HIDDEN_ROWS in out else None))
         return out
@@ -350,10 +356,22 @@ class _FifoAsyncQueueBase:
     ) -> Optional[Dict[str, Any]]:
         if block:
             deadline = None if timeout_s is None else time.monotonic() + float(timeout_s)
+            rf = pending.round_future if "round_future" in dir(pending) else None
+            wfn = rf._wait_ready_fn if (rf is not None and "_wait_ready_fn" in dir(rf)) else None
+            sleep_s = min(max(0.0, float(poll_interval_s)), 0.00005)
+            max_sleep = max(0.0, float(poll_interval_s))
             while not probe_fn():
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise ChainTimeoutError(f"[{self._name}] fetch handle {pending.handle} timed out after {timeout_s}s")
-                time.sleep(max(0.0, poll_interval_s))
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise ChainTimeoutError(f"[{self._name}] fetch handle {pending.handle} timed out after {timeout_s}s")
+                else:
+                    rem = None
+                if wfn is not None:
+                    wfn(rem)
+                else:
+                    time.sleep(sleep_s)
+                    sleep_s = min(max_sleep, sleep_s * 1.5) if max_sleep > 0 else 0.0
             return None
         if not probe_fn():
             with self._lock:
@@ -421,15 +439,15 @@ class SpecRoundFuture:
         first_proposal: Optional[List[int]] = None, kv_lens_after: Sequence[int] = (),
         hidden_lens: Sequence[int] = (), hiddens: Any = None, last_hidden: Any = None, step_hiddens: Any = None,
         skip_wire_hiddens: bool = True, materialize_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-        ready_probe_fn: Optional[Callable[[], bool]] = None, device_hidden_handle: Optional[int] = None,
-        batch: Optional[int] = None,
+        ready_probe_fn: Optional[Callable[[], bool]] = None, wait_ready_fn: Optional[Callable[[Optional[float]], Any]] = None,
+        device_hidden_handle: Optional[int] = None, batch: Optional[int] = None,
     ) -> None:
         self._draft_ids_device, self._draft_tokens = draft_ids_device, draft_tokens
         self._first_proposal = list(first_proposal) if first_proposal is not None else None
         self._kv_lens_after, self._hidden_lens = [int(v) for v in kv_lens_after], [int(v) for v in hidden_lens]
         self._hiddens, self._last_hidden, self._step_hiddens = hiddens, last_hidden, step_hiddens
         self._skip_wire_hiddens = bool(skip_wire_hiddens)
-        self._materialize_fn, self._ready_probe_fn = materialize_fn, ready_probe_fn
+        self._materialize_fn, self._ready_probe_fn, self._wait_ready_fn = materialize_fn, ready_probe_fn, wait_ready_fn
         self._device_hidden_handle, self._did_host_sync = device_hidden_handle, False
         self._batch = None if batch is None else int(batch)
 
@@ -536,8 +554,10 @@ class AsyncSpecPipeline(_FifoAsyncQueueBase):
     def __init__(
         self, dispatch_fn: Callable[[Dict[str, Any]], SpecDispatchResult], *,
         spec_cache: Optional[DeviceSpecStateCache] = None, max_in_flight: int = 2, name: str = "async_spec_pipeline",
+        sync_debug: bool = False,
     ) -> None:
-        super().__init__(dispatch_fn, max_in_flight=max_in_flight, name=name, spec_cache=spec_cache)
+        self._sync_debug = bool(sync_debug)
+        super().__init__(dispatch_fn, max_in_flight=(1 if self._sync_debug else max_in_flight), name=name, spec_cache=spec_cache)
 
     def submit(self, inputs: Dict[str, Any]) -> int:
         epoch = self._reserve_slot(check_recovery=False)
@@ -618,6 +638,8 @@ class AsyncSpecPipeline(_FifoAsyncQueueBase):
 
 
 def async_token_subst_enabled(cfg_map: Any = None) -> BoolResolution:
+    if cfg_map and protocol.CFG_SYNC_DEBUG in cfg_map and bool(cfg_map[protocol.CFG_SYNC_DEBUG]):
+        return resolve_flag({ASYNC_SUBST_CONFIG_KEY: False}, ASYNC_SUBST_CONFIG_KEY, default=False)
     return resolve_flag(cfg_map, ASYNC_SUBST_CONFIG_KEY, default=True, env_key=ASYNC_SUBST_ENV_KEY)
 
 
@@ -713,59 +735,44 @@ def prewarm_future_map_helpers(
     eff_b = tuple(sorted({int(b) for b in buckets if int(b) > 0}))
     if not eff_b:
         return ()
-    import numpy as np
     from . import spmd_mesh
 
     jax, jnp = _require_jax()
-    fmap_d = future_map
-    if fmap_d is None:
-        fmap_np = np.zeros((max(1, int(map_size)),), dtype=np.int32)
-        fmap_d = (
-            spmd_mesh.put_to_target(jax, fmap_np, sharding_or_device)
-            if sharding_or_device is not None
-            else jnp.asarray(fmap_np, jnp.int32)
-        )
+    _put = lambda shp, fv, sh: (
+        jax.jit(lambda _s=shp, _v=fv: jnp.full(_s, _v, dtype=jnp.int32), out_shardings=sh)()
+        if (sh is not None and spmd_mesh.is_sharding_target(sh))
+        else (jax.device_put(jnp.full(shp, fv, dtype=jnp.int32), sh) if sh is not None else jnp.full(shp, fv, dtype=jnp.int32))
+    )
+    fmap_d = _put((max(1, int(map_size)),), 0, sharding_or_device) if future_map is None else future_map
+    max_b = max(eff_b)
+    sl_max, tk_max = _put((max_b,), -1, sharding_or_device), _put((max_b,), 0, sharding_or_device)
+    dp_sh, dp_sz = None, 1
+    if sharding_or_device is not None and spmd_mesh._is_named_sharding(sharding_or_device) and "dp" in sharding_or_device.mesh.axis_names:
+        dp_sz = int(sharding_or_device.mesh.shape["dp"])
+        if dp_sz > 1:
+            dp_sh = jax.sharding.NamedSharding(sharding_or_device.mesh, jax.sharding.PartitionSpec("dp", None))
     ready: List[Any] = []
     rw = max(1, int(row_width))
     for b in eff_b:
-        slots_np = np.full((b,), -1, dtype=np.int32)
-        sl_d = (
-            spmd_mesh.put_to_target(jax, slots_np, sharding_or_device)
-            if sharding_or_device is not None
-            else jnp.asarray(slots_np, jnp.int32)
-        )
+        sl_d = sl_max if b == max_b else sl_max[:b]
         if warm_1d:
-            toks_np = np.zeros((b,), dtype=np.int32)
-            tk_d = (
-                spmd_mesh.put_to_target(jax, toks_np, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(toks_np, jnp.int32)
-            )
+            tk_d = tk_max if b == max_b else tk_max[:b]
             fmap_out = update_future_token_ids_map(fmap_d, sl_d, tk_d, donate_map=donate_map)
             ready.append(fmap_out)
             if donate_map:
                 fmap_d = fmap_out
-        if rw > 1:
-            rows_np = np.zeros((b, rw), dtype=np.int32)
-            rw_d = (
-                spmd_mesh.put_to_target(jax, rows_np, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(rows_np, jnp.int32)
-            )
-            fmap_row_out = update_future_token_map_rows(fmap_d, sl_d, rw_d, donate_map=donate_map)
-            ready.append(fmap_row_out)
-            if donate_map:
-                fmap_d = fmap_row_out
+        for r_w in ({rw, rw - 1} if rw > 2 else {rw}):
+            if r_w > 1:
+                for r_sh in ((sharding_or_device, dp_sh) if (dp_sh is not None and b % dp_sz == 0) else (sharding_or_device,)):
+                    fmap_row_out = update_future_token_map_rows(fmap_d, sl_d, _put((b, r_w), 0, r_sh), donate_map=donate_map)
+                    ready.append(fmap_row_out)
+                    if donate_map:
+                        fmap_d = fmap_row_out
     if warm_1d:
         res_b = tuple(sorted({int(b) for b in resolve_buckets if int(b) > 0})) if resolve_buckets is not None else eff_b
+        id_max = _put((max(res_b),), 0, sharding_or_device)
         for rb in res_b:
-            ids_np = np.zeros((rb,), dtype=np.int32)
-            id_d = (
-                spmd_mesh.put_to_target(jax, ids_np, sharding_or_device)
-                if sharding_or_device is not None
-                else jnp.asarray(ids_np, jnp.int32)
-            )
-            ready.append(resolve_future_token_ids(id_d, fmap_d))
+            ready.append(resolve_future_token_ids(id_max if rb == max(res_b) else id_max[:rb], fmap_d))
     if ready:
         jax.block_until_ready(ready)
     return eff_b

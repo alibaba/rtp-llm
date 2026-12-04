@@ -30,7 +30,8 @@ __all__ = [
     "AsyncPrefixTapSpec", "AsyncTapCommitFuture", "AsyncTapPayload", "BoundarySplitPlan",
     "INPUT_REQUEST_ID", "PrefixCheckpoint", "Qwen38PrefixCkptStore",
     "enqueue_async_tap_save", "execute_boundary_split_forward", "has_block_boundary_crossing",
-    "invalidate_overwritten_blocks", "maybe_restore_prefix_checkpoints", "maybe_save_step_checkpoints",
+    "invalidate_overwritten_blocks", "maybe_restore_partial_prefix_checkpoints", "maybe_restore_prefix_checkpoints",
+    "maybe_save_step_checkpoints",
     "plan_boundary_split_forward", "plan_sequence_chunks", "restore_slot_checkpoint",
     "run_boundary_split_forward", "should_split_at_page_boundary",
     "snapshot_slot_checkpoint", "sync_before_snapshot_or_restore",
@@ -643,27 +644,53 @@ def snapshot_slot_checkpoint(owner: Any, slot: int) -> PrefixCheckpoint:
     )
 
 
-def restore_slot_checkpoint(owner: Any, slot: int, ckpt: PrefixCheckpoint) -> None:
+def restore_slot_checkpoint(
+    owner: Any, slot: int, ckpt: PrefixCheckpoint, *, only_tags: Optional[Set[str]] = None, sync_all_pools: bool = True,
+) -> None:
     sync_before_snapshot_or_restore(owner)
     if owner._decode_rs is not None and owner._decode_rs._stacked is not None:
         owner._decode_rs.disengage()
     sl, store = int(slot), owner._store
     fallback_dev = None if owner._seg_weights is None else owner._seg_weights.device_of
-    store.restore_slot(
-        sl,
-        pools_store.SlotStateSnapshot(
-            gdn_conv=ckpt.gdn_conv, gdn_recurrent=ckpt.gdn_recurrent, ple_conv=ckpt.ple_conv,
-            qsa_ring=ckpt.qsa_ring, open_blk_pos0=ckpt.open_blk_pos0,
-            mrope_delta=ckpt.mrope_delta, has_mrope_delta=ckpt.has_mrope_delta,
-        ),
-        device_of=_slot_device_of(store, fallback_dev),
+    has_rope = only_tags is None or "indexer_rope_positions" in only_tags
+    snap = pools_store.SlotStateSnapshot(
+        gdn_conv=(ckpt.gdn_conv if (only_tags is None or "linear" in only_tags) else {}),
+        gdn_recurrent=(ckpt.gdn_recurrent if (only_tags is None or "linear" in only_tags) else {}),
+        ple_conv=(ckpt.ple_conv if (only_tags is None or "ple_conv_state" in only_tags) else {}),
+        qsa_ring=(ckpt.qsa_ring if (only_tags is None or "indexer_state" in only_tags) else {}),
+        open_blk_pos0=(ckpt.open_blk_pos0 if has_rope else store.open_blk_pos0[sl]),
+        mrope_delta=(ckpt.mrope_delta if has_rope else int(store.mrope_delta[sl])),
+        has_mrope_delta=(ckpt.has_mrope_delta if has_rope else bool(store.has_mrope_delta[sl])),
     )
-    if ckpt.ple_history:
-        owner._ple_history[sl] = [int(t) for t in ckpt.ple_history]
-    else:
-        owner._ple_history.pop(sl, None)
-    if owner.pools is not None:
+    store.restore_slot(sl, snap, device_of=_slot_device_of(store, fallback_dev))
+    if only_tags is None or "ple_ngram_ctx" in only_tags:
+        if ckpt.ple_history:
+            owner._ple_history[sl] = [int(t) for t in ckpt.ple_history]
+        else:
+            owner._ple_history.pop(sl, None)
+    if owner.pools is not None and sync_all_pools:
         pools_store.sync_device_pools(owner.pools, store)
+
+
+def maybe_restore_partial_prefix_checkpoints(
+    ckpt_store: Optional[Qwen38PrefixCkptStore], owner: Any, batch: Any, slots: Optional[Sequence[int]],
+    partial_missing: Mapping[int, Set[str]], preimp: Set[int], page_size: int,
+) -> int:
+    if ckpt_store is None or len(ckpt_store) == 0 or int(page_size) <= 0 or not slots or not partial_missing:
+        return 0
+    restored = 0
+    for s, sl_raw in enumerate(slots):
+        sl, kv_s = int(sl_raw), int(batch.seq_lens[s])
+        if kv_s <= 0 or sl in preimp or sl not in partial_missing:
+            continue
+        if (ckpt := ckpt_store.lookup_prefix(batch.block_tables[s], kv_s, int(page_size))) is None:
+            continue
+        restore_slot_checkpoint(owner, sl, ckpt, only_tags=partial_missing[sl], sync_all_pools=False)
+        preimp.add(sl)
+        restored += 1
+    if restored and owner.pools is not None and "_sync_slot_state_pools" in dir(owner):
+        owner._sync_slot_state_pools()
+    return restored
 
 
 def maybe_restore_prefix_checkpoints(
@@ -793,21 +820,34 @@ def execute_boundary_split_forward(runner: Any, plan: BoundarySplitPlan) -> Tupl
     invalidate_overwritten_blocks(
         runner.prefix_ckpt, plan.seq_lens, plan.cu_q, plan.block_tables, int(runner.kv_page_tokens), q_lens=plan.q_lens
     )
-    sample_chunks, aux_chunks = [], []
+    sample_parts, aux_parts = [], []
     for emit, sub_inputs in plan.steps:
-        sample, aux, _sub_meta = runner._dispatch_step(sub_inputs)
-        s_np = spmd_mesh.to_host_np(None, sample)
-        a_np = spmd_mesh.to_host_np(None, aux) if aux is not None else None
+        sample, aux, sub_meta = runner._dispatch_step(sub_inputs)
         if not emit:
             continue
-        sample_chunks.append(s_np[-1:] if plan.last_only else s_np)
-        if plan.capture_aux and a_np is not None:
-            aux_chunks.append(a_np[-1:] if plan.last_only else a_np)
+        n_sub = int(sub_meta.total_tokens)
+        sl_spec = (max(0, n_sub - 1), n_sub) if plan.last_only else (0, n_sub)
+        sample_parts.append((sample, sl_spec))
+        if plan.capture_aux and aux is not None:
+            aux_parts.append((aux, sl_spec))
+
     hidden_sz = int(runner.qwen38_config.hidden_size)
-    sample_out = (sample_chunks[0] if len(sample_chunks) == 1 else np.concatenate(sample_chunks, axis=0)) if sample_chunks else np.zeros((0, hidden_sz), dtype=np.float32)
-    fut: Any = (
-        async_chain.MultiTensorFuture(sample_out, aux_chunks[0] if len(aux_chunks) == 1 else np.concatenate(aux_chunks, axis=0))
-        if (plan.capture_aux and aux_chunks)
+    aux_sz = int(runner.qwen38_config.hc_dim)
+    if sample_parts and any(type(p).__module__.startswith(("jax", "jaxlib")) or async_chain.DeviceFuture in type(p).__mro__ for p, _ in sample_parts):
+        fut: Any = async_chain.ChunkedTensorFuture(sample_parts, aux_parts, hidden_size=hidden_sz, aux_size=aux_sz)
+        n_out = int(fut.shape[0])
+        return fut, async_chain.make_forward_meta(n_out, n_out, hidden_sz, mode=str(plan.mode), num_seqs=len(plan.seq_lens), bucket=None)
+
+    def _cat_np(parts: List[Tuple[Any, Tuple[int, int]]], width: int) -> Any:
+        if not parts:
+            return np.zeros((0, width), dtype=np.float32)
+        slices = [np.asarray(p)[lo:hi] for p, (lo, hi) in parts]
+        return slices[0] if len(slices) == 1 else np.concatenate(slices, axis=0)
+
+    sample_out = _cat_np(sample_parts, hidden_sz)
+    fut = (
+        async_chain.MultiTensorFuture(sample_out, _cat_np(aux_parts, aux_sz))
+        if (plan.capture_aux and aux_parts)
         else async_chain.ensure_future(sample_out)
     )
     n_out = int(sample_out.shape[0])

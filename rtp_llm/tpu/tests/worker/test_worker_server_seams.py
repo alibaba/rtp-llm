@@ -3,19 +3,9 @@
 
 from __future__ import annotations
 
-import errno
-import json
-import logging
-import os
-import signal
-import socket
-import subprocess
-import sys
-import threading
-import time
-import types
+import errno, json, logging, os, signal, socket, subprocess, sys, threading, time, types
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
 import numpy as np
@@ -53,22 +43,13 @@ class _FakeAsyncRunner(RunnerBase):
 
 class _PlainRunner(RunnerBase):
     name = "plain_runner"
-
-    def init(self) -> None:
-        pass
-
-    def state(self) -> Dict[str, Any]:
-        return {}
-
+    def init(self) -> None: pass
+    def state(self) -> Dict[str, Any]: return {}
 
 class _MinimalRunner(RunnerBase):
     name = "minimal_runner"
-
-    def init(self) -> None:
-        pass
-
-    def state(self) -> Dict[str, Any]:
-        return {}
+    def init(self) -> None: pass
+    def state(self) -> Dict[str, Any]: return {}
 
 
 class _FakeMtpRunner(RunnerBase):
@@ -106,12 +87,8 @@ class _FakeMtpRunner(RunnerBase):
 
 class _BadMtpRunner(RunnerBase):
     name = "bad_mtp_runner"
-
-    def init(self) -> None:
-        pass
-
-    def state(self) -> Dict[str, Any]:
-        return {}
+    def init(self) -> None: pass
+    def state(self) -> Dict[str, Any]: return {}
 
     def mtp_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         del inputs
@@ -733,7 +710,7 @@ def test_concurrent_kv_io_vs_forward_submit_and_lock_free_sync() -> None:
         assert time.monotonic() - t0 < 1.0 and w_ack == {"written": 4, "bytes": 4, "completed": True} and r_bytes == b"kv"
         r.fwd_release.set()
         th.join(timeout=5.0)
-        assert len(fwd_res) == 1 and fwd_res[0]["handle"] == 1 and r.ready_locks_free == [(False, True)]
+        assert len(fwd_res) == 1 and fwd_res[0]["handle"] == 1 and r.ready_locks_free == [(True, True)]
 
         r.ready_locks_free.clear()
         assert c_kv.kv_write([1], [0], b"wxyz", tag="qsa_kv", wait_for_completion=True)["completed"] is True
@@ -964,3 +941,50 @@ def test_method_profile_and_env_jax_profiler_hook(monkeypatch, tmp_path: Path) -
         assert traces == [("start", env_dir)]
         r2.close()
         assert traces == [("start", env_dir), ("stop", None)]
+
+
+def test_worker_server_sync_debug_rpc_gating_all_phases(caplog) -> None:
+    from rtp_llm.tpu.worker.runtime import runner_base as rb
+    class _AsyncGateRunner(rb.TpuModelRunnerBase):
+        name = "async_gate_runner"
+        def init(self) -> None: self._init_async_runner(self.config, chain_name="gate_test")
+        def _dispatch_step(self, inputs: Dict[str, Any]) -> Any:
+            del inputs
+            return np.zeros((1, 2), dtype=np.float32), None, rb.ForwardMeta(bucket_rows=1, hidden_size=2, total_tokens=1)
+        def forward_materialize(self, hidden: Any, meta: Any) -> Dict[str, Any]:
+            del hidden, meta
+            return {"hidden_states": wire_bf16((1, 2))}
+    phases = [
+        {"mode": protocol.MODE_PREFILL, "token_ids": [1, 2]},
+        {"mode": protocol.MODE_DECODE, "token_ids": [1], "seq_lens": [4]},
+        {"mode": protocol.MODE_MIXED, "token_ids": [1, 2], "seq_lens": [0], "q_lens": [2]},
+        {"dspark_phase": "propose", "token_ids": [1]},
+    ]
+    h = ServerHandle(_AsyncGateRunner)
+    try:
+        c = h.client()
+        try:
+            c.init({"model_path": "/fake/model"})
+            assert h.runner()._sync_debug is False and h.runner().async_chain.max_in_flight == 2
+            for pl in phases:
+                with pytest.raises(protocol.WorkerRequestError, match="async-only"):
+                    c.forward(pl)
+        finally:
+            c.close()
+    finally:
+        h.close()
+    h_dbg = ServerHandle(_AsyncGateRunner)
+    try:
+        c_dbg = h_dbg.client()
+        try:
+            with caplog.at_level(logging.WARNING):
+                c_dbg.init({protocol.CFG_SYNC_DEBUG: True, "async_max_in_flight": 4, "async_token_subst": True})
+            r_dbg = h_dbg.runner()
+            assert r_dbg._sync_debug is True and r_dbg.config["async_max_in_flight"] == 1 and r_dbg.config["async_token_subst"] is False and r_dbg.async_chain.max_in_flight == 1
+            assert any(protocol.SYNC_DEBUG_LOG_PREFIX in rec.message for rec in caplog.records)
+            for pl in phases:
+                assert c_dbg.forward(pl)["hidden_states"][2] == [1, 2]
+        finally:
+            c_dbg.close()
+    finally:
+        h_dbg.close()

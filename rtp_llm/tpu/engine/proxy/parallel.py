@@ -13,6 +13,7 @@ from ..config.parallel_config import (
     resolve_tpu_parallel_config,
     validate_parallelism_topology,
 )
+from ...protocol import SYNC_DEBUG_LOG_PREFIX, WorkerError
 
 
 def tensor_to_bytes(tensor: Any) -> bytes:
@@ -224,20 +225,24 @@ def resolve_proxy_transport(
     transport_v1_direct: str,
     transport_v1_bridge: str,
     transport_async_consumer: str,
+    sync_debug: bool = False,
 ) -> Tuple[str, Optional[str]]:
     bridge = proxy._native_pd_bridge
+    if sync_debug:
+        if bridge is not None:
+            return transport_v1_bridge, f"{SYNC_DEBUG_LOG_PREFIX} sync_debug=True forcing forward transport={transport_v1_bridge}"
+        return transport_v1_direct, f"{SYNC_DEBUG_LOG_PREFIX} sync_debug=True forcing forward transport={transport_v1_direct}"
     if bridge is None:
         return (transport_async_consumer if async_gate else transport_v1_direct), None
     if bool(bridge.enabled):
         if async_gate and bool(bridge.supports_async):
             return transport_async_consumer, None
-        warn = (
-            "[tpu-proxy] WARNING: async_forward=1 is bypassed by the enabled native PD bridge "
-            "(forward transport=v1_bridge); bridge does not support async submit/fetch"
-            if async_gate
-            else None
-        )
-        return transport_v1_bridge, warn
+        if async_gate:
+            raise WorkerError(
+                "TPU full-async mode forbids silent v1_bridge fallback when native PD bridge lacks async support "
+                "(pass --tpu_engine_config '{\"sync_debug\": true}' to debug synchronously)"
+            )
+        return transport_v1_bridge, None
     return (transport_async_consumer if async_gate else transport_v1_bridge), None
 
 

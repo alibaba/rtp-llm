@@ -12,14 +12,15 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from rtp_llm.tpu.protocol import (
-    AUX_HIDDEN_STATES_KEY, DEFAULT_CLIENT_WINDOW, DEVICE_HIDDEN_HANDLE_KEY, FETCH_ACK_KEYS, FETCH_PARAM_BLOCK,
-    FETCH_PARAM_HANDLE, FETCH_PARAM_TIMEOUT_MS, FETCH_TIMEOUT_MS_DEFAULT, INPUT_CACHE_DEVICE_HIDDEN,
-    INPUT_CAPTURE_AUX_HIDDEN, INPUT_CLIENT_WINDOW, INPUT_IS_TARGET_VERIFY, INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN,
-    MAX_CLIENT_WINDOW, METHOD_ASYNC_STATS, METHOD_FORWARD_FETCH, METHOD_FORWARD_RESET, METHOD_FORWARD_SUBMIT,
-    METHOD_MTP_COMMIT_AND_PROPOSE, METHOD_MTP_ROUND_FETCH, METHOD_MTP_ROUND_SUBMIT, MTP_INPUT_PAIRED_HIDDENS_HANDLE,
-    MTP_INPUT_REQUEST_SLOTS, MTP_INPUT_SEED_HIDDENS_HANDLE, PROTOCOL_VERSION_V2, SUBMIT_ACK_KEYS,
-    WIRE_HIDDEN_SKIPPED_KEY, FetchAck, MtpRoundFetchAck, MtpRoundSubmitAck, ProtocolError, SubmitAck,
-    validate_fetch_ack, validate_mtp_round_fetch_ack, validate_mtp_round_submit_ack, validate_submit_ack,
+    AUX_HIDDEN_STATES_KEY, CFG_SYNC_DEBUG, DEFAULT_CLIENT_WINDOW, DEVICE_HIDDEN_HANDLE_KEY, FETCH_ACK_KEYS,
+    FETCH_PARAM_BLOCK, FETCH_PARAM_HANDLE, FETCH_PARAM_TIMEOUT_MS, FETCH_TIMEOUT_MS_DEFAULT,
+    INPUT_CACHE_DEVICE_HIDDEN, INPUT_CAPTURE_AUX_HIDDEN, INPUT_CLIENT_WINDOW, INPUT_IS_TARGET_VERIFY,
+    INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN, MAX_CLIENT_WINDOW, METHOD_ASYNC_STATS, METHOD_FORWARD_FETCH,
+    METHOD_FORWARD_RESET, METHOD_FORWARD_SUBMIT, METHOD_MTP_COMMIT_AND_PROPOSE, METHOD_MTP_ROUND_FETCH,
+    METHOD_MTP_ROUND_SUBMIT, MTP_INPUT_PAIRED_HIDDENS_HANDLE, MTP_INPUT_REQUEST_SLOTS,
+    MTP_INPUT_SEED_HIDDENS_HANDLE, PROTOCOL_VERSION_V2, SUBMIT_ACK_KEYS, WIRE_HIDDEN_SKIPPED_KEY, FetchAck,
+    MtpRoundFetchAck, MtpRoundSubmitAck, ProtocolError, SubmitAck, validate_fetch_ack,
+    validate_mtp_round_fetch_ack, validate_mtp_round_submit_ack, validate_submit_ack,
 )
 
 from .async_spec_pipeline import (
@@ -39,7 +40,7 @@ __all__ = [
     "ASYNC_STATS_ACK_KEYS", "ASYNC_SUBST_CONFIG_KEY", "ASYNC_SUBST_ENV_KEY", "AsyncForwardChain",
     "AsyncSpecPipeline", "AsyncTokenSubstitutor", "BackgroundStepFuture", "CONFIG_KEY_ASYNC_MAX_IN_FLIGHT",
     "ChainError", "ChainExecutionError", "ChainPoisonedError", "ChainRecoveryRequiredError", "ChainStateError",
-    "ChainTimeoutError", "DEFAULT_CLIENT_WINDOW", "DeviceFuture", "DeviceSpecEntry", "DeviceSpecStateCache",
+    "ChainTimeoutError", "ChunkedTensorFuture", "DEFAULT_CLIENT_WINDOW", "DeviceFuture", "DeviceSpecEntry", "DeviceSpecStateCache",
     "DispatchFn", "DispatchResult", "FETCH_ACK_KEYS", "FETCH_PARAM_BLOCK", "FETCH_PARAM_HANDLE",
     "FETCH_PARAM_TIMEOUT_MS", "FETCH_TIMEOUT_MS_DEFAULT", "FetchAck", "FetchOrderError", "ForwardMeta", "FutureMapLayout",
     "INPUT_CLIENT_WINDOW", "InFlightLimitError", "JaxArrayFuture", "MAX_CLIENT_WINDOW", "META_BUCKET",
@@ -156,7 +157,11 @@ def _parse_window(raw: Any, key: str) -> Optional[int]:
 
 
 def resolve_async_window(cfg_map: Optional[Mapping[str, Any]]) -> Optional[int]:
-    return _parse_window(cfg_map[CONFIG_KEY_ASYNC_MAX_IN_FLIGHT] if CONFIG_KEY_ASYNC_MAX_IN_FLIGHT in cfg_map else None, CONFIG_KEY_ASYNC_MAX_IN_FLIGHT) if cfg_map else None
+    if not cfg_map:
+        return None
+    if CFG_SYNC_DEBUG in cfg_map and bool(cfg_map[CFG_SYNC_DEBUG]):
+        return 1
+    return _parse_window(cfg_map[CONFIG_KEY_ASYNC_MAX_IN_FLIGHT] if CONFIG_KEY_ASYNC_MAX_IN_FLIGHT in cfg_map else None, CONFIG_KEY_ASYNC_MAX_IN_FLIGHT)
 
 
 def materialize_hidden_to_wire(hidden: Any, total_tokens: int, *, hidden_size: Optional[int] = None, aux: Any = None) -> Dict[str, Any]:
@@ -308,6 +313,138 @@ class MultiTensorFuture(DeviceFuture):
         return None if (ha := self.get_aux_host()) is None else hidden_to_wire(ha, int(total_tokens))
 
 
+def _is_jax_val(x: Any) -> bool:
+    return type(x).__module__.startswith(("jax", "jaxlib"))
+
+
+def _flatten_chunk_parts(
+    items: Sequence[Tuple[Any, Optional[Tuple[int, int]]]],
+) -> Tuple[Tuple[Any, Tuple[int, int]], ...]:
+    out: List[Tuple[Any, Tuple[int, int]]] = []
+    for arr, sl in items:
+        if type(arr) is ChunkedTensorFuture:
+            if sl is None:
+                out.extend(arr._parts)
+                continue
+            lo, hi = int(sl[0]), int(sl[1])
+            off = 0
+            for p_arr, (p_lo, p_hi) in arr._parts:
+                plen = p_hi - p_lo
+                ov_lo, ov_hi = max(lo, off), min(hi, off + plen)
+                if ov_hi > ov_lo:
+                    out.append((p_arr, (p_lo + ov_lo - off, p_lo + ov_hi - off)))
+                off += plen
+            continue
+        n_r = int(arr.shape[0])
+        lo, hi = (0, n_r) if sl is None else (max(0, int(sl[0])), min(n_r, int(sl[1])))
+        out.append((arr, (lo, hi)))
+    return tuple(out)
+
+
+class ChunkedTensorFuture(DeviceFuture):
+    """DeviceFuture assembling multi-chunk device tensors lazily via batched async_d2h_get."""
+
+    _future_kind = "chunked"
+
+    def __init__(
+        self,
+        parts: Sequence[Tuple[Any, Optional[Tuple[int, int]]]],
+        aux_parts: Sequence[Tuple[Any, Optional[Tuple[int, int]]]] = (),
+        *,
+        hidden_size: int,
+        aux_size: Optional[int] = None,
+        preserve_dtype: bool = False,
+    ) -> None:
+        self._parts = _flatten_chunk_parts(parts)
+        self._aux_parts = _flatten_chunk_parts(aux_parts)
+        self._total_rows = sum(hi - lo for _, (lo, hi) in self._parts)
+        self._width = int(hidden_size)
+        self._aux_width = (
+            int(aux_size) if aux_size is not None else (int(self._aux_parts[0][0].shape[1]) if self._aux_parts else 0)
+        )
+        self._preserve_dtype = bool(preserve_dtype)
+        self.has_aux_or_extra = bool(self._aux_parts)
+        self._lock = threading.Lock()
+        self._cached_hidden: Any = None
+        self._cached_aux: Any = None
+
+    @property
+    def shape(self) -> Tuple[int, int]:
+        return (self._total_rows, self._width)
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    def is_ready(self) -> bool:
+        for arr, _ in (*self._parts, *self._aux_parts):
+            if DeviceFuture in type(arr).__mro__ or _is_jax_val(arr):
+                if not bool(arr.is_ready()):
+                    return False
+        return True
+
+    def block_until_ready(self) -> None:
+        jax_items: List[Any] = []
+        for arr, _ in (*self._parts, *self._aux_parts):
+            if DeviceFuture in type(arr).__mro__:
+                arr.block_until_ready()
+            elif _is_jax_val(arr):
+                jax_items.append(arr)
+        if jax_items:
+            import jax
+
+            jax.block_until_ready(jax_items)
+
+    def _assemble(self, plist: Tuple[Tuple[Any, Tuple[int, int]], ...], width: int, host_map: Dict[int, Any]) -> Any:
+        import numpy as np
+
+        if not plist:
+            return np.zeros((0, width), dtype=(np.float32 if self._preserve_dtype else np.uint16))
+        slices: List[Any] = []
+        for arr, (lo, hi) in plist:
+            if id(arr) in host_map:
+                host = host_map[id(arr)]
+            elif DeviceFuture in type(arr).__mro__:
+                host = arr.device_get()
+            else:
+                host = np.asarray(arr)
+            conv = np.asarray(host) if self._preserve_dtype else as_bf16_u16(host)
+            slices.append(conv[lo:hi])
+        return np.ascontiguousarray(slices[0] if len(slices) == 1 else np.concatenate(slices, axis=0))
+
+    def device_get(self) -> Any:
+        with self._lock:
+            if self._cached_hidden is not None:
+                return self._cached_hidden
+        uniq: Dict[int, Any] = {}
+        for arr, _ in (*self._parts, *self._aux_parts):
+            if _is_jax_val(arr) and id(arr) not in uniq:
+                uniq[id(arr)] = arr
+        host_map: Dict[int, Any] = {}
+        if uniq:
+            items = list(uniq.values())
+            hosts = async_d2h_get(items)
+            host_map = {id(arr): h for arr, h in zip(items, hosts)}
+        host_h = self._assemble(self._parts, self._width, host_map)
+        host_a = self._assemble(self._aux_parts, self._aux_width, host_map) if self._aux_parts else None
+        with self._lock:
+            self._cached_hidden, self._cached_aux = host_h, host_a
+            return host_h
+
+    def get_aux_host(self) -> Any:
+        if not self._aux_parts:
+            return None
+        with self._lock:
+            if self._cached_aux is not None:
+                return self._cached_aux
+        self.device_get()
+        with self._lock:
+            return self._cached_aux
+
+    def aux_wire(self, total_tokens: int) -> Optional[Tuple[bytes, str, List[int]]]:
+        return None if (ha := self.get_aux_host()) is None else hidden_to_wire(ha, int(total_tokens))
+
+
 class BackgroundStepFuture(DeviceFuture):
     _future_kind = "background"
     has_aux_or_extra = True
@@ -378,13 +515,14 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
 
     def __init__(
         self, dispatch_fn: DispatchFn, *, max_in_flight: int = 1, name: str = "async_chain",
-        spec_cache: Optional[DeviceSpecStateCache] = None,
+        spec_cache: Optional[DeviceSpecStateCache] = None, sync_debug: bool = False,
     ) -> None:
-        super().__init__(dispatch_fn, max_in_flight=max_in_flight, name=name, spec_cache=spec_cache)
+        self._sync_debug = bool(sync_debug)
+        super().__init__(dispatch_fn, max_in_flight=(1 if self._sync_debug else max_in_flight), name=name, spec_cache=spec_cache)
 
     def submit(self, inputs: Dict[str, Any]) -> int:
         epoch = self._reserve_slot(check_recovery=True)
-        skip_wire = bool(inputs[INPUT_SKIP_WIRE_HIDDEN] if INPUT_SKIP_WIRE_HIDDEN in inputs else False)
+        skip_wire = False if self._sync_debug else bool(inputs[INPUT_SKIP_WIRE_HIDDEN] if INPUT_SKIP_WIRE_HIDDEN in inputs else False)
         emit_dev_hdl = bool(
             (inputs[INPUT_CACHE_DEVICE_HIDDEN] if INPUT_CACHE_DEVICE_HIDDEN in inputs else None)
             or (inputs[INPUT_IS_TARGET_VERIFY] if INPUT_IS_TARGET_VERIFY in inputs else None)
@@ -434,7 +572,7 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
     def try_fetch(self, handle: int) -> Dict[str, Any]:
         return self._fetch(handle, block=False, timeout_s=None, poll_interval_s=0.0)
 
-    def fetch(self, handle: int, timeout_s: Optional[float] = 30.0, poll_interval_s: float = 0.001) -> Dict[str, Any]:
+    def fetch(self, handle: int, timeout_s: Optional[float] = 30.0, poll_interval_s: float = 0.0005) -> Dict[str, Any]:
         return self._fetch(handle, block=True, timeout_s=timeout_s, poll_interval_s=poll_interval_s)
 
     def _fetch(self, handle: int, *, block: bool, timeout_s: Optional[float], poll_interval_s: float) -> Dict[str, Any]:
@@ -523,9 +661,9 @@ class _EnrichedAsyncChain(AsyncForwardChain):
     def __init__(
         self, dispatch_fn: Any, enrich_fn: Callable[[Optional[ForwardMeta], Dict[str, Any]], Dict[str, Any]], *,
         max_in_flight: int, name: str, drop_meta_fn: Optional[Callable[[Optional[ForwardMeta]], None]] = None,
-        prune_aux_fn: Optional[Callable[[Set[int]], None]] = None,
+        prune_aux_fn: Optional[Callable[[Set[int]], None]] = None, sync_debug: bool = False,
     ) -> None:
-        super().__init__(dispatch_fn, max_in_flight=max_in_flight, name=name)
+        super().__init__(dispatch_fn, max_in_flight=max_in_flight, name=name, sync_debug=sync_debug)
         self._enrich_fn, self._drop_meta_fn, self._prune_aux_fn = enrich_fn, drop_meta_fn, prune_aux_fn
 
     def _safe_meta(self, handle: int) -> Optional[ForwardMeta]:
@@ -657,8 +795,13 @@ def reset_runner_forward(runner: Any) -> Dict[str, Any]:
 def stats_runner_forward(runner: Any) -> Dict[str, Any]:
     chain = resolve_runner_chain(runner)
     st = chain.stats()
-    if (pipe := runner.spec_pipeline) is not None and AsyncSpecPipeline in type(pipe).__mro__:
-        st["spec_pipeline"] = pipe.stats()
+    pipe = runner.spec_pipeline
+    sp_stats = pipe.stats() if (pipe is not None and AsyncSpecPipeline in type(pipe).__mro__) else None
+    if sp_stats is not None:
+        st["spec_pipeline"] = sp_stats
+        st["combined_in_flight"] = int(st["in_flight"]) + int(sp_stats["in_flight"])
+    else:
+        st["combined_in_flight"] = int(st["in_flight"])
     return {"stats": st, "pending": chain.pending_snapshot()}
 
 

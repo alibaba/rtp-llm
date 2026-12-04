@@ -35,6 +35,7 @@ def _local_devices_for(jax_mod: Any, devices: Sequence[Any]) -> Tuple[Any, ...]:
 _SLOT_READ_JIT_CACHE: Dict[Any, Any] = {}
 _SLOT_WRITE_JIT_CACHE: Dict[Any, Any] = {}
 _SLOT_ZERO_JIT_CACHE: Dict[Any, Any] = {}
+_SLOT_COPY_JIT_CACHE: Dict[Any, Any] = {}
 
 
 def _slot_sharding_info(arr: Any) -> Tuple[Any, Any, bool]:
@@ -197,6 +198,30 @@ def _zero_slot_row_dev(arr: Any, slot: int, *, jit_cache: Optional[Dict[Any, Any
         fn = jax.jit(_zero, out_shardings=arr_sh) if arr_sh is not None else jax.jit(_zero)
         cache[key] = fn
     return fn(arr, idx_d)
+
+
+def _copy_slot_row_dev(arr: Any, src_slot: int, dst_slot: int, *, jit_cache: Optional[Dict[Any, Any]] = None) -> Any:
+    np = _np()
+    s, d = int(src_slot), int(dst_slot)
+    if s == d:
+        return arr
+    if type(arr) is np.ndarray:
+        out = arr.copy()
+        out[d] = arr[s]
+        return out
+    import jax
+
+    arr_sh, single_dev, is_multi = _slot_sharding_info(arr)
+    src_d = _slot_idx_on_device(jax, arr, s, is_multi=is_multi, single_dev=single_dev, dev=None, put=jax.device_put)
+    dst_d = _slot_idx_on_device(jax, arr, d, is_multi=is_multi, single_dev=single_dev, dev=None, put=jax.device_put)
+    cache = jit_cache if jit_cache is not None else _SLOT_COPY_JIT_CACHE
+    key = (tuple(arr.shape), str(arr.dtype), arr_sh)
+    fn = cache[key] if key in cache else None
+    if fn is None:
+        fn = jax.jit(lambda a, si, di: a.at[di].set(a[si]), out_shardings=arr_sh) if arr_sh is not None else jax.jit(lambda a, si, di: a.at[di].set(a[si]))
+        if len(cache) < 64:
+            cache[key] = fn
+    return fn(arr, src_d, dst_d)
 
 
 @dataclass(frozen=True)
@@ -553,6 +578,7 @@ class Qwen38PoolStore:
         self._slot_read_jits: Dict[Any, Any] = {}
         self._slot_write_jits: Dict[Any, Any] = {}
         self._slot_zero_jits: Dict[Any, Any] = {}
+        self._slot_copy_jits: Dict[Any, Any] = {}
         self._slot_io_warmed: set = set()
 
     def warmup_slot_io(self, slot: int = 0) -> None:
@@ -603,6 +629,31 @@ class Qwen38PoolStore:
             self.open_blk_pos0[s] = 0
             self.mrope_delta[s] = 0
             self.has_mrope_delta[s] = False
+
+    def copy_slot_rows(
+        self, src_slot: int, dst_slot: int, *, copy_linear: bool = True, copy_ple: bool = True, copy_ring: bool = True, copy_rope: bool = True,
+    ) -> bool:
+        np = _np()
+        s, d, copied = int(src_slot), int(dst_slot), False
+        if s == d:
+            return False
+        tbls: List[Dict[int, Any]] = []
+        if copy_linear:
+            tbls.extend((self.gdn_recurrent, self.gdn_conv))
+        if copy_ple:
+            tbls.append(self.ple_conv)
+        if copy_ring:
+            tbls.append(self.ring)
+        for tbl in tbls:
+            for l in list(tbl):
+                tbl[l] = _copy_slot_row_dev(tbl[l], s, d, jit_cache=self._slot_copy_jits)
+                copied = True
+        if copy_rope and 0 <= s < self.state_slots and 0 <= d < self.state_slots:
+            self.open_blk_pos0[d] = np.array(self.open_blk_pos0[s], dtype=np.int32, copy=True)
+            self.mrope_delta[d] = np.int32(int(self.mrope_delta[s]))
+            self.has_mrope_delta[d] = bool(self.has_mrope_delta[s])
+            copied = True
+        return copied
 
     def resolve_seq_rope_positions(self, batch: Any, seq_idx: int, slot: int) -> Tuple[Any, Any]:
         """Resolve ``(3, q)`` MRoPE coords and pre-step ``(3,)`` open-block start coords."""

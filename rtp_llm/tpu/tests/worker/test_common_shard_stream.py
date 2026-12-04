@@ -216,41 +216,22 @@ def test_weight_io_flattened_io_pool_chunked_zero_copy(tmp_path: Path):
 
     b0, base0, tmeta0 = encode_st({"w_big": ("BF16", w_big_u16), "w_s0": ("BF16", w_s0_u16)})
     b1, base1, tmeta1 = encode_st({"w_fp8": ("F8_E4M3", w_fp8_u8)})
-    fx = HttpFixture(
-        {
-            "/s0.safetensors": b0,
-            "/s1.safetensors": b1,
-            "/layout.json": json.dumps(
-                {
-                    "files": [
-                        {"filename": "s0.safetensors", "size_bytes": len(b0), "data_base": base0, "tensors": tmeta0},
-                        {"filename": "s1.safetensors", "size_bytes": len(b1), "data_base": base1, "tensors": tmeta1},
-                    ]
-                }
-            ).encode(),
-        }
-    )
+    fx = HttpFixture({
+        "/s0.safetensors": b0, "/s1.safetensors": b1,
+        "/layout.json": json.dumps({"files": [
+            {"filename": "s0.safetensors", "size_bytes": len(b0), "data_base": base0, "tensors": tmeta0},
+            {"filename": "s1.safetensors", "size_bytes": len(b1), "data_base": base1, "tensors": tmeta1},
+        ]}).encode(),
+    })
     try:
         stage_dir = tmp_path / "stage_multi"
         eng = stage_dir / "eng"
         eng.mkdir(parents=True, exist_ok=True)
-        (eng / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {"w_big": "s0.safetensors", "w_s0": "s0.safetensors", "w_fp8": "s1.safetensors"}})
-        )
-        (stage_dir / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "worker_layout_url": f"{fx.base}/layout.json",
-                    "files": {"s0.safetensors": f"{fx.base}/s0.safetensors", "s1.safetensors": f"{fx.base}/s1.safetensors"},
-                }
-            )
-        )
+        (eng / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w_big": "s0.safetensors", "w_s0": "s0.safetensors", "w_fp8": "s1.safetensors"}}))
+        (stage_dir / "manifest.json").write_text(json.dumps({"worker_layout_url": f"{fx.base}/layout.json", "files": {"s0.safetensors": f"{fx.base}/s0.safetensors", "s1.safetensors": f"{fx.base}/s1.safetensors"}}))
         refs = ckpt.scan_indexed(str(eng)).refs
         r_big, r_s0, r_fp8 = refs["w_big"], refs["w_s0"], refs["w_fp8"]
-        spans = {
-            "s0.safetensors": [(r_big.abs_start, r_big.num_bytes), (r_s0.abs_start, r_s0.num_bytes)],
-            "s1.safetensors": [(r_fp8.abs_start, r_fp8.num_bytes)],
-        }
+        spans = {"s0.safetensors": [(r_big.abs_start, r_big.num_bytes), (r_s0.abs_start, r_s0.num_bytes)], "s1.safetensors": [(r_fp8.abs_start, r_fp8.num_bytes)]}
 
         orig_get = rc._http_get
         lock, active, peak = threading.Lock(), [0], [0]
@@ -258,8 +239,7 @@ def test_weight_io_flattened_io_pool_chunked_zero_copy(tmp_path: Path):
         def _tracked_get(*args, **kwargs):
             with lock:
                 active[0] += 1
-                if active[0] > peak[0]:
-                    peak[0] = active[0]
+                peak[0] = max(peak[0], active[0])
             try:
                 time.sleep(0.03)
                 return orig_get(*args, **kwargs)
@@ -667,3 +647,332 @@ def test_shard_lru_server_path_injection_and_range_guards(tmp_path: Path) -> Non
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_aot_prewarm_tokamax_concurrent_import_and_server_ple_prefetch(tmp_path: Path, monkeypatch) -> None:
+    """Verify eager tokamax prewarm prevents parallel _DeadlockError + peer PLE prefetch + server LRU hook."""
+    import concurrent.futures
+    import importlib
+    import sys
+    import types
+    import _qwen_test_ckpt as qck
+    from rtp_llm.tpu.worker import server as worker_server
+    from rtp_llm.tpu.worker.models.qwen38 import weights_pools
+    from rtp_llm.tpu.worker.runtime import aot_compile
+    from rtp_llm.tpu.worker.weights import ple_device
+
+    req = {
+        "tokamax._src.ops.router_topk.reference",
+        "tokamax._src.ops.router_topk.pallas_mosaic_tpu_kernel",
+        "tokamax._src.ops.lightning_indexer",
+    }
+    assert req <= set(aot_compile._TPU_WHEEL_TOKAMAX_SUBMODULES)
+    assert any("gmm_v2" in m for m in aot_compile._TPU_WHEEL_TOKAMAX_SUBMODULES)
+    assert any("fused_moe_decode" in m for m in aot_compile._TPU_WHEEL_TOKAMAX_SUBMODULES)
+    assert any("ragged_gather_reduce" in m for m in aot_compile._TPU_WHEEL_TOKAMAX_SUBMODULES)
+
+    fake_tok = types.ModuleType("tokamax")
+    fake_tok.ok = True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tokamax", fake_tok)
+    aot_compile._WHEEL_PREWARM_STATE[0] = False
+    imp_calls = []
+    orig_imp = importlib.import_module
+
+    class _FakeLowered:
+        def compile(self) -> str:
+            return "compiled"
+
+    class _FakeFn:
+        def lower(self, *_a):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _p:
+                assert _p.submit(importlib.import_module, "tokamax._src.ops.lightning_indexer").result() is fake_tok
+            return _FakeLowered()
+
+    with patch.object(importlib, "import_module", side_effect=lambda name, *a, **kw: imp_calls.append(name) or fake_tok if name.startswith("tokamax.") else orig_imp(name, *a, **kw)):
+        res = aot_compile._lower_entries_parallel([(0, "k0", _FakeFn(), (1,)), (1, "k1", _FakeFn(), (2,))], 2, "ut")
+    assert len(res) == 2 and all(item[4] is not None for item in res)
+    assert req <= set(imp_calls)
+
+    cfg = qck.q38_config()
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_ple_peer"), cfg, seed=191)
+    monkeypatch.setenv("RTP_TPU_PEER_SHARD_BASE_URLS", "http://127.0.0.1:9999")
+    pref_calls = []
+    with patch.object(ple_device, "resolve_ple_allow_lru", return_value=False), \
+         patch.object(ple_device, "prefetch_ple_shards", side_effect=lambda *a, **kw: pref_calls.append(kw)), \
+         patch.object(weights_pools, "Qwen38DeviceWeights", side_effect=RuntimeError("stop_after_prefetch")):
+        with pytest.raises(RuntimeError, match="stop_after_prefetch"):
+            weights_pools.load_qwen38_device_weights(ckpt, cfg, ple_placement="tpu", defer_tpu_ple=True, verify=False)
+    assert pref_calls and pref_calls[0]["keep_in_memory"] is True and pref_calls[0]["allow_lru"] is False
+    assert "maybe_start_shard_lru_server" in worker_server.main.__code__.co_names or "remote_cache" in worker_server.main.__code__.co_names
+
+
+def test_shard_lru_pinning_eviction_and_bidirectional_peer_config_wiring(tmp_path: Path, monkeypatch) -> None:
+    """Verify PLE pinning, allow_lru_write=False, bidirectional peer 404->OSS, and worker config wiring."""
+    from rtp_llm.tpu.worker import server_helpers
+    from rtp_llm.tpu.worker.weights import ple_device
+
+    for env_k in ("RTP_TPU_ALLOW_SHM_SHARD_CACHE", "RTP_TPU_SHARD_CACHE_MIN_FREE_BYTES", "RTP_TPU_PEER_SHARD_BASE_URLS", "RTP_TPU_PLE_ALLOW_LRU"):
+        monkeypatch.delenv(env_k, raising=False)
+    prev_cfg = rc.configure_shard_cache(
+        cache_dir=None, shared=False, max_bytes=None, min_free_bytes=None, peer_base_urls=None,
+        allow_shm=None, serve_port=None, ple_allow_lru=None, ple_pin=None, trunk_allow_lru=None, trunk_allow_lru_write=True,
+    )
+    try:
+        lru_dir = tmp_path / "pin_lru"
+        lru = rc.BoundedShardLRU(lru_dir, max_bytes=2500, namespace="q38", min_free_bytes=0)
+        lru.ensure_file("ple0.safetensors", 1000, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"p0" * (s // 2)), pin=True)
+        lru.ensure_file("ple1.safetensors", 1000, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"p1" * (s // 2)), pin=True)
+        lru.ensure_file("trunk0.safetensors", 500, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"t0" * (s // 2)))
+        assert rc._pin_path(lru.entry_path("ple0.safetensors")).is_file()
+        with lru.lease_file("trunk1.safetensors", 1000, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"t1" * (s // 2)), allow_skip=True) as got_skip:
+            assert got_skip is None
+        lru_tight = rc.BoundedShardLRU(lru_dir, max_bytes=2200, namespace="q38", min_free_bytes=0)
+        assert not lru_tight.entry_path("trunk0.safetensors").exists()
+        assert lru_tight.entry_path("ple0.safetensors").is_file() and lru_tight.entry_path("ple1.safetensors").is_file()
+
+        lru2 = rc.BoundedShardLRU(tmp_path / "pin_evict", max_bytes=2500, namespace="q38", min_free_bytes=0)
+        lru2.ensure_file("old_t0.safetensors", 1200, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"a" * s))
+        lru2.ensure_file("old_t1.safetensors", 1200, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"b" * s))
+        lru2.ensure_file("ple_new.safetensors", 1000, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"c" * s), allow_skip=True, pin=True)
+        assert lru2.entry_path("ple_new.safetensors").is_file() and rc._pin_path(lru2.entry_path("ple_new.safetensors")).is_file()
+        assert not lru2.entry_path("old_t0.safetensors").exists()
+        with lru2.lease_file("miss_ro.safetensors", 500, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"x" * s), allow_skip=True, allow_write=False) as ro_miss:
+            assert ro_miss is None
+        lru_other = rc.BoundedShardLRU(tmp_path / "pin_evict", max_bytes=2500, namespace="glm53", min_free_bytes=0)
+        lru_other.ensure_file("g0.safetensors", 1600, "loc", download_fn=lambda _u, d, s: d.write_bytes(b"g" * s))
+        assert not lru2.entry_path("ple_new.safetensors").exists() and not rc._pin_path(lru2.entry_path("ple_new.safetensors")).exists()
+
+        w_ple = np.arange(16, dtype=np.uint8).reshape(4, 4)
+        w_trk = np.arange(16, dtype=np.uint16).reshape(4, 4)
+        w_mis = np.arange(16, dtype=np.uint16).reshape(4, 4) + 100
+        b_ple, base_p, tm_p = encode_st({"ple.w": ("F8_E4M3", w_ple)})
+        b_trk, base_t, tm_t = encode_st({"trk.w": ("BF16", w_trk)})
+        b_mis, base_m, tm_m = encode_st({"mis.w": ("BF16", w_mis)})
+        fx = HttpFixture({"/ple.safetensors": b_ple, "/trk.safetensors": b_trk, "/mis.safetensors": b_mis})
+        layout = {
+            "model_id": "bidir_m",
+            "files": [
+                {"filename": "ple.safetensors", "size_bytes": len(b_ple), "data_base": base_p, "tensors": tm_p},
+                {"filename": "trk.safetensors", "size_bytes": len(b_trk), "data_base": base_t, "tensors": tm_t},
+                {"filename": "mis.safetensors", "size_bytes": len(b_mis), "data_base": base_m, "tensors": tm_m},
+            ],
+        }
+        urls = {"ple.safetensors": f"{fx.base}/ple.safetensors", "trk.safetensors": f"{fx.base}/trk.safetensors", "mis.safetensors": f"{fx.base}/mis.safetensors"}
+        peer_a_dir, peer_b_dir = tmp_path / "peer_a", tmp_path / "peer_b"
+        peer_a_dir.mkdir()
+        peer_b_dir.mkdir()
+        srv_a, _, url_a = rc.start_shard_lru_server(peer_a_dir, host="127.0.0.1", port=0)
+        srv_b, _, url_b = rc.start_shard_lru_server(peer_b_dir, host="127.0.0.1", port=0)
+        try:
+            src_a = rc.TensorSource.from_layout_dict(layout, urls, cache_dir=str(peer_a_dir), max_cache_bytes=64 * 1024, peer_base_urls=[url_b])
+            src_b = rc.TensorSource.from_layout_dict(layout, urls, cache_dir=str(peer_b_dir), max_cache_bytes=64 * 1024, peer_base_urls=[url_a])
+            (peer_a_dir / src_a.namespace).mkdir(parents=True, exist_ok=True)
+            (peer_b_dir / src_b.namespace).mkdir(parents=True, exist_ok=True)
+            (peer_a_dir / src_a.namespace / "ple.safetensors").write_bytes(b_ple)
+            (peer_b_dir / src_b.namespace / "trk.safetensors").write_bytes(b_trk)
+
+            req0 = len(fx.requests)
+            res_a = rc._fetch_batch(
+                src_a._lru,
+                [("trk.safetensors", len(b_trk), urls["trk.safetensors"], [(base_t, w_trk.nbytes)]),
+                 ("mis.safetensors", len(b_mis), urls["mis.safetensors"], [(base_m, w_mis.nbytes)])],
+                allow_lru=True, allow_lru_write=False, peer_base_urls=[url_b],
+            )
+            assert np.frombuffer(res_a["trk.safetensors"][0], dtype=np.uint16).reshape(4, 4).tolist() == w_trk.tolist()
+            assert np.frombuffer(res_a["mis.safetensors"][0], dtype=np.uint16).reshape(4, 4).tolist() == w_mis.tolist()
+            assert not src_a._lru.entry_path("trk.safetensors").exists() and not src_a._lru.entry_path("mis.safetensors").exists()
+            oss_a = [p for p, _ in fx.requests[req0:]]
+            assert "/trk.safetensors" not in oss_a and "/mis.safetensors" in oss_a
+
+            req1 = len(fx.requests)
+            res_b = rc._fetch_batch(
+                src_b._lru, [("ple.safetensors", len(b_ple), urls["ple.safetensors"], [(base_p, w_ple.nbytes)])],
+                allow_lru=False, peer_base_urls=[url_a],
+            )
+            assert np.frombuffer(res_b["ple.safetensors"][0], dtype=np.uint8).reshape(4, 4).tolist() == w_ple.tolist()
+            assert not src_b._lru.entry_path("ple.safetensors").exists()
+            assert [p for p, _ in fx.requests[req1:]] == []
+        finally:
+            fx.close()
+            for s in (srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+
+        server_helpers._publish_kernel_gate_config({
+            "shard_cache_dir": str(tmp_path / "wired_lru"),
+            "allow_shm_shard_cache": True,
+            "ple_allow_lru": False,
+            "ple_pin_lru": False,
+            "trunk_allow_lru": True,
+            "trunk_allow_lru_write": False,
+            "peer_shard_base_urls": "http://192.0.2.118:19850",
+        })
+        assert rc.resolve_peer_base_urls() == ("http://192.0.2.118:19850",)
+        assert ple_device.resolve_ple_allow_lru() is False and ple_device.resolve_ple_pin_lru() is False
+        assert rc.resolve_trunk_lru_policy(ple_allow_lru=False) == (True, False)
+    finally:
+        rc.configure_shard_cache(**prev_cfg)
+
+
+def test_shard_lru_coalesced_reads_backlog_404_non_blacklist_and_disjoint_peer(tmp_path: Path, capsys) -> None:
+    """Verify coalesced read_slices, request_queue_size>=128, 404 non-blacklist, disjoint peer fetch, and post-trim RSS."""
+    prev_cfg = rc.configure_shard_cache(cache_dir=None, shared=False, max_bytes=None, min_free_bytes=0, peer_base_urls=None)
+    try:
+        w0 = np.arange(16, dtype=np.uint16).reshape(4, 4)
+        w1 = np.arange(16, dtype=np.uint16).reshape(4, 4) + 100
+        w2 = np.arange(16, dtype=np.uint16).reshape(4, 4) + 200
+        b0, base0, t0 = encode_st({"w0": ("BF16", w0), "w1": ("BF16", w1)})
+        b2, base2, t2 = encode_st({"w2": ("BF16", w2)})
+        s0_spans = [(base0 + t0["w0"][2][0], t0["w0"][2][1] - t0["w0"][2][0]), (base0 + t0["w1"][2][0], t0["w1"][2][1] - t0["w1"][2][0])]
+        s2_spans = [(base2 + t2["w2"][2][0], t2["w2"][2][1] - t2["w2"][2][0])]
+
+        lru_coal = rc.BoundedShardLRU(tmp_path / "coal_lru", max_bytes=64 * 1024, namespace="coal", min_free_bytes=0)
+        lru_coal.ensure_file("s0.safetensors", len(b0), "loc", download_fn=lambda _u, d, _s: d.write_bytes(b0))
+        pread_calls: list[int] = []
+        orig_pread = ckpt.pread_exact
+        with patch.object(ckpt, "pread_exact", side_effect=lambda *a, **kw: pread_calls.append(1) or orig_pread(*a, **kw)):
+            got_slices = lru_coal.read_slices("s0.safetensors", len(b0), "loc", s0_spans, allow_write=False, copy_bytes=False)
+        assert got_slices is not None and len(pread_calls) == 1
+        assert type(got_slices[0]) is memoryview and type(got_slices[1]) is memoryview
+        assert np.frombuffer(got_slices[0], dtype=np.uint16).reshape(4, 4).tolist() == w0.tolist()
+        assert np.frombuffer(got_slices[1], dtype=np.uint16).reshape(4, 4).tolist() == w1.tolist()
+
+        peer_dir, loc_dir = tmp_path / "peer_srv", tmp_path / "local_lru"
+        peer_dir.mkdir()
+        loc_dir.mkdir()
+        srv, _, peer_url = rc.start_shard_lru_server(peer_dir, host="127.0.0.1", port=0)
+        fx = HttpFixture({"/s0.safetensors": b0, "/s2.safetensors": b2})
+        try:
+            assert srv.request_queue_size >= 128
+            layout = {
+                "model_id": "disjoint_m",
+                "files": [
+                    {"filename": "s0.safetensors", "size_bytes": len(b0), "data_base": base0, "tensors": t0},
+                    {"filename": "s2.safetensors", "size_bytes": len(b2), "data_base": base2, "tensors": t2},
+                ],
+            }
+            urls = {"s0.safetensors": f"{fx.base}/s0.safetensors", "s2.safetensors": f"{fx.base}/s2.safetensors"}
+            src_loc = rc.TensorSource.from_layout_dict(layout, urls, cache_dir=str(loc_dir), max_cache_bytes=64 * 1024, peer_base_urls=[peer_url])
+            (peer_dir / src_loc.namespace).mkdir(parents=True, exist_ok=True)
+            (peer_dir / src_loc.namespace / "s0.safetensors").write_bytes(b0)
+            rc._PEER_DOWN_UNTIL.pop(peer_url, None)
+
+            req0 = len(fx.requests)
+            res = rc._fetch_batch(
+                src_loc._lru,
+                [("s0.safetensors", len(b0), urls["s0.safetensors"], s0_spans), ("s2.safetensors", len(b2), urls["s2.safetensors"], s2_spans)],
+                allow_lru=True, allow_lru_write=True, copy_bytes=False, peer_base_urls=[peer_url],
+            )
+            assert np.frombuffer(res["s0.safetensors"][0], dtype=np.uint16).reshape(4, 4).tolist() == w0.tolist()
+            assert np.frombuffer(res["s2.safetensors"][0], dtype=np.uint16).reshape(4, 4).tolist() == w2.tolist()
+            assert not src_loc._lru.entry_path("s0.safetensors").exists()
+            assert src_loc._lru.entry_path("s2.safetensors").is_file()
+            oss_paths = [p for p, _ in fx.requests[req0:]]
+            assert "/s0.safetensors" not in oss_paths and "/s2.safetensors" in oss_paths
+            assert rc._peer_is_up(peer_url) is True
+        finally:
+            fx.close()
+            srv.shutdown()
+            srv.server_close()
+
+        rss_seq = iter([2 * 1024 * 1024, 1024 * 1024])
+        with patch.object(ckpt, "read_proc_rss_kb", side_effect=lambda: next(rss_seq)):
+            post_kb = ckpt.trim_host_memory("ut_post", force=True, log_prefix="mem")
+        assert post_kb == 1024 * 1024
+        out = capsys.readouterr().out
+        assert "rss_gib=1.00" in out and "pre_rss_gib=2.00" in out
+    finally:
+        rc.configure_shard_cache(**prev_cfg)
+
+
+def test_spmd_prewarm_zero_h2d_and_zero_recompile_cp_dp_rep() -> None:
+    from unittest import mock
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.core.prefill_contract import ZeroRecompileGuard
+    from rtp_llm.tpu.worker.modules.base import sampling
+    from rtp_llm.tpu.worker.runtime import runner_base, spmd_mesh, spmd_runner
+
+    jax, jnp, devs = require_jax(8)
+    sampling.reset_sampling_compile_cache()
+    runner_base._SAMPLE_ROW_SELECT_CACHE.clear()
+    pre_m, dec_m = Mesh(np.array(devs[:8]).reshape(8, 1), ("cp", "tp")), Mesh(np.array(devs[:8]).reshape(8, 1), ("dp", "tp"))
+    rep_cp, tok_cp = NamedSharding(pre_m, P()), NamedSharding(pre_m, P("cp", None))
+    rep_dp, tok_dp = NamedSharding(dec_m, P()), NamedSharding(dec_m, P("dp", None))
+    lm_np = np.random.default_rng(41).standard_normal((32, 8)).astype(np.float32)
+    lm_cp, lm_dp = jax.device_put(jnp.asarray(lm_np, jnp.bfloat16), rep_cp), jax.device_put(jnp.asarray(lm_np, jnp.bfloat16), rep_dp)
+    r_dec = spmd_runner.TpuSpmdRunner({"decode_buckets": [4, 8, 16], "async_token_subst": True})
+    r_dec.decode_buckets = (4, 8, 16)
+    r_dec._init_async_runner({"async_token_subst": True}, capacity=16, row_width=4)
+    r_dec.ensure_future_token_map(rep_dp)
+    put_calls, orig_put = [0], spmd_mesh.put_to_target
+    with mock.patch.object(spmd_mesh, "put_to_target", side_effect=lambda *a, **k: (put_calls.__setitem__(0, put_calls[0] + 1), orig_put(*a, **k))[1]):
+        r_dec.prewarm_sampling_and_future_map((4, 8, 16), lm_head=lm_cp, sharding_or_device=rep_cp, hidden_sharding=rep_cp, gather_buckets=(16, 32), slice_sources=(16, 32), prewarm_pad_rows=True)
+        r_dec.prewarm_sampling_and_future_map((4, 8, 16), lm_head=lm_dp, sharding_or_device=rep_dp, hidden_sharding=rep_dp, warm_rows=True, prewarm_pad_rows=True, slice_sources=(4, 8, 16))
+    assert put_calls[0] == 0
+    h_cp, h_dp = jax.device_put(jnp.ones((32, 8), jnp.bfloat16), tok_cp), jax.device_put(jnp.ones((16, 8), jnp.bfloat16), tok_dp)
+    sl_d, rw3_dp, rw4_dp = jax.device_put(jnp.arange(8, dtype=jnp.int32), rep_dp), jax.device_put(jnp.ones((8, 3), jnp.int32), tok_dp), jax.device_put(jnp.ones((8, 4), jnp.int32), tok_dp)
+    with ZeroRecompileGuard(jax, assert_no_runtime_compile=True, label="cp_dp_rep") as guard:
+        assert sampling.compiled_gather_rows_bucketed(h_cp, [0, 3, 15], out_sharding=rep_cp).sharding == rep_cp
+        assert sampling.compiled_gather_rows_bucketed(h_dp, [0, 2], out_sharding=rep_dp).sharding == rep_dp
+        assert runner_base.build_sampled_step_output(h_cp, None, {"return_sampled_tokens": True}, lm_cp, n_seq=3, total_toks=32, cu_q=[0, 10, 22, 32], mode="prefill", out_sharding=rep_cp)[1].sharding == rep_cp
+        assert runner_base.build_sampled_step_output(h_dp, None, {"return_sampled_tokens": True}, lm_dp, n_seq=3, total_toks=3, cu_q=[0, 1, 2, 3], mode="decode", out_sharding=rep_dp, last_only_rows=3)[1].sharding == rep_dp
+        assert runner_base.build_sampled_step_output(h_dp, None, {"return_sampled_tokens": True}, lm_dp, n_seq=8, total_toks=8, cu_q=list(range(9)), mode="decode", out_sharding=rep_dp, last_only_rows=8)[1].sharding == rep_dp
+        assert runner_base.build_sampled_step_output(h_dp, None, {"return_sampled_tokens": True}, lm_dp, n_seq=16, total_toks=16, cu_q=list(range(17)), mode="decode", out_sharding=rep_dp)[1].sharding == rep_dp
+        r_dec.update_device_future_map(sl_d, rw3_dp, sharding_or_device=rep_dp)
+        r_dec.update_device_future_map(sl_d, rw4_dp, sharding_or_device=rep_dp)
+        assert spmd_mesh.zero_copy_mesh_alias(h_cp, pre_m, ()).sharding == rep_cp and spmd_mesh.zero_copy_mesh_alias(h_dp, dec_m, ()).sharding == rep_dp
+    assert guard.report is not None and guard.report.passed and not guard.report.compile_events and not guard.report.compile_durations
+
+
+@pytest.mark.parametrize("shape", [(16, 8), (16,)])
+def test_prefill_to_decode_zero_copy_alias_and_replicated_to_host_zero_compile(shape) -> None:
+    from unittest import mock
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.core.prefill_contract import ZeroRecompileGuard
+    from rtp_llm.tpu.worker.runtime import spmd_mesh
+
+    jax, jnp, devs = require_jax(8)
+    pre_m, dec_m = Mesh(np.array(devs).reshape(8, 1), ("cp", "tp")), Mesh(np.array(devs).reshape(8, 1), ("dp", "tp"))
+    arr = jax.device_put(jnp.ones(shape, jnp.float32), NamedSharding(pre_m, P()))
+    with ZeroRecompileGuard(jax, assert_no_runtime_compile=True, label="pf_to_dc_alias") as g, mock.patch.object(jax, "device_put", side_effect=AssertionError("device_put forbidden")):
+        aliased = spmd_mesh.zero_copy_mesh_alias(arr, dec_m, ())
+    assert g.report is not None and g.report.passed and not g.report.compile_events and not g.report.compile_durations and aliased.sharding == NamedSharding(dec_m, P())
+    fake_arr = type("_RepArr", (), {"sharding": NamedSharding(dec_m, P()), "addressable_shards": [1], "addressable_data": staticmethod(lambda _i: np.ones(shape, np.float32)), "is_fully_addressable": False})()
+    with mock.patch.object(jax.experimental.multihost_utils, "process_allgather", side_effect=AssertionError("process_allgather forbidden")):
+        assert spmd_mesh.to_host_np(None, fake_arr).shape == shape
+
+
+def test_spmd_prewarm_greedy_buckets_chunked_flush_and_1d_slice_zero_recompile() -> None:
+    from unittest import mock
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.core.prefill_contract import ZeroRecompileGuard
+    from rtp_llm.tpu.worker.modules.base import sampling
+    from rtp_llm.tpu.worker.runtime import spmd_runner
+
+    jax, jnp, devs = require_jax(8)
+    sampling.reset_sampling_compile_cache()
+    dec_m = Mesh(np.array(devs[:8]).reshape(8, 1), ("dp", "tp"))
+    rep_dp = NamedSharding(dec_m, P())
+    lm_dp = jax.device_put(jnp.ones((32, 8), jnp.bfloat16), rep_dp)
+    r = spmd_runner.TpuSpmdRunner({"decode_buckets": [32, 64], "async_token_subst": True})
+    r.decode_buckets = (32, 64)
+    r._init_async_runner({"async_token_subst": True}, capacity=256, row_width=4)
+    r.ensure_future_token_map(rep_dp)
+    warm_b, flush_sizes, greedy_rows = (1, 2, 4, 8, 16, 24, 32, 40, 64, 80, 96, 128, 256), [], []
+    orig_bur, orig_greedy = jax.block_until_ready, sampling.compiled_greedy_sample_chunked
+    _spy_bur = lambda x, *a, **kw: (flush_sizes.append(len(x)) if type(x) is list else None, orig_bur(x, *a, **kw))[1]
+    _spy_greedy = lambda h, w, *a, **kw: (greedy_rows.append(int(h.shape[0])), orig_greedy(h, w, *a, **kw))[1]
+    with mock.patch.object(jax, "block_until_ready", side_effect=_spy_bur), mock.patch.object(sampling, "compiled_greedy_sample_chunked", side_effect=_spy_greedy):
+        r.prewarm_sampling_and_future_map(warm_b, lm_head=lm_dp, sharding_or_device=rep_dp, hidden_sharding=rep_dp, hidden_dtypes=(jnp.bfloat16,), warm_rows=True, warm_future_map=True, future_map_buckets=(1, 4, 16, 32, 64), gather_buckets=(32, 64), slice_sources=(32, 40, 64, 80, 96, 128, 256), greedy_buckets=(1, 4, 32, 64))
+    assert greedy_rows == [1, 4, 32, 64, 32, 64] and flush_sizes and max(flush_sizes) <= 8
+    greedy_rows.clear()
+    with mock.patch.object(sampling, "compiled_greedy_sample_chunked", side_effect=_spy_greedy):
+        r.prewarm_sampling_and_future_map(warm_b, lm_head=lm_dp, sharding_or_device=rep_dp, hidden_sharding=rep_dp, warm_future_map=False, greedy_buckets=())
+    assert greedy_rows == []
+    arrs = {src: jax.device_put(jnp.arange(src, dtype=jnp.int32), rep_dp) for src in (32, 40, 64, 80, 96, 128, 256)}
+    with ZeroRecompileGuard(jax, assert_no_runtime_compile=True, label="slice_1d_prewarm") as g:
+        for src, arr in arrs.items():
+            for tgt in warm_b:
+                if src > tgt:
+                    assert tuple(int(d) for d in sampling._slice_rows(jax, arr, tgt, out_sharding=rep_dp).shape) == (tgt,)
+    assert g.report is not None and g.report.passed and not g.report.compile_events and not g.report.compile_durations

@@ -128,7 +128,7 @@ def _load_tp_dense_sharding() -> Dict[str, Any]:
 
 def _load_rs_layout() -> Dict[str, Any]:
     m = _mod("rs_layout")
-    return {"RsAlloc": m.RsAlloc, "copy_pool_arrays": m.copy_pool_arrays, "runner_copy_blocks": m.runner_copy_blocks}
+    return {"copy_pool_arrays": m.copy_pool_arrays, "runner_copy_blocks": m.runner_copy_blocks}
 
 
 def _load_rs_rollback() -> Dict[str, Any]:
@@ -234,7 +234,7 @@ _BY_MOD: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("weights_fp8", ("build_tp_dense_scan_pack", "quantize_2d_fp8", "reblock_moe_shard_to_per_channel")),
     ("qsa_ops", ("QsaCpMeta",)),
     ("prefill_spmd", ("DEFAULT_PREFILL_Q_BUCKETS", "Qwen38SpmdPrefill")),
-    ("rs_layout", ("RsAlloc", "copy_pool_arrays", "runner_copy_blocks")),
+    ("rs_layout", ("copy_pool_arrays", "runner_copy_blocks")),
     ("rs_rollback", ("RsVerifyRollback",)),
     ("decode_rs", ("Qwen38RegimeSDecode",)),
     ("prefix_ckpt", (

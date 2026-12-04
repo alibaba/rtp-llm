@@ -741,63 +741,23 @@ def test_qsa_ring_taps_non_divisible_stride_cp_ep_and_tp_ep(tmp_path: Path) -> N
         np.testing.assert_allclose(rt_cold_np[3], 0.0)
         np.testing.assert_allclose(rt_cold_np[4, :8], raw_np[112:120])
 
-        # Continuation (tap=24): prev=20, tap 0 at now_t=44 -> open block [32..44) = raw_all[12:24].
-        _, _, _, _, _, _, rt_cont = qsa_ops._update_qsa_pools_and_ring(
-            jnp, jax.lax, cfg, q_idx_w,
-            k_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16),
-            v_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16),
-            raw_all=jnp.asarray(raw_np),
-            pos_all=jnp.arange(20, 20 + t_pad, dtype=jnp.int32),
-            seq_all=jnp.zeros((t_pad,), dtype=jnp.int32),
-            val_all=jnp.ones((t_pad,), dtype=bool),
+        # Continuation (tap=24 & tap=8) sharing identical inputs.
+        kw_ring = dict(
+            k_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16), v_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16), raw_all=jnp.asarray(raw_np),
+            pos_all=jnp.arange(20, 20 + t_pad, dtype=jnp.int32), seq_all=jnp.zeros((t_pad,), dtype=jnp.int32), val_all=jnp.ones((t_pad,), dtype=bool),
             rope_pos_all=jnp.broadcast_to(jnp.arange(20, 20 + t_pad, dtype=jnp.int32)[None, :], (3, t_pad)),
-            qk_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16),
-            qv_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16),
-            qi_fp8=jnp.zeros((8, pb, di), jnp.float8_e4m3fn),
-            qi_scale=jnp.ones((8, pb), jnp.float32),
-            qi_bf16=jnp.zeros((8, pb, di), jnp.bfloat16),
-            init_ring=jnp.asarray(init_np),
-            page_table=pt_arr,
-            prev_i32=jnp.int32(20),
-            has_init=jnp.bool_(True),
-            open_blk_pos0=jnp.full((3,), 16, jnp.int32),
-            rk=jnp.int32(0),
-            slot_meta=slot_meta,
-            p_max=4,
-            nb_pad=(t_pad // c) + 1,
-            ring_tap_tok=24,
+            qk_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16), qv_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16),
+            qi_fp8=jnp.zeros((8, pb, di), jnp.float8_e4m3fn), qi_scale=jnp.ones((8, pb), jnp.float32), qi_bf16=jnp.zeros((8, pb, di), jnp.bfloat16),
+            init_ring=jnp.asarray(init_np), page_table=pt_arr, prev_i32=jnp.int32(20), has_init=jnp.bool_(True),
+            open_blk_pos0=jnp.full((3,), 16, jnp.int32), rk=jnp.int32(0), slot_meta=slot_meta, p_max=4, nb_pad=(t_pad // c) + 1,
         )
+        _, _, _, _, _, _, rt_cont = qsa_ops._update_qsa_pools_and_ring(jnp, jax.lax, cfg, q_idx_w, **kw_ring, ring_tap_tok=24)
         rt_cont_np = np.asarray(rt_cont)
         assert rt_cont_np.shape == (5, c, di)
         np.testing.assert_allclose(rt_cont_np[0, :12], raw_np[12:24])
         np.testing.assert_allclose(rt_cont_np[0, 12:], 0.0)
 
-        # Continuation (tap=8): prev=20, tap 0 at now_t=28 -> open block [16..28) = init_ring[0:4] + raw_all[0:8].
-        _, _, _, _, _, _, rt_cont8 = qsa_ops._update_qsa_pools_and_ring(
-            jnp, jax.lax, cfg, q_idx_w,
-            k_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16),
-            v_all=jnp.zeros((t_pad, kvh, d), jnp.bfloat16),
-            raw_all=jnp.asarray(raw_np),
-            pos_all=jnp.arange(20, 20 + t_pad, dtype=jnp.int32),
-            seq_all=jnp.zeros((t_pad,), dtype=jnp.int32),
-            val_all=jnp.ones((t_pad,), dtype=bool),
-            rope_pos_all=jnp.broadcast_to(jnp.arange(20, 20 + t_pad, dtype=jnp.int32)[None, :], (3, t_pad)),
-            qk_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16),
-            qv_p=jnp.zeros((8, pt, kvh, d), jnp.bfloat16),
-            qi_fp8=jnp.zeros((8, pb, di), jnp.float8_e4m3fn),
-            qi_scale=jnp.ones((8, pb), jnp.float32),
-            qi_bf16=jnp.zeros((8, pb, di), jnp.bfloat16),
-            init_ring=jnp.asarray(init_np),
-            page_table=pt_arr,
-            prev_i32=jnp.int32(20),
-            has_init=jnp.bool_(True),
-            open_blk_pos0=jnp.full((3,), 16, jnp.int32),
-            rk=jnp.int32(0),
-            slot_meta=slot_meta,
-            p_max=4,
-            nb_pad=(t_pad // c) + 1,
-            ring_tap_tok=8,
-        )
+        _, _, _, _, _, _, rt_cont8 = qsa_ops._update_qsa_pools_and_ring(jnp, jax.lax, cfg, q_idx_w, **kw_ring, ring_tap_tok=8)
         rt_cont8_np = np.asarray(rt_cont8)
         assert rt_cont8_np.shape == (t_pad // 8, c, di)
         np.testing.assert_allclose(rt_cont8_np[0, :4], init_np[:4])
@@ -912,13 +872,7 @@ def test_qwen38_z0_three_regime_zero_recompile_harness_and_guard(tmp_path: Path)
     jax, _, _ = require_jax(4)
     cfg = qck.q38_config()
     ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_z0_3regime"), cfg, seed=149)
-    pools_16 = {
-        "gdn_state": {"slots": 8},
-        "qsa_kv": {"num_blocks": 64, "page_size": 16},
-        "indexer_k": {"num_blocks": 64},
-        "ple_conv": {"slots": 8},
-        "draft_kv": {"num_blocks": 32},
-    }
+    pools_16 = {"gdn_state": {"slots": 8}, "qsa_kv": {"num_blocks": 64, "page_size": 16}, "indexer_k": {"num_blocks": 64}, "ple_conv": {"slots": 8}, "draft_kv": {"num_blocks": 32}}
     spec = z0_h.build_prefill_contract_spec(
         q_buckets=(32, 64), max_model_len=512, page_size=16, kv_num_blocks=64, s_max=4, cp_size=4,
     )
@@ -948,15 +902,10 @@ def test_qwen38_z0_three_regime_zero_recompile_harness_and_guard(tmp_path: Path)
                 h0 = int(case.seq_lens[0])
                 bt_pfx = list(range(1, max(2, (h0 + sum(case.q_lens) + 15) // 16 + 1)))
                 r.forward({
-                    INPUT_TOKEN_IDS: [((i * 7 + 3) % 80) + 1 for i in range(h0)],
-                    INPUT_POSITIONS: list(range(h0)),
-                    INPUT_SEQ_LENS: [0],
-                    INPUT_Q_LENS: [h0],
-                    INPUT_CU_SEQLENS: [0, h0],
-                    INPUT_BLOCK_TABLES: [bt_pfx],
+                    INPUT_TOKEN_IDS: [((i * 7 + 3) % 80) + 1 for i in range(h0)], INPUT_POSITIONS: list(range(h0)),
+                    INPUT_SEQ_LENS: [0], INPUT_Q_LENS: [h0], INPUT_CU_SEQLENS: [0, h0], INPUT_BLOCK_TABLES: [bt_pfx],
                     INPUT_CACHE_BLOCK_TABLES: {t: [[rid]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state")},
-                    INPUT_REQUEST_IDS: [rid],
-                    INPUT_MODE: MODE_PREFILL,
+                    INPUT_REQUEST_IDS: [rid], INPUT_MODE: MODE_PREFILL,
                 })
             pos_list = [int(s) + off for s, q in zip(case.seq_lens, case.q_lens) for off in range(int(q))]
             cu = [0]
@@ -967,16 +916,12 @@ def test_qwen38_z0_three_regime_zero_recompile_harness_and_guard(tmp_path: Path)
             if case.regime == z0_h.REGIME_CACHE_REUSE and any(s > 0 for s in case.seq_lens):
                 bt_rows = [list(range(1, max(2, (int(case.seq_lens[0]) + tot + 15) // 16 + 1)))]
             payload: dict[str, Any] = {
-                INPUT_TOKEN_IDS: [((i * 11 + 5) % 80) + 1 for i in range(tot)],
-                INPUT_POSITIONS: pos_list,
-                INPUT_SEQ_LENS: list(case.seq_lens),
-                INPUT_Q_LENS: list(case.q_lens),
-                INPUT_CU_SEQLENS: cu,
+                INPUT_TOKEN_IDS: [((i * 11 + 5) % 80) + 1 for i in range(tot)], INPUT_POSITIONS: pos_list,
+                INPUT_SEQ_LENS: list(case.seq_lens), INPUT_Q_LENS: list(case.q_lens), INPUT_CU_SEQLENS: cu,
                 INPUT_BLOCK_TABLES: bt_rows,
                 INPUT_CACHE_BLOCK_TABLES: {t: [[rid + i] for i in range(len(case.q_lens))] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state")},
                 INPUT_REQUEST_IDS: [rid if (case.regime == z0_h.REGIME_CACHE_REUSE and any(s > 0 for s in case.seq_lens)) else (rid + i) for i in range(len(case.q_lens))],
-                INPUT_MODE: MODE_PREFILL,
-                INPUT_LAST_TOKEN_ONLY: bool(case.last_only),
+                INPUT_MODE: MODE_PREFILL, INPUT_LAST_TOKEN_ONLY: bool(case.last_only),
             }
             if case.has_mm and tot >= 2:
                 payload[INPUT_MM_FEATURES] = [np.ones((1, cfg.hidden_size), dtype=np.float32) * 0.25]
@@ -993,4 +938,31 @@ def test_qwen38_z0_three_regime_zero_recompile_harness_and_guard(tmp_path: Path)
         assert set(summary.regimes_covered) == set(z0_h.ALL_REGIMES)
         rg = r.state()["prefill_spmd"]["recompile_guard"]
         assert rg["checks"] >= len(cases) and rg["last_passed"] is True and rg["ple_on_tpu"] is True
+        r.close()
+
+
+def test_prefill_spmd_scan_groups_tap_stride2_zero_recompile(tmp_path: Path) -> None:
+    """Verify precompile_stage_jobs warmup + forward(tap_stride=2) with scan_groups>0 passes ZeroRecompileGuard."""
+    require_jax(4)
+    cfg = qck.q38_config(num_hidden_layers=12, layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 3)
+    ckpt = qck.write_q38_ckpt(str(tmp_path / "q38_scan_tap2"), cfg, seed=163)
+    pools_64 = {"gdn_state": {"slots": 8}, "qsa_kv": {"num_blocks": 64, "page_size": 64}, "indexer_k": {"num_blocks": 64}, "ple_conv": {"slots": 8}, "draft_kv": {"num_blocks": 32}}
+    with patch.object(k_gmm, "fused_moe_gmm", qck.ep_jax_gmm):
+        r = q38r.Qwen38Runner(qck.q38_runner_cfg(
+            ckpt, pools=pools_64, reuse_cache=True, decode_jit=False, segment_jit=False,
+            async_prefix_tap=True, prefix_ckpt_stride_pages=2, prefill_parallel_mode="cp_ep", cp_size=4, ep_size=4, prefill_token_buckets=[128],
+        ))
+        r.init()
+        pf = r._prefill_spmd
+        assert pf is not None and len(pf._scan_groups) == 2 and pf._warmed_tap_sig == (2, 128)
+        n_exec0 = int(pf.stats()["layer_compile"]["unique_executables"])
+        h_out = decode_bf16_wire(r.forward({
+            INPUT_TOKEN_IDS: [((i * 5 + 1) % 80) + 1 for i in range(128)], INPUT_POSITIONS: list(range(128)),
+            INPUT_SEQ_LENS: [0], INPUT_Q_LENS: [128], INPUT_CU_SEQLENS: [0, 128], INPUT_BLOCK_TABLES: [[1, 2]],
+            INPUT_CACHE_BLOCK_TABLES: {t: [[1]] for t in ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")},
+            INPUT_REQUEST_IDS: [1], INPUT_MODE: MODE_PREFILL,
+        })["hidden_states"])
+        assert h_out.shape == (128, cfg.hidden_size) and not np.any(np.isnan(h_out))
+        assert int(pf.stats()["layer_compile"]["unique_executables"]) == n_exec0
+        assert pf.stats()["recompile_guard"]["last_passed"] is True and r.prefix_ckpt.join_pending_commit() >= 1
         r.close()

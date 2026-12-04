@@ -27,7 +27,7 @@ EXEC_DISK_CACHE_ENV = "RTP_TPU_EXEC_DISK_CACHE"
 EXEC_DISK_MAX_BYTES_ENV = "RTP_TPU_EXEC_DISK_CACHE_MAX_BYTES"
 EXEC_DISK_MIN_FREE_BYTES_ENV = "RTP_TPU_EXEC_DISK_CACHE_MIN_FREE_BYTES"
 EXEC_DISK_SUBDIR = "rtp_exec_v1"
-_DEFAULT_MAX_BYTES = 8 * (1 << 30)
+_DEFAULT_MAX_BYTES = 16 * (1 << 30)
 _DEFAULT_MIN_FREE_BYTES = 512 * (1 << 20)
 _FORMAT_VERSION = 1
 _MAGIC = b"RTPEXEC1\n"
@@ -233,12 +233,48 @@ def _is_fn_like(obj: Any) -> bool:
     return "__code__" in d or "_fun" in d or type(obj) is functools.partial or ("__func__" in d and "__self__" in d)
 
 
+_IMMUTABLE_CONST_TYPES = (bool, int, float, str, bytes, tuple, frozenset)
+
+
+def _collect_co_names(code: types.CodeType, out: set[str], seen: set[int]) -> None:
+    cid = id(code)
+    if cid in seen:
+        return
+    seen.add(cid)
+    out.update(code.co_names)
+    for c in code.co_consts:
+        if type(c) is types.CodeType:
+            _collect_co_names(c, out, seen)
+
+
+def _mod_attr_sigs(
+    mod: types.ModuleType, names_set: set[str], depth: int, seen: set[int], seen_codes: set[int],
+) -> Optional[list[Any]]:
+    mname = str(mod.__name__) if "__name__" in dir(mod) else ""
+    if not mname.startswith("rtp_llm."):
+        return None
+    m_dir = set(dir(mod))
+    out: list[Any] = []
+    for attr_nm in sorted(names_set):
+        if attr_nm.startswith("__") or attr_nm not in m_dir:
+            continue
+        try:
+            av = object.__getattribute__(mod, attr_nm)
+        except Exception:  # noqa: BLE001
+            continue
+        if _is_fn_like(av):
+            out.append([attr_nm, _fn_code_sig(av, depth + 1, seen, seen_codes)])
+        elif type(av) in _IMMUTABLE_CONST_TYPES:
+            out.append([attr_nm, _canon_sig(av)])
+    return out
+
+
 def _fn_code_sig(fn: Any, depth: int = 0, seen: Optional[set[int]] = None, seen_codes: Optional[set[int]] = None) -> Any:
     if fn is None:
         return "none"
     seen = set() if seen is None else seen
     seen_codes = set() if seen_codes is None else seen_codes
-    if depth > 6:
+    if depth > 8:
         return ("depth_cap", type(fn).__qualname__)
     fid = id(fn)
     if fid in seen:
@@ -256,6 +292,8 @@ def _fn_code_sig(fn: Any, depth: int = 0, seen: Optional[set[int]] = None, seen_
         return ["bound", _canon_sig(fn.__self__), _fn_code_sig(fn.__func__, depth + 1, seen, seen_codes)]
     if "__code__" in d:
         code = fn.__code__
+        names_set: set[str] = set()
+        _collect_co_names(code, names_set, set())
         cls_items = []
         if "__closure__" in d and fn.__closure__:
             for nm, cell in zip(code.co_freevars, fn.__closure__):
@@ -269,6 +307,8 @@ def _fn_code_sig(fn: Any, depth: int = 0, seen: Optional[set[int]] = None, seen_
                     continue
                 elif _is_fn_like(val):
                     cls_items.append([nm, _fn_code_sig(val, depth + 1, seen, seen_codes)])
+                elif type(val) is types.ModuleType and (msigs := _mod_attr_sigs(val, names_set, depth, seen, seen_codes)) is not None:
+                    cls_items.append([nm, ("module_refs", val.__name__, msigs)])
                 elif nm in ("in_specs", "out_specs", "check_vma", "check_rep"):
                     cls_items.append([nm, _canon_sig(val)])
                 elif nm == "mesh" and "devices" in vd and "axis_names" in vd:
@@ -279,30 +319,23 @@ def _fn_code_sig(fn: Any, depth: int = 0, seen: Optional[set[int]] = None, seen_
                 else:
                     cls_items.append([nm, _canon_sig(val)])
         glob_fns = []
-        if depth < 3 and "__globals__" in d and type(fn.__globals__) is dict:
+        if "__globals__" in d and type(fn.__globals__) is dict:
             gl = fn.__globals__
             fn_mod = str(gl["__name__"]) if "__name__" in gl else ""
-            names_set = set(code.co_names)
             for nm in sorted(names_set):
-                if nm not in gl:
+                if nm not in gl or nm.startswith("__"):
                     continue
                 gv = gl[nm]
                 if type(gv) is types.ModuleType:
-                    mname = str(gv.__name__) if "__name__" in dir(gv) else ""
-                    if mname.startswith("rtp_llm."):
-                        for attr_nm in sorted(names_set):
-                            if attr_nm not in dir(gv):
-                                continue
-                            try:
-                                av = object.__getattribute__(gv, attr_nm)
-                            except Exception:  # noqa: BLE001
-                                continue
-                            if _is_fn_like(av):
-                                glob_fns.append([f"{nm}.{attr_nm}", _fn_code_sig(av, depth + 2, seen, seen_codes)])
+                    if (msigs := _mod_attr_sigs(gv, names_set, depth, seen, seen_codes)):
+                        for attr_nm, sig in msigs:
+                            glob_fns.append([f"{nm}.{attr_nm}", sig])
                 elif _is_fn_like(gv):
                     gmod = str(gv.__module__) if "__module__" in dir(gv) else ""
                     if gmod.startswith("rtp_llm.") or (fn_mod and gmod == fn_mod):
                         glob_fns.append([nm, _fn_code_sig(gv, depth + 1, seen, seen_codes)])
+                elif fn_mod.startswith("rtp_llm.") and type(gv) in _IMMUTABLE_CONST_TYPES:
+                    glob_fns.append([nm, _canon_sig(gv)])
         defs = _canon_sig(fn.__defaults__) if "__defaults__" in d else None
         kwdefs = _canon_sig(fn.__kwdefaults__) if "__kwdefaults__" in d else None
         return ["fn", _code_sig(code, seen_codes), defs, kwdefs, cls_items, glob_fns]

@@ -331,6 +331,13 @@ def test_qwen35_eval_ffn_layer_cp_ep_vs_tp_ep_routing() -> None:
             events.append((reg.backend, spec.layout, spec.sharded_tokens))
             return jnp.zeros_like(inputs.h_local)
 
+    from rtp_llm.tpu.worker.kernels.gmm import tokamax_adapter
+    orig_gmm = tokamax_adapter.tokamax_gmm_call
+
+    def _cpu_gmm(*a: Any, **kw: Any) -> Any:
+        with patch.object(jax, "default_backend", lambda: "cpu"):
+            return orig_gmm(*a, **kw)
+
     ib_ctx = (
         patch.object(jax.dtypes, "itemsize_bits", lambda dt: int(jnp.finfo(dt).bits) if jnp.issubdtype(dt, jnp.floating) else 8, create=True)
         if "itemsize_bits" not in dir(jax.dtypes) else patch.object(jax.dtypes, "itemsize_bits", jax.dtypes.itemsize_bits)
@@ -338,6 +345,7 @@ def test_qwen35_eval_ffn_layer_cp_ep_vs_tp_ep_routing() -> None:
     with (
         ib_ctx,
         patch.object(jax, "default_backend", lambda: "tpu"),
+        patch.object(tokamax_adapter, "tokamax_gmm_call", _cpu_gmm),
         patch.object(moe_dispatch, "DEFAULT_MOE_DISPATCHER", _SpyDisp()),
         patch.object(ep_moe, "_moe_local_fori", lambda h, *a, **k: jnp.zeros_like(h)),
         patch.object(jax.lax, "psum", lambda x, ax: x),

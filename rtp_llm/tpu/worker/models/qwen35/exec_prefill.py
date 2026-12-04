@@ -7,12 +7,12 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 from rtp_llm.tpu.worker.modules.attention import gdn_kda as mod_gdn, gqa_rpa as mod_rpa
 from rtp_llm.tpu.worker.modules.base import linear as mod_linear, multimodal as mod_mm, norms as mod_norms, rope as mod_rope
 from rtp_llm.tpu.worker.modules.moe import ep_moe as mod_ep, router as mod_router
-from rtp_llm.tpu.worker.runtime import batch_meta as rt_meta, pd_wire as rt_pd, spmd_mesh as rt_mesh
+from rtp_llm.tpu.worker.runtime import async_chain as rt_async, batch_meta as rt_meta, pd_wire as rt_pd, spmd_mesh as rt_mesh
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.batching import (
+    Q35KvPoolExhaustedError,
     SpmdForwardOutput,
     _gather_gdn_state,
-    sync_kv_block_locs,
 )
 from rtp_llm.tpu.worker.models.qwen35.config import LAYER_LINEAR, Qwen35Config
 from rtp_llm.tpu.worker.models.qwen35.cp_attn import _cp_full_attn
@@ -437,7 +437,7 @@ def run_prefill_step(
     mm_features: Optional[Sequence[Any]] = None,
     mm_feature_locs: Optional[Sequence[int]] = None,
 ) -> SpmdForwardOutput:
-    del is_mixed
+    del is_mixed, seq_keys
     import numpy as np
 
     jax, _, jnp = w_sb.require_worker_jax()
@@ -446,15 +446,33 @@ def run_prefill_step(
     tb = (-(-executor.step_exec.pick_prefill_bucket(max(1, t_r)) // cp_s)) * cp_s
     pps = int(executor.prefill_contract.p_max)
     n_slots = int(executor.prefill_seq_cap_for(n_r))
-    owners, bt_l = sync_kv_block_locs(
-        executor.owner_map,
-        block_tables,
-        executor._norm_keys(seq_keys, block_tables, n_r),
-        pps,
-        n_r,
-        kv_pool=None if cp_s > 1 else executor.kv,
-        stripe_cp=(cp_s > 1),
-    )
+    ps = max(1, int(executor.kv.page_tokens))
+    cap_b = int(executor.kv.num_blocks)
+    ppr_kv = max(1, int(executor.kv.pages_per_rank))
+    kv_sh = max(1, int(executor.kv.kv_shards))
+    bt_l = np.full((n_r, pps), -1, np.int32)
+    owners: List[int] = []
+    for i in range(n_r):
+        ql_i = max(0, int(cu_q[i + 1]) - int(cu_q[i]))
+        active_end = max(0, (int(seq_lens[i]) + ql_i + ps - 1) // ps)
+        row = block_tables[i] if i < len(block_tables) else ()
+        if active_end > pps or (len(row) > pps and any(int(b) >= 0 for b in row[pps:active_end])):
+            raise Q35KvPoolExhaustedError(f"Prefill seq {i} active pages {active_end} exceeds p_max={pps}")
+        first_r = 0
+        saw_blk = False
+        for j, b_raw in enumerate(row[:pps]):
+            bi = int(b_raw)
+            if bi < 0:
+                continue
+            if active_end > 0 and j >= active_end:
+                continue
+            if bi >= cap_b:
+                raise Q35KvPoolExhaustedError(f"Prefill seq {i} block_id {bi} out of range [0, {cap_b})")
+            if not saw_blk:
+                first_r = (bi // ppr_kv) if kv_sh > 1 else 0
+                saw_blk = True
+            bt_l[i, j] = bi
+        owners.append(first_r)
     sl_pad = np.zeros((n_slots,), np.int32)
     if n_r > 0:
         sl_pad[:n_r] = np.asarray(seq_lens, np.int32)
@@ -655,40 +673,33 @@ def forward_split_by_s_max(
     use_last = all(o.is_last_only for o in sub_outs)
     rows_of = lambda o: int(o.real_seqs if use_last else o.real_tokens)
 
-    def _to_host_slice(arr: Any, n_rows: int) -> Any:
-        host = rt_mesh.to_host_np(jax, arr) if rt_pd.is_jax_array(arr) else np.asarray(arr)
-        return np.ascontiguousarray(host[:n_rows])
+    def _cat_parts(parts: List[Tuple[Any, int]], width: int, *, preserve_dtype: bool = False) -> Any:
+        if any(rt_pd.is_jax_array(p) or rt_async.DeviceFuture in type(p).__mro__ for p, _ in parts):
+            return rt_async.ChunkedTensorFuture(
+                [(p, (0, nr)) for p, nr in parts],
+                hidden_size=width,
+                preserve_dtype=preserve_dtype,
+            )
+        return np.concatenate([np.ascontiguousarray(np.asarray(p)[:nr]) for p, nr in parts], axis=0)
 
-    hid = np.concatenate([_to_host_slice(o.hidden, rows_of(o)) for o in sub_outs], axis=0)
-    l_parts = [_to_host_slice(o.logits, rows_of(o)) for o in sub_outs if o.logits is not None]
-    lgs = np.concatenate(l_parts, axis=0) if len(l_parts) == len(sub_outs) else None
-    p_parts = [_to_host_slice(o.pre_norm_hidden, rows_of(o)) for o in sub_outs if o.pre_norm_hidden is not None]
-    pre = np.concatenate(p_parts, axis=0) if len(p_parts) == len(sub_outs) else None
+    hid = _cat_parts([(o.hidden, rows_of(o)) for o in sub_outs], int(executor.cfg.hidden_size))
+    l_parts = [(o.logits, rows_of(o)) for o in sub_outs if o.logits is not None]
+    lgs = _cat_parts(l_parts, int(l_parts[0][0].shape[1]), preserve_dtype=True) if len(l_parts) == len(sub_outs) else None
+    p_parts = [(o.pre_norm_hidden, rows_of(o)) for o in sub_outs if o.pre_norm_hidden is not None]
+    pre = _cat_parts(p_parts, int(p_parts[0][0].shape[1])) if len(p_parts) == len(sub_outs) else None
     if executor._p_gdn > 0:
-        c_out = [
-            np.concatenate(
-                [
-                    np.asarray(jax.device_get(o.gdn_states.conv_stack[li]))[list(o.gdn_states.rows)]
-                    if o.gdn_states._is_spmd_stacked
-                    else np.asarray(o.gdn_states.conv[li])
-                    for o in sub_outs
-                ],
-                axis=0,
-            )
-            for li in range(executor._p_gdn)
-        ]
-        r_out = [
-            np.concatenate(
-                [
-                    np.asarray(jax.device_get(o.gdn_states.rec_stack[li]))[list(o.gdn_states.rows)]
-                    if o.gdn_states._is_spmd_stacked
-                    else np.asarray(o.gdn_states.recurrent[li])
-                    for o in sub_outs
-                ],
-                axis=0,
-            )
-            for li in range(executor._p_gdn)
-        ]
+        stacked_conv = [[o.gdn_states.conv_stack[li] for o in sub_outs if o.gdn_states._is_spmd_stacked] for li in range(executor._p_gdn)]
+        stacked_rec = [[o.gdn_states.rec_stack[li] for o in sub_outs if o.gdn_states._is_spmd_stacked] for li in range(executor._p_gdn)]
+        if any(stacked_conv) or any(stacked_rec):
+            conv_hosts, rec_hosts = jax.device_get((stacked_conv, stacked_rec))
+        else:
+            conv_hosts, rec_hosts = stacked_conv, stacked_rec
+        c_out = []
+        r_out = []
+        for li in range(executor._p_gdn):
+            sc_iter, sr_iter = iter(conv_hosts[li]), iter(rec_hosts[li])
+            c_out.append(np.concatenate([np.asarray(next(sc_iter))[list(o.gdn_states.rows)] if o.gdn_states._is_spmd_stacked else np.asarray(o.gdn_states.conv[li]) for o in sub_outs], axis=0))
+            r_out.append(np.concatenate([np.asarray(next(sr_iter))[list(o.gdn_states.rows)] if o.gdn_states._is_spmd_stacked else np.asarray(o.gdn_states.recurrent[li]) for o in sub_outs], axis=0))
         gdn_merged: Any = GdnStackStates(n, executor._p_gdn, c_out, r_out)
     else:
         gdn_merged = GdnStackStates.fresh(n, 0)

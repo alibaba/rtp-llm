@@ -2,18 +2,17 @@
 """Qwen3.8-Flash-Next Regime-S layout, page/slot allocation, stacked pools, and COW block copy."""
 from __future__ import annotations
 
-import bisect
 import dataclasses
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.modules.base import ple as ple_mod
-from rtp_llm.tpu.worker.runtime import kv_pools, pd_wire, spmd_mesh
+from rtp_llm.tpu.worker.runtime import kv_pools, pd_wire, spmd_mesh, spmd_runner
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
 from . import pool_sharding
 from .batch_types import SegmentBatch, _np, ple_batch_token_ids
-from .config import Qwen38FlashNextConfig, SegmentExecError
+from .config import Qwen38FlashNextConfig
 from .pools_store import sync_device_pools
 
 _RS_AXIS = "b"
@@ -22,6 +21,7 @@ _MAX_TOKS = 1024 * 1024
 _MAX_SCORE = 4 * 1024 * 1024 * 1024
 _MODE_SPLIT = 64
 _PAGE_KINDS = frozenset({"qsa_k", "qsa_v", "indexer"})
+_COPY_POOL_JITS: Dict[Any, Any] = {}
 
 
 def _pps_g(kv_max: int, pt: int) -> int:
@@ -54,43 +54,45 @@ def copy_pool_arrays(
                 setter(i, a)
         return list(arrays)
     jax, _, _ = sbind.require_worker_jax()
+    m_pad = 1
+    while m_pad < len(s_np):
+        m_pad <<= 1
+    if m_pad > len(s_np):
+        pad_c = m_pad - len(s_np)
+        s_pad = np.concatenate([s_np, np.full((pad_c,), int(s_np[-1]), dtype=np.int32)])
+        d_pad = np.concatenate([d_np, np.full((pad_c,), int(d_np[-1]), dtype=np.int32)])
+    else:
+        s_pad, d_pad = s_np, d_np
     p_dev: Dict[Any, Tuple[Any, Any]] = {}
-    snaps_d = []
+    upd = []
     for a in arrays:
         single_dev = sbind.arr_single_device(a)
+        sh = pd_wire.arr_sharding(a)
         if single_dev is not None and spmd_mesh.is_fully_addressable(a):
             dev = spmd_mesh.ensure_local_device(jax, single_dev)
             ckey: Any = ("dev", dev)
+            out_sh = None
             if ckey not in p_dev:
-                p_dev[ckey] = (jax.device_put(s_np, dev), jax.device_put(d_np, dev))
+                p_dev[ckey] = (jax.device_put(s_pad, dev), jax.device_put(d_pad, dev))
         else:
-            sh = pd_wire.arr_sharding(a)
-            ckey = ("sh", id(sh) if sh is not None else None)
+            ckey = ("sh", spmd_runner._sharding_key(sh))
+            out_sh = sh
             if ckey not in p_dev:
-                p_dev[ckey] = (spmd_mesh.put_replicated_for_array(jax, a, s_np), spmd_mesh.put_replicated_for_array(jax, a, d_np))
+                p_dev[ckey] = (spmd_mesh.put_replicated_for_array(jax, a, s_pad), spmd_mesh.put_replicated_for_array(jax, a, d_pad))
         s_ix, d_ix = p_dev[ckey]
-        snaps_d.append((a, d_ix, a[s_ix]))
-    jax.block_until_ready([x[2] for x in snaps_d])
-    upd = [a.at[d_ix].set(sn) for a, d_ix, sn in snaps_d]
+        j_ck = (id(jax), tuple(int(d) for d in a.shape), str(a.dtype), spmd_runner._sharding_key(out_sh), m_pad)
+        fn = _COPY_POOL_JITS[j_ck] if j_ck in _COPY_POOL_JITS else None
+        if fn is None:
+            if len(_COPY_POOL_JITS) >= 128:
+                _COPY_POOL_JITS.clear()
+            fn = jax.jit(lambda x, sx, dx: x.at[dx].set(x[sx]), **({"out_shardings": out_sh} if out_sh is not None else {}))
+            _COPY_POOL_JITS[j_ck] = fn
+        upd.append(fn(a, s_ix, d_ix))
     jax.block_until_ready(upd)
     if setter is not None:
         for i, v in enumerate(upd):
             setter(i, v)
     return upd
-
-
-def _migrate_store_pages(cfg: Any, store: Any, sources: Sequence[int], targets: Sequence[int], is_np: Optional[bool] = None) -> None:
-    if not sources or store is None:
-        return
-    owners = [(tbl, int(l)) for l in cfg.full_attn_layers for tbl in (store.qsa_k, store.qsa_v, store.indexer) if int(l) in tbl]
-    if not owners:
-        return
-    arrs = [tbl[l] for tbl, l in owners]
-    np_flag = (type(arrs[0]) is _np().ndarray) if is_np is None else bool(is_np)
-    upd = copy_pool_arrays(arrs, sources, targets, is_np=np_flag)
-    if not np_flag:
-        for (tbl, l), v in zip(owners, upd):
-            tbl[l] = v
 
 
 def runner_copy_blocks(runner: Any, source_blocks: List[int], target_blocks: List[int], layers: Optional[List[int]] = None) -> Dict[str, Any]:
@@ -112,19 +114,12 @@ def runner_copy_blocks(runner: Any, source_blocks: List[int], target_blocks: Lis
         return {"copied_blocks": 0, "completed": True}
     if (rs := runner._decode_rs) is not None:
         rs.disengage()
-        alloc = rs._alloc
-        fwd = alloc._pages.fwd() if alloc is not None else {}
-        m_src, m_dst = [fwd[s] if s in fwd else s for s in srcs], [fwd[t] if t in fwd else t for t in dsts]
-    else:
-        alloc, m_src, m_dst = None, list(srcs), list(dsts)
     store, pools = runner._store, runner.pools
     if store is not None:
         owners = [(tbl, l) for l in sel for tbl in (store.qsa_k, store.qsa_v, store.indexer) if l in tbl]
         arrs = [tbl[l] for tbl, l in owners]
-        for (tbl, l), v in zip(owners, copy_pool_arrays(arrs, m_src, m_dst, is_np=(type(arrs[0]) is np.ndarray) if arrs else True)):
+        for (tbl, l), v in zip(owners, copy_pool_arrays(arrs, srcs, dsts, is_np=(type(arrs[0]) is np.ndarray) if arrs else True)):
             tbl[l] = v
-        if alloc is not None:
-            alloc.mark_cow_blocks(srcs, dsts, m_dst)
         if pools is not None:
             sync_device_pools(pools, store)
     elif pools is not None:
@@ -269,9 +264,12 @@ def build_direct_layout_bucketed(
     seq_pages: Sequence[Sequence[int]], slots: Sequence[int], write_pages: Optional[Sequence[Set[int]]] = None,
     *, prev_layout: Optional[_RsLayout] = None, grain: int = 8, min_local_pages: int = 0,
 ) -> Optional[_RsLayout]:
-    if int(n) < 1 or int(bucket) < 1 or int(bucket) % int(n) != 0:
+    n_i, b_loc, kv_nb = int(n), int(bucket) // max(1, int(n)), int(kv_num_blocks)
+    if n_i < 1 or int(bucket) < 1 or int(bucket) % n_i != 0 or len(seq_pages) != len(slots):
         return None
-    n_i, b_loc = int(n), int(bucket) // int(n)
+    if n_i > 1 and (kv_nb < n_i or kv_nb % n_i != 0):
+        return None
+    ppr = (kv_nb // n_i) if n_i > 1 else kv_nb
     smap: Dict[int, Tuple[int, int]] = {}
     used_lanes: List[Set[int]] = [set() for _ in range(n_i)]
     rank_counts: List[int] = [0] * n_i
@@ -281,22 +279,37 @@ def build_direct_layout_bucketed(
         if sl in seen_slots:
             return None
         seen_slots.add(sl)
+    seq_ranks: List[int] = []
+    for ps in seq_pages:
+        if not ps:
+            return None
+        r_set: Set[int] = set()
+        for p in ps:
+            pi = int(p)
+            if not 0 <= pi < kv_nb:
+                return None
+            r_set.add((pi // ppr) if n_i > 1 else 0)
+        if len(r_set) != 1:
+            return None
+        r = next(iter(r_set))
+        if not 0 <= r < n_i:
+            return None
+        seq_ranks.append(r)
     if prev_layout is not None:
-        for sl_raw in slots:
-            sl = int(sl_raw)
+        for s, sl_raw in enumerate(slots):
+            sl, r = int(sl_raw), seq_ranks[s]
             prev_pos = prev_layout.slot_map[sl] if sl in prev_layout.slot_map else None
             if prev_pos is not None:
                 pr, pj = int(prev_pos[0]), int(prev_pos[1])
-                if 0 <= pr < n_i and 1 <= pj <= b_loc and pj not in used_lanes[pr] and rank_counts[pr] < b_loc:
-                    smap[sl] = (pr, pj)
-                    used_lanes[pr].add(pj)
-                    rank_counts[pr] += 1
+                if pr != r or not (1 <= pj <= b_loc) or pj in used_lanes[r] or rank_counts[r] >= b_loc:
+                    return None
+                smap[sl] = (r, pj)
+                used_lanes[r].add(pj)
+                rank_counts[r] += 1
     for s, sl_raw in enumerate(slots):
-        sl = int(sl_raw)
+        sl, r = int(sl_raw), seq_ranks[s]
         if sl in smap:
             continue
-        pref_r = s // b_loc
-        r = pref_r if (0 <= pref_r < n_i and rank_counts[pref_r] < b_loc) else min(range(n_i), key=lambda rx: rank_counts[rx])
         if rank_counts[r] >= b_loc:
             return None
         pj = next((j for j in range(1, b_loc + 1) if j not in used_lanes[r]), b_loc + 1)
@@ -378,8 +391,7 @@ def rs_form_compatible(
 def _rs_form_ok(
     cfg: Qwen38FlashNextConfig, batch: Any, q_all: Sequence[int], *, n: int, slots: Sequence[int], kv_num_blocks: int,
     page_tokens: int, layout: Optional[_RsLayout] = None, buckets: Sequence[int] = _BUCKETS, pps_grain: int = 64,
-    live_map: Optional[Dict[int, Tuple[int, int]]] = None, fresh_slots: Any = None, released_slots: Any = None,
-    skip_tail: bool = False, direct_pages: bool = False, prev_layout: Optional[_RsLayout] = None, page_bucket_grain: int = 8,
+    prev_layout: Optional[_RsLayout] = None, page_bucket_grain: int = 8,
     min_local_pages: int = 0,
 ) -> Optional[Tuple[int, int, int, _RsLayout]]:
     num_seqs, n_i = len(batch.seq_lens), int(n)
@@ -401,80 +413,37 @@ def _rs_form_ok(
         for idx in range(lo, hi):
             if seen_p.setdefault(int(row[idx]), s) != s:
                 return None
-    b_loc, min_prev = bucket // n_i, min(int(p) for p in batch.seq_lens)
+    min_prev = min(int(p) for p in batch.seq_lens)
     if str(batch.mode) == "prefill" and min_prev == 0:
         return None
-    if direct_pages and live_map is None:
-        raw_rs = [batch.block_tables[s][: min(len(batch.block_tables[s]), pps, max(1, -(-(int(batch.seq_lens[s]) + int(q_all[s])) // pt)))] for s in range(num_seqs)]
-        seq_pages = [[int(p) for p in r if int(p) != pad_page] for r in raw_rs]
-        if any(not ps_l for ps_l in seq_pages):
+    raw_rs = [batch.block_tables[s][: min(len(batch.block_tables[s]), pps, max(1, -(-(int(batch.seq_lens[s]) + int(q_all[s])) // pt)))] for s in range(num_seqs)]
+    seq_pages = [[int(p) for p in r if int(p) != pad_page] for r in raw_rs]
+    if any(not ps_l for ps_l in seq_pages):
+        return None
+    write_pages = [{int(raw_rs[s][bi]) for bi in range(int(batch.seq_lens[s]) // pt, min((int(batch.seq_lens[s]) + int(q_all[s]) - 1) // pt + 1, len(raw_rs[s]))) if int(raw_rs[s][bi]) != pad_page} for s in range(num_seqs)]
+    if layout is not None:
+        if not layout._is_direct or any(int(slots[s]) not in layout.slot_map for s in range(num_seqs)):
             return None
-        write_pages = [{int(raw_rs[s][bi]) for bi in range(int(batch.seq_lens[s]) // pt, min((int(batch.seq_lens[s]) + int(q_all[s]) - 1) // pt + 1, len(raw_rs[s]))) if int(raw_rs[s][bi]) != pad_page} for s in range(num_seqs)]
-        if layout is not None:
-            if not layout._is_direct or any(int(slots[s]) not in layout.slot_map for s in range(num_seqs)):
-                return None
-            rp_need: List[Set[int]] = [set() for _ in range(n_i)]
-            for s in range(num_seqs):
-                r_s = layout.slot_map[int(slots[s])][0]
-                for p in seq_pages[s]:
-                    if p not in layout._prefix_lut:
-                        rp_need[r_s].add(p)
-            req_lp = max((len(rp) for rp in rp_need), default=0) + layout.p0 + 1
-            if not rs_form_compatible(layout, slots[:num_seqs], bucket, n_i, req_lp).compatible:
-                return None
-            bad_pages = any(
-                any(p not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] and p not in layout._prefix_lut for p in seq_pages[s])
-                or any(wp not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] for wp in write_pages[s])
-                for s in range(num_seqs)
-            )
-            return None if bad_pages else (layout.bucket, q, pps, layout)
-        dlay = build_direct_layout_bucketed(
-            n_i, bucket, kv_num_blocks, pt, seq_pages, slots[:num_seqs], write_pages,
-            prev_layout=prev_layout, grain=page_bucket_grain, min_local_pages=min_local_pages,
+        rp_need: List[Set[int]] = [set() for _ in range(n_i)]
+        for s in range(num_seqs):
+            r_s = layout.slot_map[int(slots[s])][0]
+            for p in seq_pages[s]:
+                if p not in layout._prefix_lut:
+                    rp_need[r_s].add(p)
+        req_lp = max((len(rp) for rp in rp_need), default=0) + layout.p0 + 1
+        if not rs_form_compatible(layout, slots[:num_seqs], bucket, n_i, req_lp).compatible:
+            return None
+        bad_pages = any(
+            any(p not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] and p not in layout._prefix_lut for p in seq_pages[s])
+            or any(wp not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] for wp in write_pages[s])
+            for s in range(num_seqs)
         )
-        return None if dlay is None else (bucket, q, pps, dlay)
-    p0 = 0
-    if num_seqs > 1:
-        rows_b = [r[:pps] for r in batch.block_tables[:num_seqs]]
-        min_l = min(len(r) for r in rows_b)
-        while p0 < min_l and {int(rows_b[s][p0]) for s in range(num_seqs)} == {p0}:
-            p0 += 1
-    own_p = max((len({int(p) for p in batch.block_tables[s][:pps] if int(p) >= p0 and int(p) != pad_page}) for s in range(num_seqs)), default=0)
-    if min_prev < p0 * pt or own_p < 1:
-        return None
-    tp = max(b_loc * own_p, 1)
-    if layout is not None and (p0, tp, bucket) != (layout.p0, layout.tail_pages, layout.bucket):
-        return None
-    fresh, rel = frozenset(int(g) for g in (fresh_slots or ())), frozenset(int(g) for g in (released_slots or ()))
-    b_lim, smap, props = (layout.local_bucket if layout is not None else b_loc), {}, {}
-    for s in range(num_seqs):
-        r, sl = s // b_loc, int(slots[s])
-        lo_r, hi_r = (layout.tail_lo(r), layout.tail_hi(r)) if layout else (p0 + r * tp, min(p0 + (r + 1) * tp, int(kv_num_blocks)))
-        if (not skip_tail) and any(int(p) != pad_page and int(p) >= p0 and not (lo_r <= int(p) < hi_r) for p in batch.block_tables[s][:pps]):
-            return None
-        if live_map is None:
-            if (layout is not None and (layout.slot_map[sl] if sl in layout.slot_map else None) != (r, s % b_loc + 1)) or sl in smap:
-                return None
-            smap[sl] = (r, s % b_loc + 1)
-            continue
-        if sl in props:
-            return None
-        bd = live_map[sl] if sl in live_map else None
-        if bd is not None and sl not in fresh:
-            if bd[0] != r or not 1 <= bd[1] <= b_lim:
-                return None
-            j = bd[1]
-        else:
-            used = {jj for g, (rr, jj) in live_map.items() if rr == r and g not in rel and g not in fresh} | {jj for rr, jj in props.values() if rr == r}
-            if (j := next((c_j for c_j in range(1, b_lim + 1) if c_j not in used), b_lim + 1)) > b_lim:
-                return None
-        props[sl] = (r, j)
-    if live_map is not None:
-        for g in rel:
-            live_map.pop(g, None)
-        live_map.update(props)
-        smap = dict(live_map)
-    return bucket, q, pps, _RsLayout(n_i, bucket, p0, tp, int(kv_num_blocks), smap)
+        return None if bad_pages else (layout.bucket, q, pps, layout)
+    dlay = build_direct_layout_bucketed(
+        n_i, bucket, kv_num_blocks, pt, seq_pages, slots[:num_seqs], write_pages,
+        prev_layout=prev_layout, grain=page_bucket_grain, min_local_pages=min_local_pages,
+    )
+    return None if dlay is None else (bucket, q, pps, dlay)
 
 
 def _pack_rs_meta(
@@ -696,267 +665,8 @@ def _unstack_pool_to_table(
     table[layer] = cur.at[id_d].set(vd)
 
 
-def _active_prefix(pages: Sequence[int], kv_len: int, pt: Optional[int], scr: Optional[int]) -> Tuple[int, ...]:
-    lim = min(-(-max(int(kv_len), 0) // int(pt)), len(pages)) if (pt and kv_len > 0) else (0 if pt else len(pages))
-    vals = [int(p) for p in pages[:lim]]
-    while scr is not None and vals and vals[-1] == int(scr):
-        vals.pop()
-    return tuple(vals)
-
-
-def _match_prefix(mp: Tuple[int, ...], prev_pages: Tuple[int, ...], par: Mapping[int, int]) -> bool:
-    return len(mp) >= len(prev_pages) and all(pn == po or (pn in par and par[pn] == po) for pn, po in zip(mp, prev_pages))
-
-
-class _SlotBookExhausted(SegmentExecError):
-    pass
-
-
-class _SlotBook:
-    def __init__(self, cap: int, pt: Optional[int], scr: Optional[int]) -> None:
-        self._cap, self._pt, self._scr, self._live = int(cap), pt, scr, {}
-
-    def assign(
-        self, batch: Any, cow_parents: Optional[Dict[int, int]] = None, *,
-        release_absent: bool = False, verify_rollback: Optional[Dict[int, Tuple[int, int, Tuple[int, ...]]]] = None,
-    ) -> Tuple[List[int], Set[int], Set[int]]:
-        by_kv: Dict[int, List[int]] = {}
-        for g, (kv, _) in self._live.items():
-            by_kv.setdefault(kv, []).append(g)
-        slots, fresh, nl, par = [], set(), {}, (cow_parents or {})
-        for s in range(len(batch.seq_lens)):
-            prev, q = int(batch.seq_lens[s]), int(batch.cu_q[s + 1]) - int(batch.cu_q[s])
-            pgs, mp = _active_prefix(batch.block_tables[s], prev + q, self._pt, self._scr), _active_prefix(batch.block_tables[s], prev, self._pt, self._scr)
-            g = next((c for c in (by_kv[prev] if prev in by_kv else ()) if c not in nl and _match_prefix(mp, self._live[c][1], par)), None)
-            if g is None and verify_rollback:
-                g = next((cand for cand, (pkv, pq, ppg) in verify_rollback.items() if cand not in nl and cand in self._live and pkv <= prev < pkv + pq and _match_prefix(mp, ppg, par)), None)
-            if g is None:
-                if (g := next((c for c in range(1, self._cap) if c not in nl and c not in self._live), self._cap)) >= self._cap:
-                    raise _SlotBookExhausted(f"slot book exhausted ({self._cap})")
-                fresh.add(g)
-            nl[g] = (prev + q, pgs)
-            slots.append(g)
-        rel = (set(self._live) - set(nl)) if ((not bool(batch.partial_batch)) and (str(batch.mode) == "decode" or bool(release_absent))) else set()
-        for g in rel:
-            self._live.pop(g, None)
-        self._live.update(nl)
-        return slots, fresh, rel
-
-    def register_imported(self, slot: int, bt: Sequence[int], kv_len: int) -> None:
-        self._live[int(slot)] = (int(kv_len), _active_prefix(bt, int(kv_len), self._pt, self._scr))
-
-    def release_imported(self, slot: int, bt: Sequence[int], kv_len: int) -> bool:
-        if (self._live[int(slot)] if int(slot) in self._live else None) != (int(kv_len), _active_prefix(bt, int(kv_len), self._pt, self._scr)):
-            return False
-        return self._live.pop(int(slot), None) is not None
-
-
-class _PageBook:
-    def __init__(self, kv_num_blocks: int, n: int) -> None:
-        self._kv, self._n, self._scr = int(kv_num_blocks), int(n), int(kv_num_blocks) - 1
-        self._geom: Optional[Tuple[int, int]] = None
-        self._fwd: Dict[int, int] = {}
-        self._free: Optional[List[List[int]]] = None
-        self.needs_rebuild = False
-
-    def fwd(self) -> Dict[int, int]:
-        return dict(self._fwd)
-
-    def _claim(self, r: int, e: int) -> Optional[int]:
-        if self._free is None or not (fs := self._free[int(r)]):
-            return None
-        i = bisect.bisect_left(fs, e)
-        return fs.pop(i) if (i < len(fs) and fs[i] == e) else fs.pop(0)
-
-    def rebuild(self, p0: int, t: int, refs: Sequence[Tuple[int, int]]) -> Tuple[Dict[int, int], Dict[int, int]]:
-        old, self._geom, self._fwd = self._fwd, (int(p0), int(t)), {}
-        self._free = [list(range(p0 + r * t, min(p0 + (r + 1) * t, self._scr))) for r in range(self._n)]
-        for e, r in refs:
-            if int(e) not in self._fwd and (w := self._claim(int(r), int(e))) is not None:
-                self._fwd[int(e)] = w
-        return old, self._fwd
-
-    def unmap_pages(self, pages: Sequence[int]) -> None:
-        for p_raw in pages:
-            w = self._fwd.pop(int(p_raw), None)
-            if w is not None and self._free is not None and self._geom is not None:
-                p0, t = self._geom
-                r = (int(w) - p0) // t
-                if 0 <= r < len(self._free) and int(w) not in self._free[r]:
-                    bisect.insort(self._free[r], int(w))
-        self.needs_rebuild = True
-
-    def translate(
-        self, batch: SegmentBatch, b_loc: Optional[int], release: bool = True,
-        *, lazy_mv: Optional[List[Tuple[int, int]]] = None,
-    ) -> SegmentBatch:
-        if self._geom is None:
-            return batch
-        p0, t = self._geom
-        if release and self._free is not None:
-            ref = {int(p) for row in batch.block_tables for p in row if int(p) != self._scr}
-            for e in [k for k in self._fwd if k not in ref]:
-                w = self._fwd.pop(e)
-                bisect.insort(self._free[(w - p0) // t], w)
-        rows = []
-        for s, row in enumerate(batch.block_tables):
-            out_r = []
-            for p_raw in row:
-                p = int(p_raw)
-                if p == self._scr or p < p0:
-                    out_r.append(p)
-                elif (w := (self._fwd[p] if p in self._fwd else None)) is not None:
-                    out_r.append(w)
-                elif b_loc is not None and (w2 := self._claim(s // b_loc, p)) is not None:
-                    self._fwd[p] = w2
-                    if w2 != p and lazy_mv is not None:
-                        lazy_mv.append((p, w2))
-                    out_r.append(w2)
-                else:
-                    out_r.append(p)
-            rows.append(tuple(out_r))
-        return dataclasses.replace(batch, block_tables=tuple(rows))
-
-
-class RsAlloc:
-    def __init__(
-        self, cfg: Qwen38FlashNextConfig, store: Any, *, n: int, kv_num_blocks: int,
-        page_tokens: int, state_slots: int, buckets: Sequence[int] = _BUCKETS,
-    ) -> None:
-        self._cfg, self._store, self._n, self._kv, self._pt = cfg, store, int(n), int(kv_num_blocks), int(page_tokens)
-        self._buckets = tuple(int(b) for b in buckets if int(b) % int(n) == 0) or (int(n),)
-        self._slots, self._pages = _SlotBook(state_slots, self._pt, self._kv - 1), _PageBook(self._kv, self._n)
-        self.fresh_slots: Set[int] = set()
-        self.released_slots: Set[int] = set()
-        self._ext_rel: Set[int] = set()
-        self._cow_parents: Dict[int, int] = {}
-        self._cow_pop: Dict[int, int] = {}
-        self._step_pre_verify: Dict[int, Tuple[int, Tuple[int, ...]]] = {}
-        self._verify_windows: Dict[int, Tuple[int, int, Tuple[int, ...]]] = {}
-        self._step_bypass = False
-
-    def register_imported_slot(self, slot: int, bt: Sequence[int], kv_len: int) -> None:
-        self._slots.register_imported(slot, bt, kv_len)
-
-    def _b_loc(self, num_seqs: int) -> Optional[int]:
-        bk = next((b for b in self._buckets if b >= num_seqs), None)
-        return None if (bk is None or bk % self._n != 0) else bk // self._n
-
-    def request_rebuild(self) -> None:
-        self._pages.needs_rebuild = True
-
-    def release_imported_slot(self, slot: int, bt: Sequence[int], kv_len: int) -> bool:
-        rem = self._slots.release_imported(slot, bt, kv_len)
-        if rem:
-            self._ext_rel.add(int(slot))
-        return rem
-
-    def mark_cow_blocks(self, sources: Sequence[int], targets: Sequence[int], backing: Sequence[int]) -> None:
-        for s, t, b in zip(sources, targets, backing):
-            self._cow_parents[int(t)], self._cow_pop[int(t)] = int(s), int(b)
-
-    def clear_step_pre_verify(self) -> None:
-        self._step_pre_verify.clear()
-
-    def record_verify_slots(self, slots: Sequence[int], q: int, batch: Any = None) -> None:
-        self._verify_windows, qi = {}, int(q)
-        if batch is not None:
-            for s, sl in enumerate(slots):
-                if s >= len(batch.seq_lens) or s >= len(batch.block_tables):
-                    break
-                pre_kv = int(batch.seq_lens[s])
-                self._verify_windows[int(sl)] = (pre_kv, qi, _active_prefix(batch.block_tables[s], pre_kv, self._pt, self._kv - 1))
-            return
-        for sl in slots:
-            if (ent := (self._step_pre_verify[int(sl)] if int(sl) in self._step_pre_verify else None)) is not None:
-                self._verify_windows[int(sl)] = (int(ent[0]), qi, ent[1])
-
-    def _maybe_rebuild(self, batch: Any, slots: Sequence[int]) -> None:
-        if (self._pages._geom is not None and not self._pages.needs_rebuild) or len(slots) != len(self._slots._live):
-            return
-        q_all = [int(batch.cu_q[s + 1]) - int(batch.cu_q[s]) for s in range(len(batch.seq_lens))]
-        pps_g = _pps_g(max((int(p) + int(q) for p, q in zip(batch.seq_lens, q_all)), default=1), self._pt)
-        probe = _rs_form_ok(self._cfg, batch, q_all, n=self._n, slots=slots, kv_num_blocks=self._kv, page_tokens=self._pt, buckets=self._buckets, pps_grain=pps_g, live_map={}, skip_tail=True)
-        if probe is None or (b_loc := self._b_loc(len(batch.seq_lens))) is None:
-            return
-        geo = probe[3]
-        refs = [(int(p), s // b_loc) for s, row in enumerate(batch.block_tables) for p in row[: probe[2]] if int(p) != self._kv - 1 and int(p) >= geo.p0]
-        old_f, new_f = self._pages.rebuild(geo.p0, geo.tail_pages, refs)
-        self._pages.needs_rebuild = False
-        if mv := [(old_f[e] if e in old_f else e, w) for e, w in new_f.items() if (old_f[e] if e in old_f else e) != w]:
-            _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv])
-
-    def prepare_batch(
-        self, batch: SegmentBatch, *, skip_zero_slots: bool = False, spmd_prefill: Any = None,
-        enumerating: bool = False, fallback_slots: Optional[Sequence[int]] = None, verify_slots: Optional[Sequence[int]] = None,
-    ) -> Tuple[SegmentBatch, List[int]]:
-        self._step_bypass = False
-        self._step_pre_verify.clear()
-        is_enum = (not bool(batch.partial_batch)) and (str(batch.mode) == "decode" or bool(enumerating))
-        v_set = {int(s) for s in verify_slots} if verify_slots else set()
-        if not v_set:
-            self._verify_windows.clear()
-        v_rb = {sl: win for sl, win in self._verify_windows.items() if sl in v_set} if v_set else None
-        try:
-            slots, fresh, rel = self._slots.assign(batch, self._cow_parents, release_absent=is_enum, verify_rollback=v_rb)
-        except _SlotBookExhausted:
-            self._step_bypass, self.fresh_slots, self.released_slots = True, set(), set()
-            return batch, (list(fallback_slots) if fallback_slots is not None else [i + 1 for i in range(len(batch.seq_lens))])
-        for s, sl in enumerate(slots):
-            pre_kv = int(batch.seq_lens[s])
-            self._step_pre_verify[int(sl)] = (pre_kv, _active_prefix(batch.block_tables[s], pre_kv, self._pt, self._kv - 1))
-        if self._ext_rel:
-            rel = set(rel) | self._ext_rel
-            self._ext_rel.clear()
-        for g in rel:
-            self._verify_windows.pop(int(g), None)
-        self.fresh_slots, self.released_slots = fresh, rel
-        is_spmd_fresh = (
-            spmd_prefill is not None
-            and bool(spmd_prefill.spmd_cfg.spmd_prefill_active)
-            and str(batch.mode) == "prefill"
-            and bool(batch.seq_lens)
-            and all(int(p) == 0 for p in batch.seq_lens)
-        )
-        if not skip_zero_slots and not is_spmd_fresh:
-            for sl in slots:
-                if sl in fresh:
-                    self._store.zero_slot(sl)
-        self._maybe_rebuild(batch, slots)
-        lazy_mv: List[Tuple[int, int]] = []
-        out = self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=is_enum, lazy_mv=lazy_mv)
-        mv: List[Tuple[int, int]] = []
-        cow_ext: Set[int] = set()
-        if self._cow_pop:
-            for rr, tr in zip(batch.block_tables, out.block_tables):
-                for e, w in zip(rr, tr):
-                    if (bk := self._cow_pop.pop(int(e), None)) is not None:
-                        cow_ext.add(int(e))
-                        if bk != int(w):
-                            mv.append((bk, int(w)))
-        for src, dst in lazy_mv:
-            if src != dst and src not in cow_ext:
-                mv.append((src, dst))
-        if mv:
-            _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv])
-        return out, slots
-
-    def rebuild_and_translate(self, batch: SegmentBatch, slots: Sequence[int], *, enumerating: bool = False) -> SegmentBatch:
-        self._maybe_rebuild(batch, slots)
-        rel = (not bool(batch.partial_batch)) and (str(batch.mode) == "decode" or bool(enumerating))
-        lazy_mv: List[Tuple[int, int]] = []
-        out = self._pages.translate(batch, self._b_loc(len(batch.seq_lens)), release=rel, lazy_mv=lazy_mv)
-        if lazy_mv:
-            _migrate_store_pages(self._cfg, self._store, [a for a, _ in lazy_mv], [b for _, b in lazy_mv])
-        return out
-
-    def state(self) -> Dict[str, Any]:
-        fwd = self._pages.fwd()
-        return {"live_slots": len(self._slots._live), "pages_mapped": len(fwd), "pages_remapped": sum(1 for e, w in fwd.items() if e != w), "page_geometry": self._pages._geom}
-
-
 __all__ = [
-    "BucketedPageGeometry", "RsAlloc", "RsFormCheck", "_BUCKETS", "_MAX_SCORE", "_MAX_TOKS", "_MODE_SPLIT",
+    "BucketedPageGeometry", "RsFormCheck", "_BUCKETS", "_MAX_SCORE", "_MAX_TOKS", "_MODE_SPLIT",
     "_PAGE_KINDS", "_RS_AXIS", "_RsLayout", "_build_direct_layout", "_build_stacked_pools", "_empty_meta",
     "_gather_row_indices", "_meta_layout", "_pack_meta", "_pack_ple", "_pack_rs_meta", "_padded_slot_rows",
     "_pps_g", "_rs_form_ok", "_slot_rows_of", "_smalls", "_unstack_pool_to_table", "_unstack_row_indices",

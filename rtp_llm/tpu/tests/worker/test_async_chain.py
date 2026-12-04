@@ -420,3 +420,36 @@ def test_forward_meta_and_spec_step_meta_typed_contracts() -> None:
     assert entry is not None and entry.meta == spec_meta
     assert np.array_equal(cache.get_device_tensor(sh, prefer_aux=False), h4[:1])
     assert pipe.fetch(sh, timeout_s=5.0)["ready"] is True
+
+
+def test_chunked_tensor_future_flattening_and_zero_compile() -> None:
+    import jax
+    import jax.numpy as jnp
+    from rtp_llm.tpu.worker.core.prefill_contract import ZeroRecompileGuard
+    from rtp_llm.tpu.worker.runtime import bf16_wire
+
+    c0 = jax.device_put(jnp.arange(24, dtype=jnp.bfloat16).reshape(6, 4))
+    c1 = jax.device_put(jnp.arange(100, 124, dtype=jnp.bfloat16).reshape(6, 4))
+    a0 = jax.device_put(jnp.arange(48, dtype=jnp.bfloat16).reshape(6, 8))
+    a1 = jax.device_put(jnp.arange(100, 148, dtype=jnp.bfloat16).reshape(6, 8))
+    jax.block_until_ready((c0, c1, a0, a1))
+
+    with ZeroRecompileGuard(jax, strict=True, label="chunked_future_test") as guard:
+        inner = ad.ChunkedTensorFuture([(c0, (0, 3)), (c1, (0, 2))], hidden_size=4)
+        outer = ad.ChunkedTensorFuture(
+            [(inner, (1, 5))],
+            aux_parts=[(a0, (1, 3)), (a1, (0, 2))],
+            hidden_size=4,
+            aux_size=8,
+        )
+        assert outer.shape == (4, 4) and outer.ndim == 2 and outer.has_aux_or_extra is True
+        outer.block_until_ready()
+        got_h = bf16_wire.bf16_u16_to_f32(outer.device_get())
+        aw = outer.aux_wire(4)
+        assert aw is not None
+        got_a = bf16_wire.bf16_u16_to_f32(bf16_wire.wire_to_bf16_u16(aw[0], aw[2]))
+    assert guard.report is not None and guard.report.passed is True
+    exp_h = np.concatenate([np.arange(4, 12, dtype=np.float32).reshape(2, 4), np.arange(100, 108, dtype=np.float32).reshape(2, 4)], axis=0)
+    exp_a = np.concatenate([np.arange(8, 24, dtype=np.float32).reshape(2, 8), np.arange(100, 116, dtype=np.float32).reshape(2, 8)], axis=0)
+    np.testing.assert_allclose(got_h, exp_h, atol=1e-2, rtol=1e-2)
+    np.testing.assert_allclose(got_a, exp_a, atol=1e-2, rtol=1e-2)

@@ -38,10 +38,10 @@ from rtp_llm.tpu.worker.weights.ple_mmap import (
 
 __all__ = [
     "PLE_PLACEMENT_CPU", "PLE_PLACEMENT_TPU", "PLE_PLACEMENT_AUTO", "PleWeightError",
-    "PlePrefetchStats", "PleShardPrefetchHandle", "resolve_ple_allow_lru", "prefetch_ple_shards",
-    "resolve_ple_placement", "ple_pack_rows", "extract_ple_refs", "PleTableDevice", "PleRowSlab",
-    "gather_ple_rows_u8", "gather_ple_rows_u16", "PleTableMmap", "ple_table_from_refs",
-    "stream_ple_table_to_device", "prepare_ple_tables", "sharded_ple_lookup_body",
+    "PlePrefetchStats", "PleShardPrefetchHandle", "resolve_ple_allow_lru", "resolve_ple_pin_lru",
+    "prefetch_ple_shards", "resolve_ple_placement", "ple_pack_rows", "extract_ple_refs",
+    "PleTableDevice", "PleRowSlab", "gather_ple_rows_u8", "gather_ple_rows_u16", "PleTableMmap",
+    "ple_table_from_refs", "stream_ple_table_to_device", "prepare_ple_tables", "sharded_ple_lookup_body",
 ]
 
 _MAX_PREFETCH_WORKERS = 16
@@ -73,6 +73,8 @@ def resolve_ple_allow_lru(allow_lru: Optional[bool] = None) -> bool:
     try:
         from rtp_llm.tpu.worker.weights import remote_cache as _rc
 
+        if _rc._CACHE_CFG["ple_allow_lru"] is not None:
+            return bool(_rc._CACHE_CFG["ple_allow_lru"])
         cfg_dir = _rc._CACHE_CFG["cache_dir"]
         if cfg_dir is not None and str(cfg_dir).strip() and not _rc._is_shm(cfg_dir):
             resolved = _rc.resolve_shard_cache_dir()
@@ -81,6 +83,21 @@ def resolve_ple_allow_lru(allow_lru: Optional[bool] = None) -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def resolve_ple_pin_lru(pin_lru: Optional[bool] = None, *, allow_lru: Optional[bool] = None) -> bool:
+    if pin_lru is not None:
+        return bool(pin_lru)
+    if not resolve_ple_allow_lru(allow_lru):
+        return False
+    try:
+        from rtp_llm.tpu.worker.weights import remote_cache as _rc
+
+        if _rc._CACHE_CFG["ple_pin"] is not None:
+            return bool(_rc._CACHE_CFG["ple_pin"])
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 
 
 def _get_dus_fn(
@@ -194,10 +211,12 @@ def prefetch_ple_shards(
     layer_prefix: str = _DEFAULT_LAYER_PREFIX,
     ple_dtype: Optional[str] = None,
     allow_lru: Optional[bool] = None,
+    pin_lru: Optional[bool] = None,
     keep_in_memory: bool = False,
     max_memory_bytes: int = 2 * (1 << 30),
 ) -> PleShardPrefetchHandle:
     eff_allow_lru = resolve_ple_allow_lru(allow_lru)
+    eff_pin_lru = resolve_ple_pin_lru(pin_lru, allow_lru=eff_allow_lru) if eff_allow_lru else False
     tasks: List[Tuple[Any, bool]] = []
     resolved_dt = _cfg_ple_dtype(cfg_or_parts, ple_dtype)
     for lyr in ple_layers:
@@ -223,7 +242,7 @@ def prefetch_ple_shards(
         try:
             def _fetch(ref: Any, is_bf16: bool) -> Tuple[str, int, Any]:
                 arr = stio.read_tensors_batch(
-                    model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, copy_bytes=False
+                    model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, pin_lru=eff_pin_lru, copy_bytes=False
                 )[ref.name]
                 nbytes = int(arr.nbytes) if "nbytes" in dir(arr) else int(ref.num_bytes)
                 return ref.name, nbytes, (arr if keep_in_memory else None)
@@ -302,14 +321,11 @@ class PleTableDevice(_PleTableBase):
         cached = self._sharded_cache[key] if key in self._sharded_cache else None
         if cached is None:
             addr_devs = list(sharding.addressable_devices)
-            if len(addr_devs) == len(self.shards) and all(s is not None for s in self.shards):
-                local_shards = list(self.shards)
-            else:
-                by_id: Dict[int, Any] = {}
-                for idx_d, (d, sh) in enumerate(zip(self.devices, self.shards)):
-                    if sh is not None:
-                        by_id[_spmd.device_id(d, idx_d)] = sh
-                local_shards = [by_id[_spmd.device_id(d, idx_a)] for idx_a, d in enumerate(addr_devs)]
+            by_id: Dict[int, Any] = {}
+            for idx_d, (d, sh) in enumerate(zip(self.devices, self.shards)):
+                if sh is not None:
+                    by_id[_spmd.device_id(d, idx_d)] = sh
+            local_shards = [by_id[_spmd.device_id(d, idx_a)] for idx_a, d in enumerate(addr_devs)]
             full_shape = (len(self.devices), self.packed_rows_per_rank, self.packed_cols)
             cached = self._sharded_cache[key] = jax_mod.make_array_from_single_device_arrays(
                 full_shape, sharding, local_shards
@@ -387,7 +403,8 @@ def stream_ple_table_to_device(
     devices: Sequence[Any], put: Any, *, verify: bool = False,
     max_prefetch_workers: int = _MAX_PREFETCH_WORKERS, layer_prefix: str = _DEFAULT_LAYER_PREFIX,
     ple_dtype: Optional[str] = None, preserve_device_order: bool = False,
-    allow_lru: Optional[bool] = None, prefetch_handle: Optional[PleShardPrefetchHandle] = None,
+    allow_lru: Optional[bool] = None, pin_lru: Optional[bool] = None,
+    prefetch_handle: Optional[PleShardPrefetchHandle] = None,
 ) -> PleTableDevice:
     if not devices:
         raise PleWeightError("devices must be non-empty for TPU PLE placement")
@@ -413,13 +430,14 @@ def stream_ple_table_to_device(
     captured: List[Tuple[int, Any]] = []
     shard_items, t0 = list(shard_refs.items()), time.monotonic()
     eff_allow_lru = resolve_ple_allow_lru(allow_lru)
+    eff_pin_lru = resolve_ple_pin_lru(pin_lru, allow_lru=eff_allow_lru) if eff_allow_lru else False
 
     def _read_one(ref: Any) -> Any:
         if prefetch_handle is not None and (pre := prefetch_handle.pop_tensor(ref.name)) is not None:
             return np.asarray(pre, np_raw_dt)
         return np.asarray(
             stio.read_tensors_batch(
-                model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, copy_bytes=False
+                model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, pin_lru=eff_pin_lru, copy_bytes=False
             )[ref.name],
             np_raw_dt,
         )
@@ -578,7 +596,8 @@ def prepare_ple_tables(
     devices: Sequence[Any], put: Any, *, ple_placement: str = PLE_PLACEMENT_CPU,
     defer_tpu_ple: bool = False, verify: bool = False, layer_prefix: str = _DEFAULT_LAYER_PREFIX,
     ple_dtype: Optional[str] = None, preserve_device_order: bool = False,
-    allow_lru: Optional[bool] = None, prefetch_handle: Optional[PleShardPrefetchHandle] = None,
+    allow_lru: Optional[bool] = None, pin_lru: Optional[bool] = None,
+    prefetch_handle: Optional[PleShardPrefetchHandle] = None,
 ) -> Tuple[Dict[int, Any], Optional[Tuple[Any, ...]]]:
     place = resolve_ple_placement({"ple_placement": ple_placement})
     if not ple_layers:
@@ -589,7 +608,7 @@ def prepare_ple_tables(
                 int(l): stream_ple_table_to_device(
                     model_dir, refs, cfg_or_parts, int(l), devices, put, verify=verify,
                     layer_prefix=layer_prefix, ple_dtype=ple_dtype, preserve_device_order=preserve_device_order,
-                    allow_lru=allow_lru, prefetch_handle=prefetch_handle,
+                    allow_lru=allow_lru, pin_lru=pin_lru, prefetch_handle=prefetch_handle,
                 )
                 for l in ple_layers
             },

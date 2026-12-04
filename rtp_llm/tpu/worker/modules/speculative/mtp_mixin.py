@@ -107,16 +107,17 @@ class MtpRunnerMixin:
             w.validate()
             paired = _mtp.mtp_hidden_from_wire(w.data, list(w.shape))
         mm_kw = _mtp._resolve_commit_mm_kwargs(prop_obj, inputs, "commit_and_propose")
+        eff_sync = bool(self._sync_debug) if "_sync_debug" in dir(self) else False
         spec_meta: Optional[async_chain.SpecStepMeta] = None
-        dev_res = prop_obj.commit_and_propose_device(acc, paired, tables, kv_lens, num_tokens, **mm_kw)
+        dev_res = None if eff_sync else prop_obj.commit_and_propose_device(acc, paired, tables, kv_lens, num_tokens, **mm_kw)
         if dev_res is not None:
             res, first_dev, _, _ = dev_res
             spec_meta = async_chain.SpecStepMeta(first_dev=first_dev)
         else:
-            res = prop_obj.commit_and_propose(acc, paired, tables, kv_lens, num_tokens, defer_ids=True, **mm_kw)
+            res = prop_obj.commit_and_propose(acc, paired, tables, kv_lens, num_tokens, defer_ids=not eff_sync, **mm_kw)
         req_slots = inputs.get(MTP_INPUT_REQUEST_SLOTS)
         subst = self.token_substitutor
-        if req_slots is not None and subst is not None and subst.enabled and res.draft_ids_device is not None:
+        if not eff_sync and req_slots is not None and subst is not None and subst.enabled and res.draft_ids_device is not None:
             import numpy as np
 
             sh = self._mtp_round_future_map_sharding()
@@ -127,7 +128,7 @@ class MtpRunnerMixin:
                 self.update_device_future_map(jax.device_put(slots_np, sh), res.draft_ids_device, sharding_or_device=sh)  # type: ignore[attr-defined]
             else:
                 self.update_device_future_map(slots_np, res.draft_ids_device)  # type: ignore[attr-defined]
-        skip = bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, True))
+        skip = False if eff_sync else bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, True))
         rf = async_chain.SpecRoundFuture(
             draft_ids_device=res.draft_ids_device,
             kv_lens_after=res.kv_lens_after,

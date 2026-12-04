@@ -27,6 +27,7 @@ from rtp_llm.tpu.worker.models.glm53 import kv_pools as g53_kv
 from rtp_llm.tpu.worker.models.glm53 import layer_ops as g53_ops
 from rtp_llm.tpu.worker.models.glm53 import runner as g53_run
 from rtp_llm.tpu.worker.runtime import async_chain, spmd_mesh
+from rtp_llm.tpu.worker.runtime.async_spec_pipeline import PreEnqueueError
 
 _MODELS_DIR = Path(__file__).resolve().parents[2] / "worker" / "models"
 
@@ -151,9 +152,8 @@ def test_b4_spmd_locs_and_kv_wire_roundtrip_all_tags(tmp_path: Path) -> None:
     assert st["kv_ranks"] == 2
     assert st["spmd_blocks_total"] == 12
 
-    plan.dp_block_map[3] = ppr + 2
-    locs = d41_run._spmd_locs(plan, plan.spmd_pools, [3, 1])
-    assert locs[0] == [1, 0] and locs[1] == [2, 1]
+    locs = d41_run._spmd_locs(plan, plan.spmd_pools, [3, 6])
+    assert locs[0] == [0, 1] and locs[1] == [3, 0]
 
     for tag in (d41_cfg.TAG_SWA, d41_cfg.TAG_GLOBAL_KV2, d41_cfg.TAG_GLOBAL_KV1, d41_cfg.TAG_INDEXER, d41_cfg.TAG_CSA_STATE):
         exp_read = d41_run.runner_kv_read(r, [0, 3], None, tag=tag)
@@ -239,15 +239,15 @@ def test_b4_mxfp4_real_dimension_wire_roundtrip() -> None:
 def test_b4_dp_pages_overflow_and_pre_enqueue_error(tmp_path: Path) -> None:
     require_jax(2)
     model_dir, _ = _build_tiny_dsv41_model_dir(tmp_path, block_size=16)
-    plan = d41_spmd.build_dsv41_spmd_plan(_d41_base_cfg(model_dir, dp_size=2, cp_size=2, ep_size=2))
-    bt_bad = np.array([[0, 1, 2, 3, 4]], dtype=np.int32)
-    bt_arr = np.zeros((1, 4), dtype=np.int32)
-    with pytest.raises(WorkerRequestError, match="beyond limit=4"):
-        d41_dp.allocate_prefill_dp_pages(plan, bt_bad, [0], [0], bt_arr, 1, 4, 2, 2)
 
-    bt_oob = np.array([[99, -1]], dtype=np.int32)
-    with pytest.raises(WorkerRequestError, match="exceeds spmd capacity"):
-        d41_dp.allocate_decode_dp_pages(plan, bt_oob, [(0, 0)], 1, np.zeros((1, 2), dtype=np.int32), 2, 2)
+    assert d41_dp.resolve_dsv41_dp_ranks([[0, 1], [2, 3]], [17, 17], [1, 1], 16, 2, 2) == [0, 1]
+    assert d41_dp.resolve_dsv41_dp_ranks([[2, 3, 0]], [17], [1], 16, 2, 2) == [1]
+    with pytest.raises(PreEnqueueError, match="multiple DP ranks"):
+        d41_dp.resolve_dsv41_dp_ranks([[0, 2]], [17], [1], 16, 2, 2)
+    with pytest.raises(PreEnqueueError, match="out of range"):
+        d41_dp.resolve_dsv41_dp_ranks([[99]], [0], [1], 16, 2, 2)
+    with pytest.raises(PreEnqueueError, match="DP rank overflow"):
+        d41_dp.pack_dp_rank_slots([0, 0, 0], 2, 2, max_per_rank=2)
 
     r = d41_run.Dsv41Runner(_d41_base_cfg(model_dir, dry_run=True))
     r.init()
@@ -381,106 +381,71 @@ def test_b5_topk_buffer_pow2_ceil() -> None:
     assert p17.shape() == (32, 2048)
 
 
-def test_b5_dp_used_persistence_exhaustion_deferred_evict_and_prefill_reuse() -> None:
-    l2p: Any = {}
-    dp_used: Any = {}
-    # Prefill request allocates logical block 0 (on rank 0)
-    phys_p = g53_kv.resolve_dp_prefill_pages([[0]], 4, l2p, dp_used)
-    assert phys_p == [[0]] and l2p == {0: 0} and dp_used == {0: 0}
-
-    # Same logical block 0 used in decode on rank 0 reuses physical 0 with zero moves
-    phys_reuse, moves_r = g53_kv.build_dp_migration_plan([[0]], [0], 2, 2, 2, l2p, dp_used=dp_used)
-    assert phys_reuse == [[0]] and moves_r == []
-
-    # Second logical block 1 (for slot 0 on rank 0) gets physical 1
-    phys_d1, moves1 = g53_kv.build_dp_migration_plan([[1]], [0], 2, 2, 2, l2p, dp_used=dp_used)
-    assert phys_d1 == [[1]] and moves1 == [] and dp_used == {0: 0, 1: 1}
-
-    # Rank 0 now has 2/2 used pages (0 and 1); requesting logical block 2 on rank 0 MUST fail cleanly
-    with pytest.raises(ValueError, match="exhausted"):
-        g53_kv.build_dp_migration_plan([[2]], [0], 2, 2, 2, l2p, dp_used=dp_used)
-
-    # Migrating logical block 1 to rank 1 (slot 1 -> pages 2..3) moves (1 -> 3) and frees old physical 1
-    phys_mig, moves_m = g53_kv.build_dp_migration_plan([[1]], [1], 2, 2, 2, l2p, dp_used=dp_used)
-    assert phys_mig == [[3]] and moves_m == [(1, 3)]
-    assert 1 not in dp_used and dp_used[3] == 1
-
-    # Releasing logical block 0 frees physical page 0; brand-new block 2 fits on rank 0 without spurious copy
-    g53_kv.release_dp_pages([0], l2p, dp_used)
-    assert 0 not in dp_used
-    phys_fit, moves_f = g53_kv.build_dp_migration_plan([[2]], [0], 2, 2, 2, l2p, dp_used=dp_used)
-    assert phys_fit == [[0]] and moves_f == [] and dp_used[0] == 2
-
-    # When a block is genuinely PD-written at physical page 2 (dp_used[2] == 2), migrating to rank 0 emits (2, 0)
-    g53_kv.release_dp_pages([2], l2p, dp_used)
-    dp_used[2] = 2
-    phys_pd, moves_pd = g53_kv.build_dp_migration_plan([[2]], [0], 2, 2, 2, l2p, dp_used=dp_used)
-    assert phys_pd == [[0]] and moves_pd == [(2, 0)] and dp_used[0] == 2 and 2 not in dp_used
+@pytest.mark.parametrize(
+    ("bts", "kv_lens", "exp_tok_dst", "exp_seq_dst"),
+    [
+        ([[0], [4]], [1, 1], [0, 1], [0, 1]),
+        ([[4], [0]], [1, 1], [1, 0], [1, 0]),
+        ([[12, 0], [4, 5]], [16, 17], [3, 1], [3, 1]),
+    ],
+)
+def test_b5_stateless_dp_decode_packing_and_trailing_zero_guard(
+    tmp_path: Path, bts: List[List[int]], kv_lens: List[int], exp_tok_dst: List[int], exp_seq_dst: List[int]
+) -> None:
+    ckpt = make_synth_glm53_ckpt(tmp_path / "b5_dp_pack", form="mixed")
+    plan = g53_cfg.resolve_glm53_spmd_plan(
+        _g53_base_cfg(
+            ckpt,
+            dp_size=4,
+            ep_size=4,
+            decode_parallel_mode="dp_ep",
+            kv_pool_layout="page_sharded",
+            decode_buckets=[4],
+            kv_groups={"mla_kv": 16, "indexer_kv": 16},
+        ),
+        g53_cfg.Glm53Geometry(),
+    )
+    step = g53_cfg.build_step_meta(
+        {"cu_seqlens": [0, 1, 2], "kv_lens": kv_lens, "block_tables": bts},
+        num_blocks={"mla_kv": 16, "indexer_kv": 16},
+        page_size=16,
+    )
+    eff, _, _, t_b, s_b, _, _, tok_dst, seq_dst = g53_exec._pack_dp_decode_step(step, [10, 20], [0, 0], plan, 16)
+    assert (t_b, s_b) == (4, 4) and tok_dst == exp_tok_dst and seq_dst == exp_seq_dst
+    assert [int(eff.page_indices[seq_dst[i] * eff.pages_per_seq]) for i in range(2)] == [bts[i][0] for i in range(2)]
 
 
-def test_b5_dp_shared_block_and_colliding_new_block_edge_cases() -> None:
-    # 1. Shared logical block across 2 DP ranks in one batch (both slot orders [0, 1] and [1, 0])
-    for slots in ([0, 1], [1, 0]):
-        l2p: Any = {0: 0}
-        dp_used: Any = {0: 0}
-        phys, copies = g53_kv.build_dp_migration_plan([[0], [0]], slots, 2, 2, 2, l2p, dp_used=dp_used)
-        exp_phys = [[0], [2]] if slots == [0, 1] else [[2], [0]]
-        assert phys == exp_phys and copies == [(0, 2)]
-        assert dp_used == {0: 0, 2: 0}
-        # Subsequent decode step reuses both rank-local physical pages with zero copies
-        phys2, copies2 = g53_kv.build_dp_migration_plan([[0], [0]], slots, 2, 2, 2, l2p, dp_used=dp_used)
-        assert phys2 == exp_phys and copies2 == [] and dp_used == {0: 0, 2: 0}
-        g53_kv.release_dp_pages([0], l2p, dp_used)
-        assert l2p == {} and dp_used == {}
-
-    # 2. Brand-new logical block 2 colliding numerically with {10: 2} allocates cand=3 with zero copies
-    l2p_c: Any = {10: 2}
-    dp_used_c: Any = {2: 10}
-    phys_c, copies_c = g53_kv.build_dp_migration_plan([[2]], [1], 2, 2, 2, l2p_c, dp_used=dp_used_c)
-    assert phys_c == [[3]] and copies_c == []
-    assert l2p_c == {10: 2, 2: 3} and dp_used_c == {2: 10, 3: 2}
-
-
-def test_b5_dp_shared_block_dp4_parallel_scatter() -> None:
-    _, jnp, _ = require_jax(1)
-    # 1. dp_size=4, ppr=2 with rank 0 resident and ranks 1 & 2 sharing block 0
-    l2p1: Any = {0: 0}
-    dp_used1: Any = {0: 0}
-    phys1, copies1 = g53_kv.build_dp_migration_plan([[0], [0], [0]], [0, 1, 2], 4, 4, 2, l2p1, dp_used=dp_used1)
-    assert phys1 == [[0], [2], [4]]
-    assert copies1 == [(0, 2), (0, 4)]
-    assert l2p1 == {0: 4} and dp_used1 == {0: 0, 2: 0, 4: 0}
-    pool1 = jnp.full((8,), -999, dtype=jnp.int32).at[0].set(42)
-    s1 = jnp.asarray([c[0] for c in copies1], dtype=jnp.int32)
-    d1 = jnp.asarray([c[1] for c in copies1], dtype=jnp.int32)
-    out1 = pool1.at[d1].set(pool1[s1], mode="drop")
-    assert [int(out1[idx]) for idx in (0, 2, 4)] == [42, 42, 42]
-
-    # 2. Non-resident ranks [1, 2] only (rank 0 absent from batch)
-    l2p2: Any = {0: 0}
-    dp_used2: Any = {0: 0}
-    phys2, copies2 = g53_kv.build_dp_migration_plan([[0], [0]], [1, 2], 4, 4, 2, l2p2, dp_used=dp_used2)
-    assert phys2 == [[2], [4]]
-    assert copies2 == [(0, 2), (0, 4)]
-    assert l2p2 == {0: 4} and dp_used2 == {2: 0, 4: 0}
-    pool2 = jnp.full((8,), -999, dtype=jnp.int32).at[0].set(42)
-    s2 = jnp.asarray([c[0] for c in copies2], dtype=jnp.int32)
-    d2 = jnp.asarray([c[1] for c in copies2], dtype=jnp.int32)
-    out2 = pool2.at[d2].set(pool2[s2], mode="drop")
-    assert [int(out2[idx]) for idx in (2, 4)] == [42, 42]
-
-    # 3. Ranks [1, 2, 3, 0] sharing block 0 (rank 0 appears last)
-    l2p3: Any = {0: 0}
-    dp_used3: Any = {0: 0}
-    phys3, copies3 = g53_kv.build_dp_migration_plan([[0], [0], [0], [0]], [1, 2, 3, 0], 4, 4, 2, l2p3, dp_used=dp_used3)
-    assert phys3 == [[2], [4], [6], [0]]
-    assert copies3 == [(0, 2), (0, 4), (0, 6)]
-    assert dp_used3 == {0: 0, 2: 0, 4: 0, 6: 0}
-    pool3 = jnp.full((8,), -999, dtype=jnp.int32).at[0].set(42)
-    s3 = jnp.asarray([c[0] for c in copies3], dtype=jnp.int32)
-    d3 = jnp.asarray([c[1] for c in copies3], dtype=jnp.int32)
-    out3 = pool3.at[d3].set(pool3[s3], mode="drop")
-    assert [int(out3[idx]) for idx in (0, 2, 4, 6)] == [42, 42, 42, 42]
+@pytest.mark.parametrize(
+    ("bts", "kv_lens", "match"),
+    [
+        ([[0, 4]], [17], "multiple DP ranks"),
+        ([[0], [1], [2]], [1, 1, 1], "exceeds max decode_bucket"),
+    ],
+)
+def test_b5_stateless_dp_decode_rejects_mixed_rank_or_overflow(
+    tmp_path: Path, bts: List[List[int]], kv_lens: List[int], match: str
+) -> None:
+    ckpt = make_synth_glm53_ckpt(tmp_path / "b5_dp_fail", form="mixed")
+    plan = g53_cfg.resolve_glm53_spmd_plan(
+        _g53_base_cfg(
+            ckpt,
+            dp_size=4,
+            ep_size=4,
+            decode_parallel_mode="dp_ep",
+            kv_pool_layout="page_sharded",
+            decode_buckets=[4, 8],
+            kv_groups={"mla_kv": 16, "indexer_kv": 16},
+        ),
+        g53_cfg.Glm53Geometry(),
+    )
+    n = len(bts)
+    step = g53_cfg.build_step_meta(
+        {"cu_seqlens": list(range(n + 1)), "kv_lens": kv_lens, "block_tables": bts},
+        num_blocks={"mla_kv": 16, "indexer_kv": 16},
+        page_size=16,
+    )
+    with pytest.raises(PreEnqueueError, match=match):
+        g53_exec._pack_dp_decode_step(step, list(range(n)), [0] * n, plan, 16)
 
 
 def test_b5_dequant_local_expert_native_fp4() -> None:
@@ -545,16 +510,13 @@ def test_b5_rotate_last_token_indices_and_mtp_prefill_translation(tmp_path: Path
     r_dp.init()
     prop = r_dp._mtp_proposer
     assert prop is not None
-    # Simulate an existing decode-translated logical block 5 -> physical page 11 in draft pool state
-    prop.draft_ctrl._logical_to_phys_dp[5] = 11
-    prop.draft_ctrl._dp_used[11] = 5
     step_p = g53_cfg.build_step_meta(
         {"cu_seqlens": [0, 2], "kv_lens": [2], "block_tables": [[5]]},
         num_blocks=r_dp.num_blocks,
         page_size=r_dp.page_size,
     )
-    _, _, _, eff_step, _, _, _ = prop.draft_ctrl._prepare_draft_pools("prefill", step_p, 1)
-    assert int(eff_step.page_indices[0]) == 11
+    _, _, _, eff_step, *_ = prop.draft_ctrl._prepare_draft_pools("prefill", step_p, 1)
+    assert int(eff_step.page_indices[0]) == 5
 
     res1 = prop.commit_and_propose([[1]], np.ones((1, 512), np.float32) * 0.05, [[5]], [0], 2)
     assert res1.kv_lens_after == [2] and len(res1.draft_tokens[0]) == 2
@@ -562,6 +524,8 @@ def test_b5_rotate_last_token_indices_and_mtp_prefill_translation(tmp_path: Path
     res0 = prop.commit_and_propose([[1]], np.ones((1, 512), np.float32) * 0.05, [[5]], [0], 1)
     assert res0.kv_lens_after == [1] and len(res0.draft_tokens[0]) == 1
     assert res0.draft_tokens[0][0] == res0.first_proposal[0]
+    with pytest.raises(PreEnqueueError, match="multiple DP ranks"):
+        prop.commit_and_propose([[1]], np.ones((1, 512), np.float32) * 0.05, [[1, 5]], [r_dp.page_size], 2)
 
 
 def test_b4_b5_zero_dynamic_get_in_owned_modules() -> None:

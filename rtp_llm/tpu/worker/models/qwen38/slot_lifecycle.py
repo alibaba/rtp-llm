@@ -67,28 +67,20 @@ def unbind_slot(
     slot: int,
     *,
     ple_history: Optional[Dict[int, List[int]]] = None,
-    alloc: Any = None,
-    meta: Optional[Tuple[Tuple[int, ...], int]] = None,
 ) -> None:
-    """Unbind ``slot`` from block maps, rid maps, LRU, PLE history, and optional RsAlloc."""
+    """Unbind ``slot`` from block maps, rid maps, LRU, and PLE history."""
     sl = int(slot)
     for tag, blk in state.slot_blks.pop(sl, {}).items():
         if (tag, blk) in state.blk_to_slot and state.blk_to_slot[(tag, blk)] == sl:
             state.blk_to_slot.pop((tag, blk), None)
-    bt_meta = state.slot_bt.pop(sl, None)
+    state.slot_bt.pop(sl, None)
     state.slot_lru.pop(sl, None)
     if ple_history is not None:
         ple_history.pop(sl, None)
     stale_rks = [rk for rk, mapped_sl in state.rec_rid_to_slot.items() if int(mapped_sl) == sl]
-    rid_meta: Optional[Tuple[Tuple[int, ...], int]] = None
     for rk in stale_rks:
         state.rec_rid_to_slot.pop(rk, None)
-        popped_meta = state.rec_meta.pop(rk, None)
-        if rid_meta is None and popped_meta is not None:
-            rid_meta = popped_meta
-    eff_meta = meta if meta is not None else (rid_meta if rid_meta is not None else bt_meta)
-    if alloc is not None and eff_meta is not None:
-        alloc.release_imported_slot(sl, eff_meta[0], eff_meta[1])
+        state.rec_meta.pop(rk, None)
 
 
 def bind_slot_blocks(
@@ -98,7 +90,6 @@ def bind_slot_blocks(
     *,
     fresh: bool = False,
     ple_history: Optional[Dict[int, List[int]]] = None,
-    alloc: Any = None,
 ) -> Tuple[int, ...]:
     """Bind tail blocks to ``slot`` and unbind any superseded slot left with zero live blocks."""
     sl = int(slot)
@@ -126,7 +117,7 @@ def bind_slot_blocks(
     evicted: List[int] = []
     for old_sl in superseded:
         if old_sl not in evicted:
-            unbind_slot(state, old_sl, ple_history=ple_history, alloc=alloc)
+            unbind_slot(state, old_sl, ple_history=ple_history)
             evicted.append(old_sl)
     return tuple(evicted)
 
@@ -138,10 +129,13 @@ def alloc_rec_slot(
     *,
     allow_lru_evict: bool,
     ple_history: Optional[Dict[int, List[int]]] = None,
-    alloc: Any = None,
+    rank_range: Optional[Tuple[int, int]] = None,
 ) -> Tuple[int, Tuple[int, ...]]:
-    """Allocate a free slot in ``[1, state_slots)``, evicting LRU if allowed and full."""
+    """Allocate a free slot in ``[1, state_slots)`` (or ``rank_range``), evicting LRU if allowed and full."""
     cap = int(cfg.state_slots)
+    lo, hi = (max(1, int(rank_range[0])), min(cap, int(rank_range[1]))) if rank_range is not None else (1, cap)
+    if lo >= hi:
+        raise RuntimeError(f"qwen38 gdn_state slots exhausted (state_slots={cfg.state_slots}, range=[{lo},{hi}))")
     extra_set = {int(x) for x in extra_used}
     used = (
         {int(v) for v in state.rec_rid_to_slot.values()}
@@ -149,28 +143,28 @@ def alloc_rec_slot(
         | {int(k) for k in state.slot_bt}
         | extra_set
     )
-    free_sl = next((i for i in range(1, cap) if i not in used), None)
+    free_sl = next((i for i in range(lo, hi) if i not in used), None)
     if free_sl is not None:
         return free_sl, ()
     if not (bool(allow_lru_evict) and bool(cfg.enable_prefill_lru_evict)):
-        raise RuntimeError(f"qwen38 gdn_state slots exhausted (state_slots={cfg.state_slots})")
+        raise RuntimeError(f"qwen38 gdn_state slots exhausted (state_slots={cfg.state_slots}, range=[{lo},{hi}))")
     victim = next(
-        (int(sl) for sl, is_pf in state.slot_lru.items() if is_pf and 1 <= int(sl) < cap and int(sl) not in extra_set),
+        (int(sl) for sl, is_pf in state.slot_lru.items() if is_pf and lo <= int(sl) < hi and int(sl) not in extra_set),
         None,
     )
     if victim is None:
         victim = next(
-            (int(sl) for sl in state.slot_lru if 1 <= int(sl) < cap and int(sl) not in extra_set),
+            (int(sl) for sl in state.slot_lru if lo <= int(sl) < hi and int(sl) not in extra_set),
             None,
         )
     if victim is None:
         victim = next(
-            (i for i in range(1, cap) if i in used and i not in extra_set),
+            (i for i in range(lo, hi) if i in used and i not in extra_set),
             None,
         )
     if victim is None:
-        raise RuntimeError(f"qwen38 gdn_state slots exhausted (state_slots={cfg.state_slots})")
-    unbind_slot(state, victim, ple_history=ple_history, alloc=alloc)
+        raise RuntimeError(f"qwen38 gdn_state slots exhausted (state_slots={cfg.state_slots}, range=[{lo},{hi}))")
+    unbind_slot(state, victim, ple_history=ple_history)
     return victim, (victim,)
 
 
@@ -183,7 +177,6 @@ def gc_inactive_slots(
     slots: Sequence[int],
     cbt_present: bool,
     ple_history: Optional[Dict[int, List[int]]] = None,
-    alloc: Any = None,
 ) -> SlotBindingDelta:
     """Unbind dropped slots ONLY when ``not is_partial and is_decode_like``."""
     bound = tuple(int(s) for s in slots)
@@ -193,13 +186,13 @@ def gc_inactive_slots(
             present = {str(r) for r in rids if r is not None}
             for rk in [k for k in state.rec_rid_to_slot if k not in present]:
                 sl = state.rec_rid_to_slot.pop(rk)
-                meta = state.rec_meta.pop(rk, None)
-                unbind_slot(state, sl, ple_history=ple_history, alloc=alloc, meta=meta)
+                state.rec_meta.pop(rk, None)
+                unbind_slot(state, sl, ple_history=ple_history)
                 unbound.append(int(sl))
         elif cbt_present:
             keep = set(bound)
             for sl in [int(k) for k in list(state.slot_blks) if int(k) not in keep]:
-                unbind_slot(state, sl, ple_history=ple_history, alloc=alloc, meta=(state.slot_bt[sl] if sl in state.slot_bt else None))
+                unbind_slot(state, sl, ple_history=ple_history)
                 unbound.append(sl)
     active = tuple(
         sorted(
@@ -217,16 +210,100 @@ def release_request(
     request_id: Any,
     *,
     ple_history: Optional[Dict[int, List[int]]] = None,
-    alloc: Any = None,
 ) -> bool:
     """Explicitly unbind and release all state associated with ``request_id``."""
     rk = str(request_id)
     sl = state.rec_rid_to_slot.pop(rk, None)
     if sl is None:
         return False
-    meta = state.rec_meta.pop(rk, None)
-    unbind_slot(state, sl, ple_history=ple_history, alloc=alloc, meta=meta)
+    state.rec_meta.pop(rk, None)
+    unbind_slot(state, sl, ple_history=ple_history)
     return True
+
+
+def find_l1_slot_for_row(
+    state: SlotBookState,
+    state_tags: Sequence[str],
+    cbt: Any,
+    row_idx: int,
+    block_table: Sequence[int],
+    seq_len: int,
+    used: Set[int],
+    *,
+    is_dec: bool,
+    exclude_tags: Set[str],
+    allow_used: bool,
+    cbt_candidates_fn: Any,
+) -> Optional[int]:
+    """Find an L1 cache slot matching row block tables or CBT tags, optionally allowing in-use slots for copy-forking."""
+    slot_bt = state.slot_bt
+    if type(cbt) is dict:
+        for pass_unused in ((True, False) if allow_used else (True,)):
+            hit = next(
+                (
+                    s0
+                    for tag in state_tags
+                    if tag not in exclude_tags
+                    for b in cbt_candidates_fn(cbt, tag, row_idx, reverse=(tag != "linear"))
+                    if (tag, int(b)) in state.blk_to_slot
+                    and (s0 := state.blk_to_slot[(tag, int(b))]) is not None
+                    and ((s0 not in used) if pass_unused else (s0 in used))
+                    and (is_dec or s0 not in slot_bt or slot_bt[s0][1] == seq_len)
+                ),
+                None,
+            )
+            if hit is not None:
+                return hit
+    cands = [
+        (s0 not in used, len(obt), s0)
+        for s0, (obt, okv) in slot_bt.items()
+        if (allow_used or s0 not in used) and obt and len(obt) <= len(block_table)
+        and block_table[: len(obt)] == obt and okv == seq_len
+    ]
+    return max(cands)[2] if cands else None
+
+
+def copy_unstaged_from_slot(
+    runner: Any,
+    src_sl: int,
+    dst_sl: int,
+    staged_tags: Set[str],
+    np_mod: Any,
+) -> bool:
+    """Copy unstaged recurrent/PLE/indexer/rope slot state from L1 slot ``src_sl`` into ``dst_sl``."""
+    s, d, st, rs = int(src_sl), int(dst_sl), runner._store, runner._decode_rs
+    if s == d:
+        return False
+    if rs is not None and rs._stacked is not None and rs._layout is not None:
+        with runner._rs_pool_lock:
+            if s in rs._layout.slot_map:
+                rs.adopt_to_store()
+            if d in rs._layout.slot_map:
+                rs.disengage()
+    copied = False
+    if "ple_ngram_ctx" not in staged_tags:
+        runner._ple_history[d] = list(runner._ple_history[s]) if s in runner._ple_history else []
+        if s not in runner._ple_history:
+            runner._ple_history.pop(d, None)
+        copied = True
+    if st is None:
+        return copied
+    if "copy_slot_rows" in dir(st):
+        return st.copy_slot_rows(
+            s, d, copy_linear=("linear" not in staged_tags), copy_ple=("ple_conv_state" not in staged_tags),
+            copy_ring=("indexer_state" not in staged_tags), copy_rope=("indexer_rope_positions" not in staged_tags),
+        ) or copied
+    for tag, tbls in (("linear", (st.gdn_recurrent, st.gdn_conv)), ("ple_conv_state", (st.ple_conv,)), ("indexer_state", (st.ring,))):
+        if tag not in staged_tags:
+            for tbl in tbls:
+                for l in list(tbl):
+                    tbl[l][d] = tbl[l][s]
+                    copied = True
+    if "indexer_rope_positions" not in staged_tags and 0 <= s < st.state_slots and 0 <= d < st.state_slots:
+        st.open_blk_pos0[d] = np_mod.array(st.open_blk_pos0[s], dtype=np_mod.int32, copy=True)
+        st.mrope_delta[d], st.has_mrope_delta[d] = np_mod.int32(int(st.mrope_delta[s])), bool(st.has_mrope_delta[s])
+        copied = True
+    return copied
 
 
 __all__ = [
@@ -236,6 +313,8 @@ __all__ = [
     "SlotLifecycleConfig",
     "alloc_rec_slot",
     "bind_slot_blocks",
+    "copy_unstaged_from_slot",
+    "find_l1_slot_for_row",
     "gc_inactive_slots",
     "make_slot_book_state",
     "release_request",

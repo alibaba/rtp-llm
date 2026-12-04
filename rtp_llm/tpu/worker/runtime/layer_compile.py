@@ -2,6 +2,7 @@
 """Per-layer and hybrid-ratio-cycle compilation planner and zero-sync multi-launch executor."""
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -402,24 +403,26 @@ class CompiledLayerExecutor:
         set_group_state: Callable[[LayerGroupSpec, Any], None], build_group_fn: Callable[[LayerGroupSpec], Callable[..., Any]],
         shared_args: Tuple[Any, ...] = (), donate_argnums: Any = (1,), out_shardings: Any = None, in_shardings: Any = None,
         aux_layers: Optional[Sequence[int]] = None,
+        state_lock: Any = None,
     ) -> Tuple[Any, Dict[int, Any]]:
         """Launch compiled layer/cycle groups in a tight zero-sync loop with per-group buffer donation."""
         aux_set, aux_out = ({int(i) for i in aux_layers} if aux_layers else set()), {}
         for grp in groups:
             key = (phase, grp.sig, bucket_key)
             self.get_or_build(key, lambda _g=grp: build_group_fn(_g), donate_argnums=donate_argnums, out_shardings=out_shardings, in_shardings=in_shardings)
-            res = self.call_executable(key, (h, get_group_state(grp), get_group_weights(grp), *shared_args))
-            if type(res) is tuple and len(res) == 3:
-                h, new_state, step_h = res
-                if aux_set and step_h is not None:
-                    for j, lyr in enumerate(grp.layer_indices):
-                        if lyr in aux_set:
-                            aux_out[lyr] = step_h[j]
-            else:
-                h, new_state = res
-                if aux_set and grp.layer_indices[-1] in aux_set:
-                    aux_out[grp.layer_indices[-1]] = h
-            set_group_state(grp, new_state)
+            with (contextlib.nullcontext() if state_lock is None else state_lock):
+                res = self.call_executable(key, (h, get_group_state(grp), get_group_weights(grp), *shared_args))
+                if type(res) is tuple and len(res) == 3:
+                    h, new_state, step_h = res
+                    if aux_set and step_h is not None:
+                        for j, lyr in enumerate(grp.layer_indices):
+                            if lyr in aux_set:
+                                aux_out[lyr] = step_h[j]
+                else:
+                    h, new_state = res
+                    if aux_set and grp.layer_indices[-1] in aux_set:
+                        aux_out[grp.layer_indices[-1]] = h
+                set_group_state(grp, new_state)
         return h, aux_out
 
     def executable_count(self, phase: Optional[str] = None) -> int:

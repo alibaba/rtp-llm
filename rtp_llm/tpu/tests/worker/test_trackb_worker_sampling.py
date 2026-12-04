@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from rtp_llm.tpu import protocol as p
 from rtp_llm.tpu.worker import server_helpers
@@ -220,11 +221,27 @@ def test_qwen38_runner_last_only_sample_gating_and_future_concurrent_d2h():
                     aux = jax.device_put(aux, repl_sharding)
             return (smp, aux) if capture_aux else smp
 
+    seen_dec = []
+
+    class _FakeDecodeRs:
+        _alloc = None
+        _stacked = None
+        _n = 1
+        _repl = repl_sharding
+        def _put(self, arr, sh): return jax.device_put(arr, sh)
+        def prepare_batch(self, batch, slots, **_kw): return batch, slots
+        def try_forward(self, batch, q_all, slots, capture_aux=False, **_kw):
+            seen_dec.append(batch.mode)
+            smp = jax.device_put(np.ones((len(batch.token_ids), 4), dtype=np.float32), repl_sharding)
+            aux = jax.device_put(np.ones((len(batch.token_ids), 8), dtype=np.float32), repl_sharding) if capture_aux else None
+            return (smp, aux) if capture_aux else smp
+
     r = q38_runner.Qwen38Runner({})
     r._plan_ready = True
     r.kv_page_tokens, r.kv_num_blocks, r.state_slots, r.ple_conv_slots = 16, 4, 4, 4
     r.qwen38_config = SimpleNamespace(hidden_size=4, hc_dim=8, ple_layers=(), ngram_size=1, eos_token_id=0, tie_word_embeddings=False)
     r._prefill_spmd = _FakePrefillSpmd()
+    r._decode_rs = _FakeDecodeRs()
     r._seg_weights = SimpleNamespace(
         has_lm_head=lambda: True,
         lm_head=lambda: np.eye(4, dtype=np.float32),
@@ -258,9 +275,10 @@ def test_qwen38_runner_last_only_sample_gating_and_future_concurrent_d2h():
         assert mat_nl["hidden_states"][2] == [4, 4]
         assert mat_nl[p.OUTPUT_LOGITS][2] == [4, 4]
 
-        r.forward_dispatch({**base_in, p.INPUT_IS_TARGET_VERIFY: True})
-        assert seen_calls[3]["last_only_sample"] is False
-        assert seen_calls[3]["return_device"] is True
+        hid_tv, meta_tv = r.forward_dispatch({**base_in, p.INPUT_IS_TARGET_VERIFY: True, p.INPUT_LAST_TOKEN_ONLY: True})
+        mat_tv = r.forward_materialize(hid_tv, meta_tv)
+        assert seen_dec == [p.MODE_DECODE] and meta_tv.mode == p.MODE_DECODE and len(seen_calls) == 3
+        assert mat_tv["hidden_states"][2] == [4, 4] and mat_tv[p.OUTPUT_LOGITS][2] == [4, 4]
 
     # 3. GLM-5.3 list step_hiddens [arr(2, 4)] with num_tokens=1 produces 2D [2, 4] draft_hiddens wire.
     class _FakeGlmProposer:
@@ -407,3 +425,235 @@ def test_async_forward_chain_max_in_flight2_sampled_output_future_and_mtp_round_
     got_toks_1 = np.frombuffer(ack1[p.OUTPUT_SAMPLED_TOKENS][0], dtype=np.int32).tolist()
     assert got_toks_0 == [11, 22]
     assert got_toks_1 == [33, 44]
+
+
+def test_sampling_sharding_key_reuses_hash_equal_named_sharding() -> None:
+    """Verify _sharding_key uses value equality for hashable NamedSharding so distinct instances share 1 compile."""
+    from _test_helpers import require_jax
+
+    jax, _, devs = require_jax(1)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    mesh = Mesh(np.asarray(devs[:1], dtype=object), ("b",))
+    sh1, sh2 = NamedSharding(mesh, P()), NamedSharding(mesh, P())
+    assert sh1 is not sh2 and sampling._sharding_key(sh1) == sampling._sharding_key(sh2)
+    sampling.reset_sampling_compile_cache()
+    lm = jax.device_put(np.ones((8, 4), dtype=np.float32), sh1)
+    x = jax.device_put(np.ones((1, 4), dtype=np.float32), sh1)
+    sampling.compiled_greedy_sample_chunked(x, lm, buckets=(1,), out_sharding=sh1)
+    c0 = len(sampling._COMPILED_CACHE)
+    sampling.compiled_greedy_sample_chunked(x, lm, buckets=(1,), out_sharding=sh2)
+    assert len(sampling._COMPILED_CACHE) == c0
+
+    sh_p1, sh_p2 = NamedSharding(mesh, P("b", None)), NamedSharding(mesh, P("b", None))
+    sh_s1, sh_s2 = jax.sharding.SingleDeviceSharding(devs[0]), jax.sharding.SingleDeviceSharding(devs[0])
+    assert sampling._sharding_key(sh_p1) == sampling._sharding_key(sh_p2) != sampling._sharding_key(sh1)
+    assert sampling._sharding_key(sh_s1) == sampling._sharding_key(sh_s2) != sampling._sharding_key(sh1)
+    sampling.compiled_sample_tokens(x, lm, temperature=0.0, buckets=(1,), out_sharding=sh_s1)
+    c1 = len(sampling._COMPILED_CACHE)
+    sampling.compiled_sample_tokens(x, lm, temperature=0.0, buckets=(1,), out_sharding=sh_s2)
+    assert len(sampling._COMPILED_CACHE) == c1
+    sampling.compiled_lm_head_logits(x, lm, buckets=(1,), out_sharding=sh_s1)
+    c2 = len(sampling._COMPILED_CACHE)
+    sampling.compiled_lm_head_logits(x, lm, buckets=(1,), out_sharding=sh_s2)
+    assert len(sampling._COMPILED_CACHE) == c2
+
+
+@pytest.mark.parametrize(
+    "case_name,extra_in,exp_key,exp_shape,exp_skip_wire,exp_aux_wire",
+    [
+        ("prefill_logits_skip", {p.INPUT_MODE: p.MODE_PREFILL, p.INPUT_RETURN_SAMPLED_TOKENS: False, p.INPUT_SKIP_WIRE_HIDDEN: True, p.INPUT_CACHE_DEVICE_HIDDEN: True, p.INPUT_CAPTURE_AUX_HIDDEN: True}, p.OUTPUT_LOGITS, [2, 3], True, False),
+        ("prefill_sampled_last_only", {p.INPUT_MODE: p.MODE_PREFILL, p.INPUT_RETURN_SAMPLED_TOKENS: True, p.INPUT_LAST_TOKEN_ONLY: True, p.INPUT_SKIP_WIRE_HIDDEN: True}, p.OUTPUT_SAMPLED_TOKENS, [2], True, False),
+        ("prefill_need_all_logits", {p.INPUT_MODE: p.MODE_PREFILL, p.INPUT_NEED_ALL_LOGITS: True, p.INPUT_CAPTURE_AUX_HIDDEN: True}, p.OUTPUT_LOGITS, [4, 3], False, True),
+        ("prefill_target_verify", {p.INPUT_MODE: p.MODE_PREFILL, p.INPUT_IS_TARGET_VERIFY: True, p.INPUT_RETURN_SAMPLED_TOKENS: True, p.INPUT_SKIP_WIRE_HIDDEN: True, p.INPUT_CACHE_DEVICE_HIDDEN: True, p.INPUT_CAPTURE_AUX_HIDDEN: True}, p.OUTPUT_SAMPLED_TOKENS, [4], True, False),
+        ("decode_sampled_skip", {p.INPUT_MODE: p.MODE_DECODE, p.INPUT_RETURN_SAMPLED_TOKENS: True, p.INPUT_SKIP_WIRE_HIDDEN: True, p.INPUT_CACHE_DEVICE_HIDDEN: True, p.INPUT_CAPTURE_AUX_HIDDEN: True}, p.OUTPUT_SAMPLED_TOKENS, [2], True, False),
+    ],
+)
+def test_glm53_runner_trackb_sampled_output_and_probe(case_name, extra_in, exp_key, exp_shape, exp_skip_wire, exp_aux_wire):
+    from rtp_llm.tpu.worker.models.glm53 import config as g53_cfg, runner as g53_runner
+
+    del case_name
+    R = g53_runner.Glm53Runner
+    assert R.supports_kv_wire and R.supports_concurrent_kv_io and R.supports_device_lm_head and R.supports_device_sampling and R.supports_copy_blocks and R.accepts_kv_tag
+    r = g53_runner.Glm53Runner({"async_max_in_flight": 2, "mtp_enabled": True, "mtp_gen_num_per_cycle": 3})
+    r._init_async_runner({"async_max_in_flight": 2}, chain_name="test_g53", capacity=8, row_width=4)
+    assert r.token_substitutor is not None and r.token_substitutor.layout.row_width == 4
+    r._weights_ready, r.is_last_stage = True, True
+    r.num_blocks = {g53_cfg.TAG_MLA_KV: 8, g53_cfg.TAG_INDEXER_KV: 8}
+    r.geometry = g53_cfg.Glm53Geometry(num_layers=1, hidden=4, vocab=3, kv_lora=4, rope=2, n_heads=1, topk=1, n_experts=1, moe_inter=4)
+    lm_w = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 3.0, 0.0]], dtype=np.float32)
+    jw, probe_val = SimpleNamespace(lm_head=lm_w), {"ok": True}
+    h_pre = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+    h_dec = np.array([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    seen_fmap_updates = []
+    r.update_future_map_greedy = lambda h, lm, inp, n_seq, **kw: seen_fmap_updates.append((int(n_seq), kw.get("next_token_ids")))
+
+    class _FakePlan:
+        pd_role, prefill_token_buckets, decode_buckets, q_chunk, max_prefill_seqs, is_spmd, pp_size, dp_size = "none", (4, 8), (2, 4), 8, 4, False, 1, 1
+        def bucket_decode_shape(self, n_s, pps): return (4, 4, max(1, pps))
+        def bucket_prefill_shape(self, tot, n_s, pps): return (4, 4, max(1, pps))
+        def decode_verify_token_bucket(self, n_t, allow_raise=True): return 4
+        def summary(self): return {"tp_size": 1, "pp_size": 1, "dp_size": 1, "cp_size": 1, "is_spmd": False}
+
+    class _FakeTrunk:
+        plan, _jw_by_phase, _meshes, _kv_phase = _FakePlan(), {"prefill": jw, "decode": jw}, SimpleNamespace(for_phase=lambda _ph: None), "decode"
+        def state(self): return {}
+        def forward_device(self, tok_ids, pos, step, *, mode="prefill", capture_aux_hidden=False, last_token_indices=None, **_kw):
+            del tok_ids, pos, step
+            h_out = h_dec if mode == p.MODE_DECODE else (np.concatenate([h_pre[np.asarray(last_token_indices)], np.zeros((2, 4), np.float32)], axis=0) if last_token_indices is not None else h_pre)
+            return h_out, (np.ones((int(h_out.shape[0]), 4), dtype=np.float32) if capture_aux_hidden else None), None, np.asarray(probe_val["ok"], dtype=np.bool_)
+
+    r._jax_trunk = _FakeTrunk()
+    is_dec = extra_in[p.INPUT_MODE] == p.MODE_DECODE
+    inp = {p.INPUT_TOKEN_IDS: ([1, 2] if is_dec else [1, 2, 3, 4]), p.INPUT_SEQ_LENS: ([5, 6] if is_dec else [0, 0]), p.INPUT_Q_LENS: ([1, 1] if is_dec else [2, 2]), p.INPUT_CU_SEQLENS: ([0, 1, 2] if is_dec else [0, 2, 4]), p.INPUT_BLOCK_TABLES: [[0], [1]], p.INPUT_COMPUTE_LM_HEAD: True, **extra_in}
+    fut, meta = r.forward_dispatch(inp)
+    assert (fut.aux_wire(int(meta.total_tokens)) is not None) is exp_aux_wire
+    mat = r.forward_materialize(fut, meta)
+    assert mat[exp_key][2] == exp_shape and (p.WIRE_HIDDEN_SKIPPED_KEY in mat) is exp_skip_wire and ("hidden_states" not in mat) is exp_skip_wire
+    if is_dec: assert seen_fmap_updates and seen_fmap_updates[0][0] == 2 and seen_fmap_updates[0][1].tolist() == [1, 2]
+    assert r.state()["supports_device_lm_head"] is True and r.state()["supports_device_sampling"] is True
+    probe_val["ok"] = False
+    with pytest.raises(ValueError): r.forward_materialize(*r.forward_dispatch(inp))
+
+
+def test_glm53_bug16_kv_phase_dp_map_lock_compile_cache_and_propose_slice():
+    import threading
+    import jax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from rtp_llm.tpu.worker.models.glm53 import config as g53_cfg, exec_spmd as g53_exec, mtp_draft as g53_mtp, runner as g53_runner
+    from rtp_llm.tpu.worker.runtime import compile_cache, layer_compile
+
+    r = g53_runner.Glm53Runner({})
+    inv_calls = []
+    r._spmd_kv_invalidate = lambda: inv_calls.append(1)
+    r._jax_trunk = SimpleNamespace(_kv_phase="decode", plan=SimpleNamespace(primary_phase="decode"))
+    r._after_kv_write([1, 2], [0], register_used=True)
+    assert inv_calls == []
+    r._jax_trunk._kv_phase = "prefill"
+    r._after_kv_write([1], [0], register_used=False)
+    assert inv_calls == [1]
+    assert r.free_blocks([1]) == {"freed_blocks": 1}
+
+    assert type(r._kv_pool_lock) is type(threading.RLock())
+    r._compile_cache = compile_cache.CompileCacheManager(model_dir="/tmp/m", buckets=(1,), pages_per_seq=1, num_layers=1, enabled=False)
+    ctrl_ex = layer_compile.CompiledLayerExecutor(jax=jax, compile_cache_mgr=r._compile_cache, label="test_cc")
+    assert ctrl_ex.compile_cache is r._compile_cache
+
+    mesh = Mesh(np.array(jax.devices()[:1]), ("dp",))
+    rep = NamedSharding(mesh, P())
+    prop = g53_mtp.Glm53MtpProposer.__new__(g53_mtp.Glm53MtpProposer)
+    prop._runner = SimpleNamespace(page_size=1024)
+    prop.pool = None
+    prop.draft_ctrl = SimpleNamespace(
+        _guard_armed=False, _guard_ctx=lambda *_a, **_k: None, _last_guard_report=None,
+        _meshes=SimpleNamespace(for_phase=lambda _ph: mesh), _layer_exec=layer_compile.CompiledLayerExecutor(jax=jax, label="test_mtp_slice"),
+        propose_steps=lambda *_a, **_k: (jax.device_put(np.array([[21, 22], [31, 32], [0, 0], [0, 0]], np.int32), rep), None, None),
+    )
+    prop._commit_device = lambda acc, *_a: (jax.device_put(np.zeros((4, 4), np.float32), rep), jax.device_put(np.array([11, 12, 0, 0], np.int32), rep), jax.device_put(np.zeros((4, 4), np.float32), rep), None, [0, 1], [1])
+    res_1, fd_1, _, _ = prop.commit_and_propose_device([[5]], np.zeros((1, 4), np.float32), [[0]], [4], 3)
+    assert tuple(int(d) for d in res_1.draft_ids_device.shape) == (4, 3) and tuple(int(d) for d in fd_1.shape) == (4,)
+
+    mw = g53_runner.Glm53Runner({"async_max_in_flight": 2, "mtp_enabled": True, "mtp_gen_num_per_cycle": 2})
+    mw._init_async_runner({"async_max_in_flight": 2}, chain_name="test_mw", capacity=8, row_width=3)
+    mw._mtp_proposer = prop
+    mw._mtp_round_future_map_sharding = lambda: rep
+    rr = mw.mtp_round_dispatch({p.MTP_INPUT_ACCEPTED_TOKENS: [[5]], p.MTP_INPUT_PAIRED_HIDDENS: (np.zeros((1, 4), np.uint16).tobytes(), "bfloat16", [1, 4]), p.MTP_INPUT_DRAFT_BLOCK_TABLES: [[0]], p.MTP_INPUT_DRAFT_KV_LENS: [4], p.MTP_INPUT_NUM_TOKENS: 3, p.MTP_INPUT_REQUEST_SLOTS: [2], p.MTP_INPUT_SKIP_WIRE_HIDDENS: True})
+    assert rr.round_future.materialize()["draft_tokens"] == [[11, 21, 22]]
+    fmap_np = np.asarray(jax.device_get(mw._future_token_ids_map))
+    assert fmap_np[1 + 2 * 3 : 1 + 3 * 3].tolist() == [11, 21, 22]
+    assert "run_dp_kv_migration" not in dir(g53_exec) and g53_cfg.TAG_MLA_KV == "mla_kv"
+
+
+@pytest.mark.parametrize("acc_lens,verify_width,exp_rows", [([1], 4, [0]), ([1, 3], 4, [0, 4, 5, 6])])
+def test_device_paired_hiddens_partial_reject_row_selection(acc_lens, verify_width, exp_rows):
+    from rtp_llm.tpu.worker.modules.speculative.mtp import DevicePairedHiddens, flatten_paired_hiddens
+    from rtp_llm.tpu.worker.runtime.async_spec_pipeline import DeviceSpecStateCache
+
+    cache = DeviceSpecStateCache(max_entries=4)
+    aux = np.arange(len(acc_lens) * verify_width * 4, dtype=np.float32).reshape(len(acc_lens) * verify_width, 4)
+    hdl = cache.put(1, aux=aux, meta=async_chain.make_forward_meta(len(acc_lens) * verify_width, len(acc_lens) * verify_width, 4))
+    resolved = cache.resolve_spec_inputs({p.MTP_INPUT_PAIRED_HIDDENS_HANDLE: hdl, p.MTP_INPUT_PAIRED_HIDDEN_ROWS: exp_rows})
+    ph = resolved[p.MTP_INPUT_PAIRED_HIDDENS]
+    assert type(ph) is DevicePairedHiddens and ph.rows == exp_rows
+    flat = flatten_paired_hiddens(ph)
+    assert flat.shape == (sum(acc_lens), 4)
+    np.testing.assert_array_equal(flat, aux[np.asarray(exp_rows, dtype=np.int64)])
+
+
+def test_fix_b_bucketed_gather_future_host_slice_and_prewarm_kv() -> None:
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from rtp_llm.tpu.worker.modules.base import sampling
+    from rtp_llm.tpu.worker.runtime import pd_wire, runner_base
+    from rtp_llm.tpu.worker.server import RunnerBase, WorkerServer
+
+    x = jnp.arange(15 * 4, dtype=jnp.float32).reshape(15, 4)
+    idx = np.arange(15, dtype=np.int32)
+    gathered, valid_n = sampling.compiled_gather_rows_bucketed(x, idx, return_count=True)
+    assert valid_n == 15 and int(gathered.shape[0]) == 16
+    assert np.allclose(np.asarray(jax.device_get(gathered))[:15], np.arange(60, dtype=np.float32).reshape(15, 4))
+    w = jnp.eye(6, 4, dtype=jnp.float32)
+    fut, sampled_dev = runner_base.build_sampled_step_output(jnp.ones((30, 4), dtype=jnp.float32), None, {p.INPUT_RETURN_SAMPLED_TOKENS: True, p.INPUT_CACHE_DEVICE_HIDDEN: True}, w, n_seq=15, total_toks=30, cu_q=list(range(0, 31, 2)), mode=p.MODE_PREFILL)
+    assert sampled_dev is not None and int(sampled_dev.shape[0]) == 16
+    res = runner_base.TpuModelRunnerBase({}).forward_materialize(fut, async_chain.make_forward_meta(15, 30, 4, skip_wire_hidden=True))
+    assert res[p.OUTPUT_SAMPLED_TOKENS][2] == [15]
+    arr = jnp.arange(20 * 4 * 8, dtype=jnp.uint8).reshape(20, 4, 8)
+    pd_wire.prewarm_kv_gather([arr], caps=(1, 2, 4))
+    got = np.asarray(jax.device_get(pd_wire._gather_arr_raw(arr, jnp.array([2, 5, 7], jnp.int32), jax, jnp)))
+    assert got.shape == (3, 4, 8) and np.array_equal(got[1], np.asarray(arr)[5])
+    r = RunnerBase({"async_max_in_flight": 4})
+    r.async_chain = async_chain.AsyncForwardChain(lambda _in: (None, None, async_chain.make_forward_meta(1, 1, 4)), max_in_flight=4)
+    srv = WorkerServer(host="127.0.0.1", port=0, runner_factory=lambda _c: r)
+    srv._runner, srv._max_combined_in_flight = r, 5
+    st = srv._m_async_stats({})
+    assert "max_observed_in_flight" in st["stats"] and st["stats"]["combined_max_in_flight"] == 5
+
+
+def test_section_b_sync_debug_init_and_batched_sampled_futures(caplog):
+    import logging
+    from unittest.mock import patch
+    import jax
+    import jax.numpy as jnp
+
+    class _DummyRunner(runner_base.GenericAsyncRunnerMixin):
+        def _dispatch_step(self, inputs):
+            del inputs
+            return np.zeros((1, 4), dtype=np.float32), None, async_chain.make_forward_meta(1, 1, 4, mode="prefill")
+
+    # 1. Default sync_debug=False honors async_max_in_flight=2 and enables token_substitutor.
+    r_async = _DummyRunner()
+    r_async._init_async_runner({"async_max_in_flight": 2, "async_token_subst": True})
+    assert r_async._sync_debug is False
+    assert r_async.async_chain is not None and r_async.async_chain.max_in_flight == 2
+    assert r_async.token_substitutor is not None and r_async.token_substitutor.enabled is True
+
+    # 2. sync_debug=True forces max_in_flight=1, async_token_subst=False, skip_wire_hidden=False, logs [TPU-SYNC-DEBUG].
+    r_dbg = _DummyRunner()
+    with caplog.at_level(logging.WARNING):
+        r_dbg._init_async_runner({p.CFG_SYNC_DEBUG: True, "async_max_in_flight": 4, "async_token_subst": True})
+    assert r_dbg._sync_debug is True
+    assert r_dbg.async_chain is not None and r_dbg.async_chain.max_in_flight == 1
+    assert r_dbg.token_substitutor is not None and r_dbg.token_substitutor.enabled is False
+    assert any(p.SYNC_DEBUG_LOG_PREFIX in rec.message for rec in caplog.records)
+    h = r_dbg.async_chain.submit({p.INPUT_TOKEN_IDS: [1], p.INPUT_MODE: p.MODE_DECODE, p.INPUT_SKIP_WIRE_HIDDEN: True})
+    ack = r_dbg.async_chain.fetch(h, timeout_s=5.0)
+    assert p.WIRE_HIDDEN_SKIPPED_KEY not in ack and "hidden_states" in ack
+
+    # 3. SampledOutputFuture batches JaxArrayFuture extras via a single async_d2h_get call.
+    h_dev = jax.device_put(jnp.zeros((1, 4), dtype=jnp.bfloat16))
+    lg_dev = jax.device_put(jnp.array([[0.2, 0.8]], dtype=jnp.float32))
+    tok_dev = jax.device_put(jnp.array([1], dtype=jnp.int32))
+    prb_dev = jax.device_put(jnp.array([0.8], dtype=jnp.float32))
+    d2h_calls = []
+    orig_d2h = runner_base.async_d2h_get
+
+    def _spy_d2h(tensors):
+        d2h_calls.append(len(tensors) if type(tensors) in (list, tuple) else 1)
+        return orig_d2h(tensors)
+
+    with patch.object(runner_base, "async_d2h_get", side_effect=_spy_d2h):
+        fut = runner_base.SampledOutputFuture(h_dev, logits=lg_dev, sampled_tokens=tok_dev, sampled_probs=prb_dev)
+        fut.block_until_ready()
+        extras = fut.extra_keys()
+    assert d2h_calls == [3]
+    assert p.OUTPUT_LOGITS in extras and p.OUTPUT_SAMPLED_TOKENS in extras and p.OUTPUT_SAMPLED_PROBS in extras

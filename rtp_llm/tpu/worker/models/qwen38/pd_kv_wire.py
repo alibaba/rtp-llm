@@ -2,12 +2,14 @@
 """Qwen3.8-Flash-Next native PD KV wire serialization, staging, and opaque tag helpers."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import nullcontext
+import logging
 import threading
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.protocol import INPUT_CACHE_BLOCK_TABLES, INPUT_SEQ_LENS
-from rtp_llm.tpu.worker.runtime import bf16_wire, kv_pools, pd_wire, spmd_mesh
+from rtp_llm.tpu.worker.runtime import bf16_wire, kv_pools, pd_wire, spmd_mesh, spmd_runner
 
 from . import pool_sharding, qsa_paged_attn, slot_lifecycle
 from .batch_types import _np
@@ -15,66 +17,195 @@ from .config import TAG_GDN_STATE, TAG_INDEXER_K, TAG_QSA_KV
 from .mtp_exec import TAG_DRAFT_KV
 
 _MROPE_TAG_MAGIC = 0x4D525031
+_LOGGER = logging.getLogger(__name__)
 _STATE_TAGS: Tuple[str, ...] = ("linear", "ple_conv_state", "ple_ngram_ctx", "indexer_state", "indexer_rope_positions")
 _DRAFT_TAGS = frozenset({TAG_DRAFT_KV, "draft_indexer_kv", "draft_indexer_state"})
 _NATIVE_TAGS = frozenset(set(_STATE_TAGS) | {TAG_GDN_STATE, "indexer_kv"} | set(_DRAFT_TAGS))
 _IDX_FP8_WRITE_JITS: Dict[Any, Any] = {}
-_ROW_SLICE_JITS: Dict[Any, Any] = {}
+_ROW_SLICE_JITS: "OrderedDict[Any, Any]" = OrderedDict()
+_ROW_SLICE_JITS_MAX = 1024
 _IDX_FP8_WRITE_JITS_LOCK = threading.Lock()
 _ZERO_LINEAR_BLK_CACHE: Dict[Tuple[Any, ...], bytes] = {}
 
 
+def _mv(m: Any, k: Any, default: Any = None) -> Any:
+    return m[k] if (m is not None and k in m) else default
+
+
+def _slice_raw(a: Any, ix: Any) -> Any:
+    return a[ix]
+
+
+def _slice_bf16_u16(a: Any, ix: Any) -> Any:
+    import jax
+    from jax import numpy as jnp
+
+    return jax.lax.bitcast_convert_type(a[ix], jnp.uint16)
+
+
+def _slice_fp8_u8(a: Any, ix: Any) -> Any:
+    import jax
+    from jax import numpy as jnp
+
+    return jax.lax.bitcast_convert_type(a[ix], jnp.uint8)
+
+
+def _slice_cast_bf16_u16(a: Any, ix: Any) -> Any:
+    import jax
+    from jax import numpy as jnp
+
+    return jax.lax.bitcast_convert_type(a[ix].astype(jnp.bfloat16), jnp.uint16)
+
+
+_SLICE_KERNELS: Dict[str, Any] = {"raw": _slice_raw, "bf16_u16": _slice_bf16_u16, "fp8_u8": _slice_fp8_u8, "cast_bf16_u16": _slice_cast_bf16_u16}
+
+
+def _slice_mode_for(arr_dt: str, cast_bf16: bool) -> Tuple[str, str]:
+    mode = "bf16_u16" if arr_dt == "bfloat16" else ("fp8_u8" if arr_dt == "float8_e4m3fn" else ("cast_bf16_u16" if cast_bf16 else "raw"))
+    out_dt = "uint16" if mode in ("bf16_u16", "cast_bf16_u16") else ("uint8" if mode == "fp8_u8" else arr_dt)
+    return mode, out_dt
+
+
+def _get_row_slice_jit(ck: Any, jax_mod: Any, mode: str, *, dev: Any = None, out_sharding: Any = None) -> Any:
+    with _IDX_FP8_WRITE_JITS_LOCK:
+        fn = _ROW_SLICE_JITS[ck] if ck in _ROW_SLICE_JITS else None
+        if fn is not None:
+            _ROW_SLICE_JITS.move_to_end(ck)
+            return fn
+        kernel = _SLICE_KERNELS[mode]
+        tgt_sh = jax_mod.sharding.SingleDeviceSharding(dev) if dev is not None else out_sharding
+        fn = jax_mod.jit(kernel, out_shardings=tgt_sh) if tgt_sh is not None else jax_mod.jit(kernel)
+        _ROW_SLICE_JITS[ck] = fn
+        while len(_ROW_SLICE_JITS) > _ROW_SLICE_JITS_MAX:
+            _ROW_SLICE_JITS.popitem(last=False)
+        return fn
+
+
+def prewarm_row_slice_jits(arr_specs: Sequence[Tuple[Any, bool]], caps: Sequence[int] = (1, 2, 4, 8, 16, 32, 64)) -> int:
+    """Precompile bucketed ``_ROW_SLICE_JITS`` shard/global slice kernels for ``kv_wire_read``."""
+    np = _np()
+    seen_arr, seen_loc, futs, jax = set(), set(), [], None
+    for arr, cast_bf16 in arr_specs:
+        if not pd_wire.is_jax_array(arr):
+            continue
+        if jax is None:
+            import jax
+        arr_dt, sh = str(arr.dtype), pd_wire.arr_sharding(arr)
+        mode, _ = _slice_mode_for(arr_dt, bool(cast_bf16))
+        ak = (tuple(int(d) for d in arr.shape), arr_dt, spmd_runner._sharding_key(sh), mode)
+        if ak in seen_arr:
+            continue
+        seen_arr.add(ak)
+        if spmd_mesh.is_fully_addressable(arr):
+            dim0, repl_done = int(arr.shape[0]), False
+            for sh_d in arr.addressable_shards:
+                sl0 = sh_d.index[0]
+                if type(sl0) is not slice or int(sh_d.data.shape[0]) <= 0:
+                    continue
+                is_repl = sl0.indices(dim0) == (0, dim0, 1) and all(sl == slice(None) for sl in sh_d.index[1:])
+                if is_repl and repl_done:
+                    continue
+                if is_repl:
+                    repl_done = True
+                dev = spmd_mesh.ensure_local_device(jax, sh_d.device)
+                sh_shape = tuple(int(d) for d in sh_d.data.shape)
+                lk_base = (id(jax), sh_shape, arr_dt, dev, mode)
+                if lk_base in seen_loc:
+                    continue
+                seen_loc.add(lk_base)
+                max_cap = 1 << (sh_shape[0] - 1).bit_length()
+                for cap in caps:
+                    c_i = int(cap)
+                    if c_i <= max_cap:
+                        ck_loc = ("local_sh", id(jax), sh_shape, arr_dt, c_i, dev, mode)
+                        fn_loc = _get_row_slice_jit(ck_loc, jax, mode, dev=dev)
+                        futs.append(fn_loc(sh_d.data, jax.device_put(np.zeros((c_i,), dtype=np.int32), dev)))
+        else:
+            n_pg = int(arr.shape[0])
+            for cap in caps:
+                c_i = int(cap)
+                if c_i <= n_pg:
+                    ck = (id(jax), tuple(int(d) for d in arr.shape), arr_dt, spmd_runner._sharding_key(sh), mode, c_i)
+                    fn = _get_row_slice_jit(ck, jax, mode, out_sharding=sh)
+                    futs.append(fn(arr, spmd_mesh.put_replicated_for_array(jax, arr, np.zeros((c_i,), dtype=np.int32))))
+    if futs:
+        assert jax is not None
+        jax.block_until_ready(futs)
+    return len(futs)
+
+
 def _snapshot_rows_device(arr: Any, idx_np: Any, *, cast_bf16: bool = False) -> Tuple[Any, str]:
-    """Slice rows on device into a fresh non-donated buffer so subsequent donations cannot race."""
+    """Slice rows on device locally per shard (zero P() collective) into a non-donated buffer."""
     np = _np()
     if not pd_wire.is_jax_array(arr):
         return np.asarray(arr[idx_np]).copy(), str(arr.dtype)
     import jax
-    import jax.numpy as jnp
+
+    arr_dt = str(arr.dtype)
+    mode, out_dt = _slice_mode_for(arr_dt, cast_bf16)
+    idx_1d = np.asarray(idx_np, dtype=np.int32).reshape(-1)
+    if idx_1d.size == 0:
+        return np.empty((0,) + tuple(int(d) for d in arr.shape[1:]), dtype=np.dtype(out_dt)), out_dt
+    if spmd_mesh.is_fully_addressable(arr):
+        idx_list, dim0, seen, pieces = [int(v) for v in idx_1d], int(arr.shape[0]), set(), []
+        for sh_d in arr.addressable_shards:
+            sl0 = sh_d.index[0]
+            if type(sl0) is not slice:
+                pieces = []
+                break
+            start, stop, step = sl0.indices(dim0)
+            pos_list = [(out_i, (g - start) // step) for out_i, g in enumerate(idx_list) if start <= g < stop and (g - start) % step == 0]
+            tail = sh_d.index[1:]
+            tail_key = tuple((sl.start, sl.stop, sl.step) if type(sl) is slice else sl for sl in tail)
+            s_key = (tail_key, tuple(p for p, _ in pos_list))
+            if not pos_list or s_key in seen:
+                continue
+            seen.add(s_key)
+            dev = spmd_mesh.ensure_local_device(jax, sh_d.device)
+            b_loc, _ = pd_wire._bucket_idx_np(np.asarray([li for _, li in pos_list], dtype=np.int32))
+            cap_loc = int(b_loc.size)
+            ck_loc = ("local_sh", id(jax), tuple(int(d) for d in sh_d.data.shape), arr_dt, cap_loc, dev, mode)
+            fn_loc = _get_row_slice_jit(ck_loc, jax, mode, dev=dev)
+            sub_p = fn_loc(sh_d.data, jax.device_put(b_loc, dev))
+            if "copy_to_host_async" in dir(sub_p):
+                sub_p.copy_to_host_async()
+            pieces.append(([p for p, _ in pos_list], tail, sub_p))
+        if pieces:
+            if len(pieces) == 1 and all(sl == slice(None) for sl in pieces[0][1]) and pieces[0][0] == list(range(len(idx_list))):
+                p0 = pieces[0][2]
+                return (p0 if int(p0.shape[0]) == len(idx_list) else ("slice", p0, len(idx_list))), out_dt
+            return ("shards", len(idx_list), tuple(int(d) for d in arr.shape[1:]), pieces), out_dt
 
     sh = pd_wire.arr_sharding(arr)
-    mesh = pd_wire.sharding_mesh(sh)
-    out_sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if mesh is not None else None
-    idx_dev = spmd_mesh.put_replicated_for_array(jax, arr, np.asarray(idx_np, dtype=np.int32))
-    arr_dt = str(arr.dtype)
-    mode = (
-        "bf16_u16"
-        if arr_dt == "bfloat16"
-        else ("fp8_u8" if arr_dt == "float8_e4m3fn" else ("cast_bf16_u16" if cast_bf16 else "raw"))
-    )
-    ck = (id(jax), tuple(int(d) for d in arr.shape), arr_dt, sh, out_sh, mode)
-    with _IDX_FP8_WRITE_JITS_LOCK:
-        fn = _ROW_SLICE_JITS[ck] if ck in _ROW_SLICE_JITS else None
-        if fn is None:
-            def _slice(a: Any, ix: Any) -> Any:
-                sub = a[ix]
-                if mode == "bf16_u16":
-                    return jax.lax.bitcast_convert_type(sub, jnp.uint16)
-                if mode == "fp8_u8":
-                    return jax.lax.bitcast_convert_type(sub, jnp.uint8)
-                if mode == "cast_bf16_u16":
-                    return jax.lax.bitcast_convert_type(sub.astype(jnp.bfloat16), jnp.uint16)
-                return sub
-
-            kw: Dict[str, Any] = {}
-            if out_sh is not None:
-                kw["out_shardings"] = out_sh
-            fn = jax.jit(_slice, **kw)
-            if len(_ROW_SLICE_JITS) < 128:
-                _ROW_SLICE_JITS[ck] = fn
+    b_idx, n_valid = pd_wire._bucket_idx_np(idx_1d)
+    cap = int(b_idx.size)
+    idx_dev = spmd_mesh.put_replicated_for_array(jax, arr, b_idx)
+    ck = (id(jax), tuple(int(d) for d in arr.shape), arr_dt, spmd_runner._sharding_key(sh), mode, cap)
+    fn = _get_row_slice_jit(ck, jax, mode, out_sharding=sh)
     sub = fn(arr, idx_dev)
     if spmd_mesh.is_fully_addressable(sub) and "copy_to_host_async" in dir(sub):
         sub.copy_to_host_async()
-    out_dt = "uint16" if mode in ("bf16_u16", "cast_bf16_u16") else ("uint8" if mode == "fp8_u8" else arr_dt)
-    return sub, out_dt
+    return (sub if cap == n_valid else ("slice", sub, n_valid)), out_dt
 
 
 def _snapshot_to_host_np(sub: Any, out_dt: str) -> Any:
     np = _np()
     if type(sub) is np.ndarray:
-        return sub
+        return np.asarray(sub, dtype=np.dtype(out_dt)) if str(sub.dtype) != out_dt else sub
     import jax
 
+    if type(sub) is tuple and len(sub) == 3 and sub[0] == "slice":
+        host = np.asarray(spmd_mesh.to_host_np(jax, sub[1]))[: int(sub[2])]
+        return np.asarray(host, dtype=np.dtype(out_dt)) if str(host.dtype) != out_dt else host
+    if type(sub) is tuple and len(sub) == 4 and sub[0] == "shards":
+        _, n_out, tail_shape, pieces = sub
+        out = np.empty((int(n_out),) + tuple(tail_shape), dtype=np.dtype(out_dt))
+        for out_pos, tail_sl, piece_dev in pieces:
+            p_np = np.asarray(jax.device_get(piece_dev))[: len(out_pos)]
+            if str(p_np.dtype) != out_dt:
+                p_np = np.asarray(p_np, dtype=np.dtype(out_dt))
+            out[(np.asarray(out_pos, dtype=np.intp),) + tuple(tail_sl)] = p_np
+        return out
     host = np.asarray(spmd_mesh.to_host_np(jax, sub))
     return np.asarray(host, dtype=np.dtype(out_dt)) if str(host.dtype) != out_dt else host
 
@@ -139,8 +270,102 @@ def staged_specs(cfg: Any) -> Tuple[Tuple[str, Optional[Tuple[int, ...]]], ...]:
     )
 
 
-def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: Mapping[str, Any], row_idx: int) -> bool:
-    np, cfg, st, touched = _np(), runner.qwen38_config, runner._store, False
+def _cbt_candidates(cbt: Any, tag: str, row_idx: int, *, reverse: bool) -> List[int]:
+    if type(cbt) is not dict:
+        return []
+    rows = _mv(cbt, tag)
+    if type(rows) not in (list, tuple) or not (0 <= int(row_idx) < len(rows)):
+        return []
+    row = rows[int(row_idx)]
+    if type(row) not in (list, tuple):
+        return []
+    non_neg = [int(b) for b in row if b is not None and int(b) >= 0]
+    if not non_neg:
+        return []
+    pos = [b for b in non_neg if b > 0]
+    ordered = list(reversed(pos)) if reverse else list(pos)
+    allow_zero = (0 in non_neg) and (not pos or (row[0] is not None and int(row[0]) == 0))
+    if allow_zero and 0 not in ordered:
+        ordered.append(0)
+    return list(dict.fromkeys(ordered))
+
+
+def _staged_block_present(staged_tag: Any, blk: int, lyrs: Optional[Sequence[int]]) -> bool:
+    if type(staged_tag) is not dict or not staged_tag:
+        return False
+    if lyrs is None:
+        return int(blk) in staged_tag
+    return any((int(blk), int(l)) in staged_tag for l in lyrs)
+
+
+def resolve_staged_block(runner: Any, tag: str, lyrs: Optional[Sequence[int]], cbt: Any, row_idx: int, *, hint: Optional[int] = None) -> Optional[int]:
+    staged = runner._staged if ("_staged" in dir(runner) and type(runner._staged) is dict) else None
+    staged_tag = _mv(staged, tag)
+    if not staged_tag:
+        return None
+    if hint is not None and _staged_block_present(staged_tag, int(hint), lyrs):
+        return int(hint)
+    return next((int(b) for b in _cbt_candidates(cbt, tag, row_idx, reverse=(tag != "linear")) if _staged_block_present(staged_tag, b, lyrs)), None)
+
+
+def resolve_row_state_blocks(
+    runner: Any, inputs: Mapping[str, Any], row_idx: int, raw_tails: Mapping[str, int], *, fresh: bool, is_decode: bool, rid_key: Optional[str],
+) -> Tuple[Dict[str, int], bool]:
+    cbt = _mv(inputs, INPUT_CACHE_BLOCK_TABLES)
+    specs = staged_specs(runner.qwen38_config)
+    tails_out: Dict[str, int] = dict(raw_tails)
+    known_sl = _mv(runner._rec_rid_to_slot, rid_key) if rid_key is not None else None
+    slot_blks = runner._slot_blks if "_slot_blks" in dir(runner) else {}
+    bound_map = _mv(slot_blks, int(known_sl), {}) if known_sl is not None else {}
+    blk_to_slot = runner._blk_to_slot if "_blk_to_slot" in dir(runner) else {}
+    has_staged = False
+    for tag, lyrs in specs:
+        if not fresh:
+            sb = resolve_staged_block(runner, tag, lyrs, cbt, row_idx, hint=_mv(tails_out, tag))
+            if sb is not None:
+                tails_out[tag] = sb
+                has_staged = True
+                continue
+        cands = _cbt_candidates(cbt, tag, row_idx, reverse=(tag != "linear"))
+        if not fresh:
+            if (bb := _mv(bound_map, tag)) is not None and int(bb) in cands:
+                tails_out[tag] = int(bb)
+                continue
+            if (cont_b := next((b for b in cands if (tag, int(b)) in blk_to_slot), None)) is not None:
+                tails_out[tag] = int(cont_b)
+                continue
+        if tag == "linear" and is_decode and cands:
+            tails_out[tag] = int(cands[0])
+        elif tag == "linear" and _mv(tails_out, tag) is None and cands:
+            tails_out[tag] = int(cands[0])
+    return tails_out, has_staged
+
+
+def row_staged_tags(
+    runner: Any, inputs: Mapping[str, Any], row_idx: int, tails: Optional[Mapping[str, int]] = None,
+) -> Set[str]:
+    cbt = _mv(inputs, INPUT_CACHE_BLOCK_TABLES)
+    return {
+        tag
+        for tag, lyrs in staged_specs(runner.qwen38_config)
+        if resolve_staged_block(runner, tag, lyrs, cbt, row_idx, hint=_mv(tails, tag)) is not None
+    }
+
+
+def _blocks_overlap_rs(runner: Any, blocks: Sequence[int]) -> bool:
+    rs = runner._decode_rs
+    if rs is None or rs._stacked is None or rs._layout is None:
+        return False
+    bset = {int(b) for b in blocks}
+    active = set(rs._layout.blocks)
+    return any(b in active for b in bset)
+
+
+def materialize_staged(
+    runner: Any, sl: int, tails: Mapping[str, int], inputs: Mapping[str, Any], row_idx: int,
+    *, preserve_unstaged: bool = False,
+) -> bool:
+    np, cfg, st = _np(), runner.qwen38_config, runner._store
     rec_rows: List[Any] = []
     rec_tgts: List[Tuple[Dict[Any, Any], Any]] = []
     conv_rows: List[Any] = []
@@ -149,15 +374,28 @@ def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: M
     ple_tgts: List[Tuple[Dict[Any, Any], Any]] = []
     ring_rows: List[Any] = []
     ring_tgts: List[Tuple[Dict[Any, Any], Any]] = []
-    rope_arr = None
+    cbt, specs, consumed_tags, hist, rope_arr, touched = _mv(inputs, INPUT_CACHE_BLOCK_TABLES), staged_specs(cfg), [], None, None, False
+    spec_map = {tag: lyrs for tag, lyrs in specs}
     with _lock_ctx(runner, "_staged_lock"):
         rs = runner._decode_rs
         direct_stacked = rs is not None and rs._stacked is not None and rs._layout is not None and sl in rs._layout.slot_map
         slot_coord: Tuple[int, ...] = rs._layout.slot_map[sl] if direct_stacked else (int(sl),)
-        if (bl := (tails["linear"] if "linear" in tails else None)) is not None:
+        resolved: Dict[str, Optional[int]] = {}
+        staged_unmatched: List[str] = []
+        for tag, lyrs in specs:
+            blk = resolve_staged_block(runner, tag, lyrs, cbt, row_idx, hint=_mv(tails, tag))
+            resolved[tag] = blk
+            if blk is None and type(cbt) is dict and tag in runner._staged and runner._staged[tag]:
+                cands = _cbt_candidates(cbt, tag, row_idx, reverse=(tag != "linear"))
+                if any(_staged_block_present(runner._staged[tag], b, lyrs) for b in cands):
+                    staged_unmatched.append(tag)
+        if staged_unmatched:
+            _LOGGER.warning("qwen38 staged entries present for row=%d tags=%s but lookup missed; preserving staged", row_idx, staged_unmatched)
+        if (bl := _mv(resolved, "linear")) is not None:
+            lin_map = runner._staged["linear"]
             for l in cfg.gdn_layers:
                 li = int(l)
-                if (pr := runner._staged["linear"].pop((bl, li), None)) is not None:
+                if (pr := _mv(lin_map, (bl, li))) is not None:
                     rec_rows.append(np.asarray(pr[0]))
                     conv_rows.append(np.asarray(pr[1]))
                     if direct_stacked:
@@ -166,68 +404,78 @@ def materialize_staged(runner: Any, sl: int, tails: Mapping[str, int], inputs: M
                     else:
                         rec_tgts.append((st.gdn_recurrent, li))
                         conv_tgts.append((st.gdn_conv, li))
-                    touched = True
-        if (bk := (tails["ple_conv_state"] if "ple_conv_state" in tails else None)) is not None:
+            if rec_rows:
+                consumed_tags.append("linear")
+        if (bk := _mv(resolved, "ple_conv_state")) is not None:
+            ple_map = runner._staged["ple_conv_state"]
             for l in cfg.ple_layers:
                 li = int(l)
-                if (v := runner._staged["ple_conv_state"].pop((bk, li), None)) is not None and li in st.ple_conv:
+                has_ple_tgt = (direct_stacked and ("ple_conv", li) in rs._stacked) or (not direct_stacked and st is not None and li in st.ple_conv)
+                if (v := _mv(ple_map, (bk, li))) is not None and has_ple_tgt:
                     ple_rows.append(np.asarray(v))
                     ple_tgts.append((rs._stacked, ("ple_conv", li)) if direct_stacked else (st.ple_conv, li))
-                    touched = True
-        if (bk := (tails["indexer_state"] if "indexer_state" in tails else None)) is not None:
+            if ple_rows:
+                consumed_tags.append("ple_conv_state")
+        if (bk := _mv(resolved, "indexer_state")) is not None:
+            idx_map = runner._staged["indexer_state"]
             for l in cfg.full_attn_layers:
                 li = int(l)
-                if (v := runner._staged["indexer_state"].pop((bk, li), None)) is not None and li in st.ring:
+                has_ring_tgt = (direct_stacked and ("ring", li) in rs._stacked) or (not direct_stacked and st is not None and li in st.ring)
+                if (v := _mv(idx_map, (bk, li))) is not None and has_ring_tgt:
                     ring_rows.append(np.asarray(v))
                     ring_tgts.append((rs._stacked, ("ring", li)) if direct_stacked else (st.ring, li))
-                    touched = True
-        if (bc := (tails["ple_ngram_ctx"] if "ple_ngram_ctx" in tails else None)) is not None and (hist := runner._staged["ple_ngram_ctx"].pop(bc, None)) is not None:
-            runner._ple_history[sl] = list(hist)
-            touched = True
-        if (br := (tails["indexer_rope_positions"] if "indexer_rope_positions" in tails else None)) is not None:
+            if ring_rows:
+                consumed_tags.append("indexer_state")
+        if (bc := _mv(resolved, "ple_ngram_ctx")) is not None and (raw_hist := _mv(runner._staged["ple_ngram_ctx"], bc)) is not None:
+            hist = list(raw_hist)
+            consumed_tags.append("ple_ngram_ctx")
+        if (br := _mv(resolved, "indexer_rope_positions")) is not None:
+            rp_map = runner._staged["indexer_rope_positions"]
             for l in cfg.full_attn_layers:
-                rv = runner._staged["indexer_rope_positions"].pop((br, int(l)), None)
-                if rope_arr is None and rv is not None:
+                rv = _mv(rp_map, (br, int(l)))
+                if rv is not None:
                     rope_arr = rv
-        cbt = inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None
-        if type(cbt) is dict:
-            for tag, lyrs in staged_specs(cfg):
-                rows = cbt[tag] if tag in cbt else None
-                if type(rows) in (list, tuple) and row_idx < len(rows):
-                    for b in rows[row_idx]:
-                        if b is not None and int(b) >= 0:
-                            if lyrs is None:
-                                runner._staged[tag].pop(int(b), None)
-                            else:
-                                for l in lyrs:
-                                    runner._staged[tag].pop((int(b), int(l)), None)
-    group_entries: List[Tuple[Any, Sequence[Tuple[Dict[Any, Any], Any]]]] = []
-    for r_list, t_list in ((rec_rows, rec_tgts), (conv_rows, conv_tgts), (ple_rows, ple_tgts), (ring_rows, ring_tgts)):
-        if r_list:
-            group_entries.append((np.stack(r_list, axis=0), t_list))
-    if group_entries:
-        jax_mod = (runner._decode_rs._jax if runner._decode_rs is not None else None)
-        if direct_stacked:
-            with _lock_ctx(runner, "_rs_pool_lock"):
+                    consumed_tags.append("indexer_rope_positions")
+                    break
+        group_entries: List[Tuple[Any, Sequence[Tuple[Dict[Any, Any], Any]]]] = []
+        for r_list, t_list in ((rec_rows, rec_tgts), (conv_rows, conv_tgts), (ple_rows, ple_tgts), (ring_rows, ring_tgts)):
+            if r_list:
+                group_entries.append((np.stack(r_list, axis=0), t_list))
+        if group_entries:
+            jax_mod = runner._decode_rs._jax if runner._decode_rs is not None else None
+            with (_lock_ctx(runner, "_rs_pool_lock") if direct_stacked else nullcontext()):
                 pool_sharding.batch_scatter_staged_groups(jax_mod, group_entries, slot_coord)
-        else:
-            pool_sharding.batch_scatter_staged_groups(jax_mod, group_entries, slot_coord)
-    if rope_arr is not None:
-        touched = True
-        if st is not None and 0 <= sl < st.state_slots:
-            rnp = np.asarray(rope_arr, np.int32)
-            if rnp.ndim == 2 and rnp.shape[0] >= 1 and rnp.shape[1] >= 3:
-                st.open_blk_pos0[sl] = rnp[0, :3]
-            has_magic = rnp.ndim == 2 and rnp.shape[0] >= 2 and rnp.shape[1] >= 3 and int(rnp[1, 2]) == _MROPE_TAG_MAGIC
-            st.mrope_delta[sl] = np.int32(int(rnp[1, 0])) if has_magic else np.int32(0)
-            st.has_mrope_delta[sl] = bool(int(rnp[1, 1])) if has_magic else False
-    elif touched and st is not None and 0 <= sl < st.state_slots:
-        c = max(1, int(cfg.indexer_compress_ratio))
-        slens = inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else ()
-        prev = int(slens[row_idx]) if 0 <= row_idx < len(slens) else 0
-        st.open_blk_pos0[sl] = (prev // c) * c
-        st.mrope_delta[sl] = np.int32(0)
-        st.has_mrope_delta[sl] = False
+            touched = True
+        if hist is not None:
+            runner._ple_history[sl] = hist
+            touched = True
+        if rope_arr is not None:
+            touched = True
+            if st is not None and 0 <= sl < st.state_slots:
+                rnp = np.asarray(rope_arr, np.int32)
+                if rnp.ndim == 2 and rnp.shape[0] >= 1 and rnp.shape[1] >= 3:
+                    st.open_blk_pos0[sl] = rnp[0, :3]
+                has_magic = rnp.ndim == 2 and rnp.shape[0] >= 2 and rnp.shape[1] >= 3 and int(rnp[1, 2]) == _MROPE_TAG_MAGIC
+                st.mrope_delta[sl] = np.int32(int(rnp[1, 0])) if has_magic else np.int32(0)
+                st.has_mrope_delta[sl] = bool(int(rnp[1, 1])) if has_magic else False
+        elif touched and not (preserve_unstaged or ("_preserve_unstaged_slots" in dir(runner) and int(sl) in runner._preserve_unstaged_slots)):
+            if st is not None and 0 <= sl < st.state_slots:
+                c = max(1, int(cfg.indexer_compress_ratio))
+                slens = _mv(inputs, INPUT_SEQ_LENS, ())
+                prev = int(slens[row_idx]) if 0 <= row_idx < len(slens) else 0
+                st.open_blk_pos0[sl] = (prev // c) * c
+                st.mrope_delta[sl] = np.int32(0)
+                st.has_mrope_delta[sl] = False
+        for tag in consumed_tags:
+            lyrs = _mv(spec_map, tag)
+            to_pop: List[int] = []
+            if (r_blk := _mv(resolved, tag)) is not None:
+                to_pop.append(int(r_blk))
+            if type(cbt) is dict and type(rows := _mv(cbt, tag)) in (list, tuple) and 0 <= int(row_idx) < len(rows):
+                to_pop.extend(int(b) for b in rows[int(row_idx)] if b is not None and int(b) >= 0)
+            for b in dict.fromkeys(to_pop):
+                for key in ((b,) if lyrs is None else ((b, int(l)) for l in lyrs)):
+                    runner._staged[tag].pop(key, None)
     return touched
 
 
@@ -273,10 +521,7 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
                     runner._sync_store_to_pools(sync_stacked=(idx_i == 0), tag=TAG_INDEXER_K, layers=[li])
                     arr_i = st.indexer[li] if st is not None else pl.indexer(li)
                     snapshots_idx.append(_snapshot_rows_device(arr_i, idx_np, cast_bf16=True))
-        return b"".join(
-            pd_wire.pack_opaque_blocks(_snapshot_to_host_np(sub, out_dt), dtype="bfloat16")
-            for sub, out_dt in snapshots_idx
-        )
+        return b"".join(pd_wire.pack_opaque_blocks(_snapshot_to_host_np(sub, out_dt), dtype="bfloat16") for sub, out_dt in snapshots_idx)
     nb = pd_wire.validate_linear_blocks(blocks, unique=True)
     if base == "linear":
         nl = pd_wire.validate_layer_indices(layers, cfg.gdn_layers, base)
@@ -288,22 +533,17 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
         with _IDX_FP8_WRITE_JITS_LOCK:
             zero_blk = _ZERO_LINEAR_BLK_CACHE[z_key] if z_key in _ZERO_LINEAR_BLK_CACHE else None
             if zero_blk is None:
-                if wt.tp_size <= 1:
-                    z_sw = np.zeros((nv, dv, dk), np.float32)
-                    z_cw = np.zeros((km1, int(cfg.gdn_conv_dim)), np.float32)
-                else:
-                    z_sw, z_cw = pd_wire.slice_linear_tp_shard(
-                        np.zeros((nv, dv, dk), np.float32), np.zeros((km1, int(cfg.gdn_conv_dim)), np.float32),
-                        wt.tp_rank, wt.tp_size, num_k_heads=nk, num_v_heads=nv, k_dim=dk, v_dim=dv,
-                    )
+                z_sw, z_cw = np.zeros((nv, dv, dk), np.float32), np.zeros((km1, int(cfg.gdn_conv_dim)), np.float32)
+                if wt.tp_size > 1:
+                    z_sw, z_cw = pd_wire.slice_linear_tp_shard(z_sw, z_cw, wt.tp_rank, wt.tp_size, num_k_heads=nk, num_v_heads=nv, k_dim=dk, v_dim=dv)
                 zero_blk = pd_wire.pack_linear_block(z_sw, z_cw, ssm_dtype=sdt, conv_dtype=cdt)
                 if len(_ZERO_LINEAR_BLK_CACHE) < 64:
                     _ZERO_LINEAR_BLK_CACHE[z_key] = zero_blk
         staged_hits: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
         dev_snaps: Dict[int, Tuple[List[int], Tuple[Any, str], Tuple[Any, str]]] = {}
-        with _lock_ctx(runner, "_rs_pool_lock"):
-            runner._sync_store_to_pools(tag=base)
-            with _lock_ctx(runner, "_staged_lock"):
+        with _lock_ctx(runner, "_staged_lock"):
+            with _lock_ctx(runner, "_rs_pool_lock"):
+                runner._sync_store_to_pools(tag=base)
                 slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[("linear", b)] if ("linear", b) in runner._blk_to_slot else None) for b in nb]
                 staged_lin = runner._staged["linear"]
                 for l in nl:
@@ -355,9 +595,9 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
     if base == "ple_ngram_ctx":
         keep, eos = cfg.ngram_size - 1, int(cfg.eos_token_id)
         hist_srcs: List[Optional[Sequence[int]]] = []
-        with _lock_ctx(runner, "_rs_pool_lock"):
-            runner._sync_store_to_pools(tag=base)
-            with _lock_ctx(runner, "_staged_lock"):
+        with _lock_ctx(runner, "_staged_lock"):
+            with _lock_ctx(runner, "_rs_pool_lock"):
+                runner._sync_store_to_pools(tag=base)
                 for b in nb:
                     if b in runner._staged[base]:
                         src = runner._staged[base][b]
@@ -371,9 +611,9 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
     if base == "ple_conv_state":
         ple_staged: Dict[Tuple[int, int], Any] = {}
         ple_snaps: Dict[int, Tuple[List[int], Tuple[Any, str]]] = {}
-        with _lock_ctx(runner, "_rs_pool_lock"):
-            runner._sync_store_to_pools(tag=base)
-            with _lock_ctx(runner, "_staged_lock"):
+        with _lock_ctx(runner, "_staged_lock"):
+            with _lock_ctx(runner, "_rs_pool_lock"):
+                runner._sync_store_to_pools(tag=base)
                 slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[(base, b)] if (base, b) in runner._blk_to_slot else None) for b in nb]
                 for l in nl:
                     need_i_p: List[int] = []
@@ -408,9 +648,9 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
         return b"".join(out_p)
     if base == "indexer_rope_positions":
         rp_rows_by_layer: List[List[Any]] = []
-        with _lock_ctx(runner, "_rs_pool_lock"):
-            runner._sync_store_to_pools(tag=base)
-            with _lock_ctx(runner, "_staged_lock"):
+        with _lock_ctx(runner, "_staged_lock"):
+            with _lock_ctx(runner, "_rs_pool_lock"):
+                runner._sync_store_to_pools(tag=base)
                 for l in nl:
                     rows_rp = []
                     for b in nb:
@@ -430,9 +670,9 @@ def kv_wire_read(runner: Any, blocks: List[int], layers: Optional[List[int]], ta
         return b"".join(pd_wire.pack_opaque_blocks(rows_rp, dtype=edt) for rows_rp in rp_rows_by_layer)
     idx_staged: Dict[Tuple[int, int], Any] = {}
     idx_snaps: Dict[int, Tuple[List[int], Tuple[Any, str]]] = {}
-    with _lock_ctx(runner, "_rs_pool_lock"):
-        runner._sync_store_to_pools(tag=base)
-        with _lock_ctx(runner, "_staged_lock"):
+    with _lock_ctx(runner, "_staged_lock"):
+        with _lock_ctx(runner, "_rs_pool_lock"):
+            runner._sync_store_to_pools(tag=base)
             slots_by_idx = [_touch_runner_slot(runner, runner._blk_to_slot[(base, b)] if (base, b) in runner._blk_to_slot else None) for b in nb]
             for l in nl:
                 need_i_r: List[int] = []
@@ -525,9 +765,6 @@ def _blocks_overlap_rs(runner: Any, blocks: Sequence[int]) -> bool:
         return False
     bset = {int(b) for b in blocks}
     active = set(rs._layout.blocks)
-    if rs._alloc is not None:
-        active.update(rs._alloc._pages._fwd.keys())
-        active.update(rs._alloc._pages._fwd.values())
     return bool(bset & active)
 
 
@@ -646,6 +883,51 @@ class _SafeLayerReadyGroup(kv_pools.LayerReadyGroup):
                 return
 
 
+def _pick_indexer_arrays(st: Any, pl: Any, li: int, base: str) -> Tuple[Any, ...]:
+    has_fp8_st = st is not None and "indexer_fp8" in dir(st) and "indexer_scale" in dir(st)
+    has_fp8_pl = pl is not None and "indexer_fp8" in dir(pl) and "indexer_scale" in dir(pl)
+    if st is not None:
+        if base == "indexer_kv" and has_fp8_st:
+            return (_mv(st.indexer, li), _mv(st.indexer_fp8, li), _mv(st.indexer_scale, li), _mv(st.ring, li))
+        return (_mv(st.indexer, li), _mv(st.ring, li))
+    if pl is not None:
+        if base == "indexer_kv" and has_fp8_pl:
+            return (pl.indexer(li), pl.indexer_fp8(li), pl.indexer_scale(li))
+        return (pl.indexer(li),)
+    return ()
+
+
+def _collect_desc_arrays(desc: Any, st: Any, li: int) -> List[Any]:
+    arrs = list(desc.get_arrays(li))
+    if st is not None:
+        if desc.tag == TAG_QSA_KV:
+            extras: Tuple[Any, ...] = (_mv(st.qsa_k, li), _mv(st.qsa_v, li))
+        elif "indexer_fp8" in dir(st) and "indexer_scale" in dir(st):
+            extras = (_mv(st.indexer, li), _mv(st.indexer_fp8, li), _mv(st.indexer_scale, li))
+        else:
+            extras = (_mv(st.indexer, li),)
+        arrs.extend(ex for ex in extras if ex is not None and not any(ex is a for a in arrs))
+    return arrs
+
+
+def _native_layer_ids(cfg: Any, base: str) -> Tuple[int, ...]:
+    if base == "linear":
+        return tuple(int(l) for l in cfg.gdn_layers)
+    if base in ("ple_conv_state", "ple_ngram_ctx"):
+        return tuple(int(l) for l in cfg.ple_layers)
+    return tuple(int(l) for l in cfg.full_attn_layers)
+
+
+def _pick_native_arrays(st: Any, pl: Any, li: int, base: str) -> List[Any]:
+    if base == "linear":
+        raw: Tuple[Any, ...] = (_mv(st.gdn_recurrent, li), _mv(st.gdn_conv, li)) if st is not None else ((pl.recurrent(li), pl.conv(li)) if pl is not None else ())
+    elif base in ("ple_conv_state", "ple_ngram_ctx"):
+        raw = (_mv(st.ple_conv, li),) if st is not None else ((pl.ple_conv(li),) if pl is not None else ())
+    else:
+        raw = _pick_indexer_arrays(st, pl, li, base)
+    return [a for a in raw if a is not None]
+
+
 def kv_wire_layers(runner: Any, tag: Optional[str]) -> Dict[int, kv_pools.LayerReadyGroup]:
     if (wt := parse_native_tag(tag)) is not None:
         cfg, st, pl, base = runner.qwen38_config, runner._store, runner.pools, wt.base
@@ -655,60 +937,51 @@ def kv_wire_layers(runner: Any, tag: Optional[str]) -> Dict[int, kv_pools.LayerR
                 return {0: kv_pools.LayerReadyGroup([])}
             with face._pool_lock:
                 return {0: _SafeLayerReadyGroup(list(face._pools), TAG_DRAFT_KV, 0, lambda _li, _f=face: list(_f._pools), lock=face._pool_lock)}
-        if base == "linear":
-            lyrs = cfg.gdn_layers
-            pick = lambda li: (st.gdn_recurrent[li] if li in st.gdn_recurrent else None, st.gdn_conv[li] if li in st.gdn_conv else None) if st is not None else ((pl.recurrent(li), pl.conv(li)) if pl is not None else ())
-            return {int(l): kv_pools.LayerReadyGroup([a for a in pick(int(l)) if a is not None]) for l in lyrs}
-        if base in ("ple_conv_state", "ple_ngram_ctx"):
-            lyrs = cfg.ple_layers
-            pick = lambda li: (st.ple_conv[li] if li in st.ple_conv else None,) if st is not None else ((pl.ple_conv(li),) if pl is not None else ())
-            return {int(l): kv_pools.LayerReadyGroup([a for a in pick(int(l)) if a is not None]) for l in lyrs}
-        lyrs = cfg.full_attn_layers
-        has_fp8_st = st is not None and "indexer_fp8" in dir(st) and "indexer_scale" in dir(st)
-        has_fp8_pl = pl is not None and "indexer_fp8" in dir(pl) and "indexer_scale" in dir(pl)
-
-        def _pick_idx(li: int) -> Tuple[Any, ...]:
-            if st is not None:
-                idx_v = st.indexer[li] if li in st.indexer else None
-                ring_v = st.ring[li] if li in st.ring else None
-                if base == "indexer_kv" and has_fp8_st:
-                    return (idx_v, st.indexer_fp8[li] if li in st.indexer_fp8 else None, st.indexer_scale[li] if li in st.indexer_scale else None, ring_v)
-                return (idx_v, ring_v)
-            if pl is not None:
-                if base == "indexer_kv" and has_fp8_pl:
-                    return (pl.indexer(li), pl.indexer_fp8(li), pl.indexer_scale(li))
-                return (pl.indexer(li),)
-            return ()
-
-        out_idx: Dict[int, kv_pools.LayerReadyGroup] = {}
-        for l in lyrs:
-            li = int(l)
-            with pd_wire.get_layer_io_lock(TAG_INDEXER_K, li):
-                out_idx[li] = _SafeLayerReadyGroup([a for a in _pick_idx(li) if a is not None], TAG_INDEXER_K, li, _pick_idx)
-        return out_idx
-    desc, _ = runner._pd_kv_wire_adapter().parse(tag)
-    st, out = runner._store, {}
-
-    def _pick_desc(li: int) -> List[Any]:
-        arrs = list(desc.get_arrays(li))
-        if st is not None:
-            if desc.tag == TAG_QSA_KV:
-                extras: Tuple[Any, ...] = (st.qsa_k[li] if li in st.qsa_k else None, st.qsa_v[li] if li in st.qsa_v else None)
-            elif "indexer_fp8" in dir(st) and "indexer_scale" in dir(st):
-                extras = (st.indexer[li] if li in st.indexer else None, st.indexer_fp8[li] if li in st.indexer_fp8 else None, st.indexer_scale[li] if li in st.indexer_scale else None)
+        rs_lock, out_n = _lock_ctx(runner, "_rs_pool_lock"), {}
+        is_idx = base not in ("linear", "ple_conv_state", "ple_ngram_ctx")
+        pick_n, ltag = (lambda x: _pick_native_arrays(st, pl, x, base)), (TAG_INDEXER_K if is_idx else base)
+        for li in _native_layer_ids(cfg, base):
+            if is_idx:
+                with pd_wire.get_layer_io_lock(TAG_INDEXER_K, li), rs_lock:
+                    out_n[li] = _SafeLayerReadyGroup(pick_n(li), ltag, li, pick_n, lock=rs_lock)
             else:
-                extras = (st.indexer[li] if li in st.indexer else None,)
-            arrs.extend(ex for ex in extras if ex is not None and not any(ex is a for a in arrs))
-        return arrs
-
+                with rs_lock:
+                    out_n[li] = _SafeLayerReadyGroup(pick_n(li), ltag, li, pick_n, lock=rs_lock)
+        return out_n
+    desc, _ = runner._pd_kv_wire_adapter().parse(tag)
+    st, rs_lock, out = runner._store, _lock_ctx(runner, "_rs_pool_lock"), {}
     for li in (int(l) for l in desc.known_layers()):
-        with pd_wire.get_layer_io_lock(desc.tag, li):
-            out[li] = _SafeLayerReadyGroup(_pick_desc(li), desc.tag, li, _pick_desc)
+        with pd_wire.get_layer_io_lock(desc.tag, li), rs_lock:
+            out[li] = _SafeLayerReadyGroup(_collect_desc_arrays(desc, st, li), desc.tag, li, lambda x: _collect_desc_arrays(desc, st, x), lock=rs_lock)
     return out
+
+
+def kv_wait_ready(runner: Any, layers: Optional[List[int]] = None, tag: Optional[str] = None) -> None:
+    if (wt := parse_native_tag(tag)) is not None:
+        cfg, st, pl, base = runner.qwen38_config, runner._store, runner.pools, wt.base
+        if base in _DRAFT_TAGS:
+            face = runner._mtp_device_obj
+            if face is not None:
+                with face._pool_lock:
+                    kv_pools.LayerReadyGroup(list(face._pools)).block_until_ready()
+            return
+        nl = pd_wire.validate_layer_indices(layers, _native_layer_ids(cfg, base), base)
+        with _lock_ctx(runner, "_rs_pool_lock"):
+            for li in nl:
+                kv_pools.LayerReadyGroup(_pick_native_arrays(st, pl, int(li), base)).block_until_ready()
+        return
+    if runner.pools is None:
+        return
+    desc, _ = runner._pd_kv_wire_adapter().parse(tag)
+    nl, st = pd_wire.validate_layer_indices(layers, desc.known_layers(), desc.tag), runner._store
+    with _lock_ctx(runner, "_rs_pool_lock"):
+        for li in nl:
+            kv_pools.LayerReadyGroup(_collect_desc_arrays(desc, st, int(li))).block_until_ready()
 
 
 __all__ = [
     "_DRAFT_TAGS", "_MROPE_TAG_MAGIC", "_NATIVE_TAGS", "_STATE_TAGS", "draft_wire_target",
-    "kv_wire_layers", "kv_wire_read", "kv_wire_write", "materialize_staged", "opaque_spec",
-    "parse_native_tag", "put_rows", "read_rows", "staged_specs",
+    "kv_wait_ready", "kv_wire_layers", "kv_wire_read", "kv_wire_write", "materialize_staged", "opaque_spec",
+    "parse_native_tag", "prewarm_row_slice_jits", "put_rows", "read_rows", "resolve_row_state_blocks",
+    "resolve_staged_block", "row_staged_tags", "staged_specs",
 ]

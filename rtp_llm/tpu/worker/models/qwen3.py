@@ -461,7 +461,8 @@ class Qwen3SpmdEngine:
         mc = self.plan.mode
         cp_s, tp_s, tot = mc.prefill_cp_size, mc.prefill_tp_size, len(token_ids)
         bucket = self.prefill_contract.pick_bucket(tot, align=cp_s)
-        seq_ranks, loc_bt = self.kv_pool.assign_seq_pages(block_tables, slot_indices, batch_bucket=max(num_seqs, self.kv_pool.num_ranks))
+        q_lens = [int(cu_q[i + 1]) - int(cu_q[i]) for i in range(num_seqs)]
+        seq_ranks, loc_bt = self.kv_pool.assign_seq_pages(block_tables, slot_indices, batch_bucket=max(num_seqs, self.kv_pool.num_ranks), seq_lens=seq_lens, q_lens=q_lens)
         tok_lin, pref_mat = np.zeros((bucket, 4), np.int32), np.zeros((self.seq_capacity, 5 + self.pages_per_seq), np.int32)
         pref_mat[0, 4] = int(num_seqs)
         for i in range(num_seqs):
@@ -504,8 +505,8 @@ class Qwen3SpmdEngine:
         ho, ao = self._run_phase_final("prefill", bucket, h, lt_d, tuple(aux_map[i] for i in cap_local), last_only=last_only)
         exp_rows = (len(last_tok_idx) if last_tok_idx is not None else num_seqs) if last_only else tot
         if crop_to_actual and int(ho.shape[0]) > exp_rows:
-            ho = jax.device_put(spmd_mesh.to_host_np(jax, ho)[:exp_rows], rep_sh)
-            ao = jax.device_put(spmd_mesh.to_host_np(jax, ao)[:exp_rows], rep_sh) if (return_aux and ao is not None) else ao
+            ho = (ho if (spmd_mesh.is_fully_addressable(ho) and ho.sharding == rep_sh) else spmd_mesh.put_to_target(jax, ho, rep_sh))[:exp_rows]
+            ao = ((ao if (spmd_mesh.is_fully_addressable(ao) and ao.sharding == rep_sh) else spmd_mesh.put_to_target(jax, ao, rep_sh))[:exp_rows]) if (return_aux and ao is not None) else ao
         return (ho, ao) if return_aux else ho
 
     def prefill(self, token_ids: Sequence[int], positions: Sequence[int], cu_q: Sequence[int], seq_lens: Sequence[int], block_tables: Sequence[Sequence[int]], num_seqs: int, *, slot_indices: Optional[Sequence[int]] = None, carry_hidden: Any = None, return_aux: bool = False, last_only: bool = False, last_tok_idx: Optional[Sequence[int]] = None, crop_to_actual: bool = True) -> Any:
@@ -531,21 +532,21 @@ class Qwen3SpmdEngine:
                         c_lt.append(len(c_toks) - 1)
                     res = self._prefill_single(c_toks, c_pos, c_cu, c_slens, c_bts, len(items), slot_indices=c_slots, carry_hidden=carry_hidden, return_aux=return_aux, last_only=last_only, last_tok_idx=(c_lt if last_only else None), crop_to_actual=False)
                     hc, ac = res if return_aux else (res, None)
-                    hh, ah = spmd_mesh.to_host_np(jax, hc), (spmd_mesh.to_host_np(jax, ac) if ac is not None else None)
                     for j, (s_ix, _lo, _tk, _kv, is_fin) in enumerate(items):
-                        if last_only:
-                            if is_fin:
-                                last_h[s_ix] = hh[j : j + 1]
-                                if ah is not None:
-                                    last_a[s_ix] = ah[j : j + 1]
-                        else:
-                            seq_h[s_ix].append(hh[c_cu[j] : c_cu[j + 1]])
-                            if ah is not None:
-                                seq_a[s_ix].append(ah[c_cu[j] : c_cu[j + 1]])
-                h_np = np.concatenate([x for x in last_h if x is not None], axis=0) if last_only else np.concatenate([np.concatenate(p, axis=0) for p in seq_h if p], axis=0)
-                a_np = (lambda p: np.concatenate(p, axis=0) if p else None)([x for x in last_a if x is not None] if last_only else [np.concatenate(p, axis=0) for p in seq_a if p]) if return_aux else None
+                        if last_only and is_fin:
+                            last_h[s_ix], last_a[s_ix] = (hc, (j, j + 1)), ((ac, (j, j + 1)) if ac is not None else None)
+                        elif not last_only:
+                            seq_h[s_ix].append((hc, (c_cu[j], c_cu[j + 1])))
+                            if ac is not None:
+                                seq_a[s_ix].append((ac, (c_cu[j], c_cu[j + 1])))
+                h_pts = [x for x in last_h if x is not None] if last_only else [it for p in seq_h if p for it in p]
+                a_pts = ([x for x in last_a if x is not None] if last_only else [it for p in seq_a if p for it in p]) if return_aux else []
+                hf = async_chain.ChunkedTensorFuture(h_pts, hidden_size=self.m_cfg.hidden_size)
+                af = async_chain.ChunkedTensorFuture(a_pts, hidden_size=self.m_cfg.hidden_size) if (return_aux and a_pts) else None
+                if not crop_to_actual:
+                    return (hf, af) if return_aux else hf
                 rep_sh = spmd_mesh.make_sharding(self.prefill_mesh, ())
-                ho, ao = jax.device_put(h_np, rep_sh), (jax.device_put(a_np, rep_sh) if a_np is not None else None)
+                ho, ao = jax.device_put(hf.device_get(), rep_sh), (jax.device_put(af.device_get(), rep_sh) if af is not None else None)
                 return (ho, ao) if return_aux else ho
         finally:
             if guard is not None:
@@ -558,11 +559,10 @@ class Qwen3SpmdEngine:
             with guard if guard is not None else contextlib.nullcontext():
                 self._ensure_kv_phase("decode")
                 dp_s, tp_s = self.plan.mode.decode_dp_size, self.plan.mode.decode_tp_size
-                seq_ranks, loc_bt = self.kv_pool.assign_seq_pages(block_tables, slot_indices, batch_bucket=max(num_seqs, self.kv_pool.num_ranks))
+                seq_ranks, loc_bt = self.kv_pool.assign_seq_pages(block_tables, slot_indices, batch_bucket=max(num_seqs, self.kv_pool.num_ranks), seq_lens=kv_lens, q_lens=[1] * num_seqs)
                 counts = [sum(1 for r in seq_ranks if r % dp_s == k) for k in range(dp_s)]
                 if (rb := next((b for b in self.r_buckets if b >= (need_r := max(1, max(counts) if counts else 1))), None)) is None:
-                    if self._guard_armed: raise async_chain.PreEnqueueError(f"Qwen3SpmdEngine decode rows/rank={need_r} exceeds r_buckets={self.r_buckets}")
-                    rb = 1 << (need_r - 1).bit_length()
+                    raise async_chain.PreEnqueueError(f"Qwen3SpmdEngine decode rows/rank={need_r} exceeds r_buckets={self.r_buckets}")
                 tot = dp_s * rb
                 tok_b, pos_b, kvl_b, unp = (np.zeros((tot,), np.int32) for _ in range(4))
                 val_b, pi_b, fill = np.zeros((tot,), np.bool_), np.zeros((tot, self.pages_per_seq), np.int32), [0] * dp_s
@@ -589,8 +589,8 @@ class Qwen3SpmdEngine:
                     self._dec_fns[lk] = self._layer_exec._jitted[lk]
                 ho, ao = self._run_phase_final("decode", rb, h, unp_d, tuple(aux_map[i] for i in cap_local))
                 if crop_to_actual and int(ho.shape[0]) > num_seqs:
-                    ho = jax.device_put(spmd_mesh.to_host_np(jax, ho)[:num_seqs], rep_sh)
-                    ao = jax.device_put(spmd_mesh.to_host_np(jax, ao)[:num_seqs], rep_sh) if (return_aux and ao is not None) else ao
+                    ho = (ho if (spmd_mesh.is_fully_addressable(ho) and ho.sharding == rep_sh) else spmd_mesh.put_to_target(jax, ho, rep_sh))[:num_seqs]
+                    ao = ((ao if (spmd_mesh.is_fully_addressable(ao) and ao.sharding == rep_sh) else spmd_mesh.put_to_target(jax, ao, rep_sh))[:num_seqs]) if (return_aux and ao is not None) else ao
                 return (ho, ao) if return_aux else ho
         finally:
             if guard is not None:
@@ -603,16 +603,8 @@ class Qwen3SpmdEngine:
         cp_s, pad_pg = max(1, self.plan.mode.prefill_cp_size), max(0, self.kv_pool.pages_per_rank - 1)
         p_bks = [int(b) for b in self.plan.prefill_token_buckets if int(b) >= cp_s and int(b) % cp_s == 0] or [self.prefill_contract.pick_bucket(1, align=cp_s)]
         import jax.numpy as jnp
-        def _warm_mv() -> None:
-            if self.kv_pool.num_ranks > 1:
-                self.kv_pool.assign_seq_pages([[pad_pg]], [0], batch_bucket=self.kv_pool.num_ranks)
-                self.kv_pool._seq_rank_by_root.pop(pad_pg, None)
-                self.kv_pool.assign_seq_pages([[pad_pg]], [1], batch_bucket=self.kv_pool.num_ranks)
-                self.kv_pool.free_blocks([pad_pg])
-
         try:
             self._ensure_kv_phase("prefill")
-            _warm_mv()
             for b in p_bks:
                 c_p = None if self.plan.is_first_stage else jnp.zeros((b, self.m_cfg.hidden_size), jnp.bfloat16)
                 for ra in aux_vars:
@@ -620,7 +612,6 @@ class Qwen3SpmdEngine:
                         for _ in range(nc):
                             self.prefill([0] * b, list(range(b)), [0, b], [0], [[pad_pg]], 1, carry_hidden=c_p, return_aux=ra, last_only=lo, crop_to_actual=False)
             self._ensure_kv_phase("decode")
-            _warm_mv()
             for rb in self.r_buckets:
                 c_d = None if self.plan.is_first_stage else jnp.zeros((rb, self.m_cfg.hidden_size), jnp.bfloat16)
                 for ra in aux_vars:

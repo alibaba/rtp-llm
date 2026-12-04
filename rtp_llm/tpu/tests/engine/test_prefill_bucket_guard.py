@@ -191,3 +191,16 @@ def test_preflight_fail_closed_and_minimal_manifest_num_hidden_layers(tmp_path: 
         m.model_config._tpu_prefill_chunk_size = 0
         m.load(skip_python_model=True)
         assert len(spawn_calls) == 1
+
+
+def test_glm53_effective_default_prefill_buckets_isolated_registry_imports() -> None:
+    from _ast_util import base_face_namespace, exec_nodes
+    reg_p = _PUBLIC / "rtp_llm" / "tpu" / "engine" / "models" / "registry.py"
+    base_ns = base_face_namespace(Glm5=FakeQwen4ExpHost)
+    exec_nodes(_PUBLIC / "rtp_llm" / "tpu" / "engine" / "models" / "base.py", base_ns, skip_register_calls=True)
+    imp_base = {a.name for n in ast.parse(reg_p.read_text(encoding="utf-8")).body if type(n) is ast.ImportFrom and n.module == "base" for a in n.names}
+    reg_ns = {**base_face_namespace(**{k: object for k in ("DeepSeekV2", "DeepSeekV41", "KimiLinear", "QwenV3", "Qwen35Dense", "Qwen35Moe", "Qwen35MoeMTP", "Qwen4Exp", "Qwen4ExpMTP", "TpuDsparkDraftDsv41Weight", "TpuDsv32Weight", "TpuDsv41Weight", "TpuGlm53Weight", "TpuGlm5Weight", "TpuKimiWeight", "TpuQwen35Weight", "TpuQwen38Weight", "TpuQwen3Weight")}, Glm5=FakeQwen4ExpHost), **{k: base_ns[k] for k in imp_base}}
+    exec_nodes(reg_p, reg_ns, skip_register_calls=True)
+    fn = reg_ns["TpuGlm53Model"]._effective_default_prefill_buckets
+    pc = lambda c: SimpleNamespace(prefill_cp_config=SimpleNamespace(prefill_cp_size=c), tp_size=1, dp_size=1, pp_size=1, world_size=1)
+    assert fn()[-1] == 8192 and fn(pc(16), SimpleNamespace(max_seq_len=16384))[-1] == 16384 and fn(pc(32), SimpleNamespace(max_seq_len=32768))[-1] == 32768

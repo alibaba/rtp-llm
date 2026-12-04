@@ -11,6 +11,7 @@ from rtp_llm.tpu.protocol import (
     DTYPE_ITEMSIZE,
     INPUT_BLOCK_TABLES,
     INPUT_CACHE_BLOCK_TABLES,
+    INPUT_CACHE_DEVICE_HIDDEN,
     INPUT_CAPTURE_AUX_HIDDEN,
     INPUT_CU_SEQLENS,
     INPUT_LAST_TOKEN_ONLY,
@@ -127,7 +128,7 @@ def resolve_flag(
     env_overrides: bool = True,
     env_strict: bool = True,
 ) -> BoolResolution:
-    raw_env = os.environ[env_key] if (env_key is not None and env_key in os.environ) else None
+    raw_env = os.environ.get(env_key) if env_key is not None else None
     env_on = None if not raw_env else (as_bool(raw_env, f"env {env_key}") if env_strict else (raw_env == "1"))
     if env_overrides and env_on is not None:
         return BoolResolution(env_on, PROV_ENV, key)
@@ -185,25 +186,24 @@ def unpermute_wire_resp(resp: Dict[str, Any], order: Optional[Sequence[int]], or
     inv = [0] * len(perm)
     for dst, src in enumerate(perm):
         inv[src] = dst
-    hs = resp["hidden_states"] if "hidden_states" in resp else None
+    hs = resp.get("hidden_states")
     if type(hs) is tuple and len(hs) == 3 and type(hs[0]) in (bytes, bytearray, memoryview):
         raw_b, dt, shp = bytes(hs[0]), hs[1], hs[2]
         rows = int(shp[0])
         if rows != len(inv) or rows <= 0:
             return resp
-        dt_sz = DTYPE_ITEMSIZE[str(dt)] if str(dt) in DTYPE_ITEMSIZE else 2
-        rb = len(raw_b) // rows if len(raw_b) % rows == 0 else int(shp[1]) * dt_sz
+        rb = len(raw_b) // rows if len(raw_b) % rows == 0 else int(shp[1]) * DTYPE_ITEMSIZE.get(str(dt), 2)
         return {**resp, "hidden_states": (b"".join(raw_b[s * rb : (s + 1) * rb] for s in inv), dt, [int(d) for d in shp])}
     return resp
 
 
 def last_token_indices(inputs: Mapping[str, Any], total_rows: int) -> Optional[List[int]]:
-    if not (INPUT_LAST_TOKEN_ONLY in inputs and inputs[INPUT_LAST_TOKEN_ONLY]) or (INPUT_CAPTURE_AUX_HIDDEN in inputs and inputs[INPUT_CAPTURE_AUX_HIDDEN]):
+    if not inputs.get(INPUT_LAST_TOKEN_ONLY) or (inputs.get(INPUT_CAPTURE_AUX_HIDDEN) and not inputs.get(INPUT_CACHE_DEVICE_HIDDEN)):
         return None
     n_rows = int(total_rows)
     if n_rows <= 0:
         return []
-    cu = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else None
+    cu = inputs.get(INPUT_CU_SEQLENS)
     if type(cu) in (list, tuple) and len(cu) >= 2:
         idx = [min(n_rows - 1, int(cu[i + 1]) - 1) for i in range(len(cu) - 1) if int(cu[i + 1]) > int(cu[i])]
         if idx:
@@ -283,10 +283,10 @@ def validate_forward_batch(
     if len(cu_q) != num_seqs + 1 or cu_q[0] != 0 or cu_q[-1] != total_tokens:
         raise error(f"cu_q_lens {cu_q} disagrees with {num_seqs} seqs / {total_tokens} tokens")
     q_diff = [cu_q[i + 1] - cu_q[i] for i in range(num_seqs)]
-    q_lens = inputs[INPUT_Q_LENS] if INPUT_Q_LENS in inputs else None
+    q_lens = inputs.get(INPUT_Q_LENS)
     if q_lens is not None and [int(q) for q in q_lens] != q_diff:
         raise error(f"q_lens {q_lens} != cu_q_lens diff {q_diff}")
-    mode = inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE
+    mode = inputs.get(INPUT_MODE, MODE_DECODE)
     if mode == MODE_DECODE and any(q != 1 for q in q_diff):
         raise error(f"decode mode requires q_len == 1, got {q_diff}")
     if mode not in (MODE_DECODE, MODE_PREFILL, MODE_MIXED):
@@ -318,11 +318,11 @@ def chunk_round_widths(q: int, chunk: int, min_round_tokens: int = 0) -> List[in
 def chunk_gate_triggers(inputs: Mapping[str, Any], chunk: int) -> bool:
     if type(chunk) is not int or chunk < 1:
         raise ValueError(f"chunk must be positive int, got {chunk!r}")
-    if str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE) != MODE_PREFILL:
+    if str(inputs.get(INPUT_MODE, MODE_DECODE)) != MODE_PREFILL:
         return False
-    q_raw = inputs[INPUT_Q_LENS] if INPUT_Q_LENS in inputs else None
-    cu_raw = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else None
-    tok_raw = inputs[INPUT_TOKEN_IDS] if INPUT_TOKEN_IDS in inputs else None
+    q_raw = inputs.get(INPUT_Q_LENS)
+    cu_raw = inputs.get(INPUT_CU_SEQLENS)
+    tok_raw = inputs.get(INPUT_TOKEN_IDS)
     if q_raw is not None:
         q_all = [int(x) for x in q_raw]
     elif cu_raw is not None and len(cu_raw) >= 2:
@@ -351,7 +351,7 @@ def prefill_chunk_rounds(
         return []
     q_lens = [cu[i + 1] - cu[i] for i in range(n)]
     if len(set(q_lens)) != 1:
-        raise WorkerRequestError(f"prefill_chunk_rounds requires uniform q_lens, got {q_lens}")
+        raise ValueError(f"prefill_chunk_rounds requires uniform q_lens, got {q_lens}")
     widths = chunk_round_widths(q_lens[0], int(chunk_tokens), min_round_tokens=int(min_round_tokens))
     rounds: List[Tuple[List[int], List[int], List[int]]] = []
     off = 0
@@ -392,24 +392,22 @@ def rid_key(request_id: int) -> int:
 
 
 def fresh_request_rows(inputs: Mapping[str, Any]) -> List[int]:
-    if (inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE) not in (MODE_PREFILL, MODE_MIXED):
+    if inputs.get(INPUT_MODE, MODE_DECODE) not in (MODE_PREFILL, MODE_MIXED):
         return []
-    seq_lens = (inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else None) or []
-    return [i for i, s in enumerate(seq_lens) if int(s) == 0]
+    return [i for i, s in enumerate(inputs.get(INPUT_SEQ_LENS) or []) if int(s) == 0]
 
 
 def request_row_keys(inputs: Mapping[str, Any]) -> List[Optional[int]]:
-    tables = (inputs[INPUT_BLOCK_TABLES] if INPUT_BLOCK_TABLES in inputs else None) or []
-    seq_lens = (inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else None) or []
+    tables = inputs.get(INPUT_BLOCK_TABLES) or []
     return [
         (int(tables[i][0]) if int(tables[i][0]) >= 1 else None) if (i < len(tables) and tables[i]) else None
-        for i in range(len(seq_lens))
+        for i in range(len(inputs.get(INPUT_SEQ_LENS) or []))
     ]
 
 
 def explicit_row_request_ids(inputs: Mapping[str, Any]) -> List[Optional[int]]:
-    n = len((inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else None) or [])
-    raw = inputs[INPUT_REQUEST_IDS] if INPUT_REQUEST_IDS in inputs else None
+    n = len(inputs.get(INPUT_SEQ_LENS) or [])
+    raw = inputs.get(INPUT_REQUEST_IDS)
     if raw is None:
         return [None] * n
     if type(raw) not in (list, tuple) or len(raw) != n or any(v is not None and (type(v) is not int or v < 0) for v in raw):
@@ -418,17 +416,17 @@ def explicit_row_request_ids(inputs: Mapping[str, Any]) -> List[Optional[int]]:
 
 
 def _row_kv_after(inputs: Mapping[str, Any], row_idx: int) -> Optional[int]:
-    seq_lens = inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else None
+    seq_lens = inputs.get(INPUT_SEQ_LENS)
     if type(seq_lens) not in (list, tuple) or not 0 <= int(row_idx) < len(seq_lens):
         return None
     idx = int(row_idx)
-    q_lens = inputs[INPUT_Q_LENS] if INPUT_Q_LENS in inputs else None
-    cu_q = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else None
+    q_lens = inputs.get(INPUT_Q_LENS)
+    cu_q = inputs.get(INPUT_CU_SEQLENS)
     if type(q_lens) in (list, tuple) and idx < len(q_lens):
         q_len = int(q_lens[idx])
     elif type(cu_q) in (list, tuple) and idx + 1 < len(cu_q):
         q_len = int(cu_q[idx + 1]) - int(cu_q[idx])
-    elif str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE) == MODE_DECODE:
+    elif str(inputs.get(INPUT_MODE, MODE_DECODE)) == MODE_DECODE:
         q_len = 1
     else:
         return None
@@ -453,10 +451,10 @@ def cache_block_tail(
     page_size: Optional[int] = None,
     n_valid: Optional[int] = None,
 ) -> Optional[int]:
-    cbt = inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None
+    cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
     if type(cbt) is not dict:
         return None
-    tables = cbt[tag] if tag in cbt else None
+    tables = cbt.get(tag)
     if type(tables) not in (list, tuple) or not 0 <= int(row_idx) < len(tables):
         return None
     row = tables[int(row_idx)]

@@ -22,11 +22,11 @@ from rtp_llm.tpu.worker.core.prefill_contract import (
 from rtp_llm.tpu.worker.models.dsv41 import (
     DEFAULT_DECODE_BUCKETS, DEFAULT_PREFILL_Q_CHUNK, DEFAULT_PREFILL_S_MAX,
     Dsv41ModelParams, Dsv41Runner, Dsv41SliceConfig, Dsv41Tp20JitRuntime, Dsv41ZeroBufCache,
-    build_dsv41_spmd_plan, init_spmd_pools, migrate_all_dp_pages_device, prepare_spmd_inputs,
+    build_dsv41_spmd_plan, init_spmd_pools, prepare_spmd_inputs,
     resolve_tp20_jit_config, ring_q_swa_and_sparse_attn, run_spmd_stage_step,
     select_paged_topk_prefill, shard_stage_weights, write_global_kv_and_csa_first, write_swa_kv_first,
 )
-from rtp_llm.tpu.worker.runtime import bf16_wire as bfw, spmd_mesh as sp
+from rtp_llm.tpu.worker.runtime import async_chain, bf16_wire as bfw, spmd_mesh as sp
 
 _DSV41_DIR = Path(__file__).resolve().parents[2] / "worker" / "models" / "dsv41"
 _BANNED_BUILTINS = {"isinstance", "getattr", "hasattr", "setattr", "vars", "issubclass"}
@@ -358,7 +358,7 @@ def test_dsv41_8dev_three_regime_zero_recompile(tmp_path: Path, async_enabled: b
 # ---------------------------------------------------------------------------
 # D5 Test 3: Packed Multi-Seq Prefill (Sync + Async) & Global-Pools Migration
 # ---------------------------------------------------------------------------
-def test_dsv41_8dev_packed_multiseq_and_migrate(tmp_path: Path) -> None:
+def test_dsv41_8dev_packed_multiseq(tmp_path: Path) -> None:
     jax, _, _ = require_jax(8)
     model_dir, syn = _build_tiny_dsv41_model_dir(tmp_path)
     q_buckets = (16, 32, 64, 128)
@@ -433,42 +433,6 @@ def test_dsv41_8dev_packed_multiseq_and_migrate(tmp_path: Path) -> None:
             assert check_output_finite(h_big)
         assert guard.report is not None and guard.report.passed
 
-    # Direct verification of migrate_all_dp_pages_device across k, v, AND global_pools[0..4]
-    pools = runner._spmd_plan.spmd_pools
-    assert pools is not None and pools.global_pools is not None
-    src_r, dst_r = 0, 1
-    src_lp, dst_lp = 2, 3
-    assert src_r < int(pools.kv_ranks) and dst_r < int(pools.kv_ranks)
-
-    # Populate distinct deterministic data on (src_r, src_lp) for k, v, and all 5 global_pools
-    k0_np = np.array(sp.to_host_np(jax, pools.k[0], dtype=np.float32), copy=True)
-    v0_np = np.array(sp.to_host_np(jax, pools.v[0], dtype=np.float32), copy=True)
-    k0_np[src_r, src_lp] = 3.25
-    v0_np[src_r, src_lp] = -1.75
-    dec_mesh = runner._spmd_plan.decode_mesh
-    pools.k[0] = sp.shard_array(k0_np.astype(sp.to_host_np(jax, pools.k[0]).dtype), dec_mesh, ("dp", None, None, None))
-    pools.v[0] = sp.shard_array(v0_np.astype(sp.to_host_np(jax, pools.v[0]).dtype), dec_mesh, ("dp", None, None, None))
-
-    expected_gp: List[np.ndarray] = []
-    for t_idx in range(5):
-        arr = np.array(sp.to_host_np(jax, pools.global_pools[t_idx][0]), copy=True)
-        pat = np.arange(arr[src_r, src_lp].size, dtype=np.float32).reshape(arr[src_r, src_lp].shape) * 0.01 + (t_idx + 1)
-        if arr.dtype == np.uint8:
-            pat = (np.arange(arr[src_r, src_lp].size, dtype=np.uint8) % 200 + t_idx).reshape(arr[src_r, src_lp].shape)
-        arr[src_r, src_lp] = pat.astype(arr.dtype)
-        expected_gp.append(np.array(arr[src_r, src_lp], copy=True))
-        pools.global_pools[t_idx][0] = sp.shard_array(arr, dec_mesh, ("dp", None, None, None))
-
-    migrate_all_dp_pages_device(pools, [(src_r, src_lp, dst_r, dst_lp)])
-
-    k_after = sp.to_host_np(jax, pools.k[0], dtype=np.float32)
-    v_after = sp.to_host_np(jax, pools.v[0], dtype=np.float32)
-    assert np.allclose(k_after[dst_r, dst_lp], 3.25, atol=1e-2)
-    assert np.allclose(v_after[dst_r, dst_lp], -1.75, atol=1e-2)
-    for t_idx in range(5):
-        gp_after = sp.to_host_np(jax, pools.global_pools[t_idx][0])
-        assert np.array_equal(gp_after[dst_r, dst_lp], expected_gp[t_idx]), f"global_pools[{t_idx}] did not migrate"
-
 
 # ---------------------------------------------------------------------------
 # D5 Test 4: MM Embeds / FutureMap / StageCarry Zero-Buffer Parity
@@ -510,7 +474,7 @@ def test_dsv41_mm_fmap_carry_zero_buffer(tmp_path: Path) -> None:
         # Also verify decode future_map None vs future_map present incurs zero recompile
         d_toks = np.zeros((4,), dtype=np.int32)
         d_pos = np.full((4,), 4, dtype=np.int32)
-        d_bt = np.zeros((4, 16), dtype=np.int32)
+        d_bt = np.repeat((np.arange(4, dtype=np.int32) * 16)[:, None], 16, axis=1)
         _ = rt1.run(phase="decode", token_ids=d_toks, hidden_in=None, stage_carry=None, positions=d_pos, block_tables=d_bt, future_map=None)
         _ = rt1.run(phase="decode", token_ids=d_toks, hidden_in=None, stage_carry=None, positions=d_pos, block_tables=d_bt, future_map=fmap)
     assert guard1.report is not None and guard1.report.passed
@@ -682,11 +646,10 @@ def test_dsv41_ring_q_and_paged_attn_numerical_parity(tmp_path: Path, parallel_m
 
 
 # ---------------------------------------------------------------------------
-# D5 Test 6: DP Page Migration Round-Trip (rank 0 -> rank 1 -> rank 0) Parity
+# D5 Test 6: Stateless DP Rank Packing, Sticky Ownership, & Fail-Closed Guard
 # ---------------------------------------------------------------------------
-def test_dsv41_dp_page_migration_roundtrip_and_slot_consistency(tmp_path: Path) -> None:
+def test_dsv41_dp_stateless_rank_packing_and_fail_closed(tmp_path: Path) -> None:
     jax, _, _ = require_jax(8)
-    from rtp_llm.tpu.worker.models.dsv41.trunk import _alloc_local_page, release_spmd_blocks
 
     model_dir, syn = _build_tiny_dsv41_model_dir(tmp_path)
     cfg = _runner_cfg(
@@ -695,17 +658,16 @@ def test_dsv41_dp_page_migration_roundtrip_and_slot_consistency(tmp_path: Path) 
         s_max=4, q_chunk=128, max_model_len=256, block_size=16, num_blocks=128,
         warmup_matrix=True,
     )
-    r_mig, r_ref = Dsv41Runner(cfg), Dsv41Runner(cfg)
-    r_mig.init()
+    r_run, r_ref = Dsv41Runner(cfg), Dsv41Runner(cfg)
+    r_run.init()
     r_ref.init()
-    rt_mig = r_mig._tp20_rt
-    plan = r_mig._spmd_plan
-    assert rt_mig is not None and plan is not None and plan.spmd_pools is not None
-    ppr = int(plan.spmd_pools.blocks_per_rank)
+    rt_run = r_run._tp20_rt
+    plan = r_run._spmd_plan
+    assert rt_run is not None and plan is not None and plan.spmd_pools is not None
 
     toks = np.random.default_rng(303).integers(1, 100, size=(32,), dtype=np.int32)
     bt = np.full((1, plan.prefill_p_max), -1, dtype=np.int32)
-    bt[0, 0], bt[0, 1] = 10, 11
+    bt[0, 0], bt[0, 1] = 10, 11  # both on rank 0 (10 // 16 == 0, 11 // 16 == 0)
 
     ref = np.asarray(wire_f32(r_ref.forward({
         "phase": "prefill", "token_ids": toks, "positions": np.arange(32, dtype=np.int32),
@@ -714,55 +676,50 @@ def test_dsv41_dp_page_migration_roundtrip_and_slot_consistency(tmp_path: Path) 
     })["hidden_states"]), dtype=np.float32)
 
     with ZeroRecompileGuard(
-        jax, layer_exec=r_mig.layer_exec,
-        count_executables=lambda: len(rt_mig._jit_cache),
-        jit_fns=list(rt_mig._jit_cache.values()),
-        strict=True, label="dp_migration_roundtrip",
+        jax, layer_exec=r_run.layer_exec,
+        count_executables=lambda: len(rt_run._jit_cache),
+        jit_fns=list(rt_run._jit_cache.values()),
+        strict=True, label="dp_stateless_sticky",
     ) as guard:
-        # Step 1: slot 0 (rank 0), prev=0 -> allocates blocks 10, 11 on rank 0
-        r_mig.forward({
+        # slot_indices does not migrate or alter sticky block-derived owner rank
+        r_run.forward({
             "phase": "prefill", "token_ids": toks[:10], "positions": np.arange(0, 10, dtype=np.int32),
             "cu_q": [0, 10], "seq_lens": [0], "q_lens": [10],
             "block_tables": bt, "slot_indices": [0], "last_only": False,
         })
-        assert (0, 10) in plan.dp_by_rank and (0, 11) in plan.dp_by_rank
-
-        # Step 2: slot 1 (rank 1), prev=10 -> migrates blocks 10, 11 to rank 1 and evicts rank 0 ownership
-        r_mig.forward({
+        r_run.forward({
             "phase": "prefill", "token_ids": toks[10:20], "positions": np.arange(10, 20, dtype=np.int32),
             "cu_q": [0, 10], "seq_lens": [10], "q_lens": [10],
             "block_tables": bt, "slot_indices": [1], "last_only": False,
         })
-        assert (1, 10) in plan.dp_by_rank and (1, 11) in plan.dp_by_rank
-        assert (0, 10) not in plan.dp_by_rank and (0, 11) not in plan.dp_by_rank
-        assert 10 not in plan.dp_used.get(0, {}).values() and 11 not in plan.dp_used.get(0, {}).values()
-
-        # Step 3: slot 0 (rank 0), prev=20 -> migrates blocks 10, 11 back to rank 0 (round-trip!)
-        out = np.asarray(wire_f32(r_mig.forward({
+        out = np.asarray(wire_f32(r_run.forward({
             "phase": "prefill", "token_ids": toks[20:32], "positions": np.arange(20, 32, dtype=np.int32),
             "cu_q": [0, 12], "seq_lens": [20], "q_lens": [12],
             "block_tables": bt, "slot_indices": [0], "last_only": False,
         })["hidden_states"]), dtype=np.float32)
 
+        # Decode trailing-0 padding beyond active pages (ceil((0+1)/16)=1) ignores 0 on rank 0 when primary page is 20 (rank 1)
+        out_tz = np.asarray(wire_f32(r_run.forward({
+            "phase": "decode", "token_ids": np.array([5], dtype=np.int32),
+            "positions": np.array([0], dtype=np.int32),
+            "block_tables": np.array([[20, 0] + [-1] * 14], dtype=np.int32),
+            "slot_indices": [7],
+        })["hidden_states"]), dtype=np.float32)
+
     assert guard.report is not None and guard.report.passed
     assert guard.report.compile_events == () and guard.report.executable_delta == 0
-    assert (0, 10) in plan.dp_by_rank and (0, 11) in plan.dp_by_rank
-    assert (1, 10) not in plan.dp_by_rank and (1, 11) not in plan.dp_by_rank
-    assert 10 not in plan.dp_used.get(1, {}).values() and 11 not in plan.dp_used.get(1, {}).values()
+    assert out_tz.shape == (1, int(r_run.params.hidden_size))
     max_diff = float(np.max(np.abs(out - ref[20:32])))
-    assert max_diff == 0.0 or np.allclose(out, ref[20:32], atol=1e-4, rtol=1e-4), f"round-trip max_diff={max_diff}"
+    assert max_diff == 0.0 or np.allclose(out, ref[20:32], atol=1e-4, rtol=1e-4), f"sticky max_diff={max_diff}"
 
-    # Verify release_spmd_blocks + ppr-full collision guard leaves zero stale state
-    release_spmd_blocks(plan, [10, 11])
-    assert 10 not in plan.dp_block_map and 11 not in plan.dp_block_map
-    assert (0, 10) not in plan.dp_by_rank and (0, 11) not in plan.dp_by_rank
-    assert not plan.dp_used.get(0, {})
-    for bid in range(ppr):
-        _alloc_local_page(plan, bid, 0, ppr)
-    with pytest.raises(ValueError, match="exhausted"):
-        _alloc_local_page(plan, ppr, 0, ppr)
-    assert ppr not in plan.dp_block_map and (0, ppr) not in plan.dp_by_rank
-    assert set(plan.dp_used[0].values()) == set(range(ppr))
+    # Mixed-rank decode (block 10 on rank 0, block 20 on rank 1 with pos=16 -> active=2) fails closed
+    with pytest.raises(async_chain.PreEnqueueError, match="multiple DP ranks"):
+        r_run.forward({
+            "phase": "decode", "token_ids": np.array([5], dtype=np.int32),
+            "positions": np.array([16], dtype=np.int32),
+            "block_tables": np.array([[10, 20] + [-1] * 14], dtype=np.int32),
+            "slot_indices": [0],
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +741,7 @@ def test_dsv41_hardening_decode_neg_bt_and_cross_ratio_cand_bitmap(tmp_path: Pat
     shard_stage_weights(plan, syn["layers"], embed=syn["embed"], final_norm=syn["final_norm"], lm_head=syn["lm_head"], params=params, slice_cfg=slice_cfg)
     init_spmd_pools(plan, params, blocks_per_rank=16, block_size=16, slice_cfg=slice_cfg)
 
-    # 1. Decode -1-padded block_tables must not allocate negative block IDs
+    # 1. Decode -1-padded block_tables preserve rank-local indices without negative allocations
     dec_bt = np.array([[3, 4, -1, -1] + [-1] * 12], dtype=np.int32)
     prep = prepare_spmd_inputs(
         plan, phase="decode", params=params, token_ids=np.array([5], dtype=np.int32),
@@ -792,9 +749,8 @@ def test_dsv41_hardening_decode_neg_bt_and_cross_ratio_cand_bitmap(tmp_path: Pat
         bucket_size=8,
     )
     assert prep.t_pad == 8
-    assert -1 not in plan.dp_block_map and (0, -1) not in plan.dp_by_rank
-    assert -1 not in plan.dp_used.get(0, {}).values()
-    assert 3 in plan.dp_block_map and 4 in plan.dp_block_map
+    bt_h = sp.to_host_np(jax, prep.bt)
+    assert list(bt_h[0, :4]) == [3, 4, 0, 0]
 
     # 2. _try_tpu_streamindex_topk rejects non-HEAD_ALONG_SUBLANE uint8 pools cleanly
     class _FakeTpuJax:
@@ -876,9 +832,6 @@ def test_dsv41_shared_prefix_collision_prefill_and_decode(tmp_path: Path) -> Non
         assert g_p.report is not None and g_p.report.passed and g_p.report.executable_delta == 0
         i0 = order.index(0)
         assert float(np.max(np.abs(out_p[cu_l[i0] : cu_l[i0 + 1]] - ref_p))) == 0.0
-        pl = r_col._spmd_plan
-        assert pl.dp_by_rank == {(v // ppr, k): v for k, v in pl.dp_block_map.items()}
-        assert {r: {lp: bid for (rk, bid), v in pl.dp_by_rank.items() if rk == r for lp in [v % ppr]} for r in pl.dp_used if pl.dp_used[r]} == {r: d for r, d in pl.dp_used.items() if d}
     r_dec, r_dref = Dsv41Runner(cfg), Dsv41Runner(cfg)
     for rr in (r_dec, r_dref):
         rr.init()
@@ -902,7 +855,7 @@ def test_dsv41_decode_same_rank_bucket_and_tp_ep_loop(tmp_path: Path) -> None:
     assert out_sr.shape == (2, int(r_ok.params.hidden_size)) and g_sr.report is not None and g_sr.report.passed and g_sr.report.executable_delta == 0
     r_bad = Dsv41Runner(_runner_cfg(mdir, syn, parallel_mode="cp_ep", prefill_buckets=(16, 32), decode_buckets=(8,), s_max=4, q_chunk=32, max_model_len=128, block_size=16, num_blocks=128, warmup_matrix=True))
     r_bad.init()
-    with pytest.raises(ValueError, match="exceeds max bucket"):
+    with pytest.raises(async_chain.PreEnqueueError, match="exceeds max bucket"):
         r_bad.forward(dict(dec_in))
     r_tp = Dsv41Runner(_runner_cfg(mdir, syn, parallel_mode="tp_ep", prefill_buckets=(16, 32), decode_buckets=(8,), s_max=4, q_chunk=32, max_model_len=128, block_size=16, num_blocks=64, warmup_matrix=True))
     r_tp.init()
@@ -916,42 +869,36 @@ def test_dsv41_decode_same_rank_bucket_and_tp_ep_loop(tmp_path: Path) -> None:
 
 
 def test_dsv41_dp_atomicity_and_strict_bucket_order(tmp_path: Path) -> None:
-    require_jax(8)
-    import copy
+    jax, _, _ = require_jax(8)
 
     mdir, syn = _build_tiny_dsv41_model_dir(tmp_path)
     cfg = _runner_cfg(mdir, syn, parallel_mode="cp_ep", prefill_buckets=(16, 32), decode_buckets=(8, 16), s_max=4, q_chunk=32, max_model_len=32, block_size=16, num_blocks=16, warmup_matrix=True)
     cfg["spmd_blocks_per_rank"] = 2
     rng = np.random.default_rng(909)
     tok32 = rng.integers(1, 100, (32,), np.int32)
-    for phase in ("prefill", "decode"):
-        r_ex, r_ref = Dsv41Runner(cfg), Dsv41Runner(cfg)
-        r_ex.init()
-        r_ref.init()
-        pm = r_ex._spmd_plan.prefill_p_max
-        bt0 = np.full((1, pm), -1, np.int32)
-        bt0[0, 0], bt0[0, 1] = 10, 11
-        for rr in (r_ex, r_ref):
-            rr.forward({"phase": "prefill", "token_ids": tok32, "positions": np.arange(32, dtype=np.int32), "cu_q": [0, 32], "seq_lens": [0], "q_lens": [32], "block_tables": bt0, "slot_indices": [0], "last_only": False})
-        snap = (copy.deepcopy(r_ex._spmd_plan.dp_block_map), copy.deepcopy(r_ex._spmd_plan.dp_by_rank), copy.deepcopy(r_ex._spmd_plan.dp_used))
-        if phase == "prefill":
-            bt_fail = np.full((2, pm), -1, np.int32)
-            bt_fail[0, 0], bt_fail[1, 0] = 10, 12
-            with pytest.raises(ValueError, match="exhausted"):
-                r_ex.forward({"phase": "prefill", "token_ids": tok32[:16], "positions": np.concatenate([np.arange(16, 24, dtype=np.int32), np.arange(0, 8, dtype=np.int32)]), "cu_q": [0, 8, 16], "seq_lens": [16, 0], "q_lens": [8, 8], "block_tables": bt_fail, "slot_indices": [1, 8], "last_only": False})
-            assert (r_ex._spmd_plan.dp_block_map, r_ex._spmd_plan.dp_by_rank, r_ex._spmd_plan.dp_used) == snap
-            bt1 = np.full((1, pm), -1, np.int32)
-            bt1[0, 0] = 10
-            q_ok = {"phase": "prefill", "token_ids": tok32[:4], "positions": np.arange(16, 20, dtype=np.int32), "cu_q": [0, 4], "seq_lens": [16], "q_lens": [4], "block_tables": bt1, "slot_indices": [1], "last_only": False}
-        else:
-            with pytest.raises(ValueError, match="exhausted"):
-                r_ex.forward({"phase": "decode", "token_ids": np.array([5, 6], np.int32), "positions": np.array([16, 0], np.int32), "block_tables": np.array([[10, -1], [12, -1]], np.int32), "slot_indices": [1, 8]})
-            assert (r_ex._spmd_plan.dp_block_map, r_ex._spmd_plan.dp_by_rank, r_ex._spmd_plan.dp_used) == snap
-            q_ok = {"phase": "decode", "token_ids": np.array([5], np.int32), "positions": np.array([16], np.int32), "block_tables": np.array([[10, -1]], np.int32), "slot_indices": [1]}
-        ref_out = np.asarray(wire_f32(r_ref.forward(dict(q_ok))["hidden_states"]), np.float32)
-        got_out = np.asarray(wire_f32(r_ex.forward(dict(q_ok))["hidden_states"]), np.float32)
-        assert float(np.max(np.abs(got_out - ref_out))) == 0.0
-    # Misaligned strict_bucket must fail before allocating/migrating DP pages in both decode and prefill
+    r_ex, r_ref = Dsv41Runner(cfg), Dsv41Runner(cfg)
+    r_ex.init()
+    r_ref.init()
+    pm = r_ex._spmd_plan.prefill_p_max
+    bt0 = np.full((1, pm), -1, np.int32)
+    bt0[0, 0], bt0[0, 1] = 10, 11
+    for rr in (r_ex, r_ref):
+        rr.forward({"phase": "prefill", "token_ids": tok32, "positions": np.arange(32, dtype=np.int32), "cu_q": [0, 32], "seq_lens": [0], "q_lens": [32], "block_tables": bt0, "slot_indices": [0], "last_only": False})
+    k_snap = np.asarray(sp.to_host_np(jax, r_ex._spmd_plan.spmd_pools.k[0])).copy()
+    bt_mix = np.full((1, pm), -1, np.int32)
+    bt_mix[0, 0], bt_mix[0, 1] = 10, 12  # rank 5 and rank 6
+    with pytest.raises(async_chain.PreEnqueueError, match="multiple DP ranks"):
+        r_ex.forward({"phase": "prefill", "token_ids": tok32[:20], "positions": np.arange(20, dtype=np.int32), "cu_q": [0, 20], "seq_lens": [0], "q_lens": [20], "block_tables": bt_mix, "slot_indices": [0], "last_only": False})
+    with pytest.raises(async_chain.PreEnqueueError, match="multiple DP ranks"):
+        r_ex.forward({"phase": "decode", "token_ids": np.array([5], np.int32), "positions": np.array([16], np.int32), "block_tables": np.array([[10, 12]], np.int32), "slot_indices": [1]})
+    np.testing.assert_array_equal(np.asarray(sp.to_host_np(jax, r_ex._spmd_plan.spmd_pools.k[0])), k_snap)
+    bt1 = np.full((1, pm), -1, np.int32)
+    bt1[0, 0] = 10
+    q_ok = {"phase": "decode", "token_ids": np.array([5], np.int32), "positions": np.array([16], np.int32), "block_tables": np.array([[10, 11]], np.int32), "slot_indices": [1]}
+    ref_out = np.asarray(wire_f32(r_ref.forward(dict(q_ok))["hidden_states"]), np.float32)
+    got_out = np.asarray(wire_f32(r_ex.forward(dict(q_ok))["hidden_states"]), np.float32)
+    assert float(np.max(np.abs(got_out - ref_out))) == 0.0
+    # Misaligned strict_bucket must fail with PreEnqueueError
     cfg_m = _runner_cfg(mdir, syn, parallel_mode="cp_ep", prefill_buckets=(16,), decode_buckets=(12,), s_max=4, q_chunk=32, max_model_len=32, block_size=16, num_blocks=16, warmup_matrix=False)
     cfg_m["assert_no_runtime_compile"] = False
     r_mis = Dsv41Runner(cfg_m)
@@ -960,11 +907,7 @@ def test_dsv41_dp_atomicity_and_strict_bucket_order(tmp_path: Path) -> None:
     assert plan_m is not None
     bt_m = np.full((1, plan_m.prefill_p_max), -1, np.int32)
     bt_m[0, 0] = 10
-    r_mis.forward({"phase": "prefill", "token_ids": tok32[:16], "positions": np.arange(16, dtype=np.int32), "cu_q": [0, 16], "seq_lens": [0], "q_lens": [16], "block_tables": bt_m, "slot_indices": [0], "last_only": False})
-    snap_m = (copy.deepcopy(plan_m.dp_block_map), copy.deepcopy(plan_m.dp_by_rank), copy.deepcopy(plan_m.dp_used))
-    with pytest.raises(ValueError, match="selected bucket_size=12"):
+    with pytest.raises(async_chain.PreEnqueueError, match="selected bucket_size=12"):
         r_mis.forward({"phase": "decode", "token_ids": np.array([5], np.int32), "positions": np.array([16], np.int32), "block_tables": np.array([[10, -1]], np.int32), "slot_indices": [1]})
-    assert (plan_m.dp_block_map, plan_m.dp_by_rank, plan_m.dp_used) == snap_m
     with pytest.raises(ValueError, match="selected bucket_size=20"):
         run_spmd_stage_step(plan_m, phase="prefill", params=r_mis.params, token_ids=tok32[:16], positions=np.arange(16, dtype=np.int32), cu_q=[0, 16], seq_lens=[0], block_tables=bt_m, slot_indices=[1], bucket_size=20, strict_bucket=True)
-    assert (plan_m.dp_block_map, plan_m.dp_by_rank, plan_m.dp_used) == snap_m

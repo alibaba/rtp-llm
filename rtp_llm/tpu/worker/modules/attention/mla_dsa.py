@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 __all__ = [
     "DEFAULT_MLA_PAGE_SIZE", "DEFAULT_MLA_TOPK", "E4M3_MAX", "E8M0_MAX_EXP", "E8M0_MIN_EXP",
@@ -12,7 +12,7 @@ __all__ = [
     "MASKED_DENSE_MIN_TOKEN_BUCKET", "MaskedDensePrefillCostModel", "TIER_ANALYTIC",
     "TIER_BITMAP", "TIER_SPARSE", "WORD_BYTES", "decode_indexer_k_packed",
     "default_masked_dense_cost_model", "fast_indexer_scores", "fold_indexer_weights",
-    "grouped_o_proj", "indexer_record_width", "mla_attention_scale", "mla_cp_gather_kv",
+    "grouped_o_proj", "indexer_record_width", "mla_attention_scale", "mla_cp_gather_kv", "mla_cp_gather_kv_group",
     "mla_sparse_topk_select", "mla_split_q_dispatch",
     "pack_indexer_k_rows", "quantize_indexer_q", "quantize_mla_kv", "sc_nope_to_tc_view",
     "sc_rope_to_tc_view", "select_masked_dense_tier", "unzigzag_cp",
@@ -21,7 +21,7 @@ __all__ = [
 E4M3_MAX, E8M0_MIN_EXP, E8M0_MAX_EXP = 448.0, -127, 127
 WORD_BYTES, LANE_BYTES = 4, 128
 DEFAULT_MLA_PAGE_SIZE, DEFAULT_MLA_TOPK = 1024, 2048
-MASKED_DENSE_KV_BLOCK, MASKED_DENSE_MIN_TOKEN_BUCKET, MASKED_DENSE_MIN_SUFFIX_TOKENS = 1024, 512, 512
+MASKED_DENSE_KV_BLOCK, MASKED_DENSE_MIN_TOKEN_BUCKET, MASKED_DENSE_MIN_SUFFIX_TOKENS = 1024, 128, 512
 TIER_ANALYTIC, TIER_BITMAP, TIER_SPARSE = 0, 1, 2
 _DEFAULT_COST_CONSTANTS = (215_000, 245, 227_000, 451, 8_700, 259_000, 2_156)
 
@@ -228,11 +228,60 @@ def unzigzag_cp(arr: Any, cp_size: int) -> Any:
     return jnp.concatenate([xr[:, 0], xr[::-1, 1]], axis=0).reshape(arr.shape)
 
 
+def _cp_active_page_gather(
+    flat: Any, kv_axis: str, ppr: int, run_fn: Callable[[Any], Any], zero_fn: Callable[[], Any], out_fn: Callable[[Any], Any],
+    *, consume_fn: Optional[Callable[[Any, Any], Any]] = None, bt_shape: Optional[Tuple[int, int]] = None,
+) -> Any:
+    import jax, jax.numpy as jnp
+
+    m = int(flat.shape[0])
+    total_pages = jax.lax.axis_size(kv_axis) * int(ppr)
+    valid = (flat >= 0) & (flat < total_pages)
+    if m <= 8:
+        if consume_fn is not None:
+            assert bt_shape is not None
+            return consume_fn(run_fn(flat), jnp.where(valid, jnp.arange(m, dtype=jnp.int32), jnp.int32(-1)).reshape(bt_shape))
+        return out_fn(run_fn(flat))
+    pos = jnp.cumsum(valid.astype(jnp.int32)) - 1
+    n_act = jax.lax.pmax(jnp.sum(valid.astype(jnp.int32)), kv_axis)
+    caps = tuple(b for b in ((8, 32, 128) if consume_fn is not None else (0, 8, 32, 128)) if b < m) + (m,)
+    bidx = sum((n_act > b).astype(jnp.int32) for b in caps[:-1])
+
+    def _run_cap(cap: int) -> Any:
+        if cap == 0:
+            return zero_fn()
+        fc = jnp.full((cap,), -1, jnp.int32).at[jnp.where(valid, pos, jnp.int32(cap))].set(flat, mode="drop") if cap < m else flat
+        res = run_fn(fc)
+        if consume_fn is not None:
+            assert bt_shape is not None
+            r_idx = pos if cap < m else jnp.arange(m, dtype=jnp.int32)
+            return consume_fn(res, jnp.where(valid, r_idx, jnp.int32(-1)).reshape(bt_shape))
+        if cap < m:
+            s_pos = jnp.where(valid, pos, jnp.int32(0))
+            res = jax.tree_util.tree_map(lambda a: jnp.where(valid.reshape((-1,) + (1,) * (a.ndim - 1)), a[s_pos], jnp.zeros((), a.dtype)), res)
+        return out_fn(res)
+
+    return jax.lax.switch(bidx, [functools.partial(_run_cap, c) for c in caps])
+
+
+def _cp_pool_gather_one(pool: Any, fc: Any, lo: Any, ppr: int, kv_axis: str) -> Any:
+    import jax, jax.numpy as jnp
+
+    own = (fc >= lo) & (fc < lo + int(ppr))
+    vals = pool[jnp.where(own, fc - lo, 0)]
+    masked = jnp.where(own.reshape((-1,) + (1,) * (pool.ndim - 1)), vals, jnp.zeros_like(vals))
+    if vals.dtype == jnp.uint8 and (int(masked.shape[-1]) % 4) == 0:
+        u32_m = jax.lax.bitcast_convert_type(masked.reshape(masked.shape[:-1] + (int(masked.shape[-1]) // 4, 4)), jnp.uint32)
+        return jax.lax.bitcast_convert_type(jax.lax.psum(u32_m, kv_axis), jnp.uint8).reshape((int(fc.shape[0]),) + pool.shape[1:])
+    return jax.lax.psum(masked.astype(jnp.int32) if vals.dtype == jnp.uint8 else masked, kv_axis).astype(vals.dtype)
+
+
 def mla_cp_gather_kv(
     lat_local: Any = None, rope_local: Any = None, *, cp_axis: str = "cp", cp_size: int = 1,
     unzigzag: bool = False, pool: Any = None, page_indices: Any = None, kv_axis: Optional[str] = None, ppr: int = 0,
 ) -> Any:
-    """Gather MLA KV across CP ranks (packed ``all_gather`` + optional unzigzag) or sharded KV pool pages."""
+    """Gather MLA KV across CP ranks or active sharded KV pool pages via ``lax.psum``."""
+    del lat_local, rope_local, cp_axis, cp_size, unzigzag
     import jax, jax.numpy as jnp
     if pool is not None and page_indices is not None:
         n_pg, s_b, p_b, flat, tail = int(pool.shape[0]), int(page_indices.shape[0]), int(page_indices.shape[1]), page_indices.reshape(-1), (1,) * (pool.ndim - 1)
@@ -241,20 +290,58 @@ def mla_cp_gather_kv(
             vals = pool[jnp.where(valid, flat, 0)]
             return jnp.where(valid.reshape((-1,) + tail), vals, jnp.zeros_like(vals)).reshape((s_b, p_b) + pool.shape[1:])
         lo = jax.lax.axis_index(kv_axis) * int(ppr)
-        own = (flat >= lo) & (flat < lo + int(ppr))
-        vals = pool[jnp.where(own, flat - lo, 0)]
-        masked = jnp.where(own.reshape((-1,) + tail), vals, jnp.zeros_like(vals))
-        return jax.lax.psum(masked.astype(jnp.int32) if vals.dtype == jnp.uint8 else masked, kv_axis).astype(vals.dtype).reshape((s_b, p_b) + pool.shape[1:])
-    cp = int(cp_size)
-    ag = lambda x: jax.lax.all_gather(x, cp_axis, axis=0, tiled=True)
-    uz = lambda x: unzigzag_cp(x, cp) if (unzigzag and cp > 1) else x
-    if rope_local is None:
-        return uz(ag(lat_local) if cp > 1 else lat_local)
-    d_lat = int(lat_local.shape[-1])
-    if cp > 1 and lat_local.dtype == rope_local.dtype:
-        lr = uz(ag(jnp.concatenate([lat_local, rope_local], axis=-1)))
-        return lr[:, :d_lat], lr[:, d_lat:]
-    return uz(ag(lat_local) if cp > 1 else lat_local), uz(ag(rope_local) if cp > 1 else rope_local)
+        return _cp_active_page_gather(
+            flat, kv_axis, int(ppr), lambda fc: _cp_pool_gather_one(pool, fc, lo, int(ppr), kv_axis),
+            lambda: jnp.zeros((s_b, p_b) + pool.shape[1:], pool.dtype),
+            lambda a: a.reshape((s_b, p_b) + pool.shape[1:]),
+        )
+
+
+def mla_cp_gather_kv_group(
+    pools: Sequence[Any], page_indices: Any = None, *, kv_axis: Optional[str] = None, ppr: int = 0,
+    consume_fn: Optional[Callable[[Tuple[Any, ...], Any], Any]] = None,
+) -> Any:
+    """Gather multiple same-index KV pools in one packed active-page ``lax.psum`` along ``kv_axis``."""
+    import jax, jax.numpy as jnp
+
+    if page_indices is None:
+        raise ValueError("mla_cp_gather_kv_group requires page_indices")
+    if kv_axis is None or not pools:
+        if consume_fn is not None:
+            return consume_fn((), page_indices) if not pools else consume_fn(tuple(pools), jnp.where((page_indices >= 0) & (page_indices < int(pools[0].shape[0])), page_indices.astype(jnp.int32), jnp.int32(-1)))
+        return tuple(mla_cp_gather_kv(pool=p, page_indices=page_indices, kv_axis=kv_axis, ppr=ppr) for p in pools)
+    n_pg, s_b, p_b, flat = int(pools[0].shape[0]), int(page_indices.shape[0]), int(page_indices.shape[1]), page_indices.reshape(-1)
+    lo, w = jax.lax.axis_index(kv_axis) * int(ppr), int(pools[0].shape[-1])
+    can_pack = all(
+        int(p.shape[0]) == n_pg and ((p.dtype == jnp.uint32 and p.ndim == 3 and int(p.shape[-1]) == w) or (p.dtype == jnp.uint8 and (math.prod(p.shape[1:]) % (4 * w)) == 0))
+        for p in pools
+    )
+    if not can_pack:
+        if consume_fn is None:
+            return tuple(mla_cp_gather_kv(pool=p, page_indices=page_indices, kv_axis=kv_axis, ppr=ppr) for p in pools)
+        return _cp_active_page_gather(flat, kv_axis, int(ppr), lambda fc: tuple(_cp_pool_gather_one(p, fc, lo, int(ppr), kv_axis) for p in pools), lambda: (), lambda res: res, consume_fn=consume_fn, bt_shape=(s_b, p_b))
+    p32_list = [p if p.dtype == jnp.uint32 else jax.lax.bitcast_convert_type(p.reshape(n_pg, -1, w, 4), jnp.uint32) for p in pools]
+    specs = [(int(p32.shape[1]), p.dtype, p.shape[1:]) for p, p32 in zip(pools, p32_list)]
+
+    def _run(fc: Any) -> Tuple[Any, ...]:
+        own = (fc >= lo) & (fc < lo + int(ppr))
+        idx = jnp.where(own, fc - lo, 0)
+        parts = [jnp.where(own[:, None, None], p32[idx], jnp.uint32(0)) for p32 in p32_list]
+        gathered = jax.lax.psum(jnp.concatenate(parts, axis=1), kv_axis)
+        res, off = [], 0
+        for rows, dt, tail_shp in specs:
+            sl = gathered[:, off : off + rows, :]
+            arr = sl if dt == jnp.uint32 else jax.lax.bitcast_convert_type(sl, dt)
+            res.append(arr.reshape((int(fc.shape[0]),) + tuple(tail_shp)))
+            off += rows
+        return tuple(res)
+
+    return _cp_active_page_gather(
+        flat, kv_axis, int(ppr), _run,
+        lambda: tuple(jnp.zeros((s_b, p_b) + tuple(tail_shp), dt) for _, dt, tail_shp in specs),
+        lambda res: tuple(a.reshape((s_b, p_b) + tuple(tail_shp)) for a, (_, _, tail_shp) in zip(res, specs)),
+        consume_fn=consume_fn, bt_shape=(s_b, p_b),
+    )
 
 
 def sc_nope_to_tc_view(xp: Any, nope_u32: Any) -> Any:
@@ -350,11 +437,13 @@ def mla_split_q_dispatch(
 
     from rtp_llm.tpu.worker.kernels.glm53.mla.masked_dense import kernel as md_kernel
     from rtp_llm.tpu.worker.kernels.glm53.mla.sparse import kernel as sp_kernel
-    nope_tc, rope_tc = sc_nope_to_tc_view(jnp, cache_kv_nope), sc_rope_to_tc_view(jnp, cache_kv_rope)
     chunk_size = sp_kernel.DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE
-    kv_lens_tok, phys_idx = sp_kernel.prepare_gather_indices(topk_indices, page_indices, cu_q_lens, page_size=page_size, total_num_pages=int(cache_kv_nope.shape[0]))
 
-    def _masked_dense(max_kv_len: int, seq_start: Any = None, q_in: Any = None) -> Any:
+    def _tc_views() -> Tuple[Any, Any]:
+        return sc_nope_to_tc_view(jnp, cache_kv_nope), sc_rope_to_tc_view(jnp, cache_kv_rope)
+
+    def _masked_dense(max_kv_len: int, seq_start: Any = None, q_in: Any = None, tc: Optional[Tuple[Any, Any]] = None) -> Any:
+        nope_tc, rope_tc = _tc_views() if tc is None else tc
         return md_kernel.masked_dense_ragged_paged_attention(
             sp_kernel.prepare_q_inputs(q_op) if q_in is None else q_in, nope_tc, rope_tc, seq_lens, topk_indices, page_indices, cu_q_lens, distribution,
             sm_scale=float(sm_scale), k_scale=float(k_scale), max_kv_len=max_kv_len,
@@ -364,6 +453,8 @@ def mla_split_q_dispatch(
     def _md_route(limit: int, max_kv_len: int) -> Any:
         split_seq, _ = _split_point(jnp, seq_lens, distribution, limit)
         def _split(_: Any) -> Any:
+            nope_tc, rope_tc = _tc_views()
+            kv_lens_tok, phys_idx = sp_kernel.prepare_gather_indices(topk_indices, page_indices, cu_q_lens, page_size=page_size, total_num_pages=int(cache_kv_nope.shape[0]))
             qf, split_tok = sp_kernel.prepare_q_inputs(q_op), cu_q_lens[split_seq]
             for start_pos in range(0, num_tokens - MASKED_DENSE_MIN_SUFFIX_TOKENS, chunk_size):
                 qf = jax.lax.cond(
@@ -375,7 +466,7 @@ def mla_split_q_dispatch(
                     ),
                     lambda x: x, qf,
                 )
-            md_out = _masked_dense(max_kv_len, split_seq, qf)
+            md_out = _masked_dense(max_kv_len, split_seq, qf, tc=(nope_tc, rope_tc))
             return jnp.where((jnp.arange(num_tokens, dtype=jnp.int32) < split_tok)[:, None, None], qf[..., :head_dim], md_out[..., :head_dim])
         return jax.lax.cond(split_seq > 0, _split, lambda _: _masked_dense(max_kv_len)[..., :head_dim], None)
 

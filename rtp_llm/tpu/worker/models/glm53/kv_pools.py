@@ -1,151 +1,18 @@
 # -*- coding: utf-8 -*-
-"""GLM-5.3 ABI checks, DP page migration planner, DSA kernel wrappers, and KV pools."""
+"""GLM-5.3 ABI checks, DSA kernel wrappers, and KV pools."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import mla_dsa
 from rtp_llm.tpu.worker.runtime import batch_meta, kv_pools, spmd_mesh
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
 from .config import (
-    ABIError,
-    INDEXER_HEAD_DIM,
-    OOB_PAGE,
-    PAGE_SIZE,
-    TAG_INDEXER_KV,
-    TAG_MLA_KV,
-    TAGS,
-    TOPK,
-    ArraySpec,
-    Glm53KvPlan,
-    Glm53TopkBufferPlan,
-    LayerRoleError,
-    indexer_record_width,
-    normalize_glm53_tag,
+    ABIError, INDEXER_HEAD_DIM, OOB_PAGE, PAGE_SIZE, TAG_INDEXER_KV, TAG_MLA_KV, TAGS, TOPK,
+    ArraySpec, Glm53KvPlan, Glm53TopkBufferPlan, LayerRoleError, indexer_record_width, normalize_glm53_tag,
 )
-
-
-def build_dp_migration_plan(
-    block_tables: Sequence[Sequence[int]],
-    slot_indices: Sequence[int],
-    batch_bucket: int,
-    dp_size: int,
-    pages_per_rank: int,
-    logical_to_phys: Dict[int, int],
-    *,
-    dp_used: Optional[Dict[int, int]] = None,
-) -> Tuple[List[List[int]], List[Tuple[int, int]]]:
-    staged_map = dict(logical_to_phys)
-    staged_used = dict(dp_used) if dp_used is not None else {ph: lb for lb, ph in staged_map.items()}
-    for lb, ph in staged_map.items():
-        staged_used.setdefault(ph, lb)
-    orig_map = dict(staged_map)
-    orig_used = dict(staged_used)
-    evict_srcs: List[Tuple[int, int]] = []
-    copies: List[Tuple[int, int]] = []
-    out: List[List[int]] = []
-    active_phys: Set[int] = set()
-    for row, slot in zip(block_tables, slot_indices):
-        rank = spmd_mesh.dp_kv_rank_for_slot(slot, batch_bucket, dp_size)
-        lo, hi, mapped = rank * pages_per_rank, (rank + 1) * pages_per_rank, []
-        for raw_b in row:
-            b = int(raw_b)
-            if b == OOB_PAGE or b < 0:
-                mapped.append(b)
-                continue
-            cur_in_map = staged_map[b] if b in staged_map else None
-            if cur_in_map is not None and lo <= cur_in_map < hi and (cur_in_map not in staged_used or staged_used[cur_in_map] == b):
-                staged_map[b] = cur_in_map
-                staged_used[cur_in_map] = b
-                active_phys.add(cur_in_map)
-                mapped.append(cur_in_map)
-                continue
-            local_hit = next((p for p in range(lo, hi) if p in staged_used and staged_used[p] == b), None)
-            if local_hit is not None:
-                staged_used[local_hit] = b
-                staged_map[b] = local_hit
-                active_phys.add(local_hit)
-                mapped.append(local_hit)
-                continue
-            orig_p = orig_map[b] if b in orig_map else None
-            src_p: Optional[int] = None
-            if orig_p is not None and (orig_p not in orig_used or orig_used[orig_p] == b):
-                src_p = orig_p
-            elif b in orig_used and orig_used[b] == b:
-                src_p = b
-            else:
-                src_p = next((p for p, lb in orig_used.items() if lb == b), None)
-            pref = lo + (b % pages_per_rank)
-            cand = pref if pref not in staged_used else next((p for p in range(lo, hi) if p not in staged_used), None)
-            if cand is None:
-                raise ValueError(f"GLM-5.3 DP rank {rank} KV pool exhausted (lo={lo}, hi={hi}, block={b})")
-            if src_p is not None:
-                if src_p in staged_used and staged_used[src_p] == b:
-                    evict_srcs.append((src_p, b))
-                copies.append((src_p, cand))
-            staged_used[cand] = b
-            staged_map[b] = cand
-            active_phys.add(cand)
-            mapped.append(cand)
-        out.append(mapped)
-    for old_p, lb in evict_srcs:
-        if old_p not in active_phys and old_p in staged_used and staged_used[old_p] == lb and staged_map[lb] != old_p:
-            staged_used.pop(old_p, None)
-    logical_to_phys.clear()
-    logical_to_phys.update(staged_map)
-    if dp_used is not None:
-        dp_used.clear()
-        dp_used.update(staged_used)
-    return out, copies
-
-
-def resolve_dp_prefill_pages(
-    block_tables: Sequence[Sequence[int]],
-    total_pages: int,
-    logical_to_phys: Dict[int, int],
-    dp_used: Dict[int, int],
-) -> List[List[int]]:
-    staged_map, staged_used, out = dict(logical_to_phys), dict(dp_used), []
-    for lb, ph in staged_map.items():
-        staged_used.setdefault(ph, lb)
-    for row in block_tables:
-        mapped: List[int] = []
-        for raw_b in row:
-            b = int(raw_b)
-            if b == OOB_PAGE or b < 0:
-                mapped.append(b)
-                continue
-            if b in staged_map:
-                ph = staged_map[b]
-                staged_used.setdefault(ph, b)
-            elif b not in staged_used or staged_used[b] == b:
-                ph = b
-                staged_map[b] = ph
-                staged_used[ph] = b
-            else:
-                cand = next((p for p in range(int(total_pages)) if p not in staged_used), None)
-                if cand is None:
-                    raise ValueError(f"GLM-5.3 DP KV pool exhausted during prefill (total_pages={total_pages}, block={b})")
-                ph = cand
-                staged_map[b] = ph
-                staged_used[ph] = b
-            mapped.append(ph)
-        out.append(mapped)
-    logical_to_phys.clear()
-    logical_to_phys.update(staged_map)
-    dp_used.clear()
-    dp_used.update(staged_used)
-    return out
-
-
-def release_dp_pages(block_ids: Sequence[int], logical_to_phys: Dict[int, int], dp_used: Dict[int, int]) -> None:
-    released = {int(b) for b in block_ids}
-    for b in released:
-        logical_to_phys.pop(b, None)
-    for ph in [k for k, v in dp_used.items() if v in released]:
-        dp_used.pop(ph, None)
 
 
 def assert_distribution_abi(dist: Any) -> None:
@@ -180,12 +47,16 @@ class DsaBlockConfig:
     masked_dense_limits: Tuple[int, int] = (2048, 6144)
 
 
-def resolve_dsa_block_config(cfg_map: Optional[Mapping[str, Any]] = None) -> DsaBlockConfig:
+def resolve_dsa_block_config(cfg_map: Optional[Mapping[str, Any]] = None, *, use_tpu: Optional[bool] = None) -> DsaBlockConfig:
     cfg = cfg_map or {}
-    return DsaBlockConfig(
-        batch_meta.resolve_flag(cfg, "mla_split_q", default=False).value,
-        batch_meta.resolve_flag(cfg, "mla_masked_dense_prefill", default=False).value,
-    )
+    if use_tpu is None:
+        try:
+            use_tpu = str(sbind.require_worker_jax()[0].default_backend()) == "tpu"
+        except Exception:
+            use_tpu = False
+    raw_lim = cfg["mla_masked_dense_limits"] if "mla_masked_dense_limits" in cfg else None
+    limits = (int(raw_lim[0]), int(raw_lim[1])) if raw_lim is not None else (2048, 6144)
+    return DsaBlockConfig(batch_meta.resolve_flag(cfg, "mla_split_q", default=bool(use_tpu)).value, batch_meta.resolve_flag(cfg, "mla_masked_dense_prefill", default=bool(use_tpu)).value, limits)
 
 
 class Glm53DsaKernels:
@@ -204,18 +75,8 @@ class Glm53DsaKernels:
 
         bq = min(128, max(1, int(q.shape[0])))
         return streamindex_topk(
-            q,
-            weights,
-            cache_kv,
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            dist,
-            k=self.topk,
-            compression_ratio=1,
-            num_kv_pages_per_block=(1, 1, 1),
-            num_queries_per_block=(min(16, bq), bq, bq),
-            kv_layout="head_along_sublane",
+            q, weights, cache_kv, seq_lens, page_indices, cu_q_lens, dist, k=self.topk, compression_ratio=1,
+            num_kv_pages_per_block=(1, 1, 1), num_queries_per_block=(min(16, bq), bq, bq), kv_layout="head_along_sublane",
         )
 
     def mla_kv_update(self, k_nope: Any, k_rope: Any, cache_nope: Any, cache_rope: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Tuple[Any, Any]:
@@ -253,30 +114,18 @@ class Glm53DsaKernels:
 
 
 class Glm53KvPools:
-    def __init__(
-        self,
-        kv_plan: Glm53KvPlan,
-        num_blocks: Mapping[str, int],
-        *,
-        device: Any = None,
-        layer_devices: Optional[Mapping[int, Any]] = None,
-        mla_sharding: Tuple[Any, Any] = (None, None),
-        indexer_sharding: Any = None,
-    ) -> None:
+    def __init__(self, kv_plan: Glm53KvPlan, num_blocks: Mapping[str, int], *, device: Any = None, layer_devices: Optional[Mapping[int, Any]] = None, mla_sharding: Tuple[Any, Any] = (None, None), indexer_sharding: Any = None) -> None:
         jax, _, jnp = sbind.require_worker_jax()
-        self.kv_plan = kv_plan
+        self.kv_plan, self._copy_jit_cache = kv_plan, {}
         self.num_blocks = {TAG_MLA_KV: int(num_blocks[TAG_MLA_KV]), TAG_INDEXER_KV: int(num_blocks[TAG_INDEXER_KV])}
-        self._copy_jit_cache: Dict[Any, Any] = {}
         alloc_jits: Dict[Any, Any] = {}
 
         def _alloc(sp: ArraySpec, nb: int, dev: Any, sh: Any) -> Any:
-            dt = jnp.uint32 if sp.dtype == "uint32" else jnp.uint8
-            shp = sp.shape(nb)
+            dt, shp = (jnp.uint32 if sp.dtype == "uint32" else jnp.uint8), sp.shape(nb)
             if sh is not None and spmd_mesh.is_sharding_target(sh):
-                fn = alloc_jits.get((sh, shp, str(dt)))
-                if fn is None:
-                    fn = alloc_jits.setdefault((sh, shp, str(dt)), jax.jit(lambda _s=shp, _d=dt: jnp.zeros(_s, dtype=_d), out_shardings=sh))
-                return fn()
+                ak = (sh, shp, str(dt))
+                if ak not in alloc_jits: alloc_jits[ak] = jax.jit(lambda _s=shp, _d=dt: jnp.zeros(_s, dtype=_d), out_shardings=sh)
+                return alloc_jits[ak]()
             a = jnp.zeros(shp, dtype=dt)
             return jax.device_put(a, dev) if dev is not None else a
 
@@ -322,7 +171,7 @@ class Glm53KvPools:
             idx_cache[ik] = (put(s_np), put(d_np), None if t_np is None else put(t_np))
         s_dev, d_dev, t_dev = idx_cache[ik]
         ck = (sh_key[0], sh if sh is not None else sh_key[1], tuple(arr.shape), str(arr.dtype), is_part)
-        if (fn := self._copy_jit_cache.get(ck)) is None:
+        if ck not in self._copy_jit_cache:
             jkw: Dict[str, Any] = {"donate_argnums": (0,), **({"out_shardings": sh} if sh is not None else {})}
             if is_part:
                 def _cp_part(a: Any, s: Any, d: Any, t: Any) -> Any:
@@ -330,50 +179,33 @@ class Glm53KvPools:
                     msk = (jnp.arange(PAGE_SIZE, dtype=jnp.int32)[None, :] < t[:, None])[:, :, None]
                     return fl.at[d].set(jnp.where(msk, fl[s], fl[d])).reshape(a.shape)
 
-                fn = jax.jit(_cp_part, **jkw)
+                self._copy_jit_cache[ck] = jax.jit(_cp_part, **jkw)
             else:
-                fn = jax.jit(lambda a, s, d: a.at[d].set(a[s]), **jkw)
-            self._copy_jit_cache[ck] = fn
+                self._copy_jit_cache[ck] = jax.jit(lambda a, s, d: a.at[d].set(a[s]), **jkw)
+        fn = self._copy_jit_cache[ck]
         return fn(arr, s_dev, d_dev, t_dev) if is_part else fn(arr, s_dev, d_dev)
 
-    def copy_blocks(
-        self,
-        source_blocks: Sequence[int],
-        target_blocks: Sequence[int],
-        *,
-        mla_layers: Optional[Sequence[int]] = None,
-        indexer_layers: Optional[Sequence[int]] = None,
-        token_lengths: Optional[Sequence[int]] = None,
-        src_phys_by_layer: Optional[Mapping[int, Sequence[int]]] = None,
-    ) -> None:
+    def copy_blocks(self, source_blocks: Sequence[int], target_blocks: Sequence[int], *, mla_layers: Optional[Sequence[int]] = None, indexer_layers: Optional[Sequence[int]] = None, token_lengths: Optional[Sequence[int]] = None) -> None:
         srcs, dsts = list(source_blocks), list(target_blocks)
         if token_lengths is not None:
-            if len(token_lengths) != len(srcs):
-                raise ValueError(f"token_lengths len {len(token_lengths)} != source_blocks len {len(srcs)}")
-            if any(int(t) < 0 or int(t) > PAGE_SIZE for t in token_lengths):
-                raise ValueError(f"token_lengths must be in [0, {PAGE_SIZE}], got {list(token_lengths)!r}")
-        if not srcs:
-            return
+            if len(token_lengths) != len(srcs): raise ValueError(f"token_lengths len {len(token_lengths)} != source_blocks len {len(srcs)}")
+            if any(int(t) < 0 or int(t) > PAGE_SIZE for t in token_lengths): raise ValueError(f"token_lengths must be in [0, {PAGE_SIZE}], got {list(token_lengths)!r}")
+        if not srcs: return
         idx_cache: Dict[Any, Any] = {}
         for l in (sorted(self.mla_nope) if mla_layers is None else mla_layers):
-            ls = src_phys_by_layer[l] if (src_phys_by_layer is not None and l in src_phys_by_layer) else srcs
             mn, mr = self.mla_pair(l)
-            self.replace_mla(l, self._copy_arr(mn, ls, dsts, token_lengths, idx_cache), self._copy_arr(mr, ls, dsts, token_lengths, idx_cache))
+            self.replace_mla(l, self._copy_arr(mn, srcs, dsts, token_lengths, idx_cache), self._copy_arr(mr, srcs, dsts, token_lengths, idx_cache))
         for l in (sorted(self.indexer_kv) if indexer_layers is None else indexer_layers):
-            ls = src_phys_by_layer[l] if (src_phys_by_layer is not None and l in src_phys_by_layer) else srcs
-            self.replace_indexer(l, self._copy_arr(self.indexer_row(l), ls, dsts, token_lengths, idx_cache))
+            self.replace_indexer(l, self._copy_arr(self.indexer_row(l), srcs, dsts, token_lengths, idx_cache))
 
     def zero_blocks(self, block_ids: Sequence[int], tag: Optional[str] = None) -> None:
-        if not (ids := kv_pools.norm_block_indices(block_ids, "block_ids")):
-            return
+        if not (ids := kv_pools.norm_block_indices(block_ids, "block_ids")): return
         _, _, jnp = sbind.require_worker_jax()
         idx, tags = jnp.asarray(ids, jnp.int32), (TAGS if tag is None else (normalize_glm53_tag(tag),))
         if TAG_MLA_KV in tags:
-            for l in list(self.mla_nope):
-                self.mla_nope[l], self.mla_rope[l] = self.mla_nope[l].at[idx].set(0), self.mla_rope[l].at[idx].set(0)
+            for l in list(self.mla_nope): self.mla_nope[l], self.mla_rope[l] = self.mla_nope[l].at[idx].set(0), self.mla_rope[l].at[idx].set(0)
         if TAG_INDEXER_KV in tags:
-            for l in list(self.indexer_kv):
-                self.indexer_kv[l] = self.indexer_kv[l].at[idx].set(0)
+            for l in list(self.indexer_kv): self.indexer_kv[l] = self.indexer_kv[l].at[idx].set(0)
 
     def summary(self) -> Dict[str, Any]:
         return {"num_blocks": dict(self.num_blocks), "mla_layers": sorted(self.mla_nope), "indexer_layers": sorted(self.indexer_kv)}
@@ -389,5 +221,4 @@ class Glm53TopkBuffer:
         arr = jnp.full(plan.shape(), -1, jnp.int32)
         self.array = jax.device_put(arr, device) if device is not None else arr
 
-    def replace(self, arr: Any) -> None:
-        self.array = arr
+    def replace(self, arr: Any) -> None: self.array = arr

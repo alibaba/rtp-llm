@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import os
 import threading
 import time
@@ -679,6 +680,69 @@ def precompile_workers_of(holder: Any) -> int:
     return n if n > 0 else default_precompile_workers()
 
 
+_TPU_WHEEL_TOKAMAX_SUBMODULES: Tuple[str, ...] = (
+    "tokamax._src.config",
+    "tokamax._src.ops.router_topk.pallas_mosaic_tpu_kernel",
+    "tokamax._src.ops.router_topk.reference",
+    "tokamax._src.ops.lightning_indexer",
+    "tokamax._src.ops.lightning_indexer.kernel",
+    "tokamax._src.ops.lightning_indexer.kernel.bref_override",
+    "tokamax._src.ops.lightning_indexer.kernel.config",
+    "tokamax._src.ops.lightning_indexer.kernel.metadata",
+    "tokamax._src.ops.gmm_v2.gmm_v2",
+    "tokamax._src.ops.experimental.fused_moe_decode.fused_moe_decode_kernel",
+    "tokamax._src.ops.ragged_gather_reduce.pallas_mosaic_tpu_kernel",
+    "tokamax._src.ops.ragged_gather_reduce.reference",
+    "tokamax._src.ops.causal_conv1d_gated_delta_rule.config",
+    "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper",
+)
+_TPU_WHEEL_TPU_INF_SUBMODULES: Tuple[str, ...] = (
+    "tpu_inference.kernels.quantized_matmul.kernel",
+    "tpu_inference.kernels.quantized_matmul.tuned_block_sizes",
+    "tpu_inference.kernels.quantized_matmul.util",
+    "tpu_inference.kernels.ragged_paged_attention.v3.kernel",
+    "tpu_inference.kernels.ragged_paged_attention.v3.tuned_block_sizes",
+    "tpu_inference.kernels.ragged_paged_attention.v3.util",
+    "tpu_inference.kernels.ragged_paged_attention.v2.ragged_kv_cache_update",
+    "tpu_inference.kernels.megablox.tuned_block_sizes",
+    "tpu_inference.kernels.sparse_core.ragged_gather_reduce_v2",
+    "tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3",
+    "tpu_inference.kernels.sparse_core.core_map_helper",
+)
+_WHEEL_PREWARM_LOCK = threading.Lock()
+_WHEEL_PREWARM_STATE = [False]
+
+
+def prewarm_tpu_wheel_imports(*, force: bool = False) -> None:
+    """Eagerly import lazy ``tokamax`` / ``tpu_inference`` wheel modules on the calling thread."""
+    if _WHEEL_PREWARM_STATE[0] and not force:
+        return
+    with _WHEEL_PREWARM_LOCK:
+        if _WHEEL_PREWARM_STATE[0] and not force:
+            return
+        try:
+            importlib.import_module("jax.experimental.pallas.tpu")
+        except Exception:  # noqa: BLE001
+            pass
+        for mod_name in _TPU_WHEEL_TOKAMAX_SUBMODULES:
+            try:
+                importlib.import_module(mod_name)
+            except ImportError:
+                pass
+        try:
+            from rtp_llm.tpu.worker.kernels._whl_loader import ensure_tpu_inference_loaded
+            ensure_tpu_inference_loaded()
+        except ImportError:
+            pass
+        else:
+            for mod_name in _TPU_WHEEL_TPU_INF_SUBMODULES:
+                try:
+                    importlib.import_module(mod_name)
+                except ImportError:
+                    pass
+        _WHEEL_PREWARM_STATE[0] = True
+
+
 def _lower_entries_parallel(
     misses: List[Tuple[int, Any, Any, Tuple[Any, ...]]],
     eff_workers: int,
@@ -686,6 +750,7 @@ def _lower_entries_parallel(
 ) -> List[Tuple[int, Any, Any, Tuple[Any, ...], Any]]:
     lowered_items: List[Any] = [None] * len(misses)
     if eff_workers > 1 and len(misses) > 1:
+        prewarm_tpu_wheel_imports()
         prev_stack = threading.stack_size()
         try:
             threading.stack_size(_PRECOMPILE_STACK_BYTES)

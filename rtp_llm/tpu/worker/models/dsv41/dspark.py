@@ -2,6 +2,7 @@
 """DeepSeek V4.1 DSpARK speculative draft runtime (unified 1-device and multi-DP SPMD)."""
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import mla_dsa
@@ -18,6 +19,7 @@ from rtp_llm.tpu.worker.modules.speculative.dspark import (
     validate_dspark_pool_writes,
 )
 from rtp_llm.tpu.worker.runtime import aot_compile as aot, layer_compile as lcomp, spmd_mesh as sp
+from rtp_llm.tpu.worker.runtime.async_spec_pipeline import PreEnqueueError
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
 from .config import (
@@ -28,8 +30,9 @@ from .config import (
     Dsv41NormsWeights,
     Dsv41SharedExpertsWeights,
 )
+from .dp_pages import pack_dp_rank_slots, resolve_dsv41_dp_ranks
 from .spmd_plan import Dsv41SpmdPlan, _layer_spec_tree, _place_by_spec
-from .trunk import _dp_pack_slots, resolve_tp20_jit_config
+from .trunk import resolve_tp20_jit_config
 
 
 class Dsv41DsparkSpmdWeights(NamedTuple):
@@ -202,11 +205,18 @@ class Dsv41DsparkSpmdRuntime:
         import numpy as np
         from jax.sharding import PartitionSpec as P
 
+        del slot_indices
         jax, _, jnp = sbind.require_worker_jax()
         geo = dspark_phase_geometry(inputs)
         is_jax_h = type(hiddens).__module__.startswith(("jax", "jaxlib"))
-        slots_r = [int(slot_indices[i]) for i in range(geo.num_seqs)] if slot_indices is not None else list(range(geo.num_seqs))
-        locs, b_pr, b_pad = _dp_pack_slots([slots_r[si] for si in range(geo.num_seqs) for _ in range(geo.cu_q[si], geo.cu_q[si + 1])], self.dp_size, next((b for b in self.decode_buckets if b >= geo.total_tokens), geo.total_tokens))
+        seq_ranks = resolve_dsv41_dp_ranks(geo.block_tables, geo.kv_before, geo.q_lens, self.page_size, self.dp_size, self.blocks_per_rank)
+        tok_ranks = [seq_ranks[si] for si in range(geo.num_seqs) for _ in range(geo.cu_q[si], geo.cu_q[si + 1])]
+        max_c = max(Counter(tok_ranks).values()) if tok_ranks else 0
+        eff_t = max(geo.total_tokens, max_c * self.dp_size) if self.dp_size > 1 else geo.total_tokens
+        if self.decode_buckets and eff_t > max(self.decode_buckets):
+            raise PreEnqueueError(f"dspark commit tokens={eff_t} exceeds max bucket {max(self.decode_buckets)}")
+        b_tgt = next((b for b in self.decode_buckets if b >= eff_t), eff_t)
+        locs, b_pr, b_pad = pack_dp_rank_slots(tok_ranks, self.dp_size, b_tgt)
         blks = [int(geo.block_tables[si][geo.positions[j] // self.page_size]) % self.blocks_per_rank for si in range(geo.num_seqs) for j in range(geo.cu_q[si], geo.cu_q[si + 1])]
         p_p, v_p, blk_p, pidx = np.zeros((b_pad,), np.int32), np.zeros((b_pad,), bool), np.zeros((b_pad,), np.int32), np.zeros((geo.total_tokens,), np.int32)
         for i, (r, lr) in enumerate(locs):
@@ -286,8 +296,14 @@ class Dsv41DsparkSpmdRuntime:
             pidx = np.arange(geo.total_tokens, dtype=np.int32)
             bkey: Any = ("ragged", s_pad, tok_pad, q_w, bt_w)
         else:
-            slots_r = [int(slot_indices[i]) for i in range(geo.num_seqs)] if slot_indices is not None else list(range(geo.num_seqs))
-            slocs, s_pr, s_pad = _dp_pack_slots(slots_r, self.dp_size, next((b for b in self.decode_buckets if b >= geo.num_seqs * q_w), geo.num_seqs * q_w), unit=q_w)
+            del slot_indices
+            seq_ranks = resolve_dsv41_dp_ranks(geo.block_tables, geo.kv_before, geo.q_lens, self.page_size, self.dp_size, self.blocks_per_rank)
+            max_c = max(Counter(seq_ranks).values()) if seq_ranks else 0
+            eff_t = max(geo.num_seqs * q_w, max_c * q_w * self.dp_size) if self.dp_size > 1 else geo.num_seqs * q_w
+            if self.decode_buckets and eff_t > max(self.decode_buckets):
+                raise PreEnqueueError(f"dspark propose tokens={eff_t} exceeds max bucket {max(self.decode_buckets)}")
+            b_tgt = next((b for b in self.decode_buckets if b >= eff_t), eff_t)
+            slocs, s_pr, s_pad = pack_dp_rank_slots(seq_ranks, self.dp_size, b_tgt, unit=q_w)
             tok_pad, cu_d = s_pad * q_w, None
             t_p, p_p, kv_p, bt_p, pidx = np.zeros((tok_pad,), np.int32), np.zeros((tok_pad,), np.int32), np.zeros((s_pad,), np.int32), np.full((s_pad, bt_w), self.blocks_per_rank, np.int32), np.zeros((geo.total_tokens,), np.int32)
             for i, (r, lr) in enumerate(slocs):

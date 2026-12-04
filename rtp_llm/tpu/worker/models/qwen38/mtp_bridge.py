@@ -195,6 +195,7 @@ def enter_draft_seqs(
             probe_tbl = [face._cow_pages[(seq_key, int(b))] if (seq_key, int(b)) in face._cow_pages else int(b) for b in tbl]
             all_cov, imported = face._is_prefix_covered(probe_tbl, dkl_i), (root in face._imported_pages)
             tail_i = tails[row_i] if (tails is not None and row_i < len(tails)) else None
+            need_mat = dkl_i > (0 if st is None else st.kv_len)
             if st is None:
                 if dkl_i != 0 and not imported and not all_cov:
                     raise face._err_cls(f"new draft seq (root {root}) kv_len={dkl} != 0")
@@ -205,10 +206,15 @@ def enter_draft_seqs(
                 if 0 < dkl_i <= st.kv_len and not imported and not all_cov:
                     raise face._err_cls(f"draft seq (root {root}) kv_len={dkl} prefix uncovered")
                 st.kv_len = dkl_i
+                if dkl_i == 0:
+                    prev_tbl = face._tables[seq_key] if seq_key in face._tables else ()
+                    for b in {int(x) for x in tbl} | {int(x) for x in prev_tbl}:
+                        face._page_cov.pop(int(b), None)
+                    st.idx_state = np.zeros((0, d_idx), np.float32)
             eff_tbl = cow_resolve_table(face, seq_key, tbl, dkl_i)
             for b in tbl:
                 face._imported_pages.discard(int(b))
-            if dkl_i > 0:
+            if need_mat:
                 face._materialize_staged_idx_state(eff_tbl, dkl_i, tail_i)
             face._tables[seq_key] = eff_tbl
             face._jit_owned.add(seq_key)
@@ -846,7 +852,8 @@ def _select_rows_for_lm_head(sample: Any, inputs: Mapping[str, Any], batch: Any,
 
 
 def _maybe_update_future_map(runner: Any, sample: Any, inputs: Mapping[str, Any], n_seq: int, mode: str) -> None:
-    if mode == MODE_DECODE and n_seq > 0 and runner.token_substitutor is not None and runner.token_substitutor.enabled and mtp_mod._is_jax_array(sample) and runner._decode_rs is not None:
+    is_tv = INPUT_IS_TARGET_VERIFY in inputs and bool(inputs[INPUT_IS_TARGET_VERIFY])
+    if mode == MODE_DECODE and not is_tv and n_seq > 0 and runner.token_substitutor is not None and runner.token_substitutor.enabled and mtp_mod._is_jax_array(sample) and runner._decode_rs is not None:
         lm_w, _ = resolve_qwen38_lm_head(runner)
         if lm_w is not None and int(sample.shape[0]) >= n_seq:
             lm_placed = lm_w if (runner._mtp_device_obj is not None or id(runner._decode_rs._repl) in runner._lm_head_repl) else runner._decode_rs._put(lm_w, runner._decode_rs._repl)

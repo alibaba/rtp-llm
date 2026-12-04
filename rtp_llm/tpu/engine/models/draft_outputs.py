@@ -181,20 +181,18 @@ def _select_group_row_idx(proxy: Any, group_count: int) -> Optional[int]:
     if proxy is None or group_count <= 1:
         return 0
     d = dir(proxy)
-    tags = proxy._native_pd_tags if "_native_pd_tags" in d else None
-    ktag = proxy._kv_cache_tag if "_kv_cache_tag" in d else None
-    tmap = proxy._native_pd_tag_map if "_native_pd_tag_map" in d else None
+    tags, ktag, tmap = (proxy._native_pd_tags if "_native_pd_tags" in d else None), (proxy._kv_cache_tag if "_kv_cache_tag" in d else None), (proxy._native_pd_tag_map if "_native_pd_tag_map" in d else None)
+    if not tags:
+        mc = proxy.config if "config" in d else (proxy.model_config if "model_config" in d else None)
+        descs = mc.kv_cache_spec_descs if (mc is not None and "kv_cache_spec_descs" in dir(mc)) else None
+        if descs:
+            tags = tuple(dict.fromkeys(str(desc.tag or "").strip() for lyr in descs for desc in (lyr or ()) if str(desc.tag or "").strip()))
     if tags and len(tags) == group_count:
-        candidates = [ktag] if ktag else []
-        if ktag and type(tmap) is dict and ktag in tmap:
-            candidates.append(tmap[ktag])
-        for cand in candidates:
+        cands = ([ktag] if ktag else []) + ([tmap[ktag]] if (ktag and type(tmap) is dict and ktag in tmap) else []) + ["default", "mla_kv"]
+        for cand in cands:
             if cand in tags:
                 return list(tags).index(cand)
-        for fallback in ("default", "mla_kv"):
-            if fallback in tags:
-                return list(tags).index(fallback)
-    return None
+    return 0 if (ktag == "default" and group_count == 2) else None
 
 
 def _clean_block_rows(kv_block_ids: Any, batch_size: int, proxy: Any = None) -> List[List[int]]:
@@ -369,7 +367,7 @@ def _compact_verify_hiddens(target_hiddens: Any, accept_len_list: Sequence[int],
     )
 
 
-def mtp_commit_and_propose_batch(
+def _build_mtp_round_payload(
     proxy: Any,
     accept_tokens: Any,
     accept_len: Any,
@@ -377,9 +375,7 @@ def mtp_commit_and_propose_batch(
     kv_block_ids: Any,
     seq_lens: Any,
     propose_steps: int,
-) -> Tuple[Any, bool]:
-    import torch
-
+) -> Tuple[Dict[str, Any], Optional[int], bool, List[List[int]], List[int], List[int], int, int]:
     acc_rows = accept_tokens.detach().cpu().tolist()
     acc_lens = [int(x) for x in accept_len.detach().cpu().reshape(-1).tolist()]
     seq_lens_list = [int(x) for x in seq_lens.detach().cpu().reshape(-1).tolist()]
@@ -394,9 +390,7 @@ def mtp_commit_and_propose_batch(
     extra_per_row = [int(acc_lens[b]) + steps for b in range(batch_size)]
     full_span_ok = check_draft_write_span(raw_rows, seq_lens_list, extra_per_row, _proxy_block_size(proxy))
     clean_rows = [[max(0, int(v)) for v in row] for row in raw_rows]
-
     paired_handle: Optional[int] = _pop_proxy_dev_handle(proxy)
-
     payload: Dict[str, Any] = {
         MTP_INPUT_ACCEPTED_TOKENS: accepted,
         MTP_INPUT_PAIRED_HIDDEN_LENS: acc_lens,
@@ -407,7 +401,7 @@ def mtp_commit_and_propose_batch(
     verify_width = len(acc_rows[0]) if acc_rows else 0
     if paired_handle is not None:
         payload[MTP_INPUT_PAIRED_HIDDENS_HANDLE] = paired_handle
-        if verify_width > 0:
+        if verify_width > 0 and sum(acc_lens) != batch_size * verify_width:
             payload[MTP_INPUT_PAIRED_HIDDEN_ROWS] = [
                 b * verify_width + j for b in range(batch_size) for j in range(acc_lens[b])
             ]
@@ -416,8 +410,21 @@ def mtp_commit_and_propose_batch(
             raise ValueError("mtp_commit_and_propose_batch requires paired_hiddens_handle or non-empty target_hiddens")
         compact_h = _compact_verify_hiddens(target_hiddens, acc_lens, verify_width)
         payload[MTP_INPUT_PAIRED_HIDDENS] = _encode_bf16_wire(compact_h)
+    return payload, paired_handle, full_span_ok, clean_rows, seq_lens_list, acc_lens, batch_size, steps
 
-    res = proxy.mtp_commit_and_propose(payload, skip_wire_hiddens=full_span_ok, paired_hiddens_handle=paired_handle)
+
+def _decode_mtp_round_result(
+    proxy: Any,
+    res: Dict[str, Any],
+    clean_rows: List[List[int]],
+    seq_lens_list: List[int],
+    acc_lens: List[int],
+    batch_size: int,
+    steps: int,
+    full_span_ok: bool,
+) -> Tuple[Any, bool]:
+    import torch
+
     dt_rows = res["draft_tokens"][:batch_size]
     if not full_span_ok:
         seed_wire = res["draft_hiddens"] if ("draft_hiddens" in res and res["draft_hiddens"] is not None) else (res["last_hidden"] if "last_hidden" in res else None)
@@ -429,6 +436,68 @@ def mtp_commit_and_propose_batch(
         proxy._pending_seed_hiddens = None
     toks = [[int(t) for t in row[:steps]] for row in dt_rows]
     return torch.tensor(toks, dtype=torch.int32), False
+
+
+def mtp_commit_and_propose_batch(
+    proxy: Any,
+    accept_tokens: Any,
+    accept_len: Any,
+    target_hiddens: Any,
+    kv_block_ids: Any,
+    seq_lens: Any,
+    propose_steps: int,
+) -> Tuple[Any, bool]:
+    payload, paired_handle, full_span_ok, clean_rows, seq_lens_list, acc_lens, batch_size, steps = _build_mtp_round_payload(
+        proxy, accept_tokens, accept_len, target_hiddens, kv_block_ids, seq_lens, propose_steps
+    )
+    res = proxy.mtp_commit_and_propose(payload, skip_wire_hiddens=full_span_ok, paired_hiddens_handle=paired_handle)
+    return _decode_mtp_round_result(proxy, res, clean_rows, seq_lens_list, acc_lens, batch_size, steps, full_span_ok)
+
+
+def mtp_round_submit_batch(
+    proxy: Any,
+    accept_tokens: Any,
+    accept_len: Any,
+    target_hiddens: Any,
+    kv_block_ids: Any,
+    seq_lens: Any,
+    propose_steps: int,
+    *,
+    seed_tokens_from_future_map: bool = False,
+) -> Tuple[int, Dict[str, Any]]:
+    payload, paired_handle, full_span_ok, clean_rows, seq_lens_list, acc_lens, batch_size, steps = _build_mtp_round_payload(
+        proxy, accept_tokens, accept_len, target_hiddens, kv_block_ids, seq_lens, propose_steps
+    )
+    ack = proxy.mtp_round_submit(
+        payload, skip_wire_hiddens=full_span_ok, defer_round_ids=True,
+        paired_hiddens_handle=paired_handle, seed_tokens_from_future_map=seed_tokens_from_future_map,
+    )
+    ctx = {
+        "clean_rows": clean_rows, "seq_lens_list": seq_lens_list, "acc_lens": acc_lens,
+        "batch_size": batch_size, "steps": steps, "full_span_ok": full_span_ok,
+    }
+    return int(ack["handle"]), ctx
+
+
+def mtp_round_fetch_batch(
+    proxy: Any,
+    handle: int,
+    round_ctx: Dict[str, Any],
+    *,
+    block: bool = True,
+    timeout_ms: Optional[int] = None,
+) -> Optional[Tuple[Any, bool]]:
+    kw: Dict[str, Any] = {"block": bool(block)}
+    if timeout_ms is not None:
+        kw["timeout_ms"] = int(timeout_ms)
+    res = proxy.mtp_round_fetch(int(handle), **kw)
+    if "ready" in res and res["ready"] is False:
+        return None
+    round_out = res["result"] if ("result" in res and type(res["result"]) is dict) else res
+    return _decode_mtp_round_result(
+        proxy, round_out, round_ctx["clean_rows"], round_ctx["seq_lens_list"],
+        round_ctx["acc_lens"], int(round_ctx["batch_size"]), int(round_ctx["steps"]), bool(round_ctx["full_span_ok"]),
+    )
 
 
 def mtp_propose_batch(

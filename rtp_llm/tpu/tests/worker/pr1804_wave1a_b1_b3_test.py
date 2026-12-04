@@ -525,6 +525,7 @@ def test_multimodal_rope_and_dspark_dict_access_paths(tmp_path) -> None:
 
 def test_dsa_gather_bitcast_geometry_diagnostic() -> None:
     jax, jnp, _ = require_jax()
+    pytest.importorskip("tokamax")
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from rtp_llm.tpu.worker.kernels.glm53.mla.sparse import dsa_gather
@@ -545,4 +546,162 @@ def test_dsa_gather_bitcast_geometry_diagnostic() -> None:
     ).trace(u8_in)
     assert lowered is not None
     assert dsa_gather.dsa_gather is not None
+
+
+@pytest.mark.parametrize("cp_zigzag,kv_axis", [(True, None), (True, "cp"), (False, None), (False, "cp")])
+def test_glm53_cp_zigzag_dsa_attention_parity_and_tpu_routing(cp_zigzag: bool, kv_axis: str | None) -> None:
+    from unittest import mock
+
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, PartitionSpec as P
+    from rtp_llm.tpu.worker.models.glm53 import config as g53_cfg, layer_ops as g53_ops
+    from rtp_llm.tpu.worker.models.glm53.types import Glm53IndexerJaxWeights, Glm53LayerJaxWeights
+    from rtp_llm.tpu.worker.runtime import spmd_mesh
+
+    rng = np.random.default_rng(101)
+    geom = g53_cfg.Glm53Geometry(num_layers=1, num_dense_layers=1, hidden=128, dense_inter=128, moe_inter=128, n_experts=4, topk=2, vocab=64, q_lora=64, kv_lora=512, n_heads=4, nope=192, rope=64, v_head=256, indexer_heads=4, indexer_head_dim=128)
+    dsa, rand = g53_ops._PureJaxStageDsa(geom), (lambda shp: jnp.asarray(rng.normal(scale=0.05, size=shp).astype(np.float32)))
+    lw = Glm53LayerJaxWeights(in_norm=jnp.ones((128,), jnp.float32), post_norm=jnp.ones((128,), jnp.float32), q_a=rand((64, 128)), q_a_norm=jnp.ones((64,), jnp.float32), q_b=rand((4 * 256, 64)), kv_a=rand((576, 128)), kv_a_norm=jnp.ones((512,), jnp.float32), w_uk=rand((4, 192, 512)), w_uv=rand((4, 512, 256)), o_proj=rand((128, 4 * 256)), gate=rand((128, 128)), up=rand((128, 128)), down=rand((128, 128)))
+    iw = Glm53IndexerJaxWeights(idx_wq_b=rand((4 * 128, 64)), idx_wk=rand((128, 128)), idx_kn_w=jnp.ones((128,), jnp.float32), idx_kn_b=jnp.zeros((128,), jnp.float32), idx_wp=rand((4, 128)))
+    t_b, s_b, p_b, n_pg, cp_size = 32, 4, 2, 8, 4
+    x_full = rand((t_b, 128))
+    pos_np, seq_np, val_np = np.zeros((t_b,), np.int32), np.zeros((t_b,), np.int32), np.zeros((t_b,), bool)
+    pos_np[:12], pos_np[12:20], seq_np[12:20], val_np[:20] = np.arange(4, 16), np.arange(8), 1, True
+    sl, ql, cu = jnp.asarray([16, 8, 0, 0], jnp.int32), jnp.asarray([12, 8, 0, 0], jnp.int32), jnp.asarray([0, 12, 20, 20, 20], jnp.int32)
+    bt, dist = jnp.asarray([[0, 1], [2, 3], [0, 0], [0, 0]], jnp.int32).reshape(-1), jnp.asarray([0, 2, 2], jnp.int32)
+    mn0, mr0 = jnp.asarray(rng.integers(0, 100, size=(n_pg, 1024, 128), dtype=np.uint32)), jnp.asarray(rng.integers(0, 100, size=(n_pg, 256, 128), dtype=np.uint32))
+    ix0, tk0 = jnp.asarray(rng.integers(0, 50, size=(n_pg, 256, 4, 256), dtype=np.uint8)), jnp.full((t_b, g53_cfg.TOPK), -1, jnp.int32)
+    ckw = dict(has_idx=True, is_moe=False, eval_ep_moe_fn=g53_ops.eval_ep_moe, geom=geom, seq_lens=sl, q_lens=ql, cu_q_lens=cu, page_indices=bt, dist=dist, s_b=s_b, p_b=p_b, k_scale=1.0, parity=False, use_tpu=False, is_decode=False, tp_axis=None, tp_size=1, ep_axis=None, ep_size=1, cp_method="allgather")
+    y_ref = g53_ops.run_layer_core(x_full, lw, iw, mn0, mr0, ix0, tk0, dsa=dsa, tok_pos=jnp.asarray(pos_np), tok_seq=jnp.asarray(seq_np), tok_valid=jnp.asarray(val_np), p_axis=None, p_size=1, kv_axis=None, ppr=n_pg, **ckw)[0]
+    mesh, ppr = Mesh(np.array(devs[:cp_size]), ("cp",)), (n_pg // cp_size if kv_axis else n_pg)
+    kv_sp, ix_sp = (P("cp", None, None) if kv_axis else P()), (P("cp", None, None, None) if kv_axis else P())
+    shard_cp = lambda a: spmd_mesh.cp_shard_sequence(a, cp_size, seq_axis=0, zigzag=cp_zigzag)
+    cp_in = (shard_cp(x_full), shard_cp(jnp.asarray(pos_np)), shard_cp(jnp.asarray(seq_np)), shard_cp(jnp.asarray(val_np)), tk0, mn0, mr0, ix0)
+    y_cp = spmd_mesh.shard_map_compat(jax, lambda x_l, p_l, s_l, v_l, tk_l, mn_l, mr_l, ix_l: g53_ops.run_layer_core(x_l, lw, iw, mn_l, mr_l, ix_l, tk_l, dsa=dsa, tok_pos=p_l, tok_seq=s_l, tok_valid=v_l, p_axis="cp", p_size=cp_size, kv_axis=kv_axis, ppr=ppr, cp_zigzag=cp_zigzag, **ckw)[0], mesh=mesh, in_specs=(P("cp", None), P("cp"), P("cp"), P("cp"), P("cp", None), kv_sp, kv_sp, ix_sp), out_specs=P("cp", None))(*cp_in)
+    np.testing.assert_allclose(np.asarray(spmd_mesh.cp_unshard_sequence(y_cp, cp_size, seq_axis=0, zigzag=cp_zigzag)[:20]), np.asarray(y_ref[:20]), atol=1e-2, rtol=1e-2)
+    if cp_zigzag and kv_axis is None:
+        calls: list[tuple[str, int, tuple[int, ...]]] = []
+        class _SpyDsa:
+            def streamindex_topk(self, q, weights, cache_kv, seq_lens, page_indices, cu_q_lens, dist):
+                calls.append(("topk", int(q.shape[0]), tuple(int(d) for d in seq_lens.shape)))
+                return jnp.zeros((q.shape[0], g53_cfg.TOPK), jnp.int32)
+            def mla_attention(self, q_n, q_r, c_n, c_r, topk_i, page_indices, cu_q_lens, dist, *, sm_scale, k_scale=1.0, seq_lens=None):
+                calls.append(("attn", int(q_n.shape[0]), tuple(int(d) for d in cu_q_lens.shape)))
+                return jnp.zeros_like(q_n)
+        with mock.patch.object(g53_ops, "_indexer_topk_from_pages", side_effect=AssertionError("pure-JAX fallback")), mock.patch.object(g53_ops, "_mla_attn_from_pages", side_effect=AssertionError("pure-JAX fallback")), mock.patch.object(mla_dsa, "mla_cp_gather_kv", side_effect=AssertionError("unexpected pool gather")):
+            spmd_mesh.shard_map_compat(jax, lambda x_l, p_l, s_l, v_l, tk_l, mn_l, mr_l, ix_l: g53_ops.run_layer_core(x_l, lw, iw, mn_l, mr_l, ix_l, tk_l, dsa=_SpyDsa(), tok_pos=p_l, tok_seq=s_l, tok_valid=v_l, p_axis="cp", p_size=cp_size, kv_axis=None, ppr=n_pg, cp_zigzag=True, **ckw)[0], mesh=mesh, in_specs=(P("cp", None), P("cp"), P("cp"), P("cp"), P("cp", None), P(), P(), P()), out_specs=P("cp", None))(*cp_in)
+        assert [c[0] for c in calls] == ["topk", "attn", "topk", "attn"] and all(c[1] == 4 for c in calls)
+
+
+def test_mla_masked_dense_bucket_128_tpu_defaults_and_cp_buckets() -> None:
+    from rtp_llm.tpu.worker.models.glm53 import config as g53_cfg, kv_pools as g53_kv
+
+    assert mla_dsa.MASKED_DENSE_MIN_TOKEN_BUCKET == 128
+    tpu_cfg = g53_kv.resolve_dsa_block_config({}, use_tpu=True)
+    cpu_cfg = g53_kv.resolve_dsa_block_config({}, use_tpu=False)
+    ovr_cfg = g53_kv.resolve_dsa_block_config({"mla_split_q": False, "mla_masked_dense_prefill": True}, use_tpu=True)
+    assert (tpu_cfg.split_q_enabled, tpu_cfg.masked_dense_enabled) == (True, True)
+    assert (cpu_cfg.split_q_enabled, cpu_cfg.masked_dense_enabled) == (False, False)
+    assert (ovr_cfg.split_q_enabled, ovr_cfg.masked_dense_enabled) == (False, True)
+
+    geom = g53_cfg.Glm53Geometry()
+    p1 = g53_cfg.resolve_glm53_spmd_plan({"prefill_parallel_mode": "single"}, geom, visible_devices=1)
+    assert p1.prefill_token_buckets == g53_cfg.DEFAULT_PREFILL_TOKEN_BUCKETS
+    p16 = g53_cfg.resolve_glm53_spmd_plan({"prefill_parallel_mode": "cp_ep", "cp_size": 16, "ep_size": 16, "max_seq_len": 32768}, geom, visible_devices=16)
+    p32 = g53_cfg.resolve_glm53_spmd_plan({"prefill_parallel_mode": "cp_ep", "cp_size": 32, "ep_size": 32, "max_seq_len": 32768}, geom, visible_devices=32)
+    p_qc = g53_cfg.resolve_glm53_spmd_plan({"prefill_parallel_mode": "cp_ep", "cp_size": 8, "ep_size": 8, "q_chunk": 32768}, geom, visible_devices=8)
+    assert 16384 in p16.prefill_token_buckets and p16.q_chunk == 16384
+    assert 16384 in p32.prefill_token_buckets and 32768 in p32.prefill_token_buckets and p32.q_chunk == 32768
+    assert 16384 in p_qc.prefill_token_buckets and 32768 in p_qc.prefill_token_buckets and p_qc.q_chunk == 32768
+
+
+@pytest.mark.parametrize("mesh_mode", ["1d_ep", "2d_dp_tp"])
+def test_lowtok_tiled_shared_vmem_interpret_parity_and_opts(mesh_mode: str) -> None:
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, PartitionSpec as P
+    from rtp_llm.tpu.worker.kernels.moe_decode import lowtok_fused, lowtok_opts, lowtok_slots
+
+    assert lowtok_slots.shared_tile_width(2048) == 256
+    opts = lowtok_opts.resolve_lowtok_opts(enabled=True, row_tile=8, vmem_fraction=0.75, use_w13_parts_ring=True, in_kernel_topk=True)
+    assert opts.row_tile == 8 and lowtok_opts.resolve_w13_parts(2048) == 2
+    ws = lowtok_slots.fit_weight_slots(16, 6144, 2048, 2048, 16, n_ranks=16, i_block=256, q_block=256, info=types.SimpleNamespace(vmem_capacity_bytes=64 << 20))
+    assert ws.fits and ws.nbuf == 3 and ws.vmem_bytes < (26 << 20)
+    for m_chk in (8, 16):
+        ib_chk, parts_chk = lowtok_slots.plan_lowtok_decode_ring(
+            m_chk, 6144, 2048, 2048, 32, 8, "int8", q_block=256, vmem_fraction=0.75,
+            vmem_capacity=64 << 20, route_lanes=128, in_kernel_topk=True, shared_i_block=256, scatter_rows=True,
+        )
+        assert ib_chk == 1024 and parts_chk == 2
+
+    rng, t, h, i, i_s, exp = np.random.default_rng(123), 6, 256, 256, 512, 4
+    bf, f8, f32 = jnp.bfloat16, jnp.float8_e4m3fn, jnp.float32
+    _n = lambda shp, sc, dt: jnp.asarray(rng.normal(scale=sc, size=shp).astype(np.float32), dt)
+    x, w1, w2 = _n((t, h), 0.3, bf), _n((exp, h, 2 * i), 0.1, f8), _n((exp, i, h), 0.1, f8)
+    s1, s2 = jnp.ones((exp, 1, 1, 2 * i), f32) * 0.5, jnp.ones((exp, 1, 1, h), f32) * 0.5
+    sw1, sw2, sw1s, sw2s, sgw = _n((h, 2 * i_s), 0.1, f8), _n((i_s, h), 0.1, f8), jnp.ones((1, 2 * i_s), f32) * 0.5, jnp.ones((1, h), f32) * 0.5, _n((h, 1), 0.2, bf)
+    tw, ti = jnp.asarray(np.full((t, 2), 0.5, np.float32)), jnp.asarray(rng.integers(0, exp, size=(t, 2), dtype=np.int32))
+    ref = lowtok_opts.fused_moe_decode_cpu_twin(x, w1, w2, s1, s2, sw1, sw1s, sw2, sw2s, sgw, tw, ti, expert_start=0, n_chunk=128, q_block=128)
+    is1d = mesh_mode == "1d_ep"
+    mesh = Mesh(np.array([devs[0]]), ("ep",)) if is1d else Mesh(np.array(devs[:4]).reshape(2, 2), ("dp", "tp"))
+    in_sp = (P(),) * 12 if is1d else (P(), P("dp", None, None), P("dp", None, None), P("dp", None, None, None), P("dp", None, None, None), P(), P(), P(), P(), P(), P(), P())
+    def _run_lt(_x, _w1, _w2, _s1, _s2, _sw1, _sw1s, _sw2, _sw2s, _sgw, _tw, _ti):
+        rk = jax.lax.axis_index("ep" if is1d else "dp")
+        es = jnp.int32(0) if is1d else rk * jnp.int32(2)
+        return lowtok_fused.fused_moe_decode_lowtok(rk, _x, _w1, _w2, _s1, _s2, _sw1, (_sw1s if is1d else jnp.where(rk == 0, _sw1s, 0.0)), _sw2, (_sw2s if is1d else jnp.where(rk == 0, _sw2s, 0.0)), _sgw, _tw, _ti, n_ranks=(1 if is1d else 2), expert_start=es, n_chunk=128, q_block=128, lowtok_opts=opts, **({} if is1d else {"ep_axis": "dp"}), interpret=True)
+    got = jax.shard_map(_run_lt, mesh=mesh, in_specs=in_sp, out_specs=P(), check_vma=False)(x, w1, w2, s1, s2, sw1, sw1s, sw2, sw2s, sgw, tw, ti)
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=5e-2, rtol=5e-2)
+
+
+def test_glm53_write_mla_kv_jax_4band_parity_and_oob_guard() -> None:
+    import pathlib
+
+    jax, jnp, _ = require_jax()
+    from jax import lax
+    from rtp_llm.tpu.worker.models.glm53 import config as g53_cfg, layer_ops as g53_ops
+    from rtp_llm.tpu.worker.modules.attention import mla_dsa
+
+    t_n, n_pg, ps = 4, 2, g53_cfg.PAGE_SIZE
+    k_n_u8 = jnp.arange(t_n * 512, dtype=jnp.uint16).astype(jnp.uint8).reshape(t_n, 512)
+    k_r_u8 = (jnp.arange(t_n * 64, dtype=jnp.uint16).astype(jnp.uint8) + 17).reshape(t_n, 64)
+    k_n = lax.bitcast_convert_type(k_n_u8, jnp.float8_e4m3fn)
+    k_r = lax.bitcast_convert_type(k_r_u8, jnp.float8_e4m3fn)
+    c_n = jnp.zeros((n_pg, ps, 128), dtype=jnp.uint32)
+    c_r = jnp.zeros((n_pg, ps // 4, 128), dtype=jnp.uint32)
+    bt = jnp.array([[1], [0]], dtype=jnp.int32)
+    pos = jnp.array([0, 1, 2, 3], dtype=jnp.int32)
+    seq_id = jnp.zeros((t_n,), dtype=jnp.int32)
+    valid = jnp.ones((t_n,), dtype=jnp.bool_)
+    mn, mr = g53_ops._write_mla_kv_jax(c_n, c_r, k_n, k_r, pos, seq_id, valid, bt, page_size=ps)
+
+    def _pack_ref(vals: Any, tb: int) -> Any:
+        u8 = lax.bitcast_convert_type(vals, jnp.uint8).reshape(vals.shape[0], -1)
+        if int(u8.shape[-1]) < tb:
+            u8 = jnp.pad(u8, ((0, 0), (0, tb - int(u8.shape[-1]))))
+        b = u8.reshape(u8.shape[0], 4, tb // 4).astype(jnp.uint32)
+        return b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24)
+
+    np.testing.assert_array_equal(np.asarray(mn[1, :t_n]), np.asarray(_pack_ref(k_n, 512)))
+    np.testing.assert_array_equal(np.asarray(mr[1].reshape(ps, 32)[:t_n]), np.asarray(_pack_ref(k_r, 128)))
+    tc_n = mla_dsa.sc_nope_to_tc_view(jnp, mn).reshape(n_pg, ps, 512)[1, :t_n]
+    tc_r = mla_dsa.sc_rope_to_tc_view(jnp, mr).reshape(n_pg, ps, 128)[1, :t_n, :64]
+    np.testing.assert_array_equal(np.asarray(tc_n), np.asarray(k_n_u8))
+    np.testing.assert_array_equal(np.asarray(tc_r), np.asarray(k_r_u8))
+
+    rng = np.random.default_rng(7)
+    q_abs = jnp.asarray(rng.normal(scale=0.1, size=(t_n, 4, 512)).astype(np.float32))
+    q_rp = jnp.asarray(rng.normal(scale=0.1, size=(t_n, 4, 64)).astype(np.float32))
+    k_n_f = lax.bitcast_convert_type(jnp.asarray(rng.normal(scale=0.2, size=(t_n, 512)).astype(np.float32), jnp.float8_e4m3fn), jnp.float8_e4m3fn)
+    k_r_f = lax.bitcast_convert_type(jnp.asarray(rng.normal(scale=0.2, size=(t_n, 64)).astype(np.float32), jnp.float8_e4m3fn), jnp.float8_e4m3fn)
+    mn2, mr2 = g53_ops._write_mla_kv_jax(c_n, c_r, k_n_f, k_r_f, pos, seq_id, valid, bt, page_size=ps)
+    got = g53_ops._mla_attn_from_pages(q_abs, q_rp, mn2[1:2][None], mr2[1:2][None], jnp.broadcast_to(jnp.arange(t_n, dtype=jnp.int32)[None, :], (t_n, t_n)), jnp.array([t_n], jnp.int32), pos, seq_id, valid, rope_dim=64, sm_scale=0.1, k_scale=1.0)
+    kl_ref, kr_ref = k_n_f.astype(jnp.float32), k_r_f.astype(jnp.float32)
+    lg = (jnp.einsum("thd,md->thm", q_abs, kl_ref) + jnp.einsum("thr,mr->thm", q_rp, kr_ref)) * 0.1
+    lg = jnp.where((jnp.arange(t_n)[None, :] <= pos[:, None])[:, None, :], lg, -jnp.inf)
+    ref_out = jnp.einsum("thm,md->thd", jax.nn.softmax(lg, axis=-1), kl_ref)
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref_out, np.float32), atol=1e-5, rtol=1e-5)
+
+    ksrc = pathlib.Path(__file__).resolve().parents[2] / "worker" / "kernels" / "glm53" / "mla" / "sparse" / "kernel.py"
+    ktxt = ksrc.read_text(encoding="utf-8")
+    assert "(page_ids < 0) | (page_ids >= total_num_pages)" in ktxt
+
 

@@ -7,12 +7,12 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from rtp_llm.tpu.worker.runtime import aot_compile
 
 __all__ = [
-    "DEFAULT_SAMPLE_BUCKETS", "compiled_gather_rows_bucketed", "compiled_greedy_sample_chunked",
+    "DEFAULT_SAMPLE_BUCKETS", "aligned_row_sharding", "compiled_gather_rows_bucketed", "compiled_greedy_sample_chunked",
     "compiled_lm_head_logits", "compiled_sample_tokens", "compiled_spec_verify_accept",
     "greedy_sample_chunked_jax", "reset_sampling_compile_cache", "sample_tokens_jax",
     "spec_verify_accept_jax",
 ]
-DEFAULT_SAMPLE_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+DEFAULT_SAMPLE_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 40, 64, 80, 96, 128, 256)
 _COMPILED_CACHE: Dict[Any, Any] = {}
 _AUX_JIT_CACHE: Dict[Any, Any] = {}
 
@@ -60,28 +60,53 @@ def _sampling_step_jit(jax: Any, *, out_sharding: Any = None) -> Any:
     )
 
 
-def _prep_2d_padded(jax: Any, x: Any, hidden: int, target_rows: int) -> Any:
+def aligned_row_sharding(jax: Any, sh: Any, n_rows: int) -> Any:
+    """Return canonical row-aligned sharding, collapsing indivisible leading axes to ``P()``."""
+    from rtp_llm.tpu.worker.runtime import spmd_mesh
+
+    sh_tgt = sh if spmd_mesh.is_sharding_target(sh) else None
+    if type(sh_tgt).__name__ == "NamedSharding" and len(sh_tgt.spec) > 0 and sh_tgt.spec[0] is not None:
+        ax0 = sh_tgt.spec[0]
+        div0 = 1
+        for a in ((ax0,) if type(ax0) is str else tuple(ax0)):
+            div0 *= int(sh_tgt.mesh.shape[a])
+        if div0 > 1 and int(n_rows) % div0 != 0:
+            tail_spec = sh_tgt.spec[1:]
+            spec = jax.sharding.PartitionSpec() if all(p is None for p in tail_spec) else jax.sharding.PartitionSpec(None, *tail_spec)
+            return jax.sharding.NamedSharding(sh_tgt.mesh, spec)
+    return sh_tgt
+
+
+def _prep_2d_padded(jax: Any, x: Any, hidden: int, target_rows: int, *, out_sharding: Any = None) -> Any:
     if x.ndim == 2 and int(x.shape[0]) == target_rows and int(x.shape[1]) == hidden:
         return x
-    ck = ("prep2d", tuple(int(d) for d in x.shape), x.dtype, hidden, target_rows)
+    sh = x.sharding if "sharding" in dir(x) else None
+    eff_out = out_sharding if out_sharding is not None else aligned_row_sharding(jax, sh, target_rows)
+    ck = ("prep2d", tuple(int(d) for d in x.shape), x.dtype, hidden, target_rows, _sharding_key(sh), _sharding_key(eff_out))
     if ck not in _AUX_JIT_CACHE:
         import jax.numpy as jnp
-        _AUX_JIT_CACHE[ck] = jax.jit(
-            lambda a, _h=hidden, _tr=target_rows: (
-                jnp.pad(a.reshape(-1, _h), ((0, _tr - int(a.size // _h)), (0, 0)))
-                if _tr > int(a.size // _h)
-                else a.reshape(-1, _h)
-            )
-        )
+
+        def _prep2d_fn(a: Any, _h: int = hidden, _tr: int = target_rows) -> Any:
+            r2 = a.reshape(-1, _h)
+            return jnp.pad(r2, ((0, _tr - int(a.size // _h)), (0, 0))) if _tr > int(a.size // _h) else r2
+
+        jkw: Dict[str, Any] = {"out_shardings": eff_out} if eff_out is not None else {}
+        _AUX_JIT_CACHE[ck] = jax.jit(_prep2d_fn, **jkw)
     return _AUX_JIT_CACHE[ck](x)
 
 
-def _slice_rows(jax: Any, x: Any, n_rows: int) -> Any:
-    if int(x.shape[0]) == n_rows:
+def _slice_rows(jax: Any, x: Any, n_rows: int, *, out_sharding: Any = None) -> Any:
+    sh = x.sharding if "sharding" in dir(x) else None
+    eff_out = out_sharding if out_sharding is not None else aligned_row_sharding(jax, sh, n_rows)
+    if int(x.shape[0]) == n_rows and (eff_out is None or sh == eff_out):
         return x
-    ck = ("slice", int(x.shape[0]), n_rows, x.ndim, x.dtype)
+    ck = ("slice", int(x.shape[0]), n_rows, tuple(int(d) for d in x.shape[1:]), x.dtype, _sharding_key(sh), _sharding_key(eff_out))
     if ck not in _AUX_JIT_CACHE:
-        _AUX_JIT_CACHE[ck] = jax.jit(lambda a, _n=n_rows: a[:_n])
+        def _slice_rows_fn(a: Any, _n: int = int(n_rows)) -> Any:
+            return a[:_n]
+
+        jkw: Dict[str, Any] = {"out_shardings": eff_out} if eff_out is not None else {}
+        _AUX_JIT_CACHE[ck] = jax.jit(_slice_rows_fn, **jkw)
     return _AUX_JIT_CACHE[ck](x)
 
 
@@ -99,6 +124,7 @@ def compiled_gather_rows_bucketed(
     *,
     buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS,
     out_sharding: Any = None,
+    return_count: bool = False,
 ) -> Any:
     """Gather rows ``hiddens[indices]`` padded to a static bucket with zero runtime recompiles."""
     import numpy as np
@@ -108,26 +134,31 @@ def compiled_gather_rows_bucketed(
     b_samp = _pick_bucket(max(1, n_rows), buckets)
     if not _is_jax_array(hiddens):
         arr = np.asarray(hiddens)
+        if n_rows == b_samp == int(arr.shape[0]) and idx_np.tolist() == list(range(n_rows)):
+            return (arr, n_rows) if return_count else arr
         out = np.zeros((b_samp, int(arr.shape[1])), dtype=arr.dtype)
         if n_rows > 0:
             out[:n_rows] = arr[idx_np]
-        return out
+        return (out, n_rows) if return_count else out
     import jax
     import jax.numpy as jnp
 
     h_arr = jnp.asarray(hiddens)
     in_shp = tuple(int(d) for d in h_arr.shape)
+    in_sh = h_arr.sharding if "sharding" in dir(h_arr) else None
+    tgt_sh = aligned_row_sharding(jax, in_sh, b_samp) if out_sharding is None else out_sharding
+    if n_rows == b_samp == in_shp[0] and idx_np.tolist() == list(range(n_rows)) and (out_sharding is None or in_sh == tgt_sh):
+        return (h_arr, n_rows) if return_count else h_arr
     pad_idx = np.zeros((b_samp,), dtype=np.int32)
     if n_rows > 0:
         pad_idx[:n_rows] = np.clip(idx_np, 0, max(0, in_shp[0] - 1))
-    in_sh = h_arr.sharding if "sharding" in dir(h_arr) else None
-    tgt_sh = out_sharding if out_sharding is not None else in_sh
     idx_sh = _replicated_sharding_for(jax, h_arr, out_sharding)
     idx_dev = jax.device_put(pad_idx, idx_sh) if idx_sh is not None else jnp.asarray(pad_idx, dtype=jnp.int32)
     ck = ("gather_rows", in_shp, h_arr.dtype, _sharding_key(in_sh), int(b_samp), _sharding_key(tgt_sh))
     if ck not in _AUX_JIT_CACHE:
         _AUX_JIT_CACHE[ck] = _sampling_step_jit(jax, out_sharding=tgt_sh)(lambda a, ix: a[ix])
-    return _AUX_JIT_CACHE[ck](h_arr, idx_dev)
+    gathered = _AUX_JIT_CACHE[ck](h_arr, idx_dev)
+    return (gathered, n_rows) if return_count else gathered
 
 
 def _decode_lm_chunk(blk: Any, is_u16: bool, jnp: Any, lax: Any) -> Any:

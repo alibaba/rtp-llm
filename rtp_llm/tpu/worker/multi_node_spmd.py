@@ -16,7 +16,7 @@ from .server import RunnerBase
 from .server_helpers import _resolve_runner_factory
 from .spmd_async_proxy import (
     _SpmdAsyncChainProxy, _SpmdHandleProxyMixin, _SpmdSpecPipelineProxy,
-    _peer_mtp_commit_and_propose, _peer_mtp_round_fetch, _peer_mtp_round_submit,
+    _peer_inputs_for_rank, _peer_mtp_commit_and_propose, _peer_mtp_round_fetch, _peer_mtp_round_submit,
 )
 
 LOGGER = logging.getLogger("rtp_llm.tpu.worker.multi_node_spmd")
@@ -50,6 +50,7 @@ class SpmdCoordinatorRunner(RunnerBase):
     _forwards_wait_for_completion: bool = True
     accepts_kv_tag: bool = True
     supports_kv_wire: bool = True
+    manages_peer_device_handles: bool = True
 
     _clients: List[Any] = []
     _executor: Optional[ThreadPoolExecutor] = None
@@ -119,7 +120,7 @@ class SpmdCoordinatorRunner(RunnerBase):
     @property
     def supports_mixed_pd_step(self) -> bool: return bool(self._local_runner.supports_mixed_pd_step)
     @property
-    def spec_cache(self) -> Any: return self._local_runner.spec_cache
+    def spec_cache(self) -> Any: return ad.resolve_runner_spec_cache(self._local_runner)
     @property
     def has_fused_mtp(self) -> bool: return bool(self._local_runner.has_fused_mtp)
     @property
@@ -144,10 +145,21 @@ class SpmdCoordinatorRunner(RunnerBase):
         if self._spec_proxy is not None:
             return self._spec_proxy
         local_pipe = self._local_runner.spec_pipeline
+        if local_pipe is None and self._local_runner.has_mtp_round_dispatch:
+            local_pipe = ad.resolve_runner_spec_pipeline(self._local_runner)
         if local_pipe is not None and ad.AsyncSpecPipeline in type(local_pipe).__mro__:
             self._spec_proxy = _SpmdSpecPipelineProxy(self, local_pipe)
             return self._spec_proxy
         return None
+
+    @spec_pipeline.setter
+    def spec_pipeline(self, pipe: Optional[ad.AsyncSpecPipeline]) -> None:
+        if pipe is None:
+            self._spec_proxy = None
+        elif _SpmdSpecPipelineProxy in type(pipe).__mro__:
+            self._spec_proxy = pipe
+        else:
+            self._spec_proxy = _SpmdSpecPipelineProxy(self, pipe)
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
         assert self._lock is not None
@@ -374,17 +386,33 @@ class SpmdCoordinatorRunner(RunnerBase):
         if self._local_runner.has_async_reset_hook:
             self._local_runner.on_async_reset(dropped_handles)
 
+    def _resolve_local_spec_inputs(self, inputs: Dict[str, Any], method: str) -> Dict[str, Any]:
+        p_hdl = inputs[protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE] if protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE in inputs else None
+        s_hdl = inputs[protocol.MTP_INPUT_SEED_HIDDENS_HANDLE] if protocol.MTP_INPUT_SEED_HIDDENS_HANDLE in inputs else None
+        if p_hdl is None and s_hdl is None:
+            return inputs
+        cache = ad.resolve_runner_spec_cache(self._local_runner)
+        if cache is None:
+            raise protocol.WorkerRequestError(f"{method}: runner has no DeviceSpecStateCache for device hidden handle")
+        try:
+            return cache.resolve_spec_inputs(inputs)
+        except KeyError as exc:
+            raise protocol.WorkerRequestError(f"{method}: {exc}") from exc
+
+    def _mtp_fanout(self, method: str, inputs: Dict[str, Any], local_call: Callable[[Dict[str, Any]], Dict[str, Any]], peer_call: Callable[[Any, Dict[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
+        self._require_not_tainted(method)
+        local_in = self._resolve_local_spec_inputs(inputs, method)
+        peer_fns = [(lambda c, pi=i: peer_call(c, _peer_inputs_for_rank(self, inputs, pi))) for i in range(len(self._clients))]
+        return dict(self._fanout_per_peer(lambda: local_call(local_in), peer_fns, op_name=method)[0])
+
     def mtp_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        self._require_not_tainted("mtp_propose")
-        return dict(self._fanout_all(lambda: self._local_runner.mtp_propose(inputs), lambda c: c.mtp_propose(inputs, omit_outputs=True), op_name="mtp_propose")[0])
+        return self._mtp_fanout("mtp_propose", inputs, self._local_runner.mtp_propose, lambda c, p_in: c.mtp_propose(p_in, omit_outputs=True))
 
     def mtp_commit(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        self._require_not_tainted("mtp_commit")
-        return dict(self._fanout_all(lambda: self._local_runner.mtp_commit(inputs), lambda c: c.mtp_commit(inputs, omit_outputs=True), op_name="mtp_commit")[0])
+        return self._mtp_fanout("mtp_commit", inputs, self._local_runner.mtp_commit, lambda c, p_in: c.mtp_commit(p_in, omit_outputs=True))
 
     def mtp_commit_and_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        self._require_not_tainted("mtp_commit_and_propose")
-        return dict(self._fanout_all(lambda: self._local_runner.mtp_commit_and_propose(inputs), lambda c: _peer_mtp_commit_and_propose(c, inputs), op_name="mtp_commit_and_propose")[0])
+        return self._mtp_fanout("mtp_commit_and_propose", inputs, self._local_runner.mtp_commit_and_propose, _peer_mtp_commit_and_propose)
 
     def mtp_round_submit(self, inputs: Dict[str, Any]) -> int:
         self._require_not_tainted("mtp_round_submit")

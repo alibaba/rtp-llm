@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unified TPU engine model registry: draft proxy bases + all 8 target/draft model families."""
 from dataclasses import dataclass, replace
-import logging
-import math
-import os
+import logging, math, os
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from rtp_llm.model_factory_register import register_model
@@ -17,7 +15,7 @@ from ...protocol import (
 from ..proxy.tpu_proxy_model import TpuProxyModel
 from .base import (
     TpuDsparkSpec, TpuEngineFaceBase, TpuMtpDraftModelBase, TpuMtpSpec, TpuProxyExtraArgs,
-    TpuSpecConfigError, _check_face, _check_pool_kv, _check_pp_layers, _check_quant_fp8, _mv,
+    TpuSpecConfigError, _check_face, _check_pool_kv, _check_pp_layers, _check_quant_fp8, _default_worker_init_fragment, _mv,
     apply_vit_separation_mm_flag, check_hf_signature, cross_check_tpu_glm5_moe_state,
     extract_seed_hidden_shape, is_glm5_layout, is_sp_config_active, read_dict_int, read_hf_config_json,
     read_mtp_layers, read_text_config, resolve_dspark_spec_from_model_config,
@@ -33,7 +31,7 @@ _DSPARK_PHASE_KEY, _DSPARK_PHASE_PROPOSE, _DSPARK_PHASE_COMMIT = "dspark_phase",
 _DSV32_KV_TAGS, _DSV41_RUNNER_NAME, _TAG_SWA_KV, _DSV41_POOL_TAGS, _DSV41_TAG_MAP = ("mla_kv", "indexer_kv"), "dsv41_runner", "swa_kv", ("swa_kv", "global_kv_2", "global_kv_1", "indexer_kv", "csa_state"), {"csa_kv": "global_kv_2", "hca_kv": "global_kv_1"}
 _GLM53_ONLY_KEYS = ("indexer_types", "index_topk_freq", "index_skip_topk_offset", "index_topk_pattern", "index_share_for_mtp_iteration", "mlp_layer_types", "moe_router_dtype")
 _GLM5_PAGE_SIZE, _GLM5_RUNNER_NAME, _GLM5_KV_TAGS, _GLM5_FORWARD_FACES, _GLM5_DSA_BACKEND, _GLM5_MLA_BPT, _GLM5_IDX_BPT = 1024, "glm5_runner", ("mla_kv", "indexer_kv"), ("full_trunk", "jax_trunk"), "jax", 640, 256
-_GLM53_PAGE_SIZE, _GLM53_KV_TAGS, _GLM53_RUNNER_NAME, _GLM53_FORWARD_FACES = 1024, ("mla_kv", "indexer_kv"), "glm53_runner", ("full_trunk", "jax_trunk", "pp_stage_jit")
+_GLM53_PAGE_SIZE, _GLM53_KV_TAGS, _GLM53_RUNNER_NAME, _GLM53_FORWARD_FACES, _GLM53_DRAFT_TAG_MAP = 1024, ("mla_kv", "indexer_kv"), "glm53_runner", ("full_trunk", "jax_trunk", "pp_stage_jit"), {"default": "draft_mla_kv", "indexer_kv": "draft_indexer_kv"}
 _QWEN35_RUNNER_NAME, _QWEN35_POOL_TAGS, _TAG_DRAFT_KV, _TAG_FULL_ATTN_KV, _RPA_PACKING = "qwen35_runner", ("gdn_state", "full_attn_kv"), "draft_kv", "full_attn_kv", 2
 _QWEN38_RUNNER_NAME, _TAG_QSA_KV, _QWEN38_POOL_TAGS, _QWEN38_DRAFT_TAG_MAP = "qwen38_runner", "qsa_kv", ("gdn_state", "qsa_kv", "indexer_k", "ple_conv", "draft_kv"), {"full": "draft_kv", "indexer_kv": "draft_indexer_kv", "indexer_state": "draft_indexer_state"}
 HIDDEN_WIDTH_MTP_SEED, HIDDEN_WIDTH_PLAIN = "mtp_seed", "plain"
@@ -104,7 +102,7 @@ class TpuMtpDraftProxyBase(TpuProxyModel):
         if (fn := _mv(globals(), "resolve_engine_role")) is None:
             from rtp_llm.tpu.engine.proxy.kv_sync import resolve_engine_role as fn
         if fn(rt, None, None) == "PREFILL":
-            self.mtp_commit_and_propose_batch = None
+            self.mtp_commit_and_propose_batch = self.mtp_round_submit_batch = self.mtp_round_fetch_batch = None
 
     def _mtp_client(self):
         if self._native_pd_bridge is not None:
@@ -113,13 +111,13 @@ class TpuMtpDraftProxyBase(TpuProxyModel):
             self._client = WorkerClient(*self._worker_addr)
         return self._client
 
-    @staticmethod
-    def _prepare_spec_round_payload(inputs: Dict[str, Any], *, skip_wire_hiddens: bool = True, defer_round_ids: bool = True, paired_hiddens_handle: Optional[int] = None, seed_tokens_from_future_map: bool = False) -> Dict[str, Any]:
+    def _prepare_spec_round_payload(self, inputs: Dict[str, Any], *, skip_wire_hiddens: bool = True, defer_round_ids: bool = True, paired_hiddens_handle: Optional[int] = None, seed_tokens_from_future_map: bool = False) -> Dict[str, Any]:
         payload = dict(inputs)
         if paired_hiddens_handle is not None and MTP_INPUT_PAIRED_HIDDENS_HANDLE not in payload:
             payload[MTP_INPUT_PAIRED_HIDDENS_HANDLE] = int(paired_hiddens_handle)
-        payload.setdefault(MTP_INPUT_SKIP_WIRE_HIDDENS, bool(skip_wire_hiddens))
-        payload.setdefault(MTP_INPUT_DEFER_ROUND_IDS, bool(defer_round_ids))
+        eff_sync = bool(self.sync_debug) if "sync_debug" in dir(self) else False
+        payload.setdefault(MTP_INPUT_SKIP_WIRE_HIDDENS, False if eff_sync else bool(skip_wire_hiddens))
+        payload.setdefault(MTP_INPUT_DEFER_ROUND_IDS, False if eff_sync else bool(defer_round_ids))
         if seed_tokens_from_future_map:
             payload.setdefault(MTP_INPUT_SEED_FROM_FUTURE_MAP, True)
         return payload
@@ -154,15 +152,19 @@ class TpuMtpDraftProxyBase(TpuProxyModel):
     def mtp_commit_and_propose_batch(self, accept_tokens: Any, accept_len: Any, target_hiddens: Any, kv_block_ids: Any, seq_lens: Any, propose_steps: int) -> Tuple[Any, bool]:
         from rtp_llm.tpu.engine.models.draft_outputs import mtp_commit_and_propose_batch
         return mtp_commit_and_propose_batch(self, accept_tokens, accept_len, target_hiddens, kv_block_ids, seq_lens, propose_steps)
-
+    def mtp_round_submit_batch(self, accept_tokens: Any, accept_len: Any, target_hiddens: Any, kv_block_ids: Any, seq_lens: Any, propose_steps: int, *, seed_tokens_from_future_map: bool = False) -> Tuple[int, Dict[str, Any]]:
+        from rtp_llm.tpu.engine.models.draft_outputs import mtp_round_submit_batch
+        return mtp_round_submit_batch(self, accept_tokens, accept_len, target_hiddens, kv_block_ids, seq_lens, propose_steps, seed_tokens_from_future_map=seed_tokens_from_future_map)
+    def mtp_round_fetch_batch(self, handle: int, round_ctx: Dict[str, Any], *, block: bool = True, timeout_ms: Optional[int] = None) -> Optional[Tuple[Any, bool]]:
+        from rtp_llm.tpu.engine.models.draft_outputs import mtp_round_fetch_batch
+        return mtp_round_fetch_batch(self, handle, round_ctx, block=block, timeout_ms=timeout_ms)
     def mtp_propose_batch(self, seed_tokens: Any, seed_hiddens: Any, kv_block_ids: Any, seq_lens: Any, propose_steps: int) -> Any:
         from rtp_llm.tpu.engine.models.draft_outputs import mtp_propose_batch
         return mtp_propose_batch(self, seed_tokens, seed_hiddens, kv_block_ids, seq_lens, propose_steps)
 
 
 class TpuDsparkDraftProxyBase(TpuMtpDraftProxyBase):
-    mtp_commit_and_propose_batch = None
-    mtp_propose_batch = None
+    mtp_commit_and_propose_batch = mtp_round_submit_batch = mtp_round_fetch_batch = mtp_propose_batch = None
     _dspark_phase: Optional[str] = None
     _dspark_seed_hiddens_handle: Optional[int] = None
 
@@ -288,7 +290,7 @@ class TpuMtpDraftKimiProxyModel(TpuMtpDraftProxyBase): _spec_error_cls = TpuKimi
 class TpuDsparkDraftDsv41ProxyModel(TpuDsparkDraftProxyBase): _spec_error_cls = TpuDsv41SpecConfigError
 class TpuMtpDraftDsv32ProxyModel(TpuMtpDraftProxyBase): _spec_error_cls = TpuDsv32SpecConfigError
 class TpuMtpDraftGlm5ProxyModel(TpuMtpDraftProxyBase): _spec_error_cls = TpuGlm5SpecConfigError
-class TpuMtpDraftGlm53ProxyModel(TpuMtpDraftProxyBase): _spec_error_cls = TpuGlm53SpecConfigError
+class TpuMtpDraftGlm53ProxyModel(TpuMtpDraftProxyBase): _spec_error_cls, supports_draft_kv_sync = TpuGlm53SpecConfigError, True
 
 
 class TpuQwen3Model(TpuEngineFaceBase, QwenV3):
@@ -905,10 +907,19 @@ class TpuMtpDraftGlm5Model(TpuMtpDraftModelBase, TpuGlm5Model):
 
 
 class TpuGlm53Model(TpuEngineFaceBase, Glm5):
-    _kv_cache_tag = "default"
-    _supports_pd_prefix_cache = True
+    _kv_cache_tag, _supports_pd_prefix_cache, _strict_prefill_bucket_limit, _auto_enable_chunked_prefill = "default", True, True, True
     _default_prefill_token_buckets = (128, 256, 512, 1024, 2048, 4096, 8192)
-    _strict_prefill_bucket_limit = _auto_enable_chunked_prefill = True
+    @classmethod
+    def _effective_default_prefill_buckets(cls, parallelism_config: Any = None, model_config: Any = None, kv_cache_config: Any = None) -> Optional[Tuple[int, ...]]:
+        frag = _default_worker_init_fragment()
+        cp_raw = _mv(frag, "prefill_cp_size") if _mv(frag, "prefill_cp_size") is not None else _mv(frag, "cp_size")
+        cp_sz = int(cp_raw) if (cp_raw is not None and type(cp_raw) is not bool and int(cp_raw) > 0) else _pc_dims(parallelism_config).cp_size
+        max_seq = int((model_config.max_seq_len if (model_config is not None and "max_seq_len" in dir(model_config)) else 0) or _mv(frag, "max_seq_len") or _mv(frag, "max_model_len") or 0)
+        raw_nb = _mv(frag, "num_blocks") if _mv(frag, "num_blocks") is not None else (kv_cache_config.test_block_num if (kv_cache_config is not None and "test_block_num" in dir(kv_cache_config)) else None)
+        nb_val = int(raw_nb) if (raw_nb is not None and type(raw_nb) is not bool and int(raw_nb) > 0) else None
+        if cp_sz >= 32 and max_seq >= 32768 and (nb_val is None or nb_val >= 32): return cls._default_prefill_token_buckets + (16384, 32768)
+        if cp_sz >= 16 and max_seq >= 16384: return cls._default_prefill_token_buckets + (16384,)
+        return cls._default_prefill_token_buckets
     @staticmethod
     def get_weight_cls(): return TpuGlm53Weight
     @classmethod
@@ -924,30 +935,21 @@ class TpuGlm53Model(TpuEngineFaceBase, Glm5):
         if type(fl := model_config.indexer_full_layers) is list and any(int(x) >= n for x in fl): model_config.indexer_full_layers = [int(x) for x in fl if int(x) < n]
         super()._post_build_model_config(model_config)
         from rtp_llm.ops import DataType, KVCacheSpecDesc, KVCacheSpecType, OpaqueBlockEntryCountMode
-        if KVCacheSpecDesc is None or DataType is None or KVCacheSpecType is None or OpaqueBlockEntryCountMode is None:
-            return
+        if KVCacheSpecDesc is None or DataType is None or KVCacheSpecType is None or OpaqueBlockEntryCountMode is None: return
         from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
-        mla_desc = KVCacheSpecDesc()
-        mla_desc.tag, mla_desc.cache_type = "default", KVCacheSpecType.OPAQUE_KV
-        mla_desc.dtype = mla_desc.entry_dtype = DataType.TYPE_UINT8
-        mla_desc.entry_elems, mla_desc.entry_count_mode, mla_desc.compression_ratio = _GLM5_MLA_BPT, OpaqueBlockEntryCountMode.KERNEL_BLOCK_COMPRESSED, 1
-        idx_desc = KVCacheSpecDesc()
-        idx_desc.tag, idx_desc.cache_type = "indexer_kv", KVCacheSpecType.OPAQUE_KV
-        idx_desc.dtype = idx_desc.entry_dtype = DataType.TYPE_UINT8
-        idx_desc.entry_elems, idx_desc.entry_count_mode, idx_desc.compression_ratio = _GLM5_IDX_BPT, OpaqueBlockEntryCountMode.KERNEL_BLOCK_COMPRESSED, 1
+        def _desc(t: str, e: int) -> Any:
+            d = KVCacheSpecDesc()
+            d.tag, d.cache_type, d.dtype, d.entry_dtype, d.entry_elems, d.entry_count_mode, d.compression_ratio = t, KVCacheSpecType.OPAQUE_KV, DataType.TYPE_UINT8, DataType.TYPE_UINT8, e, OpaqueBlockEntryCountMode.KERNEL_BLOCK_COMPRESSED, 1
+            return d
+        mla_desc, idx_desc = _desc("default", _GLM5_MLA_BPT), _desc("indexer_kv", _GLM5_IDX_BPT)
         model_config.kv_cache_spec_descs = [([mla_desc, idx_desc] if dsa_layer_has_indexer(model_config, i) else [mla_desc]) for i in range(n)]
+    @staticmethod
+    def _glm53_native_pd(face: Any, *, draft: bool = False):
+        tmap = _GLM53_DRAFT_TAG_MAP if draft else {"default": "mla_kv", "indexer_kv": "indexer_kv"}
+        return face._native_pd_extra_options(tag_map=tmap, layout="opaque", expected_block_bytes={tmap["default"]: _GLM53_PAGE_SIZE * _GLM5_MLA_BPT, tmap["indexer_kv"]: _GLM53_PAGE_SIZE * _GLM5_IDX_BPT})
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
-        return TpuProxyExtraArgs(
-            kv_cache_tag="default",
-            capture_aux_hidden=self._last_runner_mtp_enabled(),
-            supports_pd_prefix_cache=True,
-            max_prefill_tokens=self._resolved_max_prefill_tokens(),
-            native_pd=self._native_pd_extra_options(
-                tag_map={"default": "mla_kv", "indexer_kv": "indexer_kv"},
-                layout="opaque",
-                expected_block_bytes={"mla_kv": _GLM53_PAGE_SIZE * _GLM5_MLA_BPT, "indexer_kv": _GLM53_PAGE_SIZE * _GLM5_IDX_BPT},
-            ),
-        )
+        st = (self._last_runner_state if "_last_runner_state" in dir(self) else None) or {}
+        return TpuProxyExtraArgs(kv_cache_tag="default", capture_aux_hidden=self._last_runner_mtp_enabled(), supports_pd_prefix_cache=True, max_prefill_tokens=self._resolved_max_prefill_tokens(), native_pd=TpuGlm53Model._glm53_native_pd(self), supports_device_lm_head=bool(_mv(st, "supports_device_lm_head", False)), supports_device_sampling=bool(_mv(st, "supports_device_sampling", False)))
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _GLM53_RUNNER_NAME)
         self._check_kv_page(_mv(runner_state, "page_size"), expected_page=_GLM53_PAGE_SIZE)
@@ -969,11 +971,7 @@ class TpuMtpDraftGlm53Model(TpuMtpDraftModelBase, TpuGlm53Model):
     _supports_draft_pd_prefix_cache = True
     def _draft_proxy_extra_args(self, spec) -> TpuProxyExtraArgs:
         del spec
-        return TpuProxyExtraArgs(
-            kv_cache_tag=self._draft_kv_cache_tag,
-            supports_pd_prefix_cache=bool(self._supports_draft_pd_prefix_cache),
-            native_pd=self._native_pd_extra_options(tag_map={"default": "mla_kv", "indexer_kv": "indexer_kv"}, layout="opaque", expected_block_bytes={"mla_kv": _GLM53_PAGE_SIZE * _GLM5_MLA_BPT, "indexer_kv": _GLM53_PAGE_SIZE * _GLM5_IDX_BPT}),
-        )
+        return TpuProxyExtraArgs(kv_cache_tag=self._draft_kv_cache_tag, supports_pd_prefix_cache=bool(self._supports_draft_pd_prefix_cache), native_pd=TpuGlm53Model._glm53_native_pd(self, draft=True))
 
 
 for _k, _v in (

@@ -326,3 +326,16 @@ def test_mtp_draft_proxy_disables_commit_and_propose_batch_on_prefill() -> None:
     assert tpu_base.extract_seed_hidden_shape({protocol.MTP_INPUT_SEED_HIDDENS: (b"", "bfloat16", [2, 64])}) == [2, 64]
     assert tpu_base.extract_seed_hidden_shape({protocol.MTP_INPUT_SEED_HIDDENS: SimpleNamespace(shape=(3, 128))}) == [3, 128]
     assert tpu_base.extract_seed_hidden_shape({}) is None
+
+
+def test_native_pd_bridge_mtp_commit_forwards_timeout() -> None:
+    from rtp_llm.tpu.engine.proxy.kv_sync import NativePdBridge
+
+    assert protocol.METHOD_TIMEOUT_S[protocol.METHOD_MTP_COMMIT] == 300.0
+    cli = protocol.WorkerClient("127.0.0.1", 1)
+    bridge = object.__new__(NativePdBridge)
+    bridge._prepare_conn = lambda: cli
+    sent = []
+    with patch.object(cli, "send_request", side_effect=lambda m, p=None, timeout=None: sent.append((m, dict(p or {}), timeout)) or {"ok": True}):
+        bridge.mtp_commit({"k": 2}, timeout=77.0)
+    assert sent == [(protocol.METHOD_MTP_COMMIT, {"inputs": {"k": 2}}, 77.0)]

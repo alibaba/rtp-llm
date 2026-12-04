@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from rtp_llm.tpu.worker.core.prefill_contract import PrefillWarmupPlan
 from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh as rt_mesh
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
-from rtp_llm.tpu.worker.models.qwen35.batching import RequestOwnerMap
+from rtp_llm.tpu.worker.models.qwen35.batching import prewarm_mixed_gather_for_sds
 from rtp_llm.tpu.worker.models.qwen35.pools import (
     StackedGdnStates, _cached_gather_bucket_fn, _cached_gather_merge_fn, _cached_gather_to_bucket_fn, _cached_zero_fn,
     _prepare_per_layer_gdn_in, extract_gdn_single_row, prewarm_gdn_state_helpers,
@@ -307,6 +307,15 @@ def _warm_prefill_branch(
                 s2_keys.add(fk)
                 s2_jobs.append(layer_compile.StagePrecompileJob(fk, ffn, (h_info, last_idx_sds, fw_p), aot_split=layer_compile.StageAotSplit((h_info, last_idx_sds), fw_p, ())))
     ex._layer_exec.precompile_stage_jobs(s2_jobs, label="qwen35_prefill:groups", workers=eff_w, use_exec_disk_cache=use_disk_cache)
+    for tb in bks:
+        for emit_pn in plan.capture_aux_modes:
+            fk = ("prefill", "final_norm", tb, False, bool(emit_pn), ex.stage.is_last_stage)
+            if fk in ex._layer_exec._compiled:
+                for out_sds in jax.tree_util.tree_leaves(_compiled_out_sds(jax, ex._layer_exec._compiled[fk])):
+                    if "shape" in dir(out_sds) and len(out_sds.shape) == 2:
+                        prewarm_mixed_gather_for_sds(jax, out_sds, axis=0)
+        if has_full:
+            prewarm_mixed_gather_for_sds(jax, sds((3, tb), jnp.int32, sharding=mpos_sh_p), axis=1)
 
     ready_vals: List[Any] = [
         jax.device_put(jnp.asarray(np.zeros((nsl,), np.int32)), ex._rep_pre),
@@ -391,7 +400,6 @@ def run_qwen35_precompile_plan(
     if can_dec or can_pre:
         for fi in range(ex._p_full):
             ex.kv.replace_layer(fi, rt_mesh.zero_array_preserving_sharding(ex.kv.layers[fi]))
-        ex.owner_map = RequestOwnerMap(ex.kv.kv_shards, ex.kv.pages_per_rank, allow_lru_evict=not ex._reuse_cache)
         if ex._p_full > 0:
             jax.block_until_ready(list(ex.kv.layers))
     if can_pre and ex.prefill_contract.assert_no_runtime_compile:

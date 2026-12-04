@@ -171,7 +171,7 @@ def unpack_wire_chunk(
     expected_block_bytes: Optional[int] = None,
 ) -> None:
     n = len(chunk)
-    _req(type(raw) is bytes and n > 0, "native TPU PD export returned an invalid byte count")
+    _req(type(raw) in (bytes, bytearray, memoryview) and n > 0, "native TPU PD export returned an invalid byte count")
     exp_b = entry.expected_block_bytes if expected_block_bytes is None else int(expected_block_bytes)
     if exp_b is not None:
         _req(len(raw) == n * exp_b, "native TPU PD export returned an invalid byte count")
@@ -293,7 +293,7 @@ class NativePdBridge:
     supports_async = True
 
     def __init__(self, worker_addr, *, client=None):
-        self._worker_addr, self._client, self._lock, self._poisoned = worker_addr, client, threading.RLock(), None
+        self._worker_addr, self._client, self._fetch_conn, self._lock, self._poisoned = worker_addr, client, None, threading.RLock(), None
         self._client_injected = client is not None
         self._io_cv = threading.Condition()
         self._active_io_blocks: Set[Tuple[str, int]] = set()
@@ -320,6 +320,9 @@ class NativePdBridge:
             if self._client is not None and not self._client_injected:
                 conns.append(self._client)
                 self._client = None
+            if self._fetch_conn is not None and not self._client_injected:
+                conns.append(self._fetch_conn)
+                self._fetch_conn = None
             conns.extend(self._stream_pool)
             self._stream_pool.clear()
         for c in conns:
@@ -337,6 +340,15 @@ class NativePdBridge:
         with self._lock:
             self._check_healthy()
             return self._connection()
+
+    def _ensure_fetch_conn(self) -> Any:
+        with self._lock:
+            self._check_healthy()
+            if self._client_injected:
+                return self._client
+            if self._fetch_conn is None:
+                self._fetch_conn = self._new_stream_client()
+            return self._fetch_conn
 
     def _conn_only(self) -> Any:
         with self._lock:
@@ -411,7 +423,7 @@ class NativePdBridge:
 
     def forward_fetch(self, handle, block=True, timeout_ms=None, timeout=None):
         kw = {k: v for k, v in (("timeout_ms", timeout_ms), ("timeout", timeout)) if v is not None}
-        return self._locked(lambda c: c.forward_fetch(handle, block=block, **kw))
+        return self._ensure_fetch_conn().forward_fetch(handle, block=block, **kw)
 
     def forward_reset(self, timeout=None):
         kw = {"timeout": timeout} if timeout is not None else {}
@@ -427,8 +439,13 @@ class NativePdBridge:
     def mtp_propose(self, inputs):
         return self._locked(lambda c: c.mtp_propose(inputs))
 
-    def mtp_commit(self, inputs):
-        return self._locked(lambda c: c.mtp_commit(inputs))
+    def mtp_commit(self, inputs, timeout=None):
+        t0 = time.perf_counter()
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            return self._locked(lambda c: c.mtp_commit(inputs, **kw))
+        finally:
+            print(f"[native-pd] mtp_commit wall_ms={(time.perf_counter() - t0) * 1000.0:.1f}", flush=True)
 
     def mtp_commit_and_propose(self, inputs, timeout=None):
         kw = {"timeout": timeout} if timeout is not None else {}

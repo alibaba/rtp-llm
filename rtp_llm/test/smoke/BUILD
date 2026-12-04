@@ -128,7 +128,10 @@ py_test(
         "manual",
         "tpu",
     ],
-    deps = ["//rtp_llm/tpu:engine"],
+    deps = [
+        "//rtp_llm:numpy",
+        "//rtp_llm/tpu:engine",
+    ],
 )
 
 exports_files([

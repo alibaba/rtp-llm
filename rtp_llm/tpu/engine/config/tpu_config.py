@@ -9,11 +9,32 @@ TPU_WORKER_INIT_CONFIG_ENV, TPU_ENGINE_CONFIG_ENV = "TPU_WORKER_INIT_CONFIG", "T
 
 
 class TPUConfig:
-    """Engine-side configuration for the TPU backend."""
+    """Engine-side configuration for the TPU backend.
+
+    Typed JSON options include ``sync_debug: bool = False`` (set via
+    ``--tpu_engine_config '{"sync_debug": true}'`` or
+    ``--tpu_worker_init_config '{"sync_debug": true}'``) to opt into
+    synchronous step-by-step execution for debugging.
+    """
 
     def __init__(self):
         self.worker_init_config: Dict[str, Any] = {}
         self.engine_config: Dict[str, Any] = {}
+
+    def is_sync_debug(self) -> bool:
+        """Return whether typed ``sync_debug`` is enabled (never reads env vars)."""
+        for mapping in (self.engine_config, self.worker_init_config):
+            if "sync_debug" in mapping and mapping["sync_debug"] is not None:
+                val = mapping["sync_debug"]
+                vt = type(val)
+                if vt is bool:
+                    return val
+                if vt in (int, float):
+                    return bool(val)
+                if vt is str:
+                    return val.strip().lower() in ("1", "true", "yes", "on")
+                return False
+        return False
 
     def to_worker_init_fragment(self) -> Dict[str, Any]:
         return {k: v for k, v in self.worker_init_config.items() if v is not None}

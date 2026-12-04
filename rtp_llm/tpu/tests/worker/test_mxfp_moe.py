@@ -500,7 +500,7 @@ def test_ep_moe_prefill_ragged_and_w4a8_dispatch_tpu_branches() -> None:
         patch.object(tokamax_adapter, "tokamax_gmm_call", _wrap_tokamax),
     ):
         y_fp8_r2a = fn_fp8(*fp8_args)
-    assert disp_calls == [] and len(r2a_calls) == 4
+    assert disp_calls == [] and len(r2a_calls) == 2
     assert rel_l2(np.asarray(y_fp8_r2a, dtype=np.float32), ref_full) < 0.25
 
     # 3. TPU-mocked ep_size=2 for w4a8_ep_moe_prefill_dispatch (fallback vs ep_dispatch_mxfp8_ragged_a2a)
@@ -948,3 +948,30 @@ def test_fp8_ep_moe_prefill_ragged_fp8_passthrough_parity() -> None:
 
     assert any(dt == "float8_e4m3fn" and mq is False and lq is None and fa is None for dt, mq, lq, fa in call_sigs)
     assert np.all(np.isfinite(y)) and rel_l2(y, ref) < 0.25
+
+
+def test_ep_moe_w4a8_decode_sc_passes_zero_initialize_true() -> None:
+    """Bug #2 regression: ep_moe_w4a8_decode_sc must pass zero_initialize=True to tokamax_gmm_call."""
+    jax, jnp, _ = require_jax(1)
+    from rtp_llm.tpu.worker.kernels.gmm import tokamax_adapter
+    from rtp_llm.tpu.worker.modules.moe import ep_moe
+
+    rng = np.random.default_rng(20261204)
+    t_loc, hidden, inter, n_exp, topk = 4, 128, 128, 4, 2
+    h = jnp.asarray(rng.standard_normal((t_loc, hidden)).astype(np.float32), dtype=jnp.bfloat16)
+    tw = jnp.full((t_loc, topk), 0.5, dtype=jnp.float32)
+    ti = jnp.array([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=jnp.int32)
+    w13 = jnp.ones((n_exp, hidden, 2 * inter), dtype=jnp.float8_e4m3fn)
+    w2 = jnp.ones((n_exp, inter, hidden), dtype=jnp.float8_e4m3fn)
+    s13 = jnp.ones((n_exp, 1, 1, 2 * inter), dtype=jnp.float32)
+    s2 = jnp.ones((n_exp, 1, 1, hidden), dtype=jnp.float32)
+    seen_zero_init, orig_gmm = [], tokamax_adapter.tokamax_gmm_call
+
+    def _spy(*a: Any, **k: Any) -> Any:
+        seen_zero_init.append(k["zero_initialize"] if "zero_initialize" in k else None)
+        return orig_gmm(*a, **k)
+
+    with patch.object(tokamax_adapter, "tokamax_gmm_call", _spy):
+        out = ep_moe.ep_moe_w4a8_decode_sc(h, tw, ti, w13, s13, w2, s2, ep_axis=None, ep_size=1, jax=jax, jnp=jnp, lax=jax.lax)
+    assert len(seen_zero_init) == 2 and all(z is True for z in seen_zero_init)
+    assert out.shape == (t_loc, hidden) and np.all(np.isfinite(np.asarray(out, dtype=np.float32)))

@@ -17,7 +17,7 @@ __all__ = [
     "cp_shard_sequence", "cp_unshard_sequence", "cp_zigzag_perm", "device_id", "device_ids", "dp_kv_rank_for_slot",
     "ensure_local_device", "ep_moe_allgather_psum_scatter", "is_fully_addressable", "is_sharding_fully_addressable",
     "is_sharding_target", "make_sharding", "merge_attn_states_jax", "order_tpu_ring_devices", "place_replicated",
-    "put_host_array_to_global_sharding", "put_replicated_for_array", "put_to_target", "remap_dp_block_tables",
+    "put_host_array_to_global_sharding", "put_replicated_for_array", "put_to_target", "resolve_dp_seq_ranks",
     "resolve_parallel_mode", "select_worker_devices", "shard_array", "shard_map_compat", "slice_stage_devices",
     "to_host_np", "tp_row_allreduce", "tp_row_reduce_scatter", "ulysses_head_to_seq", "ulysses_seq_to_head",
     "validate_kv_transition", "zero_array_preserving_sharding", "zero_copy_mesh_alias",
@@ -361,8 +361,8 @@ def build_decode_mesh(mode_cfg: ParallelModeConfig, devices: Optional[Sequence[A
 
 
 def make_sharding(mesh: Any, spec: Sequence[Optional[Union[str, Tuple[str, ...]]]]) -> Any:
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    return NamedSharding(mesh, P(*spec))
+    import jax
+    return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*spec))
 
 
 def is_fully_addressable(arr: Any) -> bool:
@@ -397,11 +397,15 @@ def to_host_np(jax_mod: Any, arr: Any, *, dtype: Any = None, copy: bool = False)
         out = arr if dtype is None else np.asarray(arr, dtype=dtype)
         return np.array(out, copy=True) if copy else out
     if not is_fully_addressable(arr):
-        if jax_mod is None:
-            import jax as jax_mod
-        gathered = jax_mod.experimental.multihost_utils.process_allgather(arr, tiled=True)
-        out = np.asarray(gathered, dtype=dtype) if dtype is not None else np.asarray(gathered)
-        return np.array(out, copy=True) if copy else out
+        sh = arr.sharding if "sharding" in dir(arr) else None
+        if sh is not None and "is_fully_replicated" in dir(sh) and sh.is_fully_replicated and arr.addressable_shards:
+            arr = arr.addressable_data(0)
+        else:
+            if jax_mod is None:
+                import jax as jax_mod
+            gathered = jax_mod.experimental.multihost_utils.process_allgather(arr, tiled=True)
+            out = np.asarray(gathered, dtype=dtype) if dtype is not None else np.asarray(gathered)
+            return np.array(out, copy=True) if copy else out
     if jax_mod is not None:
         arr = jax_mod.device_get(arr)
     out = np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
@@ -411,15 +415,50 @@ def to_host_np(jax_mod: Any, arr: Any, *, dtype: Any = None, copy: bool = False)
 def put_host_array_to_global_sharding(
     jax_mod: Any, host_arr: Any, global_shape: Sequence[int], sharding: Any, *, dtype: Any = None
 ) -> Any:
-    """Place a replicated host array onto ``sharding`` using only local addressable devices."""
+    """Place a replicated/sharded host or single-device array onto ``sharding`` using only local addressable devices."""
     shape_t, addr_devs = tuple(int(x) for x in global_shape), list(sharding.addressable_devices)
+    is_repl = _is_named_sharding(sharding) and all(p is None for p in sharding.spec)
     if not _is_host_array(host_arr):
         cur_sh, cur_shards = host_arr.sharding, host_arr.addressable_shards
         if cur_sh is not None and addr_devs and cur_shards is not None and len(cur_sh.device_set) == len(sharding.device_set) and len(cur_shards) == len(addr_devs):
-            if cur_sh == sharding and dtype is None:
+            if cur_sh == sharding and (dtype is None or host_arr.dtype == dtype):
                 return host_arr
             placed = jax_mod.device_put(host_arr, sharding)
             return placed.astype(dtype) if (dtype is not None and placed.dtype != dtype) else placed
+        if is_repl and addr_devs:
+            src_buf = src_dev = None
+            if "devices" in dir(host_arr):
+                devs = list(host_arr.devices())
+                if len(devs) == 1:
+                    src_dev, src_buf = devs[0], host_arr
+            if src_buf is None and cur_shards:
+                s0 = cur_shards[0]
+                if tuple(int(d) for d in s0.data.shape) == shape_t:
+                    src_dev, src_buf = s0.device, s0.data
+            if src_buf is None and "device" in dir(host_arr) and host_arr.device is not None:
+                src_dev, src_buf = host_arr.device, host_arr
+            if src_buf is not None:
+                if dtype is not None and src_buf.dtype != dtype:
+                    src_buf = src_buf.astype(dtype)
+                return jax_mod.make_array_from_single_device_arrays(
+                    shape_t, sharding, [src_buf if d == src_dev else jax_mod.device_put(src_buf, d) for d in addr_devs]
+                )
+    if is_repl and addr_devs:
+        import numpy as np
+
+        base = np.asarray(host_arr)
+        if dtype is not None and base.dtype != dtype:
+            try:
+                base = np.asarray(base, dtype=dtype)
+            except (TypeError, ValueError):
+                pass
+        per_dev: List[Any] = []
+        for dev in addr_devs:
+            buf = jax_mod.device_put(base, dev)
+            if dtype is not None and buf.dtype != dtype:
+                buf = buf.astype(dtype)
+            per_dev.append(buf)
+        return jax_mod.make_array_from_single_device_arrays(shape_t, sharding, per_dev)
     idx_map = sharding.addressable_devices_indices_map(shape_t)
     per_dev: List[Any] = []
     for dev in addr_devs:
@@ -500,18 +539,34 @@ def shard_array(arr: Any, mesh: Any, spec: Sequence[Optional[Union[str, Tuple[st
     return jax.device_put(arr, sharding) if not _is_host_array(arr) else put_host_array_to_global_sharding(jax, arr, arr.shape, sharding)
 
 
+_ALIAS_SHARD_CACHE: Dict[Tuple[int, Tuple[Any, ...]], Any] = {}
+_ALIAS_IDX_CACHE: Dict[Tuple[int, Tuple[int, ...]], Tuple[Any, ...]] = {}
+
+
 def zero_copy_mesh_alias(arr: Any, mesh: Any, spec_tuple: Tuple[Any, ...]) -> Any:
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
-    target = NamedSharding(mesh, P(*spec_tuple))
+
+    sk = (id(mesh), spec_tuple)
+    if (target := _ALIAS_SHARD_CACHE[sk] if sk in _ALIAS_SHARD_CACHE else None) is None:
+        target = NamedSharding(mesh, P(*spec_tuple))
+        if len(_ALIAS_SHARD_CACHE) < 256:
+            _ALIAS_SHARD_CACHE[sk] = target
     if arr.sharding == target:
         return arr
-    shards = arr.addressable_shards
-    by_dev = {s.device: s for s in shards}
-    if len(by_dev) == len(shards) and set(by_dev) == set(target.addressable_devices):
-        tidx = target.addressable_devices_indices_map(arr.shape)
-        if all(s.index == tidx[s.device] for s in shards):
-            return jax.make_array_from_single_device_arrays(arr.shape, target, [s.data for s in shards])
+    by_dev = {s.device: s for s in arr.addressable_shards}
+    ik = (id(target), tuple(int(d) for d in arr.shape))
+    if (titems := _ALIAS_IDX_CACHE[ik] if ik in _ALIAS_IDX_CACHE else None) is None:
+        titems = tuple(target.addressable_devices_indices_map(arr.shape).items())
+        if len(_ALIAS_IDX_CACHE) < 512:
+            _ALIAS_IDX_CACHE[ik] = titems
+    is_rep_tgt = not spec_tuple
+    arr_sh = arr.sharding if "sharding" in dir(arr) else None
+    arr_rep = bool(arr_sh is not None and "is_fully_replicated" in dir(arr_sh) and arr_sh.is_fully_replicated)
+    if len(by_dev) == len(titems) and (all(d in by_dev and by_dev[d].index == idx for d, idx in titems) or (is_rep_tgt and arr_rep and all(d in by_dev for d, _ in titems))):
+        target_devs = list(target.addressable_devices)
+        if len(target_devs) == len(by_dev) and set(target_devs) == set(by_dev):
+            return jax.make_array_from_single_device_arrays(arr.shape, target, [by_dev[d].data for d in target_devs])
     return jax.device_put(arr, target)
 
 
@@ -556,13 +611,43 @@ def dp_kv_rank_for_slot(slot_idx: int, batch_bucket: int, dp_size: int) -> int:
     return (int(slot_idx) * dp) // b
 
 
-def remap_dp_block_tables(
-    block_tables: Sequence[Sequence[int]], slot_indices: Sequence[int], batch_bucket: int, dp_size: int, pages_per_rank: int
-) -> Tuple[List[List[int]], int]:
-    ppr, dp = int(pages_per_rank), int(dp_size)
-    if ppr < 1 or dp < 1:
-        raise ParallelConfigError(f"pages_per_rank={ppr} and dp_size={dp} must be >= 1")
-    return [[dp_kv_rank_for_slot(slot, batch_bucket, dp) * ppr + (int(bid) % ppr) for bid in table] for table, slot in zip(block_tables, slot_indices)], dp * ppr
+def resolve_dp_seq_ranks(
+    block_tables: Sequence[Sequence[int]],
+    seq_lens: Optional[Sequence[int]],
+    q_lens: Optional[Sequence[int]],
+    page_size: int,
+    dp_size: int,
+    pages_per_rank: int,
+    *,
+    num_blocks: Optional[int] = None,
+    exc_type: type = ParallelConfigError,
+) -> List[int]:
+    dp, ppr, ps = int(dp_size), int(pages_per_rank), max(1, int(page_size))
+    if dp < 1 or ppr < 1:
+        raise exc_type(f"pages_per_rank={ppr} and dp_size={dp} must be >= 1")
+    cap = int(num_blocks) if num_blocks is not None else dp * ppr
+    ranks: List[int] = []
+    for s, row in enumerate(block_tables):
+        if seq_lens is not None and q_lens is not None:
+            active_end = max(0, (int(seq_lens[s]) + int(q_lens[s]) + ps - 1) // ps)
+            active = row[:active_end] if active_end > 0 else ()
+        else:
+            active = row
+        r_set = set()
+        for raw_b in active:
+            b = int(raw_b)
+            if b < 0:
+                continue
+            if cap > 0 and b >= cap:
+                raise exc_type(f"seq {s} block_id={b} out of range [0, {cap})")
+            r = (b // ppr) if dp > 1 else 0
+            if dp > 1 and r >= dp:
+                raise exc_type(f"seq {s} block_id={b} maps to rank {r} >= dp_size={dp}")
+            r_set.add(r)
+        if len(r_set) > 1:
+            raise exc_type(f"seq {s} block_table spans multiple DP ranks {sorted(r_set)}")
+        ranks.append(next(iter(r_set)) if r_set else 0)
+    return ranks
 
 
 def shard_map_compat(jax_mod: Any, fn: Any, *, mesh: Any, in_specs: Any, out_specs: Any) -> Any:

@@ -704,8 +704,8 @@ def test_mtp_draft_pd_prefix_cache_seam_and_initialize(tmp_path: Path) -> None:
             assert ex.supports_pd_prefix_cache is True and ex.kv_cache_tag == "default"
             assert ex.native_pd is not None and ex.native_pd.native_pd_layout == "opaque"
             assert ex.native_pd.native_pd_tags == ("default", "indexer_kv")
-            assert ex.native_pd.native_pd_tag_map == {"default": "mla_kv", "indexer_kv": "indexer_kv"}
-            assert ex.native_pd.native_pd_expected_block_bytes == {"mla_kv": 655360, "indexer_kv": 262144}
+            assert ex.native_pd.native_pd_tag_map == {"default": "draft_mla_kv", "indexer_kv": "draft_indexer_kv"}
+            assert ex.native_pd.native_pd_expected_block_bytes == {"draft_mla_kv": 655360, "draft_indexer_kv": 262144}
             assert glm_draft.py_model.supports_pd_prefix_cache is True
             assert glm_draft.py_model._native_pd_bridge.role == role
             assert glm_draft.py_model._native_pd_bridge.enabled is (role in ("PREFILL", "DECODE"))

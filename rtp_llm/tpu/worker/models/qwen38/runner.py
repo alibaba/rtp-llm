@@ -76,6 +76,9 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
     supports_device_sampling: bool = True
     supports_copy_blocks: bool = True
     accepts_kv_tag: bool = True
+    features: Any = None
+    _spmd_cfg: Any = None
+    _mtp_device_obj: Any = None
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -97,6 +100,8 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         self._slot_blks = self._slot_book.slot_blks
         self._slot_bt = self._slot_book.slot_bt
         self._staged: Dict[str, Dict[Any, Any]] = {t: {} for t in _STATE_TAGS}
+        self._preserve_unstaged_slots: Set[int] = set()
+        self._partial_unstaged_missing: Dict[int, Set[str]] = {}
         self._lm_head_repl: Dict[int, Any] = {}
         self._keep_scan_pack_for_peer: bool = False
         self.prefix_tap_spec = prefix_ckpt.AsyncPrefixTapSpec(enabled=False)
@@ -152,7 +157,7 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         )
         self.prefix_tap_spec = prefix_ckpt.AsyncPrefixTapSpec(
             enabled=async_tap, page_size=int(self.kv_page_tokens),
-            stride_pages=int((self.config["prefix_ckpt_stride_pages"] if "prefix_ckpt_stride_pages" in self.config else None) or 1), chunk_size_gdn=64,
+            stride_pages=int((self.config["prefix_ckpt_stride_pages"] if "prefix_ckpt_stride_pages" in self.config else None) or 8), chunk_size_gdn=64,
         )
         self._init_async_runner(self.config, chain_name="qwen38_async_chain", capacity=int(self.state_slots or 64), row_width=max(1, int(cfg.mtp_num_hidden_layers) + 1), reset_fn=self._on_async_reset_cb)
         if any((self.features.decode_jit, self.features.prefill_jit, self.features.segment_jit, self.features.segment_rs)):
@@ -242,7 +247,6 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                 kv_num_blocks=int(self.kv_num_blocks), page_tokens=int(self.kv_page_tokens),
                 state_slots=int(self.state_slots), ple_slots=int(self.ple_conv_slots),
                 ep=(bool(spmd.dp_decode_ep) if spmd.dp_decode_rs is not None else (bool(f.segment_rs_ep) if n_rs >= 2 else False)),
-                alloc=(bool(f.segment_rs_alloc) or (spmd.explicit_spmd and n_rs >= 2 and not spmd.is_pd_decode)),
                 native_pool=bool(f.segment_rs_pool), moe_chunk=f.moe_chunk, buckets=f.segment_jit_buckets,
                 aot_on=bool(spmd.aot_dispatch), cuda_graph_on=bool(spmd.enable_cuda_graph), devices=self.devices,
                 dense_fp8_weights=qcfg.resolve_dense_fp8_weights(f, self.qwen38_config),
@@ -420,21 +424,36 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
             mm_extra_input=(tuple(tuple(x) for x in mm_extra) if mm_extra else None),
         )
 
-    def _alloc_rec_slot(self, extra: Sequence[int] | Set[int], *, allow_lru_evict: bool = True, alloc: Any = None) -> int:
+    def _drop_verify_slots(self, slots: Sequence[int]) -> None:
+        if self._decode_rs is not None and slots:
+            self._decode_rs._verify_rb.drop_slots(slots)
+
+    def _alloc_rec_slot(
+        self,
+        extra: Sequence[int] | Set[int],
+        *,
+        allow_lru_evict: bool = True,
+        rank_range: Optional[Tuple[int, int]] = None,
+    ) -> int:
         sl, evicted = slot_lifecycle.alloc_rec_slot(
             self._slot_book, self._slot_cfg, set(extra),
-            allow_lru_evict=allow_lru_evict, ple_history=self._ple_history, alloc=alloc,
+            allow_lru_evict=allow_lru_evict, ple_history=self._ple_history, rank_range=rank_range,
         )
-        if evicted and self._store is not None:
-            for ev in evicted:
-                self._store.zero_slot(int(ev))
+        if evicted:
+            self._drop_verify_slots(evicted)
+            if self._store is not None:
+                for ev in evicted:
+                    self._store.zero_slot(int(ev))
         return sl
 
-    def _bind_slot_blocks(self, sl: int, tails: Mapping[str, int], *, fresh: bool = False, alloc: Any = None) -> None:
-        slot_lifecycle.bind_slot_blocks(self._slot_book, sl, tails, fresh=fresh, ple_history=self._ple_history, alloc=alloc)
+    def _bind_slot_blocks(self, sl: int, tails: Mapping[str, int], *, fresh: bool = False) -> None:
+        evicted = slot_lifecycle.bind_slot_blocks(self._slot_book, sl, tails, fresh=fresh, ple_history=self._ple_history)
+        if evicted:
+            self._drop_verify_slots(evicted)
 
-    def _unbind_slot(self, sl: int, alloc: Any = None, meta: Optional[Tuple[Tuple[int, ...], int]] = None) -> None:
-        slot_lifecycle.unbind_slot(self._slot_book, sl, ple_history=self._ple_history, alloc=alloc, meta=meta)
+    def _unbind_slot(self, sl: int) -> None:
+        slot_lifecycle.unbind_slot(self._slot_book, sl, ple_history=self._ple_history)
+        self._drop_verify_slots((int(sl),))
 
     def _resolve_slots(
         self, inputs: Mapping[str, Any], batch: qbt.SegmentBatch
@@ -442,92 +461,136 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         with self._staged_lock:
             return self._resolve_slots_locked(inputs, batch)
 
+    def _find_l1_slot_for_row(self, cbt: Any, row_idx: int, batch: qbt.SegmentBatch, used: Set[int], *, is_dec: bool, exclude_tags: Set[str], allow_used: bool) -> Optional[int]:
+        return slot_lifecycle.find_l1_slot_for_row(self._slot_book, _STATE_TAGS, cbt, row_idx, batch.block_tables[row_idx], int(batch.seq_lens[row_idx]), used, is_dec=is_dec, exclude_tags=exclude_tags, allow_used=allow_used, cbt_candidates_fn=pd_kv_wire._cbt_candidates)
+
+    def _copy_unstaged_from_slot(self, src_sl: int, dst_sl: int, staged_tags: Set[str]) -> bool:
+        return slot_lifecycle.copy_unstaged_from_slot(self, src_sl, dst_sl, staged_tags, qbt._np())
+
     def _resolve_slots_locked(
         self, inputs: Mapping[str, Any], batch: qbt.SegmentBatch
     ) -> Tuple[List[int], List[Optional[str]], List[Dict[str, int]], Set[int], bool]:
+        spmd, f = self._spmd_cfg, self.features
+        n_rs = max(1, int((spmd.dp_decode_rs if spmd is not None and spmd.dp_decode_rs is not None else None) or (f.segment_rs if f is not None else None) or 1))
+        if n_rs >= 2:
+            kv_nb, pt = int(self.kv_num_blocks), int(self.kv_page_tokens)
+            if kv_nb < n_rs or kv_nb % n_rs != 0:
+                raise async_chain.PreEnqueueError(f"qwen38 dp_size={n_rs} requires kv_num_blocks={kv_nb} divisible by n_rs")
+            seq_ranks = spmd_mesh.resolve_dp_seq_ranks(
+                batch.block_tables,
+                [int(x) for x in batch.seq_lens],
+                [int(x) for x in batch.q_lens],
+                pt,
+                n_rs,
+                kv_nb // n_rs,
+                num_blocks=kv_nb,
+                exc_type=async_chain.PreEnqueueError,
+            )
+            spr = int(self.state_slots) // n_rs
+        else:
+            seq_ranks = [0] * len(batch.seq_lens)
+            spr = 0
         rids: List[Any] = list(batch_meta.explicit_row_request_ids(inputs))
         by_tag, cbt = self.resolve_tail_blocks(inputs, _STATE_TAGS, len(batch.seq_lens)), (inputs[INPUT_CACHE_BLOCK_TABLES] if INPUT_CACHE_BLOCK_TABLES in inputs else None)
         cbt_present = type(cbt) is dict and bool(cbt)
-        row_tails = [{t: int(b) for t in _STATE_TAGS if (b := by_tag[t][s]) is not None} for s in range(len(batch.seq_lens))]
+        raw_tails = [{t: int(b) for t in _STATE_TAGS if (b := by_tag[t][s]) is not None} for s in range(len(batch.seq_lens))]
         if (not cbt_present) and (not rids or all(r is None for r in rids)):
-            return [i + 1 for i in range(len(batch.seq_lens))], [], row_tails, set(), False
+            return [i + 1 for i in range(len(batch.seq_lens))], [], raw_tails, set(), False
 
-        alloc = self._decode_rs._alloc if self._decode_rs is not None else None
         is_part = bool(("is_partial_batch" in inputs and inputs["is_partial_batch"]) or ("partial_batch" in inputs and inputs["partial_batch"]))
         is_dec = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE) == MODE_DECODE or bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
         if (not is_part) and is_dec and rids and all(r is not None for r in rids):
-            slot_lifecycle.gc_inactive_slots(
+            delta = slot_lifecycle.gc_inactive_slots(
                 self._slot_book, is_partial=False, is_decode_like=True, rids=rids, slots=(),
-                cbt_present=False, ple_history=self._ple_history, alloc=alloc,
+                cbt_present=False, ple_history=self._ple_history,
             )
+            self._drop_verify_slots(delta.unbound_slots)
 
-        used: Set[int] = set(alloc._slots._live.keys()) if alloc is not None else set()
-        slots, rkeys, fzero, any_mat = [], [], set(), False
-        specs = pd_kv_wire.staged_specs(self.qwen38_config)
+        used: Set[int] = set()
+        slots, rkeys, row_tails, fzero, any_mat = [], [], [], set(), False
+        if "_partial_unstaged_missing" in dir(self):
+            self._partial_unstaged_missing.clear()
         for s in range(len(batch.seq_lens)):
-            rid, tails, fresh = (rids[s] if s < len(rids) else None), row_tails[s], (int(batch.seq_lens[s]) == 0)
+            rid, fresh = (rids[s] if s < len(rids) else None), (int(batch.seq_lens[s]) == 0)
             rk, sl = (str(rid) if rid is not None else None), None
+            r_s = seq_ranks[s]
+            rrange = (max(1, r_s * spr), (r_s + 1) * spr) if (n_rs >= 2 and spr >= 2) else None
+            tails, has_staged = pd_kv_wire.resolve_row_state_blocks(
+                self, inputs, s, raw_tails[s], fresh=fresh, is_decode=is_dec, rid_key=rk,
+            )
+            row_tails.append(tails)
             rkeys.append(rk)
-            has_staged = (not fresh) and any((t in tails and (b := tails[t]) is not None) and (b in self._staged[t] if ls is None else any((b, int(l)) in self._staged[t] for l in ls)) for t, ls in specs)
             if has_staged:
-                sl = (self._rec_rid_to_slot[rk] if rk in self._rec_rid_to_slot else None) if rk is not None else None
-                if sl is None or sl in used:
-                    sl = self._alloc_rec_slot(used, allow_lru_evict=True, alloc=alloc)
-                any_mat, cont = (any_mat | pd_kv_wire.materialize_staged(self, sl, tails, inputs, s)), True
+                staged_tags = pd_kv_wire.row_staged_tags(self, inputs, s, tails)
+                sl_prev = (self._rec_rid_to_slot[rk] if rk in self._rec_rid_to_slot else None) if rk is not None else None
+                if sl_prev is not None and rrange is not None and not (rrange[0] <= int(sl_prev) < rrange[1]):
+                    raise async_chain.PreEnqueueError(f"qwen38 seq {s} slot={sl_prev} outside rank {r_s} range [{rrange[0]},{rrange[1]})")
+                sl_l1 = sl_prev if (sl_prev is not None and sl_prev not in used) else None
+                if sl_l1 is None and not fresh:
+                    sl_l1 = self._find_l1_slot_for_row(cbt, s, batch, used, is_dec=is_dec, exclude_tags=staged_tags, allow_used=True)
+                    if sl_l1 is not None and rrange is not None and not (rrange[0] <= int(sl_l1) < rrange[1]):
+                        raise async_chain.PreEnqueueError(f"qwen38 seq {s} slot={sl_l1} outside rank {r_s} range [{rrange[0]},{rrange[1]})")
+                copied_l1 = False
+                if sl_l1 is not None and sl_l1 not in used:
+                    sl = sl_l1
+                else:
+                    extra_used = (used | {sl_l1}) if sl_l1 is not None else used
+                    sl = self._alloc_rec_slot(extra_used, allow_lru_evict=True, rank_range=rrange)
+                    if sl_l1 is not None:
+                        copied_l1 = self._copy_unstaged_from_slot(sl_l1, sl, staged_tags)
+                inherited_l1 = (sl_l1 is not None) and (sl == sl_l1 or copied_l1)
+                if "_preserve_unstaged_slots" in dir(self):
+                    self._preserve_unstaged_slots.add(int(sl)) if inherited_l1 else self._preserve_unstaged_slots.discard(int(sl))
+                mat = pd_kv_wire.materialize_staged(self, sl, tails, inputs, s)
+                if "_preserve_unstaged_slots" in dir(self):
+                    self._preserve_unstaged_slots.discard(int(sl))
+                if "_partial_unstaged_missing" in dir(self):
+                    missing_tags = set(_STATE_TAGS) - staged_tags
+                    if (not inherited_l1) and missing_tags:
+                        self._partial_unstaged_missing[int(sl)] = missing_tags
+                    else:
+                        self._partial_unstaged_missing.pop(int(sl), None)
+                any_mat, cont = (any_mat | mat or copied_l1), (mat or sl_prev is not None or inherited_l1)
             else:
                 sl = (self._rec_rid_to_slot[rk] if rk in self._rec_rid_to_slot else None) if rk is not None else None
                 if sl is None and not fresh:
-                    if type(cbt) is dict:
-                        sl = next(
-                            (
-                                s0
-                                for tag in _STATE_TAGS
-                                if tag in cbt and type(rows := cbt[tag]) in (list, tuple) and s < len(rows) and type(rows[s]) in (list, tuple)
-                                for b in reversed(rows[s])
-                                if b is not None and int(b) >= 0 and (tag, int(b)) in self._blk_to_slot and (s0 := self._blk_to_slot[(tag, int(b))]) is not None
-                                and s0 not in used and (is_dec or s0 not in self._slot_bt or self._slot_bt[s0][1] == int(batch.seq_lens[s]))
-                            ),
-                            None,
-                        )
-                    if sl is None:
-                        cands = [
-                            (len(obt), s0)
-                            for s0, (obt, okv) in self._slot_bt.items()
-                            if s0 not in used and obt and len(obt) <= len(batch.block_tables[s])
-                            and batch.block_tables[s][: len(obt)] == obt and okv == int(batch.seq_lens[s])
-                        ]
-                        sl = max(cands)[1] if cands else None
+                    sl = self._find_l1_slot_for_row(cbt, s, batch, used, is_dec=is_dec, exclude_tags=set(), allow_used=False)
+                if sl is not None and rrange is not None and not (rrange[0] <= int(sl) < rrange[1]):
+                    if fresh:
+                        sl = None
+                    else:
+                        raise async_chain.PreEnqueueError(f"qwen38 seq {s} slot={sl} outside rank {r_s} range [{rrange[0]},{rrange[1]})")
                 cont = (not fresh) and sl is not None
                 if sl is None or (fresh and sl in used):
-                    sl = self._alloc_rec_slot(used, allow_lru_evict=True, alloc=alloc)
-                    self._unbind_slot(sl, alloc=alloc)
+                    sl = self._alloc_rec_slot(used, allow_lru_evict=True, rank_range=rrange)
+                    self._unbind_slot(sl)
                 elif fresh:
                     self._ple_history.pop(sl, None)
             if rk is not None:
                 self._rec_rid_to_slot[rk] = sl
             if tails:
-                self._bind_slot_blocks(sl, tails, fresh=fresh, alloc=alloc)
+                self._bind_slot_blocks(sl, tails, fresh=fresh)
             slot_lifecycle.touch_slot(self._slot_book, sl, is_prefill=(not is_dec))
             used.add(sl)
             slots.append(sl)
-            if cont and alloc is not None:
-                alloc.register_imported_slot(sl, batch.block_tables[s], int(batch.seq_lens[s]))
-            elif not cont and not fresh:
+            if not cont and not fresh:
                 fzero.add(sl)
         if (not is_part) and is_dec and cbt_present and (not rids or any(r is None for r in rids)):
-            slot_lifecycle.gc_inactive_slots(
+            delta = slot_lifecycle.gc_inactive_slots(
                 self._slot_book, is_partial=False, is_decode_like=True, rids=(), slots=slots,
-                cbt_present=True, ple_history=self._ple_history, alloc=alloc,
+                cbt_present=True, ple_history=self._ple_history,
             )
+            self._drop_verify_slots(delta.unbound_slots)
         if any_mat and self._store is not None and self.pools is not None:
             with self._rs_pool_lock:
                 self._sync_slot_state_pools()
         return slots, rkeys, row_tails, fzero, True
 
     def forward_dispatch(self, inputs: Dict[str, Any]) -> Tuple[Any, async_chain.ForwardMeta]:
-        mode = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
+        is_tv = bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
+        mode = MODE_DECODE if is_tv else str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
         is_pd_decode = bool(self._spmd_cfg is not None and self._spmd_cfg.is_pd_decode)
-        if not bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY]) and not is_pd_decode and (
+        if not is_tv and not is_pd_decode and (
             prefix_ckpt.should_split_at_page_boundary(self, inputs, mode) or (
                 self.reuse_cache and mode == MODE_PREFILL and int(self.kv_page_tokens) < 64
                 and prefix_ckpt.has_block_boundary_crossing(inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else (), inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else (), int(self.kv_page_tokens), mode=mode)
@@ -551,7 +614,8 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
         try:
             batch_meta.validate_forward_batch(inputs, (batch_meta.PoolGeometry(self.kv_page_tokens, self.kv_num_blocks),), error=ValueError)
             batch_meta.explicit_row_request_ids(inputs)
-            mode = str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
+            is_tv = bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
+            mode = MODE_DECODE if is_tv else str(inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE)
             batch = self._build_segment_batch(inputs, mode)
             self._ensure_executors()
             q_all = qbt.validate_segment_batch(batch, state_slots=int(self.state_slots), ple_slots=int(self.ple_conv_slots), kv_num_blocks=int(self.kv_num_blocks), page_tokens=int(self.kv_page_tokens), ple_layers=self.qwen38_config.ple_layers)
@@ -561,8 +625,14 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
             raise async_chain.PreEnqueueError(f"forward_dispatch host validation failed: {exc}") from exc
 
         slots, rkeys, row_tails, fzero, tagged = self._resolve_slots(inputs, batch)
+        partial_missing: Dict[int, Set[str]] = {}
+        if "_partial_unstaged_missing" in dir(self) and self._partial_unstaged_missing:
+            with self._staged_lock:
+                for sl_p in slots:
+                    if int(sl_p) in self._partial_unstaged_missing:
+                        partial_missing[int(sl_p)] = self._partial_unstaged_missing.pop(int(sl_p))
         raw_batch, capture = batch, bool(INPUT_CAPTURE_AUX_HIDDEN in inputs and inputs[INPUT_CAPTURE_AUX_HIDDEN])
-        is_enum = (not batch.partial_batch) and bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
+        is_enum = (not batch.partial_batch) and is_tv
         out, used_spmd_prefill = None, False
         with self._profiler_step(inputs), self._rs_pool_lock:
             if fzero:
@@ -592,19 +662,14 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                     if zeroed_untagged and self.pools is not None:
                         self._sync_slot_state_pools()
                 prefix_ckpt.maybe_restore_prefix_checkpoints(self.prefix_ckpt, self, batch, slots, fzero, preimp, int(self.kv_page_tokens), allow_untagged=(not tagged))
-                if preimp and self._decode_rs is not None and self._decode_rs._alloc is not None:
-                    for s_i, sl_i in enumerate(slots):
-                        if int(sl_i) in preimp:
-                            self._decode_rs._alloc.register_imported_slot(int(sl_i), batch.block_tables[s_i], int(batch.seq_lens[s_i]))
+                if partial_missing:
+                    prefix_ckpt.maybe_restore_partial_prefix_checkpoints(self.prefix_ckpt, self, batch, slots, partial_missing, preimp, int(self.kv_page_tokens))
 
             if mode == MODE_PREFILL and self._prefill_spmd is not None:
                 if self._decode_rs is not None and self._decode_rs is not self._prefill_spmd:
                     if self._decode_rs._stacked is not None:
                         self._decode_rs.disengage()
-                    if self._decode_rs._alloc is not None:
-                        self._decode_rs._alloc.request_rebuild()
                 want_lm = bool(INPUT_COMPUTE_LM_HEAD in inputs and inputs[INPUT_COMPUTE_LM_HEAD])
-                is_tv = bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])
                 last_only_req = bool(INPUT_LAST_TOKEN_ONLY in inputs and inputs[INPUT_LAST_TOKEN_ONLY]) and not is_tv
                 skip_wire = bool(INPUT_SKIP_WIRE_HIDDEN in inputs and inputs[INPUT_SKIP_WIRE_HIDDEN])
                 last_only = last_only_req and not capture
@@ -616,14 +681,15 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                 tf_kw: Dict[str, Any] = {"capture_aux": capture, "last_only": last_only}
                 if "last_only_sample" in tf_sig:
                     tf_kw["last_only_sample"] = last_only_sample
-                if "return_device" in tf_sig and want_lm:
+                if "return_device" in tf_sig and not self._sync_debug:
                     tf_kw["return_device"] = True
+                if "crop_device" in tf_sig:
+                    tf_kw["crop_device"] = bool(want_lm or (INPUT_CACHE_DEVICE_HIDDEN in inputs and inputs[INPUT_CACHE_DEVICE_HIDDEN]))
                 out = self._prefill_spmd.try_forward(batch, q_all, slots, **tf_kw)
                 used_spmd_prefill = out is not None
             if out is None:
                 if self._decode_rs is None:
                     self._ensure_decode_rs()
-                batch, slots = self._decode_rs.prepare_batch(batch, slots, spmd_prefill=self._prefill_spmd, enumerating=is_enum)
                 out = self._decode_rs.try_forward(batch, q_all, slots, capture_aux=capture, raw_batch=raw_batch, enumerating=is_enum, future_token_map=dev_fmap)
             if out is None:
                 raise RuntimeError(f"no active Qwen3.8 executor handled mode={mode!r}")
@@ -648,15 +714,17 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
 
         is_pd_decode = bool(self._spmd_cfg is not None and self._spmd_cfg.is_pd_decode)
         if self.reuse_cache and not is_pd_decode:
-            if mode == MODE_PREFILL and not is_enum and not bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY]):
+            if mode == MODE_PREFILL and not is_enum and not is_tv:
                 if not (self._prefill_spmd is not None and self._prefill_spmd._last_tap_future is not None):
                     with self._rs_pool_lock:
                         prefix_ckpt.maybe_save_step_checkpoints(self.prefix_ckpt, self, raw_batch, slots, int(self.kv_page_tokens))
             elif self._prefix_ckpt_obj is not None and len(self._prefix_ckpt_obj) > 0:
                 prefix_ckpt.invalidate_overwritten_blocks(self._prefix_ckpt_obj, raw_batch.seq_lens, raw_batch.cu_q, raw_batch.block_tables, int(self.kv_page_tokens), q_lens=raw_batch.q_lens)
 
+        out_s = out[0] if capture else out
+        b_rows = max(len(batch.token_ids), int(out_s.shape[0])) if "shape" in dir(out_s) else len(batch.token_ids)
         meta = async_chain.make_forward_meta(
-            len(batch.token_ids), len(batch.token_ids), self.qwen38_config.hidden_size,
+            len(batch.token_ids), b_rows, self.qwen38_config.hidden_size,
             mode=mode, num_seqs=len(batch.seq_lens), skip_wire_hidden=bool(INPUT_SKIP_WIRE_HIDDEN in inputs and inputs[INPUT_SKIP_WIRE_HIDDEN]),
         )
         return mtp_bridge.build_qwen38_step_output(self, out, inputs, batch, meta, capture=capture, mode=mode)
@@ -731,23 +799,14 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                 return
             rs = self._decode_rs
             if rs is not None and rs._stacked is not None:
-                al = rs._alloc
                 if written_blocks is None:
                     overlap = True
                 else:
                     wb = {int(b) for b in written_blocks}
                     active_blks = rs._layout.blocks if rs._layout is not None else frozenset()
-                    alloc_blks = al._pages._fwd if al is not None else ()
-                    overlap = bool(wb) and any((b in active_blks or b in alloc_blks) for b in wb)
+                    overlap = bool(wb) and any(b in active_blks for b in wb)
                 if overlap:
                     rs.disengage()
-                    if al is not None:
-                        al._pages.unmap_pages(written_blocks or ())
-                        al.request_rebuild()
-            elif rs is not None and rs._alloc is not None:
-                al = rs._alloc
-                al._pages.unmap_pages(written_blocks or ())
-                al.request_rebuild()
             if tag in (TAG_QSA_KV, "qsa_kv", "full") and layers is not None:
                 for li in (int(l) for l in layers):
                     k_raw, v_raw = self.pools.kv(li)
@@ -782,8 +841,8 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
                 p = self.pools
                 self.register_kv_wire(
                     (
-                        pd_wire.TagWireDesc(TAG_QSA_KV, lambda: p.kv_num_blocks, lambda: tuple(p._kv), lambda l: p.kv(l), lambda l, a: p.replace_kv(l, a[0], a[1]), mha_pair_wire=True, pre_read=lambda ls: self._sync_store_to_pools(tag=TAG_QSA_KV, layers=ls), pre_write=lambda ls: self._sync_store_to_pools(disengage_rs=False, sync_stacked=False, tag=TAG_QSA_KV, layers=ls), post_write=lambda bs, ls: self._sync_pools_to_store(bs, tag=TAG_QSA_KV, layers=ls), write_lock=lambda: self._rs_pool_lock),
-                        pd_wire.TagWireDesc(TAG_INDEXER_K, lambda: p.kv_num_blocks, lambda: tuple(p._indexer), lambda l: (p.indexer(l),), lambda l, a: p.replace_indexer(l, a[0]), pre_read=lambda ls: self._sync_store_to_pools(tag=TAG_INDEXER_K, layers=ls), pre_write=lambda ls: self._sync_store_to_pools(disengage_rs=False, sync_stacked=False, tag=TAG_INDEXER_K, layers=ls), post_write=lambda bs, ls: self._sync_pools_to_store(bs, tag=TAG_INDEXER_K, layers=ls), write_lock=lambda: self._rs_pool_lock),
+                        pd_wire.TagWireDesc(TAG_QSA_KV, lambda: p.kv_num_blocks, lambda: tuple(p._kv), lambda l: p.kv(l), lambda l, a: p.replace_kv(l, a[0], a[1]), mha_pair_wire=True, pre_read=lambda ls: self._sync_store_to_pools(tag=TAG_QSA_KV, layers=ls), pre_write_blocks=lambda bs, ls: self._sync_store_to_pools(disengage_rs=pd_kv_wire._blocks_overlap_rs(self, bs), sync_stacked=False, tag=TAG_QSA_KV, layers=ls), post_write=lambda bs, ls: self._sync_pools_to_store(bs, tag=TAG_QSA_KV, layers=ls), write_lock=lambda: self._rs_pool_lock, read_lock=lambda: self._rs_pool_lock),
+                        pd_wire.TagWireDesc(TAG_INDEXER_K, lambda: p.kv_num_blocks, lambda: tuple(p._indexer), lambda l: (p.indexer(l),), lambda l, a: p.replace_indexer(l, a[0]), pre_read=lambda ls: self._sync_store_to_pools(tag=TAG_INDEXER_K, layers=ls), pre_write_blocks=lambda bs, ls: self._sync_store_to_pools(disengage_rs=pd_kv_wire._blocks_overlap_rs(self, bs), sync_stacked=False, tag=TAG_INDEXER_K, layers=ls), post_write=lambda bs, ls: self._sync_pools_to_store(bs, tag=TAG_INDEXER_K, layers=ls), write_lock=lambda: self._rs_pool_lock, read_lock=lambda: self._rs_pool_lock),
                     ),
                     aliases={"full": TAG_QSA_KV, "default": TAG_QSA_KV}, default_tag=TAG_QSA_KV, label="qwen38",
                 )
@@ -799,6 +858,9 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
     def _kv_wire_layers(self, tag: Optional[str]) -> Dict[int, kv_pools.LayerReadyGroup]:
         return pd_kv_wire.kv_wire_layers(self, tag)
 
+    def kv_wait_ready(self, layers: Optional[List[int]] = None, *, tag: Optional[str] = None) -> None:
+        pd_kv_wire.kv_wait_ready(self, layers, tag)
+
     def copy_blocks(self, source_blocks: List[int], target_blocks: List[int], layers: Optional[List[int]] = None) -> Dict[str, Any]:
         with self._rs_pool_lock:
             if self._prefill_spmd is not None:
@@ -811,8 +873,12 @@ class Qwen38Runner(spmd_runner.TpuSpmdRunner):
     def release_request(self, request_id: Any) -> bool:
         mtp_rel = self._mtp_device_obj.release_request(request_id) if self._mtp_device_obj is not None else False
         with self._staged_lock:
-            alloc = self._decode_rs._alloc if self._decode_rs is not None else None
-            return slot_lifecycle.release_request(self._slot_book, request_id, ple_history=self._ple_history, alloc=alloc) or mtp_rel
+            rk_rel = str(request_id)
+            sl_rel = self._slot_book.rec_rid_to_slot[rk_rel] if rk_rel in self._slot_book.rec_rid_to_slot else None
+            released = slot_lifecycle.release_request(self._slot_book, request_id, ple_history=self._ple_history)
+            if released and sl_rel is not None:
+                self._drop_verify_slots((int(sl_rel),))
+            return released or mtp_rel
 
     def _mtp_device_face(self) -> bool:
         return batch_meta.resolve_flag(self.config, "mtp_device", default=bool(self.mtp_enabled)).value

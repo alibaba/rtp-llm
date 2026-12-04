@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from rtp_llm.tpu.worker.modules.attention import gdn_kda
 from rtp_llm.tpu.worker.modules.base import linear as base_linear, norms as base_norms
 from rtp_llm.tpu.worker.modules.moe import router as moe_router
-from rtp_llm.tpu.worker.runtime import pd_wire, spmd_mesh
+from rtp_llm.tpu.worker.runtime import async_chain, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.models.kimi.config import (
     RENORM_EPS,
     SPMD_AXIS_NAME,
@@ -105,7 +105,6 @@ def stage_dp_decode_host(
     num_blocks: int,
     page_tokens: int,
     pool_sharded: bool = True,
-    remap_pages: bool = False,
 ) -> KimiDpDecodeStaged:
     import numpy as np
 
@@ -120,23 +119,20 @@ def stage_dp_decode_host(
     )
     ppr = num_blocks // dp if sh_p else num_blocks
     spr = num_slots // dp if sh_s else num_slots
-    if remap_pages and dp > 1 and num_blocks % dp == 0:
-        b_tmp = choose_bucket(max(b_act, dp), (b_bucket,), align=dp)
-        remapped, _ = spmd_mesh.remap_dp_block_tables(block_tables, list(range(b_act)), b_tmp, dp, num_blocks // dp)
-        ranks = [spmd_mesh.dp_kv_rank_for_slot(i, b_tmp, dp) for i in range(b_act)]
+    remapped = [[int(x) for x in r] for r in block_tables]
+    if dp <= 1:
+        ranks = [0] * b_act
+    elif sh_p:
+        ranks = spmd_mesh.resolve_dp_seq_ranks(
+            remapped, seq_lens, [1] * b_act, page_tokens, dp, ppr,
+            num_blocks=num_blocks, exc_type=async_chain.PreEnqueueError,
+        )
+        if sh_s:
+            for i in range(b_act):
+                if slots_r[i] > 0 and min(dp - 1, slots_r[i] // spr) != ranks[i]:
+                    raise async_chain.PreEnqueueError(f"kimi decode seq {i} kda_slot={slots_r[i]} rank != block rank {ranks[i]}")
     else:
-        remapped = [[int(x) for x in r] for r in block_tables]
-        if dp <= 1:
-            ranks = [0] * b_act
-        else:
-            ranks = [
-                (
-                    min(dp - 1, slots_r[i] // spr)
-                    if (sh_s and slots_r[i] > 0)
-                    else (min(dp - 1, int(block_tables[i][0]) // ppr) if (sh_p and block_tables[i]) else i % dp)
-                )
-                for i in range(b_act)
-            ]
+        raise async_chain.PreEnqueueError(f"kimi decode dp_size={dp} requires page_sharded pool (pool_sharded={pool_sharded})")
     b_b, dsts = _pack_dp_ranks(ranks, dp, (b_bucket,), min_b=b_bucket)
     max_pg = max(1, max((len(r) for r in remapped), default=1))
     tok_p, kv_e, sl_g, sl_l, wr_l, wr_g = (z((b_b,), i32) for _ in range(6))
