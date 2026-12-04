@@ -93,6 +93,122 @@ class NativePipelineStateTest(unittest.TestCase):
         self.assertIs(first, self.reader._first_capture_failure)
         self.assertEqual(1, len(self.errors))
 
+    def test_closed_wave_keeps_completed_compute_results_until_host_consumes_them(self):
+        # A non-step collective settles the Native wave without consuming the
+        # LazyPushStepper's separate FIFO of scheduler outputs.
+        now = time.monotonic()
+        slot = SimpleNamespace(dispatched=now, expected=0.125, started_last=now)
+        output = object()
+        reply = Future()
+        reply.set_result(object())
+        self.stepper.wave.open = True
+        self.stepper.slots = [slot]
+        self.stepper.last_real = 0
+        self.stepper.in_flight.append(SimpleNamespace(
+            scheduler_output=output, slot=slot, dispatched=now,
+            exec_future=reply, future=reply,
+        ))
+        self.reader.record_dispatch((1.0,) * 8, (module.NativePipelineSpan(7, 0, 8),))
+        self.stepper.wave.open = False
+        observed = self.reader.capture()
+        self.assertFalse(observed.wave_open)
+        self.assertEqual(1, len(observed.results))
+        self.assertEqual(id(output), observed.results[0].scheduler_output_key)
+        self.assertTrue(observed.results[0].execute_reply_ready)
+        self.assertTrue(observed.results[0].result_ready)
+        self.assertEqual(1, len(self.stepper.in_flight))
+
+    def add_compute(self, request_id=7, completed=False, spans=None):
+        now = time.monotonic()
+        if not self.stepper.wave.open:
+            self.stepper.slots = []
+            self.stepper.first_slot = 0
+            self.stepper.wave.open = True
+        slot = SimpleNamespace(dispatched=now, expected=0.125, started_last=None)
+        self.stepper.slots.append(slot)
+        self.stepper.last_real = self.stepper.first_slot + len(self.stepper.slots) - 1
+        reply = Future()
+        if completed:
+            reply.set_result(object())
+        output = object()
+        self.stepper.in_flight.append(SimpleNamespace(
+            scheduler_output=output, slot=slot, dispatched=now,
+            exec_future=reply, future=reply,
+        ))
+        self.reader.record_dispatch((1.0,) * 8,
+            (module.NativePipelineSpan(request_id, 0, 8),) if spans is None else spans)
+        return slot, output
+
+    @staticmethod
+    def wire_module():
+        make = lambda *values: values
+        return SimpleNamespace(**{name: make for name in (
+            "_VLLMNativePPSpan", "_VLLMNativePPSlot", "_VLLMNativePPResult",
+            "_VLLMNativePPRequest", "_VLLMNativePPDecision", "_VLLMNativePPState")})
+
+    def test_unfinished_settle_uses_aggregate_until_native_state_is_representable(self):
+        self.reader = module.NativePipelineState(self.stepper, observation_only=True)
+        self.add_compute(completed=False)
+        self.stepper.wave.open = False
+        snapshot = self.reader.capture()
+        self.assertFalse(snapshot.results[0].result_ready)
+        self.assertEqual((None, 0), self.reader.make_report(None, []))
+        self.assertFalse(self.reader.failed)
+        self.assertEqual("wave_draining", self.reader.last_snapshot_unavailable_reason)
+        self.assertEqual(1, len(self.stepper.in_flight))
+        self.stepper.in_flight.clear()
+        report, clock = self.reader.make_report(self.wire_module(), [])
+        self.assertIsNotNone(report)
+        self.assertGreater(clock, 0)
+        self.assertEqual(1, self.reader.snapshot_recovery_count)
+        self.assertIsNone(self.reader.last_snapshot_unavailable_reason)
+
+    def test_previous_wave_results_survive_ordinal_reset_then_reporting_recovers(self):
+        self.reader = module.NativePipelineState(self.stepper, observation_only=True)
+        expected = module.NativePipelineSpan(7, 0, 8)
+        old_slot, old_output = self.add_compute(spans=(v for v in [expected]))
+        self.stepper.wave.open = False
+        new_slot, new_output = self.add_compute(request_id=8)
+        snapshot = self.reader.capture()
+        self.assertTrue(snapshot.has_previous_wave_results)
+        self.assertEqual([id(old_output), id(new_output)],
+                         [v.scheduler_output_key for v in snapshot.results])
+        self.assertEqual((expected,), self.reader._slot_records[id(old_slot)][4])
+        self.assertEqual((None, 0), self.reader.make_report(None, []))
+        self.assertEqual("previous_wave_results", self.reader.last_snapshot_unavailable_reason)
+        self.assertFalse(self.reader.failed)
+        self.stepper.in_flight.popleft()
+        report, clock = self.reader.make_report(self.wire_module(), [])
+        self.assertIsNotNone(report)
+        self.assertGreater(clock, 0)
+        self.assertEqual(1, self.reader.snapshot_recovery_count)
+        self.assertNotIn(id(old_slot), self.reader._slot_records)
+        self.assertIn(id(new_slot), self.reader._slot_records)
+
+    def test_load_generations_are_tracked_during_transient_snapshot_absence(self):
+        self.reader = module.NativePipelineState(self.stepper, observation_only=True)
+        self.add_compute()
+        self.stepper.wave.open = False
+        row = SimpleNamespace(phase="kv_loading", navi_request_id=7,
+                              query_generation=(7, 2))
+        self.assertEqual((None, 0), self.reader.make_report(None, [row]))
+        self.assertEqual({7: (7, 2)}, self.reader._loading_generations)
+        self.assertEqual((None, 0), self.reader.make_report(None, []))
+        self.assertEqual({}, self.reader._loading_generations)
+
+    def test_transient_mode_does_not_hide_unrecorded_native_compute(self):
+        self.reader = module.NativePipelineState(self.stepper, observation_only=True)
+        self.add_compute()
+        self.reader._slot_records.clear()
+        with self.assertRaisesRegex(ValueError, "unrecorded slot|no retained geometry"):
+            self.reader.make_report(None, [])
+
+    def test_native_timing_policy_does_not_silently_drop_unsupported_state(self):
+        self.add_compute()
+        self.stepper.wave.open = False
+        with self.assertRaisesRegex(ValueError, "cannot encode wave_draining"):
+            self.reader.make_report(None, [])
+
     def test_observation_only_keeps_existing_step_hook(self):
         original_step = self.stepper.core.step_fn
         self.reader.bind(None, self.record_error)

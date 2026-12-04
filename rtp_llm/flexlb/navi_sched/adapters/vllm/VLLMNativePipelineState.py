@@ -75,6 +75,7 @@ class NativePipelineSnapshot:
     occupied_request_slot_count: int
     slots: tuple[NativePipelineSlot, ...]
     results: tuple[NativePipelineResult, ...]
+    has_previous_wave_results: bool = False
 
     def report_age_ns(self, now_ns: int) -> int:
         if now_ns < self.observed_monotonic_ns:
@@ -96,7 +97,7 @@ class NativePipelineTimingSample:
 class NativePipelineState:
     """Bounded adapter history for a Native LazyPushStepper, owned by rank0."""
 
-    def __init__(self, stepper, execution_policy=None):
+    def __init__(self, stepper, execution_policy=None, *, observation_only=False):
         stages = stepper.stages
         if type(stages) is not int or stages <= 1:
             raise ValueError("Native PP state requires more than one stage")
@@ -106,6 +107,13 @@ class NativePipelineState:
         self._stages = stages
         self._owner_thread = threading.get_ident()
         self._history = deque(maxlen=2 * stages)
+        # A settled wave can still have results in Native's separate host FIFO.
+        # Keep their host-only slot records when the next wave resets ordinal 0.
+        self._slot_records = {}
+        self._observation_only = observation_only
+        self.transient_snapshot_count = 0
+        self.snapshot_recovery_count = 0
+        self.last_snapshot_unavailable_reason = None
         self._load_requests_by_output = {}
         # V6D's load_started_at covers query/prepare as well as worker loading.
         # Keep the actual Native metadata-dispatch clock, scoped to its query
@@ -305,7 +313,21 @@ class NativePipelineState:
         if len(geometry) != 8:
             raise ValueError("Native PP geometry requires eight stage features")
         shape = tuple(self._finite_nonnegative(value, "geometry") for value in geometry)
-        self._history.append((ordinal, slot, shape, tuple(spans)))
+        frozen_spans = tuple(spans)
+        self._history.append((ordinal, slot, shape, frozen_spans))
+        self._slot_records[id(slot)] = (self._burst, ordinal, slot, shape, frozen_spans)
+        self._prune_slot_records()
+
+    def _prune_slot_records(self):
+        retained = {id(row[1]) for row in self._history}
+        retained.update(
+            id(step.slot) for step in self._stepper.in_flight if step.slot is not None
+        )
+        self._slot_records = {
+            key: value for key, value in self._slot_records.items() if key in retained
+        }
+        if len(self._slot_records) > 3 * self._stages:
+            raise ValueError("Native retained slots exceed history and result capacity")
 
     def record_dispatch(self, geometry, spans=(), *, load_request_ids=()):
         """Call only after Native _dispatch returned True; None denotes no tokens."""
@@ -481,21 +503,25 @@ class NativePipelineState:
             raise ValueError("invalid Native paused streaming request count")
         occupied = len(scheduler.running) + paused
         result_values = []
-        by_identity = {id(slot): ordinal for ordinal, slot, _, _ in self._history}
+        has_previous_wave_results = False
+        self._prune_slot_records()
         if stepper.wave.open:
             for index, slot in enumerate(stepper.slots):
-                if by_identity.get(id(slot)) != stepper.first_slot + index:
+                record = self._slot_records.get(id(slot))
+                if (
+                    record is None
+                    or record[0] != self._burst
+                    or record[1] != stepper.first_slot + index
+                ):
                     raise ValueError("Native PP state has an unrecorded slot")
         for step in stepper.in_flight:
             ordinal = None
             if step.slot is not None:
-                ordinal = by_identity.get(id(step.slot))
-                if ordinal is None:
+                record = self._slot_records.get(id(step.slot))
+                if record is None:
                     raise ValueError("Native compute result has no retained geometry")
-                if not stepper.wave.open:
-                    raise ValueError(
-                        "Native closed its wave before compute results drained"
-                    )
+                ordinal = record[1]
+                has_previous_wave_results |= record[0] != self._burst
             execute_ready = bool(step.exec_future.done())
             result_ready = (
                 execute_ready
@@ -530,6 +556,10 @@ class NativePipelineState:
             if last != self._history[-1][0]:
                 raise ValueError("Native PP state has an unrecorded dispatch")
             values = self._slot_values()
+        elif any(step.slot is not None for step in stepper.in_flight):
+            # open=False is set before pp_settle finishes asynchronously.
+            # Preserve this raw observation; wire-format support is checked below.
+            values = self._slot_values()
         observed_ns = time.monotonic_ns()
         results = []
         for (
@@ -558,7 +588,7 @@ class NativePipelineState:
             burst=self._burst,
             stages=self._stages,
             wave_open=bool(stepper.wave.open),
-            last_real_ordinal=stepper.last_real if stepper.wave.open else -1,
+            last_real_ordinal=stepper.last_real if values else -1,
             measured_forward_ms=self._finite_nonnegative(
                 stepper.measured, "measured forward time"
             )
@@ -566,11 +596,46 @@ class NativePipelineState:
             occupied_request_slot_count=occupied,
             slots=tuple(slots),
             results=tuple(results),
+            has_previous_wave_results=has_previous_wave_results,
         )
+
+    def _update_loading_generations(self, entries):
+        generations = {
+            row.navi_request_id: row.query_generation
+            for row in entries
+            if row.phase == "kv_loading"
+        }
+        if generations != self._loading_generations:
+            self._load_dispatches = {
+                request_id: value
+                for request_id, value in self._load_dispatches.items()
+                if generations.get(request_id) == value[0]
+            }
+            self._loading_generations = generations
 
     def make_report(self, module, entries):
         """Freeze Native observations once on their owner; no Native references escape."""
         snapshot = self.capture()
+        self._update_loading_generations(entries)
+        unavailable = None
+        if snapshot.has_previous_wave_results:
+            unavailable = "previous_wave_results"
+        elif not snapshot.wave_open and any(
+            row.slot_ordinal is not None for row in snapshot.results
+        ):
+            unavailable = "wave_draining"
+        if unavailable is not None:
+            if not self._observation_only:
+                raise ValueError("Native timing policy cannot encode " + unavailable)
+            # Native PP state is optional in observation-only mode. The caller
+            # still publishes the complete request/load aggregate; never send a
+            # false empty PP state or permanently disable subsequent captures.
+            self.transient_snapshot_count += 1
+            self.last_snapshot_unavailable_reason = unavailable
+            return None, 0
+        if self.last_snapshot_unavailable_reason is not None:
+            self.snapshot_recovery_count += 1
+            self.last_snapshot_unavailable_reason = None
         self._observation_id += 1
         span_type = module._VLLMNativePPSpan
 
@@ -633,12 +698,9 @@ class NativePipelineState:
                 raise ValueError("Native request timestamp is after observation")
             return (snapshot.observed_monotonic_ns - start) // 1000
 
-        loading_generations = {}
-
         def load_age(row):
             if row.phase != "kv_loading":
                 return -1
-            loading_generations[row.navi_request_id] = row.query_generation
             dispatched = self._load_dispatches.get(row.navi_request_id)
             if dispatched is None or dispatched[0] != row.query_generation:
                 return -1
@@ -665,14 +727,6 @@ class NativePipelineState:
             )
             for row in ordered
         ]
-        if loading_generations != self._loading_generations:
-            if self._load_dispatches:
-                self._load_dispatches = {
-                    request_id: value
-                    for request_id, value in self._load_dispatches.items()
-                    if loading_generations.get(request_id) == value[0]
-                }
-            self._loading_generations = loading_generations
         pending = self.pending_decision
         decision = (
             None

@@ -6531,7 +6531,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         return module
 
     @staticmethod
-    def bind_native_pp_test_reader(observer, scheduler=None):
+    def bind_native_pp_test_reader(observer, scheduler=None, *, observation_only=False):
         from collections import deque
 
         stepper = SimpleNamespace(
@@ -6554,8 +6554,76 @@ class VLLMEngineObserverTest(unittest.TestCase):
             SimpleNamespace(
                 pcp_size=8, interleave_size=256, compile_sizes=[256, 512, 1024]
             ),
+            observation_only=observation_only,
         )
         return observer._native_pipeline_state
+
+    def test_transient_pp_absence_keeps_full_workload_and_resumes_native_reporting(self):
+        from navi_sched.adapters.vllm.VLLMNativePipelineState import NativePipelineSpan
+        observer = VLLMEngineObserver(self.make_config(), self.make_kv_cache_config())
+        observer._pp_capacity_unified = True
+        observer._native_request_state_audit_enabled = False
+        scheduler = observer.create_scheduler(LifecycleScheduler)._scheduler
+        running = self.make_request(prompt_tokens=32768, computed_tokens=16384,
+                                    cached_tokens=4096, request_id="draining-running")
+        waiting = self.make_request(prompt_tokens=16384, computed_tokens=0,
+                                    cached_tokens=-1, request_id="draining-waiting")
+        for request in (running, waiting):
+            request.max_tokens = 1
+            request.resumable = False
+        running.status = SimpleNamespace(name="RUNNING")
+        waiting.status = SimpleNamespace(name="WAITING")
+        scheduler.requests = {request.request_id: request for request in (running, waiting)}
+        scheduler.running = [running]
+        scheduler.waiting = [waiting]
+        scheduler.skipped_waiting = []
+        scheduler.max_num_running_reqs = 64
+        scheduler.num_waiting_for_streaming_input = 0
+        output = SimpleNamespace(num_scheduled_tokens={running.request_id: 8192})
+        observer._register_scheduled_work(output, scheduler)
+        with mock.patch("navi_sched.adapters.vllm.VLLMEngineObserver.naviSchedModule",
+                        return_value=self.native_pp_test_module()):
+            observer._refresh_and_report_workload(scheduler, scheduler.requests, "baseline")
+            baseline = observer._current_workload
+            reader = self.bind_native_pp_test_reader(observer, scheduler, observation_only=True)
+            now = time.monotonic()
+            slot = SimpleNamespace(dispatched=now, expected=0.125, started_last=None)
+            reader._stepper.wave.open = True
+            reader._stepper.slots = [slot]
+            reader._stepper.last_real = 0
+            reply = Future()
+            reader._stepper.in_flight.append(SimpleNamespace(
+                scheduler_output=output, slot=slot, dispatched=now,
+                exec_future=reply, future=reply,
+            ))
+            reader.record_dispatch((1.0,) * 8, (
+                NativePipelineSpan(observer._navi_request_id(running), 8192, 8192),))
+            reader._stepper.wave.open = False
+            observer._refresh_and_report_workload(scheduler, scheduler.requests, "draining")
+            draining = observer._current_workload
+            self.assertTrue(draining.valid())
+            self.assertIsNone(draining.native_pp_state)
+            self.assertFalse(reader.failed)
+            self.assertEqual("wave_draining", reader.last_snapshot_unavailable_reason)
+            for field in (
+                "request_count", "batch_count", "running_request_count",
+                "waiting_request_count", "remaining_prefill_request_count",
+                "remaining_prefill_context_tokens", "remaining_prefill_tokens",
+                "remaining_prefill_token_square_sum", "context_remaining_prefill_token_product_sum",
+                "inflight_scheduled_tokens", "running_capacity_prefill",
+                "waiting_capacity_prefill",
+            ):
+                self.assertEqual(getattr(baseline, field), getattr(draining, field), field)
+            self.assertEqual(2, draining.request_count)
+            self.assertEqual(8192, draining.inflight_scheduled_tokens)
+            self.assertGreater(draining.remaining_prefill_tokens, 0)
+            reader._stepper.in_flight.clear()
+            observer._settle_scheduled_work(output)
+            observer._refresh_and_report_workload(scheduler, scheduler.requests, "resumed")
+            self.assertIsNotNone(observer._current_workload.native_pp_state)
+            self.assertFalse(reader.failed)
+            self.assertEqual(1, reader.snapshot_recovery_count)
+        observer.shutdown()
 
     def test_native_pp_metadata_decision_keeps_load_request_ids(self):
         observer = VLLMEngineObserver(self.make_config(), self.make_kv_cache_config())

@@ -2394,7 +2394,10 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         if not self._bridge.set_backend_execution_pipeline_stages(stages):
             raise RuntimeError("failed to bind native pipeline execution slots")
         if getattr(self, "_native_pp_observation_enabled", False):
-            reader = NativePipelineState(stepper, self._prefill_execution_policy)
+            reader = NativePipelineState(
+                stepper, self._prefill_execution_policy,
+                observation_only=self._native_pp_observation_only,
+            )
             self._native_pipeline_state = reader
             reader.bind(
                 (lambda: self._refresh_and_report_workload(
