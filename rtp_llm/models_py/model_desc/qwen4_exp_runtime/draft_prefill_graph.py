@@ -77,6 +77,7 @@ def _prepare_replay_metadata_torch(
     page_size,
     token_capacity,
     position_factor,
+    padding_offset=None,
 ):
     """Prepare unsupported layouts from this replay's validated host mirrors."""
     host_lengths, host_prefixes = reference.unbind()
@@ -120,6 +121,8 @@ def _prepare_replay_metadata_torch(
     transported.copy_(
         positions[:, None].expand(-1, position_factor).reshape_as(transported)
     )
+    if padding_offset is not None:
+        padding_offset.copy_(torch.where(live, owners * lanes - expected_cu[owners], 0))
     return invalid | overflow.any()
 
 
@@ -218,6 +221,16 @@ class _ReplayWorkspace:
             token_capacity=capacity,
             position_factor=factor,
         )
+        padding_offset = getattr(anchor, "padding_offset", None)
+        if isinstance(padding_offset, torch.Tensor) and padding_offset.is_cuda:
+            if (
+                padding_offset.shape != (capacity,)
+                or padding_offset.dtype != torch.int32
+                or padding_offset.device != device
+                or not padding_offset.is_contiguous()
+            ):
+                raise RuntimeError("QSA draft graph has invalid RoPE padding geometry")
+            layout["padding_offset"] = padding_offset
         if transported.is_cuda:
             from rtp_llm.models_py.kernels.cuda.qsa.draft_metadata_triton import (
                 prepare_replay_metadata,

@@ -49,7 +49,7 @@ tilelang==0.1.15
 apache-tvm-ffi==0.1.12
 
 # SM120 fused GR, FP8 GEMM+AllReduce, SA4 and NVFP4 MoE.
-rtp-kernel==0.1.0+3b2b976c.cu132
+rtp-kernel==0.1.0+b061e368.cu132
 
 # fastsafetensors / fast_safetensors rebuilt against torch 2.11+cu130
 # (originals were torch 2.1.2 + cu121).  Project name is `fast-safetensors`

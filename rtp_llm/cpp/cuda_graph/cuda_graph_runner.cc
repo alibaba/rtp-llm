@@ -1180,7 +1180,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                         cu_seqlens[batch_idx + 1] = token_idx;
                         cumulative_padding += state.current_real_graph_seq_len - input_length;
                     }
-                } else {
+                } else if (!draft_prefill_uses_device_padding_offset_) {
                     copyToHostMirror(inputs.attention_inputs.padding_offset,
                                      py_model_inputs_.attention_inputs.padding_offset,
                                      state.current_seq_len * sizeof(int));
@@ -1993,6 +1993,10 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
         generation_prefill_cuda_graph_padding_offset_host_ =
             torch::zeros({padding_offset_capacity}, options_cpu_int32_).pin_memory();
         inputs.attention_inputs.padding_offset = torch::zeros({padding_offset_capacity}, options_cuda_int32_);
+    } else if (draft_prefill_uses_device_padding_offset_) {
+        // The x86 CUDA writer masks non-live rows. Its replay callback rebuilds
+        // the live offsets at the captured stride on the device before forward.
+        inputs.attention_inputs.padding_offset = torch::zeros({max_num_token_}, options_cuda_int32_);
     } else {
         inputs.attention_inputs.padding_offset = torch::zeros({padding_offset_capacity}, options_cpu_int32_);
         inputs.attention_inputs.padding_offset = inputs.attention_inputs.padding_offset.pin_memory();

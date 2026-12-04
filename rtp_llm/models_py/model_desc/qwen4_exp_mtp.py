@@ -315,6 +315,9 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         # QSA reserves speculative token lanes independently of the HC width.
         return True
 
+    def cuda_graph_draft_prefill_uses_device_padding_offset(self) -> bool:
+        return True
+
     def prepare_fmha_impl(self, inputs, is_cuda_graph=False):
         if not is_cuda_graph:
             normalize_mtp_prefill_positions(

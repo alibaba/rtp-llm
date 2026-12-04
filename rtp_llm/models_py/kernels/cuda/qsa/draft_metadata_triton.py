@@ -122,6 +122,7 @@ def _prepare_replay_metadata(
     transported,
     reference,
     invalid,
+    padding_offset,
     BATCH: tl.constexpr,
     LANES: tl.constexpr,
     COLUMNS: tl.constexpr,
@@ -130,6 +131,7 @@ def _prepare_replay_metadata(
     CAPACITY: tl.constexpr,
     FACTOR: tl.constexpr,
     OUTPUT_INT32: tl.constexpr,
+    WRITE_PADDING_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr,
     REQUEST_BLOCK: tl.constexpr,
 ):
@@ -193,6 +195,12 @@ def _prepare_replay_metadata(
         tl.where(live & ~bad_position, position, 0),
         in_capacity,
     )
+    if WRITE_PADDING_OFFSET:
+        tl.store(
+            padding_offset + token,
+            tl.where(live, owner.to(tl.int64) * LANES - packed_begin, 0),
+            in_capacity & (element % FACTOR == 0),
+        )
     tl.store(
         invalid,
         bad_start
@@ -242,8 +250,9 @@ def prepare_replay_metadata(
     page_size,
     token_capacity,
     position_factor,
+    padding_offset=None,
 ):
-    """Fill logical positions and reject inconsistent draft replay metadata.
+    """Fill logical positions and optional fixed-stride RoPE offsets.
 
     ``reference`` contains this prepare's host lengths/prefixes as two int64
     rows. Omit ``invalid`` on the first supported call, then reuse the returned
@@ -279,6 +288,13 @@ def prepare_replay_metadata(
         or invalid.ndim != 0
     ):
         return None
+    if padding_offset is not None and (
+        padding_offset.shape != (token_capacity,)
+        or padding_offset.dtype != torch.int32
+        or padding_offset.device != lengths.device
+        or not padding_offset.is_contiguous()
+    ):
+        return None
     _prepare_replay_metadata[(1,)](
         lengths,
         prefixes,
@@ -287,6 +303,7 @@ def prepare_replay_metadata(
         transported,
         reference,
         invalid,
+        padding_offset,
         batch,
         token_capacity // batch,
         table.shape[1],
@@ -295,6 +312,7 @@ def prepare_replay_metadata(
         token_capacity,
         position_factor,
         transported.dtype == torch.int32,
+        padding_offset is not None,
         tr.next_power_of_2(token_capacity * position_factor),
         tr.next_power_of_2(batch),
         num_warps=4,

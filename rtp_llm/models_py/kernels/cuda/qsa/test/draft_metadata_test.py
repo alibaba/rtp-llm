@@ -122,6 +122,28 @@ class DraftMetadataTest(unittest.TestCase):
                         self.assertFalse(inputs[-1].item())
                         self.assertEqual(inputs[4].tolist(), expected)
 
+    def test_prepare_rope_offsets_for_ragged_replays_and_shared_buckets(self):
+        padding = torch.full((8,), -1, device="cuda", dtype=torch.int32)
+        for factor in (1, 3):
+            for lengths, expected in (
+                ([2, 2], [0, 0, 2, 2, 0, 0, 0, 0]),
+                ([1, 4], [0, 3, 3, 3, 3, 0, 0, 0]),
+                ([1], [0, 0, 0, 0]),
+            ):
+                with self.subTest(factor=factor, lengths=lengths):
+                    inputs, kwargs, _ = self.prepare_case(len(lengths), 4, factor)
+                    device_lengths, _, cu, _, _, reference, invalid = inputs
+                    device_lengths.copy_(torch.tensor(lengths, dtype=torch.int32))
+                    reference[0].copy_(device_lengths)
+                    cu[1:].copy_(device_lengths.cumsum(0))
+                    output = padding[:kwargs["token_capacity"]]
+                    self.assertIs(
+                        prepare_replay_metadata(*inputs, padding_offset=output, **kwargs),
+                        invalid,
+                    )
+                    self.assertFalse(invalid.item())
+                    self.assertEqual(output.tolist(), expected)
+
     def test_prepare_dynamic_graph_replay_refreshes_positions_and_flag(self):
         for factor in (1, 3):
             for dtype in (torch.int32, torch.int64):

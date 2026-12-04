@@ -147,11 +147,12 @@ class FusedRopeKVCachePrefillOpBase:
         # them for models such as Qwen3-VL whose mRoPE positions have three axes;
         # shuffle indices are only a fallback for models without position IDs.
         position_ids = select_prefill_position_ids(attn_inputs)
+        padding_offset = attn_inputs.padding_offset
 
         params = FusedRopeAttnParams(
             kv_cache_offset,
             kv_cache_offset_h,
-            attn_inputs.padding_offset,
+            padding_offset,
             position_ids,
             attn_inputs.cu_seqlens_device,
             attn_inputs.cu_kv_seqlens_device,
@@ -166,6 +167,14 @@ class FusedRopeKVCachePrefillOpBase:
         )
         if attn_inputs.is_cuda_graph:
             self._prepare_graph_rope_cache(params)
+            if (
+                getattr(attn_inputs, "is_draft_extend", False)
+                and padding_offset is not None
+                and padding_offset.is_cuda
+            ):
+                # Cache sizing uses the host mirrors. The writer reads the
+                # stable device prefix buffer that the runner refreshes before replay.
+                params.prefix_lengths = attn_inputs.prefix_lengths_device
         return params
 
     def _forward(
