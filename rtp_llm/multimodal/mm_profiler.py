@@ -235,6 +235,10 @@ class MMProfiler:
                 "finished": self._finished,
             }
 
+    def wants_forward_profile(self):
+        with self._lock:
+            return self._armed and self._profiled_count < self._target_count
+
     def on_request_complete(self):
         """No-op hook called by the proxy after forwarding a request."""
         pass

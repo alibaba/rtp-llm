@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/LinearStateCacheTransfer.h"
 #include "rtp_llm/cpp/cache/LinearTpCacheLayout.h"
 #include <algorithm>
 #include <exception>
@@ -9,6 +10,52 @@
 #include <utility>
 
 namespace rtp_llm {
+ErrorInfo LayerCacheBufferUtil::prepareLinearStateWireBuffer(transfer::KeyBlockInfoMap& blocks,
+                                                            const GroupBase* local_group,
+                                                            const std::string& wire_tag,
+                                                            const PartitionSpec& partition,
+                                                            const SliceSpec& slice) {
+    const auto fail = [](const char* message) {
+        return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, message);
+    };
+    if (!local_group || !local_group->spec || partition.count != 1 || slice.count != 1) {
+        return fail("invalid split LINEAR checkpoint route");
+    }
+
+    const auto layout = local_group->policy.linear_state_layout;
+    if (isSplitLinearState(layout)) {
+        // The converter has already provided the whole local conv or SSM buffer.
+        try {
+            if (linearStateCacheWireTag(layout, local_group->tag) == wire_tag) {
+                return ErrorInfo::OkStatus();
+            }
+        } catch (const std::invalid_argument& error) {
+            return fail(error.what());
+        }
+        return fail("split LINEAR checkpoint wire tag does not match local storage");
+    }
+
+    const auto& spec = local_group->spec;
+    if (layout != LinearStateLayout::SPLIT_EXPORT || spec->type != KVCacheSpecType::LinearAttention
+        || (wire_tag != "linear.conv" && wire_tag != "linear.ssm")) {
+        return fail("invalid split LINEAR checkpoint route");
+    }
+    const bool conv = wire_tag == "linear.conv";
+    const size_t offset = conv ? spec->k_block_size_bytes() : 0;
+    const size_t bytes = conv ? spec->v_block_size_bytes() : spec->k_block_size_bytes();
+    for (auto& [key, info] : blocks) {
+        if (info->blocks.size() != 1 || !bytes || offset > info->blocks[0].size_bytes
+            || bytes > info->blocks[0].size_bytes - offset) {
+            return fail("packed LINEAR checkpoint has incompatible byte geometry");
+        }
+        auto sliced = std::make_shared<transfer::KeyBlockInfo>(*info);
+        sliced->blocks[0].addr = static_cast<char*>(sliced->blocks[0].addr) + offset;
+        sliced->blocks[0].size_bytes = bytes;
+        info = std::move(sliced);
+    }
+    return ErrorInfo::OkStatus();
+}
+
 namespace {
 ErrorInfo conversionError(const std::string& message) {
     return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,

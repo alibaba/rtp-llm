@@ -28,37 +28,35 @@ class GrpcInlineOutputBackend(MMTerminalBackend):
 
     name = TRANSPORT_BYTES
 
+    def __init__(self, pack_tensor=None, *, pack_into=None):
+        self._pack_tensor = pack_tensor or trans_from_tensor
+        self._pack_into = pack_into
+
+    def _write(self, dest, tensors):
+        tensor = tensors[0] if len(tensors) == 1 else torch.concat(tensors)
+        if self._pack_into is not None:
+            return self._pack_into(dest, tensor)
+        packed = self._pack_tensor(tensor)
+        dest.CopyFrom(packed)
+        return _tensor_pb_bytes(packed)
+
     def transfer(
         self, request: MultimodalInputsPB, res: MMEmbeddingRes
     ) -> MMOutputResult:
-        receipt = self._build_receipt(res)
+        receipt = MultimodalOutputPB()
+        embedding_bytes = pos_bytes = extra_bytes = 0
+        if res.embeddings:
+            receipt.split_size.extend(e.shape[0] for e in res.embeddings)
+            embedding_bytes = self._write(receipt.multimodal_embedding, res.embeddings)
+            if res.position_ids is not None and len(res.position_ids) > 0:
+                pos_bytes = self._write(receipt.multimodal_pos_id, res.position_ids)
+            if res.extra_input is not None:
+                for extra in res.extra_input:
+                    extra_bytes += self._write(receipt.multimodal_extra_input.add(), [extra])
         return MMOutputResult(
             receipt=receipt,
             transport=TRANSPORT_BYTES,
-            payload_embedding_bytes=_tensor_pb_bytes(receipt.multimodal_embedding),
-            payload_pos_bytes=_tensor_pb_bytes(receipt.multimodal_pos_id),
-            payload_extra_bytes=sum(
-                _tensor_pb_bytes(extra) for extra in receipt.multimodal_extra_input
-            ),
+            payload_embedding_bytes=embedding_bytes,
+            payload_pos_bytes=pos_bytes,
+            payload_extra_bytes=extra_bytes,
         )
-
-    def _build_receipt(self, res: MMEmbeddingRes) -> MultimodalOutputPB:
-        if not res.embeddings:
-            return MultimodalOutputPB()
-
-        contain_pos = (res.position_ids is not None) and (len(res.position_ids) > 0)
-        contain_extra_input = (res.extra_input is not None) and (
-            len(res.extra_input) > 0
-        )
-        receipt = MultimodalOutputPB(
-            multimodal_embedding=trans_from_tensor(torch.concat(res.embeddings)),
-            split_size=[e.shape[0] for e in res.embeddings],
-        )
-        if contain_pos:
-            receipt.multimodal_pos_id.CopyFrom(
-                trans_from_tensor(torch.concat(res.position_ids))
-            )
-        if contain_extra_input:
-            for extra in res.extra_input:
-                receipt.multimodal_extra_input.append(trans_from_tensor(extra))
-        return receipt

@@ -469,7 +469,9 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                 continue;
             }
         }
-        const auto*  spec = config_.topology ? config_.topology->group(layer_cache_buffer->cacheTag()).spec.get() : nullptr;
+        const auto* local_group =
+            config_.topology ? &config_.topology->group(layer_cache_buffer->cacheTag()) : nullptr;
+        const auto* spec = local_group ? local_group->spec.get() : nullptr;
         const size_t payload_bytes =
             route.slice_payload_bytes != 0 ? route.slice_payload_bytes : (spec ? spec->k_block_payload_bytes() : 0);
 
@@ -488,26 +490,11 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                                                                                   route.slice,
                                                                                   payload_bytes);
         if (key_block_infos.ok() && route.cache_tag != layer_cache_buffer->cacheTag()) {
-            if (!spec || spec->type != KVCacheSpecType::LinearAttention || route.partition.count != 1
-                || route.slice.count != 1 || (route.cache_tag != "linear.conv" && route.cache_tag != "linear.ssm")) {
-                mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                                      "invalid split LINEAR checkpoint route");
+            const auto status = LayerCacheBufferUtil::prepareLinearStateWireBuffer(
+                key_block_infos.value(), local_group, route.cache_tag, route.partition, route.slice);
+            if (status.hasError()) {
+                mark_dispatch_failure(status.code(), status.ToString());
                 return count;
-            }
-            const bool conv = route.cache_tag == "linear.conv";
-            const size_t offset = conv ? spec->k_block_size_bytes() : 0;
-            const size_t bytes = conv ? spec->v_block_size_bytes() : spec->k_block_size_bytes();
-            for (auto& [key, info] : key_block_infos.value()) {
-                if (info->blocks.size() != 1 || !bytes || offset > info->blocks[0].size_bytes
-                    || bytes > info->blocks[0].size_bytes - offset) {
-                    mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                                          "packed LINEAR checkpoint has incompatible byte geometry");
-                    return count;
-                }
-                auto sliced = std::make_shared<transfer::KeyBlockInfo>(*info);
-                sliced->blocks[0].addr = static_cast<char*>(sliced->blocks[0].addr) + offset;
-                sliced->blocks[0].size_bytes = bytes;
-                info = std::move(sliced);
             }
         }
         if (!key_block_infos.ok() || key_block_infos.value().empty()

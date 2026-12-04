@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+from copy import copy
 import gc
 import logging
 import multiprocessing.pool
@@ -7,6 +8,7 @@ import os
 import signal
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -588,8 +590,10 @@ class MMWorkItem:
         hash_key_cache: Optional[MMHashKeyCache] = None,
         defer_feature_hashes: bool = False,
         deadline: Optional[float] = None,
+        request_id: int = 0,
     ):
         self.deadline = deadline
+        self.request_id = request_id
         if not mm_inputs:
             raise ValueError("No mm_input for work item")
 
@@ -767,6 +771,60 @@ class MMProcessEngine:
         )
 
         self.mm_part = mm_part
+        scheduler = MMScheduler
+        direct_forward = False
+        native_streams = vit_config.vit_cpp_streams
+        bundle = None
+        if vit_config.vit_aoti_model or vit_config.vit_aoti_bridge:
+            if not (
+                vit_config.vit_aoti_model
+                and vit_config.vit_aoti_bridge
+                and native_streams
+            ):
+                raise ValueError(
+                    "ViT AOTI requires a model, a bridge and positive vit_cpp_streams"
+                )
+        elif native_streams != 0:
+            from rtp_llm.multimodal.native_vit.bundles import select_bundle
+
+            bundle = select_bundle(model_config, mm_part, device)
+            if bundle is not None:
+                from rtp_llm.multimodal.native_vit.qwen_image_preprocess import (
+                    use_packaged_extension,
+                )
+
+                use_packaged_extension(bundle)
+                vit_config = copy(vit_config)
+                native_streams = native_streams or 1
+                vit_config.vit_cpp_streams = native_streams
+                vit_config.vit_aoti_bridge = str(bundle / "bridge.so")
+                vit_config.vit_aoti_model = str(bundle / "vit-dynamic.so")
+                self.vit_config = vit_config
+        if native_streams:
+            if (
+                bundle is None
+                and model_config.model_type not in ("qwen4_exp", "atom_qwen4_exp")
+            ) or not hasattr(mm_part, "_encode_images"):
+                raise ValueError(
+                    "vit_cpp_streams requires the ATOM qwen4_exp image embedding"
+                )
+            from rtp_llm.multimodal.native_vit.runtime import (
+                NativeStreamScheduler,
+                RtpImagePreprocess,
+            )
+
+            encoder = None
+            if vit_config.vit_aoti_model:
+                from rtp_llm.multimodal.native_vit.encoder import FixedGridImages
+
+                encoder = FixedGridImages(mm_part, vit_config, device)
+            direct_forward = encoder is not None and encoder.workers is not None
+            scheduler_cls = NativeStreamScheduler
+            if direct_forward:
+                from rtp_llm.multimodal.native_vit.scheduler import DirectForwardScheduler
+
+                scheduler_cls = DirectForwardScheduler
+            scheduler = partial(scheduler_cls, streams=native_streams, encoder=encoder)
 
         self._remote_embedding_cache = None
         if vit_config.mm_remote_cache_enable:
@@ -823,7 +881,14 @@ class MMProcessEngine:
         preprocess_params = self.mm_part.get_preprocess_params()
         preprocess_func = self.mm_part.preprocess_input
 
-        if vit_config.use_local_preprocess:
+        if native_streams:
+            fallback = LocalPreprocessExecutor(
+                preprocess_func, vit_config, preprocess_params
+            )
+            self.preprocess_executor = RtpImagePreprocess(
+                fallback, vit_config, preprocess_params
+            )
+        elif vit_config.use_local_preprocess:
             self.preprocess_executor: PreprocessExecutor = LocalPreprocessExecutor(
                 preprocess_func, vit_config, preprocess_params
             )
@@ -868,7 +933,9 @@ class MMProcessEngine:
 
         try:
             scheduler_args = vit_config.embedding_scheduler_args()
-            self._scheduler = MMScheduler(
+            if direct_forward:
+                scheduler_args["profile_requested"] = self.profiler.wants_forward_profile
+            self._scheduler = scheduler(
                 mm_part=mm_part,
                 device=self.device,
                 forward_profiler=self.profiler.profile_forward,
@@ -1560,6 +1627,7 @@ class MMProcessEngine:
                         defer_cache_complete=defer_cache_complete,
                         defer_feature_hashes=defer_feature_hashes,
                         deadline=deadline,
+                        request_id=request_id,
                     )
                     self._wait_for_preprocessing(work_items)
 
@@ -1614,6 +1682,7 @@ class MMProcessEngine:
         defer_cache_complete: bool = False,
         defer_feature_hashes: bool = False,
         deadline: Optional[float] = None,
+        request_id: int = 0,
     ) -> List[MMWorkItem]:
         """Create work items and submit preprocessing tasks."""
         # Request-level image-count cap BEFORE any preprocessing: a request whose
@@ -1648,6 +1717,7 @@ class MMProcessEngine:
                     defer_cache_complete=defer_cache_complete,
                     defer_feature_hashes=defer_feature_hashes,
                     deadline=deadline,
+                    request_id=request_id,
                 )
                 work_items.append(work_item)
                 remote_cache = self._remote_embedding_cache

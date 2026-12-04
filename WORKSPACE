@@ -2,6 +2,10 @@ workspace(name = "rtp_llm")
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+load("//bazel:vit_proxy_sources.bzl", "vit_proxy_sources")
+
+vit_proxy_sources(name = "rtp_vit_proxy_sources")
+
 http_archive(
     name = "io_opentelemetry_cpp",
     # v1.21.0 tag commit: b9cf499ff5715433848b316059714b5c59af1f2c

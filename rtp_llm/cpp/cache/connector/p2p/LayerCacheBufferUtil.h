@@ -78,6 +78,13 @@ public:
                        int                                         partition_count = 1,
                        int                                         partition_id    = 0);
 
+    // Resolve a LINEAR wire alias against the local storage layout.
+    [[nodiscard]] static ErrorInfo prepareLinearStateWireBuffer(transfer::KeyBlockInfoMap& blocks,
+                                                                const GroupBase* local_group,
+                                                                const std::string& wire_tag,
+                                                                const PartitionSpec& partition,
+                                                                const SliceSpec& slice);
+
     // Repartition LINEAR state and each Q/K/V history row into matching subspans.
     [[nodiscard]] static ErrorResult<transfer::KeyBlockInfoMap>
     buildKeyBlockInfosLinearQkv(const std::shared_ptr<LayerBlockConverter>& converter,

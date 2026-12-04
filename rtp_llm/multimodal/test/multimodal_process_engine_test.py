@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import List
 from unittest import TestCase, main
@@ -631,6 +633,88 @@ class MMProcessEngineGpuBatchTest(TestCase):
             [torch.empty(0)] * n,
             [list(_DEFAULT_CONFIG) for _ in range(n)],
         )
+
+    def test_native_preprocess_accepts_prefill_url_image_placeholder(self):
+        from rtp_llm.multimodal.native_vit.runtime import RtpImagePreprocess
+
+        url = "https://example.test/image.webp"
+        for source, kind, tensor, width, expected in (
+            (url, MMUrlType.IMAGE, torch.empty(0), -1, True),
+            (url, MMUrlType.IMAGE, torch.empty(1), -1, True),
+            ("", MMUrlType.IMAGE, torch.empty(1), -1, False),
+            (url, MMUrlType.TENSOR, torch.empty(1), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1, 1), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1, dtype=torch.int32), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1), 224, False),
+        ):
+            with self.subTest(kind=kind, source=source, tensor=tensor.shape, width=width):
+                options = MMPreprocessConfig()
+                options.width = width
+                item = MultimodalInput(source, kind, tensor, options)
+                self.assertEqual(RtpImagePreprocess.supports(item), expected)
+
+    def test_native_workers_selected_by_engine_config(self):
+        config = VitConfig()
+        config.vit_cpp_streams = 2
+        model = FakeModel(MagicMock())
+        model.model_config.model_type = "atom_qwen4_exp"
+        runtime = "rtp_llm.multimodal.native_vit.runtime"
+        with patch(f"{runtime}.RtpImagePreprocess") as preprocess, patch(
+            f"{runtime}.NativeStreamScheduler"
+        ) as scheduler:
+            engine = MMProcessEngine(
+                model.mm_part, model.model_config, config, ProfilingDebugLoggingConfig()
+            )
+            self.addCleanup(engine.stop)
+            self.assertIs(engine.preprocess_executor, preprocess.return_value)
+            self.assertIs(engine._scheduler, scheduler.return_value)
+            self.assertEqual(scheduler.call_args.kwargs["streams"], 2)
+            self.assertIs(scheduler.call_args.kwargs["mm_part"], model.mm_part)
+            self.assertIsNone(scheduler.call_args.kwargs["encoder"])
+
+    def test_packaged_vit_requires_matching_model_and_runtime(self):
+        import hashlib
+
+        from rtp_llm.multimodal.native_vit import bundles
+
+        part = torch.nn.Module()
+        part.visual = torch.nn.Linear(1, 1).to(torch.bfloat16)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "artifacts" / "tower"
+            directory.mkdir(parents=True)
+            (root / "config.json").write_text('{"vision_config":{"depth":27}}')
+            model = SimpleNamespace(ckpt_path=temp, model_type="test-model")
+            record = {
+                "model_types": [model.model_type],
+                "embedding_class": "torch.nn.modules.module.Module",
+                "tower_class": "torch.nn.modules.linear.Linear",
+                "dtype": "torch.bfloat16",
+                "target": {"arch": "gfx942"},
+                "checkpoint_config_sha256": bundles.config_digest(root / "config.json"),
+                "sha256": {},
+            }
+            for name in bundles.ARTIFACTS:
+                (directory / name).write_bytes(name.encode())
+                record["sha256"][name] = hashlib.sha256(name.encode()).hexdigest()
+            (directory / "bundle.json").write_text(json.dumps(record))
+            with patch.object(bundles, "BUNDLE_ROOT", directory.parent), patch.object(
+                torch.version, "hip", "test"
+            ), patch.object(bundles, "runtime_target", return_value=record["target"]) as target:
+                self.assertEqual(bundles.select_bundle(model, part, "cuda"), directory)
+                self.assertIsNone(bundles.select_bundle(model, part, "cpu"))
+                target.return_value = {"arch": "gfx950"}
+                self.assertIsNone(bundles.select_bundle(model, part, "cuda"))
+                target.return_value = record["target"]
+                (directory / "bridge.so").write_bytes(b"damaged")
+                with self.assertRaisesRegex(ValueError, "Corrupt packaged ViT"):
+                    bundles.select_bundle(model, part, "cuda")
+                (root / "config.json").write_text('{"vision_config":{"depth":28}}')
+                self.assertIsNone(bundles.select_bundle(model, part, "cuda"))
+
+    def test_partial_native_tower_config_fails_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "ViT AOTI requires"):
+            self._make_engine(vit_aoti_model="tower.so")
 
     def test_gpu_batch_order_and_outputs(self):
         """Single multi-image request: emb/pos/extra preserve input order."""

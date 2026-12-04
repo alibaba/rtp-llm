@@ -1,12 +1,14 @@
 import gc
 import json
 import os
+import queue
 import sys
 import tempfile
 import threading
 import time
 import weakref
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, List, Optional
 from unittest import TestCase, main, mock
 
@@ -1194,6 +1196,147 @@ class BuildMultimodalOutputPbTest(TestCase):
         self.assertTrue(pb.HasField("multimodal_embedding"))
         self.assertFalse(pb.HasField("multimodal_pos_id"))
         self.assertEqual(len(pb.multimodal_extra_input), 0)
+
+
+class DynamicImageGeometryTest(TestCase):
+    def test_repeated_grid_builds_and_releases_request_tables(self):
+        from rtp_llm.multimodal.native_vit.encoder import FixedGridImages
+
+        position = mock.Mock(side_effect=lambda grid: torch.zeros(8, 4))
+        tower = SimpleNamespace(
+            spatial_merge_size=2, head_dim=4, _compute_pos_embed=position
+        )
+        encoder = FixedGridImages.__new__(FixedGridImages)
+        encoder.model = SimpleNamespace(visual=tower)
+        pixels, grid = torch.zeros(8, 4), torch.tensor([[1, 2, 4]])
+        _, pos, cos, sin = encoder.dynamic_inputs(pixels, grid)
+        # Patch order traverses the first 2x2 tile before advancing in width.
+        row = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1])
+        col = torch.tensor([0, 1, 0, 1, 2, 3, 2, 3])
+        angles = torch.stack((row, col, row, col), dim=1).float()
+        self.assertTrue(torch.equal(cos, angles.cos()))
+        self.assertTrue(torch.equal(sin, angles.sin()))
+        previous = [weakref.ref(t) for t in (pos, cos, sin)]
+        del pos, cos, sin
+        encoder.dynamic_inputs(pixels, grid)
+        self.assertEqual(position.call_count, 2)
+        self.assertTrue(all(ref() is None for ref in previous))
+
+
+class DirectForwardCompletionTest(TestCase):
+    def setUp(self):
+        from rtp_llm.multimodal.native_vit.scheduler import DirectForwardScheduler
+
+        self.admitted = queue.Queue()
+        self.completed = queue.Queue()
+        pool = SimpleNamespace(
+            submit=lambda key, tensors: self.admitted.put(key),
+            take=self.completed.get,
+            stop=lambda: self.completed.put(None),
+        )
+        self.encoder = SimpleNamespace(
+            workers=pool,
+            dynamic=False,
+            supports=lambda *args: True,
+            position=torch.zeros((1, 3)),
+        )
+        self.scheduler = DirectForwardScheduler(
+            _FakeMMPart(),
+            streams=2,
+            device="cpu",
+            encoder=self.encoder,
+            profile_requested=lambda: False,
+            max_batch_size=1,
+            batch_wait_ms=0,
+        )
+        self.addCleanup(self.scheduler.close)
+
+    @staticmethod
+    def item():
+        item = _FakeWorkItem(
+            preprocess_result=(torch.ones(1), torch.tensor([[1, 40, 18]]))
+        )
+        item.complete_cache = mock.Mock()
+        return item
+
+    def test_dynamic_batch_preserves_per_image_geometry_and_position_ids(self):
+        self.encoder.dynamic = True
+        self.encoder.model = SimpleNamespace(
+            get_position_ids=lambda grid: [grid.clone()]
+        )
+        self.encoder.dynamic_inputs = lambda pixels, grid: [pixels, grid, grid, grid]
+        self.encoder.workers.submit = lambda key, tensors: self.admitted.put(
+            (key, tensors)
+        )
+        first, second = self.item(), self.item()
+        second.preprocess_result = (torch.ones(1), torch.tensor([[1, 18, 40]]))
+        with ThreadPoolExecutor(1) as callers:
+            future = callers.submit(self.scheduler.submit_and_wait, [first, second])
+            key, tensors = self.admitted.get(timeout=3)
+            self.assertEqual(len(tensors), 8)
+            for i, item in enumerate((first, second)):
+                self.assertTrue(
+                    torch.equal(tensors[i * 4 + 1], item.preprocess_result[1])
+                )
+            self.completed.put(
+                SimpleNamespace(
+                    id=lambda: key, wait=lambda: [torch.ones(1), torch.ones(1)]
+                )
+            )
+            future.result(timeout=3)
+        for item in (first, second):
+            self.assertTrue(
+                torch.equal(item.embedding_result[1], item.preprocess_result[1])
+            )
+
+    def test_event_precedes_cache_and_close_drains_claimed_job(self):
+        item = self.item()
+        waiting, ready = threading.Event(), threading.Event()
+
+        def wait_for_event():
+            waiting.set()
+            self.assertTrue(ready.wait(3))
+            return [torch.ones(1)]
+
+        with ThreadPoolExecutor(1) as callers:
+            done = callers.submit(self.scheduler.submit_and_wait, [item])
+            key = self.admitted.get(timeout=3)
+            self.completed.put(SimpleNamespace(id=lambda: key, wait=wait_for_event))
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.assertFalse(self.scheduler.close(timeout=0.02))
+                item.complete_cache.assert_not_called()
+                self.assertFalse(done.done())
+            finally:
+                ready.set()
+            done.result(timeout=3)
+        self.assertTrue(self.scheduler.close())
+        item.complete_cache.assert_called_once_with(item.embedding_result)
+
+    def test_failed_job_leaves_other_lane_and_cache_consistent(self):
+        failed, succeeded = self.item(), self.item()
+        with ThreadPoolExecutor(2) as callers:
+            bad = callers.submit(self.scheduler.submit_and_wait, [failed])
+            bad_id = self.admitted.get(timeout=3)
+            good = callers.submit(self.scheduler.submit_and_wait, [succeeded])
+            good_id = self.admitted.get(timeout=3)
+            # Independent lanes may complete in the opposite order.
+            self.completed.put(
+                SimpleNamespace(id=lambda: good_id, wait=lambda: [torch.ones(1)])
+            )
+            self.completed.put(
+                SimpleNamespace(
+                    id=lambda: bad_id,
+                    wait=mock.Mock(side_effect=RuntimeError("native forward failed")),
+                )
+            )
+            good.result(timeout=3)
+            with self.assertRaisesRegex(
+                MMSchedulerExecutionError, "native forward failed"
+            ):
+                bad.result(timeout=3)
+        failed.complete_cache.assert_not_called()
+        succeeded.complete_cache.assert_called_once_with(succeeded.embedding_result)
 
 
 if __name__ == "__main__":

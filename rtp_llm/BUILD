@@ -273,12 +273,48 @@ py_library(
     ],
 )
 
+genrule(
+    name = "build_vit_rpc_proxy",
+    srcs = [
+        "multimodal/native_vit/image_shards.h",
+        "multimodal/native_vit/vit_rpc_proxy.cpp",
+        "multimodal/native_vit/vit_proxy.CMakeLists.txt",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto",
+        "@rtp_vit_proxy_sources//:archives",
+    ],
+    outs = [
+        "multimodal/native_vit/vit_rpc_proxy",
+        "multimodal/native_vit/vit_rpc_proxy.NOTICE",
+    ],
+    cmd = "bash $(location multimodal/native_vit/build_packaged_vit_proxy.sh) " +
+          "\"$(location multimodal/native_vit/vit_rpc_proxy)\" " +
+          "\"$(location multimodal/native_vit/vit_rpc_proxy.NOTICE)\" " +
+          "\"$(location multimodal/native_vit/vit_proxy.CMakeLists.txt)\" " +
+          "\"$(location multimodal/native_vit/vit_rpc_proxy.cpp)\" " +
+          "\"$(location multimodal/native_vit/image_shards.h)\" " +
+          "\"$(location //rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto)\" " +
+          "$(locations @rtp_vit_proxy_sources//:archives)",
+    tags = ["local", "no-remote"],
+    tools = ["multimodal/native_vit/build_packaged_vit_proxy.sh"],
+)
+
 py_library(
     name = "multimodal",
     srcs = glob([
         "multimodal/*.py",
         "multimodal/**/*.py",
     ]),
+    data = glob([
+        "multimodal/native_vit/*.cpp",
+        "multimodal/native_vit/*.h",
+        "multimodal/native_vit/*.sh",
+    ]) + [
+        "multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto",
+    ] + select({
+        "@//:using_rocm": [":build_vit_rpc_proxy"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":utils",
         ":Pillow",
@@ -654,8 +690,8 @@ py_library(
         ":rtp_llm_lib",
     ],
     data = [
-        "//rtp_llm/libs:whl_package_libs"
-    ]
+        "//rtp_llm/libs:whl_package_libs",
+    ],
 )
 
 py_package(

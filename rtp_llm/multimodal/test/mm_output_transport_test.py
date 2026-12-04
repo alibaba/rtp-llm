@@ -182,6 +182,26 @@ class GrpcInlineOutputBackendTest(TestCase):
         self.assertEqual(list(result.receipt.split_size), [2, 3])
         self.assertEqual(len(result.receipt.output_rdma_slots), 0)
 
+    def test_native_payload_matches_inline_and_reports_actual_bytes(self):
+        from types import SimpleNamespace
+
+        from rtp_llm.multimodal.native_vit.inline import pack_tensor_into
+
+        res = MMEmbeddingRes(
+            [_rows(2).bfloat16(), _rows(3, 100).bfloat16()],
+            position_ids=[torch.arange(5, dtype=torch.int32)],
+            extra_input=[torch.ones(3, dtype=torch.float16)],
+        )
+        expected = GrpcInlineOutputBackend().transfer(_rdma_request(), res)
+        extension = SimpleNamespace(
+            inline_tensor_payload=lambda t: t.contiguous().view(torch.uint8).numpy().tobytes()
+        )
+        with patch("rtp_llm.multimodal.native_vit.inline.load_extension", return_value=extension):
+            actual = GrpcInlineOutputBackend(pack_into=pack_tensor_into).transfer(_rdma_request(), res)
+        self.assertEqual(actual, expected)
+        self.assertEqual((actual.payload_embedding_bytes, actual.payload_pos_bytes, actual.payload_extra_bytes),
+                         (40, 20, 6))
+
 class _FakeBackend(MMTransportBackend):
     name = "fake"
 
