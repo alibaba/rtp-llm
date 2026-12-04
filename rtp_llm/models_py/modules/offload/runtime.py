@@ -8,7 +8,11 @@ import torch
 import triton
 
 from rtp_llm.models_py.modules.offload import policy as eviction
-from rtp_llm.models_py.modules.offload.layout import PagedRowLayout
+from rtp_llm.models_py.modules.offload.layout import (
+    DEFAULT_MAX_FETCH_CTAS,
+    PACED_MAX_FETCH_CTAS,
+    PagedRowLayout,
+)
 
 if TYPE_CHECKING:
     from rtp_llm.ops import OffloadStorage
@@ -40,6 +44,7 @@ class SparseOffloadRuntime:
         owners: torch.Tensor | None = None,
         error: torch.Tensor | None = None,
         transfer_stream: torch.cuda.Stream | None = None,
+        paced_fetch: bool = False,
     ):
         if not storages:
             raise ValueError("offload group must contain storage")
@@ -105,7 +110,13 @@ class SparseOffloadRuntime:
                 for plane in (host, resident):
                     self._check_plane(plane)
         self.storages = storages
-        self.layout = layout if layout is not None else PagedRowLayout()
+        self.paced_fetch = bool(paced_fetch)
+        if layout is None:
+            max_fetch_ctas = (
+                PACED_MAX_FETCH_CTAS if self.paced_fetch else DEFAULT_MAX_FETCH_CTAS
+            )
+            layout = PagedRowLayout(max_fetch_ctas=max_fetch_ctas)
+        self.layout = layout
         self.capacity = capacity
         self.maximum = maximum
         self.page_rows = page
@@ -188,12 +199,17 @@ class SparseOffloadRuntime:
             self.transfer_stream = transfer_stream
         self.ready = tuple(torch.cuda.Event() for _ in storages)
         self._kickoff = torch.cuda.Event()
+        self._prefetch_kickoffs = tuple(torch.cuda.Event() for _ in storages)
         # Materialize event handles before capture; no work depends on these records.
-        for event in (*self.ready, self._kickoff):
+        for event in (*self.ready, self._kickoff, *self._prefetch_kickoffs):
             event.record(torch.cuda.current_stream(self.device))
         self._started = False
         self._capturing = False
         self._indices = None
+        self._pending_fetch_ids: torch.Tensor | None = None
+        self._pending_fetch_n = 0
+        self._next_fetch_index = len(storages)
+        self._last_launched_index = -1
 
     def shared_error_tensor(self) -> Optional[torch.Tensor]:
         if (
@@ -224,6 +240,69 @@ class SparseOffloadRuntime:
                 "backing IDs must be contiguous int32 on the storage device"
             )
 
+    def _launch_fetch(self, storage_index: int, *, wait_caller: bool) -> None:
+        if wait_caller:
+            caller = torch.cuda.current_stream(self.device)
+            kickoff = self._prefetch_kickoffs[storage_index]
+            kickoff.record(caller)
+            self.transfer_stream.wait_event(kickoff)
+        with torch.cuda.stream(self.transfer_stream):
+            if (
+                self._pending_fetch_n
+                and self._pending_fetch_ids is not None
+                and self._indices is not None
+            ):
+                self.layout.fetch(
+                    self.storages[storage_index],
+                    self._pending_fetch_ids,
+                    self._indices,
+                    self._misses,
+                    self._miss_count,
+                    self.error,
+                )
+            self.ready[storage_index].record(self.transfer_stream)
+        self._last_launched_index = storage_index
+        self._next_fetch_index = storage_index + 1
+
+    def _ensure_launched(self, storage_index: int) -> None:
+        if (
+            not self._started
+            or not self.paced_fetch
+            or self._capturing != torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        while self._next_fetch_index <= storage_index and self._next_fetch_index < len(
+            self.storages
+        ):
+            self._launch_fetch(self._next_fetch_index, wait_caller=True)
+
+    def prefetch(self, storage_index: int) -> None:
+        """Launch one deferred layer fetch on transfer_stream after caller work."""
+        if (
+            not self.paced_fetch
+            or not self._started
+            or self._capturing != torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        if storage_index < 0 or storage_index >= len(self.storages):
+            return
+        if self._next_fetch_index != storage_index:
+            return
+        self._launch_fetch(storage_index, wait_caller=True)
+
+    def quiesce(self) -> None:
+        """Join any in-flight paced fetch before a whole-GPU cooperative kernel."""
+        if (
+            not self.paced_fetch
+            or not self._started
+            or self._last_launched_index < 0
+            or self._capturing != torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        torch.cuda.current_stream(self.device).wait_event(
+            self.ready[self._last_launched_index]
+        )
+
     def _wait(self, storage_index: int) -> None:
         if not 0 <= storage_index < len(self.storages):
             raise IndexError("offload storage index out of range")
@@ -233,6 +312,7 @@ class SparseOffloadRuntime:
             self._started
             and self._capturing == torch.cuda.is_current_stream_capturing()
         ):
+            self._ensure_launched(storage_index)
             torch.cuda.current_stream(self.device).wait_event(self.ready[storage_index])
 
     def begin(
@@ -424,23 +504,39 @@ class SparseOffloadRuntime:
                 )
             else:
                 self._miss_count.zero_()
-            for storage, ready in zip(self.storages, self.ready):
+            if self.paced_fetch:
                 if n:
                     self.layout.fetch(
-                        storage,
+                        self.storages[0],
                         ids,
                         indices,
                         self._misses,
                         self._miss_count,
                         self.error,
                     )
-                ready.record(self.transfer_stream)
+                self.ready[0].record(self.transfer_stream)
+            else:
+                for storage, ready in zip(self.storages, self.ready):
+                    if n:
+                        self.layout.fetch(
+                            storage,
+                            ids,
+                            indices,
+                            self._misses,
+                            self._miss_count,
+                            self.error,
+                        )
+                    ready.record(self.transfer_stream)
         ids.record_stream(self.transfer_stream)
         keys.record_stream(self.transfer_stream)
         query_requests.record_stream(self.transfer_stream)
         self._started = True
         self._capturing = torch.cuda.is_current_stream_capturing()
         self._indices = indices
+        self._pending_fetch_ids = ids
+        self._pending_fetch_n = n
+        self._next_fetch_index = 1 if self.paced_fetch else len(self.storages)
+        self._last_launched_index = 0 if self.paced_fetch else len(self.storages) - 1
 
     def write(self, storage_index: int, data: KVWrite) -> None:
         self._check_ids(data.backing_ids)
@@ -481,7 +577,13 @@ class SparseOffloadRuntime:
         )
 
     def drain(self) -> None:
-        self._wait(len(self.storages) - 1)
+        if self._started:
+            if self.paced_fetch and self._last_launched_index >= 0:
+                self._wait(self._last_launched_index)
+            else:
+                self._wait(len(self.storages) - 1)
+        self._pending_fetch_ids = None
+        self._pending_fetch_n = 0
 
     def reset(self) -> None:
         if torch.cuda.is_current_stream_capturing():
@@ -505,3 +607,7 @@ class SparseOffloadRuntime:
         self._indices = None
         self._started = False
         self._capturing = False
+        self._pending_fetch_ids = None
+        self._pending_fetch_n = 0
+        self._next_fetch_index = len(self.storages)
+        self._last_launched_index = -1

@@ -1,3 +1,4 @@
+import os
 import unittest
 import weakref
 from math import prod
@@ -9,7 +10,11 @@ import torch
 from rtp_llm.cpp.cache.test.libcache_config_creator_py_test import (
     make_offload_test_cache,
 )
-from rtp_llm.models_py.model_desc.generic_moe import GenericMoeModel
+from rtp_llm.models_py.model_desc.generic_moe import (
+    GenericMoeLayer,
+    GenericMoeModel,
+    _offload_routed_moe_quiesce,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
     SparseMlaFp8Op,
     SparseMlaImpl,
@@ -19,8 +24,17 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_writ
     MlaKVCacheWriteOp,
 )
 from rtp_llm.models_py.modules.hybrid.mla_attention import MlaAttention
-from rtp_llm.models_py.modules.offload.layout import PagedRowLayout
-from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan, build_offload_plans
+from rtp_llm.models_py.modules.offload.layout import (
+    DEFAULT_MAX_FETCH_CTAS,
+    PACED_MAX_FETCH_CTAS,
+    PagedRowLayout,
+    _select_fetch_tile,
+)
+from rtp_llm.models_py.modules.offload.plan import (
+    LayerOffloadPlan,
+    build_offload_plans,
+    offload_plan_signature,
+)
 from rtp_llm.models_py.modules.offload.runtime import KVWrite, SparseOffloadRuntime
 from rtp_llm.ops import KvCacheDataType, compute_ops
 from rtp_llm.ops.compute_ops import LayerKVCache
@@ -87,6 +101,7 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         page=8,
         requests=1,
         policy="rr",
+        paced_fetch=False,
     ):
         maximum = capacity
         capacity = (maximum + page - 1) // page * page
@@ -147,6 +162,7 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
                 max_selected_rows=maximum,
                 max_requests=requests,
                 eviction_policy=policy,
+                paced_fetch=paced_fetch,
             ),
             references,
             allocations,
@@ -763,6 +779,203 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         model.reset_sparse_kv_offload()
         self.assertEqual(shared_error.item(), 0)
 
+    def test_select_fetch_tile_and_cta_defaults(self):
+        self.assertEqual(_select_fetch_tile(144), (256, 32, 16))
+        self.assertEqual(_select_fetch_tile(164), (256, 32, 16))
+        self.assertEqual(_select_fetch_tile(1024), (1024, 8, 16))
+        with self.assertRaisesRegex(ValueError, "max_fetch_ctas must be positive"):
+            PagedRowLayout(0)
+        unpaced, _, _ = self.make_runtime(layers=2, paced_fetch=False)
+        paced, _, _ = self.make_runtime(layers=2, paced_fetch=True)
+        self.assertEqual(unpaced.layout.max_fetch_ctas, DEFAULT_MAX_FETCH_CTAS)
+        self.assertEqual(paced.layout.max_fetch_ctas, PACED_MAX_FETCH_CTAS)
+
+    def test_paced_fetch_multi_layer_eager_fallback_and_cuda_graph(self):
+        runtime, refs, allocations = self.make_runtime(
+            capacity=64,
+            layers=4,
+            planes=((torch.uint8, 656, 0),),
+            hbm=2,
+            block=16,
+            page=8,
+            requests=2,
+            paced_fetch=True,
+        )
+        ids = torch.tensor(
+            [[0, 32, 64, 96, 128, -1], [16, 48, 80, 112, 144, 176]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        req_keys = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+        req_ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        valid = ids >= 0
+        page = runtime.page_rows
+
+        # Eager paced flow: begin launches only layer 0; prefetch advances lazily.
+        runtime.begin(ids, request_keys=req_keys, request_ids=req_ids)
+        self.assertEqual(runtime._last_launched_index, 0)
+        self.assertEqual(runtime._next_fetch_index, 1)
+        for layer in range(4):
+            view = runtime.acquire(layer)
+            runtime.prefetch(layer + 1)
+            expected_last = min(layer + 1, 3)
+            self.assertEqual(runtime._last_launched_index, expected_last)
+            runtime.quiesce()
+            slots = view.indices[valid].long()
+            actual = view.planes[0][slots // page, slots % page]
+            expected = refs[layer][0][ids[valid].long()]
+            self.assertTrue(torch.equal(actual, expected))
+        runtime.drain()
+
+        # Fallback: skipping prefetch() still launches on demand in acquire().
+        ids2 = torch.tensor(
+            [[192, 208, 224, 240, -1, -1], [256, 272, 288, 304, 320, 336]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        runtime.begin(ids2, request_keys=req_keys, request_ids=req_ids)
+        self.assertEqual(runtime._last_launched_index, 0)
+        view2 = runtime.acquire(2)
+        self.assertEqual(runtime._last_launched_index, 2)
+        slots2 = view2.indices[ids2 >= 0].long()
+        self.assertTrue(
+            torch.equal(
+                view2.planes[0][slots2 // page, slots2 % page],
+                refs[2][0][ids2[ids2 >= 0].long()],
+            )
+        )
+        runtime.drain()
+
+        # reset() clears deferred fetch state cleanly.
+        runtime.reset()
+        self.assertIsNone(runtime._pending_fetch_ids)
+        self.assertEqual(runtime._last_launched_index, -1)
+
+        # CUDA Graph capture + replay with paced prefetch and quiesce.
+        static_ids = ids.clone()
+        static_keys = req_keys.clone()
+        static_req_ids = req_ids.clone()
+        captured_out = []
+
+        def run_step():
+            runtime.begin(
+                static_ids, request_keys=static_keys, request_ids=static_req_ids
+            )
+            outs = []
+            for layer in range(4):
+                view = runtime.acquire(layer)
+                runtime.prefetch(layer + 1)
+                slots = view.indices.clamp(min=0).long()
+                outs.append(view.planes[0][slots // page, slots % page].clone())
+                runtime.quiesce()
+            runtime.drain()
+            return outs
+
+        # Warmup outside capture
+        _ = run_step()
+        torch.cuda.synchronize()
+        runtime.reset()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_out = run_step()
+
+        for step_ids in (ids, ids2):
+            static_ids.copy_(step_ids)
+            graph.replay()
+            torch.cuda.synchronize()
+            step_valid = step_ids >= 0
+            for layer in range(4):
+                actual = captured_out[layer][step_valid]
+                expected = refs[layer][0][step_ids[step_valid].long()]
+                self.assertTrue(
+                    torch.equal(actual, expected),
+                    f"CUDA graph paced replay mismatch on layer {layer}",
+                )
+        self.assert_padding(allocations)
+
+    def test_paced_fetch_plan_signature_and_env_override(self):
+        base, _, _ = self.make_runtime(layers=2, planes=((torch.uint8, 16, 0),))
+        storages = {(layer, "default"): base.storages[layer] for layer in range(2)}
+        descs = offload_descs({0: (0, 1)}, "default")
+        cache = SimpleNamespace(
+            get_offload_storage=lambda layer, tag: storages[(layer, tag)]
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", None)
+            sig_off = offload_plan_signature(cache, descs, paced_fetch=False)
+            sig_on = offload_plan_signature(cache, descs, paced_fetch=True)
+            self.assertNotEqual(sig_off, sig_on)
+            plans_off = build_offload_plans(cache, descs, paced_fetch=False)
+            plans_on = build_offload_plans(cache, descs, paced_fetch=True)
+            self.assertFalse(plans_off[0, "default"].runtime.paced_fetch)
+            self.assertEqual(
+                plans_off[0, "default"].runtime.layout.max_fetch_ctas,
+                DEFAULT_MAX_FETCH_CTAS,
+            )
+            self.assertTrue(plans_on[0, "default"].runtime.paced_fetch)
+            self.assertEqual(
+                plans_on[0, "default"].runtime.layout.max_fetch_ctas,
+                PACED_MAX_FETCH_CTAS,
+            )
+        with patch.dict(
+            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "0"}, clear=False
+        ):
+            plans = build_offload_plans(cache, descs, paced_fetch=True)
+            self.assertFalse(plans[0, "default"].runtime.paced_fetch)
+        with patch.dict(
+            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "1"}, clear=False
+        ):
+            plans = build_offload_plans(cache, descs, paced_fetch=False)
+            self.assertTrue(plans[0, "default"].runtime.paced_fetch)
+
+    def test_generic_moe_paced_fetch_detection_and_quiesce_hook(self):
+        model = GenericMoeModel.__new__(GenericMoeModel)
+        self.assertFalse(model._uses_paced_offload_fetch())
+        model.moe_config = None
+        self.assertFalse(model._uses_paced_offload_fetch())
+        model.moe_config = SimpleNamespace(moe_strategy="auto")
+        self.assertFalse(model._uses_paced_offload_fetch())
+        model.moe_config = SimpleNamespace(moe_strategy="mega_moe")
+        self.assertTrue(model._uses_paced_offload_fetch())
+        model.moe_config = SimpleNamespace(moe_strategy="mega_moe_se")
+        self.assertTrue(model._uses_paced_offload_fetch())
+
+        # _offload_routed_moe_quiesce returns runtime.quiesce only when paced_fetch=True
+        self.assertIsNone(_offload_routed_moe_quiesce(SimpleNamespace()))
+        self.assertIsNone(
+            _offload_routed_moe_quiesce(SimpleNamespace(offload_plan=None))
+        )
+        quiesce_fn = lambda: None
+        rt_off = SimpleNamespace(paced_fetch=False, quiesce=quiesce_fn)
+        rt_on = SimpleNamespace(paced_fetch=True, quiesce=quiesce_fn)
+        self.assertIsNone(
+            _offload_routed_moe_quiesce(
+                SimpleNamespace(offload_plan=SimpleNamespace(runtime=rt_off))
+            )
+        )
+        self.assertIs(
+            _offload_routed_moe_quiesce(
+                SimpleNamespace(offload_plan=SimpleNamespace(runtime=rt_on))
+            ),
+            quiesce_fn,
+        )
+
+        # GenericMoeLayer._forward_routed invokes before_routed_moe after _route and before fused_moe
+        order = []
+        moe = GenericMoeLayer.__new__(GenericMoeLayer)
+        torch.nn.Module.__init__(moe)
+        moe.use_unified_tp_allreduce = False
+        moe.shared_expert = None
+        moe._route = lambda hs: (order.append("route") or hs, hs)
+        moe.fused_moe = lambda **kwargs: (
+            order.append("fused_moe") or kwargs["hidden_states"]
+        )
+        moe._add_shared_expert = lambda hs, out, x_fp8, x_scale: out
+        dummy = torch.zeros((2, 4), device="cuda")
+        moe.forward(dummy, before_routed_moe=lambda: order.append("quiesce"))
+        self.assertEqual(order, ["route", "quiesce", "fused_moe"])
+
 
 class SparseMlaOffloadTest(_CudaStreamTestCase):
     seed = 93
@@ -812,12 +1025,12 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
                 if model_type is GenericMoeModel:
                     replacement = make_offload_test_cache(False)
 
-                    def build_after_release(*args):
+                    def build_after_release(*args, **kwargs):
                         # Check at allocation time, not just the final live
                         # object count: two metadata generations must not overlap.
                         self.assertIsNone(runtime_ref())
                         self.assertIsNone(staging_ref())
-                        return build_offload_plans(*args)
+                        return build_offload_plans(*args, **kwargs)
 
                     with patch(
                         "rtp_llm.models_py.modules.offload.plan.build_offload_plans",
@@ -1196,12 +1409,15 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
             begin=begin,
             write=lambda index, data: writes.append(data),
             acquire=lambda index: writes[-1],
+            prefetch=lambda index: events.append(f"prefetch:{index}"),
             drain=lambda: None,
         )
         attention.offload_plan = LayerOffloadPlan(runtime, 0, True, True)
         caches["default"] = None
         actual = attention(hidden, routes, caches)
-        self.assertEqual(events, ["indexer", "begin", "q_b", "kv_norm", "attention"])
+        self.assertEqual(
+            events, ["indexer", "begin", "q_b", "kv_norm", "prefetch:1", "attention"]
+        )
         self.assertTrue(torch.equal(actual, expected))
         self.assertEqual(len(writes), 1)
 
@@ -1214,7 +1430,7 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
             hidden, routes, caches, prev_topk_indices=topk, return_topk=True
         )
         self.assertIs(reused, topk)
-        self.assertEqual(events, ["q_b", "kv_norm", "attention"])
+        self.assertEqual(events, ["prefetch:2", "q_b", "kv_norm", "attention"])
         self.assertTrue(torch.equal(actual, expected))
         self.assertEqual(len(writes), 2)
         with self.assertRaisesRegex(RuntimeError, "needs previous top-k"):

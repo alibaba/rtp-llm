@@ -12,6 +12,24 @@ if TYPE_CHECKING:
     from rtp_llm.ops import OffloadStorage
 
 
+DEFAULT_MAX_FETCH_CTAS = 128
+PACED_MAX_FETCH_CTAS = 16
+_TARGET_FETCH_TILE_WORDS = 8192
+_MAX_FETCH_TILE_ROWS = 32
+_MIN_FETCH_TILE_ROWS = 4
+
+
+def _select_fetch_tile(width: int) -> tuple[int, int, int]:
+    block_w = max(1, triton.next_power_of_2(width))
+    rows = max(
+        _MIN_FETCH_TILE_ROWS,
+        min(_MAX_FETCH_TILE_ROWS, _TARGET_FETCH_TILE_WORDS // block_w),
+    )
+    words = rows * block_w
+    warps = 16 if words >= 4096 else (8 if words >= 2048 else 4)
+    return block_w, rows, warps
+
+
 @triton.jit
 def _row_offset(
     row, PAGE_ROWS: tl.constexpr, PAGE_STRIDE: tl.constexpr, ROW_STRIDE: tl.constexpr
@@ -64,7 +82,12 @@ def _fetch_tiled(
         mask = valid[:, None] & (x[None, :] < WIDTH)
         source_x = _col_offset(x, HOST[2], ELEM_UNITS)
         destination_x = _col_offset(x, GPU[2], ELEM_UNITS)
-        data = tl.load(host + source[:, None] + source_x[None, :], mask, other=0)
+        data = tl.load(
+            host + source[:, None] + source_x[None, :],
+            mask,
+            other=0,
+            eviction_policy="evict_first",
+        )
         tl.store(resident + destination[:, None] + destination_x[None, :], data, mask)
 
 
@@ -110,7 +133,10 @@ def _fetch_fp8_tiled(
         x = tl.arange(0, 256)
         payload_mask = valid[:, None] & (x[None, :] < 144)
         payload = tl.load(
-            host_payload + src_payload[:, None] + x[None, :], payload_mask, other=0
+            host_payload + src_payload[:, None] + x[None, :],
+            payload_mask,
+            other=0,
+            eviction_policy="evict_first",
         )
         tl.store(
             resident_payload + dst_payload[:, None] + x[None, :], payload, payload_mask
@@ -122,7 +148,10 @@ def _fetch_fp8_tiled(
         s = tl.arange(0, 2)
         scale_mask = valid[:, None]
         scales = tl.load(
-            host_scales + src_scales[:, None] + s[None, :], scale_mask, other=0
+            host_scales + src_scales[:, None] + s[None, :],
+            scale_mask,
+            other=0,
+            eviction_policy="evict_first",
         )
         tl.store(resident_scales + dst_scales[:, None] + s[None, :], scales, scale_mask)
 
@@ -203,6 +232,11 @@ def _copy_strides(plane: torch.Tensor, unit: int) -> tuple[int, ...]:
 class PagedRowLayout:
     """Copy 2D page-entry views [pages, rows_per_page, width], preserving padding."""
 
+    def __init__(self, max_fetch_ctas: int = DEFAULT_MAX_FETCH_CTAS) -> None:
+        if max_fetch_ctas <= 0:
+            raise ValueError("max_fetch_ctas must be positive")
+        self.max_fetch_ctas = int(max_fetch_ctas)
+
     def fetch(
         self,
         storage: OffloadStorage,
@@ -214,6 +248,7 @@ class PagedRowLayout:
     ) -> None:
         hosts, residents = storage.host_planes, storage.resident_planes
         page_rows = residents[0].shape[1]
+        total_ids = backing_ids.numel()
         if (
             len(hosts) == len(residents) == 2
             and all(
@@ -225,7 +260,9 @@ class PagedRowLayout:
             )
             and _copy_unit(*hosts, *residents) == 4
         ):
-            _fetch_fp8_tiled[(min(triton.cdiv(backing_ids.numel(), 4), 128),)](
+            _, rows, warps = _select_fetch_tile(144)
+            grid = (max(1, min(triton.cdiv(total_ids, rows), self.max_fetch_ctas)),)
+            _fetch_fp8_tiled[grid](
                 *hosts,
                 *residents,
                 backing_ids,
@@ -236,14 +273,17 @@ class PagedRowLayout:
                 page_rows,
                 storage.hbm_blocks * storage.rows_per_block,
                 *(_copy_strides(plane, 4) for plane in (*hosts, *residents)),
-                4,
+                rows,
+                num_warps=warps,
             )
             return
         for host, resident in zip(hosts, residents):
             unit = _copy_unit(host, resident)
             elem_units = max(host.element_size() // unit, 1)
             width = host.shape[-1] * host.element_size() // unit
-            _fetch_tiled[(min(triton.cdiv(backing_ids.numel(), 4), 128),)](
+            block_w, rows, warps = _select_fetch_tile(width)
+            grid = (max(1, min(triton.cdiv(total_ids, rows), self.max_fetch_ctas)),)
+            _fetch_tiled[grid](
                 host,
                 resident,
                 backing_ids,
@@ -258,8 +298,9 @@ class PagedRowLayout:
                 width,
                 unit,
                 elem_units,
-                triton.next_power_of_2(width),
-                4,
+                block_w,
+                rows,
+                num_warps=warps,
             )
 
     def store(

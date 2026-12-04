@@ -241,14 +241,22 @@ class GenericMoeLayer(nn.Module):
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
+        before_routed_moe=None,
     ) -> torch.Tensor:
-        experts_output = self._forward_routed(hidden_states, expert_load)
+        experts_output = self._forward_routed(
+            hidden_states, expert_load, before_routed_moe=before_routed_moe
+        )
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
-        self, hidden_states: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+        self,
+        hidden_states: torch.Tensor,
+        expert_load: Optional[ExpertLoadContext] = None,
+        before_routed_moe=None,
     ) -> torch.Tensor:
         topk_ids, topk_weights = self._route(hidden_states)
+        if before_routed_moe is not None:
+            before_routed_moe()
         # In pure-TP mode both the routed experts and the shared expert produce
         # TP-partial outputs.  Reduce their sum once instead of reducing each
         # path separately.  This is especially important for decode, where the
@@ -313,6 +321,16 @@ class GenericMoeLayer(nn.Module):
                 )
 
         return experts_output
+
+
+def _offload_routed_moe_quiesce(attn):
+    try:
+        offload_plan = attn.offload_plan
+    except AttributeError:
+        return None
+    if offload_plan is None or not offload_plan.runtime.paced_fetch:
+        return None
+    return offload_plan.runtime.quiesce
 
 
 class DecodeLayerOutput:
@@ -414,7 +432,11 @@ class GenericMoeDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
         if isinstance(self.mlp, GenericMoeLayer):
-            hidden_states = self.mlp(hidden_states, expert_load=expert_load)
+            hidden_states = self.mlp(
+                hidden_states,
+                expert_load=expert_load,
+                before_routed_moe=_offload_routed_moe_quiesce(self.self_attn),
+            )
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -515,6 +537,17 @@ class GenericMoeModel(GptModelBase):
             self._initialize_sparse_offload()
         return ok
 
+    def _uses_paced_offload_fetch(self) -> bool:
+        from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
+
+        try:
+            moe_config = self.moe_config
+        except AttributeError:
+            return False
+        if moe_config is None:
+            return False
+        return str(moe_config.moe_strategy or "").strip() in MEGA_MOE_STRATEGIES
+
     def _initialize_sparse_offload(self) -> None:
         descs = self.config.kv_cache_spec_descs
         if not any(
@@ -530,7 +563,10 @@ class GenericMoeModel(GptModelBase):
         )
 
         max_write_rows = self.offload_max_write_rows()
-        storage_signature = offload_plan_signature(self.kv_cache, descs)
+        paced_fetch = self._uses_paced_offload_fetch()
+        storage_signature = offload_plan_signature(
+            self.kv_cache, descs, paced_fetch=paced_fetch
+        )
         signature = (storage_signature, max_write_rows)
         if self._offload_signature == signature:
             return
@@ -540,7 +576,9 @@ class GenericMoeModel(GptModelBase):
         # metadata generation. Repeated graph-wrapper initialization reuses it.
         self.release_sparse_kv_offload()
         if storage_signature:
-            self.offload_plans = build_offload_plans(self.kv_cache, descs)
+            self.offload_plans = build_offload_plans(
+                self.kv_cache, descs, paced_fetch=paced_fetch
+            )
         for (layer, tag), plan in self.offload_plans.items():
             if not self._uses_sparse_mla() or tag != "default":
                 raise ValueError(
