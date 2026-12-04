@@ -221,18 +221,35 @@ def _weight_k_dim(w: Any, s_4: Any, rhs_q_dt: Any, gmm_mod: Any, cpu_packed: boo
     return int(w.shape[1]) * (1 if rhs_q_dt is None else gmm_mod.get_packing_factor(w.dtype, rhs_q_dt))
 
 
+def _maybe_requant_rhs(
+    w: Any, s_4: Any, rhs_block_size: int, rhs_q_dt: Any, cpu_packed: bool, jnp: Any
+) -> Tuple[Any, Any, bool]:
+    if cpu_packed or rhs_block_size < 256 or s_4 is None or "float4_e2m1fn" not in dir(jnp):
+        return w, s_4, False
+    if rhs_q_dt != jnp.float4_e2m1fn or int(w.shape[1]) % rhs_block_size != 0 or int(s_4.shape[1]) != int(w.shape[1]) // 32:
+        return w, s_4, False
+    from .kernels import _requant_to_block_kn
+
+    wq, sc = _requant_to_block_kn(w, s_4[:, :, 0, :], rhs_block_size)
+    return wq, sc[:, :, None, :], True
+
+
 def _run_two_gmm(
     x_in: Any, w13: Any, s13_4: Any, w2: Any, s2_4: Any, gs: Any,
     activation: str, rhs_q_dt: Any, lhs_q_dt: Any, maybe_qlhs: bool, cpu_packed: bool,
-    tokamax_call: Any, apply_act_fn: Any, jnp: Any,
+    tokamax_call: Any, apply_act_fn: Any, jnp: Any, rhs_block_size: int = 32,
 ) -> Any:
     w13_r, s13_r = (_dequant_packed_fp4_cpu(w13, s13_4, jnp), None) if cpu_packed else (w13, s13_4)
     w2_r, s2_r = (_dequant_packed_fp4_cpu(w2, s2_4, jnp), None) if cpu_packed else (w2, s2_4)
+    w13_r, s13_r, req1 = _maybe_requant_rhs(w13_r, s13_r, rhs_block_size, rhs_q_dt, cpu_packed, jnp)
+    w2_r, s2_r, req2 = _maybe_requant_rhs(w2_r, s2_r, rhs_block_size, rhs_q_dt, cpu_packed, jnp)
+    lhs_dt1 = jnp.dtype(jnp.float8_e4m3fn) if req1 else lhs_q_dt
+    lhs_dt2 = jnp.dtype(jnp.float8_e4m3fn) if req2 else lhs_q_dt
     can_fuse = (int(w13_r.shape[-1]) % 256 == 0)
     out1 = tokamax_call(
         lhs=x_in, rhs=w13_r, rhs_scale=s13_r, rhs_bias=None, group_sizes=gs,
         fuse_act=(activation if can_fuse else None), out_dtype=jnp.bfloat16,
-        maybe_quantize_lhs=maybe_qlhs, lhs_quant_dtype=lhs_q_dt, rhs_quant_dtype=rhs_q_dt,
+        maybe_quantize_lhs=(maybe_qlhs or req1), lhs_quant_dtype=lhs_dt1, rhs_quant_dtype=rhs_q_dt,
         use_tokamax=True, multi_core=True,
     )
     if not can_fuse:
@@ -250,7 +267,7 @@ def _run_two_gmm(
     return tokamax_call(
         lhs=out1, rhs=w2_r, rhs_scale=s2_r, rhs_bias=None, group_sizes=gs,
         fuse_act=None, out_dtype=jnp.bfloat16,
-        maybe_quantize_lhs=maybe_qlhs, lhs_quant_dtype=lhs_q_dt, rhs_quant_dtype=rhs_q_dt,
+        maybe_quantize_lhs=(maybe_qlhs or req2), lhs_quant_dtype=lhs_dt2, rhs_quant_dtype=rhs_q_dt,
         use_tokamax=True, multi_core=True,
     )
 
@@ -259,7 +276,7 @@ def ep_moe_w4a8_prefill(
     h_loc: Any, topk_w: Any, topk_ids: Any, w13: Any, s13: Any, w2: Any, s2: Any, *,
     ep_axis: str, ep_size: int, activation: str = "silu", capacity_factor: float = 1.25,
     min_cap: int = 2048, moe_layer_idx: Any = 0, moe_num_layers: int = 1, use_sc_gather: bool = True,
-    use_sc_reduce: bool = True,
+    use_sc_reduce: bool = True, rhs_block_size: int = 32,
 ) -> Any:
     """Shared packed-AG + SparseCore/Tokamax W4A8/FP8 EP MoE prefill with ``psum_scatter``."""
     import jax
@@ -271,6 +288,8 @@ def ep_moe_w4a8_prefill(
     from .kernels import apply_moe_activation
 
     t_loc, hidden = int(h_loc.shape[0]), int(h_loc.shape[1])
+    if t_loc == 0:
+        return jnp.zeros_like(h_loc)
     t_all = t_loc * int(ep_size)
     e_l = int(w13.shape[0]) // max(1, int(moe_num_layers))
     topk = int(topk_ids.shape[1])
@@ -334,7 +353,7 @@ def ep_moe_w4a8_prefill(
         )
         out2 = _run_two_gmm(
             h_s, w13, s13_4, w2, s2_4, gs_gmm, activation, rhs_q_dt, lhs_q_dt, maybe_qlhs, cpu_packed,
-            tokamax_gmm_call, apply_moe_activation, jnp,
+            tokamax_gmm_call, apply_moe_activation, jnp, rhs_block_size=rhs_block_size,
         )[:, :hidden]
         if use_sc and can_sc_reduce:
             dst_sl = jnp.where(valid_c, sl_m, jnp.int32(n_slots))
@@ -357,6 +376,7 @@ def ep_moe_w4a8_prefill(
 def ep_moe_w4a8_decode(
     h_loc: Any, topk_w: Any, topk_ids: Any, w13: Any, s13: Any, w2: Any, s2: Any, *,
     ep_axis: str, ep_size: int, activation: str = "silu", moe_layer_idx: Any = 0, moe_num_layers: int = 1,
+    rhs_block_size: int = 32,
 ) -> Any:
     """Shared packed-AG + counting-sort + compact-``m_cap`` W4A8/FP8 EP MoE decode."""
     import jax.numpy as jnp
@@ -367,6 +387,8 @@ def ep_moe_w4a8_decode(
     from .kernels import apply_moe_activation
 
     t_loc, hidden = int(h_loc.shape[0]), int(h_loc.shape[1])
+    if t_loc == 0:
+        return jnp.zeros_like(h_loc)
     t_all = t_loc * int(ep_size)
     e_l = int(w13.shape[0]) // max(1, int(moe_num_layers))
     topk = int(topk_ids.shape[1])
@@ -404,7 +426,7 @@ def ep_moe_w4a8_decode(
         )
         out2 = _run_two_gmm(
             h_in_pad[tok_s], w13, s13_4, w2, s2_4, gs_gmm, activation, rhs_q_dt, lhs_q_dt, maybe_qlhs, cpu_packed,
-            tokamax_gmm_call, apply_moe_activation, jnp,
+            tokamax_gmm_call, apply_moe_activation, jnp, rhs_block_size=rhs_block_size,
         )[:, :hidden]
         tok_dst = jnp.where(valid, tok_s, jnp.int32(t_all))
         upd = (out2.astype(jnp.float32) * wts_s[:, None]).astype(jnp.bfloat16)

@@ -95,9 +95,11 @@ def fp8_decode_linear_w8a16(
         return lax.dot_general(x_2d, w_c, dimension_numbers=(cdim, ((), ())), preferred_element_type=f32).astype(dt).reshape(*lead, n)
     w_f8 = lax.bitcast_convert_type(w_arr, jnp.float8_e4m3fn) if w_arr.dtype.kind in ("u", "i") else w_arr
     x_in, ws = (x_2d if x_2d.dtype == bf16 else x_2d.astype(bf16)), jnp.asarray(w_s, f32)
-    if ws.ndim <= 1 or (ws.ndim == 2 and ws.shape in ((1, n), (n, 1))):
+    pc_shape = (n, 1) if w_is_nk else (1, n)
+    if ws.ndim <= 1 or (ws.ndim == 2 and ws.shape == pc_shape):
         acc = lax.dot_general(x_in, w_f8, dimension_numbers=(cdim, ((), ())), preferred_element_type=f32)
-        return (acc * (ws if ws.ndim == 0 else ws.reshape(1, n))).astype(dt).reshape(*lead, n)
+        ws_bc = ws if ws.ndim == 0 else (ws.reshape(()) if ws.size == 1 else ws.reshape(1, n))
+        return (acc * ws_bc).astype(dt).reshape(*lead, n)
     if ws.ndim != 2:
         raise ValueError(f"Unsupported FP8 weight scale shape {tuple(ws.shape)} for (K={k}, N={n})")
     s_kn, w_kn = (ws.T, w_f8.T) if w_is_nk else (ws, w_f8)
@@ -207,7 +209,12 @@ def fp8_dense_dot(
     x_2d, w_q_f8, w_s_f32 = jnp.asarray(x, jnp.bfloat16), _as_f8(fp8_pair[0], jnp, lax), jnp.asarray(fp8_pair[1], jnp.float32)
     w_ndim = int(w_q_f8.ndim)
     n_out, n_in = (int(w_q_f8.shape[0]), int(w_q_f8.shape[1])) if w_ndim == 2 else (0, 0)
-    if w_ndim == 2 and w_q_f8.dtype == jnp.float8_e4m3fn and (n_out % 128) == 0 and (n_in % 128) == 0 and w_s_f32.size in (n_out, 1):
+    pc_scale = (
+        w_s_f32.ndim == 0
+        or (w_s_f32.ndim == 1 and w_s_f32.size in (n_out, 1))
+        or (w_s_f32.ndim == 2 and w_s_f32.shape in ((n_out, 1), (1, 1)))
+    )
+    if w_ndim == 2 and w_q_f8.dtype == jnp.float8_e4m3fn and (n_out % 128) == 0 and (n_in % 128) == 0 and pc_scale:
         from rtp_llm.tpu.worker.kernels.fp8 import quantized_matmul as qm
         n_batch = int(x_2d.shape[0])
         use_f8 = n_batch > int(w8a16_max_rows)

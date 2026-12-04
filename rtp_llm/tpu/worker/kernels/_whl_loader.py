@@ -15,6 +15,7 @@ __all__ = [
     "ensure_tpu_inference_loaded",
     "get_device_name",
     "get_dtype_packing",
+    "get_mesh_shape_product",
     "import_tokamax",
     "import_tpu_inference",
     "init_logger",
@@ -142,9 +143,50 @@ def get_dtype_packing(dtype: Any) -> int:
     return 32 // jax_dtypes.itemsize_bits(dtype)
 
 
+def get_mesh_shape_product(mesh: Any, axes: Any) -> int:
+    """Return product of ``mesh.shape`` sizes for ``axes`` (1 when missing/None)."""
+    if axes is None:
+        return 1
+    axis_list = [axes] if type(axes) is str else list(axes)
+    prod = 1
+    for ax in axis_list:
+        if ax is not None and ax in mesh.shape:
+            prod *= int(mesh.shape[ax])
+    return prod
+
+
+class _StubShardingAxisName:
+    """Lightweight ``tpu_inference.layers.common.sharding.ShardingAxisName`` stub."""
+
+    SEQUENCE = ("data", "attn_dp", "attn_dp_expert")
+    ATTN_DATA = ("data", "pcp", "attn_dp", "attn_dp_expert")
+    ATTN_DATA_EXPERT = ("attn_dp_expert", "expert")
+    MLP_DATA = ("data", "attn_dp", "attn_dp_expert")
+    ATTN_HEAD = ("model", "expert", "dcp")
+    KV_HEAD = ("model", "expert")
+    ATTN_TENSOR = None
+    MLP_TENSOR = ("attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")
+    MOE_TENSOR = ("attn_dp", "model", "dcp", "pcp")
+    EXPERT = ("attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")
+    EXPERT_DATA = ("data", "attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")
+    VOCAB = ("attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")
+    MODEL = "model"
+    MODEL_1 = "model"
+    MODEL_2 = "expert"
+    BATCH = ("data", "attn_dp", "attn_dp_expert")
+    KV_CONTEXT = ("pcp", "dcp")
+    PREFILL_CONTEXT = "pcp"
+    VIT_BATCH = ("data", "attn_dp", "attn_dp_expert")
+    VIT_MODEL = "model"
+
+
 def ensure_tpu_inference_loaded() -> None:
     """Register ``tpu_inference`` wheel search path without running its ``__init__``."""
-    if "tpu_inference.utils" in sys.modules and "tpu_inference.logger" in sys.modules:
+    if (
+        "tpu_inference.utils" in sys.modules
+        and "tpu_inference.logger" in sys.modules
+        and "tpu_inference.layers.common.sharding" in sys.modules
+    ):
         return
     if "tpu_inference" not in sys.modules:
         spec = importlib.util.find_spec("tpu_inference")
@@ -170,7 +212,25 @@ def ensure_tpu_inference_loaded() -> None:
         utils_mod.TPU_HEAD_SIZE_ALIGNMENT = TPU_HEAD_SIZE_ALIGNMENT  # type: ignore[attr-defined]
         utils_mod.get_device_name = get_device_name  # type: ignore[attr-defined]
         utils_mod.get_dtype_packing = get_dtype_packing  # type: ignore[attr-defined]
+        utils_mod.get_mesh_shape_product = get_mesh_shape_product  # type: ignore[attr-defined]
         sys.modules["tpu_inference.utils"] = utils_mod
+
+    if "tpu_inference.layers" not in sys.modules:
+        layers_mod = types.ModuleType("tpu_inference.layers")
+        layers_mod.__path__ = []  # type: ignore[attr-defined]
+        sys.modules["tpu_inference.layers"] = layers_mod
+
+    if "tpu_inference.layers.common" not in sys.modules:
+        common_mod = types.ModuleType("tpu_inference.layers.common")
+        common_mod.__path__ = []  # type: ignore[attr-defined]
+        sys.modules["tpu_inference.layers.common"] = common_mod
+
+    if "tpu_inference.layers.common.sharding" not in sys.modules:
+        shard_mod = types.ModuleType("tpu_inference.layers.common.sharding")
+        shard_mod.ShardingAxisName = _StubShardingAxisName  # type: ignore[attr-defined]
+        shard_mod.MESH_AXIS_NAMES = ("data", "attn_dp", "attn_dp_expert", "expert", "model", "dcp", "pcp")  # type: ignore[attr-defined]
+        shard_mod.MESH_AXIS_NAMES_2D = ("data", "model")  # type: ignore[attr-defined]
+        sys.modules["tpu_inference.layers.common.sharding"] = shard_mod
 
 
 def import_tpu_inference(submodule: str) -> Any:

@@ -212,14 +212,9 @@ def ep_dispatch_mxfp8_ragged_a2a(
     if out_dtype is None:
         out_dtype = x_loc.dtype
     e_loc = int(w_gate_up_q.shape[0])
-    t_loc, h_dim = int(x_loc.shape[0]), int(x_loc.shape[1])
-    if t_loc == 0:
+    if int(x_loc.shape[0]) == 0:
         return jnp.zeros(x_loc.shape, dtype=out_dtype)
-    topk = int(topk_ids_loc.shape[1])
-    n_pair = t_loc * topk
-    ep_idx = jax.lax.axis_index(ep_axis_name)
-    ep_size = w_gate_up_q.shape[0] * 0 + jax.lax.psum(jnp.int32(1), ep_axis_name)
-    _ = ep_size
+    from rtp_llm.tpu.worker.kernels.moe_dispatch import ragged_a2a_schedule_and_dispatch
     from rtp_llm.tpu.worker.modules.moe import ep_moe
 
     if jax.default_backend() != "tpu" or not ep_moe._has_ragged_a2a(jax):
@@ -230,64 +225,23 @@ def ep_dispatch_mxfp8_ragged_a2a(
         )
 
     xq_loc, xs_loc = quantize_for_ep_dispatch(x_loc)
-    flat_eid = topk_ids_loc.reshape(-1)
-    flat_wt = topk_weights_loc.astype(jnp.float32).reshape(-1)
-    flat_tok = jnp.repeat(jnp.arange(t_loc, dtype=jnp.int32), topk)
-    dst_rank = flat_eid // e_loc
-    loc_eid = flat_eid % e_loc
-
-    order = jnp.argsort(dst_rank * e_loc + loc_eid, stable=True)
-    s_dst = dst_rank[order]
-    s_eid = loc_eid[order]
-    s_tok = flat_tok[order]
-    s_wt = flat_wt[order]
-    s_xq = xq_loc[s_tok]
-    s_xs = xs_loc[s_tok]
-
-    dummy_all = jax.lax.all_gather(jnp.zeros((1,), dtype=jnp.int32), ep_axis_name, axis=0, tiled=True)
-    n_ranks = int(dummy_all.shape[0])
-    send_sizes = jnp.bincount(s_dst, length=n_ranks).astype(jnp.int32)
-    input_offsets = (jnp.cumsum(send_sizes) - send_sizes).astype(jnp.int32)
-    send_matrix = jax.lax.all_gather(send_sizes, ep_axis_name, axis=0)
-    recv_sizes = send_matrix[:, ep_idx].astype(jnp.int32)
-    recv_offsets = (jnp.cumsum(recv_sizes) - recv_sizes).astype(jnp.int32)
-    output_offsets = (jnp.cumsum(send_matrix, axis=0) - send_matrix)[ep_idx].astype(jnp.int32)
-
-    buf_cap = n_ranks * n_pair
-    recv_xq = jax.lax.ragged_all_to_all(
-        s_xq, jnp.zeros((buf_cap, h_dim), dtype=s_xq.dtype),
-        input_offsets, send_sizes, output_offsets, recv_sizes, axis_name=ep_axis_name,
+    return ragged_a2a_schedule_and_dispatch(
+        xq_loc,
+        topk_ids_loc,
+        topk_weights_loc,
+        e_loc,
+        lambda xq_s, xs_s, gs: mxfp_moe_ffn(
+            xq_s, xs_s, w_gate_up_q, w_gate_up_s, w_down_q, w_down_s, group_sizes=gs,
+            activation=activation, rhs_layout=rhs_layout,
+            mode="tokamax" if gemm_mode in ("auto", "scaled_matmul") else gemm_mode, out_dtype=jnp.float32,
+        ),
+        ep_axis=ep_axis_name,
+        xs_loc=xs_loc,
+        xs_pad_fill=full_e8m0_unit((1,), xs_loc.dtype).reshape(()),
+        wire_dtype=jnp.float32,
+        out_dtype=out_dtype,
+        schedule_fn=ep_moe.ragged_a2a_schedule,
     )
-    recv_xs = jax.lax.ragged_all_to_all(
-        s_xs, full_e8m0_unit((buf_cap, int(xs_loc.shape[1])), s_xs.dtype),
-        input_offsets, send_sizes, output_offsets, recv_sizes, axis_name=ep_axis_name,
-    )
-    recv_eid = jax.lax.ragged_all_to_all(
-        s_eid, jnp.zeros((buf_cap,), dtype=jnp.int32),
-        input_offsets, send_sizes, output_offsets, recv_sizes, axis_name=ep_axis_name,
-    )
-
-    total_recv = jnp.sum(recv_sizes)
-    valid_r = jnp.arange(buf_cap, dtype=jnp.int32) < total_recv
-    sort_key = jnp.where(valid_r, recv_eid, jnp.int32(e_loc))
-    r_order = jnp.argsort(sort_key, stable=True)
-    group_sizes = jnp.bincount(sort_key, length=e_loc + 1)[:e_loc].astype(jnp.int32)
-
-    y_sorted = mxfp_moe_ffn(
-        recv_xq[r_order], recv_xs[r_order], w_gate_up_q, w_gate_up_s, w_down_q, w_down_s, group_sizes=group_sizes,
-        activation=activation, rhs_layout=rhs_layout,
-        mode="tokamax" if gemm_mode in ("auto", "scaled_matmul") else gemm_mode, out_dtype=jnp.float32,
-    )
-    y_recv = jnp.zeros((buf_cap, h_dim), dtype=jnp.float32).at[r_order].set(y_sorted)
-
-    out_back_offsets = (jnp.cumsum(send_matrix, axis=1) - send_matrix)[:, ep_idx].astype(jnp.int32)
-    y_back = jax.lax.ragged_all_to_all(
-        y_recv, jnp.zeros((n_pair, h_dim), dtype=jnp.float32),
-        recv_offsets, recv_sizes, out_back_offsets, send_sizes, axis_name=ep_axis_name,
-    )
-    y_weighted = y_back * s_wt[:, None]
-    out_loc = jnp.zeros((t_loc, h_dim), dtype=jnp.float32).at[s_tok].add(y_weighted)
-    return out_loc.astype(out_dtype)
 
 
 def mxfp_ep_moe_forward(

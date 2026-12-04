@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Low-token MoE decode options, in-kernel top-k, and CPU-JAX twin (U-M6)."""
+"""Low-token MoE decode options and in-kernel top-k (U-M6)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ _FP8_MAX = 448.0
 __all__ = [
     "LowtokDecodeOpts", "MOE_DECODE_LOWTOK_OPTS_ENV", "MOE_LOWTOK_DEFAULT_MAX_TOKENS",
     "_LANE", "_NEG", "_ROW_TILE", "_VMEM_FRACTION", "_VMEM_MARGIN",
-    "align_rows", "fused_moe_decode_cpu_twin", "lowtok_opts_enabled", "lowtok_vmem_budget",
+    "align_rows", "lowtok_opts_enabled", "lowtok_vmem_budget",
     "resolve_lowtok_opts", "resolve_w13_parts", "ring_units_for_w13_parts", "select_topk_table", "vmem_budget_limit",
 ]
 
@@ -203,82 +203,3 @@ def _coeff_from_topk(
     for r in range(int(ids.shape[1])):
         coeff = coeff + (ids[:, r : r + 1] == e_ids).astype(jnp.float32) * wts[:, r : r + 1]
     return coeff
-
-
-def fused_moe_decode_cpu_twin(
-    hidden: Any, w1: Any, w2: Any, w1_scale: Any, w2_scale: Any,
-    shared_w1: Any, shared_w1_scale: Any, shared_w2: Any, shared_w2_scale: Any,
-    shared_gate_weight: Any, topk_weights: Any = None, topk_ids: Any = None, *,
-    routed_scale: float = 1.0, expert_start: int = 0, i_block: Optional[int] = None,
-    n_chunk: int = 512, q_block: int = 512, router_logits: Any = None, topk: Optional[int] = None,
-) -> Any:
-    """Exact JAX W8A8 numerical twin of `fused_moe_decode` / `fused_moe_decode_lowtok`."""
-    import jax
-    import jax.numpy as jnp
-
-    x_bf16 = jnp.asarray(hidden, jnp.bfloat16)
-    tokens, h = x_bf16.shape
-    experts, inter, _ = w2.shape
-    weight_dtype = w1.dtype
-    qmax = float(jnp.finfo(weight_dtype).max)
-
-    def _quant_blocks(mat, blk_sz):
-        out = []
-        for k in range(0, mat.shape[1], blk_sz):
-            b = mat[:, k : k + blk_sz].astype(jnp.float32)
-            s = jnp.max(jnp.abs(b), axis=1, keepdims=True) / qmax
-            out.append(((b * jnp.where(s == 0, 0.0, 1.0 / s)).astype(weight_dtype), s))
-        return out
-
-    x_blocks = _quant_blocks(x_bf16, q_block)
-
-    def _mm_blocks(blocks, w_mat, blk_sz):
-        acc_m = None
-        for idx, (bq, bs) in enumerate(blocks):
-            p = jnp.matmul(bq, w_mat[idx * blk_sz : (idx + 1) * blk_sz, :], preferred_element_type=jnp.float32) * bs
-            acc_m = p if acc_m is None else acc_m + p
-        return acc_m
-
-    def _accum_expert(acc_out, gu, coeff_col, s1_row, w2_mat, s2_row):
-        width = gu.shape[1] // 2
-        gu = gu * s1_row
-        mid = jnp.where(coeff_col != 0, jax.nn.silu(gu[:, :width]) * gu[:, width:] * coeff_col, 0.0)
-        qa = min(q_block, width)
-        m_blocks = _quant_blocks(mid, qa)
-        cols = [
-            _mm_blocks(m_blocks, w2_mat[:, n : n + n_chunk], qa) * s2_row[:, n : n + n_chunk]
-            for n in range(0, h, n_chunk)
-        ]
-        return acc_out + jnp.concatenate(cols, axis=1)
-
-    if router_logits is not None:
-        if topk is None:
-            raise ValueError("topk required with router_logits")
-        eg = router_logits.shape[1]
-        rl = jnp.pad(jnp.asarray(router_logits, jnp.float32), ((0, 0), (0, (-eg) % _LANE)), constant_values=_NEG)
-        coeff = select_topk_table(rl, topk, from_logits=True)[:, int(expert_start) : int(expert_start) + experts]
-        if routed_scale != 1.0:
-            coeff = coeff * jnp.float32(routed_scale)
-    else:
-        coeff = _coeff_from_topk(
-            jnp.asarray(topk_ids, jnp.int32), topk_weights, experts, int(expert_start), routed_scale, x_bf16.dtype, jnp
-        )
-
-    acc = jnp.zeros((tokens, h), jnp.float32)
-    sg = (
-        jnp.ones((tokens, 1), jnp.float32)
-        if shared_gate_weight is None
-        else jax.nn.sigmoid(jnp.dot(x_bf16, jnp.asarray(shared_gate_weight, x_bf16.dtype), preferred_element_type=jnp.float32))
-    )
-    acc = _accum_expert(acc, _mm_blocks(x_blocks, shared_w1, q_block), sg, shared_w1_scale.reshape(1, -1), shared_w2, shared_w2_scale.reshape(1, -1))
-    active = jnp.any(coeff != 0, axis=0)
-    ib = inter if i_block is None else int(i_block)
-    for e in range(experts):
-        if not bool(active[e]):
-            continue
-        c_col = coeff[:, e : e + 1]
-        for b0 in range(0, inter, ib):
-            w1_blk = jnp.concatenate([w1[e, :, b0 : b0 + ib], w1[e, :, inter + b0 : inter + b0 + ib]], axis=1)
-            s1_blk = jnp.concatenate([w1_scale[e, 0, :, b0 : b0 + ib], w1_scale[e, 0, :, inter + b0 : inter + b0 + ib]], axis=1)
-            acc = _accum_expert(acc, _mm_blocks(x_blocks, w1_blk, q_block), c_col, s1_blk, w2[e, b0 : b0 + ib, :], w2_scale[e, 0])
-    return acc.astype(x_bf16.dtype)

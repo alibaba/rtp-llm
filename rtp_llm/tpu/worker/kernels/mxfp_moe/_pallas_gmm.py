@@ -32,7 +32,7 @@ def _pad_e8m0(arr: Any, new_m: Optional[int], new_last: int, *, pad_k_mid: int =
     if new_m is not None:
         u8 = _pad_axis0(u8, new_m, fill_val=E8M0_BIAS)
     if pad_k_mid > 0:
-        u8 = jnp.pad(u8, [(0, 0), (0, pad_k_mid), (0, 0)], constant_values=E8M0_BIAS)
+        u8 = jnp.pad(u8, [(0, 0), (0, pad_k_mid)] + [(0, 0)] * (u8.ndim - 2), constant_values=E8M0_BIAS)
     u8 = _pad_last(u8, new_last, fill_val=E8M0_BIAS)
     return jax.lax.bitcast_convert_type(u8, jnp.float8_e8m0fnu) if is_native else u8
 
@@ -92,7 +92,8 @@ def _tpu_pallas_grouped_w4a8(
     m_orig, k_orig = int(lhs_q.shape[0]), int(lhs_q.shape[1])
     if rhs_layout == "nk":
         e_num, n_orig = int(rhs_q.shape[0]), int(rhs_q.shape[1])
-        rhs_kn, rhs_s_kn = jnp.swapaxes(rhs_q, 1, 2), jnp.swapaxes(rhs_s, 1, 2)
+        rhs_kn = jnp.swapaxes(rhs_q, 1, 2)
+        rhs_s_kn = jnp.swapaxes(rhs_s, 1, 3) if rhs_s.ndim == 4 else jnp.swapaxes(rhs_s, 1, 2)
     else:
         e_num, n_orig = int(rhs_q.shape[0]), int(rhs_q.shape[2])
         rhs_kn, rhs_s_kn = rhs_q, rhs_s
@@ -119,7 +120,7 @@ def _tpu_pallas_grouped_w4a8(
     num_k = k_pad // tile_k
     tk_blocks = tile_k // MXFP_GROUP_SIZE
     lhs_s_tiled = jnp.swapaxes(lhs_sp.reshape(m_pad // sublane, sublane, num_k, tk_blocks), 1, 2)
-    rhs_s_tiled = rhs_sp[:, :, None, :]
+    rhs_s_tiled = rhs_sp if rhs_sp.ndim == 4 else rhs_sp[:, :, None, :]
     gs_i32 = jnp.asarray(group_sizes, dtype=jnp.int32).reshape(e_num)
 
     def _tile_matmul(l_q: Any, l_s: Any, r_q: Any, r_s: Any) -> Any:

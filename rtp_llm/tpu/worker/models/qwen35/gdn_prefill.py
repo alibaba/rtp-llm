@@ -2,7 +2,7 @@
 """Qwen3.5 multi-sequence Conv1D and chunked Pallas / WY CP-GDN prefill kernels (lazy JAX)."""
 from __future__ import annotations
 
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import gdn_kda as mod_gdn
 from rtp_llm.tpu.worker.modules.base import norms as mod_norms
@@ -59,18 +59,23 @@ def _conv1d_multi_seq(
     s0 = jnp.full((n_slots,), i32(1 << 29)).at[jnp.where(val, sid, i32(0))].min(jnp.where(val & starts, g_t, i32(1 << 29)))
     if has_cp:
         s0 = lax.pmin(s0, cp_ax)
-    acc = jnp.zeros((t_loc, cdim), f32)
-    for j in range(ker):
-        pj = g_t - i32(km1 - j)
-        s0t = s0[sid]
-        res_m = val & has_c[sid] & (pj < s0t) & (pj >= s0t - km1)
-        tok_m = val & ev[j : j + t_loc] & (es[j : j + t_loc] == sid)
-        src_val = jnp.where(
+    s0t = s0[sid]
+    res_base = val & has_c[sid]
+
+    def _gather_src(pj: Any, idx_slice: Any, extra_tok_mask: Any = None) -> Any:
+        res_m = res_base & (pj < s0t) & (pj >= s0t - km1)
+        tok_m = val & ev[idx_slice] & (es[idx_slice] == sid)
+        if extra_tok_mask is not None:
+            tok_m = tok_m & extra_tok_mask
+        return jnp.where(
             res_m[:, None],
             c_in[sid, :, jnp.clip(km1 - (s0t - pj), 0, km1 - 1)].astype(f32),
-            jnp.where(tok_m[:, None], eq[j : j + t_loc].astype(f32), f32(0.0)),
+            jnp.where(tok_m[:, None], eq[idx_slice].astype(f32), f32(0.0)),
         )
-        acc = acc + src_val * cw2[:, j][None, :]
+
+    acc = jnp.zeros((t_loc, cdim), f32)
+    for j in range(ker):
+        acc = acc + _gather_src(g_t - i32(km1 - j), slice(j, j + t_loc)) * cw2[:, j][None, :]
     y = jnp.where(val[:, None], acc * mod_norms.sigmoid(acc, jnp=jnp), f32(0.0)).astype(qkv.dtype)
     se = jnp.full((n_slots,), i32(-1)).at[jnp.where(val, sid, i32(0))].max(jnp.where(val, g_t, i32(-1)))
     if has_cp:
@@ -88,21 +93,8 @@ def _conv1d_multi_seq(
         return y, c_out.swapaxes(1, 2)
     if tap_slot is None:
         return y, c_out.swapaxes(1, 2), jnp.zeros((k_taps, cdim, km1), f32)
-    s0t = s0[sid]
     tok_idx = jnp.arange(t_loc, dtype=i32)
-    cols = []
-    for j in range(km1):
-        pj = g_t - i32(km1 - 1 - j)
-        idx_j = tok_idx + i32(1 + j)
-        res_m = val & has_c[sid] & (pj < s0t) & (pj >= s0t - km1)
-        tok_m = val & ev[idx_j] & (es[idx_j] == sid) & (pj >= s0t)
-        cols.append(
-            jnp.where(
-                res_m[:, None],
-                c_in[sid, :, jnp.clip(km1 - (s0t - pj), 0, km1 - 1)].astype(f32),
-                jnp.where(tok_m[:, None], eq[idx_j].astype(f32), f32(0.0)),
-            )
-        )
+    cols = [_gather_src(g_t - i32(km1 - 1 - j), tok_idx + i32(1 + j), (g_t - i32(km1 - 1 - j)) >= s0t) for j in range(km1)]
     tok_conv = jnp.stack(cols, axis=-1)
     ts_idx = jnp.where(val & (tap_slot >= 0) & (tap_slot < k_taps), tap_slot, i32(k_taps))
     conv_taps = jnp.zeros((k_taps, cdim, km1), f32).at[ts_idx].set(tok_conv, mode="drop")
@@ -221,6 +213,17 @@ def _gdn_multi_seq_recurrence(
     mid_cont_loc = jnp.any(val & starts & (g_t > first_g) & has_r[sid])
     has_mid_cont = (lax.pmax(mid_cont_loc.astype(i32), cp_ax) > 0) if has_cp else mid_cont_loc
 
+    def _finish_single(rf: Any, h_chunks: Any) -> Any:
+        rf_fin = lax.psum(jnp.where(cp_idx == cp_sz - 1, rf, zh), cp_ax) if has_cp else rf
+        has_any = lax.pmax(jnp.any(val).astype(i32), cp_ax) > 0 if has_cp else jnp.any(val)
+        r_u = jnp.where(has_any, jnp.zeros((n_slots, nv, dk, dv), f32).at[s0].set(rf_fin), jnp.zeros((n_slots, nv, dk, dv), f32))
+        if k_taps <= 0:
+            return r_u
+        ts_e, val_e = ts_in.reshape(nt, c_sz)[:, -1], val.reshape(nt, c_sz)[:, -1]
+        end_idx = jnp.where(val_e & (ts_e >= 0) & (ts_e < k_taps), ts_e, i32(k_taps))
+        rec_taps = jnp.zeros((k_taps, nv, dk, dv), f32).at[end_idx].set(h_chunks, mode="drop")
+        return r_u, (lax.psum(rec_taps, cp_ax) if has_cp else rec_taps)
+
     def _run_pallas_single(_: Any) -> Any:
         init_r = jnp.where(has_r[s0], r_in[s0], zh)
         starts_eff = jnp.where(g_t == first_g, starts & (~has_r[s0]), starts)
@@ -229,23 +232,14 @@ def _gdn_multi_seq_recurrence(
             dk=dk, dv=dv, cp_axis=(cp_ax if has_cp else "cp"), cp_size=(cp_sz if has_cp else 1),
             init_rec=init_r, tap_stride_chunks=(1 if k_taps > 0 else None),
         )
-        o_s, rf = res_s[0], res_s[1]
-        rf_fin = lax.psum(jnp.where(cp_idx == cp_sz - 1, rf, zh), cp_ax) if has_cp else rf
-        has_any = lax.pmax(jnp.any(val).astype(i32), cp_ax) > 0 if has_cp else jnp.any(val)
-        r_u = jnp.where(has_any, jnp.zeros((n_slots, nv, dk, dv), f32).at[s0].set(rf_fin), jnp.zeros((n_slots, nv, dk, dv), f32))
+        fin = _finish_single(res_s[1], res_s[2] if k_taps > 0 else None)
         if k_taps <= 0:
-            return o_s.astype(v.dtype), r_u
-        ts_e = ts_in.reshape(nt, c_sz)[:, -1]
-        val_e = val.reshape(nt, c_sz)[:, -1]
-        end_idx = jnp.where(val_e & (ts_e >= 0) & (ts_e < k_taps), ts_e, i32(k_taps))
-        rec_taps = jnp.zeros((k_taps, nv, dk, dv), f32).at[end_idx].set(res_s[2], mode="drop")
-        if has_cp:
-            rec_taps = lax.psum(rec_taps, cp_ax)
-        return o_s.astype(v.dtype), r_u, rec_taps
+            return res_s[0].astype(v.dtype), fin
+        return res_s[0].astype(v.dtype), fin[0], fin[1]
 
-    def _compute_inputs() -> Tuple[Any, Any, Any, Any, Any, Any]:
-        qf, kf, vf = q.astype(f32), k.astype(f32), v.astype(f32)
-        q_hat = qf * lax.rsqrt(jnp.sum(qf * qf, -1, keepdims=True) + f32(1e-6)) * f32(dk**-0.5)
+    def _compute_inputs(*, need_q: bool = True) -> Tuple[Any, Any, Any, Any, Any, Any]:
+        qf, kf, vf = (q.astype(f32) if need_q else None), k.astype(f32), v.astype(f32)
+        q_hat = None if qf is None else (qf * lax.rsqrt(jnp.sum(qf * qf, -1, keepdims=True) + f32(1e-6)) * f32(dk**-0.5))
         k_hat = kf * lax.rsqrt(jnp.sum(kf * kf, -1, keepdims=True) + f32(1e-6))
         gx = a.astype(f32) + dt_bias.astype(f32).reshape(1, nv)
         sp_gx = jnp.where(gx > f32(20.0), gx, jnp.log1p(jnp.exp(jnp.minimum(gx, f32(20.0)))))
@@ -261,15 +255,8 @@ def _gdn_multi_seq_recurrence(
             is_e = is_e.at[-1].set(val[-1] & (~(val[-1] & nv0 & (~nst) & (sid[-1] == ns0))))
         return q_hat, k_hat, vf, gl, bt, is_e
 
-    def _run_pallas_multi(_: Any) -> Any:
-        init_r = jnp.where(has_r[s0], r_in[s0], zh)
-        starts_eff = jnp.where(g_t == first_g, starts & (~has_r[s0]), starts)
-        o_s, rf, h_chunks = mod_gdn.cp_gdn_forward(
-            jnp, lax, q, k, v, a, b, a_log, dt_bias, val, starts_eff, sid,
-            dk=dk, dv=dv, cp_axis=(cp_ax if has_cp else "cp"), cp_size=(cp_sz if has_cp else 1),
-            init_rec=init_r, tap_stride_chunks=1,
-        )
-        _, k_hat, vf, gl, bt, is_e = _compute_inputs()
+    def _extract_multi_states(init_r: Any, starts_eff: Any, rf: Any, h_chunks: Any) -> Tuple[Any, Any]:
+        _, k_hat, vf, gl, bt, is_e = _compute_inputs(need_q=False)
         if has_cp:
             fwd = [(i, i + 1) for i in range(cp_sz - 1)]
             h_enter_0 = jnp.where(cp_idx == 0, init_r, lax.ppermute(rf, cp_ax, fwd))
@@ -279,15 +266,10 @@ def _gdn_multi_seq_recurrence(
         r_zero = jnp.zeros((n_slots, nv, dk, dv), f32)
         taps_zero = jnp.zeros((max(1, k_taps), nv, dk, dv), f32)
 
-        k_c = k_hat.reshape(nt, c_sz, nk, dk)
-        v_c = vf.reshape(nt, c_sz, nv, dv)
-        gl_c = gl.reshape(nt, c_sz, nv)
-        bt_c = bt.reshape(nt, c_sz, nv)
-        val_c = val.reshape(nt, c_sz)
-        st_c = starts_eff.reshape(nt, c_sz)
-        sid_c = sid.reshape(nt, c_sz)
-        ise_c = is_e.reshape(nt, c_sz)
-        ts_c = ts_in.reshape(nt, c_sz)
+        k_c, v_c = k_hat.reshape(nt, c_sz, nk, dk), vf.reshape(nt, c_sz, nv, dv)
+        gl_c, bt_c = gl.reshape(nt, c_sz, nv), bt.reshape(nt, c_sz, nv)
+        val_c, st_c, sid_c = val.reshape(nt, c_sz), starts_eff.reshape(nt, c_sz), sid.reshape(nt, c_sz)
+        ise_c, ts_c = is_e.reshape(nt, c_sz), ts_in.reshape(nt, c_sz)
         mid_end = jnp.any(ise_c[:, :-1] & val_c[:, 1:], axis=1) if c_sz > 1 else jnp.zeros((nt,), jnp.bool_)
         mid_tap = (jnp.any(val_c[:, :-1] & (ts_c[:, :-1] >= 0) & (ts_c[:, :-1] < k_taps), axis=1) if (k_taps > 0 and c_sz > 1) else jnp.zeros((nt,), jnp.bool_))
         needs_intra = mid_end | mid_tap
@@ -337,8 +319,35 @@ def _gdn_multi_seq_recurrence(
             r_u = lax.psum(r_u, cp_ax)
             if k_taps > 0:
                 t_u = lax.psum(t_u, cp_ax)
+        return r_u, t_u
+
+    def _run_pallas_multi(_: Any) -> Any:
+        init_r = jnp.where(has_r[s0], r_in[s0], zh)
+        starts_eff = jnp.where(g_t == first_g, starts & (~has_r[s0]), starts)
+        o_s, rf, h_chunks = mod_gdn.cp_gdn_forward(
+            jnp, lax, q, k, v, a, b, a_log, dt_bias, val, starts_eff, sid,
+            dk=dk, dv=dv, cp_axis=(cp_ax if has_cp else "cp"), cp_size=(cp_sz if has_cp else 1),
+            init_rec=init_r, tap_stride_chunks=1,
+        )
+        r_u, t_u = _extract_multi_states(init_r, starts_eff, rf, h_chunks)
         if k_taps <= 0:
             return o_s.astype(v.dtype), r_u
+        return o_s.astype(v.dtype), r_u, t_u
+
+    def _run_pallas_tapped(_: Any) -> Any:
+        init_r = jnp.where(has_r[s0], r_in[s0], zh)
+        starts_eff = jnp.where(g_t == first_g, starts & (~has_r[s0]), starts)
+        o_s, rf, h_chunks = mod_gdn.cp_gdn_forward(
+            jnp, lax, q, k, v, a, b, a_log, dt_bias, val, starts_eff, sid,
+            dk=dk, dv=dv, cp_axis=(cp_ax if has_cp else "cp"), cp_size=(cp_sz if has_cp else 1),
+            init_rec=init_r, tap_stride_chunks=1,
+        )
+        r_u, t_u = lax.cond(
+            is_single_use,
+            lambda _: _finish_single(rf, h_chunks),
+            lambda _: _extract_multi_states(init_r, starts_eff, rf, h_chunks),
+            None,
+        )
         return o_s.astype(v.dtype), r_u, t_u
 
     def _run_multi_chunked(_: Any) -> Any:
@@ -436,6 +445,8 @@ def _gdn_multi_seq_recurrence(
             return o_loc.astype(v.dtype), r_u
         return o_loc.astype(v.dtype), r_u, t_u
 
+    if k_taps > 0:
+        return lax.cond(has_mid_cont, _run_multi_chunked, _run_pallas_tapped, None)
     return lax.cond(
         is_single_use,
         _run_pallas_single,

@@ -36,6 +36,7 @@ CATALOG = (
     _cpu("test_gmm_counting_sort.py"),
     _cpu("test_layer_compile_and_sampling.py"),
     _cpu("test_models_common.py"),
+    _cpu("test_moe_dispatch.py"),
     _cpu("test_multi_node_pipeline.py"),
     _cpu("test_multihost_spmd_placement.py"),
     _cpu("test_mxfp_moe.py"),

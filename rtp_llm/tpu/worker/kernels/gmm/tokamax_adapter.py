@@ -175,6 +175,7 @@ def _expert_matmul_col_slice(
     lhs_2d: jax.Array, rhs_g: jax.Array, rhs_scale_g: Optional[jax.Array], lhs_scale: Optional[jax.Array],
     *, col_start: int, col_end: int, rhs_qbs: int, has_rhs_scale: bool, dequant_before_matmul: bool,
     should_quantize_lhs: bool, lhs_q_dtype: Optional[jnp.dtype], acc_dtype: jnp.dtype,
+    deq_dtype: jnp.dtype = jnp.bfloat16,
 ) -> jax.Array:
     """Mirror one N-partition of tokamax ``inner_kernel._matmul``."""
     size_m, size_k = lhs_2d.shape
@@ -184,10 +185,11 @@ def _expert_matmul_col_slice(
     if dequant_before_matmul:
         assert rhs_scale_g is not None
         rhs_deq = (
-            rhs_slice.astype(lhs_2d.dtype).reshape(size_k // rhs_qbs, rhs_qbs, col_size)
-            * rhs_scale_g[:, 0:1, col_start:col_end].astype(lhs_2d.dtype)
+            rhs_slice.astype(deq_dtype).reshape(size_k // rhs_qbs, rhs_qbs, col_size)
+            * rhs_scale_g[:, 0:1, col_start:col_end].astype(deq_dtype)
         ).reshape(size_k, col_size)
-        return _mm_acc(lhs_2d, rhs_deq, acc_dtype)
+        lhs_deq = lhs_2d if lhs_2d.dtype == deq_dtype else lhs_2d.astype(deq_dtype)
+        return _mm_acc(lhs_deq, rhs_deq, acc_dtype)
     if not should_quantize_lhs:
         acc_n = jnp.zeros((size_m, col_size), dtype=acc_dtype)
         step = rhs_qbs if dequant_after else size_k
@@ -343,11 +345,13 @@ def gmm_v2_xla_fallback(
         rhs_g = rhs_unpacked[g]
         scale_g = None if rhs_scale_f32 is None else rhs_scale_f32[g]
         bias_g = None if rhs_bias_f32 is None else rhs_bias_f32[g]
+        deq_dt = jnp.float32 if (out_dtype == jnp.float32 or lhs.dtype == jnp.float32) else jnp.bfloat16
         def _mm(c0: int, c1: int) -> jax.Array:
             return _expert_matmul_col_slice(
                 lhs, rhs_g, scale_g, lhs_scale, col_start=c0, col_end=c1, rhs_qbs=rhs_qbs,
                 has_rhs_scale=has_rhs_scale, dequant_before_matmul=dequant_before,
                 should_quantize_lhs=should_quantize_lhs, lhs_q_dtype=lhs_q_dtype, acc_dtype=resolved_acc_dtype,
+                deq_dtype=deq_dt,
             )
         def _run_n_tile(n_id: int) -> jax.Array:
             c0, c1 = n_id * tile_n, (n_id + 1) * tile_n

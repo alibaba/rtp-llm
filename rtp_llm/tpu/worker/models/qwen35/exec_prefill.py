@@ -73,6 +73,24 @@ def gdn_recurrent_step_batched_jax(
 def _dense_dot(x: Any, w: Any, s: Any, lax: Any, jnp: Any) -> Any:
     if s is None:
         return mod_linear.bf16_dot(x, w, transpose_rhs=False, out_dtype=jnp.float32, lax=lax, jnp=jnp)
+    w_arr = jnp.asarray(w)
+    w_f8 = lax.bitcast_convert_type(w_arr, jnp.float8_e4m3fn) if w_arr.dtype.kind in ("u", "i") else w_arr
+    s_arr = jnp.asarray(s, jnp.float32)
+    m_rows = int(x.shape[0]) if x.ndim == 2 else 0
+    if (
+        m_rows > 127
+        and w_f8.ndim == 2
+        and w_f8.dtype == jnp.float8_e4m3fn
+        and int(w_f8.shape[0]) % 128 == 0
+        and int(w_f8.shape[1]) % 128 == 0
+        and (
+            (s_arr.ndim == 1 and s_arr.size == int(w_f8.shape[1]))
+            or s_arr.shape == (1, int(w_f8.shape[1]))
+        )
+    ):
+        x_q, x_s = mod_linear.quantize_act_fp8(x, jnp=jnp)
+        acc = lax.dot_general(x_q, w_f8, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return acc * x_s * s_arr.reshape(1, -1)
     return mod_linear.fp8_decode_linear_w8a16(x, w, s, w_is_nk=False, out_dtype=jnp.float32, lax=lax, jnp=jnp)
 
 
@@ -97,29 +115,22 @@ def _eval_ffn_layer(
     lax: Any,
     *,
     override_w: Optional[Tuple[Any, Any, Any, Any]] = None,
+    cp_sz: int = 1,
+    sharded_tokens: Optional[bool] = None,
 ) -> Any:
-    del gmm_pre
+    del gmm_pre, cp_sz
     if not is_moe:
         out = _swiglu_dot(x, lw.w_dgu, lw.s_dgu, lw.w_dd, lw.s_dd, lax, jnp)
         return lax.psum(out, tp_ax) if tp_ax is not None and tp_sz > 1 else out
     tw, ti = moe_router_device(x, lw.gate_t, topk, jnp=jnp, lax=lax, jax=jax)
     w13, s13, w2, s2 = override_w if override_w is not None else (lw.w13, lw.s13, lw.w2, lw.s2)
     s3 = lambda s: (s[:, :, 0, :] if (s is not None and s.ndim == 4) else s)
+    s13_3, s2_3 = s3(s13), s3(s2)
+    sh_tok = (int(ep_sz) > 1 and ep_ax is not None and ep_ax != tp_ax) if sharded_tokens is None else bool(sharded_tokens)
     routed = mod_ep.ep_moe_allgather_gmm(
-        x,
-        tw,
-        ti,
-        w13,
-        w2,
-        s3(s13),
-        s3(s2),
-        ep_axis=ep_ax,
-        ep_size=max(1, int(ep_sz)),
-        tp_axis=tp_ax,
-        tp_size=int(tp_sz),
-        n_routed=n_experts,
-        activation="silu",
-        gmm_rhs_pre=True,
+        x, tw, ti, w13, w2, s13_3, s2_3,
+        ep_axis=ep_ax, ep_size=max(1, int(ep_sz)), tp_axis=tp_ax, tp_size=int(tp_sz),
+        n_routed=n_experts, activation="silu", gmm_rhs_pre=True, sharded_tokens=sh_tok, model_key="qwen35",
     )
     if ep_sz <= 1 and tp_ax is not None and tp_sz > 1:
         routed = lax.psum(routed, tp_ax)
@@ -370,7 +381,8 @@ def _run_transformer_layer(
     h = x + attn_out
     ffn_in = mod_norms.zero_centered_rms_norm(h, lw.ln2, eps=cfg.rms_norm_eps, out_dtype=h.dtype, jnp=jnp, lax=lax)
     ffn_out = _eval_ffn_layer(
-        ffn_in, lw, is_moe, cfg.num_experts_per_tok, cfg.num_experts, ep_a, ep_s, tp_a, tp_s, gmm_pre, jax, jnp, lax
+        ffn_in, lw, is_moe, cfg.num_experts_per_tok, cfg.num_experts, ep_a, ep_s, tp_a, tp_s, gmm_pre, jax, jnp, lax,
+        cp_sz=int(cp_s), sharded_tokens=(int(ep_s) > 1 and ep_a is not None and ep_a != tp_a),
     )
     out_x = (h + ffn_out).astype(x.dtype)
     if k_taps > 0:

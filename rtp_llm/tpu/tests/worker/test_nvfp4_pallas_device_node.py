@@ -13,16 +13,14 @@ from _test_helpers import rel_l2, require_tpu
 from rtp_llm.tpu.worker.kernels.nvfp4_moe import (
     NVFP4_GROUP_SIZE,
     concat_gate_up_nvfp4,
-    ep_nvfp4_moe_decode,
-    ep_nvfp4_moe_prefill,
     fold_nvfp4_g16_scales_np,
     has_native_fp4,
+    nvfp4_ep_moe_forward,
+    nvfp4_gmm,
     nvfp4_gmm_ref,
     pack_nvfp4_kn_u8_np,
     pack_nvfp4_to_tpu_rhs,
-    pallas_nvfp4_g16_gmm,
 )
-from rtp_llm.tpu.worker.models.qwen38 import batch_types as qbt
 from rtp_llm.tpu.worker.models.qwen38 import weight_patterns
 from rtp_llm.tpu.worker.quant.fp8 import encode_e4m3
 from rtp_llm.tpu.worker.runtime import spmd_mesh
@@ -43,7 +41,7 @@ def _make_nvfp4_tensor(
     return q_u8, ws_u8, ws2
 
 
-def test_tpu7x_pallas_nvfp4_g16_gmm_and_native_fp4_parity() -> None:
+def test_tpu7x_tokamax_nvfp4_g16_gmm_and_native_fp4_parity() -> None:
     jax, jnp, _ = require_tpu(1)
     rng = np.random.default_rng(20261202)
     num_e, k_dim, n_dim = 4, 640, 256
@@ -74,38 +72,29 @@ def test_tpu7x_pallas_nvfp4_g16_gmm_and_native_fp4_parity() -> None:
             )
         )
     )
-    pallas_out = np.asarray(
+    tok_out = np.asarray(
         jax.device_get(
-            pallas_nvfp4_g16_gmm(
+            nvfp4_gmm(
                 jnp.asarray(lhs, jnp.bfloat16),
                 rhs_packed,
                 jnp.asarray(s_st),
                 jnp.asarray(group_sizes),
                 out_dtype=jnp.float32,
+                impl="tokamax",
             )
         )
     )
-    assert pallas_out.shape == (m_tokens, n_dim)
-    assert np.all(np.isfinite(pallas_out))
-    assert rel_l2(pallas_out, ref_out) < 2e-2
+    assert tok_out.shape == (m_tokens, n_dim)
+    assert np.all(np.isfinite(tok_out))
+    assert rel_l2(tok_out, ref_out) < 2e-2
 
 
-def test_tpu7x_ep_nvfp4_moe_prefill_decode_and_bf16_ple_device_lookup(tmp_path: Path) -> None:
+def test_tpu7x_ep_nvfp4_moe_forward_and_bf16_ple_device_lookup(tmp_path: Path) -> None:
     jax, jnp, devs = require_tpu(1)
-    from jax import lax
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     rng = np.random.default_rng(20261203)
-    hidden, inter, sh_inter, num_e, topk, n_tok = 256, 640, 128, 4, 2, 8
-    cfg = qck.q38_nvfp4_config(
-        _text={
-            "hidden_size": hidden,
-            "moe_intermediate_size": inter,
-            "shared_expert_intermediate_size": sh_inter,
-            "num_experts": num_e,
-            "num_experts_per_tok": topk,
-        }
-    )
+    hidden, inter, num_e, topk, n_tok = 256, 640, 4, 2, 8
 
     w13_q_list, s13_list, w2_q_list, s2_list = [], [], [], []
     for e in range(num_e):
@@ -118,38 +107,40 @@ def test_tpu7x_ep_nvfp4_moe_prefill_decode_and_bf16_ple_device_lookup(tmp_path: 
         w2_q_list.append(pack_nvfp4_kn_u8_np(dw))
         s2_list.append(fold_nvfp4_g16_scales_np(ds, ds2, to_bf16_u16=False))
 
-    moe_w = qbt.MoeLayerWeights(
-        gate=jnp.asarray(rng.normal(0.0, 0.2, (num_e, hidden)), jnp.float32),
-        experts={},
-        shared=(
-            jnp.asarray(rng.normal(0.0, 0.15, (sh_inter, hidden)), jnp.bfloat16),
-            jnp.asarray(rng.normal(0.0, 0.15, (sh_inter, hidden)), jnp.bfloat16),
-            jnp.asarray(rng.normal(0.0, 0.15, (hidden, sh_inter)), jnp.bfloat16),
-        ),
-        shared_gate=jnp.asarray(rng.normal(0.0, 0.2, (1, hidden)), jnp.float32),
-    )
-    w13_t = pack_nvfp4_to_tpu_rhs(jnp.asarray(np.stack(w13_q_list, axis=0)), allow_native_fp4=True)
-    w2_t = pack_nvfp4_to_tpu_rhs(jnp.asarray(np.stack(w2_q_list, axis=0)), allow_native_fp4=True)
+    gate = rng.normal(0.0, 0.2, (num_e, hidden)).astype(np.float32)
+    x_np = rng.normal(0.0, 0.3, (n_tok, hidden)).astype(np.float32)
+    logits = x_np @ gate.T
+    top_ids = np.argsort(-logits, axis=-1, kind="stable")[:, :topk].astype(np.int32)
+    top_l = np.take_along_axis(logits, top_ids, axis=-1)
+    top_e = np.exp(top_l - np.max(top_l, axis=-1, keepdims=True))
+    top_w = (top_e / np.sum(top_e, axis=-1, keepdims=True)).astype(np.float32)
+
+    w13_u8 = jnp.asarray(np.stack(w13_q_list, axis=0))
+    w2_u8 = jnp.asarray(np.stack(w2_q_list, axis=0))
+    w13_t = pack_nvfp4_to_tpu_rhs(w13_u8, allow_native_fp4=True)
+    w2_t = pack_nvfp4_to_tpu_rhs(w2_u8, allow_native_fp4=True)
     s13_t = jnp.asarray(np.stack(s13_list, axis=0))
     s2_t = jnp.asarray(np.stack(s2_list, axis=0))
-    x = jnp.asarray(rng.normal(0.0, 0.3, (n_tok, hidden)), jnp.bfloat16)
+    x = jnp.asarray(x_np, jnp.bfloat16)
 
-    pre_out = np.asarray(
+    f4_out = np.asarray(
         jax.device_get(
-            ep_nvfp4_moe_prefill(
-                jnp, lax, cfg, moe_w, w13_t, w2_t, s13_t, s2_t, x, ep_axis="b", ep_size=1, sharded_tokens=False
+            nvfp4_ep_moe_forward(
+                x, jnp.asarray(top_w), jnp.asarray(top_ids),
+                w13_t, s13_t, w2_t, s2_t, ep_size=1, sharded_tokens=False,
             )
         )
     )
-    dec_out = np.asarray(
+    u8_out = np.asarray(
         jax.device_get(
-            ep_nvfp4_moe_decode(
-                jnp, lax, cfg, moe_w, w13_t, w2_t, s13_t, s2_t, x, ep_axis="b", ep_size=1, sharded_tokens=False
+            nvfp4_ep_moe_forward(
+                x, jnp.asarray(top_w), jnp.asarray(top_ids),
+                w13_u8, s13_t, w2_u8, s2_t, ep_size=1, sharded_tokens=False,
             )
         )
     )
-    assert pre_out.shape == (n_tok, hidden) and np.all(np.isfinite(pre_out))
-    assert rel_l2(pre_out, dec_out) < 1e-2
+    assert f4_out.shape == (n_tok, hidden) and np.all(np.isfinite(f4_out))
+    assert rel_l2(f4_out, u8_out) < 2e-2
 
     # Real TPU7x BF16 PleTableDevice sharded lookup parity.
     ple_cfg = qck.q38_nvfp4_config()

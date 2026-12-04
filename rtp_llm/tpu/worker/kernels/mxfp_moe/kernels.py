@@ -105,6 +105,12 @@ def scaled_matmul_moe_3d(
     return y[0] if squeeze_b else y
 
 
+def _scales_to_bf16(rhs_s_kn: Any, jnp: Any) -> Any:
+    if rhs_s_kn.dtype in (jnp.bfloat16, jnp.float32):
+        return rhs_s_kn.astype(jnp.bfloat16)
+    return e8m0_to_fp32(rhs_s_kn).astype(jnp.bfloat16)
+
+
 def _requant_to_block_kn(rhs_q_kn: Any, rhs_s_kn: Any, block_size: int) -> Any:
     """Requantize g32 MXFP4 [E, K, N] -> per-block_size [E, K//block_size, N] for Tokamax >=256."""
     import jax.numpy as jnp
@@ -154,21 +160,11 @@ def tokamax_w4a8_gmm(
         if int(rhs_s_kn.shape[1]) == expected_g32:
             rhs_in, rhs_s_in = _requant_to_block_kn(rhs_kn, rhs_s_kn, rhs_block_size)
         else:
-            rhs_in = rhs_kn
-            rhs_s_in = (
-                rhs_s_kn.astype(jnp.bfloat16)
-                if rhs_s_kn.dtype in (jnp.bfloat16, jnp.float32)
-                else e8m0_to_fp32(rhs_s_kn).astype(jnp.bfloat16)
-            )
+            rhs_in, rhs_s_in = rhs_kn, _scales_to_bf16(rhs_s_kn, jnp)
         maybe_qlhs = True
         lhs_qdtype = jnp.dtype(jnp.float8_e4m3fn)
     else:
-        rhs_in = rhs_kn
-        rhs_s_in = (
-            rhs_s_kn.astype(jnp.bfloat16)
-            if rhs_s_kn.dtype in (jnp.bfloat16, jnp.float32)
-            else e8m0_to_fp32(rhs_s_kn).astype(jnp.bfloat16)
-        )
+        rhs_in, rhs_s_in = rhs_kn, _scales_to_bf16(rhs_s_kn, jnp)
         maybe_qlhs = False
         lhs_qdtype = None
 

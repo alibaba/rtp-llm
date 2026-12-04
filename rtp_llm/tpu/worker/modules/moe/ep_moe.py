@@ -30,6 +30,53 @@ def _scale_4d(s: Any, jnp: Any) -> Any:
     return jnp.expand_dims(s, 2) if (s is not None and s.ndim == 3) else s
 
 
+def _infer_scale_block_k(w13: Any, s13: Any, hidden: int, jnp: Any) -> int:
+    if s13 is None:
+        return 0
+    f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+    if (f4_dt is not None and w13.dtype == f4_dt) or w13.dtype in (jnp.uint8, jnp.uint32):
+        return 32
+    s_ndim = s13.ndim
+    n_grp = int(s13.shape[1]) if s_ndim in (3, 4) else 1
+    return int(hidden) if n_grp <= 1 else (int(hidden) // n_grp if int(hidden) % n_grp == 0 else 0)
+
+
+def _moe_spec(
+    *, model_key: str, phase: str, w13: Any, s13: Any, total_tokens: int, hidden: int, inter: int,
+    n_experts: int, topk: int, ep_size: int, ep_axis: Optional[str], tp_size: int = 1, tp_axis: Optional[str] = None,
+    layout: str = "dp_ep", is_tpu: bool = True, sharded_tokens: bool = True, skew_expected: bool = False, jnp: Any,
+) -> Any:
+    from rtp_llm.tpu.worker.kernels.moe_dispatch import MoeDispatchSpec
+    f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+    if (f4_dt is not None and w13.dtype == f4_dt) or w13.dtype in (jnp.uint8, jnp.uint32):
+        dt = "mxfp4"
+    elif w13.dtype == jnp.float8_e4m3fn:
+        dt = "fp8"
+    else:
+        dt = "bf16"
+    eff_key = "glm53" if (not model_key and int(hidden) == 6144 and int(inter) == 2048) else model_key
+    return MoeDispatchSpec(
+        model_key=eff_key, phase=phase, dtype=dt, total_tokens=int(total_tokens), hidden_size=int(hidden),
+        moe_inter=int(inter), num_experts=int(n_experts), topk=int(topk), ep_size=max(1, int(ep_size)),
+        ep_axis=ep_axis, tp_size=max(1, int(tp_size)), tp_axis=tp_axis, layout=layout,
+        scale_block_k=_infer_scale_block_k(w13, s13, int(hidden), jnp), is_tpu=bool(is_tpu),
+        skew_expected=bool(skew_expected), sharded_tokens=bool(sharded_tokens),
+    )
+
+
+def _sort_local_slots(key: Any, e_l: int, n_slots: int, counting_sort_fn: Any, jnp: Any, lax: Any, *, cs_max: int = 8192) -> Tuple[Any, Any]:
+    i32 = jnp.int32
+    slots = jnp.arange(n_slots, dtype=i32)
+    pos, counts = counting_sort_fn(key, e_l + 1) if n_slots <= cs_max else (None, None)
+    if pos is not None and counts is not None:
+        return counts[:e_l].astype(i32), jnp.zeros((n_slots,), i32).at[pos].set(slots)
+    if n_slots < 65536 and e_l < 32767:
+        sl_s = lax.sort((key << i32(16)) | slots, dimension=0) & i32(0xFFFF)
+    else:
+        _, sl_s = lax.sort_key_val(key, slots, dimension=0)
+    return jnp.bincount(key, length=e_l + 1)[:e_l].astype(i32), sl_s
+
+
 def check_chunk_width(value: Any, what: str) -> int:
     """Validate positive int chunk width (rejects bool)."""
     if type(value) is not int or value < 1:
@@ -201,6 +248,9 @@ def ep_moe_w4a8_decode_sc(
     if t_loc == 0:
         return jnp.zeros_like(h_loc)
     t_all, e_l, topk = t_loc * ep_s, int(w13.shape[0]), int(topk_ids.shape[1])
+    rhs_q_dt, lhs_q_dt, maybe_qlhs, s13_4, s2_4, cpu_packed = _decode_rhs_quant_info(w13, w2, s13, s2, jnp)
+    inter = int(w2.shape[1]) if (cpu_packed or rhs_q_dt is None) else int(w2.shape[1]) * gmm_moe_adapter.get_packing_factor(w2.dtype, rhs_q_dt)
+    on_tpu = str(jax.default_backend()) == "tpu"
     n_slots = t_all * topk
     if ep_s > 1 and bool(ep_axis):
         ag = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(jnp.asarray(h_loc, bf16), jnp.uint16), lax.bitcast_convert_type(topk_w.astype(bf16), jnp.uint16), topk_ids.astype(jnp.uint16)], axis=1), ep_axis, axis=0, tiled=True)
@@ -209,24 +259,16 @@ def ep_moe_w4a8_decode_sc(
         h_full, wts_flat, ids_flat, start = jnp.asarray(h_loc, bf16), jnp.asarray(topk_w, f32).reshape(n_slots), jnp.asarray(topk_ids, i32).reshape(n_slots), i32(0)
     local_e = ids_flat - start
     is_loc = (local_e >= 0) & (local_e < e_l) & (wts_flat != f32(0.0))
-    key = jnp.where(is_loc, local_e, i32(e_l))
-    pos, counts = counting_sort_positions(key, e_l + 1) if n_slots <= 2048 else (None, None)
-    if pos is not None and counts is not None:
-        gs, sl_s = counts[:e_l].astype(i32), jnp.zeros((n_slots,), i32).at[pos].set(jnp.arange(n_slots, dtype=i32))
-    else:
-        _, sl_s = lax.sort_key_val(key, jnp.arange(n_slots, dtype=i32), dimension=0)
-        gs = jnp.bincount(key, length=e_l + 1)[:e_l].astype(i32)
+    gs, sl_s = _sort_local_slots(jnp.where(is_loc, local_e, i32(e_l)), e_l, n_slots, counting_sort_positions, jnp, lax, cs_max=2048)
     n_loc = jnp.sum(gs, dtype=i32)
     pad_sl = 48 if t_all <= 128 else max(96, n_slots // (4 * ep_s))
     m_cap = min(n_slots, max(128, ((n_slots // ep_s + pad_sl + 127) // 128) * 128))
-    rhs_q_dt, lhs_q_dt, maybe_qlhs, s13_4, s2_4, cpu_packed = _decode_rhs_quant_info(w13, w2, s13, s2, jnp)
     pad_h = max(0, _weight_k_dim(w13, s13_4, rhs_q_dt, gmm_moe_adapter, cpu_packed) - hidden)
     h_in_pad = jnp.pad(h_full, ((0, 0), (0, pad_h))) if pad_h > 0 else h_full
     w13_r, s13_r = (_dequant_packed_fp4_cpu(w13, s13_4, jnp), None) if cpu_packed else (w13, s13_4)
     w2_r, s2_r = (_dequant_packed_fp4_cpu(w2, s2_4, jnp), None) if cpu_packed else (w2, s2_4)
-    inter = int(w2_r.shape[1]) if (cpu_packed or rhs_q_dt is None) else int(w2_r.shape[1]) * gmm_moe_adapter.get_packing_factor(w2_r.dtype, rhs_q_dt)
-    on_tpu, can_fuse = str(jax.default_backend()) == "tpu", int(w13_r.shape[-1]) % 256 == 0
-    gmm_kw = dict(rhs_bias=None, group_sizes=gs, out_dtype=bf16, maybe_quantize_lhs=maybe_qlhs, lhs_quant_dtype=lhs_q_dt, rhs_quant_dtype=rhs_q_dt, use_tokamax=True, multi_core=True)
+    can_fuse = int(w13_r.shape[-1]) % 256 == 0
+    gmm_kw = dict(rhs_bias=None, group_sizes=gs, out_dtype=bf16, zero_initialize=True, maybe_quantize_lhs=maybe_qlhs, lhs_quant_dtype=lhs_q_dt, rhs_quant_dtype=rhs_q_dt, use_tokamax=True, multi_core=True)
 
     def _run_cap(cap: int) -> Any:
         sl_m, valid = sl_s[:cap], jnp.arange(cap, dtype=i32) < n_loc
@@ -235,10 +277,10 @@ def ep_moe_w4a8_decode_sc(
         if not can_fuse:
             out1 = apply_moe_activation(out1, activation=activation)
         out2 = tokamax_gmm_call(lhs=(out1 if int(out1.shape[1]) == inter else out1[:, :inter]), rhs=w2_r, rhs_scale=s2_r, fuse_act=None, **gmm_kw)[:, :hidden]
-        if on_tpu and topk >= 2 and (hidden % 128) == 0 and n_slots <= (1 << 20):
+        if on_tpu and topk >= 2 and topk != 8 and (hidden % 128) == 0 and n_slots <= (1 << 20):
             from rtp_llm.tpu.worker.kernels.gmm.sparse_core import ragged_gather_reduce
             g_idx = jnp.zeros((n_slots + 1,), i32).at[jnp.where(valid, sl_m, i32(n_slots))].set(jnp.arange(cap, dtype=i32), mode="drop")[:n_slots]
-            return ragged_gather_reduce(out2.astype(bf16), g_idx, wts_flat, is_loc, topk).astype(bf16)
+            return ragged_gather_reduce(out2.astype(bf16), g_idx, jnp.where(is_loc, wts_flat, f32(0.0)), is_loc, topk).astype(bf16)
         upd = (out2.astype(f32) * jnp.where(valid, wts_flat[sl_m], f32(0.0))[:, None]).astype(bf16)
         return jnp.zeros((t_all + 1, hidden), bf16).at[jnp.where(valid, tok_s, i32(t_all))].add(upd, mode="drop")[:t_all]
 
@@ -273,22 +315,8 @@ def shared_expert_swiglu_decode(
 
 def ragged_a2a_schedule(jnp: Any, lax: Any, topk_ids: Any, topk_w: Any, *, e_loc: int, ep_axis: str) -> Tuple[Any, ...]:
     """Compute contiguous sort order and ``ragged_all_to_all`` offset/size tables for EP MoE."""
-    i32 = jnp.int32
-    t_loc, topk = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    flat_eid, flat_wt, flat_tok = topk_ids.reshape(-1), topk_w.astype(jnp.float32).reshape(-1), jnp.repeat(jnp.arange(t_loc, dtype=i32), topk)
-    dst_rank, loc_eid = flat_eid // e_loc, flat_eid % e_loc
-    order = jnp.argsort(dst_rank * e_loc + loc_eid, stable=True)
-    s_dst, s_eid, s_tok, s_wt = dst_rank[order], loc_eid[order], flat_tok[order], flat_wt[order]
-    ep_idx = lax.axis_index(ep_axis)
-    n_ranks = int(lax.all_gather(jnp.zeros((1,), dtype=i32), ep_axis, axis=0, tiled=True).shape[0])
-    send_sizes = jnp.bincount(s_dst, length=n_ranks).astype(i32)
-    input_offsets = (jnp.cumsum(send_sizes) - send_sizes).astype(i32)
-    send_matrix = lax.all_gather(send_sizes, ep_axis, axis=0)
-    recv_sizes = send_matrix[:, ep_idx].astype(i32)
-    recv_offsets = (jnp.cumsum(recv_sizes) - recv_sizes).astype(i32)
-    output_offsets = (jnp.cumsum(send_matrix, axis=0) - send_matrix)[ep_idx].astype(i32)
-    out_back_offsets = (jnp.cumsum(send_matrix, axis=1) - send_matrix)[:, ep_idx].astype(i32)
-    return order, s_eid, s_tok, s_wt, n_ranks, send_sizes, input_offsets, output_offsets, recv_sizes, recv_offsets, out_back_offsets
+    from rtp_llm.tpu.worker.kernels.moe_dispatch import _default_r2a_schedule
+    return _default_r2a_schedule(jnp, lax, topk_ids, topk_w, e_loc=e_loc, ep_axis=ep_axis)
 
 
 def _has_ragged_a2a(jax_mod: Any) -> bool:
@@ -323,18 +351,7 @@ def _local_w4a8_prefill(
     wts_flat, ids_flat = topk_w.reshape(-1).astype(jnp.float32), topk_ids.reshape(-1).astype(jnp.int32)
     is_local = (ids_flat >= 0) & (ids_flat < e_l) & (wts_flat != jnp.float32(0.0))
     key = jnp.where(is_local, ids_flat, jnp.int32(e_l))
-    slots_rng = jnp.arange(n_slots, dtype=jnp.int32)
-    if n_slots < 65536 and e_l < 32767:
-        sl_s = lax.sort((key << jnp.int32(16)) | slots_rng, dimension=0) & jnp.int32(0xFFFF)
-        gs = jnp.bincount(key, length=e_l + 1)[:e_l].astype(jnp.int32)
-    else:
-        pos_cs, counts_cs = counting_sort_positions(key, e_l + 1) if n_slots <= 8192 else (None, None)
-        if pos_cs is not None and counts_cs is not None:
-            sl_s = jnp.zeros((n_slots,), dtype=jnp.int32).at[pos_cs].set(slots_rng)
-            gs = counts_cs[:e_l].astype(jnp.int32)
-        else:
-            _, sl_s = lax.sort_key_val(key, slots_rng, dimension=0)
-            gs = jnp.bincount(key, length=e_l + 1)[:e_l].astype(jnp.int32)
+    gs, sl_s = _sort_local_slots(key, e_l, n_slots, counting_sort_positions, jnp, lax, cs_max=8192)
     rhs_q_dt, lhs_q_dt, maybe_qlhs, s13_4, s2_4, cpu_packed = _rhs_quant_info(w13, w2, s13, s2, jnp)
     pad_h = max(0, _weight_k_dim(w13, s13_4, rhs_q_dt, gmm_moe_adapter, cpu_packed) - hidden)
     tok_s = sl_s // jnp.int32(topk)
@@ -364,6 +381,7 @@ def _ragged_prefill_m_cap(buf_cap: int, n_ranks: int, m_cap: Optional[int] = Non
 def fp8_ep_moe_prefill_ragged(
     jnp: Any, lax: Any, h_loc: Any, topk_w: Any, topk_ids: Any, w13: Any, w2: Any, s13: Any, s2: Any, *,
     ep_axis: str, ep_size: int, activation: str = "silu", m_cap: Optional[int] = None,
+    model_key: str = "", skew_expected: bool = False,
 ) -> Any:
     """Sparse ``jax.lax.ragged_all_to_all`` + ``tokamax_gmm_call`` FP8 EP MoE prefill with ``m_cap`` compaction."""
     import jax
@@ -376,6 +394,21 @@ def fp8_ep_moe_prefill_ragged(
         return w4a8_ep_moe_prefill_dispatch(h_loc, topk_w, topk_ids, w13, s13, w2, s2, ep_axis=(ep_axis or ""), ep_size=int(ep_size), activation=activation)
     f32, bf16, i32, f8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
     e_loc, t_loc, h_dim, topk = int(w13.shape[0]), int(h_loc.shape[0]), int(h_loc.shape[1]), int(topk_ids.shape[1])
+    inter = int(w2.shape[1])
+    s13_4, s2_4 = _scale_4d(s13, jnp), _scale_4d(s2, jnp)
+    ep_s = int(ep_size)
+    if m_cap is None and t_loc * ep_s >= 512:
+        from rtp_llm.tpu.worker.kernels.moe_dispatch import DEFAULT_MOE_DISPATCHER, MoeForwardInputs
+        spec = _moe_spec(
+            model_key=model_key, phase="prefill", w13=w13, s13=s13_4, total_tokens=t_loc * ep_s, hidden=h_dim, inter=inter,
+            n_experts=e_loc * ep_s, topk=topk, ep_size=ep_s, ep_axis=ep_axis, layout="cp_ep",
+            is_tpu=True, sharded_tokens=True, skew_expected=skew_expected, jnp=jnp,
+        )
+        if DEFAULT_MOE_DISPATCHER.select(spec).backend == "tpu_inf_gmm_fused_rs":
+            return DEFAULT_MOE_DISPATCHER.forward(
+                MoeForwardInputs(h_local=h_loc, w13=w13, w2=w2, s13=s13_4, s2=s2_4, topk_weights=topk_w, topk_ids=topk_ids, activation=activation),
+                spec,
+            ).astype(f32)
     n_pair = t_loc * topk
     _, s_eid, s_tok, s_wt, n_ranks, send_sz, in_off, out_off, recv_sz, recv_off, back_off = ragged_a2a_schedule(jnp, lax, topk_ids, topk_w, e_loc=e_loc, ep_axis=ep_axis)
     x_q, x_sc_f32 = quantize_act_fp8(h_loc, jnp=jnp)
@@ -386,8 +419,6 @@ def fp8_ep_moe_prefill_ragged(
     total_recv = jnp.sum(recv_sz, dtype=i32)
     cap_eff = _ragged_prefill_m_cap(buf_cap, n_ranks, m_cap)
     mid_cap = min(buf_cap, ((cap_eff * 2 + 127) // 128) * 128) if m_cap is None else buf_cap
-    inter = int(w2.shape[1])
-    s13_4, s2_4 = _scale_4d(s13, jnp), _scale_4d(s2, jnp)
 
     def _run_cap(cap: int) -> Any:
         valid = jnp.arange(cap, dtype=i32) < total_recv
@@ -434,7 +465,17 @@ def w4a8_ep_moe_prefill_dispatch(
     if prefer_ragged_a2a and str(jax.default_backend()) == "tpu" and _has_ragged_a2a(jax) and f4_dt is not None and w13.dtype == f4_dt and (hidden % 32) == 0 and (inter % 32) == 0 and s13 is not None and s2 is not None:
         from rtp_llm.tpu.worker.kernels.mxfp_moe.ep_dispatch import ep_dispatch_mxfp8_ragged_a2a
         is_blk = s13.dtype in (jnp.bfloat16, jnp.float32)
-        g_mode = "tokamax_fused" if (is_blk and (2 * inter) % 256 == 0) else ("tokamax" if is_blk else "pallas_gmm")
+        if is_blk:
+            from rtp_llm.tpu.worker.kernels.moe_dispatch import DEFAULT_MOE_DISPATCHER
+            spec = _moe_spec(
+                model_key="", phase="prefill", w13=w13, s13=s13, total_tokens=int(h_loc.shape[0]) * int(ep_size),
+                hidden=hidden, inter=inter, n_experts=int(w13.shape[0]) * int(ep_size), topk=int(topk_ids.shape[1]),
+                ep_size=int(ep_size), ep_axis=ep_axis, is_tpu=True, sharded_tokens=True, jnp=jnp,
+            )
+            qb256 = DEFAULT_MOE_DISPATCHER.select(spec).use_qb256_requant
+            g_mode = ("tokamax_b256_fused" if qb256 else "tokamax_fused") if ((2 * inter) % 256 == 0) else ("tokamax_b256" if qb256 else "tokamax")
+        else:
+            g_mode = "pallas_gmm"
         return ep_dispatch_mxfp8_ragged_a2a(h_loc, topk_ids, topk_w, w13, s13, w2, s2, ep_axis_name=ep_axis, activation=activation, rhs_layout="kn", gemm_mode=g_mode, out_dtype=jnp.float32)
     return ep_moe_w4a8_prefill(h_loc, topk_w, topk_ids, w13, s13, w2, s2, ep_axis=ep_axis, ep_size=int(ep_size), activation=activation, min_cap=int(min_cap), use_sc_gather=use_sc_gather, use_sc_reduce=use_sc_reduce)
 
@@ -482,6 +523,7 @@ def ep_moe_allgather_gmm(
     ep_axis: Optional[Any] = None, ep_size: int = 1, tp_axis: Optional[str] = None, tp_size: int = 1,
     n_routed: int = 0, activation: str = "silu", clamp_limit: float = 0.0, h_scale: Optional[Any] = None,
     w1: Any = None, w3: Any = None, gmm_rhs_pre: bool = True, use_m_cap_compact: bool = True,
+    sharded_tokens: Optional[bool] = None, model_key: str = "", skew_expected: bool = False, router_logits: Any = None,
 ) -> Any:
     """Unified EP MoE AllGather + ``m_cap`` counting-sort GMM fast path with ``fori_loop`` fallback."""
     import jax, jax.numpy as jnp
@@ -489,6 +531,29 @@ def ep_moe_allgather_gmm(
     from rtp_llm.tpu.worker.runtime import spmd_mesh as sp
     f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
     deq = lambda x_s, s_s: x_s if s_s is None else (x_s.astype(bf16) * s_s.astype(bf16))
+
+    if w13 is not None and str(jax.default_backend()) == "tpu" and gmm_rhs_pre and w1 is None and w3 is None and h_scale is None and clamp_limit == 0.0:
+        ep_s, t_loc, hidden = max(1, int(ep_size)), int(h_local.shape[0]), int(h_local.shape[1])
+        is_sharded = (ep_s > 1 and bool(ep_axis) and ep_axis != tp_axis) if sharded_tokens is None else bool(sharded_tokens)
+        is_tp_ep = tp_axis is not None and int(tp_size) > 1 and ep_axis == tp_axis
+        if ep_s > 1 and bool(ep_axis) and is_sharded and not is_tp_ep and t_loc > 0:
+            from rtp_llm.tpu.worker.kernels.gmm import gmm_moe_adapter
+            from rtp_llm.tpu.worker.kernels.moe_dispatch import DEFAULT_MOE_DISPATCHER, MoeForwardInputs
+            e_local, t_glob = int(w13.shape[0]), t_loc * ep_s
+            f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+            q_dt = f4_dt if (f4_dt is not None and (w13.dtype in (jnp.uint8, jnp.uint32) or w13.dtype == f4_dt)) else None
+            inter = int(w2.shape[1]) * (gmm_moe_adapter.get_packing_factor(w2.dtype, q_dt) if q_dt is not None else 1)
+            spec = _moe_spec(
+                model_key=model_key, phase=("decode" if t_glob <= 128 else "prefill"), w13=w13, s13=s13,
+                total_tokens=t_glob, hidden=hidden, inter=inter, n_experts=(int(n_routed) if int(n_routed) > 0 else e_local * ep_s),
+                topk=int(topk_ids.shape[1]), ep_size=ep_s, ep_axis=ep_axis, tp_size=int(tp_size), tp_axis=tp_axis,
+                layout="cp_ep", is_tpu=True, sharded_tokens=True, skew_expected=skew_expected, jnp=jnp,
+            )
+            if DEFAULT_MOE_DISPATCHER.select(spec).backend in ("tpu_inf_moe_lowtok", "tpu_inf_gmm_fused_rs"):
+                return DEFAULT_MOE_DISPATCHER.forward(
+                    MoeForwardInputs(h_local=h_local, w13=w13, w2=w2, s13=s13, s2=s2, router_logits=router_logits, topk_weights=topk_w, topk_ids=topk_ids, activation=activation),
+                    spec,
+                ).astype(h_local.dtype)
 
     def _local(h_full: Any, wts_full: Any, ids_full: Any, ep_rank: Any) -> Any:
         if w13 is not None and str(jax.default_backend()) == "tpu" and gmm_rhs_pre:
@@ -499,8 +564,9 @@ def ep_moe_allgather_gmm(
                 f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
                 w13_bits = jax.dtypes.itemsize_bits(w13.dtype) if "itemsize_bits" in dir(jax.dtypes) else (4 if (f4_dt is not None and w13.dtype == f4_dt) else 8)
                 is_fp4_w = jnp.issubdtype(w13.dtype, jnp.floating) and w13_bits == 4
+                is_fp8_w = w13.dtype == jnp.float8_e4m3fn and s13 is not None
                 q_dt = f4_dt if (f4_dt is not None and (w13.dtype in (jnp.uint8, jnp.uint32) or is_fp4_w)) else None
-                kw_lhs = {"lhs_quant_dtype": jnp.dtype(jnp.float8_e4m3fn)} if is_fp4_w else {}
+                kw_lhs = {"lhs_quant_dtype": jnp.dtype(jnp.float8_e4m3fn)} if (is_fp4_w or is_fp8_w) else {}
                 _call_gmm = lambda hx, wts, ids, tk: fused_moe_gmm_local(hx, w13, w2, s13, s2, wts.astype(f32), ids.astype(i32), topk=tk, activation=activation, experts_start=exp_start, num_experts=e_local, rhs_quant_dtype=q_dt, use_tokamax=True, multi_core=True).astype(f32)
                 t_glob, k_top = int(h_in.shape[0]), int(wts_full.shape[-1])
                 ep = max(1, int(n_routed or (e_local * max(1, int(ep_size)))) // max(1, e_local))

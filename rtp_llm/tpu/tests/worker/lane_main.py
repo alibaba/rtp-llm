@@ -37,6 +37,7 @@ _CPU_FILE_WEIGHTS = {
     "test_qwen38_prefix_ckpt_tap.py": 6.0,
     "test_gmm_counting_sort.py": 6.0,
     "test_layer_compile_and_sampling.py": 5.0,
+    "test_moe_dispatch.py": 5.0,
     "test_common_shard_stream.py": 4.5,
     "test_multi_node_pipeline.py": 3.5,
     "test_pd_kv_wire_formats.py": 3.0,

@@ -9,7 +9,6 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-import _qwen_test_ckpt as qck
 from _test_helpers import rel_l2, require_jax
 from rtp_llm.tpu.worker.kernels.gmm import _pallas_gmm_common as pgc
 from rtp_llm.tpu.worker.kernels.nvfp4_moe import (
@@ -17,8 +16,6 @@ from rtp_llm.tpu.worker.kernels.nvfp4_moe import (
     concat_gate_up_nvfp4,
     dequant_nvfp4_g16,
     dequant_nvfp4_g16_np,
-    ep_nvfp4_moe_decode,
-    ep_nvfp4_moe_prefill,
     fold_nvfp4_g16_scales_np,
     has_native_fp4,
     nvfp4_ep_moe_forward,
@@ -30,8 +27,7 @@ from rtp_llm.tpu.worker.kernels.nvfp4_moe import (
     quantize_activations_nvfp4,
     validate_nvfp4_scales,
 )
-from rtp_llm.tpu.worker.kernels.nvfp4_moe import kernels as nv_kernels
-from rtp_llm.tpu.worker.models.qwen38.batch_types import MoeLayerWeights
+from rtp_llm.tpu.worker.kernels.nvfp4_moe import kernels as nv_kernels, quantize as nv_quantize
 from rtp_llm.tpu.worker.quant.fp8 import decode_e4m3, encode_e4m3
 
 
@@ -160,25 +156,8 @@ def test_nvfp4_nibble_k640_gmm_ep_and_activation_quant() -> None:
         == (m_tokens, 2 * inter)
     )
 
-    # EP prefill & decode dispatch parity with BF16 shared expert
-    ep_h, ep_i, ep_sh, ep_e, topk, n_tok = 64, 32, 16, 4, 2, 5
-    cfg = qck.q38_nvfp4_config(
-        _text={
-            "hidden_size": ep_h,
-            "moe_intermediate_size": ep_i,
-            "shared_expert_intermediate_size": ep_sh,
-            "num_experts": ep_e,
-            "num_experts_per_tok": topk,
-            "num_hidden_layers": 4,
-            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-        },
-        quantization_config={
-            "quant_method": "modelopt",
-            "quant_algo": "NVFP4",
-            "group_size": 16,
-            "with_input_scale": True,
-        },
-    )
+    # EP MoE forward parity and Tokamax routing check
+    ep_h, ep_i, ep_e, topk, n_tok = 64, 32, 4, 2, 5
     ew13_q, es13, ew2_q, es2, ew13_ref, ew2_ref = [], [], [], [], [], []
     for e in range(ep_e):
         gw, gs, gs2, _ = _make_nvfp4_tensor(rng, (ep_i, ep_h), scale_2_val=0.2 + 0.05 * e)
@@ -200,31 +179,7 @@ def test_nvfp4_nibble_k640_gmm_ep_and_activation_quant() -> None:
     ew13_q_j, es13_j = jnp.asarray(np.stack(ew13_q)), jnp.asarray(np.stack(es13))
     ew2_q_j, es2_j = jnp.asarray(np.stack(ew2_q)), jnp.asarray(np.stack(es2))
     gate = rng.normal(0.0, 0.2, (ep_e, ep_h)).astype(np.float32)
-    sh_g = rng.normal(0.0, 0.2, (ep_sh, ep_h)).astype(np.float32)
-    sh_u = rng.normal(0.0, 0.2, (ep_sh, ep_h)).astype(np.float32)
-    sh_d = rng.normal(0.0, 0.2, (ep_h, ep_sh)).astype(np.float32)
-    sh_gate = rng.normal(0.0, 0.2, (1, ep_h)).astype(np.float32)
-    moe_w = MoeLayerWeights(
-        gate=jnp.asarray(gate),
-        experts={},
-        shared=(jnp.asarray(sh_g), jnp.asarray(sh_u), jnp.asarray(sh_d)),
-        shared_gate=jnp.asarray(sh_gate),
-    )
     xe = rng.normal(0.0, 0.4, (n_tok, ep_h)).astype(np.float32)
-    pre_out = np.asarray(
-        ep_nvfp4_moe_prefill(
-            jnp, lax, cfg, moe_w, ew13_q_j, ew2_q_j, es13_j, es2_j, jnp.asarray(xe),
-            ep_axis="b", ep_size=1, sharded_tokens=False,
-        )
-    )
-    dec_out = np.asarray(
-        ep_nvfp4_moe_decode(
-            jnp, lax, cfg, moe_w, ew13_q_j, ew2_q_j, es13_j, es2_j, jnp.asarray(xe),
-            ep_axis="b", ep_size=1, sharded_tokens=False,
-        )
-    )
-    np.testing.assert_allclose(pre_out, dec_out, rtol=1e-6, atol=1e-6)
-
     logits = xe @ gate.T
     top_ids = np.argsort(-logits, axis=-1, kind="stable")[:, :topk]
     top_l = np.take_along_axis(logits, top_ids, axis=-1)
@@ -237,9 +192,6 @@ def test_nvfp4_nibble_k640_gmm_ep_and_activation_quant() -> None:
             gu = xe[t_i] @ ew13_ref[eid]
             gp, up = gu[:ep_i], gu[ep_i:]
             routed_ref[t_i] += ((gp / (1.0 + np.exp(-gp))) * up @ ew2_ref[eid]) * top_w[t_i, k_i]
-    sg = xe @ sh_g.T
-    sh_ref = ((sg / (1.0 + np.exp(-sg))) * (xe @ sh_u.T) @ sh_d.T) * (1.0 / (1.0 + np.exp(-(xe @ sh_gate.T))))
-    assert rel_l2(pre_out, routed_ref + sh_ref) < 5e-3
 
     fwd = np.asarray(
         nvfp4_ep_moe_forward(
@@ -248,6 +200,31 @@ def test_nvfp4_nibble_k640_gmm_ep_and_activation_quant() -> None:
         )
     )
     np.testing.assert_allclose(fwd, routed_ref, rtol=5e-3, atol=5e-3)
+
+    # Verify impl="auto" / "tokamax" routes through tokamax_gmm_call on TPU without Pallas g16
+    from rtp_llm.tpu.worker.kernels.gmm import tokamax_adapter
+
+    tok_calls: list[int] = []
+    f4_sentinel = object()
+    fake_rhs = type("_FakeF4Rhs", (), {"dtype": f4_sentinel, "shape": (ep_e, ep_h, 2 * ep_i)})()
+
+    def _mock_tokamax(lhs: Any, rhs: Any, rhs_scale: Any, rhs_bias: Any, group_sizes: Any, **kw: Any) -> Any:
+        del rhs_scale, rhs_bias, group_sizes
+        tok_calls.append(int(lhs.shape[0]))
+        return jnp.zeros((int(lhs.shape[0]), int(rhs.shape[-1])), dtype=kw.get("out_dtype", jnp.float32))
+
+    with (
+        patch.object(jax, "default_backend", lambda: "tpu"),
+        patch.object(jnp, "float4_e2m1fn", f4_sentinel, create=True),
+        patch.object(nv_kernels, "has_native_fp4", lambda _j=None: True),
+        patch.object(tokamax_adapter, "tokamax_gmm_call", _mock_tokamax),
+    ):
+        tok_out = nvfp4_gmm(
+            jnp.asarray(xe, dtype=jnp.bfloat16), fake_rhs, es13_j, jnp.asarray([2, 1, 1, 1], jnp.int32),
+            out_dtype=jnp.float32, impl="auto",
+        )
+    assert tok_calls == [n_tok] and tok_out.shape == (n_tok, 2 * ep_i)
+    assert "pallas_nvfp4_g16_gmm" not in dir(nv_kernels)
 
     # Activation quantization parity & edge cases
     xa = rng.normal(0.0, 1.5, size=(4, 64)).astype(np.float32)
@@ -271,8 +248,8 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
     jax, jnp, _ = require_jax(1)
     from jax.experimental import pallas as pl
 
-    meta_cls = nv_kernels._nvfp4_meta_cls()
-    assert meta_cls is pgc.pallas_gmm_meta_cls()
+    meta_cls = pgc.pallas_gmm_meta_cls()
+    assert meta_cls is not None
     m_inst = meta_cls(group_id=jnp.zeros((4,), jnp.int32), m_offset=jnp.zeros((5,), jnp.int32))
     leaves, treedef = jax.tree_util.tree_flatten(m_inst)
     m_rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
@@ -351,14 +328,14 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
         )
         assert rel_l2(xla_out, ref_out) < 5e-3
 
-        m_pad = nv_kernels._align_to(max(m_orig, 1), max(tile_m, sublane))
+        m_pad = pgc.align_to(max(m_orig, 1), max(tile_m, sublane))
         max_gm = e_num + ((m_pad + (tile_m - sublane)) // max(1, tile_m - sublane + 1))
         meta_ref = meta_cls(
             group_id=_ArrRef(np.full((max_gm,), -1, dtype=np.int32)),
             m_offset=_ArrRef(np.full((max_gm + 1,), -1, dtype=np.int32)),
         )
         num_gm = int(
-            nv_kernels._fill_nvfp4_meta(
+            pgc.fill_gmm_meta(
                 jnp.asarray(gs_arr), meta_ref, e_num=e_num, tile_m=tile_m, sublane=sublane, fori_fn=_py_fori
             )
         )
@@ -377,7 +354,7 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
                 ms = int(meta_ref.m_offset._arr[gm_id])
                 me = int(meta_ref.m_offset._arr[gm_id + 1])
                 g_id = int(meta_ref.group_id._arr[gm_id])
-                r0_l, span_l = nv_kernels._nvfp4_lhs_slice_bounds(ms, me, sublane)
+                r0_l, span_l = pgc.gmm_lhs_slice_bounds(ms, me, sublane)
                 assert 0 <= r0_l and r0_l + span_l <= m_pad // sublane and 1 <= span_l <= num_sub_rows
                 m_off = ms - (ms % sublane)
                 m_s_loc, m_e_loc = ms - m_off, me - m_off
@@ -393,7 +370,7 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
                 o_buf[0] += np.zeros((sublane, tile_n), dtype=np.float32) if gm_id == 0 else p_buf
                 safe_sub = min(m_e_loc // sublane, num_sub_rows - 1)
                 p_buf = np.zeros((sublane, tile_n), dtype=np.float32) if (m_e_loc % sublane) == 0 else o_buf[safe_sub].copy()
-                r0_o, span_o = nv_kernels._nvfp4_out_slice_bounds(ms, me, sublane, gm_id == (num_gm - 1), jnp)
+                r0_o, span_o = pgc.gmm_out_slice_bounds(ms, me, sublane, gm_id == (num_gm - 1), jnp)
                 r0_o_i, span_o_i = int(r0_o), int(span_o)
                 assert 0 <= r0_o_i and r0_o_i + span_o_i <= m_pad // sublane
                 if span_o_i > 0:
@@ -426,6 +403,7 @@ def test_nvfp4_pallas_meta_unaligned_smem_sublane_carry_and_pack_idempotency() -
     orig_asarray = jnp.asarray
     with (
         patch.object(jnp, "float4_e2m1fn", fake_f4, create=True),
+        patch.object(nv_quantize, "has_native_fp4", lambda _j=None: True),
         patch.object(
             jnp,
             "asarray",
@@ -585,3 +563,10 @@ def test_nvfp4_ep_moe_tpu_mocked_ragged_a2a_and_fallback() -> None:
         got_empty_r2a = fn_nv_empty(*empty_args)
     assert got_empty_fb.shape == (0, ep_h) and got_empty_fb.dtype == jnp.float32
     assert got_empty_r2a.shape == (0, ep_h) and got_empty_r2a.dtype == jnp.float32
+
+    import inspect
+    from rtp_llm.tpu.worker.kernels import moe_dispatch as md
+
+    r2a_src = inspect.getsource(md.ragged_a2a_schedule_and_dispatch)
+    assert ".at[r_order].set" not in r2a_src
+    assert "jnp.argsort(r_order)" in r2a_src
