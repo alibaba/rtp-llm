@@ -1,4 +1,4 @@
-"""Exercise the factory, routing boundary, and backend weight ownership on CPU."""
+"""Exercise the factory, routing boundary, and backend weight ownership."""
 
 import unittest
 from types import SimpleNamespace
@@ -80,7 +80,7 @@ def _make_layer(weights, executor_type=_Experts, *, ep_rank=0, ep_size=1, tp_siz
         tp_size=tp_size,
     )
     strategy = SimpleNamespace(
-        strategy_name="cpu_reference",
+        strategy_name="test",
         create_router=lambda cfg: _Router(cfg, None),
         create_executor=lambda cfg, tensors: executor_type(cfg, None, tensors),
     )
@@ -99,6 +99,11 @@ def _weights():
 
 
 class EplbIntegrationTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(torch.set_default_device, torch.get_default_device())
+        torch.set_default_device("cuda")
 
     def test_zero_redundancy_eplb_rejects_executor_without_weight_ownership(self):
         class Supported(_Experts):

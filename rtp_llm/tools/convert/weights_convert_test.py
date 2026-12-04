@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -18,8 +18,33 @@ from rtp_llm.tools.convert.weights_convert_utils import (
 
 
 class WeightsConvertParallelismTest(unittest.TestCase):
+    def _converter(self, env_params=None):
+        with (
+            patch.object(weights_convert, "parse_model_basic_info"),
+            patch.object(
+                weights_convert, "fetch_remote_file_to_local", return_value="/model"
+            ),
+            patch.object(weights_convert.ModelFactory, "get_model_cls"),
+        ):
+            return WeightConverter("/model", "test_model", env_params or {})
+
+    def test_local_world_size_is_inferred_only_when_unset(self):
+        with (
+            patch.dict(
+                os.environ, {"TP_SIZE": "4", "LOCAL_WORLD_SIZE": "1"}, clear=True
+            ),
+            patch.object(
+                weights_convert, "default_local_world_size", return_value=2
+            ) as infer,
+        ):
+            converter = self._converter()
+            self.assertEqual(converter._build_parallelism_config().local_world_size, 1)
+            infer.assert_not_called()
+            del os.environ["LOCAL_WORLD_SIZE"]
+            self.assertEqual(converter._build_parallelism_config().local_world_size, 2)
+            infer.assert_called_once_with(4)
+
     def test_explicit_world_size_covers_all_conversion_ranks(self):
-        converter = WeightConverter.__new__(WeightConverter)
         for rank in range(4):
             with self.subTest(rank=rank), patch.dict(
                 os.environ,
@@ -32,7 +57,7 @@ class WeightsConvertParallelismTest(unittest.TestCase):
                 },
                 clear=True,
             ):
-                config = converter._build_parallelism_config()
+                config = self._converter()._build_parallelism_config()
                 self.assertEqual(config.world_size, 4)
                 self.assertEqual(
                     (
@@ -45,7 +70,6 @@ class WeightsConvertParallelismTest(unittest.TestCase):
                 )
 
     def test_missing_world_size_defaults_to_tp_times_dp(self):
-        converter = WeightConverter.__new__(WeightConverter)
         for tp_size, dp_size in ((1, 1), (4, 1), (2, 2)):
             world_size = tp_size * dp_size
             for rank in range(world_size):
@@ -59,7 +83,7 @@ class WeightsConvertParallelismTest(unittest.TestCase):
                     },
                     clear=True,
                 ):
-                    config = converter._build_parallelism_config()
+                    config = self._converter()._build_parallelism_config()
                     self.assertEqual(config.world_size, world_size)
                     self.assertEqual(
                         (
@@ -72,7 +96,6 @@ class WeightsConvertParallelismTest(unittest.TestCase):
                     )
 
     def test_explicit_world_size_rejects_out_of_range_rank(self):
-        converter = WeightConverter.__new__(WeightConverter)
         with patch.dict(
             os.environ,
             {
@@ -87,25 +110,29 @@ class WeightsConvertParallelismTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, r"world_rank 4 out of range \[0, 4\)"
             ):
-                converter._build_parallelism_config()
+                self._converter()._build_parallelism_config()
 
     def test_convert_without_world_size_covers_all_ranks(self):
         for tp_size, dp_size in ((4, 1), (2, 2)):
-            converter = WeightConverter.__new__(WeightConverter)
-            converter.env_params = {"TP_SIZE": str(tp_size), "DP_SIZE": str(dp_size)}
-            converter.model_path = "/model"
-            converter.model_type = "test_model"
-            converter.model_cls = Mock()
+            converter = self._converter(
+                {
+                    "TP_SIZE": str(tp_size),
+                    "DP_SIZE": str(dp_size),
+                    "LOCAL_WORLD_SIZE": "1",
+                }
+            )
             with (
                 self.subTest(tp=tp_size, dp=dp_size),
-                patch.dict(os.environ, {}, clear=True),
+                patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "2"}, clear=True),
                 patch.object(
                     converter, "_estimate_convert_parallel_num", return_value=1
                 ),
                 patch.object(converter, "_save_converted") as save_converted,
-                patch.object(weights_convert.torch.cuda, "device_count", return_value=0),
                 patch.object(
-                    weights_convert.torch.cuda, "is_available", return_value=False
+                    weights_convert.torch.cuda, "device_count", return_value=4
+                ),
+                patch.object(
+                    weights_convert.torch.cuda, "is_available", return_value=True
                 ),
                 patch.object(
                     weights_convert,
@@ -123,6 +150,9 @@ class WeightsConvertParallelismTest(unittest.TestCase):
                     call.kwargs["parallelism_config"]
                     for call in converter.model_cls.from_config.call_args_list
                 ]
+                self.assertEqual(
+                    [c.local_world_size for c in configs], [1] * world_size
+                )
                 self.assertEqual(
                     [(c.world_size, c.tp_rank, c.dp_rank, c.ep_rank) for c in configs],
                     [

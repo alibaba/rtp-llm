@@ -99,16 +99,17 @@ class EplbMetricsConfigTest(unittest.TestCase):
                     configs.eplb_config.eplb_metrics_report_interval, expected
                 )
 
-    def test_final_role_override_precedes_auto_interval(self):
-        with patch.dict(os.environ, {}, clear=True):
-            configs = setup_args([])
-        configs.role_config.role_type = RoleType.PREFILL
-        configs.vit_config.vit_separation = VitSeparation.VIT_SEPARATION_ROLE
-
-        engine_config = EngineConfig.create(configs)
-
-        self.assertEqual(engine_config.parallelism_config.role_type, RoleType.VIT)
-        self.assertEqual(configs.eplb_config.eplb_metrics_report_interval, 1000)
+    def test_separate_vit_uses_each_workers_reporting_interval(self):
+        for role, interval in ((RoleType.PREFILL, 100), (RoleType.VIT, 1000)):
+            with self.subTest(role=role), patch.dict(os.environ, {}, clear=True):
+                configs = setup_args([])
+                configs.role_config.role_type = role
+                configs.vit_config.vit_separation = VitSeparation.VIT_SEPARATION_ROLE
+                engine_config = EngineConfig.create(configs)
+                self.assertEqual(engine_config.parallelism_config.role_type, role)
+                self.assertEqual(
+                    configs.eplb_config.eplb_metrics_report_interval, interval
+                )
 
     def test_explicit_intervals_are_preserved(self):
         for role in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION):

@@ -17,7 +17,7 @@ EXPECTED_SLOTS = 8  # 4 GPUs (2 prefill + 2 decode) x 2 roles (target + draft)
 
 
 class DeepSeekV41FullContractTest(
-    dspark.DeepSeekV41DSparkContractTest, pd.DeepSeekV41PDContractTest
+    dspark.DSparkContractMixin, pd.DeepSeekV41PDContractTest
 ):
     prefill_cp_size = 2
     decode_dp_size = 2

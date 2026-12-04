@@ -3,6 +3,18 @@ import argparse
 from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod
 
 
+def non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "value must be a non-negative integer"
+        ) from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be a non-negative integer")
+    return parsed
+
+
 def str2bool(v):
     if v is None:
         return None

@@ -161,7 +161,7 @@ class ScrPdAdvertisementTest(unittest.TestCase):
         ), patch.object(
             scr, "arrive_scr_checkpoint_barrier", return_value=0
         ), patch(
-            "rtp_llm.distribute.distributed_server.get_world_info", return_value=world
+            "rtp_llm.distribute.distributed_server.get_local_world_info", return_value=world
         ):
             for phase, ip in (
                 ("checkpoint", "192.0.2.20"),

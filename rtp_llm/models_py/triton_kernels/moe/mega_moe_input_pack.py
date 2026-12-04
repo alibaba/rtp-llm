@@ -19,6 +19,9 @@ except Exception:  # pragma: no cover - CPU-only import
 
 
 if triton is not None:
+    from rtp_llm.models_py.triton_kernels.moe.expert_replica import (
+        map_logical_to_physical,
+    )
 
     @triton.jit(do_not_specialize=["M"])
     def _pack_x_kernel(
@@ -233,7 +236,7 @@ if triton is not None:
             mask=row_mask,
         )
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "ep_rank"])
     def _mega_moe_gate_pack_nonhash_kernel(
         x_ptr,
         scores_ptr,
@@ -242,6 +245,9 @@ if triton is not None:
         out_sf_ptr,
         out_weights_ptr,
         out_indices_ptr,
+        logical_to_physical,
+        logical_count,
+        ep_rank,
         M,
         N: tl.constexpr,
         E: tl.constexpr,
@@ -259,6 +265,9 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        MAP_STRIDE: tl.constexpr,
+        REPLICA_STRIDE: tl.constexpr,
+        COUNT_STRIDE: tl.constexpr,
     ):
         pid_m_blk = tl.program_id(0).to(tl.int64)
         pid_blk = tl.program_id(1)
@@ -315,6 +324,17 @@ if triton is not None:
                     idx = tl.argmax(cur, axis=0)
                     weight = tl.sum(tl.where(offs_e == idx, active, 0.0), axis=0)
                     safe_idx = tl.where(row_is_finite, idx, k)
+                    safe_idx = map_logical_to_physical(
+                        safe_idx,
+                        row,
+                        row_mask,
+                        logical_to_physical,
+                        logical_count,
+                        ep_rank,
+                        MAP_STRIDE,
+                        REPLICA_STRIDE,
+                        COUNT_STRIDE,
+                    )
                     tl.store(
                         out_indices_ptr + row * out_indices_stride_m + k,
                         safe_idx.to(tl.int64),
@@ -333,7 +353,7 @@ if triton is not None:
                     mask=k_mask,
                 )
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "ep_rank"])
     def _mega_moe_gate_pack_hash_kernel(
         x_ptr,
         scores_ptr,
@@ -343,6 +363,9 @@ if triton is not None:
         out_sf_ptr,
         out_weights_ptr,
         out_indices_ptr,
+        logical_to_physical,
+        logical_count,
+        ep_rank,
         M,
         N: tl.constexpr,
         E: tl.constexpr,
@@ -362,6 +385,9 @@ if triton is not None:
         fp8_max: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        MAP_STRIDE: tl.constexpr,
+        REPLICA_STRIDE: tl.constexpr,
+        COUNT_STRIDE: tl.constexpr,
     ):
         pid_m_blk = tl.program_id(0).to(tl.int64)
         pid_blk = tl.program_id(1)
@@ -423,6 +449,17 @@ if triton is not None:
                 denom = tl.sum(tl.where(k_mask, weights, 0.0), axis=0) + norm_eps
                 weights = weights / denom * route_scale
                 weights = tl.where(row_is_finite, weights, route_scale / K)
+                idx = map_logical_to_physical(
+                    idx,
+                    row,
+                    k_mask,
+                    logical_to_physical,
+                    logical_count,
+                    ep_rank,
+                    MAP_STRIDE,
+                    REPLICA_STRIDE,
+                    COUNT_STRIDE,
+                )
                 tl.store(
                     out_indices_ptr + row * out_indices_stride_m + k_offs,
                     idx,
@@ -690,6 +727,9 @@ def fused_pack_mega_moe_gate_inputs(
     bias: torch.Tensor | None = None,
     input_ids: torch.Tensor | None = None,
     tid2eid: torch.Tensor | None = None,
+    logical_to_physical: torch.Tensor | None = None,
+    logical_count: torch.Tensor | None = None,
+    ep_rank: int = 0,
 ) -> None:
     """Fuse sqrt-softplus routing with MegaMoE activation/input packing.
 
@@ -711,6 +751,15 @@ def fused_pack_mega_moe_gate_inputs(
         raise ValueError(
             f"MegaMoE gate-pack only supports sqrtsoftplus, got {score_func!r}"
         )
+    if (logical_to_physical is None) != (logical_count is None):
+        raise ValueError(
+            "logical_to_physical and logical_count must be supplied together"
+        )
+    map_stride = logical_to_physical.stride(0) if logical_to_physical is not None else 0
+    replica_stride = (
+        logical_to_physical.stride(1) if logical_to_physical is not None else 0
+    )
+    count_stride = logical_count.stride(0) if logical_count is not None else 0
     is_hash = input_ids is not None or tid2eid is not None
     if is_hash:
         if input_ids is None or tid2eid is None:
@@ -743,6 +792,9 @@ def fused_pack_mega_moe_gate_inputs(
             out_sf,
             out_weights,
             out_indices,
+            logical_to_physical,
+            logical_count,
+            ep_rank,
             tokens,
             dim,
             experts,
@@ -762,6 +814,9 @@ def fused_pack_mega_moe_gate_inputs(
             fp8_max,
             BLOCK_M=block_m,
             BLOCK_K=block_k,
+            MAP_STRIDE=map_stride,
+            REPLICA_STRIDE=replica_stride,
+            COUNT_STRIDE=count_stride,
             num_warps=4,
         )
         return
@@ -789,6 +844,9 @@ def fused_pack_mega_moe_gate_inputs(
         out_sf,
         out_weights,
         out_indices,
+        logical_to_physical,
+        logical_count,
+        ep_rank,
         tokens,
         dim,
         experts,
@@ -806,5 +864,8 @@ def fused_pack_mega_moe_gate_inputs(
         BLOCK_M=block_m,
         BLOCK_E=triton.next_power_of_2(experts),
         BLOCK_K=block_k,
+        MAP_STRIDE=map_stride,
+        REPLICA_STRIDE=replica_stride,
+        COUNT_STRIDE=count_stride,
         num_warps=4,
     )

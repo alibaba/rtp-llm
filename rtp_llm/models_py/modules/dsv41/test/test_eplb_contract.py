@@ -1,4 +1,4 @@
-"""CPU contracts for the private V4.1 MoE mapping and resident ownership."""
+"""Contracts for the private V4.1 MoE mapping and resident ownership."""
 
 import os
 import unittest
@@ -100,6 +100,11 @@ def _cfg(physical=6):
 
 
 class EplbPrivateMoeContractTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(torch.set_default_device, torch.get_default_device())
+        torch.set_default_device("cuda")
 
     def test_disabled_chunking_allows_dynamic_prefill_but_bounds_fixed_buffers(self):
         source = SimpleNamespace(max_tokens_per_rank=4, _is_decode_role=False)

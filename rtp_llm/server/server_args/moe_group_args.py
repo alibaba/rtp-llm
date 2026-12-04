@@ -1,4 +1,4 @@
-from rtp_llm.server.server_args.util import str2bool
+from rtp_llm.server.server_args.util import non_negative_int, str2bool
 from rtp_llm.utils.backend_registry import run_backend_registrations
 
 MOE_STRATEGY_CHOICES = (
@@ -126,9 +126,9 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
         "--redundant_expert",
         env_name="REDUNDANT_EXPERT",
         bind_to=(eplb_config, "redundant_expert"),
-        type=int,
+        type=non_negative_int,
         default=0,
-        help="冗余专家个数",
+        help="每个 MoE 层的最少冗余专家数。加载时将物理专家总数向上补齐到 EP 大小的整数倍",
     )
 
     moe_group.add_argument(

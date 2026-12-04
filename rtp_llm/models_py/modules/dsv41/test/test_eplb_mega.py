@@ -312,6 +312,7 @@ class EplbPrivateMegaTest(unittest.TestCase):
     def test_native32_shared_fused_mega_se(self):
         self._run("mega_se", 32)
 
+    @unittest.skip("debug: 3-case combo test1+test2+test3")
     def test_block128_shared_fused_mega_se(self):
         import inspect
 

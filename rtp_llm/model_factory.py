@@ -283,7 +283,6 @@ class ModelFactory:
     def from_model_configs(
         model_config: ModelConfig,
         engine_config: EngineConfig,
-        world_info,
         vit_config: Optional[VitConfig] = None,
         merge_lora: bool = False,
         propose_model_config: Optional[ModelConfig] = None,
@@ -297,7 +296,6 @@ class ModelFactory:
         Args:
             model_config: Model configuration (contains mm_model_config)
             engine_config: Engine configuration
-            world_info: WorldInfo instance from DistributedServer
             vit_config: Optional VitConfig (needed for multimodal models)
             merge_lora: Whether to merge LoRA weights
             propose_model_config: Optional propose model configuration
@@ -345,7 +343,6 @@ class ModelFactory:
             model=model,
             engine_config=engine_config,
             alog_conf_path=alog_conf_path,
-            world_info=world_info,
             propose_model=propose_model,
         )
         engine.start()
@@ -392,6 +389,8 @@ class ModelFactory:
         """
         model_cls = ModelFactory.get_model_cls(model_args.model_type)
         model_config = model_cls._create_config(model_args.ckpt_path)
+        if eplb_config is not None:
+            model_config.eplb_config = eplb_config
         build_model_config(
             model_config=model_config,
             model_args=model_args,
@@ -422,10 +421,6 @@ class ModelFactory:
         model_config.render_config = (
             render_config if render_config is not None else RenderConfig()
         )
-
-        # Set eplb_config
-        if eplb_config is not None:
-            model_config.eplb_config = eplb_config
 
         logging.info("model_config: %s", model_config.to_string())
 
@@ -532,7 +527,10 @@ class ModelFactory:
             f"ckpt_path: {propose_model_config.ckpt_path}, quantization: {propose_model_config.quantization}"
         )
 
-        if sp_config.type == SpeculativeType.DSPARK:
+        if (
+            sp_config.type == SpeculativeType.DSPARK
+            and propose_model_config.expert_num > 0
+        ):
             propose_model_config.eplb_config = model_config.eplb_config
 
         # Build propose model config (no finalize_scheduler_config for propose model)

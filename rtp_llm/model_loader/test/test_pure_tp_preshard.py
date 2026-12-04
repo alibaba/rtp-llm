@@ -116,67 +116,82 @@ def _legacy(weight, tensors):
 
 
 class LoadConfigExpertMappingTest(unittest.TestCase):
-    def test_no_redundancy_allows_uneven_node_membership(self):
-        for expert_num in (0, 6):
-            with self.subTest(expert_num=expert_num):
-                mapping = LoadConfig.create_redundant_expert(
-                    2, expert_num, expert_num, 3, 2
+    def test_more_copies_than_logical_experts(self):
+        # A small DSpARK model can inherit a larger target's reserve.
+        for logical, physical, ep, local in ((64, 140, 28, 4), (4, 68, 2, 2)):
+            with self.subTest(logical=logical, physical=physical):
+                (mapping,) = LoadConfig.create_redundant_expert(
+                    1, logical, physical, range(ep), local_world_size=local
                 )
-                self.assertEqual(mapping, [list(range(expert_num)) for _ in range(2)])
+                self.assertEqual(len(mapping), physical)
+                self.assertEqual(set(mapping), set(range(logical)))
+                copies = [mapping.count(i) for i in range(logical)]
+                self.assertLessEqual(max(copies) - min(copies), 1)
 
-    def test_node_local_redundancy_requires_divisible_node_count(self):
-        with self.assertRaisesRegex(Exception, "ep_size 3.*num_nodes 2"):
-            LoadConfig.create_redundant_expert(2, 6, 9, 3, 2)
-
-    def test_zero_redundancy_uses_identity_mapping(self):
-        for ep_size, num_nodes in ((1, 4), (1, 1), (16, 4)):
-            with self.subTest(ep_size=ep_size, num_nodes=num_nodes):
-                mapping = LoadConfig.create_redundant_expert(
-                    layer_num=3,
-                    expert_num=512,
-                    phy_exp_num=512,
-                    ep_size=ep_size,
-                    num_nodes=num_nodes,
-                )
-                self.assertEqual(mapping, [list(range(512)) for _ in range(3)])
-
-    def test_zero_redundancy_layer_lists_are_independent(self):
-        for ep_size, num_nodes in ((1, 4), (1, 1), (16, 4)):
-            with self.subTest(ep_size=ep_size, num_nodes=num_nodes):
-                mapping = LoadConfig.create_redundant_expert(
-                    3, 512, 512, ep_size, num_nodes
-                )
-                self.assertEqual(len({id(layer) for layer in mapping}), 3)
-                mapping[0][0] = 511
-                self.assertEqual(mapping[1:], [list(range(512)), list(range(512))])
-
-    def test_explicit_mapping_takes_priority(self):
-        for ep_size, phy_exp_num in ((1, 32), (16, 32), (16, 48)):
-            with self.subTest(ep_size=ep_size, phy_exp_num=phy_exp_num):
-                expected = [
-                    [(i + layer) % 32 for i in reversed(range(phy_exp_num))]
-                    for layer in range(2)
-                ]
-                with patch(
-                    "builtins.open", mock_open(read_data=json.dumps(expected))
-                ) as opened:
-                    mapping = LoadConfig.create_redundant_expert(
-                        2, 32, phy_exp_num, ep_size, 4, phy2log_path="phy2log.json"
+    def test_redundant_placement_requires_experts_and_extra_slots(self):
+        for logical, physical in ((0, 2), (2, 2), (2, 1)):
+            with self.subTest(logical=logical, physical=physical):
+                with self.assertRaisesRegex(Exception, "expert"):
+                    LoadConfig.create_redundant_expert(
+                        2, logical, physical, range(1), 1
                     )
-                opened.assert_called_once_with("phy2log.json", "r")
-                self.assertEqual(mapping, expected)
+
+    def test_redundant_placement_requires_equal_ep_shards(self):
+        with self.assertRaisesRegex(Exception, "phy_exp_num:7.*ep_size:2"):
+            LoadConfig.create_redundant_expert(1, 5, 7, range(2), 2)
+
+    def test_replicas_stay_on_host_when_ep_group_spans_partial_nodes(self):
+        for ranks, peers in (
+            (range(0, 6), [1, 2, 3, 0, 5, 4]),
+            (range(6, 12), [1, 0, 3, 4, 5, 2]),
+            (range(3, 6), [0, 2, 1]),
+        ):
+            with self.subTest(ranks=ranks):
+                ep = len(ranks)
+                (mapping,) = LoadConfig.create_redundant_expert(
+                    1, ep, 2 * ep, ranks, local_world_size=4
+                )
+                self.assertEqual(mapping[::2], list(range(ep)))
+                self.assertEqual(mapping[1::2], peers)
 
     def test_ep16_redundancy_preserves_node_local_layout(self):
-        mapping = LoadConfig.create_redundant_expert(2, 32, 48, 16, 4)
+        mapping = LoadConfig.create_redundant_expert(2, 32, 48, range(16), 4)
         # Each rank keeps two experts and copies one from the next rank in its node.
         node_layout = [0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]
         expected = [expert + node * 8 for node in range(4) for expert in node_layout]
         self.assertEqual(mapping, [expected, expected])
+        mapping[0].reverse()
+        self.assertEqual(mapping[1], expected)
 
-    def test_ep16_redundancy_preserves_append_layout(self):
-        mapping = LoadConfig.create_redundant_expert(2, 31, 32, 16, 4)
-        expected = list(range(31)) + [0]
-        self.assertEqual(mapping, [expected, expected])
+    def test_invalid_explicit_placement_on_later_layer(self):
+        for invalid in ([0, 1], [0, 0, 0, 0], [0, 1, 0, 2]):
+            with (
+                self.subTest(mapping=invalid),
+                patch(
+                    "builtins.open",
+                    mock_open(read_data=json.dumps([[0, 1, 0, 1], invalid])),
+                ),
+                self.assertRaisesRegex(Exception, r"phy2log\[1\]"),
+            ):
+                LoadConfig.load_phy2log("phy2log.json", 2, 2, 4)
+
+    def test_explicit_placement_requires_integer_arrays(self):
+        for value in ({"0": [0, 1]}, [{"0": 0, "1": 1}], [[False, 1]], [[0, "1"]]):
+            with (
+                self.subTest(value=value),
+                patch("builtins.open", mock_open(read_data=json.dumps(value).encode())),
+                self.assertRaises(ValueError),
+            ):
+                LoadConfig.load_phy2log("phy2log.json", 1, 2, 2)
+
+    def test_uneven_redundancy_appends_experts(self):
+        for logical, physical, ep in ((31, 32, 16), (384, 392, 28)):
+            with self.subTest(logical=logical, physical=physical):
+                mapping = LoadConfig.create_redundant_expert(
+                    2, logical, physical, range(ep), local_world_size=4
+                )
+                expected = list(range(logical)) + list(range(physical - logical))
+                self.assertEqual(mapping, [expected, expected])
 
 
 class PureTpPreshardTest(unittest.TestCase):

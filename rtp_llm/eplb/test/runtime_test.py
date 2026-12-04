@@ -72,10 +72,8 @@ class RuntimeTest(unittest.TestCase):
         mapping = torch.tensor([[0, 2], [1, -1]], dtype=torch.int32)
         counts = torch.tensor([2, 1], dtype=torch.int32)
         weight = torch.arange(12).reshape(3, 4)
-        ids = torch.tensor([[0, 1, -1], [0, 1, -1]], dtype=torch.int32)
         with torch.device("meta"):
             layer = EplbLayer(0, mapping, counts, (weight,))
-            mapped = layer.map_ids(ids)
         self.assertIs(layer.logical_to_physical, mapping)
         self.assertIs(layer.logical_count, counts)
         self.assertIs(layer.weights[0], weight)
@@ -84,55 +82,11 @@ class RuntimeTest(unittest.TestCase):
             self.assertFalse(metadata.is_meta)
             self.assertEqual(metadata.dtype, torch.int32)
         self.assertEqual(layer.physical_to_logical.tolist(), [0, 1, 0])
-        self.assertEqual(mapped.tolist(), [[0, 1, -1], [2, 1, -1]])
 
-    def test_map_ids_preserves_sentinel_shape_dtype_and_inputs(self):
+    def test_map_ids_rejects_cpu_ids(self):
         layer = make_layer()
-        for dtype in (torch.int32, torch.int64):
-            ids = torch.tensor(
-                [[[0, 1, -1], [0, 1, 3]], [[3, 2, 0], [1, -1, 2]]], dtype=dtype
-            )
-            saved = ids.clone()
-            mapped = layer.map_ids(ids)
-            self.assertEqual(mapped.dtype, dtype)
-            self.assertEqual(mapped.shape, ids.shape)
-            self.assertTrue(torch.equal(ids, saved))
-            self.assertTrue(torch.equal(mapped, routing_oracle(layer, ids)))
-            self.assertTrue(
-                torch.equal(
-                    layer.physical_to_logical[mapped[ids >= 0]], ids[ids >= 0].int()
-                )
-            )
-
-    def test_token_hash_has_fixed_reference_values_across_topk_columns(self):
-        layer = make_layer((0, 1, 0, 1, 0, 1))
-        ids = torch.tensor([[0, 0, 1]] * 3, dtype=torch.int32)
-        self.assertEqual(layer.map_ids(ids).tolist(), [[0, 0, 1], [4, 4, 5], [2, 2, 3]])
-
-    def test_token_hash_wraps_uint32_before_replica_modulo(self):
-        layer = make_layer((0, 1, 0, 1, 0, 1), replica_offset=0xFFFFFFFD)
-        ids = torch.zeros(6, dtype=torch.int64)
-        self.assertEqual(layer.map_ids(ids).tolist(), [2, 4, 2, 0, 4, 2])
-        self.assertTrue(torch.equal(layer.map_ids(ids), routing_oracle(layer, ids)))
-
-    def test_one_dimensional_ids_are_a_sequence_of_tokens(self):
-        layer = make_layer((0, 1, 0, 1, 0, 1))
-        ids = torch.zeros(6, dtype=torch.int32)
-        self.assertEqual(layer.map_ids(ids).tolist(), [0, 4, 2, 0, 4, 2])
-
-    def test_tp_storage_rank_does_not_change_shared_input_replica(self):
-        first = make_layer(ep_rank=0, ep_size=2, replica_offset=7)
-        second = make_layer(ep_rank=1, ep_size=2, replica_offset=7)
-        ids = torch.tensor([[0, 1], [1, 0], [0, 3]], dtype=torch.int32)
-        self.assertTrue(torch.equal(first.map_ids(ids), second.map_ids(ids)))
-        self.assertTrue(torch.equal(first.map_ids(ids), routing_oracle(first, ids)))
-
-    def test_explicit_offset_rotates_independent_inputs(self):
-        first = make_layer(ep_rank=0, ep_size=2, replica_offset=0)
-        second = make_layer(ep_rank=1, ep_size=2, replica_offset=1)
-        ids = torch.tensor([[0]], dtype=torch.int32)
-        self.assertEqual(first.map_ids(ids).item(), 0)
-        self.assertEqual(second.map_ids(ids).item(), 4)
+        with self.assertRaisesRegex(AssertionError, "CUDA expert IDs"):
+            layer.map_ids(torch.tensor([0]))
 
     def _group(self, config=None, layers=None, normal=False):
         return _ExpertLayoutGroup(

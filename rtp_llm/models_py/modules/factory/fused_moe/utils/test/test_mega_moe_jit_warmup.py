@@ -75,7 +75,7 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
         )
         executor._mega_l1_w = torch.empty(1)
         executor._input_packer = FusedMegaMoEInputPacker()
-        executor._mega_l1_w = torch.empty(1)
+        executor.weights = {}
         executor._mega_group = object()
         executor._num_shared_experts = 0
         executor.warmup_jit = mock.Mock(side_effect=RuntimeError("compile failed"))

@@ -445,9 +445,7 @@ class ExpertLoadRecorderTest(unittest.TestCase):
                 )
                 cumulative_local_expert_recv_stats.add_(6)
 
-            with patch.dict(
-                sys.modules, {"deep_gemm": SimpleNamespace(fp8_fp4_mega_moe=backend)}
-            ):
+            with patch("deep_gemm.fp8_fp4_mega_moe", new=backend, create=True):
                 with patch(
                     MegaMoeExecutor.__module__ + ".sync_cuda_graph_warmup_ranks"
                 ):
