@@ -262,6 +262,19 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
         return int(self._dspark_aux_feature_dim)
 
+    def get_draft_input_policy(self):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
     def prepare_fmha_impl(
         self, inputs: PyModelInputs, is_cuda_graph: bool = False
     ) -> Any:

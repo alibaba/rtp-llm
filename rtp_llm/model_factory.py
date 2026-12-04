@@ -1,10 +1,9 @@
-import copy
 import json
 import logging
 import math
 import os
 import sys
-from typing import Any, Dict, Optional, Type, Union
+from typing import Any, Optional
 
 CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
@@ -18,23 +17,60 @@ from rtp_llm.config.py_config_modules import (
     EmbeddingConfig,
     GenerateEnvConfig,
     LoraConfig,
-    PyEnvConfigs,
     QuantizationConfig,
     RenderConfig,
     VitConfig,
 )
-from rtp_llm.device.device_type import is_hip
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
+from rtp_llm.models_py.speculative.draft_interface import (
+    MultimodalShiftMode,
+    normalize_draft_input_policy,
+    normalize_multimodal_shift_mode,
+)
 from rtp_llm.ops import (
-    DataType,
-    KvCacheDataType,
     ProfilingDebugLoggingConfig,
     SpeculativeType,
     TaskType,
-    VitSeparation,
 )
 from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
+
+_LEGACY_SP_TYPE_OVERRIDES = {
+    "deepseek-v3-mtp": SpeculativeType.MTP,
+    "mixtbstars-mtp": SpeculativeType.MTP,
+    "qwen_3_moe-mtp": SpeculativeType.EAGLE3,
+}
+
+
+def _is_mock_object(obj: Any) -> bool:
+    if "unittest.mock" in sys.modules:
+        mock_mod = sys.modules["unittest.mock"]
+        if mock_mod is not None:
+            try:
+                non_callable_mock = mock_mod.NonCallableMock
+            except AttributeError:
+                non_callable_mock = None
+            if (
+                non_callable_mock is not None
+                and non_callable_mock in type(obj).__mro__
+            ):
+                return True
+    return type(obj).__module__ == "unittest.mock"
+
+
+def _is_real_base_model_cls(cls_obj: Any) -> bool:
+    if type not in type(cls_obj).__mro__ or _is_mock_object(cls_obj):
+        return False
+    if "rtp_llm.models.base_model" not in sys.modules:
+        return False
+    base_mod = sys.modules["rtp_llm.models.base_model"]
+    if base_mod is None:
+        return False
+    try:
+        base_cls = base_mod.BaseModel
+    except AttributeError:
+        return False
+    return base_cls is not None and issubclass(cls_obj, base_cls)
 
 
 class ModelFactory:
@@ -52,7 +88,6 @@ class ModelFactory:
 
     @staticmethod
     def get_weight_cls(model_type: str):
-        global _model_factory
         if not ensure_model_registered(model_type):
             raise KeyError(f"model type [{model_type}] is not registered")
         model_cls = _model_factory[model_type]
@@ -60,7 +95,6 @@ class ModelFactory:
 
     @staticmethod
     def get_model_cls(model_type: str):
-        global _model_factory
         if not ensure_model_registered(model_type):
             raise KeyError(f"model type [{model_type}] is not registered")
         model_cls = _model_factory[model_type]
@@ -89,10 +123,8 @@ class ModelFactory:
         )
         model_type = model_config.model_type
         model_cls = ModelFactory.get_model_cls(model_type)
-        if model_type in ("deepseek_v4", "deepseek_v4_mtp"):
-            from rtp_llm.models.deepseek_v4 import configure_ppu_scheduler
-
-            configure_ppu_scheduler(
+        if _is_real_base_model_cls(model_cls):
+            model_cls.configure_runtime_scheduler(
                 model_config, engine_config.runtime_config.fifo_scheduler_config
             )
 
@@ -162,18 +194,13 @@ class ModelFactory:
             or sp_type == SpeculativeType.DFLASH
         ):
             model_type = propose_model_config.model_type
-            if model_type == "deepseek-v3-mtp" or model_type == "mixtbstars-mtp":
+            if model_type in _LEGACY_SP_TYPE_OVERRIDES:
+                override_sp_type = _LEGACY_SP_TYPE_OVERRIDES[model_type]
                 logging.warning(
-                    f"create sp model type is {model_type}, so change the sp type to mtp"
+                    f"create sp model type is {model_type}, so change the sp type to {override_sp_type.name.lower()}"
                 )
-                engine_config.sp_config.type = SpeculativeType.MTP
-                sp_type = SpeculativeType.MTP
-            elif model_type == "qwen_3_moe-mtp":
-                logging.warning(
-                    f"create sp model type is {model_type}, so change the sp type to eagle3"
-                )
-                engine_config.sp_config.type = SpeculativeType.EAGLE3
-                sp_type = SpeculativeType.EAGLE3
+                engine_config.sp_config.type = override_sp_type
+                sp_type = override_sp_type
 
             parallelism_config = engine_config.parallelism_config
             if not is_last_stage(
@@ -192,10 +219,8 @@ class ModelFactory:
             model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
-            if propose_model_config.model_type in ("deepseek_v4", "deepseek_v4_mtp"):
-                from rtp_llm.models.deepseek_v4 import configure_ppu_scheduler
-
-                configure_ppu_scheduler(
+            if _is_real_base_model_cls(model_cls):
+                model_cls.configure_runtime_scheduler(
                     propose_model_config,
                     engine_config.runtime_config.fifo_scheduler_config,
                 )
@@ -212,22 +237,11 @@ class ModelFactory:
                 raise RuntimeError("speculative shared-weight owner is not loaded")
 
             propose_hw_kernel_config = engine_config.hw_kernel_config
-            if (
-                sp_type in (SpeculativeType.DSPARK, SpeculativeType.DFLASH)
-                and propose_model_config.model_type
-                in ("qwen_3_dspark", "qwen_3_dflash")
-                and is_hip()
-                and propose_hw_kernel_config.use_swizzleA
-            ):
-                # The target's FP8 PTPC path benefits from ROCm swizzle, but the
-                # Qwen3 DSpark checkpoint is BF16.  hipBLASLt on MI308X has no
-                # preshuffled BF16 solution for the draft's 5120x5120 GEMMs.
-                # Keep the target config unchanged and give the draft an
-                # independent raw-layout config for both loading and dispatch.
-                propose_hw_kernel_config = copy.deepcopy(propose_hw_kernel_config)
-                propose_hw_kernel_config.use_swizzleA = False
-                logging.info(
-                    "disable ROCm swizzleA for BF16 Qwen3 block-draft propose model"
+            if _is_real_base_model_cls(model_cls):
+                propose_hw_kernel_config = model_cls.prepare_propose_hw_kernel_config(
+                    engine_config.sp_config,
+                    propose_model_config,
+                    propose_hw_kernel_config,
                 )
 
             resident_config = engine_config.load_config.resident_weights_config
@@ -468,6 +482,20 @@ class ModelFactory:
         # Set model_name to engine_config.runtime_config.model_name (for backward compatibility)
         engine_config.runtime_config.model_name = model_config.model_name
 
+        try:
+            model_type = model_config.model_type
+        except AttributeError:
+            model_type = None
+        registered_cls = (
+            _model_factory[model_type]
+            if model_type and model_type in _model_factory
+            else None
+        )
+        if _is_real_base_model_cls(registered_cls):
+            registered_cls.reconcile_kv_cache_with_engine_config(
+                model_config, engine_config
+            )
+
     @staticmethod
     def create_propose_model_config(
         engine_config: EngineConfig,
@@ -533,7 +561,10 @@ class ModelFactory:
         )
 
         if sp_config.type == SpeculativeType.DSPARK:
-            propose_model_config.eplb_config = model_config.eplb_config
+            try:
+                propose_model_config.eplb_config = model_config.eplb_config
+            except AttributeError:
+                pass
 
         # Build propose model config (no finalize_scheduler_config for propose model)
         build_model_config(
@@ -548,14 +579,67 @@ class ModelFactory:
         )
         propose_model_cls._post_build_model_config(propose_model_config)
 
-        if sp_config.type == SpeculativeType.DSPARK:
-            ModelFactory._setup_dspark_configs(
+        try:
+            configured_shift_mode = sp_config.sp_multimodal_shift_mode
+        except AttributeError:
+            configured_shift_mode = ""
+        if configured_shift_mode:
+            sp_config.sp_multimodal_shift_mode = normalize_multimodal_shift_mode(
+                configured_shift_mode
+            ).value
+        else:
+            try:
+                policy_fn = propose_model_cls.speculative_draft_input_policy
+            except AttributeError:
+                policy_fn = None
+            if callable(policy_fn):
+                policy = policy_fn(propose_model_config)
+                if policy is not None and not _is_mock_object(policy):
+                    sp_config.sp_multimodal_shift_mode = normalize_draft_input_policy(
+                        policy
+                    ).multimodal_shift_mode.value
+
+        is_multimodal = False
+        for cfg in (model_config, propose_model_config):
+            try:
+                if bool(cfg.mm_model_config.is_multimodal):
+                    is_multimodal = True
+            except AttributeError:
+                pass
+        if (
+            is_multimodal
+            and sp_config.sp_multimodal_shift_mode
+            == MultimodalShiftMode.SKIP_MIDDLE_CHUNK_SHIFT.value
+        ):
+            raise ValueError(
+                "multimodal_shift_mode='skip_middle_chunk_shift' is incompatible "
+                "with multimodal models"
+            )
+
+        handles_spec_runtime = False
+        if _is_real_base_model_cls(propose_model_cls):
+            try:
+                handles_spec_runtime = bool(
+                    propose_model_cls._handles_speculative_runtime_config
+                )
+            except AttributeError:
+                handles_spec_runtime = False
+            propose_model_cls.configure_speculative_runtime(
                 sp_config, model_config, propose_model_config
             )
-        elif sp_config.type == SpeculativeType.DFLASH:
-            ModelFactory._setup_dflash_configs(
-                sp_config, model_config, propose_model_config
+            propose_model_cls.reconcile_kv_cache_with_engine_config(
+                propose_model_config, engine_config
             )
+
+        if not handles_spec_runtime:
+            if sp_config.type == SpeculativeType.DSPARK:
+                ModelFactory._setup_dspark_configs(
+                    sp_config, model_config, propose_model_config
+                )
+            elif sp_config.type == SpeculativeType.DFLASH:
+                ModelFactory._setup_dflash_configs(
+                    sp_config, model_config, propose_model_config
+                )
 
         return propose_model_config
 
@@ -725,167 +809,9 @@ class ModelFactory:
     def _setup_dflash_configs(
         sp_config, model_config: ModelConfig, propose_model_config: ModelConfig
     ) -> None:
-        """Validate DFlash V1 metadata and wire target hidden capture.
+        """Validate DFlash V1 metadata and wire target hidden capture."""
+        from rtp_llm.models.qwen_3_dflash import Qwen3DFlash
 
-        DFlash uses the existing fixed-block ABI during the initial rollout,
-        but has independent checkpoint metadata and no Markov state.
-        """
-        gamma = int(sp_config.gen_num_per_cycle)
-        if gamma not in tuple(range(1, 8)) + (15,):
-            raise ValueError(
-                "DFlash V1 supports proposal gamma=1..7 or native gamma=15 "
-                f"(query width gamma+1), got {gamma}"
-            )
-        noise_token_id = getattr(propose_model_config, "dflash_mask_token_id", None)
-        layer_ids = getattr(propose_model_config, "dflash_target_layer_ids", None)
-        layer_types = getattr(propose_model_config, "dflash_layer_types", None)
-        window = getattr(propose_model_config, "dflash_sliding_window", None)
-        native_block_size = getattr(
-            propose_model_config, "dflash_native_block_size", None
-        )
-        if noise_token_id is None or layer_ids is None or layer_types is None:
-            raise ValueError(
-                "sp_type dflash requires mask token, target layer ids, and layer types"
-            )
-        input_vocab = int(
-            getattr(propose_model_config, "input_vocab_size", 0)
-            or propose_model_config.vocab_size
-        )
-        noise_token_id = int(noise_token_id)
-        if noise_token_id < 0 or noise_token_id >= input_vocab:
-            raise ValueError(
-                f"invalid dflash_mask_token_id {noise_token_id} for input_vocab_size {input_vocab}"
-            )
-        layer_ids = [int(layer_id) for layer_id in layer_ids]
-        if not layer_ids or layer_ids != sorted(set(layer_ids)):
-            raise ValueError("dflash target layer ids must be unique and ordered")
-        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
-            raise ValueError(
-                f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
-            )
-        layer_types = [str(layer_type) for layer_type in layer_types]
-        if len(layer_types) != propose_model_config.num_layers:
-            raise ValueError(
-                "dflash layer_types count must equal draft num_layers: "
-                f"{len(layer_types)} != {propose_model_config.num_layers}"
-            )
-        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
-            raise ValueError(f"unsupported dflash layer types: {layer_types}")
-        if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
-            raise ValueError("dflash sliding_attention requires a positive sliding_window")
-        if native_block_size is None:
-            raise ValueError(
-                "sp_type dflash requires checkpoint dflash_native_block_size "
-                "metadata"
-            )
-        if native_block_size != 16:
-            raise ValueError(
-                "DFlash V1 requires checkpoint native block_size=16, got "
-                f"{native_block_size}"
-            )
-        if int(propose_model_config.hidden_size) != int(model_config.hidden_size):
-            raise ValueError(
-                "dflash target/draft hidden sizes must match for shared target features: "
-                f"{model_config.hidden_size} != {propose_model_config.hidden_size}"
-            )
-        if int(propose_model_config.vocab_size) != int(model_config.vocab_size):
-            raise ValueError(
-                "dflash requires the target full vocabulary for the shared lm head: "
-                f"{propose_model_config.vocab_size} != {model_config.vocab_size}"
-            )
-        target_input_vocab = int(
-            getattr(model_config, "input_vocab_size", 0) or model_config.vocab_size
-        )
-        if input_vocab != target_input_vocab:
-            raise ValueError(
-                "dflash requires input_vocab_size to match the target shared embedding: "
-                f"{input_vocab} != {target_input_vocab}"
-            )
-        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
-        effective_dtype = getattr(propose_model_config, "data_type", None)
-        # The effective dtype is resolved by init_precision_config from
-        # --act_type or the checkpoint dtype, so a checkpoint json without an
-        # explicit dtype/torch_dtype is fine as long as the effective dtype is
-        # BF16; only an explicitly declared non-BF16 dtype is a hard error.
-        if effective_dtype != DataType.TYPE_BF16 or config_dtype not in (
-            "",
-            "none",
-            "bfloat16",
-            "bf16",
-        ):
-            raise ValueError(
-                "DFlash V1 supports BF16 draft weights and activations only, got "
-                f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
-            )
-        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
-            raise ValueError("DFlash V1 does not support quantized draft weights")
-        if getattr(propose_model_config, "quant_config", None) is not None:
-            raise ValueError("DFlash V1 does not support a draft quant_config")
-        quant_algo = getattr(propose_model_config, "quant_algo", None)
-        if quant_algo is not None and quant_algo.isQuant():
-            raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
-        if not bool(getattr(propose_model_config, "qk_norm", False)):
-            raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
-        # The draft reuses the target's full-attention cache pool through
-        # CacheConfig::mergeMTPModule's default-group alias, which requires a
-        # byte-identical target group (dtype, KV geometry, block token span).
-        # DFlash writer/attention kernels are BF16-only, so an FP8 target
-        # cache can never back the draft, and a geometry/span mismatch would
-        # likewise leave mergeMTPModule without a compatible target group.
-        # Both cases otherwise only fail deep inside engine construction
-        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
-        # with an actionable message.
-        if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
-            raise ValueError(
-                "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
-                f"got {model_config.attn_config.kv_cache_dtype}. FP8_KV_CACHE on "
-                "the target cannot back a BF16-only DFlash draft"
-            )
-        for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
-            target_value = int(getattr(model_config.attn_config, geometry_field))
-            if draft_value != target_value:
-                raise ValueError(
-                    f"DFlash draft/target attention geometry mismatch on "
-                    f"{geometry_field}: draft={draft_value}, target={target_value}; "
-                    "the draft's default cache group must alias a byte-identical "
-                    "target group"
-                )
-        draft_tokens_per_block = int(
-            getattr(propose_model_config.attn_config, "tokens_per_block", 0) or 0
-        )
-        target_tokens_per_block = int(
-            getattr(model_config.attn_config, "tokens_per_block", 0) or 0
-        )
-        if (
-            draft_tokens_per_block > 0
-            and target_tokens_per_block > 0
-            and draft_tokens_per_block != target_tokens_per_block
-        ):
-            raise ValueError(
-                "DFlash draft/target tokens_per_block mismatch: "
-                f"draft={draft_tokens_per_block}, target={target_tokens_per_block}; "
-                "the draft's default cache group must alias a byte-identical "
-                "target group"
-            )
-        # The draft has its own cache allocation.  Never inherit the target's
-        # FP8 cache request into the BF16-only DFlash writer/attention kernels.
-        propose_model_config.attn_config.kv_cache_dtype = KvCacheDataType.BASE
-
-        # Reuse the current fixed block input fields until the C++ ABI grows
-        # DFlash-specific names.  This is geometry only, never a claim that
-        # DFlash has DSpARK's Markov sampler.
-        sp_config.sp_dspark_mask_token_id = noise_token_id
-        sp_config.sp_dspark_sample_from_anchor = False
-        model_config.capture_aux_hidden_layer_ids = layer_ids
-        propose_model_config.capture_aux_hidden_layer_ids = layer_ids
-        logging.info(
-            "DFlash fixed-block wiring: gamma=%d, mask_token_id=%d, "
-            "target capture layer ids=%s, layer_types=%s",
-            gamma,
-            noise_token_id,
-            layer_ids,
-            layer_types,
+        Qwen3DFlash.configure_speculative_runtime(
+            sp_config, model_config, propose_model_config
         )

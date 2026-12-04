@@ -483,6 +483,59 @@ class BaseModel(object):
         return ()
 
     @classmethod
+    def speculative_draft_input_policy(
+        cls, draft_model_config: ModelConfig
+    ) -> Optional[Any]:
+        """Optional class-level DraftInputPolicy for non-last PP stages."""
+        del draft_model_config
+        return None
+
+    @classmethod
+    def speculative_capabilities(cls, draft_model_config: ModelConfig) -> Optional[Any]:
+        """Optional class-level SpeculativeCapabilities override."""
+        del draft_model_config
+        return None
+
+    @classmethod
+    def configure_speculative_runtime(
+        cls,
+        sp_config: Any,
+        target_model_config: ModelConfig,
+        draft_model_config: ModelConfig,
+    ) -> None:
+        """Optional model-specific draft config setup during create_propose_model_config."""
+        del sp_config, target_model_config, draft_model_config
+
+    @classmethod
+    def configure_runtime_scheduler(
+        cls,
+        model_config: ModelConfig,
+        fifo_scheduler_config: Any,
+    ) -> None:
+        """Optional model-specific scheduler configuration during model instantiation."""
+        del model_config, fifo_scheduler_config
+
+    @classmethod
+    def prepare_propose_hw_kernel_config(
+        cls,
+        sp_config: Any,
+        propose_model_config: ModelConfig,
+        hw_kernel_config: HWKernelConfig,
+    ) -> HWKernelConfig:
+        """Optional model-specific HWKernelConfig adjustment for speculative draft models."""
+        del sp_config, propose_model_config
+        return hw_kernel_config
+
+    @classmethod
+    def reconcile_kv_cache_with_engine_config(
+        cls,
+        model_config: ModelConfig,
+        engine_config: Any,
+    ) -> None:
+        """Optional model-specific KV-cache / engine-config reconciliation."""
+        del model_config, engine_config
+
+    @classmethod
     def from_config(
         cls,
         model_config: ModelConfig,

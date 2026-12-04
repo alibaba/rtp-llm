@@ -245,6 +245,26 @@ class Qwen35DenseMTPTest(unittest.TestCase):
                         counts,
                     )
 
+    def test_qwen3_next_and_qwen35_mtp_declare_explicit_draft_input_policy(self):
+        from rtp_llm.models.qwen3_next.qwen3_next_mtp import (
+            Qwen35MoeMTP,
+            Qwen3NextMTP,
+        )
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        expected = DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
+        )
+        for cls in (Qwen3NextMTP, Qwen35MoeMTP, Qwen35DenseMTP):
+            with self.subTest(cls=cls.__name__):
+                self.assertEqual(cls.speculative_draft_input_policy(None), expected)
+
     @staticmethod
     def _config():
         return {

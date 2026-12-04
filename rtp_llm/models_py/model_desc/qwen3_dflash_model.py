@@ -32,6 +32,12 @@ from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 from rtp_llm.models_py.modules.factory.attention.common import (
     create_write_cache_store_impl,
 )
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    DraftProposeOutputs,
+    MultimodalShiftMode,
+)
+from rtp_llm.models_py.speculative.draft_sampling import sample_from_logits
 from rtp_llm.models_py.speculative.dspark_proposer_mixin import DSparkProposerMixin
 from rtp_llm.models_py.triton_kernels.common.dflash_attention import (
     DFlashCacheLayout,
@@ -365,6 +371,9 @@ class Qwen3DFlashModel(DSparkProposerMixin, GptModelBase):
             aux_feature_dim=len(config.dflash_target_layer_ids or [])
             * config.hidden_size,
             hidden_dim=config.hidden_size,
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=False,
+            sample_method="sample_draft",
         )
         self.attn_configs = config.getAttentionConfigs(
             parallelism_config.get_attn_tp_size()
@@ -420,6 +429,120 @@ class Qwen3DFlashModel(DSparkProposerMixin, GptModelBase):
 
     def cuda_graph_input_hidden_size(self) -> int:
         return self._dspark_aux_feature_dim
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    def sample_draft(
+        self, propose_output: Any, sampling_ctx: Any
+    ) -> DraftProposeOutputs:
+        try:
+            logits = propose_output.logits
+        except AttributeError:
+            logits = None
+        if logits is None or not torch.is_tensor(logits):
+            raise RuntimeError(
+                "Qwen3DFlashModel.sample_draft requires propose_output.logits"
+            )
+
+        if logits.dim() == 3:
+            batch_size = int(logits.size(0))
+            gamma = int(logits.size(1))
+            flat_logits = logits.reshape(batch_size * gamma, logits.size(-1))
+        elif logits.dim() == 2:
+            try:
+                anchors = sampling_ctx.anchors
+            except AttributeError:
+                anchors = None
+            try:
+                configured_gamma = int(self._dspark_width or 0)
+            except AttributeError:
+                configured_gamma = 0
+            if torch.is_tensor(anchors) and int(anchors.numel()) > 0:
+                batch_size = int(anchors.numel())
+                if int(logits.size(0)) % batch_size != 0:
+                    raise ValueError(
+                        f"Cannot reshape DFlash logits {tuple(logits.shape)} for batch_size={batch_size}"
+                    )
+                gamma = int(logits.size(0)) // batch_size
+            elif configured_gamma > 0 and int(logits.size(0)) % configured_gamma == 0:
+                gamma = configured_gamma
+                batch_size = int(logits.size(0)) // gamma
+            else:
+                raise ValueError(
+                    f"Cannot infer DFlash batch geometry from logits {tuple(logits.shape)}"
+                )
+            flat_logits = logits
+        else:
+            raise ValueError(
+                f"Qwen3DFlashModel logits must be 2D or 3D, got {tuple(logits.shape)}"
+            )
+
+        try:
+            draft_vocab = int(self.config.vocab_size or 0)
+        except AttributeError:
+            draft_vocab = 0
+        if draft_vocab <= 0:
+            try:
+                draft_vocab = int(sampling_ctx.draft_vocab_size or 0)
+            except AttributeError:
+                draft_vocab = 0
+        if draft_vocab > 0:
+            if int(flat_logits.size(-1)) < draft_vocab:
+                raise ValueError(
+                    f"DFlash logits vocab {int(flat_logits.size(-1))} is smaller than "
+                    f"draft_vocab_size {draft_vocab}"
+                )
+            if int(flat_logits.size(-1)) > draft_vocab:
+                flat_logits = flat_logits[..., :draft_vocab]
+
+        try:
+            point_mass_greedy = bool(sampling_ctx.point_mass_greedy)
+        except AttributeError:
+            point_mass_greedy = False
+        try:
+            temperature = sampling_ctx.temperatures
+        except AttributeError:
+            temperature = None
+        try:
+            top_k = sampling_ctx.top_k
+        except AttributeError:
+            top_k = 0
+        try:
+            top_p = sampling_ctx.top_p
+        except AttributeError:
+            top_p = 1.0
+        try:
+            do_sample = sampling_ctx.do_sample
+        except AttributeError:
+            do_sample = None
+
+        tokens, probs, is_point_mass = sample_from_logits(
+            flat_logits,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            do_sample=do_sample,
+            point_mass_greedy=point_mass_greedy,
+        )
+        draft_tokens = tokens.reshape(batch_size, gamma).to(torch.int32).contiguous()
+        draft_probs = (
+            None
+            if (is_point_mass or probs is None)
+            else probs.reshape(batch_size, gamma, int(flat_logits.size(-1)))
+            .to(torch.float32)
+            .contiguous()
+        )
+        return DraftProposeOutputs(
+            draft_tokens=draft_tokens,
+            draft_probs=draft_probs,
+            token_ids_are_point_mass=bool(is_point_mass),
+        )
 
     def combine_hidden_states(self, features: torch.Tensor) -> torch.Tensor:
         return self.fc(features)

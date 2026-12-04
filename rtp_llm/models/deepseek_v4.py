@@ -716,6 +716,12 @@ class DeepSeekV4(DeepSeekV2):
 
         model_config.kv_cache_spec_descs = descs
 
+    @classmethod
+    def configure_runtime_scheduler(
+        cls, model_config: ModelConfig, fifo_scheduler_config
+    ) -> None:
+        configure_ppu_scheduler(model_config, fifo_scheduler_config)
+
     def create_model_loader(self):
         if _is_ppu_flash(self.model_config):
             from rtp_llm.models_py.modules.dsv4.ppu.metadata.cache import (
@@ -1059,6 +1065,21 @@ class DeepSeekV4MtpWeight(DeepSeekV4Weight, DeepSeekV3MtpWeight):
 
 class DeepSeekV4Mtp(DeepSeekV4, DeepSeekV3Mtp):
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)
         config.num_layers = 1
@@ -1188,6 +1209,43 @@ class DeepSeekV4DSparkWeight(DeepSeekV4Weight):
 
 class DeepSeekV4DSpark(DeepSeekV4):
     """Runtime-fixed-width DeepSeek-V4 DSpARK proposal model."""
+
+    _handles_speculative_runtime_config = True
+
+    @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
+    def configure_speculative_runtime(
+        cls, sp_config, target_model_config: ModelConfig, draft_model_config: ModelConfig
+    ) -> None:
+        from rtp_llm.model_factory import ModelFactory
+        from rtp_llm.ops import SpeculativeType
+
+        try:
+            sp_type = sp_config.type
+        except AttributeError:
+            sp_type = SpeculativeType.DSPARK
+        if sp_type == SpeculativeType.DSPARK:
+            try:
+                draft_model_config.eplb_config = target_model_config.eplb_config
+            except AttributeError:
+                pass
+            ModelFactory._setup_dspark_configs(
+                sp_config, target_model_config, draft_model_config
+            )
 
     @classmethod
     def speculative_weight_alias_names(cls, target_model, draft_model_config):

@@ -9,6 +9,11 @@ from rtp_llm.models_py.model_desc.block_map import select_fmha_impl_for_layer
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
 from rtp_llm.models_py.modules import AttnImplFactory, Embedding, LinearFactory, RMSNorm
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    MultimodalShiftMode,
+    SpeculativeCapabilities,
+)
 from rtp_llm.ops import ParallelismConfig
 from rtp_llm.ops.compute_ops import PyAttentionInputs, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
@@ -66,6 +71,23 @@ class Qwen2MtpModel(GptModelBase):
         self.norm = RMSNorm(
             weights.weights[0][W.multi_tokens_predict_final_ln_gamma],
             eps=config.layernorm_eps,
+        )
+
+    def get_speculative_capabilities(self) -> SpeculativeCapabilities:
+        caps = super().get_speculative_capabilities()
+        caps.propose_method = "forward"
+        caps.commit_method = None
+        caps.owns_draft_sampling = False
+        caps.skips_lm_head_on_propose = False
+        caps.cuda_graph_input_hidden_size = int(self.config.hidden_size)
+        return caps
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
         )
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:

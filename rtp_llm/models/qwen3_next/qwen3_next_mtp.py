@@ -94,6 +94,21 @@ class Qwen3NextMTPMixin:
         return False
 
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:
         config = super()._create_config(ckpt_path)
         # MTP layers always use full MQA, even when the target layer at the same

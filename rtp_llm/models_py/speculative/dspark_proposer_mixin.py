@@ -36,12 +36,32 @@ sampler using each request's real sampling parameters.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import primary_attention_inputs
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftProposeOutputs,
+    SpeculativeCapabilities,
+)
+from rtp_llm.models_py.speculative.draft_sampling import run_dspark_markov_sampling
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
+
+
+def resolve_primary_attention_inputs(inputs: Any, kv_cache: Any = None) -> Any:
+    """Resolve primary attention metadata from PyModelInputs, Mapping, or SimpleNamespace."""
+    try:
+        value = inputs.attention_inputs
+    except AttributeError:
+        value = inputs
+    try:
+        keys_fn = value.keys
+    except AttributeError:
+        keys_fn = None
+    if callable(keys_fn):
+        return primary_attention_inputs(value, kv_cache)
+    return value
 
 
 def optional_tensor(value: Any) -> Optional[torch.Tensor]:
@@ -149,6 +169,9 @@ class DSparkProposerMixin:
         noise_token_id: int,
         aux_feature_dim: int,
         hidden_dim: int,
+        owns_draft_sampling: bool = False,
+        skips_lm_head_on_propose: bool = False,
+        sample_method: Optional[str] = None,
     ) -> None:
         if int(width) <= 0:
             raise ValueError(f"DSpark width must be positive, got {width}")
@@ -173,6 +196,46 @@ class DSparkProposerMixin:
         self._dspark_noise_token_id = int(noise_token_id)
         self._dspark_aux_feature_dim = int(aux_feature_dim)
         self._dspark_hidden_dim = int(hidden_dim)
+        self._dspark_owns_draft_sampling = bool(owns_draft_sampling)
+        self._dspark_skips_lm_head_on_propose = bool(skips_lm_head_on_propose)
+        self._dspark_sample_method = sample_method
+
+    def get_speculative_capabilities(self) -> SpeculativeCapabilities:
+        """Declare block-draft propose/commit capabilities safely with or without GptModelBase."""
+        try:
+            super_fn = super().get_speculative_capabilities
+        except AttributeError:
+            super_fn = None
+        caps = super_fn() if callable(super_fn) else SpeculativeCapabilities()
+        caps.propose_method = "forward_propose"
+        caps.commit_method = "forward_commit"
+        try:
+            caps.cuda_graph_input_hidden_size = int(self._dspark_aux_feature_dim)
+        except AttributeError:
+            pass
+        try:
+            caps.cuda_graph_propose_tokens_per_bs = int(self._dspark_query_width)
+        except AttributeError:
+            pass
+        try:
+            owns_sampling = self._dspark_owns_draft_sampling
+        except AttributeError:
+            owns_sampling = False
+        if owns_sampling:
+            caps.owns_draft_sampling = True
+        try:
+            skips_lm_head = self._dspark_skips_lm_head_on_propose
+        except AttributeError:
+            skips_lm_head = False
+        if skips_lm_head:
+            caps.skips_lm_head_on_propose = True
+        try:
+            sample_method = self._dspark_sample_method
+        except AttributeError:
+            sample_method = None
+        if sample_method is not None:
+            caps.sample_method = sample_method
+        return caps
 
     # ------------------------------------------------------------------
     # Model-specific hooks
@@ -240,6 +303,81 @@ class DSparkProposerMixin:
         """Build proposal outputs, with optional model-specific side outputs."""
         return PyModelOutputs(self.compute_draft_hidden_states(hidden))
 
+    def normalize_query_ids(self, raw_ids: torch.Tensor) -> torch.Tensor:
+        """Normalize ``[B, width]`` query tokens (default fills ``1..width-1`` with noise token)."""
+        query_ids = torch.full_like(raw_ids, self._dspark_noise_token_id)
+        if raw_ids.size(0) > 0:
+            query_ids[:, 0].copy_(raw_ids[:, 0])
+        return query_ids
+
+    def build_propose_query_block(
+        self, inputs: Any, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Build ``(query_ids, query_positions, prefix_lengths, active_requests, batch_size)``."""
+        width = self._dspark_query_width
+        try:
+            kv_cache = self.kv_cache
+        except AttributeError:
+            kv_cache = None
+        attention_inputs = resolve_primary_attention_inputs(inputs, kv_cache)
+        token_count = int(inputs.input_ids.numel())
+        if token_count % width != 0:
+            raise RuntimeError(
+                "DSpark input_ids must contain exactly B*gamma tokens: "
+                f"numel={token_count}, gamma={width}"
+            )
+        batch_size = token_count // width
+
+        prefix_lengths_source = device_metadata_tensor(
+            attention_inputs, "prefix_lengths"
+        )
+        if batch_size > 0 and (
+            prefix_lengths_source is None
+            or int(prefix_lengths_source.numel()) < batch_size
+        ):
+            raise RuntimeError(
+                "DSpark requires prefix_lengths with one value per request"
+            )
+
+        prepared = None
+        if (
+            type(self).normalize_query_ids is DSparkProposerMixin.normalize_query_ids
+            and device.type == "cuda"
+            and inputs.input_ids.device == device
+            and prefix_lengths_source is not None
+            and prefix_lengths_source.device == device
+        ):
+            from rtp_llm.models_py.speculative._dspark_prepare_triton import (
+                try_prepare_proposal,
+            )
+
+            prepared = try_prepare_proposal(
+                inputs.input_ids,
+                prefix_lengths_source,
+                width=width,
+                noise_token_id=self._dspark_noise_token_id,
+            )
+        if prepared is not None:
+            query_ids, query_positions, prefix_lengths, active_requests = prepared
+        else:
+            prefix_lengths = (
+                prefix_lengths_source[:batch_size].to(device=device, dtype=torch.int32)
+                if prefix_lengths_source is not None
+                else torch.empty(0, dtype=torch.int32, device=device)
+            )
+            raw_ids = inputs.input_ids.to(device=device, dtype=torch.int32).view(
+                batch_size, width
+            )
+            query_ids = self.normalize_query_ids(raw_ids)
+            query_positions = prefix_lengths.to(torch.long).view(batch_size, 1)
+            query_positions = query_positions + torch.arange(
+                width, device=device, dtype=torch.long
+            ).view(1, width)
+            # Zero-prefix slots are CUDA-graph padding; live requests have
+            # at least the anchor's committed context.
+            active_requests = prefix_lengths > 0
+        return query_ids, query_positions, prefix_lengths, active_requests, batch_size
+
     # ------------------------------------------------------------------
     # Shared per-round flow
     # ------------------------------------------------------------------
@@ -261,6 +399,7 @@ class DSparkProposerMixin:
         self,
         inputs: PyModelInputs,
         device: torch.device,
+        fmha_impl: Any = None,
     ) -> PyModelOutputs:
         """Commit target feature rows into the draft KV cache.
 
@@ -271,9 +410,12 @@ class DSparkProposerMixin:
         on), ``prefix_lengths`` is where they start, and ``input_hiddens``
         carries the feature rows packed in the same request-major order.
         Produces no logits."""
-        attention_inputs = primary_attention_inputs(
-            inputs.attention_inputs, getattr(self, "kv_cache", None)
-        )
+        del fmha_impl
+        try:
+            kv_cache = self.kv_cache
+        except AttributeError:
+            kv_cache = None
+        attention_inputs = resolve_primary_attention_inputs(inputs, kv_cache)
         input_lengths = optional_tensor(
             getattr(attention_inputs, "input_lengths", None)
         )
@@ -374,72 +516,9 @@ class DSparkProposerMixin:
 
         The query block reads the committed feature KV written by
         :meth:`run_commit_step`; the call carries no feature input."""
-        width = self._dspark_query_width
-
-        attention_inputs = primary_attention_inputs(
-            inputs.attention_inputs, getattr(self, "kv_cache", None)
+        query_ids, query_positions, prefix_lengths, active_requests, batch_size = (
+            self.build_propose_query_block(inputs, device)
         )
-        token_count = int(inputs.input_ids.numel())
-        if token_count % width != 0:
-            raise RuntimeError(
-                "DSpark input_ids must contain exactly B*gamma tokens: "
-                f"numel={token_count}, gamma={width}"
-            )
-        batch_size = token_count // width
-
-        # Read the CUDA-resident mirror: copying the pinned host field to the
-        # device is a blocking H2D transfer, which CUDA rejects while the decode
-        # graph is capturing.
-        prefix_lengths_source = device_metadata_tensor(
-            attention_inputs, "prefix_lengths"
-        )
-        if batch_size > 0 and (
-            prefix_lengths_source is None
-            or int(prefix_lengths_source.numel()) < batch_size
-        ):
-            raise RuntimeError(
-                "DSpark requires prefix_lengths with one value per request"
-            )
-        prepared = None
-        if (
-            device.type == "cuda"
-            and inputs.input_ids.device == device
-            and prefix_lengths_source is not None
-            and prefix_lengths_source.device == device
-        ):
-            from rtp_llm.models_py.speculative._dspark_prepare_triton import (
-                try_prepare_proposal,
-            )
-
-            prepared = try_prepare_proposal(
-                inputs.input_ids,
-                prefix_lengths_source,
-                width=width,
-                noise_token_id=self._dspark_noise_token_id,
-            )
-        if prepared is not None:
-            query_ids, query_positions, prefix_lengths, active_requests = prepared
-        else:
-            prefix_lengths = (
-                prefix_lengths_source[:batch_size].to(device=device, dtype=torch.int32)
-                if prefix_lengths_source is not None
-                else torch.empty(0, dtype=torch.int32, device=device)
-            )
-
-            raw_ids = inputs.input_ids.to(device=device, dtype=torch.int32).view(
-                batch_size, width
-            )
-            query_ids = torch.full_like(raw_ids, self._dspark_noise_token_id)
-            if batch_size > 0:
-                query_ids[:, 0].copy_(raw_ids[:, 0])
-            query_positions = prefix_lengths.to(torch.long).view(batch_size, 1)
-            query_positions = query_positions + torch.arange(
-                width, device=device, dtype=torch.long
-            ).view(1, width)
-
-            # Zero-prefix slots are CUDA-graph padding; live requests have
-            # at least the anchor's committed context.
-            active_requests = prefix_lengths > 0
 
         hidden = self.forward_query_block(
             query_ids,
@@ -456,3 +535,114 @@ class DSparkProposerMixin:
             return self.dspark_empty_outputs(0, device)
 
         return self.compute_draft_outputs(hidden)
+
+    def sample_markov_draft(
+        self,
+        propose_output: Any,
+        sampling_ctx: Any,
+        *,
+        markov_w1: Optional[torch.Tensor],
+        markov_w2: Optional[torch.Tensor],
+        draft_vocab_size: Optional[int] = None,
+        d2t_map: Optional[torch.Tensor] = None,
+        logit_softcap: float = 0.0,
+        valid_vocab_size: Optional[int] = None,
+        softmax_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    ) -> DraftProposeOutputs:
+        """Sample draft tokens/probs from proposal logits using Markov bigram tables."""
+        if markov_w1 is None or markov_w2 is None:
+            raise RuntimeError(
+                "DSpark Markov weights (markov_w1, markov_w2) are not loaded"
+            )
+
+        try:
+            logits = propose_output.logits
+        except AttributeError:
+            logits = None
+        if logits is None or not torch.is_tensor(logits):
+            raise RuntimeError(
+                "DSpark sample_markov_draft requires propose_output.logits"
+            )
+
+        try:
+            anchors = sampling_ctx.anchors
+        except AttributeError:
+            anchors = None
+        if anchors is None or not torch.is_tensor(anchors):
+            raise RuntimeError(
+                "DSpark sample_markov_draft requires sampling_ctx.anchors"
+            )
+
+        if draft_vocab_size is not None and int(draft_vocab_size) > 0:
+            resolved_draft_vocab = int(draft_vocab_size)
+        else:
+            try:
+                resolved_draft_vocab = int(sampling_ctx.draft_vocab_size or 0)
+            except AttributeError:
+                resolved_draft_vocab = 0
+        if resolved_draft_vocab <= 0:
+            resolved_draft_vocab = int(markov_w2.size(0))
+
+        if int(logits.size(-1)) < resolved_draft_vocab:
+            raise ValueError(
+                f"DSpark logits vocab {int(logits.size(-1))} is smaller than "
+                f"draft_vocab_size {resolved_draft_vocab}"
+            )
+        if int(markov_w2.size(0)) < resolved_draft_vocab:
+            raise ValueError(
+                f"DSpark markov_w2 rows {int(markov_w2.size(0))} is smaller than "
+                f"draft_vocab_size {resolved_draft_vocab}"
+            )
+        if int(logits.size(-1)) > resolved_draft_vocab:
+            logits = logits[..., :resolved_draft_vocab]
+        if int(markov_w2.size(0)) > resolved_draft_vocab:
+            markov_w2 = markov_w2[:resolved_draft_vocab]
+
+        if d2t_map is not None:
+            eff_d2t = d2t_map
+        else:
+            try:
+                eff_d2t = sampling_ctx.d2t_map
+            except AttributeError:
+                eff_d2t = None
+        if (
+            eff_d2t is not None
+            and torch.is_tensor(eff_d2t)
+            and int(eff_d2t.numel()) == 0
+        ):
+            eff_d2t = None
+
+        if valid_vocab_size is not None:
+            eff_valid_vocab = int(valid_vocab_size)
+        else:
+            try:
+                eff_valid_vocab = int(sampling_ctx.valid_vocab_size or 0)
+            except AttributeError:
+                eff_valid_vocab = 0
+
+        try:
+            temperatures = sampling_ctx.temperatures
+        except AttributeError:
+            temperatures = None
+        try:
+            do_sample = sampling_ctx.do_sample
+        except AttributeError:
+            do_sample = None
+        try:
+            point_mass_greedy = bool(sampling_ctx.point_mass_greedy)
+        except AttributeError:
+            point_mass_greedy = False
+
+        return run_dspark_markov_sampling(
+            logits,
+            anchors,
+            markov_w1,
+            markov_w2,
+            temperatures=temperatures,
+            do_sample=do_sample,
+            point_mass_greedy=point_mass_greedy,
+            logit_softcap=float(logit_softcap),
+            valid_vocab_size=eff_valid_vocab,
+            d2t_map=eff_d2t,
+            softmax_fn=softmax_fn,
+        )

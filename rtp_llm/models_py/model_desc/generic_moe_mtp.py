@@ -10,6 +10,14 @@ from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.models_py.model_desc.glm5 import Glm5ModelBase
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import LinearFactory, RMSNorm, RMSResNorm
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    MultimodalShiftMode,
+)
+from rtp_llm.models_py.speculative.mtp_input_helpers import (
+    mask_position_zero_embeddings,
+    resolve_positions_from_fmha_or_inputs,
+)
 from rtp_llm.ops import MoeConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
@@ -27,13 +35,41 @@ def _mtp_indexer_share_active(
 ) -> bool:
     cp_config = getattr(parallelism_config, "prefill_cp_config", None)
     context_parallel_enabled = bool(cp_config is not None and cp_config.is_enabled())
+    try:
+        explicit_opt_in = model_config.supports_mtp_indexer_share
+    except AttributeError:
+        explicit_opt_in = None
+    if explicit_opt_in is not None:
+        model_supports_share = bool(explicit_opt_in)
+    else:
+        try:
+            model_type = model_config.model_type
+        except AttributeError:
+            model_type = None
+        model_supports_share = bool(model_type == "glm_5_mtp")
     return bool(
-        model_config.model_type == "glm_5_mtp"
+        model_supports_share
         and model_config.attn_config.is_sparse
         and not context_parallel_enabled
         and layer_num == 1
         and topk > 0
     )
+
+
+def _get_mtp_weight(weights: ModelWeights, name: str) -> torch.Tensor:
+    if name in weights.global_weights:
+        return weights.global_weights[name]
+    if weights.weights and name in weights.weights[0]:
+        return weights.weights[0][name]
+    raise KeyError(name)
+
+
+def _get_mtp_weight_dict(weights: ModelWeights, name: str) -> dict[str, torch.Tensor]:
+    if name in weights.global_weights:
+        return weights.global_weights
+    if weights.weights and name in weights.weights[0]:
+        return weights.weights[0]
+    raise KeyError(name)
 
 
 class GenericMoeMTPModel(Glm5ModelBase):
@@ -56,21 +92,23 @@ class GenericMoeMTPModel(Glm5ModelBase):
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
         )
+        enorm_weight = _get_mtp_weight(weights, W.multi_tokens_predict_enorm)
         self.pre_fc_norm_embedding = RMSNorm(
-            weights.global_weights[W.multi_tokens_predict_enorm],
+            enorm_weight,
             eps=model_config.layernorm_eps,
         )
         self.pre_fc_norm_hidden = RMSNorm(
-            weights.global_weights[W.multi_tokens_predict_hnorm],
+            _get_mtp_weight(weights, W.multi_tokens_predict_hnorm),
             eps=model_config.layernorm_eps,
         )
+        eh_proj_weights = _get_mtp_weight_dict(weights, W.multi_tokens_predict_eh_proj)
         self.fc = LinearFactory.create_linear_from_weights(
-            weights.global_weights, W.multi_tokens_predict_eh_proj
+            eh_proj_weights, W.multi_tokens_predict_eh_proj
         )
 
         self._initialize_decoder_layers()
         self.norm = RMSResNorm(
-            weights.global_weights[W.multi_tokens_predict_final_ln_gamma],
+            _get_mtp_weight(weights, W.multi_tokens_predict_final_ln_gamma),
             eps=model_config.layernorm_eps,
         )
         topk = int(model_config.attn_config.indexer_topk)
@@ -78,7 +116,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
             model_config, parallelism_config, self.layer_num, topk
         )
         self._mtp_indexer_role = _MTP_INDEXER_ROLE_NORMAL
-        buffer_device = weights.global_weights[W.multi_tokens_predict_enorm].device
+        buffer_device = enorm_weight.device
         buffer_shape = (
             (max_generate_batch_size, topk)
             if self._mtp_indexer_share_enabled
@@ -88,6 +126,31 @@ class GenericMoeMTPModel(Glm5ModelBase):
             buffer_shape,
             dtype=torch.int32,
             device=buffer_device,
+        )
+
+    def get_speculative_capabilities(self):
+        caps = super().get_speculative_capabilities()
+        caps.propose_method = "forward"
+        caps.commit_method = None
+        caps.owns_draft_sampling = False
+        caps.skips_lm_head_on_propose = False
+        try:
+            hidden_size = int(self.config.hidden_size or 0)
+        except AttributeError:
+            hidden_size = 0
+        caps.cuda_graph_input_hidden_size = hidden_size
+        caps.supports_mtp_indexer_share = bool(self._mtp_indexer_share_enabled)
+        caps.mtp_indexer_topk = int(self.config.attn_config.indexer_topk)
+        caps.supports_cuda_graph_clone = True
+        caps.supports_mega_moe_buffer_share = True
+        return caps
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
         )
 
     def clone_for_cuda_graph(
@@ -239,6 +302,12 @@ class GenericMoeMTPModel(Glm5ModelBase):
         )
         inputs_embeds = self._mask_position_zero_embeddings(inputs_embeds, default_fmha)
         last_hidden_states = inputs.input_hiddens
+        if last_hidden_states is None or last_hidden_states.numel() == 0:
+            if self.kv_cache is not None:
+                raise RuntimeError(
+                    "GenericMoeMTPModel expected target hidden states in inputs.input_hiddens"
+                )
+            last_hidden_states = torch.zeros_like(inputs_embeds)
 
         e_norm = self.pre_fc_norm_embedding(inputs_embeds)
         h_norm = self.pre_fc_norm_hidden(last_hidden_states)
@@ -286,17 +355,5 @@ class GenericMoeMTPModel(Glm5ModelBase):
     def _mask_position_zero_embeddings(
         self, inputs_embeds: torch.Tensor, fmha_impl: Any
     ) -> torch.Tensor:
-        fmha_params = getattr(fmha_impl, "fmha_params", None)
-        positions = getattr(fmha_params, "positions_d", None)
-        if (
-            positions is None
-            or not torch.is_tensor(positions)
-            or positions.numel() == 0
-        ):
-            return inputs_embeds
-        positions = positions.reshape(-1)
-        if positions.size(0) != inputs_embeds.size(0):
-            return inputs_embeds
-        if positions.device != inputs_embeds.device:
-            positions = positions.to(device=inputs_embeds.device)
-        return torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+        positions = resolve_positions_from_fmha_or_inputs(fmha_impl=fmha_impl)
+        return mask_position_zero_embeddings(inputs_embeds, positions)

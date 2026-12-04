@@ -129,6 +129,14 @@ class Qwen3MoeEagle3Weight(QWenV2Weight):
         super().__init__(**kwargs)
         self.bias = False
         self._use_qk_norm = True
+        self._has_final_norm = False
+
+    def _process_meta(self, meta_dicts: Any, weight_keys: List[str]):
+        super()._process_meta(meta_dicts, weight_keys)
+        self._has_final_norm = (
+            self.transformer_prefix + "norm.weight" in weight_keys
+            or "model.norm.weight" in weight_keys
+        )
 
     def _get_weight_info(self):
         layer_weights: List[List[WeightModule]] = []
@@ -144,6 +152,21 @@ class Qwen3MoeEagle3Weight(QWenV2Weight):
                 identity,
             ),
         ]
+        if self._has_final_norm:
+            try:
+                prefix = self.transformer_prefix
+            except AttributeError:
+                prefix = None
+            norm_key = (
+                prefix + "norm.weight" if prefix is not None else "model.norm.weight"
+            )
+            weights.append(
+                AtomicWeight(
+                    W.final_ln_gamma,
+                    [CkptWeightInfo(norm_key, identity)],
+                    identity,
+                )
+            )
         assert self._num_layers == 1
         for layer in range(self._num_layers):
             layer_weights_tmp = self._get_hf_layer_weight_info(layer)
@@ -177,9 +200,38 @@ class Qwen3MoeEagle3Weight(QWenV2Weight):
 
 class Qwen3MoeEagle3(QWenV2):
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)
         return config
+
+    def _create_python_model(self):
+        from rtp_llm.models_py.model_desc.qwen3_eagle3_model import Qwen3Eagle3Model
+
+        self.py_model = Qwen3Eagle3Model(
+            self.model_config,
+            self.parallelism_config,
+            self.weight,
+            max_generate_batch_size=self.max_generate_batch_size,
+            quant_config=self.model_config.quant_config,
+            fmha_config=self.fmha_config,
+            py_hw_kernel_config=self.hw_kernel_config,
+        )
+        return self.py_model
 
     @staticmethod
     def get_weight_cls():
