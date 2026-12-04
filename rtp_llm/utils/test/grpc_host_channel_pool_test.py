@@ -4,7 +4,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
 
-from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannel, GrpcHostChannelPool
+from rtp_llm.utils.grpc_host_channel_pool import (
+    GrpcHostChannel,
+    GrpcHostChannelPool,
+    with_capped_reconnect_backoff,
+)
 
 
 class GrpcHostChannelPoolTest(unittest.IsolatedAsyncioTestCase):
@@ -383,6 +387,71 @@ class GrpcHostChannelPoolTest(unittest.IsolatedAsyncioTestCase):
         await self.pool.close()
         self.assertEqual(mock_channel.close.await_count, 2)
         self.assertEqual(self.pool._pending_close_channels, {})
+
+
+class CappedReconnectBackoffTest(unittest.TestCase):
+    def test_adds_min_and_max_backoff_after_caller_options(self):
+        options = [("grpc.max_receive_message_length", 1)]
+        self.assertEqual(
+            with_capped_reconnect_backoff(options, 1000),
+            [
+                ("grpc.max_receive_message_length", 1),
+                ("grpc.min_reconnect_backoff_ms", 1000),
+                ("grpc.max_reconnect_backoff_ms", 1000),
+            ],
+        )
+
+    def test_empty_options(self):
+        self.assertEqual(
+            with_capped_reconnect_backoff(None, 500),
+            [
+                ("grpc.min_reconnect_backoff_ms", 500),
+                ("grpc.max_reconnect_backoff_ms", 500),
+            ],
+        )
+
+    def test_keeps_caller_backoff_options(self):
+        options = [("grpc.max_reconnect_backoff_ms", 20000)]
+        self.assertEqual(
+            with_capped_reconnect_backoff(options, 1000),
+            [
+                ("grpc.max_reconnect_backoff_ms", 20000),
+                ("grpc.min_reconnect_backoff_ms", 1000),
+            ],
+        )
+
+    def test_does_not_mutate_input(self):
+        options = [("grpc.max_receive_message_length", 1)]
+        with_capped_reconnect_backoff(options, 1000)
+        self.assertEqual(options, [("grpc.max_receive_message_length", 1)])
+
+
+class CappedReconnectBackoffPoolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_channel_is_created_with_capped_backoff(self):
+        """The pool passes the capped options to every channel it creates."""
+        mock_channel = MagicMock()
+        mock_channel.close = AsyncMock()
+        options = with_capped_reconnect_backoff(
+            [("grpc.max_receive_message_length", 1)], 1000
+        )
+        pool = GrpcHostChannelPool(options=options, cleanup_interval=3600)
+        try:
+            with patch(
+                "rtp_llm.utils.grpc_host_channel_pool.aio.insecure_channel",
+                return_value=mock_channel,
+            ) as insecure_channel:
+                await pool.get("localhost:20095")
+        finally:
+            await pool.close()
+
+        self.assertEqual(
+            insecure_channel.call_args.kwargs["options"],
+            [
+                ("grpc.max_receive_message_length", 1),
+                ("grpc.min_reconnect_backoff_ms", 1000),
+                ("grpc.max_reconnect_backoff_ms", 1000),
+            ],
+        )
 
 
 if __name__ == "__main__":
