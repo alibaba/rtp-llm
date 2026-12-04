@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferStageTimer.h"
 #include "rtp_llm/cpp/utils/Logger.h"
+#include "rtp_llm/models_py/bindings/NoBlockCopy.h"
 
 namespace rtp_llm {
 
@@ -198,6 +199,7 @@ private:
     // Only load owners have staging. Both class pools and their single wait
     // queue are private to this owner and outlive every staging lease.
     StagingResource      staging_;
+    StagedMemoryCopyScratch plain_load_scratch_;
     std::map<int, Queue> crc_waiting_;
     Entries              entries_;
     Queue                ready_, completed_;

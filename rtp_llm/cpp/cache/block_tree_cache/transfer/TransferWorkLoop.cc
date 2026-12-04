@@ -139,6 +139,7 @@ void TransferWorkLoop::start() {
                 RTP_LLM_LOG_WARNING("cannot name transfer owner %s: %s", thread_name_.c_str(), std::strerror(error));
             RTP_LLM_LOG_INFO("BlockTree transfer owner: name=%s rank=%ld", thread_name_.c_str(), world_rank_);
             run();
+            releaseStagedMemoryCopyScratch(plain_load_scratch_);
         });
     });
 }
@@ -501,20 +502,43 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
     const auto             device_index = getLocalDeviceIndex(owner);
     const auto             device       = torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index));
     const c10::DeviceGuard device_guard(device);
-    const auto             bytes_on_host   = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
-    const auto             bytes_on_device = torch::TensorOptions().dtype(torch::kUInt8).device(device);
-    MultiCopyParams copy;
     startStepTimer(entry, to_device ? "h2d" : "d2h");
-    // Build and validate every view before enqueuing any device access.
+    const size_t payload_bytes = owner.payloadBytes();
+    if (payload_bytes && descriptors.size() > std::numeric_limits<size_t>::max() / payload_bytes) {
+        reject();
+        return;
+    }
+    StagedMemoryCopyParams staged;
+    staged.device_index = device_index;
+    staged.host_bytes   = descriptors.size() * payload_bytes;
+    staged.host_segments.reserve(descriptors.size());
+    bool can_stage = to_device;
+    // The scatter kernel writes its tiles concurrently. Keep ordered copies
+    // for batches that target the same device block more than once.
+    std::set<std::pair<size_t, BlockIdxType>> targets;
+    // Validate the whole batch before either copy implementation can submit.
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& descriptor = descriptors[i];
         const auto& host       = entry.hosts[i];
         if (descriptor.source_tier != source || descriptor.target_tier != target
-            || !isValidHostBufferView(host, owner.payloadBytes(), owner.payloadBytes())) {
+            || !isValidHostBufferView(host, payload_bytes, payload_bytes)) {
             reject();
             return;
         }
-        for (const auto& tile : getDeviceHostCopyTiles(owner, descriptor.blocksAt(Tier::DEVICE))) {
+        const auto& device_blocks = descriptor.blocksAt(Tier::DEVICE);
+        const size_t host_offset = i * payload_bytes;
+        staged.host_segments.push_back({host.base, host_offset, payload_bytes});
+        const auto tiles = getDeviceHostCopyTiles(owner, device_blocks);
+        if (can_stage) {
+            for (size_t member = 0; member < device_blocks.size(); ++member) {
+                if (owner.devicePools()[member]->config().allocate_storage
+                    && !targets.emplace(member, device_blocks[member]).second) {
+                    can_stage = false;
+                    break;
+                }
+            }
+        }
+        for (const auto& tile : tiles) {
             const auto& pool    = *owner.devicePools()[tile.member_group_id];
             const auto  base    = reinterpret_cast<uintptr_t>(pool.getBaseAddress());
             const auto  address = reinterpret_cast<uintptr_t>(tile.buffer.addr);
@@ -525,19 +549,47 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
                 reject();
                 return;
             }
-            const auto shape       = static_cast<int64_t>(tile.buffer.size_bytes);
-            auto       host_view   = torch::from_blob(
-                static_cast<uint8_t*>(host.base) + tile.host_offset, {shape}, bytes_on_host);
-            auto       device_view = torch::from_blob(tile.buffer.addr, {shape}, bytes_on_device);
-            copy.multi_src.push_back(to_device ? std::move(host_view) : std::move(device_view));
-            copy.multi_dst.push_back(to_device ? std::move(device_view) : std::move(host_view));
+            staged.tiles.push_back({tile.buffer.addr, host_offset + tile.host_offset, tile.buffer.size_bytes});
         }
     }
-    if (entry.task.expired()) {
+    const auto expired = [&] {
+        if (!entry.task.expired()) {
+            return false;
+        }
         fail(entry,
              unsubmittedResult(
                  TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer expired before stage submission"),
                                 CacheCopyError::NOT_EXECUTED)));
+        return true;
+    };
+    if (expired()) {
+        return;
+    }
+
+    if (can_stage && staged.tiles.size() > staged.host_segments.size()
+        && execStagedMemoryCopy(staged, &plain_load_scratch_)) {
+        TransferResult result(TransferStatus::OK);
+        result.buffer_safe = true;
+        recordResult(entry, std::move(result));
+        completed_.push(entry);
+        return;
+    }
+
+    const auto bytes_on_host   = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+    const auto bytes_on_device = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+    MultiCopyParams copy;
+    copy.multi_src.reserve(staged.tiles.size());
+    copy.multi_dst.reserve(staged.tiles.size());
+    for (const auto& tile : staged.tiles) {
+        const auto& segment = staged.host_segments[tile.host_offset / payload_bytes];
+        const auto  shape   = static_cast<int64_t>(tile.bytes);
+        auto host_view = torch::from_blob(
+            static_cast<uint8_t*>(segment.host) + (tile.host_offset - segment.host_offset), {shape}, bytes_on_host);
+        auto device_view = torch::from_blob(tile.gpu, {shape}, bytes_on_device);
+        copy.multi_src.push_back(to_device ? std::move(host_view) : std::move(device_view));
+        copy.multi_dst.push_back(to_device ? std::move(device_view) : std::move(host_view));
+    }
+    if (expired()) {
         return;
     }
 

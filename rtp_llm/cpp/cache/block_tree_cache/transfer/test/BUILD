@@ -94,7 +94,10 @@ cc_test(
         "L20_CU13",
         "exclusive-if-local",
     ],
-    deps = test_deps + [":block_transfer_engine_test_utils"],
+    deps = test_deps + [
+        ":block_transfer_engine_test_utils",
+        "//rtp_llm/cpp/utils:async_profile_trace",
+    ],
     env = {},
 )
 

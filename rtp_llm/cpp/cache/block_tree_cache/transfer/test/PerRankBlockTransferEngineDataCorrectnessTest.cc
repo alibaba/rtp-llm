@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #include <torch/torch.h>
 
@@ -17,6 +21,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
+#include "rtp_llm/cpp/utils/AsyncProfileTrace.h"
 
 namespace rtp_llm {
 namespace {
@@ -372,6 +377,89 @@ TEST_P(PerRankBlockTransferEngineDataCorrectnessTest, ThreeTierRoundTripsDistinc
     EXPECT_EQ(readDiskStride(env.disk_pool, disk_blocks.after), disk_after);
 }
 
+TEST(PlainDeviceHostCopyTest, LoadsMixedFullAndIndexerBatch) {
+    ASSERT_TRUE(torch::cuda::is_available());
+    constexpr size_t member_layers    = 16;
+    constexpr size_t full_tile_bytes  = 48 * 1024;
+    constexpr size_t index_tile_bytes = 52 * 1024;
+    constexpr size_t blocks           = 25;
+    constexpr size_t payload_bytes    = member_layers * (full_tile_bytes + index_tile_bytes);
+    std::vector<int> layer_ids(member_layers);
+    std::iota(layer_ids.begin(), layer_ids.end(), 0);
+    const auto policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto       full   = makeTestDevicePool(
+        std::vector<std::pair<size_t, size_t>>(member_layers, {full_tile_bytes, 0}), blocks + 2, "plain_full");
+    auto index = makeTestDevicePool(
+        std::vector<std::pair<size_t, size_t>>(member_layers, {index_tile_bytes, 0}), blocks + 2, "plain_indexer");
+    auto host     = makeHostPool(payload_bytes, 2 * blocks + 2);
+    auto topology = makeTestTopology({makeTestGroupBase(policy, layer_ids, full_tile_bytes),
+                                      makeTestGroupBase(policy, layer_ids, index_tile_bytes)});
+    auto group = makeTestGroupSet(0, topology, {"group0", "group1"}, {full, index}, host, nullptr, false, payload_bytes);
+    auto engine = std::make_shared<PerRankBlockTransferEngine>(
+        std::vector<GroupSetPtr>{group}, false, blocks, blocks, 1);
+    BlockTransferDispatcher dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
+    const auto host_blocks  = allocateBlocks(*host, 2 * blocks);
+    const auto full_blocks  = allocateBlocks(*full, blocks);
+    const auto index_blocks = allocateBlocks(*index, blocks);
+
+    const auto pattern = [](size_t backing, size_t tile) { return static_cast<uint8_t>((backing * 37 + tile * 11) % 251 + 1); };
+    std::vector<TransferDescriptor> copies;
+    for (size_t i = 0; i < blocks; ++i) {
+        const auto host_block = host_blocks.data[2 * i + 1];
+        auto*      data       = static_cast<uint8_t*>(host->blockBuffer(host_block).addr);
+        for (size_t layer = 0; layer < member_layers; ++layer) {
+            std::memset(data + layer * full_tile_bytes, pattern(i, layer), full_tile_bytes);
+            std::memset(data + member_layers * full_tile_bytes + layer * index_tile_bytes,
+                        pattern(i, member_layers + layer),
+                        index_tile_bytes);
+        }
+        copies.push_back(makeDescriptor(
+            Tier::HOST, Tier::DEVICE, {full_blocks.data[i], index_blocks.data[blocks - 1 - i]}, host_block));
+    }
+
+    const char* trace_path = std::getenv("RTP_PLAIN_COPY_TRACE");
+    if (trace_path) {
+        for (int i = 0; i < 8; ++i) {
+            ASSERT_NO_FATAL_FAILURE(expectTransferSuccess(dispatcher, copies));
+        }
+        auto session = AsyncProfileSession::start(10000);
+        ASSERT_NE(session, nullptr);
+        const bool capture_cuda = std::getenv("RTP_PLAIN_COPY_CUDA_PROFILE") != nullptr;
+        if (capture_cuda) {
+            ASSERT_EQ(cudaProfilerStart(), cudaSuccess);
+        }
+        for (int i = 0; i < 20; ++i) {
+            ASSERT_NO_FATAL_FAILURE(expectTransferSuccess(dispatcher, copies));
+        }
+        if (capture_cuda) {
+            ASSERT_EQ(cudaProfilerStop(), cudaSuccess);
+        }
+        const auto events = session->finish();
+        ASSERT_FALSE(events.empty());
+        std::ofstream trace(trace_path);
+        trace << mergeAsyncProfileTrace(R"({"traceEvents":[]})", events);
+        ASSERT_TRUE(trace.good());
+    } else {
+        ASSERT_NO_FATAL_FAILURE(expectTransferSuccess(dispatcher, copies));
+    }
+
+    for (size_t backing = 0; backing < blocks; ++backing) {
+        for (size_t member = 0; member < 2; ++member) {
+            const auto& pool  = member == 0 ? full : index;
+            const auto  block = copies[backing].target_blocks[member];
+            for (size_t layer = 0; layer < member_layers; ++layer) {
+                const auto buf = pool->convertIndexToBuffer(static_cast<int>(layer), block).front();
+                std::vector<uint8_t> actual(buf.size_bytes);
+                ASSERT_EQ(cudaMemcpy(actual.data(), buf.addr, buf.size_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+                const auto expected = pattern(backing, member * member_layers + layer);
+                EXPECT_TRUE(std::all_of(actual.begin(), actual.end(), [expected](auto byte) { return byte == expected; }))
+                    << "backing=" << backing << " member=" << member << " layer=" << layer;
+            }
+        }
+    }
+}
+
+
 INSTANTIATE_TEST_SUITE_P(FullSwaAndLinear,
                          PerRankBlockTransferEngineDataCorrectnessTest,
                          ::testing::Values(CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::LINEAR),
@@ -397,7 +485,7 @@ TEST(PerRankBlockTransferEngineMixedGroupTest, LargerLinearStateSharesSwaStaging
     }
     auto engine = std::make_shared<PerRankBlockTransferEngine>(
         groups, true, /*staging_block_count=*/8, /*max_descriptors_per_batch=*/4, /*transfer_worker_count=*/1);
-    BlockTransferDispatcher dispatcher(engine);
+    BlockTransferDispatcher dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
     for (size_t id : {2u, 1u, 0u}) {
         SCOPED_TRACE(groupTypeName(types[id]));
         const auto& group        = groups[id];
