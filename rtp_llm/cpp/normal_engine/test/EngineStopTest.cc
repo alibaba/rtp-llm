@@ -613,6 +613,20 @@ TEST(AccuracyCheckResourceReleaseTest, ReleasesExecutorOwnedTemporaryKvCacheBefo
     EXPECT_TRUE(cache_released_before_empty);
 }
 
+TEST(SyntheticPromptVocabTest, UsesOriginalInputRowsAndKeepsLegacyBounds) {
+    ModelConfig model;
+    model.vocab_size       = 1024;
+    model.output_vocab_ids = {3, 9};
+    EXPECT_EQ(model.syntheticPromptVocabSize(), 1024);
+    model.input_vocab_size = 128;
+    EXPECT_EQ(model.syntheticPromptVocabSize(), 128);
+    model.embedding_size = 64;
+    EXPECT_EQ(model.syntheticPromptVocabSize(), 64);
+    model.input_vocab_size = 2048;
+    model.embedding_size   = 0;
+    EXPECT_EQ(model.syntheticPromptVocabSize(), 1024);
+}
+
 #if USING_CUDA
 TEST(AccuracyCheckPromptTest, IsDeterministicAndLengthDependent) {
     ModelConfig       model_config;
@@ -620,6 +634,7 @@ TEST(AccuracyCheckPromptTest, IsDeterministicAndLengthDependent) {
     ParallelismConfig parallelism_config;
     model_config.vocab_size     = 1024;
     model_config.embedding_size = 512;
+    model_config.input_vocab_size = 123;
     AccuracyChecker checker(model_config, runtime_config, parallelism_config);
 
     const auto first  = checker.makeCheckPrompt(128);
@@ -629,7 +644,7 @@ TEST(AccuracyCheckPromptTest, IsDeterministicAndLengthDependent) {
     EXPECT_TRUE(torch::equal(first, second));
     EXPECT_FALSE(torch::equal(first.slice(0, 0, 128), longer.slice(0, 0, 128)));
     EXPECT_GE(first.min().item<int32_t>(), 0);
-    EXPECT_LT(first.max().item<int32_t>(), 512);
+    EXPECT_LT(first.max().item<int32_t>(), 123);
 }
 #endif
 
