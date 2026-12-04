@@ -113,6 +113,7 @@ class Glm5MtpTest(unittest.TestCase):
         inputs = SimpleNamespace(
             input_ids=torch.tensor([1, 2]),
             input_hiddens=torch.tensor([[7.0, 8.0], [9.0, 10.0]]),
+            expert_token_counts=None,
         )
         fmha = {
             "default": SimpleNamespace(
