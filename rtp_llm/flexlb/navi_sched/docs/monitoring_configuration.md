@@ -83,6 +83,8 @@ native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 lat
 
 ### 客户端 inventory 的 Runtime 与进程范围
 
-新版 `client_written_keys/client_written_bytes` 按完整 service/namespace/wire-tags context 汇总本进程各 Runtime 的本地绝对贡献，stop/析构注销自己的贡献。相同 Key 被多个实例跟踪可以重复计数，不能称全局去重库存或远端驻留量。仅这两个 STATUS 新增真实 `getpid()` 的 `process_id` 标签；这是新增的受控范围，不是原标准默认已有标签。QPS、单 Key 样本及 role.alive 标签保持原样，不重放事件。
+新版 `client_written_keys/client_written_bytes` 按完整 service/namespace/wire-tags context 汇总本进程各 Runtime 的本地绝对贡献，stop/析构注销自己的贡献。相同 Key 被多个实例跟踪可以重复计数，不能称全局去重库存或远端驻留量。这两个 STATUS 及客户端 events reporter 使用真实 `getpid()` 的 `process_id` 标签；这是新增的受控范围，不是原标准默认已有标签。客户端 QPS/吞吐、单 Key 样本、读取成功和延迟等 events 以进程区分，同进程多个 Runtime 仍共享一次计数源，不重放事件。服务端、live reporter 和 role.alive 标签保持原样。
 
 全页仍只用既有 Host，App/Host 分组下对 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
+
+客户端 events 跨进程验收须同时检查实际调用日志、逐 PID wire/原始序列及原 App/Host 聚合。只看单进程 collector 或只有一个活跃 PID 的桶不能证明后端不会合并丢失。原始 QPS/字节严格按1秒积分闭合；单 Key GAUGE不从 Druid 行数或均值臆造更新次数。若不同 PID 的共享原标签事件确实缺失，保存原失败镜像/App/窗口证据后才增加受控身份，不通过新变量、改变真实事件数或调整采样来掩盖。

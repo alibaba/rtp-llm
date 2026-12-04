@@ -182,7 +182,8 @@ std::shared_ptr<ClientInventory> registerClientInventory(const std::string &serv
     const auto epoch = source->GetMetricsTags({});
     const auto fullTags = source->GetMetricsTags(tags);
     // Include the metrics namespace and every existing wire tag, not merely
-    // App/Host. process_id is scoped to these inventory STATUS metrics only.
+    // App/Host. Client events and inventory share process identity; live and
+    // server reporters retain their original tags.
     const InventoryContext key{service + ".cache.client_written", fullTags->GetTagsMap()};
     auto &registry = inventoryRegistry();
     std::lock_guard<std::mutex> lock(registry.mutex);
@@ -243,7 +244,11 @@ CacheMetrics createMetrics(const std::string &role) {
     const auto deployment = setting("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", setting("DEPLOYMENT_NAME", setting("HIPPO_ROLE")));
     if (!deployment.empty()) { tags["deployment_name"] = deployment; }
     auto live = std::make_shared<kmonitor::MetricsReporter>(service, "", kmonitor::MetricsTags(tags), "");
-    auto events = role == "cache_client" ? clientEventReporter(service, live->getTags()) : live;
+    auto eventTags = live->getTags().GetTagsMap();
+    // Different processes otherwise emit identical event series into the same
+    // backend bucket. Keep all Runtime reporters in this process on one source.
+    if (role == "cache_client") { eventTags["process_id"] = std::to_string(::getpid()); }
+    auto events = role == "cache_client" ? clientEventReporter(service, kmonitor::MetricsTags(eventTags)) : live;
     // Share NaviSched's application-discovery metric. STATUS retains the tag
     // series while an idle process is running, without a new timer or thread.
     live->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);

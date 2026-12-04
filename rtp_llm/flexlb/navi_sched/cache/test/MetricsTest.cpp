@@ -229,7 +229,32 @@ TEST_F(CacheRuntimeMetricsTest, ClientInventoryContextKeepsDeploymentServiceAndS
     ASSERT_FALSE(server.inventory);
     ASSERT_FALSE(server.inventoryScoped);
     ASSERT_EQ(0u, first.live->getTags().GetTagsMap().count("process_id"));
-    ASSERT_EQ(0u, first.events->getTags().GetTagsMap().count("process_id"));
+    ASSERT_EQ(std::to_string(::getpid()), first.events->getTags().GetTagsMap().at("process_id"));
+    ASSERT_EQ(0u, server.events->getTags().GetTagsMap().count("process_id"));
+}
+
+TEST_F(CacheRuntimeMetricsTest, ClientEventsShareOneProcessSourceAndCountEachCallOnce) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto first = createMetrics("cache_client"), second = createMetrics("cache_client");
+    ASSERT_EQ(first.events->_monitor, second.events->_monitor);
+    ASSERT_EQ(first.events->getTags().Hashcode(), second.events->getTags().Hashcode());
+    ASSERT_EQ(std::to_string(::getpid()), first.events->getTags().GetTagsMap().at("process_id"));
+    ASSERT_EQ(0u, first.live->getTags().GetTagsMap().count("process_id"));
+    reportClientOperation(first.events, 0, 0, 1024, 1);
+    reportClientOperation(second.events, 0, 0, 2048, 1);
+    reportClientKeys(first, 1, 1024, 1024, true);
+    reportClientKeys(second, 1, 2048, 2048, true);
+    const kmonitor::MetricsTags operation(std::map<std::string, std::string>{{"operation", "0"}, {"status", "0"}});
+    kmonitor::MetricsTestUtil::checkMetricWithValue(first.events.get(),
+        "navi_sched.cache.client_operation_qps", &operation, 2);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(first.events.get(),
+        "navi_sched.cache.client_payload_bytes_per_second", &operation, 3072);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(first.events.get(),
+        "navi_sched.cache.client_new_key_qps", nullptr, 2);
+    kmonitor::MetricsData *keyData = nullptr;
+    kmonitor::MetricsTestUtil::getMetricsData(first.events.get(), "navi_sched.cache.client_written_key_bytes", keyData);
+    auto *sample = dynamic_cast<kmonitor::GaugeMetric *>(keyData->metric_map_.at(first.events->getTags().Hashcode()).second);
+    ASSERT_NE(nullptr, sample); ASSERT_EQ(2u, sample->calculator_.Count()); ASSERT_EQ(3072, sample->calculator_.Sum());
 }
 
 TEST_F(CacheRuntimeMetricsTest, RuntimeStopReleasesInventoryWhileRuntimeObjectRemainsAlive) {
