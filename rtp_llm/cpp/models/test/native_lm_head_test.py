@@ -66,6 +66,20 @@ class NativeLmHeadTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1543)
 
+    def test_draft_projection_reuses_capture_buffer(self):
+        weight = torch.randn(32, 16, device="cuda", dtype=torch.bfloat16)
+        buffer = torch.empty(4, 32, device="cuda", dtype=torch.float32)
+        runner = make_head(weight, proposal_buffer=buffer)
+        for rows, all_logits in ((2, False), (4, False), (5, False), (2, True)):
+            with self.subTest(rows=rows, all_logits=all_logits):
+                hidden = torch.randn(rows, 16, device="cuda", dtype=torch.bfloat16)
+                result = runner(hidden, indexes(rows), need_all_logits=all_logits)
+                logits = result["all_logits"] if all_logits else result["logits"]
+                self.assertEqual(
+                    logits.data_ptr() == buffer.data_ptr(), rows <= 4 and not all_logits
+                )
+                torch.testing.assert_close(logits, hidden.float() @ weight.float().T)
+
     def test_converter_preserves_head_format_under_mixed_moe_quantization(self):
         for dtype in (
             torch.bfloat16,

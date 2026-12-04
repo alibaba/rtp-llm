@@ -1462,6 +1462,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
                 linear_factory=self._linear_factory,
+                layer_id=layer_idx,
             )
         elif config.moe_style == 0:
             self.mlp = DenseMLP(

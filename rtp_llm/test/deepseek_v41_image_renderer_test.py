@@ -1,9 +1,13 @@
+import asyncio
 import base64
+import hashlib
 import io
 import os
-from pathlib import Path
+import threading
 import unittest
+from pathlib import Path
 from unittest import TestCase, main
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -14,8 +18,11 @@ from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import trans_input
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import GenerateInputPB
+from rtp_llm.multimodal.mm_error_messages import MMErr
 from rtp_llm.openai.api_datatype import ChatCompletionRequest
+from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.openai.renderers.deepseekv41_renderer import DeepseekV41Renderer
+from rtp_llm.openai.renderers.v41_recipe import PromptTokenizer
 from rtp_llm.utils.base_model_datatypes import GenerateInput
 from rtp_llm.utils.grpc_util import trans_tensor
 
@@ -52,6 +59,7 @@ class V41ImageRendererTest(TestCase):
             str(checkpoint)
         )
         cls.renderer.tokenizer = Adapter()
+        cls.renderer.prompt_tokenizer = PromptTokenizer(backend)
         cls.renderer.think_mode = False
 
     def test_mixin_preserves_norm_precision_and_three_delimiters(self):
@@ -163,7 +171,7 @@ class V41ImageRendererTest(TestCase):
                 torch.equal(trans_tensor(destination.patches), source.patches)
             )
 
-    def test_text_remains_renderable_and_resize_override_fails(self):
+    def test_text_remains_renderable_and_resize_hints_are_ignored(self):
         request = ChatCompletionRequest.model_validate(
             {
                 "messages": [
@@ -201,8 +209,89 @@ class V41ImageRendererTest(TestCase):
                 ]
             }
         )
-        with self.assertRaisesRegex(FtRuntimeException, "fixed by the model config"):
-            self.renderer.prepare_v41_inputs(request)
+        original = request.model_dump()
+        actual = self.renderer.render_chat(request)
+        baseline = request.model_dump()
+        baseline["messages"][0]["content"][0]["preprocess_config"] = None
+        expected = self.renderer.render_chat(
+            ChatCompletionRequest.model_validate(baseline)
+        )
+        self.assertEqual(actual.rendered_prompt, expected.rendered_prompt)
+        self.assertEqual(actual.input_ids, expected.input_ids)
+        self.assertEqual(actual.multimodal_inputs, [])
+        (actual_image,) = actual.v41_inputs.images
+        (expected_image,) = expected.v41_inputs.images
+        self.assertEqual(actual_image.content_sha256, expected_image.content_sha256)
+        self.assertTrue(torch.equal(actual_image.patches, expected_image.patches))
+        self.assertTrue(torch.equal(actual_image.types, expected_image.types))
+        self.assertEqual(request.model_dump(), original)
+
+    def test_image_decode_runs_off_the_serving_event_loop(self):
+        url = data_url((17, 23, 42))
+        request = ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": url}},
+                        ],
+                    }
+                ],
+            }
+        )
+        serving_thread = threading.get_ident()
+        open_image = Image.open
+        decode_threads = []
+
+        def record_image_open(*args, **kwargs):
+            decode_threads.append(threading.get_ident())
+            return open_image(*args, **kwargs)
+
+        endpoint = OpenaiEndpoint.__new__(OpenaiEndpoint)
+        endpoint.model_type = "deepseek_v41"
+        endpoint.chat_renderer = self.renderer
+        with patch.object(Image, "open", side_effect=record_image_open):
+            result = asyncio.run(endpoint.render_chat_async(request))
+
+        self.assertTrue(decode_threads)
+        self.assertNotIn(serving_thread, decode_threads)
+        (image,) = result.v41_inputs.images
+        self.assertEqual(
+            result.input_ids.count(self.renderer.image_token_id), image.length
+        )
+        self.assertEqual(
+            image.content_sha256,
+            hashlib.sha256(base64.b64decode(url.split(",", 1)[1])).hexdigest(),
+        )
+
+    def test_normal_render_rejects_placeholder_mismatch_without_loading_image(self):
+        request = ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": data_url((1, 2, 3))},
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        with patch.object(
+            self.renderer.prompt_tokenizer, "encode", return_value=[17, 18]
+        ), patch.object(
+            Image,
+            "open",
+            side_effect=AssertionError(
+                "decoded an image before validating its placeholder"
+            ),
+        ):
+            with self.assertRaisesRegex(FtRuntimeException, "placeholder count"):
+                self.renderer.render_chat(request)
 
     def test_invalid_image_bytes_are_request_errors(self):
         png = base64.b64decode(data_url((1, 2, 3)).split(",", 1)[1])
@@ -222,7 +311,7 @@ class V41ImageRendererTest(TestCase):
                     }
                 )
                 with self.assertRaisesRegex(
-                    FtRuntimeException, "image payload"
+                    FtRuntimeException, MMErr.IMG_OPEN
                 ) as raised:
                     self.renderer.prepare_v41_inputs(request)
                 self.assertEqual(

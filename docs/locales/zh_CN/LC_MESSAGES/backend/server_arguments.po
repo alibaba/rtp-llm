@@ -424,23 +424,7 @@ msgid "`--eplb_mode`"
 msgstr ""
 
 #: ../../backend/server_arguments.md
-msgid "EPLB mode"
-msgstr ""
-
-#: ../../backend/server_arguments.md
 msgid "\"NONE\""
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "`--balance_method`"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "EPLB load balancing method."
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "\"mix\""
 msgstr ""
 
 #: ../../backend/server_arguments.md
@@ -456,31 +440,7 @@ msgid "`--eplb_update_time`"
 msgstr ""
 
 #: ../../backend/server_arguments.md
-msgid "EPLB execution cycle."
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "5000"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "`--eplb_balance_layer_per_step`"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "Number of layers updated per EPLB update."
-msgstr ""
-
-#: ../../backend/server_arguments.md
 msgid "1"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "`--eplb_force_repack`"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "Globally repack EPLB experts."
 msgstr ""
 
 #: ../../backend/server_arguments.md
@@ -488,31 +448,11 @@ msgid "`--eplb_stats_window_size`"
 msgstr ""
 
 #: ../../backend/server_arguments.md
-msgid "EPLB statistics window size."
-msgstr ""
-
-#: ../../backend/server_arguments.md
 msgid "10"
 msgstr ""
 
 #: ../../backend/server_arguments.md
-msgid "`--eplb_control_step`"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "(DEBUG) EPLB synchronization control parameter cycle."
-msgstr ""
-
-#: ../../backend/server_arguments.md
 msgid "100"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "`--eplb_test_mode`"
-msgstr ""
-
-#: ../../backend/server_arguments.md
-msgid "(DEBUG) Enables ExpertBalancer test mode"
 msgstr ""
 
 #: ../../backend/server_arguments.md
@@ -916,3 +856,48 @@ msgstr ""
 #: ../../backend/server_arguments.md
 msgid "auto"
 msgstr ""
+
+
+#: ../../backend/server_arguments.md
+msgid "Startup mode. STATS collects counts. EPLB and ALL can rearrange experts when the interval is positive. Non-NONE modes require full-world EP, PP=1 and colocated FFN."
+msgstr "启动模式。STATS 采集计数。EPLB 和 ALL 在周期为正时可以重排专家。非 NONE 模式要求 EP 等于总进程数、PP=1，且关闭 FFN 分离。"
+
+#: ../../backend/server_arguments.md
+msgid "Rearrangement interval in model steps. Zero disables rearrangement."
+msgstr "按模型步数计算的重排周期。设为 0 可关闭重排。"
+
+#: ../../backend/server_arguments.md
+msgid "Statistics window in steps. When rearrangement is enabled, use a value from 1 through the update interval."
+msgstr "按步数计算的统计窗口。启用重排时，取值范围为 1 至重排周期。"
+
+#: ../../backend/server_arguments.md
+msgid "`--eplb_rearrange_after_prefill`"
+msgstr ""
+
+#: ../../backend/server_arguments.md
+msgid "Include PDFUSION prefill counts for rearrangement on the next decode step."
+msgstr "计入 PDFUSION 的 prefill 统计，在下一次 decode 时重排。"
+
+#: ../../backend/server_arguments.md
+msgid "`--eplb_rearrange_p2p_groups`"
+msgstr ""
+
+#: ../../backend/server_arguments.md
+msgid "Number of P2P groups for cross-domain expert rearrangement."
+msgstr "跨域重排专家时使用的 P2P 分组数。"
+
+#: ../../backend/server_arguments.md
+msgid "`--eplb_metrics_report_interval`"
+msgstr ""
+
+#: ../../backend/server_arguments.md
+msgid "Load reporting interval, independent of rearrangement. Zero disables reporting. The default uses 100 steps for prefill and 1000 for decode/fusion."
+msgstr "负载指标的上报周期，独立于重排。设为 0 可关闭上报。默认 prefill 每 100 步、decode/fusion 每 1000 步上报一次。"
+
+#: ../../backend/server_arguments.md
+msgid "`--eplb_metrics_snapshot_max_files`"
+msgstr ""
+
+#: ../../backend/server_arguments.md
+msgid "Maximum number of rotating expert-count snapshots per instance. Zero disables snapshots."
+msgstr "每个实例循环保留的专家计数快照数。设为 0 可关闭快照。"

@@ -94,15 +94,14 @@ The following legacy options and environment variables were removed and must no 
 
 | Arguments | Description | Defaults |
 |-----------|-------------|----------|
-| `--eplb_mode` | EPLB mode | "NONE" |
-| `--balance_method` | EPLB load balancing method. | "mix" |
+| `--eplb_mode` | Startup mode. STATS collects counts. EPLB and ALL can rearrange experts when the interval is positive. Non-NONE modes require full-world EP, PP=1 and colocated FFN. | "NONE" |
 | `--redundant_expert` | Number of redundant experts. | 0 |
-| `--eplb_update_time` | EPLB execution cycle. | 5000 |
-| `--eplb_balance_layer_per_step` | Number of layers updated per EPLB update. | 1 |
-| `--eplb_force_repack` | Globally repack EPLB experts. | False |
-| `--eplb_stats_window_size` | EPLB statistics window size. | 10 |
-| `--eplb_control_step` | (DEBUG) EPLB synchronization control parameter cycle. | 100 |
-| `--eplb_test_mode` | (DEBUG) Enables ExpertBalancer test mode | False |
+| `--eplb_update_time` | Rearrangement interval in model steps. Zero disables rearrangement. | 0 |
+| `--eplb_stats_window_size` | Statistics window in steps. When rearrangement is enabled, use a value from 1 through the update interval. | 100 |
+| `--eplb_rearrange_after_prefill` | Include PDFUSION prefill counts for rearrangement on the next decode step. | False |
+| `--eplb_rearrange_p2p_groups` | Number of P2P groups for cross-domain expert rearrangement. | 1 |
+| `--eplb_metrics_report_interval` | Load reporting interval, independent of rearrangement. Zero disables reporting. The default uses 100 steps for prefill and 1000 for decode/fusion. | -1 |
+| `--eplb_metrics_snapshot_max_files` | Maximum number of rotating expert-count snapshots per instance. Zero disables snapshots. | 0 |
 | `--fake_balance_expert` | (DEBUG) Enables expert pseudo-balancing mechanism. | False |
 
 ## Sampling Configuration

@@ -4,6 +4,18 @@
 
 ---
 
+## Requests on separate Prefill and Decode deployments
+
+**Summary.** Decode uses a P2P handoff to Prefill. Requests that previously relied on local generation on the Prefill server now return `INVALID_PARAMS` (605). This includes prompt scoring, beam search, multiple return sequences, at most one new token, and requests that explicitly disable PD separation.
+
+Route those requests to a combined Prefill/Decode (PDFUSION) deployment. Expand multimodal inputs before submitting them to a separated backend. Use Master admission for supported P2P batches. Clients should handle parameter rejection before retrying the same request on a separated backend.
+
+## Expert load balancing
+
+**Summary.** Expert rearrangement now defaults to off (`--eplb_update_time=0`). To enable it, select `EPLB` or `ALL` at startup and set a positive update interval. The statistics window defaults to 100 steps and must fit within the interval. For example, use `--eplb_mode EPLB --eplb_update_time 20 --eplb_stats_window_size 10`.
+
+Remove `--balance_method`, `--eplb_balance_layer_per_step`, `--eplb_force_repack`, `--eplb_control_step` and `--eplb_test_mode` from launch commands. The runtime reads EPLB configuration at startup. Replace calls to `/update_eplb_config` with an updated launch configuration and restart.
+
 ## JIT cache unified local root and remote snapshot boundary
 
 **Introduced in:** [PR #1112](https://github.com/alibaba/rtp-llm/pull/1112) (JIT remote cache).
