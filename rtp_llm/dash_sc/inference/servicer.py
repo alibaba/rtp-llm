@@ -1190,7 +1190,7 @@ async def iter_real_model_stream_infer(
             _validate_v41_standard_input_ids(
                 input_ids_list, mm_inputs or [], v41_image_token_id
             )
-        image_tokens = 0 if v41_image_token_id is not None and not mm_inputs else None
+        image_tokens = None if mm_inputs else 0
         prompt_length = len(input_ids_list)
         if v41_inputs is not None:
             prompt_length = len(v41_inputs.token_ids)
@@ -1339,7 +1339,6 @@ async def iter_real_model_stream_infer(
             max_token_id=max_id,
             prompt_token_fallback=prompt_length,
             image_tokens=image_tokens,
-            image_tokens_from_backend=v41_image_token_id is not None,
         )
         chunk_idx = 0
         phase2_needed = False
@@ -1724,7 +1723,6 @@ async def iter_real_model_stream_infer(
                 eos_token_id=eos_id,
                 max_token_id=max_id,
                 image_tokens=image_tokens,
-                image_tokens_from_backend=v41_image_token_id is not None,
             )
             phase2_cumulative_sent_ids: list[int] = []
 
@@ -2006,6 +2004,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             "protocol": "dash_sc_grpc",
             "priority": priority,
         }
+
     def _record_and_report_chunk(
         self,
         record: GrpcAccessRecord,
