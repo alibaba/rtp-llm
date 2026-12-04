@@ -273,7 +273,7 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
     size_t num_prefill_stream = input_lengths.size(0) - num_decode_stream;
 
     const bool has_prefix_lengths = model_input.prefix_lengths.defined() && model_input.prefix_lengths.numel() > 0;
-    // Under RTP_LLM_DEVICE_INPUT the scheduler publishes prefix_lengths on CUDA;
+    // Device-input gathering publishes prefix_lengths on CUDA;
     // mirror it back since the loop below dereferences it on the host.
     const bool prefix_lengths_on_device = has_prefix_lengths && model_input.prefix_lengths.is_cuda();
     if (prefix_lengths_on_device) {

@@ -131,15 +131,15 @@ private:
     std::string old_value_;
 };
 
-// The stream-async pipelines (RTP_LLM_STREAM_ASYNC / RTP_LLM_MTP_ASYNC_PREPARE
-// all set to 1 on the reference deployment) run the syncing prepare on a
-// dedicated worker (PyWrappedModel::prepareAttentionInputs with
-// skip_forward_event_sync=false) and keep every replay-prep mutation
-// stream-ordered, so skipping the forward-event wait there is safe. The
-// default host pipeline mutates pinned capture buffers directly from the CPU
-// (host memcpy / fill_params / fa2 replan staging), exactly like main, and
-// therefore must wait for the previous replay before touching them — main did
-// this unconditionally in prepareInputs().
+// The stream-async pipelines (RTP_LLM_STREAM_ASYNC=1, and optionally
+// RTP_LLM_MTP_ASYNC_PREPARE=1 when prepareAttentionInputs contains host/device
+// sync) run the syncing prepare on a dedicated worker
+// (PyWrappedModel::prepareAttentionInputs with skip_forward_event_sync=false)
+// and keep every replay-prep mutation stream-ordered, so skipping the
+// forward-event wait there is safe. The default host pipeline mutates pinned
+// capture buffers directly from the CPU (host memcpy / fill_params / fa2 replan
+// staging), exactly like main, and therefore must wait for the previous replay
+// before touching them — main did this unconditionally in prepareInputs().
 bool streamAsyncReplayPrepEnabled() {
     static const bool enabled = []() {
         auto is_on = [](const char* name) {
@@ -517,7 +517,8 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
 bool CudaGraphRunner::skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const {
     const int graph_idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
     const auto it       = graph_instances_.find(graph_idx);
-    return it != graph_instances_.end() && it->second.mem_hold_.skip_host_block_table_mirror_d2h_;
+    return it != graph_instances_.end()
+           && (it->second.mem_hold_.uses_device_metadata_ || it->second.mem_hold_.skip_host_block_table_mirror_d2h_);
 }
 
 void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,

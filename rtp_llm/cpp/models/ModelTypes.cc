@@ -560,8 +560,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         const auto final_count = checkedHint(GptModelInputIndex::p2pFinalPrefill, "p2pFinalPrefill");
         inputs.p2p_final_prefill = final_count ? allocBuf(rtp_llm::DataType::TYPE_BOOL, {final_count}) : torch::Tensor();
         if (max_kernel_blocks != 0) {
-            // kv_cache_kernel_block_id residency follows the producer (rank 0): device only when
-            // RTP_LLM_DEVICE_INPUT publishes it to CUDA. Follow the root bitmap so the packed-buffer
+            // kv_cache_kernel_block_id residency follows the producer (rank 0): device when
+            // published directly to CUDA (default on GPU). Follow the root bitmap so the packed-buffer
             // classification below stays identical across ranks (otherwise pack/unpack drifts
             // off-by-tensor and non-root unpacks garbage).
             inputs.kv_cache_kernel_block_id =

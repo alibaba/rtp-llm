@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -97,6 +98,10 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
     has_engram_        = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
+    if (!params.model_config_.output_vocab_ids.empty() && isDeviceInputSupported()) {
+        output_vocab_ids_gpu_ = torch::tensor(params.model_config_.output_vocab_ids, torch::kInt64)
+                                    .to(torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    }
     enable_detail_log_ = params.profiling_debug_logging_config.enable_detail_log;
     // Defensively clamp values arriving outside the arg parser (direct C++
     // construction or older pickles use the config default).
@@ -295,11 +300,6 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     // The gatherer owns the eligibility predicate, including position IDs;
     // grouping and gathering must never independently choose different paths.
     bool worker_synced = false;
-    if (useStreamAsync() && !useDropBroadSync()) {
-        RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch(stream_count=%zu)", streams.size());
-        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
-        worker_synced = true;
-    }
 
     prepareGrpcNormalDeviceState(streams);
     auto normal_device_states = batch_stream_processor_->prepareDeviceStateInputs(streams);
@@ -475,9 +475,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
         // Sampler input still reads CPU stream state mutated by the previous
-        // worker. DROP_BROAD_SYNC therefore needs this narrow sync unless an
+        // worker. Stream-async therefore needs this narrow sync unless an
         // earlier host-fallback gather already waited.
-        if (useStreamAsync() && useDropBroadSync() && !worker_synced) {
+        if (useStreamAsync() && !worker_synced) {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch_pre_sampler(stream_count=%zu)", streams.size());
             dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
             worker_synced = true;
@@ -631,25 +631,8 @@ bool NormalExecutor::useStreamAsync() const {
     return enabled;
 }
 
-bool NormalExecutor::useDropBroadSync() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DROP_BROAD_SYNC", "normal-drop-broad-sync", "enabled");
-    }();
-    return enabled;
-}
-
 bool NormalExecutor::useDeviceInput() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DEVICE_INPUT", "normal-device-input", "enabled");
-    }();
-    return enabled;
-}
-
-bool NormalExecutor::checkDeviceInput() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DEVICE_INPUT_CHECK", "normal-device-input", "enabled");
-    }();
-    return enabled;
+    return isDeviceInputSupported();
 }
 
 void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const char* tag) {
@@ -688,31 +671,6 @@ void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const 
     to_cuda(model_input.sequence_lengths_plus_1, "sequence_lengths_plus_1");
     to_cuda(model_input.lm_output_indexes, "lm_output_indexes");
     to_cuda(model_input.custom_output_indexes, "custom_output_indexes");
-    checkModelInputsOnCuda(model_input, tag);
-}
-
-void NormalExecutor::checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const {
-    if (!checkDeviceInput()) {
-        return;
-    }
-    auto check = [tag](const torch::Tensor& tensor, const char* name) {
-        if (!tensor.defined()) {
-            return;
-        }
-        RTP_LLM_CHECK_WITH_INFO(tensor.is_cuda(),
-                                "[normal-device-input] %s.%s expected CUDA tensor, got device=%s numel=%ld",
-                                tag,
-                                name,
-                                tensor.device().str().c_str(),
-                                tensor.numel());
-    };
-    check(model_input.combo_tokens, "combo_tokens");
-    check(model_input.input_lengths, "input_lengths");
-    check(model_input.sequence_lengths, "sequence_lengths");
-    check(model_input.prefix_lengths, "prefix_lengths");
-    check(model_input.sequence_lengths_plus_1, "sequence_lengths_plus_1");
-    check(model_input.lm_output_indexes, "lm_output_indexes");
-    check(model_input.custom_output_indexes, "custom_output_indexes");
 }
 
 void NormalExecutor::prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams) {
@@ -833,6 +791,13 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
             const int64_t last_col = token_ids_gpu.size(-1) - 1;
             last_sample_token_gpu =
                 token_ids_gpu.narrow(0, batch_idx_out, 1).select(-1, last_col).reshape({1}).to(torch::kInt32);
+        }
+        if (output_vocab_ids_gpu_.defined()) {
+            // Sampler outputs compact pruned-vocab indices; restore them to
+            // canonical token IDs before embedding/engram/logits-processor state.
+            const int64_t vocab_len = output_vocab_ids_gpu_.numel();
+            auto          safe_idx  = last_sample_token_gpu.to(torch::kInt64).clamp(0, vocab_len - 1);
+            last_sample_token_gpu   = output_vocab_ids_gpu_.index_select(0, safe_idx);
         }
 
         // The pre-sampler join has committed the previous round. Publish the

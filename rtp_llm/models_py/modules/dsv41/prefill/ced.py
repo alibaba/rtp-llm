@@ -840,7 +840,7 @@ class CEDPlan:
             not isinstance(host, torch.Tensor)
             # Only exact CED reads the selected table values (``host[0].tolist()``)
             # and therefore needs a host-resident tensor. Bounded replay uses the
-            # shape only, so a CUDA table (RTP_LLM_DEVICE_INPUT=1) is fine.
+            # shape only, so a CUDA table (device input) is fine.
             or (not bounded_replay and host.device.type != "cpu")
             or host.ndim != 2
             or host.shape[0] != len(lengths)

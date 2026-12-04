@@ -602,7 +602,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             py_attn_inputs.context_total_kv_length = -1;
         }
 #if USING_CUDA
-        else if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.is_target_verify
+        else if (enable_cuda_graph_ && !inputs.warmup && (py_attn_inputs.is_target_verify || inputs.is_draft_extend)
             && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0
             && py_attn_inputs.prefix_lengths.is_cuda()) {
             py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;

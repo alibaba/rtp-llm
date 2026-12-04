@@ -327,8 +327,6 @@ class ExpertLoadServiceTest(unittest.TestCase):
             env_args={
                 "RTP_LLM_STREAM_ASYNC": str(int(asynchronous)),
                 # Exercise host inputs in both sync and async modes.
-                "RTP_LLM_DEVICE_INPUT": "0",
-                "RTP_LLM_DROP_BROAD_SYNC": "0",
                 # These isolated services have no load-balancer convergence
                 # window. Keep orderly shutdown without the production linger.
                 "RTP_LLM_BACKEND_POST_FRONTEND_DRAIN_SECONDS": "0",

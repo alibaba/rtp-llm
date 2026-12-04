@@ -256,9 +256,6 @@ void PPExecutor::validateConfig(const EngineInitParams& params) const {
     const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
     RTP_LLM_CHECK_WITH_INFO(stream_async == nullptr || std::strcmp(stream_async, "1") != 0,
                             "pipeline parallelism does not support RTP_LLM_STREAM_ASYNC=1");
-    const char* device_input = std::getenv("RTP_LLM_DEVICE_INPUT");
-    RTP_LLM_CHECK_WITH_INFO(device_input == nullptr || std::strcmp(device_input, "1") != 0,
-                            "pipeline parallelism does not support RTP_LLM_DEVICE_INPUT=1");
     RTP_LLM_CHECK_WITH_INFO(!parallelism_config.use_ub_comm,
                             "pipeline parallelism does not support user-buffer communication");
 

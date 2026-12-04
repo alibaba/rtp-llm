@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
@@ -64,16 +65,6 @@ size_t blockTableWidth(const StreamGroups& stream_groups, const std::vector<std:
     RTP_LLM_CHECK_WITH_INFO(width <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
                             "block table width exceeds tensor dimension range");
     return width;
-}
-
-bool asyncDebugEnabled() {
-    const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
-    return env != nullptr && std::string(env) == "1";
-}
-
-bool deviceInputEnabled() {
-    const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-    return env != nullptr && std::string(env) == "1";
 }
 
 struct GatherModelInputContext {
@@ -446,7 +437,7 @@ NormalModelInputGatherer::NormalModelInputGatherer(const NormalModelInputGathere
 
 StreamGroups::NormalDeviceStates
 NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
-    if (!deviceInputEnabled() || streams.empty()) {
+    if (!config_.allow_device_input || !isDeviceInputSupported() || streams.empty()) {
         return {};
     }
     const bool needs_positions = needsGatherPositions(config_);
@@ -630,7 +621,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
     const bool has_normal_snapshot = stream_groups.hasNormalDeviceStates();
     bool       use_normal_device_state = has_normal_snapshot;
     if (!has_normal_snapshot) {
-        use_normal_device_state = deviceInputEnabled() && stream_groups.totalContextBatchSize() == 0
+        use_normal_device_state = config_.allow_device_input && isDeviceInputSupported()
+                                  && stream_groups.totalContextBatchSize() == 0
                                   && stream_groups.totalDecodeBatchSize() > 0 && !ctx.need_cal_position_id;
         if (use_normal_device_state) {
             for (const auto& stream : stream_groups.decodeStreams()) {
@@ -702,17 +694,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 // fallback decode-only without position ids).
                 const StreamGroups::NormalDeviceInput* snapshot =
                     has_normal_snapshot ? &stream_groups.normalDeviceInput(stream) : nullptr;
-                const auto&             state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
-                static std::atomic<int> debug_log_budget{200};
-                if (asyncDebugEnabled() && stream->hasPendingAsyncBookkeeping()
-                    && debug_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-                    RTP_LLM_LOG_WARNING("[async-debug] gather decode snapshot: stream=%ld epoch=%lu "
-                                        "state_next_real=%d batch_idx=%d",
-                                        stream->streamId(),
-                                        state.epoch,
-                                        state.next_real_seq_len,
-                                        ctx.batch_idx);
-                }
+                const auto& state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
                 normal_combo_tokens_gpu.push_back(state.last_sample_token_gpu.reshape({1}));
                 if (config_.has_engram) {
                     normal_engram_windows_gpu.push_back(state.engram_token_window_gpu);
@@ -1149,12 +1131,13 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     // that representation for CP planning and cache-store metadata; the model
     // publishes the device views asynchronously immediately before use. Decode
     // keeps its device-state contract, including mixed-batch compatibility.
-    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && defer_token_metadata
+    const bool device_input_enabled = config_.allow_device_input && isDeviceInputSupported();
+    if (device_input_enabled && stream_groups.totalDecodeBatchSize() > 0 && defer_token_metadata
         && !defer_page_tables) {
         model_input.kv_cache_block_id        = publishInt32ToCuda(model_input.kv_cache_block_id, host_holder);
         model_input.kv_cache_kernel_block_id = publishInt32ToCuda(model_input.kv_cache_kernel_block_id, host_holder);
     }
-    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && !defer_token_metadata) {
+    if (device_input_enabled && stream_groups.totalDecodeBatchSize() > 0 && !defer_token_metadata) {
         publishModelInputCoreTensorsToCuda(model_input, host_holder, !defer_page_tables);
         if (stream_groups.hasNormalDeviceStates()) {
             model_input.combo_position_ids = publishInt32ToCuda(model_input.combo_position_ids, host_holder);

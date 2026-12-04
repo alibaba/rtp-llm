@@ -18,6 +18,7 @@
 #include "rtp_llm/cpp/normal_engine/accuracy/AccuracyChecker.h"
 #endif
 #include "rtp_llm/cpp/normal_engine/accuracy/AttentionAccuracyCheckResourceRelease.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
@@ -302,7 +303,7 @@ void EngineStopTest::checkStopWaitsForDispatch(int max_new_tokens) {
     auto* executor                        = dynamic_cast<NormalExecutor*>(engine->executor_.get());
     ASSERT_NE(executor, nullptr);
     EXPECT_EQ(executor->useStreamAsync(), stream_async);
-    EXPECT_FALSE(executor->useDeviceInput());
+    EXPECT_EQ(executor->useDeviceInput(), isDeviceInputSupported());
     EXPECT_EQ(executor->batch_stream_processor_->output_dispatcher_->thread_pool_ != nullptr, GetParam() > 0);
 
     auto query                             = std::make_shared<GenerateInput>();
@@ -325,9 +326,8 @@ void EngineStopTest::checkStopWaitsForDispatch(int max_new_tokens) {
     EXPECT_EQ(stream->hasPendingAsyncBookkeeping(), stream_async && max_new_tokens > 0);
     EXPECT_FALSE(stream->decode_completed.load());
     if (stream_async && max_new_tokens > 0) {
-        // Async dispatch also works with the explicitly selected host-input path.
         const auto state = stream->getNormalAsyncDeviceState();
-        EXPECT_FALSE(state.next_seq_len_gpu.defined());
+        EXPECT_EQ(state.next_seq_len_gpu.defined(), isDeviceInputSupported());
     }
     std::promise<void> stop_started;
     auto               stopping = stop_started.get_future();

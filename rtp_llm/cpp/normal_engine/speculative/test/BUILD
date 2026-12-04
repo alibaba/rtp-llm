@@ -183,7 +183,6 @@ cc_test(
         "@//:using_ppu": {
             "TEST_USING_DEVICE": "CUDA",
             "RTP_LLM_STREAM_ASYNC": "0",
-            "RTP_LLM_MTP_ASYNC_DEVICE_STATE": "0",
         },
         "//conditions:default": {"TEST_USING_DEVICE": "CUDA"},
     }),
@@ -203,8 +202,6 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
         "RTP_LLM_STREAM_ASYNC": "1",
-        "RTP_LLM_DEVICE_INPUT": "1",
-        "RTP_LLM_DROP_BROAD_SYNC": "1",
         "RTP_LLM_MTP_ASYNC_PREPARE": "1",
     },
     exec_properties = {"gpu": "L20_CU13"},

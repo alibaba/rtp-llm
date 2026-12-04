@@ -216,18 +216,11 @@ TEST(MtpExecutorPolicyTest, CpRestoreSnapshotOwnsMutableHostInput) {
 }
 
 TEST(MtpExecutorPolicyTest, HybridCacheWaitsBeforeReadingNextRoundHostState) {
+    EXPECT_FALSE(MtpExecutor::mustWaitBeforeStreamPreparation(/*stream_async=*/false, /*linear_attention=*/true));
+    EXPECT_FALSE(MtpExecutor::mustWaitBeforeStreamPreparation(/*stream_async=*/true, /*linear_attention=*/false));
+    EXPECT_TRUE(MtpExecutor::mustWaitBeforeStreamPreparation(/*stream_async=*/true, /*linear_attention=*/true));
     EXPECT_FALSE(MtpExecutor::mustWaitBeforeStreamPreparation(
-        /*stream_async=*/false, /*drop_broad_sync=*/false, /*linear_attention=*/true));
-    EXPECT_TRUE(MtpExecutor::mustWaitBeforeStreamPreparation(
-        /*stream_async=*/true, /*drop_broad_sync=*/false, /*linear_attention=*/false));
-    EXPECT_FALSE(MtpExecutor::mustWaitBeforeStreamPreparation(
-        /*stream_async=*/true, /*drop_broad_sync=*/true, /*linear_attention=*/false));
-    EXPECT_TRUE(MtpExecutor::mustWaitBeforeStreamPreparation(
-        /*stream_async=*/true, /*drop_broad_sync=*/true, /*linear_attention=*/true));
-    EXPECT_FALSE(MtpExecutor::mustWaitBeforeStreamPreparation(/*stream_async=*/true,
-                                                              /*drop_broad_sync=*/true,
-                                                              /*linear_attention=*/true,
-                                                              /*cache_snapshot_ready=*/true));
+        /*stream_async=*/true, /*linear_attention=*/true, /*cache_snapshot_ready=*/true));
 }
 
 TEST(MtpExecutorPolicyTest, MtpSequenceUpperBoundChainsUntilBookkeepingCatchesUp) {
@@ -1661,7 +1654,7 @@ TEST_F(MtpExecutorTest, LinearReplayTargetAnchorUsesDeviceStateOrHostFallback) {
         config.gen_num_per_cycle = 2;
         auto  components         = createMtpExecutorComponents(config);
         auto* executor           = components.executor.get();
-        if (!executor->useAsyncPrepare() || (!executor->useStreamAsync() && !executor->useAsyncDeviceState())) {
+        if (!executor->useAsyncPrepare() || !executor->useStreamAsync()) {
             GTEST_SKIP() << "Run with the mtp_linear_replay_async_test environment";
         }
         const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
@@ -1811,17 +1804,6 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
 INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheStrideTest, ::testing::Values(0, 1, 2));
 
 TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWithoutWaiting) {
-    const char* previous = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
-    struct EnvGuard {
-        std::optional<std::string> previous;
-        ~EnvGuard() {
-            if (previous)
-                setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", previous->c_str(), 1);
-            else
-                unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
-        }
-    } env_guard{previous ? std::optional<std::string>(previous) : std::nullopt};
-    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
     for (int width : {1, 3}) {
         SCOPED_TRACE(width);
         MtpExecutorTestConfig config;
@@ -1864,6 +1846,7 @@ TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWitho
         // There is no worker to finish this counter: an added fallback wait
         // would deadlock instead of consuming the immutable snapshot.
         components.executor->waitPreviousBookkeepingBeforeStreamPreparation({steady, fresh});
+        autil::EnvGuard stream_async_guard("RTP_LLM_STREAM_ASYNC", "1");
         ASSERT_TRUE(steady->hasPendingAsyncBookkeeping());
         ASSERT_TRUE(steady->hasMtpCacheSnapshot());
         auto input = processor.gatherDecodeModelInput(StreamGroups({steady, fresh}), holder);
@@ -2347,22 +2330,16 @@ TEST(MtpExecutorTpTest, BlockDraftProposalPreservesReceiverCacheIdentity) {
         for (char** entry = environ; *entry != nullptr; ++entry) {
             const std::string value(*entry);
             if (value.rfind("GTEST_", 0) != 0 && value.rfind("TEST_PREMATURE_EXIT_FILE=", 0) != 0
-                && value.rfind("RTP_MTP_PROPOSAL_TEST_", 0) != 0 && value.rfind("RTP_LLM_DEVICE_INPUT", 0) != 0
-                && value.rfind("RTP_LLM_MTP_ASYNC_PREPARE=", 0) != 0 && value.rfind("RTP_LLM_STREAM_ASYNC=", 0) != 0
-                && value.rfind("RTP_LLM_MTP_ASYNC_DEVICE_STATE=", 0) != 0
-                && value.rfind("RTP_LLM_DROP_BROAD_SYNC=", 0) != 0) {
+                && value.rfind("RTP_MTP_PROPOSAL_TEST_", 0) != 0 && value.rfind("RTP_LLM_MTP_ASYNC_PREPARE=", 0) != 0
+                && value.rfind("RTP_LLM_STREAM_ASYNC=", 0) != 0) {
                 env_strings.push_back(value);
             }
         }
         env_strings.insert(env_strings.end(),
                            {"RTP_MTP_PROPOSAL_TEST_RANK=" + std::to_string(rank),
                             "RTP_MTP_PROPOSAL_TEST_BASE=" + base,
-                            "RTP_LLM_DEVICE_INPUT=0",
-                            "RTP_LLM_DEVICE_INPUT_CHECK=0",
                             "RTP_LLM_MTP_ASYNC_PREPARE=0",
-                            "RTP_LLM_STREAM_ASYNC=0",
-                            "RTP_LLM_MTP_ASYNC_DEVICE_STATE=0",
-                            "RTP_LLM_DROP_BROAD_SYNC=0"});
+                            "RTP_LLM_STREAM_ASYNC=0"});
         std::vector<char*> child_env;
         for (auto& value : env_strings) {
             child_env.push_back(value.data());
@@ -3974,7 +3951,7 @@ void MtpExecutorTest::runMainThreadWaitScenario(int gamma, bool with_processor, 
     // Inject after round-head preparation, so only the pre-sampling join can
     // consume this task. Completed tasks must not report their full duration.
     components.fake_target_model->setForwardObserver([&] {
-        if (executor.useStreamAsync() && executor.useDropBroadSync()) {
+        if (executor.useStreamAsync()) {
             executor.spec_bookkeeping_runner_.launch([bookkeeping_done] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 *bookkeeping_done = true;
@@ -4009,15 +3986,11 @@ void MtpExecutorTest::runMainThreadWaitScenario(int gamma, bool with_processor, 
         EXPECT_EQ(waits.main_thread_wait_spec_verify_us, -1);
         return;
     }
-    if (!executor.useDropBroadSync()) {
-        EXPECT_EQ(waits.main_thread_wait_bookkeeping_us, 0);
+    EXPECT_TRUE(bookkeeping_done->load());
+    if (bookkeeping_already_done) {
+        EXPECT_LT(waits.main_thread_wait_bookkeeping_us, 100000);
     } else {
-        EXPECT_TRUE(bookkeeping_done->load());
-        if (bookkeeping_already_done) {
-            EXPECT_LT(waits.main_thread_wait_bookkeeping_us, 100000);
-        } else {
-            EXPECT_GE(waits.main_thread_wait_bookkeeping_us, 100000);
-        }
+        EXPECT_GE(waits.main_thread_wait_bookkeeping_us, 100000);
     }
     if (with_processor && gamma > 1) {
         EXPECT_GE(waits.main_thread_wait_spec_verify_us, 100000);

@@ -10,7 +10,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const CacheConfig&                 cache_config,
     bool                               warm_up,
     int                                async_worker_count,
-    kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
+    kmonitor::MetricsReporterPtr       capture_metrics_reporter,
+    bool                               allow_device_input) {
     model_input_gatherer_config_.num_layers              = model_config.num_layers;
     model_input_gatherer_config_.vocab_size              = model_config.vocab_size;
     model_input_gatherer_config_.input_vocab_size        = model_config.input_vocab_size;
@@ -46,7 +47,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
             model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
         }
     }
-    model_input_gatherer_config_.warm_up                 = warm_up;
+    model_input_gatherer_config_.warm_up            = warm_up;
+    model_input_gatherer_config_.allow_device_input = allow_device_input;
     model_input_gatherer_config_.enable_hidden_state_capture =
         !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
                                           pd_sep_config.role_type,
