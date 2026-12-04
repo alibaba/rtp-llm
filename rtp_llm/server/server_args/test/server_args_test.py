@@ -13,10 +13,76 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    HWKernelConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
+
+
+class ScrArgumentsTest(TestCase):
+    def test_scr_cli_env_binding_and_effective_switch(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+        from rtp_llm.utils.scr.lifecycle import is_scr_enabled, template_phase_active
+
+        for env, args, expected in (
+            ({}, [], False),
+            ({}, ["--enable_scr", "true"], True),
+            ({"RTPLLM_ENABLE_SCR": "on"}, [], True),
+            ({"RTPLLM_ENABLE_SCR": "t"}, [], True),
+            ({"RTPLLM_ENABLE_SCR": "0"}, [], False),
+            ({"RTPLLM_ENABLE_SCR": "0"}, ["--enable_scr", "1"], True),
+            ({"RTPLLM_ENABLE_SCR": "1"}, ["--enable_scr", "false"], False),
+        ):
+            with (
+                self.subTest(env=env, args=args),
+                patch.dict(os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True),
+            ):
+                config = setup_args(args)
+                self.assertIs(config.server_config.enable_scr, expected)
+                self.assertIs(
+                    pickle.loads(pickle.dumps(config.server_config)).enable_scr,
+                    expected,
+                )
+                # Native metrics and spawn imports use the same resolved value.
+                self.assertEqual(
+                    os.environ["RTPLLM_ENABLE_SCR"], "1" if expected else "0"
+                )
+                self.assertIs(is_scr_enabled(), expected)
+                self.assertIs(template_phase_active(), expected)
+
+    def test_original_gang_path_cli_and_env_binding(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+        from rtp_llm.utils.gang_info import GangInfoReader
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations"
+            rows = {"model_part0": {"ip": "192.0.2.10", "port": 1234}}
+            path.write_text(
+                "app.c2.io/biz-detail-ganginfo=" + json.dumps(json.dumps(rows))
+            )
+            for args in ([], ["--gang_annocation_path", str(path)]):
+                with (
+                    self.subTest(args=args),
+                    patch.dict(
+                        os.environ,
+                        {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
+                        clear=True,
+                    ),
+                ):
+                    config = setup_args(args)
+                    self.assertEqual(
+                        config.distribute_config.gang_annocation_path, str(path)
+                    )
+                    self.assertEqual(
+                        GangInfoReader.from_config(config.distribute_config).read(),
+                        rows,
+                    )
 
 
 class MMRdmaProviderArgumentsTest(TestCase):

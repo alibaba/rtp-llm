@@ -1803,7 +1803,7 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
         self,
     ):
         for options, expected in (
-            ({}, None),
+            ({"image_tokens_from_backend": False}, None),
             ({"image_tokens": 4}, 4),
             ({"image_tokens": 4, "image_tokens_from_backend": True}, 4),
         ):

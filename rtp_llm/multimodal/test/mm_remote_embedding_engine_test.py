@@ -22,6 +22,8 @@ class RemoteEmbeddingEngineTest(unittest.TestCase):
         self.engine = object.__new__(MMProcessEngine)
         self.engine.vit_config = SimpleNamespace(mm_timeout_ms=3000)
         self.engine.mm_preprocess_batch_size = 1
+        self.engine.supports_precomputed_embedding = False
+        self.engine.hash_embedding_features = True
         self.engine._remote_embedding_cache = Mock()
         self.engine._remote_embedding_cache.key.side_effect = (
             lambda inputs, **kwargs: inputs[0].url

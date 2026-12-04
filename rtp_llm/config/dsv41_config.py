@@ -10,18 +10,6 @@ V41_LOW_DETAIL_SIZE = (512, 512)
 
 
 def v41_image_detail_size(detail: str | None) -> tuple[int, int]:
-    """Map the API detail level to MMPreprocessConfig's width and height."""
-    if detail == "low":
-        return V41_LOW_DETAIL_SIZE
-    if detail in (None, "auto", "high", "original"):
-        return (-1, -1)
-    raise ValueError("image detail must be low, high, original, or auto")
-
-
-V41_LOW_DETAIL_SIZE = (512, 512)
-
-
-def v41_image_detail_size(detail: str | None) -> tuple[int, int]:
     """Resolve per-image detail to a model preprocessing grid size."""
     if detail == "low":
         return V41_LOW_DETAIL_SIZE

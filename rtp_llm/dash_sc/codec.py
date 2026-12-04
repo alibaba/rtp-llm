@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from functools import cache
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Iterator, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -1841,7 +1841,7 @@ class StreamResponseBuilder:
         max_token_id: int | None = None,
         log_input_output: bool = True,
         image_tokens: int | None = None,
-        image_tokens_from_backend: bool = False,
+        image_tokens_from_backend: bool = True,
         prompt_token_fallback: int | None = None,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id

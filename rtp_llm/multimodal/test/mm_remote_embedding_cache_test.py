@@ -2571,17 +2571,14 @@ class EngineRemoteCacheTest(unittest.TestCase):
         return engine
 
     def test_remote_cache_connects_only_when_service_starts(self):
-        with patch(
-            "rtp_llm.multimodal.kvcm.RtpKvMetaObjectClient.from_env",
-            return_value=Store(),
-        ) as create:
+        with patch.object(MMRemoteEmbeddingCache, "from_configs") as create:
             engine = self.make_engine()
             create.assert_not_called()
             self.assertIsNone(engine._remote_embedding_cache)
             engine.start_remote_embedding_cache()
             engine.start_remote_embedding_cache()
             create.assert_called_once()
-            self.assertIsNotNone(engine._remote_embedding_cache)
+            self.assertIs(engine._remote_embedding_cache, create.return_value)
 
     @staticmethod
     def input(url):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import cached_property
 from typing import Any, List, Optional, Tuple
 
 import torch
@@ -15,6 +16,7 @@ from rtp_llm.multimodal.mm_embedding_cache import (
     MMEmbeddingCacheEntry,
     MMHashKeyCache,
     _current_cuda_streams,
+    _record_cuda_events,
     is_current_cache_entry,
 )
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import MMWorkEstimate
@@ -25,6 +27,7 @@ from rtp_llm.ops import (
     get_multimodal_feature_hashes,
 )
 from rtp_llm.telemetry import vit_media
+from rtp_llm.utils.base_model_datatypes import MMUrlType
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
 
@@ -139,19 +142,41 @@ class MMEmbeddingRes:
 
     def __init__(
         self,
-        embeddings: List[torch.Tensor],
+        embeddings: List[torch.Tensor] | torch.Tensor,
         position_ids: Optional[List[torch.Tensor]] = None,
         extra_input: Optional[List[torch.Tensor]] = None,
         feature_hashes: Optional[List[torch.Tensor]] = None,
     ):
-        self.embeddings = embeddings
+        if isinstance(embeddings, torch.Tensor):
+            self._stacked = embeddings
+        else:
+            self.embeddings = embeddings
         self.position_ids = position_ids if position_ids is not None else []
         # Model-specific extra input, one opaque flat 1-D tensor per image (e.g. deepstack).
         self.extra_input = extra_input if extra_input is not None else []
         self.feature_hashes = feature_hashes
 
+    @property
+    def stacked_embeddings(self) -> Optional[torch.Tensor]:
+        # The public list can be mutated after it has been requested.
+        return None if "embeddings" in self.__dict__ else self._stacked
+
+    @cached_property
+    def embeddings(self) -> List[torch.Tensor]:
+        views = list(self._stacked.unbind())
+        self.__dict__["embeddings"] = views
+        del self._stacked
+        return views
+
     def __str__(self) -> str:
-        return f"MMEmbeddingRes(length={len(self.embeddings)}, embeddings_shape={[e.shape for e in self.embeddings]}, position_ids_shape={[p.shape for p in self.position_ids] if self.position_ids is not None else []}, extra_input_shape={[d.shape for d in self.extra_input] if self.extra_input is not None else []})"
+        packed = self.stacked_embeddings
+        if packed is None:
+            count = len(self.embeddings)
+            shapes = str([e.shape for e in self.embeddings])
+        else:
+            count = packed.size(0)
+            shapes = "[" + ", ".join([str(packed.shape[1:])] * count) + "]"
+        return f"MMEmbeddingRes(length={count}, embeddings_shape={shapes}, position_ids_shape={[p.shape for p in self.position_ids] if self.position_ids is not None else []}, extra_input_shape={[d.shape for d in self.extra_input] if self.extra_input is not None else []})"
 
 
 class MMWorkItem:
@@ -171,6 +196,7 @@ class MMWorkItem:
         region: Optional[str] = None,
         cache_input: Optional[MultimodalInput] = None,
         preprocess_ready_event: Optional[threading.Event] = None,
+        allow_precomputed: bool = False,
     ):
         self.deadline = deadline
         if not mm_inputs:
@@ -184,19 +210,30 @@ class MMWorkItem:
             if mm_timeout_ms is not None and mm_timeout_ms > 0
             else VitConfig.DEFAULT_MM_TIMEOUT_MS
         )
-        self.mm_timeout_ms = max(
-            (
-                input.mm_preprocess_config.mm_timeout_ms
-                if input.mm_preprocess_config.mm_timeout_ms > 0
-                else default_timeout_ms
+        prepared = (
+            MultimodalInput.get_precomputed_features(
+                mm_inputs, default_timeout_ms, MMUrlType.DEFAULT, MMUrlType.TENSOR
             )
-            for input in self.mm_inputs
+            if allow_precomputed
+            else None
         )
+        self.preprocess_events = ()
+        self.preprocess_result: Optional[Any] = None
+        if prepared is None:
+            self.mm_timeout_ms = max(
+                timeout if timeout > 0 else default_timeout_ms
+                for timeout in (
+                    item.mm_preprocess_config.mm_timeout_ms for item in mm_inputs
+                )
+            )
+        else:
+            self.preprocess_result, self.mm_timeout_ms, has_cuda = prepared
+            if has_cuda:
+                self.preprocess_events = _record_cuda_events(self.preprocess_result)
         self.mm_type = self.mm_inputs[0].mm_type
         # Passthrough workspace region for proxy-routed media downloads.
         self.region: Optional[str] = region
 
-        self.preprocess_result: Optional[Any] = None
         self.media_traces = ()
         self.capture_inspection_sources = False
         self.source_identity = None
@@ -206,7 +243,7 @@ class MMWorkItem:
         self.source_download = None
         self.prepared_sources = None
         self.pending_inspection_handle = None
-        self.preprocess_ready = False
+        self.preprocess_ready = prepared is not None
         self.preprocess_submitted_at = 0.0
         self.preprocess_received_at = 0.0
         self.preprocess_ready_event = (
@@ -231,7 +268,7 @@ class MMWorkItem:
         self._remote_producer_streams = None
         self._cache_failed = False
         self.defer_cache_complete = defer_cache_complete
-        # Only cache-free async producers defer hashes to get_embedding_result.
+        # Cache-free async producers defer hashes, and inline consumers may omit them.
         # None distinguishes uncaptured producing streams from CPU-only output.
         self.defer_feature_hashes = defer_feature_hashes
         self.embedding_producer_streams: Optional[List[Any]] = None

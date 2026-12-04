@@ -162,7 +162,7 @@ MultimodalProcessor::expandTokenIds(const std::vector<torch::Tensor>&           
                   expanded_token_type_ids.data_ptr<int32_t>() + expanded_token_type_ids.numel(),
                   0);
     }
-    auto cache_spans = semantic_mm_token_id_ >= 0 ? std::make_shared<MultimodalCacheSpans>() : nullptr;
+    auto cache_spans = hash_features && semantic_mm_token_id_ >= 0 ? std::make_shared<MultimodalCacheSpans>() : nullptr;
     if (cache_spans) {
         cache_spans->reserve(mm_num);
     }
@@ -182,26 +182,28 @@ MultimodalProcessor::expandTokenIds(const std::vector<torch::Tensor>&           
         }
         *(new_locs.data_ptr<int32_t>() + i) = copy_len + new_loc_idx;
 
-        torch::Tensor hashes;
-        try {
-            hashes = feature_hashes.has_value() ? feature_hashes->at(i) : getMultimodalFeatureHash(mm_embedding[i]);
-        } catch (const std::exception& error) {
-            return ErrorInfo(ErrorCode::MM_PROCESS_ERROR, error.what());
-        }
-        if (!hashes.defined() || !hashes.device().is_cpu() || hashes.scalar_type() != torch::kInt32 || hashes.dim() != 1
-            || hashes.numel() != mm_embedding[i].size(0)) {
-            return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid multimodal feature hashes");
-        }
-        hashes = hashes.contiguous();
+        if (hash_features) {
+            torch::Tensor hashes;
+            try {
+                hashes = feature_hashes.has_value() ? feature_hashes->at(i) : getMultimodalFeatureHash(mm_embedding[i]);
+            } catch (const std::exception& error) {
+                return ErrorInfo(ErrorCode::MM_PROCESS_ERROR, error.what());
+            }
+            if (!hashes.defined() || !hashes.device().is_cpu() || hashes.scalar_type() != torch::kInt32
+                || hashes.dim() != 1 || hashes.numel() != mm_embedding[i].size(0)) {
+                return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid multimodal feature hashes");
+            }
+            hashes = hashes.contiguous();
 
-        const int32_t output_offset = new_loc_idx + copy_len;
-        auto*         target        = expanded_ids.data_ptr<int32_t>() + output_offset;
-        if (cache_spans) {
-            std::fill(target, target + hashes.numel(), static_cast<int32_t>(semantic_mm_token_id_));
-            const auto* begin = hashes.data_ptr<int32_t>();
-            cache_spans->push_back({output_offset, std::vector<int32_t>(begin, begin + hashes.numel())});
-        } else {
-            memcpy(target, hashes.data_ptr<int32_t>(), hashes.nbytes());
+            const int32_t output_offset = new_loc_idx + copy_len;
+            auto*         target        = expanded_ids.data_ptr<int32_t>() + output_offset;
+            if (cache_spans) {
+                std::fill(target, target + hashes.numel(), static_cast<int32_t>(semantic_mm_token_id_));
+                const auto* begin = hashes.data_ptr<int32_t>();
+                cache_spans->push_back({output_offset, std::vector<int32_t>(begin, begin + hashes.numel())});
+            } else {
+                memcpy(target, hashes.data_ptr<int32_t>(), hashes.nbytes());
+            }
         }
 
         new_loc_idx += copy_len + mm_embedding[i].sizes()[0];
@@ -598,10 +600,12 @@ ErrorInfo MultimodalProcessor::updateMultimodalFeatures(std::shared_ptr<rtp_llm:
                          MultimodalEmbedding(mm_inputs, vit_role_addr, input->request_id, server_context));
     MultimodalFeature mm_features;
     mm_features.features = std::move(mm_embedding_res.mm_features);
-    CHECK_AND_RETURN_REF(
-        expanded_ids,
-        expandTokenIds(
-            mm_features.features, input->token_ids, input->token_type_ids, mm_embedding_res.mm_feature_hashes));
+    CHECK_AND_RETURN_REF(expanded_ids,
+                         expandTokenIds(mm_features.features,
+                                        input->token_ids,
+                                        input->token_type_ids,
+                                        mm_embedding_res.mm_feature_hashes,
+                                        hash_embedding_features_));
     mm_features.expanded_ids     = expanded_ids.expanded_ids;
     mm_features.text_tokens_mask = expanded_ids.text_tokens_mask;
     mm_features.locs             = expanded_ids.locs;
@@ -621,8 +625,10 @@ MultimodalProcessor::getMultimodalFeatures(const torch::Tensor&                 
     MultimodalFeature mm_features;
     CHECK_AND_RETURN_REF(mm_embedding_res, MultimodalEmbedding(mm_inputs, {}, 0, nullptr));
     mm_features.features = std::move(mm_embedding_res.mm_features);
-    CHECK_AND_RETURN_REF(expanded_ids,
-                         expandTokenIds(mm_features.features, input_ids, {}, mm_embedding_res.mm_feature_hashes));
+    CHECK_AND_RETURN_REF(
+        expanded_ids,
+        expandTokenIds(
+            mm_features.features, input_ids, {}, mm_embedding_res.mm_feature_hashes, hash_embedding_features_));
     mm_features.expanded_ids     = expanded_ids.expanded_ids;
     mm_features.text_tokens_mask = expanded_ids.text_tokens_mask;
     mm_features.locs             = expanded_ids.locs;

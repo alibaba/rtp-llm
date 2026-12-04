@@ -31,6 +31,7 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
     V41ImageProcessorConfig,
     num_image_tokens,
     plan_image_grid,
+    prepare_vl_inputs_from_token_ids,
     preprocess_image,
 )
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
@@ -765,23 +766,39 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(actual), len(expected))
                 for result, reference in zip(actual, expected):
-                    field = "rgb" if gpu_preprocess else "patches"
                     torch.testing.assert_close(
-                        getattr(result, field),
-                        getattr(reference, field),
+                        result.rgb if gpu_preprocess else result.patches,
+                        reference.rgb if gpu_preprocess else reference.patches,
                         rtol=0,
                         atol=0,
                     )
 
-    def test_invalid_later_media_type_rejects_whole_group_before_io(self):
-        media = [self.media(image_data(3, 5)), self.media(image_data(5, 3))]
-        media[1].mm_type = MMUrlType.VIDEO
-        with patch.object(vision_module, "load_image_source") as loader:
-            with self.assertRaisesRegex(ValueError, "non-empty IMAGE inputs"):
-                vision_module.DeepSeekV41VisionEmbedding.preprocess_input(
-                    media, self.vit_config, processor_config=self.config
-                )
-            loader.assert_not_called()
+        # The typed recipe owns API detail; legacy MM hints above stay unchanged.
+        details = (None, "auto", "high", "original", "low")
+        prepared = prepare_vl_inputs_from_token_ids(
+            [self.config.image_token_id] * len(details),
+            [{"data": data[0], "detail": detail} for detail in details],
+            self.config,
+        )
+        for image in prepared.images[:4]:
+            torch.testing.assert_close(
+                image.patches, prepared.images[0].patches, rtol=0, atol=0
+            )
+        low = prepared.images[-1]
+        llm_h, llm_w, height, width = plan_image_grid(512, 512, self.config)
+        patch = self.config.vision_patch_size
+        self.assertEqual((low.n_vit_h, low.n_vit_w), (height // patch, width // patch))
+        self.assertEqual(low.types.numel(), num_image_tokens(llm_h, llm_w))
+        self.assertEqual(low.content_sha256, prepared.images[0].content_sha256)
+        loader = MagicMock()
+        with self.assertRaisesRegex(ValueError, "image detail"):
+            prepare_vl_inputs_from_token_ids(
+                [self.config.image_token_id],
+                [{"url": "https://example.com/image.png", "detail": "invalid"}],
+                self.config,
+                url_loader=loader,
+            )
+        loader.assert_not_called()
 
     def test_invalid_later_media_type_rejects_whole_group_before_io(self):
         media = [self.media(image_data(3, 5)), self.media(image_data(5, 3))]

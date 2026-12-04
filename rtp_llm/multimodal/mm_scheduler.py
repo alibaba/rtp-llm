@@ -22,6 +22,7 @@ from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.mm_batch_pipeline import PrefetchedMMBatch
+from rtp_llm.multimodal.mm_profiler import record_function
 from rtp_llm.multimodal.mm_work_item import prepare_batch_feature_hashes
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MMWorkEstimate,
@@ -29,6 +30,7 @@ from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
 )
 from rtp_llm.multimodal.vit_metrics import VIT_PHASE_METRICS, report_vit_phase
 from rtp_llm.telemetry import vit_media
+from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 from rtp_llm.utils.time_util import Timer, current_time_ms
 
 if TYPE_CHECKING:
@@ -171,6 +173,14 @@ def _run_embedding(
     Does the batched forward, guards the output count, writes embedding_result
     onto each work item, and caches cacheable results. Errors propagate.
     """
+    for wi in items:
+        preprocess_events = getattr(wi, "preprocess_events", ())
+        if preprocess_events:
+            for event in preprocess_events:
+                event.wait(torch.cuda.current_stream(event.device))
+            for feature in wi.preprocess_result:
+                if feature.is_cuda:
+                    feature.record_stream(torch.cuda.current_stream(feature.device))
     if data_list is None:
         data_list = [wi.preprocess_result for wi in items]
     type_list = [wi.mm_type for wi in items]
@@ -186,7 +196,7 @@ def _run_embedding(
             )
 
     with Timer() as route_timer:
-        with torch.profiler.record_function("batched_embedding"):
+        with record_function("batched_embedding"):
             with _benchmark_encoder_timing(mm_part, items):
                 batch_outputs = mm_part.batched_embedding(data_list, type_list)
     # Forward-only latency, sampled per merged batch -> its own metric. The
@@ -337,6 +347,9 @@ class MMScheduler:
             raise ValueError(f"max_queue_size must be > 0, got {max_queue_size}")
 
         self._mm_part = mm_part
+        self._guard_inline_forward = bool(
+            getattr(mm_part, "supports_inline_embedding", False)
+        )
         self._allow_idle_work = allow_idle_work
         self._collector_idle = threading.Event()
         if prefetch_batches not in (0, 1):
@@ -905,9 +918,7 @@ class MMScheduler:
         batch.collected_at = time.monotonic()
         try:
             if not self._stopped.is_set():
-                with torch.inference_mode(), torch.profiler.record_function(
-                    "mm_batch_upload"
-                ):
+                with torch.inference_mode(), record_function("mm_batch_upload"):
                     batch.prepare(self._mm_part)
         except Exception as error:
             batch.failure = self._failure_details(error)

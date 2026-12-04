@@ -76,6 +76,7 @@ class MMLogFormattingTest(unittest.TestCase):
             return access_logger.dump_json(
                 dict(
                     id=42,
+                    external_request_id="42",
                     query=query,
                     log_time=log_time,
                     exception=exception,
@@ -472,7 +473,7 @@ class AccessLoggerTest(unittest.TestCase):
                 for name in [
                     "LocalPreprocessExecutor",
                     "MMScheduler",
-                    "MMEmbeddingCache",
+                    "ShardedMMEmbeddingCache",
                     "vit_emb_cache_",
                     "url_data_cache_",
                 ]:

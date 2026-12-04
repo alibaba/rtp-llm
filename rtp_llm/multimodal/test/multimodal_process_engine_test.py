@@ -70,6 +70,7 @@ class MMRequestLatencyTest(TestCase):
     def setUp(self):
         self.engine = MMProcessEngine.__new__(MMProcessEngine)
         self.engine._remote_embedding_cache = None
+        self.engine.hash_embedding_features = True
         self.engine.report_vit_error = MagicMock()
         self.clock = 10.0
         reporter = patch("rtp_llm.multimodal.mm_process_engine.kmonitor.report")
@@ -394,7 +395,7 @@ class MMProcessEngineTest(TestCase):
         engine._access_logger = MagicMock(spec=MMAccessLogger)
         engine.vit_config.disable_access_log = False
         provider = _StubGreenNetProvider(GreenNetVerdict(passed=True, code=1))
-        engine._greennet_provider = provider
+        engine._inspection._greennet_provider = provider
         feature = torch.ones(2, 4)
         config = MMPreprocessConfig(-1, -1, -1, -1, -1, -1, -1, [], 30000)
         item = MultimodalInput("", MMUrlType.TENSOR, feature, config)
@@ -402,17 +403,26 @@ class MMProcessEngineTest(TestCase):
         with patch.object(
             engine.preprocess_executor, "submit"
         ) as preprocess, patch.object(
-            engine._scheduler,
-            "submit_and_wait",
-            wraps=engine._scheduler.submit_and_wait,
+            engine.mm_part, "estimate_work", wraps=engine.mm_part.estimate_work
+        ) as estimate, patch.object(
+            engine._scheduler, "submit", wraps=engine._scheduler.submit
         ) as submit:
-            res = engine.mm_embedding_inputs_cpp([item], 42, user_id="test-user")
+            res = engine.mm_embedding_inputs_cpp(
+                [item],
+                42,
+                "test-user",
+                "service",
+                "external-42",
+                True,
+                {"model": "bert"},
+            )
         preprocess.assert_not_called()
         work_item = submit.call_args.args[0][0]
         self.assertEqual(work_item.mm_timeout_ms, 30000)
-        torch.testing.assert_close(work_item.preprocess_result[0], feature)
+        torch.testing.assert_close(estimate.call_args.args[0][0], feature)
+        self.assertIsNone(work_item.preprocess_result)
         self.assertIsNone(res.feature_hashes)
-        self.assertEqual(provider.request_ids, ["42"])
+        self.assertEqual(provider.request_ids, ["external-42"])
         self.assertEqual(provider.user_ids, ["test-user"])
         self.assertEqual(engine._access_logger.log_success_access.call_args.args[2], 42)
 

@@ -45,7 +45,10 @@ class GraphCacheGPUExactTest(unittest.TestCase):
 
             for name, module in tuple(sys.modules.items()):
                 if name.startswith("flash_attn.cute"):
-                    origin = getattr(module, "__file__", None)
+                    try:
+                        origin = module.__file__
+                    except AttributeError:
+                        continue
                     if origin:
                         self.assertTrue(
                             Path(origin).resolve().is_relative_to(plugin / "flash_attn")

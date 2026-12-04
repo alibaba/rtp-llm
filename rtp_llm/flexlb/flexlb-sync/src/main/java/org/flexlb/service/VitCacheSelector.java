@@ -147,9 +147,7 @@ public class VitCacheSelector {
                                 !entry.getValue()
                                         .matches(
                                                 candidates.get(
-                                                        entry.getValue()
-                                                                .worker()
-                                                                .getLogicalIpPort()),
+                                                        entry.getValue().worker().routingAddress()),
                                                 now));
         pending.cleanUp();
     }
@@ -402,7 +400,7 @@ public class VitCacheSelector {
         ServerStatus result =
                 checkedStatus(
                         selected.worker(),
-                        selected.worker().getLogicalIpPort(),
+                        selected.worker().routingAddress(),
                         ctx.getRequestId(),
                         group,
                         selectedLoad.routedInputs(),
@@ -439,17 +437,20 @@ public class VitCacheSelector {
 
     private ServerStatus validateImpl(BalanceContext ctx, String group, Span span) {
         ServerStatus selected = ctx.getRequest().getSelectedVit();
-        if (selected == null) {
+        if (selected == null || selected.getServerIp() == null || selected.getHttpPort() <= 0) {
             FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_VALIDATION_REASON, "missing_selection");
             return errorStatus(StrategyErrorType.NO_VIT_WORKER);
         }
-        try (var pin = workers.captureEndpoint(RoleType.VIT, selected.getLogicalIpPort())) {
+        try (var pin = workers.captureEndpoint(RoleType.VIT, selected.getPhysicalIpPort())) {
             WorkerStatus worker = pin == null ? null : pin.endpoint().getStatus();
             String reason = "valid";
             if (selected.getRole() != RoleType.VIT) {
                 reason = "role_mismatch";
             } else if (worker == null) {
                 reason = "endpoint_unavailable";
+            } else if (Objects.requireNonNullElse(selected.getEngineIndex(), 0)
+                    != worker.getEngineIndex()) {
+                reason = "engine_index_mismatch";
             } else if (group != null && !Objects.equals(group, worker.getGroup())) {
                 reason = "policy_group_mismatch";
                 FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_POLICY_GROUP, group);

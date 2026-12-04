@@ -241,7 +241,11 @@ class MMAccessLogger(AccessLogger):
         record = {
             "id": request_id,
             "external_request_id": external_request_id or str(request_id),
-            "query": [mm_input.to_string() for mm_input in request],
+            "query": (
+                MultimodalInput.get_log_strings(request)
+                if type(request) is list and hasattr(MultimodalInput, "get_log_strings")
+                else [mm_input.to_string() for mm_input in request]
+            ),
             "log_time": log_time,
             "exception": str(exception) if exception is not None else None,
             "response": response,

@@ -418,8 +418,8 @@ grpc::Status PrefillRpcServer::BatchGenerateCall(grpc::ServerContext*        con
     (void)context;
     (void)request;
     (void)response;
-    return serializeErrorMsg("batch", {ErrorCode::INVALID_PARAMS,
-                                      "PD batches must enter Decode; Prefill local decode is unsupported"});
+    return serializeErrorMsg(
+        "batch", {ErrorCode::INVALID_PARAMS, "PD batches must enter Decode; Prefill local decode is unsupported"});
 }
 
 grpc::Status PrefillRpcServer::init(const EngineInitParams&                                maga_init_params,
@@ -452,12 +452,10 @@ void PrefillRpcServer::startServices() {
 
     cancel_registry_ = std::make_shared<PDCancelRegistry>(meta_);
     if (mm_processor_ && mm_processor_->supportsDeferredPrefill()
-        && maga_init_params.model_config_.mm_model_config.mm_position_ids_style == 0) {
-        const auto capacity = std::max(1, maga_init_params.concurrency_config.concurrency_limit);
+        && maga_init_params_.model_config_.mm_model_config.mm_position_ids_style == 0) {
+        const auto capacity = std::max(1, maga_init_params_.concurrency_config.concurrency_limit);
         media_pool_         = std::make_shared<autil::ThreadPool>(std::min(capacity, 32), capacity);
-        if (!media_pool_->start("prefill_mm")) {
-            return grpc::Status(grpc::StatusCode::INTERNAL, "failed to start prefill media workers");
-        }
+        RTP_LLM_CHECK_WITH_INFO(media_pool_->start("prefill_mm"), "failed to start prefill media workers");
     }
 
     // Start [HANG-DIAG] watchdog: every 30s, scan onflight_trackers_ and WARN

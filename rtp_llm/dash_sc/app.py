@@ -725,7 +725,6 @@ class DashScApp:
                 derive_grammar_compile_threads(
                     grammar_config, self.py_env_configs.parallelism_config
                 )
-                v41_processor_config = _v41_image_processor_config(model_config)
 
             # Register py_rtp_* metrics so ``grpc_metrics``' kmonitor.report
             # calls find their metric objects. Idempotent — matches FrontendServer.__init__

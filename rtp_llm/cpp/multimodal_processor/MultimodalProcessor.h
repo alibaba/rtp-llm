@@ -56,6 +56,7 @@ public:
         metrics_reporter_(metrics_reporter),
         sep_token_ids_(mm_model_config.mm_sep_tokens),
         include_sep_tokens_(mm_model_config.include_sep_tokens),
+        hash_embedding_features_(mm_model_config.hash_embedding_features),
         semantic_mm_token_id_(mm_model_config.semantic_mm_token_id),
         max_seq_len_(max_seq_len) {}
 
@@ -75,6 +76,7 @@ protected:
 private:
     std::vector<std::vector<int64_t>> sep_token_ids_;
     bool                              include_sep_tokens_;
+    bool                              hash_embedding_features_;
     int64_t                           semantic_mm_token_id_;
     int64_t                           max_seq_len_;
 

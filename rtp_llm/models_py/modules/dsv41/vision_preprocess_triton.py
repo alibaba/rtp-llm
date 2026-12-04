@@ -88,7 +88,7 @@ def is_supported(
     policy. Restrictions bound table-cache memory and signed 32-bit indexing.
     """
     if (
-        not isinstance(rgb, torch.Tensor)
+        not torch.is_tensor(rgb)
         or not rgb.is_cuda
         or rgb.dtype != torch.uint8
         or rgb.layout != torch.strided

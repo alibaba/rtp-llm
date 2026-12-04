@@ -125,7 +125,9 @@ class MediaPipelineTraceTest(unittest.TestCase):
             setattr(config, key, value)
         model = CPUModel()
         model_config = SimpleNamespace(
-            mm_model_config=SimpleNamespace(mm_position_ids_style=0),
+            mm_model_config=SimpleNamespace(
+                mm_position_ids_style=0, hash_embedding_features=True
+            ),
             mm_related_params=SimpleNamespace(preprocess_batch_size=1),
         )
         engine = MMProcessEngine(

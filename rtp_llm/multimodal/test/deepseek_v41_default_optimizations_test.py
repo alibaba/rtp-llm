@@ -173,7 +173,8 @@ class DefaultOptimizationsTest(unittest.TestCase):
     def test_only_attention_selector_remains_configurable(self):
         self.assertEqual(self.model.vision.blocks[0].attn._attention_backend, "sdpa")
         self.assertEqual(self.model.vision.norm._rmsnorm_backend, "flashinfer")
-        self.assertFalse(hasattr(self.model.vision.norm, "_fused_rmsnorm"))
+        with self.assertRaises(AttributeError):
+            _ = self.model.vision.norm._fused_rmsnorm
         with patch.dict(
             os.environ,
             V41_VISION_RMSNORM_BACKEND="native",
@@ -269,6 +270,12 @@ class DefaultOptimizationsTest(unittest.TestCase):
         self.assertEqual(
             role._packed_graph.max_entries, cfg.gpu_graph_cache_max_entries
         )
+        cfg.gpu_graph_cache_max_entries = 4
+        role = DeepSeekV41Mixin._get_mm_module(related, cfg)
+        self.assertEqual(role._packed_graph.max_entries, 4)
+        cfg.vit_separation = VitConfig().vit_separation
+        local = DeepSeekV41Mixin._get_mm_module(related, cfg)
+        self.assertEqual(local._packed_graph.max_entries, 0)
 
     def test_weight_reload_invalidates_pending_shape_generation(self):
         graph = self.model._packed_graph

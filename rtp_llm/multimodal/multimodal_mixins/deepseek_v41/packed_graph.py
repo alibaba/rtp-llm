@@ -10,10 +10,20 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
 
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
+
+
+@dataclass(frozen=True)
+class PreparedForward:
+    forward: Callable
+    graph_owned_bytes: int
+
+    def __call__(self, inputs, grids):
+        return self.forward(inputs, grids)
 
 
 @dataclass
@@ -389,7 +399,10 @@ class PackedVisionGraph:
                 and segment["device"] == device.index
             )
             inputs_bytes = sum(p.numel() * p.element_size() for p in inputs)
-            owned_bytes = getattr(forward, "graph_owned_bytes", 0)
+            try:
+                owned_bytes = forward.graph_owned_bytes
+            except AttributeError:
+                owned_bytes = 0
             # A before/after reserve DELTA is not an upper bound: graph enter
             # can release a larger ordinary allocator cache. If pool IDs are
             # unavailable, charge the whole process allocator reserve instead.

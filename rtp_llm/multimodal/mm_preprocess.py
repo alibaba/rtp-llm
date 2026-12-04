@@ -26,6 +26,7 @@ from rtp_llm.multimodal.mm_worker_inspection import (
 )
 from rtp_llm.multimodal.multimodal_util import (
     collect_download_timing,
+    configure_oss_internal_endpoint_rewrite,
     url_data_cache_,
     vit_emb_cache_,
 )
@@ -219,6 +220,9 @@ def _worker_initializer(
     global _worker_inspection
     # 让工作进程忽略 SIGINT 信号，这样主进程的 Ctrl+C 不会杀死它们
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    configure_oss_internal_endpoint_rewrite(
+        vit_config.enable_oss_internal_endpoint_rewrite
+    )
     register_preprocess_storage_reducer()
     _worker_vit_config = vit_config
     _worker_preprocess_params = preprocess_params

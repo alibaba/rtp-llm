@@ -72,7 +72,9 @@ class RealVitRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
         vit_config.mm_hash_key_cache_max_bytes = 1024 * 1024
         self.vit_config = vit_config
         model_config = SimpleNamespace(
-            mm_model_config=SimpleNamespace(mm_position_ids_style=3),
+            mm_model_config=SimpleNamespace(
+                mm_position_ids_style=3, hash_embedding_features=True
+            ),
             mm_related_params=params,
         )
         self.engine = MMProcessEngine(

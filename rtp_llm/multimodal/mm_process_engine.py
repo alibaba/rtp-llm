@@ -37,6 +37,7 @@ from rtp_llm.multimodal.mm_embedding_cache import (
     MMEmbeddingCacheEntry,
     MMHashKeyCache,
     ShardedMMEmbeddingCache,
+    _map_tensors,
     emb_host_feature_enabled,
     is_current_cache_entry,
 )
@@ -68,6 +69,7 @@ from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MultiModalEmbeddingInterface,
 )
 from rtp_llm.multimodal.multimodal_util import (
+    configure_oss_internal_endpoint_rewrite,
     maybe_tensor_to_list,
     url_data_cache_,
     vit_emb_cache_,
@@ -265,28 +267,12 @@ class MMProcessEngine:
         self._remote_embedding_cache = None
         self._remote_cache_init = None
         if vit_config.mm_remote_cache_enable:
-            from rtp_llm.multimodal.mm_remote_embedding_cache import (
-                MMRemoteEmbeddingCache,
+            cache_device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else None
             )
-
-            self._remote_embedding_cache = MMRemoteEmbeddingCache.from_configs(
-                model_config,
-                vit_config,
-                kv_cache_config=kv_cache_config,
-                request_scoped_inspection=getattr(
-                    mm_part, "inspection_verdict_is_request_scoped", False
-                ),
-                device=(
-                    torch.device("cuda", torch.cuda.current_device())
-                    if torch.cuda.is_available()
-                    else None
-                ),
-            )
-            logging.info(
-                "ViT shared remote cache enabled; accepted encoder results upload directly"
-            )
-
-            self._remote_cache_init = (kv_cache_config, limits, cuda_device)
+            self._remote_cache_init = (model_config, kv_cache_config, cache_device)
 
         # threading.Lock: protects gRPC-handler-thread access within this
         # process. multiprocessing.Lock would round-trip through an OS
@@ -667,6 +653,7 @@ class MMProcessEngine:
         service_name: str = "",
         external_request_id: str = "",
         input_inspection_enabled: Optional[bool] = None,
+        need_feature_hashes: bool = True,
     ) -> MMEmbeddingRes:
         """Run one synchronous request and account for every failure boundary."""
         if not self.is_proxy_mode:
@@ -681,8 +668,12 @@ class MMProcessEngine:
                     user_id=user_id,
                     service_name=service_name,
                     external_request_id=external_request_id,
+                    need_feature_hashes=need_feature_hashes,
                 )
-                embedding_length = _embedding_token_length(result.embeddings)
+                packed = result.stacked_embeddings
+                embedding_length = _embedding_token_length(
+                    packed if packed is not None else result.embeddings
+                )
                 _report_vit_metric(
                     GaugeMetrics.VIT_EMBEDDING_LENGTH_METRIC,
                     embedding_length,
@@ -701,6 +692,7 @@ class MMProcessEngine:
         user_id: str = "",
         service_name: str = "",
         external_request_id: str = "",
+        need_feature_hashes: bool = True,
     ) -> MMEmbeddingRes:
         """Synchronous embedding path with greennet (used by the in-process /
         cpp / rpc entrypoints). Preprocess + inspect run, ViT runs concurrently
@@ -722,7 +714,7 @@ class MMProcessEngine:
             work_items: List[MMWorkItem] = []
             try:
                 skip_hashes = not need_feature_hashes and all(
-                    not item.url for item in rewritten
+                    not _input_has_url(item) for item in rewritten
                 )
                 result, work_items = self._mm_embedding_impl(
                     rewritten,
@@ -773,6 +765,21 @@ class MMProcessEngine:
                         request_id,
                         origin=getattr(work_item, "cache_source", "encoder"),
                     )
+                if skip_hashes:
+                    for item in work_items:
+                        for producer in item.embedding_producer_streams or ():
+                            consumer = torch.cuda.current_stream(producer.device)
+                            if consumer != producer:
+                                with cuda_graph_gate.operation():
+                                    consumer.wait_stream(producer)
+                                    _map_tensors(
+                                        item.embedding_result,
+                                        lambda tensor: (
+                                            tensor.record_stream(consumer)
+                                            if tensor.device == consumer.device
+                                            else None
+                                        ),
+                                    )
                 return result
             except Exception as error:
                 self.report_vit_error(error)
@@ -1079,6 +1086,48 @@ class MMProcessEngine:
         except Exception as error:
             self.report_vit_error(error)
             raise
+        return self._finish_cpp_embedding(
+            mm_inputs,
+            request_id,
+            user_id,
+            service_name,
+            external_request_id,
+            input_inspection_enabled,
+            inspection_headers,
+        )
+
+    @_measure_vit_request(GaugeMetrics.VIT_REQUEST_RT_METRIC, "mm_embedding_cpp")
+    def mm_embedding_inputs_cpp(
+        self,
+        mm_inputs: List[MultimodalInput],
+        request_id: int = 0,
+        user_id: str = "",
+        service_name: str = "",
+        external_request_id: str = "",
+        input_inspection_enabled: Optional[bool] = None,
+        inspection_headers: Optional[Dict[str, str]] = None,
+    ) -> MMEmbeddingRes:
+        """Process native input objects directly, retaining the C++ request context."""
+        return self._finish_cpp_embedding(
+            mm_inputs,
+            request_id,
+            user_id,
+            service_name,
+            external_request_id,
+            input_inspection_enabled,
+            inspection_headers,
+        )
+
+    def _finish_cpp_embedding(
+        self,
+        mm_inputs: List[MultimodalInput],
+        request_id: int = 0,
+        user_id: str = "",
+        service_name: str = "",
+        external_request_id: str = "",
+        input_inspection_enabled: Optional[bool] = None,
+        inspection_headers: Optional[Dict[str, str]] = None,
+    ) -> MMEmbeddingRes:
         if self._remote_embedding_cache is not None:
             for item in mm_inputs:
                 self._remote_embedding_cache.normalize_cpp_url_input(item)
@@ -1090,6 +1139,7 @@ class MMProcessEngine:
                 service_name=service_name,
                 external_request_id=external_request_id,
                 input_inspection_enabled=input_inspection_enabled,
+                need_feature_hashes=self.hash_embedding_features,
             )
         try:
             if res.position_ids:
@@ -1164,7 +1214,7 @@ class MMProcessEngine:
             self._validate_inputs(mm_inputs)
             if report_image_count:
                 _report_image_count(mm_inputs)
-            with torch.profiler.record_function("mm_embedding_impl"):
+            with record_function("mm_embedding_impl"):
                 if report_request_metrics and not self.is_proxy_mode:
                     _report_vit_metric(
                         AccMetrics.VIT_QPS_METRIC, 1, {"source": "mm_embedding"}
@@ -1200,7 +1250,10 @@ class MMProcessEngine:
 
                 with record_function("compute_embeddings"):
                     emb_res, pos_res, extra_input_res = self._compute_embeddings(
-                        work_items, deadline=deadline, scheduled=scheduled
+                        work_items,
+                        deadline=deadline,
+                        scheduled=scheduled,
+                        preserve_stacked=defer_feature_hashes,
                     )
                     if report_embedding_length:
                         embedding_length = _embedding_token_length(emb_res)
@@ -1315,6 +1368,10 @@ class MMProcessEngine:
                     require_cache_key=self._remote_embedding_cache is not None,
                     region=region,
                     preprocess_ready_event=ready_event,
+                    allow_precomputed=(
+                        self.supports_precomputed_embedding
+                        and not capture_inspection_sources
+                    ),
                 )
                 work_items.append(work_item)
                 # Work-item order survives legacy GreenNet URL rewriting.
@@ -1401,7 +1458,7 @@ class MMProcessEngine:
                     )
                     if isinstance(inspection_handle, SourceInspection):
                         work_item.pending_inspection_handle = inspection_handle
-                else:
+                elif work_item.preprocess_result is None:
                     self.preprocess_executor.submit(work_item)
                     if isinstance(inspection_handle, SourceInspection):
                         inspection_handle.track_work_item(work_item)
@@ -1425,7 +1482,8 @@ class MMProcessEngine:
                 # have been submitted. Never block ready CPU work on a cache.
                 continue
             work_item.remaining_timeout_s()
-            self.preprocess_executor.get_result(work_item)
+            if work_item.future is not None or work_item.preprocess_result is None:
+                self.preprocess_executor.get_result(work_item)
             work_item.release_preprocess_sources()
             work_item.remaining_timeout_s()
             if work_item.embedding_result is None and not work_item.waiting_for_cache:
@@ -1445,7 +1503,8 @@ class MMProcessEngine:
         work_items: List[MMWorkItem],
         deadline: Optional[float] = None,
         scheduled=None,
-    ) -> Tuple[List[Any], List[Any], List[Any]]:
+        preserve_stacked: bool = False,
+    ) -> Tuple[List[Any] | torch.Tensor, List[Any], List[Any]]:
         """Compute embeddings for all work items."""
         pending_items = [
             wi
@@ -1462,23 +1521,6 @@ class MMProcessEngine:
                 self._scheduler.wait(receipt)
         elif pending_items:
             self._scheduler.submit_and_wait(pending_items, deadline=deadline)
-
-        if (
-            preserve_stacked
-            and len(work_items) == 1
-            and work_items[0].cache_entry is None
-        ):
-            # The scheduler already validated the output and captured its streams.
-            # The native receiver can unbind it without creating a Python object per image.
-            result = work_items[0].embedding_result
-            if (
-                result is not None
-                and len(result) == 2
-                and result[1] is None
-                and isinstance(result[0], torch.Tensor)
-                and result[0].ndim == 3
-            ):
-                return result[0], [], []
 
         emb_res, pos_res, tensor_res = [], [], []
         computed_embedding_length = 0
@@ -1539,8 +1581,22 @@ class MMProcessEngine:
                     trace_id=wi.remote_trace_id,
                     source=source,
                 )
-            wi_embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
-            emb_res.extend(wi_embeddings)
+            if (
+                preserve_stacked
+                and len(work_items) == 1
+                and wi.cache_entry is None
+                and len(result) == 2
+                and result[1] is None
+                and isinstance(result[0], torch.Tensor)
+                and result[0].ndim == 3
+            ):
+                # Native BERT callers can consume a whole batch without a Python
+                # tensor view per image. Keep accounting and source release below.
+                emb_res = result[0]
+                wi_embeddings = emb_res
+            else:
+                wi_embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
+                emb_res.extend(wi_embeddings)
             if id(wi) in pending_ids:
                 computed_embedding_length += _embedding_token_length(wi_embeddings)
             pos_res.extend(maybe_tensor_to_list(result[1], ndim_threshold=2))
@@ -1673,7 +1729,10 @@ class MMProcessEngine:
                 deadline=deadline,
             )
             item.preprocess_result = image
-            item.work_estimate = self.mm_part.estimate_work(image, MMUrlType.IMAGE)
+            estimate = self.mm_part.estimate_work(image, MMUrlType.IMAGE)
+            if estimate is not None and not isinstance(estimate, MMWorkEstimate):
+                raise TypeError("estimate_work must return MMWorkEstimate or None")
+            item.work_estimate = estimate
             items.append(item)
         self.inc_query_num()
         try:
@@ -2597,42 +2656,25 @@ class MMProcessEngine:
             self._cancel_greennet(handle)
 
     def start_remote_embedding_cache(self) -> None:
-        """Start the optional KVCM client and its service discovery."""
+        """Connect KVCM at service startup, after the engine is initialized."""
         if self._remote_cache_init is None:
             return
-        from rtp_llm.multimodal.kvcm import RtpKvMetaObjectClient
         from rtp_llm.multimodal.mm_remote_embedding_cache import MMRemoteEmbeddingCache
 
-        kv_cache_config, limits, cuda_device = self._remote_cache_init
-        max_object_bytes, max_inflight_bytes, max_pending, read_timeout_ms = limits
-        client = (
-            RtpKvMetaObjectClient.from_kv_cache_config(
-                kv_cache_config, max_object_bytes=max_object_bytes
-            )
-            if kv_cache_config is not None
-            else RtpKvMetaObjectClient.from_env(max_object_bytes=max_object_bytes)
-        )
-        self._remote_embedding_cache = MMRemoteEmbeddingCache(
-            client,
-            max_object_bytes=max_object_bytes,
-            max_inflight_bytes=max_inflight_bytes,
-            max_pending=max_pending,
-            read_timeout_ms=read_timeout_ms,
-            cuda_device=cuda_device,
+        model_config, kv_cache_config, device = self._remote_cache_init
+        self._remote_embedding_cache = MMRemoteEmbeddingCache.from_configs(
+            model_config,
+            self.vit_config,
+            kv_cache_config=kv_cache_config,
+            request_scoped_inspection=getattr(
+                self.mm_part, "inspection_verdict_is_request_scoped", False
+            ),
+            device=device,
         )
         self._remote_cache_init = None
         logging.info(
-            "ViT shared remote cache enabled: instance=%s group=%s limits=%s; "
-            "local eviction never removes shared objects",
-            client.instance_id,
-            client.instance_group,
-            limits,
+            "ViT shared remote cache enabled; accepted encoder results upload directly"
         )
-
-    def _submit_remote_eviction(self, key: str, entry: MMEmbeddingCacheEntry) -> None:
-        remote_cache = self._remote_embedding_cache
-        if remote_cache is not None:
-            remote_cache.submit_eviction(key, entry)
 
     def stop(self) -> None:
         """Shutdown asynchronous work, the scheduler and preprocessing workers."""

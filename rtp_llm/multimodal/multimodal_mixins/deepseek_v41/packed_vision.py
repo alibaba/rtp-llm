@@ -33,7 +33,10 @@ def _packed_rotary(attention, q, k, cos, sin):
         # Preserve the exact original path, allocations and launch count for
         # all previously supported packed shapes.
         return attention._apply_rotary(q, k, cos, sin)
-    packed_rotary = getattr(attention, "_apply_packed_rotary", None)
+    try:
+        packed_rotary = attention._apply_packed_rotary
+    except AttributeError:
+        packed_rotary = None
     if q.is_cuda and not torch.is_grad_enabled() and packed_rotary is not None:
         result = packed_rotary(q, k, cos, sin)
         if result is not None:
@@ -132,6 +135,13 @@ def _packed_fa4_attention(q, k, v, grids, lengths, *, cu_seqlens=None):
     return None if attended is None else attended.reshape(q.shape[0], -1)
 
 
+def attention_backend(attention):
+    try:
+        return attention._attention_backend
+    except AttributeError:
+        return "sdpa"
+
+
 def _packed_patch_rows(patches):
     """Return the concatenated [N, K] patch-projection input.
 
@@ -183,11 +193,7 @@ def forward_packed_vit(
     lengths = [height * width for height, width in grids]
     if not lengths:
         return None
-    backend = (
-        getattr(vision.blocks[0].attn, "_attention_backend", "sdpa")
-        if vision.blocks
-        else "sdpa"
-    )
+    backend = attention_backend(vision.blocks[0].attn) if vision.blocks else "sdpa"
     if backend == "fa4" and cu_seqlens is None:
         cu_seqlens = prepare_fa4_cu_seqlens(grids, patches[0].device)
     use_bhsd = (

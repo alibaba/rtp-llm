@@ -44,49 +44,27 @@ private:
         } else if (!mm_process_engine_.is_none()) {
             try {
                 py::gil_scoped_acquire acquire;
-
-                std::vector<py::list> mm_preprocess_configs;
-                for (auto& mm_input : mm_inputs) {
-                    py::list mm_preprocess_config;
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.width);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.height);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.min_pixels);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.max_pixels);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.fps);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.min_frames);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.max_frames);
-                    py::list crop_positions;
-                    for (const float& crop_position : mm_input.mm_preprocess_config.crop_positions) {
-                        crop_positions.append(crop_position);
-                    }
-                    mm_preprocess_config.append(crop_positions);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.mm_timeout_ms);
-                    mm_preprocess_config.append(mm_input.mm_preprocess_config.max_long_side_pixel);
-                    mm_preprocess_configs.push_back(mm_preprocess_config);
-                }
-
-                py::dict inspection_headers;
+                py::dict               inspection_headers;
                 if (headers) {
                     for (const auto& item : *headers)
                         inspection_headers[py::str(item.first)] = item.second;
                 }
-                auto res = mm_process_engine_.attr("mm_embedding_cpp")(
-                    urls,
-                    types,
-                    tensors,
-                    mm_preprocess_configs,
+                auto res = mm_process_engine_.attr("mm_embedding_inputs_cpp")(
+                    py::cast(mm_inputs, py::return_value_policy::copy),
                     request_id,
                     dashScopeMetadata(server_context, "x-dashscope-uid"),
                     dashScopeMetadata(server_context, "x-dashscope-service"),
                     dashScopeMetadata(server_context, "x-dashscope-request-id"),
                     input_inspection_enabled.has_value() ? py::cast(*input_inspection_enabled) : py::none(),
                     inspection_headers);
-                auto mm_embedding_vec = convertPyObjectToVec(res.attr("embeddings"));
-
-                MultimodalOutput           mm_embedding_res;
-                std::vector<torch::Tensor> mm_features;
-                for (auto& emb : mm_embedding_vec) {
-                    mm_features.emplace_back(convertPyObjectToTensor(emb));
+                MultimodalOutput mm_embedding_res;
+                auto             stacked = py::getattr(res, "stacked_embeddings", py::none());
+                if (!stacked.is_none()) {
+                    mm_embedding_res.mm_features = convertPyObjectToTensor(stacked).unbind(0);
+                } else {
+                    for (const auto& value : convertPyObjectToVec(res.attr("embeddings"))) {
+                        mm_embedding_res.mm_features.emplace_back(convertPyObjectToTensor(value));
+                    }
                 }
                 if (py::hasattr(res, "feature_hashes") && !res.attr("feature_hashes").is_none()) {
                     std::vector<torch::Tensor> hashes;

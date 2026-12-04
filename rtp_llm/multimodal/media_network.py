@@ -99,7 +99,10 @@ class MediaNetwork:
             from rtp_llm.config.oss_download import get_oss_internal_region_allowlist
 
             networks.update(ssrf_check.INTRANET_CIDRS)
-            policy.rewrite_oss = os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
+            policy.rewrite_oss = (
+                config.enable_oss_internal_endpoint_rewrite
+                and os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
+            )
             policy.group_hosts = ssrf_check.OSS_PUBLIC_TO_GROUP_INTERNAL
             regions = get_oss_internal_region_allowlist()
             policy.region_list = regions is not None

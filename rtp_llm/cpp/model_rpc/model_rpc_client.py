@@ -602,7 +602,9 @@ def _validate_prefill_only_response(
         try:
             _validate_tensor_payload_fields(tensor)
             token_count = trans_tensor(tensor).numel()
-            violation = f"output_ids contains {token_count} tokens" if token_count else None
+            violation = (
+                f"output_ids contains {token_count} tokens" if token_count else None
+            )
         except (ValueError, RuntimeError) as error:
             violation = f"invalid output_ids: {error}"
         if violation is not None:
@@ -1941,14 +1943,23 @@ class ModelRpcClient(object):
                             input_py, input_pb, deadline=rpc_deadline
                         )
                     ticket = ""
+                if response.frontend_metric_only:
+                    # Progress frames cannot complete generation, even if they carry finished bits.
+                    if input_py.generate_config.frontend_metric_streaming:
+                        yield trans_output(
+                            input_py,
+                            response,
+                            stream_state,
+                            response_role_addrs=response_role_addrs,
+                        )
+                    continue
                 output_py = trans_output(
                     input_py,
                     response,
                     stream_state,
                     response_role_addrs=response_role_addrs,
                 )
-                if not output_py.frontend_metric_only:
-                    last_output = output_py
+                last_output = output_py
                 if _is_finished_response(response):
                     terminal_seen = True
                 if terminal_seen:
@@ -2163,7 +2174,9 @@ class ModelRpcClient(object):
         Neither mode returns partial results on transport or conversion failure.
         """
         if allow_partial and preserve_capture_backpressure:
-            raise FtRuntimeException(ExceptionType.INVALID_PARAMS, "batch error modes are mutually exclusive")
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS, "batch error modes are mutually exclusive"
+            )
         if not inputs:
             return []
         selected_targets = [self._get_explicit_target(inp) for inp in inputs]
@@ -2266,11 +2279,24 @@ class ModelRpcClient(object):
                 span, item_metadata = start_batch_item_span(inp.request_id, i)
                 item_spans.append(span)
                 input_pb = trans_input(inp)
+                if preserve_capture_backpressure:
+                    config_pb = input_pb.generate_config
+                    if not (
+                        config_pb.max_new_tokens == 0
+                        and config_pb.prefill_only
+                        and config_pb.capture_hidden_states
+                        and not config_pb.reuse_cache
+                    ):
+                        raise FtRuntimeException(
+                            ExceptionType.INVALID_PARAMS,
+                            "preserve_capture_backpressure requires every input to "
+                            "use effective max_new_tokens == 0, "
+                            "capture_hidden_states=True, and reuse_cache=False "
+                            f"(invalid batch item {i})",
+                        )
                 if input_pb.multimodal_inputs and not inp.deferred_inspection:
                     with internal_span("rtp_llm.frontend.wait_greennet_verdict"):
                         await self._wait_greennet_verdict(inp, input_pb)
-                if selected_roles[i] == RoleType.PREFILL:
-                    input_pb.generate_config.can_use_pd_separation = False
                 carrier = dict(item_metadata)
                 if carrier.get("traceparent"):
                     input_pb.request_info.trace_context.traceparent = carrier[
@@ -2348,7 +2374,8 @@ class ModelRpcClient(object):
                         )
                         if allow_partial or (
                             preserve_capture_backpressure
-                            and error.error_code == ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+                            and error.error_code
+                            == ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
                         ):
                             results.append(item_error)
                             continue

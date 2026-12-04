@@ -33,6 +33,44 @@
 namespace py = pybind11;
 using namespace rtp_llm;
 
+// Inspect each already-bound input by reference. Extracting individual configs
+// and tensors in Python creates a new pybind wrapper for every property read.
+static py::object
+getPrecomputedFeatures(const py::list& inputs, int default_timeout_ms, int default_type, int tensor_type) {
+    py::list tensors;
+    int      timeout_ms = 0;
+    bool     has_cuda   = false;
+    for (const auto& item : inputs) {
+        if (!py::isinstance<MultimodalInput>(item)) {
+            return py::none();
+        }
+        const auto& input = item.cast<const MultimodalInput&>();
+        if (!input.url.empty() || (input.mm_type != default_type && input.mm_type != tensor_type)
+            || !input.tensor.defined()) {
+            return py::none();
+        }
+        const int timeout = input.mm_preprocess_config.mm_timeout_ms;
+        timeout_ms        = std::max(timeout_ms, timeout > 0 ? timeout : default_timeout_ms);
+        has_cuda          = has_cuda || input.tensor.is_cuda();
+        tensors.append(input.tensor);
+    }
+    return py::make_tuple(std::move(tensors), timeout_ms, has_cuda);
+}
+
+static py::list getMultimodalLogStrings(const py::list& inputs) {
+    py::list   strings;
+    const auto input_type = py::type::of<MultimodalInput>();
+    for (const auto& item : inputs) {
+        if (py::type::of(item).is(input_type)) {
+            strings.append(item.cast<const MultimodalInput&>().to_string());
+        } else {
+            // Keep ordinary test doubles and subclasses' custom formatting.
+            strings.append(item.attr("to_string")());
+        }
+    }
+    return strings;
+}
+
 // Match PyTorch's shared-fd storage ownership while allowing other Python
 // threads to run if mmap waits on the GPU driver's memory migration.
 static at::Storage mapPreprocessStorage(int borrowed_fd, size_t nbytes) {
@@ -103,6 +141,7 @@ void registerMultimodal(py::module& m) {
         .def_readwrite("tensor", &MultimodalInput::tensor)
         .def_readwrite("mm_preprocess_config", &MultimodalInput::mm_preprocess_config)
         .def("to_string", &MultimodalInput::to_string)
+        .def_static("get_log_strings", &getMultimodalLogStrings)
         .def("has_url", &MultimodalInput::has_url)
         .def("cache_key", &MultimodalInput::cache_key)
         .def(pybind11::pickle(
@@ -762,10 +801,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
                 const py::tuple extended_state = t;
-                const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const auto extended_version    = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
                 // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
-                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
-                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
+                const bool has_v29_staging     = extended_version == 29 && t.size() == 86;
+                const bool has_v26_staging     = extended_version == 26 && t.size() == 84;
                 const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
                                                  || (extended_version == 27 && t.size() == 86)
                                                  || (extended_version == 26 && t.size() == 85);
@@ -987,7 +1026,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
                 }
                 if (has_v29_staging || has_v26_staging) {
-                    const size_t offset = has_v29_staging ? 83 : 81;
+                    const size_t offset                     = has_v29_staging ? 83 : 81;
                     c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
                     c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
                     c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
@@ -1323,7 +1362,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
         .def_readwrite("sp_dspark_sample_from_anchor", &SpeculativeExecutionConfig::sp_dspark_sample_from_anchor)
         .def_readwrite("sp_dspark_confidence_mode", &SpeculativeExecutionConfig::sp_dspark_confidence_mode)
-        .def_readwrite("sp_dspark_confidence_temperature", &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
+        .def_readwrite("sp_dspark_confidence_temperature",
+                       &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
@@ -1363,11 +1403,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         c.sp_dspark_sample_from_anchor = t[7].cast<bool>();
                     }
                     if (t.size() == 13) {
-                        c.sp_dspark_confidence_mode = t[8].cast<std::string>();
+                        c.sp_dspark_confidence_mode        = t[8].cast<std::string>();
                         c.sp_dspark_confidence_temperature = t[9].cast<double>();
-                        c.sp_dspark_verify_budget = t[10].cast<int64_t>();
-                        c.sp_dspark_verify_mode = t[11].cast<std::string>();
-                        c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
+                        c.sp_dspark_verify_budget          = t[10].cast<int64_t>();
+                        c.sp_dspark_verify_mode            = t[11].cast<std::string>();
+                        c.sp_dspark_verify_budget_mode     = t[12].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());
@@ -2213,7 +2253,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("mm_sep_tokens", &MMModelConfig::mm_sep_tokens)
         .def_readwrite("include_sep_tokens", &MMModelConfig::include_sep_tokens)
         .def_readwrite("semantic_mm_token_id", &MMModelConfig::semantic_mm_token_id)
-        .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style);
+        .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style)
+        .def_readwrite("hash_embedding_features", &MMModelConfig::hash_embedding_features);
 
     py::class_<CacheReusePolicyDesc>(m, "CacheReusePolicyDesc")
         .def(py::init<>())
