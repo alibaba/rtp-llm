@@ -1688,6 +1688,13 @@ bool AgentBatchR::endBackendExecution(int64_t eventTimeUs)
     return true;
 }
 
+void AgentBatchR::recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens) const
+{
+    autil::ScopedLock lock(_backendExecutionLock);
+    _pendingWindowInputTokens += static_cast<uint64_t>(prefillTokens);
+    _pendingWindowOutputTokens += static_cast<uint64_t>(decodeTokens);
+}
+
 bool AgentBatchR::sampleBackendExecutionUtilization(int64_t nowMonoUs)
 {
     autil::ScopedLock lock(_backendExecutionLock);
@@ -1698,11 +1705,29 @@ bool AgentBatchR::sampleBackendExecutionUtilization(int64_t nowMonoUs)
     const auto sampled = _executionUtilizationWindow.sample(nowMonoUs, busyUs);
     _admissionExecutionWindow.sample(nowMonoUs, static_cast<int64_t>(_admissionBusyTimeUs));
     if (!sampled) return false;
+    _windowInputTokens = std::exchange(_pendingWindowInputTokens, 0);
+    _windowOutputTokens = std::exchange(_pendingWindowOutputTokens, 0);
+    const auto tokens = _windowInputTokens + _windowOutputTokens;
+    const auto elapsedUs = _executionUtilizationWindow.elapsedUs();
+    // A step may span several timer windows. Keep its last measured weight
+    // until a completed step supplies another token increment.
+    if (tokens > 0 && elapsedUs > 0) {
+        const auto throughput = tokens * 1e6 / elapsedUs;
+        _tokenThroughput->store(throughput, std::memory_order_relaxed);
+        const auto windowBusyUs = _executionUtilizationWindow.busyUs();
+        if (windowBusyUs > 0) {
+            // throughput / (busy / elapsed), using only this window's counters.
+            _tokenCapacity->store(tokens * 1e6 / windowBusyUs,
+                                  std::memory_order_relaxed);
+        }
+    }
     _admissionExecutionUtilization->store(_admissionExecutionWindow.value(),
                                          std::memory_order_relaxed);
     _backendExecutionUtilization->store(_executionUtilizationWindow.value(),
                                         std::memory_order_relaxed);
     refreshExecutionUtilizationLocked();
+    _windowExecutionUtilization->store(_executionUtilization->load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
     NAVI_LOG(INFO,
              "[navi-execution-utilization] phase=periodic_sample mono_us=%ld "
              "sample_busy_us=%ld sample_elapsed_us=%ld active=%lu pipeline_stages=%lu "
@@ -2132,6 +2157,11 @@ AgentBatchR::ExecutionUtilizationSnapshot AgentBatchR::getExecutionUtilizationSn
     snapshot.windowBusyUs = _executionUtilizationWindow.busyUs();
     snapshot.windowElapsedUs = _executionUtilizationWindow.elapsedUs();
     snapshot.windowSampleMonoUs = _executionUtilizationWindow.sampleMonoUs();
+    snapshot.windowInputTokens = _windowInputTokens;
+    snapshot.windowOutputTokens = _windowOutputTokens;
+    snapshot.tokenThroughput = _tokenThroughput->load(std::memory_order_relaxed);
+    snapshot.tokenCapacity = _tokenCapacity->load(std::memory_order_relaxed);
+    snapshot.windowUtilization = _windowExecutionUtilization->load(std::memory_order_relaxed);
     snapshot.activeCount = _activeBackendExecutionCount;
     snapshot.runningRequests = _utilizationRunningRequests;
     const auto total =

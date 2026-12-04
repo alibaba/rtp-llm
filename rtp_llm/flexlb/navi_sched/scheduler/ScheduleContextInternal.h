@@ -103,6 +103,7 @@ public:
     {
         return false;
     }
+    virtual double getTokenThroughput() const { return -1.0; }
     virtual double getExecutionUtilization() const { return -1.0; }
     virtual double getExecutionBusyUtilization() const { return -1.0; }
     virtual NaviSchedNodeInfo getInfo() const = 0;

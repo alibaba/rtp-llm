@@ -92,6 +92,7 @@ struct NaviSchedExecutionCacheInputCapture {
 
 class NaviSchedScheduleNode {
 public:
+    double getTokenThroughput() const;
     double getExecutionUtilization() const;
     double getExecutionBusyUtilization() const;
     int32_t getExecutionRunningRequests() const {
