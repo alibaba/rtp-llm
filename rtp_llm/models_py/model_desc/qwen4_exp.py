@@ -7,6 +7,7 @@ from torch import nn
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.qwen4_exp_config import IndexerGeometry, ple_eos_token_id
 from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.resident_weights import resident_init_tensors
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_ROPE_POS_TAG,
@@ -653,6 +654,14 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             merged = unit.merged_down_inject
             if merged is None:
                 continue
+            (merged,) = resident_init_tensors(
+                weights,
+                transform_key=f"qwen4.hc.merged_down_inject:{down_name}",
+                output_names=(f"{down_name}.merged",),
+                consumed_names=(down_name, inject_name),
+                builder=lambda m=merged: (m,),
+            )
+            unit.merged_down_inject = merged
             rank = int(unit.mix_down.shape[0])
             unit.mix_down = merged[:rank]
             unit.inject = merged[rank : rank + unit.hc_mult]

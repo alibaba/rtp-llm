@@ -856,6 +856,64 @@ class ResidentWeightsRegressionTest(unittest.TestCase):
             }
             self.assertEqual(model._resident_fingerprint()["lora_files"], "")
 
+    def test_draft_consume_loaded_requires_should_consume_loaded_to_publish(self):
+        from rtp_llm.model_loader.model_weight_info import ModelWeights
+        from rtp_llm.resident_weights.weights import should_consume_loaded
+
+        def _make_cold_manager():
+            manager = ResidentWeights.__new__(ResidentWeights)
+            manager.device = 0
+            manager._store_name = "test"
+            manager.slot_key = "gpu0/draft"
+            manager.fingerprint = "fp"
+            manager.fingerprint_text = ""
+            manager.summary = ""
+            manager.verify = False
+            manager._allocation_refs = []
+            manager._hold = None
+            manager._replay = None
+            manager._recorder = None
+            manager._model_weights = None
+            manager._finalized = False
+            manager._published = False
+            weights = ModelWeights(1, "cpu", torch.float32)
+            weights.weights[0]["corr_scale"] = torch.ones((4,), dtype=torch.float32)
+            weights.global_weights["draft_norm"] = torch.ones((4,), dtype=torch.float32)
+            with patch("torch.cuda.synchronize"):
+                manager.move_to_vmm(weights)
+            return manager, weights
+
+        # Unguarded del triggers publish failure (simulates unguarded model del).
+        mgr_unguarded, weights_unguarded = _make_cold_manager()
+        self.assertIsNotNone(weights_unguarded.weights[0].manager)
+        del weights_unguarded.weights[0]["corr_scale"]
+        alive_unguarded = [
+            tracked.is_alive() for tracked in mgr_unguarded._recorder.storages
+        ]
+        _, problems = mgr_unguarded._resolve_loaded_specs(alive_unguarded)
+        self.assertEqual(
+            problems,
+            [
+                "0/corr_scale: consumed outside resident_init_tensors/should_consume_loaded"
+            ],
+        )
+
+        # Guarded via should_consume_loaded settles cleanly on cold start and skips on replay.
+        mgr_guarded, weights_guarded = _make_cold_manager()
+        layer_dict = weights_guarded.weights[0]
+        self.assertTrue(should_consume_loaded(layer_dict, ["corr_scale"]))
+        del layer_dict["corr_scale"]
+        alive_guarded = [
+            tracked.is_alive() for tracked in mgr_guarded._recorder.storages
+        ]
+        _, clean_problems = mgr_guarded._resolve_loaded_specs(alive_guarded)
+        self.assertEqual(clean_problems, [])
+
+        # On warm replay, should_consume_loaded returns False so cold-start del is skipped.
+        mgr_guarded._recorder = None
+        mgr_guarded._replay = object()
+        self.assertFalse(should_consume_loaded(layer_dict, ["corr_scale"]))
+
 
 if __name__ == "__main__":
     unittest.main()
