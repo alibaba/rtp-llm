@@ -249,19 +249,25 @@ class NaviSchedCacheClient:
     def append_file(self, root, path, data):
         if not isinstance(data, bytes) or not data:
             raise ValueError("append_file requires nonempty bytes")
-        blocks = tuple(data[begin:begin + self._config.block_bytes]
-                       for begin in range(0, len(data), self._config.block_bytes))
-        return self._append_file_blocks(root, path, blocks)
+        begin = time.monotonic()
+        try:
+            blocks = tuple(data[offset:offset + self._config.block_bytes]
+                           for offset in range(0, len(data), self._config.block_bytes))
+        except Exception:
+            self._report_operation(0, 100, 0, begin)
+            raise
+        return self._append_file_blocks(root, path, blocks, _begin=begin)
 
-    def _append_file_blocks(self, root, path, blocks):
-        root = self._root_key(root)
-        leaf = self._prepare_file(root, path, create=True)
+    def _append_file_blocks(self, root, path, blocks, *, _begin=None):
+        begin = time.monotonic() if _begin is None else _begin
+        root, path = self._root_key(root), self._file_path(path)
         blocks = tuple(blocks)
         if not blocks or any(not isinstance(block, bytes) or not block
                              or len(block) > self._config.block_bytes for block in blocks):
             raise ValueError("file blocks must be nonempty bytes within block_bytes")
-        begin, status, size = time.monotonic(), 100, 0
+        status, size = 100, 0
         try:
+            leaf = self._prepare_file(root, path, create=True)
             total = self._append_payloads_impl(leaf, blocks, blocks)
             old_group, old_size = self._written_keys.get(root.hash(), (None, 0))
             group = self._file_bindings[leaf.hash()][2]
@@ -330,6 +336,8 @@ class NaviSchedCacheClient:
             if remaining:
                 self._written_keys[root.hash()] = (old[0], remaining)
             self._report_client_keys(len(self._written_keys), self._written_bytes, 0, False)
+            if selected is None:
+                self._placement_nodes.pop(root.hash(), None)
             status = 0 if deleted else 1
             return deleted
         finally:
