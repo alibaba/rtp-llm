@@ -155,7 +155,7 @@ protected:
         return cancelled.load();
     }
 
-    bool isTorchAllocatorDumpInternalPeer(grpc::ServerContext*) const override {
+    bool isConfiguredWorkerPeer(grpc::ServerContext*) const override {
         return internal_allocator_dump_peer_allowed_;
     }
 

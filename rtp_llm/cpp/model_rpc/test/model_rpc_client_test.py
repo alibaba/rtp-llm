@@ -530,6 +530,21 @@ class ModelRpcClientTest(TestCase):
             responses.extend(res.generate_outputs)
         return responses
 
+    def test_startup_prefill_warmup_uses_dedicated_rpc(self):
+        client = ModelRpcClient(["worker:123"], {})
+        channel = object()
+        client._channel_pool.get = AsyncMock(return_value=channel)
+        with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub") as stub:
+            warmup = stub.return_value.RunStartupPrefillWarmup = AsyncMock()
+            asyncio.run(client.run_startup_prefill_warmup("worker:123", 17, 73, 12.5))
+            client._channel_pool.get.assert_awaited_once_with("worker:123")
+            stub.assert_called_once_with(channel)
+            request = warmup.await_args.args[0]
+            self.assertEqual(request.input_tokens, 17)
+            self.assertEqual(request.request_id, 73)
+            self.assertEqual(warmup.await_args.kwargs, {"timeout": 12.5})
+            stub.return_value.GenerateStreamCall.assert_not_called()
+
     def test_trans_input_serializes_v41_image_patches(self):
         image = SimpleNamespace(
             start=0,

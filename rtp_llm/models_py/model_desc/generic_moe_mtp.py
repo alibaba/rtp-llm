@@ -293,6 +293,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
             force_reuse_topk_indices=reuse_topk_indices,
             expert_token_counts=inputs.expert_token_counts,
             residual=residual,
+            layer_progress=inputs.prefill_layer_progress,
         )
 
         if (

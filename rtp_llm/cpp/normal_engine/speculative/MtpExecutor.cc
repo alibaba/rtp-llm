@@ -1542,10 +1542,11 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         PrefillProgressScope::mark(PrefillPhase::GPU_WAIT);
         if (warm_up_) {
             cudaSyncAndCheck();
+            PrefillProgressScope::mark(PrefillPhase::GPU_DONE);
         } else {
             fenceModelBufferRelease();
+            PrefillProgressScope::mark(PrefillPhase::TAIL);
         }
-        PrefillProgressScope::mark(PrefillPhase::GPU_DONE);
         releaseAllModelBuffers();
         return absl::OkStatus();
     }

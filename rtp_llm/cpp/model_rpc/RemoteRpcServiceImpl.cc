@@ -47,6 +47,19 @@ void RemoteRpcServiceImpl::finishRequest() {
     --admitted_requests_;
 }
 
+grpc::Status RemoteRpcServiceImpl::RunStartupPrefillWarmup(grpc::ServerContext*                 context,
+                                                           const StartupPrefillWarmupRequestPB* request,
+                                                           EmptyPB*) {
+    if (!prefill_server_) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "startup warmup requires Prefill");
+    }
+    if (!tryAdmitRequest()) {
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "PD worker is draining");
+    }
+    auto admission = c10::make_scope_exit([this] { finishRequest(); });
+    return prefill_server_->runStartupPrefillWarmup(context, *request);
+}
+
 grpc::Status RemoteRpcServiceImpl::GenerateStreamCall(grpc::ServerContext*                   context,
                                                        const GenerateInputPB*                 request,
                                                        grpc::ServerWriter<GenerateOutputsPB>* writer) {

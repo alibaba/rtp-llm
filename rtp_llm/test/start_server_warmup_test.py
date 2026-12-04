@@ -1,10 +1,12 @@
+import asyncio
 import multiprocessing
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from rtp_llm import start_backend_server, start_server
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.backend_restart import RestartOutcome
@@ -93,6 +95,54 @@ class StartupBackendReadinessTest(unittest.TestCase):
                 self.assertEqual(outcome, RestartOutcome.RESTARTED)
                 self.assertIsNone(restarter._after_ready)
 
+    def test_glm5_warmup_must_complete_before_the_gate_opens(self):
+        config = PyEnvConfigs()
+        config.role_config.role_type = RoleType.PREFILL
+        config.model_args.model_type = "glm_5"
+        config.runtime_config.warm_up = True
+        config.runtime_config.model_warm_up = True
+        config.server_config.engine_restart_limit = 0
+        for succeeds in (True, False):
+            with self.subTest(succeeds=succeeds), ExitStack() as stack:
+                for name in (
+                    "init_controller",
+                    "_sync_server_shutdown_timeout",
+                    "start_backend_server_impl",
+                    "start_frontend_server_impl",
+                    "start_dash_sc_server_impl",
+                ):
+                    stack.enter_context(patch.object(start_server, name))
+                stack.enter_context(
+                    patch.object(
+                        start_server, "_setup_startup_warmup_health_gate", return_value="gate"
+                    )
+                )
+                manager = stack.enter_context(
+                    patch.object(start_server, "ProcessManager")
+                ).return_value
+                manager.shutdown_requested = False
+                mark_ready = stack.enter_context(
+                    patch.object(start_server, "_mark_startup_warmup_health_gate_ready")
+                )
+
+                async def warmup(configs):
+                    manager.run_health_checks.assert_called_once()
+                    mark_ready.assert_not_called()
+                    if not succeeds:
+                        raise RuntimeError("warmup failed")
+
+                run = stack.enter_context(
+                    patch.object(start_server, "_run_startup_real_warmup_grpc", side_effect=warmup)
+                )
+                start_server.start_server(config)
+                run.assert_awaited_once_with(config)
+                if succeeds:
+                    mark_ready.assert_called_once_with("gate")
+                    manager.request_failure_shutdown.assert_not_called()
+                else:
+                    mark_ready.assert_not_called()
+                    manager.request_failure_shutdown.assert_called_once()
+
     def test_backend_ranks_report_resolved_model_length(self):
         from unittest.mock import Mock
 
@@ -112,6 +162,114 @@ class StartupBackendReadinessTest(unittest.TestCase):
             ),
             4096,
         )
+
+    def test_single_stage_dp_ranks_pass_startup_warmup_gate(self):
+        for world_size in (2, 3, 4):
+            for world_rank in range(world_size):
+                with self.subTest(world_size=world_size, world_rank=world_rank):
+                    config = SimpleNamespace(
+                        parallelism_config=SimpleNamespace(
+                            pp_size=1,
+                            dp_size=world_size,
+                            tp_size=1,
+                            world_size=world_size,
+                            world_rank=world_rank,
+                        ),
+                        runtime_config=SimpleNamespace(
+                            warm_up=True, model_warm_up=True
+                        ),
+                        role_config=SimpleNamespace(role_type=RoleType.PREFILL),
+                        model_args=SimpleNamespace(model_type="qwen_3"),
+                    )
+                    self.assertTrue(
+                        start_server._is_startup_real_warmup_entry_rank(config)
+                    )
+                    self.assertFalse(
+                        start_server._should_run_startup_real_warmup(config)
+                    )
+                    config.model_args.model_type = "deepseek_v4"
+                    self.assertFalse(start_server._should_run_startup_real_warmup(config))
+                    config.model_args.model_type = "glm_5"
+                    self.assertTrue(start_server._should_run_startup_real_warmup(config))
+
+    def test_warmup_entry_rank_preserves_pp_and_tp_boundaries(self):
+        for pp_size, world_rank, expected in (
+            (1, 0, True),
+            (1, 1, False),
+            (1, 2, True),
+            (2, 0, True),
+            (2, 2, True),
+            (2, 4, False),
+            (2, 5, False),
+            (2, 6, False),
+        ):
+            with self.subTest(pp_size=pp_size, world_rank=world_rank):
+                config = SimpleNamespace(
+                    parallelism_config=SimpleNamespace(
+                        pp_size=pp_size,
+                        dp_size=2,
+                        tp_size=2,
+                        world_size=pp_size * 4,
+                        world_rank=world_rank,
+                    )
+                )
+                self.assertEqual(
+                    start_server._is_startup_real_warmup_entry_rank(config),
+                    expected,
+                )
+
+    def test_glm_warmup_uses_the_workers_input_limit(self):
+        worker = AsyncMock()
+        for address, limit, expected in (("dp0", 11, [2, 4, 8, 11]), ("dp1", 1, [1])):
+            worker.get_worker_status.return_value = SimpleNamespace(max_warmup_input_tokens=limit)
+            lengths = asyncio.run(start_server._get_startup_real_warmup_input_lens(worker, address, 60))
+            self.assertEqual(lengths, expected)
+            worker.get_worker_status.assert_awaited_with(address, 60, include_warmup_input_limit=True)
+
+        worker.get_worker_status.return_value = SimpleNamespace(max_warmup_input_tokens=0)
+        with self.assertRaises(ValueError):
+            asyncio.run(start_server._get_startup_real_warmup_input_lens(worker, "dp1", 60))
+
+    def test_glm_warmup_skips_size_errors_only_if_worker_can_serve(self):
+        config = PyEnvConfigs()
+        config.model_args.model_type = "glm_5"
+        too_long = ExceptionType.LONG_PROMPT_ERROR
+        kv_limit = ExceptionType.EXCEEDS_KV_CACHE_MAX_LEN
+        execution_error = ExceptionType.EXECUTION_EXCEPTION
+        for failures, expected_error in (
+            ({4: too_long, 8: kv_limit}, None),
+            ({2: too_long, 4: too_long, 8: kv_limit}, kv_limit),
+            ({4: execution_error}, execution_error),
+        ):
+            with self.subTest(failures=failures), patch.object(
+                start_server, "_get_startup_real_warmup_grpc_addresses",
+                return_value=["dp0"],
+            ), patch("rtp_llm.cpp.model_rpc.model_rpc_client.ModelRpcClient") as clients:
+                worker = clients.return_value
+                worker.get_worker_status = AsyncMock(
+                    return_value=SimpleNamespace(max_warmup_input_tokens=8)
+                )
+                worker.close = AsyncMock()
+                attempted = []
+
+                async def warmup(address, length, request_id, timeout_s):
+                    self.assertEqual(address, "dp0")
+                    self.assertGreater(request_id, 0)
+                    self.assertGreater(timeout_s, 0)
+                    attempted.append(length)
+                    if length in failures:
+                        raise FtRuntimeException(failures[length], "warmup request failed")
+
+                worker.run_startup_prefill_warmup = AsyncMock(side_effect=warmup)
+                run = start_server._run_startup_real_warmup_grpc(config)
+                if expected_error is None:
+                    asyncio.run(run)
+                    self.assertEqual(attempted, [2, 4, 8])
+                else:
+                    with self.assertRaises(FtRuntimeException) as raised:
+                        asyncio.run(run)
+                    self.assertEqual(raised.exception.exception_type, expected_error)
+                worker.close.assert_awaited_once()
 
 
 if __name__ == "__main__":

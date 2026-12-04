@@ -28,7 +28,10 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     MultimodalInputPB,
     MultimodalInputsPB,
     RoleAddrPB,
+    StartupPrefillWarmupRequestPB,
+    StatusVersionPB,
     TensorPB,
+    WorkerStatusPB,
 )
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
     MultimodalRpcServiceStub,
@@ -1533,6 +1536,27 @@ class ModelRpcClient(object):
 
     async def close(self) -> None:
         await self._channel_pool.close()
+
+    async def run_startup_prefill_warmup(
+        self, address: str, input_tokens: int, request_id: int, timeout_s: float
+    ) -> None:
+        channel = await self._channel_pool.get(address)
+        try:
+            await RpcServiceStub(channel).RunStartupPrefillWarmup(
+                StartupPrefillWarmupRequestPB(request_id=request_id, input_tokens=input_tokens),
+                timeout=timeout_s,
+            )
+        except grpc.RpcError as error:
+            self._handle_grpc_error(error, f"startup Prefill warmup [{request_id}]", address)
+
+    async def get_worker_status(
+        self, address: str, timeout_s: float, *, include_warmup_input_limit: bool = False
+    ) -> WorkerStatusPB:
+        channel = await self._channel_pool.get(address)
+        return await RpcServiceStub(channel).GetWorkerStatus(
+            StatusVersionPB(include_warmup_input_limit=include_warmup_input_limit),
+            timeout=timeout_s,
+        )
 
     def _get_explicit_target(self, input_py: GenerateInput) -> RoleAddr | None:
         for role_addr in input_py.generate_config.role_addrs:

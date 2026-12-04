@@ -184,6 +184,7 @@ cc_library(
     deps = [
         "//rtp_llm/models_py/bindings/core:sampling_params_hdr",
         ":model_inputs_logger",
+        "//rtp_llm/cpp/models/prefill_progress",
         "//rtp_llm/cpp/utils:serving_device_health",
         ":model_types",
         ":eplb",

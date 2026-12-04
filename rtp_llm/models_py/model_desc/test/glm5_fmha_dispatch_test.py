@@ -189,10 +189,12 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         fmha = {"default": object(), "indexer_kv": object()}
         first_output = None
         for step, token_ids in enumerate(([0, 1], [2])):
+            progress = []
             inputs = SimpleNamespace(
                 input_ids=torch.tensor(token_ids),
                 capture_hidden_states=True,
                 expert_token_counts=None,
+                prefill_layer_progress=progress.append,
             )
             embedded = model.embed_tokens(inputs.input_ids)
             final = (embedded + 6) / 2
@@ -201,6 +203,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 return_value=False,
             ):
                 output = model(inputs, fmha)
+            self.assertEqual(progress, [-1, 0, 1])
             expected_capture = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
             torch.testing.assert_close(output.hidden_states, final)
             torch.testing.assert_close(output.captured_hidden_states, expected_capture)
@@ -216,6 +219,27 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         torch.testing.assert_close(first_output.hidden_states, first_final)
         torch.testing.assert_close(first_output.captured_hidden_states, first_capture)
 
+    def test_expert_counts_and_prefill_progress_reach_each_layer(self):
+        model = self.make_capture_model([])
+        counts = torch.zeros(2, 4, dtype=torch.int32)
+        progress = []
+        inputs = SimpleNamespace(
+            input_ids=torch.tensor([0]),
+            capture_hidden_states=False,
+            expert_token_counts=counts,
+            prefill_layer_progress=progress.append,
+        )
+        with patch("rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp") as cmp:
+            model(inputs, {"default": object(), "indexer_kv": object()})
+        cmp.assert_not_called()
+        self.assertEqual(progress, [-1, 0, 1])
+        for index, layer in enumerate(model.layers):
+            call = layer.calls[-1]
+            self.assertFalse(call["enable_cmp"])
+            self.assertEqual(
+                call["expert_load"].expert_token_counts.data_ptr(), counts[index].data_ptr()
+            )
+
     def test_capture_disabled_or_unconfigured_returns_only_final_hidden(self):
         for layer_ids, requested in (([1, 0], False), ([], True)):
             with self.subTest(layer_ids=layer_ids, requested=requested):
@@ -224,6 +248,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                     input_ids=torch.tensor([0, 1]),
                     capture_hidden_states=requested,
                     expert_token_counts=None,
+                    prefill_layer_progress=None,
                 )
                 with patch(
                     "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
