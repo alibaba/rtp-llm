@@ -1,6 +1,6 @@
 # 2026-12-04 退出迁移隔离验收
 
-当前状态：源码、正式 wheel、OCI 镜像及 DADI 转换已通过检查；灰度部署及线上指标验收尚未完成，不能称为已上线。生产集群保持原镜像，最近只读核验 10 台 / 10 个物理节点均就绪。
+当前状态：退出迁移已完成生产全量上线，10 台全部为目标镜像且就绪。正式 wheel、OCI/DADI、实际 native、生产读写与指标验收均有独立证据；本文末尾记录发布后验证及观测边界。
 
 ## 实现边界
 
@@ -32,3 +32,19 @@ VIP 退出迁移专项通过：测试 harness 模拟平台发布 3 节点；源�
 原 OCI 注册表末层 20 个 wheel 文件、6 个运行库和 exec 启动入口逐文件通过校验；DADI run 97935606 官方输入为 b76c066a…，输出为 e9ec2f3b…，状态 SUCCESS。转换层没有原层 hash 回指，不声称转换前后层字节相等；后续仍须对实际部署镜像身份和功能验收。
 
 新增证据：cache_migration_canonical_release.json、cache_migration_canonical_wheel_h3_cpu_spi_spawnfix1.json、cache_migration_signal_process_canonical-wheel17843eae-all4_cases.json、cache_migration_vip_signal_acceptance.json、cache_migration_cpu_oci_identity.json、cache_migration_cpu_dadi_verified.json。
+
+## 生产全量上线及发布后检查
+
+生产目标为 `hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:e9ec2f3ba6c2824ae58ae9e9b4aca31073a4f0cd370a087bb8d7da92ffc28b80`，生产源码为 `3c0c2352c99634bb01e2daa9a42999176632b7b0`。后续测试/文档提交不改变该生产二进制。部署仍为 NA61 原有单部署、10 台、16 CPU / 120 GiB，运行预留 5 GiB、缓存预算 115 GiB；本次仅变更镜像。
+
+灰度实际 1 新 / 9 旧，正常 ASI 逐 Pod UID 实读确认新 native 17843eae…，旧 native 2bbf8f85…；新旧 SDK 均通过真实生产 VIP，分别完成 10 副本写入、逐节点 chunk SHA、head 零 payload GET、文件完整读取、全节点删除及 MISS。开启指标的独立小请求验证 68 个连续秒样本，逻辑调用和字节与实际操作逐项匹配。没有把初始 KMon 关闭的功能测试当作指标证明。
+
+正式灰度记录为 `6b128b970b21416297c61afe`，全量记录为 `6b128f6dcd5b015e3428d50f`。全量后实际为 10 新 / 0 旧 / 0 未知；10 个 UID 分别通过真实文件 SHA、manifest、资源及 native 配置验证。全量后新请求完成 10 次写入 / 1298376 bytes、5 次成功读取 / 1842382 bytes、2 次删除与 4 次预期 MISS，并逐节点验证 chunk 内容及目录清理。客户端保留 65 秒，真实指标覆盖 67 秒；服务端同窗覆盖全 10 节点、85 秒，相关硬失败为零。18 项指标检查通过后，主线程复核严格 FULL proof，发布 ledger 转为 complete 并更新 current release pointer。
+
+再间隔约 21.8 分钟的正常元数据快照确认：10 台同 UID、同镜像、相同重启次数与资源配置，全部目标版本就绪。该结论仅覆盖两次快照之间的计数对比，不冒充连续监控或内存峰值测试；该元数据 API 未提供 RSS/usage。
+
+最终证据：cache_migration_full_identity_1796378721629591000.json、cache_migration_full_vip_canary_full178.json、cache_migration_full_enabled_metrics_acceptance.json、cache_migration_v1_staged_publication.json、cache_migration_postrelease_steady_1796380216390283000.json。
+
+缓存大盘只读验收使用专用会话 v190 的实际转换请求，不改公共行或用户选择。5 项此前缺少样本的 gauge 在真实请求窗口均出现样本；panel320 的两条历史 App/角色星号空响应，完整 body 原样回放及限定 PID 对照现均有数据，chunks/bytes 的时间和实际标签一致。只能确认历史响应可见性发生变化，不能据此宣称已定位 KMon 后台缓存、索引或汇总原因；原失败证据保留。没有为不可复现的空响应修改 C++ 或公共大盘。
+
+最后补验收使用保存的 v191 原 targets 与原生变量转换器，5 指标 × 4 选择器（App、Host、Deployment、Hippo 角色）× 单选/多选/不存在值，共 60 次真实查询全部通过；20 组单选与多选对应子集的实际采样值一致。App、Deployment、角色各验证两个真实有样本的值；Host 的第二个真实候选在该窗口无读取样本，未宣称双 Host 都有数据。用户模板与大盘未修改，无新业务请求。其它缓存面板沿用专用会话已完成的实际筛选矩阵，不将本次 60 查询冒充全盘重跑。证据为 cache_five_gauges_native_selection_1796381616710064000.json。
