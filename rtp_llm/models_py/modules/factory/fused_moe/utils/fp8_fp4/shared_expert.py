@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn as nn
 
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.workspace import (
+    MoeWorkspace,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config import (
     strict_fused_moe_enabled,
 )
@@ -46,9 +49,6 @@ class _SharedExpertWorkspace:
     views: dict[int, _SharedExpertWorkspaceViews] = field(default_factory=dict)
 
 
-_SHARED_EXPERT_WORKSPACE_CACHE: dict[tuple, _SharedExpertWorkspace] = {}
-
-
 class W13SharedExpert(nn.Module):
     """Merged shared experts with a combined gate/up projection.
 
@@ -74,7 +74,10 @@ class W13SharedExpert(nn.Module):
                 f"got {tuple(w13_w.shape)}, expected {(2 * inter_dim, dim)}"
             )
         self.w13 = create_fp8_linear(w13_w, w13_s)
-        self.w2 = create_fp8_linear(expert_weights["w2_w"], expert_weights["w2_s"])
+        self.w2 = create_fp8_linear(
+            expert_weights["w2_w"],
+            expert_weights["w2_s"],
+        )
         self.swiglu_limit = swiglu_limit
 
     def _apply_layer(self, layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -142,21 +145,21 @@ class FusedSharedExpertFastPath:
     The merged w13 weight is prepared outside the forward hot path.
     """
 
-    _W13_WEIGHT_NAME = "_fused_moe_shared_w13_weight"
-    _W13_SCALE_NAME = "_fused_moe_shared_w13_scale"
-
     def __init__(
         self,
         max_tokens_per_rank: int | None = None,
         dim: int | None = None,
         inter_dim: int | None = None,
         swiglu_limit: float = 0.0,
+        moe_workspace: MoeWorkspace | None = None,
     ) -> None:
         self.max_tokens_per_rank = max_tokens_per_rank
         self.dim = dim
         self.inter_dim = inter_dim
         self.swiglu_limit = swiglu_limit
-        self._workspace: _SharedExpertWorkspace | None = None
+        self._moe_workspace = (
+            moe_workspace if moe_workspace is not None else MoeWorkspace()
+        )
         self._prepared_shared_experts: nn.Module | None = None
         self._w13_parts: tuple[torch.Tensor, torch.Tensor] | None = None
         self._w2_parts: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -171,49 +174,101 @@ class FusedSharedExpertFastPath:
 
     @staticmethod
     def can_run(shared_experts: nn.Module, x: torch.Tensor) -> bool:
-        if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2):
+        if not (
+            x.is_cuda
+            and x.is_contiguous()
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+        ):
             return False
-        if not all(hasattr(shared_experts, name) for name in ("w13", "w2")):
+        try:
+            w13 = shared_experts.w13
+            w2 = shared_experts.w2
+        except AttributeError:
             return False
-        # The workspace quantizes with block-128 scales; MXFP8 checkpoints need
-        # group-32 scales and run W13SharedExpert.forward's fused path instead.
-        return not any(
-            isinstance(layer, Mxfp8Linear)
-            for layer in (shared_experts.w13, shared_experts.w2)
+        # MXFP8 checkpoints use group-32 scales and run W13SharedExpert.forward instead.
+        if (
+            w13 is None
+            or w2 is None
+            or Mxfp8Linear in type(w13).__mro__
+            or Mxfp8Linear in type(w2).__mro__
+        ):
+            return False
+        try:
+            tensors = (
+                w13.weight,
+                w13.weight_scales,
+                w2.weight,
+                w2.weight_scales,
+            )
+        except AttributeError:
+            return False
+        if any(t is None or t.device != x.device for t in tensors):
+            return False
+        w13_w, w13_s, w2_w, w2_s = tensors
+        return (
+            w13_w.dim() == 2
+            and w13_w.shape[1] == x.shape[1]
+            and w13_w.dtype == w2_w.dtype == torch.float8_e4m3fn
+            and w13_s.dtype == w2_s.dtype == torch.int32
         )
 
     @classmethod
     def has_merged_w13(cls, shared_experts: nn.Module) -> bool:
-        return hasattr(shared_experts, "w13") or (
-            hasattr(shared_experts, cls._W13_WEIGHT_NAME)
-            and hasattr(shared_experts, cls._W13_SCALE_NAME)
-        )
+        try:
+            _ = shared_experts.w13
+            return True
+        except AttributeError:
+            return False
 
-    @classmethod
-    def _set_shared_buffer(
-        cls,
-        shared_experts: nn.Module,
-        name: str,
-        value: torch.Tensor,
+    @staticmethod
+    def _validate_tma_packed_scale(
+        name: str, scale: torch.Tensor, rows: int, packed_k: int
     ) -> None:
-        if name in shared_experts._buffers:
-            shared_experts._buffers[name] = value
-        else:
-            shared_experts.register_buffer(name, value, persistent=False)
+        if scale.dim() != 2 or scale.dtype != torch.int32 or tuple(scale.shape) != (rows, packed_k):
+            raise RuntimeError(
+                f"shared {name} scale must be 2D int32 {(rows, packed_k)}, "
+                f"got {scale.dtype} {tuple(scale.shape)}"
+            )
+        if scale.stride(0) != 1 or scale.stride(1) < rows or scale.stride(1) % 4 != 0:
+            raise RuntimeError(
+                f"shared {name} scale must be MN-major 16-byte TMA-aligned, "
+                f"got strides={scale.stride()} for shape={(rows, packed_k)}"
+            )
 
     def prepare(self, shared_experts: nn.Module) -> None:
-        """Validate the loader-prepared merged w13; no runtime concatenation."""
-        if not hasattr(shared_experts, "w13"):
-            raise RuntimeError("shared expert requires loader-prepared w13")
-        w13_w, w13_s = self._linear_parts(shared_experts.w13)
-        w2_w, w2_s = self._linear_parts(shared_experts.w2)
-        if w13_w.dim() != 2:
-            raise RuntimeError(f"shared w13 weight must be 2D, got {w13_w.dim()}D")
-        if w13_s.dim() != 2:
-            raise RuntimeError(f"shared w13 scale must be 2D, got {w13_s.dim()}D")
-        if w13_w.shape[0] % 2 != 0:
-            raise RuntimeError(f"shared w13 rows must be even, got {w13_w.shape[0]}")
-        inferred_inter_dim = int(w13_w.shape[0]) // 2
+        """Validate the loader-prepared merged w13/w2; no runtime concatenation."""
+        try:
+            w13 = shared_experts.w13
+            w2 = shared_experts.w2
+        except AttributeError as error:
+            raise RuntimeError(
+                "shared expert requires loader-prepared w13 and w2"
+            ) from error
+        w13_w, w13_s = self._linear_parts(w13)
+        w2_w, w2_s = self._linear_parts(w2)
+        if not (w13_w.device == w13_s.device == w2_w.device == w2_s.device):
+            raise RuntimeError("shared w13/w2 weights and scales must share device")
+        if w13_w.dtype != torch.float8_e4m3fn or w2_w.dtype != torch.float8_e4m3fn:
+            raise RuntimeError(
+                f"shared w13/w2 weights must have dtype float8_e4m3fn, got {w13_w.dtype}/{w2_w.dtype}"
+            )
+        if w13_w.dim() != 2 or w2_w.dim() != 2 or w13_w.shape[0] % 2 != 0:
+            raise RuntimeError(
+                f"shared w13/w2 weights must be 2D with even w13 rows, got {tuple(w13_w.shape)}/{tuple(w2_w.shape)}"
+            )
+        inferred_inter_dim, inferred_dim = int(w13_w.shape[0]) // 2, int(w13_w.shape[1])
+        if inferred_dim <= 0 or inferred_inter_dim <= 0 or inferred_dim % 128 != 0 or inferred_inter_dim % 128 != 0:
+            raise RuntimeError(
+                f"shared expert fused path requires positive D/inter divisible by 128, got {inferred_dim}/{inferred_inter_dim}"
+            )
+        if tuple(w2_w.shape) != (inferred_dim, inferred_inter_dim):
+            raise RuntimeError(
+                f"shared w2 weight shape mismatch: expected {(inferred_dim, inferred_inter_dim)}, got {tuple(w2_w.shape)}"
+            )
+        self._validate_tma_packed_scale("w13", w13_s, 2 * inferred_inter_dim, (inferred_dim // 128 + 3) // 4)
+        self._validate_tma_packed_scale("w2", w2_s, inferred_dim, (inferred_inter_dim // 128 + 3) // 4)
+        self.dim = inferred_dim
         self.inter_dim = inferred_inter_dim
         self._prepared_shared_experts = shared_experts
         self._w13_parts = (w13_w, w13_s)
@@ -263,66 +318,58 @@ class FusedSharedExpertFastPath:
         inter = self.inter_dim
         assert inter is not None
         capacity = max(T, self.max_tokens_per_rank or 0, 1)
-        workspace = self._workspace
-        if (
-            workspace is not None
-            and workspace.device == x.device
-            and workspace.capacity >= capacity
-            and workspace.hidden_fp8.size(1) == inter
-        ):
-            return workspace
         if D % 128 != 0 or inter % 128 != 0:
             raise RuntimeError(
                 f"shared expert fused path requires D/inter divisible by 128, got {D}/{inter}"
             )
-        key = (x.device, D, inter)
-        workspace = _SHARED_EXPERT_WORKSPACE_CACHE.get(key)
-        if workspace is not None and workspace.capacity >= capacity:
-            self._workspace = workspace
-            return workspace
 
-        x_fp8 = torch.empty(
-            (capacity, D),
-            dtype=torch.float8_e4m3fn,
-            device=x.device,
-        )
-        x_scale_storage = self._scale_storage((D // 128 + 3) // 4, capacity, x.device)
-        gate_up_bf16 = torch.empty(
-            (capacity, 2 * inter),
-            dtype=torch.bfloat16,
-            device=x.device,
-        )
-        hidden_fp8 = torch.empty(
-            (capacity, inter),
-            dtype=torch.float8_e4m3fn,
-            device=x.device,
-        )
-        hidden_scale_storage = self._scale_storage(
-            (inter // 128 + 3) // 4,
-            capacity,
+        def _build_workspace(_prev, _capturing, _graph):
+            x_fp8 = torch.empty(
+                (capacity, D),
+                dtype=torch.float8_e4m3fn,
+                device=x.device,
+            )
+            x_scale_storage = self._scale_storage(
+                (D // 128 + 3) // 4, capacity, x.device
+            )
+            gate_up_bf16 = torch.empty(
+                (capacity, 2 * inter),
+                dtype=torch.bfloat16,
+                device=x.device,
+            )
+            hidden_fp8 = torch.empty(
+                (capacity, inter),
+                dtype=torch.float8_e4m3fn,
+                device=x.device,
+            )
+            hidden_scale_storage = self._scale_storage(
+                (inter // 128 + 3) // 4,
+                capacity,
+                x.device,
+            )
+            out_bf16 = torch.empty(
+                (capacity, D),
+                dtype=torch.bfloat16,
+                device=x.device,
+            )
+            return _SharedExpertWorkspace(
+                capacity=capacity,
+                device=x.device,
+                x_fp8=x_fp8,
+                x_scale_storage=x_scale_storage,
+                gate_up_bf16=gate_up_bf16,
+                hidden_fp8=hidden_fp8,
+                hidden_scale_storage=hidden_scale_storage,
+                out_bf16=out_bf16,
+            )
+
+        return self._moe_workspace.get_or_update(
+            "fp8_fp4_shared_expert",
             x.device,
+            (D, inter),
+            is_usable=lambda ws: ws.capacity >= capacity,
+            build=_build_workspace,
         )
-        out_bf16 = torch.empty(
-            (capacity, D),
-            dtype=torch.bfloat16,
-            device=x.device,
-        )
-        # Replace the cache entry as one versioned unit. Executors or captured
-        # graphs that still reference the prior workspace keep its buffers
-        # alive; each executor adopts this version when it next needs capacity.
-        workspace = _SharedExpertWorkspace(
-            capacity=capacity,
-            device=x.device,
-            x_fp8=x_fp8,
-            x_scale_storage=x_scale_storage,
-            gate_up_bf16=gate_up_bf16,
-            hidden_fp8=hidden_fp8,
-            hidden_scale_storage=hidden_scale_storage,
-            out_bf16=out_bf16,
-        )
-        _SHARED_EXPERT_WORKSPACE_CACHE[key] = workspace
-        self._workspace = workspace
-        return workspace
 
     def _workspace_views(
         self,
@@ -428,6 +475,31 @@ class SharedExpertExecutor(ABC):
         raise NotImplementedError
 
 
+def _is_fp32_block_w13_shared_expert(shared_experts: nn.Module) -> bool:
+    """Return whether ``shared_experts`` is a valid FP32 block-scaled ``W13SharedExpert``."""
+    if W13SharedExpert not in type(shared_experts).__mro__:
+        return False
+    try:
+        w13 = shared_experts.w13
+        w2 = shared_experts.w2
+        w13_w = w13.weight
+        w13_s = w13.weight_scales
+        w2_w = w2.weight
+        w2_s = w2.weight_scales
+    except AttributeError:
+        return False
+    return (
+        torch.is_tensor(w13_w)
+        and torch.is_tensor(w13_s)
+        and torch.is_tensor(w2_w)
+        and torch.is_tensor(w2_s)
+        and w13_w.dtype == torch.float8_e4m3fn
+        and w2_w.dtype == torch.float8_e4m3fn
+        and w13_s.dtype == torch.float32
+        and w2_s.dtype == torch.float32
+    )
+
+
 class SequentialSharedExpertExecutor(SharedExpertExecutor):
     name = "sequential"
 
@@ -439,8 +511,16 @@ class SequentialSharedExpertExecutor(SharedExpertExecutor):
         self._fast_path = fast_path
 
     def prepare(self, shared_experts: nn.Module) -> None:
+        if _is_fp32_block_w13_shared_expert(shared_experts):
+            # W13SharedExpert already bound create_fp8_linear (supporting FP32
+            # block scales on SM90/SM100); execute via shared_experts.forward.
+            return
         if self._fast_path is not None:
-            self._fast_path.prepare(shared_experts)
+            try:
+                self._fast_path.prepare(shared_experts)
+            except (RuntimeError, ValueError):
+                if strict_fused_moe_enabled():
+                    raise
 
     def start(self, shared_experts: nn.Module, x: torch.Tensor) -> None:
         with record_function_range("moe.shared_expert"):
@@ -478,6 +558,8 @@ def _run_shared_expert(
     x: torch.Tensor,
     fast_path: FusedSharedExpertFastPath | None,
 ) -> torch.Tensor:
+    if _is_fp32_block_w13_shared_expert(shared_experts):
+        return shared_experts(x).float()
     if fast_path is not None and fast_path.can_run(shared_experts, x):
         try:
             return fast_path._run_prepared(shared_experts, x)
@@ -498,6 +580,7 @@ def get_shared_expert_executor(
     inter_dim: int | None = None,
     swiglu_limit: float = 0.0,
     native_mxfp8: bool = False,
+    moe_workspace: MoeWorkspace | None = None,
 ) -> SharedExpertExecutor:
     if native_mxfp8:
         return MXFP8SharedExpertExecutor()
@@ -506,6 +589,7 @@ def get_shared_expert_executor(
         dim=dim,
         inter_dim=inter_dim,
         swiglu_limit=swiglu_limit,
+        moe_workspace=moe_workspace,
     )
     return SequentialSharedExpertExecutor(fast_path)
 

@@ -405,25 +405,12 @@ def silu_mul_fp8_quant_packed_from_parts(
     return output_q, output_scale_packed
 
 
-@triton.jit
-def _mul_ftz(a, b):
-    return tl.inline_asm_elementwise(
-        "mul.ftz.f32 $0, $1, $2;",
-        "=f,f,f",
-        [a, b],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit(do_not_specialize=["scale_stride", "legacy"])
+@triton.jit(do_not_specialize=["scale_stride"])
 def _silu_mul_fp8_quant_packed_g32_kernel(
     gate_up_ptr,  # [M, 2N] BF16 row-major (row stride 2N)
     q_ptr,  # [M, N] FP8 e4m3fn
     scales_ptr,  # column-major [num_packed_groups, tma_aligned_M] int32 view
     scale_stride,
-    legacy,
     N: tl.constexpr,
     APPLY_CLAMP: tl.constexpr,
     CLAMP_LIMIT: tl.constexpr,
@@ -449,18 +436,17 @@ def _silu_mul_fp8_quant_packed_g32_kernel(
     amax = tl.max(
         tl.maximum(tl.abs(y), 2.0**-126, propagate_nan=tl.PropagateNan.NONE), 1
     )
-    if legacy:
-        raw = tl.maximum(amax / 448.0, 1.0e-10)
-        scale = tl.exp2(tl.ceil(tl.log2(raw)))
-        scaled = y / scale[:, None]
-        biased = tl.log2(scale).to(tl.int32) + 127
-    else:
-        # CUDA13 native v2 uses FTZ and fast_log2_ceil/fast_pow2.
-        raw = _mul_ftz(amax, 1.0 / 448.0)
-        bits = raw.to(tl.int32, bitcast=True)
-        biased = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-        reciprocal = ((254 - biased) << 23).to(tl.float32, bitcast=True)
-        scaled = _mul_ftz(y, reciprocal[:, None])
+    # Always use the legacy rounding path to stay invariant across batch sizes
+    # (avoids the ~4M-element v2 dispatch threshold).
+    # Clamp non-finite groups before log2->int32 (log2(inf)->int32 is UB) and
+    # keep the exact same 2^127 scale (E8M0 byte 254) for division and storage.
+    is_finite_amax = amax <= 3.4028234663852886e38
+    amax_finite = tl.where(is_finite_amax, amax, 3.4028234663852886e38)
+    raw = tl.maximum(amax_finite / 448.0, 1.0e-10)
+    scale_exp = tl.where(is_finite_amax, tl.ceil(tl.log2(raw)).to(tl.int32), 127)
+    scale = tl.exp2(scale_exp.to(tl.float32))
+    scaled = y / scale[:, None]
+    biased = scale_exp + 127
     q = tl.minimum(
         tl.maximum(scaled, -448.0, propagate_nan=tl.PropagateNan.NONE), 448.0
     ).reshape((BLOCK_N,))
@@ -482,8 +468,8 @@ def silu_mul_fp8_quant_packed_g32(
     materializing ``hidden``, so the FP8 input and its group-32 scales match
     ``sgl_per_token_group_quant_fp8(..., group_size=32)`` bit-for-bit.
 
-    Quantization always uses the v2 kernel; small shapes below ``M*N`` of
-    4Mi elements take the eager fallback. Unused scale-pack bytes are
+    Always uses the legacy rounding path to stay invariant across batch sizes
+    (no ~4M-element dispatch switch). Unused scale-pack bytes are
     initialized to zero.
 
     Returns:
@@ -501,9 +487,6 @@ def silu_mul_fp8_quant_packed_g32(
     ).T[:m]
     if m * n == 0:
         return quant, scales
-    # Small shapes stay on the legacy eager path: the fused kernel's launch
-    # overhead dominates below ~4M elements.
-    legacy = m * n < 4 * 1024 * 1024
     apply_clamp = clamp_limit is not None and clamp_limit > 0.0
     dev_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else nullcontext()
     with dev_ctx:
@@ -512,7 +495,6 @@ def silu_mul_fp8_quant_packed_g32(
             quant,
             scales,
             scales.stride(1),
-            legacy,
             N=n,
             APPLY_CLAMP=apply_clamp,
             CLAMP_LIMIT=float(clamp_limit) if apply_clamp else 0.0,

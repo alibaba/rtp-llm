@@ -542,10 +542,11 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
 
         grouped = GroupedFp4Executor.__new__(GroupedFp4Executor)
         nn.Module.__init__(grouped)
+        grouped._act_block = 128
         grouped._w13 = torch.empty((2, 10, 32), dtype=torch.int8)
-        grouped._s13_dense_t = torch.empty((2, 2, 10), dtype=torch.int32)
+        grouped._s13 = torch.empty((2, 10, 2), dtype=torch.int32)
         grouped._w2 = torch.empty((2, 64, 5), dtype=torch.int8)
-        grouped._s2_dense_t = torch.empty((2, 1, 64), dtype=torch.int32)
+        grouped._s2 = torch.empty((2, 64, 1), dtype=torch.int32)
         fused_moe = nn.Module()
         fused_moe.add_module("fused_experts", grouped)
         common_moe = nn.Module()

@@ -9,25 +9,45 @@ from functools import singledispatch
 from typing import Callable, ContextManager, Dict, Iterable, Optional
 
 import torch
-
-from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 import torch.distributed as dist
 import torch.nn as nn
 
+from rtp_llm.models_py.distributed.rank_layout import RankLayout
+from rtp_llm.models_py.modules.factory.fused_moe.defs.decode_plan import (
+    DecodeMoePlan,
+    cache_eager_a2a_recv_counts,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.layer import (
     Fp8Fp4MoeLayer,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.workspace import (
+    MoeWorkspace,
+)
+from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
+from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 
 DEFAULT_MOE_CHUNK_TOKENS = 16384
 Observer = Callable[[str, torch.Tensor], None]
 ObserverFactory = Callable[[Optional[torch.Tensor]], Optional[Observer]]
-_FINAL_OUT_CACHE: dict[tuple, torch.Tensor] = {}
 _CHUNKED_MOE_LOGGED = False
 _SYNCHRONIZED_CHUNK_TOKENS: ContextVar[Optional[int]] = ContextVar(
     "moe_synchronized_chunk_tokens", default=None
 )
 
 _MOE_DECODE_FORWARD: ContextVar[bool] = ContextVar("moe_decode_forward", default=False)
+_STANDALONE_CHUNK_STRATEGIES = frozenset({"mega_moe", "mega_moe_se"})
+_DEFAULT_MOE_WORKSPACE = MoeWorkspace()
+
+
+def _requires_synchronized_chunks(
+    layer: nn.Module, *, mega_strategies: frozenset[str] = _STANDALONE_CHUNK_STRATEGIES
+) -> bool:
+    """Whether every EP rank must run the same number of eager MoE chunks."""
+    try:
+        strategy_name = layer.strategy_name
+    except AttributeError:
+        strategy_name = None
+    return strategy_name in mega_strategies
 
 
 def moe_decode_forward() -> bool:
@@ -56,11 +76,7 @@ def synchronize_moe_chunk_tokens(tokens: int, device: torch.device) -> int:
     planned = planned_moe_tokens()
     if planned is not None:
         return planned
-    if (
-        not dist.is_available()
-        or not dist.is_initialized()
-        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-    ):
+    if not dist.is_available() or not dist.is_initialized() or stream_is_capturing():
         return tokens
     count = torch.tensor(tokens, dtype=torch.int64, device=device)
     dist.all_reduce(count, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
@@ -73,19 +89,20 @@ def _should_chunk_moe(
     *,
     is_decode_forward: bool = False,
     chunking_enabled: bool = True,
+    single_round_dispatch: bool = False,
 ) -> bool:
     if capacity <= 0:
         raise ValueError(f"max_tokens_per_rank must be positive, got {capacity}")
-    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-    if is_decode_forward or capturing:
+    capturing = stream_is_capturing()
+    if (is_decode_forward and not single_round_dispatch) or capturing:
         if tokens > capacity:
-            mode = "decode" if is_decode_forward else "CUDA graph capture"
+            mode = "CUDA graph capture" if capturing else "decode"
             raise ValueError(
                 f"{mode} MoE input tokens={tokens} exceeds "
                 f"max_tokens_per_rank={capacity}"
             )
         return False
-    return chunking_enabled and tokens > capacity
+    return chunking_enabled and tokens > capacity and not single_round_dispatch
 
 
 def run_moe_chunks(
@@ -96,6 +113,7 @@ def run_moe_chunks(
     is_decode_forward: bool = False,
     chunking_enabled: bool = True,
     synchronized_tokens: Optional[int] = None,
+    single_round_dispatch: bool = False,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Execute the same token chunks on every EP rank, including empty ranks.
@@ -112,10 +130,9 @@ def run_moe_chunks(
         capacity,
         is_decode_forward=is_decode_forward,
         chunking_enabled=chunking_enabled,
+        single_round_dispatch=single_round_dispatch,
     )
-    fixed_shape = is_decode_forward or (
-        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-    )
+    fixed_shape = is_decode_forward or stream_is_capturing()
     if fixed_shape or not chunking_enabled:
         chunk_tokens = tokens
     elif synchronized_tokens is not None:
@@ -138,6 +155,7 @@ def run_moe_chunks(
         capacity,
         is_decode_forward=is_decode_forward,
         chunking_enabled=chunking_enabled,
+        single_round_dispatch=single_round_dispatch,
     ):
         return invoke(0, tokens, out)
 
@@ -225,20 +243,6 @@ def resolve_moe_max_tokens_per_rank(
     return max(min(budget, chunk_tokens) if chunking_enabled else budget, 1)
 
 
-def _get_or_create_final_out(
-    capacity: int,
-    dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> torch.Tensor:
-    key = (device, dim, dtype)
-    cached = _FINAL_OUT_CACHE.get(key)
-    if cached is None or cached.size(0) < capacity:
-        cached = torch.empty((max(capacity, 1), dim), dtype=dtype, device=device)
-        _FINAL_OUT_CACHE[key] = cached
-    return cached
-
-
 @singledispatch
 def _uses_chunked_mega_moe(layer: nn.Module) -> bool:
     return False
@@ -280,7 +284,8 @@ def synchronized_moe_chunk_plan(
                 if synchronized_tokens is not None
                 else synchronize_moe_chunk_tokens(tokens, device)
             )
-        yield
+        with cache_eager_a2a_recv_counts() if is_decode_forward else nullcontext():
+            yield
     finally:
         if plan_token is not None:
             _SYNCHRONIZED_CHUNK_TOKENS.reset(plan_token)
@@ -319,6 +324,15 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         has_shared_expert_gate: bool = False,
         observer_factory: Optional[ObserverFactory] = None,
         record_function_scope: Callable[[], ContextManager] = nullcontext,
+        moe_cp_enabled: bool = False,
+        moe_cp_size: int = 1,
+        moe_tp_size: int = 1,
+        moe_tp_rank: int = 0,
+        attn_tp_size: int = 1,
+        moe_workspace=None,
+        moe_rank_layout: Optional[RankLayout] = None,
+        allow_collective_fp8_fp4: bool = False,
+        stabilize_small_batch_routing: bool = False,
     ) -> None:
         super().__init__()
         if layer_weights is None:
@@ -330,6 +344,9 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         self.chunking_enabled = chunking_enabled
         self._observer_factory = observer_factory
         self._record_function_scope = record_function_scope
+        self._moe_workspace = (
+            moe_workspace if moe_workspace is not None else _DEFAULT_MOE_WORKSPACE
+        )
         self._moe = Fp8Fp4MoeLayer(
             layer_id=layer_id,
             dim=dim,
@@ -355,6 +372,15 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
             has_shared_expert_gate=has_shared_expert_gate,
             physical_expert_num=n_physical_experts,
             is_decode_role=is_decode_role,
+            moe_cp_enabled=moe_cp_enabled,
+            moe_cp_size=moe_cp_size,
+            moe_tp_size=moe_tp_size,
+            moe_tp_rank=moe_tp_rank,
+            attn_tp_size=attn_tp_size,
+            moe_rank_layout=moe_rank_layout,
+            moe_workspace=self._moe_workspace,
+            allow_collective_fp8_fp4=allow_collective_fp8_fp4,
+            stabilize_small_batch_routing=stabilize_small_batch_routing,
         )
         self.strategy_name = self._moe.strategy_name
 
@@ -370,12 +396,40 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
     def shared_experts(self):
         return self._moe.shared_experts
 
+    @property
+    def _fused_experts(self):
+        try:
+            return self._moe.fused_moe.fused_experts
+        except AttributeError:
+            return None
+
+    @property
+    def requires_oom_defrag_retry(self) -> bool:
+        try:
+            return bool(self._fused_experts.requires_oom_defrag_retry)
+        except AttributeError:
+            return False
+
+    @property
+    def defrag_on_large_prefill(self) -> bool:
+        try:
+            return bool(self._fused_experts.defrag_on_large_prefill)
+        except AttributeError:
+            return False
+
+    def _single_round_dispatch(self) -> bool:
+        try:
+            return self._fused_experts.single_round_dispatch is True
+        except AttributeError:
+            return False
+
     def _should_chunk(self, tokens: int, *, is_decode_forward: bool = False) -> bool:
         return _should_chunk_moe(
             tokens,
             self.max_tokens_per_rank,
             is_decode_forward=self._is_decode_role or is_decode_forward,
             chunking_enabled=self.chunking_enabled,
+            single_round_dispatch=self._single_round_dispatch(),
         )
 
     def _synchronized_chunk_tokens(
@@ -386,15 +440,47 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         is_decode_forward: bool = False,
     ) -> int:
         if (
-            self.strategy_name not in {"mega_moe", "mega_moe_se"}
-            or self._is_decode_role
+            self._is_decode_role
             or is_decode_forward
             or not self.chunking_enabled
             or not dist.is_available()
             or not dist.is_initialized()
         ):
             return tokens
+        planned = planned_moe_tokens()
+        if planned is not None:
+            from rtp_llm.config.mega_moe import is_mega_moe_strategy
+
+            if is_mega_moe_strategy(self.strategy_name):
+                return planned
+            return tokens
+        if not _requires_synchronized_chunks(self):
+            return tokens
         return synchronize_moe_chunk_tokens(tokens, device)
+
+    def _get_or_create_final_out(
+        self,
+        capacity: int,
+        dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        try:
+            workspace = self._moe_workspace
+        except AttributeError:
+            workspace = None
+        if workspace is None:
+            workspace = _DEFAULT_MOE_WORKSPACE
+            self._moe_workspace = workspace
+        return workspace.get_or_update(
+            "fp8_fp4_final_out",
+            device,
+            (dim, dtype),
+            is_usable=lambda cached: cached.size(0) >= capacity,
+            build=lambda _prev, _capturing, _graph: torch.empty(
+                (max(capacity, 1), dim), dtype=dtype, device=device
+            ),
+        )
 
     def _observer(self, positions: Optional[torch.Tensor]):
         return self._observer_factory(positions) if self._observer_factory else None
@@ -407,6 +493,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         observer: Optional[Callable[[str, torch.Tensor], None]] = None,
         out: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
+        decode_plan: Optional[DecodeMoePlan] = None,
     ) -> torch.Tensor:
         with self._record_function_scope():
             return self._moe(
@@ -415,6 +502,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
                 observer=observer,
                 out=out,
                 expert_load=expert_load,
+                **({"decode_plan": decode_plan} if decode_plan is not None else {}),
             )
 
     def forward(
@@ -425,7 +513,9 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         is_decode_forward: bool = False,
         positions: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
+        decode_plan: Optional[DecodeMoePlan] = None,
     ) -> torch.Tensor:
+        is_decode_forward = is_decode_forward or moe_decode_forward()
         shape = x.shape
         flat_x = x.reshape(-1, self.dim)
         flat_ids = None if input_ids is None else input_ids.reshape(-1)
@@ -434,12 +524,26 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
                 f"input_ids has {flat_ids.numel()} tokens, expected {flat_x.size(0)}"
             )
         observer = self._observer(positions)
+        if decode_plan is not None:
+            # Captured layers write into their own workspace and retain the
+            # output tensor needed by the next layer across replay.
+            return self._call_moe(
+                flat_x,
+                flat_ids,
+                observer=observer,
+                expert_load=expert_load,
+                decode_plan=decode_plan,
+            ).view(shape)
         synchronized_tokens = self._synchronized_chunk_tokens(
             flat_x.size(0),
             flat_x.device,
             is_decode_forward=is_decode_forward,
         )
-        output = _get_or_create_final_out(
+        chunked = self._should_chunk(
+            max(flat_x.size(0), synchronized_tokens),
+            is_decode_forward=is_decode_forward,
+        )
+        output = self._get_or_create_final_out(
             max(flat_x.size(0), self.max_tokens_per_rank),
             self.dim,
             flat_x.dtype,
@@ -449,15 +553,21 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         def call_chunk(start, end, out_view):
             chunk_ids = None if flat_ids is None else flat_ids[start:end]
             chunk_observer = observer
-            if observer is not None and synchronized_tokens > self.max_tokens_per_rank:
+            if observer is not None and chunked:
                 chunk_positions = (
                     positions[start:end] if positions is not None else None
                 )
                 chunk_observer = self._observer(chunk_positions)
             if chunk_observer is None:
-                return self._call_moe(flat_x[start:end], chunk_ids, out=out_view, expert_load=expert_load)
+                return self._call_moe(
+                    flat_x[start:end], chunk_ids, out=out_view, expert_load=expert_load
+                )
             return self._call_moe(
-                flat_x[start:end], chunk_ids, observer=chunk_observer, out=out_view, expert_load=expert_load
+                flat_x[start:end],
+                chunk_ids,
+                observer=chunk_observer,
+                out=out_view,
+                expert_load=expert_load,
             )
 
         run_moe_chunks(
@@ -465,8 +575,9 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
             self.max_tokens_per_rank,
             call_chunk,
             is_decode_forward=self._is_decode_role or is_decode_forward,
-            chunking_enabled=self.chunking_enabled,
+            chunking_enabled=chunked,
             synchronized_tokens=synchronized_tokens,
+            single_round_dispatch=self._single_round_dispatch(),
             out=output,
         )
         return output.view(shape)

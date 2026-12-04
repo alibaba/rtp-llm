@@ -12,6 +12,7 @@ The cache key set MUST stay invariant across the refactor — see Phase 1 risk
 """
 
 import logging
+from inspect import signature
 
 import torch
 
@@ -35,20 +36,34 @@ def estimate_mega_moe_symm_buffer_bytes(
     try:
         import deep_gemm
 
-        mma_type = "fp8xfp4" if use_fp8_dispatch else "bf16xbf16"
-        return int(
-            deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-                group_size,
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-                mma_type,
+        get_size = deep_gemm._C.get_symm_buffer_size_for_mega_moe
+        try:
+            get_alignment = deep_gemm._C.get_token_alignment_for_mega_moe
+        except AttributeError:
+            get_alignment = None
+        if callable(get_alignment):
+            alignment = int(get_alignment())
+            num_max_tokens_per_rank = (
+                (num_max_tokens_per_rank + alignment - 1) // alignment * alignment
+            )
+        shape_args = (
+            group_size,
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+        )
+        try:
+            result = get_size(
+                *shape_args,
+                "fp8xfp4" if use_fp8_dispatch else "bf16xbf16",
                 activation,
                 0,
-            )[0]
-        )
+            )
+        except TypeError:
+            result = get_size(*shape_args, use_fp8_dispatch, activation)
+        return int(result[0])
     except Exception:
         return None
 
@@ -95,15 +110,20 @@ def _get_or_create_mega_buf(
             if group_size > 0
             else None
         )
-        buf = deep_gemm.get_symm_buffer_for_mega_moe(
+        make_buffer = deep_gemm.get_symm_buffer_for_mega_moe
+        if "mma_type" in signature(make_buffer).parameters:
+            dispatch = {"mma_type": "fp8xfp4" if use_fp8_dispatch else "bf16xbf16"}
+        else:
+            dispatch = {"use_fp8_dispatch": use_fp8_dispatch}
+        buf = make_buffer(
             group=group,
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=num_topk,
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
-            use_fp8_dispatch=use_fp8_dispatch,
             activation=activation,
+            **dispatch,
         )
         actual_bytes = None
         try:
