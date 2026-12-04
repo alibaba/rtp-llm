@@ -69,6 +69,7 @@ cc_test(
         "//rtp_llm/cpp/cache",
         "//rtp_llm/cpp/cache/test:cache_config_test_utils",
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/model_rpc:tensor_pb_convert",
         "//rtp_llm/cpp/models",
         "//rtp_llm/cpp/models:logits_processor",
         "//rtp_llm/cpp/normal_engine",
