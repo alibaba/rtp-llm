@@ -59,6 +59,9 @@ def get_sm(device_id: Optional[Union[int, torch.device]] = None) -> Tuple[int, i
     return _get_sm_for_device(device_id)
 
 
+get_sm.cache_clear = _get_sm_for_device.cache_clear
+
+
 def _is_explicit_non_cuda_device(
     device_id: Optional[Union[int, torch.device]],
 ) -> bool:

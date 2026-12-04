@@ -24,6 +24,7 @@ py_test(
     tags = [
         "open_skip",
     ],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
     target_compatible_with = _CUDA13_X86,
 )
 

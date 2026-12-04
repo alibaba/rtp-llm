@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.utils.arch import get_sm, is_blackwell
 from rtp_llm.utils.module_util import has_module, resolve_symbol
 
 __all__ = [
@@ -88,11 +89,12 @@ def has_deep_gemm() -> bool:
     return has_module("deep_gemm")
 
 
-@functools.cache
-def is_deep_gemm_e8m0_used() -> bool:
-    # Blackwell SM100 and SM120 DeepGEMM kernels consume packed UE8M0 scales.
-    # SM120 support requires the vLLM-pinned DeepGEMM build (a6b593d or newer).
-    return torch.cuda.get_device_capability()[0] in (10, 12)
+def is_deep_gemm_e8m0_used(device_id=None) -> bool:
+    """Whether DeepGEMM kernels on this device expect packed UE8M0 scales."""
+    return is_blackwell(device_id)
+
+
+is_deep_gemm_e8m0_used.cache_clear = get_sm.cache_clear
 
 
 @contextmanager
@@ -174,8 +176,10 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
     ):
         # already initialized
         return
-    if not has_deep_gemm():
-        # deep_gemm is not available
+    if not has_deep_gemm() or not torch.cuda.is_available():
+        # Skip importing deep_gemm without a visible GPU; older/ARM CUDA 13
+        # wheels (e.g. 2.8.1) with non-lazy init raise cudaErrorNoDevice when
+        # imported on CPU runners.
         return
 
     import deep_gemm
@@ -516,7 +520,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
         disable_ue8m0_cast=(
             disable_ue8m0_cast
             if disable_ue8m0_cast is not None
-            else not is_deep_gemm_e8m0_used()
+            else not is_deep_gemm_e8m0_used(a[0].device)
         ),
     )
 
@@ -529,7 +533,7 @@ def maybe_pack_ue8m0_scale(
     # 2. sf.scalar_type() == torch::kFloat
     # 3. not disable_ue8m0_cast
     # 4. num_groups > 1
-    arch_major, _ = torch.cuda.get_device_capability()
+    arch_major, _ = torch.cuda.get_device_capability(x.device)
     if arch_major not in (10, 12):
         return scale
     if scale.dtype != torch.float32:
@@ -543,7 +547,8 @@ def maybe_pack_ue8m0_scale(
     if gran_mn != 1 and gran_mn != 128:
         return scale
 
-    return pack_ue8m0_kernel_launcher(scale, gran_mn)
+    with torch.cuda.device(x.device):
+        return pack_ue8m0_kernel_launcher(scale, gran_mn)
 
 
 def m_grouped_fp8_gemm_nt_masked(
@@ -574,7 +579,7 @@ def m_grouped_fp8_gemm_nt_masked(
     disable_ue8m0_cast = (
         disable_ue8m0_cast
         if disable_ue8m0_cast is not None
-        else not is_deep_gemm_e8m0_used()
+        else not is_deep_gemm_e8m0_used(a[0].device)
     )
 
     a = (a[0], maybe_pack_ue8m0_scale(a[0], a[1], disable_ue8m0_cast))
@@ -673,28 +678,22 @@ def m_grouped_bf16_gemm_nt_masked(
     )
 
 
-def _require_sm100_packed_scale_for_fp8_fp4(
+def _require_blackwell_packed_scale_for_fp8_fp4(
     a: Tuple[torch.Tensor, torch.Tensor],
     b: Tuple[torch.Tensor, torch.Tensor],
 ) -> None:
     if not torch.cuda.is_available():
         return
-    arch_major, _ = torch.cuda.get_device_capability()
-    if arch_major != 10 or not is_deep_gemm_e8m0_used():
+    if not is_blackwell(a[0].device):
         return
     if a[1].dtype != torch.int32 or b[1].dtype != torch.int32:
         raise RuntimeError(
-            "SM100 FP8xFP4 DeepGEMM calls require prepacked int32 scales; "
-            f"got a_scale={a[1].dtype}, b_scale={b[1].dtype}"
+            "SM100/SM120 FP8xFP4 DeepGEMM calls require prepacked int32 "
+            f"scales; got a_scale={a[1].dtype}, b_scale={b[1].dtype}"
         )
 
 
 # --- FP8 activation × FP4 weight (UE8M0 block-scale) ---
-#
-# DeepGEMM's fp8_fp4 family consumes packed-int8 FP4 weights (2 FP4/byte)
-# with UE8M0 block-32 scale along K, matching the DeepSeek-native FP4
-# recipe shipped by V3.2/V4 routed experts. Activation is FP8 e4m3fn with
-# per-token block-128 UE8M0 scale. SM100 only.
 
 
 def fp8_fp4_gemm_nt(
@@ -712,7 +711,7 @@ def fp8_fp4_gemm_nt(
     global _fp8_fp4_gemm_nt_impl
     if _fp8_fp4_gemm_nt_impl is None:
         return _missing_deep_gemm()
-    _require_sm100_packed_scale_for_fp8_fp4(a, b)
+    _require_blackwell_packed_scale_for_fp8_fp4(a, b)
     _fp8_fp4_gemm_nt_impl(
         a,
         b,
@@ -725,7 +724,7 @@ def fp8_fp4_gemm_nt(
         disable_ue8m0_cast=(
             disable_ue8m0_cast
             if disable_ue8m0_cast is not None
-            else not is_deep_gemm_e8m0_used()
+            else not is_deep_gemm_e8m0_used(a[0].device)
         ),
     )
 
@@ -752,7 +751,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
     global _m_grouped_fp8_fp4_gemm_nt_contiguous_impl
     if _m_grouped_fp8_fp4_gemm_nt_contiguous_impl is None:
         return _missing_deep_gemm()
-    _require_sm100_packed_scale_for_fp8_fp4(a, b)
+    _require_blackwell_packed_scale_for_fp8_fp4(a, b)
     _m_grouped_fp8_fp4_gemm_nt_contiguous_impl(
         a,
         b,
@@ -765,7 +764,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
         disable_ue8m0_cast=(
             disable_ue8m0_cast
             if disable_ue8m0_cast is not None
-            else not is_deep_gemm_e8m0_used()
+            else not is_deep_gemm_e8m0_used(a[0].device)
         ),
         use_psum_layout=use_psum_layout,
         expected_m_for_psum_layout=expected_m_for_psum_layout,
@@ -789,7 +788,7 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
     global _m_grouped_fp8_fp4_gemm_nt_masked_impl
     if _m_grouped_fp8_fp4_gemm_nt_masked_impl is None:
         return _missing_deep_gemm()
-    _require_sm100_packed_scale_for_fp8_fp4(a, b)
+    _require_blackwell_packed_scale_for_fp8_fp4(a, b)
     _m_grouped_fp8_fp4_gemm_nt_masked_impl(
         a,
         b,
@@ -803,7 +802,7 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
         disable_ue8m0_cast=(
             disable_ue8m0_cast
             if disable_ue8m0_cast is not None
-            else not is_deep_gemm_e8m0_used()
+            else not is_deep_gemm_e8m0_used(a[0].device)
         ),
     )
 
@@ -816,14 +815,17 @@ def fp8_fp4_paged_mqa_logits(
     block_table: torch.Tensor,
     schedule_meta: torch.Tensor,
     max_context_len: int,
-    clean_logits: bool = False,
-    logits_dtype: torch.dtype = torch.float32,
+    indices: Optional[torch.Tensor] = None,
+    **kwargs: Any,
 ) -> torch.Tensor:
     """FP8-query × FP4-packed paged-KV MQA logits — same kernel V3.2 DSA
     uses for the lightning indexer score step."""
     global _fp8_fp4_paged_mqa_logits_impl
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing_deep_gemm()
+    call_kwargs = dict(kwargs)
+    if indices is not None:
+        call_kwargs["indices"] = indices
     return _fp8_fp4_paged_mqa_logits_impl(
         q,
         kv_cache,
@@ -832,8 +834,7 @@ def fp8_fp4_paged_mqa_logits(
         block_table,
         schedule_meta,
         max_context_len,
-        clean_logits,
-        logits_dtype,
+        **call_kwargs,
     )
 
 

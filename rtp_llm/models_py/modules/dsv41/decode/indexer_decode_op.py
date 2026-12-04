@@ -38,6 +38,9 @@ import os
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
+    get_fp8_paged_mqa_logits_metadata,
+)
 from rtp_llm.models_py.modules.dsv41.indexer_topk import (
     TorchIndexerTopKBackend,
     select_indexer_topk,
@@ -50,12 +53,22 @@ except Exception:  # pragma: no cover - non-cuda env
 
 
 def _fast_path_available() -> bool:
-    return (
-        torch.cuda.is_available()
-        and deep_gemm is not None
-        and hasattr(deep_gemm, "fp8_paged_mqa_logits")
-        and hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
-    )
+    if not torch.cuda.is_available() or deep_gemm is None:
+        return False
+    try:
+        _ = deep_gemm.fp8_paged_mqa_logits
+    except AttributeError:
+        return False
+    try:
+        _ = deep_gemm.get_legacy_paged_mqa_logits_metadata
+        return True
+    except AttributeError:
+        pass
+    try:
+        _ = deep_gemm.get_paged_mqa_logits_metadata
+        return True
+    except AttributeError:
+        return False
 
 
 _USE_DEEP_GEMM_FAST_PATH = (
@@ -321,7 +334,8 @@ class IndexerDecodeV4Op:
         kv_lens = compressed_len_per_req.to(torch.int32).contiguous()
 
         max_seq_len = T_padded
-        schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+        schedule_meta = get_fp8_paged_mqa_logits_metadata(
+            deep_gemm,
             kv_lens,
             block_kv,
             deep_gemm.get_num_sms(),

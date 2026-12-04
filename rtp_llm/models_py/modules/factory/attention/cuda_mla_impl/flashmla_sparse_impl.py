@@ -30,6 +30,7 @@ try:
 except (ImportError, AttributeError, ValueError) as e:
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import get_deepgemm_num_sms
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
     MlaKVCacheWriteOp,
@@ -612,7 +613,9 @@ class SparseMlaImpl(MlaImplBase):
         next_n = self.fmha_params.schedule_next_n
         planned_lengths = lengths.reshape(-1, next_n) if next_n > 1 else lengths
         new_schedule = _get_paged_mqa_logits_metadata_compat(
-            planned_lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
+            planned_lengths,
+            self.seq_size_per_block,
+            get_deepgemm_num_sms(planned_lengths.device, backend=deep_gemm),
         )
 
         current = getattr(self.fmha_params, "schedule_metadata", None)

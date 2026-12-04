@@ -125,7 +125,92 @@ def _cache_key(package_name, version, source_path, record_hash):
         # Wheel patches retain the upstream version. Reusing an older stable
         # copy would hide the patched CuTe kernels from the very tests using it.
         key += "__" + _python_source_digest(source_path)
-    return key
+    # Bump layout tag so companion-inclusive atomic installs never reuse legacy dirs.
+    return f"{key}__v2"
+
+
+def _required_companion_dirs(package_name: str, source_parent: Path) -> list[str]:
+    """Return companion sibling directories (e.g. .libs, deep_gemm_sm120) beside a wheel package."""
+    candidates = [f"{package_name}.libs", f"{package_name}_libs"]
+    if package_name == "deep_gemm":
+        # DeepGEMM 2.8.2+ SM120 wheels place JIT headers in a sibling top-level
+        # deep_gemm_sm120/ directory resolved relative to deep_gemm/__init__.py.
+        candidates.append("deep_gemm_sm120")
+    return [name for name in candidates if (source_parent / name).is_dir()]
+
+
+def _is_internal_relative_symlink(entry: Path, companion_root: Path) -> bool:
+    """Return True if ``entry`` is a relative symlink whose resolved target stays inside ``companion_root``."""
+    try:
+        raw_target = os.readlink(entry)
+    except OSError:
+        return False
+    if os.path.isabs(raw_target):
+        return False
+    root_abs = os.path.abspath(companion_root)
+    resolved = os.path.abspath(os.path.normpath(os.path.join(entry.parent, raw_target)))
+    try:
+        return os.path.commonpath([root_abs, resolved]) == root_abs
+    except ValueError:
+        return False
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink():
+        with suppress(OSError):
+            path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():
+        with suppress(OSError):
+            path.unlink()
+
+
+def _copy_companion_tree(companion_source: Path, destination: Path) -> None:
+    """Copy a companion tree preserving internal relative symlinks and materializing external ones."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(companion_source, followlinks=False):
+        src_dir = Path(dirpath)
+        dst_dir = destination / src_dir.relative_to(companion_source)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for name in list(dirnames):
+            src_sub = src_dir / name
+            dst_sub = dst_dir / name
+            if src_sub.is_symlink():
+                dirnames.remove(name)
+                if _is_internal_relative_symlink(src_sub, companion_source):
+                    os.symlink(os.readlink(src_sub), dst_sub)
+                else:
+                    resolved_sub = src_sub.resolve()
+                    if resolved_sub.is_dir():
+                        _copy_companion_tree(resolved_sub, dst_sub)
+                    else:
+                        shutil.copy2(resolved_sub, dst_sub)
+        for name in filenames:
+            src_file = src_dir / name
+            dst_file = dst_dir / name
+            if src_file.is_symlink() and _is_internal_relative_symlink(
+                src_file, companion_source
+            ):
+                os.symlink(os.readlink(src_file), dst_file)
+            else:
+                shutil.copy2(src_file, dst_file)
+
+
+def _cached_package_ready(
+    completion_marker: Path, target_package_path: Path, target_site_packages: Path
+) -> bool:
+    target_base = target_site_packages.parent
+    return (
+        not target_base.is_symlink()
+        and target_base.is_dir()
+        and not target_site_packages.is_symlink()
+        and target_site_packages.is_dir()
+        and not completion_marker.is_symlink()
+        and completion_marker.is_file()
+        and not target_package_path.is_symlink()
+        and target_package_path.exists()
+    )
 
 
 def copy_package_with_lock(package_name, cache_dir):
@@ -136,7 +221,6 @@ def copy_package_with_lock(package_name, cache_dir):
     """
     logging.info(f"[Package Copy] Processing {package_name}...")
 
-    # Get package version and source path
     version, source_path, record_hash = get_package_info(package_name)
     if not version or not source_path:
         logging.info(f"[Package Copy] Package {package_name} not found, skipping")
@@ -144,26 +228,28 @@ def copy_package_with_lock(package_name, cache_dir):
 
     logging.info(f"[Package Copy] Found {package_name} v{version} at {source_path}")
 
+    source_parent = Path(source_path).parent
+    required_companions = _required_companion_dirs(package_name, source_parent)
     cache_key = _cache_key(package_name, version, source_path, record_hash)
     target_base = Path(cache_dir) / cache_key
     target_site_packages = target_base / "site-packages"
     target_package_path = target_site_packages / Path(source_path).name
 
-    # Lock file for this specific package and version
     lock_file = Path(cache_dir) / f".{cache_key}.lock"
     completion_marker = target_base / ".copy_complete"
 
-    # Check if already copied and complete
-    if completion_marker.exists() and target_package_path.exists():
+    if _cached_package_ready(
+        completion_marker, target_package_path, target_site_packages
+    ):
         logging.info(
             f"[Package Copy] {package_name} v{version} already cached at {target_base}"
         )
         return str(target_site_packages)
 
-    # Use file lock to prevent concurrent copies
     with FileLock(str(lock_file), timeout=300):
-        # Double check after acquiring lock
-        if completion_marker.exists() and target_package_path.exists():
+        if _cached_package_ready(
+            completion_marker, target_package_path, target_site_packages
+        ):
             logging.info(
                 f"[Package Copy] {package_name} v{version} already cached (confirmed after lock)"
             )
@@ -172,51 +258,32 @@ def copy_package_with_lock(package_name, cache_dir):
         logging.info(
             f"[Package Copy] Copying {package_name} to {target_package_path}..."
         )
-
-        # Create target directories
-        target_site_packages.mkdir(parents=True, exist_ok=True)
-
-        # Remove incomplete copy if exists
-        if target_package_path.exists():
-            shutil.rmtree(target_package_path)
-
-        # Copy the package
+        staging_base = Path(cache_dir) / f".{cache_key}.tmp.{os.getpid()}"
+        staging_site = staging_base / "site-packages"
+        staging_pkg = staging_site / Path(source_path).name
+        for stale in Path(cache_dir).glob(f".{cache_key}.tmp.*"):
+            _remove_path(stale)
         try:
+            staging_site.mkdir(parents=True, exist_ok=True)
             if Path(source_path).is_dir():
-                shutil.copytree(source_path, target_package_path, symlinks=True)
+                shutil.copytree(source_path, staging_pkg, symlinks=True)
             else:
-                shutil.copy2(source_path, target_package_path)
-
-            # Also copy .libs directory if it exists (for torch, flashinfer, etc.)
-            source_parent = Path(source_path).parent
-            libs_dirs = [f"{package_name}.libs", f"{package_name}_libs"]
-            for libs_dir_name in libs_dirs:
-                libs_source = source_parent / libs_dir_name
-                if libs_source.exists() and libs_source.is_dir():
-                    libs_target = target_site_packages / libs_dir_name
-                    if not libs_target.exists():
-                        logging.info(
-                            f"[Package Copy] Copying {libs_dir_name} directory..."
-                        )
-                        shutil.copytree(libs_source, libs_target, symlinks=True)
-
-            # Verify copy
-            if not target_package_path.exists():
-                raise RuntimeError(f"Copy verification failed for {package_name}")
-
-            # Create completion marker
-            completion_marker.write_text(f"{package_name}=={version}\n")
-
+                shutil.copy2(source_path, staging_pkg)
+            for companion_name in required_companions:
+                logging.info(f"[Package Copy] Copying {companion_name} directory...")
+                _copy_companion_tree(
+                    source_parent / companion_name, staging_site / companion_name
+                )
+            (staging_base / ".copy_complete").write_text(f"{package_name}=={version}\n")
+            _remove_path(target_base)
+            os.replace(staging_base, target_base)
             logging.info(
                 f"[Package Copy] Successfully copied {package_name} v{version}"
             )
             return str(target_site_packages)
-
         except Exception as e:
             logging.info(f"[Package Copy] Failed to copy {package_name}: {e}")
-            # Clean up incomplete copy
-            if target_package_path.exists():
-                shutil.rmtree(target_package_path, ignore_errors=True)
+            _remove_path(staging_base)
             return None
 
 
