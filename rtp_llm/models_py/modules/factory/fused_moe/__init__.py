@@ -74,6 +74,8 @@ else:
 
     # MoE strategies
     from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.strategy import (
+        CudaFp8Fp4A2aDecodeStrategy,
+        CudaFp8Fp4EpGatherReduceStrategy,
         CudaFp8PerBlockEpLowLatencyStrategy,
         CudaFp8PerBlockEpNormalStrategy,
         CudaFp8PerBlockNoDPMaskedStrategy,
@@ -109,6 +111,9 @@ else:
     registry.register(CudaMegaMoeFusedStrategy())
     registry.register(CudaGroupedFp4Strategy())
     registry.register(CudaLocalLoopStrategy())
+    # Arch probes gate SM100 vs SM120 FP8/FP4 collective strategies.
+    registry.register(CudaFp8Fp4EpGatherReduceStrategy())
+    registry.register(CudaFp8Fp4A2aDecodeStrategy())
     registry.register(CudaFp8PerTensorEpLowLatencyStrategy())
     registry.register(CudaFp8PerTensorEpNormalStrategy())
     registry.register(CudaFp8PerBlockEpLowLatencyStrategy())

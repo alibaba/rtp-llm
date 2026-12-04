@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Dict, Optional
 
 import torch
@@ -65,10 +66,33 @@ def normalize_moe_w13_gate_up(
     )
 
 
+def local_expert_config(config):
+    """Return a copy of ``config`` describing only this rank's experts."""
+    n_local = int(config.n_local_experts)
+    local = copy.copy(config)
+    local.ep_size = 1
+    local.ep_rank = 0
+    local.dp_size = 1
+    local.dp_rank = 0
+    local.expert_num = n_local
+    local.n_routed_experts = n_local
+    local.physical_expert_num = n_local
+    local.has_redundant_experts = False
+    local.n_local_experts = n_local
+    local.local_expert_start = 0
+    local.local_expert_end = n_local
+    return local
+
+
 class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
     """Adapt an FP8/FP4 backend to the common fused-MoE executor API."""
 
     includes_shared_expert = False
+    single_round_dispatch: bool = False
+    preserve_output_dtype: bool = False
+    requires_oom_defrag_retry: bool = False
+    defrag_on_large_prefill: bool = False
+    use_batch_invariant_cp_gate: bool = False
 
     def __init__(
         self,
@@ -113,14 +137,29 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
             f"{type(self).__name__} does not support fused gate packing"
         )
 
-    @staticmethod
     def _restore_output_dtype(
-        payload: ExpertForwardPayload, output: torch.Tensor
+        self,
+        payload: ExpertForwardPayload,
+        output: torch.Tensor,
     ) -> torch.Tensor:
+        if self.preserve_output_dtype:
+            return output
         output_dtype = payload.expert_x_origin_dtype or payload.expert_x.dtype
         if output.dtype == output_dtype:
             return output
         return output.to(dtype=output_dtype)
+
+    def _forward_routed(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        extra_expert_args: Optional[dict[str, Any]],
+        *,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ) -> torch.Tensor:
+        del extra_expert_args
+        return self.forward(x, topk_weights, topk_ids, expert_load=expert_load)
 
     def execute(
         self,
@@ -159,10 +198,11 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
         return CombineForwardPayload(
             fused_expert_output=self._restore_output_dtype(
                 payload,
-                self.forward(
+                self._forward_routed(
                     payload.expert_x,
                     topk_weights,
                     topk_ids,
+                    extra_expert_args,
                     expert_load=payload.expert_load,
                 ),
             )

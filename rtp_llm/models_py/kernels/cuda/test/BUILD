@@ -197,3 +197,16 @@ py_test(
     srcs = ["auto_legacy_quant_dispatch_test.py"],
     deps = py_test_deps,
 )
+
+dsv4_sm120_py_test(
+    name = "test_sm120_moe_bindings",
+    src = "test_sm120_moe_bindings.py",
+    deps = py_test_deps + select({
+        "@//:using_cuda13_x86": [
+            "//rtp_llm:deep_gemm",
+            "//rtp_llm:flashinfer-python",
+        ],
+        "//conditions:default": [],
+    }),
+    timeout = "long",
+)

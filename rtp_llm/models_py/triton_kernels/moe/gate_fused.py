@@ -22,6 +22,15 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _softplus_f32(x):
+    # Match tl.log(1 + exp(x)) on normal inputs; avoid float32 underflow to 0 when 1 + exp(x) == 1.
+    exp_x = tl.exp(x)
+    one_plus = 1.0 + exp_x
+    log1p_exp = tl.where(one_plus == 1.0, exp_x, tl.log(one_plus))
+    return tl.where(x > 20.0, x, log1p_exp)
+
+
 @triton.jit(do_not_specialize=["N"])
 def _gate_sqrtsoftplus_topk_kernel(
     scores_ptr,  # [N, E] fp32
@@ -62,9 +71,7 @@ def _gate_sqrtsoftplus_topk_kernel(
     s_row = tl.where(score_is_finite, s_row, 0.0)
     bias_row = tl.where(bias_is_finite, bias_row, 0.0)
 
-    # softplus(x) = log(1 + exp(x)); numerically stable for x>20: just x.
-    THRESH = tl.full([1], 20.0, dtype=tl.float32)
-    sp = tl.where(s_row > THRESH, s_row, tl.log(1.0 + tl.exp(s_row)))
+    sp = _softplus_f32(s_row)
     s_active = tl.sqrt(sp)  # original (un-biased) score, used for weights
     s_biased = s_active + bias_row  # used for ranking
 
@@ -138,12 +145,7 @@ def _gate_sqrtsoftplus_hash_kernel(
     row_is_finite = tl.sum((k_mask & ~selected_is_finite).to(tl.int32), axis=0) == 0
     selected = tl.where(selected_is_finite, selected, 0.0)
 
-    threshold = tl.full([1], 20.0, dtype=tl.float32)
-    softplus = tl.where(
-        selected > threshold,
-        selected,
-        tl.log(1.0 + tl.exp(selected)),
-    )
+    softplus = _softplus_f32(selected)
     weights = tl.sqrt(softplus)
     denom = tl.sum(tl.where(k_mask, weights, 0.0), axis=0) + NORM_EPS
     weights = weights / denom * ROUTE_SCALE
