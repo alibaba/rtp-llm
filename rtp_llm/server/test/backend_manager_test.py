@@ -387,5 +387,181 @@ class BackendManagerServiceStartTest(unittest.TestCase):
 
         create_engine.assert_not_called()
 
+
+class BackendManagerGcHardeningTest(unittest.TestCase):
+    def test_serve_forever_aligns_full_gc_across_boundaries_and_restores_gc(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.return_value = False
+        wait_timeouts = []
+        # 7 active loop iterations, then shutdown event signaled during wait on iter 8.
+        wait_results = iter([False, False, False, False, False, False, False, True])
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            return next(wait_results)
+
+        manager._shutdown_requested.wait.side_effect = fake_wait
+        manager.stop = Mock()
+
+        events = []
+        # Initial=10.0 (next=300.0); 100.0 (idle); 299.96 (idle, clamps next sleep to 0.04s);
+        # 305.0 (>=300 -> collect, next=600.0); 310.0 (no double-fire);
+        # 600.0 (exact boundary -> collect, next=900.0);
+        # 1205.0 (multi-interval skip -> single collect, next=1500.0); 1210.0 (no double-fire).
+        wall_times = iter([10.0, 100.0, 299.96, 305.0, 310.0, 600.0, 1205.0, 1210.0])
+
+        def record(name):
+            def _fn(*args, **kwargs):
+                events.append((name, args))
+
+            return _fn
+
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.time.time",
+                side_effect=lambda: next(wall_times),
+            ),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch(
+                "rtp_llm.server.backend_manager.gc.collect",
+                side_effect=record("collect"),
+            ) as mock_collect,
+            patch(
+                "rtp_llm.server.backend_manager.gc.freeze",
+                side_effect=record("freeze"),
+            ) as mock_freeze,
+            patch(
+                "rtp_llm.server.backend_manager.gc.disable",
+                side_effect=record("disable"),
+            ) as mock_disable,
+            patch(
+                "rtp_llm.server.backend_manager.gc.enable",
+                side_effect=record("enable"),
+            ) as mock_enable,
+        ):
+            manager.serve_forever()
+
+        # Verify exact collect -> freeze -> disable startup ordering and full-GC cadence.
+        self.assertEqual(
+            events,
+            [
+                ("collect", ()),
+                ("freeze", ()),
+                ("disable", ()),
+                ("collect", ()),
+                ("collect", ()),
+                ("collect", ()),
+                ("enable", ()),
+            ],
+        )
+        mock_freeze.assert_called_once()
+        mock_disable.assert_called_once()
+        mock_enable.assert_called_once()
+        self.assertEqual(mock_collect.call_args_list, [(), (), (), ()])
+        self.assertEqual(len(wait_timeouts), 8)
+        self.assertAlmostEqual(wait_timeouts[0], 0.1, places=6)
+        self.assertAlmostEqual(wait_timeouts[2], 0.04, places=6)
+        manager.stop.assert_called_once()
+
+    def test_serve_forever_preserves_initially_disabled_gc(self):
+        for raise_in_loop in (False, True):
+            with self.subTest(raise_in_loop=raise_in_loop):
+                manager = BackendManager.__new__(BackendManager)
+                manager._shutdown_requested = MagicMock()
+                manager._shutdown_requested.is_set.return_value = False
+                if raise_in_loop:
+                    manager._shutdown_requested.wait.side_effect = RuntimeError(
+                        "wait boom"
+                    )
+                else:
+                    manager._shutdown_requested.wait.return_value = True
+                manager.stop = Mock()
+
+                events = []
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.time.time", return_value=10.0
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.isenabled",
+                        return_value=False,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.collect",
+                        side_effect=lambda: events.append("collect"),
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.freeze",
+                        side_effect=lambda: events.append("freeze"),
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.disable",
+                        side_effect=lambda: events.append("disable"),
+                    ),
+                    patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+                ):
+                    if raise_in_loop:
+                        with self.assertRaisesRegex(RuntimeError, "wait boom"):
+                            manager.serve_forever()
+                    else:
+                        manager.serve_forever()
+
+                self.assertEqual(events, ["collect", "freeze", "disable"])
+                mock_enable.assert_not_called()
+
+    def test_serve_forever_realigns_on_backward_wall_clock_jump(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.return_value = False
+        manager._shutdown_requested.wait.side_effect = [
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        manager.stop = Mock()
+
+        # Start at 500.0 (next=600.0); NTP step backward to 100.0 realigns next=300.0;
+        # 250.0 (still before 300.0); 300.0 fires aligned full GC (next=600.0); 310.0 idle.
+        wall_times = iter([500.0, 100.0, 250.0, 300.0, 310.0])
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.time.time",
+                side_effect=lambda: next(wall_times),
+            ),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch("rtp_llm.server.backend_manager.gc.collect") as mock_collect,
+            patch("rtp_llm.server.backend_manager.gc.freeze"),
+            patch("rtp_llm.server.backend_manager.gc.disable"),
+            patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+        ):
+            manager.serve_forever()
+
+        self.assertEqual(mock_collect.call_args_list, [(), ()])
+        mock_enable.assert_called_once()
+        manager.stop.assert_called_once()
+
+    def test_serve_forever_restores_gc_when_loop_raises(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.side_effect = RuntimeError("poll boom")
+        manager.stop = Mock()
+
+        with (
+            patch("rtp_llm.server.backend_manager.time.time", return_value=10.0),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch("rtp_llm.server.backend_manager.gc.collect"),
+            patch("rtp_llm.server.backend_manager.gc.freeze"),
+            patch("rtp_llm.server.backend_manager.gc.disable"),
+            patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "poll boom"):
+                manager.serve_forever()
+
+        mock_enable.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
