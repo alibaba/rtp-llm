@@ -1860,6 +1860,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             }
             ensureModelInputsOnCuda(proposal_input, "decode.dspark_proposal_after_tp_sync");
         }
+        // Start only after TP has agreed that this step contains model work.
+        beginProfiledWork();
         batch_size = proposal_input.input_lengths.size(0);
 
         // Release previous-round staging, then overlap target metadata
@@ -1963,6 +1965,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             }
             ensureModelInputsOnCuda(model_input, "decode.after_tp_sync");
         }
+        beginProfiledWork();
         batch_size = model_input.input_lengths.size(0);
 
         releaseAllModelBuffers();

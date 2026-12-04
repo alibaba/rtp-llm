@@ -2415,9 +2415,12 @@ TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
         executor->tp_rank_                    = 1;
         executor->parallelism_config_.tp_rank = 1;
         executor->parallelism_config_.tp_size = 2;
+        int profile_starts = 0;
+        executor->setModelForwardCallbacks([&]() { ++profile_starts; }, []() {});
         bool reached_proposal                 = false;
         components.fake_draft_model->setInputObserver([&](const GptModelInputs& input) {
             reached_proposal = true;
+            EXPECT_EQ(profile_starts, 1);
             EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{"full", "linear"}));
             checkTensorEqual(input.kv_cache_block_id, torch::tensor({1, 2, 3, 4}, torch::kInt32).reshape({2, 1, 2}));
             checkTensorEqual(input.kv_cache_kernel_block_id,
@@ -3637,6 +3640,16 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     }
     test_config.enable_hidden_state_capture = with_prefill_only;
     auto components = createMtpExecutorComponents(test_config);
+    int profile_starts   = 0;
+    int profile_finishes = 0;
+    components.executor->setModelForwardCallbacks([&]() { ++profile_starts; }, [&]() { ++profile_finishes; });
+    ASSERT_TRUE(components.executor->process({}).ok());
+    EXPECT_EQ(profile_starts, 0);
+    EXPECT_EQ(profile_finishes, 0);
+    components.fake_draft_model->setForwardObserver([&]() {
+        EXPECT_EQ(profile_starts, 1);
+        EXPECT_EQ(profile_finishes, 0);
+    });
 
     size_t batch_size = 1;
 
@@ -3860,6 +3873,8 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     auto status = with_prefill_only ? components.executor->process(ScheduleOutput{{prefill_only_stream, stream1}}) :
                                       components.executor->process(ScheduleOutput{{stream1}});
     ASSERT_TRUE(status.ok());
+    EXPECT_EQ(profile_starts, 1);
+    EXPECT_EQ(profile_finishes, 1);
     stream1->waitPendingAsyncBookkeeping();
     if (components.executor->useStreamAsync()) {
         const auto state = stream1->getMtpAsyncDeviceState();
@@ -4234,6 +4249,16 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
     test_config.dspark_mask_token_id = 0;
 
     auto components = createMtpExecutorComponents(test_config);
+    int profile_starts   = 0;
+    int profile_finishes = 0;
+    components.executor->setModelForwardCallbacks([&]() { ++profile_starts; }, [&]() { ++profile_finishes; });
+    ASSERT_TRUE(components.executor->process({}).ok());
+    EXPECT_EQ(profile_starts, 0);
+    EXPECT_EQ(profile_finishes, 0);
+    components.fake_draft_model->setForwardObserver([&]() {
+        EXPECT_EQ(profile_starts, 1);
+        EXPECT_EQ(profile_finishes, 0);
+    });
 
     GenerateStreamPtr stream =
         createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
@@ -4330,6 +4355,8 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
 
     auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(profile_starts, 1);
+    EXPECT_EQ(profile_finishes, 1);
     EXPECT_NE(std::thread::id(), processor->invocationThreadId());
     EXPECT_NE(main_thread_id, processor->invocationThreadId());
     EXPECT_EQ((std::vector<int32_t>{2, 1, 3}), processor->observedDraftTokens());
