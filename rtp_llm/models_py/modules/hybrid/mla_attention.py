@@ -219,6 +219,8 @@ class MlaAttention(nn.Module):
                 request_keys=sparse_op.block_table[:, 0],
                 request_ids=sparse_op.mla_params.batch_indice_d[: selection.shape[0]],
             )
+        else:
+            self.offload_plan.runtime.prefetch(self.offload_plan.storage_index + 1)
         return topk_indices
 
     def _run_sparse_indexer(

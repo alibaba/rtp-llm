@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +18,19 @@ class LayerOffloadPlan:
         return self.runtime.storages[self.storage_index]
 
 
-def offload_plan_signature(kv_cache, layer_descs) -> tuple:
+def _paced_fetch_enabled(default: bool) -> bool:
+    try:
+        raw = os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"].strip()
+    except KeyError:
+        raw = ""
+    if raw:
+        return raw.lower() in ("1", "true", "yes", "on")
+    return bool(default)
+
+
+def offload_plan_signature(
+    kv_cache, layer_descs, *, paced_fetch: bool = False
+) -> tuple:
     """Identify all storage/configuration captured by runtimes and writers."""
 
     def tensor_signature(tensor):
@@ -52,6 +65,7 @@ def offload_plan_signature(kv_cache, layer_descs) -> tuple:
                     desc.offload.eviction_policy,
                     storage.hbm_blocks,
                     storage.rows_per_block,
+                    _paced_fetch_enabled(paced_fetch),
                     tensor_signature(storage.generations),
                     tuple(tensor_signature(p) for p in storage.host_planes),
                     tuple(tensor_signature(p) for p in storage.resident_planes),
@@ -61,7 +75,7 @@ def offload_plan_signature(kv_cache, layer_descs) -> tuple:
 
 
 def build_offload_plans(
-    kv_cache, layer_descs
+    kv_cache, layer_descs, *, paced_fetch: bool = False
 ) -> dict[tuple[int, str], LayerOffloadPlan]:
     """Build one runtime per descriptor-declared selection group and cache tag."""
     if kv_cache is None:
@@ -130,6 +144,7 @@ def build_offload_plans(
             owners=owners,
             error=error,
             transfer_stream=stream,
+            paced_fetch=_paced_fetch_enabled(paced_fetch),
         )
         for index, (layer, _, _) in enumerate(entries):
             plans[layer, tag] = LayerOffloadPlan(

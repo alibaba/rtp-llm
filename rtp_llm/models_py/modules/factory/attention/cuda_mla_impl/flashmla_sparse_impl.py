@@ -872,6 +872,8 @@ class SparseMlaImpl(MlaImplBase):
         q_transformed = self._apply_input_bmm(q, layer_id)
         plan.runtime.write(plan.storage_index, data)
         view = plan.runtime.acquire(plan.storage_index)
+        if plan.begin:
+            plan.runtime.prefetch(plan.storage_index + 1)
         attn_output = self.fmha_impl.forward_resident(
             q_transformed, view, layer_id=layer_id
         )
