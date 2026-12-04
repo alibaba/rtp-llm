@@ -6142,6 +6142,7 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelea
 
     const auto main_stream  = cuda_graph::graphGetStreamFromPool(/*is_high_priority=*/false);
     const auto draft_stream = cuda_graph::graphGetStreamFromPool(/*is_high_priority=*/false);
+    torch::Tensor engram_output;
     ASSERT_NE(main_stream, draft_stream);
 
     auto make_spec_update_info = []() {
@@ -6187,6 +6188,7 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelea
         ASSERT_TRUE(components.executor
                         ->dispatchDecodeAsync(warmup_groups,
                                               warmup_output,
+                                              /*target_logprobs=*/{},
                                               /*verify_position_ids=*/torch::Tensor(),
                                               /*kv_cache_block_id=*/torch::Tensor(),
                                               /*kv_cache_kernel_block_id=*/torch::Tensor(),
@@ -6195,7 +6197,8 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelea
                                               /*replay_rounds=*/{},
                                               rejection_event,
                                               draft_event,
-                                              /*target_logprobs=*/{})
+                                              /*engram_anchor=*/{},
+                                              engram_output)
                         .ok());
         components.executor->spec_bookkeeping_runner_.sync(main_stream);
         warmup_stream->releaseResource();
@@ -6262,6 +6265,7 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelea
         ASSERT_TRUE(components.executor
                         ->dispatchDecodeAsync(stream_groups,
                                               spec_output,
+                                              /*target_logprobs=*/{},
                                               /*verify_position_ids=*/torch::Tensor(),
                                               /*kv_cache_block_id=*/torch::Tensor(),
                                               /*kv_cache_kernel_block_id=*/torch::Tensor(),
@@ -6270,7 +6274,8 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelea
                                               /*replay_rounds=*/{},
                                               rejection_event,
                                               draft_event,
-                                              /*target_logprobs=*/{})
+                                              /*engram_anchor=*/{},
+                                              engram_output)
                         .ok());
     }
 
