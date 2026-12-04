@@ -464,43 +464,26 @@ class ModelFactory:
         loop_warmup_budget = 0
         if loop_model:
             from rtp_llm.utils.glm5_layer_repeat import (
-                GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS,
+                GLM5_LOOP_PREFILL_WARMUP_TOKENS,
             )
 
             parallelism = engine_config.parallelism_config
             if parallelism.prefill_cp_config.is_enabled():
                 loop_cp_size = int(parallelism.tp_size)
             block_size = int(model_config.attn_config.tokens_per_block)
-            # The old mock uses seven distinct Top-K snapshots. When a
-            # checkpoint has more indexer anchors, keep the same default
-            # snapshot memory budget by reducing the default query chunk.
+            # Size the startup workspace for the checkpoint's Top-K snapshots.
             snapshots = getattr(model_config, "_glm5_loop_topk_snapshots", 7)
-            query_budget = (
-                GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS * 7 // max(snapshots, 7)
-            )
+            query_budget = GLM5_LOOP_PREFILL_WARMUP_TOKENS * 7 // max(snapshots, 7)
             loop_warmup_budget = max(query_budget, block_size)
-            if (
-                role in (RoleType.PREFILL, RoleType.PDFUSION)
-                and not runtime.use_batch_decode_scheduler
-                and scheduler_config.prefill_chunk_size <= 0
-            ):
-                scheduler_config.prefill_chunk_size = max(
-                    loop_warmup_budget, block_size * loop_cp_size
-                )
-                logging.info(
-                    "GLM5.4 bounds prefill queries to %s tokens per step",
-                    scheduler_config.prefill_chunk_size,
-                )
 
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(
-            fifo_scheduler_config=engine_config.runtime_config.fifo_scheduler_config,
+            fifo_scheduler_config=scheduler_config,
             max_seq_len=model_config.max_seq_len,
             role_type=engine_config.pd_sep_config.role_type,
             use_batch_decode_scheduler=engine_config.runtime_config.use_batch_decode_scheduler,
             seq_size_per_block=model_config.attn_config.tokens_per_block,
         )
-        scheduler_config = engine_config.runtime_config.fifo_scheduler_config
         # Generic MoE executors allocate their fixed-capacity communication
         # buffers while the Python model is constructed. Preserve the finalized
         # scheduler prefill bound on the model config so those buffers cover a

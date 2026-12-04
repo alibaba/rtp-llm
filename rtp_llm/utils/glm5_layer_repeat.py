@@ -10,7 +10,7 @@ GLM5_LOOP_INDEX_TOPK = 2048
 GLM5_LOOP_SWA_WINDOW = 128
 GLM5_LOOP_SWA_TAG = "loop_swa_kv"
 # Seven int32 TopK snapshots occupy 112 MiB at this global query budget.
-GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS = 2048
+GLM5_LOOP_PREFILL_WARMUP_TOKENS = 2048
 
 
 def glm5_loop_pass2_source_layer(config, layer_idx: int) -> int | None:

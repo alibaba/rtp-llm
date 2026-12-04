@@ -120,47 +120,38 @@ class MoeConfigPropagationTest(unittest.TestCase):
                 self.assertEqual(adapter.prefill_max_tokens_per_rank, expected_cap)
                 self.assertEqual(adapter.max_tokens_per_rank, expected_cap)
 
-    def test_loop_prefill_budget_bounds_workspace_without_shortening_context(self):
+    def test_loop_prefill_chunk_follows_scheduler_config(self):
         from rtp_llm.ops import CPRotateMethod
 
-        for role, chunk, cp_size, rows, anchors, expected_chunk, expected_capacity in (
-            (RoleType.PREFILL, 0, 1, 1, None, 2048, 2048),
-            (RoleType.PREFILL, 0, 1, 1, 8, 1792, 1792),
-            (RoleType.PREFILL, 0, 1, 1, 28, 512, 512),
-            (RoleType.PDFUSION, 0, 1, 4, None, 2048, 2048),
-            (RoleType.PREFILL, 8192, 1, 4, None, 8192, 8192),
-            (RoleType.PREFILL, 255, 1, 1, None, 192, 192),
-            (RoleType.PREFILL, 256, 2, 4, None, 256, 512),
-            (RoleType.PREFILL, 0, 8, 4, None, 2048, 4096),
-            (RoleType.PREFILL, 0, 2, 4096, None, 2048, 4096),
-            (RoleType.DECODE, 0, 1, 1, None, 0, 1000000),
+        for role, chunk, cp_size, rows, expected_chunk, expected_capacity in (
+            (RoleType.PREFILL, None, 1, 1, 0, 1000000),
+            (RoleType.PDFUSION, None, 1, 4, 0, 4000000),
+            (RoleType.PREFILL, 0, 8, 4, 0, 4000000),
+            (RoleType.PREFILL, 8192, 1, 4, 8192, 8192),
+            (RoleType.PREFILL, 255, 1, 1, 192, 192),
+            (RoleType.PREFILL, 256, 2, 4, 256, 512),
+            (RoleType.DECODE, None, 1, 1, 0, 1000000),
         ):
-            with self.subTest(
-                role=role, chunk=chunk, cp_size=cp_size, rows=rows, anchors=anchors
-            ):
+            with self.subTest(role=role, chunk=chunk, cp_size=cp_size, rows=rows):
                 config = ModelConfig()
                 config.max_seq_len = 1000000
                 config.num_layers = 106
                 config._glm5_layer_source_ids = tuple(range(106))
-                if anchors is not None:
-                    config._glm5_loop_topk_snapshots = anchors
                 config.attn_config.tokens_per_block = 64
-                scheduler = SimpleNamespace(
-                    max_context_batch_size=rows,
-                    max_batch_tokens_size=0,
-                    prefill_chunk_size=chunk,
-                )
+                runtime = RuntimeConfig()
+                runtime.use_batch_decode_scheduler = False
+                runtime.warm_up = False
+                scheduler = runtime.fifo_scheduler_config
+                scheduler.max_context_batch_size = rows
+                scheduler.max_batch_tokens_size = 0
+                if chunk is not None:
+                    scheduler.prefill_chunk_size = chunk
                 parallelism = ParallelismConfig()
                 parallelism.tp_size = cp_size
                 if cp_size > 1:
                     parallelism.prefill_cp_config.method = CPRotateMethod.ALL_GATHER
                 engine = SimpleNamespace(
-                    runtime_config=SimpleNamespace(
-                        fifo_scheduler_config=scheduler,
-                        model_name="",
-                        use_batch_decode_scheduler=False,
-                        warm_up=False,
-                    ),
+                    runtime_config=runtime,
                     pd_sep_config=SimpleNamespace(role_type=role),
                     parallelism_config=parallelism,
                     kv_cache_config=KVCacheConfig(),
