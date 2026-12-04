@@ -2,7 +2,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <string>
+#include <vector>
 
+#include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
@@ -57,7 +61,8 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder);
+                                           TensorHolder&        host_holder,
+                                           bool                 skip_multimodal_shift = false);
 
 /** Prepare draft KV prefill for tokens accepted by target verification.
  * accept_tokens: [batch_size, propose_step + 1]; accept_len includes any retained correction/bonus token.
@@ -147,6 +152,20 @@ std::string finishDSparkCachePublication(ModelBase*                       target
                                          const torch::Stream&             sync_stream,
                                          torch::Tensor&                   status,
                                          const std::function<bool(bool)>& reduce_status = {});
+
+/** Alias draft KV pool layers (e.g. Hy4 DFLY hy_kv -> target layers) when all
+ * requested target layers exist in target_layout with matching buffer geometry.
+ * Leaves draft_layout unchanged and populates reason on any mismatch. */
+bool aliasSharedTargetKvLayout(const GroupedCacheLayerLayout&                      target_layout,
+                               GroupedCacheLayerLayout&                            draft_layout,
+                               const std::map<std::string, std::vector<int64_t>>& shared_tag_layers,
+                               std::string*                                        reason = nullptr);
+
+/** Query Python draft model shared_target_kv_layers(), apply aliasSharedTargetKvLayout()
+ * when declared, and notify set_shared_target_kv_enabled(true) on success. */
+bool maybeAliasSharedTargetKvLayout(const GroupedCacheLayerLayout& target_layout,
+                                    GroupedCacheLayerLayout&       draft_layout,
+                                    const pybind11::object&        py_sp_model);
 
 }  // namespace mtp
 }  // namespace rtp_llm

@@ -26,6 +26,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #undef private
 
+#include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
@@ -2308,6 +2309,43 @@ TEST_F(NormalEngineCustomOutputTest, testPrefillOnlySkipsCustomSelectorAndComple
     EXPECT_TRUE(invalid_stream->hasError());
     EXPECT_EQ(invalid_stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(calls, 3);
+}
+
+TEST_F(NormalEngineCustomOutputTest, testNullCustomOutputHandlerAllowed) {
+    auto main_mod = py::module_::import("__main__");
+    if (!py::hasattr(main_mod, "PyModelInitResources")) {
+        py::class_<torch_ext::PyModelInitResources>(main_mod, "PyModelInitResources");
+    }
+    py::dict scope;
+    py::exec(R"(
+class _NullCustomOutputPyModel:
+    custom_output_handler = None
+    def initialize(self, init_resources):
+        return True
+    def run_post_layers(self, *args, **kwargs):
+        raise NotImplementedError()
+    def forward(self, inputs):
+        return None
+    def close(self):
+        pass
+)",
+             scope);
+
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.hw_kernel_config.enable_cuda_graph             = false;
+    params.hw_kernel_config.enable_dynamic_decode_backend = false;
+    params.py_model                                       = scope["_NullCustomOutputPyModel"]();
+    scope.clear();
+    {
+        py::gil_scoped_release release;
+        NormalEngine           engine(params, nullptr);
+        EXPECT_FALSE(engine.custom_output_selector_);
+        EXPECT_TRUE(engine.stop().ok());
+    }
+    params.py_model = py::object();
 }
 
 TEST_F(NormalEngineTest, testSimple) {

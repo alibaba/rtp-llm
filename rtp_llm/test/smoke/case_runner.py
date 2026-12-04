@@ -2,6 +2,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import threading
@@ -54,6 +55,37 @@ from smoke.worker_status_comparer import WorkerStatusComparer
 from rtp_llm.test.utils.coredump_util import summarize_and_cleanup_coredumps
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 from rtp_llm.utils.util import str_to_bool
+
+
+def _parse_startup_health_check_timeout(
+    smoke_args_str: Optional[str], default: int = 3600
+) -> int:
+    """Resolve explicit ``--startup_health_check_timeout`` from smoke args, honoring values < and > default."""
+    if not smoke_args_str:
+        return default
+    try:
+        tokens = shlex.split(smoke_args_str)
+    except ValueError:
+        tokens = smoke_args_str.split()
+    value: Optional[int] = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        raw = None
+        if tok.startswith("--startup_health_check_timeout="):
+            raw = tok.split("=", 1)[1]
+        elif tok == "--startup_health_check_timeout" and i + 1 < len(tokens):
+            raw = tokens[i + 1]
+            i += 1
+        if raw is not None:
+            try:
+                parsed = int(raw)
+                if parsed > 0:
+                    value = parsed
+            except ValueError:
+                pass
+        i += 1
+    return value if value is not None else default
 
 
 def _iterate_modidfy_qr(origin: Dict[str, Any], new: Dict[str, Any]):
@@ -926,6 +958,7 @@ class CaseRunner(object):
             else task_info.model_path
         )
 
+        startup_timeout = _parse_startup_health_check_timeout(smoke_args_str, default=3600)
         ret = server_manager.start_server(
             task_info.model_path,
             task_info.model_type,
@@ -933,7 +966,7 @@ class CaseRunner(object):
             task_info.lora_infos,
             task_info.ptuning_path,
             True,
-            3600,
+            startup_timeout,
         )
         if task_info.update_lora_infos != None:
             for update_lora_info in task_info.update_lora_infos:

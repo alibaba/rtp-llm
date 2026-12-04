@@ -1,0 +1,264 @@
+{
+  "model_type": "ernie5_5_moe",
+  "model_path": "baidu/ERNIE-5.5-Flash-Preview",
+  "query_result": [
+    {
+      "name": "factual_qa_thinking_on",
+      "endpoint": "/v1/chat/completions",
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the capital of France? Reply with the city name and one brief sentence."
+          }
+        ],
+        "max_tokens": 512,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "extra_configs": {
+          "top_k": 1
+        }
+      },
+      "expect_contract": {
+        "require_thinking": true,
+        "content_contains": [
+          "Paris"
+        ],
+        "finish_reason": "stop"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Paris is the capital of France.",
+              "reasoning_content": "We need to respond to user: \"What is the capital of France? Reply with the city name and one brief sentence.\" Need final answer city name and one brief sentence. Simple. Ensure only city name and one brief sentence. Could be \"Paris. It is the capital of France.\" But asks reply with city name and one brief sentence. Maybe \"Paris. It is the capital of France.\" That's two sentences? City name maybe fragment. Need one brief sentence? \"Paris is the capital of France.\" That's city name and one sentence. Good."
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      },
+      "result_alternatives": [
+        {
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "Paris. It is the capital of France.",
+                "reasoning_content": "We need to respond to user: \"What is the capital of France? Reply with the city name and one brief sentence.\" Need final answer city name and one brief sentence. Simple. Ensure only city name and one brief sentence. Could be \"Paris. It is the capital of France.\" That's city name and one brief sentence? The first is city name, second sentence. Maybe \"Paris. It is the capital of France.\" Good."
+              },
+              "finish_reason": "stop"
+            }
+          ]
+        },
+        {
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "Paris. It is the capital and largest city of France.",
+                "reasoning_content": "We need to respond to user: \"What is the capital of France? Reply with the city name and one brief sentence.\" Need final answer city name and one brief sentence. Keep concise."
+              },
+              "finish_reason": "stop"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "reasoning_math",
+      "endpoint": "/v1/chat/completions",
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Compute (17 * 23) - 19 carefully and state only the final integer on the last line."
+          }
+        ],
+        "max_tokens": 768,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "extra_configs": {
+          "top_k": 1
+        }
+      },
+      "expect_contract": {
+        "require_thinking": true,
+        "content_contains": [
+          "372"
+        ],
+        "finish_reason": "stop"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "372",
+              "reasoning_content": "We need answer compute (17*23)-19. 17*23=391. minus19=372. Need state only final integer on last line. Could just final line 372. Ensure no extra? \"state only the final integer on the last line.\" We can output just 372."
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    },
+    {
+      "name": "thinking_disabled",
+      "endpoint": "/v1/chat/completions",
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Explain speculative decoding in two concise sentences."
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "extra_configs": {
+          "top_k": 1
+        }
+      },
+      "expect_contract": {
+        "require_thinking": false,
+        "min_content_chars": 40,
+        "finish_reason": "stop"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Speculative decoding accelerates text generation by using a smaller, faster \"draft\" model to guess multiple future tokens, which a larger \"target\" model then verifies in a single parallel pass. Accepted tokens are kept while rejected ones are discarded, ensuring the output distribution remains identical to the target model while reducing latency.",
+              "reasoning_content": null
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tool_call_weather",
+      "endpoint": "/v1/chat/completions",
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Check the weather forecast for Beijing for the next 3 days."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get weather forecast for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 768,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "extra_configs": {
+          "top_k": 1
+        }
+      },
+      "expect_contract": {
+        "tool_name": "get_weather",
+        "tool_arg_contains": "Beijing",
+        "finish_reason": "tool_calls"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "reasoning_content": "The user wants a weather forecast for Beijing for the next 3 days. I have a tool `get_weather` that takes `city` (string) and `days` (integer).\nLet's call `get_weather` with `city: \"Beijing\"` and `days: 3`.",
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "type": "function",
+                  "function": {
+                    "name": "get_weather",
+                    "arguments": "{\"city\": \"Beijing\", \"days\": 3}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ]
+      }
+    },
+    {
+      "name": "chinese_qa_thinking_off",
+      "endpoint": "/v1/chat/completions",
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "请用两句话简洁解释为什么树叶在秋天会变黄。"
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "extra_configs": {
+          "top_k": 1
+        }
+      },
+      "expect_contract": {
+        "require_thinking": false,
+        "content_contains": [
+          "叶绿素"
+        ],
+        "finish_reason": "stop"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "因为秋季气温下降和日照缩短，树叶停止制造叶绿素，原本被掩盖的黄色类胡萝卜素便显现出来。同时，树叶中残留的糖分在光照下也会转化为红色的花青素，从而呈现出多彩的秋色。",
+              "reasoning_content": null
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    }
+  ]
+}

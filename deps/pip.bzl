@@ -38,9 +38,25 @@ PIP_INDEX_ENVSUBST = [
     "PIP_ADDITIONAL_INDEX_URL",
 ]
 
+COMMON_ANNOTATIONS = {
+    # rules_python unpacks wheel .data/scripts/ninja into bin/ninja and omits
+    # bin/* from py_library(name = "pkg") data by default; expose bin/* so
+    # FlashInfer and torch.utils.cpp_extension JIT resolve ninja hermetically
+    # from Bazel runfiles without relying on a manual host venv.
+    "ninja": package_annotation(
+        additive_build_content = """
+filegroup(
+    name = "bin_files",
+    srcs = glob(["bin/*"], allow_empty = True),
+)
+""",
+        data = [":bin_files"],
+    ),
+}
+
 # FlashInfer 0.6.9 plans decode on the CPU; avoid Python scalar-Tensor iteration.
 # Apply only to the listed FlashInfer 0.6.9 wheels for CUDA 12.9.
-FLASHINFER_069_ANNOTATIONS = {
+FLASHINFER_069_ANNOTATIONS = dict(COMMON_ANNOTATIONS, **{
     "flashinfer-python": package_annotation(
         whl_patches = {
             "@rtp_llm//patches/flashinfer:0016-python-decode-max-kv-len.patch": json.encode({
@@ -53,9 +69,9 @@ FLASHINFER_069_ANNOTATIONS = {
             }),
         },
     ),
-}
+})
 
-CUDA13_ANNOTATIONS = {
+CUDA13_ANNOTATIONS = dict(COMMON_ANNOTATIONS, **{
     "flashinfer-python": package_annotation(
         data = [":dist_info"],
         whl_patches = {
@@ -67,20 +83,21 @@ CUDA13_ANNOTATIONS = {
     ),
     # rules_python omits RECORD by default; retain it for the compiler integrity check.
     "nvidia-cutlass-dsl-libs-cu13": package_annotation(data = [":dist_info"]),
-}
+})
 CUDA13_ANNOTATIONS["deep-gemm"] = package_annotation(
+    data = [":dist_info"],
     whl_patches = {
         "@rtp_llm//patches/deep_gemm:0002-normal-gemm-pdl-trigger.patch": json.encode({
             "whls": [
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+                "deep_gemm-2.8.2+5387c2b.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+5387c2b.cu132-cp310-cp310-linux_aarch64.whl",
             ],
             "patch_strip": 1,
         }),
         "@rtp_llm//patches/deep_gemm:0003-dsv41-swa-kv-numerical-boundaries.patch": json.encode({
             "whls": [
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+                "deep_gemm-2.8.2+5387c2b.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+5387c2b.cu132-cp310-cp310-linux_aarch64.whl",
             ],
             "patch_strip": 1,
         }),
@@ -98,6 +115,7 @@ CUDA13_ANNOTATIONS["flash-attn-4"] = package_annotation(
 def pip_deps():
     pip_parse(
         name = "pip_cpu_torch",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_cpu.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
@@ -107,6 +125,7 @@ def pip_deps():
 
     pip_parse(
         name = "pip_arm_torch",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_arm.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
@@ -116,6 +135,7 @@ def pip_deps():
 
     pip_parse(
         name = "pip_ppu_torch",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_ppu.txt",
         python_interpreter = "/opt/conda312/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
@@ -125,6 +145,7 @@ def pip_deps():
 
     pip_parse(
         name = "pip_gpu_cuda12_torch",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_gpu_cuda12.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
@@ -179,6 +200,7 @@ def pip_deps():
 
     pip_parse(
         name = "pip_gpu_rocm_torch",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_rocm.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
@@ -192,6 +214,7 @@ def pip_deps():
     # dormant there.
     pip_parse(
         name = "pip",
+        annotations = COMMON_ANNOTATIONS,
         requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_gpu_cuda12.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,

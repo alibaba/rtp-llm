@@ -22,6 +22,7 @@ librosa
 lru-dict
 matplotlib
 nest_asyncio
+ninja==1.13.0
 numpy<2.0a0,>=1.25
 onnx==1.16.0
 openai
@@ -40,6 +41,7 @@ pydantic
 pynvml
 pyodps
 pyOpenSSL==24.1.0
+requests
 safetensors
 sentence-transformers==5.2.0
 sentencepiece==0.2.0

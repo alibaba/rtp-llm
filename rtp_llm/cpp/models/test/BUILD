@@ -106,6 +106,7 @@ cc_binary(
 pywrapped_model_test_data = [
     ":th_pywrapped_model_cache_store_integration_test",
     "//rtp_llm/models_py:hidden_state_capture_sources",
+    "//rtp_llm/models_py:post_layers_sources",
 ]
 
 pywrapped_model_test_deps = [
@@ -122,7 +123,10 @@ py_test(
         "pywrapped_model_cache_store_integration_test.py",
     ],
     main = "native_lm_head_test.py",
-    data = [":th_pywrapped_model_cache_store_integration_test"],
+    data = [
+        ":th_pywrapped_model_cache_store_integration_test",
+        "//rtp_llm/models_py:post_layers_sources",
+    ],
     deps = pywrapped_model_test_deps,
     env = {"TEST_USING_DEVICE": "CUDA"},
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
@@ -137,7 +141,10 @@ py_test(
     ],
     main = "native_lm_head_test.py",
     args = ["NativeLmHeadTpTest"],
-    data = [":th_pywrapped_model_cache_store_integration_test"],
+    data = [
+        ":th_pywrapped_model_cache_store_integration_test",
+        "//rtp_llm/models_py:post_layers_sources",
+    ],
     deps = pywrapped_model_test_deps,
     env = {"TEST_USING_DEVICE": "CUDA", "GPU_COUNT": "2"},
     exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "2"},

@@ -15,7 +15,7 @@ otherwise the existing 1.0 contract is preserved. Per-block activation scaling
 remains dynamic. Online weights are not a calibrated checkpoint.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -38,7 +38,7 @@ from rtp_llm.models_py.kernels.cuda.quant_layouts import (
     convert_fp8_moe_to_fp4_ue8m0,
     quantize_moe_weight_to_fp4_ue8m0,
 )
-from rtp_llm.utils.model_weight import W, identity
+from rtp_llm.utils.model_weight import W, identity, is_ernie55_weight
 
 FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = 448.0
@@ -174,6 +174,112 @@ def _moe_input_scale_name(name: str) -> str:
     raise ValueError(f"unsupported moe weight: {name}")
 
 
+def resolve_nvfp4_quant_params(
+    quant_config: QuantizationConfig,
+) -> Tuple[int, float, Any]:
+    """Return ``(block_size, input_scale, cache)`` for online NVFP4 MoE loaders."""
+    raw_bs = quant_config.group_size()
+    block_size = max(int(raw_bs or NVFP4_BLOCK_SIZE), NVFP4_BLOCK_SIZE)
+    activation_amax = quant_config.activation_amax
+    input_scale = (
+        1.0
+        if activation_amax is None
+        else float(activation_amax) / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
+    )
+    if not 0 < input_scale < float("inf"):
+        raise ValueError("online NVFP4 activation amax must be finite and positive")
+    cache = None
+    cache_dir = quant_config.online_cache_dir
+    if cache_dir:
+        from rtp_llm.model_loader.nvfp4_cache import Nvfp4ExpertCache
+
+        cache = Nvfp4ExpertCache(cache_dir)
+    return block_size, input_scale, cache
+
+
+def quantize_selected_experts_nvfp4(
+    raw_loader: MoeAtomicWeight,
+    tensor_source: TensorSource,
+    layer_id: Optional[int],
+    selected: List[int],
+    *,
+    load_config: LoadConfig,
+    names: Tuple[str, str, str, str],
+    block_size: int,
+    input_scale: float,
+    cache: Any = None,
+    source_fp8: bool = False,
+    load_device: str = "cpu",
+    quant_device: str = "cpu",
+    out_device: Optional[str] = None,
+) -> Dict[str, torch.Tensor]:
+    """Quantize ``selected`` experts one-by-one into stacked NVFP4 buffers."""
+    k_name, s_name, s2_name, is_name = names
+    work_dev = torch.device(quant_device)
+    output: Optional[Dict[str, torch.Tensor]] = None
+
+    for idx, expert_id in enumerate(selected):
+
+        class _SingleExpertLoadConfig(LoadConfig):
+            expert_override: int = 0
+
+            def get_selected_experts(self, requested_layer, expert_count):
+                return [self.expert_override]
+
+        single_lc = _SingleExpertLoadConfig.model_construct(
+            expert_override=expert_id, **load_config.__dict__
+        )
+        kernel_dict = raw_loader._load_raw_tensor(
+            tensor_source, layer_id, load_device, single_lc
+        )
+        weight = kernel_dict[raw_loader.name]
+        if weight.ndim != 3 or weight.shape[0] != 1:
+            raise ValueError(
+                f"online NVFP4 expected [1, N, K], got {tuple(weight.shape)}"
+            )
+        if cache is None:
+            packed, scale, scale_2 = quantize_expert_to_nvfp4(
+                weight[0].to(work_dev) if weight.device != work_dev else weight[0],
+                block_size,
+            )
+        else:
+            packed, scale, scale_2 = cache.get_or_quantize(
+                weight[0],
+                block_size=block_size,
+                input_scale=input_scale,
+                identity=dict(
+                    layer=layer_id,
+                    expert=int(expert_id),
+                    weight=k_name,
+                    source_templates=[item.name for item in raw_loader.weights],
+                    **({"source_format": "fp8-block128"} if source_fp8 else {}),
+                ),
+            )
+            scale_2 = scale_2.reshape(())
+
+        dst_dev = torch.device(out_device) if out_device is not None else packed.device
+        if output is None:
+            output = {
+                k_name: torch.empty(
+                    (len(selected), *packed.shape), dtype=packed.dtype, device=dst_dev
+                ),
+                s_name: torch.empty(
+                    (len(selected), *scale.shape), dtype=scale.dtype, device=dst_dev
+                ),
+                s2_name: torch.empty(len(selected), dtype=torch.float32, device=dst_dev),
+                is_name: torch.full(
+                    (len(selected),), input_scale, dtype=torch.float32, device=dst_dev
+                ),
+            }
+        output[k_name][idx].copy_(packed.to(dst_dev))
+        output[s_name][idx].copy_(scale.to(dst_dev))
+        output[s2_name][idx].copy_(scale_2.to(dst_dev))
+        del weight, kernel_dict, packed, scale, scale_2
+
+    assert output is not None
+    return output
+
+
 class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
     """Online NVFP4 weight loader for MoE ``moe_w1``/``moe_w2`` only."""
 
@@ -247,25 +353,14 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
         self.scale = scale
         self.scale_2 = scale_2
         self.input_scale = input_scale
-        self._block_size = max(quant_config.group_size(), NVFP4_BLOCK_SIZE)
         self._source_fp8_block_size = getattr(
             quant_config, "source_fp8_block_size", None
         )
         if self._source_fp8_block_size not in (None, 128):
             raise ValueError("online NVFP4 supports only block128 FP8 source weights")
-        self._cache = None
-        if quant_config.online_cache_dir:
-            from rtp_llm.model_loader.nvfp4_cache import Nvfp4ExpertCache
-
-            self._cache = Nvfp4ExpertCache(quant_config.online_cache_dir)
-        activation_amax = quant_config.activation_amax
-        self._input_scale = (
-            1.0
-            if activation_amax is None
-            else float(activation_amax) / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
+        self._block_size, self._input_scale, self._cache = resolve_nvfp4_quant_params(
+            quant_config
         )
-        if not 0 < self._input_scale < float("inf"):
-            raise ValueError("online NVFP4 activation amax must be finite and positive")
 
     def get_tensor_names(
         self, layer_id: Optional[int], load_config: LoadConfig
@@ -319,72 +414,25 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
             tensor_source = _Fp8ExpertTensorSource(
                 tensor_source, self._source_fp8_block_size
             )
-        output = None
-        for expert_index, expert_id in enumerate(selected):
-
-            class ExpertLoadConfig:
-                def __getattr__(self, name):
-                    return getattr(load_config, name)
-
-                def get_selected_experts(self, requested_layer, expert_count):
-                    return [expert_id]
-
-            kernel_dict = self.kernel._load_raw_tensor(
-                tensor_source, layer_id, device, ExpertLoadConfig()
-            )
-            weight = kernel_dict[self.kernel.name]
-            if weight.ndim != 3 or weight.shape[0] != 1:
-                raise ValueError("online NVFP4 expected exactly one expert")
-            if self._cache is None:
-                packed, scale, scale_2 = quantize_expert_to_nvfp4(
-                    weight[0], self._block_size
-                )
-            else:
-                packed, scale, scale_2 = self._cache.get_or_quantize(
-                    weight[0],
-                    block_size=self._block_size,
-                    input_scale=self._input_scale,
-                    identity=dict(
-                        layer=layer_id,
-                        expert=int(expert_id),
-                        weight=self.kernel.name,
-                        source_templates=[item.name for item in self.kernel.weights],
-                        **(
-                            {"source_format": "fp8-block128"}
-                            if self._source_fp8_block_size is not None
-                            else {}
-                        ),
-                    ),
-                )
-                scale_2 = scale_2.reshape(())
-            if output is None:
-                output = {
-                    self.kernel.name: torch.empty(
-                        (len(selected), *packed.shape),
-                        dtype=packed.dtype,
-                        device=packed.device,
-                    ),
-                    self.scale.name: torch.empty(
-                        (len(selected), *scale.shape),
-                        dtype=scale.dtype,
-                        device=scale.device,
-                    ),
-                    self.scale_2.name: torch.empty(
-                        len(selected), dtype=torch.float32, device=packed.device
-                    ),
-                    # This explicit activation range is not calibration.
-                    self.input_scale.name: torch.full(
-                        (len(selected),),
-                        self._input_scale,
-                        dtype=torch.float32,
-                        device=packed.device,
-                    ),
-                }
-            output[self.kernel.name][expert_index].copy_(packed)
-            output[self.scale.name][expert_index].copy_(scale)
-            output[self.scale_2.name][expert_index].copy_(scale_2)
-            del weight, kernel_dict, packed, scale, scale_2
-        return output
+        return quantize_selected_experts_nvfp4(
+            self.kernel,
+            tensor_source,
+            layer_id,
+            list(selected),
+            load_config=load_config,
+            names=(
+                self.kernel.name,
+                self.scale.name,
+                self.scale_2.name,
+                self.input_scale.name,
+            ),
+            block_size=self._block_size,
+            input_scale=self._input_scale,
+            cache=self._cache,
+            source_fp8=self._source_fp8_block_size is not None,
+            load_device=device,
+            quant_device=device,
+        )
 
     def _postprocess(
         self,
@@ -655,6 +703,8 @@ class OnlineModelOptFp4HybridFp8AttnWeight(LoadQuantPerBlockFp8Weight):
         if getattr(quant_config, "hybrid_attn_quant_method", None) != "FP8_PER_BLOCK":
             return False
         if isinstance(src_weight_info, MoeAtomicWeight):
+            return False
+        if is_ernie55_weight(src_weight_info):
             return False
         name = src_weight_info.name
         if name in cls._excluded_names:

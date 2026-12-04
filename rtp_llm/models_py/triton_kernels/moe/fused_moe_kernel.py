@@ -318,8 +318,11 @@ def moe_align_block_size_torch(
         expert_ids: [max_blocks] expert id for each block
         num_tokens_post_padded: [1] scalar tensor (actual used count, on GPU)
 
-    Requires every route id to be in ``[0, num_experts)``.  EP padding
-    sentinels must be filtered or remapped by the caller before this helper.
+    Route ids are expected in ``[0, num_experts)``.  EP padding sentinels
+    (-1) and stray out-of-range ids are tolerated: they are clamped into the
+    expert 0 / expert ``num_experts - 1`` regions, matching the per-expert
+    counts, so the layout stays valid (their routed weight is expected to be
+    0, making the extra dispatched tokens no-ops).
     """
     M, top_k = topk_ids.shape
     num_valid = M * top_k
@@ -341,9 +344,13 @@ def moe_align_block_size_torch(
     tokens_per_expert = torch.zeros(
         num_experts, dtype=torch.int32, device=topk_ids.device
     )
-    clamped_ids = flat_ids.clamp(min=0, max=num_experts - 1).long()
+    # Keep the sort key in the input dtype: argsort on int64 is ~55% slower
+    # than int32; only scatter_add_ requires int64 indices.
+    clamped_ids = flat_ids.clamp(min=0, max=num_experts - 1)
     tokens_per_expert.scatter_add_(
-        0, clamped_ids, torch.ones(num_valid, dtype=torch.int32, device=topk_ids.device)
+        0,
+        clamped_ids.long(),
+        torch.ones(num_valid, dtype=torch.int32, device=topk_ids.device),
     )
     padded_counts = ((tokens_per_expert + block_size - 1) // block_size) * block_size
 
@@ -356,9 +363,15 @@ def moe_align_block_size_torch(
         num_experts : num_experts + 1
     ]  # [1] view, stays on GPU
 
-    # Sort tokens by expert + compute positions (reuse cumsum for expert_start)
-    sorted_order = flat_ids.argsort(stable=True)
-    sorted_expert_ids = flat_ids[sorted_order]
+    # Sort tokens by expert + compute positions (reuse cumsum for expert_start).
+    # Route ids are clamped for the layout so EP padding sentinels (-1, whose
+    # routed weight is 0) and any stray out-of-range id land in expert 0 /
+    # expert E-1 regions instead of indexing expert_start / expert_offsets out
+    # of bounds (torch negative wrap would silently corrupt the layout and a
+    # device-side assert kills the context). tokens_per_expert above clamps
+    # identically, so counts and layout stay consistent.
+    sorted_order = clamped_ids.argsort(stable=True)
+    sorted_expert_ids = clamped_ids[sorted_order]
 
     # expert_start[i] = sum(tokens_per_expert[:i]) — reuse tokens_per_expert cumsum
     expert_start = torch.zeros(num_experts, dtype=torch.int32, device=topk_ids.device)
@@ -417,10 +430,12 @@ def get_default_config(
     avg_tokens_per_expert = M * top_k / max(E, 1)
 
     if avg_tokens_per_expert <= 2:
-        # Decode / very small batch: maximize N-parallelism
+        # Decode / very small batch: maximize N-parallelism. At exactly M == 1
+        # the N-block cannot fill with useful work and BLOCK_N=64 measures
+        # faster on SM89/SM103; at M >= 4 the wider BLOCK_N=128 wins.
         return {
             "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_N": 64 if M == 1 else 128,
             "BLOCK_SIZE_K": 64,
             "GROUP_SIZE_M": 1,
             "num_warps": 8,
@@ -456,3 +471,78 @@ def get_default_config(
             "num_warps": 4,
             "num_stages": 3,
         }
+
+
+@triton.jit
+def _topk_sum_kernel(
+    out_ptr,  # [M, K] output
+    in_ptr,  # [M, top_k, K] input
+    M,
+    K,
+    stride_im,
+    stride_it,
+    stride_ik,
+    stride_om,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    m_mask = offs_m < M
+    k_mask = offs_k < K
+
+    acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+    for t in tl.static_range(TOP_K):
+        val = tl.load(
+            in_ptr
+            + offs_m[:, None] * stride_im
+            + t * stride_it
+            + offs_k[None, :] * stride_ik,
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        acc += val
+    tl.store(
+        out_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * 1,
+        acc.to(out_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & k_mask[None, :],
+    )
+
+
+def fused_topk_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sum ``[M, top_k, K]`` over ``dim=1`` in one Triton kernel.
+
+    Replaces ``x.sum(dim=1)`` in the fused-MoE epilogue: a single pass that
+    streams the ``top_k`` rows per token through registers instead of
+    torch's generic reduction, with fp32 accumulation matching torch within
+    bf16 rounding.
+    """
+    if x.dim() != 3 or not x.is_cuda:
+        return x.sum(dim=1)
+    M, top_k, K = x.shape
+    if M == 0 or top_k <= 1 or top_k > 64 or K < 512:
+        return x.sum(dim=1)
+    if x.stride(2) != 1:
+        x = x.contiguous()
+    out = torch.empty((M, K), device=x.device, dtype=x.dtype)
+    block_k = min(1024, triton.next_power_of_2(K))
+    block_m = 1 if K >= 4096 else 2
+    grid = (triton.cdiv(M, block_m), triton.cdiv(K, block_k))
+    _topk_sum_kernel[grid](
+        out,
+        x,
+        M,
+        K,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        out.stride(0),
+        TOP_K=top_k,
+        BLOCK_K=block_k,
+        BLOCK_M=block_m,
+        num_warps=8,
+    )
+    return out

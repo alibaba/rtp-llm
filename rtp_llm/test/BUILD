@@ -503,6 +503,13 @@ py_test(
 )
 
 py_test(
+    name = "chat_completion_request_test",
+    srcs = ["chat_completion_request_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "qwen4_request_admission_test",
     srcs = ["qwen4_request_admission_test.py"],
     env = {"GPU_COUNT": "0"},

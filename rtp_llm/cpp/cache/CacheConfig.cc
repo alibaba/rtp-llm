@@ -29,7 +29,7 @@ std::string cacheGroupPolicySummary(const CacheGroupPolicy& policy) {
        << ", active_tail_blocks=" << policy.active_tail_blocks << ", shared_chunk_state=" << policy.shared_chunk_state
        << ", validate_tail_blocks=" << policy.validate_tail_blocks
        << ", cp_mapping=" << static_cast<int>(policy.cp_mapping) << ", cp_slice=" << static_cast<int>(policy.cp_slice)
-       << '}';
+       << ", allow_draft_only=" << policy.allow_draft_only << '}';
     return os.str();
 }
 
@@ -227,6 +227,34 @@ std::shared_ptr<const CacheTopology> CacheConfig::activeModelTopologyPtr() const
     return CacheTopology::create(std::move(groups), std::move(layers));
 }
 
+const GroupBase* CacheConfig::soleMainModelGroup() const {
+    if (cache_topology == nullptr) {
+        return nullptr;
+    }
+    const auto& topo_groups = cache_topology->groups();
+    if (topo_groups.size() == 1) {
+        return &topo_groups.front();
+    }
+    if (model_has_multiple_cache_groups || layer_num == 0) {
+        return nullptr;
+    }
+    const GroupBase* sole_main = nullptr;
+    for (const auto& group : topo_groups) {
+        const auto layer_ids          = cache_topology->layerIdsForGroup(group.tag);
+        const bool touches_main_layer = std::any_of(layer_ids.begin(), layer_ids.end(), [this](int lid) {
+            return lid >= 0 && static_cast<uint32_t>(lid) < layer_num;
+        });
+        if (!touches_main_layer && group.policy.allow_draft_only) {
+            continue;
+        }
+        if (sole_main != nullptr) {
+            return nullptr;
+        }
+        sole_main = &group;
+    }
+    return sole_main;
+}
+
 std::shared_ptr<CacheConfig>
 CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index, uint32_t main_layer_num) {
     RTP_LLM_CHECK_WITH_INFO(local_kv_cache_sharded == propose_config.local_kv_cache_sharded,
@@ -237,22 +265,25 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
 
     const auto default_alias_target_gid = resolveDefaultMTPGroupAlias(*this, propose_config);
     bool       any_group                = false;
+    bool       draft_adds_group         = false;
     for (const auto& propose_group : propose_config.topology().groups()) {
         const auto& tag              = propose_group.tag;
         const bool  has_exact_target = std::any_of(topology().groups().begin(),
                                                   topology().groups().end(),
                                                   [&tag](const auto& group) { return group.tag == tag; });
+        if (!has_exact_target && propose_group.policy.allow_draft_only) {
+            draft_adds_group = true;
+        }
         // Every declared draft segment needs backing in an existing target
-        // pool. Dropping an unmatched tag would also omit its memory budget.
-        RTP_LLM_CHECK_WITH_INFO(has_exact_target || (!any_group && default_alias_target_gid.has_value()),
+        // pool, unless explicitly marked as draft-only so merge adds it to the
+        // coordinator topology with zero main layers.
+        RTP_LLM_CHECK_WITH_INFO(has_exact_target || (!any_group && default_alias_target_gid.has_value())
+                                    || propose_group.policy.allow_draft_only,
                                 "CacheConfig::mergeMTPModule unmapped draft cache group tag=%s",
                                 tag.c_str());
         any_group = true;
     }
     auto sub_cfg = std::make_shared<CacheConfig>(propose_config);
-    /** Draft groups are rebuilt against target groups below; their wire format must
-     * inherit the target's effective policy, including configs built without a model flag. */
-    sub_cfg->model_has_multiple_cache_groups = usesGroupCacheTransferPolicy();
 
     const auto mtp_layer_num = propose_config.layer_num;
     RTP_LLM_CHECK_WITH_INFO(mtp_layer_num > 0, "CacheConfig::mergeMTPModule requires module layers");
@@ -261,6 +292,23 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
     RTP_LLM_CHECK_WITH_INFO(total_layers <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
                             "CacheConfig::mergeMTPModule layer count exceeds int range");
     auto target_groups = topology().groups();
+    if (draft_adds_group) {
+        for (const auto& propose_group : propose_config.topology().groups()) {
+            const bool has_exact_target = std::any_of(target_groups.begin(),
+                                                      target_groups.end(),
+                                                      [&](const auto& group) { return group.tag == propose_group.tag; });
+            if (!has_exact_target && propose_group.policy.allow_draft_only) {
+                GroupBase draft_only_group = propose_group;
+                if (draft_only_group.spec != nullptr) {
+                    draft_only_group.spec = draft_only_group.spec->clone();
+                }
+                target_groups.push_back(std::move(draft_only_group));
+            }
+        }
+    }
+    /** Draft groups are rebuilt against target groups below; their wire format must
+     * inherit the target's effective policy, including configs built without a model flag. */
+    sub_cfg->model_has_multiple_cache_groups = usesGroupCacheTransferPolicy() || target_groups.size() > 1;
     auto target_layers = topology().layers();
     target_layers.resize(total_layers);
     for (size_t layer_id = 0; layer_id < target_layers.size(); ++layer_id) {

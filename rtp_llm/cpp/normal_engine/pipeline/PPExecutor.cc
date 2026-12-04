@@ -379,9 +379,13 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
         for (auto& draft_params : *propose_params->mtp_model_params_) {
             draft_vocab_size_ = draft_params->model_config_.vocab_size;
             std::optional<GroupedCacheLayerLayout> draft_cache_layer_layout;
+            bool                                   shared_target_kv_aliased = false;
             if (cache_manager_) {
                 draft_cache_layer_layout = cache_manager_->getMTPModuleGroupedCacheLayerLayout(0);
+                shared_target_kv_aliased = mtp::maybeAliasSharedTargetKvLayout(
+                    cache_manager_->getMainModelGroupedCacheLayerLayout(), *draft_cache_layer_layout, params.py_sp_model);
             }
+            (void)shared_target_kv_aliased;
 
             GptModelInitParams draft_init_params({draft_params->gpt_weights,
                                                   genModelDescription(draft_params->model_config_,
@@ -402,6 +406,24 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
                                                   std::make_optional(0),
                                                   draft_params->model_config_.hc_mult});
             draft_init_params.metrics_reporter = metrics_reporter_;
+
+            if (cache_manager_ && !params.py_sp_model.is_none() && model_init_params.kv_cache_layer_layout.has_value()) {
+                size_t max_target_n_blocks = 0;
+                for (const auto& [tag, group] : model_init_params.kv_cache_layer_layout->groups()) {
+                    (void)tag;
+                    for (const auto& layer : group.layers()) {
+                        if (layer.kv_addr.defined() && layer.kv_addr.dim() > 0) {
+                            max_target_n_blocks =
+                                std::max(max_target_n_blocks, static_cast<size_t>(layer.kv_addr.size(0)));
+                            break;
+                        }
+                    }
+                }
+                py::gil_scoped_acquire gil;
+                if (py::hasattr(params.py_sp_model, "prepare_target_topk_bus")) {
+                    params.py_sp_model.attr("prepare_target_topk_bus")(max_target_n_blocks);
+                }
+            }
 
             if (!params.py_sp_model.is_none()) {
                 RTP_LLM_LOG_INFO("init PP executor with python draft model");
@@ -439,36 +461,33 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             break;
         }
         const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
+        const auto& draft_config  = propose_params->getEngineInitParams().model_config_;
         d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
         if (is_dspark_ && role_type_ != RoleType::PREFILL) {
-            dspark_markov_w1_ = draft_weights.dspark_markov_w1;
-            dspark_markov_w2_ = draft_weights.dspark_markov_w2;
-            RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
-                                    "PP DSpARK requires markov_w1 and markov_w2 weights");
-            const int64_t padded_draft_vocab_size = (static_cast<int64_t>(draft_vocab_size_) + 127) / 128 * 128;
-            RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.is_cuda() && dspark_markov_w2_.is_cuda()
-                                        && dspark_markov_w1_.dim() == 2 && dspark_markov_w2_.dim() == 2
-                                        && dspark_markov_w1_.size(1) == dspark_markov_w2_.size(1)
-                                        && dspark_markov_w1_.size(0) >= params.model_config_.vocab_size
-                                        && dspark_markov_w2_.size(0) >= static_cast<int64_t>(draft_vocab_size_)
-                                        && dspark_markov_w2_.size(0) <= padded_draft_vocab_size
-                                        && dspark_markov_w1_.scalar_type() == dspark_markov_w2_.scalar_type(),
-                                    "PP DSpARK Markov weights must be CUDA [target_vocab,rank] and "
-                                    "[draft_vocab,rank] tensors with matching rank and dtype");
-            dspark_markov_w2_ = dspark_markov_w2_.narrow(0, 0, static_cast<int64_t>(draft_vocab_size_));
-            if (draft_vocab_size_ != static_cast<size_t>(params.model_config_.vocab_size)) {
-                RTP_LLM_CHECK_WITH_INFO(d2t_map_.defined() && d2t_map_.is_cuda() && d2t_map_.dim() == 1
-                                            && d2t_map_.scalar_type() == torch::kInt64
-                                            && d2t_map_.numel() == static_cast<int64_t>(draft_vocab_size_),
-                                        "reduced-vocabulary PP DSpARK requires a CUDA int64 d2t map");
-                const auto d2t_min = d2t_map_.min().item<int64_t>();
-                const auto d2t_max = d2t_map_.max().item<int64_t>();
-                RTP_LLM_CHECK_WITH_INFO(d2t_min >= 0 && d2t_max < params.model_config_.vocab_size,
-                                        "PP DSpARK d2t target ids must be in [0,%ld), got range [%ld,%ld]",
-                                        params.model_config_.vocab_size,
-                                        d2t_min,
-                                        d2t_max);
-            }
+            const auto runtime_markov = speculative::prepareDSparkMarkovWeights(
+                draft_weights,
+                params.gpt_weights,
+                d2t_map_,
+                parallelism_config_,
+                static_cast<size_t>(params.model_config_.vocab_size),
+                draft_vocab_size_,
+                draft_config.layernorm_eps);
+            dspark_markov_w1_        = runtime_markov.markov_w1;
+            dspark_markov_w2_        = runtime_markov.markov_w2;
+            dspark_markov_b2_        = runtime_markov.markov_b2;
+            dspark_rnn_proj_w_       = runtime_markov.rnn_proj_w;
+            dspark_rnn_proj_b_       = runtime_markov.rnn_proj_b;
+            dspark_logit_softcap_    = runtime_markov.logit_softcap;
+            dspark_valid_vocab_size_ = runtime_markov.valid_vocab_size;
+            dspark_multimax_ranges_  = runtime_markov.multimax_ranges;
+            dspark_multimax_ts_      = runtime_markov.multimax_ts;
+            dspark_corr_gate_up_w_t_ = runtime_markov.corr_gate_up_w_t;
+            dspark_corr_down_w_t_    = runtime_markov.corr_down_w_t;
+            dspark_corr_hidden_norm_ = runtime_markov.corr_hidden_norm;
+            dspark_corr_embed_norm_  = runtime_markov.corr_embed_norm;
+            dspark_corr_embed_       = runtime_markov.corr_embed;
+            dspark_corr_lm_head_     = runtime_markov.corr_lm_head;
+            dspark_corr_norm_eps_    = runtime_markov.corr_norm_eps;
         }
         speculative_sampler_ = std::make_unique<speculative::SpeculativeSampler>(d2t_map_, propose_step_);
         if (!is_dspark_) {
@@ -1025,19 +1044,53 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                 round_state = batch_stream_processor_->prepareDSparkProposeRound(
                     draft_input, plan, sampling_output, buffer_holder_);
             }
+            if (dspark_corr_gate_up_w_t_.defined()) {
+                draft_input.skip_lm_head = true;
+            }
             tpSyncModelInputs(draft_input, parallelism_config_);
             auto draft_output = forwardDraftModel(*draft_model_, draft_input);
             if (isStageRoot() && !middle_only) {
-                const auto batch_size        = draft_input.input_lengths.numel();
-                auto       draft_temperature = batch_stream_processor_->prepareDSparkDraftTemperature(
-                    sampling_plan, draft_output.logits.device(), buffer_holder_);
-                output.proposals = speculative_sampler_->sampleDSparkDraft(draft_output.logits,
-                                                                           round_state.anchors,
-                                                                           draft_temperature,
-                                                                           dspark_markov_w1_,
-                                                                           dspark_markov_w2_,
-                                                                           draft_vocab_size_,
-                                                                           /*greedy=*/false);  // PP caches dense q below.
+                const auto  batch_size     = draft_input.input_lengths.numel();
+                const auto& propose_hidden = draft_output.hidden_states.defined() ? draft_output.hidden_states :
+                                                                                    draft_output.all_hidden_states;
+                const auto  draft_device   = draft_output.logits.defined() ? draft_output.logits.device() :
+                                             propose_hidden.defined()      ? propose_hidden.device() :
+                                                                             dspark_corr_gate_up_w_t_.device();
+                auto        draft_temperature =
+                    batch_stream_processor_->prepareDSparkDraftTemperature(sampling_plan, draft_device, buffer_holder_);
+                output.proposals = speculative_sampler_->sampleDSparkDraft(
+                    draft_output.logits,
+                    round_state.anchors,
+                    draft_temperature,
+                    /*top_k=*/torch::Tensor(),
+                    /*top_p=*/torch::Tensor(),
+                    dspark_markov_w1_,
+                    dspark_markov_w2_,
+                    draft_vocab_size_,
+                    /*batch_all_greedy=*/false,
+                    /*force_topk=*/0,
+                    /*joint_max_top_k=*/0,
+                    /*copy_token_ids=*/true,
+                    /*confidence_hidden_logits=*/torch::Tensor(),
+                    /*confidence_head_w=*/torch::Tensor(),
+                    /*confidence_temperature=*/1.0,
+                    speculative::DSparkCustomArgs{propose_hidden,
+                                                  dspark_rnn_proj_w_,
+                                                  dspark_rnn_proj_b_,
+                                                  draft_output.mtp_target_hidden_states,
+                                                  dspark_markov_b2_,
+                                                  dspark_logit_softcap_,
+                                                  dspark_valid_vocab_size_,
+                                                  /*point_mass_greedy=*/false,
+                                                  dspark_multimax_ranges_,
+                                                  dspark_multimax_ts_,
+                                                  dspark_corr_gate_up_w_t_,
+                                                  dspark_corr_down_w_t_,
+                                                  dspark_corr_hidden_norm_,
+                                                  dspark_corr_embed_norm_,
+                                                  dspark_corr_embed_,
+                                                  dspark_corr_lm_head_,
+                                                  dspark_corr_norm_eps_});
                 if (should_cache_draft_probs) {
                     const auto* request_ids = sampling_plan.request_ids.data_ptr<RequestId>();
                     for (int64_t request_idx = 0; request_idx < batch_size; ++request_idx) {

@@ -289,3 +289,22 @@ py_test(
     tags = ["L20_CU13"],
     timeout = "moderate",
 )
+
+py_test(
+    name = "nvlink_comm_test",
+    srcs = ["nvlink_comm_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    env = {"GPU_COUNT": "8"},
+    tags = [
+        "SM103_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "8",
+    },
+    timeout = "moderate",
+)

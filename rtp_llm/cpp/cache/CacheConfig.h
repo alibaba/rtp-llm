@@ -129,6 +129,8 @@ public:
 
     std::shared_ptr<const CacheTopology> activeModelTopologyPtr() const;
 
+    const GroupBase* soleMainModelGroup() const;
+
     const GroupBase& group(const std::string& tag) const {
         return topology().group(tag);
     }

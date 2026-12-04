@@ -235,11 +235,16 @@ class AutoIndexerTopKBackend(IndexerTopKBackend):
     ) -> torch.Tensor:
         if int(topk) <= 0 or score.shape[-1] == 0:
             return self._torch.select(score, topk, lengths=lengths, offset=offset)
-        # The fused TopK kernels are only used for full-row selection. Decode
-        # can request topk=512 while only a short compressed prefix is valid;
-        # keep that masked case on the exact torch path.
-        if lengths is not None:
-            return self._torch.select(score, topk, lengths=lengths, offset=offset)
+        # fast_topk_v2 handles masked rows natively (naive branch emits
+        # [0, length) with -1 padding; radix selects exactly). Exact-tie
+        # groups previously broke differently between the radix and torch
+        # (the radix boundary bin kept high-index members while torch keeps
+        # the lowest); LongCat now feeds finite per-column sentinels instead
+        # of -inf (see the window-mask note in _indexer_fp8_triton), so ties
+        # resolve identically and the masked path routes to the fused kernel
+        # (~19% of LongCat prefill GPU time sat in the eager masked path).
+        # topk=512/1024 masked rows stay on torch (fast_topk_v2 is
+        # topk=2048 only); the persistent backend also stays full-row.
         if (
             score.is_cuda
             and score.dtype == torch.float32
@@ -253,6 +258,7 @@ class AutoIndexerTopKBackend(IndexerTopKBackend):
             score.is_cuda
             and score.dtype == torch.float32
             and int(topk) in _PERSISTENT_TOPK_VALUES
+            and lengths is None
         ):
             try:
                 return self._persistent.select(

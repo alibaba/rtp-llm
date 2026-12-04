@@ -55,7 +55,7 @@ def make_head(weight, scale=None, **kwargs):
     model = ForwardModel()
 
     def forbidden(_):
-        raise AssertionError("native LM head called a Python output-head hook")
+        raise AssertionError("legacy compute_logits hook must not be consulted")
 
     model.compute_logits = forbidden
     return _extension.make_native_lm_head(model, weight, scale, **kwargs)

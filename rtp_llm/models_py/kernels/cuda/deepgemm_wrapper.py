@@ -155,6 +155,19 @@ def _missing_deep_gemm() -> NoReturn:
     )
 
 
+def _has_cuda_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        get_device_count = torch._C._cuda_getDeviceCount
+    except AttributeError:
+        return True
+    try:
+        return get_device_count() > 0
+    except Exception:
+        return False
+
+
 def _lazy_init_deep_gemm(symbols: List[str]) -> None:
     """Import deep_gemm and resolve symbols on first use."""
     global _fp8_gemm_nt_impl, _m_grouped_fp8_gemm_nt_contiguous_impl, _m_grouped_fp8_gemm_nt_masked_impl
@@ -176,6 +189,10 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
         return
     if not has_deep_gemm():
         # deep_gemm is not available
+        return
+    if not _has_cuda_device():
+        # deep_gemm>=2.8.2 calls cudaGetDevice on import and raises on driverless CPU nodes
+        # (including tests that monkeypatch torch.cuda.is_available on CPU workers).
         return
 
     import deep_gemm
@@ -214,6 +231,34 @@ def _lazy_init_deep_gemm_once():
             "transpose_packed_fp4",
         ]
     )
+    _enable_deep_gemm_pdl()
+
+
+def _enable_deep_gemm_pdl() -> None:
+    """Enable Programmatic Dependent Launch for chained DeepGEMM kernels.
+
+    DeepGEMM kernels implement ``launch_dependents`` /
+    ``cudaGridDependencySynchronize``; with PDL on, the next kernel's
+    prologue (TMA descriptor setup, barrier init, scale prefetch) overlaps
+    the previous kernel's epilogue, removing the launch-latency bubble
+    between back-to-back DeepGEMM launches inside CUDA-graph decode steps.
+    vLLM enables this globally for the same wheel (``_apply_pdl``); we never
+    called it.  Safe under graph capture (shipped so by vLLM) and only on
+    PDL-capable devices (sm90+).  No-op when the symbol is absent.
+    """
+    if not has_deep_gemm():
+        return
+    try:
+        if not _has_cuda_device():
+            return
+        from deep_gemm import set_pdl
+
+        major, _ = torch.cuda.get_device_capability(0)
+        if major >= 9:
+            set_pdl(True)
+    except Exception:
+        # PDL is a pure optimization: never fail startup over it.
+        return
 
 
 _lazy_init_deep_gemm_once()

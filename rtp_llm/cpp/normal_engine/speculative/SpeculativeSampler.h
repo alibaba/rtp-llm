@@ -71,6 +71,58 @@ struct SpeculativeSamplingParams {
     std::vector<int64_t> base_positions;
 };
 
+struct DSparkMarkovRuntimeWeights {
+    torch::Tensor markov_w1;
+    torch::Tensor markov_w2;
+    torch::Tensor markov_b2;
+    torch::Tensor rnn_proj_w;
+    torch::Tensor rnn_proj_b;
+    torch::Tensor multimax_ranges;
+    torch::Tensor multimax_ts;
+    torch::Tensor corr_gate_up_w_t;
+    torch::Tensor corr_down_w_t;
+    torch::Tensor corr_hidden_norm;
+    torch::Tensor corr_embed_norm;
+    torch::Tensor corr_embed;
+    torch::Tensor corr_lm_head;
+    double        corr_norm_eps    = 1e-5;
+    float         logit_softcap    = 0.0f;
+    int64_t       valid_vocab_size = 0;
+};
+
+DSparkMarkovRuntimeWeights prepareDSparkMarkovWeights(const Weights&           draft_weights,
+                                                      const Weights&           target_weights,
+                                                      const torch::Tensor&     d2t_map,
+                                                      const ParallelismConfig& parallelism_config,
+                                                      size_t                   vocab_size,
+                                                      size_t                   draft_vocab_size,
+                                                      double                   draft_norm_eps = 1e-5);
+
+struct DSparkCustomArgs {
+    torch::Tensor propose_hidden_states;
+    torch::Tensor rnn_proj_w;
+    torch::Tensor rnn_proj_b;
+    torch::Tensor f_rnn;
+    torch::Tensor markov_b2;
+    float         logit_softcap     = 0.0f;
+    int64_t       valid_vocab_size  = 0;
+    bool          point_mass_greedy = false;
+    torch::Tensor multimax_ranges;
+    torch::Tensor multimax_ts;
+    torch::Tensor corr_gate_up_w_t;
+    torch::Tensor corr_down_w_t;
+    torch::Tensor corr_hidden_norm;
+    torch::Tensor corr_embed_norm;
+    torch::Tensor corr_embed;
+    torch::Tensor corr_lm_head;
+    double        corr_norm_eps = 1e-5;
+
+    bool active() const {
+        return corr_gate_up_w_t.defined() || rnn_proj_w.defined() || markov_b2.defined() || logit_softcap > 0.0f
+               || valid_vocab_size > 0 || multimax_ranges.defined() || multimax_ts.defined() || point_mass_greedy;
+    }
+};
+
 // The exact draft q used both to draw DFlash proposals and in rejection sampling.
 // Works on CPU as well as CUDA/ROCm so filtering semantics have a small oracle test.
 torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const GenerateConfig& config);
@@ -138,13 +190,14 @@ public:
                                     const torch::Tensor& markov_w1,
                                     const torch::Tensor& markov_w2,
                                     size_t               draft_vocab_size,
-                                    bool                 batch_all_greedy,
-                                    int                  force_topk               = 0,
-                                    int                  joint_max_top_k          = 0,
-                                    bool                 copy_token_ids           = true,
-                                    const torch::Tensor& confidence_hidden_logits = torch::Tensor(),
-                                    const torch::Tensor& confidence_head_w        = torch::Tensor(),
-                                    double               confidence_temperature   = 1.0) const;
+                                    bool                    batch_all_greedy,
+                                    int                     force_topk               = 0,
+                                    int                     joint_max_top_k          = 0,
+                                    bool                    copy_token_ids           = true,
+                                    const torch::Tensor&    confidence_hidden_logits = torch::Tensor(),
+                                    const torch::Tensor&    confidence_head_w        = torch::Tensor(),
+                                    double                  confidence_temperature   = 1.0,
+                                    const DSparkCustomArgs& custom_args              = {}) const;
 
     void prepareDSparkDraftGraphs(const torch::Tensor&    logits_buffer,
                                   const torch::Tensor&    markov_w1,
@@ -169,6 +222,13 @@ private:
                                                                     bool                 batch_all_greedy,
                                                                     int                  force_topk,
                                                                     int                  joint_max_top_k) const;
+    SamplerOutput                            sampleDSparkDraftCustom(const torch::Tensor&    base_logits,
+                                                                     const torch::Tensor&    anchors,
+                                                                     const torch::Tensor&    temperature,
+                                                                     const torch::Tensor&    markov_w1,
+                                                                     const torch::Tensor&    markov_w2,
+                                                                     size_t                  draft_vocab_size,
+                                                                     const DSparkCustomArgs& custom_args) const;
     std::shared_ptr<DSparkSamplingGraphs>    dspark_graphs_;
     std::shared_ptr<RejectionSamplingGraphs> rejection_graphs_;
     bool                                     replayRejectionGraph(SpeculativeSamplerOutput& output,

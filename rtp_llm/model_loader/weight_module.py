@@ -1,11 +1,10 @@
 import functools
 import inspect
 import logging
-import time
 import traceback
 import weakref
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -27,6 +26,20 @@ class WeightModule(ABC):
     # loader's temporary conversion device and the model's execution device.
     resident_device: Optional[str] = None
     resident_output_devices: Dict[str, str] = {}
+    is_weight_module: bool = True
+    is_moe_weight: bool = False
+    inline_fp8_mode: Optional[str] = None
+    group_size: int = 0
+    kernel: Any = None
+    scale: Any = None
+    config: Any = None
+    weights: Any = ()
+    data_type: Any = None
+    stacked_ckpt_keys: bool = False
+    process_fun: Any = None
+    split_func: Any = None
+    sub_weights: Any = None
+    additional_output_names: Tuple[str, ...] = ()
     lora_base_name = "base_model.model.{}.{}.weight"
     lora_A_suffix = "lora_A"
     lora_B_suffix = "lora_B"
@@ -56,6 +69,14 @@ class WeightModule(ABC):
 
     def get_components(self):
         return [self]
+
+    def supports_inline_fp8_moe(self) -> bool:
+        if self.inline_fp8_mode is None or self.scale is None or self.kernel is None:
+            return False
+        try:
+            return bool(self.kernel.is_moe_weight)
+        except AttributeError:
+            return False
 
     @property
     def lora_a_name(self):

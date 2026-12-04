@@ -312,6 +312,7 @@ _PURE_TP_LAYOUTS = {
 
 
 class MoeAtomicWeight(AtomicWeight):
+    is_moe_weight: bool = True
     # A pre-sharded tensor reaching an online-quant clone crashes the load;
     # capable clones opt back in (see per_block_fp8_quant_weight).
     _CLONE_EXCLUDED = frozenset({"enable_pure_tp_preshard"})

@@ -147,34 +147,33 @@ private:
                                                              const torch::Tensor&  prepared_type_ids);
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                                    const GptModelInputs&         inputs);
-    GptModelOutputs                 callForwardPostLayers(torch::Tensor         hidden_states,
-                                                          const GptModelInputs& inputs,
-                                                          bool                  skip_final_layernorm,
-                                                          size_t                num_valid_tokens = -1);
+    GptModelOutputs callForwardPostLayers(torch::Tensor         hidden_states,
+                                          const GptModelInputs& inputs,
+                                          size_t                num_valid_tokens = -1);
     // Compact context rows prepared once by input gathering.
     torch::Tensor customOutputIndexes(const GptModelInputs& inputs);
     void          initializeCustomOutput();
-    torch::Tensor runCustomOutput(const torch::Tensor& rows);
     torch::Tensor tensorHoldHostAndToCuda(const torch::Tensor& tensor);
     bool          initializeHiddenStateCapturePlan(const GptModelInitParams& params);
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
     ErrorInfo     discardHiddenStateCapture(const GptModelInputs& inputs, const std::string& reason);
 
-    // Methods absorbed from GptModel
-    torch::Tensor   computeLogits(const torch::Tensor& hidden, const torch::Tensor& output = {});
-    torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
+    // Post-layer helpers delegating uniformly to py_model_.run_post_layers.
+    GptModelOutputs invokePythonPostLayers(const torch::Tensor& hidden,
+                                           const torch::Tensor& lm_indexes_device,
+                                           const bool           need_all_logits,
+                                           const torch::Tensor& custom_indexes_device,
+                                           const std::string&   staged_custom_error,
+                                           const torch::Tensor& proposal_output);
     GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
                                       const bool            has_context_request,
                                       const bool            need_all_logits,
                                       const torch::Tensor&  lm_output_indexes,
-                                      size_t                token_num,
                                       const GptModelInputs& inputs,
-                                      torch::Tensor         merged_eagle3_hidden,
-                                      bool                  skip_final_layernorm = false);
+                                      torch::Tensor         merged_eagle3_hidden);
     // CP gather-last-hidden exit: `hidden` is already the lm_output_indexes-selected,
     // post-final-layernorm rows produced by handleOutputsLastHidden, so this runs
-    // lm_head directly (no index_select, no final layernorm — matching the existing
-    // CP path's skip_final_layernorm=true) and returns the small [num_lm, hidden]
+    // post-layers directly (no index_select) and returns the small [num_lm, hidden]
     // both as hidden_states and all_hidden_states.
     GptModelOutputs forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
     void            holdInputsHostBuffers(const GptModelInputs& inputs);
@@ -222,6 +221,8 @@ private:
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
     py::object                 py_model_;
     py::object                 py_forward_method_;
+    py::object                 py_run_post_layers_method_;
+    py::object                 py_custom_output_dtype_;
     bool                       pooled_host_attention_lengths_ = false;
     bool                       prepare_attention_in_forward_  = false;
     bool                       use_host_multimodal_locs_      = false;
@@ -238,6 +239,8 @@ private:
     bool supports_device_only_attention_metadata_{false};
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
+    bool synchronize_moe_forward_in_forward_{false};
+    bool moe_forward_accepts_graph_ctx_{false};
     bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
 
@@ -425,9 +428,25 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
-    synchronize_moe_forward_ =
-        params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
-        && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
+    const bool can_sync_moe_forward = params.parallelism_config.role_type == RoleType::PDFUSION
+                                      && params.parallelism_config.dp_size > 1
+                                      && py::hasattr(py_model_, "prepare_moe_forward");
+    if (can_sync_moe_forward) {
+        try {
+            py::object inspect_mod = py::module_::import("inspect");
+            py::object params_map  = inspect_mod.attr("signature")(py_model_.attr("prepare_moe_forward")).attr("parameters");
+            moe_forward_accepts_graph_ctx_ = params_map.contains(py::str("local_can_run_graph"))
+                                             && params_map.contains(py::str("q_len"));
+        } catch (const py::error_already_set&) {
+            moe_forward_accepts_graph_ctx_ = false;
+        }
+    }
+    synchronize_moe_forward_ = can_sync_moe_forward && params.sp_config.type == SP_TYPE_NONE;
+    // Speculative executors may run prepareAttentionInputs asynchronously on worker threads while
+    // main-thread Group.STAGE collectives advance; synchronize their 4-arg MoE graph decision on
+    // the main thread inside forward() once async prepare has joined.
+    synchronize_moe_forward_in_forward_ =
+        can_sync_moe_forward && params.sp_config.type != SP_TYPE_NONE && moe_forward_accepts_graph_ctx_;
     if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
         RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && dspark_model_role_ == DSparkModelRole::NONE,
                                 "MTP index sharing requires a fixed ordinary CUDA graph wrapper");
@@ -443,7 +462,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     }
     expert_balancer_.initialize(py_model_);
     // Registration enables the handler; only batches with selected prefill rows invoke it.
-    if (py::hasattr(py_model_, "custom_output_handler")) {
+    py_custom_output_dtype_ = py::none();
+    auto custom_handler     = py::getattr(py_model_, "custom_output_handler", py::none());
+    if (!custom_handler.is_none()) {
         initializeCustomOutput();
     }
     const char* forward_method = dspark_model_role_ == DSparkModelRole::PROPOSE ? "forward_propose" :
@@ -453,7 +474,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     prepare_attention_in_forward_ =
         py::getattr(py_model_, "prepare_attention_in_forward", py::bool_(false)).cast<bool>();
     use_host_multimodal_locs_ = py::getattr(py_model_, "use_host_multimodal_locs", py::bool_(false)).cast<bool>();
-
+    if (weights_.lm_head) {
+        py_run_post_layers_method_ = py_model_.attr("run_post_layers");
+    }
     // NormalExecutor's cache-backed decode warmup does not set
     // use_spec_decoding, so identify target verification from the model too.
     const bool is_target_verify_decode = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0

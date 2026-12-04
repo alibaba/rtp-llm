@@ -788,6 +788,8 @@ class LoadQuantPerChannelFp8Weight(PerChannelFp8Weight):
     vLLM's PTPC approach but with per-channel granularity instead of per-token.
     """
 
+    inline_fp8_mode = "per_channel"
+
     @classmethod
     def support(
         cls, quant_config: QuantizationConfig, src_weight_info: WeightModule

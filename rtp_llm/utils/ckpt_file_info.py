@@ -1,7 +1,13 @@
+import concurrent.futures
+import ctypes
 import enum
+import errno
 import json
 import logging
+import math
+import mmap
 import os
+import queue
 import struct
 import threading
 from pathlib import PosixPath
@@ -393,7 +399,7 @@ class CkptFileInfo:
             def __preload_tensor_content(file, tensor, meta, storage_offset):
                 tensor_offset = meta[1] * torch._utils._element_size(dtype)
                 tensor_bytes = tensor.numel() * torch._utils._element_size(dtype)
-                with Timer() as t:
+                with Timer():
                     with open(file, "rb") as f:
                         f.seek(storage_offset + tensor_offset)
                         f.read(tensor_bytes)
@@ -461,7 +467,9 @@ class CkptFileInfo:
 
     def __lt__(self, other):
         if not isinstance(other, CkptFileInfo):
-            raise NotImplemented(f"other's type : {type(other)} is not CkptFileInfo")
+            raise NotImplementedError(
+                f"other's type : {type(other)} is not CkptFileInfo"
+            )
         if (
             self.finetune_type == FinetuneType.PRETRAIN
             and other.finetune_type != FinetuneType.PRETRAIN
@@ -475,3 +483,395 @@ class CkptFileInfo:
         # 暂时不支持LoRA 和 PTuning 共存
         assert self.finetune_type == other.finetune_type
         return self.file_name < other.file_name
+
+
+SAFETENSORS_DTYPES: Dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "F8_E4M3": torch.float8_e4m3fn,
+}
+_ST_HEADER_CACHE = CkptMetaCache()
+_PARALLEL_PREAD_THRESHOLD = 16 * 1024 * 1024
+_PREAD_CHUNK_BYTES = 16 * 1024 * 1024
+_DIRECT_SLICE_THRESHOLD = 4 * 1024 * 1024
+_DIRECT_SLAB_BYTES = 8 * 1024 * 1024
+_DIRECT_IO_ALIGN = 4096
+
+try:
+    _O_DIRECT = os.O_DIRECT
+except AttributeError:
+    _O_DIRECT = 0o40000
+
+try:
+    _POSIX_FADV_DONTNEED = os.POSIX_FADV_DONTNEED
+except AttributeError:
+    _POSIX_FADV_DONTNEED = 4
+
+_DIRECT_FALLBACK_ERRNOS = frozenset(
+    {
+        errno.EINVAL,
+        errno.EOPNOTSUPP,
+        errno.EPERM,
+        errno.ENOTSUP,
+        errno.ENOSYS,
+        errno.ENXIO,
+    }
+)
+
+_LIBC_LOCK = threading.Lock()
+_LIBC_HANDLE: Optional[Any] = None
+
+
+def _get_libc() -> Any:
+    global _LIBC_HANDLE
+    with _LIBC_LOCK:
+        if _LIBC_HANDLE is None:
+            lib = ctypes.CDLL("libc.so.6", use_errno=True)
+            lib.pread.argtypes = [
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_longlong,
+            ]
+            lib.pread.restype = ctypes.c_ssize_t
+            _LIBC_HANDLE = lib
+        return _LIBC_HANDLE
+
+
+def drop_file_range_cache(fd: int, offset: int, length: int) -> None:
+    """Advise the kernel to release clean page-cache pages for a file span."""
+    if not _FADVISE_AVAILABLE or length <= 0:
+        return
+    try:
+        os.posix_fadvise(fd, offset, length, _POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):
+        pass
+
+
+def open_direct_or_buffered(path: str) -> Tuple[int, bool]:
+    """Open ``path`` with ``O_DIRECT`` when supported, else buffered ``O_RDONLY``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_DIRECT)
+        return fd, True
+    except OSError as exc:
+        if exc.errno not in _DIRECT_FALLBACK_ERRNOS:
+            raise
+        return os.open(path, os.O_RDONLY), False
+
+
+def pread_exact_fd(fd: int, ptr: int, length: int, offset: int) -> int:
+    """Read up to ``length`` bytes from ``fd`` into ``ptr`` at ``offset`` via ``libc.pread``."""
+    libc = _get_libc()
+    got = 0
+    while got < length:
+        n = libc.pread(fd, ptr + got, length - got, offset + got)
+        if n == 0:
+            break
+        if n < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        got += int(n)
+    return got
+
+
+def pread_chunk_direct_or_buffered(
+    fd: int,
+    direct_fd: bool,
+    path: str,
+    dst_ptr: int,
+    file_offset: int,
+    length: int,
+    align: int = _DIRECT_IO_ALIGN,
+) -> Tuple[int, bool]:
+    """Read ``length`` bytes from ``file_offset`` into 4 KiB-aligned ``dst_ptr``.
+
+    Returns ``(lead_offset, used_direct)`` where valid bytes occupy
+    ``[dst_ptr + lead_offset, dst_ptr + lead_offset + length)``.
+    If an ``O_DIRECT`` read hits an unsupported alignment/FS error, falls back
+    transparently to a private buffered fd without mutating the shared ``fd``.
+    """
+    if length <= 0:
+        return 0, direct_fd
+    if direct_fd:
+        aligned_src = file_offset & ~(align - 1)
+        lead = file_offset - aligned_src
+        read_len = ((lead + length + align - 1) // align) * align
+        try:
+            got = pread_exact_fd(fd, dst_ptr, read_len, aligned_src)
+            if got < lead + length:
+                raise EOFError(
+                    f"unexpected EOF in {path} at offset {aligned_src + got}"
+                )
+            return lead, True
+        except OSError as exc:
+            if exc.errno not in _DIRECT_FALLBACK_ERRNOS:
+                raise
+            fb_fd = os.open(path, os.O_RDONLY)
+            try:
+                got = pread_exact_fd(fb_fd, dst_ptr, length, file_offset)
+                if got < length:
+                    raise EOFError(
+                        f"unexpected EOF in {path} at offset {file_offset + got}"
+                    )
+                drop_file_range_cache(fb_fd, aligned_src, read_len)
+            finally:
+                os.close(fb_fd)
+            return 0, False
+
+    got = pread_exact_fd(fd, dst_ptr, length, file_offset)
+    if got < length:
+        raise EOFError(f"unexpected EOF in {path} at offset {file_offset + got}")
+    aligned_src = file_offset & ~(align - 1)
+    aligned_len = (((file_offset - aligned_src) + length + align - 1) // align) * align
+    drop_file_range_cache(fd, aligned_src, aligned_len)
+    return 0, False
+
+
+def pread_aligned_span_parallel(
+    pool: concurrent.futures.ThreadPoolExecutor,
+    fd: int,
+    direct_fd: bool,
+    path: str,
+    dst_ptr: int,
+    file_offset: int,
+    length: int,
+    *,
+    num_chunks: int = 8,
+    align: int = _DIRECT_IO_ALIGN,
+) -> Tuple[int, bool]:
+    """Read ``length`` bytes in parallel into 4 KiB-aligned ``dst_ptr``.
+
+    ``dst_ptr`` must be aligned to ``align`` and have capacity for at least
+    ``((file_offset & (align - 1)) + length + align - 1) // align * align`` bytes.
+    Returns ``(lead_offset, all_direct)``.
+    """
+    if length <= 0:
+        return 0, direct_fd
+    aligned_start = file_offset & ~(align - 1)
+    lead = file_offset - aligned_start
+    total_aligned = ((lead + length + align - 1) // align) * align
+    workers = max(1, min(num_chunks, total_aligned // (4 * 1024 * 1024) or 1))
+    if workers == 1:
+        return pread_chunk_direct_or_buffered(
+            fd, direct_fd, path, dst_ptr, file_offset, length, align
+        )
+
+    per = ((total_aligned + workers - 1) // workers)
+    per = ((per + align - 1) // align) * align
+    spans: List[Tuple[int, int, int]] = []
+    cur = 0
+    while cur < total_aligned:
+        span_end = min(cur + per, total_aligned)
+        # Compute exact requested bytes covered by this sub-span (handles EOF tail).
+        req_start = max(lead, cur)
+        req_end = min(lead + length, span_end)
+        req_len = max(0, req_end - req_start)
+        if req_len > 0:
+            spans.append((cur, req_start, req_len))
+        cur = span_end
+
+    def _run_sub(sub_off: int, req_start: int, req_len: int) -> bool:
+        sub_lead, ok = pread_chunk_direct_or_buffered(
+            fd,
+            direct_fd,
+            path,
+            dst_ptr + sub_off,
+            aligned_start + req_start,
+            req_len,
+            align,
+        )
+        # Note: if req_start > sub_off (first span with lead > 0), sub_lead == req_start - sub_off
+        # when direct_fd succeeded; on buffered fallback sub_lead == 0 so slide into place.
+        expected_lead = req_start - sub_off
+        if sub_lead != expected_lead:
+            ctypes.memmove(dst_ptr + req_start, dst_ptr + sub_off + sub_lead, req_len)
+        return ok
+
+    futs = [pool.submit(_run_sub, so, rs, rl) for (so, rs, rl) in spans]
+    all_direct = all(f.result() for f in futs)
+    return lead, all_direct
+
+
+def read_safetensors_header_fd(fd: int, path: str) -> Tuple[Dict[str, Any], int]:
+    """Read and parse the JSON header + data byte offset of a safetensors fd."""
+    hdr_len_bytes = os.pread(fd, 8, 0)
+    if len(hdr_len_bytes) != 8:
+        raise EOFError(f"short safetensors header length in {path}")
+    (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+    hdr_bytes = os.pread(fd, hdr_len, 8)
+    if len(hdr_bytes) != hdr_len:
+        raise EOFError(f"short safetensors header in {path}")
+    return json.loads(hdr_bytes.decode("utf-8")), 8 + hdr_len
+
+
+def _parse_safetensors_header_and_base(path: str) -> Tuple[Dict[str, Any], int]:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return read_safetensors_header_fd(fd, path)
+    finally:
+        os.close(fd)
+
+
+def get_safetensors_header(path: str) -> Tuple[Dict[str, Any], int]:
+    """Return cached ``(header_dict, data_base_offset)`` for a safetensors shard."""
+    return _ST_HEADER_CACHE.get_or_load(path, _parse_safetensors_header_and_base)
+
+
+def _pread_span_into_buf(
+    fd: int,
+    file_base: int,
+    buf: memoryview,
+    path: str,
+    name: str,
+    span_start: int,
+    span_len: int,
+) -> None:
+    """Copy a contiguous byte span from an open fd into a CPU tensor buffer."""
+    copied = 0
+    while copied < span_len:
+        chunk = os.pread(fd, span_len - copied, file_base + span_start + copied)
+        if not chunk:
+            raise EOFError(
+                f"unexpected EOF in {path}:{name} at offset {span_start + copied}"
+            )
+        end = span_start + copied + len(chunk)
+        buf[span_start + copied : end] = chunk
+        copied += len(chunk)
+
+
+def pread_tensor_bytes(
+    fd: int, file_base: int, tensor: torch.Tensor, path: str, name: str, nbytes: int
+) -> None:
+    """Populate a preallocated CPU tensor via single or multi-threaded os.pread."""
+    if nbytes <= 0:
+        return
+    buf = memoryview(tensor.view(torch.uint8).reshape(-1).numpy())
+    if nbytes < _PARALLEL_PREAD_THRESHOLD:
+        _pread_span_into_buf(fd, file_base, buf, path, name, 0, nbytes)
+        return
+    spans = [
+        (off, min(_PREAD_CHUNK_BYTES, nbytes - off))
+        for off in range(0, nbytes, _PREAD_CHUNK_BYTES)
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(spans))) as pool:
+        futs = [
+            pool.submit(_pread_span_into_buf, fd, file_base, buf, path, name, off, ln)
+            for off, ln in spans
+        ]
+        for fut in futs:
+            fut.result()
+
+
+def _pread_direct_into_tensor(
+    fd: int,
+    direct_fd: bool,
+    file_base: int,
+    tensor: torch.Tensor,
+    path: str,
+    name: str,
+    nbytes: int,
+) -> None:
+    """Populate a large CPU tensor via multi-threaded aligned ``O_DIRECT`` slabs."""
+    align = _DIRECT_IO_ALIGN
+    slab_cap = _DIRECT_SLAB_BYTES - align
+    spans = [
+        (off, min(slab_cap, nbytes - off))
+        for off in range(0, nbytes, slab_cap)
+    ]
+    num_slabs = min(8, len(spans))
+    slab_stride = _DIRECT_SLAB_BYTES + align
+    total_buf = slab_stride * num_slabs
+    mm = mmap.mmap(-1, total_buf)
+    arr = (ctypes.c_char * total_buf).from_buffer(mm)
+    base_ptr = ctypes.addressof(arr)
+    slab_ptrs = [
+        (base_ptr + idx * slab_stride + align - 1) & ~(align - 1)
+        for idx in range(num_slabs)
+    ]
+    dst_ptr = tensor.data_ptr()
+    slab_queue: "queue.SimpleQueue[int]" = queue.SimpleQueue()
+    for idx in range(num_slabs):
+        slab_queue.put(idx)
+
+    def _copy_span(off: int, ln: int) -> None:
+        slab_id = slab_queue.get()
+        try:
+            lead, _ = pread_chunk_direct_or_buffered(
+                fd, direct_fd, path, slab_ptrs[slab_id], file_base + off, ln, align
+            )
+            ctypes.memmove(dst_ptr + off, slab_ptrs[slab_id] + lead, ln)
+        finally:
+            slab_queue.put(slab_id)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_slabs) as pool:
+            futs = [pool.submit(_copy_span, off, ln) for off, ln in spans]
+            for fut in futs:
+                fut.result()
+    finally:
+        del arr
+        mm.close()
+
+
+def pread_safetensors_dim0_slice(
+    path: str, name: str, start: int, end: int
+) -> Optional[torch.Tensor]:
+    """Read a contiguous ``[start:end]`` dim-0 slice via parallel ``O_DIRECT``/``os.pread``.
+
+    Returns ``None`` when metadata/dtype/shape are unsuitable for raw slicing so
+    callers can fall back cleanly to ``CkptDatabase.load_tensor_slice``.
+    """
+    if start < 0 or end <= start or not path.endswith(".safetensors"):
+        return None
+    header, data_base = get_safetensors_header(path)
+    if name not in header:
+        return None
+    meta = header[name]
+    if meta is None or "dtype" not in meta or meta["dtype"] not in SAFETENSORS_DTYPES:
+        return None
+    dtype = SAFETENSORS_DTYPES[meta["dtype"]]
+    shape = tuple(int(d) for d in (meta["shape"] if "shape" in meta else ()))
+    if not shape or end > shape[0]:
+        return None
+    offsets = meta["data_offsets"] if "data_offsets" in meta else None
+    if offsets is None or len(offsets) != 2:
+        return None
+    raw_begin, raw_end = int(offsets[0]), int(offsets[1])
+    total_bytes = raw_end - raw_begin
+    expected_bytes = math.prod(shape) * dtype.itemsize
+    if total_bytes != expected_bytes:
+        return None
+    row_bytes = math.prod(shape[1:]) * dtype.itemsize
+    slice_rows = end - start
+    slice_bytes = slice_rows * row_bytes
+    tensor = torch.empty((slice_rows, *shape[1:]), dtype=dtype, device="cpu")
+    if slice_bytes <= 0:
+        return tensor
+    file_off = data_base + raw_begin + start * row_bytes
+    if slice_bytes >= _DIRECT_SLICE_THRESHOLD:
+        fd, direct_fd = open_direct_or_buffered(path)
+    else:
+        fd, direct_fd = os.open(path, os.O_RDONLY), False
+    try:
+        if direct_fd:
+            _pread_direct_into_tensor(
+                fd, direct_fd, file_off, tensor, path, name, slice_bytes
+            )
+        else:
+            pread_tensor_bytes(fd, file_off, tensor, path, name, slice_bytes)
+            aligned_off = file_off & ~(_DIRECT_IO_ALIGN - 1)
+            aligned_len = (
+                ((file_off - aligned_off) + slice_bytes + _DIRECT_IO_ALIGN - 1)
+                // _DIRECT_IO_ALIGN
+            ) * _DIRECT_IO_ALIGN
+            drop_file_range_cache(fd, aligned_off, aligned_len)
+    finally:
+        os.close(fd)
+    return tensor

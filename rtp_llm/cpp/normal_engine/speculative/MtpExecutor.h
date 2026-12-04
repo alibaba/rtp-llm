@@ -168,7 +168,10 @@ protected:
     SamplerOutput sampleDSparkDraft(const StreamGroups&  stream_groups,
                                     const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
-                                    const torch::Tensor& confidence_hidden_logits = torch::Tensor());
+                                    const torch::Tensor& confidence_hidden_logits = torch::Tensor(),
+                                    const torch::Tensor& propose_hidden_states    = {},
+                                    const torch::Tensor& f_rnn                    = {},
+                                    bool                 allow_point_mass_greedy  = false);
     struct DSparkVerifyPlan {
         // -1 means the original full-width path (full budget, or no plan).
         int64_t                           draft_budget = -1;
@@ -384,6 +387,20 @@ private:
     std::deque<DSparkBudgetObservation> dspark_budget_observations_;
     int64_t                             dspark_last_budget_batch_ = -1;
     int                                 dspark_last_budget_       = -1;
+    torch::Tensor                       dspark_markov_b2_;
+    torch::Tensor                       dspark_rnn_proj_w_;
+    torch::Tensor                       dspark_rnn_proj_b_;
+    torch::Tensor                       dspark_multimax_ranges_;
+    torch::Tensor                       dspark_multimax_ts_;
+    torch::Tensor                       dspark_corr_gate_up_w_t_;
+    torch::Tensor                       dspark_corr_down_w_t_;
+    torch::Tensor                       dspark_corr_hidden_norm_;
+    torch::Tensor                       dspark_corr_embed_norm_;
+    torch::Tensor                       dspark_corr_embed_;
+    torch::Tensor                       dspark_corr_lm_head_;
+    double                              dspark_corr_norm_eps_    = 1e-5;
+    float                               dspark_logit_softcap_    = 0.0f;
+    int64_t                             dspark_valid_vocab_size_ = 0;
     // The two wrappers keep stable runtime roles. Ordinary MTP uses decode and
     // post-verify prefill roles; DSpARK supplies propose and commit construction
     // parameters to the same two slots.

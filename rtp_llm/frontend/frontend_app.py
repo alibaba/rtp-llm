@@ -458,7 +458,16 @@ class FrontendApp(object):
 
     async def _wait_backend_health_ready_impl(self) -> None:
         """Loop until backend gRPC health_check returns ok (used when PD 不分离)."""
-        timeout_s = 3600
+        try:
+            startup_timeout = (
+                self.py_env_configs.server_config.startup_health_check_timeout
+            )
+        except AttributeError:
+            startup_timeout = 3600
+        timeout_s = max(
+            3600,
+            int(startup_timeout or 3600),
+        )
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             try:
@@ -468,7 +477,7 @@ class FrontendApp(object):
                     ready = await self.frontend_server._embedding_endpoint.health_check()
                 else:
                     response = await self.grpc_client.post_request("health_check", {})
-                    ready = response.get("status") == "ok"
+                    ready = "status" in response and response["status"] == "ok"
                 if ready:
                     logging.info(
                         "Backend health_check ready, starting frontend rank_id=%s frontend_server_id=%s",

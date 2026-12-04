@@ -127,3 +127,10 @@ py_test(
     deps = py_test_deps,
     env = {"CUDA_VISIBLE_DEVICES": ""},
 )
+
+py_test(
+    name = "test_repeat_layer_weights",
+    srcs = ["test_repeat_layer_weights.py"],
+    deps = ["//rtp_llm/models_py/standalone:auto_model"],
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+)

@@ -357,6 +357,45 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
     EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
 }
 
+TEST(DSparkSamplerTest, PrepareDSparkDraftGraphsSkipsUndefinedMarkovWeights) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA is required";
+    }
+    SpeculativeSampler sampler(/*d2t_map=*/torch::Tensor(), /*propose_step=*/4);
+    auto logits_buffer = torch::zeros({8, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    EXPECT_NO_THROW(sampler.prepareDSparkDraftGraphs(
+        logits_buffer, /*markov_w1=*/torch::Tensor(), /*markov_w2=*/torch::Tensor(), 128, {1, 2}));
+    EXPECT_EQ(sampler.dspark_graphs_, nullptr);
+}
+
+TEST(DSparkSamplerTest, CustomDraftClampsOobMarkovIndexAndAvoidsMultimaxSquareOverflow) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA is required";
+    }
+    const size_t       target_vocab = 8;
+    const size_t       draft_vocab  = 4;
+    const size_t       gamma        = 1;
+    const size_t       rank         = 2;
+    SpeculativeSampler sampler(/*d2t_map=*/torch::Tensor(), gamma);
+
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto logits   = torch::tensor({{1.0f, 2.0f, -1.0e30f, -std::numeric_limits<float>::infinity()}}, opts_f32);
+    auto anchors  = torch::tensor({999}, opts_i32);  // OOB anchor must clamp safely
+    auto temp     = torch::tensor({1.0f}, opts_f32);
+    auto w1       = torch::zeros({static_cast<int64_t>(target_vocab), static_cast<int64_t>(rank)}, opts_f32);
+    auto w2       = torch::zeros({static_cast<int64_t>(draft_vocab), static_cast<int64_t>(rank)}, opts_f32);
+    auto ranges   = torch::tensor({-1.0f, 1.0f, -2.0f, 2.0f}, opts_f32);
+    auto ts       = torch::tensor({0.0f, 0.0f, 0.0f, 0.1f}, opts_f32);  // 0 * inf would produce NaN without guard
+
+    DSparkCustomArgs args;
+    args.multimax_ranges = ranges;
+    args.multimax_ts     = ts;
+    auto out = sampler.sampleDSparkDraft(logits, anchors, temp, {}, {}, w1, w2, draft_vocab, false, 0, 0, true, {}, {}, 1.0, args);
+    EXPECT_TRUE(torch::isfinite(out.all_probs).all().item<bool>());
+    EXPECT_EQ(out.token_ids.sizes().vec(), (std::vector<int64_t>{1, 1}));
+}
+
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm

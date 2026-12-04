@@ -157,8 +157,10 @@ def get_mla_impl(
             # The layout and prefix lengths do not depend on the backend. In
             # particular, do the device-to-host max() read only once.
             cos_sin_cache = weight.get_global_weight_or_none(W.rope_cos_sin_cache)
+            # TODO: support fast path for cp prefill
             use_fast_path = bool(
                 attn_inputs.is_prefill
+                and not is_cuda_graph
                 and not use_decode_mla
                 and not (
                     parallelism_config

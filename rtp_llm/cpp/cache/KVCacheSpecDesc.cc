@@ -88,6 +88,9 @@ CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
         if (desc.capacity->charge_to_paged_budget.has_value()) {
             policy.charge_to_paged_budget = *desc.capacity->charge_to_paged_budget;
         }
+        if (desc.capacity->allow_draft_only.has_value()) {
+            policy.allow_draft_only = *desc.capacity->allow_draft_only;
+        }
     }
     if (desc.memory.has_value() && desc.memory->placement.has_value()) {
         policy.memory_placement = *desc.memory->placement;

@@ -17,6 +17,14 @@ filegroup(
     visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
 )
 
+filegroup(
+    name = "post_layers_sources",
+    srcs = [
+        "model_desc/post_layers.py",
+    ],
+    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
@@ -59,7 +67,7 @@ py_library(
 )
 
 # flashinfer-python ships in the cuda12 and cuda13 locks
-flashinfer = ["flashinfer-python"]
+flashinfer = ["flashinfer-python", "ninja"]
 deep = ["deep_gemm", "deep_ep"]
 flashmla = ["fast-hadamard-transform", "flash-mla", "tilelang"]
 rtp_kernel = ["rtp-kernel"]
@@ -202,7 +210,9 @@ py_library(
     srcs = glob([
         "modules/*.py",
         "modules/**/*.py",
-    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/test/**"]) + select({
+    ], exclude = _DSV4_PPU_MODULES + [
+        "modules/qwen4_exp/test/**",
+    ]) + select({
         "@//:using_ppu": glob(_DSV4_PPU_MODULES),
         "//conditions:default": [],
     }),
@@ -400,6 +410,10 @@ py_library(
     srcs = glob([
         "model_desc/*.py",
         "model_desc/cuda_graph/*.py",
+        "model_desc/ernie55/*.py",
+        "model_desc/hy4flash/*.py",
+        "model_desc/inkling2/*.py",
+        "model_desc/longcat/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
         "speculative/*.py",
     ]) + select({
@@ -501,4 +515,12 @@ py_library(
         "//rtp_llm:warmup",
     ],
     visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["model_desc/post_layers.py"],
+    visibility = [
+        "//rtp_llm/models_py/model_desc/test:__pkg__",
+        "//rtp_llm/cpp/models/test:__pkg__",
+    ],
 )

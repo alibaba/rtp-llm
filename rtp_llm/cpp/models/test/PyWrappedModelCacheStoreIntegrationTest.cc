@@ -72,8 +72,7 @@ struct PyWrappedModelTestPeer {
         if (compact) {
             return model.forwardPostLayersLastHidden(hidden, inputs);
         }
-        return model.forwardPostLayers(
-            hidden, true, need_all_logits, indexes, hidden.size(0), inputs, torch::Tensor(), true);
+        return model.forwardPostLayers(hidden, true, need_all_logits, indexes, inputs, torch::Tensor());
     }
 
     static torch_ext::PyAttentionInputs buildAttentionInputs(PyWrappedModel& model, const GptModelInputs& inputs) {
@@ -91,6 +90,22 @@ struct PyWrappedModelTestPeer {
 
     static bool generationPrefillCudaGraphReady(const PyWrappedModel& model) {
         return model.generation_prefill_graph_runner_ != nullptr;
+    }
+
+    static void attachTestLmHeadAttrs(py::object& py_model, const GptModelInitParams& params) {
+        if (!params.weights.lm_head) {
+            return;
+        }
+        py_model.attr("_test_lm_head_kernel") = params.weights.lm_head->kernel;
+        py_model.attr("_test_lm_head_scales") = params.weights.lm_head->scales.defined()
+                                                    ? py::cast(params.weights.lm_head->scales)
+                                                    : py::none();
+        py_model.attr("_test_tp_size")        = params.parallelism_config.tp_size;
+        py_model.attr("_test_tp_rank")        = params.parallelism_config.tp_rank;
+        py_model.attr("_test_output_vocab_size") =
+            static_cast<int64_t>(params.description.output_vocab_size);
+        py_model.attr("_test_output_vocab_padded_size") =
+            static_cast<int64_t>(params.description.output_vocab_padded_size);
     }
 
     static kmonitor::MetricsReporterPtr captureMetricsReporter(HiddenStateCapturePublisher& publisher) {
@@ -1536,6 +1551,7 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
     {
         const bool enable_cache_store =
             scenario_name != "prefill_only_pd_cache_store_disabled";
+        PyWrappedModelTestPeer::attachTestLmHeadAttrs(py_model, params);
         PyWrappedModel model(params,
                              py_model,
                              /*is_prefill_cuda_graph_mode=*/false,
@@ -1886,6 +1902,7 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
     bool        saw_capture_error = false;
     std::string capture_error_message;
     py::list    forwards;
+    PyWrappedModelTestPeer::attachTestLmHeadAttrs(py_model, params);
     try {
         auto model_owner = [&]() {
             if (release_gil_during_construction) {
@@ -2031,6 +2048,7 @@ runCustomOutput(py::object py_model, py::object handler, torch::Tensor indexes, 
     if (!handler.is_none()) {
         py_model.attr("custom_output_handler") = std::move(handler);
     }
+    PyWrappedModelTestPeer::attachTestLmHeadAttrs(py_model, params);
     PyWrappedModel model(params, std::move(py_model));
 
     auto inputs         = makeInputs({3, 3}, {1, 2}, {1, 2, 3, 4}, 2, {1, 2, 3, 4}, {"full"}, block_table_width, 4, 64);
@@ -2110,6 +2128,7 @@ py::object makeNativeLmHead(py::object                   py_model,
     params.parallelism_config.tp_size    = tp_size;
     params.parallelism_config.tp_rank    = tp_rank;
     params.parallelism_config.local_rank = kernel.get_device();
+    PyWrappedModelTestPeer::attachTestLmHeadAttrs(py_model, params);
     auto model                           = std::make_shared<PyWrappedModel>(params, std::move(py_model));
     if (proposal_buffer) {
         PyWrappedModelTestPeer::setProposalLogitsBuffer(*model, *proposal_buffer);
@@ -2164,6 +2183,22 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
         py::arg("kernel"),
         py::arg("scales")             = torch::Tensor(),
         py::arg("mixed_quantization") = true);
+    m.def(
+        "exec_all_gather",
+        [](const torch::Tensor& input, int64_t tp_size, int64_t tp_rank) {
+            auto       rows          = input.size(0);
+            auto       cols          = input.size(1);
+            const auto local_numel   = input.numel();
+            auto       all_data      = torch::empty({tp_size, rows, cols}, input.options());
+            auto       all_data_flat = all_data.reshape({tp_size * local_numel});
+            auto       input_flat    = input.contiguous().reshape({local_numel});
+            all_data_flat.slice(0, local_numel * tp_rank, local_numel * (tp_rank + 1)).copy_(input_flat);
+            rtp_llm::execAllGather({{all_data}});
+            return all_data;
+        },
+        py::arg("input"),
+        py::arg("tp_size"),
+        py::arg("tp_rank"));
     m.def("run_post_layers",
           &rtp_llm::test::runCustomOutput,
           py::arg("py_model"),
