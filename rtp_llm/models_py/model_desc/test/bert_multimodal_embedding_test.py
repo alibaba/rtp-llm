@@ -1,5 +1,8 @@
+import json
 from contextlib import ExitStack
 from itertools import accumulate
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import SkipTest, TestCase, main, mock
 
@@ -7,12 +10,12 @@ import torch
 from torch.nn import functional as F
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.model_loader.model_weight_info import ModelWeights
-from rtp_llm.models_py.model_desc.bert import BertModel
-from rtp_llm.models_py.modules.factory.linear.linear_base import LinearBase
+from rtp_llm.models_py.layers.linear import LinearBase
+from rtp_llm.models_py.model_loader import NewLoaderConfig
+from rtp_llm.models_py.new_models.bert.language import BertEncoderOwner
+from rtp_llm.models_py.quant_methods.base import QuantizationConfig
 from rtp_llm.ops import ActivationType, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyAttentionInputs, PyModelInputs, get_typemeta
-from rtp_llm.utils.model_weight import W
 
 _ZERO_LAYER_HIDDEN_SIZE = 4
 _VOCAB_SIZE = 8
@@ -23,7 +26,7 @@ class _UnusedFmhaImpl:
     """Fail explicitly if a zero-layer test unexpectedly reaches attention."""
 
     def forward(self, *_args, **_kwargs):
-        raise AssertionError("zero-layer BertModel must not invoke FMHA")
+        raise AssertionError("zero-layer BertEncoderOwner must not invoke FMHA")
 
 
 _FMHA_NOT_USED = _UnusedFmhaImpl()
@@ -62,7 +65,7 @@ def _build_inputs(
         4, dtype=torch.int32, device="cuda"
     )
     inputs.bert_embedding_inputs.token_type_embedding = torch.zeros(
-        (1, hidden_size), dtype=dtype, device="cuda"
+        (2, hidden_size), dtype=dtype, device="cuda"
     )
     if with_text_tokens_mask:
         inputs.embedding_inputs.text_tokens_mask = torch.ones(
@@ -72,48 +75,105 @@ def _build_inputs(
 
 
 class BertMultimodalEmbeddingTest(TestCase):
-    """Covers multimodal injection placement and values without decoder layers."""
+    """Covers multimodal injection, deferred bias, and pooled output rows on BertEncoderOwner."""
 
     def setUp(self) -> None:
         if not torch.cuda.is_available():
             raise SkipTest("CUDA is not available")
+
+    def _make_config_dir(
+        self,
+        *,
+        num_layers: int,
+        hidden_size: int,
+        max_position_embeddings: int = 16,
+        type_vocab_size: int = 2,
+    ) -> str:
+        tmpdir = TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        (Path(tmpdir.name) / "config.json").write_text(
+            json.dumps(
+                {
+                    "num_hidden_layers": num_layers,
+                    "hidden_size": hidden_size,
+                    "vocab_size": _VOCAB_SIZE,
+                    "max_position_embeddings": max_position_embeddings,
+                    "type_vocab_size": type_vocab_size,
+                    "position_embedding_type": "absolute",
+                }
+            )
+        )
+        return tmpdir.name
 
     def _build_model(
         self,
         *,
         dtype: torch.dtype = torch.float16,
         hidden_size: int = _ZERO_LAYER_HIDDEN_SIZE,
-    ) -> BertModel:
+    ) -> BertEncoderOwner:
         config = ModelConfig()
+        config.ckpt_path = self._make_config_dir(
+            num_layers=0,
+            hidden_size=hidden_size,
+            max_position_embeddings=8,
+            type_vocab_size=2,
+        )
         config.num_layers = 0
         config.hidden_size = hidden_size
         config.vocab_size = _VOCAB_SIZE
+        config.max_seq_len = 8
+        config.layernorm_eps = 1e-5
 
-        weights = ModelWeights(0, "cuda", dtype)
-        weights.set_global_weight(
-            W.embedding,
-            _build_word_embedding(dtype=dtype, hidden_size=hidden_size),
+        load = NewLoaderConfig(
+            compute_dtype=dtype,
+            device="cuda",
+            parallelism_config=ParallelismConfig(),
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            ffn_tp_size=1,
+            ffn_tp_rank=0,
+            max_generate_batch_size=1,
+            quant_config=QuantizationConfig("none"),
+            resident_construction={"input_rows": _VOCAB_SIZE, "input_major": False},
         )
-        weights.set_global_weight(
-            W.pre_decoder_ln_gamma,
-            torch.ones(hidden_size, dtype=dtype, device="cuda"),
-        )
-        weights.set_global_weight(
-            W.pre_decoder_ln_beta,
-            torch.zeros(hidden_size, dtype=dtype, device="cuda"),
-        )
-        model = BertModel(config, ParallelismConfig(), weights, 1)
-        self.assertEqual(len(model.layers), 0)
+        model = BertEncoderOwner(config, load)
+        state = {
+            "embeddings.word_embeddings.weight": _build_word_embedding(
+                dtype=dtype, hidden_size=hidden_size
+            ).cpu(),
+            "embeddings.position_embeddings.weight": torch.zeros(
+                (8, hidden_size), dtype=dtype
+            ),
+            "embeddings.token_type_embeddings.weight": torch.zeros(
+                (2, hidden_size), dtype=dtype
+            ),
+            "embeddings.LayerNorm.weight": torch.ones(hidden_size, dtype=dtype),
+            "embeddings.LayerNorm.bias": torch.zeros(hidden_size, dtype=dtype),
+        }
+        model.load_weights(state)
+        model.to("cuda")
+        self.assertEqual(len(model.encoder.layer), 0)
         return model
 
-    def _build_encoder_model(self, *, num_layers=1, quantized=False) -> BertModel:
+    def _build_encoder_model(
+        self, *, num_layers: int = 1, quantized: bool = False
+    ) -> BertEncoderOwner:
         dtype = torch.bfloat16 if quantized else torch.float16
         hidden_size = _ONE_LAYER_HIDDEN_SIZE
+        inter_size = hidden_size * 2
         config = ModelConfig()
+        config.ckpt_path = self._make_config_dir(
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            max_position_embeddings=64,
+            type_vocab_size=2,
+        )
         config.num_layers = num_layers
         config.hidden_size = hidden_size
         config.vocab_size = _VOCAB_SIZE
-        config.inter_size = hidden_size * 2
+        config.inter_size = inter_size
+        config.max_seq_len = 64
+        config.layernorm_eps = 1e-5
         config.activation_type = ActivationType.Gelu
         config.attn_config.head_num = 1
         config.attn_config.kv_head_num = 1
@@ -122,91 +182,91 @@ class BertMultimodalEmbeddingTest(TestCase):
         config.attn_config.kernel_tokens_per_block = 64
         config.use_kvcache = False
 
-        generator = torch.Generator(device="cuda").manual_seed(7)
-        weights = ModelWeights(num_layers, "cuda", dtype)
-        weights.set_global_weight(
-            W.embedding,
-            torch.randn(
-                (config.vocab_size, hidden_size),
-                generator=generator,
-                dtype=dtype,
-                device="cuda",
+        quant_config = QuantizationConfig(
+            "fp8_block_online" if quantized else "none"
+        )
+        load = NewLoaderConfig(
+            compute_dtype=dtype,
+            device="cuda",
+            parallelism_config=ParallelismConfig(),
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            ffn_tp_size=1,
+            ffn_tp_rank=0,
+            max_generate_batch_size=2,
+            quant_config=quant_config,
+            resident_construction={"input_rows": _VOCAB_SIZE, "input_major": False},
+        )
+        model = BertEncoderOwner(config, load)
+
+        generator = torch.Generator(device="cpu").manual_seed(7)
+        state = {
+            "embeddings.word_embeddings.weight": torch.randn(
+                (config.vocab_size, hidden_size), generator=generator, dtype=dtype
             ),
-        )
-        weights.set_global_weight(
-            W.pre_decoder_ln_gamma,
-            torch.ones(hidden_size, dtype=dtype, device="cuda"),
-        )
-        weights.set_global_weight(
-            W.pre_decoder_ln_beta,
-            torch.zeros(hidden_size, dtype=dtype, device="cuda"),
-        )
-        layer_weights = {
-            W.attn_qkv_w: torch.randn(
-                (hidden_size, hidden_size * 3),
-                generator=generator,
-                dtype=dtype,
-                device="cuda",
-            )
-            * 0.02,
-            W.attn_o_w: torch.randn(
-                (hidden_size, hidden_size),
-                generator=generator,
-                dtype=dtype,
-                device="cuda",
-            )
-            * 0.02,
-            W.ffn_w3: torch.randn(
-                (hidden_size, config.inter_size),
-                generator=generator,
-                dtype=dtype,
-                device="cuda",
-            )
-            * 0.02,
-            W.ffn_w2: torch.randn(
-                (config.inter_size, hidden_size),
-                generator=generator,
-                dtype=dtype,
-                device="cuda",
-            )
-            * 0.02,
-            W.post_ln_gamma: torch.ones(hidden_size, dtype=dtype, device="cuda"),
-            W.post_ln_beta: torch.zeros(hidden_size, dtype=dtype, device="cuda"),
-            W.post_ffn_ln_gamma: torch.ones(hidden_size, dtype=dtype, device="cuda"),
-            W.post_ffn_ln_beta: torch.zeros(hidden_size, dtype=dtype, device="cuda"),
+            "embeddings.position_embeddings.weight": torch.zeros(
+                (64, hidden_size), dtype=dtype
+            ),
+            "embeddings.token_type_embeddings.weight": torch.zeros(
+                (2, hidden_size), dtype=dtype
+            ),
+            "embeddings.LayerNorm.weight": torch.ones(hidden_size, dtype=dtype),
+            "embeddings.LayerNorm.bias": torch.zeros(hidden_size, dtype=dtype),
         }
-        quant_config = None
-        if quantized:
-            from rtp_llm.config.quant_config import init_quant_config
-            from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
-                quant_weight_ue8m0_packed,
+        q_w = torch.randn((hidden_size, hidden_size), generator=generator, dtype=dtype) * 0.02
+        k_w = torch.randn((hidden_size, hidden_size), generator=generator, dtype=dtype) * 0.02
+        v_w = torch.randn((hidden_size, hidden_size), generator=generator, dtype=dtype) * 0.02
+        o_w = torch.randn((hidden_size, hidden_size), generator=generator, dtype=dtype) * 0.02
+        up_w = torch.randn((inter_size, hidden_size), generator=generator, dtype=dtype) * 0.02
+        down_w = torch.randn((hidden_size, inter_size), generator=generator, dtype=dtype) * 0.02
+        if num_layers > 1:
+            q_b = torch.randn(hidden_size, generator=generator, dtype=dtype) * 0.01
+            k_b = torch.randn(hidden_size, generator=generator, dtype=dtype) * 0.01
+            v_b = torch.randn(hidden_size, generator=generator, dtype=dtype) * 0.01
+            o_b = torch.randn(hidden_size, generator=generator, dtype=dtype) * 0.01
+            up_b = torch.randn(inter_size, generator=generator, dtype=dtype) * 0.01
+            down_b = torch.randn(hidden_size, generator=generator, dtype=dtype) * 0.01
+        else:
+            q_b = torch.zeros(hidden_size, dtype=dtype)
+            k_b = torch.zeros(hidden_size, dtype=dtype)
+            v_b = torch.zeros(hidden_size, dtype=dtype)
+            o_b = torch.zeros(hidden_size, dtype=dtype)
+            up_b = torch.zeros(inter_size, dtype=dtype)
+            down_b = torch.zeros(hidden_size, dtype=dtype)
+
+        for layer_index in range(num_layers):
+            prefix = f"encoder.layer.{layer_index}."
+            state[prefix + "attention.self.query.weight"] = q_w.clone()
+            state[prefix + "attention.self.query.bias"] = q_b.clone()
+            state[prefix + "attention.self.key.weight"] = k_w.clone()
+            state[prefix + "attention.self.key.bias"] = k_b.clone()
+            state[prefix + "attention.self.value.weight"] = v_w.clone()
+            state[prefix + "attention.self.value.bias"] = v_b.clone()
+            state[prefix + "attention.output.dense.weight"] = o_w.clone()
+            state[prefix + "attention.output.dense.bias"] = o_b.clone()
+            state[prefix + "attention.output.LayerNorm.weight"] = torch.ones(
+                hidden_size, dtype=dtype
+            )
+            state[prefix + "attention.output.LayerNorm.bias"] = torch.zeros(
+                hidden_size, dtype=dtype
+            )
+            state[prefix + "intermediate.dense.weight"] = up_w.clone()
+            state[prefix + "intermediate.dense.bias"] = up_b.clone()
+            state[prefix + "output.dense.weight"] = down_w.clone()
+            state[prefix + "output.dense.bias"] = down_b.clone()
+            state[prefix + "output.LayerNorm.weight"] = torch.ones(
+                hidden_size, dtype=dtype
+            )
+            state[prefix + "output.LayerNorm.bias"] = torch.zeros(
+                hidden_size, dtype=dtype
             )
 
-            quant_config = init_quant_config("FP8_PER_BLOCK")
-        for weight_key, scale_key, bias_key in (
-            (W.attn_qkv_w, W.attn_qkv_s, W.attn_qkv_b),
-            (W.attn_o_w, W.attn_o_s, W.attn_o_b),
-            (W.ffn_w3, W.ffn_s3, W.ffn_b3),
-            (W.ffn_w2, W.ffn_s2, W.ffn_b2),
-        ):
-            matrix = layer_weights[weight_key]
-            if num_layers > 1:
-                layer_weights[bias_key] = (
-                    torch.randn(
-                        matrix.size(1), generator=generator, dtype=dtype, device="cuda"
-                    )
-                    * 0.01
-                )
-            if quantized:
-                layer_weights[weight_key], layer_weights[scale_key] = (
-                    quant_weight_ue8m0_packed(matrix.t().contiguous())
-                )
-        for layer_index in range(num_layers):
-            for name, tensor in layer_weights.items():
-                weights.set_layer_weight(layer_index, name, tensor)
-        return BertModel(
-            config, ParallelismConfig(), weights, 2, quant_config=quant_config
-        )
+        model.load_weights(state)
+        model.to("cuda")
+        for module in model.modules():
+            if issubclass(type(module), LinearBase):
+                module.process_weights_after_loading()
+        return model
 
     def _build_encoder_inputs(
         self, *, dtype=torch.float16, lengths=(4,)
@@ -230,7 +290,7 @@ class BertMultimodalEmbeddingTest(TestCase):
             tokens, dtype=torch.int32, device="cuda"
         )
         inputs.bert_embedding_inputs.token_type_embedding = torch.zeros(
-            (1, hidden_size), dtype=dtype, device="cuda"
+            (2, hidden_size), dtype=dtype, device="cuda"
         )
         attention_inputs = PyAttentionInputs()
         attention_inputs.is_prefill = True
@@ -326,9 +386,14 @@ class BertMultimodalEmbeddingTest(TestCase):
         text_ln_eps = 1e-5
         input_embedding_scalar = 0.5
 
-        model.pre_decoder_layernorm.weight.copy_(text_ln_weight)
-        model.pre_decoder_layernorm.beta.copy_(text_ln_bias)
-        model.pre_decoder_layernorm.variance_epsilon = text_ln_eps
+        with torch.no_grad():
+            model.embeddings.LayerNorm.weight.copy_(text_ln_weight)
+            model.embeddings.LayerNorm.bias.copy_(text_ln_bias)
+            model.embeddings.LayerNorm.variance_epsilon = text_ln_eps
+            model.embeddings.position_embeddings.weight[:4].copy_(position_encoding)
+            model.embeddings.token_type_embeddings.weight[:2].copy_(
+                token_type_embedding
+            )
         inputs.input_ids = torch.tensor(
             [1, 123456, 3, 4], dtype=torch.int32, device="cuda"
         )
@@ -446,7 +511,7 @@ class BertMultimodalEmbeddingTest(TestCase):
         )
 
         decoder_inputs = []
-        hook = model.layers[0].register_forward_pre_hook(
+        hook = model.encoder.layer["0"].register_forward_pre_hook(
             lambda _module, args: decoder_inputs.append(args[0].detach().clone())
         )
         try:
@@ -475,7 +540,12 @@ class BertMultimodalEmbeddingTest(TestCase):
         self.assertIsNone(
             model.get_pooled_embedding_forward(first)
         )  # Plain FP16 linear.
-        with mock.patch.object(LinearBase, "supports_output_rows", True):
+        with mock.patch.object(
+            LinearBase,
+            "supports_output_rows",
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ):
             self.assertIsNone(model.get_pooled_embedding_forward(object()))
             inputs = self._build_encoder_inputs()
             full = model.forward(inputs).hidden_states
@@ -498,14 +568,19 @@ class BertMultimodalEmbeddingTest(TestCase):
         handler = SimpleNamespace(pooled_row_indices=lambda lengths: lengths)
         self.assertIsNone(model.get_pooled_embedding_forward(handler))
         self.assertIsNone(self._build_model().get_pooled_embedding_forward(handler))
-        layer = model.layers[-1]
+        layer = model.encoder.layer[str(model.config.num_layers - 1)]
 
-        with mock.patch.object(LinearBase, "supports_output_rows", True):
+        with mock.patch.object(
+            LinearBase,
+            "supports_output_rows",
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ):
             self.assertTrue(model.supports_pooled_embedding)
             self.assertIsNotNone(model.get_pooled_embedding_forward(handler))
             for attn_tp, ffn_tp in ((2, 1), (1, 2)):
                 with self.subTest(attn_tp=attn_tp, ffn_tp=ffn_tp), mock.patch.object(
-                    layer.self_attn, "tp_size", attn_tp
+                    layer.attn_output, "tp_size", attn_tp
                 ), mock.patch.object(
                     model,
                     "parallelism_config",
@@ -513,84 +588,56 @@ class BertMultimodalEmbeddingTest(TestCase):
                 ):
                     self.assertFalse(model.supports_pooled_embedding)
                     self.assertIsNone(model.get_pooled_embedding_forward(handler))
-            for owner, name in (
-                (layer.self_attn, "o_proj"),
-                (layer.mlp, "up_proj"),
-                (layer.mlp, "down_proj"),
-            ):
+            for name in ("attn_output", "intermediate", "output"):
                 with self.subTest(projection=name), mock.patch.object(
-                    owner, name, torch.nn.Identity()
+                    layer, name, torch.nn.Identity()
                 ):
                     self.assertFalse(model.supports_pooled_embedding)
                     self.assertIsNone(model.get_pooled_embedding_forward(handler))
 
-    def test_attention_output_projection_preserves_bias_gate_and_tp_reduction(self):
-        attn = self._build_encoder_model().layers[0].self_attn
-        hidden = torch.arange(12, device="cuda", dtype=torch.float32).reshape(4, 3)
-        bias = torch.tensor([1.0, -1.0, 2.0], device="cuda")
-        gate = torch.full_like(hidden, 2.0)
-        rows = torch.tensor([2, 0, 2], device="cuda")
-        expected = hidden * gate.sigmoid()
-        fmha = SimpleNamespace(forward=lambda qkv, kv_cache, layer_idx: qkv)
+    def test_row_parallel_deferred_bias_preserves_tp_reduction(self):
+        layer = self._build_encoder_model().encoder.layer["0"]
+        for label, projection in (
+            ("attn_output", layer.attn_output),
+            ("output", layer.output),
+        ):
+            with self.subTest(projection=label):
+                hidden = torch.randn(
+                    (4, projection.input_size), dtype=torch.float16, device="cuda"
+                )
+                with torch.no_grad():
+                    projection.bias.copy_(
+                        torch.linspace(
+                            -0.1,
+                            0.1,
+                            projection.output_size,
+                            dtype=torch.float16,
+                            device="cuda",
+                        )
+                    )
+                full = projection(hidden)
+                without_bias, deferred_bias = projection.forward_without_output_bias(
+                    hidden
+                )
+                self.assertIs(deferred_bias, projection.bias)
+                torch.testing.assert_close(
+                    without_bias + deferred_bias, full, rtol=1e-3, atol=1e-3
+                )
 
-        class Projection(torch.nn.Module):
-            supports_deferred_bias = True
-
-            def __init__(self):
-                super().__init__()
-                self.bias = bias
-
-            def forward(self, x):
-                return x + self.bias
-
-            def forward_without_bias(self, x):
-                return x
-
-        attn.qkv_proj = torch.nn.Identity()
-        attn.qk_fuse_norm = None
-        attn.o_proj = Projection()
-        torch.testing.assert_close(attn(hidden, fmha, None, gate), expected + bias)
-        compact, deferred_bias = attn.forward_without_output_bias(
-            hidden, fmha, None, gate, output_rows=rows
-        )
-        torch.testing.assert_close(compact, expected[rows])
-        self.assertIs(deferred_bias, bias)
-
-        attn.tp_size = 2
-        with mock.patch(
-            "rtp_llm.models_py.modules.hybrid.causal_attention.all_reduce",
-            side_effect=lambda x, group: x * 2,
-        ) as reduce:
-            torch.testing.assert_close(
-                attn(hidden, fmha, None, gate), (expected + bias) * 2
-            )
-            reduced, deferred_bias = attn.forward_without_output_bias(
-                hidden, fmha, None, gate
-            )
-            torch.testing.assert_close(reduced, (expected + bias) * 2)
-            self.assertIsNone(deferred_bias)
-            self.assertEqual(reduce.call_count, 2)
-
-    def test_mlp_deferred_bias_path_preserves_tp_reduction(self):
-        mlp = self._build_encoder_model().layers[0].mlp
-        hidden = torch.randn(
-            (4, _ONE_LAYER_HIDDEN_SIZE), dtype=torch.float16, device="cuda"
-        )
-        mlp.down_proj.bias = torch.linspace(
-            -0.1, 0.1, _ONE_LAYER_HIDDEN_SIZE, dtype=torch.float16, device="cuda"
-        )
-        expected = mlp(hidden) * 2
-        with mock.patch.object(
-            mlp, "parallelism_config", SimpleNamespace(get_ffn_tp_size=lambda: 2)
-        ), mock.patch(
-            "rtp_llm.models_py.modules.hybrid.dense_mlp.all_reduce",
-            side_effect=lambda x, group: x * 2,
-        ) as reduce:
-            actual, deferred_bias = mlp.forward_without_output_bias(hidden)
-
-        reduce.assert_called_once()
-        self.assertIsNone(deferred_bias)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                expected_tp = (
+                    projection.quant_method.apply(projection, hidden, None) * 2
+                    + projection.bias
+                )
+                with mock.patch.object(projection, "tp_size", 2), mock.patch(
+                    "rtp_llm.models_py.distributed.collective_torch.all_reduce",
+                    side_effect=lambda x, group: x * 2,
+                ) as reduce:
+                    actual_tp, tp_deferred_bias = (
+                        projection.forward_without_output_bias(hidden)
+                    )
+                reduce.assert_called_once()
+                self.assertIsNone(tp_deferred_bias)
+                torch.testing.assert_close(actual_tp, expected_tp, rtol=0, atol=0)
 
     def _assert_two_layer_selected_rows(self, model, *, dtype, automatic=False):
         inputs = self._build_encoder_inputs(dtype=dtype, lengths=(2, 3))
@@ -598,17 +645,30 @@ class BertMultimodalEmbeddingTest(TestCase):
         full = model.forward(inputs).hidden_states
         with ExitStack() as stack:
             calls = []
-            for layer in model.layers:
+            for layer in model.encoder.layer.values():
                 calls.append(
-                    tuple(
+                    (
                         stack.enter_context(
-                            mock.patch.object(owner, name, wraps=getattr(owner, name))
-                        )
-                        for owner, name in (
-                            (layer.self_attn, "_attention_output"),
-                            (layer.self_attn.o_proj, "forward_without_bias"),
-                            (layer.mlp, "forward_without_output_bias"),
-                        )
+                            mock.patch.object(
+                                layer,
+                                "_attention_context",
+                                wraps=layer._attention_context,
+                            )
+                        ),
+                        stack.enter_context(
+                            mock.patch.object(
+                                layer.attn_output,
+                                "forward_without_bias",
+                                wraps=layer.attn_output.forward_without_bias,
+                            )
+                        ),
+                        stack.enter_context(
+                            mock.patch.object(
+                                layer,
+                                "_mlp_without_output_bias",
+                                wraps=layer._mlp_without_output_bias,
+                            )
+                        ),
                     )
                 )
             if automatic:
