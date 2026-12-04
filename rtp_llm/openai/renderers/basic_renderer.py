@@ -48,6 +48,7 @@ class PromptWithMMInput:
     urls: List[str]
     mm_types: List[MMUrlType] = field(default_factory=list)
     preprocess_configs: List[MMPreprocessConfig] = field(default_factory=list)
+    input_ids: Optional[List[int]] = None
 
 
 # This class is designed to replace `PreTrainedTokenizerBase.apply_chat_template` functionality,
