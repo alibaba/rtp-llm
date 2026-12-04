@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpDSparkSampling.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
@@ -11,6 +12,8 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/MtpFusion.h"
 #if USING_CUDA
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_token_gather.h"
 #endif
 #include <algorithm>
@@ -641,7 +644,7 @@ absl::StatusOr<GptModelInputs> MtpBatchStreamProcessor::gatherDecodeModelInput(c
 
     RTP_LLM_CHECK(model_input.ok());
 
-    if (propose_step_ == 1) {
+    if (propose_step_ == 1 || is_dspark_) {
         return model_input;
     }
 
@@ -684,16 +687,17 @@ std::optional<GptModelInputs> MtpBatchStreamProcessor::tryGatherDecodeForwardInp
             || state.accept_len_gpu.numel() != 1 || !valid(state.next_seq_len_gpu)
             || state.next_seq_len_gpu.numel() != 1 || !valid(state.accept_tokens_gpu)
             || state.accept_tokens_gpu.dim() != 2 || state.accept_tokens_gpu.size(0) != 1
-            || state.accept_tokens_gpu.size(1) < propose_step_ + 1
+            || state.accept_tokens_gpu.size(1) < (is_dspark_ ? 1 : propose_step_ + 1)
             // RPC initialization publishes [1]; decode dispatch publishes [1, N].
             // Both represent one request and lastColumnAsFlat handles either.
-            || !valid(state.propose_tokens_gpu)
-            || !((state.propose_tokens_gpu.dim() == 1 && state.propose_tokens_gpu.numel() == 1)
-                 || (state.propose_tokens_gpu.dim() == 2 && state.propose_tokens_gpu.size(0) == 1))
-            || (!compact_point_mass && !valid(state.draft_all_probs_gpu))
-            || (propose_step_ > 1
-                && (!valid(state.last_hidden_states_gpu) || state.last_hidden_states_gpu.dim() != 2
-                    || state.last_hidden_states_gpu.size(0) != 1))) {
+            || (!is_dspark_
+                && (!valid(state.propose_tokens_gpu)
+                    || !((state.propose_tokens_gpu.dim() == 1 && state.propose_tokens_gpu.numel() == 1)
+                         || (state.propose_tokens_gpu.dim() == 2 && state.propose_tokens_gpu.size(0) == 1))
+                    || (!compact_point_mass && !valid(state.draft_all_probs_gpu))
+                    || (propose_step_ > 1
+                        && (!valid(state.last_hidden_states_gpu) || state.last_hidden_states_gpu.dim() != 2
+                            || state.last_hidden_states_gpu.size(0) != 1))))) {
             return std::nullopt;
         }
         if (stream->kvCache().kernelBlocks(0, 0).size() > blocks * config.kernel_blocks_per_kv_block) {
@@ -739,6 +743,14 @@ std::optional<GptModelInputs> MtpBatchStreamProcessor::tryGatherDecodeForwardInp
     model_input.seq_size_per_block        = config.seq_size_per_block;
     model_input.kernel_seq_size_per_block = config.kernel_seq_size_per_block;
     model_input.decode_entrance           = config.decode_entrance;
+    if (is_dspark_) {
+        std::vector<torch::Tensor> lengths;
+        for (const auto& stream : streams) {
+            lengths.push_back(stream->getNextSeqLenGpu().reshape({1}));
+        }
+        model_input.sequence_lengths = torch::cat(lengths).to(torch::kInt32) - 1;
+        return model_input;
+    }
     const StreamGroups groups(streams, /*mtp_forward_only=*/true);
     if (propose_step_ == 1) {
         if (!gatherMtpDecodeModelInputFromDeviceState(groups, model_input, host_holder)) {
@@ -955,6 +967,19 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         for (size_t row = 0; row < total_batch_size; ++row) {
             if (top_k[row] <= 0) {
                 top_k[row] = 1024;
+            }
+        }
+    }
+    if (is_dspark_) {
+        const bool mixed              = speculative::dsparkHasMixedSamplingParams(all_streams);
+        const bool has_explicit_top_k = std::any_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+            return stream->generateConfig()->top_k > 0;
+        });
+        if (vocab_size > static_cast<size_t>(speculative::dsparkForceTopK()) && (mixed || !has_explicit_top_k)) {
+            auto* top_k = sampler_inputs.top_k.data_ptr<int32_t>();
+            for (size_t row = 0; row < total_batch_size; ++row) {
+                top_k[row] = top_k[row] > 0 ? std::min(top_k[row], speculative::dsparkForceTopK()) :
+                                              speculative::dsparkForceTopK();
             }
         }
     }
@@ -1536,7 +1561,7 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
         }
 
         torch::Tensor last_hidden_states;
-        if (propose_step_ > 1) {
+        if (propose_step_ > 1 && !is_dspark_) {
             if (draft_last_hidden_states.defined() && draft_last_hidden_states.numel() > 0) {
                 last_hidden_states = cloneHiddenSlice(draft_last_hidden_states, batch_idx_out, 1);
             } else {
@@ -1627,7 +1652,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         RTP_LLM_CHECK(snapshot->target_tokens.defined() && snapshot->target_tokens.is_cuda()
                       && snapshot->target_tokens.dim() == 1 && snapshot->target_tokens.size(0) == batch_size
                       && snapshot->target_tokens.scalar_type() == torch::kInt32);
-        if (propose_step_ > 1) {
+        if (propose_step_ > 1 && !is_dspark_) {
             RTP_LLM_CHECK(snapshot->last_hidden_states.defined() && snapshot->last_hidden_states.is_cuda()
                           && snapshot->last_hidden_states.dim() == 2
                           && snapshot->last_hidden_states.size(0) == batch_size);
@@ -1681,7 +1706,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         int cur_accept_len = accept_len[batch_idx_out].item<int>();
 
         torch::Tensor last_hidden_states;
-        if (propose_step_ > 1) {
+        if (propose_step_ > 1 && !is_dspark_) {
             last_hidden_states =
                 snapshot ? snapshot->last_hidden_states.narrow(0, batch_idx_out, 1) :
                            cloneHiddenSlice(draft_model_output.all_hidden_states, token_offset + cur_accept_len - 1, 1);
@@ -1722,6 +1747,14 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
                                      1,
                                      cur_accept_len,
                                      propose_step_});
+        if (is_dspark_) {
+            const auto&   verified = spec_decode_output.verified_draft_lengths_cpu;
+            const int64_t verified_count =
+                verified.defined() ? verified[batch_idx_out].item<int32_t>() : spec_decode_output.verified_draft_length;
+            RTP_LLM_CHECK_WITH_INFO(verified_count >= 0 && verified_count <= static_cast<int64_t>(propose_step_),
+                                    "DSpark dispatch requires a valid verified draft count");
+            spec_update_infos.back().speculative_verified_draft_tokens = verified_count;
+        }
 
         token_offset += propose_step_ + 1;
         batch_idx_in += cur_batch_size;
@@ -1827,6 +1860,234 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
     }
 
     model_input.last_hidden_states = all_hidden_states;
+}
+
+namespace {
+// DSpark anchor: the stream's newest committed token. Steady streams read the
+// per-round GPU accept state; a fresh stream (first round after PD handoff)
+// falls back to host token ids, where the handoff wrote the first generated
+// token. The SPOutputBuffer is deliberately not consulted: prepareStreams
+// zero-initializes it for dspark streams, so its content is noise here.
+torch::Tensor dsparkNewestToken(const GenerateStreamPtr& stream, const GenerateStream::MtpAsyncDeviceState& state) {
+    const auto& accept_tokens = state.accept_tokens_gpu;
+    const auto& accept_len    = state.accept_len_gpu;
+    if (accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined() && accept_len.is_cuda()) {
+        auto idx_t = (accept_len - 1).to(torch::kLong);
+        return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
+    }
+    if (stream->isFakeStream()) {
+        return torch::zeros({1}, cudaInt32Options());
+    }
+    return stream->completeTokenIds()
+        .index({0, static_cast<int64_t>(stream->seqLength()) - 1})
+        .reshape({1})
+        .to(torch::kInt32);
+}
+
+// Round-head per-stream state: the anchor (newest committed token) and the
+// committed end (committed length - 1). The propose and verify builders read
+// exactly the same stream state, so both consume this one derivation.
+#if USING_CUDA
+bool isRoundHeadCudaInt32(const torch::Tensor& tensor, int device) {
+    return tensor.defined() && tensor.is_cuda() && tensor.scalar_type() == torch::kInt32
+           && tensor.get_device() == device;
+}
+
+// The scheduler may reorder, compact or mix independently published states.
+// Pass row pointers by value instead of assuming one contiguous previous batch.
+bool acceptedTokenRow(const GenerateStream::MtpAsyncDeviceState& state, int device, MtpRoundHeadRow& row) {
+    const auto& tokens = state.accept_tokens_gpu;
+    const auto& length = state.accept_len_gpu;
+    if (!isRoundHeadCudaInt32(tokens, device) || tokens.dim() != 2 || tokens.size(0) != 1 || tokens.size(1) <= 0
+        || !isRoundHeadCudaInt32(length, device) || length.numel() != 1) {
+        return false;
+    }
+    row.tokens       = tokens.data_ptr<int32_t>();
+    row.accept_len   = length.data_ptr<int32_t>();
+    row.token_stride = tokens.stride(1);
+    row.token_count  = tokens.size(1);
+    return true;
+}
+
+void holdRoundHeadSources(const std::vector<torch::Tensor>& sources, TensorHolder& holder) {
+    const auto stream = cuda_graph::graphGetCurrentStream();
+    for (const auto& tensor : sources) {
+        // Publication replaces per-stream handles later in the round. Keep the
+        // actual allocations, and register use if allocated on another stream.
+        holder.hold(tensor);
+        c10::cuda::CUDACachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+    }
+}
+
+bool fusedDSparkRoundHead(const StreamGroups&   stream_groups,
+                          const GptModelInputs& model_input,
+                          TensorHolder&         holder,
+                          int32_t               width,
+                          int32_t               mask_token,
+                          torch::Tensor&        anchors,
+                          torch::Tensor&        committed_ends,
+                          torch::Tensor&        proposal_tokens) {
+    const auto                   cuda_stream = at::cuda::getCurrentCUDAStream();
+    const int                    device      = cuda_stream.device_index();
+    const int64_t                batch_size  = stream_groups.size();
+    std::vector<MtpRoundHeadRow> rows;
+    std::vector<torch::Tensor>   sources;
+    rows.reserve(batch_size);
+    sources.reserve(3 * batch_size + 1);
+    for (const auto& stream : stream_groups.allStreams()) {
+        const auto      state = stream->getMtpAsyncDeviceState();
+        MtpRoundHeadRow row;
+        if (state.accept_tokens_gpu.defined() && state.accept_tokens_gpu.is_cuda() && state.accept_len_gpu.defined()
+            && state.accept_len_gpu.is_cuda()) {
+            if (!acceptedTokenRow(state, device, row)) {
+                return false;
+            }
+            sources.push_back(state.accept_tokens_gpu);
+            sources.push_back(state.accept_len_gpu);
+        } else if (!stream->isFakeStream()) {
+            const auto tokens = stream->completeTokenIds();
+            const auto length = stream->seqLength();
+            if (!tokens.device().is_cpu() || tokens.scalar_type() != torch::kInt32 || tokens.dim() != 2
+                || tokens.size(0) < 1 || length <= 0 || length > tokens.size(1)) {
+                return false;
+            }
+            row.anchor = tokens.data_ptr<int32_t>()[(length - 1) * tokens.stride(1)];
+        }
+        // Anchor and length availability are independent. In particular a new
+        // PD request reads model_input's committed end without subtracting one.
+        const auto& next = state.next_seq_len_gpu;
+        if (next.defined() && next.is_cuda()) {
+            if (!isRoundHeadCudaInt32(next, device) || next.numel() != 1) {
+                return false;
+            }
+            row.sequence      = next.data_ptr<int32_t>();
+            row.sequence_bias = -1;
+            sources.push_back(next);
+        } else {
+            const auto& lengths = model_input.sequence_lengths;
+            if (!lengths.defined() || lengths.scalar_type() != torch::kInt32 || lengths.dim() != 1
+                || lengths.numel() < batch_size) {
+                return false;
+            }
+            const auto* ptr = lengths.data_ptr<int32_t>() + rows.size() * lengths.stride(0);
+            if (lengths.device().is_cpu()) {
+                row.sequence_value = *ptr;
+            } else if (isRoundHeadCudaInt32(lengths, device)) {
+                row.sequence = ptr;
+                sources.push_back(lengths);
+            } else {
+                return false;
+            }
+        }
+        rows.push_back(row);
+    }
+    anchors         = emptyInt32OnCuda({batch_size});
+    committed_ends  = emptyInt32OnCuda({batch_size});
+    proposal_tokens = emptyInt32OnCuda({batch_size * width});
+    holdRoundHeadSources(sources, holder);
+    invokeMtpDSparkRoundHeadPrepare(
+        rows, anchors, committed_ends, proposal_tokens, width, mask_token, cuda_stream.stream());
+    return true;
+}
+#endif
+
+std::pair<torch::Tensor, torch::Tensor>
+dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& model_input, TensorHolder& host_holder) {
+    const int64_t              batch_size = static_cast<int64_t>(stream_groups.size());
+    std::vector<torch::Tensor> anchors;
+    std::vector<torch::Tensor> committed_end_parts;
+    anchors.reserve(batch_size);
+    committed_end_parts.reserve(batch_size);
+    // Both arms are per-stream, mirroring the anchors: a fresh stream
+    // (proposal-less PD handoff, no device state yet) has no bookkeeping
+    // worker in flight, so its host sequence length is safe; steady streams
+    // must use the device value, which under stream-async can be ahead of
+    // the host copy. A batch-wide host fallback would shift the steady
+    // streams' geometry backwards whenever one fresh stream joins the batch.
+    torch::Tensor host_seq_lens;
+    int64_t       idx = 0;
+    for (const auto& stream : stream_groups.allStreams()) {
+        const auto state = stream->getMtpAsyncDeviceState();
+        anchors.push_back(toCudaInt32(dsparkNewestToken(stream, state), host_holder).reshape({1}));
+        const auto& next_seq_len = state.next_seq_len_gpu;
+        if (next_seq_len.defined() && next_seq_len.is_cuda()) {
+            committed_end_parts.push_back((next_seq_len.reshape({1}) - 1).to(torch::kInt32));
+        } else {
+            if (!host_seq_lens.defined()) {
+                host_seq_lens = toCudaInt32(model_input.sequence_lengths, host_holder);
+            }
+            committed_end_parts.push_back(host_seq_lens.narrow(0, idx, 1));
+        }
+        ++idx;
+    }
+    auto anchors_cat    = torch::cat(anchors, 0);
+    auto committed_ends = torch::cat(committed_end_parts, 0);
+    return {std::move(anchors_cat), std::move(committed_ends)};
+}
+
+}  // namespace
+
+DSparkRoundState MtpBatchStreamProcessor::buildDSparkRoundState(const StreamGroups&   groups,
+                                                                const GptModelInputs& input,
+                                                                TensorHolder&         holder) const {
+    if (groups.empty())
+        return {};
+    RTP_LLM_CHECK_WITH_INFO(dspark_mask_token_id_ >= 0 && propose_step_ > 0, "invalid DSpark draft geometry");
+    DSparkRoundState result;
+#if USING_CUDA
+    if (!fusedDSparkRoundHead(groups,
+                              input,
+                              holder,
+                              propose_step_ + static_cast<int>(!dspark_sample_from_anchor_),
+                              dspark_mask_token_id_,
+                              result.anchors,
+                              result.committed_ends,
+                              result.proposal_tokens))
+#endif
+    {
+        auto state            = dsparkRoundHeadState(groups, input, holder);
+        result.anchors        = std::move(state.first);
+        result.committed_ends = std::move(state.second);
+    }
+    // GLM uses its per-request committed end as the ordinary rotary position.
+    RTP_LLM_CHECK_WITH_INFO(model_input_gatherer_config_.mm_position_ids_style == PositionIdsStyle::DEFAULT,
+                            "GLM DSpark requires the default position layout");
+    if (model_input_gatherer_config_.has_positional_encoding) {
+        result.position_bases = result.committed_ends.reshape({-1, 1});
+    }
+    return result;
+}
+
+void MtpBatchStreamProcessor::prepareDSparkProposeModelInput(const DSparkRoundState& state,
+                                                             GptModelInputs&         input,
+                                                             TensorHolder&           holder) {
+    mtp::prepareDSparkProposeInput(input,
+                                   state,
+                                   propose_step_,
+                                   dspark_mask_token_id_,
+                                   dspark_sample_from_anchor_,
+                                   dspark_propose_input_buffers_,
+                                   holder);
+}
+
+void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
+                                                                const torch::Tensor& target_features,
+                                                                size_t               batch_size) {
+    RTP_LLM_CHECK_WITH_INFO(target_features.defined(),
+                            "dspark decode tail: target MTP hidden buffer did not provide aux features");
+    RTP_LLM_CHECK_WITH_INFO(model_input.combo_tokens.defined() && model_input.input_lengths.defined()
+                                && model_input.input_lengths.numel() == static_cast<int64_t>(batch_size),
+                            "dspark decode tail: verify tokens/lengths must describe the current batch");
+    RTP_LLM_CHECK_WITH_INFO(target_features.dim() == 2 && target_features.size(0) == model_input.combo_tokens.numel(),
+                            "dspark decode tail: aux rows %ld != verify token rows %ld",
+                            target_features.size(0),
+                            model_input.combo_tokens.numel());
+
+    // Commit reuses dense or packed target verify geometry verbatim, independent
+    // of rejection. Later rounds overwrite rows beyond the accepted prefix.
+    // Only the rank-local target feature tensor is rebound here.
+    model_input.is_target_verify   = true;
+    model_input.last_hidden_states = target_features;
 }
 
 }  // namespace rtp_llm

@@ -152,6 +152,9 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("is_prefill", &PyAttentionInputs::is_prefill)
         .def_readwrite("is_cuda_graph", &PyAttentionInputs::is_cuda_graph)
         .def_readwrite("is_target_verify", &PyAttentionInputs::is_target_verify)
+        .def_readwrite("is_packed_target_verify", &PyAttentionInputs::is_packed_target_verify)
+        .def_readwrite("prefix_lengths_device", &PyAttentionInputs::prefix_lengths_device)
+        .def_readwrite("input_lengths_device", &PyAttentionInputs::input_lengths_device)
         .def_readwrite("is_draft_extend", &PyAttentionInputs::is_draft_extend)
         .def_readwrite("prefix_lengths", &PyAttentionInputs::prefix_lengths)
         .def_readwrite("sequence_lengths", &PyAttentionInputs::sequence_lengths)
@@ -242,6 +245,8 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("params_ptr"),
              "Initialize with hidden states tensor and params pointer")
         .def_readwrite("hidden_states", &PyModelOutputs::hidden_states, "Hidden states output tensor")
+        .def_readwrite("mtp_target_hidden_states", &PyModelOutputs::mtp_target_hidden_states)
+        .def_readwrite("dspark_confidence_hidden_logits", &PyModelOutputs::dspark_confidence_hidden_logits)
         .def_readwrite("params_ptr", &PyModelOutputs::params_ptr, "Parameters pointer");
 }
 

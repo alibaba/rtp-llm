@@ -4,6 +4,7 @@ from typing import Any, Dict
 from rtp_llm.model_factory_register import ensure_all_models_registered
 
 _CLASS_TO_MODULE: Dict[str, str] = {
+    "Glm53DSpark": "rtp_llm.models.glm_53_dspark",
     "BaseModel": "rtp_llm.models.base_model",
     "Bert": "rtp_llm.models.bert",
     "Bloom": "rtp_llm.models.bloom",

@@ -10,7 +10,10 @@ from rtp_llm.models_py import prefill_optimization as _prefill_optimization
 from rtp_llm.models_py.distributed.collective_torch import Group, barrier
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
-from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_context_lens
+from rtp_llm.models_py.modules.base.cuda.paged_mqa import (
+    adaptive_target_layout,
+    paged_mqa_context_lens,
+)
 from rtp_llm.models_py.modules.base.cuda.paged_mqa import (
     physical_block_table as _physical_block_table,
 )
@@ -805,10 +808,7 @@ class IndexerOp(nn.Module):
                 (0, self.index_topk), dtype=torch.int32, device=q_fp8.device
             )
 
-        if (
-            is_target_verify
-            and os.environ.get("RTP_LLM_ADAPTIVE_VERIFICATION", "0") == "1"
-        ):
+        if adaptive_target_layout(attention_inputs):
             block_table = block_table.index_select(0, fmha_params.batch_indice_d.long())
         elif is_multi_token_decode:
             num_tokens = q_fp8.shape[0]

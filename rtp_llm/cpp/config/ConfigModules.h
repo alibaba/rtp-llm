@@ -313,8 +313,14 @@ enum SpeculativeType {
     SP_TYPE_MTP           = 2,  // Multi-token prediction (DeepSeek-V3)
     SP_TYPE_EAGLE3        = 3,  // EAGLE-3
     SP_TYPE_EAGLE         = 4,  // EAGLE
-    SP_TYPE_DETERMINISTIC = 5   // Deterministic (Prompt-Lookup)
+    SP_TYPE_DETERMINISTIC = 5,  // Deterministic (Prompt-Lookup)
+    SP_TYPE_DSPARK        = 6,  // DSpARK block-diffusion draft
+    SP_TYPE_DFLASH        = 7   // DFlash parallel block draft
 };
+
+inline bool isBlockDraftType(SpeculativeType type) {
+    return type == SP_TYPE_DSPARK || type == SP_TYPE_DFLASH;
+}
 
 struct SpeculativeExecutionConfig {
     std::string     model_type                    = "";
@@ -328,6 +334,30 @@ struct SpeculativeExecutionConfig {
     std::string     quantization                  = "";
     std::string     checkpoint_path               = "";
     std::string     to_string() const;
+
+    // DSpARK noise/mask token used to build each fixed-width draft block.
+    // Filled from the draft checkpoint by ModelFactory.
+    int64_t sp_dspark_mask_token_id = -1;
+    // True: gamma query rows, including the anchor prediction. False:
+    // one conditioning anchor followed by gamma prediction rows.
+    bool sp_dspark_sample_from_anchor = true;
+    // observe preserves fixed-width sampling; bounded
+    // verifies a confidence-selected prefix using a budget fixed before draw.
+    std::string sp_dspark_confidence_mode        = "off";
+    double      sp_dspark_confidence_temperature = 1.0;
+    // Average draft positions per request, excluding the anchor. Fixed mode
+    // accepts fractional averages; adaptive uses an integral cold-start budget.
+    // The -1 sentinel requests the full gamma width.
+    double sp_dspark_verify_budget = -1.0;
+    // Derived at engine startup for fractional fixed budgets. Index B stores the draft rows for B requests.
+    std::vector<int64_t> sp_dspark_draft_rows_by_batch;
+    // dense preserves the legacy physical width; packed computes only each
+    // selected prefix and its anchor during target verification.
+    std::string sp_dspark_verify_mode = "dense";
+    // fixed uses the configured budget; adaptive chooses it from historical
+    // confidence and measured GPU round times before sampling the next round.
+    std::string sp_dspark_verify_budget_mode = "fixed";
+    size_t      speculativeReserveStep() const;
 
     // Helper functions for enum conversion
     static SpeculativeType from_string(const std::string& str);

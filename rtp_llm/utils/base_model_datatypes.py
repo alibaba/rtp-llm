@@ -2,7 +2,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 import torch
-
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr
 from rtp_llm.utils.multimodal_util import MultimodalInput
 
@@ -103,6 +102,7 @@ class AuxInfo:
     speculative_verify_rounds: int = 0
     speculative_accepted_token_num: int = 0
     speculative_proposed_draft_tokens: int = 0
+    speculative_verified_draft_tokens: int = 0
     context_execute_time_us: int = 0
     context_execute_time_with_cache_us: int = 0
     generate_execute_time_us: int = 0

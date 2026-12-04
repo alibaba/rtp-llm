@@ -329,6 +329,9 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
         optimizedCopyAsync(inputs.input_hiddens,
                            py_model_inputs_.input_hiddens,
                            inputs.input_hiddens.numel() * inputs.input_hiddens.element_size());
+        if (input_hidden_size_ > 0 && token_num < py_model_inputs_.input_hiddens.size(0)) {
+            py_model_inputs_.input_hiddens.slice(0, token_num).zero_();
+        }
     }
 
     if (is_prefill_cuda_graph_mode_) {
@@ -505,7 +508,8 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                py_model_inputs_.attention_inputs.cu_kv_seqlens,
                (state.current_batch_size + 1) * sizeof(int));
     addD2DCopy(d2d_copies,
-               inputs.attention_inputs.input_lengths,
+               inputs.attention_inputs.input_lengths_device.defined() ? inputs.attention_inputs.input_lengths_device :
+                                                                        inputs.attention_inputs.input_lengths,
                py_model_inputs_.attention_inputs.input_lengths,
                state.current_batch_size * sizeof(int));
     addD2DCopy(d2d_copies,
@@ -513,7 +517,8 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                py_model_inputs_.attention_inputs.mtp_indexer_seed_rows,
                state.current_batch_size * sizeof(int));
     addD2DCopy(d2d_copies,
-               inputs.attention_inputs.prefix_lengths,
+               inputs.attention_inputs.prefix_lengths_device.defined() ? inputs.attention_inputs.prefix_lengths_device :
+                                                                         inputs.attention_inputs.prefix_lengths,
                py_model_inputs_.attention_inputs.prefix_lengths,
                state.current_batch_size * sizeof(int));
     // Strided 2D D2D copy for flat kv_cache_block_id
@@ -641,6 +646,34 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
         }
     }
 
+    if (dspark_capacity_query_width_ > 0 && state.current_batch_size < captured_batch_capacity) {
+        const int64_t dummy_tokens = py_model_inputs_.input_ids.numel() - state.seq_len_sum;
+        RTP_LLM_CHECK_WITH_INFO(dummy_tokens >= 0, "DSpark graph capacity is smaller than live rows");
+        auto lengths = torch::empty({captured_batch_capacity - state.current_batch_size}, options_cpu_int32_);
+        auto offsets = torch::empty({captured_batch_capacity - state.current_batch_size}, options_cpu_int32_);
+        int  offset  = state.seq_len_sum;
+        for (int row = state.current_batch_size; row < captured_batch_capacity; ++row) {
+            const int count =
+                dsparkDummyQueryLength(0, dummy_tokens, row - state.current_batch_size, num_tokens_per_bs_);
+            lengths.data_ptr<int32_t>()[row - state.current_batch_size] = count;
+            offset += count;
+            offsets.data_ptr<int32_t>()[row - state.current_batch_size] = offset;
+        }
+        RTP_LLM_CHECK_WITH_INFO(offset == py_model_inputs_.input_ids.numel(),
+                                "DSpark dummy rows do not fill graph capacity");
+        auto& attn = py_model_inputs_.attention_inputs;
+        attn.input_lengths.slice(0, state.current_batch_size).copy_(lengths);
+        attn.cu_seqlens.slice(0, state.current_batch_size + 1).copy_(offsets);
+        attn.cu_seqlens_host.slice(0, state.current_batch_size + 1).copy_(offsets);
+        attn.decode_cu_seqlens_d.slice(0, state.current_batch_size + 1).copy_(offsets);
+        // Prefix-free dummy requests own only reserved page 0. Keep cumulative
+        // KV and query totals aligned without reading live device lengths.
+        const auto dummy_offsets = offsets.to(attn.cu_kv_seqlens.device()) - state.seq_len_sum;
+        const auto live_kv       = attn.cu_kv_seqlens.select(0, state.current_batch_size).clone();
+        attn.cu_kv_seqlens.slice(0, state.current_batch_size + 1).copy_(dummy_offsets + live_kv);
+        attn.sequence_lengths_plus_1_d.slice(0, state.current_batch_size).copy_(lengths);
+    }
+
     // launch prepare_cuda_graph when attention inputs are ready.
     // GIL is required: this function may be invoked from an AsyncRunner worker thread
     // (MtpExecutor::decodeStep) and from the engine main thread (PyWrappedModel::forward),
@@ -765,6 +798,17 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs& inputs, CudaGraphSt
             graph_instances_[state.decode_graph_key > 0 ? state.decode_graph_key : state.current_real_graph_bs]
                 .mem_hold_.decoder_layer_hidden_states_.slice(0, 0, state.seq_len_sum);
     }
+    const int   output_key  = is_prefill_cuda_graph_mode_ ?
+                                  state.current_real_graph_seq_len :
+                                  (state.decode_graph_key > 0 ? state.decode_graph_key : state.current_real_graph_bs);
+    const int   output_rows = is_prefill_cuda_graph_mode_ ? state.current_seq_len : state.seq_len_sum;
+    const auto& hold        = graph_instances_[output_key].mem_hold_;
+    if (hold.mtp_target_hidden_states_.defined()) {
+        outputs.mtp_target_hidden_states = hold.mtp_target_hidden_states_.slice(0, 0, output_rows);
+    }
+    if (hold.dspark_confidence_hidden_logits_.defined()) {
+        outputs.dspark_confidence_hidden_logits = hold.dspark_confidence_hidden_logits_.slice(0, 0, output_rows);
+    }
     // record forward done event
     forward_event_.record(cuda_graph::graphGetCurrentStream());
     RTP_LLM_LOG_DEBUG("Replay End");
@@ -793,6 +837,29 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs, 
     return true;
 }
 
+std::optional<DSparkCapturedCapacity> CudaGraphRunner::capturedDSparkCapacity(int64_t batch) const {
+    if (!dspark_fractional_capacities_.empty()) {
+        if (batch <= 0 || static_cast<uint64_t>(batch) >= dspark_fractional_capacities_.size()) {
+            return std::nullopt;
+        }
+        return dspark_fractional_capacities_[batch];
+    }
+    if (!enable_cuda_graph_ || !is_target_verify_ || !is_packed_target_verify_
+        || dspark_capacity_query_width_ <= num_tokens_per_bs_ || num_tokens_per_bs_ <= 0 || batch <= 0
+        || batch > std::numeric_limits<int>::max()) {
+        return std::nullopt;
+    }
+    const auto key = std::lower_bound(capture_range_.begin(), capture_range_.end(), batch);
+    if (key == capture_range_.end() || graph_instances_.find(*key) == graph_instances_.end()) {
+        return std::nullopt;
+    }
+    const auto& captured = graph_instances_.at(*key).mem_hold_.py_model_inputs_.input_ids;
+    if (!captured.defined() || captured.numel() != static_cast<int64_t>(*key) * num_tokens_per_bs_) {
+        return std::nullopt;
+    }
+    return DSparkCapturedCapacity{*key, captured.numel(), num_tokens_per_bs_ - 1};
+}
+
 bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs, CudaGraphState& state) {
     int cuda_graph_bs        = inputs.attention_inputs.input_lengths.size(0);
     state.current_batch_size = cuda_graph_bs;
@@ -806,6 +873,15 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
                             state.current_batch_size,
                             capture_range_.back());
     state.current_real_graph_bs = *it;
+    if (!dspark_fractional_capacities_.empty()) {
+        if (cuda_graph_bs <= 0 || static_cast<size_t>(cuda_graph_bs) >= dspark_fractional_capacities_.size()) {
+            return false;
+        }
+        state.current_real_graph_bs = dspark_fractional_capacities_[cuda_graph_bs].graph_batch;
+        state.graph_token_capacity  = dspark_fractional_capacities_[cuda_graph_bs].token_capacity;
+    } else {
+        state.graph_token_capacity = static_cast<int64_t>(state.current_real_graph_bs) * num_tokens_per_bs_;
+    }
     state.decode_graph_key      = state.current_real_graph_bs;
     RTP_LLM_LOG_DEBUG(
         "batch size used in replay: %d (graph key %d)", state.current_batch_size, state.current_real_graph_bs);
@@ -816,7 +892,7 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
         if (state.seq_len_sum <= 0) {
             state.seq_len_sum = cuda_graph_bs * num_tokens_per_bs_;
         }
-        RTP_LLM_CHECK_WITH_INFO(state.seq_len_sum <= state.current_real_graph_bs * num_tokens_per_bs_,
+        RTP_LLM_CHECK_WITH_INFO(state.seq_len_sum <= state.graph_token_capacity,
                                 "target-verify decode cuda graph token count %d exceeds graph capacity %d "
                                 "(batch=%d, graph_batch=%d, num_tokens_per_bs=%d)",
                                 state.seq_len_sum,
@@ -883,6 +959,19 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state)
             return false;
         }
     }
+    if (inputs.attention_inputs.is_packed_target_verify != is_packed_target_verify_) {
+        return false;
+    }
+    if (dspark_capacity_query_width_ > 0) {
+        const auto geometry = capturedDSparkCapacity(state.current_batch_size);
+        const auto plan =
+            geometry ? makeDSparkCapacityPlan(*geometry, state.current_batch_size, dspark_capacity_query_width_ - 1) :
+                       std::nullopt;
+        if (!plan || !isDSparkCapacityShape(*plan, state.seq_len_sum)
+            || state.current_real_graph_bs != geometry->graph_batch) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -914,6 +1003,7 @@ int CudaGraphRunner::getCurrentRealGraphBs(const CudaGraphState& state) const {
 void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_bs, int num_tokens_per_bs) {
     c10::DeviceGuard graph_device_guard(cuda_graph::graphDevice(device_index_));
     inputs.attention_inputs.is_target_verify = is_target_verify_;
+    inputs.attention_inputs.is_packed_target_verify = is_packed_target_verify_;
     inputs.attention_inputs.is_draft_extend  = is_draft_extend_;
     inputs.attention_inputs.is_prefill       = is_prefill_cuda_graph_mode_ || num_tokens_per_bs_ > 1;
 
@@ -994,6 +1084,8 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
     inputs.attention_inputs.is_s_padded               = true;
     inputs.attention_inputs.sequence_lengths_plus_1_d = torch::zeros({int(max_bs_)}, options_cuda_int32_);
     inputs.attention_inputs.decode_cu_seqlens_d       = torch::arange(0, max_bs_ + 1, 1, options_cuda_int32_);
+    inputs.attention_inputs.input_lengths_device      = inputs.attention_inputs.input_lengths;
+    inputs.attention_inputs.prefix_lengths_device     = inputs.attention_inputs.prefix_lengths;
 }
 
 void CudaGraphRunner::initCaptureAttentionInputsPost() {
@@ -1095,6 +1187,16 @@ void CudaGraphRunner::initCapture() {
             capture_range_ = getDecodeBatchSizesToCapture();
         }
 
+        if (!dspark_draft_rows_by_batch_.empty()) {
+            RTP_LLM_CHECK_WITH_INFO(is_target_verify_ && is_packed_target_verify_ && dspark_capacity_query_width_ > 0
+                                        && !adaptive_verification_,
+                                    "fractional DSpark graphs require a fixed packed verification bank");
+            dspark_fractional_capacities_ =
+                makeDSparkFractionalCapacityTable(capture_range_, dspark_draft_rows_by_batch_);
+            max_bs_        = capture_range_.back();
+            max_num_token_ = dspark_fractional_capacities_.back().token_capacity;
+        }
+
         PyModelInputs inputs;
         // input_ids [tokens_nums] = [batch_size * num_tokens_per_bs]
         inputs.input_ids = torch::zeros({max_num_token_}, options_cuda_int32_);
@@ -1102,7 +1204,9 @@ void CudaGraphRunner::initCapture() {
         // as input_hiddens; for everyone else hc_mult_ == 1 so this matches
         // the post-reduce hidden size. The output tensor below stays at
         // hidden_size_ (post-reduce) regardless.
-        inputs.input_hiddens = torch::zeros({max_num_token_, hidden_size_ * hc_mult_}, options_cuda_float_);
+        inputs.input_hiddens =
+            torch::zeros({max_num_token_, input_hidden_size_ > 0 ? input_hidden_size_ : hidden_size_ * hc_mult_},
+                         options_cuda_float_);
         // Setup attention inputs using the extracted function
         initCaptureAttentionInputs(inputs, max_bs_, num_tokens_per_bs_);
 
@@ -1175,6 +1279,8 @@ void CudaGraphRunner::initCapture() {
                 inputs.attention_inputs.prefix_lengths =
                     capture_mem_hold_.py_model_inputs_.attention_inputs.prefix_lengths.slice(0, 0, 1);
             }
+            inputs.attention_inputs.input_lengths_device  = inputs.attention_inputs.input_lengths;
+            inputs.attention_inputs.prefix_lengths_device = inputs.attention_inputs.prefix_lengths;
             inputs.attention_inputs.kv_cache_kernel_block_id_device =
                 capture_mem_hold_.py_model_inputs_.attention_inputs.kv_cache_kernel_block_id_device.slice(0, 0, 1);
             inputs.attention_inputs.kv_cache_kernel_block_id_host =
@@ -1234,7 +1340,14 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type, boo
         }
         {
             ScopedCudaGraphForwardFlag cuda_graph_capture_forward(ScopedCudaGraphForwardFlag::Type::Capture);
-            py_forward_method_(inputs, attn_pyobj);
+            auto                       warmup_outputs = py_forward_method_(inputs, attn_pyobj).cast<PyModelOutputs>();
+            auto&                      hold           = graph_instances_[key].mem_hold_;
+            if (warmup_outputs.mtp_target_hidden_states.defined()) {
+                hold.setMtpTargetHiddenStates(torch::empty_like(warmup_outputs.mtp_target_hidden_states));
+            }
+            if (warmup_outputs.dspark_confidence_hidden_logits.defined()) {
+                hold.setDSparkConfidenceHiddenLogits(torch::empty_like(warmup_outputs.dspark_confidence_hidden_logits));
+            }
         }
     } catch (const py::error_already_set& e) {
         RTP_LLM_LOG_ERROR("WarmUp forward failed for %s %d: %s", key_type, key, e.what());
@@ -1280,7 +1393,18 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type, boo
                 }
                 throw;
             }
-            graph_instances_[key].mem_hold_.decoder_layer_hidden_states_.copy_(outputs.hidden_states);
+            auto& hold = graph_instances_[key].mem_hold_;
+            hold.decoder_layer_hidden_states_.copy_(outputs.hidden_states);
+            const auto copy_output = [](torch::Tensor& dst, const torch::Tensor& src) {
+                RTP_LLM_CHECK_WITH_INFO(dst.defined() == src.defined(), "DSpark graph output presence changed");
+                if (src.defined()) {
+                    RTP_LLM_CHECK_WITH_INFO(dst.sizes() == src.sizes() && dst.dtype() == src.dtype(),
+                                            "DSpark graph output shape or dtype changed");
+                    dst.copy_(src);
+                }
+            };
+            copy_output(hold.mtp_target_hidden_states_, outputs.mtp_target_hidden_states);
+            copy_output(hold.dspark_confidence_hidden_logits_, outputs.dspark_confidence_hidden_logits);
             graph.capture_end();
         }
 
@@ -1314,6 +1438,7 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     // Common slice operations for input_ids and padding_offset
     inputs.attention_inputs.is_prefill       = is_prefill_cuda_graph_mode_ || num_tokens_per_bs_ > 1;
     inputs.attention_inputs.is_target_verify = is_target_verify_;
+    inputs.attention_inputs.is_packed_target_verify = is_packed_target_verify_;
     inputs.attention_inputs.is_draft_extend  = is_draft_extend_;
     // Draft prefill cudagraph has two shapes:
     // * DSv4 MTP (hc_mult_ > 1) consumes pre-HC hidden as [B*q_len, hc*dim]
@@ -1384,6 +1509,27 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
         capture_mem_hold_.py_model_inputs_.attention_inputs.kv_cache_layer_to_group;
     inputs.bert_embedding_inputs        = capture_mem_hold_.py_model_inputs_.bert_embedding_inputs;
     inputs.attention_inputs.is_s_padded = true;
+    inputs.attention_inputs.input_lengths_device  = inputs.attention_inputs.input_lengths;
+    inputs.attention_inputs.prefix_lengths_device = inputs.attention_inputs.prefix_lengths;
+    if (!dspark_fractional_capacities_.empty()) {
+        auto lengths = torch::empty({batch_size}, options_cpu_int32_);
+        auto prefix  = torch::full({batch_size}, max_seq_len_ - num_tokens_per_bs_, options_cpu_int32_);
+        auto q       = torch::zeros({batch_size + 1}, options_cpu_int32_);
+        auto kv      = torch::zeros({batch_size + 1}, options_cpu_int32_);
+        for (int b = 1; b <= batch_size; ++b) {
+            lengths.data_ptr<int32_t>()[b - 1] =
+                dspark_draft_rows_by_batch_[b] - dspark_draft_rows_by_batch_[b - 1] + 1;
+            q.data_ptr<int32_t>()[b]  = b + dspark_draft_rows_by_batch_[b];
+            kv.data_ptr<int32_t>()[b] = q.data_ptr<int32_t>()[b] + b * (max_seq_len_ - num_tokens_per_bs_);
+        }
+        RTP_LLM_CHECK_WITH_INFO(q.data_ptr<int32_t>()[batch_size] == seq_len_or_tokens,
+                                "fractional DSpark capture token count differs from frozen budget");
+        inputs.attention_inputs.input_lengths.copy_(lengths);
+        inputs.attention_inputs.prefix_lengths.copy_(prefix);
+        inputs.attention_inputs.cu_seqlens_host.copy_(q);
+        inputs.attention_inputs.cu_seqlens.copy_(q);
+        inputs.attention_inputs.cu_kv_seqlens.copy_(kv);
+    }
 }
 
 CaptureMemoryHold CudaGraphRunner::createCaptureMemoryHold(PyModelInputs& inputs, int tokens_count) {

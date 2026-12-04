@@ -6,7 +6,6 @@ from flashinfer.prefill import (
     BatchPrefillWithPagedKVCacheWrapper,
     BatchPrefillWithRaggedKVCacheWrapper,
 )
-
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.flashinfer_rotary_emb import (
     MhaRotaryEmbeddingOp,
@@ -38,6 +37,30 @@ from rtp_llm.ops.compute_ops import (
 
 # Constants
 DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB = 128
+
+# DSpark's committed KV and query KV use the same saturating FP8 unit scale.
+_g_fp8_unit_scale_tensors: dict[torch.device, torch.Tensor] = {}
+
+
+def _quantize_dspark_kv(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.dtype == torch.float8_e4m3fn:
+        return tensor
+    scale = _g_fp8_unit_scale_tensors.get(tensor.device)
+    if scale is None:
+        scale = torch.ones(1, dtype=torch.float32, device=tensor.device)
+        _g_fp8_unit_scale_tensors[tensor.device] = scale
+    tensor = tensor.contiguous()
+    output = torch.empty_like(tensor, dtype=torch.float8_e4m3fn)
+    rtp_llm_ops.per_tensor_quant_fp8(tensor, output, scale, True)
+    return output
+
+
+def _device_or(attn_inputs: PyAttentionInputs, name: str) -> torch.Tensor:
+    device_value = getattr(attn_inputs, name + "_device", None)
+    if isinstance(device_value, torch.Tensor) and device_value.numel() > 0:
+        return device_value
+    return getattr(attn_inputs, name)
+
 
 # Global workspace buffer pool
 _g_py_flashinfer_workspace_pool: list[torch.Tensor] = []
@@ -81,6 +104,16 @@ class PyFlashinferPrefillPagedAttnOp(object):
         self.head_dim_vo = attn_configs.size_per_head
         self.page_size = attn_configs.kernel_tokens_per_block
         self.datatype = attn_configs.dtype
+        self.is_causal = attn_configs.is_causal
+        self.kv_dtype = self.datatype
+        if not self.is_causal:
+            if attn_configs.kv_cache_dtype == KvCacheDataType.FP8:
+                self.kv_dtype = torch.float8_e4m3fn
+            elif attn_configs.kv_cache_dtype != KvCacheDataType.BASE:
+                raise ValueError("DSpark attention supports BF16/FP16 or FP8 KV cache")
+            # FA2 supports BF16 queries with unit-scale FP8 KV on SM103.
+            # Keep Q/output in the model dtype; never quantize Q implicitly.
+            backend = "fa2"
         self.max_seq_len = attn_configs.max_seq_len
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.enable_cuda_graph = attn_inputs.is_cuda_graph
@@ -113,18 +146,33 @@ class PyFlashinferPrefillPagedAttnOp(object):
         forbid_realloc: True only when called from prepare_cuda_graph (replay); forbids buffer realloc.
         """
         check_attention_inputs(attn_inputs)
+        # DSpark query offsets must match the compact cache-write metadata.
+        # The ordinary prefill copy path uses a different per-request stride.
+        copy_params = (
+            attn_inputs.prefill_cuda_graph_copy_params if self.is_causal else None
+        )
+        input_lengths = (
+            attn_inputs.input_lengths
+            if self.is_causal
+            else _device_or(attn_inputs, "input_lengths")
+        )
+        prefix_lengths = (
+            attn_inputs.prefix_lengths
+            if self.is_causal
+            else _device_or(attn_inputs, "prefix_lengths")
+        )
         # Fill FlashInfer paged-KV plus batch/position metadata on device.
         self.fmha_params.fill_params_mha_device(
-            attn_inputs.prefix_lengths,
+            prefix_lengths,
             attn_inputs.sequence_lengths,
-            attn_inputs.input_lengths,
+            input_lengths,
             attn_inputs.kv_cache_kernel_block_id_device,
             self.page_size,
             forbid_realloc,
         )
         # Store CUDA graph copy parameters
         # Define qo_indptr early for CUDA graph initialization
-        if attn_inputs.prefill_cuda_graph_copy_params is not None:
+        if copy_params is not None:
             # For CUDA graph mode, create a buffer that will be filled later
             self.input_lengths = attn_inputs.input_lengths
             self.cu_seq_lens = attn_inputs.cu_seqlens
@@ -143,7 +191,7 @@ class PyFlashinferPrefillPagedAttnOp(object):
             )
             self.prefill_wrapper._paged_kv_indices_buf = self.fmha_params.page_indice_d
             self.prefill_wrapper._fixed_batch_size = len(attn_inputs.cu_seqlens) - 1
-            if attn_inputs.prefill_cuda_graph_copy_params is not None:
+            if copy_params is not None:
                 self.prefill_cuda_graph_copy_params = (
                     attn_inputs.prefill_cuda_graph_copy_params
                 )
@@ -200,9 +248,10 @@ class PyFlashinferPrefillPagedAttnOp(object):
             self.local_kv_head_num,
             self.head_dim_qk,
             self.page_size,
-            causal=True,
+            causal=self.is_causal,
             q_data_type=self.datatype,
-            kv_data_type=self.datatype,
+            kv_data_type=self.kv_dtype,
+            **({"o_data_type": self.datatype} if not self.is_causal else {}),
         )
         return self.fmha_params
 
@@ -512,6 +561,16 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
                 # No RoPE, just split QKV
                 query, key, value = self._split_qkv(qkv)
 
+            # Commit and query writes must share the same FP8 unit scale.
+            if (
+                not self.attn_configs.is_causal
+                and self.attn_configs.kv_cache_dtype == KvCacheDataType.FP8
+            ):
+                key = _quantize_dspark_kv(key)
+                value = _quantize_dspark_kv(value)
+            if not self.attn_configs.is_causal and kv_cache is not None:
+                if key.dtype != kv_cache.kv_cache_base.dtype:
+                    raise ValueError("DSpark query KV dtype must match its cache")
             # Write KV to cache
             self.kv_cache_write_op.forward(key, value, kv_cache)
 
@@ -564,7 +623,9 @@ class PyFlashinferPagedPrefillImpl(PyFlashinferPrefillImplBase):
         2. The underlying paged FMHA op supports the inputs
         3. MhaRotaryEmbeddingOp supports the inputs
         """
-        return not is_sm_100() and PyFlashinferPrefillPagedAttnOp.support(attn_inputs)
+        return (
+            not attn_configs.is_causal or not is_sm_100()
+        ) and PyFlashinferPrefillPagedAttnOp.support(attn_inputs)
 
     def support_cuda_graph(self) -> bool:
         return True

@@ -827,7 +827,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .value("MTP", SP_TYPE_MTP)
         .value("EAGLE3", SP_TYPE_EAGLE3)
         .value("EAGLE", SP_TYPE_EAGLE)
-        .value("DETERMINISTIC", SP_TYPE_DETERMINISTIC);
+        .value("DETERMINISTIC", SP_TYPE_DETERMINISTIC)
+        .value("DSPARK", SP_TYPE_DSPARK)
+        .value("DFLASH", SP_TYPE_DFLASH);
 
     // Register SpeculativeExecutionConfig
     py::class_<SpeculativeExecutionConfig>(m, "SpeculativeExecutionConfig")
@@ -853,6 +855,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("force_score_context_attention", &SpeculativeExecutionConfig::force_score_context_attention)
         .def_readwrite("quantization", &SpeculativeExecutionConfig::quantization)
         .def_readwrite("checkpoint_path", &SpeculativeExecutionConfig::checkpoint_path)
+        .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
+        .def_readwrite("sp_dspark_sample_from_anchor", &SpeculativeExecutionConfig::sp_dspark_sample_from_anchor)
+        .def_readwrite("sp_dspark_confidence_mode", &SpeculativeExecutionConfig::sp_dspark_confidence_mode)
+        .def_readwrite("sp_dspark_confidence_temperature",
+                       &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
+        .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
+        .def_readwrite("sp_dspark_draft_rows_by_batch", &SpeculativeExecutionConfig::sp_dspark_draft_rows_by_batch)
+        .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
+        .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
@@ -865,10 +876,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.force_stream_sample,
                                       self.force_score_context_attention,
                                       self.quantization,
-                                      self.checkpoint_path);
+                                      self.checkpoint_path,
+                                      self.sp_dspark_mask_token_id,
+                                      self.sp_dspark_sample_from_anchor,
+                                      self.sp_dspark_confidence_mode,
+                                      self.sp_dspark_confidence_temperature,
+                                      self.sp_dspark_verify_budget,
+                                      self.sp_dspark_draft_rows_by_batch,
+                                      self.sp_dspark_verify_mode,
+                                      self.sp_dspark_verify_budget_mode);
             },
             [](py::tuple t) {
-                if (t.size() != 10)
+                if (t.size() != 10 && t.size() != 18)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
@@ -882,6 +901,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.force_score_context_attention = t[7].cast<bool>();
                     c.quantization                  = t[8].cast<std::string>();
                     c.checkpoint_path               = t[9].cast<std::string>();
+                    if (t.size() == 18) {
+                        c.sp_dspark_mask_token_id          = t[10].cast<int64_t>();
+                        c.sp_dspark_sample_from_anchor     = t[11].cast<bool>();
+                        c.sp_dspark_confidence_mode        = t[12].cast<std::string>();
+                        c.sp_dspark_confidence_temperature = t[13].cast<double>();
+                        c.sp_dspark_verify_budget          = t[14].cast<double>();
+                        c.sp_dspark_draft_rows_by_batch    = t[15].cast<std::vector<int64_t>>();
+                        c.sp_dspark_verify_mode            = t[16].cast<std::string>();
+                        c.sp_dspark_verify_budget_mode     = t[17].cast<std::string>();
+                    }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());
                 }

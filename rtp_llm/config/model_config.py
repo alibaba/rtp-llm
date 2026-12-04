@@ -5,7 +5,6 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
-
 from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.quant_config import (
     Fp8BlockWiseQuantConfig,
@@ -68,6 +67,14 @@ class VitParameters:
 class ModelConfig(CppModelConfig):
     # Python-only fields that are allowed to be set
     _python_fields = {
+        "dspark_noise_token_id",
+        "dspark_target_layer_ids",
+        "dspark_markov_rank",
+        "dspark_sample_from_anchor",
+        "dspark_share_target_lm_head",
+        "dspark_confidence_enabled",
+        "glm53_dspark_config",
+        "capture_aux_hidden_layer_ids",
         "is_mtp",
         "mtp_layer_offset",
         "normalize_lm_head_weight",
@@ -557,6 +564,14 @@ class ModelConfig(CppModelConfig):
         super().__init__(*args, **kwargs)
         # Additional Python-only fields
         self.is_mtp: bool = False
+        self.dspark_noise_token_id: Optional[int] = None
+        self.dspark_target_layer_ids: Optional[list[int]] = None
+        self.dspark_markov_rank: Optional[int] = None
+        self.dspark_sample_from_anchor: bool = True
+        self.dspark_share_target_lm_head: bool = False
+        self.dspark_confidence_enabled: bool = False
+        self.glm53_dspark_config: Optional[dict] = None
+        self.capture_aux_hidden_layer_ids: Optional[list[int]] = None
         self.mtp_layer_offset: int = 0
         self.normalize_lm_head_weight: bool = False
         self.enable_fp32_lm_head: bool = True

@@ -248,6 +248,7 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "qwen_2_moe", "rtp_llm.models.qwen_v2_moe", ["Qwen2MoeForCausalLM"]
     )
+    register_lazy_model("glm_53_dspark", "rtp_llm.models.glm_53_dspark")
     register_lazy_model("qwen_3", "rtp_llm.models.qwen_v3", ["Qwen3ForCausalLM"])
     register_lazy_model("qwen_3_tool", "rtp_llm.models.qwen_v3")
     register_lazy_model(
@@ -366,6 +367,13 @@ class ModelDict:
         if config.get("architectures", []):
             # hack for ChatGLMModel: chatglm and chatglm2 use same architecture
             architecture = config.get("architectures")[0]
+            if (
+                architecture == "DSparkDraftModel"
+                and config.get("model_type") == "qwen3"
+                and config.get("use_gated_residual")
+                and config.get("use_dflash2_conv")
+            ):
+                return "glm_53_dspark"
             if architecture in ["ChatGLMModel", "ChatGLMForConditionalGeneration"]:
                 _name_or_path = config.get("_name_or_path", "")
                 if (

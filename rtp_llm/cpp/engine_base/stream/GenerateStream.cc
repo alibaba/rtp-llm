@@ -1247,6 +1247,9 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     speculative_verify_rounds_ += update_info.speculative_verify_rounds;
     speculative_accepted_token_num_ += update_info.speculative_accepted_token_num;
     speculative_proposed_draft_tokens_ += update_info.speculative_proposed_draft_tokens;
+    speculative_verified_draft_tokens_ += update_info.speculative_verified_draft_tokens >= 0 ?
+                                              update_info.speculative_verified_draft_tokens :
+                                              update_info.speculative_proposed_draft_tokens;
 
     const auto& new_tokens = update_info.new_tokens;
 
@@ -1283,8 +1286,14 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
         int  target_last_token = new_tokens.data_ptr<int>()[num_new_tokens - 1];
         int* spec_tokens       = sp_output_buffer_->tokens.data_ptr<int>();
         spec_tokens[0]         = target_last_token;
-        spec_tokens[1]         = update_info.draft_token;
-        propose_token_         = {target_last_token, update_info.draft_token};
+        if (sp_output_buffer_->tokens.numel() >= 2) {
+            spec_tokens[1] = update_info.draft_token;
+            propose_token_ = {target_last_token, update_info.draft_token};
+        } else {
+            // Block drafts publish only the target anchor. Keep ordinary MTP's
+            // two-column mirror unchanged, including its lazy -1 draft token.
+            propose_token_ = {target_last_token};
+        }
 
         sp_output_buffer_->hidden_states = update_info.draft_hidden_states;
         sp_output_buffer_->all_probs     = update_info.draft_token_probs;

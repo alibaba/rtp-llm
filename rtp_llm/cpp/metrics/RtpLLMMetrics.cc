@@ -445,6 +445,7 @@ bool RtpLLMSpeculativeEngineMetrics::init(kmonitor::MetricsGroupManager* manager
     REGISTER_GAUGE_MUTABLE_METRIC(propose_step_latency_us_metric, "rtp_llm_sp_propose_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(score_step_latency_us_metric, "rtp_llm_sp_score_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(speculative_sampler_latency_us_metric, "rtp_llm_sp_speculative_sampler_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(total_verify_draft_token_num_metric, "rtp_llm_sp_total_verify_draft_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_propose_token_num_metric, "rtp_llm_sp_total_propose_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_accepted_token_num_metric, "rtp_llm_sp_total_accepted_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_token_num_metric, "rtp_llm_sp_avg_accept_token_num");
@@ -461,14 +462,28 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
     RTP_REPORT_MUTABLE_METRIC(score_step_latency_us_metric, collector->score_step_latency_us);
     RTP_REPORT_MUTABLE_METRIC(speculative_sampler_latency_us_metric, collector->speculative_sampler_latency_us);
 
-    if (collector->total_propose_token_num > 0 && collector->total_stream_num > 0) {
+    double verify_draft_token_num = static_cast<double>(collector->total_verify_draft_token_num);
+    if (collector->total_verify_draft_token_num == -1) {
+        verify_draft_token_num = static_cast<double>(collector->total_stream_num) * collector->spec_steps;
+    }
+    if (collector->total_stream_num > 0 && verify_draft_token_num >= 0) {
         RTP_REPORT_MUTABLE_METRIC(total_propose_token_num_metric, collector->total_propose_token_num);
         RTP_REPORT_MUTABLE_METRIC(total_accepted_token_num_metric, collector->total_accepted_token_num);
-        double avg_accept_num = (double)collector->total_accepted_token_num / collector->total_stream_num;
+        if (collector->total_verify_draft_token_num >= 0) {
+            RTP_REPORT_MUTABLE_METRIC(total_verify_draft_token_num_metric, collector->total_verify_draft_token_num);
+        }
+        const double accepted_token_num = static_cast<double>(collector->total_accepted_token_num);
+        const double avg_accept_num     = accepted_token_num / collector->total_stream_num;
         RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_token_num_metric, avg_accept_num);
-        RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_rate_metric, avg_accept_num / (collector->spec_steps + 1));
-        RTP_REPORT_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric, (avg_accept_num - 1) / collector->spec_steps);
-        RTP_REPORT_MUTABLE_METRIC(sp_estimate_tpot_us_metric, collector->estimateTpotUs());
+        RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_rate_metric,
+                                  accepted_token_num / (verify_draft_token_num + collector->total_stream_num));
+        if (verify_draft_token_num > 0) {
+            RTP_REPORT_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric,
+                                      (accepted_token_num - collector->total_stream_num) / verify_draft_token_num);
+        }
+        if (avg_accept_num > 0) {
+            RTP_REPORT_MUTABLE_METRIC(sp_estimate_tpot_us_metric, collector->estimateTpotUs());
+        }
     }
 }
 

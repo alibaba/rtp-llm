@@ -22,6 +22,10 @@ public:
 
     torch::Tensor accept_tokens_cpu;
     torch::Tensor accept_len_cpu;
+    torch::Tensor verified_draft_lengths_cpu;
+    int32_t       verified_draft_length = -1;
+    // A DSpark graph result must outlive asynchronous output bookkeeping.
+    std::shared_ptr<void> graph_buffers;
 
     std::shared_ptr<torch::Event> transfer_done_event;
 

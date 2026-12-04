@@ -6,6 +6,8 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include <atomic>
+#include <optional>
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -34,10 +36,13 @@ public:
     BatchDecodeScheduler(const RuntimeConfig&                   runtime_config,
                          const std::shared_ptr<KVCacheManager>& cache_manager,
                          const kmonitor::MetricsReporterPtr     metrics_reporter,
-                         int                                    dp_rank = 0) {
+                         int                                    dp_rank        = 0,
+                         std::optional<int64_t>                 max_batch_size = std::nullopt):
+        max_batch_size_(max_batch_size) {
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
+        validateBatchSize(batch_size_);
         scheduler_type_   = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type == 0 ?
                                 SchedulerType::kBatchDecode : SchedulerType::kBatchPrefill;
         dp_rank_          = dp_rank;
@@ -79,6 +84,7 @@ public:
     void updateSchedulerInfo(const std::string& scheduler_info) override {
         BatchDecodeSchedulerConfigLocal config;
         autil::legacy::FromJsonString(config, scheduler_info);
+        validateBatchSize(config.batch_size_);
         batch_size_ = config.batch_size_;
         if (config.mode_ == "decode") {
             scheduler_type_ = SchedulerType::kBatchDecode;
@@ -274,6 +280,14 @@ public:
     }
 
 private:
+    void validateBatchSize(int64_t batch_size) const {
+        RTP_LLM_CHECK_WITH_INFO(!max_batch_size_ || (batch_size > 0 && batch_size <= *max_batch_size_),
+                                "DSpark batch size %ld exceeds the configured graph/model capacity %ld",
+                                batch_size,
+                                max_batch_size_.value_or(0));
+    }
+    const std::optional<int64_t> max_batch_size_;
+
     void publishWorkerStatusSnapshotLocked() {
         if (!worker_status_snapshot_enabled_) {
             return;

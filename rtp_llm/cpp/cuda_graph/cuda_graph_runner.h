@@ -19,11 +19,17 @@ namespace rtp_llm {
 
 class CudaGraphRunner: public GraphBase {
 public:
-    CudaGraphRunner(const GraphParams& graph_params, py::object py_instance):
+    CudaGraphRunner(const GraphParams& graph_params,
+                    py::object         py_instance,
+                    const std::string& forward_method = "forward"):
         GraphBase(std::move(py_instance)),
         enable_cuda_graph_(graph_params.enable_cuda_graph),
         is_prefill_cuda_graph_mode_(graph_params.is_prefill_cuda_graph_mode),
         is_target_verify_(graph_params.is_target_verify),
+        is_packed_target_verify_(graph_params.is_packed_target_verify),
+        dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
+        dspark_draft_rows_by_batch_(graph_params.dspark_draft_rows_by_batch),
+        input_hidden_size_(graph_params.input_hidden_size),
         adaptive_verification_(graph_params.adaptive_verification),
         is_draft_extend_(graph_params.is_draft_extend),
         device_index_(cuda_graph::graphCurrentDeviceIndex()),
@@ -50,7 +56,10 @@ public:
         }
         max_bs_                 = graph_params.max_context_batch_size;
         py_attn_pyobj_method_   = py_instance_.attr("prepare_fmha_impl");
-        py_forward_method_      = py_instance_.attr("forward");
+        if (forward_method == "forward_commit" && py::hasattr(py_instance_, "prepare_commit_fmha_impl")) {
+            py_attn_pyobj_method_ = py_instance_.attr("prepare_commit_fmha_impl");
+        }
+        py_forward_method_      = py_instance_.attr(forward_method.c_str());
         const auto graph_device = cuda_graph::graphDevice(device_index_);
         options_cuda_int32_     = torch::TensorOptions().dtype(torch::kInt32).device(graph_device).requires_grad(false);
         options_cpu_int32_      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).requires_grad(false);
@@ -94,6 +103,7 @@ public:
     int            decodeGraphKey(int batch_size, int tokens_per_request) const;
     PyModelOutputs forward(const PyModelInputs& inputs, CudaGraphState& state) override;
     void           initCapture() override;
+    std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t batch) const override;
 
     // Factory methods for test: take GraphParams so callers can reuse the same struct
     static CudaGraphRunner* createForPrefill(py::object py_instance, GraphParams params);
@@ -129,6 +139,12 @@ private:
     bool                    enable_cuda_graph_{false};
     bool                    is_prefill_cuda_graph_mode_{false};
     bool                    is_target_verify_{false};
+    bool                                is_packed_target_verify_{false};
+    int                                 dspark_capacity_query_width_{0};
+    std::vector<int64_t>                dspark_draft_rows_by_batch_;
+    int64_t                             input_hidden_size_{0};
+    std::vector<DSparkCapturedCapacity> dspark_fractional_capacities_;
+
     bool                    adaptive_verification_{false};
     bool                    is_draft_extend_{false};
     int                     device_index_{0};

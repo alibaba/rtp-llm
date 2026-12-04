@@ -304,8 +304,11 @@ struct PyContextParallelParams {
 struct PyAttentionInputs {
     bool          is_prefill{false};
     bool          is_target_verify{false};
+    bool          is_packed_target_verify{false};
     bool          is_draft_extend{false};
     torch::Tensor prefix_lengths;
+    torch::Tensor prefix_lengths_device;
+    torch::Tensor input_lengths_device;
     torch::Tensor sequence_lengths;
     torch::Tensor input_lengths;
     // One flattened query-row index per request. Draft prefill uses this to
@@ -374,6 +377,8 @@ struct PyModelInputs {
 };
 
 struct PyModelOutputs {
+    torch::Tensor          mtp_target_hidden_states;
+    torch::Tensor          dspark_confidence_hidden_logits;
     torch::Tensor          hidden_states;
     rtp_llm::ParamsBasePtr params_ptr{nullptr};
     py::object             py_attn_params{py::none()};

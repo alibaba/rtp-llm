@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpTargetVerifyLayout.h"
 #include <optional>
 #include <vector>
 
@@ -133,7 +134,11 @@ public:
                             const SpeculativeExecutionConfig&  sp_config,
                             bool                               warm_up):
         NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
-        propose_step_(sp_config.gen_num_per_cycle), glm5_target_(model_config.model_type == "glm_5") {}
+        propose_step_(sp_config.gen_num_per_cycle),
+        glm5_target_(model_config.model_type == "glm_5"),
+        is_dspark_(sp_config.type == SP_TYPE_DSPARK),
+        dspark_mask_token_id_(sp_config.sp_dspark_mask_token_id),
+        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
 
     absl::Status dispatchPrefill(const StreamGroups& stream_groups,
                                  const MergedOutput& prefill_output,
@@ -186,6 +191,16 @@ public:
                             const torch::Tensor&                        draft_token_ids = {},
                             bool                                        allow_deferred_sampling = true,
                             bool                                        allow_inplace_logits = false) const;
+
+    DSparkRoundState buildDSparkRoundState(const StreamGroups&   stream_groups,
+                                           const GptModelInputs& model_input,
+                                           TensorHolder&         host_holder) const;
+    void             prepareDSparkProposeModelInput(const DSparkRoundState& round_state,
+                                                    GptModelInputs&         model_input,
+                                                    TensorHolder&           host_holder);
+    void             updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
+                                                       const torch::Tensor& target_features,
+                                                       size_t               batch_size);
 
     void prepareDecodeDraftModelInput(const StreamGroups& stream_groups,
                                       GptModelInputs&     model_input,
@@ -260,6 +275,10 @@ protected:
 protected:
     int propose_step_;
     bool glm5_target_;
+    bool                                 is_dspark_                 = false;
+    int32_t                              dspark_mask_token_id_      = -1;
+    bool                                 dspark_sample_from_anchor_ = true;
+    mtp::DSparkProposeInputBuffers       dspark_propose_input_buffers_;
     mutable std::optional<torch::Stream> sampler_input_copy_stream_;
 };
 }  // namespace rtp_llm

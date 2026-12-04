@@ -235,6 +235,9 @@ class ParamsBase:
         """
 
 class PyAttentionInputs:
+    is_packed_target_verify: bool
+    input_lengths_device: torch.Tensor
+    prefix_lengths_device: torch.Tensor
     cache_store_inputs: PyCacheStoreInputs | None
     context_parallel_info: PyContextParallelParams | None
     context_total_kv_length: int
@@ -340,6 +343,8 @@ class PyModelInputs:
     def input_ids(self, arg0: torch.Tensor) -> None: ...
 
 class PyModelOutputs:
+    mtp_target_hidden_states: torch.Tensor | None
+    dspark_confidence_hidden_logits: torch.Tensor | None
     @typing.overload
     def __init__(self) -> None:
         """

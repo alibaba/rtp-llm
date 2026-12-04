@@ -201,11 +201,20 @@ def get_fmha_impl(
     parallelism_config: Optional[ParallelismConfig] = None,
     _force_sparse_mla: bool = False,
     _decode_ignores_prefill_cp: bool = False,
+    _is_dspark: bool = False,
 ) -> FMHAImplBase:
     # Set is_cuda_graph as dynamic attribute on attn_inputs for base class to read
     attn_inputs.is_cuda_graph = is_cuda_graph
 
     mha_impls = PREFILL_MHA_IMPS if attn_inputs.is_prefill else DECODE_MHA_IMPS
+    if _is_dspark and not attn_configs.is_causal:
+        # DSpark queries attend the entire live block. The TRT decode/prefill
+        # implementations are causal, including their Blackwell fast paths.
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
+            PyFlashinferPagedPrefillImpl,
+        )
+
+        mha_impls = [PyFlashinferPagedPrefillImpl]
 
     for impl in mha_impls:
         # Check if this FMHA implementation is disabled before creating instance
@@ -277,6 +286,11 @@ class AttnImplFactory(object):
             parallelism_config,
             model_config.force_sparse_mla,
             model_config.model_type in ("hy_v4", "hy_v4_mtp"),
+            **(
+                {"_is_dspark": True}
+                if key_str == "mha" and model_config.model_type == "glm_53_dspark"
+                else {}
+            ),
         )
         if not is_cuda_graph and str(getattr(model_config, "model_type", "")) in (
             "glm_5",

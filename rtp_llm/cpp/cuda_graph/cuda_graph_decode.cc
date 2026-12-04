@@ -68,7 +68,9 @@ void CudaGraphRunner::captureDecode() {
             const int     key = decodeGraphKey(bs, tokens);
             PyModelInputs inputs;
             // Prepare common inputs using shared function
-            prepareCaptureInputs(inputs, bs, bs * tokens);
+            const int rows =
+                dspark_fractional_capacities_.empty() ? bs * tokens : dspark_fractional_capacities_[bs].token_capacity;
+            prepareCaptureInputs(inputs, bs, rows);
             if (adaptive_verification_) {
                 inputs.attention_inputs.input_lengths.fill_(tokens);
                 inputs.attention_inputs.prefix_lengths.fill_(max_seq_len_ - tokens);
@@ -85,9 +87,11 @@ void CudaGraphRunner::captureDecode() {
                 && inputs.attention_inputs.prefix_lengths.numel() > 0) {
                 max_prefix_len = inputs.attention_inputs.prefix_lengths.max().item<int>();
             }
-            inputs.attention_inputs.context_total_kv_length = bs * (max_input_len + max_prefix_len);
+            inputs.attention_inputs.context_total_kv_length = dspark_fractional_capacities_.empty() ?
+                                                                  bs * (max_input_len + max_prefix_len) :
+                                                                  bs * max_prefix_len + rows;
 
-            graph_instances_[key].mem_hold_ = createCaptureMemoryHold(inputs, bs * tokens);
+            graph_instances_[key].mem_hold_ = createCaptureMemoryHold(inputs, rows);
             graph_instances_[key].mem_hold_.attn_pyobj_ =
                 py_attn_pyobj_method_(graph_instances_[key].mem_hold_.py_model_inputs_, true);
             try {

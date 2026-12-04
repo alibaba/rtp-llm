@@ -1,8 +1,7 @@
 import logging
 from typing import Any, Optional
 
-from torch import Tensor, nn
-
+import torch
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.model_loader.model_weight_info import ModelWeights
@@ -18,6 +17,7 @@ from rtp_llm.ops.compute_ops import (
     PyModelOutputs,
 )
 from rtp_llm.utils.model_weight import W
+from torch import Tensor, nn
 
 
 class GptModelBase(nn.Module):
@@ -47,6 +47,14 @@ class GptModelBase(nn.Module):
         )
         self.layer_num: int = config.num_layers
         self.vocab_size: int = config.vocab_size
+        self._mtp_aux_capture_layer_ids = tuple(
+            getattr(config, "capture_aux_hidden_layer_ids", None) or ()
+        )
+        self._mtp_aux_capture_layer_id_set = set(self._mtp_aux_capture_layer_ids)
+        self._mtp_target_hidden_states: Optional[Tensor] = None
+        self._mtp_target_graph_buffer: Optional[Tensor] = None
+        self._mtp_target_prompt_buffer: Optional[Tensor] = None
+        self._mtp_aux_capture_buffer: Optional[Tensor] = None
 
         self.kv_cache: Optional[KVCache] = None
         self.pinned_mla_groups = {}
@@ -165,6 +173,88 @@ class GptModelBase(nn.Module):
             is_cuda_graph,
         )
         return fmha_impl
+
+    def begin_aux_hidden_capture(
+        self, hidden_states: Tensor, is_target_verify: bool
+    ) -> None:
+        """Reserve separate prompt/verify storage for decoder output features."""
+        self._mtp_target_hidden_states = None
+        self._mtp_aux_capture_buffer = None
+        self._mtp_aux_capture_rows = int(hidden_states.shape[0])
+        self._mtp_aux_capture_index = 0
+        if not self._mtp_aux_capture_layer_ids:
+            return
+
+        width = len(self._mtp_aux_capture_layer_ids) * int(hidden_states.shape[-1])
+        buffer = (
+            self._mtp_target_graph_buffer
+            if is_target_verify
+            else self._mtp_target_prompt_buffer
+        )
+        # Prompt growth must not invalidate the addresses held by verify graphs.
+        if (
+            buffer is None
+            or int(buffer.shape[0]) < self._mtp_aux_capture_rows
+            or int(buffer.shape[1]) != width
+            or buffer.dtype != hidden_states.dtype
+            or buffer.device != hidden_states.device
+        ):
+            buffer = torch.empty(
+                (self._mtp_aux_capture_rows, width),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            if is_target_verify:
+                self._mtp_target_graph_buffer = buffer
+            else:
+                self._mtp_target_prompt_buffer = buffer
+        self._mtp_aux_capture_buffer = buffer[: self._mtp_aux_capture_rows]
+
+    def capture_aux_hidden(
+        self, layer_id: int, hidden_states: Tensor, residual: Optional[Tensor] = None
+    ) -> None:
+        """Materialize a layer OUTPUT before later layers reuse its storage."""
+        if layer_id not in self._mtp_aux_capture_layer_id_set:
+            return
+        buffer = self._mtp_aux_capture_buffer
+        if buffer is None:
+            raise RuntimeError(
+                "auxiliary hidden capture was not initialized for this forward"
+            )
+        hidden_width = int(hidden_states.shape[-1])
+        start = self._mtp_aux_capture_index * hidden_width
+        target = buffer[:, start : start + hidden_width]
+        if residual is None:
+            target.copy_(hidden_states)
+        else:
+            torch.add(hidden_states, residual, out=target)
+        self._mtp_aux_capture_index += 1
+
+    def finish_aux_hidden_capture(self) -> None:
+        if not self._mtp_aux_capture_layer_ids:
+            return
+        expected = len(self._mtp_aux_capture_layer_ids)
+        if self._mtp_aux_capture_index != expected:
+            raise RuntimeError(
+                "auxiliary hidden capture missed configured layers: "
+                f"captured={self._mtp_aux_capture_index}, expected={expected}"
+            )
+        if self._mtp_aux_capture_buffer is None:
+            raise RuntimeError("auxiliary hidden capture buffer is unavailable")
+        self._mtp_target_hidden_states = self._mtp_aux_capture_buffer
+
+    def get_mtp_target_hidden_states(self, num_tokens: int) -> Optional[Tensor]:
+        hidden = self._mtp_target_hidden_states
+        if hidden is None:
+            return None
+        if num_tokens < 0:
+            return hidden
+        if num_tokens > hidden.shape[0]:
+            raise RuntimeError(
+                f"requested {num_tokens} MTP target rows from "
+                f"{hidden.shape[0]} captured rows"
+            )
+        return hidden[:num_tokens]
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         raise NotImplementedError("forward method must be implemented in subclass")

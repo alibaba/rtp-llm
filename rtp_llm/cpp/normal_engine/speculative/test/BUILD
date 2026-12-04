@@ -238,3 +238,28 @@ cc_test(
     },
     exec_properties = {'gpu':'H20'},
 )
+
+cc_test(
+    name = "dspark_policy_test",
+    srcs = ["DSparkAdaptiveBudgetTest.cc", "DSparkSampleSeedTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/normal_engine:dspark_policy_headers",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {"GPU_COUNT": "0"},
+)
+
+
+cc_test(
+    name = "dspark_contracts_test",
+    srcs = ["DSparkContractsTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/normal_engine:normal_engine",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + torch_deps() + cuda13_torch_link_deps,
+    env = {"GPU_COUNT": "0"},
+)

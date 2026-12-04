@@ -82,6 +82,13 @@ def _as_uint8(kv: torch.Tensor) -> torch.Tensor:
     return kv.view(torch.uint8) if kv.dtype != torch.uint8 else kv
 
 
+def _device_lengths(attn_inputs: PyAttentionInputs, name: str) -> torch.Tensor:
+    value = getattr(attn_inputs, name + "_device", None)
+    if isinstance(value, torch.Tensor) and value.numel() > 0:
+        return value
+    return getattr(attn_inputs, name)
+
+
 def _is_multi_token_decode(attn_inputs: PyAttentionInputs) -> bool:
     return bool(getattr(attn_inputs, "is_target_verify", False)) or bool(
         getattr(attn_inputs, "is_draft_extend", False)
@@ -754,8 +761,8 @@ class SparseMlaImpl(MlaImplBase):
             if not isinstance(block_table, torch.Tensor) or block_table.numel() == 0:
                 block_table = attn_inputs.kv_cache_block_id_device
             self.fmha_params.fill_multi_token_decode_cuda_graph_params(
-                attn_inputs.input_lengths,
-                attn_inputs.prefix_lengths,
+                _device_lengths(attn_inputs, "input_lengths"),
+                _device_lengths(attn_inputs, "prefix_lengths"),
                 block_table,
                 self.seq_size_per_block,
             )
@@ -792,8 +799,8 @@ class SparseMlaImpl(MlaImplBase):
             if not isinstance(block_table, torch.Tensor) or block_table.numel() == 0:
                 block_table = attn_inputs.kv_cache_block_id_device
             self.fmha_params.fill_target_verify_cuda_graph_params(
-                attn_inputs.input_lengths,
-                attn_inputs.prefix_lengths,
+                _device_lengths(attn_inputs, "input_lengths"),
+                _device_lengths(attn_inputs, "prefix_lengths"),
                 block_table,
                 self.seq_size_per_block,
             )

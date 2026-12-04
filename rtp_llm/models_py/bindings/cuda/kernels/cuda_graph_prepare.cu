@@ -243,7 +243,7 @@ __global__ void prepareSparseMlaTargetVerifyParamsKernel(const int32_t* input_le
         accu_kv_len += kv_len;
 
         kvlen[i]                    = kv_len;
-        paged_kv_last_page_len[i]   = (kv_len - 1) % safe_page_sz + 1;
+        paged_kv_last_page_len[i]   = kv_len > 0 ? ((kv_len - 1) % safe_page_sz + 1) : 0;
         const int32_t pages         = (kv_len + safe_page_sz - 1) / safe_page_sz;
         const int32_t pages_to_copy = pages < max_blocks_per_batch ? pages : max_blocks_per_batch;
         for (int32_t p = 0; p < pages_to_copy; ++p) {
@@ -448,7 +448,7 @@ __device__ __forceinline__ void prepareTargetVerifyCumsumKernelImpl(const int32_
             kv_len                  = input_len + pfx;
             const int32_t pages_raw = (kv_len + safe_page_sz - 1) / safe_page_sz;
             pages                   = pages_raw < max_blocks_per_batch ? pages_raw : max_blocks_per_batch;
-            last_pg_len             = (kv_len - 1) % safe_page_sz + 1;
+            last_pg_len             = kv_len > 0 ? ((kv_len - 1) % safe_page_sz + 1) : 0;
         }
 
         const int32_t tok_inclusive = warpInclusiveScan(input_len);

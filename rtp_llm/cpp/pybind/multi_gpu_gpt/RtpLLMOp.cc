@@ -28,7 +28,8 @@ std::unique_ptr<ProposeModelEngineInitParams>
 prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const EngineInitParams& base_params) {
     auto            sp_model = propose_model.attr("model");
     SpeculativeType sp_type  = propose_model.attr("sp_type").cast<SpeculativeType>();
-    RTP_LLM_CHECK(sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE3 || sp_type == SP_TYPE_EAGLE);
+    RTP_LLM_CHECK(sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE3 || sp_type == SP_TYPE_EAGLE
+                  || isBlockDraftType(sp_type));
 
     std::unique_ptr<std::vector<std::unique_ptr<EngineInitParams>>> mtp_params =
         std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
@@ -40,6 +41,36 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
     py::object py_global_weights     = sp_model.attr("weight").attr("global_weights");
     auto       convert               = WeightsConverter(false, model_config.quant_algo);
     auto       py_layers_weights_vec = convertPyObjectToVec(py_layers_weights);
+    if (isBlockDraftType(sp_type)) {
+        // A block draft is one complete model; gamma controls query width, not layers.
+        auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
+        mtp_params->push_back(std::make_unique<EngineInitParams>(model_id,
+                                                                 model_config,
+                                                                 base_params.parallelism_config,
+                                                                 base_params.runtime_config,
+                                                                 base_params.pd_sep_config,
+                                                                 base_params.concurrency_config,
+                                                                 base_params.fmha_config,
+                                                                 base_params.kv_cache_config,
+                                                                 base_params.profiling_debug_logging_config,
+                                                                 base_params.hw_kernel_config,
+                                                                 base_params.device_resource_config,
+                                                                 base_params.moe_config,
+                                                                 base_params.model_specific_config,
+                                                                 base_params.sp_config,
+                                                                 base_params.cache_store_config,
+                                                                 base_params.misc_config,
+                                                                 base_params.arpc_config,
+                                                                 base_params.grpc_config,
+                                                                 base_params.ffn_disaggregate_config,
+                                                                 base_params.vit_config,
+                                                                 std::move(*gpt_weight),
+                                                                 py::none(),
+                                                                 py::none()));
+        return std::make_unique<ProposeModelEngineInitParams>(
+            sp_type, base_params.sp_config.gen_num_per_cycle, std::move(mtp_params));
+    }
+
     size_t     model_num             = py_layers_weights_vec.size();
     size_t     gen_num_per_cycle     = base_params.sp_config.gen_num_per_cycle;
     if (gen_num_per_cycle > 1 && py_layers_weights_vec.size() == 1) {
@@ -244,6 +275,12 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         auto grpc_config            = engine_config.attr("grpc_config").cast<GrpcConfig>();
         auto grammar_config         = engine_config.attr("grammar_config").cast<GrammarConfig>();
 
+        if (sp_config.type == SP_TYPE_DSPARK) {
+            sp_config.sp_dspark_draft_rows_by_batch = py::module_::import("rtp_llm.config.engine_config")
+                                                          .attr("dspark_draft_rows_by_batch")(engine_config)
+                                                          .cast<std::vector<int64_t>>();
+        }
+
         // Extract vit_config
         VitConfig vit_config_cpp;
         if (!vit_config.is_none()) {
@@ -344,7 +381,8 @@ std::unique_ptr<ProposeModelEngineInitParams> RtpLLMOp::initProposeModel(py::obj
                                                                     py::none(),
                                                                     py_eplb);
             model_id_++;
-        } else if (sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3) {
+        } else if (sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3
+                   || isBlockDraftType(sp_type)) {
             params = prepareMTPEngineInitParams(model_id_, propose_model, base_params);
             if (sp_type == SP_TYPE_MTP) {
                 size_t gen_num_per_cycle = base_params.sp_config.gen_num_per_cycle;

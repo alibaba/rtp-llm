@@ -2,8 +2,6 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
-from torch import nn
-
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py import prefill_optimization as _prefill_optimization
@@ -14,6 +12,7 @@ from rtp_llm.models_py.model_desc.block_map import (
     cpu_layer_group_ids,
     select_block_map_for_layer,
 )
+from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import (
     CausalAttention,
@@ -43,10 +42,11 @@ from rtp_llm.models_py.modules.hybrid.glm5_cmp import (
     resolve_glm5_cmp_enabled,
     should_enable_glm5_cmp,
 )
-from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig
+from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer, dsa_layer_skips_topk
 from rtp_llm.utils.model_weight import W
+from torch import nn
 
 try:
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
@@ -1023,7 +1023,7 @@ class GenericMoeDecoderLayer(nn.Module):
         return DecodeLayerOutput(hidden_states, residual, topk_indices)
 
 
-class GenericMoeModel(GptModelBase):
+class GenericMoeModel(CpMtpHiddenHandoff, GptModelBase):
     """Generic MoE model supporting Qwen3-MoE, internal model, and other MoE architectures."""
 
     def __init__(
@@ -1046,6 +1046,7 @@ class GenericMoeModel(GptModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
             device_resource_config=device_resource_config,
         )
+        self._validate_aux_hidden_capture_config()
         # Determine attention_type from model_config.attn_config.use_mla
         self.embed_tokens = Embedding(
             model_config, parallelism_config, weights.get_global_weight(W.embedding)
@@ -1076,6 +1077,27 @@ class GenericMoeModel(GptModelBase):
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
         )
 
+    def _validate_aux_hidden_capture_config(self) -> None:
+        layer_ids = self._mtp_aux_capture_layer_ids
+        if not layer_ids:
+            return
+        if tuple(sorted(set(layer_ids))) != layer_ids or any(
+            idx < 0 or idx >= self.layer_num for idx in layer_ids
+        ):
+            raise ValueError(
+                "Auxiliary capture layers must be unique, increasing, "
+                "zero-based decoder layer IDs"
+            )
+        cp = getattr(self.parallelism_config, "prefill_cp_config", None)
+        if cp is not None and cp.is_enabled():
+            role = getattr(self.parallelism_config, "role_type", RoleType.PDFUSION)
+            if role != RoleType.PREFILL:
+                raise ValueError(
+                    "Auxiliary capture with prefill CP requires RoleType.PREFILL"
+                )
+        if getattr(self.parallelism_config, "pp_size", 1) != 1:
+            raise ValueError("Auxiliary capture requires pp_size=1")
+
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         failed = True
         try:
@@ -1101,6 +1123,11 @@ class GenericMoeModel(GptModelBase):
             # residual initialization, or the first layer's projections.
             self.layered_prefill_cache.begin_forward(fmha_impl)
         hidden_states = self.embed_tokens(input_ids)
+        capture_aux_hidden = bool(getattr(self, "_mtp_aux_capture_layer_ids", ()))
+        if capture_aux_hidden:
+            self.begin_aux_hidden_capture(
+                hidden_states, inputs.attention_inputs.is_target_verify
+            )
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(
                 inputs
@@ -1165,6 +1192,8 @@ class GenericMoeModel(GptModelBase):
             )
             hidden_states = output.hidden_states
             residual = output.residual
+            if capture_aux_hidden:
+                self.capture_aux_hidden(i, hidden_states, residual)
             if diagnostics is not None and getattr(
                 decoder_layer.self_attn, "has_indexer", False
             ):
@@ -1177,7 +1206,10 @@ class GenericMoeModel(GptModelBase):
                 _rt.record(f"layer{i:02d}_residual", residual)
                 _rt.record(f"layer{i:02d}_combined", hidden_states + residual)
 
+        if capture_aux_hidden:
+            self.finish_aux_hidden_capture()
         hidden_states, _ = self.norm(hidden_states, residual)
+        self.capture_cp_mtp_hidden(hidden_states)
         if _rt_on:
             _rt.record("final_norm", hidden_states)
             extra: dict = {
@@ -1186,7 +1218,10 @@ class GenericMoeModel(GptModelBase):
             }
             _rt.dump(step=getattr(self, "_dbg_step", 0), extra=extra)
             self._dbg_step = getattr(self, "_dbg_step", 0) + 1
-        return PyModelOutputs(hidden_states, fmha_impl.fmha_params)
+        outputs = PyModelOutputs(hidden_states, fmha_impl.fmha_params)
+        if capture_aux_hidden:
+            outputs.mtp_target_hidden_states = self._mtp_target_hidden_states
+        return outputs
 
 
 __all__ = [

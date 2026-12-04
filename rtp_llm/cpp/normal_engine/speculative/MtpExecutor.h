@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -21,6 +22,8 @@
 #include "rtp_llm/cpp/normal_engine/AsyncRunner.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpDSparkSampling.h"
+#include "rtp_llm/cpp/normal_engine/speculative/DSparkAdaptiveBudget.h"
 
 namespace rtp_llm {
 
@@ -99,6 +102,7 @@ protected:
         int64_t total_accept_len        = 0;
         int64_t total_stream_num        = 0;
         int64_t total_propose_token_num = 0;
+        int64_t total_verify_draft_token_num = -1;
         // Per-priority accept counts derived from the same staged accept_len
         // rows as total_accept_len, so the bucket sums match it exactly.
         std::map<int32_t, int64_t> accept_len_by_priority;
@@ -106,6 +110,42 @@ protected:
     };
 
     bool isTpRank0() const;
+    struct DSparkVerifyPlan {
+        // -1 means the original full-width path (full budget, or no plan).
+        int64_t                           draft_budget = -1;
+        std::optional<DSparkCapacityPlan> capacity;
+        std::vector<int64_t>              stable_order;
+        // Adaptive observations preserve proposal row identities even if the
+        // scheduler reorders or retires streams before the D2H copy completes.
+        std::vector<int64_t>          request_ids;
+        double                        budget_per_request = -1;
+        std::shared_ptr<torch::Event> start_event;
+    };
+    void             resolveFixedDSparkBudget(DSparkVerifyPlan& plan, int64_t batch) const;
+    DSparkVerifyPlan runDSparkProposal(GptModelInputs&         proposal_input,
+                                       const StreamGroups&     stream_groups,
+                                       const DSparkRoundState& round_state,
+                                       SamplerOutput&          draft_sampler_output,
+                                       int64_t&                model_forward_us);
+    DSparkVerifyPlan prepareDSparkVerifyPlan(const StreamGroups& groups);
+    void             consumeDSparkBudgetObservations();
+    void             stageDSparkBudgetObservation(const DSparkVerifyPlan&       plan,
+                                                  const torch::Tensor&          confidence,
+                                                  std::shared_ptr<torch::Event> finish);
+    GptModelOutputs  runDSparkProposeForward(GptModelInputs& input);
+    SamplerOutput    sampleDSparkDraft(const StreamGroups&  groups,
+                                       const torch::Tensor& logits,
+                                       const torch::Tensor& anchors,
+                                       const torch::Tensor& confidence_hidden_logits);
+    absl::Status     decodeDSparkStep(const std::list<GenerateStreamPtr>& streams, MtpMetricsCollector& metrics);
+    absl::Status     dispatchDSparkDecode(const StreamGroups&                          groups,
+                                          const speculative::SpeculativeSamplerOutput& output,
+                                          MtpTargetLogprobs                            logprobs,
+                                          const DSparkRoundState&                      round,
+                                          std::shared_ptr<torch::Event>                commit_done,
+                                          std::shared_ptr<MtpForwardClaims>            claims);
+    bool finishDSparkPrefillCachePublication(const GptModelInputs& input, const std::list<GenerateStreamPtr>& streams);
+
     void                 adaptivePredict(const StreamGroups& groups, int step, const torch::Tensor& logits);
     std::vector<int64_t> adaptiveRequestIds(const StreamGroups& groups);
 
@@ -286,6 +326,38 @@ private:
 
     torch::Tensor d2t_map_;
 
+    bool is_dspark_ = false;
+    // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
+    // not construct proposal wrappers or require proposal-only Markov weights.
+    bool          dspark_prefill_commit_only_ = false;
+    torch::Tensor dspark_markov_w1_;
+    torch::Tensor dspark_markov_w2_;
+    // Confidence and packed/adaptive verification support V4.1 and GLM 5.3;
+    // proposal width stays fixed.
+    std::string   dspark_confidence_mode_ = "off";
+    torch::Tensor dspark_confidence_head_;
+    bool          dspark_confidence_bf16_output_ = false;
+    // Independent sigmoid temperature; checkpoint training temperature is unknown.
+    double                                             dspark_confidence_temperature_ = 1.0;
+    double                                             dspark_verify_budget_          = -1;
+    std::vector<int64_t>                               dspark_draft_rows_by_batch_;
+    bool                                               dspark_packed_verify_ = false;
+    std::unique_ptr<speculative::DSparkAdaptiveBudget> dspark_adaptive_budget_;
+    struct DSparkBudgetObservation {
+        std::vector<int64_t>          request_ids;
+        int                           budget_per_request;
+        torch::Tensor                 confidence_cpu;
+        std::shared_ptr<torch::Event> start_event;
+        std::shared_ptr<torch::Event> finish_event;
+        std::shared_ptr<torch::Event> ready_event;
+    };
+    std::deque<DSparkBudgetObservation>         dspark_budget_observations_;
+    int64_t                                     dspark_last_budget_batch_ = -1;
+    int                                         dspark_last_budget_       = -1;
+    std::unique_ptr<speculative::DSparkSampler> dspark_sampler_;
+    torch::Stream                               dspark_cache_store_sync_stream_;
+    torch::Tensor                               dspark_cache_store_status_;
+
     torch::Stream collect_metrics_stream_;
     torch::Tensor metrics_accept_len_sum_gpu_;
     torch::Tensor metrics_accept_len_sum_cpu_;
@@ -297,6 +369,7 @@ private:
     std::shared_ptr<torch::Event> metrics_accept_len_ready_event_;
     int64_t                       metrics_accept_len_stream_num_        = 0;
     int64_t                       metrics_accept_len_propose_token_num_ = 0;
+    int64_t                       metrics_accept_len_verify_token_num_  = -1;
 
     AsyncRunner                             target_verify_prepare_runner_;
     AsyncRunner                             draft_prefill_prepare_runner_;

@@ -6,7 +6,6 @@ import threading
 from typing import Any, Mapping
 
 import torch
-
 from rtp_llm.model_loader.loader import ModelLoader
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 
@@ -95,7 +94,11 @@ class WeightManager:
     """
 
     def __init__(
-        self, device, weight: ModelWeights, model_weights_loader: ModelLoader
+        self,
+        device,
+        weight: ModelWeights,
+        model_weights_loader: ModelLoader,
+        non_owned_global_weights: tuple[str, ...] = (),
     ) -> None:
         """
         Initializes the WeightManager with a model's weights, device information, and weight loader.
@@ -112,6 +115,7 @@ class WeightManager:
         self._weights: ModelWeights = weight
         self._weights_loader: ModelLoader = model_weights_loader
         self._weight_module = self._weights_loader._model_weights_info
+        self._non_owned_global_weights = frozenset(non_owned_global_weights)
         self._working_stream: torch.cuda.Stream = torch.cuda.Stream(
             device=self._device,
         )
@@ -185,6 +189,13 @@ class WeightManager:
         desc: str = req["desc"]
         name: str = req["name"]
         stored_name: str = name
+        if (
+            "layers" not in name
+            and rename_function(name) in self._non_owned_global_weights
+        ):
+            raise PermissionError(
+                f"global weight {name!r} is borrowed; update its owner"
+            )
 
         if method not in {"cuda_ipc", "shm"}:
             raise ValueError(

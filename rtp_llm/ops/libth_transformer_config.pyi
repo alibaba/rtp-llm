@@ -1833,6 +1833,14 @@ class SpecialTokens:
 
 
 class SpeculativeExecutionConfig:
+    sp_dspark_mask_token_id: int
+    sp_dspark_sample_from_anchor: bool
+    sp_dspark_confidence_mode: str
+    sp_dspark_confidence_temperature: float
+    sp_dspark_verify_budget: float
+    sp_dspark_verify_budget_mode: str
+    sp_dspark_verify_mode: str
+    sp_dspark_draft_rows_by_batch: list[int]
     checkpoint_path: str
     force_score_context_attention: bool
     force_stream_sample: bool
@@ -1865,6 +1873,8 @@ class SpeculativeExecutionConfig:
 
 
 class SpeculativeType:
+    DSPARK: typing.ClassVar[SpeculativeType]
+    DFLASH: typing.ClassVar[SpeculativeType]
     """
     Members:
 

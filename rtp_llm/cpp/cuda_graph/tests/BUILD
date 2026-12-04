@@ -135,3 +135,14 @@ py_test(
     tags = ["SM103_CU13"],
     exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
+
+cc_test(
+    name = "dspark_cuda_graph_budget_test",
+    srcs = ["dspark_cuda_graph_budget_test.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cuda_graph:dspark_cuda_graph_budget",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

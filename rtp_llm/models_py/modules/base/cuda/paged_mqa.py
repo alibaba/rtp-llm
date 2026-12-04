@@ -45,5 +45,6 @@ def paged_mqa_context_lens(attention_inputs: Any, fmha_params: Any) -> torch.Ten
 
 def adaptive_target_layout(attention_inputs: Any) -> bool:
     return bool(getattr(attention_inputs, "is_target_verify", False)) and (
-        os.environ.get("RTP_LLM_ADAPTIVE_VERIFICATION", "0") == "1"
+        bool(getattr(attention_inputs, "is_packed_target_verify", False))
+        or os.environ.get("RTP_LLM_ADAPTIVE_VERIFICATION", "0") == "1"
     )

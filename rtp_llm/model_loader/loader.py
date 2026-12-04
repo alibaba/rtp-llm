@@ -8,7 +8,6 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 import safetensors
 import torch
 import torch.nn.functional as F
-
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
 from rtp_llm.model_loader.ffn_weight import iter_stacked_moe_weights
@@ -47,6 +46,7 @@ class ModelLoader:
         load_method: LoadMethod = LoadMethod.AUTO,
         force_cpu_load_weights: bool = False,
     ):
+        self._global_weight_aliases: Dict[str, torch.Tensor] = {}
         self.model_config = model_config
         self._task_type = model_config.task_type
         self._load_method = load_method
@@ -82,7 +82,23 @@ class ModelLoader:
 
     @timer_wrapper(description="load weights")
     @torch.inference_mode()
-    def load_weights(self, device: str):
+    def load_weights(
+        self,
+        device: str,
+        global_weight_aliases: Optional[Dict[str, torch.Tensor]] = None,
+    ):
+        self._global_weight_aliases = dict(global_weight_aliases or {})
+        descriptor_names = {w.name for w in self._model_weights_info.weights}
+        unknown = set(self._global_weight_aliases) - descriptor_names
+        if unknown:
+            raise KeyError(f"undeclared global weight aliases: {sorted(unknown)}")
+        for name, tensor in self._global_weight_aliases.items():
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"global weight alias {name!r} is not a tensor")
+            if tensor.device != torch.device(device):
+                raise ValueError(
+                    f"global weight alias {name!r} is on {tensor.device}, expected {device}"
+                )
         if self._load_config.is_ft_style_weight:
             weights = self._load_from_ft_style(device)
         else:
@@ -202,7 +218,7 @@ class ModelLoader:
         direct_io = self._load_config.exported_device.support_dio_load
         # 清空现有的权重
         weights = [{} for _ in range(num_layers)]
-        global_weights = {}
+        global_weights = dict(self._global_weight_aliases)
         # 重新构建权重
         all_tensors = self._load_config.database.load_tensors_by_prefix(
             (layer_weight_prefix, global_weight_prefix), device, direct_io=direct_io
@@ -218,6 +234,8 @@ class ModelLoader:
                 weights[layer_id][name] = tensor[0].to(device)
             elif key.startswith(global_weight_prefix):
                 name = key[len(global_weight_prefix) :]
+                if name in self._global_weight_aliases:
+                    continue
                 check_with_info(len(tensor) == 1, f"{name} have {len(tensor)} tensor)")
                 global_weights[name] = tensor[0].to(device)
         model_weights.weights = weights
@@ -436,6 +454,8 @@ class ModelLoader:
         return tensor_to_weight_map, weight_info_list
 
     def _maybe_skip_weight(self, weight: WeightModule):
+        if weight.name in self._global_weight_aliases:
+            return True
         if self._task_type == TaskType.LANGUAGE_MODEL:
             return False
         return weight.name in [W.lm_head]
@@ -513,9 +533,11 @@ class ModelLoader:
         logging.info("Cleaned up database resources to release host memory")
 
     def _create_model_weights(self, device):
-        return ModelWeights(
+        weights = ModelWeights(
             self._load_config.num_layers, device, self._load_config.compute_dtype
         )
+        weights.global_weights.update(self._global_weight_aliases)
+        return weights
 
     def _choose_weight_convert_device(self, current_device):
         if self._load_config.force_cpu_load_weights:
@@ -599,7 +621,11 @@ class ModelLoader:
             )
 
         if self._load_config.vit_separation != VitSeparation.VIT_SEPARATION_ROLE:
-            if self._task_type == TaskType.LANGUAGE_MODEL:
+            if W.lm_head in self._global_weight_aliases:
+                weight.set_global_weight(
+                    W.lm_head, self._global_weight_aliases[W.lm_head]
+                )
+            elif self._task_type == TaskType.LANGUAGE_MODEL:
                 lm_head_w = weight.steal_global_weight(W.lm_head)
                 if lm_head_w == None:
                     lm_head_w = weight.global_weights[W.embedding]

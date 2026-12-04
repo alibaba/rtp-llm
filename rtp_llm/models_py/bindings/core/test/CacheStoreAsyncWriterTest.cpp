@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include "rtp_llm/cpp/config/StaticConfig.h"
+#include <future>
 #define private public
 #include "rtp_llm/models_py/bindings/core/CacheStoreAsyncWriter.h"
 
@@ -219,6 +220,78 @@ TEST_F(CacheStoreAsyncWriterTest, PostProcessingPropagatesBackgroundFailure) {
     }
     writer.init();
     writer.waitAllDone();
+}
+
+TEST_F(CacheStoreAsyncWriterTest, TrackedPublicationRequiresExplicitDrainBeforeReuse) {
+    CacheStoreAsyncWriter writer;
+    writer.init(true);
+    auto complete = writer.registerStoreCompletion();
+    ASSERT_TRUE(static_cast<bool>(complete));
+    writer.waitAllDone();
+    EXPECT_ANY_THROW(writer.init());
+    complete(nullptr);
+    // Duplicate transport callbacks must not underflow the counter.
+    complete(nullptr);
+    writer.waitStoreCompletions();
+    writer.init();
+    EXPECT_FALSE(static_cast<bool>(writer.registerStoreCompletion()));
+    writer.waitAllDone();
+}
+
+TEST_F(CacheStoreAsyncWriterTest, PublicationWaitsForStoreCallbackAfterWorkersFinish) {
+    CacheStoreAsyncWriter writer;
+    writer.init(true);
+    CacheStoreAsyncWriter::StoreCompletionCallback complete;
+    writer.submit([&]() { complete = writer.registerStoreCompletion(); });
+    writer.waitAllDone();
+    ASSERT_TRUE(static_cast<bool>(complete));
+    std::promise<void> started;
+    auto               ready  = started.get_future();
+    auto               waiter = std::async(std::launch::async, [&]() {
+        started.set_value();
+        writer.waitStoreCompletions();
+    });
+    ready.wait();
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    complete(nullptr);
+    EXPECT_NO_THROW(waiter.get());
+}
+
+TEST_F(CacheStoreAsyncWriterTest, PublicationErrorIsPropagatedAndCycleCanRestart) {
+    CacheStoreAsyncWriter writer;
+    writer.init(true);
+    auto complete = writer.registerStoreCompletion();
+    writer.waitAllDone();
+    complete(std::make_exception_ptr(std::runtime_error("transport failed")));
+    try {
+        writer.waitStoreCompletions();
+        FAIL() << "expected publication exception";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "transport failed");
+    }
+    writer.init(true);
+    writer.waitAllDone();
+    EXPECT_NO_THROW(writer.waitStoreCompletions());
+}
+
+TEST_F(CacheStoreAsyncWriterTest, StoreCallbackStateOutlivesWriter) {
+    CacheStoreAsyncWriter::StoreCompletionCallback complete;
+    {
+        CacheStoreAsyncWriter writer;
+        writer.init(true);
+        complete = writer.registerStoreCompletion();
+        writer.waitAllDone();
+    }
+    EXPECT_NO_THROW(complete(nullptr));
+    EXPECT_NO_THROW(complete(nullptr));
+}
+
+TEST_F(CacheStoreAsyncWriterTest, PublicationWaitBeforeWorkerDrainIsRejected) {
+    CacheStoreAsyncWriter writer;
+    writer.init(true);
+    EXPECT_ANY_THROW(writer.waitStoreCompletions());
+    writer.waitAllDone();
+    writer.waitStoreCompletions();
 }
 
 }  // namespace rtp_llm

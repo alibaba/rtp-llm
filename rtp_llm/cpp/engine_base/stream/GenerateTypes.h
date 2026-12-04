@@ -116,6 +116,7 @@ struct AuxInfo {
     int64_t                      speculative_verify_rounds          = 0;
     int64_t                      speculative_accepted_token_num     = 0;
     int64_t                      speculative_proposed_draft_tokens  = 0;
+    int64_t                      speculative_verified_draft_tokens  = 0;
     int64_t                      context_execute_time_us            = 0;
     int64_t                      context_execute_time_with_cache_us = 0;
     int64_t                      generate_execute_time_us           = 0;

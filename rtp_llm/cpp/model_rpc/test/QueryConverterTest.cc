@@ -169,6 +169,7 @@ TEST_F(QueryConverterTest, testTransOutput) {
     res.aux_info.speculative_verify_rounds              = 3;
     res.aux_info.speculative_accepted_token_num         = 9;
     res.aux_info.speculative_proposed_draft_tokens      = 12;
+    res.aux_info.speculative_verified_draft_tokens      = 8;
     res.aux_info.context_execute_time_us                = 100;
     res.aux_info.generate_execute_time_us               = 200;
     res.aux_info.context_execute_time_with_cache_us     = 80;
@@ -202,6 +203,7 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.speculative_verify_rounds(), 3);
     EXPECT_EQ(aux_info_pb.speculative_accepted_token_num(), 9);
     EXPECT_EQ(aux_info_pb.speculative_proposed_draft_tokens(), 12);
+    EXPECT_EQ(aux_info_pb.speculative_verified_draft_tokens(), 8);
     EXPECT_EQ(aux_info_pb.context_execute_time_us(), 100);
     EXPECT_EQ(aux_info_pb.generate_execute_time_us(), 200);
     EXPECT_EQ(aux_info_pb.context_execute_time_with_cache_us(), 80);

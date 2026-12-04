@@ -117,7 +117,16 @@ void WriteCacheStoreOp(const torch::Tensor&                         input_length
             (captured_kv_cache.kv_scale_base.defined() && captured_kv_cache.kv_scale_base.numel() > 0) ?
                 captured_kv_cache.kv_scale_base :
                 torch::Tensor();
-        execWriteCacheStore(inputs, kv_cache_info, captured_cache_store.mla_kvcache, captured_cache_store.cache_store);
+        CacheStoreCompletionRegistrar register_completion;
+        if (captured_cache_store.cache_store_async_writer) {
+            auto* writer        = captured_cache_store.cache_store_async_writer;
+            register_completion = [writer]() { return writer->registerStoreCompletion(); };
+        }
+        execWriteCacheStore(inputs,
+                            kv_cache_info,
+                            captured_cache_store.mla_kvcache,
+                            captured_cache_store.cache_store,
+                            std::move(register_completion));
     };
 
     if (async_writer) {

@@ -15,6 +15,7 @@
 #include "autil/EnvUtil.h"
 #include <unistd.h>
 #include <sstream>
+#include <stdexcept>
 #include <iomanip>
 #include <cstdlib>
 #include <cstdio>
@@ -41,6 +42,12 @@ GreedyOutput     sampleGreedy(const GreedyParams& params);
 BeamSearchOutput sampleBeamSearch(const BeamSearchParams& params);
 void             chainSpeculativeSampling(const SpeculativeSamplingParams& params);
 void             rejectionSampling(const RejectionSamplingParams& params);
+void             dsparkRejectionSampling(const RejectionSamplingParams& params);
+bool             dsparkRejectionSamplingSupportsFinalize();
+torch::Tensor    sampleFromProbs(const torch::Tensor& probabilities);
+void             markovSoftmaxStep(const MarkovSoftmaxStepParams& params);
+torch::Tensor    markovArgmaxStep(const MarkovArgmaxStepParams& params);
+
 void             mappingDraft2Target(const MappingDraft2TargetParams& params);
 void             multiMergeCopy(const MultiMergeCopyParams& params);
 }  // namespace rtp_llm
@@ -184,10 +191,11 @@ std::shared_ptr<torch::Event> runtimeCreateEvent() {
 // CacheStore (cache_store passed explicitly from KVCacheManager)
 // ============================================================
 
-void runtimeWriteCacheStore(const CacheStoreInputs&     cache_store_inputs,
-                            const KvCacheInfo&          kv_cache,
-                            bool                        mla_kvcache,
-                            std::shared_ptr<CacheStore> cache_store) {
+void runtimeWriteCacheStore(const CacheStoreInputs&       cache_store_inputs,
+                            const KvCacheInfo&            kv_cache,
+                            bool                          mla_kvcache,
+                            std::shared_ptr<CacheStore>   cache_store,
+                            CacheStoreCompletionRegistrar register_store_completion) {
     if (cache_store_inputs.warmup) {
         RTP_LLM_LOG_DEBUG("is warmup, so ignore writeCacheStore");
         return;
@@ -430,7 +438,11 @@ void runtimeWriteCacheStore(const CacheStoreInputs&     cache_store_inputs,
             }
         }
 
-        auto storeCallback = [layer_id = param.layer_id, request_id](bool success, CacheStoreErrorCode ec) {
+        if (request_blocks->getBlocksCount() == 0) {
+            continue;
+        }
+        auto completion    = register_store_completion ? register_store_completion() : CacheStoreCompletionCallback{};
+        auto storeCallback = [layer_id = param.layer_id, request_id, completion](bool success, CacheStoreErrorCode ec) {
             if (!success) {
                 RTP_LLM_LOG_WARNING(
                     "query [%ld], layer id [%d], call store kv cache failed, ec is %d, error msg is [%s]",
@@ -439,13 +451,20 @@ void runtimeWriteCacheStore(const CacheStoreInputs&     cache_store_inputs,
                     ec,
                     ErrorCodeToString(transCacheStoreErrorCode(ec)).c_str());
             }
+            if (completion) {
+                completion(success ? nullptr :
+                                     std::make_exception_ptr(
+                                         std::runtime_error("cache-store publication failed: "
+                                                            + ErrorCodeToString(transCacheStoreErrorCode(ec)))));
+            }
         };
-        if (request_blocks->getBlocksCount() > 0) {
+        try {
             cache_store->store(request_blocks, storeCallback);
-        } else {
-            RTP_LLM_LOG_DEBUG("skip cache store because no blocks require publication, request id [%ld], layer id [%d]",
-                              request_id,
-                              param.layer_id);
+        } catch (...) {
+            if (completion) {
+                completion(std::current_exception());
+            }
+            throw;
         }
     }
 }
@@ -648,6 +667,26 @@ void execRejectionSampling(const RejectionSamplingParams& params) {
     rejectionSampling(params);
 }
 
+void execDSparkRejectionSampling(const RejectionSamplingParams& params) {
+    dsparkRejectionSampling(params);
+}
+
+bool execDSparkRejectionSamplingSupportsFinalize() {
+    return dsparkRejectionSamplingSupportsFinalize();
+}
+
+torch::Tensor execSampleFromProbs(const torch::Tensor& probabilities) {
+    return sampleFromProbs(probabilities);
+}
+
+void execMarkovSoftmaxStep(const MarkovSoftmaxStepParams& params) {
+    markovSoftmaxStep(params);
+}
+
+torch::Tensor execMarkovArgmaxStep(const MarkovArgmaxStepParams& params) {
+    return markovArgmaxStep(params);
+}
+
 void execMappingDraft2Target(const MappingDraft2TargetParams& params) {
     mappingDraft2Target(params);
 }
@@ -818,11 +857,12 @@ OverallExpertStats execCreateMoeExpertStates(const ExpertStatsParams& params) {
 
 // === CacheStore wrapper ===
 
-void execWriteCacheStore(const CacheStoreInputs&     inputs,
-                         const KvCacheInfo&          kv_cache,
-                         bool                        mla_kvcache,
-                         std::shared_ptr<CacheStore> cache_store) {
-    runtimeWriteCacheStore(inputs, kv_cache, mla_kvcache, std::move(cache_store));
+void execWriteCacheStore(const CacheStoreInputs&       inputs,
+                         const KvCacheInfo&            kv_cache,
+                         bool                          mla_kvcache,
+                         std::shared_ptr<CacheStore>   cache_store,
+                         CacheStoreCompletionRegistrar register_store_completion) {
+    runtimeWriteCacheStore(inputs, kv_cache, mla_kvcache, std::move(cache_store), std::move(register_store_completion));
 }
 
 // ============================================================

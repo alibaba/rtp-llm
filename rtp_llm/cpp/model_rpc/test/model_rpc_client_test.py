@@ -38,7 +38,6 @@ from typing import AsyncGenerator
 from unittest import TestCase, main
 
 import torch
-
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr, RoleType
 from rtp_llm.config.log_config import setup_logging
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
@@ -90,6 +89,7 @@ class FakeStub:
         aux_info2.speculative_verify_rounds = 3
         aux_info2.speculative_accepted_token_num = 9
         aux_info2.speculative_proposed_draft_tokens = 12
+        aux_info2.speculative_verified_draft_tokens = 8
         aux_info2.context_execute_time_us = 100
         aux_info2.generate_execute_time_us = 200
         aux_info2.context_execute_time_with_cache_us = 80
@@ -278,6 +278,7 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(res[1].aux_info.speculative_verify_rounds, 3)
         self.assertEqual(res[1].aux_info.speculative_accepted_token_num, 9)
         self.assertEqual(res[1].aux_info.speculative_proposed_draft_tokens, 12)
+        self.assertEqual(res[1].aux_info.speculative_verified_draft_tokens, 8)
         self.assertEqual(res[1].aux_info.context_execute_time_us, 100)
         self.assertEqual(res[1].aux_info.generate_execute_time_us, 200)
         self.assertEqual(res[1].aux_info.context_execute_time_with_cache_us, 80)

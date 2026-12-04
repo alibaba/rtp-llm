@@ -170,7 +170,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
                        + params.parallelism_config.tp_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
     if (propose_params_) {
-        reserve_step_ = propose_params_->gen_num_per_circle + 1;
+        reserve_step_ = sp_config.speculativeReserveStep();
     } else {
         reserve_step_ = 0;
     }
@@ -218,7 +218,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     // 此时checkpoint已加载完成，可以将glibc缓存的内存归还给操作系统
     releaseHostMemoryCache();
 
-    initScheduler();
+    initScheduler(fractionalDSparkBatchLimit(params));
 #if USING_CUDA
     if (defer_loop_start && pd_sep_config.role_type == RoleType::PREFILL && !model_config_.mm_model_config.is_multimodal
         && !ffn_disaggregate_config.enable_ffn_disaggregate) {
@@ -318,13 +318,40 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
     }
 }
 
-void NormalEngine::initScheduler() {
+std::optional<int64_t> NormalEngine::fractionalDSparkBatchLimit(const EngineInitParams& params) {
+    const auto& spec = params.sp_config;
+    const auto  role = params.pd_sep_config.role_type;
+    if (spec.type != SP_TYPE_DSPARK || role == RoleType::PREFILL || spec.sp_dspark_draft_rows_by_batch.empty()) {
+        return std::nullopt;
+    }
+    const int64_t table_limit = spec.sp_dspark_draft_rows_by_batch.size() - 1;
+    // The model sizes persistent decode buffers for max_generate_batch_size even in eager mode.
+    const int64_t model_limit = std::min<int64_t>(table_limit, params.runtime_config.max_generate_batch_size);
+    if (role == RoleType::DECODE && spec.sp_dspark_verify_mode == "packed"
+        && params.hw_kernel_config.enable_cuda_graph) {
+        // Packed target and commit replay require a captured decode bucket for every admitted batch.
+        const auto& buckets     = params.hw_kernel_config.decode_capture_batch_sizes;
+        const int   graph_limit = buckets.empty() ? params.concurrency_config.concurrency_limit :
+                                                    *std::max_element(buckets.begin(), buckets.end());
+        return std::min<int64_t>(model_limit, graph_limit);
+    }
+    return model_limit;
+}
+
+void NormalEngine::initScheduler(std::optional<int64_t> fractional_limit) {
+    auto scheduler_config = runtime_config;
+    if (fractional_limit) {
+        scheduler_config.max_generate_batch_size = *fractional_limit;
+    }
     if (runtime_config.use_batch_decode_scheduler) {
-        scheduler_.reset(new BatchDecodeScheduler(
-            runtime_config, resource_context_.cache_manager, metrics_reporter_, parallelism_config.dp_rank));
+        scheduler_.reset(new BatchDecodeScheduler(scheduler_config,
+                                                  resource_context_.cache_manager,
+                                                  metrics_reporter_,
+                                                  parallelism_config.dp_rank,
+                                                  fractional_limit));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
     } else if (runtime_config.use_gather_batch_scheduler) {
-        scheduler_.reset(new GatherBatchScheduler(runtime_config,
+        scheduler_.reset(new GatherBatchScheduler(scheduler_config,
                                                   model_config_,
                                                   pd_sep_config,
                                                   parallelism_config,
@@ -333,7 +360,7 @@ void NormalEngine::initScheduler() {
                                                   metrics_reporter_));
         RTP_LLM_LOG_INFO("create gather batch scheduler done");
     } else {
-        scheduler_.reset(new FIFOScheduler(runtime_config,
+        scheduler_.reset(new FIFOScheduler(scheduler_config,
                                            model_config_,
                                            pd_sep_config,
                                            parallelism_config,
@@ -1039,7 +1066,8 @@ bool NormalEngine::isTimelineProfilingEnabled() const {
 
 bool NormalEngine::isMTPEagle() {
     if (propose_params_) {
-        return propose_params_->sp_type == SP_TYPE_MTP || propose_params_->sp_type == SP_TYPE_EAGLE;
+        return propose_params_->sp_type == SP_TYPE_MTP || propose_params_->sp_type == SP_TYPE_EAGLE
+               || isBlockDraftType(propose_params_->sp_type);
     }
     return false;
 }

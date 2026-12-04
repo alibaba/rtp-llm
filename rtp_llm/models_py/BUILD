@@ -251,6 +251,7 @@ py_library(
 py_library(
     name = "models",
     srcs = ["prefill_optimization.py", "mtp_optimization.py"] + glob([
+        "speculative/*.py",
         "model_desc/*.py",
         "model_desc/**/*.py",
     ]),

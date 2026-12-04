@@ -1,3 +1,5 @@
+#include "rtp_llm/cpp/utils/AssertUtils.h"
+#include <limits>
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "autil/EnvUtil.h"
 #include <map>
@@ -251,6 +253,23 @@ std::string ModelSpecificConfig::to_string() const {
 }
 
 // SpeculativeExecutionConfig
+size_t SpeculativeExecutionConfig::speculativeReserveStep() const {
+    if (type == SP_TYPE_NONE) {
+        return 0;
+    }
+    const int64_t gamma = gen_num_per_cycle;
+    const int64_t limit = std::numeric_limits<int>::max();
+    RTP_LLM_CHECK_WITH_INFO(gamma >= 0, "speculative gen_num_per_cycle must be non-negative: %ld", gamma);
+    // Block-draft models (DSpARK/DFlash) can expose one extra accepted window
+    // before host bookkeeping catches up, then seed the next gamma-wide block.
+    if (isBlockDraftType(type)) {
+        RTP_LLM_CHECK_WITH_INFO(gamma <= limit / 3, "block draft gen_num_per_cycle is too large: %ld", gamma);
+        return static_cast<size_t>(3 * gamma);
+    }
+    RTP_LLM_CHECK_WITH_INFO(gamma < limit, "gen_num_per_cycle is too large: %ld", gamma);
+    return static_cast<size_t>(gamma + 1);
+}
+
 SpeculativeType SpeculativeExecutionConfig::from_string(const std::string& str) {
     if (str.empty() || str == "none") {
         return SP_TYPE_NONE;
@@ -264,6 +283,10 @@ SpeculativeType SpeculativeExecutionConfig::from_string(const std::string& str) 
         return SP_TYPE_EAGLE;
     } else if (str == "deterministic") {
         return SP_TYPE_DETERMINISTIC;
+    } else if (str == "dspark") {
+        return SP_TYPE_DSPARK;
+    } else if (str == "dflash") {
+        return SP_TYPE_DFLASH;
     } else {
         return SP_TYPE_NONE;  // Default to NONE for unknown values
     }
@@ -283,6 +306,10 @@ std::string SpeculativeExecutionConfig::to_string(SpeculativeType type) {
             return "eagle";
         case SP_TYPE_DETERMINISTIC:
             return "deterministic";
+        case SP_TYPE_DSPARK:
+            return "dspark";
+        case SP_TYPE_DFLASH:
+            return "dflash";
         default:
             return "none";
     }
@@ -299,7 +326,14 @@ std::string SpeculativeExecutionConfig::to_string() const {
         << "force_stream_sample: " << force_stream_sample << "\n"
         << "force_score_context_attention: " << force_score_context_attention << "\n"
         << "quantization: " << quantization << "\n"
-        << "checkpoint_path: " << checkpoint_path;
+        << "checkpoint_path: " << checkpoint_path << "\n"
+        << "sp_dspark_mask_token_id: " << sp_dspark_mask_token_id << "\n"
+        << "sp_dspark_sample_from_anchor: " << sp_dspark_sample_from_anchor << "\n"
+        << "sp_dspark_confidence_mode: " << sp_dspark_confidence_mode << "\n"
+        << "sp_dspark_confidence_temperature: " << sp_dspark_confidence_temperature << "\n"
+        << "sp_dspark_verify_budget: " << sp_dspark_verify_budget << "\n"
+        << "sp_dspark_verify_mode: " << sp_dspark_verify_mode << "\n"
+        << "sp_dspark_verify_budget_mode: " << sp_dspark_verify_budget_mode << "\n";
     return oss.str();
 }
 

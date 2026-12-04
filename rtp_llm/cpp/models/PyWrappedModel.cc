@@ -114,6 +114,54 @@ torch::Tensor PyWrappedModel::tensorHoldHostAndToCuda(const torch::Tensor& tenso
     return cuda_tensor;
 }
 
+std::optional<DSparkCapturedCapacity> PyWrappedModel::capturedDSparkCapacity(int64_t batch) const {
+    if (!dspark_capacity_query_width_ || dspark_budget_graphs_.size() != 1 || !dspark_budget_graphs_[0].runner) {
+        return std::nullopt;
+    }
+    return dspark_budget_graphs_[0].runner->capturedDSparkCapacity(batch);
+}
+
+std::optional<size_t>
+PyWrappedModel::selectDSparkGraphIndex(const torch_ext::PyAttentionInputs& attention_inputs) const {
+    if (dspark_graph_budgets_.empty() || !attention_inputs.is_target_verify || !attention_inputs.input_lengths.defined()
+        || attention_inputs.input_lengths.dim() != 1) {
+        return std::nullopt;
+    }
+    int64_t tokens = attention_inputs.total_tokens;
+    if (tokens <= 0 && !attention_inputs.input_lengths.is_cuda()
+        && attention_inputs.input_lengths.scalar_type() == torch::kInt32
+        && attention_inputs.input_lengths.is_contiguous()) {
+        const auto* lengths = attention_inputs.input_lengths.data_ptr<int32_t>();
+        tokens              = std::accumulate(lengths, lengths + attention_inputs.input_lengths.numel(), int64_t{0});
+    }
+    if (dspark_capacity_query_width_ && attention_inputs.is_packed_target_verify) {
+        const auto geometry = capturedDSparkCapacity(attention_inputs.input_lengths.size(0));
+        const auto plan     = geometry ? makeDSparkCapacityPlan(*geometry,
+                                                            attention_inputs.input_lengths.size(0),
+                                                            dspark_capacity_query_width_ - 1) :
+                                         std::nullopt;
+        return plan && isDSparkCapacityShape(*plan, tokens) ? std::optional<size_t>{0} : std::nullopt;
+    }
+    return selectDSparkCudaGraphBudget(dspark_graph_budgets_,
+                                       attention_inputs.is_packed_target_verify,
+                                       attention_inputs.input_lengths.size(0),
+                                       tokens);
+}
+
+GraphBase* PyWrappedModel::selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const {
+    if (const auto index = selectDSparkGraphIndex(attention_inputs)) {
+        return dspark_budget_graphs_.at(*index).runner.get();
+    }
+    return graph_runner_;
+}
+
+CudaGraphState& PyWrappedModel::selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs) {
+    if (const auto index = selectDSparkGraphIndex(attention_inputs)) {
+        return dspark_budget_graphs_.at(*index).state;
+    }
+    return graph_state_;
+}
+
 void PyWrappedModel::releaseBuffers() {
     if (held_attn_pyobj_.ptr()) {
         py::gil_scoped_acquire gil;
@@ -188,6 +236,8 @@ PyWrappedModel::~PyWrappedModel() {
     try {
         py::gil_scoped_acquire gil;
         held_attn_pyobj_ = py::object();
+        py_forward_method_ = py::object();
+        dspark_budget_graphs_.clear();
         // Always release py_model_ since it's always initialized now
         py_model_.release();
         if (graph_runner_ != nullptr) {
@@ -280,6 +330,8 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.prefix_lengths        = prefix_lengths;
     py_attn_inputs.sequence_lengths      = sequence_lengths;
     py_attn_inputs.input_lengths         = input_lengths;
+    py_attn_inputs.input_lengths_device  = input_lengths;
+    py_attn_inputs.prefix_lengths_device = prefix_lengths;
     py_attn_inputs.mtp_indexer_seed_rows = to_device_i32(inputs.lm_output_indexes);
 
     if (inputs.kv_cache_kernel_block_id.defined() && inputs.kv_cache_kernel_block_id.dim() != 3) {
@@ -301,6 +353,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.dtype            = dataTypeToTorchType(description_.data_type);
     py_attn_inputs.is_prefill       = !decode_batch_size;
     py_attn_inputs.is_target_verify = inputs.is_target_verify;
+    py_attn_inputs.is_packed_target_verify = inputs.is_packed_target_verify;
     py_attn_inputs.is_draft_extend  = inputs.is_draft_extend;
     RTP_LLM_CHECK_WITH_INFO(
         context_batch_size + decode_batch_size == batch_size,
@@ -334,7 +387,9 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
         py_attn_inputs.cu_seqlens              = torch::empty({batch_size + 1}, cuda_i32);
         py_attn_inputs.cu_kv_seqlens           = torch::empty({batch_size + 1}, cuda_i32);
-        py_attn_inputs.padding_offset          = torch::empty({py_attn_inputs.total_tokens}, cuda_i32);
+        py_attn_inputs.padding_offset          = inputs.is_packed_target_verify ?
+                                                     torch::zeros({py_attn_inputs.total_tokens}, cuda_i32) :
+                                                     torch::empty({py_attn_inputs.total_tokens}, cuda_i32);
 #if USING_CUDA
         invokeBuildAttentionInputMetadata(py_attn_inputs.input_lengths,
                                           py_attn_inputs.prefix_lengths,
@@ -645,6 +700,26 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
     return params;
 }
 
+std::string PyWrappedModel::waitCacheStorePublication() {
+    RTP_LLM_PROFILE_SCOPE("py_model.waitCacheStorePublication");
+    if (!track_cache_store_completion_) {
+        return {};
+    }
+    if (!cache_store_async_writer_) {
+        return {};
+    }
+    try {
+        cache_store_async_writer_->waitStoreCompletions();
+        return {};
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("DSpARK cache-store publication failed: %s", e.what());
+        return e.what();
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("DSpARK cache-store publication failed with an unknown exception");
+        return "unknown cache-store publication failure";
+    }
+}
+
 GptModelOutputs PyWrappedModel::forwardMicroBatched(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.forwardMicroBatched");
     c10::DeviceGuard runtime_device_guard(getTorchCudaDevice());
@@ -778,7 +853,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     }
     if (!inputs.warmup && inputs.pd_separation) {
         attention_inputs.cache_store_inputs = prepareWriteCacheParams(inputs);
-        cache_store_async_writer_->init();
+        cache_store_async_writer_->init(track_cache_store_completion_);
     }
     {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(setup_kv_cache)");
@@ -808,13 +883,15 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
         fusedCopy(d2d_copies_);
     }
 
-    graph_state_         = CudaGraphState();
+    auto* runner         = selectGraphRunner(attention_inputs_);
+    auto& state          = selectGraphState(attention_inputs_);
+    state                = CudaGraphState();
     auto empty_tensor    = torch::Tensor();
     auto py_model_inputs = PyModelInputs({empty_tensor, empty_tensor, attention_inputs_, empty_tensor});
 
-    if (enable_cuda_graph_ && graph_runner_->canRun(py_model_inputs, graph_state_)) {
+    if (enable_cuda_graph_ && runner && runner->canRun(py_model_inputs, state)) {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
-        graph_runner_->prepareAttentionInputs(py_model_inputs, graph_state_, skip_forward_event_sync);
+        runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
     }
 }
 
@@ -886,8 +963,10 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
     if (enable_cuda_graph_) {
         auto empty_tensor    = torch::Tensor();
         auto py_model_inputs = PyModelInputs({empty_tensor, empty_tensor, attention_inputs_, empty_tensor});
-        if (graph_runner_->canRun(py_model_inputs, graph_state_)) {
-            graph_runner_->updateKVCacheKernelBlockId(py_model_inputs, graph_state_);
+        auto* runner          = selectGraphRunner(attention_inputs_);
+        auto& state           = selectGraphState(attention_inputs_);
+        if (runner && runner->canRun(py_model_inputs, state)) {
+            runner->updateKVCacheKernelBlockId(py_model_inputs, state);
         }
     }
 }
@@ -921,7 +1000,23 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         }
         PyContextParallelParams cp_params;
         if (device_props_.enable_prefill_cp) {
-            context_parallel_processor_->handleInputs(const_cast<GptModelInputs&>(inputs), cp_params);
+            auto& mutable_inputs = const_cast<GptModelInputs&>(inputs);
+            if (dspark_model_role_ == DSparkModelRole::COMMIT) {
+                // Target auxiliary features already use rank-local CP ordering.
+                // A short padded prompt can have local_rows == global_rows;
+                // do not let the legacy row-count heuristic split them twice.
+                auto local_features               = mutable_inputs.last_hidden_states;
+                mutable_inputs.last_hidden_states = torch::Tensor();
+                try {
+                    context_parallel_processor_->handleInputs(mutable_inputs, cp_params);
+                } catch (...) {
+                    mutable_inputs.last_hidden_states = local_features;
+                    throw;
+                }
+                mutable_inputs.last_hidden_states = local_features;
+            } else {
+                context_parallel_processor_->handleInputs(mutable_inputs, cp_params);
+            }
         }
 
         // Direct async H2D for combo_tokens (the only tensorHoldHostAndToCuda call site that
@@ -960,7 +1055,17 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             torch::Tensor  hidden_states;
 
             // Cast the Python object to PyModelOutputs and extract hidden states
-            const bool graph_can_run = enable_cuda_graph_ && graph_runner_->canRun(py_model_inputs, graph_state_);
+            auto*      runner        = selectGraphRunner(attention_inputs_);
+            auto&      state         = selectGraphState(attention_inputs_);
+            const bool graph_can_run = enable_cuda_graph_ && runner && runner->canRun(py_model_inputs, state);
+            if (!inputs.warmup && !dspark_graph_budgets_.empty() && inputs.is_target_verify) {
+                RTP_LLM_CHECK_WITH_INFO(graph_can_run,
+                                        "DSpARK bounded target/commit requires a matching captured graph; "
+                                        "batch=%ld tokens=%d packed=%d",
+                                        attention_inputs_.input_lengths.size(0),
+                                        attention_inputs_.total_tokens,
+                                        attention_inputs_.is_packed_target_verify);
+            }
             // Fail closed only for the fixed-role MTP sharing instances. NORMAL
             // models intentionally retain their existing eager fallback, including
             // draft-extend when its dedicated prefill graph is disabled.
@@ -978,10 +1083,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                     "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
                     py_model_inputs.attention_inputs.is_target_verify,
                     py_model_inputs.attention_inputs.is_prefill,
-                    graph_state_.current_real_graph_bs);
+                    state.current_real_graph_bs);
                 py_model_inputs.attention_inputs.is_s_padded = true;
                 PrefillProgressScope::mark(PrefillPhase::GRAPH);
-                py_model_outputs = graph_runner_->forward(py_model_inputs, graph_state_);
+                py_model_outputs = runner->forward(py_model_inputs, state);
                 PrefillProgressScope::mark(PrefillPhase::TAIL);
                 RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
                 hidden_states = py_model_outputs.hidden_states.clone();
@@ -992,19 +1097,40 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
                                   py_model_inputs.attention_inputs.is_target_verify,
                                   py_model_inputs.attention_inputs.is_prefill);
-                held_attn_pyobj_ = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+                auto prepare_method = (dspark_model_role_ == DSparkModelRole::COMMIT
+                                       && py::hasattr(py_model_, "prepare_commit_fmha_impl")) ?
+                                          py_model_.attr("prepare_commit_fmha_impl") :
+                                          py_model_.attr("prepare_fmha_impl");
+                held_attn_pyobj_    = prepare_method(py_model_inputs, false);
                 if (PrefillProgressScope::active()) {
                     py_model_inputs.prefill_layer_progress = &PrefillProgressScope::markLayer;
                 }
-                auto py_model_forward = py_model_.attr("forward");
-                auto outputs          = py_model_forward(py_model_inputs, held_attn_pyobj_);
+                auto outputs = py_forward_method_(py_model_inputs, held_attn_pyobj_);
                 PrefillProgressScope::mark(PrefillPhase::TAIL);
                 py_model_outputs = outputs.cast<PyModelOutputs>();
                 hidden_states    = py_model_outputs.hidden_states.clone();
             }
 
-            if (!prefillOptimizationsEnabled() && !inputs.warmup && inputs.pd_separation) {
+            if (!prefillOptimizationsEnabled() && !track_cache_store_completion_ && !inputs.warmup
+                && inputs.pd_separation) {
                 cache_store_async_writer_->waitAllDone();
+            }
+
+            auto attach_features = [&py_model_outputs](GptModelOutputs outputs) {
+                outputs.mtp_target_hidden_states = py_model_outputs.mtp_target_hidden_states;
+                if (py_model_outputs.dspark_confidence_hidden_logits.defined()) {
+                    outputs.dspark_confidence_hidden_logits = py_model_outputs.dspark_confidence_hidden_logits.clone();
+                }
+                return outputs;
+            };
+            if (dspark_model_role_ == DSparkModelRole::COMMIT) {
+                GptModelOutputs outputs;
+                outputs.hidden_states     = hidden_states;
+                outputs.all_hidden_states = hidden_states;
+                return attach_features(std::move(outputs));
+            }
+            if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
+                return attach_features(callForwardPostLayers(hidden_states, inputs, true));
             }
 
             RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
@@ -1023,7 +1149,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 // MTP pre-norm hidden buffer before normal CP output handling. Run
                 // the MTP buffer gather first, then keep the new base fast path.
                 torch::Tensor mtp_hidden_states;
-                if (hidden_states.defined() && hidden_states.dim() == 2 && hidden_states.size(0) > 0) {
+                if (!py_model_outputs.mtp_target_hidden_states.defined() && hidden_states.defined()
+                    && hidden_states.dim() == 2 && hidden_states.size(0) > 0) {
                     mtp_hidden_states = getMtpTargetHiddenStates(hidden_states.size(0));
                     if (mtp_hidden_states.defined() && mtp_hidden_states.numel() > 0) {
                         RTP_LLM_CHECK_WITH_INFO(mtp_hidden_states.dim() == 2,
@@ -1044,7 +1171,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 // ZigZagProcessor::handleOutputsLastHidden.
                 if (!inputs.need_all_logits && !inputs.need_all_hidden_states) {
                     context_parallel_processor_->handleOutputsLastHidden(hidden_states, inputs, cp_params);
-                    return forwardPostLayersLastHidden(hidden_states, inputs);
+                    return attach_features(forwardPostLayersLastHidden(hidden_states, inputs));
                 }
                 size_t num_valid_tokens = context_parallel_processor_->handleOutputs(hidden_states, inputs, cp_params);
                 auto   outputs          = callForwardPostLayers(hidden_states, inputs, true, num_valid_tokens);
@@ -1061,12 +1188,26 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                                                 -1);
                     }
                 }
-                return outputs;
+                return attach_features(std::move(outputs));
             }
-            return callForwardPostLayers(hidden_states, inputs, true);
+            return attach_features(callForwardPostLayers(hidden_states, inputs, true));
         };
-        if (prefillOptimizationsEnabled() && !inputs.warmup && inputs.pd_separation) {
-            return cache_store_async_writer_->completeAfter(submit_forward_and_post);
+        if ((prefillOptimizationsEnabled() || track_cache_store_completion_) && !inputs.warmup
+            && inputs.pd_separation) {
+            try {
+                return cache_store_async_writer_->completeAfter(submit_forward_and_post);
+            } catch (...) {
+                const auto original = std::current_exception();
+                if (track_cache_store_completion_) {
+                    try {
+                        cache_store_async_writer_->waitStoreCompletions();
+                    } catch (...) {
+                        // Preserve the forward failure; tracked publication
+                        // state remains closed on timeout rather than reused.
+                    }
+                }
+                std::rethrow_exception(original);
+            }
         }
         return submit_forward_and_post();
 
@@ -1243,7 +1384,14 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(lm_head_mm)");
 #if USING_CUDA
             if (lm_head->kernel.dtype() == torch::kBFloat16) {
-                logits = torch_ext::cublas_gemm_bf16_bf16_fp32(last_hidden.to(torch::kBFloat16), lm_head->kernel);
+                if (!need_all_logits && proposal_logits_buffer_.defined()
+                    && last_hidden.size(0) <= proposal_logits_buffer_.size(0)) {
+                    auto output = proposal_logits_buffer_.narrow(0, 0, last_hidden.size(0));
+                    logits      = torch_ext::cublas_gemm_bf16_bf16_out(
+                        last_hidden.to(torch::kBFloat16), lm_head->kernel, output, torch::kFloat32);
+                } else {
+                    logits = torch_ext::cublas_gemm_bf16_bf16_fp32(last_hidden.to(torch::kBFloat16), lm_head->kernel);
+                }
             } else
 #endif
             {

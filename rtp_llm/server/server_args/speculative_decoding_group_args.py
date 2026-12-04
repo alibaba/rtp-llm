@@ -1,4 +1,30 @@
+import argparse
+import math
+
 from rtp_llm.server.server_args.util import str2bool
+
+
+def _confidence_temperature(value):
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "expected a positive finite temperature"
+        ) from error
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite temperature")
+    return temperature
+
+
+def _verify_budget(value):
+    message = "expected -1 or a finite nonnegative draft budget"
+    try:
+        budget = float(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not math.isfinite(budget) or (budget < 0 and budget != -1):
+        raise argparse.ArgumentTypeError(message)
+    return budget
 
 
 def init_speculative_decoding_group_args(parser, sp_config):
@@ -99,4 +125,70 @@ def init_speculative_decoding_group_args(parser, sp_config):
         type=str2bool,
         default=True,
         help="投机采样强制score阶段使用context attention",
+    )
+
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_confidence_mode",
+        env_name="SP_DSPARK_CONFIDENCE_MODE",
+        bind_to=(sp_config, "sp_dspark_confidence_mode"),
+        type=str,
+        choices=["off", "observe", "bounded"],
+        default="off",
+        help=(
+            "DSpark confidence: off disables the head; "
+            "observe records confidence without changing sampling; bounded "
+            "allocates verification budget across request prefixes."
+        ),
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_confidence_temperature",
+        env_name="SP_DSPARK_CONFIDENCE_TEMPERATURE",
+        bind_to=(sp_config, "sp_dspark_confidence_temperature"),
+        type=_confidence_temperature,
+        default=1.0,
+        help="Positive confidence sigmoid temperature, independent of token sampling temperature.",
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_verify_budget",
+        env_name="SP_DSPARK_VERIFY_BUDGET",
+        bind_to=(sp_config, "sp_dspark_verify_budget"),
+        type=_verify_budget,
+        default=-1.0,
+        help=(
+            "Average draft positions per request in [0, gamma], excluding the anchor. "
+            "For fractional fixed budget b and local batch size B, select ceil(B x b) "
+            "draft positions using the shortest decimal that round-trips to b "
+            "(e.g. 100 x 1.1 gives 110). -1 keeps all gamma positions and is "
+            "required for off/observe. Adaptive mode uses an integer cold-start budget."
+        ),
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_verify_mode",
+        env_name="SP_DSPARK_VERIFY_MODE",
+        bind_to=(sp_config, "sp_dspark_verify_mode"),
+        type=str,
+        choices=["dense", "packed"],
+        default="dense",
+        help=(
+            "dense computes all gamma+1 target rows per request even with a "
+            "bounded budget; packed computes selected prefixes plus anchors. "
+            "Packed requires a supported DSpark target/draft pair, TP=1 DECODE, "
+            "bounded confidence mode and a nonnegative budget. PREFILL may keep "
+            "the same configuration while only seeding the draft KV cache."
+        ),
+    )
+
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_verify_budget_mode",
+        env_name="SP_DSPARK_VERIFY_BUDGET_MODE",
+        bind_to=(sp_config, "sp_dspark_verify_budget_mode"),
+        type=str,
+        choices=["fixed", "adaptive"],
+        default="fixed",
+        help=(
+            "fixed uses the configured verification budget; adaptive selects "
+            "an integer average budget in [0, gamma] from historical confidence "
+            "and measured GPU round times. Adaptive requires bounded confidence, "
+            "packed verification and a nonnegative integer cold-start budget."
+        ),
     )

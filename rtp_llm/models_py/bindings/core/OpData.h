@@ -101,6 +101,7 @@ struct GptModelInputs {
     // So, the model has different inference logic for target verify and normal inference.
     // To select correct inference mode, we need to set this flag manually.
     bool is_target_verify = false;
+    bool is_packed_target_verify = false;
 
     // MTP draft model state extension after target verification. The outer
     // input remains prefill-shaped (input_lengths + prefix_lengths), while
@@ -123,6 +124,8 @@ struct GptModelOutputs {
     // Request-ordered GLM-5.2 MTP indexer seed. It stays on the draft
     // device and is carried by GenerateStream between decode cycles.
     torch::Tensor mtp_indexer_topk;
+    torch::Tensor mtp_target_hidden_states;
+    torch::Tensor dspark_confidence_hidden_logits;
 
     std::vector<torch::Tensor> moe_gating;
 };
@@ -449,6 +452,44 @@ struct RejectionSamplingParams {
     // never share/reuse it across concurrent rejection calls.
     torch::Tensor prepared_rejection_rng = {};
     torch::Tensor target_log_normalizer_d = {};
+    // DSpark distribution/finalization contract. Independent of deferred MTP above.
+    bool          draft_probs_point_mass  = false;
+    bool          target_probs_point_mass = false;
+    bool          finalize_outputs        = false;
+    torch::Tensor force_mask_d;
+    torch::Tensor valid_draft_lengths_d;
+    torch::Tensor draft_probs_indices_d;
+    torch::Tensor target_probs_indices_d;
+    torch::Tensor output_verified_draft_lengths_d;
+};
+
+struct RejectionSamplingLaunchConfig {
+    int batch_size;
+    int num_speculative_tokens;
+    int target_vocab_size;
+    int target_token_stride;
+};
+
+// One DSpARK draft step's fused distribution build:
+//   q = softmax((logits + markov_bias) / temperature)
+// written to both the strided all-probabilities slice and a contiguous
+// sampling scratch. Replaces the eager cast/add/div_/softmax/copy_ chain.
+struct MarkovSoftmaxStepParams {
+    torch::Tensor logits;       // FP32 [B, V] row-strided view (proposal_logits.select(1, step))
+    torch::Tensor markov_bias;  // [B, V] contiguous FP32/BF16/FP16 torch::mm output (native weight dtype)
+    torch::Tensor temperature;  // FP32 [B] contiguous CUDA
+    torch::Tensor q_all_probs;  // FP32 [B, V] row-strided view (all_probabilities.select(1, step))
+    torch::Tensor q_contig;     // FP32 [B, V] contiguous sampling scratch
+};
+
+// One DSpARK draft step's fused softmax-free token for an all-greedy batch:
+//   token = first argmax of (logits + markov_bias) / temperature
+// Greedy verification accepts on exact target-token matches, so the caller
+// can publish deterministic proposals as a point mass (token_ids_are_point_mass).
+struct MarkovArgmaxStepParams {
+    torch::Tensor logits;       // FP32 [B, V] row-strided view (proposal_logits.select(1, step))
+    torch::Tensor markov_bias;  // [B, V] contiguous FP32/BF16/FP16 torch::mm output (native weight dtype)
+    torch::Tensor temperature;  // FP32 [B] contiguous CUDA
 };
 
 struct MappingDraft2TargetParams {

@@ -101,6 +101,8 @@ public:
         json.Jsonize("speculative_accepted_token_num", speculative_accepted_token_num, speculative_accepted_token_num);
         json.Jsonize(
             "speculative_proposed_draft_tokens", speculative_proposed_draft_tokens, speculative_proposed_draft_tokens);
+        json.Jsonize(
+            "speculative_verified_draft_tokens", speculative_verified_draft_tokens, speculative_verified_draft_tokens);
         json.Jsonize("context_execute_time_us", context_execute_time_us, context_execute_time_us);
         json.Jsonize("context_execute_time_with_cache_us",
                      context_execute_time_with_cache_us,
@@ -125,6 +127,7 @@ public:
         speculative_verify_rounds          = base.speculative_verify_rounds;
         speculative_accepted_token_num     = base.speculative_accepted_token_num;
         speculative_proposed_draft_tokens  = base.speculative_proposed_draft_tokens;
+        speculative_verified_draft_tokens  = base.speculative_verified_draft_tokens;
         context_execute_time_us            = base.context_execute_time_us;
         context_execute_time_with_cache_us = base.context_execute_time_with_cache_us;
         generate_execute_time_us           = base.generate_execute_time_us;

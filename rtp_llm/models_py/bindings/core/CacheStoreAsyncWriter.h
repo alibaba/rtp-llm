@@ -20,9 +20,13 @@ public:
     explicit CacheStoreAsyncWriter(int device_id = -1);
     ~CacheStoreAsyncWriter();
 
-    void init();
+    using StoreCompletionCallback = std::function<void(std::exception_ptr)>;
+
+    void                    init(bool track_store_completions = false);
     void submit(std::function<void()> task);
     void waitAllDone();
+    StoreCompletionCallback registerStoreCompletion();
+    void                    waitStoreCompletions();
 
     // Submit independent GPU post-processing before draining this step's writes.
     // An early return from submit still passes through the drain. On a submit
@@ -55,6 +59,15 @@ private:
         IDLE,
         RUNNING
     };
+
+    // Callbacks retain this state independently of the writer's lifetime.
+    struct StoreCompletionState {
+        int64_t                 pending_count{0};
+        std::mutex              mutex;
+        std::condition_variable cv;
+        std::exception_ptr      exception;
+    };
+    std::shared_ptr<StoreCompletionState> store_completion_state_;
 
     autil::ThreadPoolBasePtr thread_pool_;
     std::atomic<int64_t>     pending_count_{0};

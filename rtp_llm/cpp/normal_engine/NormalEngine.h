@@ -55,7 +55,8 @@ public:
     bool isTimelineProfilingEnabled() const override;
 
 private:
-    void                            initScheduler();
+    static std::optional<int64_t>   fractionalDSparkBatchLimit(const EngineInitParams& params);
+    void                            initScheduler(std::optional<int64_t> fractional_limit = std::nullopt);
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);
     WarmUpResult                    warmUp(const EngineInitParams& params);
     WarmUpResult                    prefillWarmUp(const EngineInitParams& params);

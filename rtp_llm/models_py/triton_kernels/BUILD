@@ -38,6 +38,12 @@ py_library(
         ":moe",
         ":common",
         ":sparse_mla",
+        ":gated_residual",
     ],
     visibility = ["//visibility:public"]
+)
+py_library(
+    name = "gated_residual",
+    srcs = glob(["gated_residual/*.py"]),
+    visibility = ["//visibility:public"],
 )

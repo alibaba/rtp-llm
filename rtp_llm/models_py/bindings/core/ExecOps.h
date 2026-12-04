@@ -8,6 +8,8 @@
 #include "rtp_llm/models_py/bindings/common/kernels/fuse_copy_util.h"
 
 #include <memory>
+#include <exception>
+#include <functional>
 #include <atomic>
 #include <mutex>
 
@@ -97,6 +99,12 @@ GreedyOutput     execSampleGreedy(const GreedyParams& params);
 BeamSearchOutput execSampleBeamSearch(const BeamSearchParams& params);
 void             execChainSpeculativeSampling(const SpeculativeSamplingParams& params);
 void             execRejectionSampling(const RejectionSamplingParams& params);
+void             execDSparkRejectionSampling(const RejectionSamplingParams& params);
+bool             execDSparkRejectionSamplingSupportsFinalize();
+torch::Tensor    execSampleFromProbs(const torch::Tensor& probabilities);
+void             execMarkovSoftmaxStep(const MarkovSoftmaxStepParams& params);
+torch::Tensor    execMarkovArgmaxStep(const MarkovArgmaxStepParams& params);
+
 void             execMappingDraft2Target(const MappingDraft2TargetParams& params);
 
 // ===================================================================
@@ -130,14 +138,19 @@ std::shared_ptr<torch::Event> runtimeCreateEvent();
 // CacheStore (cache_store passed explicitly; see KVCacheManager::getCacheStore)
 // ===================================================================
 
-void runtimeWriteCacheStore(const CacheStoreInputs&     inputs,
-                            const KvCacheInfo&          kv_cache,
-                            bool                        mla_kvcache,
-                            std::shared_ptr<CacheStore> cache_store);
-void execWriteCacheStore(const CacheStoreInputs&     inputs,
-                         const KvCacheInfo&          kv_cache,
-                         bool                        mla_kvcache,
-                         std::shared_ptr<CacheStore> cache_store);
+using CacheStoreCompletionCallback  = std::function<void(std::exception_ptr)>;
+using CacheStoreCompletionRegistrar = std::function<CacheStoreCompletionCallback()>;
+
+void runtimeWriteCacheStore(const CacheStoreInputs&       inputs,
+                            const KvCacheInfo&            kv_cache,
+                            bool                          mla_kvcache,
+                            std::shared_ptr<CacheStore>   cache_store,
+                            CacheStoreCompletionRegistrar register_store_completion = {});
+void execWriteCacheStore(const CacheStoreInputs&       inputs,
+                         const KvCacheInfo&            kv_cache,
+                         bool                          mla_kvcache,
+                         std::shared_ptr<CacheStore>   cache_store,
+                         CacheStoreCompletionRegistrar register_store_completion = {});
 
 // ===================================================================
 // Static ops (weight preprocessing)

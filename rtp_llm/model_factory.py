@@ -1,6 +1,7 @@
 import gc
 import json
 import logging
+import math
 import os
 import sys
 from typing import Any, Dict, Optional, Type, Union
@@ -306,6 +307,7 @@ class ModelFactory:
             or sp_type == SpeculativeType.MTP
             or sp_type == SpeculativeType.EAGLE3
             or sp_type == SpeculativeType.EAGLE
+            or sp_type == SpeculativeType.DSPARK
         ):
             model_type = propose_model_config.model_type
             if model_type in ("deepseek-v3-mtp", "mixtbstars-mtp"):
@@ -333,6 +335,15 @@ class ModelFactory:
             propose_model_config.max_seq_len = model_config.max_seq_len
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
+            alias_names = ()
+            if model is not None and sp_type == SpeculativeType.DSPARK:
+                alias_names = tuple(
+                    model_cls.speculative_weight_alias_names(
+                        model, propose_model_config
+                    )
+                )
+            if propose_model_config.dspark_share_target_lm_head and not alias_names:
+                raise ValueError("GLM DSpark requires a loaded target lm_head owner")
             gpt_model = model_cls.from_config(
                 model_config=propose_model_config,
                 parallelism_config=engine_config.parallelism_config,
@@ -343,11 +354,20 @@ class ModelFactory:
                 load_method=engine_config.load_config.load_method,
                 max_generate_batch_size=engine_config.runtime_config.max_generate_batch_size,
                 device_resource_config=engine_config.device_resource_config,
+                weight_alias_owner=model if alias_names else None,
+                weight_alias_names=alias_names,
                 vit_config=None,  # Propose model doesn't need vit_config
                 merge_lora=False,  # Propose model doesn't need merge_lora
                 force_cpu_load_weights=engine_config.load_config.force_cpu_load_weights,
             )
-            if model is not None:
+            for name in alias_names:
+                if gpt_model.weight.get_global_weight(
+                    name
+                ) is not model.weight.get_global_weight(name):
+                    raise RuntimeError(
+                        f"shared draft weight {name!r} lost storage identity"
+                    )
+            if model is not None and sp_type != SpeculativeType.DSPARK:
                 ModelFactory._share_mtp_global_weights(model, gpt_model)
             logging.info(f"create propose model {engine_config.sp_config.type}")
             return ProposeModel(sp_type, gen_num_per_circle, gpt_model)
@@ -561,13 +581,17 @@ class ModelFactory:
             return None
 
         # Current SP engine only supports MTP and EAGLE
-        if sp_config.type not in [SpeculativeType.MTP, SpeculativeType.EAGLE]:
+        if sp_config.type not in [
+            SpeculativeType.MTP,
+            SpeculativeType.EAGLE,
+            SpeculativeType.DSPARK,
+        ]:
             logging.error(
-                "Speculative engine only supports MTP and EAGLE, but got %s",
+                "Speculative engine only supports MTP, EAGLE and DSPARK, but got %s",
                 sp_config.type.name,
             )
             raise ValueError(
-                "Speculative engine only supports MTP and EAGLE, but got %s"
+                "Speculative engine only supports MTP, EAGLE and DSPARK, but got %s"
                 % sp_config.type.name
             )
 
@@ -604,4 +628,194 @@ class ModelFactory:
             apply_layer_override=False,
         )
 
+        if sp_config.type == SpeculativeType.DSPARK:
+            ModelFactory._setup_dspark_configs(
+                sp_config, model_config, propose_model_config
+            )
+
         return propose_model_config
+
+    @staticmethod
+    def _setup_dspark_configs(
+        sp_config, model_config: ModelConfig, propose_model_config: ModelConfig
+    ) -> None:
+        """Validate DSpARK proposal/verification and wire target aux-state capture.
+
+        DeepSeek-V4 DSpARK uses a draft query block of exactly ``gamma`` rows
+        (one anchor plus ``gamma - 1`` noise tokens). Dense target verification
+        computes ``gamma + 1`` rows; packed verification uses its selected prefix
+        plus the anchor. ``gen_num_per_cycle`` remains the fixed proposal width.
+        """
+        required = {
+            "dspark_noise_token_id": propose_model_config.dspark_noise_token_id,
+            "dspark_target_layer_ids": propose_model_config.dspark_target_layer_ids,
+            "dspark_markov_rank": propose_model_config.dspark_markov_rank,
+        }
+        missing = [name for name, value in required.items() if value is None]
+        if missing:
+            raise ValueError(
+                "sp_type dspark requires draft checkpoint metadata: "
+                + ", ".join(missing)
+            )
+
+        gamma = int(sp_config.gen_num_per_cycle)
+        if gamma <= 0:
+            raise ValueError(
+                f"dspark requires a positive gen_num_per_cycle, got {gamma}"
+            )
+
+        try:
+            confidence_mode = sp_config.sp_dspark_confidence_mode
+        except AttributeError:
+            confidence_mode = "off"
+        if confidence_mode not in ("off", "observe", "bounded"):
+            raise ValueError(f"invalid DSpark confidence mode: {confidence_mode}")
+        try:
+            verify_mode = sp_config.sp_dspark_verify_mode
+        except AttributeError:
+            verify_mode = "dense"
+        if verify_mode not in ("dense", "packed"):
+            raise ValueError(f"invalid DSpark verify mode: {verify_mode}")
+        try:
+            verify_budget_mode = sp_config.sp_dspark_verify_budget_mode
+        except AttributeError:
+            verify_budget_mode = "fixed"
+        if verify_budget_mode not in ("fixed", "adaptive"):
+            raise ValueError(f"invalid DSpark verify budget mode: {verify_budget_mode}")
+        try:
+            sample_from_anchor = propose_model_config.dspark_sample_from_anchor
+        except AttributeError:
+            sample_from_anchor = True
+        confidence_enabled = confidence_mode != "off"
+        glm_draft = getattr(propose_model_config, "glm53_dspark_config", None)
+        if confidence_enabled:
+            try:
+                v41_pair = (
+                    model_config.is_deepseek_v41
+                    and propose_model_config.is_deepseek_v41
+                )
+            except AttributeError:
+                v41_pair = False
+            glm_pair = (
+                getattr(model_config, "model_type", None) == "glm_5"
+                and propose_model_config.model_type == "glm_53_dspark"
+                and glm_draft is not None
+            )
+            if not (v41_pair or glm_pair):
+                raise ValueError(
+                    "DSpark confidence requires a DeepSeek V4.1 or GLM 5.3 "
+                    "target/draft pair"
+                )
+            if not sample_from_anchor:
+                raise ValueError("DSpark confidence requires sampling from anchor")
+        try:
+            temperature = sp_config.sp_dspark_confidence_temperature
+        except AttributeError:
+            temperature = 1.0
+        confidence_temperature = float(temperature)
+        if not math.isfinite(confidence_temperature) or confidence_temperature <= 0:
+            raise ValueError(
+                "DSpark confidence temperature must be positive and finite"
+            )
+        try:
+            budget = sp_config.sp_dspark_verify_budget
+        except AttributeError:
+            budget = -1
+        verify_budget = float(budget)
+        if not math.isfinite(verify_budget) or (
+            verify_budget != -1 and not 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpark verify budget must be finite and either -1 or between 0 and gamma"
+            )
+        if confidence_mode != "bounded" and verify_budget != -1:
+            raise ValueError("DSpark verify budget requires bounded confidence mode")
+        if verify_budget_mode == "adaptive" and (
+            confidence_mode != "bounded" or verify_mode != "packed" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Adaptive DSpark verification requires bounded confidence mode, "
+                "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_budget_mode == "adaptive" and not verify_budget.is_integer():
+            raise ValueError(
+                "Adaptive DSpark verification requires an integer cold-start budget"
+            )
+        if verify_mode == "packed" and (
+            confidence_mode != "bounded" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Packed DSpark verification requires bounded confidence mode "
+                "and an explicit nonnegative verification budget"
+            )
+        propose_model_config.dspark_confidence_enabled = confidence_enabled
+
+        if glm_draft is not None:
+            if gamma != int(glm_draft["block_size"]):
+                raise ValueError(
+                    "GLM DSpark gen_num_per_cycle must equal checkpoint block_size"
+                )
+            if model_config.num_layers != int(glm_draft["target_num_hidden_layers"]):
+                raise ValueError("GLM DSpark target layer count differs from training")
+            if model_config.hidden_size != propose_model_config.hidden_size:
+                raise ValueError("GLM DSpark target and draft hidden sizes must match")
+
+        noise_token_id = int(propose_model_config.dspark_noise_token_id)
+        # The noise token is consumed by the draft backbone embedding, not by
+        # the reduced Markov output head.  Speculators checkpoints may expose
+        # a 20K draft output vocabulary while retaining the target-sized input
+        # embedding, so validate in the input-token id space.
+        # ModelConfig uses zero when the input vocabulary was not set
+        # separately; in that case the embedding spans the model vocabulary.
+        configured_input_vocab_size = getattr(
+            propose_model_config, "input_vocab_size", 0
+        )
+        input_vocab_size = int(
+            configured_input_vocab_size or propose_model_config.vocab_size
+        )
+        if noise_token_id < 0 or noise_token_id >= input_vocab_size:
+            raise ValueError(
+                f"invalid dspark_noise_token_id {noise_token_id} for "
+                f"input_vocab_size {input_vocab_size}"
+            )
+
+        target_layer_ids = [
+            int(layer_id) for layer_id in propose_model_config.dspark_target_layer_ids
+        ]
+        if not target_layer_ids:
+            raise ValueError("dspark_target_layer_ids must not be empty")
+        if target_layer_ids != sorted(set(target_layer_ids)):
+            raise ValueError(
+                "dspark_target_layer_ids must be unique and ordered by target "
+                f"layer boundary, got {target_layer_ids}"
+            )
+        invalid_layer_ids = [
+            layer_id
+            for layer_id in target_layer_ids
+            if layer_id < 0 or layer_id >= model_config.num_layers
+        ]
+        if invalid_layer_ids:
+            raise ValueError(
+                f"dspark_target_layer_ids {invalid_layer_ids} are out of range "
+                f"for target with {model_config.num_layers} layers"
+            )
+
+        markov_rank = int(propose_model_config.dspark_markov_rank)
+        if markov_rank <= 0:
+            raise ValueError(f"invalid dspark_markov_rank: {markov_rank}")
+
+        sp_config.sp_dspark_mask_token_id = noise_token_id
+        sp_config.sp_dspark_sample_from_anchor = bool(sample_from_anchor)
+        # Both models carry the capture ids: the target uses them to capture
+        # and to size the shared MTP hidden buffer rows; the draft only needs
+        # them for the same row-width derivation (it never captures).
+        model_config.capture_aux_hidden_layer_ids = target_layer_ids
+        propose_model_config.capture_aux_hidden_layer_ids = target_layer_ids
+        logging.info(
+            "DSpARK fixed-width wiring: gamma=%d, noise_token_id=%d, "
+            "target capture layer ids=%s, markov_rank=%d",
+            gamma,
+            noise_token_id,
+            target_layer_ids,
+            markov_rank,
+        )

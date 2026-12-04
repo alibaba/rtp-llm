@@ -168,6 +168,7 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             generate_output.aux_info.speculative_verify_rounds          = speculative_verify_rounds_;
             generate_output.aux_info.speculative_accepted_token_num     = speculative_accepted_token_num_;
             generate_output.aux_info.speculative_proposed_draft_tokens  = speculative_proposed_draft_tokens_;
+            generate_output.aux_info.speculative_verified_draft_tokens  = speculative_verified_draft_tokens_;
             generate_output.aux_info.context_execute_time_us            = context_execute_time_us_;
             generate_output.aux_info.context_execute_time_with_cache_us = context_execute_time_with_cache_us_;
             generate_output.aux_info.generate_execute_time_us           = generate_execute_time_us_;
@@ -232,6 +233,7 @@ GenerateOutputs NormalGenerateStream::prepareFrontendMetricOutput() {
             generate_output.aux_info.speculative_verify_rounds          = speculative_verify_rounds_;
             generate_output.aux_info.speculative_accepted_token_num     = speculative_accepted_token_num_;
             generate_output.aux_info.speculative_proposed_draft_tokens  = speculative_proposed_draft_tokens_;
+            generate_output.aux_info.speculative_verified_draft_tokens  = speculative_verified_draft_tokens_;
             generate_output.aux_info.context_execute_time_us            = context_execute_time_us_;
             generate_output.aux_info.context_execute_time_with_cache_us = context_execute_time_with_cache_us_;
             generate_output.aux_info.generate_execute_time_us           = generate_execute_time_us_;

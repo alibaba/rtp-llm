@@ -9,7 +9,6 @@ from typing import AsyncGenerator
 import grpc
 import torch
 from grpc import StatusCode
-
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import RoleType
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
@@ -459,6 +458,7 @@ def trans_output(
                 speculative_proposed_draft_tokens=(
                     aux_info_pb.speculative_proposed_draft_tokens
                 ),
+                speculative_verified_draft_tokens=aux_info_pb.speculative_verified_draft_tokens,
                 context_execute_time_us=aux_info_pb.context_execute_time_us,
                 generate_execute_time_us=aux_info_pb.generate_execute_time_us,
                 context_execute_time_with_cache_us=(

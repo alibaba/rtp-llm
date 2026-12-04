@@ -3,6 +3,10 @@
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 
 #if USING_CUDA
+#include <limits>
+#include <c10/cuda/CUDAGuard.h>
+#include "rtp_llm/models_py/bindings/cuda/kernels/speculative_sampling/dspark_sampling.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/speculative_sampling/markov_softmax.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CachingHostAllocator.h>
@@ -1822,5 +1826,429 @@ void initializeSamplingRuntime(int64_t vocab_size) {
     RTP_LLM_LOG_INFO("sampling selection ordinary_vllm=%d rejection_vllm=%d", ordinary, rejection);
 #endif
 }
+
+// DSpark uses its own rejection contract; the optimized ordinary MTP path above
+// keeps its existing compact Gumbel kernels and RNG packet ownership.
+#if USING_CUDA
+namespace {
+void checkRejectionSamplingTensor(const torch::Tensor& tensor, const char* name, c10::ScalarType dtype, int64_t dim) {
+    RTP_LLM_CHECK_WITH_INFO(tensor.defined(), "%s must be defined", name);
+    RTP_LLM_CHECK_WITH_INFO(tensor.is_cuda(), "%s must be on CUDA/HIP device", name);
+    RTP_LLM_CHECK_WITH_INFO(tensor.scalar_type() == dtype, "%s dtype mismatch", name);
+    RTP_LLM_CHECK_WITH_INFO(tensor.dim() == dim,
+                            "%s must be %ld-D, got %ld-D",
+                            name,
+                            static_cast<long>(dim),
+                            static_cast<long>(tensor.dim()));
+    RTP_LLM_CHECK_WITH_INFO(tensor.is_contiguous(), "%s must be contiguous", name);
+}
+
+void checkSameDevice(const torch::Tensor& tensor, const char* name, const c10::Device& device) {
+    RTP_LLM_CHECK_WITH_INFO(tensor.device() == device, "%s must be on the same device as draft_token_ids_d", name);
+}
+
+RejectionSamplingLaunchConfig validateDSparkRejectionSamplingParams(const RejectionSamplingParams& params) {
+    // An in-model proposer (DSpARK) emits draft tokens, not per-vocab draft
+    // probabilities. In that case draft_probs_d is intentionally undefined and
+    // the kernel treats q(draft_token) == 1, so all shapes must be derived from
+    // draft_token_ids_d / target_probs_d instead of draft_probs_d.
+    const bool point_mass = params.draft_probs_point_mass;
+
+    checkRejectionSamplingTensor(params.draft_token_ids_d, "draft_token_ids_d", torch::kInt32, 2);
+    const auto device = params.draft_token_ids_d.device();
+
+    if (!point_mass) {
+        checkRejectionSamplingTensor(params.draft_probs_d, "draft_probs_d", torch::kFloat32, 3);
+        checkSameDevice(params.draft_probs_d, "draft_probs_d", device);
+    }
+    checkRejectionSamplingTensor(params.uniform_samples_d, "uniform_samples_d", torch::kFloat32, 2);
+    checkRejectionSamplingTensor(params.target_probs_d, "target_probs_d", torch::kFloat32, 3);
+    checkRejectionSamplingTensor(params.target_token_ids_d, "target_token_ids_d", torch::kInt32, 2);
+    checkRejectionSamplingTensor(params.output_token_ids_d, "output_token_ids_d", torch::kInt32, 2);
+    checkRejectionSamplingTensor(params.output_accepted_token_num_d, "output_accepted_token_num_d", torch::kInt32, 1);
+    checkRejectionSamplingTensor(params.do_sample_d, "do_sample_d", torch::kBool, 1);
+
+    checkSameDevice(params.uniform_samples_d, "uniform_samples_d", device);
+    checkSameDevice(params.target_probs_d, "target_probs_d", device);
+    checkSameDevice(params.target_token_ids_d, "target_token_ids_d", device);
+    checkSameDevice(params.output_token_ids_d, "output_token_ids_d", device);
+    checkSameDevice(params.output_accepted_token_num_d, "output_accepted_token_num_d", device);
+    checkSameDevice(params.do_sample_d, "do_sample_d", device);
+
+    const int64_t batch_size             = params.draft_token_ids_d.size(0);
+    const int64_t num_speculative_tokens = params.draft_token_ids_d.size(1);
+    const int64_t target_vocab_size      = params.target_probs_d.size(2);
+    const int64_t target_token_stride    = params.target_token_ids_d.size(1);
+
+    RTP_LLM_CHECK_WITH_INFO(target_vocab_size > 0, "target_vocab_size must be positive");
+    RTP_LLM_CHECK_WITH_INFO(target_token_stride > 0, "target_token_ids_d stride dimension must be positive");
+    RTP_LLM_CHECK_WITH_INFO(batch_size <= std::numeric_limits<int>::max(), "batch_size too large");
+    RTP_LLM_CHECK_WITH_INFO(num_speculative_tokens <= std::numeric_limits<int>::max(),
+                            "num_speculative_tokens too large");
+    RTP_LLM_CHECK_WITH_INFO(target_vocab_size <= std::numeric_limits<int>::max(), "target_vocab_size too large");
+    RTP_LLM_CHECK_WITH_INFO(target_token_stride <= std::numeric_limits<int>::max(), "target_token_stride too large");
+
+    const int64_t target_token_rows = batch_size * (num_speculative_tokens + 1);
+
+    if (!point_mass) {
+        RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(0) == batch_size, "draft_probs_d shape[0] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(1) == num_speculative_tokens,
+                                "draft_probs_d shape[1] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_indices_d.defined()
+                                    || params.draft_probs_d.size(2) == target_vocab_size,
+                                "draft_probs_d shape[2] mismatch");
+    }
+    RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(0) == batch_size, "uniform_samples_d shape[0] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(1) == num_speculative_tokens + 1,
+                            "uniform_samples_d shape[1] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(0) == batch_size, "target_probs_d shape[0] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(1) == num_speculative_tokens + 1,
+                            "target_probs_d shape[1] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(2) == target_vocab_size, "target_probs_d shape[2] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.target_token_ids_d.size(0) == target_token_rows,
+                            "target_token_ids_d shape[0] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.output_token_ids_d.size(0) == batch_size, "output_token_ids_d shape[0] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.output_token_ids_d.size(1) == num_speculative_tokens + 1,
+                            "output_token_ids_d shape[1] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.output_accepted_token_num_d.size(0) == batch_size,
+                            "output_accepted_token_num_d shape[0] mismatch");
+    RTP_LLM_CHECK_WITH_INFO(params.do_sample_d.size(0) == batch_size, "do_sample_d shape[0] mismatch");
+    if (params.target_probs_indices_d.defined()) {
+        RTP_LLM_CHECK_WITH_INFO(!point_mass && !params.target_probs_point_mass,
+                                "compact rejection requires stochastic draft and target probabilities");
+        checkRejectionSamplingTensor(params.target_probs_indices_d, "target_probs_indices_d", torch::kInt32, 3);
+        checkSameDevice(params.target_probs_indices_d, "target_probs_indices_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_indices_d.sizes() == params.target_probs_d.sizes(),
+                                "target candidate IDs must match compact target probabilities");
+        if (params.draft_probs_indices_d.defined()) {
+            checkRejectionSamplingTensor(params.draft_probs_indices_d, "draft_probs_indices_d", torch::kInt32, 3);
+            checkSameDevice(params.draft_probs_indices_d, "draft_probs_indices_d", device);
+            // Draft and target may have different candidate widths; missing draft IDs have q=0.
+            RTP_LLM_CHECK_WITH_INFO(params.draft_probs_indices_d.sizes() == params.draft_probs_d.sizes(),
+                                    "draft candidate IDs must match compact draft probabilities");
+            RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(2) >= 1 && params.draft_probs_d.size(2) <= 4096,
+                                    "compact draft candidate width must be in [1, 4096]");
+        }
+        RTP_LLM_CHECK_WITH_INFO(target_vocab_size <= 4096, "compact rejection supports K <= 4096");
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(!params.draft_probs_indices_d.defined(),
+                                "compact draft probabilities require compact target probabilities");
+    }
+    if (params.force_mask_d.defined()) {
+        checkRejectionSamplingTensor(params.force_mask_d, "force_mask_d", torch::kBool, 1);
+        checkSameDevice(params.force_mask_d, "force_mask_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.force_mask_d.size(0) == batch_size, "force_mask_d shape[0] mismatch");
+    }
+    if (params.valid_draft_lengths_d.defined()) {
+        checkRejectionSamplingTensor(params.valid_draft_lengths_d, "valid_draft_lengths_d", torch::kInt32, 1);
+        checkSameDevice(params.valid_draft_lengths_d, "valid_draft_lengths_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.valid_draft_lengths_d.size(0) == batch_size,
+                                "valid_draft_lengths_d shape[0] mismatch");
+    }
+    if (params.output_verified_draft_lengths_d.defined()) {
+        checkRejectionSamplingTensor(
+            params.output_verified_draft_lengths_d, "output_verified_draft_lengths_d", torch::kInt32, 1);
+        checkSameDevice(params.output_verified_draft_lengths_d, "output_verified_draft_lengths_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.output_verified_draft_lengths_d.size(0) == batch_size,
+                                "output_verified_draft_lengths_d shape[0] mismatch");
+    }
+
+    return {static_cast<int>(batch_size),
+            static_cast<int>(num_speculative_tokens),
+            static_cast<int>(target_vocab_size),
+            static_cast<int>(target_token_stride)};
+}
+
+}  // namespace
+torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
+    RTP_LLM_CHECK_WITH_INFO(probabilities.defined() && probabilities.is_cuda() && probabilities.dim() == 2
+                                && probabilities.scalar_type() == torch::kFloat32 && probabilities.stride(1) == 1
+                                && probabilities.stride(0) >= probabilities.size(1),
+                            "probability sampling expects row-major CUDA FP32 [batch,vocab] probabilities");
+    const auto          batch_size = probabilities.size(0);
+    at::cuda::CUDAGuard device_guard(probabilities.device());
+    auto [seed, offset] = get_seed_and_offset(/*increment_size=*/4);
+
+    auto token_ids =
+        torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).device(probabilities.device()));
+    auto valid = torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kBool).device(probabilities.device()));
+    auto rng_options = probabilities.options().dtype(torch::kInt64);
+    auto seeds       = torch::full({batch_size}, static_cast<int64_t>(seed), rng_options);
+    auto offsets     = torch::full({batch_size}, static_cast<int64_t>(offset), rng_options);
+    sampling_from_probs(probabilities.contiguous(),
+                        token_ids,
+                        valid,
+                        true,
+                        seeds,
+                        offsets,
+                        reinterpret_cast<int64_t>(at::cuda::getCurrentCUDAStream().stream()));
+    return token_ids;
+}
+
+void dsparkRejectionSampling(const RejectionSamplingParams& params) {
+    auto config = validateDSparkRejectionSamplingParams(params);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    // Compact DSpARK distributions are aligned to the target candidate IDs
+    // before rejection; the residual then scans K candidates instead of V.
+    torch::Tensor aligned_draft_probs, accept_target_probs, accept_draft_probs;
+    const bool    compact     = params.target_probs_indices_d.defined();
+    float*        draft_probs = params.draft_probs_point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
+    if (compact) {
+        aligned_draft_probs = torch::empty_like(params.target_probs_d.narrow(1, 0, config.num_speculative_tokens));
+        auto accept_shape   = std::vector<int64_t>{config.batch_size, config.num_speculative_tokens};
+        accept_target_probs = torch::empty(accept_shape, params.target_probs_d.options());
+        accept_draft_probs  = torch::empty(accept_shape, params.target_probs_d.options());
+        const int draft_compact_width =
+            params.draft_probs_indices_d.defined() ? static_cast<int>(params.draft_probs_indices_d.size(2)) : 0;
+        check_cuda_value(invokeDSparkRemapDraftTopk(
+            params.draft_probs_indices_d.defined() ? params.draft_probs_indices_d.data_ptr<int32_t>() : nullptr,
+            draft_probs,
+            params.draft_token_ids_d.data_ptr<int32_t>(),
+            params.target_probs_indices_d.data_ptr<int32_t>(),
+            params.target_probs_d.data_ptr<float>(),
+            aligned_draft_probs.data_ptr<float>(),
+            accept_target_probs.data_ptr<float>(),
+            accept_draft_probs.data_ptr<float>(),
+            config.batch_size,
+            config.num_speculative_tokens,
+            config.target_vocab_size,
+            draft_compact_width,
+            static_cast<int>(params.draft_probs_d.size(2)),
+            stream));
+        draft_probs = aligned_draft_probs.data_ptr<float>();
+    }
+    check_cuda_value(invokeDSparkRejectionSampling(
+        draft_probs,
+        params.draft_token_ids_d.data_ptr<int32_t>(),
+        params.uniform_samples_d.data_ptr<float>(),
+        params.target_probs_d.data_ptr<float>(),
+        params.target_token_ids_d.data_ptr<int32_t>(),
+        config.target_token_stride,
+        params.output_token_ids_d.data_ptr<int32_t>(),
+        params.output_accepted_token_num_d.data_ptr<int32_t>(),
+        params.do_sample_d.data_ptr<bool>(),
+        config.batch_size,
+        config.num_speculative_tokens,
+        config.target_vocab_size,
+        stream,
+        params.draft_probs_point_mass,
+        params.target_probs_point_mass,
+        params.force_mask_d.defined() ? params.force_mask_d.data_ptr<bool>() : nullptr,
+        params.finalize_outputs,
+        params.valid_draft_lengths_d.defined() ? params.valid_draft_lengths_d.data_ptr<int32_t>() : nullptr,
+        compact ? params.target_probs_indices_d.data_ptr<int32_t>() : nullptr,
+        compact ? accept_target_probs.data_ptr<float>() : nullptr,
+        compact ? accept_draft_probs.data_ptr<float>() : nullptr,
+        params.output_verified_draft_lengths_d.defined() ? params.output_verified_draft_lengths_d.data_ptr<int32_t>() :
+                                                           nullptr));
+}
+
+bool dsparkRejectionSamplingSupportsFinalize() {
+    return true;
+}
+
+void markovSoftmaxStep(const MarkovSoftmaxStepParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.logits.defined() && params.logits.is_cuda()
+                                && params.logits.scalar_type() == torch::kFloat32 && params.logits.dim() == 2
+                                && params.logits.stride(1) == 1,
+                            "markovSoftmaxStep: logits must be a row-major 2-D CUDA FP32 [batch,vocab] view");
+    RTP_LLM_CHECK_WITH_INFO(params.markov_bias.defined() && params.markov_bias.is_cuda()
+                                && params.markov_bias.dim() == 2 && params.markov_bias.is_contiguous()
+                                && params.markov_bias.device() == params.logits.device(),
+                            "markovSoftmaxStep: markov_bias must be a contiguous 2-D CUDA [batch,vocab] tensor "
+                            "on the logits device");
+    RTP_LLM_CHECK_WITH_INFO(params.temperature.defined() && params.temperature.is_cuda()
+                                && params.temperature.scalar_type() == torch::kFloat32 && params.temperature.dim() == 1
+                                && params.temperature.is_contiguous()
+                                && params.temperature.device() == params.logits.device(),
+                            "markovSoftmaxStep: temperature must be a contiguous CUDA FP32 [batch] tensor "
+                            "on the logits device");
+    const auto batch_size = params.logits.size(0);
+    const auto vocab_size = params.logits.size(1);
+    RTP_LLM_CHECK_WITH_INFO(params.markov_bias.size(0) == batch_size && params.markov_bias.size(1) == vocab_size
+                                && params.temperature.numel() == batch_size,
+                            "markovSoftmaxStep: batch/vocab shape mismatch between logits, markov_bias, temperature");
+    RTP_LLM_CHECK_WITH_INFO(params.q_all_probs.defined() && params.q_all_probs.is_cuda()
+                                && params.q_all_probs.scalar_type() == torch::kFloat32 && params.q_all_probs.dim() == 2
+                                && params.q_all_probs.stride(1) == 1 && params.q_all_probs.size(0) == batch_size
+                                && params.q_all_probs.size(1) == vocab_size
+                                && params.q_all_probs.device() == params.logits.device(),
+                            "markovSoftmaxStep: q_all_probs must be a row-major [batch,vocab] FP32 view "
+                            "on the logits device");
+    RTP_LLM_CHECK_WITH_INFO(
+        !params.q_contig.defined()
+            || (params.q_contig.is_cuda() && params.q_contig.scalar_type() == torch::kFloat32
+                && params.q_contig.is_contiguous() && params.q_contig.dim() == 2
+                && params.q_contig.size(0) == batch_size && params.q_contig.size(1) == vocab_size
+                && params.q_contig.device() == params.logits.device()),
+        "markovSoftmaxStep: q_contig must be undefined or a contiguous [batch,vocab] FP32 CUDA tensor "
+        "on the logits device");
+    if (batch_size == 0) {
+        return;
+    }
+
+    MarkovBiasDType bias_dtype;
+    switch (params.markov_bias.scalar_type()) {
+        case torch::kFloat32:
+            bias_dtype = MarkovBiasDType::kFloat32;
+            break;
+        case torch::kBFloat16:
+            bias_dtype = MarkovBiasDType::kBFloat16;
+            break;
+        case torch::kHalf:
+            bias_dtype = MarkovBiasDType::kFloat16;
+            break;
+        default:
+            RTP_LLM_CHECK_WITH_INFO(false,
+                                    "markovSoftmaxStep: markov_bias dtype must be FP32/BF16/FP16, got %s",
+                                    c10::toString(params.markov_bias.scalar_type()));
+    }
+
+    at::cuda::CUDAGuard device_guard(params.logits.device());
+    const int           splits   = markovSoftmaxStepSplits(static_cast<int>(batch_size), static_cast<int>(vocab_size));
+    auto                partials = torch::empty({2, batch_size, static_cast<int64_t>(splits)},
+                                 torch::TensorOptions().dtype(torch::kFloat32).device(params.logits.device()));
+    check_cuda_value(invokeMarkovSoftmaxStep(params.logits.data_ptr<float>(),
+                                             params.logits.stride(0),
+                                             params.markov_bias.data_ptr(),
+                                             bias_dtype,
+                                             params.temperature.data_ptr<float>(),
+                                             params.q_all_probs.data_ptr<float>(),
+                                             params.q_all_probs.stride(0),
+                                             params.q_contig.defined() ? params.q_contig.data_ptr<float>() : nullptr,
+                                             static_cast<int>(batch_size),
+                                             static_cast<int>(vocab_size),
+                                             partials.data_ptr<float>(),
+                                             at::cuda::getCurrentCUDAStream().stream()));
+}
+
+torch::Tensor cudaMarkovArgmaxStep(const MarkovArgmaxStepParams& params,
+                                   const torch::Tensor&          output_tokens,
+                                   const torch::Tensor&          d2t_map,
+                                   const torch::Tensor&          embedding_weights,
+                                   const torch::Tensor&          next_embedding) {
+    RTP_LLM_CHECK_WITH_INFO(params.logits.defined() && params.logits.is_cuda()
+                                && params.logits.scalar_type() == torch::kFloat32 && params.logits.dim() == 2
+                                && params.logits.stride(1) == 1,
+                            "markovArgmaxStep: logits must be a row-major 2-D CUDA FP32 [batch,vocab] view");
+    RTP_LLM_CHECK_WITH_INFO(params.markov_bias.defined() && params.markov_bias.is_cuda()
+                                && params.markov_bias.dim() == 2 && params.markov_bias.is_contiguous()
+                                && params.markov_bias.device() == params.logits.device(),
+                            "markovArgmaxStep: markov_bias must be a contiguous 2-D CUDA [batch,vocab] tensor "
+                            "on the logits device");
+    RTP_LLM_CHECK_WITH_INFO(params.temperature.defined() && params.temperature.is_cuda()
+                                && params.temperature.scalar_type() == torch::kFloat32 && params.temperature.dim() == 1
+                                && params.temperature.is_contiguous()
+                                && params.temperature.device() == params.logits.device(),
+                            "markovArgmaxStep: temperature must be a contiguous CUDA FP32 [batch] tensor "
+                            "on the logits device");
+    const auto batch_size = params.logits.size(0);
+    const auto vocab_size = params.logits.size(1);
+    RTP_LLM_CHECK_WITH_INFO(params.markov_bias.size(0) == batch_size && params.markov_bias.size(1) == vocab_size
+                                && params.temperature.numel() == batch_size,
+                            "markovArgmaxStep: batch/vocab shape mismatch between logits, markov_bias, temperature");
+    auto tokens = output_tokens.defined() ? output_tokens :
+                                            torch::empty({batch_size}, params.logits.options().dtype(torch::kInt32));
+    RTP_LLM_CHECK_WITH_INFO(tokens.device() == params.logits.device() && tokens.scalar_type() == torch::kInt32
+                                && tokens.dim() == 1 && tokens.numel() == batch_size
+                                && (batch_size <= 1 || tokens.stride(0) > 0),
+                            "markovArgmaxStep: output tokens must be CUDA int32 [batch] with distinct rows");
+    MarkovArgmaxOutputParams output;
+    output.token_stride = tokens.stride(0);
+    if (d2t_map.defined()) {
+        RTP_LLM_CHECK_WITH_INFO(d2t_map.device() == params.logits.device() && d2t_map.scalar_type() == torch::kInt64
+                                    && d2t_map.dim() == 1 && d2t_map.numel() >= vocab_size,
+                                "markovArgmaxStep: vocabulary map must be CUDA int64 [vocab]");
+        output.d2t_map    = d2t_map.data_ptr<int64_t>();
+        output.map_stride = d2t_map.stride(0);
+    }
+    if (next_embedding.defined()) {
+        RTP_LLM_CHECK_WITH_INFO(embedding_weights.defined() && embedding_weights.device() == params.logits.device()
+                                    && embedding_weights.dim() == 2
+                                    && (embedding_weights.scalar_type() == torch::kFloat32
+                                        || embedding_weights.scalar_type() == torch::kHalf
+                                        || embedding_weights.scalar_type() == torch::kBFloat16)
+                                    && next_embedding.device() == params.logits.device()
+                                    && next_embedding.scalar_type() == embedding_weights.scalar_type()
+                                    && next_embedding.dim() == 2 && next_embedding.is_contiguous()
+                                    && next_embedding.size(0) == batch_size
+                                    && next_embedding.size(1) == embedding_weights.size(1),
+                                "markovArgmaxStep: next embedding must be contiguous CUDA [batch,rank] "
+                                "with the FP32/BF16/FP16 weight dtype");
+        output.embedding_weights      = embedding_weights.data_ptr();
+        output.next_embedding         = next_embedding.data_ptr();
+        output.embedding_rows         = embedding_weights.size(0);
+        output.embedding_width        = embedding_weights.size(1);
+        output.weight_row_stride      = embedding_weights.stride(0);
+        output.weight_col_stride      = embedding_weights.stride(1);
+        output.embedding_element_size = embedding_weights.element_size();
+    }
+    if (batch_size == 0) {
+        return tokens;
+    }
+
+    MarkovBiasDType bias_dtype;
+    switch (params.markov_bias.scalar_type()) {
+        case torch::kFloat32:
+            bias_dtype = MarkovBiasDType::kFloat32;
+            break;
+        case torch::kBFloat16:
+            bias_dtype = MarkovBiasDType::kBFloat16;
+            break;
+        case torch::kHalf:
+            bias_dtype = MarkovBiasDType::kFloat16;
+            break;
+        default:
+            RTP_LLM_CHECK_WITH_INFO(false,
+                                    "markovArgmaxStep: markov_bias dtype must be FP32/BF16/FP16, got %s",
+                                    c10::toString(params.markov_bias.scalar_type()));
+    }
+
+    at::cuda::CUDAGuard device_guard(params.logits.device());
+    const int           splits   = markovSoftmaxStepSplits(static_cast<int>(batch_size), static_cast<int>(vocab_size));
+    auto                partials = torch::empty({2, batch_size, static_cast<int64_t>(splits)},
+                                 torch::TensorOptions().dtype(torch::kFloat32).device(params.logits.device()));
+    check_cuda_value(invokeMarkovArgmaxStep(params.logits.data_ptr<float>(),
+                                            params.logits.stride(0),
+                                            params.markov_bias.data_ptr(),
+                                            bias_dtype,
+                                            params.temperature.data_ptr<float>(),
+                                            tokens.data_ptr<int32_t>(),
+                                            static_cast<int>(batch_size),
+                                            static_cast<int>(vocab_size),
+                                            partials.data_ptr<float>(),
+                                            at::cuda::getCurrentCUDAStream().stream(),
+                                            output));
+    return tokens;
+}
+
+torch::Tensor markovArgmaxStep(const MarkovArgmaxStepParams& params) {
+    return cudaMarkovArgmaxStep(params, {}, {}, {}, {});
+}
+
+#else
+void dsparkRejectionSampling(const RejectionSamplingParams&) {
+    TORCH_CHECK(false, "DSpark rejection sampling requires CUDA");
+}
+bool dsparkRejectionSamplingSupportsFinalize() {
+    return false;
+}
+torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
+    return torch::multinomial(probabilities, 1).squeeze(1).to(torch::kInt32);
+}
+void markovSoftmaxStep(const MarkovSoftmaxStepParams& params) {
+    auto q = torch::softmax(
+        (params.logits + params.markov_bias.to(torch::kFloat32)).div(params.temperature.unsqueeze(1)), -1);
+    params.q_all_probs.copy_(q);
+    if (params.q_contig.defined())
+        params.q_contig.copy_(q);
+}
+torch::Tensor markovArgmaxStep(const MarkovArgmaxStepParams& params) {
+    return torch::argmax((params.logits + params.markov_bias.to(torch::kFloat32)).div(params.temperature.unsqueeze(1)),
+                         -1)
+        .to(torch::kInt32);
+}
+#endif
 
 }  // namespace rtp_llm

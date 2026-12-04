@@ -104,6 +104,8 @@ public:
     torch::Tensor raw_logprobs_row_indices;
     // MTP top-1 proposals have q(v)=1 only at token_ids. No dense draft
     // probability tensor is required when this explicit representation is set.
+    torch::Tensor confidence_rates;
+    torch::Tensor valid_draft_lengths;
     bool draft_point_mass = false;
     torch::Tensor all_probs_indices;
     bool          deferred_token_sampling = false;

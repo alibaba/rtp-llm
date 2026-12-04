@@ -4,6 +4,7 @@ cc_library(
     name = "cuda_graph_base",
     hdrs = [
         "cuda_graph_base.h",
+        "dspark_cuda_graph_budget.h",
     ],
     deps = [
         "//rtp_llm/models_py/bindings:op_defs",
@@ -34,6 +35,7 @@ filegroup(
     name = "cuda_graph_hdrs",
     srcs = [
         "cuda_graph_base.h",
+        "dspark_cuda_graph_budget.h",
         "cuda_graph_capture_range.h",
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
@@ -46,6 +48,7 @@ cc_library(
     name = "cuda_graph_hdrs_lib",
     hdrs = [
         "cuda_graph_base.h",
+        "dspark_cuda_graph_budget.h",
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
@@ -60,6 +63,7 @@ cc_library(
     name = "cuda_graph_impl",
     hdrs = [
         "cuda_graph_base.h",
+        "dspark_cuda_graph_budget.h",
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
@@ -95,4 +99,10 @@ cc_library(
     }),
     visibility = ["//visibility:public"],
     alwayslink = 1,
+)
+
+cc_library(
+    name = "dspark_cuda_graph_budget",
+    hdrs = ["dspark_cuda_graph_budget.h"],
+    visibility = ["//visibility:public"],
 )

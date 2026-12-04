@@ -22,6 +22,16 @@ public:
         decoder_layer_hidden_states_ = hidden_states;
     };
 
+    void setMtpTargetHiddenStates(torch::Tensor value) {
+        mtp_target_hidden_states_ = std::move(value);
+    }
+    void setDSparkConfidenceHiddenLogits(torch::Tensor value) {
+        dspark_confidence_hidden_logits_ = std::move(value);
+    }
+
+    torch::Tensor mtp_target_hidden_states_;
+    torch::Tensor dspark_confidence_hidden_logits_;
+
     CaptureMemoryHold() {}
 
     CaptureMemoryHold(at::Tensor hidden_states, torch_ext::PyModelInputs& inputs, bool is_embedding):
@@ -49,6 +59,9 @@ public:
         py_model_inputs_.attention_inputs.padding_offset          = inputs.attention_inputs.padding_offset;
         py_model_inputs_.attention_inputs.is_prefill              = inputs.attention_inputs.is_prefill;
         py_model_inputs_.attention_inputs.is_target_verify        = inputs.attention_inputs.is_target_verify;
+        py_model_inputs_.attention_inputs.is_packed_target_verify = inputs.attention_inputs.is_packed_target_verify;
+        py_model_inputs_.attention_inputs.prefix_lengths_device   = inputs.attention_inputs.prefix_lengths_device;
+        py_model_inputs_.attention_inputs.input_lengths_device    = inputs.attention_inputs.input_lengths_device;
         py_model_inputs_.attention_inputs.is_draft_extend         = inputs.attention_inputs.is_draft_extend;
         py_model_inputs_.attention_inputs.dtype                   = inputs.attention_inputs.dtype;
         py_model_inputs_.attention_inputs.context_total_kv_length = inputs.attention_inputs.context_total_kv_length;

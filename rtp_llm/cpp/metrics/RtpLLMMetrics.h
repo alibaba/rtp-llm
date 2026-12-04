@@ -1261,6 +1261,7 @@ public:
     int64_t total_propose_token_num        = 0;
     int64_t total_accepted_token_num       = 0;
     int64_t total_stream_num               = 0;
+    int64_t total_verify_draft_token_num   = -1;
     int64_t spec_steps                     = 1;
     double  estimateTpotUs() const {
         return static_cast<double>(step_latency_us)
@@ -1278,6 +1279,7 @@ public:
     kmonitor::MutableMetric* propose_step_latency_us_metric        = nullptr;
     kmonitor::MutableMetric* score_step_latency_us_metric          = nullptr;
     kmonitor::MutableMetric* speculative_sampler_latency_us_metric = nullptr;
+    kmonitor::MutableMetric* total_verify_draft_token_num_metric   = nullptr;
     kmonitor::MutableMetric* total_propose_token_num_metric        = nullptr;
     kmonitor::MutableMetric* total_accepted_token_num_metric       = nullptr;
     kmonitor::MutableMetric* sp_avg_accept_token_num_metric        = nullptr;

@@ -102,6 +102,9 @@ struct StreamSpecUpdateInfo {
     int64_t speculative_verify_rounds         = 0;
     int64_t speculative_accepted_token_num    = 0;
     int64_t speculative_proposed_draft_tokens = 0;
+    // Bounded DSpark verifies a request-specific prefix. -1 retains ordinary
+    // MTP's full-width denominator without changing existing initializers.
+    int64_t speculative_verified_draft_tokens = -1;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -877,6 +880,7 @@ protected:
     int64_t                               speculative_verify_rounds_          = 0;
     int64_t                               speculative_accepted_token_num_     = 0;
     int64_t                               speculative_proposed_draft_tokens_  = 0;
+    int64_t                               speculative_verified_draft_tokens_  = 0;
     int64_t                               context_execute_time_us_            = 0;
     int64_t                               context_execute_time_with_cache_us_ = 0;
     int64_t                               generate_execute_time_us_           = 0;

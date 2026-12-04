@@ -466,6 +466,7 @@ void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
             aux_info->set_speculative_verify_rounds(response.aux_info.speculative_verify_rounds);
             aux_info->set_speculative_accepted_token_num(response.aux_info.speculative_accepted_token_num);
             aux_info->set_speculative_proposed_draft_tokens(response.aux_info.speculative_proposed_draft_tokens);
+            aux_info->set_speculative_verified_draft_tokens(response.aux_info.speculative_verified_draft_tokens);
             aux_info->set_context_execute_time_us(response.aux_info.context_execute_time_us);
             aux_info->set_generate_execute_time_us(response.aux_info.generate_execute_time_us);
             aux_info->set_context_execute_time_with_cache_us(response.aux_info.context_execute_time_with_cache_us);

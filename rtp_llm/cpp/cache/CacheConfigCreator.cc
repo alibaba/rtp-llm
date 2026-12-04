@@ -456,7 +456,7 @@ CacheConfig CacheConfigCreator::createSpConfig(const ModelConfig&               
     int num_mtp_modules = 1;
     if (is_mtp) {
         num_mtp_modules = sp_config.gen_num_per_cycle;
-        if (is_eagle) {
+        if (is_eagle || isBlockDraftType(sp_config.type)) {
             num_mtp_modules = 1;
         }
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/models/models_weight/Weights.h"
@@ -160,6 +161,13 @@ public:
     //
     // The producer writes the buffer in verify (req-major) layout
     // ``[r0_v0, r0_v1, …, r0_v_ps, r1_v0, …]``: each request occupies
+    virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
+        return std::nullopt;
+    }
+    virtual std::string waitCacheStorePublication() {
+        return {};
+    }
+
     virtual torch::Tensor getMtpTargetHiddenStates(int64_t /*num_tokens*/) {
         return torch::Tensor();
     }

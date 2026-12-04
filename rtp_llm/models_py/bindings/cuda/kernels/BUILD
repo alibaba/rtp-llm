@@ -33,8 +33,8 @@ deepselect_fp32_copts = [
 
 cc_library(
     name = "deepselect_fp32",
-    srcs = ["deepselect_fp32.cu"],
-    hdrs = ["deepselect_fp32.h"] + glob(["deepselect/**/*.h", "deepselect/**/*.cuh"]),
+    srcs = ["deepselect_fp32.cu", "deepselect_bf16.cu", "draft_markov_topk.cu"],
+    hdrs = ["deepselect_fp32.h", "deepselect_bf16.h"] + glob(["deepselect/**/*.h", "deepselect/**/*.cuh"]),
     copts = copts() + cuda_default_copts_without_arch() + select({
         "@//:using_cuda13_x86": deepselect_fp32_copts,
         "@//:using_cuda13_arm": deepselect_fp32_copts,
@@ -294,7 +294,7 @@ cc_library(
 
 cc_library(
     name = "mtp_target_verify_prepare",
-    srcs = ["mtp_target_verify_prepare.cu"],
+    srcs = ["mtp_target_verify_prepare.cu", "dspark_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],
     deps = [
         "//rtp_llm/cpp/utils:core_utils",
@@ -426,6 +426,18 @@ cc_library(
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cudart",
     ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "dspark_confidence",
+    srcs = ["dspark_confidence.cu"],
+    hdrs = ["dspark_confidence.h"],
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
     copts = cuda_copts(),
     visibility = ["//visibility:public"],
 )

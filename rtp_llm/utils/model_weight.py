@@ -4,7 +4,6 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
-
 from rtp_llm.utils.util import check_with_info
 
 
@@ -1456,7 +1455,18 @@ class W:
     hy4_ihc_head_scale = "hy4.ihc.head.scale"
     hy4_ihc_head_base = "hy4.ihc.head.base"
 
+    dspark_fc_w = "dspark_fc.weight"
+    dspark_hidden_norm_gamma = "dspark_hidden_norm.gamma"
+    dspark_markov_w1 = "dspark_markov_w1.weight"
+    dspark_markov_w2 = "dspark_markov_w2.weight"
+    dspark_confidence_head = "dspark_confidence_head.weight"
+
     gpt_style_tp_strategy: Dict[str, Any] = {
+        dspark_fc_w: sp_id,
+        dspark_hidden_norm_gamma: sp_id,
+        dspark_markov_w1: sp_id,
+        dspark_markov_w2: sp_id,
+        dspark_confidence_head: sp_id,
         embedding: sp_neg1,
         lm_head: sp_0_pad8,
         lm_head_b: sp_0_pad8,

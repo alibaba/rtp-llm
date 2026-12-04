@@ -1,4 +1,5 @@
 #pragma once
+#include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <cstddef>
 #include <cstdint>
@@ -16,9 +17,15 @@ struct CudaGraphState {
     int current_real_graph_seq_len{1};  // for prefill
     int seq_len_sum{0};
     int decode_graph_key{0};
+    int64_t graph_token_capacity{0};
 };
 
 struct GraphParams {
+    bool                 is_packed_target_verify     = false;
+    int                  dspark_capacity_query_width = 0;
+    std::vector<int64_t> dspark_draft_rows_by_batch;
+    int64_t              input_hidden_size = 0;
+
     bool                 enable_cuda_graph            = false;
     bool                 enable_cuda_graph_debug_mode = false;
     bool                 is_prefill_cuda_graph_mode   = false;
@@ -61,6 +68,10 @@ public:
     // Refresh only captured kv_cache_kernel_block_id state and FlashInfer plan
     // buffers after page-table changes. Other captured fields stay untouched.
     virtual void updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) {}
+
+    virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
+        return std::nullopt;
+    }
 
     py::object py_instance_;
 };
