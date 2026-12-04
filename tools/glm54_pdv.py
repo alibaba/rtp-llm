@@ -59,10 +59,10 @@ def role_configs(
     gpu_kv_mb=16384,
     prefill_l2_mb=8192,
     frontend_concurrency=DECODE_BATCH,
-    source_fp32_linear=True,
+    source_fp32_linear=False,
     mm_transport_mode="grpc",
 ):
-    """Build the serving policy. The BF16-on-load smoke changes weight mode."""
+    """Build the serving policy with the existing DeepGEMM linear by default."""
     if mm_transport_mode not in ("grpc", "rdma"):
         raise ValueError("mm_transport_mode must be grpc or rdma")
     if not 1 <= frontend_concurrency <= DECODE_BATCH:
@@ -441,9 +441,14 @@ def main():
     parser.add_argument("--gpu-kv-mb", default=16384, type=int)
     parser.add_argument("--prefill-l2-mb", default=8192, type=int)
     parser.add_argument(
+        "--source-fp32-linear",
+        action="store_true",
+        help="use the source-FP32-scale reference linear instead of DeepGEMM",
+    )
+    parser.add_argument(
         "--bf16-onload",
         action="store_true",
-        help="for a BF16 mock, disable offline source-FP32-scale linear",
+        help="declare a BF16 mock; incompatible with --source-fp32-linear",
     )
     parser.add_argument(
         "--role",
@@ -467,6 +472,8 @@ def main():
     )
     args = parser.parse_args()
     try:
+        if args.source_fp32_linear and args.bf16_onload:
+            raise ValueError("--source-fp32-linear requires an offline FP8 checkpoint")
         configs = role_configs(
             args.checkpoint.resolve(),
             tokenizer=args.tokenizer.resolve() if args.tokenizer else None,
@@ -476,7 +483,7 @@ def main():
             gpu_kv_mb=args.gpu_kv_mb,
             prefill_l2_mb=args.prefill_l2_mb,
             frontend_concurrency=args.frontend_concurrency,
-            source_fp32_linear=not args.bf16_onload,
+            source_fp32_linear=args.source_fp32_linear,
             mm_transport_mode=args.mm_transport_mode,
         )
         devices = devices_for_roles(

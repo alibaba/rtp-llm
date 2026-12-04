@@ -1,3 +1,5 @@
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +8,7 @@ from unittest.mock import Mock, call, patch
 from tools.glm54_pdv import (
     ROLES,
     devices_for_roles,
+    main,
     plan,
     reserved_ports,
     role_configs,
@@ -23,6 +26,26 @@ class Glm54PdvProfileTest(unittest.TestCase):
     def setUp(self):
         self.configs = role_configs("/checkpoint with spaces", frontend_concurrency=1)
         self.ports = dict(zip(ROLES, (19080, 19480, 19680, 21280)))
+
+    def test_deepgemm_is_the_default_for_every_role(self):
+        for config in self.configs.values():
+            self.assertEqual(config.env["GLM54_SOURCE_FP32_LINEAR"], "0")
+
+    def test_cli_gemm_selection_and_bf16_conflict(self):
+        argv = ["glm54_pdv", "--checkpoint", "/mock", "--prefill-devices", "0,1,2,3",
+                "--decode-devices", "4,5,6,7", "--dry-run"]
+        for extra, expected in (([], "0"), (["--bf16-onload"], "0"),
+                                (["--source-fp32-linear"], "1")):
+            with self.subTest(extra=extra), patch("sys.argv", argv + extra), patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(main(), 0)
+                deployment = json.loads(output.getvalue())
+                for role in deployment["roles"].values():
+                    self.assertEqual(role["env"]["GLM54_SOURCE_FP32_LINEAR"], expected)
+        with patch("sys.argv", argv + ["--source-fp32-linear", "--bf16-onload"]), patch("sys.stderr", new_callable=io.StringIO) as error:
+            with self.assertRaises(SystemExit) as raised:
+                main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("requires an offline FP8 checkpoint", error.getvalue())
 
     def test_vit_transport_is_explicit_and_shared_across_roles(self):
         for mode in ("grpc", "rdma"):
@@ -73,7 +96,7 @@ class Glm54PdvProfileTest(unittest.TestCase):
             self.assertEqual(self.configs["prefill"].env[key], "0")
 
     def test_smoke_overrides_only_weight_mode_and_fixture_capacity(self):
-        formal = role_configs("/same")
+        formal = role_configs("/same", source_fp32_linear=True)
         mock = role_configs(
             "/same",
             max_seq_len=4096,
