@@ -78,7 +78,9 @@ void GenerateStateMachine::handleWaiting(bool prepare_prefill) {
                 stream_cache_resource_->reportMallocRetry();
                 return;
             }
-            error_info = ErrorInfo(ErrorCode::MALLOC_FAILED, "LACK MEM");
+            const bool exceeds_kv_capacity = prepare_prefill && absl::IsResourceExhausted(result);
+            error_info =
+                ErrorInfo(ErrorCode::MALLOC_FAILED, exceeds_kv_capacity ? std::string(result.message()) : "LACK MEM");
             status.store(StreamState::FINISHED, std::memory_order_release);
             releaseResource();
             return;
@@ -207,7 +209,7 @@ void GenerateStateMachine::finishPreparation(bool prepare_prefill) {
 }
 
 void GenerateStateMachine::claimPrefill() {
-    const auto state = getStatus();
+    const auto  state  = getStatus();
     const auto* stream = stream_cache_resource_->stream();
     RTP_LLM_CHECK_WITH_INFO(state == StreamState::READY,
                             "Prefill claim requires READY: request=%ld state=%s",
