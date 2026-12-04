@@ -197,6 +197,11 @@ class RequestFixtures(unittest.TestCase):
                     recipe.resolve_thinking(request, default), (thinking, effort)
                 )
 
+    def test_resolve_thinking_rejects_non_bool_default(self):
+        for bad_default in ("disabled", "adaptive", "enabled", "0", "1", 0, 1):
+            with self.subTest(bad_default=bad_default), self.assertRaises(TypeError):
+                recipe.resolve_thinking({}, bad_default)
+
     def test_literal_request_prompt_golden(self):
         request = {"messages": [{"role": "user", "content": "hello"}]}
         prompt, images = recipe.render_request(recipe.convert_request(request))

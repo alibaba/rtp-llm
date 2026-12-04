@@ -144,6 +144,10 @@ class PromptTokenizer:
 
 
 def resolve_thinking(request: dict, default: bool) -> tuple[bool, int]:
+    if not isinstance(default, bool):
+        raise TypeError(
+            f"default thinking flag must be a bool, got {type(default).__name__}"
+        )
     kwargs = request.get("chat_template_kwargs") or {}
     extra = request.get("extra_configs") or {}
     kwargs = {**kwargs, **(extra.get("chat_template_kwargs") or {})}

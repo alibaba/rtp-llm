@@ -180,6 +180,79 @@ class EndpointConfigTest(unittest.TestCase):
                 self.assertFalse(config.begin_think_token_ids)
                 self.assertTrue(config.end_think_token_ids)
 
+    def test_string_and_enum_think_mode_defaults_without_request_override(self):
+        from rtp_llm.config.generate_config import ThinkingMode, thinking_mode_from_value
+
+        req = request()
+        old_think_mode = self.renderer.think_mode
+        old_default_thinking_mode = getattr(
+            self.renderer, "default_thinking_mode", None
+        )
+        try:
+            for mode, expected in (
+                ("disabled", False),
+                ("0", False),
+                ("adaptive", False),
+                (False, False),
+                (ThinkingMode.DISABLED, False),
+                (ThinkingMode.ADAPTIVE, False),
+                ("enabled", True),
+                ("1", True),
+                (True, True),
+                (ThinkingMode.ENABLED, True),
+            ):
+                with self.subTest(mode=mode):
+                    self.renderer.think_mode = mode
+                    if isinstance(mode, ThinkingMode):
+                        self.renderer.default_thinking_mode = mode
+                    else:
+                        self.renderer.default_thinking_mode = (
+                            thinking_mode_from_value(mode)
+                        )
+                    self.assertEqual(self.renderer.in_think_mode(req), expected)
+                    self.assertEqual(
+                        self.renderer.resolve_thinking_mode(req),
+                        ThinkingMode.ENABLED if expected else ThinkingMode.DISABLED,
+                    )
+                    self.assertTrue(
+                        self.renderer._build_prompt(req).endswith(
+                            "<think>" if expected else "</think>"
+                        )
+                    )
+                    self.assertEqual(
+                        self.endpoint._extract_generation_config(req).in_think_mode,
+                        expected,
+                    )
+
+            self.renderer.think_mode = "disabled"
+            self.renderer.default_thinking_mode = ThinkingMode.DISABLED
+            self.assertTrue(
+                self.renderer.in_think_mode(request(enable_thinking=True))
+            )
+            self.assertTrue(
+                self.renderer._build_prompt(request(enable_thinking=True)).endswith(
+                    "<think>"
+                )
+            )
+
+            self.renderer.think_mode = "enabled"
+            self.renderer.default_thinking_mode = ThinkingMode.ENABLED
+            self.assertFalse(
+                self.renderer.in_think_mode(request(enable_thinking=False))
+            )
+            self.assertTrue(
+                self.renderer._build_prompt(request(enable_thinking=False)).endswith(
+                    "</think>"
+                )
+            )
+        finally:
+            self.renderer.think_mode = old_think_mode
+            if old_default_thinking_mode is None:
+                if hasattr(self.renderer, "default_thinking_mode"):
+                    delattr(self.renderer, "default_thinking_mode")
+            else:
+                self.renderer.default_thinking_mode = old_default_thinking_mode
+
     def test_v41_default_processor_requires_complete_reasoning(self):
         self.renderer.generate_env_config.think_end_tag = "</think>"
         config = self.endpoint._extract_generation_config(

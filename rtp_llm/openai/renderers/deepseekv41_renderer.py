@@ -151,9 +151,26 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             else ThinkingMode.DISABLED
         )
 
+    def _default_thinking(self) -> bool:
+        from rtp_llm.config.generate_config import (
+            ThinkingMode,
+            thinking_mode_from_value,
+        )
+
+        mode = getattr(self, "think_mode", None)
+        if mode is None:
+            mode = getattr(self, "default_thinking_mode", False)
+        if isinstance(mode, bool):
+            return mode
+        if isinstance(mode, ThinkingMode):
+            return mode == ThinkingMode.ENABLED
+        return thinking_mode_from_value(mode) == ThinkingMode.ENABLED
+
     def in_think_mode(self, request):
         try:
-            return resolve_thinking(self._request_dict(request), self.think_mode)[0]
+            return resolve_thinking(
+                self._request_dict(request), self._default_thinking()
+            )[0]
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS, str(error)
@@ -162,7 +179,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _recipe_request(self, request):
         try:
             return convert_request(
-                self._request_dict(request), default_thinking=self.think_mode
+                self._request_dict(request), default_thinking=self._default_thinking()
             )
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
