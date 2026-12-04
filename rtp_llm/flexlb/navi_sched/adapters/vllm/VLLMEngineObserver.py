@@ -1225,6 +1225,11 @@ class _NaviSchedScheduler:
             and self._observer._navi_request_id(request)
             not in self._observer._pending_forward_batches
         ):
+            if self._observer._discard_cancelled_forward_add(
+                self._observer._navi_request_id(request)
+            ):
+                timing["phase"] = "done"
+                return
             timing["phase"] = "native_ingress"
             phase_started_ns = time.perf_counter_ns()
             try:
@@ -1290,24 +1295,23 @@ class _NaviSchedScheduler:
             timing["phase"] = "native_add"
             phase_started_ns = time.perf_counter_ns()
             try:
-                for request_id in state.request_ids:
-                    forwarded = state.requests.get(request_id)
-                    if forwarded is not None:
-                        forwarded._navi_forward_enqueue_order = (
-                            self._forward_enqueue_sequence
-                        )
-                        self._forward_enqueue_sequence += 1
-                        submit_timing = state.submit_timing
-                        if submit_timing is not None:
-                            submit_timing[request_id][
-                                "native_add_started_ns"
-                            ] = time.monotonic_ns()
-                        self._scheduler.add_request(forwarded)
-                        if submit_timing is not None:
-                            submit_timing[request_id][
-                                "native_add_finished_ns"
-                            ] = time.monotonic_ns()
-                        added_request_ids.append(forwarded.request_id)
+                request_id = self._observer._navi_request_id(request)
+                forwarded = state.requests[request_id]
+                forwarded._navi_forward_enqueue_order = (
+                    self._forward_enqueue_sequence
+                )
+                self._forward_enqueue_sequence += 1
+                submit_timing = state.submit_timing
+                if submit_timing is not None:
+                    submit_timing[request_id][
+                        "native_add_started_ns"
+                    ] = time.monotonic_ns()
+                self._scheduler.add_request(forwarded)
+                if submit_timing is not None:
+                    submit_timing[request_id][
+                        "native_add_finished_ns"
+                    ] = time.monotonic_ns()
+                added_request_ids.append(forwarded.request_id)
             except BaseException:
                 self._rollback_failed_admission(state, added_request_ids)
                 raise
@@ -1321,6 +1325,9 @@ class _NaviSchedScheduler:
             try:
                 with state.lock:
                     state.admission_ready = True
+                    report_batch_admission = (
+                        len(state.arrived_request_ids) == len(state.request_ids)
+                    )
             finally:
                 timing["ready_ms"] = (
                     time.perf_counter_ns() - phase_started_ns
@@ -1328,12 +1335,13 @@ class _NaviSchedScheduler:
             timing["phase"] = "report"
             phase_started_ns = time.perf_counter_ns()
             try:
-                self._observer._refresh_and_report_workload(
-                    self._scheduler,
-                    added_request_ids,
-                    "admission",
-                    admitted_state=state,
-                )
+                if report_batch_admission:
+                    self._observer._refresh_and_report_workload(
+                        self._scheduler,
+                        tuple(state.external_request_ids.values()),
+                        "admission",
+                        admitted_state=state,
+                    )
             finally:
                 timing["report_ms"] = (
                     time.perf_counter_ns() - phase_started_ns
@@ -1378,6 +1386,12 @@ class _NaviSchedScheduler:
             active_request_ids, "vLLM scheduler admission failed"
         )
         self._observer._remove_response_requests(state.request_ids)
+        # Already-queued ADDs still arrive after the batch has failed. Reuse
+        # cancellation bookkeeping to consume them without a second failure.
+        with state.lock:
+            unarrived = set(state.request_ids) - state.arrived_request_ids
+        with self._observer._response_lock:
+            self._observer._cancelled_before_decode.update(unarrived)
         self._observer._abort_forward_requests(state, set(state.request_ids))
         try:
             self._observer._refresh_and_report_workload(
@@ -3455,12 +3469,24 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             self.shutdown()
             raise
 
+    def _discard_cancelled_forward_add(self, request_id) -> bool:
+        with self._response_lock:
+            cancelled = (
+                request_id in self._inactive_response_request_ids
+                or request_id in self._cancelled_before_decode
+            )
+        if not cancelled:
+            return False
+        self._remove_response_requests((request_id,))
+        return True
+
     def _admit_request(self, request):
         external_request_id = str(request.request_id)
         request_id = self._navi_request_id(request)
         state = self._pending_forward_batches.get(request_id)
         if state is None:
-            self._reject_unowned_request(request)
+            if not self._discard_cancelled_forward_add(request_id):
+                self._reject_unowned_request(request)
             return None
 
         submit_timing = state.submit_timing
@@ -3488,14 +3514,12 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     self._forward_request_states[external_request_id] = state
                 else:
                     cancelled_before_admission = True
-                if len(state.arrived_request_ids) == len(state.request_ids):
-                    for value in state.request_ids:
-                        if value not in state.cancelled_request_ids:
-                            self._scheduled_forward_batches[value] = state
-                    if not state.requests:
-                        self._release_forward_batch(state)
-                    else:
-                        admitted_state = state
+                if not cancelled_before_admission:
+                    self._scheduled_forward_batches[request_id] = state
+                    admitted_state = state
+                elif (len(state.arrived_request_ids) == len(state.request_ids)
+                      and not state.requests):
+                    self._release_forward_batch(state)
         except Exception:
             self._release_forward_batch(state)
             raise
@@ -3747,13 +3771,11 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 workload,
                 native_handoff_batch_ids=native_handoff_batch_ids,
                 admission_running_requests=base.admission_running_requests,
-                admission_waiting_requests=(
-                    base.admission_waiting_requests + pending_request_count
-                    if base.admission_waiting_requests >= 0 else -1
-                ),
-                admission_waiting_request_ids=tuple(sorted(
-                    set(base.admission_waiting_request_ids) | set(pending_waiting_request_ids)
-                )),
+                # Prepared batches remain prediction workload, but cannot execute
+                # until every member reaches the scheduler admission boundary.
+                # Queue compensation counts only scheduler-admitted waiting work.
+                admission_waiting_requests=base.admission_waiting_requests,
+                admission_waiting_request_ids=base.admission_waiting_request_ids,
                 waiting_request_ids=tuple(
                     sorted(
                         set(base.waiting_request_ids or ())
@@ -4328,6 +4350,23 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             if timing is not None:
                 timing.finish(logger, reason, waiting_requests)
 
+    def _retire_prepared_scheduler_admissions(self) -> None:
+        # Run only after taking a fresh scheduler snapshot. Until then, keep
+        # admitted members in prepared workload so concurrent arrival snapshots
+        # retain the complete load without rebuilding it for every ADD.
+        if not self._prepared_contributions:
+            return
+        with self._prepared_workload_lock:
+            retired = [request_id for request_id in self._prepared_contributions
+                       if request_id in self._scheduled_forward_batches]
+            for request_id in retired:
+                state, contribution = self._prepared_contributions.pop(request_id)
+                self._prepared_workload.apply(contribution, -1)
+                if self._pending_forward_batches.get(request_id) is state:
+                    self._pending_forward_batches.pop(request_id, None)
+            if not self._prepared_contributions:
+                self._prepared_workload = _WorkloadAggregate()
+
     def _refresh_and_report_workload(
         self,
         scheduler,
@@ -4351,16 +4390,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     workload = self._synchronize_workload_locked(scheduler, request_ids)
                     if workload is None:
                         return
-                    if admitted_state is not None:
-                        self._remove_prepared_workload(
-                            admitted_state, admitted_state.request_ids
-                        )
-                        for request_id in admitted_state.request_ids:
-                            if (
-                                self._pending_forward_batches.get(request_id)
-                                is admitted_state
-                            ):
-                                self._pending_forward_batches.pop(request_id, None)
+                    self._retire_prepared_scheduler_admissions()
                     reported_workload = self._workload_with_pending_admissions_locked(
                         workload
                     )
@@ -5506,7 +5536,11 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             or state.prefill_complete
             or state.pending_prefill_steps != 0
             or not state.requests
-            or not set(state.requests).issubset(state.completed_prefill_request_ids)
+            or any(
+                request_id not in state.completed_prefill_request_ids
+                for request_id in state.request_ids
+                if request_id not in state.cancelled_request_ids
+            )
         ):
             return False
         state.prefill_complete = True
@@ -6185,10 +6219,17 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         states = {}
         pending = list(self._pending_forward_batches.values())
         scheduled = list(self._scheduled_forward_batches.values())
+        seen = set()
         for state in itertools.chain(
             pending,
             scheduled,
         ):
+            # Both indexes contain one entry per request. Match each shared
+            # batch once, including batches that do not contain the target.
+            state_id = id(state)
+            if state_id in seen:
+                continue
+            seen.add(state_id)
             with state.lock:
                 if state.released:
                     continue
