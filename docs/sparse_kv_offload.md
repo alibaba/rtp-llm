@@ -115,6 +115,7 @@ export ENABLE_REMOTE_CACHE=0
 ```
 
   例如并发 32、每轮 draft 3 token、`hot_rows=2048`，每个物理 KV storage 的热行上限为 `32 × 4 × 2048 = 262144`。V4 Flash（top-K=512）显存受限时可显式配置 `--sparse_kv_offload_hot_rows 512`（以并发 192、gamma=3、21 个 CSA 层为例，热缓存 plane 较 2048 可省约 `13.47 GiB/rank`，不含 draft 与 scratch）；GLM/DSA（top-K=2048）不能降到 512。
+- **MegaMoE 分层搬运开关**：`GenericMoeModel` 使用整卡协同 `MegaMoE`（`mega_moe` / `mega_moe_se`）时默认自动启用 `paced_fetch`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`）；调试或压测对照时可通过环境变量 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 显式覆盖。
 - **测试参数与 BatchDecodeScheduler**：`RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS` 和 `--test_block_num` 仅用于测试定容，生产保留默认 `0`。启用 `--use_batch_decode_scheduler` 时，`--batch_decode_scheduler_batch_size` 必须在 `1..concurrency_limit` 范围内（启动与运行时 `UpdateSchedulerInfo` 均会校验，超限返回 `INVALID_ARGUMENT`）。
 
 ### 2.4 驱逐策略切换
@@ -287,6 +288,8 @@ flowchart TD
 | MLA | 一个 token 的压缩 KV | packed KV |
 | V4 CSA | 一个压缩 KV entry | 576 B packed KV、8 B scale |
 
+`PagedRowLayout` 的 Host→GPU fetch kernel（`_fetch_tiled` / `_fetch_fp8_tiled`）采用高内存级并行（High-MLP）tile 切分（`_select_fetch_tile`，典型 32 行/CTA、16 warps）并带 `eviction_policy="evict_first"` 以避免 Host 搬运污染 GPU L2；CTA 上限按是否启用 `paced_fetch` 自动分流：非重叠/单层独占场景（`paced_fetch=False`，如 V4 Pro）使用 `DEFAULT_MAX_FETCH_CTAS = 128` 跑满 PCIe Gen5 带宽，与计算重叠的 `paced_fetch=True` 场景（如 GLM-5.3 + MegaMoE）使用 `PACED_MAX_FETCH_CTAS = 16` 为 Attention/Shared Expert 保留 SM 余量。
+
 **配置与分配链路：**
 
 ```text
@@ -343,7 +346,9 @@ block allocation / overwrite
 | `begin(backing_ids, request_keys=..., request_ids=...)` | MLA top-K 转成 `default` backing ID 后；V4 CSA 压缩 ID 转成全局 slot 后 | 检查 flat 行数，去重 HBM/Host 行，保护当前热槽，安排 miss 行从 Host 搬到每层 resident plane |
 | `write(storage_index, KVWrite)` | MLA RoPE/pack 后；V4 compressor 写完 striped staging 后 | 等待本层 fetch，写入正式 HBM/Host backing，并同步仍有效的热副本 |
 | `acquire(storage_index)` | 进入原 sparse attention kernel 前 | 让当前计算流等待该层 fetch，返回 resident planes 和重映射后的索引 |
-| `drain()` | 共享组末层、下一次 `begin` 前、graph 生命周期边界 | 等待组内剩余搬运完成 |
+| `prefetch(storage_index)` | `paced_fetch=True` 时，组首层 `acquire(0)` 后、后续层 `fused_qkv_a_proj` 后 | 在 `transfer_stream` 上延迟发起下一层（`storage_index`）的 miss fetch，避开前置 GEMM 争用 |
+| `quiesce()` | `paced_fetch=True` 时，`GenericMoeLayer` 路由后、`fused_moe` 启动前 | 将在途的 `transfer_stream` 搬运汇合到计算流，避免与整卡 `MegaMoE` 的 `grid_sync` 发生自旋争用 |
+| `drain()` | 共享组末层、下一次 `begin` 前、graph 生命周期边界 | 等待组内剩余已发起搬运完成 |
 | `reset()` | `reset_sparse_kv_offload()`，graph capture 外 | 清空 mapping/热槽/事件状态，保留正式 KV 和 block generation |
 
 ```mermaid
@@ -365,7 +370,7 @@ sequenceDiagram
     M->>R: drain()
 ```
 
-`acquire` 是 CUDA stream event 依赖而非锁；`begin` 发起整组各层的 fetch 并先调用 `drain()`，使后续层搬运与当前层计算重叠。
+`acquire` 是 CUDA stream event 依赖而非锁。默认（`paced_fetch=False`）下 `begin` 先调用 `drain()` 并一次安排整组各层的 `128-CTA` fetch，使后续层搬运与当前层计算重叠；当开启 `paced_fetch=True`（如 `GenericMoeModel` + `MegaMoE`）时，`begin` 仅发起组首层（`storage_index=0`），后续各层通过 `prefetch(i+1)` 按层以 `16-CTA High-MLP` 延迟触发（未调用 `prefetch` 时由 `acquire` 自动兜底发起），并在进入 `MegaMoE` 前通过 `quiesce()` 汇合在途搬运，全程兼容 CUDA Graph 捕获与回放。
 
 ### 4.4 模型适配与生命周期（含 SWA 单位约束）
 
@@ -376,6 +381,7 @@ sequenceDiagram
 | DeepSeek V4 FP8 CSA | 每层独立 runtime，只 offload `csa_kv` | 压缩 ID 经 block table 翻译后 `begin`，compressor staging 经 `write` 写入，attention 用 `acquire` 返回的新索引读取 |
 
 - **MLA 桥接点**：`MlaAttention.configure_offload()` 装配 `LayerOffloadPlan` 与 `MlaKVCacheWriteOp`；offload 开启时在 `q_b_proj` 前执行 `_begin_sparse_offload()` 以重叠搬运与计算，`SparseMlaImpl._forward_offload()` 缓存步级 `write_ids` 并依次执行 `rope` → `pack` → `_apply_input_bmm` → `write` → `acquire` → `forward_resident` → `drain`。
+- **MegaMoE 桥接点**：`GenericMoeModel._uses_paced_offload_fetch()` 检测 `MEGA_MOE_STRATEGIES` 并传给 `offload_plan_signature` / `build_offload_plans`；`GenericMoeDecoderLayer` 与 `Glm5MoeDecoderLayer` 通过 `GenericMoeLayer` 的 `before_routed_moe` 回调在 `_route()` 后、`fused_moe()` 前调用 `quiesce()`。
 - **V4 桥接点**：`DeepSeekV4Model._initialize_sparse_offload()`、`AttentionFP8.configure_sparse_offload()` 与 `CompressorFP8.write_offloaded_kv()`（MegaCSA 路径同样经私有 staging 写回）。
 - **单步生命周期**：C++ 分配/覆盖 block 并递增 generation → Executor TP 广播并发布到 `generations` → 模型 `begin/write/acquire` → 组末 `drain` → `check_sparse_kv_offload_errors()` 在 GPU 侧异步校验设备错误标志。
 - **SWA 单位约束**：`active_tail_blocks` 单位为 block，`reserve_step` 单位为 token，保留区须按 `reserve_blocks = ceil(reserve_step / seq_size_per_block)` 换算。`SWACacheManager::removeSkippedBlocks()` 只释放 active tail 与 reserve blocks 之前的历史 block（由 `CompleteTokenIdsReserveStepReclaimsSwaRollingWindow` 端到端回归守护）。
@@ -514,3 +520,50 @@ if plan.drain:
 | 8 / 16 / 32（开启组扩容） | 超出容量 | 29.35 / 35.29 / 52.24 | — | 544.29 / 903.74 / 1216.65 |
 
 **早期 DeepSeek V4 Pro 128K 独立原型**（4×L20D `TP4/EP4`，12 GiB/GPU KV 预算，仅作早期容量趋势参考，并非当前通用 runtime 的 Pro P/D 验收）：关闭 offload 在固定批次下最高容纳 B16（TPOT 29.32 ms、545.18 token/s）；开启 CSA offload（68.6 GiB/rank Host backing）后同预算可扩至 B32（TPOT 38.53 ms、829.36 token/s，TPS +52.1% / TPOT +31.4%）。
+
+### 6.4 128K Decode 热缓存调优（DeepSeek V4 Pro 和 GLM-5.3）
+
+每个请求输入 131,072 token，普通 Decode，关闭 Decode 前缀复用。可卸载组保留 2 个 HBM backing block。Pro 使用 4P/4D，Decode 为 DP4/EP4，KV 预算 32 GiB/rank。GLM-5.3 FP4MoE 使用 2P/2D，Decode 为 DP2/EP2，KV 预算 43 GiB/rank。倍数以模型的 indexer top-k 为单位，Pro 为 1,024，GLM 为 2,048。各档显式设置热行数。
+
+HBM 是 Decode 整卡实占，包含权重、KV、CUDA Graph 和工作区。TPS 是所有 Decode rank 合计的输出 token/s，TPOT 是无探针稳态窗口内的平均每 token 时间。IO 来自同配置的独立采样。miss 的分母为每步去重后有效的 Host 行，搬运量以十进制 MB 计。GLM 在共享 indexer 组内计一次 miss，再按组内各层实际行宽累计字节。
+
+| 模型 | 并发/rank | 热行/请求 | 驱逐 | HBM GiB/卡 | Host miss | MB/步/卡 | 总 TPS | TPOT ms |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| V4 Pro | 32 | 1,024（1×） | RR | 241.99 | 37.17% | 213.25 | 3,364.45 | 38.05 |
+| V4 Pro | 32 | 2,048（2×） | RR | 242.49 | 22.56% | 129.42 | 3,558.02 | 35.98 |
+| V4 Pro | 32 | 2,048（2×） | LRU | 242.49 | 19.45% | 111.54 | 3,587.68 | 35.68 |
+| V4 Pro | 32 | 4,096（4×） | RR | 243.66 | 9.48% | 54.40 | 3,710.28 | 34.50 |
+| GLM-5.3 | 16 | 2,048（1×） | RR | 234.56 | 32.56% | 546.66 | 704.22 | 45.44 |
+| GLM-5.3 | 16 | 4,096（2×） | RR | 239.25 | 18.14% | 310.88 | 861.75 | 37.13 |
+| GLM-5.3 | 16 | 8,192（4×） | RR | 248.54 | 6.71% | 115.42 | 948.91 | 33.72 |
+| GLM-5.3 | 32 | 2,048（1×） | RR | 234.56 | 33.17% | 1,115.07 | 1,082.36 | 59.13 |
+| GLM-5.3 | 32 | 4,096（2×） | RR | 239.25 | 19.14% | 658.32 | 1,304.02 | 49.08 |
+| GLM-5.3 | 32 | 8,192（4×） | RR | 248.54 | 6.70% | 229.60 | 1,532.07 | 41.77 |
+| GLM-5.3 | 48 | 2,048（1×） | RR | 234.58 | 33.50% | 1,693.25 | 1,222.87 | 78.50 |
+| GLM-5.3 | 48 | 4,096（2×） | RR | 239.26 | 19.29% | 992.67 | 1,526.29 | 62.90 |
+| GLM-5.3 | 48 | 8,192（4×） | RR | 248.56 | 6.89% | 355.00 | 1,897.11 | 50.60 |
+
+Pro 在 32 请求/rank 时，RR 从 1× 增到 4× 多用 1.67 GiB/卡，总 TPS 提升 10.3%，TPOT 缩短 3.55 ms。固定 2× 从 RR 切换到 LRU，miss 下降 3.11 个百分点，单轮总 TPS 高 0.8%。
+
+GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT 缩短 15.60 ms。从 1× 增到 4× 多用 13.98 GiB/卡，每步搬运量减少 79.0%，总 TPS 提升 55.1%，TPOT 缩短 27.90 ms。三个热缓存档都跑通了总并发 96，更高并发尚待验证。
+
+在相似长上下文负载下，可先按目标并发测 1× 和 2× 的 Host miss、TPOT 与整卡显存余量，再决定是否给 4× 留出空间。改变最大并发或 MTP 每步 query 数后，应重新核算热缓存容量。
+
+### 6.5 MegaMoE 感知的 Paced Fetch / Quiesce 与 High-MLP 搬运
+
+在 SM100（B200）上，`MegaMoE`（`mega_moe` / `mega_moe_se`）以全卡 `grid_sync<148>` 协同运行且满占单 SM 寄存器，无法与并发 fetch CTA 共存：若在 `MegaMoE` 期间仍有 fetch 在途，其余等待屏障的 SM 会自旋争用 L2（例如此前验证的 CUDA Green Context 方案在 GLM-5.3 B48 下反而退化 28.4%，已弃用）；同时 `fused_qkv_a_proj` 与全卡 fetch 重叠也会被显著拖慢。
+
+因此运行时采用两项协同优化（`paced_fetch=True` 时对 `GenericMoeModel` + `MegaMoE` 默认开启，支持 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 覆盖）：
+
+1. **按场景分流的 High-MLP + `evict_first` fetch**：`paced_fetch=True`（多组层与计算重叠）采用 `16-CTA`（`rows=32, warps=16, evict_first`）为 Attention/Shared Expert 保留 132/148 SM；`paced_fetch=False`（如 V4 Pro 单层独占搬运）保持 `128-CTA` + `High-MLP` + `evict_first` 以跑满 PCIe Gen5 带宽。
+2. **分层延迟 `prefetch` + `MegaMoE` 前 `quiesce()`**：仅在组首层 `acquire(0)` 后、后续层 `fused_qkv_a_proj` 后发起下一层搬运，并在 `_route()` 后、`fused_moe()` 前汇合在途搬运，使搬运精准落在 Attention / Shared Expert 窗口内。
+
+**GLM-5.3 128K 实测对照**（同 §6.4 配置：2P/2D，DP2/EP2，1× `2,048` 热行 RR，trace 实测 `mega_moe` 与 fetch 重叠率降至 `0/300`，`fused_qkv_a_proj` 由 `141.6 us` 降至 `9.2 us`）：
+
+| 并发/rank | §6.4 基线（128-CTA）总 TPS / TPOT | Paced Fetch + 16-CTA High-MLP 总 TPS / TPOT | 提升 |
+|---:|---:|---:|---:|
+| 16 | 704.22 / 45.44 ms | **798.77 / 40.06 ms** | **+13.4% TPS（-5.38 ms）** |
+| 32 | 1,082.36 / 59.13 ms | **1,120.96 / 57.09 ms** | **+3.6% TPS（-2.04 ms）** |
+| 48 | 1,222.87 / 78.50 ms | **1,223.19 / 78.49 ms** | **+0.03%（匹配 PCIe 线速上限）** |
+
+**DeepSeek V4 Pro `_fetch_fp8_tiled` 单层独占带宽验证**（B200 GPU 0，V4 Pro 128K B32 精确 shape：`32,768` pages × `128` × `(576+8)` B，bit-exact 通过）：保持 `128-CTA` + `High-MLP` + `evict_first` 在 1×/2×/4×/小批量 miss 下分别达到 **`175.0 / 107.1 / 47.5 / 30.6 us`**（旧版 128-CTA `r=4 w=4` 为 `202.0 / 123.9 / 54.6 / 45.2 us`，提速 **13.0%~32.3%**，最高 `40.6 GB/s`），同时避免了无差别压到 `16-CTA` 导致的单层带宽回落（`237.9 us` / `29.9 GB/s`）。
