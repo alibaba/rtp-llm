@@ -55,7 +55,7 @@ def fp8_attention_projections():
         fused_qkv_a_proj=linear(),
         q_b_proj=linear(),
         o_proj=linear(),
-        indexer=SimpleNamespace(wk=linear(), wq_b=linear()),
+        indexer=SimpleNamespace(wk=linear(), wq_b=linear(), packed_index_weight=None),
     )
 
 
@@ -189,10 +189,12 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         fmha = {"default": object(), "indexer_kv": object()}
         first_output = None
         for step, token_ids in enumerate(([0, 1], [2])):
+            progress = []
             inputs = SimpleNamespace(
                 input_ids=torch.tensor(token_ids),
                 capture_hidden_states=True,
                 expert_token_counts=None,
+                prefill_layer_progress=progress.append,
             )
             embedded = model.embed_tokens(inputs.input_ids)
             final = (embedded + 6) / 2
@@ -201,6 +203,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 return_value=False,
             ):
                 output = model(inputs, fmha)
+            self.assertEqual(progress, [-1, 0, 1])
             expected_capture = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
             torch.testing.assert_close(output.hidden_states, final)
             torch.testing.assert_close(output.captured_hidden_states, expected_capture)
@@ -216,6 +219,27 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         torch.testing.assert_close(first_output.hidden_states, first_final)
         torch.testing.assert_close(first_output.captured_hidden_states, first_capture)
 
+    def test_expert_counts_and_prefill_progress_reach_each_layer(self):
+        model = self.make_capture_model([])
+        counts = torch.zeros(2, 4, dtype=torch.int32)
+        progress = []
+        inputs = SimpleNamespace(
+            input_ids=torch.tensor([0]),
+            capture_hidden_states=False,
+            expert_token_counts=counts,
+            prefill_layer_progress=progress.append,
+        )
+        with patch("rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp") as cmp:
+            model(inputs, {"default": object(), "indexer_kv": object()})
+        cmp.assert_not_called()
+        self.assertEqual(progress, [-1, 0, 1])
+        for index, layer in enumerate(model.layers):
+            call = layer.calls[-1]
+            self.assertFalse(call["enable_cmp"])
+            self.assertEqual(
+                call["expert_load"].expert_token_counts.data_ptr(), counts[index].data_ptr()
+            )
+
     def test_capture_disabled_or_unconfigured_returns_only_final_hidden(self):
         for layer_ids, requested in (([1, 0], False), ([], True)):
             with self.subTest(layer_ids=layer_ids, requested=requested):
@@ -224,6 +248,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                     input_ids=torch.tensor([0, 1]),
                     capture_hidden_states=requested,
                     expert_token_counts=None,
+                    prefill_layer_progress=None,
                 )
                 with patch(
                     "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
@@ -381,6 +406,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 )
                 parallel = SimpleNamespace(
                     role_type=RoleType.DECODE,
+                    get_attn_tp_size=lambda: 1,
                     get_ffn_tp_size=lambda: 1,
                     ep_size=2,
                 )
@@ -465,6 +491,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         parallel = SimpleNamespace(
             role_type=RoleType.PREFILL if cp_prefill else RoleType.DECODE,
             prefill_cp_config=SimpleNamespace(is_enabled=lambda: cp_prefill),
+            get_attn_tp_size=lambda: 1,
             get_ffn_tp_size=lambda: ffn_tp_size,
             ep_size=2,
         )
@@ -520,7 +547,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
             "rtp_llm.models_py.model_desc.glm5.fixed_m_linear", return_value=logits
         ) as linear:
             ids, weights = layer._route(hidden)
-        linear.assert_called_once_with(layer.gate, hidden, 8192)
+        linear.assert_called_once_with(layer.gate, hidden, 8192, fuse_pad=True)
         self.assertEqual(ids.dtype, torch.int64)
         self.assertEqual(weights.dtype, torch.float32)
         topk_args = layer.group_topk.call_args.kwargs

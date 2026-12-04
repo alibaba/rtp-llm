@@ -207,6 +207,7 @@ py_library(
         "//conditions:default": [],
     }),
     data = [
+        "modules/hybrid/glm5_router.cc",
         ":cutlass_moe_config",
         ":dsv41_jit_sources",
         "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_jit_headers",
@@ -355,6 +356,7 @@ py_library(
     }),
     data = [
         "//rtp_llm/libs:marlin_nvfp4",
+        "kernels/cuda/mtp_frontend.cu",
         "kernels/cuda/marlin_nvfp4/marlin_kernels/LICENSE",
     ] + glob(["kernels/cuda/qsa/*.cu", "kernels/cuda/qsa/*.cuh"]),
     deps = [

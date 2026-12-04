@@ -15,7 +15,23 @@ def dsv4_py_test(name, deps, src = None, gpu_count = 1, tags = [], args = [], **
         gpu_count = gpu_count,
         tags = ["dsv4_cuda13"] + tags,
         legacy_create_init = 0,
+        only_x86 = True,
         **kwargs
+    )
+
+def dsv4_py_test_group(name, sources, deps, data = []):
+    runner = "//rtp_llm/test/pytest:pytest_main.py"
+    cuda13_sm100_py_test(
+        name = name,
+        srcs = [source + ".py" for source in sources] + [runner],
+        data = data,
+        main = runner,
+        args = ["--cuda-devices", "1"] + ["$(location :" + source + ".py)" for source in sources],
+        deps = deps + ["//rtp_llm:jit_cache_env", test_requirement("pytest")],
+        gpu_count = 1,
+        tags = ["dsv4_cuda13"],
+        legacy_create_init = 0,
+        only_x86 = True,
     )
 
 def dsv4_sm100_py_test(name, deps, src = None, extra_srcs = [], gpu_count = 1, tags = [], args = [], **kwargs):

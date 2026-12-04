@@ -114,6 +114,7 @@ cuda13_sm100_py_test(
     name = "fused_silu_mul_token_quant_batched_test",
     srcs = ["fused_silu_mul_token_quant_batched_test.py"],
     deps = py_test_deps,
+    only_x86 = True,
 )
 
 models_py_test(

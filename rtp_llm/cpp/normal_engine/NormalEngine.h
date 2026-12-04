@@ -55,9 +55,9 @@ public:
                                 int                start_step,
                                 int                num_steps,
                                 bool               profile_light = false) override;
+    static int calculateReserveStep(const EngineInitParams& params);
 
 private:
-    static int calculateReserveStep(const EngineInitParams& params);
 #if USING_CUDA
     static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
                                                                     const RuntimeConfig& runtime_config,

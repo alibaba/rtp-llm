@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/cuda_graph/prepared_attention_inputs_guard.h"
@@ -566,7 +567,8 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.is_prefill              = !decode_batch_size;
     py_attn_inputs.is_target_verify        = inputs.is_target_verify;
     py_attn_inputs.is_packed_target_verify = inputs.is_packed_target_verify;
-    py_attn_inputs.is_draft_extend = inputs.is_draft_extend;
+    py_attn_inputs.uniform_verify_lengths  = inputs.is_target_verify && inputs.uniform_verify_lengths;
+    py_attn_inputs.is_draft_extend         = inputs.is_draft_extend;
     RTP_LLM_CHECK_WITH_INFO(
         context_batch_size + decode_batch_size == batch_size,
         "batch size check failed context_batch_size[%ld] decode_batch_size[%ld] total_batch_size[%ld]",
@@ -1283,6 +1285,7 @@ static torch::Tensor copyPackedEmbeddingIds(const GptModelInputs& inputs) {
 }
 
 GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
+    PrefillProgressScope::mark(PrefillPhase::PREPARE);
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
 
     // Establish the cleanup guard before touching inputs: both the performance
@@ -1503,6 +1506,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 }
                 deferred_context_total_kv_length_ = false;
             }
+            PrefillProgressScope::mark(PrefillPhase::GRAPH);
             auto forward_graph                           = [&]() {
 #if USING_CUDA
                 if (auto* cuda_runner = dynamic_cast<CudaGraphRunner*>(graph_runner)) {
@@ -1532,6 +1536,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
 #if USING_CUDA
             pending_attention_metadata_ = {};
 #endif
+            PrefillProgressScope::mark(PrefillPhase::TAIL);
             if (is_generation_prefill_runner) {
                 generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
             }
@@ -1577,7 +1582,11 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             held_attn_pyobj_ = prepare_attention_in_forward_ ?
                                    py::none() :
                                    py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
-            auto outputs     = py_forward_method_(py_model_inputs, held_attn_pyobj_);
+            if (PrefillProgressScope::active()) {
+                py_model_inputs.prefill_layer_progress = &PrefillProgressScope::markLayer;
+            }
+            auto outputs = py_forward_method_(py_model_inputs, held_attn_pyobj_);
+            PrefillProgressScope::mark(PrefillPhase::TAIL);
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 

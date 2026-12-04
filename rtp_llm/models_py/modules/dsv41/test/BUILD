@@ -101,6 +101,45 @@ _ENGRAM_SM100_TESTS = [
     "test_engram_quantized_slice",
 ]
 
+# Keep tests with explicit ARM/x86 coverage on both platforms. The remaining
+# historical CUDA13 tests share a pytest process on the x86 pool.
+_PAIRED_TESTS = [
+    "test_v41_hc_jit_warmup",
+    "test_mhc_lazy_backward",
+    "test_v41_mhc_prenorm",
+    "test_v41_decode_rope_metadata",
+    "test_silu_mul_bf16",
+    "test_prefill_workspace",
+    "test_strategy_select",
+    "test_gate_routing_metadata",
+    "test_v41_aux_capture_mhc",
+    "test_v41_cross_layer_mhc",
+    "test_v41_mega_mhc",
+    "test_mega_gate",
+    "test_private_gate_pack_eplb",
+    "test_mhc_moe_inputs",
+    "test_fake_balance_expert",
+    "test_v41_query_quant",
+    "test_dsv41_kernel_jit_warmup",
+    "test_engram_decode_prefetch",
+    "test_engram_quantized",
+] + _ENGRAM_SM100_TESTS
+
+_X86_GPU_GROUP_TESTS = [
+    "test_native_prefill_inputs",
+    "test_mxfp8_dense",
+    "test_ced",
+    "test_v41_delayed_hc_cuda_graph",
+    "test_v41_fused_inv_rope_fp8_quant",
+    "test_v41_fused_qkv",
+]
+
+_X86_CPU_GROUP_TESTS = [
+    "test_deep_gemm_scratch",
+    "test_flash_mla_heads",
+    "test_v41_delayed_hc",
+]
+
 # CPU-only contract tests: no CUDA context, no GPU launches (docstrings and
 # code audited; CUDA references are mocks only). They drop the SM100 GPU pin
 # and run on the ARM CPU pool via the cuda13_arm default exec properties, with
@@ -183,7 +222,7 @@ _TESTS = [
         }),
         legacy_create_init = 0,
     )
-    for name in _TESTS if name not in ["test_prefill_workspace", "test_strategy_select", "test_gate_routing_metadata", "test_v41_aux_capture_mhc", "test_v41_cross_layer_mhc", "test_v41_mega_mhc", "test_mega_gate", "test_mhc_moe_inputs", "test_v41_query_quant", "test_silu_mul_bf16", "test_dsv41_kernel_jit_warmup", "test_v41_decode_rope_metadata", "test_v41_mhc_prenorm", "test_v41_hc_jit_warmup", "test_mhc_lazy_backward", "test_v41_mega_mhc_compact"] + _ENGRAM_SM100_TESTS + _CPU_ONLY_TESTS
+    for name in _TESTS if name not in _PAIRED_TESTS + _CPU_ONLY_TESTS + _X86_GPU_GROUP_TESTS
 ]
 
 [
@@ -207,21 +246,15 @@ _TESTS = [
         }),
         legacy_create_init = 0,
     )
-    for name in _CPU_ONLY_TESTS
+    for name in ["test_engram", "test_v41_mega_mhc_compact"]
 ]
 
-py_test(
+cuda13_sm100_py_test(
     name = "test_embedding_tp4",
     srcs = ["test_embedding_tp4.py"],
-    main = "test_embedding_tp4.py",
+    gpu_count = 4,
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
-    tags = ["dsv41_cuda13", "SM100_ARM_CU13"],
-    env = {"GPU_COUNT": "4"},
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "4"},
-    target_compatible_with = select({
-        "@//:using_cuda13_arm": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
+    tags = ["dsv41_cuda13"],
 )
 
 [
@@ -240,7 +273,7 @@ py_test(
         tags = ["dsv41_cuda13"],
         legacy_create_init = 0,
     )
-    for name in ["test_v41_hc_jit_warmup", "test_mhc_lazy_backward", "test_v41_mhc_prenorm", "test_v41_decode_rope_metadata", "test_silu_mul_bf16", "test_prefill_workspace", "test_strategy_select", "test_gate_routing_metadata", "test_v41_aux_capture_mhc", "test_v41_cross_layer_mhc", "test_v41_mega_mhc", "test_mega_gate", "test_private_gate_pack_eplb", "test_mhc_moe_inputs", "test_fake_balance_expert", "test_v41_query_quant", "test_dsv41_kernel_jit_warmup", "test_engram_decode_prefetch", "test_engram_quantized"] + _ENGRAM_SM100_TESTS
+    for name in _PAIRED_TESTS
 ]
 
 dsv4_sm100_py_test(
@@ -287,3 +320,81 @@ dsv4_sm100_py_test(
     )
     for name in ["test_engram", "test_v41_mega_mhc_compact"]
 ]
+
+_GPU_TARGETS = [
+    ("dsv41_gpu_group_" + str(index), _X86_GPU_GROUP_TESTS[index * 5:(index + 1) * 5])
+    for index in range((len(_X86_GPU_GROUP_TESTS) + 4) // 5)
+]
+_CPU_TARGETS = [
+    ("dsv41_cpu_group_" + str(index), _X86_CPU_GROUP_TESTS[index * 4:(index + 1) * 4])
+    for index in range((len(_X86_CPU_GROUP_TESTS) + 3) // 4)
+]
+
+[
+    py_test(
+        name = name,
+        srcs = glob(["*.py"]) + ["//rtp_llm/test/pytest:pytest_main.py"],
+        main = "//rtp_llm/test/pytest:pytest_main.py",
+        args = ["--cuda-devices", "1"] + ["$(location :" + source + ".py)" for source in sources],
+        deps = [
+            "//rtp_llm:testlib",
+            "//rtp_llm/models_py:modules",
+            "//rtp_llm/models_py:tile_kernels_mhc",
+            "//rtp_llm:jit_cache_env",
+            test_requirement("pytest"),
+        ],
+        tags = ["dsv41_cuda13", "SM103_CU13"],
+        exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+        target_compatible_with = select({
+            "@//:using_cuda13_x86": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        legacy_create_init = 0,
+    )
+    for name, sources in _GPU_TARGETS
+]
+
+[
+    py_test(
+        name = name,
+        srcs = glob(["*.py"]) + ["//rtp_llm/test/pytest:pytest_main.py"],
+        main = "//rtp_llm/test/pytest:pytest_main.py",
+        args = ["$(location :" + source + ".py)" for source in sources],
+        deps = [
+            "//rtp_llm:testlib",
+            "//rtp_llm/models_py:modules",
+            "//rtp_llm/models_py:tile_kernels_mhc",
+            "//rtp_llm:jit_cache_env",
+            test_requirement("pytest"),
+        ],
+        env = {"GPU_COUNT": "0"},
+        tags = ["dsv41_cuda13", "SM103_CU13"],
+        target_compatible_with = select({
+            "@//:using_cuda13_x86": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        legacy_create_init = 0,
+    )
+    for name, sources in _CPU_TARGETS
+]
+
+test_suite(
+    name = "dsv41_cuda13_x86",
+    tests = [":" + name for name, _ in _GPU_TARGETS + _CPU_TARGETS] + [
+        ":" + name + "_x86"
+        for name in _PAIRED_TESTS
+    ] + [
+        ":test_v41_native_cache_specs",
+        ":test_cache_specs_cpu",
+        ":test_cache_tags_cpu",
+        ":test_v41_cp_collectives_x86",
+        ":test_engram_scale_shards_x86",
+        ":test_prefill_positions_upload",
+        ":test_v41_front_gemm",
+        ":test_eplb_contract_x86",
+        ":test_eplb_mega_x86",
+        ":test_engram_x86",
+        ":test_v41_mega_mhc_compact_x86",
+        ":test_embedding_tp4_x86",
+    ],
+)

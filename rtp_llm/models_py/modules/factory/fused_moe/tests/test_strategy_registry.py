@@ -71,6 +71,33 @@ def _config(strategy: str, quant_config=None) -> MoEConfigAdapter:
 
 
 class StrategyRegistryDiagnosticsTest(unittest.TestCase):
+    def test_prepared_fp4_registration_requires_consistent_capabilities(self):
+        from rtp_llm.config import mega_moe
+
+        for name, fused_shared in (("custom_fp4", False), ("custom_fp4_se", True)):
+            self.addCleanup(mega_moe._fp4_strategies.discard, name)
+            self.addCleanup(mega_moe._fused_shared_strategies.discard, name)
+            mega_moe.register_prepared_fp4_strategy(name, fused_shared=fused_shared)
+            mega_moe.register_prepared_fp4_strategy(name, fused_shared=fused_shared)
+            with self.assertRaisesRegex(ValueError, name):
+                mega_moe.register_prepared_fp4_strategy(
+                    name, fused_shared=not fused_shared
+                )
+            self.assertTrue(mega_moe.is_mega_moe_strategy(name))
+            self.assertTrue(mega_moe.is_fp4_mega_moe_strategy(name))
+            self.assertEqual(mega_moe.has_fused_shared_experts(name), fused_shared)
+            self.assertNotIn(name, mega_moe.MEGA_MOE_STRATEGIES)
+
+    def test_prepared_fp4_registration_rejects_builtin_fp8(self):
+        from rtp_llm.config import mega_moe
+
+        with self.assertRaisesRegex(ValueError, "mega_moe_fp8_se"):
+            mega_moe.register_prepared_fp4_strategy(
+                "mega_moe_fp8_se", fused_shared=True
+            )
+        self.assertFalse(mega_moe.is_fp4_mega_moe_strategy("mega_moe_fp8_se"))
+        self.assertTrue(mega_moe.has_fused_shared_experts("mega_moe_fp8_se"))
+
     def test_new_recipes_do_not_inspect_legacy_parallelism(self):
         for strategy_type in (
             cuda_strategies.CudaMegaMoeFp8Strategy,

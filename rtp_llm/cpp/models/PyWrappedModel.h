@@ -492,6 +492,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.is_prefill_cuda_graph_mode   = is_prefill_cuda_graph_mode;
         graph_params.max_seq_len                  = params.max_seq_len;
         graph_params.hidden_size                  = params.hidden_size;
+        graph_params.uses_glm5_buckets            = description_.uses_glm5_buckets;
         // Match eager MTP's hyper-connection input width.
         graph_params.input_hidden_size =
             static_cast<size_t>(resolveMtpInputHiddenSize(params.hidden_size, params.hc_mult));

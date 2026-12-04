@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 import multiprocessing
@@ -757,9 +758,36 @@ def start_frontend_server_impl(
     return frontend_processes
 
 
+def _is_startup_real_warmup_entry_rank(py_env_configs: PyEnvConfigs) -> bool:
+    parallelism_config = py_env_configs.parallelism_config
+    world_rank = int(parallelism_config.world_rank)
+    world_size = int(parallelism_config.world_size)
+    tp_size = int(parallelism_config.tp_size)
+    if world_size <= 1:
+        return True
+    if tp_size <= 0:
+        raise ValueError(
+            f"parallelism_config.tp_size should be positive, got {tp_size}"
+        )
+
+    layout = RankLayout.from_parallelism_config(parallelism_config)
+    coord = layout.coord_of(world_rank)
+    return coord.pp == 0 and coord.tp == 0
+
+
+def _should_run_startup_real_warmup(py_env_configs: PyEnvConfigs) -> bool:
+    return (
+        py_env_configs.role_config.role_type == RoleType.PREFILL
+        and py_env_configs.model_args.model_type == "glm_5"
+        and py_env_configs.runtime_config.warm_up
+        and py_env_configs.runtime_config.model_warm_up
+        and _is_startup_real_warmup_entry_rank(py_env_configs)
+    )
+
+
 def _setup_startup_warmup_health_gate(py_env_configs: PyEnvConfigs, force=False):
     # Backend restarts reuse this gate: /health stays 503 until a generation is ready.
-    if not force:
+    if not force and not _should_run_startup_real_warmup(py_env_configs):
         os.environ.pop(STARTUP_WARMUP_HEALTH_GATE_FILE_ENV, None)
         return None
 
@@ -971,6 +999,9 @@ def _create_backend_restarter(
         coordinator=coordinator,
         is_shutdown_requested=lambda: process_manager.shutdown_requested,
         gate_file=gate_file,
+        after_ready=(
+            lambda: asyncio.run(_run_startup_real_warmup_grpc(py_env_configs))
+        ) if gate_file and _should_run_startup_real_warmup(py_env_configs) else None,
         ready_timeout_s=startup_timeout,
     )
 
@@ -1127,6 +1158,8 @@ def start_server(py_env_configs: PyEnvConfigs):
             logging.error("[START_SERVER] Health checks failed")
             raise Exception("Health checks failed")
 
+        if startup_warmup_gate_file and _should_run_startup_real_warmup(py_env_configs):
+            asyncio.run(_run_startup_real_warmup_grpc(py_env_configs))
         _mark_startup_warmup_health_gate_ready(startup_warmup_gate_file)
         if backend_restarter is not None:
             backend_restarter.arm()
@@ -1161,6 +1194,106 @@ def start_server(py_env_configs: PyEnvConfigs):
             backend_restarter.coordinator.close()
     if resident_store_name:
         _stop_instance_resident_store(resident_store_name)
+
+
+def _get_startup_real_warmup_token_lens(prompt_limit: int) -> list[int]:
+    token_lens = []
+    value = 2
+    while value <= prompt_limit:
+        token_lens.append(value)
+        value *= 2
+    if not token_lens or token_lens[-1] != prompt_limit:
+        token_lens.append(prompt_limit)
+    return token_lens
+
+
+async def _get_startup_real_warmup_input_lens(
+    client, address: str, timeout_s: float
+) -> list[int]:
+    status = await client.get_worker_status(
+        address, timeout_s, include_warmup_input_limit=True
+    )
+    # The worker has already reserved space for generation and speculation.
+    limit = status.max_warmup_input_tokens
+    if limit <= 0:
+        raise ValueError(
+            f"GLM5 warmup worker {address} reported no positive input limit "
+            f"(max_warmup_input_tokens={limit})"
+        )
+    return _get_startup_real_warmup_token_lens(limit)
+
+
+def _get_startup_real_warmup_grpc_addresses(py_env_configs: PyEnvConfigs):
+    from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
+
+    parallelism_config = py_env_configs.parallelism_config
+    resolve_trace = None
+    try:
+        addrs = get_dp_rpc_addresses(py_env_configs)
+        if addrs:
+            return addrs
+    except Exception:
+        resolve_trace = traceback.format_exc()
+
+    world_size = int(parallelism_config.world_size)
+    if world_size > 1:
+        if resolve_trace:
+            logging.warning(
+                "failed to resolve startup real warmup grpc addrs from world info, "
+                "trace=%s",
+                resolve_trace,
+            )
+        raise RuntimeError(
+            "failed to resolve startup real warmup grpc entry address "
+            "in multi-rank mode; refusing to fallback to local rpc_server_port"
+        )
+    if resolve_trace:
+        logging.warning(
+            "failed to resolve startup real warmup grpc addrs from world info, "
+            "fallback to local rpc_server_port, trace=%s",
+            resolve_trace,
+        )
+    return [f"127.0.0.1:{int(py_env_configs.server_config.rpc_server_port)}"]
+
+
+async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs):
+    from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+    from rtp_llm.cpp.model_rpc.model_rpc_client import ModelRpcClient
+
+    timeout_s = float(os.environ.get("DSV4_STARTUP_REAL_WARMUP_TIMEOUT_S", 600))
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"startup warmup timeout must be finite and positive, got {timeout_s}")
+    client_config = (
+        py_env_configs.grpc_config.get_client_config()
+        if py_env_configs.grpc_config is not None
+        else {}
+    )
+    capacity_errors = (
+        ExceptionType.EXCEEDS_KV_CACHE_MAX_LEN,
+        ExceptionType.LONG_PROMPT_ERROR,
+    )
+    for address in _get_startup_real_warmup_grpc_addresses(py_env_configs):
+        client = ModelRpcClient(
+            addresses=[address],
+            client_config=client_config,
+            max_rpc_timeout_ms=int(timeout_s * 1000),
+        )
+        try:
+            lengths = await _get_startup_real_warmup_input_lens(client, address, timeout_s)
+            warmed = False
+            for length in lengths:
+                request_id = time.time_ns() // 1000
+                try:
+                    await client.run_startup_prefill_warmup(address, length, request_id, timeout_s)
+                except FtRuntimeException as error:
+                    if error.exception_type not in capacity_errors or (not warmed and length == lengths[-1]):
+                        raise
+                    logging.warning("Skipping GLM5 warmup length %d on %s: %s", length, address, error)
+                    continue
+                warmed = True
+                logging.info("GLM5 startup warmup completed on %s for %d tokens", address, length)
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

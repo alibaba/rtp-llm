@@ -5,6 +5,8 @@ import torch
 from torch import nn
 
 from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
+from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import MlaImplBase
+from rtp_llm.ops.compute_ops import PyModelInputs
 
 
 class Glm5MtpIndexerStateTest(unittest.TestCase):
@@ -18,9 +20,7 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
     def reuse(self, positions):
         return self.model._get_mtp_reuse_topk_indices(
             torch.zeros(len(positions), 8),
-            SimpleNamespace(
-                fmha_params=SimpleNamespace(positions_d=torch.tensor(positions))
-            ),
+            torch.tensor(positions),
         )
 
     def test_seed_rows_follow_request_order(self):
@@ -83,9 +83,7 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.model._get_mtp_reuse_topk_indices(
                 torch.zeros(2, 8),
-                SimpleNamespace(
-                    fmha_params=SimpleNamespace(positions_d=torch.tensor([1]))
-                ),
+                torch.tensor([1]),
             )
 
     def test_disabled_share_is_noop(self):
@@ -98,13 +96,52 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.model.set_mtp_indexer_role(3)
 
+    def test_graph_clone_runs_draft_forward_with_its_frontend(self):
+        model = self.model
+        model.config.num_layers = 0
+        model.config.vocab_size = 4
+        model.config.capture_aux_hidden_layer_ids = []
+        model.parallelism_config = model.weight = model.moe_config = None
+        model.fmha_config = model.py_hw_kernel_config = None
+        model.max_generate_batch_size = 2
+        model.device_type = torch.device("cpu")
+        model.layers = nn.ModuleList()
+        model.embed_tokens = nn.Embedding(4, 2)
+        model.embed_tokens.tp_size = 1
+        model.pre_fc_norm_embedding = model.pre_fc_norm_hidden = nn.Identity()
+        model.fc = nn.Identity()
+        model.norm = lambda hidden, residual: (hidden + residual, residual)
+        model._mtp_indexer_share_enabled = False
+        inputs = PyModelInputs(
+            input_ids=torch.tensor([1]),
+            input_hiddens=torch.tensor([[2.0, 3.0]]),
+        )
+        embeddings = model.embed_tokens(inputs.input_ids)
+        positions = torch.tensor([0])
+        dense = SimpleNamespace(fmha_params=SimpleNamespace(positions_d=positions))
+        mla = MlaImplBase.__new__(MlaImplBase)
+        mla.mtp_positions = positions
+        for frontend in (None, object()):
+            model._mtp_frontend_native = frontend
+            clone = model.clone_for_cuda_graph()
+            self.assertIs(clone._mtp_frontend_native, frontend)
+            for backend, expected_embeddings in (
+                (object(), embeddings),
+                (dense, embeddings),
+                ({"default": mla}, torch.zeros_like(embeddings)),
+            ):
+                with self.subTest(fused=frontend is not None, backend=type(backend)):
+                    actual = clone(inputs, fmha_impl=backend).hidden_states
+                    expected = torch.cat(
+                        (expected_embeddings, inputs.input_hiddens), -1
+                    )
+                    torch.testing.assert_close(actual, expected)
+
     def test_only_position_zero_embedding_is_masked(self):
         embeddings = torch.arange(12).reshape(3, 4).float()
         result = self.model._mask_position_zero_embeddings(
             embeddings,
-            SimpleNamespace(
-                fmha_params=SimpleNamespace(positions_d=torch.tensor([0, 5, 0]))
-            ),
+            torch.tensor([0, 5, 0]),
         )
         expected = embeddings.clone()
         expected[[0, 2]] = 0

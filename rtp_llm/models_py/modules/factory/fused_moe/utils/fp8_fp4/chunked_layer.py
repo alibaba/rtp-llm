@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from functools import singledispatch
 from typing import Callable, ContextManager, Dict, Iterable, Optional
 
 import torch
@@ -238,6 +239,11 @@ def _get_or_create_final_out(
     return cached
 
 
+@singledispatch
+def _uses_chunked_mega_moe(layer: nn.Module) -> bool:
+    return False
+
+
 @contextmanager
 def synchronized_moe_chunk_plan(
     layers: Iterable[nn.Module],
@@ -248,8 +254,6 @@ def synchronized_moe_chunk_plan(
     synchronized_tokens: Optional[int] = None,
 ):
     """Share one EP MAX token count across all prefill layers and recipes."""
-    from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
-
     phase_token = _MOE_DECODE_FORWARD.set(is_decode_forward)
     plan_token = None
     try:
@@ -263,11 +267,7 @@ def synchronized_moe_chunk_plan(
             for layer in modules
         )
         needs_sync = not is_decode_forward and any(
-            (
-                not getattr(layer, "_is_decode_role", False)
-                and getattr(layer, "strategy_name", None) in MEGA_MOE_STRATEGIES
-                and getattr(layer, "chunking_enabled", False)
-            )
+            _uses_chunked_mega_moe(layer)
             or (
                 not getattr(executor, "_is_decode_role", False)
                 and getattr(executor, "_prepared_policy", None) is not None
@@ -470,3 +470,14 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
             out=output,
         )
         return output.view(shape)
+
+
+@_uses_chunked_mega_moe.register
+def _chunked_fp8_fp4_uses_mega_moe(layer: ChunkedFp8Fp4MoeLayer) -> bool:
+    from rtp_llm.config.mega_moe import is_mega_moe_strategy
+
+    return (
+        not layer._is_decode_role
+        and layer.chunking_enabled
+        and is_mega_moe_strategy(layer.strategy_name)
+    )

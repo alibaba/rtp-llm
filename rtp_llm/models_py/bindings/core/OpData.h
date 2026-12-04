@@ -134,6 +134,7 @@ struct GptModelInputs {
     // V4.1 bounded verification uses packed query rows with ragged request
     // lengths. Independent of is_target_verify, which also classifies proposal.
     bool is_packed_target_verify = false;
+    bool uniform_verify_lengths = false;
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;
