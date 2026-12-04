@@ -103,20 +103,24 @@ def try_build_text_rope(positions, config, style, *, dtype, device, inv_freq=Non
 @triton.jit
 def _partial_rope(X, COS, SIN, OUT, HEADS: tl.constexpr, ROW_STRIDE: tl.constexpr):
     row = tl.program_id(0)
+    token = (row // HEADS).to(tl.int64)
+    head = (row % HEADS).to(tl.int64)
     column = tl.arange(0, 128)
     paired = tl.where(column < 32, column + 32, column - 32)
-    offset = row // HEADS * ROW_STRIDE + row % HEADS * 128
+    offset = token * ROW_STRIDE + head * 128
     value = tl.load(X + offset + column)
     other = tl.load(X + offset + paired, column < 64, other=0)
-    cosine = tl.load(COS + row // HEADS * 64 + column, column < 64, other=0)
-    sine = tl.load(SIN + row // HEADS * 64 + column, column < 64, other=0)
+    cosine = tl.load(COS + token * 64 + column, column < 64, other=0)
+    sine = tl.load(SIN + token * 64 + column, column < 64, other=0)
     rotated = tl.where(column < 32, -other.to(tl.float32), other.to(tl.float32))
     # Eager BF16 materializes each product before adding them. Preserve both
     # products and the final cast, including when the fused kernel uses FP32.
     first = (value.to(tl.float32) * cosine.to(tl.float32)).to(tl.bfloat16)
     second = (rotated * sine.to(tl.float32)).to(tl.bfloat16)
     output = (first.to(tl.float32) + second.to(tl.float32)).to(tl.bfloat16)
-    tl.store(OUT + row * 128 + column, tl.where(column < 64, output, value))
+    tl.store(
+        OUT + row.to(tl.int64) * 128 + column, tl.where(column < 64, output, value)
+    )
 
 
 def try_apply_partial_rope(x, cos, sin, *, output_dtype=None):

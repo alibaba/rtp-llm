@@ -59,6 +59,20 @@ py_test(
 )
 
 py_test(
+    name = "layernorm_gated_test",
+    srcs = ["layernorm_gated_test.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {
+        "gpu": "L20_CU13",
+        "gpu_count": "1",
+    },
+    tags = ["L20_CU13"],
+)
+
+py_test(
     name = "fp8_small_quant_test",
     srcs = ["fp8_small_quant_test.py"],
     deps = ["//rtp_llm:testlib"],
