@@ -212,22 +212,33 @@ py_test(
     name = "deepseek_v41_processor_test",
     srcs = ["deepseek_v41_processor_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "deepseek_v41_vision_test",
     srcs = ["deepseek_v41_vision_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13", "open_skip"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "deepseek_vision_test",
     srcs = ["deepseek_vision_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13", "open_skip"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
