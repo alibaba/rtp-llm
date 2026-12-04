@@ -3747,13 +3747,11 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 workload,
                 native_handoff_batch_ids=native_handoff_batch_ids,
                 admission_running_requests=base.admission_running_requests,
-                admission_waiting_requests=(
-                    base.admission_waiting_requests + pending_request_count
-                    if base.admission_waiting_requests >= 0 else -1
-                ),
-                admission_waiting_request_ids=tuple(sorted(
-                    set(base.admission_waiting_request_ids) | set(pending_waiting_request_ids)
-                )),
+                # Prepared batches remain prediction workload, but cannot execute
+                # until every member reaches the scheduler admission boundary.
+                # Queue compensation counts only scheduler-admitted waiting work.
+                admission_waiting_requests=base.admission_waiting_requests,
+                admission_waiting_request_ids=base.admission_waiting_request_ids,
                 waiting_request_ids=tuple(
                     sorted(
                         set(base.waiting_request_ids or ())
