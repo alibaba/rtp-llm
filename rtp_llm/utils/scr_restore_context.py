@@ -20,12 +20,22 @@ class RestoreContext:
 
         return read_restore_manifest(self.generation)
 
-    def resolve_world_info(self, current, parallelism_config):
+    def resolve_world_info(self, current, parallelism_config, distribute_config=None):
         """Apply the same endpoint/readiness policy in backend and frontend."""
+        from rtp_llm.utils import scr_vip
         from rtp_llm.utils.scr_endpoint_provider import (
             is_restore_phase,
             resolve_world_info,
         )
+
+        if distribute_config is not None and scr_vip.enabled(parallelism_config):
+            from rtp_llm.utils.gang_info import GangInfoReader
+
+            return scr_vip.validate_world_info(
+                current,
+                parallelism_config,
+                GangInfoReader.from_config(distribute_config),
+            )
 
         manifest = self.endpoint_manifest
         # Single-Pod control channels use loopback; CacheStore and P/D RPC

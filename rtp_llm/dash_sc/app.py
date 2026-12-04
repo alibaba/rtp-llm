@@ -42,7 +42,6 @@ from rtp_llm.ops import SpeculativeType, TaskType
 from rtp_llm.server.backend_rpc_server_visitor import create_backend_rpc_server_visitor
 from rtp_llm.utils.scr_template_lifecycle import get_template_lifecycle
 from rtp_llm.utils.scr_template_utils import (
-    register_backend_visitor_template_hook,
     register_server_config_template_hook,
 )
 
@@ -406,14 +405,13 @@ class DashScApp:
                     render_config=self.py_env_configs.render_config,
                 )
 
+                # Refresh ServerConfig.ip before the visitor hook reads it during fixup.
+                register_server_config_template_hook(self.py_env_configs)
                 backend_visitor = create_backend_rpc_server_visitor(
                     py_env_configs=self.py_env_configs,
                     model_config=model_config,
                     source_role="dash",
                 )
-                # Refresh ServerConfig.ip before the visitor hook reads it during fixup.
-                register_server_config_template_hook(self.py_env_configs)
-                register_backend_visitor_template_hook(backend_visitor, self.py_env_configs)
 
                 base_tok = TokenizerFactory.create(
                     model_config.ckpt_path,

@@ -59,9 +59,18 @@ def start_dash_sc_server(
         logging.info(f"import DashScApp took {time.time() - start_time:.2f}s")
 
     py_env_configs.server_config.frontend_server_id = server_id
+    parallelism = py_env_configs.parallelism_config
+    world_rank = rank_id
+    if (
+        scr_manifest is not None
+        and parallelism.world_size > parallelism.local_world_size
+    ):
+        # The launcher supplies a local serving rank for the participant key.
+        # The virtual address must be selected with the global rank.
+        world_rank += parallelism.world_rank
     set_parallelism_config(
-        py_env_configs.parallelism_config,
-        rank_id,
+        parallelism,
+        world_rank,
         py_env_configs.ffn_disaggregate_config,
         py_env_configs.prefill_cp_config,
     )
@@ -77,8 +86,12 @@ def start_dash_sc_server(
         set_global_controller(global_controller)
         app = DashScApp(py_env_configs)
         def on_prebind() -> None:
-            if scr_manifest is None or not is_scr_template_phase_active():
+            if not is_scr_template_phase_active():
                 return
+            if scr_manifest is None:
+                raise RuntimeError(
+                    "SCR template phase is active but the serving participant manifest is missing"
+                )
             worker_id = scr_manifest.worker_id("dash_sc", f"{rank_id}:{server_id}")
             result = arrive_scr_template_barrier(
                 worker_id=worker_id,

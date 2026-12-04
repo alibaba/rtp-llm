@@ -65,12 +65,13 @@ void getSighandler(int signum, siginfo_t* siginfo, void* ucontext) {
 
 bool installSighandler() {
     // A broken pipe must never terminate a rank. Peers disappear during their
-    // own shutdown (AION helper stdin, RPC sockets around a checkpoint), and a
-    // rank killed that way still ends up inside the checkpoint image. Ignoring
+    // own shutdown (helper stdin, RPC sockets around a checkpoint), and a rank
+    // killed that way still ends up inside the checkpoint image. Ignoring
     // SIGPIPE turns those writes into EPIPE on the normal error path. Python
     // ignores SIGPIPE at startup, but native libraries loaded later can restore
     // the default disposition.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        RTP_LLM_LOG_WARNING("could not ignore SIGPIPE during native signal setup");
         return false;
     }
 

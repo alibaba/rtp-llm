@@ -13,16 +13,17 @@ _sigpipe_warning_logged = False
 def ignore_sigpipe(reason: str = "") -> None:
     """Keep SIGPIPE ignored so a closed pipe yields EPIPE instead of a kill.
 
-    A broken pipe is expected around checkpointing: AION writes to a helper's
-    stdin, RPC peers close sockets, and SCR may tear down a helper before every
-    writer observes it. The default SIGPIPE action terminates the process, which
-    leaves a dead rank inside the checkpoint image and makes the restore resume
-    a broken process group. Ignoring the signal keeps the rank alive and turns
-    the failure into an ``EPIPE``/``BrokenPipeError`` on the write path.
+    A broken pipe is expected around checkpointing: helper processes exit while
+    a rank is still writing to their stdin, RPC peers close sockets, and sCR may
+    tear down a helper before every writer observes it. The default SIGPIPE
+    action terminates the process, which leaves a dead rank inside the
+    checkpoint image and makes the restore resume a broken process group.
+    Ignoring the signal keeps the rank alive and turns the failure into an
+    ``EPIPE``/``BrokenPipeError`` on the write path.
 
-    Python ignores SIGPIPE at startup, but native libraries loaded later (AION,
-    NCCL, RDMA) can install their own handler, so this is re-asserted at startup
-    and again right before a template checkpoint barrier.
+    Python ignores SIGPIPE at startup, but native libraries loaded later (NCCL,
+    RDMA, vendor runtimes) can install their own handler, so this is re-asserted
+    at startup and again right before a template checkpoint barrier.
     """
 
     global _sigpipe_warning_logged
