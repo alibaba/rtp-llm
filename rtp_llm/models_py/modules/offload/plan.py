@@ -46,10 +46,10 @@ def offload_plan_signature(kv_cache, layer_descs) -> tuple:
                 (
                     layer,
                     desc.tag,
-                    getattr(desc.offload, "runtime_group", None),
-                    getattr(desc.offload, "max_selected_rows", None),
-                    getattr(desc.offload, "max_requests", 1),
-                    getattr(desc.offload, "eviction_policy", "rr"),
+                    desc.offload.runtime_group,
+                    desc.offload.max_selected_rows,
+                    desc.offload.max_requests,
+                    desc.offload.eviction_policy,
                     storage.hbm_blocks,
                     storage.rows_per_block,
                     tensor_signature(storage.generations),
@@ -81,7 +81,7 @@ def build_offload_plans(
                 )
             if not enabled:
                 continue
-            shared = getattr(desc.offload, "runtime_group", None)
+            shared = desc.offload.runtime_group
             key = (desc.tag, shared is not None, layer if shared is None else shared)
             groups.setdefault(key, []).append((layer, storage, desc.offload))
 
@@ -94,9 +94,9 @@ def build_offload_plans(
         first = storages[0]
         policies = [
             (
-                getattr(offload, "max_selected_rows", None),
-                getattr(offload, "max_requests", 1),
-                getattr(offload, "eviction_policy", "rr"),
+                offload.max_selected_rows,
+                offload.max_requests,
+                offload.eviction_policy,
             )
             for _, _, offload in entries
         ]
@@ -106,25 +106,22 @@ def build_offload_plans(
         if max_selected_rows == 0:
             max_selected_rows = None
         device = first.generations.device
-        error = shared_errors.get(device)
-        if error is None:
-            error = torch.zeros((), dtype=torch.int32, device=device)
-            shared_errors[device] = error
+        if device not in shared_errors:
+            shared_errors[device] = torch.zeros((), dtype=torch.int32, device=device)
+        error = shared_errors[device]
         tag_key = (tag, device)
-        owners = shared_owners.get(tag_key)
-        if owners is None:
+        if tag_key not in shared_owners:
             total_blocks = int(first.generations.shape[0])
             host_rows = max(
                 (total_blocks - int(first.hbm_blocks)) * int(first.rows_per_block), 1
             )
-            owners = torch.full(
+            shared_owners[tag_key] = torch.full(
                 (host_rows,), 0x7FFFFFFF, dtype=torch.int32, device=device
             )
-            shared_owners[tag_key] = owners
-        stream = shared_streams.get(tag_key)
-        if stream is None:
-            stream = torch.cuda.Stream(device=device)
-            shared_streams[tag_key] = stream
+        owners = shared_owners[tag_key]
+        if tag_key not in shared_streams:
+            shared_streams[tag_key] = torch.cuda.Stream(device=device)
+        stream = shared_streams[tag_key]
         runtime = SparseOffloadRuntime(
             storages,
             max_selected_rows=max_selected_rows,

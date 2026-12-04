@@ -150,7 +150,7 @@ class MegaCSAAdapter:
         attn = block.attn
         main_state = attn._pool_view(CSA_STATE)
         indexer_state = attn._pool_view(INDEXER_STATE)
-        offload = getattr(attn, "offload_plan", None)
+        offload = attn.offload_plan
         if offload is not None:
             staging = attn.compressor.offload_staging
             main_cache = staging.as_strided(
@@ -535,7 +535,7 @@ class MegaCSAAdapter:
         # The fused MQA tail normalizes and rotates q_raw in place.
         q_ready = q_raw.view(batch_size, q_len, g.main_heads, HEAD_DIM)
 
-        if getattr(attn, "offload_plan", None) is not None:
+        if attn.offload_plan is not None:
             attn.compressor.write_offloaded_kv(
                 metadata.pool_write_slot_mappings[CSA_KV][:token_count]
             )

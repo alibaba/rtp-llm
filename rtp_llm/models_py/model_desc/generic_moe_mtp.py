@@ -153,7 +153,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
         return clone
 
     def release_model_offload_resources(self) -> None:
-        if not getattr(self, "_shares_offload_adapters", False):
+        if not self._shares_offload_adapters:
             super().release_model_offload_resources()
 
     def set_mtp_indexer_role(self, role: int) -> None:

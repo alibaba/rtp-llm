@@ -239,7 +239,10 @@ class MlaAttention(nn.Module):
             if not fmha_impl.is_sparse():
                 return None
             if prev_topk_indices is None:
-                local_query_ids = getattr(fmha_impl.cp_params, "total_local_ids", None)
+                cp_params = fmha_impl.cp_params
+                local_query_ids = (
+                    cp_params.total_local_ids if cp_params is not None else None
+                )
                 empty_cp_rank = (
                     fmha_impl.attn_inputs.is_prefill
                     and local_query_ids is not None

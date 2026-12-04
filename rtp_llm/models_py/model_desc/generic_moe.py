@@ -424,6 +424,8 @@ class GenericMoeDecoderLayer(nn.Module):
 class GenericMoeModel(GptModelBase):
     """Generic MoE model supporting Qwen3-MoE, internal model, and other MoE architectures."""
 
+    _shares_offload_adapters: bool = False
+
     def __init__(
         self,
         model_config: ModelConfig,
@@ -532,7 +534,7 @@ class GenericMoeModel(GptModelBase):
         signature = (storage_signature, max_write_rows)
         if self._offload_signature == signature:
             return
-        if getattr(self, "_shares_offload_adapters", False):
+        if self._shares_offload_adapters:
             raise ValueError("GLM MTP graph wrappers must share their KV storage")
         # Drop every old adapter/writer reference before allocating a new
         # metadata generation. Repeated graph-wrapper initialization reuses it.
@@ -597,12 +599,8 @@ class GenericMoeModel(GptModelBase):
             inputs, is_cuda_graph, cuda_graph_selection_mode
         )
         if self.offload_plans:
-            from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
-                SparseMlaImpl,
-            )
-
             default = select_fmha_impl_for_group(result, "default")
-            if not isinstance(default, SparseMlaImpl) or default.is_prefill:
+            if default is None or not default.supports_sparse_kv_offload():
                 raise ValueError("sparse KV offload requires SparseMlaImpl decode")
         return result
 

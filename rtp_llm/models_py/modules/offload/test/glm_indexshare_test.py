@@ -72,23 +72,29 @@ class GlmIndexShareTest(unittest.TestCase):
         self.assertFalse(dsa_layer_has_indexer(value, 0))
 
     def test_short_explicit_pattern_cannot_fall_back_to_frequency(self):
-        for field, pattern in (
-            ("indexer_types", ["full", "shared"]),
-            ("index_topk_pattern", "FS"),
-        ):
-            with self.subTest(field=field):
-                value = config()
-                setattr(value, field, pattern)
-                with self.assertRaisesRegex(
-                    ValueError, f"{field} does not cover layer 2"
-                ):
-                    build_dsa_indexer_groups(value, 4)
+        with self.subTest(field="indexer_types"):
+            value = config()
+            value.indexer_types = ["full", "shared"]
+            with self.assertRaisesRegex(
+                ValueError, "indexer_types does not cover layer 2"
+            ):
+                build_dsa_indexer_groups(value, 4)
+        with self.subTest(field="index_topk_pattern"):
+            value = config()
+            value.index_topk_pattern = "FS"
+            with self.assertRaisesRegex(
+                ValueError, "index_topk_pattern does not cover layer 2"
+            ):
+                build_dsa_indexer_groups(value, 4)
 
     def test_hot_capacity_scales_with_requests_and_speculative_queries(self):
         self.assertEqual(
-            BaseModel._sparse_kv_offload_max_selected_rows(2048, 512, 150, 3), 150 * 4 * 2048
+            BaseModel._sparse_kv_offload_max_selected_rows(2048, 512, 150, 3),
+            150 * 4 * 2048,
         )
-        self.assertEqual(BaseModel._sparse_kv_offload_max_selected_rows(4096, 2048, 2, 0), 8192)
+        self.assertEqual(
+            BaseModel._sparse_kv_offload_max_selected_rows(4096, 2048, 2, 0), 8192
+        )
         for rows in (0, -1, 1024):
             with self.subTest(rows=rows), self.assertRaisesRegex(
                 ValueError, "hot_rows"
@@ -109,7 +115,10 @@ class GlmIndexShareTest(unittest.TestCase):
         model = SimpleNamespace(
             model_config=value,
             max_generate_batch_size=2,
-            kv_cache_config=SimpleNamespace(sparse_kv_offload_hot_rows=2048),
+            kv_cache_config=SimpleNamespace(
+                sparse_kv_offload_hot_rows=2048,
+                sparse_kv_offload_policy="rr",
+            ),
         )
         Glm5._configure_sparse_kv_offload(model)
         runtime_groups = {

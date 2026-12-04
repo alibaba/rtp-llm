@@ -1,4 +1,4 @@
-from typing import Any, Optional, Sequence
+from typing import Any, Optional
 
 
 def _normalise_pattern_entry(entry: Any) -> str:
@@ -12,31 +12,35 @@ def _normalise_pattern_entry(entry: Any) -> str:
     return value
 
 
+def _read_layer_pattern_entry(
+    raw: Any, layer_idx: int, field: str, *, allow_str: bool
+) -> str:
+    try:
+        empty_slice = raw[0:0]
+        length = len(raw)
+    except TypeError as exc:
+        raise ValueError(f"{field} must be a per-layer sequence") from exc
+    if not allow_str and empty_slice == "":
+        raise ValueError(f"{field} must be a per-layer sequence")
+    if not 0 <= layer_idx < length:
+        raise ValueError(f"{field} does not cover layer {layer_idx}")
+    value = _normalise_pattern_entry(raw[layer_idx])
+    if value not in ("full", "shared"):
+        raise ValueError(f"Unsupported DSA indexer type for layer {layer_idx}: {value}")
+    return value
+
+
 def _get_indexer_type(config: Any, layer_idx: int) -> Optional[str]:
     indexer_types = getattr(config, "indexer_types", None)
     if indexer_types is not None:
-        if not isinstance(indexer_types, Sequence) or isinstance(indexer_types, str):
-            raise ValueError("indexer_types must be a per-layer sequence")
-        if not 0 <= layer_idx < len(indexer_types):
-            raise ValueError(f"indexer_types does not cover layer {layer_idx}")
-        value = _normalise_pattern_entry(indexer_types[layer_idx])
-        if value not in ("full", "shared"):
-            raise ValueError(
-                f"Unsupported DSA indexer type for layer {layer_idx}: {value}"
-            )
-        return value
+        return _read_layer_pattern_entry(
+            indexer_types, layer_idx, "indexer_types", allow_str=False
+        )
     pattern = getattr(config, "index_topk_pattern", None)
     if pattern is not None:
-        if not isinstance(pattern, (str, Sequence)):
-            raise ValueError("index_topk_pattern must be a per-layer sequence")
-        if not 0 <= layer_idx < len(pattern):
-            raise ValueError(f"index_topk_pattern does not cover layer {layer_idx}")
-        value = _normalise_pattern_entry(pattern[layer_idx])
-        if value not in ("full", "shared"):
-            raise ValueError(
-                f"Unsupported DSA indexer type for layer {layer_idx}: {value}"
-            )
-        return value
+        return _read_layer_pattern_entry(
+            pattern, layer_idx, "index_topk_pattern", allow_str=True
+        )
     return None
 
 

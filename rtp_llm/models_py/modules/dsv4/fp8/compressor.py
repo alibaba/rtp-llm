@@ -446,6 +446,9 @@ class CompressorFP8(PoolBackedModule):
     layer's ratio (typically 4, overlap=True).
     """
 
+    offload_plan: Any = None
+    offload_staging: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         dim: int,
@@ -632,7 +635,7 @@ class CompressorFP8(PoolBackedModule):
                 "DSV4 FP8 compressor requires fused Triton metadata preparation"
             )
         pool_rows = 0
-        plan = getattr(self, "offload_plan", None)
+        plan = self.offload_plan
         if plan is not None:
             pool_rows = plan.runtime.total_rows
         elif self._kv_pool_view is not None:
@@ -818,7 +821,7 @@ class CompressorFP8(PoolBackedModule):
         slot = block_id * kv_eb + in_block
         valid = boundary & in_capacity & (block_id >= 0)
         if self._kv_pool_view is not None:
-            plan = getattr(self, "offload_plan", None)
+            plan = self.offload_plan
             pool_rows = (
                 plan.runtime.total_rows
                 if plan is not None
@@ -912,7 +915,7 @@ class CompressorFP8(PoolBackedModule):
                 )
 
         with record_function_range("dsv4.fp8.compressor.launch.compress_kv_write"):
-            plan = getattr(self, "offload_plan", None)
+            plan = self.offload_plan
             kv_pool = self._kv_pool_view
             kv_slots = meta.kv_slots
             if plan is not None:

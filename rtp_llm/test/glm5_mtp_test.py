@@ -91,7 +91,10 @@ class Glm5MtpTest(unittest.TestCase):
         model = SimpleNamespace(
             model_config=config,
             max_generate_batch_size=2,
-            kv_cache_config=SimpleNamespace(sparse_kv_offload_hot_rows=2048),
+            kv_cache_config=SimpleNamespace(
+                sparse_kv_offload_hot_rows=2048,
+                sparse_kv_offload_policy="rr",
+            ),
         )
         DeepSeekV2._configure_sparse_kv_offload(model)
         main = next(
@@ -174,6 +177,7 @@ class Glm5MtpTest(unittest.TestCase):
                             enabled=True,
                             max_selected_rows=8,
                             max_requests=2,
+                            eviction_policy="rr",
                             runtime_group=None,
                         ),
                     )

@@ -18,7 +18,13 @@ from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
 class SparseKVOffloadModelTest(unittest.TestCase):
     def _compare_model(
-        self, checkpoint, model_type, fp8, layer_count=None, accuracy=False, indexshare=False
+        self,
+        checkpoint,
+        model_type,
+        fp8,
+        layer_count=None,
+        accuracy=False,
+        indexshare=False,
     ):
         role_size = 1
         devices = list(get_gpu_ids())
@@ -81,7 +87,9 @@ class SparseKVOffloadModelTest(unittest.TestCase):
                 "MODEL_SERVICE_CONFIG": route.model_dump_json(),
             }
             if test_hbm_blocks > 0:
-                env_args["RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS"] = str(test_hbm_blocks)
+                env_args["RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS"] = str(
+                    test_hbm_blocks
+                )
             result = MagaServerManager(
                 env_args=env_args,
                 device_ids=devices[role * role_size : (role + 1) * role_size],
@@ -204,7 +212,8 @@ class SparseKVOffloadModelTest(unittest.TestCase):
                     response.raise_for_status()
                     actual = response.json()
                     self.assertNotIn("error_code", actual)
-                    self.assertIs(actual.get("finished"), True)
+                    self.assertIn("finished", actual)
+                    self.assertIs(actual["finished"], True)
                     self.assertTrue(actual["aux_info"]["pd_sep"])
                     request_metrics.append(actual["aux_info"])
                     self.assertGreater(actual["aux_info"]["input_len"], 3 * 256)

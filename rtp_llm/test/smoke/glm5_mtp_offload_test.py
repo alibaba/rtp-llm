@@ -255,7 +255,9 @@ class Glm5MtpOffloadTest(unittest.TestCase):
             decode = make_manager(1, mtp, graph, offload, label)
             try:
                 start(pending + [decode])
-                runtime_log_offset = len(Path(decode.log_file_path).read_text(errors="replace"))
+                runtime_log_offset = len(
+                    Path(decode.log_file_path).read_text(errors="replace")
+                )
 
                 def generate(item):
                     index, prompt = item
@@ -281,7 +283,8 @@ class Glm5MtpOffloadTest(unittest.TestCase):
                     response.raise_for_status()
                     result = response.json()
                     self.assertNotIn("error_code", result)
-                    self.assertTrue(result.get("finished"))
+                    self.assertIn("finished", result)
+                    self.assertTrue(result["finished"])
                     self.assertTrue(result["aux_info"]["pd_sep"])
                     self.assertEqual(len(result["output_ids"][0]), 32)
                     return result

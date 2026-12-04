@@ -35,7 +35,13 @@ def offload_descs(groups, tag="default"):
             descs[layer].append(
                 SimpleNamespace(
                     tag=tag,
-                    offload=SimpleNamespace(enabled=True, runtime_group=group),
+                    offload=SimpleNamespace(
+                        enabled=True,
+                        runtime_group=group,
+                        max_selected_rows=None,
+                        max_requests=1,
+                        eviction_policy="rr",
+                    ),
                 )
             )
     return descs
@@ -645,7 +651,9 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         for layer, extra in zip(descs, offload_descs({0: (0, 1, 2)}, "csa_kv")):
             layer.extend(extra)
         cache = SimpleNamespace(
-            get_offload_storage=lambda layer, tag: storages.get((layer, tag))
+            get_offload_storage=lambda layer, tag: (
+                storages[(layer, tag)] if (layer, tag) in storages else None
+            )
         )
         plans = build_offload_plans(cache, descs)
         self.assertEqual(len(plans), 6)
