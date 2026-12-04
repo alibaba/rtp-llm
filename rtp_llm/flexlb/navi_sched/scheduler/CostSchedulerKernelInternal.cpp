@@ -1449,6 +1449,8 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(const NaviSchedScheduleC
         return true;
     };
     if (pairOnly && nodeRequests) {
+        // requestCount marks complete candidate membership rather than one virtual move.
+        const bool exactMembership = movedRequest == requestCount;
         // Membership is ordered by original request index. Virtually remove
         // the moved request from its source and merge it into its destination.
         // This preserves running-slot promotion and floating-point sum order.
@@ -1461,7 +1463,7 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(const NaviSchedScheduleC
             // A candidate changes only its own contribution and the request at
             // the running/waiting boundary. Every target reads the same totals
             // from the current assignment.
-            if (assignedTotals && !geometry) {
+            if (assignedTotals && !geometry && !exactMembership) {
                 const auto& assignedRequests = (*nodeRequests)[nodeIndex];
                 const auto  position =
                     static_cast<size_t>(std::lower_bound(assignedRequests.begin(), assignedRequests.end(), movedRequest)
@@ -1543,7 +1545,7 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(const NaviSchedScheduleC
                 assignedRequests += 1.0;
                 inverseTokens += inverseRequestTokenCounts[requestIndex];
             };
-            bool inserted = source;
+            bool inserted = source || exactMembership;
             for (const auto requestIndex : (*nodeRequests)[nodeIndex]) {
                 if (source && requestIndex == movedRequest) {
                     continue;
@@ -1819,7 +1821,13 @@ bool CostSchedulerKernelInternal::improveGroupedAssignment(
                             inverseRequestTokenCounts, tokenNormalizationDenominator,
                             lambda, latencyWeightConcavity, baseline);
     if (!std::isfinite(value)) return false;
-    std::vector<uint32_t> candidate(requestCount);
+    std::vector<std::vector<size_t>> nodeRequests(nodeCount), trialRequests(nodeCount);
+    for (size_t request = 0; request < requestCount; ++request)
+        nodeRequests[nodeIndexes[request]].push_back(request);
+    // Two reusable buffers bound scratch storage even when every target is inspected.
+    std::vector<size_t> sourceBuffer, targetBuffer;
+    sourceBuffer.reserve(requestCount);
+    targetBuffer.reserve(requestCount);
     std::vector<size_t> capacities(nodeCount);
     std::vector<uint8_t> visited(nodeCount, 0);
     std::vector<size_t> requests;
@@ -1843,9 +1851,8 @@ bool CostSchedulerKernelInternal::improveGroupedAssignment(
                 source = node;
         if (source == nodeCount) break;
         visited[source] = 1;
-        requests.clear();
-        for (size_t request = 0; request < requestCount; ++request)
-            if (nodeIndexes[request] == source) requests.push_back(request);
+        requests = nodeRequests[source];
+        trialRequests[source].swap(sourceBuffer);
         const auto originalRejected =
             countRejectedRequests(context, baseline.requestWeightSums);
         auto bestRejected = originalRejected;
@@ -1856,18 +1863,24 @@ bool CostSchedulerKernelInternal::improveGroupedAssignment(
             if (target == source) continue;
             const auto assigned = static_cast<size_t>(baseline.requestWeightSums[target]);
             if (assigned >= capacities[target]) continue;
+            trialRequests[target].swap(targetBuffer);
             size_t previousAmount = 0;
             for (size_t quarter = 1; quarter <= 4 && !exhausted(); ++quarter) {
                 const auto amount = std::min((requests.size() * quarter + 3) / 4,
                                              capacities[target] - assigned);
                 if (amount == 0 || amount == previousAmount) continue;
                 previousAmount = amount;
-                std::copy_n(nodeIndexes, requestCount, candidate.data());
-                for (size_t i = 0; i < amount; ++i) candidate[requests[i]] = target;
+                trialRequests[source].assign(requests.begin() + amount, requests.end());
+                auto &targetRequests = trialRequests[target];
+                targetRequests.clear();
+                std::merge(requests.begin(), requests.begin() + amount,
+                           nodeRequests[target].begin(), nodeRequests[target].end(),
+                           std::back_inserter(targetRequests));
                 const auto pairValue = forwardDiscreteImpl(
-                    context, costs, candidate.data(), requestTokenCounts,
+                    context, costs, nodeIndexes, requestTokenCounts,
                     inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
-                    latencyWeightConcavity, trial, source, target);
+                    latencyWeightConcavity, trial, source, target, &trialRequests,
+                    requestCount, false);
                 ++stats.evaluations;
                 const auto score = value + pairValue - baseline.nodeValues[source] -
                                    baseline.nodeValues[target];
@@ -1887,7 +1900,9 @@ bool CostSchedulerKernelInternal::improveGroupedAssignment(
                     bestAmount = amount;
                 }
             }
+            trialRequests[target].swap(targetBuffer);
         }
+        trialRequests[source].swap(sourceBuffer);
         if (bestTarget == nodeCount) continue;
         for (size_t i = 0; i < bestAmount; ++i) nodeIndexes[requests[i]] = bestTarget;
         // Verify the full objective before committing this planning-only move.
@@ -1901,6 +1916,13 @@ bool CostSchedulerKernelInternal::improveGroupedAssignment(
             for (size_t i = 0; i < bestAmount; ++i) nodeIndexes[requests[i]] = source;
             break;
         }
+        targetBuffer.clear();
+        std::merge(requests.begin(), requests.begin() + bestAmount,
+                   nodeRequests[bestTarget].begin(), nodeRequests[bestTarget].end(),
+                   std::back_inserter(targetBuffer));
+        nodeRequests[bestTarget].swap(targetBuffer);
+        nodeRequests[source].erase(nodeRequests[source].begin(),
+                                   nodeRequests[source].begin() + bestAmount);
         value = acceptedValue;
         baseline = std::move(accepted);
         stats.moves += bestAmount;

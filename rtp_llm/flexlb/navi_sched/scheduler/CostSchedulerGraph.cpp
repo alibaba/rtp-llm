@@ -1427,6 +1427,9 @@ navi::ErrorCode CostSchedulerPrepareKernel::init(navi::KernelInitContext &)
                     _config.discreteRepairAlphaDecay);
     _incidentCaptureDirectory = autil::EnvUtil::getEnv(
         "NAVI_SCHED_INCIDENT_CAPTURE_DIRECTORY", std::string());
+    _incidentMinimumNodeRequests = static_cast<size_t>(std::max<int64_t>(
+        1, autil::EnvUtil::getEnv("NAVI_SCHED_INCIDENT_CAPTURE_MIN_NODE_REQUESTS",
+                                  int64_t(4900))));
     _randomWeightSeed = _config.initialWeightSeed > 0
                             ? _config.initialWeightSeed
                             : static_cast<uint64_t>(autil::TimeUtility::currentTime());
@@ -1496,7 +1499,8 @@ navi::ErrorCode CostSchedulerPrepareKernel::compute(navi::KernelComputeContext &
                 auto state = CostSchedulerGraphState::create(
                     context, config, _workerCount, _randomWeights);
                 if (state && !_incidentCaptureDirectory.empty())
-                    state->armIncidentCapture(_incidentCaptureDirectory);
+                    state->armIncidentCapture(_incidentCaptureDirectory,
+                                              _incidentMinimumNodeRequests);
                 if (!state) {
                     context->fail("scheduler_error");
                     output = std::make_shared<CostSchedulerGraphData>(nullptr, context);

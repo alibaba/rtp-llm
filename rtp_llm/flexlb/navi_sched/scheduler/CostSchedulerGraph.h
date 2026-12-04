@@ -170,7 +170,7 @@ private:
     uint64_t _randomWeightSeed = 0;
     multi_call::RandomGenerator _randomGenerator;
     std::string _incidentCaptureDirectory;
-
+    size_t _incidentMinimumNodeRequests = 4900;
 };
 
 class CostSchedulerRowKernel final : public navi::Kernel {
