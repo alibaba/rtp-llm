@@ -88,7 +88,21 @@ public class CacheMetricsReporter {
         monitor.report(MetricConstant.CACHE_LOCAL_STANDBY_MAPPING_COUNT, mappings);
     }
 
+    public void reportActiveCacheSource(String source, boolean active) {
+        monitor.report(MetricConstant.CACHE_MATCH_ACTIVE_SOURCE, FlexMetricTags.of("source", source), active ? 1 : 0);
+    }
+
+    public void reportStandbyFallback(String reason) {
+        try {
+            monitor.report(MetricConstant.CACHE_MATCH_STANDBY_FALLBACK_QPS, FlexMetricTags.of("reason", reason), 1);
+        } catch (RuntimeException failure) {
+            log.debug("Failed to report standby fallback", failure);
+        }
+    }
+
     private void registerCacheMetrics() {
+        monitor.register(MetricConstant.CACHE_MATCH_ACTIVE_SOURCE, FlexMetricType.GAUGE);
+        monitor.register(MetricConstant.CACHE_MATCH_STANDBY_FALLBACK_QPS, FlexMetricType.QPS);
         monitor.register(MetricConstant.CACHE_LOCAL_STANDBY_CAPACITY_REJECTED_QPS, FlexMetricType.QPS);
         monitor.register(MetricConstant.CACHE_LOCAL_STANDBY_MAPPING_COUNT, FlexMetricType.GAUGE);
         // Engine local cache metrics

@@ -4,7 +4,10 @@ import io.grpc.Status;
 import org.flexlb.balance.endpoint.EndpointRegistry.PrefillRoutingEntry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.cache.match.localstandby.LocalStandbyCacheManager;
+import org.flexlb.cache.monitor.CacheMetricsReporter;
+import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.config.CacheMatchConfiguration;
+import org.flexlb.config.CacheMatchMode;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.cache.HostCacheMatch;
@@ -23,7 +26,10 @@ import static org.mockito.Mockito.*;
 class KvcmRoutingCacheTest {
     private final KvcmGrpcClient client = mock(KvcmGrpcClient.class);
     private final LocalStandbyCacheManager standby = mock(LocalStandbyCacheManager.class);
-    private final KvcmRoutingCache cache = new KvcmRoutingCache(mock(CacheMatchConfiguration.class), client, standby);
+    private final CacheMatchConfiguration config = mock(CacheMatchConfiguration.class);
+    private final CacheMetricsReporter metrics = mock(CacheMetricsReporter.class);
+    private final EngineHealthReporter selected = mock(EngineHealthReporter.class);
+    private final KvcmRoutingCache cache = new KvcmRoutingCache(config, client, standby, metrics);
     private final List<Long> keys = List.of(1L, 2L, 3L, 4L);
     private final List<PrefillRoutingEntry> candidates = List.of(worker(0), worker(1));
 
@@ -50,7 +56,12 @@ class KvcmRoutingCacheTest {
         when(client.findMatchingEngines("id", keys, 16, RoleType.PREFILL, "g"))
                 .thenReturn(Map.of("127.0.0.1:8000", new HostCacheMatch(4, 4),
                         "127.0.0.1:8000@0", new HostCacheMatch(1, 3)));
-        assertEquals(Map.of("127.0.0.1:8000@0", 1.4), cache.match(request(), RoleType.PREFILL, "g", candidates));
+        var matches = cache.match(request(), RoleType.PREFILL, "g", candidates);
+        assertEquals(1.4, matches.score("127.0.0.1:8000@0"));
+        org.junit.jupiter.api.Assertions.assertNull(matches.score("127.0.0.1:8000@1"));
+        matches.reportSelected(selected, RoleType.PREFILL, "127.0.0.1:8000@0", 40);
+        verify(selected).reportSelectedCacheSource(RoleType.PREFILL, "KVCM");
+        verify(selected).reportKvcmSelectedTokens(RoleType.PREFILL, "127.0.0.1:8000@0", 16, 40, 40);
         verifyNoInteractions(standby);
     }
 
@@ -60,6 +71,41 @@ class KvcmRoutingCacheTest {
                 .thenThrow(Status.UNAVAILABLE.asRuntimeException());
         when(standby.findMatchingEngines(keys, RoleType.PREFILL, "g"))
                 .thenReturn(Map.of("127.0.0.1:8000@1", 2));
-        assertEquals(Map.of("127.0.0.1:8000@1", 2.0), cache.match(request(), RoleType.PREFILL, "g", candidates));
+        var matches = cache.match(request(), RoleType.PREFILL, "g", candidates);
+        assertEquals(2.0, matches.score("127.0.0.1:8000@1"));
+        matches.reportSelected(selected, RoleType.PREFILL, "127.0.0.1:8000@1", 64);
+        verify(metrics).reportStandbyFallback("kvcm_query_failure");
+        verify(selected).reportSelectedCacheSource(RoleType.PREFILL, "LOCAL_STANDBY");
+        verifyNoMoreInteractions(selected);
+    }
+
+    @Test
+    void successfulMissRemainsAKvcmDecision() {
+        when(client.findMatchingEngines("id", keys, 16, RoleType.PREFILL, "g")).thenReturn(Map.of());
+        var matches = cache.match(request(), RoleType.PREFILL, "g", candidates);
+        matches.reportSelected(selected, RoleType.PREFILL, "127.0.0.1:8000@0", 64);
+        verify(selected).reportSelectedCacheSource(RoleType.PREFILL, "KVCM");
+        verify(selected).reportKvcmSelectedTokens(RoleType.PREFILL, "127.0.0.1:8000@0", 0, 0, 64);
+        verifyNoInteractions(standby, metrics);
+    }
+
+    @Test
+    void noKeysDoesNotCountAsAKvcmQueryOrFallback() {
+        var context = request();
+        context.getRequest().setBlockCacheKeys(List.of());
+        cache.match(context, RoleType.PREFILL, "g", candidates)
+                .reportSelected(selected, RoleType.PREFILL, "w", 64);
+        verify(selected).reportSelectedCacheSource(RoleType.PREFILL, "NONE");
+        verifyNoMoreInteractions(selected);
+        verifyNoInteractions(standby, client, metrics);
+    }
+
+    @Test
+    void activeSourceIsReportedEvenWithoutTraffic() {
+        when(config.getConfiguredMode()).thenReturn(CacheMatchMode.KVCM);
+        cache.reportActiveSource();
+        verify(metrics).reportActiveCacheSource("KVCM", true);
+        verify(metrics).reportActiveCacheSource("LOCAL_STANDBY", false);
+        verify(metrics).reportActiveCacheSource("LOCAL_SYNC", false);
     }
 }

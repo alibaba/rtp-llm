@@ -65,6 +65,10 @@ import static org.flexlb.constant.MetricConstant.ENGINE_WORKER_INFO_STEP_LATENCY
 import static org.flexlb.constant.MetricConstant.ENGINE_WORKER_NUMBER;
 import static org.flexlb.constant.MetricConstant.FORWARD_TO_MASTER_RESULT;
 import static org.flexlb.constant.MetricConstant.GRPC_SERVER_PROCESS_MS;
+import static org.flexlb.constant.MetricConstant.CACHE_MATCH_SELECTED_SOURCE_QPS;
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_LOCAL_TOKENS;
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_GLOBAL_TOKENS;
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_INPUT_TOKENS;
 import static org.flexlb.constant.MetricConstant.PREFILL_HOTSPOT_DECISION;
 import static org.flexlb.constant.MetricConstant.PREFILL_SELECTED_ESTIMATED_TTFT_MS;
 import static org.flexlb.constant.MetricConstant.PREFILL_SELECTED_EXECUTION_TIME_MS;
@@ -115,6 +119,10 @@ public class EngineHealthReporter {
 
     @PostConstruct
     public void init() {
+        monitor.register(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricType.QPS);
+        monitor.register(KVCM_SELECTED_LOCAL_TOKENS, FlexMetricType.COUNTER);
+        monitor.register(KVCM_SELECTED_GLOBAL_TOKENS, FlexMetricType.COUNTER);
+        monitor.register(KVCM_SELECTED_INPUT_TOKENS, FlexMetricType.COUNTER);
 
         this.monitor.register(ENGINE_STATUS_CHECK_SUCCESS_PERIOD, FlexMetricType.GAUGE);
         this.monitor.register(ENGINE_STATUS_AVAILABLE_CONCURRENCY, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
@@ -436,6 +444,17 @@ public class EngineHealthReporter {
         monitor.report(org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO, FlexMetricTags.of(metricMap), totalActiveExecutorCount);
         metricMap.put("type", "pending-task-total-count");
         monitor.report(org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO, FlexMetricTags.of(metricMap), totalPendingTask);
+    }
+
+    public void reportSelectedCacheSource(RoleType role, String source) {
+        monitor.report(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricTags.of("role", role.name(), "source", source), 1);
+    }
+
+    public void reportKvcmSelectedTokens(RoleType role, String address, long local, long global, long input) {
+        var tags = FlexMetricTags.ofEngine(address, "role", role.name());
+        monitor.report(KVCM_SELECTED_LOCAL_TOKENS, tags, local);
+        monitor.report(KVCM_SELECTED_GLOBAL_TOKENS, tags, global);
+        monitor.report(KVCM_SELECTED_INPUT_TOKENS, tags, input);
     }
 
     public void reportCacheHitMetrics(RoleType roleType, long hitTokens, double hitRatio) {

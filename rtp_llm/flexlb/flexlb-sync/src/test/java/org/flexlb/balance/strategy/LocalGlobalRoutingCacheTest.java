@@ -153,6 +153,7 @@ class LocalGlobalRoutingCacheTest {
                 assertEquals(200L, selected.serverStatus().getDebugInfo().getHitCacheLen());
                 assertEquals(800L, selected.prefillWorkMs());
             }
+            verify(healthReporter).reportSelectedCacheSource(RoleType.PREFILL, "LOCAL_GLOBAL_CACHE");
             verify(healthReporter).reportRoutingSelectedCacheMatchMetrics(RoleType.PREFILL, 200L, 1000L);
 
             localGlobal.setRemoteKvsEnabled(false);

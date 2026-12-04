@@ -132,7 +132,7 @@ public class CostBasedPrefillStrategy {
                 discovery.candidates(), release).hasQueuedMigrationReceiver(migrationSource, discovery.candidates()))) {
             return PlacementResult.blocked(new PlacementKey(roleType, group));
         }
-        Map<String, ? extends Number> cacheMatchResults = discovery.directory().isEmpty() ? Map.of()
+        PrefillCacheMatches cacheMatchResults = discovery.directory().isEmpty() ? PrefillCacheMatches.NONE
                 : getCacheMatchResults(balanceContext, roleType, group, discovery);
         if (discovery.candidates().isEmpty()) {
             return blockedWithDiagnostics(Response.error(roleType.getErrorType()),
@@ -160,14 +160,14 @@ public class CostBasedPrefillStrategy {
             }
             HotspotRedirect redirect = release.isEnabled()
                     ? HotspotRedirect.observe(engineHealthReporter, candidates, choice, migrationSource != null) : null;
-            return registerChoice(balanceContext, roleType, group, candidates, choice, discovery.candidates(), redirect, migrationSource);
+            return registerChoice(balanceContext, roleType, group, candidates, choice, discovery.candidates(), redirect, migrationSource, cacheMatchResults);
         }, attempt -> attempt.status() == PlacementResult.Status.REPLAN);
     }
 
     private PlacementResult<SelectedRole, PlacementKey> registerChoice(
             BalanceContext context, RoleType role, String group, PrefillCandidateSet candidates,
             PrefillCandidateRanking.Choice choice, List<EndpointRegistry.PrefillRoutingEntry> pool,
-            HotspotRedirect redirect, PrefillEndpoint migrationSource) {
+            HotspotRedirect redirect, PrefillEndpoint migrationSource, PrefillCacheMatches matches) {
         long seqLen = context.getRequest().getSeqLen();
         FlexlbConfig config = context.getConfig();
         while (choice.index() >= 0) {
@@ -230,6 +230,11 @@ public class CostBasedPrefillStrategy {
                 SelectedRole selected = SelectedRole.prefill(pin, status, duration, version, work, redirect);
                 try {
                     if (migrationSource == null) {
+                        try {
+                            matches.reportSelected(engineHealthReporter, role, address, seqLen);
+                        } catch (RuntimeException metricFailure) {
+                            Logger.debug("Failed to report selected cache source for {}", address, metricFailure);
+                        }
                         ranking.report(candidates, role, group, index, choice.reason());
                         reportSelectedEstimates(role, endpoint, config, ttft, duration);
                         reportCacheHitMetrics(role, hit, seqLen);
@@ -329,7 +334,7 @@ public class CostBasedPrefillStrategy {
         }
         Request request = balanceContext.getRequest();
         long seqLen = Math.max(0L, request.getSeqLen());
-        Map<String, ? extends Number> cacheMatchResults = discovery.directory().isEmpty() ? Map.of()
+        PrefillCacheMatches cacheMatchResults = discovery.directory().isEmpty() ? PrefillCacheMatches.NONE
                 : getCacheMatchResults(balanceContext, roleType, group, discovery);
         long bestHit = 0L;
         long bestWorkMs = -1L;
@@ -393,7 +398,7 @@ public class CostBasedPrefillStrategy {
     private PrefillCandidateSet evaluateCandidates(
             EndpointDiscovery discovery,
             BalanceContext balanceContext,
-            Map<String, ? extends Number> cacheMatchResults,
+            PrefillCacheMatches cacheMatchResults,
             Map<String, Integer> rejections,
             PrefillEndpoint migrationSource) {
         Request request = balanceContext.getRequest();
@@ -495,35 +500,38 @@ public class CostBasedPrefillStrategy {
         return new EndpointDiscovery(directory, matching);
     }
 
-    private Map<String, ? extends Number> getCacheMatchResults(
+    private PrefillCacheMatches getCacheMatchResults(
             BalanceContext balanceContext,
             RoleType roleType,
             String group,
             EndpointDiscovery discovery) {
+        var keys = balanceContext.getRequest().getBlockCacheKeys();
         if (kvcmCache != null && kvcmCache.enabled()) {
             return kvcmCache.match(balanceContext, roleType, group, discovery.candidates());
         }
         if (localGlobalCache != null && localGlobalCache.enabled()) {
-            return localGlobalCache.match(balanceContext, roleType, discovery.candidates());
+            return PrefillCacheMatches.scored(keys == null || keys.isEmpty() ? PrefillCacheMatches.Source.NONE
+                    : PrefillCacheMatches.Source.LOCAL_GLOBAL_CACHE,
+                    localGlobalCache.match(balanceContext, roleType, discovery.candidates()));
         }
-        List<Long> blockCacheKeys = balanceContext.getRequest().getBlockCacheKeys();
-        return cacheAwareService.findMatchingEngines(
-                blockCacheKeys, roleType, discovery.addresses());
+        return PrefillCacheMatches.scored(keys == null || keys.isEmpty() ? PrefillCacheMatches.Source.NONE
+                : PrefillCacheMatches.Source.LOCAL_SYNC,
+                cacheAwareService.findMatchingEngines(keys, roleType, discovery.addresses()));
     }
 
     private CacheTokenMatch calculateCacheMatch(
             PrefillEndpoint ep,
             String endpointAddress,
-            Map<String, ? extends Number> cacheMatchResults,
+            PrefillCacheMatches cacheMatchResults,
             Request request) {
-        if (cacheMatchResults == null || cacheMatchResults.isEmpty() || request == null) {
+        if (request == null) {
             return CacheTokenMatch.NONE;
         }
         long seqLen = request.getSeqLen();
         if (seqLen <= 0L) {
             return CacheTokenMatch.NONE;
         }
-        Number prefixMatchLength = cacheMatchResults.get(endpointAddress);
+        Number prefixMatchLength = cacheMatchResults.score(endpointAddress);
         if (prefixMatchLength == null || prefixMatchLength.doubleValue() <= 0) {
             return CacheTokenMatch.NONE;
         }

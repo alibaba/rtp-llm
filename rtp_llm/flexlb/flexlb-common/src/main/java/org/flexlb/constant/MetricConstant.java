@@ -5,6 +5,12 @@ package org.flexlb.constant;
  * Use with standard monitoring libraries like Micrometer/Prometheus
  */
 public class MetricConstant {
+    public static final String CACHE_MATCH_ACTIVE_SOURCE = "app.cache.match.active.source";
+    public static final String CACHE_MATCH_SELECTED_SOURCE_QPS = "app.cache.match.selected.source.qps";
+    public static final String CACHE_MATCH_STANDBY_FALLBACK_QPS = "app.cache.match.standby.fallback.qps";
+    public static final String KVCM_SELECTED_LOCAL_TOKENS = "app.cache.kvcm.selected.local.match.tokens";
+    public static final String KVCM_SELECTED_GLOBAL_TOKENS = "app.cache.kvcm.selected.global.match.tokens";
+    public static final String KVCM_SELECTED_INPUT_TOKENS = "app.cache.kvcm.selected.input.tokens";
     public static final String KVCM_QUERY_FAILURE_QPS = "app.cache.kvcm.query.failure.qps";
     public static final String KVCM_QUERY_RETRY_QPS = "app.cache.kvcm.query.retry.qps";
     public static final String CACHE_LOCAL_STANDBY_CAPACITY_REJECTED_QPS =
