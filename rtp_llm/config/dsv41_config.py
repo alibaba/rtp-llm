@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-
 V41_LOW_DETAIL_SIZE = (512, 512)
 
 

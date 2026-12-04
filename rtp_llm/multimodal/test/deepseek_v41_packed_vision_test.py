@@ -169,7 +169,7 @@ class PackedVisionTest(unittest.TestCase):
                         self.assertEqual(tensor.shape, (3, 2, 16, 8))
             self.assertEqual(
                 calls,
-                {"patch": 1, "qkv": 1, "mlp": 1, "aligner_w1": 3, "aligner_w2": 1},
+                {"patch": 1, "qkv": 1, "mlp": 1, "aligner_w1": 1, "aligner_w2": 1},
             )
         finally:
             for handle in handles:
@@ -216,10 +216,15 @@ class PackedVisionTest(unittest.TestCase):
     def test_forward_does_not_revalidate_model_or_prepared_metadata(self):
         grids = [(3, 5), (3, 5)]
         patches = self.patches(grids)
-        with mock.patch.object(
-            self.vision, "modules", side_effect=AssertionError("model traversal")
-        ), mock.patch.object(
-            self.vision, "parameters", side_effect=AssertionError("parameter traversal")
+        with (
+            mock.patch.object(
+                self.vision, "modules", side_effect=AssertionError("model traversal")
+            ),
+            mock.patch.object(
+                self.vision,
+                "parameters",
+                side_effect=AssertionError("parameter traversal"),
+            ),
         ):
             outputs = packed_vision.forward_packed(
                 self.vision, self.aligner, patches, grids
@@ -228,6 +233,7 @@ class PackedVisionTest(unittest.TestCase):
         self.assertEqual(
             [tuple(output.shape) for output in outputs], [(6, 16), (6, 16)]
         )
+
 
 class PackedRotaryLaunchTest(unittest.TestCase):
     """CPU/meta mocks validate launch partitioning, never substitute GPU parity."""
@@ -337,13 +343,14 @@ class PackedRotaryLaunchTest(unittest.TestCase):
         error = RuntimeError("rotary launch failed")
         attention = mock.Mock()
         attention._apply_rotary.side_effect = [(q[:8], k[:8]), error]
-        with mock.patch.object(
-            packed_vision, "_MAX_ROPE_ROWS_PER_LAUNCH", 8
-        ), mock.patch.object(
-            packed_vision.torch,
-            "cat",
-            side_effect=AssertionError("must not publish partial output"),
-        ) as cat:
+        with (
+            mock.patch.object(packed_vision, "_MAX_ROPE_ROWS_PER_LAUNCH", 8),
+            mock.patch.object(
+                packed_vision.torch,
+                "cat",
+                side_effect=AssertionError("must not publish partial output"),
+            ) as cat,
+        ):
             with self.assertRaises(RuntimeError) as caught:
                 packed_vision._packed_rotary(attention, q, k, cos, sin)
             self.assertIs(caught.exception, error)

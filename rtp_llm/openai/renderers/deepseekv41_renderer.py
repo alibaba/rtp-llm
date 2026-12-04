@@ -7,12 +7,7 @@ import sys
 import uuid
 from collections.abc import Mapping
 
-from rtp_llm.config.dsv41_config import V41Config
-from rtp_llm.multimodal.greennet_hook import greennet_enabled
-from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
-    V41ImageProcessorConfig,
-    prepare_vl_inputs_from_token_ids,
-)
+from rtp_llm.config.dsv41_config import V41Config, v41_image_detail_size
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.openai.api_datatype import (
     DeltaMessage,
@@ -38,6 +33,7 @@ from rtp_llm.openai.renderers.v41_recipe import (
     resolve_thinking,
 )
 from rtp_llm.openai.renderers.v41_stream import V41StreamParser
+from rtp_llm.ops import MMPreprocessConfig
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 IMAGE_PLACEHOLDER = "<\uff5cdeepseek_image\uff5c>"
@@ -101,8 +97,8 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     detector_class = DeepSeekV41Detector
     dsml_tool_calls_marker = "<\uff5cDSML\uff5c calls>"
     parses_user_stop_sequences = True
-    # Main transports canonical image spans through its typed V4.1 channel.
-    # Keep request-owned preprocessing off the frontend event loop.
+    # Recipe rendering/tokenization is CPU-only. Image decode/preprocessing is
+    # owned by the normal multimodal engine, not by this frontend thread.
     render_chat_in_thread = True
 
     def __init__(self, tokenizer, *args, **kwargs):
@@ -123,9 +119,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
-        config = V41Config.from_path(ckpt_path)
-        self.image_token_id = config.image_token_id
-        self.image_processor_config = V41ImageProcessorConfig.from_model_config(config)
+        self.image_token_id = V41Config.from_path(ckpt_path).image_token_id
         return module
 
     def _create_detector(self, request):
@@ -182,28 +176,26 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _build_prompt(self, request):
         return self._encode_request(request)[0].text
 
-    def prepare_v41_inputs(self, request, *, url_loader=None, output_budget=None):
+    def render_chat(self, request):
         prompt, media = self._encode_request(request)
         try:
-            return prepare_vl_inputs_from_token_ids(
-                self.prompt_tokenizer.encode(prompt),
-                media["images"],
-                self.image_processor_config,
-                prompt=prompt.text,
-                url_loader=url_loader,
-                retain_source_bytes=greennet_enabled(),
-            )
+            input_ids = self.prompt_tokenizer.encode(prompt)
+            images = media["images"]
+            urls = _image_records_to_urls(input_ids, images, self.image_token_id)
+            configs = [
+                MMPreprocessConfig(*v41_image_detail_size(image.get("detail")))
+                for image in images
+            ]
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS, str(error)
             ) from error
-
-    def render_chat(self, request):
-        prepared = self.prepare_v41_inputs(request)
         return RenderedInputs(
-            input_ids=list(prepared.token_ids),
-            rendered_prompt=prepared.prompt,
-            v41_inputs=prepared,
+            input_ids=input_ids,
+            rendered_prompt=prompt.text,
+            preprocess_configs=configs,
+            input_urls=urls,
+            input_urls_type=[MMUrlType.IMAGE] * len(urls),
         )
 
     def _build_tool_call_structural_tag(self, request):

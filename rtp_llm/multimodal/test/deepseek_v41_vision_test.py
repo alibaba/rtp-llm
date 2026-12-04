@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from safetensors import safe_open
@@ -22,6 +22,7 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_vision import (
     _vision_cos_sin,
     apply_rotary,
 )
+from rtp_llm.multimodal.test.deepseek_v41_test_helpers import tiny_config
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 VISION_SHA256 = "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"
@@ -34,35 +35,6 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_vision import (
     DeepSeekV41VisionEmbedding,
 )
-
-
-def tiny_config():
-    return V41Config.from_dict(
-        {
-            "text_config": {
-                "hidden_size": 8,
-                "vocab_size": 129280,
-                "max_position_embeddings": 128,
-            },
-            "vision_config": {
-                "hidden_size": 8,
-                "intermediate_size": 16,
-                "num_attention_heads": 2,
-                "num_hidden_layers": 1,
-                "patch_size": 14,
-                "downsample_ratio": 3,
-                "rope_theta": 10000.0,
-                "max_image_tokens": 1024,
-                "min_pixels": 295936,
-            },
-            "quantization_config": {},
-            "dtype": "bfloat16",
-            "bos_token_id": 0,
-            "eos_token_id": 1,
-            "pad_token_id": 2,
-            "image_token_id": 129264,
-        }
-    )
 
 
 def runtime_image(value=0.25):
@@ -80,6 +52,69 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
             for parameter in adapter.parameters():
                 parameter.fill_(0.125)
         return adapter
+
+    def test_legacy_prepared_rpc_and_embedded_inputs_share_encoder(self):
+        from rtp_llm.config.exceptions import FtRuntimeException
+        from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import MultimodalInputsPB
+        from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
+
+        image = runtime_image()
+        adapter = self.make_adapter()
+        engine = object.__new__(MMProcessEngine)
+        engine.mm_part = adapter
+        engine._scheduler = SimpleNamespace(max_request_images=2)
+        engine.vit_config = SimpleNamespace(mm_timeout_ms=10000)
+        engine._greennet_enabled = Mock(return_value=False)
+        engine.inc_query_num = Mock()
+        engine.dec_query_num = Mock()
+
+        def compute(items, deadline):
+            self.assertTrue(all(item.deadline == deadline for item in items))
+            return (
+                [adapter.embedding(item.preprocess_result)[0] for item in items],
+                [],
+                [],
+            )
+
+        engine._compute_embeddings = Mock(side_effect=compute)
+        request = MultimodalInputsPB()
+        request.v41_inputs.schema_version = 1
+        record = request.v41_inputs.images.add(
+            start=0,
+            n_vit_h=3,
+            n_vit_w=3,
+            types=[0, 1, 2, 3],
+            processor_identity="3cf6582d615644280bdd12f95137eb53f08089e784145851435222cd43587843",
+        )
+        record.patches.data_type = record.patches.BF16
+        record.patches.shape.extend(image.patches.shape)
+        record.patches.bf16_data = image.patches.view(torch.uint8).numpy().tobytes()
+        result = engine.get_prepared_v41_result(request, 10000, None)
+        torch.testing.assert_close(result.embeddings[0], adapter.embedding(image)[0])
+
+        # The embedded C++ caller sends CPU tensors, including a token-type vector.
+        embedded = dict(
+            start=0,
+            n_vit_h=3,
+            n_vit_w=3,
+            types=torch.tensor([0, 1, 2, 3]),
+            patches=image.patches,
+            processor_identity=record.processor_identity,
+        )
+        torch.testing.assert_close(
+            engine.submit_v41([embedded]).embeddings[0], result.embeddings[0]
+        )
+        engine._compute_embeddings.reset_mock()
+        with self.assertRaises(FtRuntimeException):
+            engine.submit_v41([embedded, {**embedded, "start": 1}])
+        record.types[0] = 99
+        with self.assertRaises(FtRuntimeException):
+            engine.get_prepared_v41_result(request, 10000, None)
+        record.types[0] = 0
+        engine._greennet_enabled.return_value = True
+        with self.assertRaisesRegex(FtRuntimeException, "original image"):
+            engine.get_prepared_v41_result(request, 10000, True)
+        engine._compute_embeddings.assert_not_called()
 
     def test_real_cpu_forward_returns_complete_canonical_span(self):
         adapter = self.make_adapter()

@@ -26,14 +26,19 @@ from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from rtp_llm.config.dsv41_config import v41_image_detail_size
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.metrics import GaugeMetrics, kmonitor
+from rtp_llm.config.mm_download_domains import check_download_urls
+from rtp_llm.config.py_config_modules import VitConfig
+from rtp_llm.metrics import AccMetrics, GaugeMetrics, kmonitor
 from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import resize_geometry
-from rtp_llm.multimodal.mm_error_messages import MMErr
+from rtp_llm.multimodal.mm_error_messages import MMErr, media_error_detail
 from rtp_llm.multimodal.vit_metrics import (
+    VIT_PHASE_METRICS,
     collect_vit_preprocess_metrics,
     record_vit_preprocess_value,
+    vit_http_phase_timer,
     vit_preprocess_timer,
 )
+from rtp_llm.telemetry import vit_media
 
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
@@ -79,10 +84,11 @@ def _image_download_chunks(response, deadline, cancellation_event):
         yield from response.iter_content(chunk_size=1)
 
 
+@vit_media.download
 def load_image_source(
     url,
     download_headers="",
-    max_file_size_kb=10 * 1024,
+    max_file_size_kb=VitConfig.DEFAULT_MM_IMAGE_MAX_FILE_SIZE_KB,
     *,
     deadline=None,
     cancellation_event=None,
@@ -95,40 +101,75 @@ def load_image_source(
     """
     from rtp_llm.multimodal.multimodal_util import (
         _check_download,
-        _get_http_heads,
-        _record_download_time,
         get_bytes_io_from_url,
-        request_get,
         url_data_cache_,
     )
 
-    max_bytes = 10 * 1024 * 1024
-    if max_file_size_kb is not None and max_file_size_kb > 0:
-        max_bytes = min(max_bytes, max_file_size_kb * 1024)
     deadline = image_download_deadline(deadline)
     if not url.startswith(("http://", "https://")):
         return get_bytes_io_from_url(
             url,
             download_headers,
-            max_file_size_kb=max_bytes // 1024,
+            max_file_size_kb=max_file_size_kb,
             deadline=deadline,
             cancellation_event=cancellation_event,
         )
-    cached = url_data_cache_.check_cache(url)
-    if cached is not None:
+    check_download_urls((url,))
+
+    from rtp_llm.multimodal.media_network import current_network, read_native_source
+
+    max_bytes = max(0, max_file_size_kb or 0) * 1024
+    network = current_network.get()
+    if network is not None:
+        return read_native_source(
+            network,
+            url,
+            download_headers,
+            max_bytes,
+            deadline,
+            cancellation_event,
+            v41=True,
+        )
+
+    content, hit = url_data_cache_.get_or_load(
+        url,
+        download_headers,
+        lambda: _download_image_source(
+            url, download_headers, max_bytes, deadline, cancellation_event
+        ),
+        deadline,
+    )
+    if hit:
         try:
             _check_download(deadline, cancellation_event)
         except TimeoutError as error:
             raise FtRuntimeException(
                 ExceptionType.MM_DOWNLOAD_FAILED,
-                "Temporary multimodal download failure",
+                f"{MMErr.DL_TIMEOUT}: {media_error_detail(error)}",
             ) from error
-        source = cached.getvalue()
-        if len(source) > max_bytes:
+        if max_bytes and content.getbuffer().nbytes > max_bytes:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS, "Multimodal file size is too large"
             )
-        return BytesIO(source)
+        vit_media.download_cache_hit()
+    if VIT_PHASE_METRICS:
+        record_vit_preprocess_value(
+            AccMetrics.VIT_URL_SOURCE_QPS_METRIC,
+            1,
+            {"source": "cache" if hit else "load"},
+        )
+    return content
+
+
+def _download_image_source(
+    url, download_headers, max_bytes, deadline, cancellation_event
+):
+    from rtp_llm.multimodal.multimodal_util import (
+        _check_download,
+        _get_http_heads,
+        _record_download_time,
+        request_get,
+    )
 
     for attempt in range(3):
         started = time.monotonic()
@@ -136,31 +177,36 @@ def load_image_source(
         download_recorded = False
         try:
             _check_download(deadline, cancellation_event)
-            with request_get(
-                url,
-                _get_http_heads(download_headers),
-                timeout=(_IMAGE_CONNECT_TIMEOUT_S, _IMAGE_READ_TIMEOUT_S),
-                deadline=deadline,
-                cancellation_event=cancellation_event,
-            ) as response:
+            with vit_http_phase_timer("headers"):
+                reply = request_get(
+                    url,
+                    _get_http_heads(download_headers),
+                    timeout=(_IMAGE_CONNECT_TIMEOUT_S, _IMAGE_READ_TIMEOUT_S),
+                    deadline=deadline,
+                    cancellation_event=cancellation_event,
+                )
+            with reply as response:
                 status = response.status_code
                 if status in (408, 429, 500, 502, 503, 504):
                     raise requests.ConnectionError("temporary image download failure")
                 if status != 200:
                     raise ValueError("image download failed")
                 content = BytesIO()
-                for chunk in _image_download_chunks(
-                    response, deadline, cancellation_event
-                ):
+                with vit_http_phase_timer("body"):
+                    for chunk in _image_download_chunks(
+                        response, deadline, cancellation_event
+                    ):
+                        _check_download(deadline, cancellation_event)
+                        if max_bytes and content.tell() + len(chunk) > max_bytes:
+                            raise ValueError("Multimodal file size is too large")
+                        content.write(chunk)
                     _check_download(deadline, cancellation_event)
-                    if content.tell() + len(chunk) > max_bytes:
-                        raise ValueError("Multimodal file size is too large")
-                    content.write(chunk)
-                _check_download(deadline, cancellation_event)
+                if VIT_PHASE_METRICS:
+                    record_vit_preprocess_value(
+                        GaugeMetrics.VIT_HTTP_BODY_BYTES_METRIC, content.tell()
+                    )
                 content.seek(0)
-            # A caller may close or mutate its stream; retain a private cache buffer.
-            url_data_cache_.insert_cache(url, content)
-            return BytesIO(content.getvalue())
+            return content
         except (
             requests.RequestException,
             ReadTimeoutError,
@@ -191,12 +237,17 @@ def load_image_source(
                     TimeoutError,
                 ),
             )
+            detail = (
+                f"HTTP {status}"
+                if status is not None and status != 200
+                else media_error_detail(error)
+            )
             if not transient:
                 message = (
-                    "Multimodal file size is too large"
+                    MMErr.FILE_TOO_LARGE
                     if isinstance(error, ValueError)
-                    and str(error) == "Multimodal file size is too large"
-                    else "Failed to download multimodal content"
+                    and str(error) == MMErr.FILE_TOO_LARGE
+                    else f"{MMErr.DL_FAILED}: {detail}"
                 )
                 raise FtRuntimeException(
                     ExceptionType.INVALID_PARAMS, message
@@ -205,13 +256,18 @@ def load_image_source(
             if attempt == 2 or remaining <= 0:
                 raise FtRuntimeException(
                     ExceptionType.MM_DOWNLOAD_FAILED,
-                    "Temporary multimodal download failure",
+                    f"Temporary multimodal download failure: {detail}",
                 ) from error
             delay = min(0.2 * 2**attempt, remaining)
-            if cancellation_event is not None:
-                cancellation_event.wait(delay)
-            else:
-                time.sleep(delay)
+            if VIT_PHASE_METRICS:
+                record_vit_preprocess_value(
+                    AccMetrics.VIT_HTTP_SOURCE_RETRY_QPS_METRIC, 1
+                )
+            with vit_http_phase_timer("backoff"):
+                if cancellation_event is not None:
+                    cancellation_event.wait(delay)
+                else:
+                    time.sleep(delay)
             # The next attempt checks cancellation/deadline inside the try, so
             # backoff deadline expiry keeps the same download error contract.
         finally:
@@ -239,9 +295,9 @@ class V41ImageProcessorConfig:
             vision_max_n_token=vision["max_image_tokens"],
             vision_min_pixels=vision["min_pixels"],
             vision_max_wh_ratio=vision.get("max_wh_ratio"),
-            image_token_id=config.image_token_id,
-            vocab_size=config.text["vocab_size"],
-            max_seq_len=config.text["max_position_embeddings"],
+            image_token_id=getattr(config, "image_token_id", cls.image_token_id),
+            vocab_size=config.text.get("vocab_size", cls.vocab_size),
+            max_seq_len=config.text.get("max_position_embeddings", cls.max_seq_len),
         )
 
     @property
@@ -306,11 +362,16 @@ def plan_image_grid(width: int, height: int, config: V41ImageProcessorConfig):
     return llm_h, llm_w, best_height, best_width
 
 
-def preprocess_image(image: Image.Image, config: V41ImageProcessorConfig):
+def preprocess_image(
+    image: Image.Image,
+    config: V41ImageProcessorConfig,
+    *,
+    grid: tuple[int, int, int, int] | None = None,
+):
     # Pillow decodes lazily; conversion must be inside the decode timer.
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC, _METRIC_TAGS):
         image = image.convert("RGB")
-    return _preprocess_rgb_image(image, config)
+    return _preprocess_rgb_image(image, config, grid=grid)
 
 
 def _preprocess_rgb_image(
@@ -318,7 +379,7 @@ def _preprocess_rgb_image(
 ):
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_RESIZE_RT_US_METRIC, _METRIC_TAGS):
         llm_h, llm_w, best_height, best_width = grid or plan_image_grid(
-            image.width, image.height, config
+            *image.size, config
         )
         patch = config.vision_patch_size
         vit_h, vit_w = best_height // patch, best_width // patch
@@ -358,11 +419,33 @@ def _rgb_tensor(image: Image.Image) -> torch.Tensor:
         )
 
 
-def _preprocess_rgb_on_device(rgb, target_hw, patch_size, device, *, tables=None):
-    """Only the GPU-owning caller may enter this boundary; no D2H round trip."""
+def _patch_rows_view(out, patches, patch_size):
+    """4D patch view of a direct-write row slice (contiguous or K-pad strided)."""
+    if out.is_contiguous():
+        return out.view(patches, 3, patch_size, patch_size)
+    inner = patch_size * patch_size
+    return out.as_strided(
+        (patches, 3, patch_size, patch_size),
+        (out.stride(0), inner, patch_size, 1),
+    )
+
+
+def _preprocess_rgb_on_device(
+    rgb, target_hw, patch_size, device, *, tables=None, out=None
+):
+    """Only the GPU-owning caller may enter this boundary; no D2H round trip.
+
+    ``out`` may be a CUDA BF16 row slice of a packed patch buffer with exactly
+    n_patches rows of 3 * patch_size**2 data columns: contiguous, or row-strided
+    (stride (s, 1), s >= K) when the buffer carries K-pad zero tail columns.
+    The direct-write preprocess entry fills it with the identical kernels
+    (bit-exact); when that entry declines, the original allocation runs and
+    copies into out.
+    """
     from rtp_llm.models_py.modules.dsv41.vision_preprocess_triton import (
         is_supported_shape,
         preprocess_rgb_u8,
+        preprocess_rgb_u8_into,
     )
     from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
@@ -377,6 +460,17 @@ def _preprocess_rgb_on_device(rgb, target_hw, patch_size, device, *, tables=None
         if torch.cuda.is_current_stream_capturing():
             raise ValueError("V4.1 GPU preprocessing cannot run inside CUDA capture")
         pixels = rgb.to(device=device)
+        if out is not None:
+            patches = target_hw[0] // patch_size * (target_hw[1] // patch_size)
+            if preprocess_rgb_u8_into(
+                pixels, target_hw, out, patch_size=patch_size, tables=tables
+            ):
+                return _patch_rows_view(out, patches, patch_size)
+            fresh = preprocess_rgb_u8(
+                pixels, target_hw, patch_size=patch_size, tables=tables
+            )
+            out.copy_(fresh.flatten(1))
+            return _patch_rows_view(out, patches, patch_size)
         return preprocess_rgb_u8(
             pixels, target_hw, patch_size=patch_size, tables=tables
         )

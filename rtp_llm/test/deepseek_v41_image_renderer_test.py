@@ -1,9 +1,6 @@
-import asyncio
 import base64
-import hashlib
 import io
 import os
-import threading
 import unittest
 from pathlib import Path
 from unittest import TestCase, main
@@ -14,17 +11,13 @@ from PIL import Image
 from tokenizers import Tokenizer
 
 from rtp_llm.config.dsv41_config import V41Config
-from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.config.exceptions import FtRuntimeException
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import trans_input
-from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import GenerateInputPB
-from rtp_llm.multimodal.mm_error_messages import MMErr
 from rtp_llm.openai.api_datatype import ChatCompletionRequest
-from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.openai.renderers.deepseekv41_renderer import DeepseekV41Renderer
 from rtp_llm.openai.renderers.v41_recipe import PromptTokenizer
-from rtp_llm.utils.base_model_datatypes import GenerateInput
-from rtp_llm.utils.grpc_util import trans_tensor
+from rtp_llm.utils.base_model_datatypes import GenerateInput, MMUrlType
 
 
 def data_url(color):
@@ -129,47 +122,40 @@ class V41ImageRendererTest(TestCase):
             }
         )
         original = request.model_dump()
-        _, media = self.renderer._encode_request(request)
+        prompt, media = self.renderer._encode_request(request)
         self.assertEqual([image["url"] for image in media["images"]], [first, second])
-        prepared = self.renderer.prepare_v41_inputs(request)
-        self.assertEqual(len(prepared.images), 2)
-        self.assertLess(prepared.images[0].start, prepared.images[1].start)
-        self.assertEqual(
-            prepared.image_mask.sum().item(),
-            sum(image.length for image in prepared.images),
-        )
-        self.assertNotEqual(*prepared.image_content_hashes)
-        self.assertEqual(request.model_dump(), original)
         rendered = self.renderer.render_chat(request)
-        self.assertEqual(rendered.input_ids, list(prepared.token_ids))
-        self.assertEqual(rendered.multimodal_inputs, [])
+        self.assertEqual(rendered.rendered_prompt, prompt.text)
+        self.assertEqual(rendered.input_ids, self.renderer.prompt_tokenizer.encode(prompt))
+        self.assertEqual(rendered.input_ids.count(self.renderer.image_token_id), 2)
         self.assertEqual(
-            rendered.v41_inputs.image_content_hashes, prepared.image_content_hashes
+            [
+                base64.b64decode(item.url.split(",", 1)[1])
+                for item in rendered.multimodal_inputs
+            ],
+            [base64.b64decode(url.split(",", 1)[1]) for url in (first, second)],
         )
-        generate_input = GenerateInput(
+        self.assertEqual(
+            [item.mm_type for item in rendered.multimodal_inputs],
+            [MMUrlType.IMAGE] * 2,
+        )
+        self.assertEqual(request.model_dump(), original)
+        normal_input = GenerateInput(
             request_id=17,
             token_ids=torch.tensor(rendered.input_ids, dtype=torch.int32),
-            mm_inputs=[],
+            mm_inputs=rendered.multimodal_inputs,
             generate_config=GenerateConfig(max_new_tokens=256),
-            v41_inputs=rendered.v41_inputs,
         )
-        wire = trans_input(generate_input)
-        restored = GenerateInputPB.FromString(wire.SerializeToString())
-        self.assertEqual(restored.v41_inputs.schema_version, 1)
-        self.assertEqual(list(restored.token_ids), rendered.input_ids)
-        self.assertEqual(tuple(restored.v41_inputs.token_types), prepared.token_types)
+        normal_wire = trans_input(normal_input)
+        self.assertEqual(list(normal_wire.token_ids), rendered.input_ids)
+        self.assertEqual(len(normal_wire.multimodal_inputs), 2)
         self.assertEqual(
-            list(restored.v41_inputs.image_mask), prepared.image_mask.tolist()
+            [
+                item.multimodal_url
+                for item in normal_wire.multimodal_inputs
+            ],
+            [item.url for item in rendered.multimodal_inputs],
         )
-        self.assertEqual(len(restored.multimodal_inputs), 0)
-        for source, destination in zip(prepared.images, restored.v41_inputs.images):
-            self.assertEqual(destination.start, source.start)
-            self.assertEqual(destination.processor_identity, source.processor_identity)
-            self.assertEqual(destination.content_sha256, source.content_sha256)
-            self.assertEqual(list(destination.types), source.types.tolist())
-            self.assertTrue(
-                torch.equal(trans_tensor(destination.patches), source.patches)
-            )
 
     def test_text_remains_renderable_and_resize_hints_are_ignored(self):
         request = ChatCompletionRequest.model_validate(
@@ -180,19 +166,11 @@ class V41ImageRendererTest(TestCase):
             }
         )
         actual = self.renderer.render_chat(request)
-        prepared = self.renderer.prepare_v41_inputs(request)
-        self.assertEqual(actual.input_ids, list(prepared.token_ids))
-        self.assertEqual(prepared.images, ())
-        self.assertIsNotNone(actual.v41_inputs)
-        self.assertFalse(actual.v41_inputs.image_mask.any().item())
-        appended = prepared.append_text(" tail", [17, 18])
-        self.assertEqual(appended.token_types[-2:], (-1, -1))
-        # Appended generation text has no new image payload. As on CED,
-        # typed metadata distinguishes text from image rows, even for an ID
-        # that the prompt preprocessor otherwise treats as a placeholder.
-        literal_marker = prepared.append_text(" image", [129264])
-        self.assertEqual(literal_marker.token_types[-1], -1)
-        self.assertFalse(literal_marker.image_mask[-1])
+        self.assertEqual(
+            actual.input_ids, self.renderer.tokenizer.encode(actual.rendered_prompt)
+        )
+        self.assertEqual(actual.input_ids.count(self.renderer.image_token_id), 0)
+        self.assertEqual(actual.multimodal_inputs, [])
         request = ChatCompletionRequest.model_validate(
             {
                 "messages": [
@@ -218,15 +196,53 @@ class V41ImageRendererTest(TestCase):
         )
         self.assertEqual(actual.rendered_prompt, expected.rendered_prompt)
         self.assertEqual(actual.input_ids, expected.input_ids)
-        self.assertEqual(actual.multimodal_inputs, [])
-        (actual_image,) = actual.v41_inputs.images
-        (expected_image,) = expected.v41_inputs.images
-        self.assertEqual(actual_image.content_sha256, expected_image.content_sha256)
-        self.assertTrue(torch.equal(actual_image.patches, expected_image.patches))
-        self.assertTrue(torch.equal(actual_image.types, expected_image.types))
+        self.assertEqual(len(actual.multimodal_inputs), 1)
+        self.assertEqual(
+            actual.multimodal_inputs[0].url, expected.multimodal_inputs[0].url
+        )
+        self.assertEqual(actual.multimodal_inputs[0].mm_type, MMUrlType.IMAGE)
         self.assertEqual(request.model_dump(), original)
 
-    def test_image_decode_runs_off_the_serving_event_loop(self):
+    def test_image_detail_is_preserved_per_image_on_the_wire(self):
+        url = "https://example.com/image.png"
+        parts = [
+            {"type": "image_url", "image_url": {"url": url, **detail}}
+            for detail in (
+                {},
+                {"detail": "low"},
+                {"detail": "original"},
+                {"detail": "high"},
+                {"detail": "auto"},
+            )
+        ]
+        request = ChatCompletionRequest.model_validate(
+            {"messages": [{"role": "user", "content": parts}]}
+        )
+        rendered = self.renderer.render_chat(request)
+        media = rendered.multimodal_inputs
+        wire = trans_input(
+            GenerateInput(
+                request_id=1,
+                token_ids=torch.tensor(rendered.input_ids, dtype=torch.int32),
+                mm_inputs=media,
+                generate_config=GenerateConfig(),
+            )
+        )
+        self.assertEqual(
+            [
+                (m.mm_preprocess_config.width, m.mm_preprocess_config.height)
+                for m in wire.multimodal_inputs
+            ],
+            [(-1, -1), (512, 512), (-1, -1), (-1, -1), (-1, -1)],
+        )
+        keys = [item.cache_key() for item in media]
+        self.assertEqual(len(set(keys)), 2)
+        self.assertNotEqual(keys[0], keys[1])
+        request.messages[0].content[1].image_url.detail = "medium"
+        with self.assertRaisesRegex(FtRuntimeException, "image detail"):
+            self.renderer.render_chat(request)
+
+    def test_normal_render_does_not_decode_pixels(self):
         url = data_url((17, 23, 42))
         request = ChatCompletionRequest.model_validate(
             {
@@ -240,29 +256,14 @@ class V41ImageRendererTest(TestCase):
                 ],
             }
         )
-        serving_thread = threading.get_ident()
-        open_image = Image.open
-        decode_threads = []
-
-        def record_image_open(*args, **kwargs):
-            decode_threads.append(threading.get_ident())
-            return open_image(*args, **kwargs)
-
-        endpoint = OpenaiEndpoint.__new__(OpenaiEndpoint)
-        endpoint.model_type = "deepseek_v41"
-        endpoint.chat_renderer = self.renderer
-        with patch.object(Image, "open", side_effect=record_image_open):
-            result = asyncio.run(endpoint.render_chat_async(request))
-
-        self.assertTrue(decode_threads)
-        self.assertNotIn(serving_thread, decode_threads)
-        (image,) = result.v41_inputs.images
+        with patch(
+            "PIL.Image.open", side_effect=AssertionError("frontend decoded pixels")
+        ):
+            result = self.renderer.render_chat(request)
+        self.assertEqual(result.input_ids.count(self.renderer.image_token_id), 1)
         self.assertEqual(
-            result.input_ids.count(self.renderer.image_token_id), image.length
-        )
-        self.assertEqual(
-            image.content_sha256,
-            hashlib.sha256(base64.b64decode(url.split(",", 1)[1])).hexdigest(),
+            base64.b64decode(result.multimodal_inputs[0].url.split(",", 1)[1]),
+            base64.b64decode(url.split(",", 1)[1]),
         )
 
     def test_normal_render_rejects_placeholder_mismatch_without_loading_image(self):
@@ -281,19 +282,11 @@ class V41ImageRendererTest(TestCase):
                 ],
             }
         )
-        with patch.object(
-            self.renderer.prompt_tokenizer, "encode", return_value=[17, 18]
-        ), patch.object(
-            Image,
-            "open",
-            side_effect=AssertionError(
-                "decoded an image before validating its placeholder"
-            ),
-        ):
+        with patch.object(self.renderer.prompt_tokenizer, "encode", return_value=[17, 18]):
             with self.assertRaisesRegex(FtRuntimeException, "placeholder count"):
                 self.renderer.render_chat(request)
 
-    def test_invalid_image_bytes_are_request_errors(self):
+    def test_image_bytes_are_forwarded_without_frontend_validation(self):
         png = base64.b64decode(data_url((1, 2, 3)).split(",", 1)[1])
         for payload in (b"not an image", png[:40]):
             with self.subTest(payload=payload):
@@ -310,12 +303,16 @@ class V41ImageRendererTest(TestCase):
                         ]
                     }
                 )
-                with self.assertRaisesRegex(
-                    FtRuntimeException, MMErr.IMG_OPEN
-                ) as raised:
-                    self.renderer.prepare_v41_inputs(request)
+                with patch(
+                    "PIL.Image.open",
+                    side_effect=AssertionError("frontend decoded pixels"),
+                ):
+                    rendered = self.renderer.render_chat(request)
                 self.assertEqual(
-                    raised.exception.exception_type, ExceptionType.INVALID_PARAMS
+                    base64.b64decode(
+                        rendered.multimodal_inputs[0].url.split(",", 1)[1]
+                    ),
+                    payload,
                 )
 
 

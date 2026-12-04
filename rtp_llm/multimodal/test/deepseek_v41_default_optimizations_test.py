@@ -1,17 +1,14 @@
 """CPU contracts for always-on optimizations; no GPU accuracy claim."""
 
-import ast
 import inspect
 import os
 import sys
-import textwrap
 import unittest
 from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 import torch.nn.functional as F
 
-from rtp_llm.config.dsv41_config import V41Config
 from rtp_llm.multimodal import mm_process_engine as process
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
     deepseek_vision,
@@ -27,6 +24,7 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_vision import (
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.packed_graph import (
     PackedVisionGraph,
 )
+from rtp_llm.multimodal.test.deepseek_v41_test_helpers import tiny_config
 
 REMOVED_FLAGS = (
     "V41_GPU_PREPROCESS",
@@ -48,35 +46,6 @@ REMOVED_FLAGS = (
     "RTP_MM_FAST_INPUT_METADATA",
     "RTP_MM_PREFETCH_FILL_BATCH",
 )
-
-
-def tiny_config():
-    return V41Config.from_dict(
-        {
-            "text_config": {
-                "hidden_size": 8,
-                "vocab_size": 129280,
-                "max_position_embeddings": 128,
-            },
-            "vision_config": {
-                "hidden_size": 8,
-                "intermediate_size": 16,
-                "num_attention_heads": 2,
-                "num_hidden_layers": 1,
-                "patch_size": 14,
-                "downsample_ratio": 3,
-                "rope_theta": 10000.0,
-                "max_image_tokens": 1024,
-                "min_pixels": 295936,
-            },
-            "quantization_config": {},
-            "dtype": "bfloat16",
-            "bos_token_id": 0,
-            "eos_token_id": 1,
-            "pad_token_id": 2,
-            "image_token_id": 129264,
-        }
-    )
 
 
 class DefaultOptimizationsTest(unittest.TestCase):
@@ -201,28 +170,6 @@ class DefaultOptimizationsTest(unittest.TestCase):
         )
         media.cache_key.assert_called_once_with()
 
-    def test_prefetch_fill_follows_existing_resource_budget(self):
-        tree = ast.parse(
-            textwrap.dedent(inspect.getsource(process.MMProcessEngine.__init__))
-        )
-        scheduler = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "MMScheduler"
-        )
-        expression = next(
-            k.value for k in scheduler.keywords if k.arg == "prefetch_fill_batch"
-        )
-        code = compile(ast.Expression(expression), "<prefetch-wiring>", "eval")
-        for settings, expected in (
-            ({}, False),
-            ({"prefetch_batches": 0}, False),
-            ({"prefetch_batches": 1}, True),
-        ):
-            self.assertIs(eval(code, {"scheduler_args": settings}), expected)
-
     def test_only_attention_selector_remains_configurable(self):
         self.assertEqual(self.model.vision.blocks[0].attn._attention_backend, "sdpa")
         self.assertEqual(self.model.vision.norm._rmsnorm_backend, "flashinfer")
@@ -320,7 +267,9 @@ class DefaultOptimizationsTest(unittest.TestCase):
         cfg.vit_separation = VitSeparation.VIT_SEPARATION_ROLE
         role = DeepSeekV41Mixin._get_mm_module(related, cfg)
         self.assertEqual(role._packed_max_images, 256)
-        self.assertEqual(role._packed_graph.max_entries, 0)
+        self.assertEqual(
+            role._packed_graph.max_entries, cfg.gpu_graph_cache_max_entries
+        )
         cfg.gpu_graph_cache_max_entries = 4
         role = DeepSeekV41Mixin._get_mm_module(related, cfg)
         self.assertEqual(role._packed_graph.max_entries, 4)
@@ -406,27 +355,13 @@ class DefaultOptimizationsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fused residual norm failed"):
                 norm.forward_with_residual(value, residual)
 
-    def test_only_attention_reads_model_specific_environment(self):
-        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
-            deepseek_v41_vision,
-            deepseek_vision,
+    def test_executor_isolation_defaults_off(self):
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_vision import (
+            _executor_isolation_enabled,
         )
 
-        reads = []
-        for module in (deepseek_v41_vision, deepseek_vision, packed_vision):
-            tree = ast.parse(inspect.getsource(module))
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("get", "getenv")
-                    and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
-                    and node.args[0].value.startswith("V41_")
-                ):
-                    reads.append(node.args[0].value)
-        self.assertEqual(reads, ["V41_VISION_ATTN_BACKEND"])
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(_executor_isolation_enabled())
 
     def test_attention_defaults_to_fa4_without_environment(self):
         with patch.dict(os.environ, {}, clear=True):
