@@ -157,6 +157,8 @@ packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖�
 
 get 拉取查询的最长有效字节前缀，在本地重组完整记录并建立对象视图，只交付同一版本所有片均完整且长度匹配的对象。head 只验证内部索引和 watermark，不读取文件或旧版整 session payload；缺少可验证元数据时返回 None。core 后留下的未完成记录可以被明确识别；新进程从完整 chunk 边界开始追加新的记录，解析器丢弃上一条未完成记录，不将两次写入的片混拼。这里不依赖补齐旧 tensor 或隐式 truncate。单对象覆盖和部分删除分别表达为新版本记录和删除记录；会话成功后 on_session_complete 删除整个查询的 cache key。存在并发写者或删除标记丢失时仍受纯内存缓存原有保证边界约束。
 
+兼容旧 v2 session 平铺流时，单对象删除先通过 chunk 元数据查询确认旧流是否存在，再向旧流追加该对象的删除记录，避免独立对象索引淘汰后旧对象重新可读；不下载旧流 payload，也不删除同流的其他对象。普通 v3 文件仍独立存储，不为其创建旧流。旧格式对象的物理数据随整个 session 清理或 TTL/LRU 回收，单对象删除记录不等于释放整个旧流；旧流删除记录尾部丢失仍受上述纯内存前缀保证边界约束。
+
 能力声明为 atomic_if_absent=False、supports_list_prefix=False、supports_native_tensor_io=True、zero_copy_host_buffers=False。必须显式设置 NAVI_SCHED_CACHE_SINGLE_WRITER=1，表示部署方已在同一会话上串行化写者，不表示缓存获得了分布式锁；不支持的 IF_ABSENT 明确报永久错误。H3 根据能力使用 OVERWRITE，按确定性步指针恢复，无需 LIST。
 
 Tier 1 的 put/get 用于字节对象及 JSON 控制记录；Tier 2 直接接收连续 CPU/Pinned 张量视图，保存名称、dtype、shape、JSON header 和各 tensor 原始字节，不调用基类 safetensors 打包，也不先构造一份完整 tensor bundle 副本再切分。每片转为传输缓冲时仍有复制，因此不声明端到端零拷贝或 RDMA。恢复的 CPU tensor 持有自己的缓冲，backend 关闭后仍有效，覆盖零长度和标量 tensor。SPI 要求的完整存储表示 SHA-256 以流式方式计算和核对；底层 append 校验仍复用各块内容 hash 与 hash 链，没有替换为整 value 重算。ObjectMeta.sha256 保持可选，不将调用方元数据当作已验证摘要。
