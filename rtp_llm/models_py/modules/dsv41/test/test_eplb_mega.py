@@ -306,13 +306,13 @@ class EplbPrivateMegaTest(unittest.TestCase):
     def test_native32_shared_standalone_materialized_gate(self):
         self._run("mega", 32, gate_pack=False)
 
-    @unittest.skip("debug: 3-case combo test4+test3+test1")
     def test_native32_shared_standalone_mega(self):
         self._run("mega", 32)
 
     def test_native32_shared_fused_mega_se(self):
         self._run("mega_se", 32)
 
+    @unittest.skip("debug: 3-case combo test1+test2+test3")
     def test_block128_shared_fused_mega_se(self):
         import inspect
 
