@@ -828,7 +828,6 @@ class PrefillQKV(NamedTuple):
 
 class AttentionFP8(nn.Module):
     offload_plan: Any = None
-    compressor: Any = None
 
     def __init__(
         self,
