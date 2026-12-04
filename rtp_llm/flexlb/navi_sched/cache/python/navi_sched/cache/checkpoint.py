@@ -572,9 +572,17 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                 if not self._relative_file(name):
                     continue
                 header, frames = self._frames(name, b"", deleted=True)
+                root = self._key(name)
+                # Legacy v2 sessions share a flat stream. Its deleted record
+                # must survive loss of the separate object index, without
+                # deleting sibling objects or reading their payloads. Do not
+                # create a legacy stream for ordinary v3-only sessions.
+                legacy = self._client._prime_append_position(root)
+                if legacy is not None or root.hash() in self._client._pending:
+                    self._append(root, frames, internal=True)
                 previous = self._append(self._payload_key(name, create=True), frames)
                 self._publish_metadata(name, [header], previous)
-                self._client.delete_files(self._key(name), [self._relative_file(name)])
+                self._client.delete_files(root, [self._relative_file(name)])
             return len(keys)
 
     def _delete_streams(self, name):
