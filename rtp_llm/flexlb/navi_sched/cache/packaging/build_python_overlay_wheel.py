@@ -1,4 +1,4 @@
-"""Replace one Python module while preserving a verified wheel's native payload."""
+"""Replace approved Python modules while preserving a verified wheel's native payload."""
 import argparse
 import base64
 import copy
@@ -12,6 +12,7 @@ import zipfile
 
 
 CLIENT = 'navi_sched/cache/client.py'
+CHECKPOINT = 'navi_sched/cache/checkpoint.py'
 NATIVE = 'navi_sched/cache/_navi_sched_cache_core.so'
 NATIVE_INFO = 'navi_sched/cache/_native_build.json'
 OVERLAY_INFO = 'navi_sched/cache/_python_overlay.json'
@@ -95,6 +96,14 @@ def build(args):
     new_client = args.client_source.read_bytes()
     if sha(new_client) != args.client_sha256:
         raise ValueError('new Python source identity mismatch')
+    modules = {CLIENT: new_client}
+    if bool(args.checkpoint_source) != bool(args.checkpoint_sha256):
+        raise ValueError('checkpoint source and expected hash must be supplied together')
+    if args.checkpoint_source:
+        checkpoint = args.checkpoint_source.read_bytes()
+        if sha(checkpoint) != args.checkpoint_sha256:
+            raise ValueError('new checkpoint source identity mismatch')
+        modules[CHECKPOINT] = checkpoint
     libraries = {'navi_sched/cache/' + name: sha(files['navi_sched/cache/' + name]) for name in LIBRARIES}
     overlay = {
         'schema': 'navi-sched-cache-python-overlay/v1',
@@ -103,7 +112,7 @@ def build(args):
         'native_packaged_sha256': args.native_sha256,
         'native_build_info_sha256': sha(files[NATIVE_INFO]),
         'python_overlay_revision': args.python_revision,
-        'python_overlay_files': {CLIENT: {'before_sha256': sha(files[CLIENT]), 'after_sha256': sha(new_client)}},
+        'python_overlay_files': {name: {'before_sha256': sha(files[name]), 'after_sha256': sha(data)} for name, data in modules.items()},
         'runtime_library_sha256': libraries,
         'native_compilation_executed': False,
         'native_source_parity_sha256': sha(args.native_source_parity.read_bytes()),
@@ -111,7 +120,7 @@ def build(args):
         'native_build_info_preserved_byte_for_byte': True,
     }
     output = dict(files)
-    output[CLIENT] = new_client
+    output.update(modules)
     output[OVERLAY_INFO] = (json.dumps(overlay, sort_keys=True, indent=2) + '\n').encode()
     output[record] = make_record(output, record)
     verify_record(output)
@@ -126,7 +135,7 @@ def build(args):
     actual, _ = wheel_files(args.output)
     verify_record(actual)
     changed = sorted(name for name in files if files[name] != actual[name])
-    if changed != sorted((CLIENT, record)):
+    if changed != sorted((*modules, record)):
         raise ValueError('unexpected baseline entry changed')
     if sha(args.baseline_wheel.read_bytes()) != args.baseline_wheel_sha256:
         raise ValueError('baseline was modified')
@@ -148,6 +157,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--baseline-wheel', type=Path, required=True)
     parser.add_argument('--client-source', type=Path, required=True)
+    parser.add_argument('--checkpoint-source', type=Path)
+    parser.add_argument('--checkpoint-sha256')
     parser.add_argument('--native-source-parity', type=Path, required=True)
     parser.add_argument('--baseline-wheel-sha256', required=True)
     parser.add_argument('--native-sha256', required=True)
