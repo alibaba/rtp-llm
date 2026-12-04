@@ -73,7 +73,20 @@ def reconstruct_pages(pages, selected_sha=None):
         records[current]=value["lines"]
     if total is None or set(records)!=set(range(1,total+1)):raise ValueError("missing_pages")
     # Descending pages split file bytes, not JSONL records. Do not add separators.
-    text=html.unescape("".join(records[i]for i in range(total,0,-1)))
+    chunks=[records[i]for i in range(total,0,-1)]
+    sizes={int(p["request"]["fsize"])for p in pages if "request"in p and "fsize"in p["request"]}
+    if len(sizes)>1:raise ValueError("file_size_changed_during_paging")
+    if sizes:
+        expected=next(iter(sizes));observed=sum(len(c.encode())for c in chunks)
+        if observed==expected+total-1 and total>1:
+            # The official file API uses inclusive endpoints: each older page
+            # repeats exactly the first byte of the following page. Require
+            # exact matches and the original file size, then verify frame SHA.
+            if any(not a or not b or a[-1]!=b[0] or ord(a[-1])>127 for a,b in zip(chunks,chunks[1:])):
+                raise ValueError("official_page_overlap_mismatch")
+            chunks=[c[:-1]for c in chunks[:-1]]+chunks[-1:]
+        if sum(len(c.encode())for c in chunks)!=expected:raise ValueError("official_file_size_mismatch")
+    text=html.unescape("".join(chunks))
     if len(text.encode())>32*1024*1024:raise ValueError("log_size_bound")
     return reconstruct(text,selected_sha)
 
