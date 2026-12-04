@@ -8,7 +8,11 @@ import torch
 from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.loader import ModelLoader
-from rtp_llm.model_loader.model_weight_info import ModelWeightInfo, ModelWeights
+from rtp_llm.model_loader.model_weight_info import (
+    ModelDeployWeightInfo,
+    ModelWeightInfo,
+    ModelWeights,
+)
 from rtp_llm.model_loader.tensor_source import TensorCollector
 from rtp_llm.model_loader.weight_module import AtomicWeight, CustomAtomicWeight
 from rtp_llm.ops import EplbMode, TaskType
@@ -530,6 +534,20 @@ class GlobalWeightScopeTest(unittest.TestCase):
                         loader._maybe_skip_weight(FakeWeight(name)),
                         name not in expected,
                     )
+
+    def test_deepseek_v4_mhc_head_is_local_to_final_layer(self):
+        self.assertEqual(ModelDeployWeightInfo.tail_stage_global_weight_names, ())
+        tail_names = (W.v4_hc_head_fn, W.v4_hc_head_scale, W.v4_hc_head_base)
+        default_stage0 = make_loader(make_load_config(43, range(22)))
+        default_stage0._weights_info.tail_stage_global_weight_names = ()
+        for name in tail_names:
+            self.assertTrue(default_stage0.is_global_weight_local(name))
+
+        for scope in (range(22), range(22, 43), range(43)):
+            loader = make_loader(make_load_config(43, scope))
+            loader._weights_info.tail_stage_global_weight_names = tail_names
+            for name in tail_names:
+                self.assertEqual(loader.is_global_weight_local(name), 42 in scope)
 
     def test_aliases_and_non_language_model_heads_are_skipped(self):
         loader = make_loader(make_load_config(2))

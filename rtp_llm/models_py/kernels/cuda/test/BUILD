@@ -98,6 +98,34 @@ py_test (
     exec_properties = {"gpu": "H20_CU13"},
 )
 
+py_test(
+    name = "ue8m0_layout_policy_test",
+    srcs = ["ue8m0_layout_policy_test.py"],
+    deps = py_test_deps,
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+    target_compatible_with = _CUDA_ONLY,
+)
+
+py_test(
+    name = "fp8_quant_kernel_selection_test",
+    srcs = ["fp8_quant_kernel_selection_test.py"],
+    deps = py_test_deps,
+    target_compatible_with = _CUDA_ONLY,
+)
+
+dsv4_sm120_py_test(
+    name = "sm120_fp8_quant_invariance_test",
+    src = "sm120_fp8_quant_invariance_test.py",
+    deps = py_test_deps,
+)
+
+dsv4_sm120_py_test(
+    name = "sm120_fp8_quant_multidevice_test",
+    src = "sm120_fp8_quant_multidevice_test.py",
+    gpu_count = 2,
+    deps = py_test_deps,
+)
+
 py_test (
     name = "fp8_quant_gemm_microbench",
     srcs = ["fp8_quant_gemm_microbench.py"],

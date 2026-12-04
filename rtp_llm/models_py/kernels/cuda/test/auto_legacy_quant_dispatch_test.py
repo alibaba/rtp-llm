@@ -129,7 +129,16 @@ class AutoLegacyQuantDispatchTest(unittest.TestCase):
         self.assertEqual(
             self.dispatch(policy="legacy", fuse_silu_and_mul=True)[0], ["v2"]
         )
-        self.assertEqual(self.dispatch(policy="legacy", masked_m=object())[0], ["v2"])
+        self.assertEqual(
+            self.dispatch(policy="legacy", fuse_silu_and_mul=True, masked_m=object())[
+                0
+            ],
+            ["v2"],
+        )
+        with self.assertRaisesRegex(
+            ValueError, "fuse_silu_and_mul and masked_m require"
+        ):
+            self.dispatch(policy="legacy", masked_m=object())
 
     def test_epsilon_specialization_boundary(self):
         for eps in (0.0, torch.finfo(torch.float32).tiny, 1e-10):
@@ -140,7 +149,7 @@ class AutoLegacyQuantDispatchTest(unittest.TestCase):
     def test_other_quantization_apis_keep_existing_dispatch(self):
         for opts in (
             dict(fuse_silu_and_mul=True),
-            dict(masked_m=object()),
+            dict(fuse_silu_and_mul=True, masked_m=object()),
             dict(group_size=128),
             dict(scale_ue8m0=False),
         ):
