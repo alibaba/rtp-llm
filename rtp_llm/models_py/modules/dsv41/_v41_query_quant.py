@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from rtp_llm.models_py.modules.dsv41._v41_fused_qkv import is_supported
+from rtp_llm.models_py.modules.dsv41._v41_linear_unwrap import unwrap_v41_linear
 from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
 
@@ -63,8 +64,9 @@ def _native_signature(api, operation, x, rows):
 
 def try_project_indexer_q(linear, qr, freqs, positions, quantized_input=None):
     """Project directly into RoPE/FP4 query storage; leave other linears unchanged."""
+    linear = unwrap_v41_linear(linear, V41MXFP8Linear)
     if (
-        not isinstance(linear, V41MXFP8Linear)
+        not issubclass(type(linear), V41MXFP8Linear)
         or not qr.is_cuda
         or qr.dtype != torch.bfloat16
         or (linear.N, linear.K) != (4096, 1280)
@@ -115,13 +117,14 @@ def try_project_qkv_to_cache(attn, x, freqs, cache, slots, quantized_input=None)
         linear = attn.wq_a_wkv
     except AttributeError:
         linear = None
+    wq_b = unwrap_v41_linear(attn.wq_b, V41MXFP8Linear)
     if (
         os.environ.get("DSV41_FUSED_QUERY_QUANT", "1") != "1"
         or os.environ.get("DSV41_FUSED_QKV_ROPE_CACHE", "1") != "1"
         or os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
         not in ("auto", "legacy")
-        or not isinstance(attn.wq_b, V41MXFP8Linear)
-        or not isinstance(linear, V41MXFP8Linear)
+        or not issubclass(type(wq_b), V41MXFP8Linear)
+        or not issubclass(type(linear), V41MXFP8Linear)
         or not is_supported(linear, x, attn.q_norm, attn.q_lora_rank)
         or (linear.N, linear.K, attn.q_lora_rank) != (1792, 5120, 1280)
         or not 0 < x.numel() // 5120 <= 512
@@ -315,7 +318,8 @@ def try_project_quantized_qkv(attn, x, quantized_input=None, *, pdl: bool = Fals
         linear = attn.wq_a_wkv
     except AttributeError:
         linear = None
-    if not isinstance(attn.wq_b, V41MXFP8Linear):
+    wq_b = unwrap_v41_linear(attn.wq_b, V41MXFP8Linear)
+    if not issubclass(type(wq_b), V41MXFP8Linear):
         return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None
@@ -360,10 +364,10 @@ def try_project_prefill_quantized_qkv(
     except AttributeError:
         linear = None
     try:
-        wq_b = attn.wq_b
+        wq_b = unwrap_v41_linear(attn.wq_b, V41MXFP8Linear)
     except AttributeError:
         return None
-    if not isinstance(wq_b, V41MXFP8Linear):
+    if not issubclass(type(wq_b), V41MXFP8Linear):
         return None
     try:
         is_index_source = attn.is_index_source
@@ -371,10 +375,10 @@ def try_project_prefill_quantized_qkv(
         is_index_source = False
     if is_index_source:
         try:
-            index_wq = attn.index_wq
+            index_wq = unwrap_v41_linear(attn.index_wq, V41MXFP8Linear)
         except AttributeError:
             return None
-        if not isinstance(index_wq, V41MXFP8Linear):
+        if not issubclass(type(index_wq), V41MXFP8Linear):
             return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None

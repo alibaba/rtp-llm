@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
@@ -95,8 +94,7 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
 
     def test_mixin_load_rounds_fp32_norm_weights_directly_to_bf16(self):
         from rtp_llm.config.py_config_modules import VitConfig
-        from rtp_llm.model_loader.load_config import LoadMethod
-        from rtp_llm.model_loader.multimodal_mixin_loader import MultimodalMixinLoader
+        from rtp_llm.models_py.model_loader import NewLoaderLoadMethod as LoadMethod
         from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_mixin import (
             DeepSeekV41Mixin,
         )
@@ -121,15 +119,14 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
         params.config["v41_config"] = config
         with TemporaryDirectory() as checkpoint:
             save_file(state, str(Path(checkpoint) / "model.safetensors"))
-            with patch.object(MultimodalMixinLoader, "force_clean_cuda_memory"):
-                mixin = DeepSeekV41Mixin(
-                    compute_dtype=torch.bfloat16,
-                    device="cpu",
-                    mm_related_params=params,
-                    load_method=LoadMethod.AUTO,
-                    vit_config=VitConfig(),
-                    ckpt_path=checkpoint,
-                )
+            mixin = DeepSeekV41Mixin(
+                compute_dtype=torch.bfloat16,
+                device="cpu",
+                mm_related_params=params,
+                load_method=LoadMethod.AUTO,
+                vit_config=VitConfig(),
+                ckpt_path=checkpoint,
+            )
         loaded = mixin.mm_part.state_dict()
         for name in norm_names:
             with self.subTest(weight=name):

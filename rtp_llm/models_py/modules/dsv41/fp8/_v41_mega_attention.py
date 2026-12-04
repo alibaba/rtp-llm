@@ -20,6 +20,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41._fused_inv_rope_fp8_quant_triton import (
     _device_capability,
 )
+from rtp_llm.models_py.modules.dsv41._v41_linear_unwrap import unwrap_v41_linear
 
 _HEAD_DIM = 512
 _ROPE_DIM = 64
@@ -62,7 +63,7 @@ def is_supported(attn) -> bool:
     from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
     try:
-        linear = attn.wq_b
+        linear = unwrap_v41_linear(attn.wq_b, V41MXFP8Linear)
         weight = attn._wo_a_stk_w
         scale = attn._wo_a_stk_s
         table = attn.freqs_cis
@@ -414,12 +415,13 @@ class MegaAttention(torch.nn.Module):
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_wo_a_quant
         from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
-        if type(wo_b) is V41MXFP8Linear:
+        wo_b_runtime = unwrap_v41_linear(wo_b, V41MXFP8Linear)
+        if type(wo_b_runtime) is V41MXFP8Linear:
             quantized = _v41_wo_a_quant.try_grouped_quant(
                 pair, (self.output_weight, self.output_scale), prefill=prefill_wo_a
             )
             if quantized is not None:
-                return wo_b.forward_quantized(*quantized, out=out)
+                return wo_b_runtime.forward_quantized(*quantized, out=out)
         import deep_gemm
 
         rank = self.output_weight.shape[1]
@@ -437,17 +439,20 @@ class MegaAttention(torch.nn.Module):
 
 
 def _permuted_weights(attn, backend):
+    from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
+
+    wq_b = unwrap_v41_linear(attn.wq_b, V41MXFP8Linear)
     # Some FlashMLA versions only permute native head counts. This startup
     # gather also handles TP2/TP4/TP8 without requiring a newer native permuter.
     permutation = (
-        torch.arange(attn.n_heads * _HEAD_DIM, device=attn.wq_b.weight.device)
+        torch.arange(attn.n_heads * _HEAD_DIM, device=wq_b.weight.device)
         .view(attn.n_heads, 32, 16)
         .permute(1, 0, 2)
         .reshape(-1)
     )
-    query_weight = attn.wq_b.weight.view(torch.uint8).index_select(0, permutation)
-    query_weight = query_weight.view(attn.wq_b.weight.dtype)
-    query_scale = attn.wq_b.weight_scales.T.index_select(1, permutation).contiguous().T
+    query_weight = wq_b.weight.view(torch.uint8).index_select(0, permutation)
+    query_weight = query_weight.view(wq_b.weight.dtype)
+    query_scale = wq_b.weight_scales.T.index_select(1, permutation).contiguous().T
     output_weight, output_scale = backend.permute_wv_proj(
         attn._wo_a_stk_w, attn._wo_a_stk_s, _HEADS_PER_GROUP, _HEAD_DIM
     )
