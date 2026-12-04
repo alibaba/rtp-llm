@@ -328,6 +328,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(pybind11::init<const std::string&>(),
              pybind11::arg("json_str"))  // JSON string constructor
         .def_readwrite("max_server_pollers", &GrpcConfig::max_server_pollers)
+        .def_readwrite("grpc_keepalive_time_ms", &GrpcConfig::grpc_keepalive_time_ms)
+        .def_readwrite("grpc_keepalive_timeout_ms", &GrpcConfig::grpc_keepalive_timeout_ms)
         .def("to_string", &GrpcConfig::to_string)
         .def("from_json", &GrpcConfig::from_json, "Initialize from JSON string")
         .def("get_client_config", &GrpcConfig::get_client_config)
@@ -345,16 +347,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 for (const auto& pair : server_config) {
                     server_dict[py::str(pair.first)] = pair.second;
                 }
-                return py::make_tuple(client_dict, server_dict, self.max_server_pollers);
+                return py::make_tuple(client_dict,
+                                      server_dict,
+                                      self.max_server_pollers,
+                                      self.grpc_keepalive_time_ms,
+                                      self.grpc_keepalive_timeout_ms);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 3)
+                if (t.size() != 2 && t.size() != 3 && t.size() != 5)
                     throw std::runtime_error("Invalid state!");
                 GrpcConfig c;
                 try {
                     py::dict client_dict = t[0].cast<py::dict>();
                     py::dict server_dict = t[1].cast<py::dict>();
-                    int      max_pollers = (t.size() == 3) ? t[2].cast<int>() : 0;
+                    int      max_pollers = (t.size() >= 3) ? t[2].cast<int>() : 0;
+                    if (t.size() == 5) {
+                        c.grpc_keepalive_time_ms    = t[3].cast<int>();
+                        c.grpc_keepalive_timeout_ms = t[4].cast<int>();
+                    }
 
                     // Convert Python dicts to JSON string
                     std::ostringstream oss;
@@ -474,6 +484,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_asm_pa", &FMHAConfig::use_asm_pa)
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
+        .def_readwrite("indexer_native_mtp", &FMHAConfig::indexer_native_mtp)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
@@ -489,11 +500,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
-                                      self.deterministic_gemm);
+                                      self.deterministic_gemm,
+                                      self.indexer_native_mtp);
             },
             [](py::tuple t) {
-                if (t.size() != 11 && t.size() != 12)
-                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
+                if (t.size() < 11 || t.size() > 13)
+                    throw std::runtime_error("FMHAConfig: expected 11- to 13-element state, got "
                                              + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
@@ -508,8 +520,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.absorb_opt_len                      = t[8].cast<int64_t>();
                     c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
-                    if (t.size() == 12)
+                    if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
+                    if (t.size() == 13)
+                        c.indexer_native_mtp = t[12].cast<bool>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -1051,7 +1065,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.record_decode_sample_rate);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19)
+                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
 
                 ProfilingDebugLoggingConfig c;
@@ -1125,6 +1140,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disable_dpc_random", &HWKernelConfig::disable_dpc_random)
         .def_readwrite("rocm_disable_custom_ag", &HWKernelConfig::rocm_disable_custom_ag)
         .def_readwrite("enable_fuse_kernels", &HWKernelConfig::enable_fuse_kernels)
+        .def_readwrite("indexer_fused_topk", &HWKernelConfig::indexer_fused_topk)
+        .def_readwrite("glm5_eh_fusion", &HWKernelConfig::glm5_eh_fusion)
+        .def_readwrite("glm5_cmp_moe_dual_stream", &HWKernelConfig::glm5_cmp_moe_dual_stream)
+        .def_readwrite("glm5_cp_defer_padded_scatter", &HWKernelConfig::glm5_cp_defer_padded_scatter)
+        .def_readwrite("fused_router_pad", &HWKernelConfig::fused_router_pad)
         .def_readwrite("glm5_cp_opt", &HWKernelConfig::glm5_cp_opt)
         .def_readwrite("enable_glm5_cmp", &HWKernelConfig::enable_glm5_cmp)
         .def("to_string", &HWKernelConfig::to_string)
@@ -1144,11 +1164,17 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.dyn_decode_gate_thresholds,
                                       self.enable_fuse_kernels,
                                       self.glm5_cp_opt,
-                                      self.enable_glm5_cmp);
+                                      self.enable_glm5_cmp,
+                                      self.indexer_fused_topk,
+                                      self.glm5_eh_fusion,
+                                      self.glm5_cmp_moe_dual_stream,
+                                      self.fused_router_pad,
+                                      self.glm5_cp_defer_padded_scatter);
             },
             [](py::tuple t) {
                 if (t.size() != 5 && t.size() != 7 && t.size() != 8 && t.size() != 9 && t.size() != 10 && t.size() != 11
-                    && t.size() != 12 && t.size() != 13 && t.size() != 15)
+                    && t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
                 HWKernelConfig c;
                 try {
@@ -1178,13 +1204,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                             c.glm5_cp_opt     = t[11].cast<bool>();
                             c.enable_glm5_cmp = t[12].cast<bool>();
                         }
-                    } else if (t.size() == 12 || t.size() == 15) {
+                    } else if (t.size() == 12 || t.size() >= 15) {
                         c.enable_dynamic_decode_backend = t[10].cast<bool>();
                         c.dyn_decode_gate_thresholds    = t[11].cast<std::optional<std::string>>();
-                        if (t.size() == 15) {
+                        if (t.size() >= 15) {
                             c.enable_fuse_kernels = t[12].cast<bool>();
                             c.glm5_cp_opt         = t[13].cast<bool>();
                             c.enable_glm5_cmp     = t[14].cast<bool>();
+                        }
+                        if (t.size() == 20) {
+                            c.glm5_cp_defer_padded_scatter = t[19].cast<bool>();
+                        }
+                        if (t.size() >= 19) {
+                            c.glm5_eh_fusion = t[16].cast<bool>();
+                            c.glm5_cmp_moe_dual_stream = t[17].cast<bool>();
+                            c.fused_router_pad = t[18].cast<bool>();
+                        }
+                        if (t.size() >= 16) {
+                            c.indexer_fused_topk = t[15].cast<bool>();
                         }
                     }
                 } catch (const std::exception& e) {
@@ -1849,6 +1886,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register RuntimeConfig - only expose its own members, not sub-config members
     py::class_<RuntimeConfig> runtime_config(m, "RuntimeConfig");
     runtime_config.def(py::init<>())
+        .def_readwrite("prefill_progress_slot", &RuntimeConfig::prefill_progress_slot)
+        .def_readwrite("torch_cuda_pool_prealloc_mb", &RuntimeConfig::torch_cuda_pool_prealloc_mb)
+        .def_readwrite("torch_cuda_pool_prealloc_safety_mb", &RuntimeConfig::torch_cuda_pool_prealloc_safety_mb)
         .def_readwrite("max_generate_batch_size", &RuntimeConfig::max_generate_batch_size)
         .def_readwrite("reserve_runtime_mem_mb", &RuntimeConfig::reserve_runtime_mem_mb)
         .def_readwrite("warm_up", &RuntimeConfig::warm_up)
@@ -1889,10 +1929,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.model_warm_up,
                                       self.output_dispatcher_worker_count,
                                       self.enable_linear_replay,
-                                      self.shutdown_worker_grpc_addrs);
+                                      self.shutdown_worker_grpc_addrs,
+                                      self.torch_cuda_pool_prealloc_mb,
+                                      self.torch_cuda_pool_prealloc_safety_mb);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14 && t.size() != 15 && t.size() != 16)
+                if (t.size() < 12 || t.size() > 18)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
@@ -1913,16 +1955,30 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
                     }
-                    if (t.size() >= 15) {
+                    // The GLM5 branch stored pool sizes at slots 14/15 before they
+                    // were appended to main's replay and shutdown-peer fields.
+                    if ((t.size() == 16 || t.size() == 17) && py::isinstance<py::int_>(t[14])
+                        && !py::isinstance<py::bool_>(t[14])) {
+                        c.torch_cuda_pool_prealloc_mb        = t[14].cast<int64_t>();
+                        c.torch_cuda_pool_prealloc_safety_mb = t[15].cast<int64_t>();
+                        if (t.size() == 17) {
+                            c.enable_linear_replay = t[16].cast<bool>();
+                        }
+                    } else if (t.size() >= 15) {
                         if (py::isinstance<py::bool_>(t[14])) {
                             c.enable_linear_replay = t[14].cast<bool>();
                         } else {
-                            // Older feature snapshots used this slot for shutdown peers.
                             c.shutdown_worker_grpc_addrs = t[14].cast<std::vector<std::string>>();
                         }
-                    }
-                    if (t.size() >= 16) {
-                        c.shutdown_worker_grpc_addrs = t[15].cast<std::vector<std::string>>();
+                        if (t.size() >= 16) {
+                            c.shutdown_worker_grpc_addrs = t[15].cast<std::vector<std::string>>();
+                        }
+                        if (t.size() >= 17) {
+                            c.torch_cuda_pool_prealloc_mb = t[16].cast<int64_t>();
+                        }
+                        if (t.size() == 18) {
+                            c.torch_cuda_pool_prealloc_safety_mb = t[17].cast<int64_t>();
+                        }
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());

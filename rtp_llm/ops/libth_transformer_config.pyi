@@ -465,6 +465,7 @@ class GrammarConfig:
 class FMHAConfig:
     absorb_opt_len: int
     deterministic_gemm: bool
+    indexer_native_mtp: bool
     disable_flashinfer_hybrid_prefill: bool
     disable_flashinfer_native: bool
     enable_flashinfer_trtllm_gen: bool
@@ -598,6 +599,8 @@ class GrammarConfig:
     def to_string(self) -> str:
         ...
 class GrpcConfig:
+    grpc_keepalive_time_ms: int
+    grpc_keepalive_timeout_ms: int
     def __getstate__(self) -> tuple:
         ...
     @typing.overload
@@ -629,9 +632,14 @@ class HWKernelConfig:
     deterministic_attn: bool
     enable_cuda_graph: bool
     enable_cuda_graph_debug_mode: bool
+    indexer_fused_topk: bool
+    glm5_eh_fusion: bool
+    glm5_cmp_moe_dual_stream: bool
+    fused_router_pad: bool
     enable_fuse_kernels: bool
     enable_glm5_cmp: bool
     enable_stable_scatter_add: bool
+    glm5_cp_defer_padded_scatter: bool
     glm5_cp_opt: bool
     prefill_capture_seq_lens: list[int]
     generation_prefill_capture_token_buckets: list[int]
@@ -1653,6 +1661,9 @@ class RuntimeConfig:
     output_dispatcher_worker_count: int
     max_generate_batch_size: int
     model_name: str
+    prefill_progress_slot: str
+    torch_cuda_pool_prealloc_mb: int
+    torch_cuda_pool_prealloc_safety_mb: int
     reserve_runtime_mem_mb: int
     specify_gpu_arch: str
     use_batch_decode_scheduler: bool
