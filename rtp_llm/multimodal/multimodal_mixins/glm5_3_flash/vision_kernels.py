@@ -34,7 +34,7 @@ def _rope_f32(x, cos, rotated, sin):
 
 @triton.jit
 def _rms_kernel(X, W, INV_RMS, Y, N: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     x = tl.load(X + row * N + col, col < N, 0).to(tl.float32)
     scale = tl.load(INV_RMS + row)
@@ -82,7 +82,7 @@ def _qk_norm_rope_kernel(
     BLOCK_ROWS: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    row = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     component = tl.program_id(1)
     col = tl.arange(0, BLOCK_D)
     token = row // HEADS

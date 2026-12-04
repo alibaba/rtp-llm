@@ -189,7 +189,7 @@ def _normalize_projected_key(
     EPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     valid = col < DIM
     x = tl.load(X + row * STRIDE + col, valid, other=0).to(tl.float32)

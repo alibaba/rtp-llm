@@ -9,6 +9,7 @@
 #include <torch/all.h>
 
 #include <algorithm>
+#include <limits>
 
 #ifndef USE_ROCM
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv4_persistent_topk.cuh"
@@ -25,7 +26,7 @@ void launch_persistent_topk(const torch::Tensor& logits,
                             torch::Tensor&       output,
                             torch::Tensor&       workspace,
                             int64_t              max_seq_len) {
-    namespace P = vllm::persistent;
+    namespace P = dsv4_topk::persistent;
 
     const int64_t num_rows = logits.size(0);
     const int64_t stride   = logits.stride(0);
@@ -41,13 +42,14 @@ void launch_persistent_topk(const torch::Tensor& logits,
     }
 
     if (num_rows > 32 && max_smem_per_block >= 128 * 1024) {
-        cudaError_t status = vllm::FilteredTopKRaggedTransform<float, int32_t, TopK>(logits.data_ptr<float>(),
-                                                                                     output.data_ptr<int32_t>(),
-                                                                                     lengths.data_ptr<int32_t>(),
-                                                                                     static_cast<uint32_t>(num_rows),
-                                                                                     static_cast<uint32_t>(TopK),
-                                                                                     static_cast<uint32_t>(stride),
-                                                                                     stream);
+        cudaError_t status = dsv4_topk::FilteredTopKRaggedTransform<float, int32_t, TopK>(
+            logits.data_ptr<float>(),
+            output.data_ptr<int32_t>(),
+            lengths.data_ptr<int32_t>(),
+            static_cast<uint32_t>(num_rows),
+            TopK,
+            stride,
+            stream);
         TORCH_CHECK(status == cudaSuccess, "FilteredTopK failed: ", cudaGetErrorString(status));
     } else {
         TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
@@ -77,9 +79,10 @@ void launch_persistent_topk(const torch::Tensor& logits,
         if (max_chunk_elements < min_chunk)
             max_chunk_elements = min_chunk;
 
-        uint32_t ctas_per_group = (static_cast<uint32_t>(stride) + max_chunk_elements - 1) / max_chunk_elements;
-        uint32_t chunk_size     = (static_cast<uint32_t>(stride) + ctas_per_group - 1) / ctas_per_group;
-        chunk_size              = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
+        const int64_t row_width      = std::max<int64_t>(1, logits.size(1));
+        uint32_t      ctas_per_group = (row_width + max_chunk_elements - 1) / max_chunk_elements;
+        uint32_t      chunk_size     = (row_width + ctas_per_group - 1) / ctas_per_group;
+        chunk_size                   = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
         if (chunk_size > max_chunk_elements)
             chunk_size = max_chunk_elements;
 
@@ -103,7 +106,7 @@ void launch_persistent_topk(const torch::Tensor& logits,
         if (occupancy < 1)
             occupancy = 1;
 
-        const bool needs_cooperative = static_cast<uint32_t>(max_seq_len) > P::RADIX_THRESHOLD;
+        const bool needs_cooperative = max_seq_len > P::RADIX_THRESHOLD;
 
         const uint32_t hw_resident_cap   = static_cast<uint32_t>(num_sms) * static_cast<uint32_t>(occupancy);
         uint32_t       max_resident_ctas = hw_resident_cap;
@@ -136,14 +139,14 @@ void launch_persistent_topk(const torch::Tensor& logits,
                         ", smem=",
                         smem_size,
                         ").");
-            cudaError_t status =
-                vllm::FilteredTopKRaggedTransform<float, int32_t, TopK>(logits.data_ptr<float>(),
-                                                                        output.data_ptr<int32_t>(),
-                                                                        lengths.data_ptr<int32_t>(),
-                                                                        static_cast<uint32_t>(num_rows),
-                                                                        static_cast<uint32_t>(TopK),
-                                                                        static_cast<uint32_t>(stride),
-                                                                        stream);
+            cudaError_t status = dsv4_topk::FilteredTopKRaggedTransform<float, int32_t, TopK>(
+                logits.data_ptr<float>(),
+                output.data_ptr<int32_t>(),
+                lengths.data_ptr<int32_t>(),
+                static_cast<uint32_t>(num_rows),
+                TopK,
+                stride,
+                stream);
             TORCH_CHECK(status == cudaSuccess, "FilteredTopK fallback failed: ", cudaGetErrorString(status));
             return;
         }
@@ -166,12 +169,12 @@ void launch_persistent_topk(const torch::Tensor& logits,
         params.output         = output.data_ptr<int32_t>();
         params.lengths        = lengths.data_ptr<int32_t>();
         params.num_rows       = static_cast<uint32_t>(num_rows);
-        params.stride         = static_cast<uint32_t>(stride);
+        params.stride         = stride;
         params.top_k          = static_cast<uint32_t>(TopK);
         params.chunk_size     = chunk_size;
         params.row_states     = reinterpret_cast<P::RadixRowState*>(workspace.data_ptr<uint8_t>());
         params.ctas_per_group = ctas_per_group;
-        params.max_seq_len    = static_cast<uint32_t>(max_seq_len);
+        params.max_seq_len    = max_seq_len;
 
 #define LAUNCH_PERSISTENT(TOPK_VAL, VS)                                                                                \
     do {                                                                                                               \
@@ -218,6 +221,9 @@ void dsv4_persistent_topk(const torch::Tensor& logits,
     TORCH_CHECK(output.dim() == 2, "output must be 2D");
 
     const int64_t num_rows = logits.size(0);
+    TORCH_CHECK(num_rows <= std::numeric_limits<int32_t>::max()
+                    && logits.size(1) <= std::numeric_limits<int32_t>::max(),
+                "TopK rows and logical row length must fit int32");
 
     TORCH_CHECK(lengths.numel() == num_rows, "lengths size mismatch");
     TORCH_CHECK(output.size(0) == num_rows && output.size(1) == k, "output size mismatch");

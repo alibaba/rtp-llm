@@ -112,10 +112,10 @@ def _w8a8_block_fp8_matmul(
     pid_m = first_pid_m + (pid % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
 
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    # int64 only when A or C has >= 2^31 elements; other shapes keep int32 offsets
     if USE_INT64_OFFSETS:
-        offs_am = offs_am.to(tl.int64)
+        pid_m = pid_m.to(tl.int64)
+        pid_n = pid_n.to(tl.int64)
+    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
@@ -139,6 +139,8 @@ def _w8a8_block_fp8_matmul(
         b_s = tl.load(Bs_ptrs)
 
         scale_step_k = tl.where((k + 1) % n_tiles_k_per_group_k == 0, 1, 0)
+        if USE_INT64_OFFSETS:
+            scale_step_k = scale_step_k.to(tl.int64)
         accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -153,12 +155,20 @@ def _w8a8_block_fp8_matmul(
         c = accumulator.to(tl.float32)
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    if USE_INT64_OFFSETS:
-        offs_cm = offs_cm.to(tl.int64)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
+
+
+def _needs_int64_gemm_offsets(x, weight, out, weight_scale):
+    # Activations, weights and output are contiguous. The scale grid may be strided.
+    last_scale_offset = (weight_scale.size(0) - 1) * weight_scale.stride(0) + (
+        weight_scale.size(1) - 1
+    ) * weight_scale.stride(1)
+    return max(x.numel(), weight.numel(), out.numel()) >= 2**31 or (
+        last_scale_offset >= 2**31
+    )
 
 
 def glm54_source_fp32_linear(
@@ -263,7 +273,9 @@ def glm54_source_fp32_linear(
         BLOCK_SIZE_K=group_size,
         GROUP_SIZE_M=32,
         needs_masking=False,
-        USE_INT64_OFFSETS=max(x_fp8.numel(), output.numel()) >= 2**31,
+        USE_INT64_OFFSETS=_needs_int64_gemm_offsets(
+            x_fp8, weight, output, weight_scale
+        ),
         num_warps=4,
         num_stages=3,
     )

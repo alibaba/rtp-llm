@@ -177,7 +177,7 @@ def _gather_owned_rows(
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     owner = tl.load(IDS + rows, rows < N_ROWS, other=0).to(tl.int64)
     # Upper bound chooses the last equal start, skipping empty requests.
     req = tl.full((ROWS,), -1, tl.int32)
@@ -196,7 +196,7 @@ def _gather_owned_rows(
     cols = tl.arange(0, COLS)
     mask = valid[:, None] & (cols[None, :] < ROW_BYTES)
     packed = tl.load(PAGES + source[:, None] + cols[None, :], mask, other=0)
-    tl.store(OUT + rows.to(tl.int64)[:, None] * ROW_BYTES + cols[None, :], packed, mask)
+    tl.store(OUT + rows[:, None] * ROW_BYTES + cols[None, :], packed, mask)
 
 
 def try_gather_owned_packed_rows(pages, table, starts, owner):
@@ -257,14 +257,14 @@ def _join_loop_indices(
     W: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     row = i // (K + W)
     col = i % (K + W)
     g = tl.load(
-        G + row.to(tl.int64) * G_STRIDE + col, (i < ELEMENTS) & (col < K), other=-1
+        G + row * G_STRIDE + col, (i < ELEMENTS) & (col < K), other=-1
     )
     s = tl.load(
-        S + row.to(tl.int64) * S_STRIDE + col - K, (i < ELEMENTS) & (col >= K), other=-1
+        S + row * S_STRIDE + col - K, (i < ELEMENTS) & (col >= K), other=-1
     )
     joined = tl.where(col < K, g, tl.where(s >= 0, s + OFFSET, -1))
     tl.store(OUT + i, joined, i < ELEMENTS)

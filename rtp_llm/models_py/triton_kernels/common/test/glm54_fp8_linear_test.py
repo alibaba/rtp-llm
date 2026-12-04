@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from rtp_llm.models_py.triton_kernels.common.glm54_fp8_linear import (
+    _needs_int64_gemm_offsets,
     glm54_source_fp32_linear,
 )
 
@@ -61,6 +63,36 @@ class Glm54Fp8LinearTest(unittest.TestCase):
                 actual = glm54_source_fp32_linear(x, weights, scales, out=out, bias=bias)
                 self.assertIs(actual, out)
                 self.assert_projection(out, x, weights, scales, bias)
+
+    def test_int64_selection_covers_weight_and_strided_scales(self):
+        n, k = 65536, 32768 + 128
+        x = torch.empty((1, k), device="meta")
+        out = torch.empty((1, n), device="meta")
+        weight = torch.empty((n, k), device="meta")
+        scales = torch.empty((n // 128, k // 128), device="meta")
+        self.assertTrue(_needs_int64_gemm_offsets(x, weight, out, scales))
+
+        x = torch.empty((1, 256), device="meta")
+        out = torch.empty_like(x)
+        weight = torch.empty((256, 256), device="meta")
+        for last_offset in (2**31 - 1, 2**31):
+            with self.subTest(last_offset=last_offset):
+                scales = torch.empty_strided(
+                    (2, 2), (last_offset - 1, 1), device="meta"
+                )
+                self.assertEqual(
+                    _needs_int64_gemm_offsets(x, weight, out, scales),
+                    last_offset >= 2**31,
+                )
+
+    def test_wide_offsets_match_reference(self):
+        x, weights, scales = self.inputs(70)
+        with patch(
+            "rtp_llm.models_py.triton_kernels.common.glm54_fp8_linear._needs_int64_gemm_offsets",
+            return_value=True,
+        ):
+            actual = glm54_source_fp32_linear(x, weights, scales)
+        self.assert_projection(actual, x, weights, scales)
 
     def test_empty_rows_and_zero_activation(self):
         x, weights, scales = self.inputs(3)

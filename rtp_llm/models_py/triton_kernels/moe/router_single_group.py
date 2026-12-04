@@ -55,7 +55,7 @@ def _route(
     NORM: tl.constexpr,
     FACTOR: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     e = tl.arange(0, E)
     x = tl.load(X + row * E + e).to(tl.float32)
     s = _div(1.0, 1.0 + libdevice.exp(-x))

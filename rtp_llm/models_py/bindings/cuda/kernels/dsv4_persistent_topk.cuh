@@ -2,16 +2,17 @@
  * Persistent TopK Scheduler for DSA Indexer
  */
 
-#ifndef PERSISTENT_TOPK_CUH_
-#define PERSISTENT_TOPK_CUH_
+#ifndef DSV4_PERSISTENT_TOPK_CUH_
+#define DSV4_PERSISTENT_TOPK_CUH_
 
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <cstdint>
+#include <limits>
 
-namespace vllm {
+namespace dsv4_topk {
 namespace persistent {
 
 // ============================================================================
@@ -121,11 +122,11 @@ struct PersistentTopKParams {
     int32_t* __restrict__ lengths;    // [num_rows]
     RadixRowState* row_states;        // large path: per-group state
     uint32_t       num_rows;
-    uint32_t       stride;
+    int64_t        stride;
     uint32_t       top_k;           // actual k value for output stride
     uint32_t       chunk_size;      // large path: elements per CTA
     uint32_t       ctas_per_group;  // 1=medium, >1=large
-    uint32_t       max_seq_len;     // max seq_len across all rows (for early CTA exit)
+    int64_t        max_seq_len;     // max seq_len across all rows (for early CTA exit)
 };
 
 // ============================================================================
@@ -885,7 +886,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2) persistent_topk_kernel(Pe
 
     for (uint32_t iter = 0; iter < total_iters; iter++) {
         // Static round-robin: all CTAs in the group implicitly agree on the row
-        uint32_t row_idx = group_id + iter * num_groups;
+        const int64_t row_idx = group_id + static_cast<int64_t>(iter) * num_groups;
         if (row_idx >= params.num_rows)
             break;
 
@@ -932,7 +933,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2) persistent_topk_kernel(Pe
 
 // ============================================================================
 // FlashInfer FilteredTopK (BS>32 dispatch) — float32 only.
-// Extracted from flashinfer_topk.cuh. Lives in namespace vllm (not persistent).
+// Extracted from flashinfer_topk.cuh. Lives in namespace dsv4_topk (not persistent).
 // Adapted from https://github.com/flashinfer-ai/flashinfer/pull/2215
 // ============================================================================
 
@@ -1017,7 +1018,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
                               const IdType* __restrict__ lengths,
                               uint32_t num_rows,
                               uint32_t top_k,
-                              uint32_t max_len) {
+                              int64_t row_stride) {
     constexpr uint32_t BLOCK_SIZE      = FILTERED_TOPK_BLOCK_THREADS;
     constexpr int      RADIX           = 256;
     constexpr int      SMEM_INPUT_SIZE = FILTERED_TOPK_SMEM_INPUT_SIZE;
@@ -1028,9 +1029,9 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     if (bid >= num_rows)
         return;
 
-    const int    length = (lengths != nullptr) ? lengths[bid] : static_cast<int>(max_len);
-    const DType* score  = input + bid * max_len;
-    IdType*      dst    = output + bid * top_k;
+    const int    length = lengths != nullptr ? lengths[bid] : static_cast<int>(row_stride);
+    const DType* score  = input + bid * row_stride;
+    IdType*      dst    = output + static_cast<int64_t>(bid) * top_k;
 
     // Trivial case: length <= top_k
     if (length <= static_cast<int>(top_k)) {
@@ -1062,9 +1063,9 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
 
     vec_t<DType, VEC_SIZE> score_vec;
 
-    const int aligned_length = (length / VEC_SIZE) * VEC_SIZE;
+    const int64_t aligned_length = (length / VEC_SIZE) * VEC_SIZE;
 #pragma unroll 2
-    for (int base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
+    for (int64_t base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
         score_vec.cast_load(&score[base]);
 #pragma unroll
         for (int j = 0; j < VEC_SIZE; ++j) {
@@ -1073,7 +1074,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
         }
     }
     // Handle tail
-    for (int i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
+    for (int64_t i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
         const auto bin = Traits::ToCoarseKey(score[i]);
         atomicAdd(&s_histogram[bin], 1);
     }
@@ -1113,7 +1114,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     if (topk == 0) {
         // Collect indices where bin > threshold
 #pragma unroll 2
-        for (int base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
+        for (int64_t base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
             score_vec.cast_load(&score[base]);
 #pragma unroll
             for (int j = 0; j < VEC_SIZE; ++j) {
@@ -1125,7 +1126,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
             }
         }
         // Handle tail
-        for (int i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
+        for (int64_t i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
             const auto bin = static_cast<int>(Traits::ToCoarseKey(score[i]));
             if (bin > threshold_bin) {
                 const auto pos = atomicAdd(&s_counter, 1);
@@ -1156,7 +1157,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
             }
         };
 #pragma unroll 2
-        for (int base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
+        for (int64_t base = tx * VEC_SIZE; base < aligned_length; base += BLOCK_SIZE * VEC_SIZE) {
             score_vec.cast_load(&score[base]);
 #pragma unroll
             for (int j = 0; j < VEC_SIZE; ++j) {
@@ -1164,7 +1165,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
             }
         }
         // Handle tail
-        for (int i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
+        for (int64_t i = aligned_length + tx; i < length; i += BLOCK_SIZE) {
             filter_and_add_to_histogram(score[i], i);
         }
         __syncthreads();
@@ -1255,13 +1256,13 @@ constexpr uint32_t gcd(uint32_t a, uint32_t b) {
     return a;
 }
 
-// Compute optimal VEC_SIZE based on max_len and dtype
+// Compute optimal VEC_SIZE based on row_stride and dtype
 // Returns 1, 2, 4, or 8
 template<typename DType>
-constexpr int ComputeFilteredTopKVecSize(uint32_t max_len) {
+constexpr int ComputeFilteredTopKVecSize(int64_t row_stride) {
     constexpr int MAX_VEC = 16 / sizeof(DType);  // 4 for float32, 8 for fp16/bf16
     // Use GCD to find largest power-of-2 divisor
-    const uint32_t g = gcd(max_len, static_cast<uint32_t>(MAX_VEC));
+    const uint32_t g = gcd(static_cast<uint32_t>(row_stride % MAX_VEC), static_cast<uint32_t>(MAX_VEC));
     return static_cast<int>(g);
 }
 
@@ -1271,16 +1272,19 @@ cudaError_t FilteredTopKRaggedTransform(DType*       input,
                                         IdType*      lengths,
                                         uint32_t     num_rows,
                                         uint32_t     top_k_val,
-                                        uint32_t     max_len,
+                                        int64_t      row_stride,
                                         cudaStream_t stream = 0) {
     constexpr size_t smem_size = FILTERED_TOPK_SMEM_DYNAMIC;
     constexpr int    MAX_VEC   = 16 / sizeof(DType);
 
+    if (lengths == nullptr && row_stride > std::numeric_limits<int32_t>::max())
+        return cudaErrorInvalidValue;
+
     dim3  grid(num_rows);
     dim3  block(FILTERED_TOPK_BLOCK_THREADS);
-    void* args[] = {&input, &output_indices, &lengths, &num_rows, &top_k_val, &max_len};
+    void* args[] = {&input, &output_indices, &lengths, &num_rows, &top_k_val, &row_stride};
 
-    const int vec_size = ComputeFilteredTopKVecSize<DType>(max_len);
+    const int vec_size = ComputeFilteredTopKVecSize<DType>(row_stride);
 
 #define DISPATCH_VEC_SIZE(VS)                                                                                          \
     if (vec_size == VS) {                                                                                              \
@@ -1301,6 +1305,6 @@ cudaError_t FilteredTopKRaggedTransform(DType*       input,
     return cudaSuccess;
 }
 
-}  // namespace vllm
+}  // namespace dsv4_topk
 
-#endif  // PERSISTENT_TOPK_CUH_
+#endif  // DSV4_PERSISTENT_TOPK_CUH_

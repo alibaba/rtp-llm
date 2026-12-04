@@ -249,8 +249,8 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
                                           int     num_speculative_tokens,
                                           int     target_vocab_size,
                                           bool    draft_probs_point_mass) {
-    const uint32_t bx = blockIdx.x, tx = threadIdx.x;
-    const uint32_t row_idx = bx;
+    const uint32_t tx      = threadIdx.x;
+    const int64_t  row_idx = blockIdx.x;
 
     extern __shared__ __align__(alignof(SamplingTempStorage<DType, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
         uint8_t       smem_sampling[];

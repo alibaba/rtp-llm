@@ -148,7 +148,7 @@ cp_gather_indexer_k_quant_cache_kernel(const char* __restrict__ kv_cache,  // [n
                                        const int64_t block_stride,           // stride for each block in kv_cache
                                        const int64_t cache_token_stride,     // stride for each token in kv_cache
                                        const int64_t cache_block_size,       // num_tokens for each block in kv_cache
-                                       const int     num_blocks,             // number of blocks
+                                       const int64_t block_table_stride,     // row stride in block IDs
                                        const int     num_tokens,             // number of tokens
                                        const int     quant_block_size        // quantization block size
 ) {
@@ -179,7 +179,8 @@ cp_gather_indexer_k_quant_cache_kernel(const char* __restrict__ kv_cache,  // [n
         return;
     }
     const int     inbatch_seq_idx = token_idx - cu_seq_lens[batch_idx[threadIdx.y]];
-    const int     block_idx = block_table[batch_idx[threadIdx.y] * num_blocks + inbatch_seq_idx / cache_block_size];
+    const int64_t table_row = batch_idx[threadIdx.y] * block_table_stride;
+    const int     block_idx = block_table[table_row + inbatch_seq_idx / cache_block_size];
     const int64_t src_block_offset     = block_idx * block_stride;
     const int64_t cache_inblock_offset = (inbatch_seq_idx % cache_block_size) * head_dim + head_idx;
     const int64_t src_inblock_offset   = src_block_offset + cache_inblock_offset;
@@ -291,7 +292,7 @@ void indexer_k_quant_and_cache(torch::Tensor&     k,                 // [num_tok
                      kv_cache.stride(0),                                                                               \
                      kv_cache.stride(1),                                                                               \
                      kv_cache.size(1),                                                                                 \
-                     block_table.size(1),                                                                              \
+                     block_table.stride(0),                                                                            \
                      num_tokens,                                                                                       \
                      quant_block_size);
 
@@ -384,7 +385,7 @@ cp_gather_and_upconvert_fp8_kv_cache_kernel(const uint8_t* __restrict__ src_cach
     if (split_start >= tot_slots)
         return;
 
-    const int32_t batch_offset       = bid * block_table_stride;
+    const int64_t batch_offset       = bid * block_table_stride;
     int32_t       offset             = split_start;
     int32_t       offset_div         = offset / block_size;
     offset                           = offset % block_size;
