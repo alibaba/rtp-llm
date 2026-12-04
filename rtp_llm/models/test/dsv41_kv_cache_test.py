@@ -5,10 +5,13 @@ from pathlib import Path
 from unittest import TestCase, main
 from unittest.mock import patch
 
+from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.py_config_modules import PyEnvConfigs, active_draft_tokens_per_cycle
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.models.deepseek_v41 import DeepSeekV41
+from rtp_llm.ops import SpeculativeType
 from rtp_llm.server.server_args.server_args import setup_args
 
 
@@ -37,6 +40,36 @@ def capacity(desc):
 
 
 class Dsv41KvCacheConfigTest(TestCase):
+
+    def test_model_loading_uses_the_same_draft_budget_as_the_cache(self):
+        for mode, configured, active in (
+            (SpeculativeType.NONE, 1, 0),
+            (SpeculativeType.NONE, 5, 0),
+            (SpeculativeType.MTP, 5, 5),
+            (SpeculativeType.DSPARK, 3, 3),
+        ):
+            with self.subTest(mode=mode, configured=configured):
+                env = PyEnvConfigs()
+                env.sp_config.type = mode
+                env.sp_config.gen_num_per_cycle = configured
+                engine = EngineConfig.create(env)
+                self.assertEqual(active_draft_tokens_per_cycle(env.sp_config), active)
+                config = model_config()
+                config.gen_num_per_cycle = engine.active_draft_tokens_per_cycle
+                with patch.dict(os.environ, {"DSV41_SWA_BOUNDED_REPLAY": "1"}):
+                    DeepSeekV41._apply_kv_cache_config(config, KVCacheConfig())
+                with (
+                    patch.object(
+                        ModelFactory,
+                        "_create_model",
+                        side_effect=RuntimeError("stop before loading weights"),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "stop before loading weights"),
+                ):
+                    ModelFactory.from_model_configs(config, engine, world_info=None)
+                self.assertEqual(config.gen_num_per_cycle, active)
+                self.assertEqual(config.cache_min_replay_tokens, 129 + active)
+
     def test_model_factory_keeps_cli_overrides_after_legacy_hook(self):
         with tempfile.TemporaryDirectory() as ckpt:
             Path(ckpt, "config.json").write_text(

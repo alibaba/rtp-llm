@@ -309,7 +309,7 @@ class ModelFactory:
         """
         # Set gen_num_per_cycle on model_config so it flows to AttentionConfigs
         # for RoPE cache sizing in speculative decoding
-        model_config.gen_num_per_cycle = engine_config.sp_config.gen_num_per_cycle
+        model_config.gen_num_per_cycle = engine_config.active_draft_tokens_per_cycle
 
         model = ModelFactory._create_model(
             model_config=model_config,

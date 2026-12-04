@@ -43,6 +43,10 @@ WORKER_INFO_PORT_NUM = MIN_WORKER_INFO_PORT_NUM
 DASH_SC_GRPC_SERVER_PORT_OFFSET = 8
 
 
+def active_draft_tokens_per_cycle(spec: SpeculativeExecutionConfig) -> int:
+    return 0 if spec.type == SpeculativeType.NONE else spec.gen_num_per_cycle
+
+
 class ServerConfig:
     """Port layout: base = start_port + rank_id * worker_info_port_num."""
 
