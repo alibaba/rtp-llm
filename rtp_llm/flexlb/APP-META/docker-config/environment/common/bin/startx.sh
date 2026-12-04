@@ -80,9 +80,9 @@ while true; do
         failed_checks=0
     else
         failed_checks=$((failed_checks + 1))
-        echo "Java port 7001 is not listening ($failed_checks/3)" >&2
-        if [ "$failed_checks" -ge 3 ]; then
-            echo "Java port 7001 failed 3 consecutive checks, exiting" >&2
+        echo "Java port 7001 is not listening ($failed_checks/180)" >&2
+        if [ "$failed_checks" -ge 180 ]; then
+            echo "Java port 7001 failed 180 consecutive checks, exiting" >&2
             exit 1
         fi
     fi
