@@ -2171,9 +2171,9 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
 
     def _image_accounting_builder(self, **options):
         return StreamResponseBuilder(
-            dash_sc_request_id="v41-media",
-            model_name="v41",
-            request_log_tag="v41-media",
+            dash_sc_request_id="media",
+            model_name="default",
+            request_log_tag="media",
             **options,
         )
 
@@ -2189,8 +2189,8 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
             ]
         )
 
-    def test_v41_opt_in_reports_backend_image_tokens_on_first_response(self):
-        builder = self._image_accounting_builder(image_tokens_from_backend=True)
+    def test_reports_backend_image_tokens_on_first_response(self):
+        builder = self._image_accounting_builder()
         frame = builder.build(
             self._image_accounting_output(
                 {int(MMUrlType.IMAGE): 17, int(MMUrlType.VIDEO): 90}
@@ -2200,8 +2200,8 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
             frame.infer_response.parameters["image_tokens"].int64_param, 17
         )
 
-    def test_v41_unknown_image_tokens_not_fabricated_and_later_metadata_is_used(self):
-        builder = self._image_accounting_builder(image_tokens_from_backend=True)
+    def test_unknown_image_tokens_not_fabricated_and_later_metadata_is_used(self):
+        builder = self._image_accounting_builder()
         first = builder.build(self._image_accounting_output({}))
         self.assertNotIn("image_tokens", first.infer_response.parameters)
         second = builder.build(
@@ -2216,29 +2216,17 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
         )
         self.assertNotIn("image_tokens", first.infer_response.parameters)
 
-    def test_backend_image_accounting_does_not_change_other_models_or_typed_values(
-        self,
-    ):
-        for options, expected in (
-            ({}, None),
-            ({"image_tokens": 4}, 4),
-            ({"image_tokens": 4, "image_tokens_from_backend": True}, 4),
-        ):
-            with self.subTest(options=options):
-                builder = self._image_accounting_builder(**options)
-                for _ in range(2):
-                    frame = builder.build(
-                        self._image_accounting_output({int(MMUrlType.IMAGE): 17})
-                    )
-                    if expected is None:
-                        self.assertNotIn(
-                            "image_tokens", frame.infer_response.parameters
-                        )
-                    else:
-                        self.assertEqual(
-                            frame.infer_response.parameters["image_tokens"].int64_param,
-                            expected,
-                        )
+    def test_explicit_image_token_count_takes_precedence_over_backend(self):
+        for count in (0, 4):
+            with self.subTest(count=count):
+                builder = self._image_accounting_builder(image_tokens=count)
+                frame = builder.build(
+                    self._image_accounting_output({int(MMUrlType.IMAGE): 17})
+                )
+                self.assertIn("image_tokens", frame.infer_response.parameters)
+                self.assertEqual(
+                    frame.infer_response.parameters["image_tokens"].int64_param, count
+                )
 
     def test_unknown_backend_image_key_or_invalid_length_does_not_emit_zero(self):
         for lengths in (
@@ -2247,7 +2235,7 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
             {int(MMUrlType.IMAGE): -1},
         ):
             with self.subTest(lengths=lengths):
-                builder = self._image_accounting_builder(image_tokens_from_backend=True)
+                builder = self._image_accounting_builder()
                 frame = builder.build(self._image_accounting_output(lengths))
                 self.assertNotIn("image_tokens", frame.infer_response.parameters)
 

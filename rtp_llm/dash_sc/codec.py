@@ -2839,7 +2839,6 @@ class StreamResponseBuilder:
         log_input_output: bool = True,
         debug: bool = False,
         image_tokens: int | None = None,
-        image_tokens_from_backend: bool = False,
         prompt_token_fallback: int | None = None,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id
@@ -2847,9 +2846,7 @@ class StreamResponseBuilder:
         self._image_tokens = image_tokens
         # Generic multimodal requests obtain the actual media lengths from the
         # backend after ViT expansion; text-only requests provide an explicit 0.
-        self._image_tokens_from_backend = (
-            image_tokens_from_backend and image_tokens is None
-        )
+        self._image_tokens_from_backend = image_tokens is None
         self._prompt_token_fallback = (
             len(request_input_ids or [])
             if prompt_token_fallback is None

@@ -670,6 +670,41 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_unpack_int32_le(by_name["generated_ids"]), [3, 4])
         self.assertEqual(infer.parameters["prompt_token_num"].int64_param, 2)
         self.assertEqual(infer.parameters["prompt_cached_token_num"].int64_param, 0)
+        self.assertIn("image_tokens", infer.parameters)
+        self.assertEqual(infer.parameters["image_tokens"].int64_param, 0)
+
+    async def test_image_request_reports_backend_count_without_v41_token_id(self):
+        from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+        req = self._minimal_request()
+        req.parameters["payload"].string_param = json.dumps(
+            [{"content": [{"image": "https://example.invalid/a.png"}]}]
+        )
+        out = GenerateOutput(
+            output_ids=torch.tensor([3]),
+            finished=True,
+            aux_info=AuxInfo(
+                input_len=19, multimodal_lengths={int(MMUrlType.IMAGE): 17}
+            ),
+        )
+        visitor = _FakeVisitor(
+            _FakeAsyncStream([GenerateOutputs(generate_outputs=[out])])
+        )
+        chunks = await _drain(
+            iter_real_model_stream_infer(
+                req,
+                [1, 2],
+                SamplingParams(),
+                DashScRequestControls(),
+                visitor,
+                rtp_llm_request_id=1,
+                mm_inputs=_build_mm_inputs_from_request(req),
+            )
+        )
+        self.assertFalse(chunks[0].error_message)
+        self.assertEqual(
+            chunks[0].infer_response.parameters["image_tokens"].int64_param, 17
+        )
 
     async def test_fake_first_packet_precedes_real_frame(self) -> None:
         req = self._minimal_request()
