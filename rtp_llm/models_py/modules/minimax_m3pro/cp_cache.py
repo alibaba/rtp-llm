@@ -9,11 +9,13 @@ import triton.language as tl
 from rtp_llm.models_py.distributed import collective_torch
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
-    INDEX_ENTRY_BYTES,
     MAIN_ENTRY_BYTES,
     PAGE_SIZE,
 )
 
+
+from rtp_llm.models_py.modules.minimax_m3pro.index_cache import WINDOWS_PER_PAGE, WINDOW_KEY_BYTES
+from rtp_llm.models_py.modules.minimax_m3pro.host_main_kv import gather_host_main_pages
 
 def _plan_pages(prefixes, lengths, main_table, index_table, cp_size, cp_rank):
     """Plan one set of rendezvous rows for both cache groups.
@@ -157,33 +159,38 @@ class M3ProShardedPrefillCache:
                 READER_WIDTH=width, BLOCK=128,
             )
 
-        def allocate(page_count, entry_bytes):
+        def allocate(page_count, entries, entry_bytes):
             return torch.empty(
-                (page_count, PAGE_SIZE, entry_bytes), dtype=torch.uint8, device=positions.device
+                (page_count, entries, entry_bytes), dtype=torch.uint8, device=positions.device
             )
 
         return cls(
             block_table, main_slots, index_slots, reader_slots,
-            allocate(pages, MAIN_ENTRY_BYTES), allocate(pages, INDEX_ENTRY_BYTES), history_ids,
-            allocate(local_pages, MAIN_ENTRY_BYTES), allocate(local_pages, INDEX_ENTRY_BYTES),
+            allocate(pages, PAGE_SIZE, MAIN_ENTRY_BYTES),
+            allocate(pages, WINDOWS_PER_PAGE, WINDOW_KEY_BYTES), history_ids,
+            allocate(local_pages, PAGE_SIZE, MAIN_ENTRY_BYTES),
+            allocate(local_pages, WINDOWS_PER_PAGE, WINDOW_KEY_BYTES),
             history_pages,
         )
 
-    def gather_history_async(self, main_cache, index_cache):
+    def _gather_history_async(self, cache, ids, send, receive):
         if not self.history_pages:
-            return ()
-        pg = collective_torch._get_group(Group.TP)
-        transfers = []
-        for cache, ids, send, receive in (
-            (main_cache, self.history_ids[0], self.main_send, self.main_cache),
-            (index_cache, self.history_ids[1], self.index_send, self.index_cache),
-        ):
+            return None
+        if cache.device.type == "cpu":
+            gather_host_main_pages(cache, ids, send)
+        else:
             torch.index_select(cache, 0, ids, out=send)
-            # Write into the prefix of the final reader allocation. Rank-major
-            # addressing in block_table removes the all-gather restore copy.
-            transfers.append(
-                torch.distributed.all_gather_into_tensor(
-                    receive[: self.history_pages], send, group=pg, async_op=True
-                )
-            )
-        return transfers
+        return torch.distributed.all_gather_into_tensor(
+            receive[: self.history_pages], send, group=collective_torch._get_group(Group.TP),
+            async_op=True,
+        )
+
+    def gather_main_history_async(self, cache):
+        return self._gather_history_async(
+            cache, self.history_ids[0], self.main_send, self.main_cache
+        )
+
+    def gather_index_history_async(self, cache):
+        return self._gather_history_async(
+            cache, self.history_ids[1], self.index_send, self.index_cache
+        )

@@ -6,13 +6,14 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from rtp_llm.models.minimax_m3pro_kv_cache import INDEX_K_TAG, MAIN_KV_TAG
+from rtp_llm.models.minimax_m3pro_kv_cache import INDEX_K_TAG, INDEX_TAIL_TAG, MAIN_KV_TAG
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
-    INDEX_ENTRY_BYTES,
     MAIN_ENTRY_BYTES,
     PAGE_SIZE,
 )
+from rtp_llm.models_py.modules.minimax_m3pro.index_cache import WINDOWS_PER_PAGE, WINDOW_KEY_BYTES
 from rtp_llm.models_py.modules.minimax_m3pro.kv_cache_utils import (
+    M3PRO_CACHE_TAGS,
     get_m3pro_layer_caches,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.model_attention import (
@@ -119,7 +120,9 @@ def _cache_view(cache, entry_bytes: int, tag: str) -> torch.Tensor:
             f"M3Pro {tag} cache page size must be {PAGE_SIZE}, "
             f"got {cache.seq_size_per_block}"
         )
-    base = _required_cuda_tensor(cache.kv_cache_base, f"{tag} cache")
+    base = cache.kv_cache_base
+    if base.device.type != "cuda" and not (tag == MAIN_KV_TAG and base.is_pinned()):
+        raise RuntimeError(f"M4 {tag} cache has an unsupported memory placement")
     if base.dtype != torch.uint8 or base.numel() % (PAGE_SIZE * entry_bytes):
         raise RuntimeError(f"M3Pro {tag} cache has an invalid opaque layout")
     return base.view(-1, PAGE_SIZE, entry_bytes)
@@ -132,10 +135,10 @@ def build_runtime_metadata(
     parallelism_config=None,
 ) -> list[M3ProAttentionMetadata]:
     tagged = inputs.attention_inputs
-    if not isinstance(tagged, Mapping) or set(tagged) != {MAIN_KV_TAG, INDEX_K_TAG}:
+    if not isinstance(tagged, Mapping) or set(tagged) != set(M3PRO_CACHE_TAGS):
         available = list(tagged) if isinstance(tagged, Mapping) else []
         raise RuntimeError(
-            "M3Pro requires exactly tagged main/index attention inputs; "
+            "M3Pro requires tagged Main KV, Index K and Index tail attention inputs; "
             f"available={available}"
         )
     main_inputs = tagged[MAIN_KV_TAG]
@@ -143,6 +146,11 @@ def build_runtime_metadata(
     main_table = _block_table(main_inputs, MAIN_KV_TAG)
     index_table = _block_table(index_inputs, INDEX_K_TAG)
     positions, cu_query, sequence_lengths = _query_geometry(inputs, main_inputs)
+    tail_table = _block_table(tagged[INDEX_TAIL_TAG], INDEX_TAIL_TAG)
+    write_positions = positions
+    write_starts = sequence_lengths - (cu_query[1:] - cu_query[:-1])
+    write_row_starts = cu_query[:-1]
+
     if main_table.shape[0] != index_table.shape[0]:
         raise RuntimeError("M3Pro main/index block tables disagree on batch size")
 
@@ -253,7 +261,7 @@ def build_runtime_metadata(
             chunk_lengths_device=getattr(main_inputs, "input_lengths_device", None),
             kv_cache_sharded=cp_sharded,
         )
-        full_positions, full_requests, _, full_cu = build_cp_full_prefill_positions(
+        full_positions, full_requests, prefixes, full_cu = build_cp_full_prefill_positions(
             cp_context, positions.device
         )
         sequence_lengths = (
@@ -278,6 +286,8 @@ def build_runtime_metadata(
             index_slots = build_query_metadata(
                 index_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
             ).slot_mapping
+        write_positions, write_requests = full_positions, full_requests
+        write_starts, write_row_starts = prefixes, full_cu[:-1]
         local_batch_ids = cp_context.req_id_per_token.to(torch.int32)
         local_positions = cp_context.global_positions.to(torch.int32)
     else:
@@ -289,11 +299,18 @@ def build_runtime_metadata(
         )
         local_batch_ids = main_query.batch_ids
         local_positions = main_query.positions
+        write_positions, write_requests = local_positions, local_batch_ids
         main_slots, index_slots = main_query.slot_mapping, index_query.slot_mapping
         sequence_lengths = main_query.sequence_lengths
     result = []
     for layer_id in layer_ids:
         caches = get_m3pro_layer_caches(kv_cache, layer_id)
+        index_cache = _cache_view(
+            caches[INDEX_K_TAG], WINDOWS_PER_PAGE * WINDOW_KEY_BYTES // PAGE_SIZE, INDEX_K_TAG
+        ).view(-1, WINDOWS_PER_PAGE, WINDOW_KEY_BYTES)
+        tail = caches[INDEX_TAIL_TAG]
+        tail_data = _required_cuda_tensor(tail.kv_cache_base, "Index tail cache")
+        tail_data = tail_data.view(torch.bfloat16).view(tail_data.shape[0], -1, 128)
         result.append(
             M3ProAttentionMetadata(
                 query_batch_ids=local_batch_ids,
@@ -306,9 +323,14 @@ def build_runtime_metadata(
                 main_cache=_cache_view(
                     caches[MAIN_KV_TAG], MAIN_ENTRY_BYTES, MAIN_KV_TAG
                 ),
-                index_cache=_cache_view(
-                    caches[INDEX_K_TAG], INDEX_ENTRY_BYTES, INDEX_K_TAG
-                ),
+                index_cache=index_cache,
+                index_tail=tail_data,
+                tail_block_table=tail_table,
+                tail_tokens_per_block=tail.seq_size_per_block,
+                write_positions=write_positions.contiguous(),
+                write_requests=write_requests.contiguous(),
+                write_starts=write_starts.contiguous(),
+                write_row_starts=write_row_starts.contiguous(),
                 cp_context=cp_context,
                 sharded_cache=sharded_cache,
                 is_decode=(

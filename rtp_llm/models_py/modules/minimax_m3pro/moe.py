@@ -44,6 +44,10 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.buffer import (
 )
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
 from rtp_llm.models_py.modules.minimax_m3pro.moe_pack import pack_m3pro_nvfp4_inputs
+from rtp_llm.models_py.modules.minimax_m3pro.vision_routing import (
+    VisualRoutingPlan,
+    pack_visual_routes,
+)
 from rtp_llm.models_py.triton_kernels.common.router_sigmoid_bias import (
     ENABLED as ROUTER_SIGMOID_BIAS_FUSION_ENABLED,
 )
@@ -79,6 +83,8 @@ class M3ProPrefillChunkPlan:
     capacity: int
     chunks: int
     cp_capacity_verified: bool = False
+    visual: VisualRoutingPlan | None = None
+    has_visual: bool = False
 
 
 PREFILL_CHUNK_PLAN: ContextVar[M3ProPrefillChunkPlan | None] = ContextVar(
@@ -87,7 +93,13 @@ PREFILL_CHUNK_PLAN: ContextVar[M3ProPrefillChunkPlan | None] = ContextVar(
 
 
 def prepare_m3pro_prefill_chunks(
-    layers, local_rows: int, device, *, cp_context=None, verified_cp_capacity=None
+    layers,
+    local_rows: int,
+    device,
+    *,
+    cp_context=None,
+    verified_cp_capacity=None,
+    visual=None,
 ):
     executors = [
         layer.mlp.fused_moe.fused_experts
@@ -119,19 +131,31 @@ def prepare_m3pro_prefill_chunks(
     if full_cp and verified_cp_capacity is not None:
         if verified_cp_capacity != capacity:
             raise ValueError("M3Pro Prefill MoE capacity changed after initialization")
-        return M3ProPrefillChunkPlan(capacity, local_chunks, cp_capacity_verified=True)
+        return M3ProPrefillChunkPlan(
+            capacity,
+            local_chunks,
+            cp_capacity_verified=True,
+            visual=visual,
+            has_visual=visual is not None,
+        )
 
-    values = [local_chunks, capacity, -capacity]
+    values = [local_chunks, capacity, -capacity, int(visual is not None)]
     if full_cp:
         values.extend((local_rows, -local_rows))
     agreement = torch.tensor(values, dtype=torch.int64, device=device)
     dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=group)
-    chunks, maximum, negative_minimum, *rows = agreement.tolist()
+    chunks, maximum, negative_minimum, has_visual, *rows = agreement.tolist()
     if maximum != -negative_minimum:
         raise ValueError("M3Pro Prefill MoE capacity differs across EP ranks")
     if full_cp and rows[0] != -rows[1]:
         raise ValueError("M3Pro Prefill CP rows differ across EP ranks")
-    return M3ProPrefillChunkPlan(capacity, chunks, cp_capacity_verified=full_cp)
+    return M3ProPrefillChunkPlan(
+        capacity,
+        chunks,
+        cp_capacity_verified=full_cp,
+        visual=visual,
+        has_visual=bool(has_visual),
+    )
 
 
 def _run_prefill_chunks(hidden, weights, ids, forward, plan):
@@ -163,17 +187,23 @@ def _run_prefill_chunks(hidden, weights, ids, forward, plan):
 
 
 def _nvfp4_buffer(
-    config, intermediate_hidden: int, device: torch.device, *, include_shared=False
+    config,
+    intermediate_hidden: int,
+    device: torch.device,
+    *,
+    include_shared=False,
+    capacity=None,
 ):
     import deep_gemm
 
     device = torch.device(device)
+    capacity = config.max_tokens_per_rank if capacity is None else capacity
     group = _get_validated_world_ep_group(config, dist)
     key = (
         device,
         id(group),
         config.n_routed_experts,
-        config.max_tokens_per_rank,
+        capacity,
         config.n_activated_experts,
         config.dim,
         intermediate_hidden,
@@ -185,7 +215,7 @@ def _nvfp4_buffer(
             buffer = deep_gemm.get_symm_buffer_for_mega_moe_nvfp4(
                 group=group,
                 num_experts=config.n_routed_experts,
-                num_max_tokens_per_rank=max(config.max_tokens_per_rank, 1),
+                num_max_tokens_per_rank=max(capacity, 1),
                 num_topk=config.n_activated_experts,
                 hidden=config.dim,
                 intermediate_hidden=intermediate_hidden,
@@ -520,21 +550,98 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
         self._maybe_warmup_jit_once(part_intermediate)
 
     def _launch(self, output, l1, l2, alpha, limit):
+        plan = PREFILL_CHUNK_PLAN.get()
+        self._launch_mega(
+            output,
+            l1,
+            l2,
+            alpha,
+            limit,
+            self.buffer,
+            self._shared_weights,
+            assume_all_topk_valid=plan is None or not plan.has_visual,
+        )
+
+    @staticmethod
+    def _launch_mega(
+        output, l1, l2, alpha, limit, buffer, shared_weights, *, assume_all_topk_valid
+    ):
         import deep_gemm
 
         deep_gemm.nvfp4_nvfp4_mega_moe(
             output,
             l1,
             l2,
-            self.buffer,
-            **self._shared_weights,
+            buffer,
+            **shared_weights,
             recipe=(1, 1, 16),
             activation="swiglu_oai",
             activation_clamp=limit,
             activation_alpha=alpha,
             fast_math=True,
-            assume_all_topk_valid=True,
+            assume_all_topk_valid=assume_all_topk_valid,
         )
+
+    def add_visual_overflow(
+        self, output, hidden, source_rows, weights, ids, alpha, limit
+    ):
+        # Extra rows represent routed-only contributions. The first pass has
+        # already evaluated the shared expert once for every original row.
+        cfg = self.cfg
+        # Keep the additional symmetric buffer bounded independently of text length.
+        capacity = min(cfg.max_tokens_per_rank, 1024)
+        rows = source_rows.numel()
+        max_rows = torch.tensor(rows, dtype=torch.int64, device=hidden.device)
+        group = _get_validated_world_ep_group(cfg, dist)
+        dist.all_reduce(max_rows, op=dist.ReduceOp.MAX, group=group)
+        max_rows = int(max_rows.item())
+        if max_rows == 0:
+            return output
+
+        accum = output.float()
+        inter = cfg.moe_inter_dim // len(self.l1_weights)
+        with torch.cuda.device(hidden.device):
+            buffer = _nvfp4_buffer(cfg, inter, hidden.device, capacity=capacity)
+            destination = _get_or_create_mega_output(
+                _mega_output_capacity(buffer, capacity),
+                cfg.dim,
+                torch.bfloat16,
+                hidden.device,
+            )
+            dummy = None
+            for start in range(0, max_rows, capacity):
+                end = min(start + capacity, rows)
+                if start < end:
+                    sources = source_rows[start:end]
+                    packed = (hidden[sources], weights[start:end], ids[start:end])
+                else:
+                    if dummy is None:
+                        dummy = (
+                            hidden.new_zeros((1, cfg.dim)),
+                            weights.new_zeros((1, cfg.n_activated_experts)),
+                            torch.arange(
+                                cfg.n_activated_experts,
+                                dtype=ids.dtype,
+                                device=ids.device,
+                            ).unsqueeze(0),
+                        )
+                    packed = dummy
+                pack_m3pro_nvfp4_inputs(*packed, buffer)
+                values = destination[: packed[0].shape[0]]
+                for l1, l2 in zip(self.l1_weights, self.l2_weights, strict=True):
+                    self._launch_mega(
+                        values,
+                        l1,
+                        l2,
+                        alpha,
+                        limit,
+                        buffer,
+                        {},
+                        assume_all_topk_valid=False,
+                    )
+                    if start < end:
+                        accum.index_add_(0, sources, values.float())
+        return accum.to(output.dtype)
 
     @torch.inference_mode()
     def _maybe_warmup_jit_once(self, intermediate_hidden):
@@ -670,6 +777,65 @@ class M3ProMoeLayer(GenericMoeLayer):
         self, hidden_states: torch.Tensor, router_input: torch.Tensor
     ) -> torch.Tensor:
         return self._forward_with_router_logits(hidden_states, self.gate(router_input))
+
+    def forward(self, hidden_states, x_fp8=None, x_scale=None):
+        plan = PREFILL_CHUNK_PLAN.get()
+        if plan is None or not plan.has_visual:
+            return super().forward(hidden_states, x_fp8, x_scale)
+        return self._forward_with_router_logits(
+            hidden_states, self._gate_logits(hidden_states)
+        )
+
+    def _forward_with_router_logits(self, hidden_states, router_logits):
+        plan = PREFILL_CHUNK_PLAN.get()
+        if plan is None or not plan.has_visual:
+            return super()._forward_with_router_logits(hidden_states, router_logits)
+
+        executor = self.fused_moe.fused_experts
+        if not isinstance(executor, M3ProNVFP4MegaExecutor):
+            raise RuntimeError(
+                "M4 visual expert choice requires the eager MegaMoE executor"
+            )
+        ids, weights = self._route_from_logits(hidden_states, router_logits)
+        if plan.visual is None:
+            overflow_rows = ids.new_empty(0)
+            overflow_ids = ids[:0]
+            overflow_weights = weights[:0]
+        else:
+            gates = plan.visual.gates(
+                router_logits, self.top_k, self.config.routed_scaling_factor
+            )
+            (
+                primary_ids,
+                primary_weights,
+                overflow_rows,
+                overflow_ids,
+                overflow_weights,
+            ) = pack_visual_routes(gates, self.top_k)
+            local_rows = plan.visual.local_rows
+            ids[local_rows] = primary_ids
+            weights[local_rows] = primary_weights
+            overflow_rows = local_rows[overflow_rows]
+
+        activation, extra_expert_args = self._moe_activation_args()
+        output = self._run_fused_moe(
+            hidden_states,
+            weights,
+            ids,
+            activation,
+            extra_expert_args,
+            self.use_unified_tp_allreduce,
+        )
+        output = executor.add_visual_overflow(
+            output,
+            hidden_states,
+            overflow_rows,
+            overflow_weights,
+            overflow_ids,
+            self.config.swiglu_alpha,
+            self.config.swiglu_limit,
+        )
+        return self._add_shared_expert(hidden_states, output)
 
     def __init__(self, *args, gc_workspaces=None, **kwargs):
         self._gc_workspaces = {} if gc_workspaces is None else gc_workspaces

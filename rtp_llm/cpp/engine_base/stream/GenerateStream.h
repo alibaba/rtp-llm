@@ -960,6 +960,10 @@ public:
         score_stream_ = stream;
     }
 
+    bool requiresCompleteVisualPrefill() const {
+        return requires_complete_visual_prefill_;
+    }
+
     bool reuseCache() const {
         const auto& config = *generate_input_->generate_config;
         return config.reuse_cache && !config.isPrefillOnly();
@@ -1124,6 +1128,7 @@ protected:
     int64_t                               load_done_to_running_us_           = 0;
     bool                                  running_started_                   = false;
     int64_t                               running_started_time_us_           = 0;
+    bool                                  requires_complete_visual_prefill_  = false;
     bool                                  generation_done_                   = false;
     int64_t                               generation_done_time_us_           = 0;
     bool                                  loading_cache_succeeded_           = false;

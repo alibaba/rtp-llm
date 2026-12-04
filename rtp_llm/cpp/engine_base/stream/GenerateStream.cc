@@ -92,6 +92,9 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     RTP_LLM_PROFILE_FUNCTION();
     request_profile_.begin(input->request_id, input->begin_time_us, input->generate_config->global_request_id);
     stream_async_reserve_ = useStreamAsyncReserveTokens();
+    requires_complete_visual_prefill_ = model_config.model_type == "minimax_m3pro_vl"
+                                        && input->multimodal_features.has_value()
+                                        && !input->multimodal_features->empty();
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();

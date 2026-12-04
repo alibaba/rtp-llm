@@ -10,8 +10,9 @@ from rtp_llm.models.minimax_m3pro_config import (
     configure_m3pro_model,
     finalize_m3pro_kv_cache,
 )
+from rtp_llm.models.minimax_m3pro_kv_cache import MAIN_KV_TAG
 from rtp_llm.models.minimax_m3pro_weights import MiniMaxM3ProWeight
-from rtp_llm.ops import TaskType
+from rtp_llm.ops import CacheMemoryPlacement, TaskType
 
 _OUTER_MODEL_TYPE = "minimax_m3_vl"
 _OUTER_ARCHITECTURE = "MiniMaxM3SparseForConditionalGeneration"
@@ -65,7 +66,22 @@ class MiniMaxM3Pro(BaseModel):
         return MiniMaxM3ProWeight
 
     def load(self, skip_python_model: bool = False):
-        """Load the validated model through the standard Python-model path."""
+        # PP runs eagerly even when the deployment-wide graph flag is set.
+        if (
+            self.hw_kernel_config.enable_cuda_graph
+            and self.parallelism_config.pp_size == 1
+            and any(
+                desc.tag == MAIN_KV_TAG
+                and desc.memory is not None
+                and desc.memory.placement == CacheMemoryPlacement.HOST_PINNED
+                for layer in self.model_config.kv_cache_spec_descs
+                for desc in layer
+            )
+        ):
+            raise ValueError(
+                "M4 Host Main KV requires eager execution. Disable CUDA Graph or "
+                "set RTP_LLM_M3PRO_HOST_MAIN_BLOCKS=0."
+            )
         return super().load(skip_python_model=skip_python_model)
 
     def support_cuda_graph(self) -> bool:

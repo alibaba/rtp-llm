@@ -38,16 +38,20 @@ from rtp_llm.models_py.modules.minimax_m3pro.attention import (
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     PAGE_SIZE,
     can_fuse_main_q,
-    can_prepare_index_k,
-    can_prepare_packed_kv,
     fuse_main_q,
     main_k_views,
-    pack_kv_rows_for_cp,
+    pack_main_k_rows,
     prepare_and_store_main_k,
     quantize_main_q,
-    write_index_k,
     write_main_k,
-    write_packed_kv_rows,
+    write_packed_main_k_rows,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.index_cache import write_compressed_index_k
+from rtp_llm.models_py.modules.minimax_m3pro.host_main_kv import (
+    HostMainKVHotPages,
+    HostMainKVPrefetch,
+    begin_host_main_kv,
+    stage_host_main_kv,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.gemma_norm import (
     gemma_rms_norm,
@@ -56,8 +60,6 @@ from rtp_llm.models_py.modules.minimax_m3pro.gemma_norm import (
 from rtp_llm.models_py.modules.minimax_m3pro.indexer import (
     index_score_topk_shared,
     quantize_index_q,
-    quantize_pooled_index_q,
-    softmax_pool_index_heads_out,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.mxfp8_linear import (
     M3ProMXFP8Linear,
@@ -76,9 +78,6 @@ _CP_FUSED_MAIN_Q = os.environ.get("M3PRO_CP_FUSED_MAIN_Q") == "1"
 _CP_PREFILL_PAIR_QUERY_ORDER = (
     os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER") == "1"
 )
-_CP_NATIVE_INDEX_SCORE = os.environ.get("M3PRO_CP_NATIVE_INDEX_SCORE")
-_CP_PACKED_KV = os.environ.get("M3PRO_CP_PACKED_KV") == "1"
-_FUSED_INDEX_POOL_QUANTIZE = os.environ.get("RTP_LLM_M3PRO_FUSED_INDEX_POOL_Q4") == "1"
 _DECODE_FUSED_MAIN_Q = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_Q") == "1"
 _DECODE_FUSED_MAIN_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_K") == "1"
 _DECODE_HEAD_TILE_16_ENABLED = (
@@ -93,16 +92,16 @@ _DECODE_SHARED_ATTN_QUANT = (
 _PREFILL_SHARED_ATTN_QUANT = (
     os.environ.get("RTP_LLM_M3PRO_PREFILL_SHARED_ATTN_QUANT") == "1"
 )
-_DECODE_FUSED_QKK_GEMM = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_QKK_GEMM") == "1"
-_QKK_WEIGHT_KEYS = (MAIN_Q_WEIGHT, MAIN_K_WEIGHT, IDX_K_WEIGHT)
-_QKK_SCALE_KEYS = (MAIN_Q_SCALE, MAIN_K_SCALE, IDX_K_SCALE)
-_QKK_WIDTHS = (128 * 256, 256, 128)
+_DECODE_FUSED_QK_GEMM = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_QKK_GEMM") == "1"
+_QK_WEIGHT_KEYS = (MAIN_Q_WEIGHT, MAIN_K_WEIGHT)
+_QK_SCALE_KEYS = (MAIN_Q_SCALE, MAIN_K_SCALE)
+_QK_WIDTHS = (128 * 256, 256)
 
 
-def _merge_qkk_checkpoint_weights(weights: Dict[str, torch.Tensor]) -> bool:
+def _merge_qk_checkpoint_weights(weights: Dict[str, torch.Tensor]) -> bool:
     """Pack output-channel rows once and rebind the checkpoint's owning views."""
-    matrices = tuple(weights[key] for key in _QKK_WEIGHT_KEYS)
-    scales = tuple(weights[key] for key in _QKK_SCALE_KEYS)
+    matrices = tuple(weights[key] for key in _QK_WEIGHT_KEYS)
+    scales = tuple(weights[key] for key in _QK_SCALE_KEYS)
     q_weight = matrices[0]
     if q_weight.ndim != 2 or not q_weight.is_cuda:
         return False
@@ -117,7 +116,7 @@ def _merge_qkk_checkpoint_weights(weights: Dict[str, torch.Tensor]) -> bool:
         and matrix.device == scale.device == q_weight.device
         and matrix.is_contiguous()
         and scale.is_contiguous()
-        for matrix, scale, rows in zip(matrices, scales, _QKK_WIDTHS)
+        for matrix, scale, rows in zip(matrices, scales, _QK_WIDTHS)
     ):
         return False
     if torch.cuda.get_device_capability(q_weight.device) != (10, 3):
@@ -125,9 +124,9 @@ def _merge_qkk_checkpoint_weights(weights: Dict[str, torch.Tensor]) -> bool:
     merged = torch.cat(tuple(matrix.view(torch.uint8) for matrix in matrices), dim=0)
     merged_scales = torch.cat(scales, dim=0)
     weights.update(
-        zip(_QKK_WEIGHT_KEYS, merged.view(q_weight.dtype).split(_QKK_WIDTHS))
+        zip(_QK_WEIGHT_KEYS, merged.view(q_weight.dtype).split(_QK_WIDTHS))
     )
-    weights.update(zip(_QKK_SCALE_KEYS, merged_scales.split(_QKK_WIDTHS)))
+    weights.update(zip(_QK_SCALE_KEYS, merged_scales.split(_QK_WIDTHS)))
     return True
 
 
@@ -164,6 +163,13 @@ class M3ProAttentionMetadata:
     index_slots: torch.Tensor
     main_cache: torch.Tensor
     index_cache: torch.Tensor
+    index_tail: Optional[torch.Tensor] = None
+    tail_block_table: Optional[torch.Tensor] = None
+    tail_tokens_per_block: int = 0
+    write_positions: Optional[torch.Tensor] = None
+    write_requests: Optional[torch.Tensor] = None
+    write_starts: Optional[torch.Tensor] = None
+    write_row_starts: Optional[torch.Tensor] = None
     cp_context: Optional[object] = None
     is_decode: bool = False
     sharded_cache: Optional[M3ProShardedPrefillCache] = None
@@ -233,19 +239,20 @@ class M3ProModelAttention(nn.Module):
             raise ValueError("MiniMax-M3Pro requires rotary_dim=64")
         if max_seq_len <= 0 or original_seq_len <= 0:
             raise ValueError("RoPE sequence lengths must be positive")
-        self._qkk_weights_merged = (
-            _DECODE_FUSED_QKK_GEMM
+        self._qk_weights_merged = (
+            _DECODE_FUSED_QK_GEMM
             and _DECODE_FUSED_MAIN_Q
             and _DECODE_FUSED_MAIN_K
-            and _merge_qkk_checkpoint_weights(weights)
+            and _merge_qk_checkpoint_weights(weights)
         )
-        self.register_buffer("_packed_qkk_scale", None, persistent=False)
+        self.register_buffer("_packed_qk_scale", None, persistent=False)
         self.q_proj = M3ProMXFP8Linear(weights[MAIN_Q_WEIGHT], weights[MAIN_Q_SCALE])
         self.k_proj = M3ProMXFP8Linear(weights[MAIN_K_WEIGHT], weights[MAIN_K_SCALE])
         self.o_proj = M3ProMXFP8Linear(weights[MAIN_O_WEIGHT], weights[MAIN_O_SCALE])
         self.index_q_proj = M3ProMXFP8Linear(
             weights[IDX_Q_WEIGHT], weights[IDX_Q_SCALE]
         )
+        self._host_main_hot_pages = HostMainKVHotPages(capacity=256)
         self.index_k_proj = M3ProMXFP8Linear(
             weights[IDX_K_WEIGHT], weights[IDX_K_SCALE]
         )
@@ -313,87 +320,64 @@ class M3ProModelAttention(nn.Module):
     def rope_freqs(self, positions: torch.Tensor) -> torch.Tensor:
         return self.freqs_cis.index_select(0, positions.to(torch.long)).contiguous()
 
-    def prepare_index_q(
-        self,
-        source_hidden: torch.Tensor,
-        meta: M3ProAttentionMetadata,
-        rope_freqs: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        tokens = source_hidden.shape[0]
-        index_q = self.index_q_proj(source_hidden).view(tokens, 16, 128)
-        index_q = self._norm_heads(self.index_q_norm, index_q).contiguous()
-        self._apply_index_rope(index_q, meta.query_positions, rope_freqs)
-        compress_query = self.index_compress_query
-        if (
-            _FUSED_INDEX_POOL_QUANTIZE
-            and tokens > 0
-            and index_q.is_cuda
-            and index_q.dtype == torch.bfloat16
-            and compress_query.shape == (128,)
-            and compress_query.is_contiguous()
-            and compress_query.device == index_q.device
-            and compress_query.dtype in (torch.bfloat16, torch.float32)
-            and torch.cuda.get_device_capability(index_q.device) == (10, 3)
-        ):
-            return quantize_pooled_index_q(index_q, compress_query)
-
-        centroids = torch.empty(
-            (tokens, 4, 128), dtype=index_q.dtype, device=index_q.device
-        )
-        softmax_pool_index_heads_out(index_q, compress_query, centroids)
-        return quantize_index_q(centroids)
-
-    def score_index_q(
-        self,
-        index_q: tuple[torch.Tensor, torch.Tensor],
-        meta: M3ProAttentionMetadata,
-    ) -> torch.Tensor:
-        payload, scales = index_q
-        return index_score_topk_shared(
-            payload,
-            scales,
-            meta.index_cache,
-            meta.index_block_table,
-            meta.query_batch_ids,
-            meta.query_positions,
-            meta.sequence_lengths,
-            topk=128,
-            init_blocks=self.init_blocks,
-            local_blocks=self.local_blocks,
-            is_decode=meta.is_decode,
-            native_prefill=(
-                not meta.is_decode
-                and meta.cp_context is not None
-                and meta.cp_context.cp_size in (4, 8)
-                and (
-                    _CP_NATIVE_INDEX_SCORE == "1"
-                    or (
-                        _CP_NATIVE_INDEX_SCORE is None
-                        and meta.sharded_cache is not None
-                    )
-                )
-            ),
-        ).block_indices
-
     def select_for_this_layer(
         self,
-        source_hidden: torch.Tensor,
+        index_input: torch.Tensor,
         meta: M3ProAttentionMetadata,
-        rope_freqs: torch.Tensor | None = None,
+        rope_freqs: torch.Tensor,
     ) -> torch.Tensor:
-        return self.score_index_q(
-            self.prepare_index_q(source_hidden, meta, rope_freqs), meta
-        )
+        tokens = index_input.shape[0]
+        if tokens and index_input.is_cuda and isinstance(self.index_q_proj, M3ProMXFP8Linear):
+            quantized = quantize_activation(index_input.contiguous())
+            q = self.index_q_proj.forward_quantized(*quantized)
+            k = self.index_k_proj.forward_quantized(*quantized)
+        else:
+            q = self.index_q_proj(index_input)
+            k = self.index_k_proj(index_input)
+        q = q.view(tokens, 16, 128)
+        k = k.view(tokens, 1, 128)
+        q = self._norm_heads(self.index_q_norm, q).contiguous()
+        k = self._norm_heads(self.index_k_norm, k).contiguous()
+        self._apply_index_rope(q, meta.query_positions, rope_freqs)
+        self._apply_index_rope(k, meta.query_positions, rope_freqs)
+        q_payload, q_scales = quantize_index_q(q)
 
-    def _project_fused_decode_qkk(
+        keys = k[:, 0].contiguous()
+        sharded = meta.sharded_cache
+        reader_slots = reader_cache = None
+        score_cache, score_table = meta.index_cache, meta.index_block_table
+        if sharded is not None:
+            from rtp_llm.models_py.modules.dsv41.cp import cp_all_gather_full
+
+            history = sharded.gather_index_history_async(meta.index_cache)
+            keys = cp_all_gather_full(keys, meta.cp_context, profile_name="m4.cp.index_k")
+            if history is not None:
+                history.wait()
+            reader_slots, reader_cache = sharded.reader_slots, sharded.index_cache
+            score_cache, score_table = reader_cache, sharded.block_table
+
+        write_compressed_index_k(
+            keys, meta.write_positions, meta.write_requests, meta.write_starts,
+            meta.sequence_lengths, meta.write_row_starts, meta.index_slots,
+            meta.index_cache, meta.tail_block_table, meta.index_tail,
+            meta.tail_tokens_per_block, self.index_compress_query,
+            reader_slots=reader_slots, reader_cache=reader_cache,
+        )
+        return index_score_topk_shared(
+            q_payload, q_scales, score_cache, score_table, meta.query_batch_ids,
+            meta.query_positions, meta.sequence_lengths, topk=128,
+            init_blocks=self.init_blocks, local_blocks=self.local_blocks,
+        ).block_indices
+
+    def _project_fused_decode_qk(
         self,
         attn_input: torch.Tensor,
         meta: M3ProAttentionMetadata,
         freqs: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         tokens = attn_input.shape[0]
         if not (
-            getattr(self, "_qkk_weights_merged", False)
+            getattr(self, "_qk_weights_merged", False)
             and meta.is_decode
             and meta.cp_context is None
             and 0 < tokens <= 256
@@ -407,17 +391,17 @@ class M3ProModelAttention(nn.Module):
             and freqs.is_contiguous()
         ):
             return None
-        norms = (self.q_norm, self.k_norm, self.index_k_norm)
+        norms = (self.q_norm, self.k_norm)
         if not all(
             isinstance(norm, M3ProGemmaRMSNorm)
             and norm.raw_weight.numel() == width
             and norm.raw_weight.dtype == torch.bfloat16
             and norm.raw_weight.device == attn_input.device
             and norm.raw_weight.is_contiguous()
-            for norm, width in zip(norms, (256, 256, 128))
+            for norm, width in zip(norms, (256, 256))
         ):
             return None
-        projections = (self.q_proj, self.k_proj, self.index_k_proj)
+        projections = (self.q_proj, self.k_proj)
         weight = _joined_projection_rows(tuple(proj.weight for proj in projections))
         scales = _joined_projection_rows(tuple(proj.scale_u8 for proj in projections))
         if (
@@ -425,25 +409,24 @@ class M3ProModelAttention(nn.Module):
             or scales is None
             or weight.device != attn_input.device
             or attn_input.shape[1] != weight.shape[1]
-            or weight.shape[0] != sum(_QKK_WIDTHS)
+            or weight.shape[0] != sum(_QK_WIDTHS)
             or scales.shape != (weight.shape[0], weight.shape[1] // 32)
             or torch.cuda.get_device_capability(attn_input.device) != (10, 3)
         ):
             return None
-        if self._packed_qkk_scale is None:
-            self._packed_qkk_scale = pack_weight_scale(weight, scales)
+        if self._packed_qk_scale is None:
+            self._packed_qk_scale = pack_weight_scale(weight, scales)
         quantized, packed = quantize_activation(attn_input.contiguous())
-        qkk = mxfp8_gemm(quantized, packed, weight, self._packed_qkk_scale)
-        q, k, index_k = qkk.split(_QKK_WIDTHS, dim=1)
+        qk = mxfp8_gemm(quantized, packed, weight, self._packed_qk_scale)
+        q, k = qk.split(_QK_WIDTHS, dim=1)
         return (
             q.view(tokens, 128, 256),
             k.view(tokens, 1, 256),
-            index_k.view(tokens, 1, 128),
         )
 
-    def _project_main_and_index_inputs(
+    def _project_main_inputs(
         self, attn_input: torch.Tensor, meta: M3ProAttentionMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = attn_input.shape[0]
         if meta.is_decode:
             share_quantization = (
@@ -461,55 +444,55 @@ class M3ProModelAttention(nn.Module):
                 proj.weight.shape[1] == attn_input.shape[1]
                 and proj.weight.device == attn_input.device
                 and proj.weight.dtype == torch.float8_e4m3fn
-                for proj in (self.q_proj, self.k_proj, self.index_k_proj)
+                for proj in (self.q_proj, self.k_proj)
             )
             and torch.cuda.get_device_capability(attn_input.device) == (10, 3)
         ):
-            # Index Q can use an earlier layer's pre-FFN state. Only main Q,
-            # main K and index K are guaranteed to see this same activation.
             quantized = quantize_activation(attn_input.contiguous())
             q = self.q_proj.forward_quantized(*quantized)
             k = self.k_proj.forward_quantized(*quantized)
-            index_k = self.index_k_proj.forward_quantized(*quantized)
         else:
             q = self.q_proj(attn_input)
             k = self.k_proj(attn_input)
-            index_k = self.index_k_proj(attn_input)
         return (
             q.view(tokens, 128, 256),
             k.view(tokens, 1, 256),
-            index_k.view(tokens, 1, 128),
+        )
+
+    def prefetch_main_kv(
+        self, meta: M3ProAttentionMetadata, selected: torch.Tensor,
+    ) -> HostMainKVPrefetch | None:
+        if meta.main_cache.device.type != "cpu" or meta.sharded_cache is not None:
+            return None
+        return begin_host_main_kv(
+            meta.main_cache, meta.main_slots, selected.device,
+            block_table=meta.main_block_table, selected=selected,
+            query_batch_ids=meta.query_batch_ids,
+            hot_pages=self._host_main_hot_pages if meta.is_decode else None,
+            query_positions=meta.query_positions,
+            init_blocks=self.init_blocks, local_blocks=self.local_blocks,
         )
 
     def forward(
         self,
         attn_input: torch.Tensor,
         meta: M3ProAttentionMetadata,
-        selected_blocks: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        selected_blocks: torch.Tensor,
         rope_freqs: torch.Tensor | None = None,
+        *,
+        host_prefetch: HostMainKVPrefetch | None = None,
     ) -> torch.Tensor:
         tokens = attn_input.shape[0]
+        cp = meta.cp_context
         sharded = meta.sharded_cache
-        history_transfers = ()
-        if sharded is not None:
-            if not isinstance(selected_blocks, tuple):
-                raise RuntimeError(
-                    "M3Pro sharded prefill must score after the cache write"
-                )
-            history_transfers = sharded.gather_history_async(
-                meta.main_cache, meta.index_cache
-            )
-        fused_qkk = (
-            self._project_fused_decode_qkk(attn_input, meta, rope_freqs)
-            if _DECODE_FUSED_QKK_GEMM
+        history = sharded.gather_main_history_async(meta.main_cache) if sharded else None
+        fused_qk = (
+            self._project_fused_decode_qk(attn_input, meta, rope_freqs)
+            if _DECODE_FUSED_QK_GEMM
             else None
         )
-        if fused_qkk is None:
-            q, k, index_k = self._project_main_and_index_inputs(attn_input, meta)
-        else:
-            q, k, index_k = fused_qkk
-        cp = meta.cp_context
-        fuse_q = fused_qkk is not None or (
+        q, k = self._project_main_inputs(attn_input, meta) if fused_qk is None else fused_qk
+        fuse_q = fused_qk is not None or (
             (
                 (
                     _DECODE_FUSED_MAIN_Q
@@ -519,7 +502,6 @@ class M3ProModelAttention(nn.Module):
                 )
                 or (
                     _CP_FUSED_MAIN_Q
-                    and isinstance(selected_blocks, tuple)
                     and cp is not None
                     and cp.cp_size in (4, 8)
                     and tokens > 0
@@ -530,7 +512,7 @@ class M3ProModelAttention(nn.Module):
             and can_fuse_main_q(q, self.q_norm.raw_weight, rope_freqs)
             and torch.cuda.get_device_capability(q.device) == (10, 3)
         )
-        fuse_k = fused_qkk is not None or (
+        fuse_k = fused_qk is not None or (
             _DECODE_FUSED_MAIN_K
             and meta.is_decode
             and cp is None
@@ -550,164 +532,67 @@ class M3ProModelAttention(nn.Module):
             and rope_freqs.device == k.device
             and torch.cuda.get_device_capability(k.device) == (10, 3)
         )
-        fuse_kv_pack = (
-            sharded is not None
-            and 0 < tokens <= 16384
-            and self.rotary_dim == 64
-            and rope_freqs is not None
-            and isinstance(self.k_norm, M3ProGemmaRMSNorm)
-            and isinstance(self.index_k_norm, M3ProGemmaRMSNorm)
-            and can_prepare_packed_kv(
-                k[:, 0],
-                index_k[:, 0],
-                self.k_norm.raw_weight,
-                self.index_k_norm.raw_weight,
-                rope_freqs,
-            )
-            and torch.cuda.get_device_capability(k.device) == (10, 3)
-        )
-        fuse_index_k = fused_qkk is not None or (
-            meta.is_decode
-            and cp is None
-            and 0 < tokens <= 160
-            and rope_freqs is not None
-            and isinstance(self.index_k_norm, M3ProGemmaRMSNorm)
-            and can_prepare_index_k(
-                index_k[:, 0], self.index_k_norm.raw_weight, rope_freqs
-            )
-            and torch.cuda.get_device_capability(index_k.device) == (10, 3)
-        )
         if not fuse_q:
             q = self._norm_heads(self.q_norm, q)
-        if fuse_kv_pack:
-            if not fuse_q:
-                rope_prefix_reorder_inplace(q, rope_freqs, self.rotary_dim)
-        else:
-            if not fuse_k:
-                k = self._norm_heads(self.k_norm, k)
-            if not fuse_index_k:
-                index_k = self._norm_heads(self.index_k_norm, index_k)
-                self._apply_index_rope(index_k, meta.query_positions, rope_freqs)
-                index_k = index_k.contiguous()
-            if fuse_q:
-                if not fuse_k:
-                    rope_prefix_reorder_inplace(k, rope_freqs, self.rotary_dim)
-            elif fuse_k:
-                rope_prefix_reorder_inplace(q, rope_freqs, self.rotary_dim)
-            else:
-                self._apply_main_rope_and_reorder(
-                    q, k, meta.query_positions, rope_freqs
-                )
-            if not fuse_k:
-                k = k.contiguous()
-        if not fuse_q:
-            q = q.contiguous()
-
+        if not fuse_k:
+            k = self._norm_heads(self.k_norm, k)
+        if fuse_k and not fuse_q:
+            rope_prefix_reorder_inplace(q, rope_freqs, self.rotary_dim)
+        elif not fuse_k and fuse_q:
+            rope_prefix_reorder_inplace(k, rope_freqs, self.rotary_dim)
+        elif not fuse_k:
+            self._apply_main_rope_and_reorder(q, k, meta.query_positions, rope_freqs)
+        q = q.contiguous()
+        keys = k[:, 0].contiguous()
         if sharded is not None:
-            from rtp_llm.models_py.distributed.collective_torch import Group
-            from rtp_llm.models_py.modules.dsv41.cp import _cp_all_gather_into_empty
+            from rtp_llm.models_py.modules.dsv41.cp import cp_all_gather_full
 
-            if fuse_kv_pack:
-                packed = pack_kv_rows_for_cp(
-                    k[:, 0],
-                    index_k[:, 0],
-                    main_norm=(self.k_norm.raw_weight, self.k_norm.eps),
-                    index_norm=(self.index_k_norm.raw_weight, self.index_k_norm.eps),
-                    freqs=rope_freqs,
+            packed = cp_all_gather_full(pack_main_k_rows(keys), cp, profile_name="m4.cp.main_k")
+            if history is not None:
+                history.wait()
+            if meta.main_cache.device.type == "cpu":
+                with stage_host_main_kv(meta.main_cache, meta.main_slots, keys.device) as stage:
+                    write_packed_main_k_rows(
+                        packed, stage.write_slots, stage.cache,
+                        reader_slots=sharded.reader_slots, reader=sharded.main_cache,
+                    )
+            else:
+                write_packed_main_k_rows(
+                    packed, meta.main_slots, meta.main_cache,
+                    reader_slots=sharded.reader_slots, reader=sharded.main_cache,
                 )
-            else:
-                packed = pack_kv_rows_for_cp(k[:, 0], index_k[:, 0])
-            with torch.profiler.record_function("m3pro.cp.sharded.fresh"):
-                gathered = _cp_all_gather_into_empty(packed, Group.TP)
-            for transfer in history_transfers:
-                transfer.wait()
-            if cp.unpad_restore_is_prefix:
-                gathered = gathered[: cp.seq_len_full]
-                restore_rows = None
-            else:
-                restore_rows = cp.unpad_restore
-            write_packed_kv_rows(
-                gathered,
-                meta.main_slots,
-                meta.index_slots,
-                meta.main_cache,
-                meta.index_cache,
-                restore_rows=restore_rows,
-                reader=(sharded.reader_slots, sharded.main_cache, sharded.index_cache),
-            )
-            meta = replace(
-                meta,
-                main_block_table=sharded.block_table,
-                index_block_table=sharded.block_table,
-                main_cache=sharded.main_cache,
-                index_cache=sharded.index_cache,
-            )
-        elif (
-            _CP_PACKED_KV
-            and isinstance(selected_blocks, tuple)
-            and cp is not None
-            and cp.cp_size in (4, 8)
-            and cp.gather_restore_positions is None
-            and k.dtype == index_k.dtype == torch.bfloat16
-        ):
-            from rtp_llm.models_py.modules.dsv41.cp import cp_all_gather_rank_major
-
-            packed = pack_kv_rows_for_cp(k[:, 0], index_k[:, 0])
-            gathered = cp_all_gather_rank_major(
-                packed, cp, profile_name="m3pro.cp.packed_kv"
-            )
-            if cp.unpad_restore_is_prefix:
-                gathered = gathered[: cp.seq_len_full]
-                restore_rows = None
-            else:
-                restore_rows = cp.unpad_restore
-            write_packed_kv_rows(
-                gathered,
-                meta.main_slots,
-                meta.index_slots,
-                meta.main_cache,
-                meta.index_cache,
-                restore_rows=restore_rows,
-            )
-        else:
-            if cp is not None:
-                from rtp_llm.models_py.modules.dsv41.cp import cp_all_gather_full
-
-                k = cp_all_gather_full(
-                    k.view(tokens, -1), cp, profile_name="m3pro.cp.main_k"
-                ).view(-1, 1, 256)
-                index_k = cp_all_gather_full(
-                    index_k.view(tokens, -1), cp, profile_name="m3pro.cp.index_k"
-                ).view(-1, 1, 128)
-            if fuse_k:
-                prepare_and_store_main_k(
-                    k[:, 0],
-                    self.k_norm.raw_weight,
-                    self.k_norm.eps,
-                    rope_freqs,
-                    meta.main_slots,
-                    meta.main_cache,
-                )
-            else:
-                write_main_k(k[:, 0], meta.main_slots, meta.main_cache)
-            if fuse_index_k:
-                write_index_k(
-                    index_k[:, 0],
-                    meta.index_slots,
-                    meta.index_cache,
-                    norm=(self.index_k_norm.raw_weight, self.index_k_norm.eps),
-                    freqs=rope_freqs,
-                )
-            else:
-                write_index_k(index_k[:, 0], meta.index_slots, meta.index_cache)
-        if isinstance(selected_blocks, tuple):
-            selected_blocks = self.score_index_q(selected_blocks, meta)
+            meta = replace(meta, main_block_table=sharded.block_table, main_cache=sharded.main_cache)
+        elif meta.main_cache.device.type != "cpu":
+            self._store_main_k(keys, meta.main_slots, meta.main_cache, fuse_k, rope_freqs)
         if fuse_q:
             q_fp8, q_scale = fuse_main_q(
                 q, self.q_norm.raw_weight, self.q_norm.eps, rope_freqs
             )
         else:
             q_fp8, q_scale = quantize_main_q(q)
+        if meta.main_cache.device.type == "cpu":
+            stage_request = host_prefetch or self.prefetch_main_kv(meta, selected_blocks)
+            if stage_request is None:
+                raise RuntimeError("Host-backed Main KV requires a staging request")
+            with stage_request.consume() as stage:
+                self._store_main_k(keys, stage.write_slots, stage.cache, fuse_k, rope_freqs)
+                staged = replace(meta, main_cache=stage.cache, main_block_table=stage.block_table)
+                context = self._attend(q_fp8, q_scale, staged, selected_blocks)
+        else:
+            context = self._attend(q_fp8, q_scale, meta, selected_blocks)
+        return self.o_proj(context.reshape(tokens, 128 * 192).contiguous())
+
+    def _store_main_k(self, keys, slots, cache, fuse_k, freqs):
+        if fuse_k:
+            prepare_and_store_main_k(
+                keys, self.k_norm.raw_weight, self.k_norm.eps, freqs, slots, cache,
+            )
+        else:
+            write_main_k(keys, slots, cache)
+
+    def _attend(self, q_fp8, q_scale, meta, selected_blocks):
+        tokens = q_fp8.shape[0]
+        cp = meta.cp_context
         main_k, main_scale = main_k_views(meta.main_cache)
         attention_args = (
             q_fp8,
@@ -769,4 +654,4 @@ class M3ProModelAttention(nn.Module):
                     and cp.cp_size == 8
                 ),
             )
-        return self.o_proj(context.reshape(tokens, 128 * 192).contiguous())
+        return context

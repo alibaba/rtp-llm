@@ -11,10 +11,12 @@ from torch import nn
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
 from rtp_llm.models_py.modules.minimax_m3pro.model_attention import (
+    HostMainKVPrefetch,
     M3ProAttentionMetadata,
     M3ProGemmaRMSResNorm,
     M3ProModelAttention,
 )
+from rtp_llm.models_py.modules.minimax_m3pro.gemma_norm import gemma_rms_norm
 from rtp_llm.models_py.modules.minimax_m3pro.moe import M3ProMoeLayer
 from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig
 from rtp_llm.utils.model_weight import W
@@ -95,14 +97,23 @@ class M3ProDecoderLayer(nn.Module):
             hidden_states, residual, capture_residual=capture_residual
         )
 
+    def normalize_index_input(self, residual: torch.Tensor) -> torch.Tensor:
+        return gemma_rms_norm(
+            residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
+        )
+
     def run_attention(
         self,
         attn_input: torch.Tensor,
         metadata: M3ProAttentionMetadata,
-        selected_blocks: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        selected_blocks: torch.Tensor,
         rope_freqs: torch.Tensor | None = None,
+        *,
+        host_prefetch: HostMainKVPrefetch | None = None,
     ) -> torch.Tensor:
-        return self.self_attn(attn_input, metadata, selected_blocks, rope_freqs)
+        return self.self_attn(
+            attn_input, metadata, selected_blocks, rope_freqs, host_prefetch=host_prefetch
+        )
 
     def prepare_ffn(
         self,

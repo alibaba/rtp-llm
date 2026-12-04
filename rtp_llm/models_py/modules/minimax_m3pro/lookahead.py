@@ -1,18 +1,4 @@
-"""Experimental eager lookahead contract for MiniMax-M3Pro.
-
-There is no authoritative M3-Pro forward available yet.  The pooling rule in
-this module is therefore an explicit, fail-closed hypothesis derived from the
-checkpoint tensor shapes and the reference fixture ABI:
-
-* index Q is ``[..., 16, 128]``;
-* the only compression parameter is ``index_compress_query[128]``;
-* the 16 heads form four contiguous groups of four;
-* each group is softmax pooled to one centroid;
-* centroid block scores are reduced to one shared score per block.
-
-Keeping the rule isolated makes it straightforward to replace when a golden
-forward becomes available.
-"""
+"""Two-layer MiniMax M4 Index Branch scheduling."""
 
 from __future__ import annotations
 
@@ -22,62 +8,15 @@ from typing import Optional
 import torch
 
 
-INDEX_HEADS = 16
-INDEX_DIM = 128
-INDEX_CENTROIDS = 4
-HEADS_PER_CENTROID = INDEX_HEADS // INDEX_CENTROIDS
 LOOKAHEAD_DISTANCE = 2
 LOOKAHEAD_START_LAYER = 2
-
-
-def softmax_pool_index_heads(
-    index_q: torch.Tensor,
-    compress_query: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pool ``[..., 16, 128]`` index Q into four centroids.
-
-    Returns centroids in the input dtype and FP32 pooling weights.  Projection
-    and reduction are performed in FP32 so the routing decision is stable for
-    BF16/FP16 activations.
-    """
-    if index_q.ndim < 2 or tuple(index_q.shape[-2:]) != (
-        INDEX_HEADS,
-        INDEX_DIM,
-    ):
-        raise ValueError("index_q must end in [16,128]")
-    if compress_query.ndim != 1 or compress_query.shape[0] != INDEX_DIM:
-        raise ValueError("compress_query must be [128]")
-    if index_q.device != compress_query.device:
-        raise ValueError("index_q and compress_query must share one device")
-    if not index_q.is_floating_point() or not compress_query.is_floating_point():
-        raise TypeError("index_q and compress_query must be floating point")
-
-    grouped = index_q.float().reshape(
-        *index_q.shape[:-2],
-        INDEX_CENTROIDS,
-        HEADS_PER_CENTROID,
-        INDEX_DIM,
-    )
-    logits = torch.einsum("...chd,d->...ch", grouped, compress_query.float())
-    logits = logits * (INDEX_DIM**-0.5)
-    weights = torch.softmax(logits, dim=-1)
-    centroids = torch.sum(grouped * weights.unsqueeze(-1), dim=-2)
-    return centroids.to(index_q.dtype), weights
-
-
-def reduce_centroid_block_scores(scores: torch.Tensor) -> torch.Tensor:
-    """Reduce ``[..., 4, blocks]`` to one shared score per logical block."""
-    if scores.ndim < 2 or scores.shape[-2] != INDEX_CENTROIDS:
-        raise ValueError("centroid scores must end in [4,logical_blocks]")
-    return scores.amax(dim=-2)
 
 
 def selection_source_layer(consumer_layer: int) -> int:
     """Return the activation source for a consumer attention layer.
 
     Layers 0 and 1 synchronously select from their own attention input.  From
-    layer 2 onward, the source is the ``pre_ffn_norm`` activation two layers
-    earlier.
+    layer 2 onward, the source is the post-attention residual stream two layers earlier.
     """
     if consumer_layer < 0:
         raise ValueError("consumer_layer must be non-negative")

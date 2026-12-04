@@ -12,10 +12,8 @@ from rtp_llm.models_py.modules.dsv41._rope_only_triton import (
 from rtp_llm.models_py.modules.dsv41.rope import precompute_freqs_cis
 from rtp_llm.models_py.modules.minimax_m3pro.attention import m3pro_sparse_attention
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
-    INDEX_ENTRY_BYTES,
     MAIN_ENTRY_BYTES,
     PAGE_SIZE,
-    read_index_k,
     read_main_k,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.model_attention import (
@@ -74,6 +72,10 @@ class _RecordingAttention:
         return torch.zeros(1, 1, dtype=torch.int32)
 
 
+    def prefetch_main_kv(self, metadata, selected):
+        return None
+
+
 class _RecordingLayer:
     def __init__(self, layer_idx, calls, shared_freqs):
         self.layer_idx = layer_idx
@@ -85,7 +87,10 @@ class _RecordingLayer:
             torch.add(hidden, residual, out=capture_residual)
         return hidden, residual
 
-    def run_attention(self, hidden, metadata, selected, rope_freqs):
+    def normalize_index_input(self, residual):
+        return residual
+
+    def run_attention(self, hidden, metadata, selected, rope_freqs, *, host_prefetch=None):
         del metadata, selected
         self.calls.append(("attention", self.layer_idx, rope_freqs))
         return hidden
@@ -259,11 +264,18 @@ class M3ProModelAttentionTest(unittest.TestCase):
                 3, PAGE_SIZE, MAIN_ENTRY_BYTES, dtype=torch.uint8, device="cuda"
             ),
             index_cache=torch.zeros(
-                4, PAGE_SIZE, INDEX_ENTRY_BYTES, dtype=torch.uint8, device="cuda"
+                4, 4, 72, dtype=torch.uint8, device="cuda"
             ),
+            index_tail=torch.zeros((2, 8, 128), dtype=torch.bfloat16, device="cuda"),
+            tail_block_table=torch.tensor([[1]], dtype=torch.int32, device="cuda"),
+            tail_tokens_per_block=16,
+            write_positions=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+            write_requests=torch.zeros(2, dtype=torch.int32, device="cuda"),
+            write_starts=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            write_row_starts=torch.zeros(1, dtype=torch.int32, device="cuda"),
         )
 
-    def test_forward_writes_both_caches_and_does_not_project_index_q(self):
+    def test_main_attention_writes_main_cache_without_index_projection(self):
         module = self._attention()
         meta = self._metadata()
         selected = torch.full((2, 128), -1, dtype=torch.int32, device="cuda")
@@ -278,9 +290,7 @@ class M3ProModelAttentionTest(unittest.TestCase):
         self.assertIsNotNone(module.o_proj.input)
         self.assertEqual(module.o_proj.input.shape, (2, 128 * 192))
         self.assertGreater(float(read_main_k(meta.main_cache, meta.main_slots).abs().sum()), 0)
-        self.assertGreater(
-            float(read_index_k(meta.index_cache, meta.index_slots).abs().sum()), 0
-        )
+        self.assertEqual(module.index_k_proj.calls, 0)
 
     def test_blackwell_msa_prefill_then_decode(self):
         if (
@@ -375,8 +385,7 @@ class M3ProModelAttentionTest(unittest.TestCase):
                     index_cache=torch.zeros(
                         pages,
                         PAGE_SIZE,
-                        INDEX_ENTRY_BYTES,
-                        device="cuda",
+                                            device="cuda",
                         dtype=torch.uint8,
                     ),
                     is_decode=True,
@@ -411,38 +420,20 @@ class M3ProModelAttentionTest(unittest.TestCase):
                     msa.assert_not_called()
                     rtp.assert_called_once()
 
-    def test_consumer_selection_uses_index_q_projection(self):
+    def test_consumer_uses_the_same_index_input_for_both_projections(self):
         module = self._attention()
         meta = self._metadata()
-        hidden = torch.randn(2, 7168, dtype=torch.bfloat16, device="cuda")
-        # Populate the consumer layer's index cache first.
-        from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import write_index_k
-
-        write_index_k(
-            torch.randn(2, 128, dtype=torch.bfloat16, device="cuda"),
-            meta.index_slots,
-            meta.index_cache,
+        index_input = torch.randn(2, 7168, dtype=torch.bfloat16, device="cuda")
+        selected = module.select_for_this_layer(
+            index_input, meta, module.rope_freqs(meta.query_positions)
         )
-        captured = {}
-
-        def capture_pool(index_q, compress_query, centroids):
-            del compress_query
-            captured["index_q"] = index_q.clone()
-            centroids.zero_()
-
-        with patch(
-            "rtp_llm.models_py.modules.minimax_m3pro.model_attention."
-            "softmax_pool_index_heads_out",
-            side_effect=capture_pool,
-        ):
-            selected = module.select_for_this_layer(hidden, meta)
         self.assertEqual(module.index_q_proj.calls, 1)
+        self.assertEqual(module.index_k_proj.calls, 1)
         self.assertEqual(selected.shape, (2, 128))
         self.assertTrue(bool((selected[:, 0] == 0).all()))
         self.assertTrue(bool((selected[:, 1:] == -1).all()))
-        projected = module.index_q_proj.output.view(2, 16, 128).clone()
-        module._apply_index_rope(projected, meta.query_positions)
-        torch.testing.assert_close(captured["index_q"], projected, rtol=0, atol=0)
+        torch.testing.assert_close(meta.index_cache, torch.zeros_like(meta.index_cache))
+        self.assertTrue(bool(meta.index_tail[1, :2].any()))
 
     def test_head_rope_reorders_value_prefix_for_cache(self):
         module = self._attention(tokens=1)

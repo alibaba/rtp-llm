@@ -15,7 +15,7 @@ from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
-from rtp_llm.models.minimax_m3pro_kv_cache import INDEX_K_TAG, MAIN_KV_TAG
+from rtp_llm.models.minimax_m3pro_kv_cache import INDEX_K_TAG, INDEX_TAIL_TAG, MAIN_KV_TAG
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import Embedding, MultimodalEmbeddingInjector
 from rtp_llm.models_py.modules.minimax_m3pro.decoder_layer import M3ProDecoderLayer
@@ -35,6 +35,9 @@ from rtp_llm.models_py.modules.minimax_m3pro.moe import (
 )
 from rtp_llm.models_py.modules.minimax_m3pro.runtime_metadata import (
     build_runtime_metadata,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.vision_routing import (
+    build_visual_routing_plan,
 )
 from rtp_llm.ops import MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModelOutputs
@@ -92,10 +95,11 @@ class MiniMaxM3ProModel(GptModelBase):
             if 0 in layer_ids
             else None
         )
+        self._vision_expert_choice = bool(model_config.mm_model_config.is_multimodal)
         self.multimodal_embedding_injector = (
             MultimodalEmbeddingInjector()
             if self.embed_tokens is not None
-            and getattr(model_config.mm_model_config, "is_multimodal", False)
+            and self._vision_expert_choice
             else None
         )
         enable_cuda_graph = bool(
@@ -218,7 +222,7 @@ class MiniMaxM3ProModel(GptModelBase):
         return pending[1]
 
     def _get_fmha_group_tags(self):
-        return [MAIN_KV_TAG, INDEX_K_TAG]
+        return [MAIN_KV_TAG, INDEX_K_TAG, INDEX_TAIL_TAG]
 
     def has_mtp_hidden_buffer(self) -> bool:
         # m31 alignment (MiniMaxM31Model.has_mtp_hidden_buffer): the C++
@@ -241,8 +245,9 @@ class MiniMaxM3ProModel(GptModelBase):
         if not isinstance(tagged, Mapping) or set(tagged) != {
             MAIN_KV_TAG,
             INDEX_K_TAG,
+            INDEX_TAIL_TAG,
         }:
-            raise RuntimeError("M3Pro requires exactly its main/index input groups")
+            raise RuntimeError("M3Pro requires Main KV, Index K and Index tail input groups")
         # M3 Pro owns its sparse attention implementation, so no generic FMHA
         # object is required.  During graph capture the lookahead ring runs
         # once in Python and records dependencies between fixed tensor
@@ -336,6 +341,30 @@ class MiniMaxM3ProModel(GptModelBase):
                     )
         return tensors
 
+    def _prepare_visual_routing(self, inputs, main_inputs, hidden_states, cp_context):
+        if cp_context is not None:
+            spans = cp_context.cp_info.prefill_mm_spans
+        else:
+            spans = inputs.multimodal_inputs.mm_features_spans
+        if spans is None or not spans.numel():
+            return None
+        if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("M4 visual expert choice requires eager prefill")
+        if cp_context is not None:
+            lengths = cp_context.input_lengths_global_host
+            prefixes = cp_context.prefix_lengths_host
+        else:
+            lengths = main_inputs.input_lengths.tolist()
+            prefixes = main_inputs.prefix_lengths.tolist()
+        return build_visual_routing_plan(
+            spans,
+            lengths,
+            prefixes,
+            hidden_states.shape[0],
+            hidden_states.device,
+            cp_context,
+        )
+
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         del fmha_impl
         self.prepare_fmha_impl(inputs)
@@ -421,7 +450,7 @@ class MiniMaxM3ProModel(GptModelBase):
                         _b = 0
                         for _li in (0, min(30, self.layer_num - 1)):
                             _caches = get_layer_caches_for_groups(
-                                self.kv_cache, _li, (MAIN_KV_TAG, INDEX_K_TAG)
+                                self.kv_cache, _li, (MAIN_KV_TAG, INDEX_K_TAG, INDEX_TAIL_TAG)
                             )
                             _base = _caches[MAIN_KV_TAG].kv_cache_base
                             _b = int(_base.shape[0])
@@ -474,17 +503,20 @@ class MiniMaxM3ProModel(GptModelBase):
         # verify's B*(gamma+1) rows never need chunking). Mirror the M3.1
         # target's guards.
         aux_fusion = _DSPARK_AUX_NORM_FUSION and capture_aux and is_prefill
+        cp_context = metadata[0].cp_context if metadata else None
+        visual = (
+            self._prepare_visual_routing(inputs, main_inputs, hidden_states, cp_context)
+            if self._vision_expert_choice and is_prefill
+            else None
+        )
         plan = (
             prepare_m3pro_prefill_chunks(
                 self.layers,
                 int(hidden_states.shape[0]),
                 hidden_states.device,
-                cp_context=(
-                    metadata[0].cp_context
-                    if self._use_cp_local_moe_plan and metadata
-                    else None
-                ),
+                cp_context=cp_context if self._use_cp_local_moe_plan else None,
                 verified_cp_capacity=self._verified_cp_moe_capacity,
+                visual=visual,
             )
             if (is_prefill or self._plan_eager_pdfusion_moe)
             and not is_target_verify
@@ -504,7 +536,7 @@ class MiniMaxM3ProModel(GptModelBase):
                 self._selection_ring,
                 forward_epoch=self._forward_epoch,
                 cache_epoch=self._cache_epoch,
-                score_after_cache_write=is_prefill,
+                is_prefill=is_prefill,
                 after_layer=after_layer,
                 input_capture=(self._take_aux_capture_slot if aux_fusion else None),
                 layer_ids=self._layer_ids,

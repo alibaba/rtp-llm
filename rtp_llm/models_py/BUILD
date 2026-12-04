@@ -255,6 +255,13 @@ cuda13_sm100_py_test(
 )
 
 cuda13_sm100_py_test(
+    name = "minimax_m3pro_host_main_kv_test",
+    srcs = ["modules/minimax_m3pro/test_host_main_kv.py"],
+    main = "modules/minimax_m3pro/test_host_main_kv.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
     name = "minimax_m3pro_moe_pack_test",
     srcs = ["modules/minimax_m3pro/test_moe_pack.py"],
     main = "modules/minimax_m3pro/test_moe_pack.py",

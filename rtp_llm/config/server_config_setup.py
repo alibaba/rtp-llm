@@ -419,10 +419,6 @@ def _infer_model_type(ckpt_path: str) -> Optional[str]:
 
 
 def setup_default_args(py_env_configs):
-    set_parallelism_config(
-        py_env_configs.parallelism_config,
-        py_prefill_cp_config=py_env_configs.prefill_cp_config,
-    )
     if not py_env_configs.model_args.tokenizer_path:
         py_env_configs.model_args.tokenizer_path = py_env_configs.model_args.ckpt_path
 
@@ -439,6 +435,21 @@ def setup_default_args(py_env_configs):
         raise ValueError(
             f"model_type is not set and could not be inferred from checkpoint path: {py_env_configs.model_args.ckpt_path}. Please provide --model_type or MODEL_TYPE environment variable."
         )
+
+    parallelism_config = py_env_configs.parallelism_config
+    prefill_cp_config = py_env_configs.prefill_cp_config
+    if py_env_configs.model_args.model_type in ("minimax_m3pro", "minimax_m3pro_vl"):
+        local_cp = prefill_cp_config.is_enabled() and parallelism_config.tp_size > 1
+        if local_cp and py_env_configs.role_config.role_type == RoleType.PDFUSION:
+            raise ValueError("MiniMax M3Pro sharded Prefill CP requires remote Decode")
+        if local_cp or (
+            prefill_cp_config.is_prefill_enabled()
+            and getattr(prefill_cp_config, "prefill_cp_size", 0) > 1
+        ):
+            prefill_cp_config.kv_cache_sharded = True
+    set_parallelism_config(
+        parallelism_config, py_prefill_cp_config=prefill_cp_config
+    )
 
     if (
         os.path.exists("/dev/kfd")

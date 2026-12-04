@@ -23,6 +23,7 @@ from rtp_llm.config.server_config_setup import (
     configure_kv_cache_event_host_ip_port,
     set_parallelism_config,
     setup_and_configure_server,
+    setup_default_args,
 )
 from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod, KvCacheDataType, NcclCommConfig, RoleType
 from rtp_llm.server.server_args.server_args import setup_args
@@ -1060,6 +1061,58 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(
             py_env_configs.parallelism_config.prefill_cp_config.prefill_cp_size, 4
         )
+
+    def test_m3pro_cp_always_uses_sharded_cache(self):
+        for model, role, method, tp_size, pp_size, prefill_cp_size, expected in (
+            ("minimax_m3pro", "PREFILL", "ALL_GATHER", 4, 2, 0, True),
+            ("minimax_m3pro_vl", "PREFILL", "ALL_GATHER", 4, 2, 0, True),
+            ("minimax_m3pro", "DECODE", "PREFILL_CP", 1, 1, 4, True),
+            ("minimax_m3pro", "FRONTEND", "PREFILL_CP", 1, 1, 4, True),
+            ("minimax_m3pro", "PREFILL", "ALL_GATHER", 1, 1, 0, False),
+            ("minimax_m3pro", "DECODE", "PREFILL_CP", 1, 1, 1, False),
+            ("minimax_m3pro", "PREFILL", "DISABLED", 4, 2, 0, False),
+            ("minimax_m3pro", "PDFUSION", "DISABLED", 4, 2, 0, False),
+            ("fake_model", "PREFILL", "ALL_GATHER", 4, 2, 0, False),
+        ):
+            env = _jit_env(
+                MODEL_TYPE=model,
+                ROLE_TYPE=role,
+                TP_SIZE=str(tp_size),
+                PP_SIZE=str(pp_size),
+                WORLD_SIZE=str(tp_size * pp_size),
+                PREFILL_CP_SIZE=str(prefill_cp_size),
+                PREFILL_CP_KV_CACHE_SHARDED="0",
+            )
+            if method != "DISABLED":
+                env["CP_ROTATE_METHOD"] = method
+            with (
+                self.subTest(model=model, role=role, method=method, tp=tp_size),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                configs = setup_args([])
+                setup_default_args(configs)
+                self.assertEqual(configs.prefill_cp_config.kv_cache_sharded, expected)
+                self.assertEqual(
+                    configs.parallelism_config.prefill_cp_config.kv_cache_sharded,
+                    expected,
+                )
+
+    @patch.dict(
+        os.environ,
+        _jit_env(
+            MODEL_TYPE="minimax_m3pro",
+            ROLE_TYPE="PDFUSION",
+            CP_ROTATE_METHOD="ALL_GATHER",
+            TP_SIZE="4",
+            WORLD_SIZE="4",
+        ),
+        clear=True,
+    )
+    def test_m3pro_local_cp_requires_remote_decode(self):
+        with self.assertRaisesRegex(
+            ValueError, "sharded Prefill CP requires remote Decode"
+        ):
+            setup_default_args(setup_args([]))
 
     def test_rejects_world_size_that_cannot_cover_its_groups(self):
         for world_size, pp_size, dp_size, tp_size in (

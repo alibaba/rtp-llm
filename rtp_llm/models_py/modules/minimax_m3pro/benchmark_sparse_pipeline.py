@@ -16,16 +16,14 @@ from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     MAIN_ENTRY_BYTES,
     PAGE_SIZE,
     main_k_views,
-    write_index_k,
     write_main_k,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.indexer import (
     INDEX_HEADS,
+    INDEX_WINDOWS,
     TOPK_BLOCKS,
-    _rtp_llm_ops,
     index_block_scores_out,
-    index_score_topk_out,
-    native_topk128_available,
+    index_score_topk_shared_out,
     quantize_index_q,
 )
 
@@ -76,17 +74,16 @@ def main() -> None:
         total_pages, PAGE_SIZE, MAIN_ENTRY_BYTES, dtype=torch.uint8, device=device
     )
     index_cache = torch.empty(
-        total_pages, PAGE_SIZE, INDEX_ENTRY_BYTES, dtype=torch.uint8, device=device
+        total_pages, INDEX_WINDOWS, INDEX_ENTRY_BYTES, dtype=torch.uint8, device=device
     )
+    index_bytes = index_cache.flatten(1)
+    payload_bytes = INDEX_WINDOWS * 64
+    index_bytes[:, :payload_bytes].random_(0, 256)
+    index_bytes[:, payload_bytes:].random_(0x28, 0x31)
     write_main_k(
         torch.randn(total_tokens, 256, dtype=torch.bfloat16, device=device),
         slots,
         main_cache,
-    )
-    write_index_k(
-        torch.randn(total_tokens, 128, dtype=torch.bfloat16, device=device),
-        slots,
-        index_cache,
     )
     main_k, main_scale = main_k_views(main_cache)
 
@@ -116,20 +113,18 @@ def main() -> None:
     ).repeat(requests)
     lengths = torch.full((requests,), args.tokens, dtype=torch.int32, device=device)
     scores = torch.empty(
-        args.queries, INDEX_HEADS, pages, dtype=torch.float32, device=device
+        args.queries, pages, dtype=torch.float16, device=device
     )
     topk_values = torch.empty(
         args.queries,
-        INDEX_HEADS,
         TOPK_BLOCKS,
-        dtype=torch.float32,
+        dtype=torch.float16,
         device=device,
     )
     topk_indices = torch.empty(
         args.queries,
-        INDEX_HEADS,
         TOPK_BLOCKS,
-        dtype=torch.int32 if native_topk128_available() else torch.int64,
+        dtype=torch.int64,
         device=device,
     )
     output = torch.empty(args.queries, 128, 192, dtype=torch.bfloat16, device=device)
@@ -141,7 +136,7 @@ def main() -> None:
 
     def pipeline() -> None:
         quantize_index_q(index_q, payload_out=index_q_payload, scale_out=index_q_scale)
-        index_score_topk_out(
+        index_score_topk_shared_out(
             index_q_payload,
             index_q_scale,
             index_cache,
@@ -170,7 +165,7 @@ def main() -> None:
         )
 
     quantize_index_q(index_q, payload_out=index_q_payload, scale_out=index_q_scale)
-    index_score_topk_out(
+    index_score_topk_shared_out(
         index_q_payload,
         index_q_scale,
         index_cache,
@@ -215,21 +210,13 @@ def main() -> None:
         )
 
     def topk_only() -> None:
-        if topk_indices.dtype == torch.int32:
-            _rtp_llm_ops.topk_v3_k128(
-                scores.view(-1, pages),
-                topk_indices.view(-1, TOPK_BLOCKS),
-                topk_values.view(-1, TOPK_BLOCKS),
-                pages,
-            )
-        else:
-            torch.topk(
-                scores,
-                TOPK_BLOCKS,
-                dim=-1,
-                sorted=False,
-                out=(topk_values, topk_indices),
-            )
+        torch.topk(
+            scores,
+            TOPK_BLOCKS,
+            dim=-1,
+            sorted=False,
+            out=(topk_values, topk_indices),
+        )
 
     def attention_only() -> None:
         attention(
@@ -270,9 +257,8 @@ def main() -> None:
                 "tokens": args.tokens,
                 "logical_blocks": pages,
                 "index_heads": INDEX_HEADS,
-                "topk_blocks_per_head": TOPK_BLOCKS,
+                "shared_topk_blocks": TOPK_BLOCKS,
                 "local_rank": local_rank,
-                "native_topk128": native_topk128_available(),
                 "eager_us": eager_us,
                 "cuda_graph_us": graph_us,
                 "output_finite": bool(torch.isfinite(output).all()),
