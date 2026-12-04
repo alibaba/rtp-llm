@@ -1,6 +1,9 @@
 """Thin Qwen4 adapter over the existing Qwen3.5 vision tower."""
 
+import os
+
 import torch
+from transformers import AutoProcessor
 
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
 from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_mixin import (
@@ -18,6 +21,15 @@ class Qwen4ExpImageEmbedding(Qwen3_5MoeImageEmbedding):
     # Keep the checkpoint's official fast processor; the shared tower and
     # weight loader are the same as Qwen3.5.
     image_processor_class = None
+
+    @staticmethod
+    def _load_processor(ckpt_path):
+        # The released checkpoint ships its own Qwen4VLProcessor.
+        if os.environ.get("QWEN4_TRUST_PROCESSOR_CODE") == "1":
+            return AutoProcessor.from_pretrained(
+                ckpt_path, trust_remote_code=True, local_files_only=True
+            )
+        return AutoProcessor.from_pretrained(ckpt_path)
 
     def __init__(self, mm_related_params):
         super().__init__(mm_related_params)

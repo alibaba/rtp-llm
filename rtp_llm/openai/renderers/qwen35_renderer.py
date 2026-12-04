@@ -67,7 +67,9 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
             request,
             request.extra_configs.add_vision_id if request.extra_configs else True,
         )
-        input_ids = self.tokenizer.encode(prompt_and_mm_input.prompt)
+        input_ids = prompt_and_mm_input.input_ids
+        if input_ids is None:
+            input_ids = self.tokenizer.encode(prompt_and_mm_input.prompt)
         return RenderedInputs(
             input_ids=input_ids,
             input_urls=prompt_and_mm_input.urls,
@@ -86,6 +88,9 @@ class Qwen4Renderer(Qwen35Renderer):
             request,
             add_vision_id,
             self.resolve_thinking_mode(request) != ThinkingMode.DISABLED,
+            tokenize_segments=(
+                getattr(self.tokenizer, "config_json", {}).get("model_type") == "qwen4_moe"
+            ),
         )
 
     def render_chat(self, request: ChatCompletionRequest) -> RenderedInputs:

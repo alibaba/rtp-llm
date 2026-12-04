@@ -392,4 +392,8 @@ class Qwen4Exp(Qwen35Moe):
         config.hybrid_attention_config.hybrid_attention_types = hybrid_layer_types
 
 
-register_model("qwen4_exp", Qwen4Exp, ["Qwen4ExpForConditionalGeneration"])
+register_model(
+    "qwen4_exp",
+    Qwen4Exp,
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)

@@ -42,8 +42,12 @@ except Exception as e:
 class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
     image_processor_class = Qwen2VLImageProcessor
 
+    @staticmethod
+    def _load_processor(ckpt_path):
+        return AutoProcessor.from_pretrained(ckpt_path)
+
     def __init__(self, mm_related_params: VitParameters):
-        self.mm_processor = AutoProcessor.from_pretrained(
+        self.mm_processor = self._load_processor(
             mm_related_params.config["ckpt_path"]
         )
         if self.image_processor_class is not None:

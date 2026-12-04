@@ -396,7 +396,8 @@ class QuantizationConfig(ABC):
                 # Qwen4's loader verifies input scales from the tensor index.
                 # Some ModelOpt exports omit the flag despite writing the scales.
                 with_input_scale = quant_config.get(
-                    "with_input_scale", config_json.get("model_type") == "qwen4_exp"
+                    "with_input_scale",
+                    config_json.get("model_type") in ("qwen4_exp", "qwen4_moe"),
                 )
                 if with_input_scale is not True:
                     raise ValueError(
