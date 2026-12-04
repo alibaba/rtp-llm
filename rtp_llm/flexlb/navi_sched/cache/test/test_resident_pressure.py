@@ -1,6 +1,7 @@
 """Local protocol/cleanup tests; no SDK import, network, or real subprocess."""
 import copy
 import hashlib
+from dataclasses import dataclass
 import importlib.util
 import io
 import json
@@ -24,6 +25,14 @@ def contract():
                 minimum_initial_available_bytes=128*m.GIB,resident_observe_seconds=30,sdk=dict(native_sha256='PENDING',client_py_sha256='PENDING',wheel_sha256='PENDING'),expected_image_digest='PENDING')
 
 
+@dataclass(frozen=True)
+class PublicFileInfo:
+    file_path:str
+    generation:str
+    size_bytes:int
+    chunk_count:int
+
+
 class Client:
     data={};created=[];fail=False;keep_hints=False
     def __init__(self):self._placement_nodes={};self.closed=False;self.created.append(self)
@@ -36,7 +45,7 @@ class Client:
     def delete_files(self,key):
         self.data.pop(key,None)
         if not self.keep_hints:self._placement_nodes.pop(key,None)
-    def list_files(self,key):return ['state.bin']if key in self.data else []
+    def list_files(self,key):return [PublicFileInfo('state.bin','controlled',len(self.data[key]),1)]if key in self.data else []
 
 
 class ResidentPressureTests(unittest.TestCase):
@@ -181,6 +190,22 @@ class ResidentPressureTests(unittest.TestCase):
             output=Path(temp)/'failed.json';m.atomic(output,dict(pid=123,errors=[dict(reason='worker_rss_limit')],samples_ms=dict(append=[],read=[],delete=[])))
             values,failed,killed=m.wait_all([dict(process=process,index=0,log=io.StringIO(),output=output)],time.monotonic()+1)
         self.assertTrue(failed);self.assertFalse(killed);self.assertEqual(1,values[0]['child_exit_code']);self.assertEqual('worker_rss_limit',values[0]['errors'][0]['reason']);self.assertEqual('BrokenPipeError',values[0]['stdin_close_error'])
+
+    def test_known_old_namespace_uses_public_size_bytes_and_reclaims_nonempty_roots(self):
+        Client.data={'0:0':b'old','0:1':b'left'}
+        code,result=self.run_child('cleanup_known')
+        self.assertEqual(0,code);self.assertEqual(2,result['previous_live_roots']);self.assertEqual(7,result['previous_visible_bytes'])
+        self.assertEqual(2,result['roots_verified_empty_and_miss']);self.assertFalse(Client.data)
+
+    def test_catalog_statistics_failure_does_not_skip_deletion(self):
+        Client.data={'0:0':b'old','0:1':b'left'};original=Client.list_files;calls=[]
+        def listing(client,key):
+            calls.append(key)
+            if len(calls)==1:raise AttributeError('controlled statistics failure')
+            return original(client,key)
+        with patch.object(Client,'list_files',listing):code,result=self.run_child('cleanup_known')
+        self.assertEqual(1,code);self.assertEqual(2,result['roots_verified_empty_and_miss']);self.assertFalse(Client.data)
+        self.assertEqual('previous_catalog_statistics',result['errors'][0]['stage'])
 
     def test_atomic_evidence_is_private(self):
         with tempfile.TemporaryDirectory()as temp:
