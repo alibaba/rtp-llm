@@ -738,10 +738,8 @@ class ModelLoader:
         """Place boundary globals by layer range so full-range drafts keep both ends."""
         if name in (W.embedding, W.positional_embedding):
             return 0 in self._load_config.layer_range
-        tail_globals = (
-            self._weights_info.tail_stage_global_weight_names
-            if self._weights_info is not None
-            else ()
+        tail_globals = getattr(
+            self._weights_info, "tail_stage_global_weight_names", ()
         )
         if (
             name in (W.lm_head, W.lm_head_b)

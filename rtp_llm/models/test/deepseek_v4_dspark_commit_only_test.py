@@ -97,6 +97,42 @@ class DeepSeekV4DSparkCommitOnlyWeightTest(TestCase):
                 ):
                     self.assertIs(descriptor.get_weight_info(), full)
 
+    def test_prefill_pp2_omits_embedding_keeps_commit_keys_and_fp8_scales(self) -> None:
+        descriptor = DeepSeekV4DSparkWeight.__new__(DeepSeekV4DSparkWeight)
+        descriptor.role_type = "PREFILL"
+        descriptor.pp_size = 2
+        full = self._full_info()
+
+        with mock.patch.object(DeepSeekV4Weight, "get_weight_info", return_value=full):
+            filtered = descriptor.get_weight_info()
+
+        expected_layer_names = {W.v4_attn_wkv_w, W.v4_attn_kv_norm}
+        for layer in filtered.layer_weights:
+            self.assertEqual({weight.name for weight in layer}, expected_layer_names)
+            wkv = next(weight for weight in layer if weight.name == W.v4_attn_wkv_w)
+            self.assertEqual(
+                set(wkv.sub_weights),
+                {W.v4_attn_wkv_w, W.v4_attn_wkv_s},
+            )
+
+        self.assertEqual(
+            {weight.name for weight in filtered.weights},
+            {
+                W.lm_head,
+                W.v4_dspark_main_norm,
+                W.v4_dspark_main_proj_w,
+            },
+        )
+        main_proj = next(
+            weight
+            for weight in filtered.weights
+            if weight.name == W.v4_dspark_main_proj_w
+        )
+        self.assertEqual(
+            set(main_proj.sub_weights),
+            {W.v4_dspark_main_proj_w, W.v4_dspark_main_proj_s},
+        )
+
 
 class DeepSeekV4DSparkCommitOnlyConstructionTest(TestCase):
     def test_transformer_omits_non_commit_modules(self) -> None:

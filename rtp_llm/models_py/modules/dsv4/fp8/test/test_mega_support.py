@@ -40,7 +40,12 @@ def _callable_with_parameters(name):
 
 
 def _module_with_symbols(names):
-    return SimpleNamespace(**{name: _callable_with_parameters(name) for name in names})
+    module = SimpleNamespace(**{name: _callable_with_parameters(name) for name in names})
+    if "get_num_sms" in names:
+        module.get_legacy_paged_mqa_logits_metadata = _callable_with_parameters(
+            "get_legacy_paged_mqa_logits_metadata"
+        )
+    return module
 
 
 def _supported_extension():
@@ -85,6 +90,44 @@ def _pro_args(**overrides):
 
 
 class MegaSupportTest(unittest.TestCase):
+    def test_csa_schedule_getter_prefers_legacy_and_falls_back_to_paged(
+        self,
+    ) -> None:
+        wheel_x86 = _module_with_symbols(_REQUIRED_DEEP_GEMM_SYMBOLS)
+        wheel_x86.__version__ = "2.8.2"
+        wheel_x86.get_paged_mqa_logits_metadata = lambda *args: None
+
+        wheel_arm = _module_with_symbols(_REQUIRED_DEEP_GEMM_SYMBOLS)
+        del wheel_arm.get_legacy_paged_mqa_logits_metadata
+        wheel_arm.__version__ = "2.8.2"
+        wheel_arm.get_paged_mqa_logits_metadata = lambda *args: None
+
+        wheel_missing = _module_with_symbols(_REQUIRED_DEEP_GEMM_SYMBOLS)
+        del wheel_missing.get_legacy_paged_mqa_logits_metadata
+        wheel_missing.__version__ = "2.8.2"
+
+        for wheel, expect_missing in (
+            (wheel_x86, False),
+            (wheel_arm, False),
+            (wheel_missing, True),
+        ):
+            with self.subTest(wheel=wheel), patch.object(
+                torch.cuda, "get_device_capability", return_value=(10, 0)
+            ), patch.dict(
+                sys.modules,
+                {
+                    "rtp_kernel": SimpleNamespace(dsv4_mega=_supported_extension()),
+                    "deep_gemm": wheel,
+                },
+            ):
+                reason = mega_decode_unavailable_reason(
+                    V4Args(ep_size=8), torch.device("cuda:0")
+                )
+                if expect_missing:
+                    self.assertIn("get_paged_mqa_logits_metadata", reason or "")
+                else:
+                    self.assertIsNone(reason)
+
     def test_non_blackwell_device_is_rejected_before_extension_import(self) -> None:
         with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
             reason = mega_decode_unavailable_reason(

@@ -450,7 +450,6 @@ class IndexerFP8OverlapEntryPointsTest(unittest.TestCase):
         import rtp_llm.models_py.modules.dsv4.fp8.indexer as indexer_mod
 
         with (
-            patch.object(indexer_mod, "has_fp8_mqa_logits", return_value=True),
             patch.object(
                 indexer_mod,
                 "indexer_q_rope_fp8_quant_fold",
@@ -585,7 +584,6 @@ class IndexerFP8OverlapEntryPointsTest(unittest.TestCase):
         import rtp_llm.models_py.modules.dsv4.fp8.indexer as indexer_mod
 
         with (
-            patch.object(indexer_mod, "has_fp8_mqa_logits", return_value=True),
             patch.object(
                 indexer_mod,
                 "indexer_q_rope_fp8_quant_fold",

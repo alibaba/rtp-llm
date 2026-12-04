@@ -26,12 +26,14 @@ Caller is responsible for FP8 quantizing Q via
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import lru_cache
+from inspect import Parameter, signature
 from typing import Optional
 
 import torch
 
-from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import _is_cuda_runtime_device
 from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
+    _is_cuda_runtime_device,
     _slice_relative_mqa_logits,
 )
 from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
@@ -98,10 +100,35 @@ try:
         getattr(_deep_gemm, "fp8_fp4_paged_mqa_logits", None)
     ) and callable(getattr(_deep_gemm, "get_paged_mqa_logits_metadata", None))
     _HAS_DEEP_GEMM_SM120_MQA = callable(getattr(_deep_gemm, "fp8_fp4_mqa_logits", None))
-except ImportError:
+except (ImportError, AttributeError, OSError, RuntimeError):
     _deep_gemm = None
     _HAS_DEEP_GEMM_SM120_PAGED_MQA = False
     _HAS_DEEP_GEMM_SM120_MQA = False
+
+
+@lru_cache(maxsize=16)
+def _mqa_supports_kwarg(op, name: str) -> bool:
+    """Whether ``op`` accepts keyword argument ``name`` across pybind/Python."""
+    try:
+        sig = signature(op)
+    except (TypeError, ValueError):
+        doc = getattr(op, "__doc__", None) or ""
+        return f"{name}:" in doc or f"{name}=" in doc
+    return name in sig.parameters or any(
+        param.kind == Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def _sm120_mqa_optional_kwargs(
+    op, *, clean_logits: bool, logits_dtype: torch.dtype = torch.float32
+) -> dict:
+    kwargs: dict = {}
+    if _mqa_supports_kwarg(op, "clean_logits"):
+        kwargs["clean_logits"] = bool(clean_logits)
+    if _mqa_supports_kwarg(op, "logits_dtype"):
+        kwargs["logits_dtype"] = logits_dtype
+    return kwargs
+
 
 _SM120_MQA_SUPPORTED_HEADS = (16, 32, 64)
 _SM120_MQA_SUPPORTED_BLOCKS = (32, 64, 128, 256)
@@ -320,7 +347,8 @@ def fp8_paged_indexer_score(
             schedule = _deep_gemm.get_paged_mqa_logits_metadata(
                 ctx_sched, block_size, num_sms
             )
-            out = _deep_gemm.fp8_fp4_paged_mqa_logits(
+            paged_op = _deep_gemm.fp8_fp4_paged_mqa_logits
+            out = paged_op(
                 (q_in, None),
                 kv_4d,
                 w_in,
@@ -328,10 +356,12 @@ def fp8_paged_indexer_score(
                 bt_safe,
                 schedule,
                 max_ctx_len,
-                None,
-                False,
-                torch.float32,
+                **_sm120_mqa_optional_kwargs(
+                    paged_op, clean_logits=False, logits_dtype=torch.float32
+                ),
             )
+            if out.dtype != torch.float32:
+                out = out.float()
             num_pages = (max_ctx_len + block_size - 1) // block_size
             used_pages = bt_rows_dev[:, :num_pages]
             invalid_pages = (used_pages < 0) | (used_pages >= num_blocks)
@@ -458,29 +488,45 @@ def fp8_mqa_indexer_score(
             ks_native,
         ).contiguous()
         with torch.cuda.device(device):
+            mqa_op = _deep_gemm.fp8_fp4_mqa_logits
             if max_seqlen_k == 0:
-                return _deep_gemm.fp8_fp4_mqa_logits(
+                opt_kwargs = _sm120_mqa_optional_kwargs(
+                    mqa_op, clean_logits=bool(clean_logits), logits_dtype=torch.float32
+                )
+                out = mqa_op(
                     (q_in, None),
                     (k_in, ks_in),
                     w_in,
                     ks_native,
                     ke_native,
-                    0,
-                    None,
-                    bool(clean_logits),
-                    torch.float32,
+                    max_seqlen_k=0,
+                    **opt_kwargs,
                 )
-            raw = _deep_gemm.fp8_fp4_mqa_logits(
+                if out.dtype != torch.float32:
+                    out = out.float()
+                if clean_logits and "clean_logits" not in opt_kwargs:
+                    cols_idx = torch.arange(
+                        out.shape[1], device=device, dtype=torch.int32
+                    )[None, :]
+                    out = out.masked_fill(
+                        (cols_idx < ks_native[:, None])
+                        | (cols_idx >= ke_native[:, None]),
+                        float("-inf"),
+                    )
+                return out
+            raw = mqa_op(
                 (q_in, None),
                 (k_in, ks_in),
                 w_in,
                 ks_native,
                 ke_native,
-                0,
-                None,
-                False,
-                torch.float32,
+                max_seqlen_k=0,
+                **_sm120_mqa_optional_kwargs(
+                    mqa_op, clean_logits=False, logits_dtype=torch.float32
+                ),
             )
+            if raw.dtype != torch.float32:
+                raw = raw.float()
             return _slice_relative_mqa_logits(
                 raw,
                 cu_seqlen_ks,

@@ -21,7 +21,7 @@ glm5_indexer_topk_cuda_copts = copts() + cuda_default_copts_without_arch() + [
     '--cuda-include-ptx=sm_103', '--cuda-gpu-arch=sm_103',
 ]
 
-# The DeepSeek V4 TopK uses CTA clusters and requires SM90+. CUDA Runtime reports
+# The DeepSeek V4 TopK uses CTA clusters and requires SM90+.  CUDA Runtime reports
 # this host as SM103, so emit an exact SM103 cubin alongside production SM100.
 dsv4_indexer_topk_cuda_copts = copts() + cuda_default_copts_without_arch() + [
     '-O3',
@@ -273,7 +273,15 @@ cc_library(
         ":cuda_utils_common",
         "//rtp_llm/cpp/utils:core_utils",
     ] + torch_deps(),
-    copts = dsv4_indexer_topk_cuda_copts,
+    # Keep SM100/SM103 flag order stable for ARM cache reuse, and extend
+    # CUDA13 x86 to SM120 with capped nvcc threads for remote worker RAM.
+    copts = dsv4_indexer_topk_cuda_copts + select({
+        "@//:using_cuda13_x86": [
+            "--cuda-include-ptx=sm_120", "--cuda-gpu-arch=sm_120",
+            "-nvcc_options=threads=2",
+        ],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 

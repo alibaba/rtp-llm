@@ -47,7 +47,7 @@ from rtp_llm.ops.compute_ops import rtp_llm_ops
 _CUBLAS_GEMM_BF16_BF16_FP32 = getattr(rtp_llm_ops, "cublas_gemm_bf16_bf16_fp32", None)
 
 
-def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _cublas_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """F.linear(x, weight) with BF16 operands and FP32 accumulation/output."""
     assert x.dtype == torch.bfloat16, f"expected BF16 input, got {x.dtype}"
     assert weight.dtype == torch.bfloat16, f"expected BF16 weight, got {weight.dtype}"
@@ -60,6 +60,15 @@ def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     x_2d = x.reshape(-1, x.shape[-1])
     out_2d = _CUBLAS_GEMM_BF16_BF16_FP32(x_2d, weight)
     return out_2d.reshape(*leading_shape, weight.shape[0])
+
+
+def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project BF16 -> FP32, using batch-invariant linear uniformly on SM120."""
+    from rtp_llm.models_py.modules.dsv4.utils import batch_invariant_project
+
+    return batch_invariant_project(
+        x, weight, out_dtype=torch.float32, fallback=_cublas_bf16_bf16_fp32
+    )
 
 
 from rtp_llm.models_py.modules.dsv4.cp import (
@@ -947,6 +956,18 @@ class CompressorFP8(PoolBackedModule):
     #     (e.g. CSA: nested indexer + main) is required for FIFO ordering
     #     of NCCL collectives within the ProcessGroup.
     # ----------------------------------------------------------------------
+    def _project_prefill(self, x: torch.Tensor) -> torch.Tensor:
+        chunk_lengths = getattr(
+            getattr(self, "_cp_ctx", None), "chunk_lengths_per_req", None
+        )
+        if x.ndim == 2 and chunk_lengths is not None:
+            if (
+                any(length < 0 for length in chunk_lengths)
+                or sum(chunk_lengths) != x.shape[0]
+            ):
+                raise ValueError("CP request chunks must cover compressor input rows")
+        return _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
+
     def start_prefill(
         self,
         x: torch.Tensor,
@@ -996,7 +1017,7 @@ class CompressorFP8(PoolBackedModule):
 
         out_dim = (1 + self.overlap) * self.head_dim
         with record_function_range("dsv4.fp8.compressor.prefill.fused_linear"):
-            fused_out = _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
+            fused_out = self._project_prefill(x)
             N = bsz * seqlen
             fused_flat = fused_out.reshape(N, -1)
 
@@ -1159,7 +1180,7 @@ class CompressorFP8(PoolBackedModule):
         device = x.device
         out_dim = (1 + self.overlap) * self.head_dim
         with record_function_range("dsv4.fp8.compressor.prefill.fused_linear"):
-            fused_out = _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
+            fused_out = self._project_prefill(x)
             N = bsz * seqlen
             fused_flat = fused_out.reshape(N, -1)
 

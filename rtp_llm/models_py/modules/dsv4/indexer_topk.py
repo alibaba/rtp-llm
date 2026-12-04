@@ -14,8 +14,15 @@ from typing import Optional
 
 import torch
 
+from rtp_llm.models_py.utils.arch import is_sm120
+
 _FAST_TOPK_VALUES = (2048,)
 _PERSISTENT_TOPK_VALUES = (512, 1024, 2048)
+
+
+def supports_fast_topk(device: torch.device) -> bool:
+    """Whether the fast TopK kernels fit the device's shared-memory budget."""
+    return device.type != "cuda" or not is_sm120(device)
 
 
 def _flatten_score(score: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
@@ -161,6 +168,11 @@ class FastIndexerTopKBackend(IndexerTopKBackend):
                 "topk=2048; "
                 f"got device={score.device}, dtype={score.dtype}, topk={int(topk)}"
             )
+        if not supports_fast_topk(score.device):
+            raise RuntimeError(
+                "DSV4 fast indexer TopK exceeds SM120 shared memory; "
+                "use auto or persistent"
+            )
         flat, shape = _flatten_score(score)
         lengths_i32 = _normalize_lengths(score, topk, lengths)
 
@@ -244,6 +256,7 @@ class AutoIndexerTopKBackend(IndexerTopKBackend):
             score.is_cuda
             and score.dtype == torch.float32
             and int(topk) in _FAST_TOPK_VALUES
+            and supports_fast_topk(score.device)
         ):
             try:
                 return self._fast.select(score, topk, lengths=lengths, offset=offset)
