@@ -470,6 +470,60 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
     }
 }
 
+TEST_F(GenerateStreamTest, SplitStreamingSpeculativeOutputNarrowsLogprobsPerFrame) {
+    for (const bool thinking_prefix : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "thinking_prefix=" << thinking_prefix);
+        auto stream              = createMtpProbabilityStream(true);
+        auto config              = stream->generateConfig();
+        config->max_new_tokens   = 8;
+        config->aux_info         = false;
+        config->return_logprobs  = true;
+        config->top_logprobs     = 1;
+        config->in_think_mode    = thinking_prefix;
+        config->end_think_token_ids = {4};
+
+        const auto tokens = thinking_prefix ? torch::tensor({{4, 5, 6}}, torch::kInt32) :
+                                              torch::tensor({{5, 6, 7}}, torch::kInt32);
+        // In think mode the leading end-think token has no content logprob, so the update carries two.
+        const int  logprob_count = thinking_prefix ? 2 : 3;
+        const auto logprobs      = torch::tensor({{-0.1f, -0.2f, -0.3f}}, torch::kFloat32).narrow(1, 0, logprob_count);
+        const auto top_ids       = torch::tensor({5, 6, 7}, torch::kInt32).narrow(0, 0, logprob_count).reshape({1, logprob_count, 1});
+        auto       expected_probs = torch::arange(1, 13, torch::kFloat32).reshape({1, 3, 4});
+        expected_probs            = expected_probs / expected_probs.sum(-1, true);
+
+        StreamSpecUpdateInfo update{tokens, 3, {}, {}, {}};
+        update.all_probs             = expected_probs;
+        update.update_remote_generate = false;
+        update.token_logprobs        = logprobs;
+        update.top_logprob_token_ids = top_ids;
+        update.top_logprobs          = logprobs.unsqueeze(2);
+        update.logprobs_offset       = thinking_prefix ? 1 : 0;
+        stream->step();
+        stream->specUpdate(update);
+        ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+
+        for (int frame = 0; frame < 3; ++frame) {
+            SCOPED_TRACE(frame);
+            auto result = stream->nextOutput(100);
+            ASSERT_TRUE(result.ok()) << result.status().ToString();
+            const auto& output = result.value().generate_outputs.at(0);
+            EXPECT_TRUE(torch::equal(output.output_ids, tokens.narrow(1, frame, 1)));
+            ASSERT_TRUE(output.aux_info.all_probs.has_value());
+            EXPECT_TRUE(torch::equal(*output.aux_info.all_probs, expected_probs.select(1, frame)));
+            const bool has_logprob = !thinking_prefix || frame > 0;
+            EXPECT_EQ(output.logprobs_offset, has_logprob ? 0 : 1);
+            EXPECT_EQ(output.logprobs_count, has_logprob ? 1 : 0);
+            ASSERT_EQ(output.token_logprobs.has_value(), has_logprob);
+            if (has_logprob) {
+                const int idx = thinking_prefix ? frame - 1 : frame;
+                EXPECT_TRUE(torch::equal(output.token_logprobs.value(), logprobs[0].narrow(0, idx, 1)));
+                EXPECT_TRUE(torch::equal(output.top_logprob_token_ids.value(), top_ids[0].narrow(0, idx, 1)));
+            }
+        }
+        EXPECT_FALSE(stream->hasOutput());
+    }
+}
+
 template<typename T>
 void waitForConsumer(std::future<T>& future, const std::shared_ptr<NormalGenerateStream>& stream) {
     const auto status = future.wait_for(std::chrono::seconds(5));

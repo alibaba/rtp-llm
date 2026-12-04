@@ -351,6 +351,19 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
             continue;
         }
         if (computeMaterializedChunkGrant(stream, prefill_chunk_budget, rows, reuse, remaining, block_size, true) <= 0) {
+            // With no decode streams the adaptive budget is already at its maximum and cannot grow later,
+            // so deferring would wait silently forever; reject deterministically instead.
+            if (&active_streams != &running_streams_ && running_streams_.empty()) {
+                it = finish_invalid_stream(
+                    it,
+                    ErrorCode::INVALID_PARAMS,
+                    "effective prefill budget cannot produce a positive aligned grant while idle (configured_budget="
+                        + std::to_string(prefill_chunk_size_) + ", effective_budget=" + std::to_string(prefill_chunk_budget)
+                        + ", rows=" + std::to_string(rows) + ", block_size=" + std::to_string(block_size)
+                        + ", remaining=" + std::to_string(remaining)
+                        + "); increase prefill_chunk_size, increase max_batch_tokens_size, reduce num_return_sequences, or disable --adaptive_prefill_chunk_size");
+                continue;
+            }
             ++it;
             continue;
         }

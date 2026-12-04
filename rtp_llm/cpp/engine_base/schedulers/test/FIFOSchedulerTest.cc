@@ -7947,4 +7947,52 @@ TEST_F(FIFOSchedulerTest, testPDFusionRatioAdaptiveShrinkPreservesMultiReturnPre
     }
 }
 
+TEST_F(FIFOSchedulerTest, testPDFusionRatioIdleAdaptiveClampPreservesMultiReturnPrefill) {
+    constexpr int64_t kBlockSize = 1024;
+    CacheConfig         cache_config = makeMhaCacheConfig(1, 256, 1, 1, kBlockSize, rtp_llm::DataType::TYPE_FP16);
+    auto                cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.role_type     = RoleType::PDFUSION;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 65536;
+    model_config.vocab_size                   = 2048;
+    model_config.attn_config.tokens_per_block = kBlockSize;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                           = 32;
+    runtime_config.fifo_scheduler_config.max_context_batch_size      = 16;
+    // The idle adaptive cap is clamped to 2048 by max_batch_tokens_size, below rows * block_size = 4096.
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 2048;
+    runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode     = "ratio";
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio        = "0";
+    runtime_config.fifo_scheduler_config.prefill_chunk_size          = 8192;
+    runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size = true;
+
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, makePDFusionPDSepConfig(), ParallelismConfig{}, cache_manager);
+    ASSERT_EQ(scheduler.runningStreamsSize(), 0);
+
+    // rows * block_size = 16 * 1024 exceeds even the configured 8192 chunk: reject deterministically.
+    auto too_wide = makeStream(std::vector<int>(4096, 1), model_config, runtime_config, resource_context, 8, 16);
+    ASSERT_TRUE(scheduler.enqueue(too_wide).ok());
+    ASSERT_TRUE(scheduler.schedule().ok());
+    EXPECT_TRUE(too_wide->hasError());
+    EXPECT_EQ(too_wide->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+
+    auto multi_ret = makeStream(std::vector<int>(4096, 1), model_config, runtime_config, resource_context, 8, 4);
+    ASSERT_TRUE(scheduler.enqueue(multi_ret).ok());
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {multi_ret}, {1024}));
+        EXPECT_FALSE(multi_ret->hasError());
+        if (chunk < 3) {
+            ASSERT_TRUE(multi_ret->isMiddleChunk());
+            multi_ret->advanceChunk();
+        } else {
+            ASSERT_TRUE(multi_ret->isLastChunk());
+        }
+    }
+}
+
 }  // namespace rtp_llm

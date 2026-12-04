@@ -384,11 +384,15 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             RTP_LLM_CHECK(last_output_pos_ >= (size_t)inputLength());
             const int64_t total_output_len   = seqLength() - inputLength();
             const int64_t chunk_output_start = last_output_pos_ - inputLength();
+            // Split streaming frames cover [last_output_pos_, output_end) only; narrow the logprobs window to it.
+            const int64_t chunk_output_end = static_cast<int64_t>(output_end) - inputLength();
+            RTP_LLM_CHECK(chunk_output_end >= chunk_output_start && chunk_output_end <= total_output_len);
             RTP_LLM_CHECK(logprobs_history_size_ <= total_output_len);
             const int64_t content_output_start = total_output_len - logprobs_history_size_;
-            const int64_t compact_output_start = std::max<int64_t>(chunk_output_start, content_output_start);
-            const int64_t logprobs_offset      = compact_output_start - chunk_output_start;
-            const int64_t logprobs_count       = total_output_len - compact_output_start;
+            const int64_t compact_output_start =
+                std::clamp<int64_t>(content_output_start, chunk_output_start, chunk_output_end);
+            const int64_t logprobs_offset = compact_output_start - chunk_output_start;
+            const int64_t logprobs_count  = chunk_output_end - compact_output_start;
             RTP_LLM_CHECK(logprobs_offset >= 0 && logprobs_offset <= static_cast<int64_t>(output_len));
             RTP_LLM_CHECK(logprobs_count >= 0 && logprobs_offset + logprobs_count == static_cast<int64_t>(output_len));
             generate_output.logprobs_offset = static_cast<int32_t>(logprobs_offset);

@@ -6125,6 +6125,24 @@ TEST_F(MtpExecutorTest, testRawTargetLogprobsSelectAcceptedReplacementAndBonusRo
     }
 }
 
+namespace {
+
+class CountingRealSampler final: public Sampler {
+public:
+    CountingRealSampler(const SamplerInitParams& params, size_t* forward_calls):
+        Sampler(params), forward_calls_(forward_calls) {}
+
+    SamplerOutput forward(const SamplerInputs& inputs) override {
+        ++(*forward_calls_);
+        return Sampler::forward(inputs);
+    }
+
+private:
+    size_t* forward_calls_;
+};
+
+}  // namespace
+
 #if USING_CUDA
 namespace {
 
@@ -6166,20 +6184,6 @@ struct MtpTestCudaStreamGate {
     }
 
     bool timedOut() const { return timed_out.load(); }
-};
-
-class CountingRealSampler final: public Sampler {
-public:
-    CountingRealSampler(const SamplerInitParams& params, size_t* forward_calls):
-        Sampler(params), forward_calls_(forward_calls) {}
-
-    SamplerOutput forward(const SamplerInputs& inputs) override {
-        ++(*forward_calls_);
-        return Sampler::forward(inputs);
-    }
-
-private:
-    size_t* forward_calls_;
 };
 
 }  // namespace
@@ -6674,10 +6678,6 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncFusedPrepareMatchesReferenceAcrossHyb
             }
             executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
 
-            std::vector<bool> state_block_groups;
-            for (const auto& g : groups) {
-                state_block_groups.push_back(g.policy.group_type == CacheGroupType::LINEAR);
-            }
             for (int64_t b = 0; b < kBatch; ++b) {
                 EXPECT_EQ(fused_seq[b].item<int32_t>(), prev_seqs[b] + accept_vals[b]);
                 EXPECT_TRUE(torch::equal(fused_hid[b].reshape({kHidden}), hidden_cpu[b * kStride + accept_vals[b] - 1]));
@@ -6693,6 +6693,12 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncFusedPrepareMatchesReferenceAcrossHyb
                 }
             }
 
+            // The CUDA-only fused-kernel reconciliation uses symbols that exist only when USING_CUDA.
+#if USING_CUDA
+            std::vector<bool> state_block_groups;
+            for (const auto& g : groups) {
+                state_block_groups.push_back(g.policy.group_type == CacheGroupType::LINEAR);
+            }
             auto prev_t = torch::tensor(prev_seqs, cuda_i32), acc_t = accept_len_cpu.to(cuda_i32);
             auto ref_p =
                 MtpBatchStreamProcessor::advanceLinearCacheBlockTable(phys_gpu, prev_t, acc_t, state_block_groups, 4);
@@ -6717,6 +6723,7 @@ TEST_F(MtpExecutorTest, DispatchDecodeAsyncFusedPrepareMatchesReferenceAcrossHyb
             EXPECT_TRUE(torch::equal(out_seq.cpu(), prev_t.cpu() + acc_t.cpu()));
             EXPECT_TRUE(torch::equal(out_dp.cpu(), ref_p.cpu()));
             EXPECT_TRUE(torch::equal(out_dk.cpu(), ref_k.cpu()));
+#endif
         }
     }
 }
