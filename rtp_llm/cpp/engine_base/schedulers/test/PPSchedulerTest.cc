@@ -1375,6 +1375,20 @@ TEST_F(PPSchedulerTest, ChunkGrantDefersRemainderButRejectsAnImpossibleFullBudge
     EXPECT_EQ(remainder, 1);
 }
 
+TEST(PPChunkGrantTest, MixedRequestsKeepTheShardedCacheAlignment) {
+    constexpr int64_t chunk_budget  = 4096;
+    constexpr int64_t sharded_block = 1024;
+    const auto        short_chunk   = computeChunkGrant(chunk_budget, 1, 257, sharded_block);
+    EXPECT_EQ(short_chunk, 257);
+    const auto first_long_chunk = computeChunkGrant(chunk_budget - short_chunk, 1, 7937, sharded_block);
+    EXPECT_EQ(first_long_chunk, 3072);
+    const auto residual_budget = chunk_budget - short_chunk - first_long_chunk;
+    EXPECT_EQ(computeChunkGrant(residual_budget, 1, 7937 - first_long_chunk, sharded_block), 0);
+    const auto next_long_chunk = computeChunkGrant(chunk_budget, 1, 7937 - first_long_chunk, sharded_block);
+    EXPECT_EQ(next_long_chunk, 4096);
+    EXPECT_EQ(computeChunkGrant(chunk_budget, 1, 7937 - first_long_chunk - next_long_chunk, sharded_block), 769);
+}
+
 TEST_F(PPSchedulerTest, WaitingChunkIsGrantedAfterCacheReuseFinalizes) {
     installReadinessAllocator([&](const MallocInfo&) { return std::shared_ptr<LoadAsyncContext>{}; });
     ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))

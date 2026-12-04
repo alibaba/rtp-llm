@@ -349,4 +349,25 @@ TEST(PPStageCacheConfigTest, MissingPerTagOverrideFails) {
     EXPECT_THROW(config.finalizeBlockNums(60, RuntimeConfig{}, &incomplete), std::exception);
 }
 
+TEST(PPStageCacheConfigTest, DeterministicSpeculativeDoesNotPadPpStageRingGeometry) {
+    auto model                       = makeSingleModelConfig(8);
+    model.attn_config.sliding_window = 32;
+    auto state_desc                  = makeOpaqueStateDesc("state");
+    state_desc.entry_count_mode      = OpaqueBlockEntryCountMode::STATE_RING;
+    state_desc.compression_ratio     = 4;
+    state_desc.explicit_entry_count  = 0;
+    model.kv_cache_spec_descs[0]     = {state_desc};
+    model.kv_cache_spec_descs[4]     = {state_desc};
+
+    SpeculativeExecutionConfig deterministic;
+    deterministic.type              = SP_TYPE_DETERMINISTIC;
+    deterministic.gen_num_per_cycle = 8;
+
+    const auto no_sp_pp2 = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 0), KVCacheConfig{});
+    const auto det_pp1   = CacheConfigCreator::createConfig(model, makePpConfig(8, 1, 0), KVCacheConfig{}, deterministic);
+    const auto det_pp2   = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 0), KVCacheConfig{}, deterministic);
+    EXPECT_EQ(det_pp2.group("state").spec->block_size_bytes(), det_pp1.group("state").spec->block_size_bytes());
+    EXPECT_EQ(det_pp2.group("state").spec->block_size_bytes(), no_sp_pp2.group("state").spec->block_size_bytes());
+}
+
 }  // namespace rtp_llm::test

@@ -1972,4 +1972,110 @@ TEST(PlannerReplicaBalance, OffsetPreservesCpAndHeadOwnership) {
         }
     }
 }
+
+TEST(PlannerPipeline, Cep4Pp2ShardedPrefillPlansBothStagesToTp1DecodeWithDraftAndMixedGroups) {
+    auto cep_layout =
+        [&](int tp_size, CPRotateMethod method, bool sharded, RoleType role, const std::vector<std::string>& tags) {
+            std::vector<std::pair<std::string, ShardLayout::GroupLayout>> groups;
+            for (const auto& tag : tags) {
+                if (tag == "swa_kv") {
+                    groups.emplace_back(tag, makeSwaGroup());
+                } else if (tag == "stage1_only") {
+                    groups.emplace_back(tag, makeMhaFullGroup());
+                } else {
+                    groups.emplace_back(tag, makeMlaFullGroup());
+                }
+            }
+            auto layout         = makeLayout(tp_size, method, sharded, groups);
+            layout.pc.role_type = role;
+            return layout;
+        };
+
+    const std::vector<std::string> all_tags = {
+        "swa_kv", "csa_kv", "indexer_kv", "csa_state", "indexer_state", "hca_kv", "hca_state", "stage1_only"};
+    PipelineTransferLayout prefill;
+    prefill.worker_count = 8;
+    prefill.stages.resize(2);
+    prefill.stages[0].main_layer_begin = 0;
+    prefill.stages[0].main_layer_count = 22;
+    prefill.stages[0].worker_indices   = {0, 1, 2, 3};
+    prefill.stages[0].main_shards      = cep_layout(4, CPRotateMethod::ALL_GATHER, true, RoleType::PREFILL, all_tags);
+    for (int l = 0; l < 22; ++l) {
+        if (l < 2) {
+            prefill.stages[0].layer_tags.push_back({"swa_kv"});
+        } else if (l % 2 == 0) {
+            prefill.stages[0].layer_tags.push_back({"swa_kv", "csa_kv", "indexer_kv", "csa_state", "indexer_state"});
+        } else {
+            prefill.stages[0].layer_tags.push_back({"swa_kv", "hca_kv", "hca_state"});
+        }
+    }
+    prefill.stages[1].main_layer_begin = 22;
+    prefill.stages[1].main_layer_count = 21;
+    prefill.stages[1].worker_indices   = {4, 5, 6, 7};
+    prefill.stages[1].main_shards      = cep_layout(4, CPRotateMethod::ALL_GATHER, true, RoleType::PREFILL, all_tags);
+    prefill.stages[1].draft_shards     = cep_layout(4, CPRotateMethod::ALL_GATHER, true, RoleType::PREFILL, {"swa_kv"});
+    for (int l = 22; l < 43; ++l) {
+        if (l == 42) {
+            prefill.stages[1].layer_tags.push_back({"swa_kv", "stage1_only"});
+        } else if (l % 2 == 0) {
+            prefill.stages[1].layer_tags.push_back({"swa_kv", "csa_kv", "indexer_kv", "csa_state", "indexer_state"});
+        } else {
+            prefill.stages[1].layer_tags.push_back({"swa_kv", "hca_kv", "hca_state"});
+        }
+    }
+    prefill.stages[1].layer_tags.push_back({"swa_kv"});
+
+    PipelineTransferLayout decode;
+    decode.worker_count = 1;
+    decode.stages.resize(1);
+    decode.stages[0].main_layer_begin = 0;
+    decode.stages[0].main_layer_count = 43;
+    decode.stages[0].worker_indices   = {0};
+    decode.stages[0].main_shards      = cep_layout(1, CPRotateMethod::DISABLED, false, RoleType::DECODE, all_tags);
+    decode.stages[0].draft_shards     = cep_layout(1, CPRotateMethod::DISABLED, false, RoleType::DECODE, {"swa_kv"});
+    decode.stages[0].layer_tags       = prefill.stages[0].layer_tags;
+    decode.stages[0].layer_tags.insert(
+        decode.stages[0].layer_tags.end(), prefill.stages[1].layer_tags.begin(), prefill.stages[1].layer_tags.end());
+
+    const auto result = KVCacheTransferPlanner::planStages(prefill, decode, "cep-req-1");
+    ASSERT_TRUE(result.ok()) << result.error.ToString();
+    expectUniqueRouteIds(result.plan);
+    expectAllRouteBytesMatch(result.plan);
+    EXPECT_EQ(result.plan.digest(), KVCacheTransferPlanner::planStages(prefill, decode, "cep-req-1").plan.digest());
+
+    bool saw_stage0      = false;
+    bool saw_stage1      = false;
+    bool saw_stage1_only = false;
+    bool saw_draft       = false;
+    for (const auto& route : result.plan.routes) {
+        EXPECT_EQ(route.dst_rank, 0);
+        for (const auto& layer : route.layers) {
+            if (layer.global_id < 22) {
+                saw_stage0 = true;
+                EXPECT_GE(route.src_rank, 0);
+                EXPECT_LT(route.src_rank, 4);
+                EXPECT_EQ(layer.src_local_id, layer.global_id);
+            } else if (layer.global_id < 43) {
+                saw_stage1 = true;
+                EXPECT_GE(route.src_rank, 4);
+                EXPECT_LT(route.src_rank, 8);
+                EXPECT_EQ(layer.src_local_id, layer.global_id - 22);
+                if (route.cache_tag == "stage1_only") {
+                    saw_stage1_only = true;
+                }
+            } else {
+                saw_draft = true;
+                EXPECT_EQ(layer.global_id, 43);
+                EXPECT_EQ(layer.src_local_id, 21);
+                EXPECT_EQ(layer.dst_local_id, 43);
+                EXPECT_GE(route.src_rank, 4);
+                EXPECT_LT(route.src_rank, 8);
+            }
+        }
+    }
+    EXPECT_TRUE(saw_stage0);
+    EXPECT_TRUE(saw_stage1);
+    EXPECT_TRUE(saw_stage1_only);
+    EXPECT_TRUE(saw_draft);
+}
 }  // namespace rtp_llm

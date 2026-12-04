@@ -149,6 +149,10 @@ public:
         return resource_context_.cache_manager->cacheConfig().seq_size_per_block;
     }
 
+    // Sharded prefill may share one state row across several key blocks.
+    // Grant intermediate chunks at the cache ownership boundary.
+    int prefillChunkAlignment() const;
+
     // KVCacheResource reuse counters follow the topology's canonical cache-key namespace.
     int reuseBlockTokens() const {
         const auto& mapper = resource_context_.cache_manager->cpSlotMapper();

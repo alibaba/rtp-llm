@@ -109,7 +109,10 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
     const int resolved_max_new_tokens               = resolveMaxNewTokens(*config_proto);
     generate_config->max_new_tokens                 = resolved_max_new_tokens;
     generate_config->min_new_tokens                 = config_proto->min_new_tokens();
-    generate_config->num_beams                      = config_proto->num_beams();
+    // Proto3 encodes an omitted fixed beam width as zero. The sampler needs a positive width.
+    const int wire_num_beams = config_proto->num_beams();
+    generate_config->num_beams =
+        wire_num_beams == 0 && config_proto->variable_num_beams_size() == 0 ? 1 : wire_num_beams;
     generate_config->variable_num_beams.resize(config_proto->variable_num_beams_size());
     memcpy(generate_config->variable_num_beams.data(),
            config_proto->variable_num_beams().data(),

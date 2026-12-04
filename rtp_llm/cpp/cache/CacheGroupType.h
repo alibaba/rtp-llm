@@ -174,6 +174,18 @@ inline CacheGroupPolicy defaultCacheGroupPolicy(CacheGroupType group_type) {
     return policy;
 }
 
+inline bool deferCacheStorePublicationForChunk(const CacheGroupPolicy& policy,
+                                               bool                    middle,
+                                               bool                    borrowed,
+                                               bool                    cp_sharded = false) {
+    // Cyclic SWA banks and CP-sharded SWA groups can be mutated by the next
+    // chunk even if the publisher pins their allocation during a remote read.
+    return middle
+           && (borrowed
+               || (cp_sharded && policy.group_type == CacheGroupType::SWA
+                   && policy.cp_slice != CpBlockSliceMode::NONE));
+}
+
 // BlockTree only creates group sets for groups whose blocks can be reused by
 // later requests. Keep this predicate shared by layout planning and PP
 // topology capture so they cannot disagree about group-set membership.
