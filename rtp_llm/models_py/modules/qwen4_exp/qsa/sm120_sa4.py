@@ -342,7 +342,11 @@ def get_or_create_graph_decode_workspace(
     instances keep per-instance DecodeWorkspaces sized to ``tokens`` so
     concurrent graph replays across streams remain isolated.
     """
-    if not _sa4_enabled() or not _is_sm120_cuda(device):
+    # Large target-verify buckets use the sparse GQA fallback. They cannot
+    # use or grow the bounded SA4 workspace while the graph is being captured.
+    if not _sa4_enabled() or not 1 <= tokens <= _MAX_DECODE_TOKENS:
+        return None
+    if not _is_sm120_cuda(device):
         return None
     sa4_sm120 = _load_sa4_sm120()
     pool = getattr(owner, "_sm120_sa4_pool", None)
@@ -612,7 +616,7 @@ def try_sm120_sa4_decode(
     ):
         return None
     tokens = batch * query_len
-    if tokens < 1 or tokens > 128 or int(q_flat.shape[0]) != tokens:
+    if not 1 <= tokens <= _MAX_DECODE_TOKENS or int(q_flat.shape[0]) != tokens:
         return None
     if (
         selected_indices.dtype != torch.int32

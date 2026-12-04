@@ -169,7 +169,7 @@ def whl_deps():
             "fast-hadamard-transform@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/whls/fast_hadamard/fast_hadamard_transform-1.1.0-cp310-cp310-linux_x86_64.whl",
             "flash_attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1",
             # SM120 fused GR, FP8 GEMM+AllReduce, SA4 and NVFP4 MoE.
-            "rtp-kernel==0.1.0+3b2b976c.cu132",
+            "rtp-kernel==0.1.0+b061e368.cu132",
             # fastsafetensors / fast_safetensors rebuilt against torch 2.11+cu130
             # Project name `fast-safetensors`; import name
             # `fast_safetensors`.  Required by --load_method fastsafetensors smokes.

@@ -84,6 +84,27 @@ def _append_partial_tails(sel: torch.Tensor, vis_lens: list[int]) -> None:
 
 
 class Sm120Sa4HostAdmissionTest(unittest.TestCase):
+    def test_graph_decode_workspace_declines_oversized_verify_bucket(self):
+        device = torch.device("cuda:0")
+        workspace = SimpleNamespace(device=device, max_tokens=128)
+        pool = sm120_sa4.Sm120Sa4ModelWorkspaces()
+        pool.graph_decode_ws = workspace
+        owner = SimpleNamespace(_sm120_sa4_pool=pool)
+
+        with patch.dict(os.environ, {"QWEN_SM120_QSA_SA4": "1"}), patch.object(
+            sm120_sa4, "_is_sm120_cuda", return_value=True
+        ), patch.object(sm120_sa4, "_load_sa4_sm120"), patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ):
+            self.assertIs(
+                sm120_sa4.get_or_create_graph_decode_workspace(owner, device, 128),
+                workspace,
+            )
+            self.assertIsNone(
+                sm120_sa4.get_or_create_graph_decode_workspace(owner, device, 512)
+            )
+        self.assertIs(pool.graph_decode_ws, workspace)
+
     def test_cpu_and_bad_scale_decline_without_extension(self):
         q = torch.zeros((4, 3072), dtype=torch.bfloat16)
         kv = torch.zeros((4, 2, 1, 128, 256), dtype=torch.float8_e4m3fn)
