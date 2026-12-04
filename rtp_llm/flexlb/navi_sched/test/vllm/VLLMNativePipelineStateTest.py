@@ -58,6 +58,41 @@ class NativePipelineStateTest(unittest.TestCase):
     def record_error(self):
         self.errors.append(sys.exc_info()[1])
 
+    def test_failure_keeps_first_reason_without_exception_reference(self):
+        error = ValueError("first failure")
+        self.reader._observation_id = 197
+        self.reader._burst = 2
+        try:
+            raise error
+        except ValueError:
+            module._fail_native_pp_observation(self.reader, "freeze_report")
+        self.assertTrue(self.reader.failed)
+        self.assertEqual({"stage": "freeze_report", "error_type": "ValueError", "message": "first failure", "observation_id": 197, "burst": 2}, self.reader._first_capture_failure)
+        try:
+            raise RuntimeError("later failure")
+        except RuntimeError:
+            module._fail_native_pp_observation(self.reader, "scheduled_span")
+        self.assertEqual("first failure", self.reader._first_capture_failure["message"])
+        self.assertTrue(all(isinstance(v, (str, int)) for v in self.reader._first_capture_failure.values()))
+
+    def test_failure_message_is_bounded(self):
+        try:
+            raise ValueError("x" * 4096)
+        except ValueError:
+            module._fail_native_pp_observation(self.reader, "load_carriers")
+        self.assertEqual(512, len(self.reader._first_capture_failure["message"]))
+
+    def test_failed_native_dispatch_preserves_original_result_and_first_error(self):
+        self.reader.bind(None, self.record_error)
+        self.stepper.dispatch_action = lambda: True
+        self.assertTrue(self.stepper._dispatch())
+        self.assertTrue(self.reader.failed)
+        self.assertEqual("Native dispatch has no observed SchedulerOutput", self.reader._first_capture_failure["message"])
+        first = self.reader._first_capture_failure
+        self.assertTrue(self.stepper._dispatch())
+        self.assertIs(first, self.reader._first_capture_failure)
+        self.assertEqual(1, len(self.errors))
+
     def test_observation_only_keeps_existing_step_hook(self):
         original_step = self.stepper.core.step_fn
         self.reader.bind(None, self.record_error)

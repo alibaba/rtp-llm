@@ -8,12 +8,27 @@ objects contain host timing scalars, not worker tensors or scheduler requests.
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from functools import wraps
 from types import MethodType
+
+
+def _fail_native_pp_observation(reader, stage):
+    """Keep the first scalar failure reason without retaining an exception traceback."""
+    if getattr(reader, "_first_capture_failure", None) is None:
+        error = sys.exc_info()[1]
+        reader._first_capture_failure = {
+            "stage": stage,
+            "error_type": type(error).__name__ if error is not None else "unknown",
+            "message": str(error)[:512] if error is not None else "",
+            "observation_id": getattr(reader, "_observation_id", 0),
+            "burst": getattr(reader, "_burst", 0),
+        }
+    reader.failed = True
 
 
 def native_prefill_slot_release(max_tokens, resumable):
@@ -101,6 +116,7 @@ class NativePipelineState:
         self.dispatch_active = False
         self.pending_decision = None
         self.failed = False
+        self._first_capture_failure = None
         self._observation_id = 0
         self._last_step_signature = None
         self._on_timing_sample = None
@@ -168,7 +184,7 @@ class NativePipelineState:
             try:
                 call()
             except Exception:
-                self.failed = True
+                _fail_native_pp_observation(self, "native_operation")
                 on_error()
 
         @wraps(original_dispatch)
@@ -344,7 +360,7 @@ class NativePipelineState:
                         self._record_timing_sample(burst, ordinal, future, prefix)
                     except Exception:
                         if not self.failed:
-                            self.failed = True
+                            _fail_native_pp_observation(self, "timing_reply")
                             self._on_timing_error()
 
                 step.future.add_done_callback(sampled)

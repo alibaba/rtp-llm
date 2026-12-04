@@ -55,6 +55,7 @@ from .VLLMNativeCacheQuery import (
 )
 from .VLLMNativeWork import NativeRequestProgress, NativeWorkTracker, NativeWorkHistory, NativeStartOrder
 from .VLLMNativePipelineState import (
+    _fail_native_pp_observation,
     NativePipelineSpan,
     NativePipelineState,
     native_prefill_slot_release,
@@ -5223,7 +5224,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     naviSchedModule(), native_prefill_queue_entries
                 )
             except Exception:
-                reader.failed = True
+                _fail_native_pp_observation(reader, 'freeze_report')
                 logger.exception("failed to freeze Native PP workload observation")
         return replace(
             workload,
@@ -5805,7 +5806,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 )
             except Exception:
                 observing = False
-                reader.failed = True
+                _fail_native_pp_observation(reader, 'load_carriers')
                 logger.exception("failed to capture Native KV load carriers")
         native_spans = [] if observing else None
         if not scheduled_tokens:
@@ -5813,7 +5814,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 try:
                     reader.record_decision(id(scheduler_output), (), load_request_ids)
                 except Exception:
-                    reader.failed = True
+                    _fail_native_pp_observation(reader, 'metadata_decision')
                     logger.exception("failed to capture Native metadata-only decision")
             return
         output_key = id(scheduler_output)
@@ -5838,7 +5839,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                         )
                     except Exception:
                         observing = False
-                        reader.failed = True
+                        _fail_native_pp_observation(reader, 'scheduled_span')
                         logger.exception(
                             "failed to capture Native SchedulerOutput span"
                         )
@@ -5846,7 +5847,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             try:
                 reader.record_decision(output_key, native_spans, load_request_ids)
             except Exception:
-                reader.failed = True
+                _fail_native_pp_observation(reader, 'scheduled_decision')
                 logger.exception("failed to capture Native SchedulerOutput decision")
 
     def _settle_scheduled_work(self, scheduler_output) -> None:
