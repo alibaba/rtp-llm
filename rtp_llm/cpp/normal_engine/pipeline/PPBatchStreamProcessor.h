@@ -81,12 +81,14 @@ public:
     /** Finalize CPU outputs and request errors after the caller waits for the submitted GPU work and copies. */
     void finishExecutionResult(const PPExecutionPlan& plan, PPPendingResult& pending) const;
 
-    void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_prefill_input,
-                                               const torch::Tensor& target_hidden_states,
-                                               const torch::Tensor& sampled_token_ids,
-                                               const torch::Tensor& next_position_ids,
-                                               TensorHolder&        host_holder,
-                                               const torch::Tensor& middle_chunk_boundary_tokens = {}) const;
+    void prepareDraftPrefillAfterTargetPrefill(
+        GptModelInputs&                          draft_prefill_input,
+        const torch::Tensor&                     target_hidden_states,
+        const torch::Tensor&                     sampled_token_ids,
+        const torch::Tensor&                     next_position_ids,
+        TensorHolder&                            host_holder,
+        const torch::Tensor&                     middle_chunk_boundary_tokens       = {},
+        const std::vector<PPMultimodalBoundary>& middle_chunk_multimodal_boundaries = {}) const;
 
     void prepareDraftPrefillAfterVerify(GptModelInputs&                              draft_prefill_input,
                                         const torch::Tensor&                         target_hidden_states,

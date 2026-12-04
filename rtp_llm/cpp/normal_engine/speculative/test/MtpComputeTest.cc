@@ -584,6 +584,73 @@ TEST_F(MtpComputeTest, PrefillDropsFeaturesRemovedAtRequestStart) {
     }
 }
 
+TEST_F(MtpComputeTest, PrefillAppendsBoundaryMultimodalRowsAndUpdatesSpans) {
+    for (bool device_input : {false, true}) {
+        SCOPED_TRACE(device_input);
+        const auto     device = device_input ? torch::kCUDA : torch::kCPU;
+        GptModelInputs target_input;
+        target_input.combo_tokens      = torch::tensor({1, 2, 1000, 1000, 5, 6}, torch::kInt32).to(device);
+        target_input.input_lengths     = torch::tensor({2, 2, 2}, torch::kInt32).to(device);
+        target_input.prefix_lengths    = torch::tensor({0, 4, 0}, torch::kInt32).to(device);
+        target_input.text_tokens_mask  = torch::tensor({1, 1, 0, 0, 1, 1}, torch::kInt32).to(device);
+        target_input.mm_features_locs  = torch::tensor({2}, torch::kInt32).to(device);
+        target_input.mm_features_spans = torch::tensor({{1, 4, 6}}, torch::kInt64).to(device);
+        target_input.multimodal_features =
+            std::vector<torch::Tensor>{torch::tensor({{20.f, 21.f}, {22.f, 23.f}}, torch::kFloat32).to(device)};
+        target_input.mm_extra_input = std::vector<torch::Tensor>{
+            torch::tensor({100.f, 101.f, 102.f, 103.f, 200.f, 201.f, 202.f, 203.f}, torch::kFloat32).to(device)};
+        auto draft_input = target_input;
+        auto sampled     = torch::tensor({{1000}, {1000}, {63}}, torch::kInt32).to(device);
+        std::vector<mtp::PrefillMultimodalBoundary> boundaries = {
+            {0,
+             torch::tensor({{10.f, 11.f}}, torch::kFloat32),
+             torch::tensor({10.f, 11.f, 110.f, 111.f}, torch::kFloat32)},
+            {1,
+             torch::tensor({{24.f, 25.f}}, torch::kFloat32),
+             torch::tensor({104.f, 105.f, 204.f, 205.f}, torch::kFloat32)},
+        };
+        TensorHolder holder;
+
+        mtp::prepareDraftPrefillAfterTargetPrefill(draft_input, {}, sampled, {}, 1, holder, boundaries);
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{2, 1000, 1000, 1000, 6, 63}));
+        EXPECT_EQ(toVec<int32_t>(draft_input.text_tokens_mask), (std::vector<int32_t>{1, 0, 0, 0, 1, 1}));
+        EXPECT_EQ(toVec<int32_t>(draft_input.mm_features_locs), (std::vector<int32_t>{1, 2, 3}));
+        EXPECT_EQ(toVec<int64_t>(draft_input.mm_features_spans), (std::vector<int64_t>{0, 2, 3, 1, 5, 6, 1, 6, 7}));
+        EXPECT_EQ(draft_input.input_lengths.is_cuda(), device_input);
+        EXPECT_EQ(draft_input.prefix_lengths.is_cuda(), device_input);
+        ASSERT_EQ(draft_input.multimodal_features->size(), 3u);
+        ASSERT_EQ(draft_input.mm_extra_input->size(), 3u);
+        EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(0).cpu(), torch::tensor({{10.f, 11.f}})));
+        EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(1).cpu(), torch::tensor({{22.f, 23.f}})));
+        EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(2).cpu(), torch::tensor({{24.f, 25.f}})));
+        EXPECT_TRUE(torch::equal(draft_input.mm_extra_input->at(0).cpu(), torch::tensor({10.f, 11.f, 110.f, 111.f})));
+        EXPECT_TRUE(torch::equal(draft_input.mm_extra_input->at(1).cpu(), torch::tensor({102.f, 103.f, 202.f, 203.f})));
+        EXPECT_TRUE(torch::equal(draft_input.mm_extra_input->at(2).cpu(), torch::tensor({104.f, 105.f, 204.f, 205.f})));
+    }
+}
+
+TEST_F(MtpComputeTest, PrefillShiftsTokenTypeIdsWithoutMultimodalFeatures) {
+    for (bool device_input : {false, true}) {
+        SCOPED_TRACE(device_input);
+        const auto     device = device_input ? torch::kCUDA : torch::kCPU;
+        GptModelInputs target_input;
+        target_input.combo_tokens          = torch::tensor({12, 13, 22, 23, 24}, torch::kInt32).to(device);
+        target_input.input_lengths         = torch::tensor({2, 3}, torch::kInt32).to(device);
+        target_input.combo_tokens_type_ids = torch::tensor({1, 2, 3, 4, 5}, torch::kInt32).to(device);
+        auto         draft_input           = target_input;
+        auto         sampled               = torch::tensor({{14}, {60}}, torch::kInt32).to(device);
+        TensorHolder holder;
+
+        mtp::prepareDraftPrefillAfterTargetPrefill(draft_input, {}, sampled, {}, 1, holder);
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{13, 14, 23, 24, 60}));
+        EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens_type_ids), (std::vector<int32_t>{2, 0, 4, 5, 0}));
+        EXPECT_EQ(toVec<int32_t>(target_input.combo_tokens_type_ids), (std::vector<int32_t>{1, 2, 3, 4, 5}));
+        EXPECT_EQ(draft_input.input_lengths.is_cuda(), device_input);
+    }
+}
+
 TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
     for (bool device_input : {false, true}) {
         const auto     device = device_input ? torch::kCUDA : torch::kCPU;

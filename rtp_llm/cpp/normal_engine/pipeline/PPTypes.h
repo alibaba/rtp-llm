@@ -119,6 +119,13 @@ struct PPOutputConfig {
     std::vector<PPRequestOutputConfig> requests;
 };
 
+/** Single-row multimodal payload for a middle chunk whose shifted draft tail lands on a vision token. */
+struct PPMultimodalBoundary {
+    int64_t       request_index = 0;
+    torch::Tensor feature;
+    torch::Tensor extra_input;
+};
+
 struct PPExecutionPlan {
     torch::Tensor          request_ids;  // [stream_count], including middle chunks
     GptModelInputs         model_input;
@@ -130,6 +137,8 @@ struct PPExecutionPlan {
     torch::Tensor draft_next_position_ids;  // [stream_count * position_id_len_factor], MTP prefill
     /** CPU int32 [middle_chunk_rows, 1]; prompt boundary tokens for the middle-chunk suffix. */
     torch::Tensor middle_chunk_boundary_tokens;
+    /** Ordered single-row multimodal payloads for middle-chunk rows whose boundary token is a vision token. */
+    std::vector<PPMultimodalBoundary> middle_chunk_multimodal_boundaries;
 };
 
 /** CPU outputs for one request; unrequested fields remain undefined. */

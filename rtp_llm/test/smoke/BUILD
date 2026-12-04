@@ -1,6 +1,18 @@
 load(":defs.bzl", "SMOKE_FRAMEWORK_DEPS", "custom_smoke_test", "smoke_test")
 package(default_visibility = ["//visibility:public"])
 
+custom_smoke_test(
+    name = "chunked_multimodal",
+    main = "chunked_multimodal_test.py",
+    smoke_args = "--world_size 1",
+    gpu_type = ["H20_CU13"],
+    data = [
+        "//rtp_llm:sdk",
+        "data/model/qwen_vl/q_r_3.json",
+        "data/model/qwen_vl/1.jpeg",
+    ],
+)
+
 # Framework source files for cross-package smoke tests.
 # Used as data dep (not srcs/deps) so internal smoke targets can merge their
 # own smoke/ children through smoke.__path__ without duplicating runner srcs.
