@@ -222,6 +222,8 @@ private:
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
     py::object                 py_model_;
     py::object                 py_forward_method_;
+    py::object                 py_run_post_layers_method_;
+    py::object                 py_custom_output_dtype_;
     bool                       pooled_host_attention_lengths_ = false;
     bool                       prepare_attention_in_forward_  = false;
     bool                       use_host_multimodal_locs_      = false;
@@ -443,7 +445,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     }
     expert_balancer_.initialize(py_model_);
     // Registration enables the handler; only batches with selected prefill rows invoke it.
-    if (py::hasattr(py_model_, "custom_output_handler")) {
+    py_custom_output_dtype_ = py::none();
+    if (py::hasattr(py_model_, "custom_output_handler") && !py_model_.attr("custom_output_handler").is_none()) {
         initializeCustomOutput();
     }
     const char* forward_method = dspark_model_role_ == DSparkModelRole::PROPOSE ? "forward_propose" :
@@ -453,7 +456,18 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     prepare_attention_in_forward_ =
         py::getattr(py_model_, "prepare_attention_in_forward", py::bool_(false)).cast<bool>();
     use_host_multimodal_locs_ = py::getattr(py_model_, "use_host_multimodal_locs", py::bool_(false)).cast<bool>();
-
+    if (weights_.lm_head && py::hasattr(py_model_, "run_post_layers") && py::hasattr(py_model_, "__class__")) {
+        auto       module_base = py::module_::import("rtp_llm.models_py.model_desc.module_base");
+        auto       gpt_base    = module_base.attr("GptModelBase");
+        auto       model_cls   = py_model_.attr("__class__");
+        const bool uses_custom_post_layers =
+            !py::hasattr(gpt_base, "forward_post_layers")
+            || !model_cls.attr("forward_post_layers").is(gpt_base.attr("forward_post_layers"))
+            || !model_cls.attr("_post_process_local_logits").is(gpt_base.attr("_post_process_local_logits"));
+        if (uses_custom_post_layers) {
+            py_run_post_layers_method_ = py_model_.attr("run_post_layers");
+        }
+    }
     // NormalExecutor's cache-backed decode warmup does not set
     // use_spec_decoding, so identify target verification from the model too.
     const bool is_target_verify_decode = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0

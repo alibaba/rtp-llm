@@ -229,6 +229,11 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
 
         self.masked_max_token_num = config.masked_max_token_num
         self.enable_cuda_graph = config.enable_cuda_graph
+        # SwiGLU clamp bound threaded into the silu epilogues. 0 disables the
+        # clamp entirely (constexpr-gated kernels stay byte-identical), so
+        # every model without an explicit swiglu_limit is unaffected.
+        swiglu_limit = config.swiglu_limit
+        self.swiglu_limit = float(swiglu_limit) if swiglu_limit else 0.0
         self.is_sm120 = get_sm()[0] == 12
         if self.is_sm120 and self.enable_cuda_graph and self.ep_size == 1:
             self.sm120_triton_max_tokens = _get_sm120_triton_max_tokens()
@@ -320,7 +325,9 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         # all routing metadata work on GPU, so it is safe to capture/replay.
         # It avoids the E * padded_M masked layout that dominates small decode
         # batches on SM120.
-        if token_num <= self.masked_max_token_num and not self.enable_cuda_graph:
+        if (token_num <= self.masked_max_token_num and not self.enable_cuda_graph) or (
+            not self.is_sm120 and _is_cuda_graph_warmup_or_capture()
+        ):
             return self.execute_masked(
                 payload,
                 activation,
@@ -427,7 +434,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             device=hidden_states_fp8.device,
             dtype=torch.bfloat16,
         )
-        silu_and_mul(down_input, gate_up_output)
+        silu_and_mul(down_input, gate_up_output, clamp_limit=self.swiglu_limit)
         down_input_fp8, down_input_scale = sgl_per_token_group_quant_fp8(
             down_input,
             group_size=self.BLOCK_SIZE,
@@ -554,7 +561,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             )
             # Eager execution consumes the routed input as before; graph
             # warmup/capture must retain the same storage for later replays.
-            if not self.enable_cuda_graph:
+            if not self.enable_cuda_graph and not _is_cuda_graph_warmup_or_capture():
                 dispose_tensor(hidden_states_fp8)
             upgate_output = torch.empty(
                 (self.num_experts_per_partition, alignment, self.N),
@@ -603,6 +610,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                     down_input_scale,
                     self.DEEPGEMM_BLOCK_SHAPE[0],
                     num_recv_tokens_per_expert,
+                    clamp_limit=self.swiglu_limit,
                 )
             else:
                 # Standard path for other SM versions
@@ -625,6 +633,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                     expected_m=expected_m,
                     input_layout=MaskedSiluInputLayout.BATCH_TOKEN_ALIGNMENT,
                     scale_ue8m0=is_deep_gemm_e8m0_used(),
+                    clamp_limit=self.swiglu_limit,
                 )
 
             # Free upgate_output
@@ -862,7 +871,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             dtype=torch.bfloat16,
         )
         gateup_output = gateup_output.view(-1, N)
-        silu_and_mul(down_input, gateup_output)
+        silu_and_mul(down_input, gateup_output, clamp_limit=self.swiglu_limit)
         del gateup_output
         down_output = torch.empty(
             (all_tokens, K),

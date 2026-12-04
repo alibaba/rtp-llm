@@ -3,6 +3,9 @@ load("@arch_config//:arch_select.bzl", "requirement")
 
 requirement([
     "filelock",
+    "numpy",
+    "psutil",
+    "requests",
     "torch",
 ])
 
@@ -17,7 +20,10 @@ py_library(
         "diff_util.py",
         "coredump_util.py",
     ],
-    deps = [],
+    deps = [
+        ":numpy",
+        ":torch",
+    ],
 )
 
 py_library(
@@ -34,7 +40,7 @@ py_library(
 
 py_binary(
     name = "gpu_lock",
-    deps = [":jit_sys_path_setup", ":filelock", ":torch"],
+    deps = [":jit_sys_path_setup", ":filelock", ":numpy", ":torch"],
     main = "device_resource.py",
     srcs = ["device_resource.py", "jit_sys_path_setup.py"],
 )
@@ -53,7 +59,13 @@ py_library(
 py_library(
     name = "maga_server_manager",
     srcs = ["maga_server_manager.py"],
-    deps = [":test_util", "//rtp_llm:jit_cache_env"],
+    deps = [
+        ":psutil",
+        ":requests",
+        ":test_util",
+        "//rtp_llm:config",
+        "//rtp_llm:jit_cache_env",
+    ],
     visibility = ["//visibility:public"],
 )
 

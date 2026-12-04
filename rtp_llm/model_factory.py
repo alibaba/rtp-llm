@@ -116,6 +116,9 @@ class ModelFactory:
             loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
             resident_weights_config=engine_config.load_config.resident_weights_config,
+            repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                engine_config.load_config
+            ),
         )
         return model
 
@@ -248,6 +251,9 @@ class ModelFactory:
                 resident_weights_config=resident_config.with_role("draft"),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
+                repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                    engine_config.load_config
+                ),
             )
             aliased_local_bytes = 0
             for name in alias_names:
@@ -468,6 +474,30 @@ class ModelFactory:
         # Set model_name to engine_config.runtime_config.model_name (for backward compatibility)
         engine_config.runtime_config.model_name = model_config.model_name
 
+        ModelFactory._maybe_reconcile_hy4_kv_cache(model_config, engine_config)
+
+    @staticmethod
+    def _repeat_layer_weights(load_config) -> bool:
+        try:
+            return bool(load_config.repeat_layer_weights)
+        except AttributeError:
+            return False
+
+    @staticmethod
+    def _maybe_reconcile_hy4_kv_cache(
+        model_config: ModelConfig, engine_config: EngineConfig
+    ) -> None:
+        try:
+            hy4_config = model_config.hy4_config
+        except AttributeError:
+            return
+        if hy4_config:
+            from rtp_llm.models.hy4flash.kv_cache import (
+                reconcile_hy4_kv_cache_with_engine_config,
+            )
+
+            reconcile_hy4_kv_cache_with_engine_config(model_config, engine_config)
+
     @staticmethod
     def create_propose_model_config(
         engine_config: EngineConfig,
@@ -535,12 +565,20 @@ class ModelFactory:
         if sp_config.type == SpeculativeType.DSPARK:
             propose_model_config.eplb_config = model_config.eplb_config
 
-        # Build propose model config (no finalize_scheduler_config for propose model)
+        # Build propose model config (no finalize_scheduler_config for propose model).
+        # --hack_layer_num scales the TARGET's layer count; the draft keeps its
+        # own (usually smaller) checkpoint-defined layer count, so applying the
+        # target's hack here would make apply_layer_num_override reject
+        # hack > draft_layers (e.g. hy_v4_flash_dfly: 5 draft layers vs an
+        # 8-layer hacked target). build_model_config reads ONLY hack_layer_num
+        # from the profiling config, so a fresh default (hack=0) object is
+        # equivalent for the draft build.
+        propose_profiling_config = ProfilingDebugLoggingConfig()
         build_model_config(
             model_config=propose_model_config,
             model_args=propose_model_args,
             kv_cache_config=engine_config.kv_cache_config,
-            profiling_debug_logging_config=engine_config.profiling_debug_logging_config,
+            profiling_debug_logging_config=propose_profiling_config,
             embedding_config=None,  # Propose model doesn't need embedding_config
         )
         propose_model_cls._apply_kv_cache_config(
@@ -556,6 +594,8 @@ class ModelFactory:
             ModelFactory._setup_dflash_configs(
                 sp_config, model_config, propose_model_config
             )
+
+        ModelFactory._maybe_reconcile_hy4_kv_cache(propose_model_config, engine_config)
 
         return propose_model_config
 

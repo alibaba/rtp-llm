@@ -107,6 +107,7 @@ SMOKE_FRAMEWORK_DEPS = [
     "//rtp_llm:uvicorn",
     "//rtp_llm:fastapi",
     "//rtp_llm:psutil",
+    "//rtp_llm:requests",
     "//rtp_llm:tiktoken",
     "//rtp_llm:testlib",
     "//rtp_llm:pydantic",
@@ -140,13 +141,20 @@ def custom_smoke_test(name, main, smoke_args="", args=[], gpu_type=[], tags=[], 
         "PYTHONNOUSERSITE": "1",
     }
     case_env.update(test_envs)
+    if type(deps) == "list":
+        merged_deps = list(SMOKE_FRAMEWORK_DEPS)
+        for d in deps:
+            if d not in merged_deps:
+                merged_deps.append(d)
+    else:
+        merged_deps = SMOKE_FRAMEWORK_DEPS + deps
     native.py_test(
         name = name,
         main = main,
         srcs = [main],
         args = args,
         timeout = "eternal",
-        deps = SMOKE_FRAMEWORK_DEPS + deps,
+        deps = merged_deps,
         data = data,
         env = case_env,
         # Local runs inherit the shared root from the shell; CI overrides it with

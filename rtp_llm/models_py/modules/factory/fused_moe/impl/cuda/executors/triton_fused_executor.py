@@ -20,6 +20,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.config_resolver import (
 )
 from rtp_llm.models_py.triton_kernels.common.activation import silu_and_mul
 from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
+    fused_topk_sum,
     get_default_config,
     invoke_fused_moe_kernel,
     moe_align_block_size_torch,
@@ -95,6 +96,14 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
         assert topk_ids is not None
         assert topk_weights is not None
+
+        M, K = hidden_states.shape
+        if M == 0:
+            return CombineForwardPayload(
+                fused_expert_output=torch.empty(
+                    (0, K), device=hidden_states.device, dtype=hidden_states.dtype
+                )
+            )
 
         if (
             self._small_moe_gemv
@@ -221,6 +230,6 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         )
 
         # Sum reduce over top_k: out is [M*top_k, K], reshape and sum
-        output = out.view(M, top_k, K).sum(dim=1)
+        output = fused_topk_sum(out.view(M, top_k, K))
 
         return CombineForwardPayload(fused_expert_output=output)

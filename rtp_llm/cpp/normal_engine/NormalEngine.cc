@@ -220,7 +220,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     resource_context_.defer_grammar_to_pp_tail = parallelism_config.pp_size > 1 && parallelism_config.pp_rank == 0;
     if (params.py_model && !params.py_model.is_none()) {
         py::gil_scoped_acquire gil;
-        if (py::hasattr(params.py_model, "custom_output_handler")) {
+        if (py::hasattr(params.py_model, "custom_output_handler")
+            && !params.py_model.attr("custom_output_handler").is_none()) {
             custom_output_selector_ = params.py_model.attr("custom_output_handler").attr("select_token_position");
         }
     }

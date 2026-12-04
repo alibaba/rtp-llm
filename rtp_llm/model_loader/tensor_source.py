@@ -6,6 +6,8 @@ from rtp_llm.utils.database import BaseDatabase
 
 
 class TensorSource:
+    supports_prequantized_scale: bool = False
+
     def load_tensor(
         self, name: str, data_type: Optional[torch.dtype] = torch.float16
     ) -> List[torch.Tensor]:
@@ -15,6 +17,15 @@ class TensorSource:
         raise NotImplementedError
 
     def get_database(self) -> BaseDatabase:
+        raise NotImplementedError
+
+    def get_safetensor_database(self) -> Optional[BaseDatabase]:
+        return None
+
+    def has_prequantized_scale(self, name: str) -> bool:
+        return False
+
+    def get_scale(self, name: str) -> torch.Tensor:
         raise NotImplementedError
 
 
@@ -59,6 +70,19 @@ class StackSplitTensorSource(TensorSource):
     def get_database(self):
         return self._base.get_database()
 
+    def get_safetensor_database(self) -> Optional[BaseDatabase]:
+        return self._base.get_safetensor_database()
+
+    @property
+    def supports_prequantized_scale(self) -> bool:
+        return self._base.supports_prequantized_scale
+
+    def has_prequantized_scale(self, name: str) -> bool:
+        return self._base.has_prequantized_scale(name)
+
+    def get_scale(self, name: str) -> torch.Tensor:
+        return self._base.get_scale(name)
+
 
 class DatabaseTensorSource(TensorSource):
     _database: BaseDatabase
@@ -75,8 +99,12 @@ class DatabaseTensorSource(TensorSource):
     def get_database(self) -> BaseDatabase:
         return self._database
 
+    def get_safetensor_database(self) -> Optional[BaseDatabase]:
+        return self._database if self._database.is_safetensor else None
+
 
 class TensorCollector(TensorSource):
+    supports_prequantized_scale: bool = True
     _target_keys: Set[str]
     _tensors: Dict[str, torch.Tensor]
     _scales: Dict[str, torch.Tensor]

@@ -87,7 +87,7 @@ exports_files([
 
 py_test(
     name = "writeback_smoke_test",
-    srcs = glob(["*.py"], exclude = ["entry.py"]),
+    srcs = glob(["*.py"], exclude = ["entry.py", "normal_comparer_test.py"]),
     main = "writeback_smoke_test.py",
     imports = [".."],
     data = ["data/model/qwen25/q_r_dp_sep_p2p_writeback.json"],
@@ -107,6 +107,23 @@ py_test(
         "//rtp_llm:tiktoken",
         "//rtp_llm:uvicorn",
     ],
+)
+
+py_test(
+    name = "normal_comparer_test",
+    srcs = [
+        "base_comparer.py",
+        "common_def.py",
+        "comparison_utils.py",
+        "normal_comparer.py",
+        "normal_comparer_test.py",
+        "utils.py",
+    ],
+    main = "normal_comparer_test.py",
+    imports = [".."],
+    env = {"GPU_COUNT": "0"},
+    data = ["data/model/llava/1.jpg"],
+    deps = SMOKE_FRAMEWORK_DEPS,
 )
 
 filegroup(
@@ -137,6 +154,7 @@ load("//rtp_llm/test/smoke:suites_rocm_oss.bzl", "rocm_oss_suites")
 load("//rtp_llm/test/smoke:suites_remote_cache.bzl", "remote_cache_suites")
 load("//rtp_llm/test/smoke:suites_pp.bzl", "pp_suites")
 load("//rtp_llm/test/smoke:suites_ppu.bzl", "ppu_suites")
+load("//rtp_llm/test/smoke:suites_community.bzl", "community_smoke_suites")
 
 
 h20_oss_suites()
@@ -148,6 +166,7 @@ rocm_oss_suites()
 remote_cache_suites()
 pp_suites(gpu_type = ["H20_CU13"])
 ppu_suites()
+community_smoke_suites()
 
 # ============================================================================
 # Top-level CI suites (OSS plus public PPU tests)

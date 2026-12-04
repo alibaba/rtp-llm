@@ -223,6 +223,51 @@ def test_zero_length_row():
     _assert_equiv(out, logits, rs, re, K=128, tag="zero-len rows")
 
 
+def test_auto_masked_rows_topk_2048_matches_torch():
+    """Auto backend must route masked topk=2048 rows to fast_topk_v2.
+
+    LongCat passes per-row valid lengths on every indexer selection; before
+    the routing change the auto backend bailed to the eager torch path
+    (~19%% of LongCat prefill GPU time). The fused kernel must reproduce the
+    torch backend's contract: -1 padding past the row's valid count and the
+    same selected SET over the valid window (order is not contractual).
+    """
+    from rtp_llm.models_py.modules.dsv4.indexer_topk import (
+        AutoIndexerTopKBackend,
+        TorchIndexerTopKBackend,
+    )
+
+    auto = AutoIndexerTopKBackend()
+    ref = TorchIndexerTopKBackend()
+
+    K = 2048
+    for tag, N, L, lo in (
+        ("varlen full-width", 16, 6144, 2100),   # radix branch: lens > K
+        ("short rows", 12, 4096, 1),             # naive branch: lens <= K
+        ("narrow width", 8, 256, 1),             # width < K with clamped lens
+    ):
+        g = torch.Generator(device="cuda").manual_seed(31)
+        score = torch.randn(N, L, device="cuda", generator=g)
+        lens = torch.randint(lo, L + 1, (N,), device="cuda", generator=g, dtype=torch.int32)
+        got = auto.select(score, K, lengths=lens)
+        want = ref.select(score, K, lengths=lens)
+        assert got.shape == want.shape, f"{tag}: shape {got.shape} != {want.shape}"
+        got_h, want_h = got.cpu(), want.cpu()
+        lens_h = lens.cpu().tolist()
+        for r in range(N):
+            keep = min(K, lens_h[r])
+            assert (got_h[r, keep:] == -1).all(), (
+                f"{tag}: row {r} pad not -1 (fast backend left slots uninitialized)"
+            )
+            gs = {x for x in got_h[r, :keep].tolist() if x >= 0}
+            ws = {x for x in want_h[r, :keep].tolist() if x >= 0}
+            assert gs == ws, (
+                f"{tag}: row {r} set mismatch; fast-only={sorted(gs - ws)[:8]}, "
+                f"torch-only={sorted(ws - gs)[:8]}"
+            )
+        print(f"  [{tag}] N={N} L={L} K={K} OK")
+
+
 # ---------------------------------------------------------------------------
 # Bench vs torch.topk
 # ---------------------------------------------------------------------------
@@ -299,6 +344,7 @@ if __name__ == "__main__":
     test_force_radix_sort()
     test_strided_nonzero_windows()
     test_fast_topk_v2_short_inputs_topk_512_1024()
+    test_auto_masked_rows_topk_2048_matches_torch()
     test_zero_length_row()
     print("\n== Benchmark ==")
     bench_prefill_sweep()

@@ -55,6 +55,15 @@ def init_load_group_args(parser, load_config, model_args):
         help="默认关闭；设为 true 后在 pure TP 下预切分已支持的 MoE 权重；不支持的来源或布局回退为全量读取",
     )
     load_group.add_argument(
+        "--repeat_layer_weights",
+        env_name="REPEAT_LAYER_WEIGHTS",
+        bind_to=(load_config, "repeat_layer_weights"),
+        type=str2bool,
+        default=False,
+        help="性能基准专用快速加载开关（输出语义无效）：默认关闭；设为 true 后仅从磁盘加载"
+        "每类层结构/量化形态的首层权重并克隆到其余同构层，以加速性能验证",
+    )
+    load_group.add_argument(
         "--loader_drop_page_cache",
         env_name="LOADER_DROP_PAGE_CACHE",
         bind_to=(load_config, "loader_drop_page_cache"),

@@ -4,6 +4,10 @@ from .compressed_w4a8_int4_per_channel_weight import (
 )
 from .compressed_w8a8_int8_per_channel_weight import CompressedW8A8Int8PerChannelWeight
 from .dynamic_fp8_quant_weight import LoadQuantDynamicPerTensorFp8Weight
+from .ernie55_nvfp4_quant_weight import (
+    Ernie55MixedFp8Weight,
+    Ernie55Nvfp4MoeWeight,
+)
 from .ffn_weight import (
     FfnAtomicWeight,
     FfnConfig,

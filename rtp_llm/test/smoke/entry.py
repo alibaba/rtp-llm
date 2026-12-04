@@ -25,7 +25,11 @@ from smoke.multi_inst_case_runner import (
     VitSeperationCaseRunner,
 )
 from smoke.task_info import TaskInfo
-from smoke.utils import resolve_prompt_refs
+from smoke.utils import (
+    resolve_prompt_refs,
+    resolve_smoke_args_str_ckpt_paths,
+    resolve_smoke_ckpt_path,
+)
 
 from rtp_llm.utils.util import str_to_bool
 
@@ -99,6 +103,10 @@ if __name__ == "__main__":
             x = json.load(f)
         if "query_result" in x:
             x["query_result"] = [resolve_prompt_refs(qr) for qr in x["query_result"]]
+        for path_key in ("model_path", "tokenizer_path", "sp_checkpoint_path"):
+            raw_val = x[path_key] if path_key in x else None
+            if raw_val:
+                x[path_key] = resolve_smoke_ckpt_path(raw_val)
         task_info = TaskInfo(
             **x, taskinfo_rel_path=os.path.join(REL_PATH, args.task_info)
         )
@@ -109,11 +117,17 @@ if __name__ == "__main__":
         smoke_args_clean = smoke_args.strip().strip("'\"")
         if smoke_args_clean.startswith("{") and smoke_args_clean.endswith("}"):
             try:
-                smoke_args = json.loads(smoke_args_clean)
+                parsed_smoke_args = json.loads(smoke_args_clean)
+                smoke_args = {
+                    role: resolve_smoke_args_str_ckpt_paths(val)
+                    for role, val in parsed_smoke_args.items()
+                }
             except json.JSONDecodeError:
-                pass
+                smoke_args = resolve_smoke_args_str_ckpt_paths(smoke_args)
         elif smoke_args.startswith('"') and smoke_args.endswith('"'):
-            smoke_args = smoke_args[1:-1]
+            smoke_args = resolve_smoke_args_str_ckpt_paths(smoke_args[1:-1])
+        else:
+            smoke_args = resolve_smoke_args_str_ckpt_paths(smoke_args)
 
     kvcm_config = _parse_kv_list(args.kvcm_envs)
 

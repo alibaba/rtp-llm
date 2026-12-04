@@ -357,6 +357,17 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
     EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
 }
 
+TEST(DSparkSamplerTest, PrepareDSparkDraftGraphsSkipsUndefinedMarkovWeights) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA is required";
+    }
+    SpeculativeSampler sampler(/*d2t_map=*/torch::Tensor(), /*propose_step=*/4);
+    auto logits_buffer = torch::zeros({8, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    EXPECT_NO_THROW(sampler.prepareDSparkDraftGraphs(
+        logits_buffer, /*markov_w1=*/torch::Tensor(), /*markov_w2=*/torch::Tensor(), 128, {1, 2}));
+    EXPECT_EQ(sampler.dspark_graphs_, nullptr);
+}
+
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm

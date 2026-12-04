@@ -491,7 +491,7 @@ class WeightConvertDeviceDecisionReplayTest(unittest.TestCase):
             ),
             database=SimpleNamespace(get_max_file_size=lambda: max_file_bytes),
         )
-        loader._weights_info = SimpleNamespace(model_config=config)
+        loader._weights_info = SimpleNamespace(model_config=config, _quant_config=None)
         return loader
 
     def test_v4_pro_smoke_decision_replay(self):

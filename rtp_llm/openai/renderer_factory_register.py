@@ -115,10 +115,21 @@ def _register_builtin_lazy_renderers() -> None:
         ["deepseek_v4"], "rtp_llm.openai.renderers.deepseekv4_renderer"
     )
     register_lazy_renderer(
+        ["ernie5_5", "ernie5_5_moe"], "rtp_llm.openai.renderers.ernie55_renderer"
+    )
+    register_lazy_renderer(
         ["kimi_k2", "kimi_linear"], "rtp_llm.openai.renderers.kimik2_renderer"
     )
     register_lazy_renderer(["kimi_k25"], "rtp_llm.openai.renderers.kimi_k25_renderer")
     register_lazy_renderer(["llava"], "rtp_llm.openai.renderers.llava_renderer")
+    register_lazy_renderer(["longcat_2_5"], "rtp_llm.openai.renderers.longcat_renderer")
+    register_lazy_renderer(
+        ["inkling2", "inkling2_loop"], "rtp_llm.openai.renderers.inkling2_renderer"
+    )
+    register_lazy_renderer(
+        ["hy_v4_flash", "hy_v4_flash_dfly", "hy_v4", "hy_v4_dfly", "hy_v4_vl"],
+        "rtp_llm.openai.renderers.hy4flash_renderer",
+    )
     register_lazy_renderer(
         ["qwen3_coder_moe"],
         "rtp_llm.openai.renderers.qwen3_code_renderer",

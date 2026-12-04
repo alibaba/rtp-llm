@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import psutil
 import requests
@@ -28,7 +28,18 @@ LOG_PATH = "LOG_PATH"
 long_live_port_locks = []
 
 
+class ServerExitedError(RuntimeError):
+    """Raised when the managed inference server dies unexpectedly."""
+
+
 class MagaServerManager(object):
+    _FATAL_LOG_MARKERS = (
+        "Some processes died unexpectedly",
+        "Child process failure cleanup completed, exiting parent",
+    )
+    _HEALTH_PROBE_TIMEOUT_S = 3.0
+    _HEALTH_PROBE_RETRY_DELAY_S = 1.0
+
     def __init__(
         self,
         env_args: Optional[Dict[str, Any]] = {},
@@ -59,6 +70,10 @@ class MagaServerManager(object):
         self._state_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._stop_requested = False
+        self._log_scan_offset: int = 0
+        self._log_scan_tail: str = ""
+        self._fatal_log_marker: Optional[str] = None
+        self._crash_log_printed: bool = False
         if self._port is None:
             self._port = MagaServerManager.get_free_port()
 
@@ -80,14 +95,6 @@ class MagaServerManager(object):
     def exit_code(self) -> Optional[int]:
         with self._state_lock:
             return self._exit_code
-
-    def is_alive(self) -> bool:
-        """Poll the owned child, retaining its actual exit status for diagnostics."""
-        with self._state_lock:
-            if self._server_process is None:
-                return False
-            self._exit_code = self._server_process.poll()
-            return self._exit_code is None
 
     @property
     def log_file_path(self) -> Optional[str]:
@@ -119,6 +126,185 @@ class MagaServerManager(object):
         except Exception:
             return None
 
+    @staticmethod
+    def _format_exit_status(pid: Optional[int], rc: int) -> str:
+        if rc < 0:
+            sig = -rc
+            sig_name = (
+                signal_mod.Signals(sig).name
+                if sig in signal_mod.Signals._value2member_map_
+                else f"signal {sig}"
+            )
+            return f"Server process pid={pid} killed by {sig_name} (exit code {rc})"
+        return f"Server process pid={pid} exited with code {rc}"
+
+    def _log_crash_once(self) -> None:
+        with self._state_lock:
+            if self._crash_log_printed:
+                return
+            self._crash_log_printed = True
+        self.print_process_log()
+
+    @staticmethod
+    def _read_new_log_bytes(
+        log_file: str, offset: int, file_stream: Any
+    ) -> Optional[Tuple[bytes, int, bool]]:
+        if file_stream is not None:
+            try:
+                file_stream.flush()
+            except Exception:
+                pass
+        try:
+            with open(log_file, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                truncated = size < offset
+                start = 0 if truncated else offset
+                if size == start:
+                    return None
+                fh.seek(start)
+                return fh.read(), fh.tell(), truncated
+        except OSError:
+            return None
+
+    def _scan_fatal_log_marker(self) -> Optional[str]:
+        """Incrementally scan newly appended bytes of process.log for fatal crash markers."""
+        with self._state_lock:
+            if self._fatal_log_marker is not None:
+                return self._fatal_log_marker
+            log_file = self._log_file
+            offset = self._log_scan_offset
+            prev_tail = self._log_scan_tail
+            file_stream = self._file_stream
+
+        if not log_file:
+            return None
+        read_res = self._read_new_log_bytes(log_file, offset, file_stream)
+        if read_res is None:
+            return None
+        raw, new_offset, truncated = read_res
+
+        window = ("" if truncated else prev_tail) + raw.decode(
+            "utf-8", errors="replace"
+        )
+        matched_marker = next((m for m in self._FATAL_LOG_MARKERS if m in window), None)
+        keep = max(len(m) for m in self._FATAL_LOG_MARKERS) - 1
+        new_tail = window[-keep:] if keep > 0 else ""
+        with self._state_lock:
+            if log_file == self._log_file and (
+                truncated or new_offset >= self._log_scan_offset
+            ):
+                self._log_scan_offset = new_offset
+                self._log_scan_tail = new_tail
+            if matched_marker is not None and self._fatal_log_marker is None:
+                self._fatal_log_marker = matched_marker
+            return self._fatal_log_marker
+
+    def poll(self) -> Optional[int]:
+        """Return server process exit code if exited, or None if running/not started."""
+        with self._state_lock:
+            server_process = self._server_process
+        if server_process is None:
+            return self._exit_code
+        rc = server_process.poll()
+        if rc is not None:
+            with self._state_lock:
+                self._exit_code = rc
+        return rc
+
+    def is_alive(self) -> bool:
+        """Return True iff the managed server process is running with no fatal crash marker."""
+        with self._state_lock:
+            server_process = self._server_process
+        if server_process is None:
+            return False
+        rc = server_process.poll()
+        if rc is not None:
+            with self._state_lock:
+                self._exit_code = rc
+            return False
+        return self._scan_fatal_log_marker() is None
+
+    def _probe_http_health(self) -> Tuple[bool, str]:
+        url = f"http://127.0.0.1:{self.port}{self._health_check_path}"
+        try:
+            resp = requests.get(url, timeout=self._HEALTH_PROBE_TIMEOUT_S)
+            if resp.status_code == 200:
+                return True, "ok"
+            return False, f"HTTP {resp.status_code} from {url}"
+        except Exception as e:
+            return False, f"health probe error for {url}: {e!r}"
+
+    def _raise_if_process_or_log_dead(self) -> None:
+        with self._state_lock:
+            server_process = self._server_process
+            stop_requested = self._stop_requested
+            cached_exit_code = self._exit_code
+        if server_process is not None:
+            rc = server_process.poll()
+            if rc is not None:
+                with self._state_lock:
+                    self._exit_code = rc
+                msg = self._format_exit_status(server_process.pid, rc)
+                logging.error("Server health check failed: %s", msg)
+                self._log_crash_once()
+                raise ServerExitedError(msg)
+        elif stop_requested or cached_exit_code is not None:
+            msg = (
+                f"Server process is not running (exit code {cached_exit_code})"
+                if cached_exit_code is not None
+                else "Server process is not running (already stopped)"
+            )
+            logging.error("Server health check failed: %s", msg)
+            self._log_crash_once()
+            raise ServerExitedError(msg)
+
+        marker = self._scan_fatal_log_marker()
+        if marker is not None:
+            pid = server_process.pid if server_process is not None else None
+            msg = (
+                f"Server process pid={pid} logged fatal crash marker "
+                f"'{marker}' in {self._log_file}"
+            )
+            logging.error("Server health check failed: %s", msg)
+            self._log_crash_once()
+            raise ServerExitedError(msg)
+
+    def check_alive(self, probe_http: bool = False) -> None:
+        """Raise ServerExitedError immediately if the server has died.
+
+        Checks:
+          1. server_process.poll() is not None (process exited or signaled).
+          2. Incremental scan of process.log for fatal process_manager markers.
+          3. When probe_http=True (intended only after a 0-success batch), probes
+             GET http://127.0.0.1:{port}{health_check_path} with a short timeout,
+             re-checking process/log status and retrying once before raising.
+        """
+        self._raise_if_process_or_log_dead()
+        if not probe_http:
+            return
+
+        healthy, detail = self._probe_http_health()
+        if healthy:
+            return
+
+        self._raise_if_process_or_log_dead()
+        time.sleep(self._HEALTH_PROBE_RETRY_DELAY_S)
+        self._raise_if_process_or_log_dead()
+
+        healthy, retry_detail = self._probe_http_health()
+        if healthy:
+            return
+
+        pid = self.server_pid
+        msg = (
+            f"Server process pid={pid} failed HTTP health probe after retry: "
+            f"{retry_detail} (initial: {detail})"
+        )
+        logging.error("Server health check failed: %s", msg)
+        self._log_crash_once()
+        raise ServerExitedError(msg)
+
     def wait_sever_done(self, timeout: int = 1600):
         from rtp_llm.utils.util import wait_sever_done
 
@@ -148,18 +334,7 @@ class MagaServerManager(object):
                     "Server process is unavailable; health check was not started"
                 )
             elif rc is not None:
-                if rc < 0:
-                    sig = -rc
-                    sig_name = (
-                        signal_mod.Signals(sig).name
-                        if sig in signal_mod.Signals._value2member_map_
-                        else f"signal {sig}"
-                    )
-                    logging.warning(
-                        f"Server process pid={pid} killed by {sig_name} (exit code {rc})"
-                    )
-                else:
-                    logging.warning(f"Server process pid={pid} exited with code {rc}")
+                logging.warning(self._format_exit_status(pid, rc))
             else:
                 logging.warning(
                     f"Server process pid={pid} still alive, health check timed out after {timeout}s"
@@ -239,6 +414,12 @@ class MagaServerManager(object):
 
         bazel_outputs_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd())
         cwd_path = os.environ.get("MAGA_SERVER_WORK_DIR", bazel_outputs_dir)
+        with self._state_lock:
+            self._exit_code = None
+            self._log_scan_offset = 0
+            self._log_scan_tail = ""
+            self._fatal_log_marker = None
+            self._crash_log_printed = False
         # 创建一个文件来存储子进程的日志
         self._log_file = (
             f"{bazel_outputs_dir}/{role_log_name}/{self._process_file_name}"

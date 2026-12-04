@@ -204,8 +204,10 @@ CudaGraphState& PyWrappedModel::selectGraphState(const torch_ext::PyAttentionInp
 void PyWrappedModel::cleanupAfterConstructionFailure() noexcept {
     try {
         py::gil_scoped_acquire gil;
-        held_attn_pyobj_   = py::object();
-        py_forward_method_ = py::object();
+        held_attn_pyobj_           = py::object();
+        py_forward_method_         = py::object();
+        py_run_post_layers_method_ = py::object();
+        py_custom_output_dtype_    = py::object();
         dspark_budget_graphs_.clear();
         generation_prefill_graph_runner_.reset();
         graph_runner_.reset();
@@ -221,9 +223,13 @@ void PyWrappedModel::cleanupAfterConstructionFailure() noexcept {
     } catch (const std::exception& e) {
         // A failed drain must keep its storage owner alive. Never let member
         // destruction decrement this handle after the GIL guard has unwound.
+        py_run_post_layers_method_.release();
+        py_custom_output_dtype_.release();
         py_model_.release();
         RTP_LLM_LOG_ERROR("PyWrappedModel construction cleanup failed: %s", e.what());
     } catch (...) {
+        py_run_post_layers_method_.release();
+        py_custom_output_dtype_.release();
         py_model_.release();
         RTP_LLM_LOG_ERROR("PyWrappedModel construction cleanup failed with unknown exception");
     }
@@ -288,8 +294,10 @@ torch::Tensor PyWrappedModel::snapshotMtpIndexerTopk(int64_t batch_size) {
 PyWrappedModel::~PyWrappedModel() {
     try {
         py::gil_scoped_acquire gil;
-        held_attn_pyobj_   = py::object();
-        py_forward_method_ = py::object();
+        held_attn_pyobj_           = py::object();
+        py_forward_method_         = py::object();
+        py_run_post_layers_method_ = py::object();
+        py_custom_output_dtype_    = py::object();
         if (hidden_state_capture_publisher_) {
             hidden_state_capture_publisher_->flushAndClose();
             hidden_state_capture_publisher_.reset();
@@ -309,12 +317,18 @@ PyWrappedModel::~PyWrappedModel() {
         }
         RTP_LLM_LOG_INFO("PyWrappedModel destroyed, Python object instance released.");
     } catch (const py::error_already_set& e) {
+        py_run_post_layers_method_.release();
+        py_custom_output_dtype_.release();
         py_model_.release();
         RTP_LLM_LOG_ERROR("Python error during PyWrappedModel destruction: %s", e.what());
     } catch (const std::exception& e) {
+        py_run_post_layers_method_.release();
+        py_custom_output_dtype_.release();
         py_model_.release();
         RTP_LLM_LOG_ERROR("C++ error during PyWrappedModel destruction: %s", e.what());
     } catch (...) {
+        py_run_post_layers_method_.release();
+        py_custom_output_dtype_.release();
         py_model_.release();
         RTP_LLM_LOG_ERROR("Unknown error during PyWrappedModel destruction");
     }
@@ -943,7 +957,8 @@ void PyWrappedModel::initializeCustomOutput() {
     TORCH_CHECK(weights_.lm_head, "custom output requires a model with lm_head");
     // CP does not retain arbitrary token rows for postprocessing.
     TORCH_CHECK(!device_props_.enable_prefill_cp, "custom output does not support context parallel yet");
-    custom_output_enabled_ = true;
+    custom_output_enabled_  = true;
+    py_custom_output_dtype_ = py::cast(torch::empty({0}, dataTypeToTorchType(description_.data_type))).attr("dtype");
     RTP_LLM_LOG_INFO("custom output initialized");
 }
 
@@ -1915,8 +1930,60 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
     }
     printTorchTensorData(hidden, "final_hidden");
 
-    if (inputs.skip_lm_head) {
+    if (inputs.skip_lm_head || !weights_.lm_head) {
         return {torch::Tensor(), torch::Tensor(), hidden};
+    }
+
+    if (py_run_post_layers_method_ && !py_run_post_layers_method_.is_none()) {
+        RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(py_run_post_layers)");
+        torch::Tensor lm_indexes_device;
+        if (has_context_request || need_all_logits) {
+            if (lm_output_indexes.is_cuda()) {
+                lm_indexes_device = lm_output_indexes;
+            } else {
+                buffer_holder_.hold_host(lm_output_indexes);
+                lm_indexes_device = lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+        }
+        torch::Tensor custom_indexes_device;
+        std::string   staged_custom_error;
+        if (custom_output_enabled_ && has_context_request && inputs.custom_output_indexes.defined()
+            && inputs.custom_output_indexes.numel() > 0) {
+            try {
+                custom_indexes_device = customOutputIndexes(inputs);
+            } catch (const std::exception& error) {
+                staged_custom_error = error.what();
+            }
+        }
+        GptModelOutputs outputs;
+        {
+            py::gil_scoped_acquire gil;
+            py::object lm_idx_arg = lm_indexes_device.defined() ? py::cast(lm_indexes_device) : py::none();
+            py::object custom_idx_arg =
+                custom_indexes_device.defined() ? py::cast(custom_indexes_device) : py::none();
+            auto res = py_run_post_layers_method_(
+                           hidden, lm_idx_arg, need_all_logits, custom_idx_arg, py_custom_output_dtype_, check_nan_)
+                           .cast<py::tuple>();
+            outputs.logits            = res[0].cast<torch::Tensor>();
+            outputs.hidden_states     = res[1].cast<torch::Tensor>();
+            outputs.all_hidden_states = res[2].cast<torch::Tensor>();
+            if (!res[3].is_none()) {
+                outputs.all_logits = res[3].cast<torch::Tensor>();
+            }
+            if (!res[4].is_none()) {
+                outputs.custom_output = res[4].cast<torch::Tensor>();
+            }
+            outputs.custom_output_error = staged_custom_error.empty() ? res[5].cast<std::string>() : staged_custom_error;
+        }
+        if (!outputs.custom_output_error.empty()) {
+            RTP_LLM_LOG_ERROR("custom output processor failed: %s", outputs.custom_output_error.c_str());
+        }
+        if (!need_all_logits && merged_eagle3_hidden.defined()) {
+            outputs.all_hidden_states = merged_eagle3_hidden;
+        }
+        printTorchTensorData(outputs.hidden_states, "last_hidden");
+        printTorchTensorData(outputs.logits, "logits");
+        return outputs;
     }
 
     const auto& lm_head = weights_.lm_head;
@@ -2019,8 +2086,25 @@ GptModelOutputs PyWrappedModel::forwardPostLayersLastHidden(torch::Tensor hidden
     // exit's existing tail: skip the final layernorm (the CP path passes
     // skip_final_layernorm=true) and the lm_output_indexes index_select (already
     // applied during the gather), then run lm_head and TP-sync the logits.
-    if (inputs.skip_lm_head) {
+    if (inputs.skip_lm_head || !weights_.lm_head) {
         return {torch::Tensor(), torch::Tensor(), hidden};
+    }
+
+    if (py_run_post_layers_method_ && !py_run_post_layers_method_.is_none()) {
+        RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayersLastHidden(py_run_post_layers)");
+        printTorchTensorData(hidden, "last_hidden");
+        GptModelOutputs outputs;
+        {
+            py::gil_scoped_acquire gil;
+            auto res = py_run_post_layers_method_(
+                           hidden, py::none(), false, py::none(), py_custom_output_dtype_, check_nan_)
+                           .cast<py::tuple>();
+            outputs.logits            = res[0].cast<torch::Tensor>();
+            outputs.hidden_states     = res[1].cast<torch::Tensor>();
+            outputs.all_hidden_states = res[2].cast<torch::Tensor>();
+        }
+        printTorchTensorData(outputs.logits, "logits");
+        return outputs;
     }
 
     const auto& lm_head = weights_.lm_head;

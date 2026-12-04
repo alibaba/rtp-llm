@@ -202,6 +202,17 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("glm_5", "rtp_llm.models.glm5", ["GlmMoeDsaForCausalLM"])
     register_lazy_model("glm_5_mtp", "rtp_llm.models.glm5", ["GlmMoeDsaMtpForCausalLM"])
     register_lazy_model(
+        "longcat_2_5",
+        "rtp_llm.models.longcat.longcat",
+        ["LongcatCausalLM"],
+        ["meituan-longcat/LongCat-2.5"],
+    )
+    register_lazy_model(
+        "longcat_2_5_mtp",
+        "rtp_llm.models.longcat.longcat",
+        ["LongcatCausalLMNextN"],
+    )
+    register_lazy_model(
         "deepseek_v41", "rtp_llm.models.deepseek_v41", ["DeepseekV41ForCausalLM"]
     )
     register_lazy_model("deepseek_v41_dspark", "rtp_llm.models.deepseek_v41")
@@ -214,6 +225,48 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "deepseek_v4_dspark", "rtp_llm.models.deepseek_v4", ["DSparkDraftModel"]
     )
+    register_lazy_model(
+        "hy_v4_flash",
+        "rtp_llm.models.hy4flash",
+        ["HYV4FlashForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "hy_v4_vl",
+        "rtp_llm.models.hy4flash",
+        ["HYV4VLForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "hy_v4",
+        "rtp_llm.models.hy4flash",
+        ["HYV4ForCausalLM"],
+    )
+    register_lazy_model(
+        "hy_v4_dfly",
+        "rtp_llm.models.hy4flash",
+        ["HYV4ForCausalLMDFly"],
+    )
+    register_lazy_model(
+        "hy_v4_flash_dfly",
+        "rtp_llm.models.hy4flash",
+        ["HYV4DFlyForCausalLM"],
+    )
+    register_lazy_model(
+        "ernie5_5", "rtp_llm.models.ernie55", ["Ernie5_5_MoeForCausalLM"]
+    )
+    register_lazy_model("ernie5_5_moe", "rtp_llm.models.ernie55")
+    register_lazy_model("ernie5_5_mtp", "rtp_llm.models.ernie55")
+    register_lazy_model(
+        "inkling2",
+        "rtp_llm.models.inkling2",
+        ["Inkling2ForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "inkling2_loop",
+        "rtp_llm.models.inkling2",
+        ["Inkling2LoopForConditionalGeneration"],
+    )
+    register_lazy_model("inkling2_mtp", "rtp_llm.models.inkling2")
+    register_lazy_model("inkling2_loop_mtp", "rtp_llm.models.inkling2")
     register_lazy_model(
         "deepseek_vl_v2",
         "rtp_llm.models.deepseek_vl2.deepseek_vl2",

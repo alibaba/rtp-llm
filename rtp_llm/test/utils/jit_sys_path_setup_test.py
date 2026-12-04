@@ -125,6 +125,39 @@ class FlashinferCacheTest(unittest.TestCase):
             paths.append(cached_site)
         self.assertNotEqual(*paths)
 
+    def test_copies_sibling_top_level_packages_and_modules(self):
+        runfiles = self.root / "runfiles"
+        site = runfiles / "pip_gpu_cuda13_torch_deep_gemm" / "site-packages"
+        pkg = site / "deep_gemm"
+        sibling_hdr = site / "deep_gemm_sm120" / "vendor" / "sm120.cuh"
+        sibling_mod = site / "deep_gemm_helper.py"
+        dist_info = site / "deep_gemm-2.8.2.dist-info"
+        pkg.mkdir(parents=True)
+        sibling_hdr.parent.mkdir(parents=True)
+        dist_info.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("# deep_gemm\n")
+        sibling_hdr.write_text("// sm120 header\n")
+        sibling_mod.write_text("VALUE = 1\n")
+        (dist_info / "METADATA").write_text("Name: deep-gemm\nVersion: 2.8.2\n")
+        (dist_info / "top_level.txt").write_text(
+            "deep_gemm\ndeep_gemm_sm120\ndeep_gemm_helper\n../ignored\nsub/ignored\n"
+        )
+        cache = self.root / "cache"
+        cache.mkdir()
+
+        with patch.object(
+            setup, "get_package_info", return_value=("2.8.2", str(pkg), None)
+        ):
+            cached_site = Path(setup.copy_package_with_lock("deep_gemm", cache))
+
+        self.assertTrue((cached_site / "deep_gemm" / "__init__.py").is_file())
+        self.assertEqual(
+            (cached_site / "deep_gemm_sm120" / "vendor" / "sm120.cuh").read_text(),
+            "// sm120 header\n",
+        )
+        self.assertEqual((cached_site / "deep_gemm_helper.py").read_text(), "VALUE = 1\n")
+        self.assertEqual(list(cached_site.glob(".*.tmp.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

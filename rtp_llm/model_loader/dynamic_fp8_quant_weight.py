@@ -1,6 +1,5 @@
 import copy
-import logging
-from typing import Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -8,7 +7,6 @@ from rtp_llm.config.quant_config import (
     Fp8DynamicPerTensorQuantConfig,
     QuantizationConfig,
 )
-from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.w8a8_weight import W8A8Fp8AtomicWeight, create_w8a8_fp8_weight
@@ -18,7 +16,56 @@ from rtp_llm.model_loader.weight_module import (
     QuantWeight,
     WeightModule,
 )
-from rtp_llm.utils.model_weight import W, WeightStyle
+from rtp_llm.utils.model_weight import (
+    W,
+    WeightStyle,
+    ffn_sp_0,
+    ffn_sp_neg1,
+    sp_0,
+    sp_0_w13,
+    sp_id,
+    sp_neg1,
+    sp_neg1_part_by_head,
+)
+
+
+def _sp_neg1_part_by_head_t(t: torch.Tensor, **kwargs) -> torch.Tensor:
+    return sp_neg1_part_by_head(t.T, **kwargs).T
+
+
+_DYNAMIC_FP8_TP_STRATEGY: Dict[str, Any] = {
+    **W8A8Fp8AtomicWeight.gpt_style_tp_strategy,
+    W.mla_fusedqkrope_w: sp_id,
+    W.mla_fusedqkrope_s: sp_id,
+    W.mla_fusedqkrope_no_lora_w: _sp_neg1_part_by_head_t,
+    W.mla_fusedqkrope_no_lora_s: sp_id,
+    W.mla_q_b_w: sp_0,
+    W.mla_q_b_s: sp_id,
+    W.mla_kv_b_w: sp_0,
+    W.mla_kv_b_s: sp_id,
+    W.mla_indexer_qb_w: sp_id,
+    W.mla_indexer_qb_s: sp_id,
+    W.mla_indexer_k_w: sp_id,
+    W.mla_indexer_k_s: sp_id,
+    W.lc_attn1_o_w: sp_neg1,
+    W.lc_attn1_o_s: sp_id,
+    W.lc_attn1_fusedqkrope_w: sp_id,
+    W.lc_attn1_fusedqkrope_s: sp_id,
+    W.lc_attn1_q_b_w: sp_0,
+    W.lc_attn1_q_b_s: sp_id,
+    W.lc_attn1_kv_b_w: sp_0,
+    W.lc_attn1_kv_b_s: sp_id,
+    W.lc_ffn1_w1: ffn_sp_0,
+    W.lc_ffn1_s1: sp_id,
+    W.lc_ffn1_w3: ffn_sp_0,
+    W.lc_ffn1_s3: sp_id,
+    W.lc_ffn1_w13: sp_0_w13,
+    W.lc_ffn1_s13: sp_id,
+    W.lc_ffn1_w2: ffn_sp_neg1,
+    W.lc_ffn1_s2: sp_id,
+    W.moe_s1: sp_id,
+    W.moe_s2: sp_id,
+}
 
 
 def to_float32_tensor(x, device) -> torch.Tensor:
@@ -72,6 +119,12 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
         W.mla_fusedqkrope_no_lora_w: (W.mla_fusedqkrope_no_lora_s, None, None),
         W.mla_q_b_w: (W.mla_q_b_s, None, None),
         W.mla_kv_b_w: (W.mla_kv_b_s, None, None),
+        W.mla_indexer_qb_w: (W.mla_indexer_qb_s, None, None),
+        W.mla_indexer_k_w: (W.mla_indexer_k_s, None, None),
+        W.lc_attn1_o_w: (W.lc_attn1_o_s, None, None),
+        W.lc_attn1_fusedqkrope_w: (W.lc_attn1_fusedqkrope_s, None, None),
+        W.lc_attn1_q_b_w: (W.lc_attn1_q_b_s, None, None),
+        W.lc_attn1_kv_b_w: (W.lc_attn1_kv_b_s, None, None),
     }
 
     fp8_ffn_weights_maps = {
@@ -87,6 +140,10 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
             None,
             None,
         ),
+        W.lc_ffn1_w1: (W.lc_ffn1_s1, None, None),
+        W.lc_ffn1_w3: (W.lc_ffn1_s3, None, None),
+        W.lc_ffn1_w2: (W.lc_ffn1_s2, None, None),
+        W.lc_ffn1_w13: (W.lc_ffn1_s13, None, None),
     }
 
     fp8_partial_moe_weights_maps = {
@@ -102,10 +159,24 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
     w8a8_weight_list = [
         W.attn_qkv_w,
         W.attn_o_w,
+        W.mla_fusedqkrope_w,
+        W.mla_fusedqkrope_no_lora_w,
+        W.mla_q_b_w,
+        W.mla_kv_b_w,
+        W.mla_indexer_qb_w,
+        W.mla_indexer_k_w,
+        W.lc_attn1_o_w,
+        W.lc_attn1_fusedqkrope_w,
+        W.lc_attn1_q_b_w,
+        W.lc_attn1_kv_b_w,
         W.ffn_w1,
         W.ffn_w3,
         W.ffn_w2,
         W.ffn_w13,
+        W.lc_ffn1_w1,
+        W.lc_ffn1_w3,
+        W.lc_ffn1_w2,
+        W.lc_ffn1_w13,
         W.moe_w1,
         W.moe_w2,
     ]
@@ -136,12 +207,14 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
             src_weight_info.__class__, src_weight_info, quant_config
         )
         kernel: AtomicWeight = create_w8a8_fp8_weight(src_weight_info, **params)
+        kernel.gpt_style_tp_strategy = _DYNAMIC_FP8_TP_STRATEGY
         sub_weights = {kernel.name: kernel}
 
         scale_name, _, _ = self.weight_scale_map.get(src_weight_info.name)
         scale_params = copy.deepcopy(params)
         scale_params["name"] = scale_name
         scale: AtomicWeight = create_w8a8_fp8_weight(src_weight_info, **scale_params)
+        scale.gpt_style_tp_strategy = _DYNAMIC_FP8_TP_STRATEGY
         sub_weights.update({scale.name: scale})
         super().__init__(sub_weights, quant_config=quant_config, *args, **kwargs)
         self.kernel = kernel

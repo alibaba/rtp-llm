@@ -18,15 +18,15 @@ class RouterType(Enum):
 
 
 class ExecutorType(Enum):
-    """Executor implementation type
+    """Executor implementation type.
 
-    Ordered by computation efficiency (higher value = better performance).
+    Every member MUST carry a distinct value because callers dispatch on
+    ``executor_type() == ExecutorType.<MEMBER>`` equality.
     """
 
     BATCHED_TRITON = 0  # Triton-based batched executor
-    FUSED_MOE = 2  # ROCm fused MoE executor (same level)
     DEEPGEMM_CONTINUOUS = 1  # DeepGEMM continuous executor
-    DEEPGEMM_MASKED = 2  # DeepGEMM masked executor
+    FUSED_MOE = 2  # ROCm / Triton fused MoE executor
     CUTLASS_FP8 = 3  # Cutlass FP8 executor (specialized)
     CUTLASS_BATCHED_FP8 = 4  # Cutlass batched FP8 (most optimized)
     CUTLASS_W4A8_INT4_PER_CHANNEL = (
@@ -40,3 +40,4 @@ class ExecutorType(Enum):
     FP8_FP4 = 9  # DeepGEMM FP8-activation x FP4-weight executor
     CUTLASS_NVFP4 = 10
     MARLIN_NVFP4 = 11
+    DEEPGEMM_MASKED = 12  # DeepGEMM masked executor (dispatch skips -1 ids)

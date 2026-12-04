@@ -115,7 +115,7 @@ def auto_configure_deepep(
     # will never be satisfied. Topology is validated here to keep the auto path
     # falling back to DeepEP when --moe_strategy and shape disagree.
     explicit_pure_dp = (
-        moe_config.moe_strategy == "fp8_per_block_pure_dp"
+        moe_config.moe_strategy in ("fp8_per_block_pure_dp", "no_quant_pure_dp")
         and tp_size == 1
         and dp_size > 1
         and ep_size == dp_size
@@ -418,6 +418,70 @@ def _infer_model_type(ckpt_path: str) -> Optional[str]:
         return None
 
 
+def _configure_nccl_p2p_disable(py_env_configs):
+    """Disable NCCL P2P only when no participating GPU pair supports it.
+
+    Capability-based: a 2024-era name check disabled P2P for any "RTX"-named
+    consumer card, which also matched workstation GPUs (e.g. RTX PRO 5000)
+    whose P2P works. Rely on the per-pair probe instead; NCCL degrades
+    per pair when only some pairs are incapable.
+    """
+    if (
+        py_env_configs.role_config.role_type == RoleType.FRONTEND
+        or "NCCL_P2P_DISABLE" in os.environ
+        or os.path.exists("/dev/kfd")
+        or not torch.cuda.is_available()
+    ):
+        return
+
+    device_count = torch.cuda.device_count()
+    if device_count <= 0:
+        return
+
+    local_world_size = py_env_configs.parallelism_config.local_world_size
+    participating_device_count = min(
+        device_count,
+        local_world_size if local_world_size > 0 else device_count,
+    )
+    device_ids = list(range(participating_device_count))
+
+    unsupported_pairs: list = []
+    supported_pair_found = False
+    try:
+        for src in device_ids:
+            for dst in device_ids:
+                if src == dst:
+                    continue
+                if torch.cuda.can_device_access_peer(src, dst):
+                    supported_pair_found = True
+                else:
+                    unsupported_pairs.append((src, dst))
+    except Exception as exc:
+        logging.warning(
+            "unable to probe CUDA P2P access for devices %s; "
+            "leaving NCCL_P2P_DISABLE unset: %s",
+            device_ids,
+            exc,
+        )
+        return
+
+    no_pair_supports_p2p = len(device_ids) > 1 and not supported_pair_found
+    if no_pair_supports_p2p:
+        os.environ["NCCL_P2P_DISABLE"] = "1"
+        logging.warning(
+            "set NCCL_P2P_DISABLE=1 for devices %s: no participating pair "
+            "supports CUDA P2P",
+            device_ids,
+        )
+    elif unsupported_pairs:
+        logging.warning(
+            "CUDA P2P is unavailable for device pairs %s within participating "
+            "devices %s; keeping NCCL P2P enabled so NCCL can degrade per pair",
+            unsupported_pairs,
+            device_ids,
+        )
+
+
 def setup_default_args(py_env_configs):
     set_parallelism_config(
         py_env_configs.parallelism_config,
@@ -457,16 +521,7 @@ def setup_default_args(py_env_configs):
     if py_env_configs.kv_cache_config.seq_size_per_block == 0:
         py_env_configs.kv_cache_config.seq_size_per_block = 64
 
-    # Set NCCL_P2P_DISABLE for RTX GPUs or when CUDA is not available
-    # Frontend doesn't need this setting
-    if py_env_configs.role_config.role_type != RoleType.FRONTEND:
-        if torch.cuda.is_available():
-            if (
-                "NCCL_P2P_DISABLE" not in os.environ
-                and "RTX" in torch.cuda.get_device_name(0)
-            ):
-                os.environ["NCCL_P2P_DISABLE"] = "1"
-                logging.info("set NCCL_P2P_DISABLE to 1")
+    _configure_nccl_p2p_disable(py_env_configs)
 
     if (
         py_env_configs.role_config.role_type == RoleType.PREFILL

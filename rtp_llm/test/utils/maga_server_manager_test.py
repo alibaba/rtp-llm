@@ -1,11 +1,15 @@
 import signal
+import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
 
-from rtp_llm.test.utils.maga_server_manager import MagaServerManager
+import requests
+
+from rtp_llm.test.utils.maga_server_manager import MagaServerManager, ServerExitedError
 
 
 class MagaServerManagerTest(unittest.TestCase):
@@ -116,6 +120,40 @@ class MagaServerManagerTest(unittest.TestCase):
         self.assertEqual(self.manager.exit_code, -signal.SIGTERM)
         self.assertIn("pid=4242 killed by SIGTERM", "\n".join(logs.output))
         self.assertNotIn("still alive", "\n".join(logs.output))
+        self.manager.print_process_log.assert_called_once_with()
+
+    def test_check_alive_detects_fatal_log_marker_incrementally(self):
+        process = Mock(pid=8888)
+        process.poll.return_value = None
+        self.manager._server_process = process
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "process.log"
+            log_path.write_text("server started ok\n", encoding="utf-8")
+            self.manager._log_file = str(log_path)
+
+            self.assertTrue(self.manager.is_alive())
+            self.manager.check_alive()
+            offset_after_healthy = self.manager._log_scan_offset
+            self.assertGreater(offset_after_healthy, 0)
+
+            # Write marker split across two incremental appends to verify overlap tail.
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("ERROR: Some processes ")
+            self.assertTrue(self.manager.is_alive())
+            self.manager.check_alive()
+
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("died unexpectedly, terminating all...\n")
+
+            self.assertFalse(self.manager.is_alive())
+            with self.assertRaisesRegex(
+                ServerExitedError, "Some processes died unexpectedly"
+            ):
+                self.manager.check_alive()
+            with self.assertRaises(ServerExitedError):
+                self.manager.check_alive()
+
         self.manager.print_process_log.assert_called_once_with()
 
 

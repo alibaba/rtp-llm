@@ -31,22 +31,43 @@ def estimate_mega_moe_symm_buffer_bytes(
     intermediate_hidden: int,
     use_fp8_dispatch: bool = True,
     activation: str = "swiglu",
+    num_shared_experts: int = 0,
 ) -> int | None:
     try:
         import deep_gemm
 
-        return int(
-            deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-                group_size,
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-                use_fp8_dispatch,
-                activation,
-            )[0]
-        )
+        for dispatch_arg in (
+            "fp8xfp4" if use_fp8_dispatch else "bf16xbf16",
+            bool(use_fp8_dispatch),
+        ):
+            for args in (
+                (
+                    group_size,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    dispatch_arg,
+                    activation,
+                    int(num_shared_experts),
+                ),
+                (
+                    group_size,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    dispatch_arg,
+                    activation,
+                ),
+            ):
+                try:
+                    return int(deep_gemm._C.get_symm_buffer_size_for_mega_moe(*args)[0])
+                except TypeError:
+                    continue
+        return None
     except Exception:
         return None
 
@@ -93,16 +114,29 @@ def _get_or_create_mega_buf(
             if group_size > 0
             else None
         )
-        buf = deep_gemm.get_symm_buffer_for_mega_moe(
-            group=group,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            num_topk=num_topk,
-            hidden=hidden,
-            intermediate_hidden=intermediate_hidden,
-            use_fp8_dispatch=use_fp8_dispatch,
-            activation=activation,
-        )
+        mma_type = "fp8xfp4" if use_fp8_dispatch else "bf16xbf16"
+        try:
+            buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                group=group,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                mma_type=mma_type,
+                activation=activation,
+            )
+        except TypeError:
+            buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                group=group,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                use_fp8_dispatch=use_fp8_dispatch,
+                activation=activation,
+            )
         actual_bytes = None
         try:
             actual_bytes = int(buf.buffer.numel() * buf.buffer.element_size())

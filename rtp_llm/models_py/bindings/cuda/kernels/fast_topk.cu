@@ -86,11 +86,33 @@ __device__ void naive_topk_transform_ragged(const float* __restrict__ score,
     }
 }
 
-__device__ __forceinline__ auto convert_to_uint8(float x) -> uint8_t {
-    __half   h    = __float2half_rn(x);
-    uint16_t bits = __half_as_ushort(h);
-    uint16_t key  = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
-    return static_cast<uint8_t>(key >> 8);
+#ifdef USE_ROCM
+constexpr int      kWarpSize       = 64;
+using              WarpMask        = uint64_t;
+constexpr int      kStage1Bits     = 10;  // 1024 bins = 4 KB LDS (fits 64 KB LDS with kSmem=48 KB)
+constexpr int      kStage1Radix    = 1 << kStage1Bits;
+constexpr int      kStage1Shift    = 32 - kStage1Bits;  // 22
+constexpr int      kStage2Round0Radix = 256;            // 10 + 8 + 7 + 7 = 32 bits
+#else
+constexpr int      kWarpSize       = 32;
+using              WarpMask        = uint32_t;
+constexpr int      kStage1Bits     = 11;  // 2048 bins = 8 KB SMEM (sign + 8 exp + 2 mantissa)
+constexpr int      kStage1Radix    = 1 << kStage1Bits;
+constexpr int      kStage1Shift    = 32 - kStage1Bits;  // 21
+constexpr int      kStage2Round0Radix = 128;            // 11 + 7 + 7 + 7 = 32 bits
+#endif
+constexpr int kNumWarps = kThreadsPerBlock / kWarpSize;
+
+__device__ __forceinline__ constexpr int stage2_shift(int round) {
+    return (round == 0) ? 14 : ((round == 1) ? 7 : 0);
+}
+
+__device__ __forceinline__ constexpr int stage2_radix(int round) {
+    return (round == 0) ? kStage2Round0Radix : 128;
+}
+
+__device__ __forceinline__ constexpr uint32_t stage2_mask(int round) {
+    return static_cast<uint32_t>(stage2_radix(round) - 1);
 }
 
 __device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
@@ -98,168 +120,601 @@ __device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+__device__ __forceinline__ WarpMask warp_ballot(bool pred) {
+#ifdef USE_ROCM
+    return __ballot(pred);
+#else
+    return __ballot_sync(0xffffffffu, pred);
+#endif
+}
+
+__device__ __forceinline__ int warp_popc(WarpMask mask) {
+#ifdef USE_ROCM
+    return __popcll(mask);
+#else
+    return __popc(mask);
+#endif
+}
+
+__device__ __forceinline__ WarpMask warp_lane_mask_lt(int lane) {
+    return (WarpMask{1} << lane) - WarpMask{1};
+}
+
+__device__ __forceinline__ int warp_shfl_up(int v, int delta) {
+#ifdef USE_ROCM
+    return __shfl_up(v, delta);
+#else
+    return __shfl_up_sync(0xffffffffu, v, delta);
+#endif
+}
+
+__device__ __forceinline__ int warp_shfl_down(int v, int delta) {
+#ifdef USE_ROCM
+    return __shfl_down(v, delta);
+#else
+    return __shfl_down_sync(0xffffffffu, v, delta);
+#endif
+}
+
+__device__ __forceinline__ uint32_t warp_shfl_xor_u32(uint32_t v, int mask) {
+#ifdef USE_ROCM
+    return __shfl_xor(v, mask);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, mask);
+#endif
+}
+
+/// Warp-shuffle 2-level inclusive suffix sum over `s_hist[0..N_BINS)`, setting
+/// `s_hist[N_BINS] = 0`. Uses 2 __syncthreads() instead of log2(N_BINS)
+/// Hillis-Steele barriers.
+template <int N_BINS>
+__device__ __forceinline__ void suffix_sum_histogram(int* s_hist, int* s_warp_buf, int tx) {
+    const int warp_id = tx / kWarpSize;
+    const int lane    = tx & (kWarpSize - 1);
+
+    if constexpr (N_BINS == 2 * kThreadsPerBlock) {
+        const int b0 = 2 * tx;
+        const int b1 = b0 + 1;
+        const int v0 = s_hist[b0];
+        const int v1 = s_hist[b1];
+        int       s  = v0 + v1;
+#pragma unroll
+        for (int d = 1; d < kWarpSize; d <<= 1) {
+            const int other = warp_shfl_down(s, d);
+            if (lane + d < kWarpSize) {
+                s += other;
+            }
+        }
+        if (lane == 0) {
+            s_warp_buf[warp_id] = s;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            const int wv = (lane < kNumWarps) ? s_warp_buf[lane] : 0;
+            int       ws = wv;
+#pragma unroll
+            for (int d = 1; d < kNumWarps; d <<= 1) {
+                const int wn = warp_shfl_down(ws, d);
+                if (lane + d < kNumWarps) {
+                    ws += wn;
+                }
+            }
+            if (lane < kNumWarps) {
+                s_warp_buf[lane] = ws - wv;
+            }
+        }
+        __syncthreads();
+        const int add = s_warp_buf[warp_id];
+        s_hist[b0]    = s + add;
+        s_hist[b1]    = (s - v0) + add;
+        if (tx == 0) {
+            s_hist[N_BINS] = 0;
+        }
+        __syncthreads();
+    } else {
+        static_assert(N_BINS <= kThreadsPerBlock && (N_BINS % kWarpSize) == 0);
+        constexpr int kActiveWarps = N_BINS / kWarpSize;
+        int           s            = 0;
+        if (tx < N_BINS) {
+            s = s_hist[tx];
+#pragma unroll
+            for (int d = 1; d < kWarpSize; d <<= 1) {
+                const int other = warp_shfl_down(s, d);
+                if (lane + d < kWarpSize) {
+                    s += other;
+                }
+            }
+            if (lane == 0) {
+                s_warp_buf[warp_id] = s;
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            const int wv = (lane < kActiveWarps) ? s_warp_buf[lane] : 0;
+            int       ws = wv;
+#pragma unroll
+            for (int d = 1; d < kActiveWarps; d <<= 1) {
+                const int wn = warp_shfl_down(ws, d);
+                if (lane + d < kActiveWarps) {
+                    ws += wn;
+                }
+            }
+            if (lane < kActiveWarps) {
+                s_warp_buf[lane] = ws - wv;
+            }
+        }
+        __syncthreads();
+        if (tx < N_BINS) {
+            s_hist[tx] = s + s_warp_buf[warp_id];
+        }
+        if (tx == 0) {
+            s_hist[N_BINS] = 0;
+        }
+        __syncthreads();
+    }
+}
+
+/// Warp-tiled coalesced deterministic compaction over [0, n).
+/// Each warp owns a contiguous kWarpSize-aligned slice and steps across it in
+/// coalesced kWarpSize-element tiles, using ballot+popc + 2-barrier warp prefix
+/// sum so outputs land in globally ascending index order (matching torch.topk's
+/// lowest-index tie-breaking rule) with 100% coalesced loads.
+template <typename Filter, typename Emit>
+__device__ __forceinline__ int warp_tiled_compact(int    n,
+                                                  int    tx,
+                                                  int*   s_warp_cnt,
+                                                  int    base,
+                                                  int    cap,
+                                                  Filter filter,
+                                                  Emit   emit) {
+    const int warp_id    = tx / kWarpSize;
+    const int lane       = tx & (kWarpSize - 1);
+    const int raw_chunk  = (n + kNumWarps - 1) / kNumWarps;
+    const int warp_chunk = (raw_chunk + kWarpSize - 1) & ~(kWarpSize - 1);
+    const int warp_start = warp_id * warp_chunk;
+    const int warp_end   = min(warp_start + warp_chunk, n);
+
+    int warp_count = 0;
+    for (int tile = warp_start; tile < warp_end; tile += kWarpSize) {
+        const int  idx = tile + lane;
+        const bool hit = (idx < warp_end) && filter(idx);
+        warp_count += warp_popc(warp_ballot(hit));
+    }
+    if (lane == 0) {
+        s_warp_cnt[warp_id] = warp_count;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int val = (lane < kNumWarps) ? s_warp_cnt[lane] : 0;
+        int       inc = val;
+#pragma unroll
+        for (int d = 1; d < kNumWarps; d <<= 1) {
+            const int other = warp_shfl_up(inc, d);
+            if (lane >= d) {
+                inc += other;
+            }
+        }
+        if (lane < kNumWarps) {
+            s_warp_cnt[lane] = inc - val;
+        }
+        if (lane == kNumWarps - 1) {
+            s_warp_cnt[kNumWarps] = inc;
+        }
+    }
+    __syncthreads();
+
+    const int      total    = s_warp_cnt[kNumWarps];
+    int            warp_pos = s_warp_cnt[warp_id];
+    const int      rel_cap  = cap - base;
+    const WarpMask lt_mask  = warp_lane_mask_lt(lane);
+    if (warp_count > 0 && warp_pos < rel_cap) {
+        for (int tile = warp_start; tile < warp_end; tile += kWarpSize) {
+            const int      idx  = tile + lane;
+            const bool     hit  = (idx < warp_end) && filter(idx);
+            const WarpMask mask = warp_ballot(hit);
+            if (hit) {
+                const int rel_pos = warp_pos + warp_popc(mask & lt_mask);
+                if (rel_pos < rel_cap) {
+                    emit(idx, base + rel_pos);
+                }
+            }
+            warp_pos += warp_popc(mask);
+            if (warp_pos >= rel_cap) {
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    return total;
+}
+
+/// Fused single-scan warp-tiled split compaction: classifies each index in
+/// [0, n) into strict-above (`bin > thr`) or threshold-equal (`bin == thr`) in
+/// ONE count pass and ONE coalesced emit pass (halving global reads & barriers).
+/// Also tracks `s_min_eq_key`/`s_max_eq_key` across all emitted `eq` entries to
+/// allow exact-tie early exit.
+template <typename KeyFn, typename EmitAbove, typename EmitEq>
+__device__ __forceinline__ void warp_tiled_split_compact(int       n,
+                                                         int       tx,
+                                                         int*      s_warp_above,
+                                                         int*      s_warp_eq,
+                                                         uint32_t& s_min_eq_key,
+                                                         uint32_t& s_max_eq_key,
+                                                         int       above_base,
+                                                         int       above_cap,
+                                                         int       eq_base,
+                                                         int       eq_cap,
+                                                         int       bin_shift,
+                                                         uint32_t  bin_mask,
+                                                         int       threshold_bin,
+                                                         KeyFn     key_of,
+                                                         EmitAbove emit_above,
+                                                         EmitEq    emit_eq,
+                                                         int&      out_total_above,
+                                                         int&      out_total_eq) {
+    const int warp_id    = tx / kWarpSize;
+    const int lane       = tx & (kWarpSize - 1);
+    const int raw_chunk  = (n + kNumWarps - 1) / kNumWarps;
+    const int warp_chunk = (raw_chunk + kWarpSize - 1) & ~(kWarpSize - 1);
+    const int warp_start = warp_id * warp_chunk;
+    const int warp_end   = min(warp_start + warp_chunk, n);
+
+    int above_cnt = 0;
+    int eq_cnt    = 0;
+    for (int tile = warp_start; tile < warp_end; tile += kWarpSize) {
+        const int  idx   = tile + lane;
+        bool       above = false;
+        bool       eq    = false;
+        if (idx < warp_end) {
+            const int bin = static_cast<int>((key_of(idx) >> bin_shift) & bin_mask);
+            above         = bin > threshold_bin;
+            eq            = bin == threshold_bin;
+        }
+        above_cnt += warp_popc(warp_ballot(above));
+        eq_cnt += warp_popc(warp_ballot(eq));
+    }
+    if (lane == 0) {
+        s_warp_above[warp_id] = above_cnt;
+        s_warp_eq[warp_id]    = eq_cnt;
+    }
+    if (tx == 0) {
+        s_min_eq_key = 0xffffffffu;
+        s_max_eq_key = 0u;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const int a_val = (lane < kNumWarps) ? s_warp_above[lane] : 0;
+        const int e_val = (lane < kNumWarps) ? s_warp_eq[lane] : 0;
+        int       a_inc = a_val;
+        int       e_inc = e_val;
+#pragma unroll
+        for (int d = 1; d < kNumWarps; d <<= 1) {
+            const int a_other = warp_shfl_up(a_inc, d);
+            const int e_other = warp_shfl_up(e_inc, d);
+            if (lane >= d) {
+                a_inc += a_other;
+                e_inc += e_other;
+            }
+        }
+        if (lane < kNumWarps) {
+            s_warp_above[lane] = a_inc - a_val;
+            s_warp_eq[lane]    = e_inc - e_val;
+        }
+        if (lane == kNumWarps - 1) {
+            s_warp_above[kNumWarps] = a_inc;
+            s_warp_eq[kNumWarps]    = e_inc;
+        }
+    }
+    __syncthreads();
+
+    out_total_above     = s_warp_above[kNumWarps];
+    out_total_eq        = s_warp_eq[kNumWarps];
+    int       above_pos = s_warp_above[warp_id];
+    int       eq_pos    = s_warp_eq[warp_id];
+    const int above_rel = above_cap - above_base;
+    const int eq_rel    = eq_cap - eq_base;
+
+    const bool need_above = above_cnt > 0 && above_pos < above_rel;
+    const bool need_eq    = eq_cnt > 0 && eq_pos < eq_rel;
+    if (need_above || need_eq) {
+        const WarpMask lt_mask     = warp_lane_mask_lt(lane);
+        uint32_t       w_min_key   = 0xffffffffu;
+        uint32_t       w_max_key   = 0u;
+        bool           emitted_eq  = false;
+        for (int tile = warp_start; tile < warp_end; tile += kWarpSize) {
+            const int idx   = tile + lane;
+            uint32_t  key32 = 0u;
+            bool      above = false;
+            bool      eq    = false;
+            if (idx < warp_end) {
+                key32         = key_of(idx);
+                const int bin = static_cast<int>((key32 >> bin_shift) & bin_mask);
+                above         = bin > threshold_bin;
+                eq            = bin == threshold_bin;
+            }
+            const WarpMask above_mask = warp_ballot(above);
+            const WarpMask eq_mask    = warp_ballot(eq);
+            if (above) {
+                const int rel_pos = above_pos + warp_popc(above_mask & lt_mask);
+                if (rel_pos < above_rel) {
+                    emit_above(idx, above_base + rel_pos);
+                }
+            }
+            if (eq) {
+                const int rel_pos = eq_pos + warp_popc(eq_mask & lt_mask);
+                if (rel_pos < eq_rel) {
+                    emit_eq(idx, eq_base + rel_pos, key32);
+                    w_min_key  = min(w_min_key, key32);
+                    w_max_key  = max(w_max_key, key32);
+                    emitted_eq = true;
+                }
+            }
+            above_pos += warp_popc(above_mask);
+            eq_pos += warp_popc(eq_mask);
+            if ((above_pos >= above_rel || !need_above) && (eq_pos >= eq_rel || !need_eq)) {
+                break;
+            }
+        }
+        if (warp_ballot(emitted_eq) != 0) {
+#pragma unroll
+            for (int d = kWarpSize >> 1; d > 0; d >>= 1) {
+                w_min_key = min(w_min_key, warp_shfl_xor_u32(w_min_key, d));
+                w_max_key = max(w_max_key, warp_shfl_xor_u32(w_max_key, d));
+            }
+            if (lane == 0) {
+                ::atomicMin(&s_min_eq_key, w_min_key);
+                ::atomicMax(&s_max_eq_key, w_max_key);
+            }
+        }
+    }
+    __syncthreads();
+}
+
 template<int kTopK>
 __device__ void fast_topk_cuda_tl(const float* __restrict__ input, int* __restrict__ index, int row_start, int length) {
-    // An optimized topk kernel copied from tilelang kernel
-    // We assume length > kTopK here, or it will crash
+    // Assumes length > kTopK.
     int            topk            = kTopK;
-    constexpr auto BLOCK_SIZE      = 1024;
-    constexpr auto RADIX           = 256;
+    constexpr auto BLOCK_SIZE      = kThreadsPerBlock;
     constexpr auto SMEM_INPUT_SIZE = kSmem / (2 * sizeof(int));
 
-    alignas(128) __shared__ int s_histogram_buf[2][RADIX + 128];
-    alignas(128) __shared__ int s_counter;
-    alignas(128) __shared__ int s_threshold_bin_id;
-    alignas(128) __shared__ int s_num_input[2];
+    alignas(128) __shared__ int s_histogram[kStage1Radix + 1];
+    alignas(128) __shared__ int s_warp_above[kNumWarps + 1];
+    alignas(128) __shared__ int s_warp_eq[kNumWarps + 1];
+    __shared__ int              s_counter;
+    __shared__ int              s_threshold_bin_id;
+    __shared__ int              s_num_input[2];
+    __shared__ uint32_t         s_min_eq_key;
+    __shared__ uint32_t         s_max_eq_key;
 
-    auto& s_histogram = s_histogram_buf[0];
-    // allocate for two rounds
     extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
 
     const int tx = threadIdx.x;
 
-    // stage 1: 8bit coarse histogram
-    if (tx < RADIX + 1)
-        s_histogram[tx] = 0;
+    // Stage 1: FP32 top-bit histogram (11-bit / 2048 bins on CUDA, 10-bit / 1024 on ROCm).
+    // Uses full FP32 ordering so values <= -65504 and -inf stay in distinct bins.
+    for (int i = tx; i <= kStage1Radix; i += BLOCK_SIZE) {
+        s_histogram[i] = 0;
+    }
     __syncthreads();
 
     for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
-        const auto bin = convert_to_uint8(input[idx + row_start]);
+        const uint32_t bin = convert_to_uint32(input[idx + row_start]) >> kStage1Shift;
         ::atomicAdd(&s_histogram[bin], 1);
     }
     __syncthreads();
 
-    const auto run_cumsum = [&] {
-#pragma unroll 8
-        for (int i = 0; i < 8; ++i) {
-            static_assert(1 << 8 == RADIX);
-            if (C10_LIKELY(tx < RADIX)) {
-                const auto j     = 1 << i;
-                const auto k     = i & 1;
-                auto       value = s_histogram_buf[k][tx];
-                if (tx < RADIX - j) {
-                    value += s_histogram_buf[k][tx + j];
-                }
-                s_histogram_buf[k ^ 1][tx] = value;
-            }
-            __syncthreads();
+    suffix_sum_histogram<kStage1Radix>(s_histogram, s_warp_above, tx);
+    if constexpr (kStage1Radix == 2 * BLOCK_SIZE) {
+        const int b0 = 2 * tx;
+        const int b1 = b0 + 1;
+        if (s_histogram[b0] > topk && s_histogram[b0 + 1] <= topk) {
+            s_threshold_bin_id = b0;
+            s_num_input[0]     = 0;
+            s_counter          = 0;
+        } else if (s_histogram[b1] > topk && s_histogram[b1 + 1] <= topk) {
+            s_threshold_bin_id = b1;
+            s_num_input[0]     = 0;
+            s_counter          = 0;
         }
-    };
-
-    run_cumsum();
-    if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
-        s_threshold_bin_id = tx;
-        s_num_input[0]     = 0;
-        s_counter          = 0;
+    } else {
+        if (tx < kStage1Radix && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
+            s_threshold_bin_id = tx;
+            s_num_input[0]     = 0;
+            s_counter          = 0;
+        }
     }
     __syncthreads();
 
-    const auto threshold_bin = s_threshold_bin_id;
-    topk -= s_histogram[threshold_bin + 1];
+    const int stage1_thr = s_threshold_bin_id;
+    topk -= s_histogram[stage1_thr + 1];
 
     if (topk == 0) {
-        for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
-            const auto bin = static_cast<int>(convert_to_uint8(input[idx + row_start]));
-            if (bin > threshold_bin) {
-                const auto pos = ::atomicAdd(&s_counter, 1);
-                index[pos]     = idx;
-            }
+        warp_tiled_compact(
+            length,
+            tx,
+            s_warp_above,
+            /*base=*/0,
+            /*cap=*/kTopK,
+            [&](int idx) {
+                return static_cast<int>(convert_to_uint32(input[idx + row_start]) >> kStage1Shift) > stage1_thr;
+            },
+            [&](int idx, int pos) { index[pos] = idx; });
+        return;
+    }
+
+    // Ensure all threads have read s_histogram[stage1_thr + 1] before clearing
+    // the sub-histogram for Stage 2 Round 0.
+    __syncthreads();
+    if (tx <= kStage2Round0Radix) {
+        s_histogram[tx] = 0;
+    }
+    __syncthreads();
+
+    int total_above = 0;
+    int total_thr   = 0;
+    warp_tiled_split_compact(
+        length,
+        tx,
+        s_warp_above,
+        s_warp_eq,
+        s_min_eq_key,
+        s_max_eq_key,
+        /*above_base=*/0,
+        /*above_cap=*/kTopK,
+        /*eq_base=*/0,
+        /*eq_cap=*/int(SMEM_INPUT_SIZE),
+        /*bin_shift=*/kStage1Shift,
+        /*bin_mask=*/static_cast<uint32_t>(kStage1Radix - 1),
+        /*threshold_bin=*/stage1_thr,
+        [&](int idx) { return convert_to_uint32(input[idx + row_start]); },
+        [&](int idx, int pos) { index[pos] = idx; },
+        [&](int idx, int pos, uint32_t key32) {
+            ::atomicAdd(&s_histogram[(key32 >> stage2_shift(0)) & stage2_mask(0)], 1);
+            s_input_idx[0][pos] = idx;
+        },
+        total_above,
+        total_thr);
+
+    if (tx == 0) {
+        s_counter      = total_above;
+        s_num_input[0] = total_thr;
+    }
+    __syncthreads();
+
+    // Exact-tie fast exit: if all Stage-1 threshold-bin candidates have the
+    // exact same 32-bit key, the first `topk` entries (in ascending index order)
+    // are the exact deterministic winners — skip all Stage 2 rounds.
+    if (s_min_eq_key == s_max_eq_key) {
+        const int base = s_counter;
+        for (int i = tx; i < topk; i += BLOCK_SIZE) {
+            index[base + i] = s_input_idx[0][i];
         }
         __syncthreads();
         return;
-    } else {
+    }
+
+    // Stage 2: 3 radix refinement passes covering the remaining 21 (CUDA) / 22 (ROCm) bits.
+#pragma unroll 3
+    for (int round = 0; round < 3; ++round) {
+        const int      r_idx     = round & 1;
+        const int      shift     = stage2_shift(round);
+        const uint32_t bin_mask  = stage2_mask(round);
+        const int      raw_count = s_num_input[r_idx];
+        const int      num_input = (raw_count < int(SMEM_INPUT_SIZE)) ? raw_count : int(SMEM_INPUT_SIZE);
+
+        if constexpr (kStage2Round0Radix == 256) {
+            if (round == 0) {
+                suffix_sum_histogram<256>(s_histogram, s_warp_above, tx);
+            } else {
+                suffix_sum_histogram<128>(s_histogram, s_warp_above, tx);
+            }
+        } else {
+            suffix_sum_histogram<128>(s_histogram, s_warp_above, tx);
+        }
+
+        const int cur_radix = stage2_radix(round);
+        if (tx < cur_radix && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
+            s_threshold_bin_id     = tx;
+            s_num_input[r_idx ^ 1] = 0;
+        }
         __syncthreads();
-        if (tx < RADIX + 1) {
+
+        const int threshold_bin = s_threshold_bin_id;
+        topk -= s_histogram[threshold_bin + 1];
+
+        const int* src = s_input_idx[r_idx];
+        if (topk == 0) {
+            warp_tiled_compact(
+                num_input,
+                tx,
+                s_warp_above,
+                /*base=*/s_counter,
+                /*cap=*/kTopK,
+                [&](int i) {
+                    return static_cast<int>((convert_to_uint32(input[src[i] + row_start]) >> shift) & bin_mask)
+                           > threshold_bin;
+                },
+                [&](int i, int pos) { index[pos] = src[i]; });
+            break;
+        }
+
+        if (round == 2) {
+            // Final pass: all entries matching `threshold_bin` have identical 32-bit
+            // keys. Emit strict-above at `s_counter` and the first `topk` ties at
+            // `kTopK - topk` in one fused pass.
+            int final_above = 0;
+            int final_eq    = 0;
+            warp_tiled_split_compact(
+                num_input,
+                tx,
+                s_warp_above,
+                s_warp_eq,
+                s_min_eq_key,
+                s_max_eq_key,
+                /*above_base=*/s_counter,
+                /*above_cap=*/kTopK,
+                /*eq_base=*/kTopK - topk,
+                /*eq_cap=*/kTopK,
+                /*bin_shift=*/shift,
+                /*bin_mask=*/bin_mask,
+                /*threshold_bin=*/threshold_bin,
+                [&](int i) { return convert_to_uint32(input[src[i] + row_start]); },
+                [&](int i, int pos) { index[pos] = src[i]; },
+                [&](int i, int pos, uint32_t) { index[pos] = src[i]; },
+                final_above,
+                final_eq);
+            break;
+        }
+
+        // Ensure all threads have read s_histogram[threshold_bin + 1] before
+        // clearing next round's 128-bin sub-histogram.
+        __syncthreads();
+        if (tx <= 128) {
             s_histogram[tx] = 0;
         }
         __syncthreads();
 
-        for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
-            const auto raw_input = input[idx + row_start];
-            const auto bin       = static_cast<int>(convert_to_uint8(raw_input));
-            if (bin > threshold_bin) {
-                const auto pos = ::atomicAdd(&s_counter, 1);
-                index[pos]     = idx;
-            } else if (bin == threshold_bin) {
-                const auto pos = ::atomicAdd(&s_num_input[0], 1);
-                /// NOTE: (dark) fuse the histogram computation here
-                if (C10_LIKELY(pos < SMEM_INPUT_SIZE)) {
-                    s_input_idx[0][pos] = idx;
-                    const auto bin      = convert_to_uint32(raw_input);
-                    const auto sub_bin  = (bin >> 24) & 0xFF;
-                    ::atomicAdd(&s_histogram[sub_bin], 1);
-                }
-            }
-        }
-        __syncthreads();
-    }
+        const int      next_shift = stage2_shift(round + 1);
+        const uint32_t next_mask  = stage2_mask(round + 1);
+        int            rnd_above  = 0;
+        int            rnd_thr    = 0;
+        warp_tiled_split_compact(
+            num_input,
+            tx,
+            s_warp_above,
+            s_warp_eq,
+            s_min_eq_key,
+            s_max_eq_key,
+            /*above_base=*/s_counter,
+            /*above_cap=*/kTopK,
+            /*eq_base=*/0,
+            /*eq_cap=*/int(SMEM_INPUT_SIZE),
+            /*bin_shift=*/shift,
+            /*bin_mask=*/bin_mask,
+            /*threshold_bin=*/threshold_bin,
+            [&](int i) { return convert_to_uint32(input[src[i] + row_start]); },
+            [&](int i, int pos) { index[pos] = src[i]; },
+            [&](int i, int pos, uint32_t key32) {
+                ::atomicAdd(&s_histogram[(key32 >> next_shift) & next_mask], 1);
+                s_input_idx[r_idx ^ 1][pos] = src[i];
+            },
+            rnd_above,
+            rnd_thr);
 
-    // stage 2: refine with 8bit radix passes
-#pragma unroll 4
-    for (int round = 0; round < 4; ++round) {
-        __shared__ int s_last_remain;
-        const auto     r_idx = round % 2;
-
-        // clip here to prevent overflow
-        const auto _raw_num_input = s_num_input[r_idx];
-        const auto num_input      = (_raw_num_input < int(SMEM_INPUT_SIZE)) ? _raw_num_input : int(SMEM_INPUT_SIZE);
-
-        run_cumsum();
-        if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
-            s_threshold_bin_id     = tx;
-            s_num_input[r_idx ^ 1] = 0;
-            s_last_remain          = topk - s_histogram[tx + 1];
+        if (tx == 0) {
+            s_counter += rnd_above;
+            s_num_input[r_idx ^ 1] = rnd_thr;
         }
         __syncthreads();
 
-        const auto threshold_bin = s_threshold_bin_id;
-        topk -= s_histogram[threshold_bin + 1];
-
-        if (topk == 0) {
-            for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-                const auto idx    = s_input_idx[r_idx][i];
-                const auto offset = 24 - round * 8;
-                const auto bin    = (convert_to_uint32(input[idx + row_start]) >> offset) & 0xFF;
-                if (bin > threshold_bin) {
-                    const auto pos = ::atomicAdd(&s_counter, 1);
-                    index[pos]     = idx;
-                }
+        if (s_min_eq_key == s_max_eq_key) {
+            const int base = s_counter;
+            for (int i = tx; i < topk; i += BLOCK_SIZE) {
+                index[base + i] = s_input_idx[r_idx ^ 1][i];
             }
             __syncthreads();
             break;
-        } else {
-            __syncthreads();
-            if (tx < RADIX + 1) {
-                s_histogram[tx] = 0;
-            }
-            __syncthreads();
-            for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-                const auto idx       = s_input_idx[r_idx][i];
-                const auto raw_input = input[idx + row_start];
-                const auto offset    = 24 - round * 8;
-                const auto bin       = (convert_to_uint32(raw_input) >> offset) & 0xFF;
-                if (bin > threshold_bin) {
-                    const auto pos = ::atomicAdd(&s_counter, 1);
-                    index[pos]     = idx;
-                } else if (bin == threshold_bin) {
-                    if (round == 3) {
-                        const auto pos = ::atomicAdd(&s_last_remain, -1);
-                        if (pos > 0) {
-                            index[kTopK - pos] = idx;
-                        }
-                    } else {
-                        const auto pos = ::atomicAdd(&s_num_input[r_idx ^ 1], 1);
-                        if (C10_LIKELY(pos < SMEM_INPUT_SIZE)) {
-                            /// NOTE: (dark) fuse the histogram computation here
-                            s_input_idx[r_idx ^ 1][pos] = idx;
-                            const auto bin              = convert_to_uint32(raw_input);
-                            const auto sub_bin          = (bin >> (offset - 8)) & 0xFF;
-                            ::atomicAdd(&s_histogram[sub_bin], 1);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
         }
     }
 }

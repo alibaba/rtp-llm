@@ -122,6 +122,8 @@ def should_skip_tp_allreduce(
 
 
 class FusedMoeDataRouter(ABC):
+    MAX_SUPPORTED_TOPK: int = 0
+
     def __init__(
         self,
         config: MoEConfigAdapter,
@@ -144,6 +146,12 @@ class FusedMoeDataRouter(ABC):
         """Return the TP size used by this router's Group.TP collective."""
 
         return self.config.tp_size
+
+    @property
+    def max_dispatch_tokens_per_rank(self) -> int:
+        """Return max tokens per rank for low-latency routers, or 0 if unbounded."""
+
+        return 0
 
     @classmethod
     def router_type(cls) -> RouterType:

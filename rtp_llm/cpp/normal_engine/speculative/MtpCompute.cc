@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <cstring>
+#include <sstream>
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #include <ATen/cuda/CUDAContext.h>
@@ -353,7 +354,8 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder) {
+                                           TensorHolder&        host_holder,
+                                           bool                 skip_multimodal_shift) {
     auto to_cuda = [&host_holder](torch::Tensor tensor) {
         if (tensor.is_cuda()) {
             return tensor;
@@ -366,13 +368,19 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
     draft_input.last_hidden_states = target_hidden_states;
     const bool has_multimodal =
         draft_input.multimodal_features.has_value() && !draft_input.multimodal_features->empty();
-    if (has_multimodal) {
+    if (!skip_multimodal_shift && has_multimodal) {
         const auto input_lengths_cpu =
             draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
         draft_input.text_tokens_mask = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
         draft_input.combo_tokens_type_ids =
             shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
         shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
+    } else if (skip_multimodal_shift && draft_input.combo_tokens_type_ids.defined()
+               && draft_input.combo_tokens_type_ids.numel() > 0) {
+        const auto input_lengths_cpu =
+            draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
+        draft_input.combo_tokens_type_ids =
+            shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
     }
 
     const auto last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
@@ -765,6 +773,139 @@ std::string finishDSparkCachePublication(ModelBase*                       target
         error += "; draft: " + draft_error;
     }
     return error;
+}
+
+bool aliasSharedTargetKvLayout(const GroupedCacheLayerLayout&                      target_layout,
+                               GroupedCacheLayerLayout&                            draft_layout,
+                               const std::map<std::string, std::vector<int64_t>>& shared_tag_layers,
+                               std::string*                                        reason) {
+    auto set_reason = [reason](const std::string& msg) {
+        if (reason != nullptr) {
+            *reason = msg;
+        }
+    };
+    if (shared_tag_layers.empty()) {
+        set_reason("shared_tag_layers is empty");
+        return false;
+    }
+
+    auto updated_groups = draft_layout.groups();
+    for (const auto& [tag, target_layer_ids] : shared_tag_layers) {
+        if (target_layout.groups().count(tag) == 0) {
+            set_reason("target layout missing group tag=" + tag);
+            return false;
+        }
+        if (draft_layout.groups().count(tag) == 0) {
+            set_reason("draft layout missing group tag=" + tag);
+            return false;
+        }
+        const auto& target_group = target_layout.group(tag);
+        const auto& draft_group  = draft_layout.group(tag);
+        if (target_layer_ids.size() != draft_group.size()) {
+            std::ostringstream oss;
+            oss << "tag=" << tag << " target layer list size=" << target_layer_ids.size()
+                << " != draft layer count=" << draft_group.size();
+            set_reason(oss.str());
+            return false;
+        }
+        std::vector<BlockBufferPtrInfo> aliased_layers;
+        aliased_layers.reserve(draft_group.size());
+        for (size_t i = 0; i < draft_group.size(); ++i) {
+            const int64_t target_tid = target_layer_ids[i];
+            if (target_tid < 0 || static_cast<size_t>(target_tid) >= target_group.size()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " target layer id=" << target_tid
+                    << " out of range [0, " << target_group.size() << ")";
+                set_reason(oss.str());
+                return false;
+            }
+            const auto& t_buf = target_group.at(static_cast<size_t>(target_tid));
+            const auto& d_buf = draft_group.at(i);
+            if (!t_buf.kv_addr.defined() || !d_buf.kv_addr.defined()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " undefined kv buffer at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_addr.sizes() != d_buf.kv_addr.sizes()
+                || t_buf.kv_addr.scalar_type() != d_buf.kv_addr.scalar_type()
+                || t_buf.kv_addr.device() != d_buf.kv_addr.device()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv geometry mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_scale_addr.defined() != d_buf.kv_scale_addr.defined()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv scale presence mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_scale_addr.defined()
+                && (t_buf.kv_scale_addr.sizes() != d_buf.kv_scale_addr.sizes()
+                    || t_buf.kv_scale_addr.scalar_type() != d_buf.kv_scale_addr.scalar_type()
+                    || t_buf.kv_scale_addr.device() != d_buf.kv_scale_addr.device())) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv scale geometry mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            aliased_layers.push_back(t_buf);
+        }
+        updated_groups[tag] = CacheLayerLayout(std::move(aliased_layers));
+    }
+
+    draft_layout = GroupedCacheLayerLayout(draft_layout.topologyPtr(), std::move(updated_groups));
+    return true;
+}
+
+bool maybeAliasSharedTargetKvLayout(const GroupedCacheLayerLayout& target_layout,
+                                    GroupedCacheLayerLayout&       draft_layout,
+                                    const pybind11::object&        py_sp_model) {
+    if (py_sp_model.is_none()) {
+        return false;
+    }
+    std::map<std::string, std::vector<int64_t>> shared_tag_layers;
+    {
+        pybind11::gil_scoped_acquire gil;
+        if (!pybind11::hasattr(py_sp_model, "shared_target_kv_layers")) {
+            return false;
+        }
+        shared_tag_layers =
+            py_sp_model.attr("shared_target_kv_layers")().cast<std::map<std::string, std::vector<int64_t>>>();
+    }
+    if (shared_tag_layers.empty()) {
+        return false;
+    }
+    std::string reason;
+    if (!aliasSharedTargetKvLayout(target_layout, draft_layout, shared_tag_layers, &reason)) {
+        RTP_LLM_LOG_WARNING("[dspark] skipped shared target KV aliasing: %s", reason.c_str());
+        return false;
+    }
+    {
+        pybind11::gil_scoped_acquire gil;
+        if (pybind11::hasattr(py_sp_model, "set_shared_target_kv_enabled")) {
+            py_sp_model.attr("set_shared_target_kv_enabled")(true);
+        }
+    }
+    std::ostringstream oss;
+    bool               first_tag = true;
+    for (const auto& [tag, layer_ids] : shared_tag_layers) {
+        if (!first_tag) {
+            oss << "; ";
+        }
+        first_tag = false;
+        oss << tag << "->[";
+        for (size_t i = 0; i < layer_ids.size(); ++i) {
+            if (i > 0) {
+                oss << ",";
+            }
+            oss << layer_ids[i];
+        }
+        oss << "]";
+    }
+    RTP_LLM_LOG_INFO("[dspark] aliased draft KV layout to target layers: %s", oss.str().c_str());
+    return true;
 }
 
 }  // namespace mtp
