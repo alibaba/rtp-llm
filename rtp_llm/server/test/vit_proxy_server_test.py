@@ -391,6 +391,8 @@ class WorkerConnectionPoolTest(TestCase):
         self.assertIs(stub_a_1, stub_a_2)
         self.assertIsNot(stub_a_1, stub_b)
         self.assertEqual(mock_channel.call_count, 2)
+        options = dict(mock_channel.call_args_list[0].kwargs["options"])
+        self.assertEqual(options["grpc.max_reconnect_backoff_ms"], 1000)
 
     @patch("rtp_llm.server.vit_proxy_server.grpc.insecure_channel")
     @patch("rtp_llm.server.vit_proxy_server.MultimodalRpcServiceStub")

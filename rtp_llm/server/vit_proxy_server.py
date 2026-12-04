@@ -428,11 +428,15 @@ class WorkerConnectionPool:
         """获取工作进程的 stub，如果不存在则创建"""
         with self.lock:
             if worker_address not in self.channels:
+                backoff_ms = max(100, int(WORKER_RECOVERY_INTERVAL_SEC * 1000))
                 channel = grpc.insecure_channel(
                     worker_address,
                     options=[
                         ("grpc.max_send_message_length", 1024 * 1024 * 1024),
                         ("grpc.max_receive_message_length", 1024 * 1024 * 1024),
+                        ("grpc.initial_reconnect_backoff_ms", backoff_ms),
+                        ("grpc.min_reconnect_backoff_ms", backoff_ms),
+                        ("grpc.max_reconnect_backoff_ms", backoff_ms),
                     ],
                 )
                 stub = MultimodalRpcServiceStub(channel)

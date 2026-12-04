@@ -230,6 +230,10 @@ def prequantize_fp8_linear_input(linear, x):
     quantized, scale = _quantize_projection_input(
         x, role=linear.role, scale=None, output=padded_output
     )
+    # Dynamic CUDA quantization reuses a per-stream scale accumulator. Clone so
+    # intervening dynamic quantizations (e.g., shared_expert.down_proj on the
+    # same stream when rows > 512) or auxiliary streams cannot clobber it.
+    scale = scale.clone()
     return (x.data_ptr(), tuple(x.shape), x.stride(), quantized, scale)
 
 

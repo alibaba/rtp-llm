@@ -242,9 +242,13 @@ class Qwen4VitSeparationTest(unittest.TestCase):
                         torch.cat(result.embeddings).cpu(),
                         torch.cat(result.position_ids).cpu(),
                         torch.cat(result.feature_hashes).cpu(),
+                        [tensor.cpu() for tensor in (result.extra_input or [])],
                     )
                 )
-            self.assertEqual(expected[self.large_image_index][0].shape[0], 2752)
+            # 2048x1365 -> 64x43 = 2752 visual tokens wrapped by <|vision_start|> and <|vision_end|>.
+            self.assertEqual(expected[self.large_image_index][0].shape[0], 2754)
+            self.assertEqual(len(expected[self.large_image_index][3]), 1)
+            self.assertEqual(expected[self.large_image_index][3][0].shape, (2754,))
         finally:
             integrated.stop()
             del integrated
@@ -331,7 +335,20 @@ class Qwen4VitSeparationTest(unittest.TestCase):
                     ),
                     f"{field}: tensor bytes differ",
                 )
-            self.assertEqual(len(output.multimodal_extra_input), 0)
+            expected_extras = [tensor for i in indices for tensor in expected[i][3]]
+            self.assertEqual(len(output.multimodal_extra_input), len(expected_extras))
+            for actual_pb, target in zip(
+                output.multimodal_extra_input, expected_extras
+            ):
+                actual = trans_tensor(actual_pb)
+                torch.testing.assert_close(actual, target, rtol=0, atol=0)
+                self.assertTrue(
+                    torch.equal(
+                        actual.contiguous().view(torch.uint8),
+                        target.contiguous().view(torch.uint8),
+                    ),
+                    "multimodal_extra_input: tensor bytes differ",
+                )
             return output
 
         # The actual worker caches must distinguish cold, hot, and partial hits.
@@ -362,8 +379,9 @@ class Qwen4VitSeparationTest(unittest.TestCase):
             )
 
         # Use the exact large JPEG and data URL used by the combined LLM smoke.
-        # No max_pixels override: every 2752-row tensor and hash is compared,
-        # including rows after the LLM's last reusable 64-token cache block.
+        # No max_pixels override: every 2754-row tensor (2752 visual + start/end),
+        # hash, and semantic ID vector is compared, including rows after the LLM's
+        # last reusable 64-token cache block.
         def digest(tensor):
             raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
             return dict(
@@ -376,8 +394,14 @@ class Qwen4VitSeparationTest(unittest.TestCase):
         parity = dict(
             image="rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg",
             image_size=[2048, 1365],
-            image_tokens=2752,
-            integrated=[digest(t) for t in expected[self.large_image_index]],
+            image_tokens=2754,
+            integrated=[
+                digest(t)
+                for t in (
+                    *expected[self.large_image_index][:3],
+                    *expected[self.large_image_index][3],
+                )
+            ],
             workers=[],
         )
         key = self._inputs([self.large_image_index])[0].cache_key()
@@ -399,12 +423,18 @@ class Qwen4VitSeparationTest(unittest.TestCase):
                         worker=index,
                         stage=stage,
                         tensors=[
-                            digest(trans_tensor(getattr(output, field)))
-                            for field in (
-                                "multimodal_embedding",
-                                "multimodal_pos_id",
-                                "multimodal_feature_hash",
-                            )
+                            *(
+                                digest(trans_tensor(getattr(output, field)))
+                                for field in (
+                                    "multimodal_embedding",
+                                    "multimodal_pos_id",
+                                    "multimodal_feature_hash",
+                                )
+                            ),
+                            *(
+                                digest(trans_tensor(extra))
+                                for extra in output.multimodal_extra_input
+                            ),
                         ],
                     )
                 )

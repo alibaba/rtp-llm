@@ -344,6 +344,39 @@ class SharedExpertOverlapTest(unittest.TestCase):
             fused_linear.assert_called_once()
             self.assertIs(fused_linear.call_args[0][1], layer.shared_expert_gate.weight)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_prequantized_input_scale_survives_intervening_dynamic_quant(self):
+        """Rows > 512 share main stream: down_proj must not clobber gate's scale."""
+        from rtp_llm.models_py.modules.base.common.fp8_linear import (
+            _prequantized_fp8_input,
+            prequantize_fp8_linear_input,
+        )
+
+        torch.manual_seed(0)
+        x = torch.randn(600, 2560, device="cuda", dtype=torch.bfloat16)
+        gate_w = (torch.randn(512, 2560, device="cuda") * 0.2).to(torch.float8_e4m3fn)
+        down_w = (torch.randn(2560, 320, device="cuda") * 0.2).to(torch.float8_e4m3fn)
+        gate = Fp8Linear(gate_w, torch.tensor([0.05], device="cuda"))
+        down = Fp8Linear(down_w, torch.tensor([0.05], device="cuda"))
+
+        expected = gate(x)
+        entry = prequantize_fp8_linear_input(gate, x)
+        self.assertIsNotNone(entry)
+        scope = _prequantized_fp8_input.set(entry)
+        try:
+            # Intervening dynamic per-tensor FP8 quant on the same stream with
+            # a 50x different magnitude (simulating shared_expert.down_proj).
+            activated = torch.randn(600, 320, device="cuda", dtype=torch.bfloat16) * 50.0
+            _ = down(activated)
+            actual = gate(x)
+        finally:
+            _prequantized_fp8_input.reset(scope)
+
+        self.assertTrue(
+            torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)),
+            f"max abs diff={(actual.float() - expected.float()).abs().max().item()}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
