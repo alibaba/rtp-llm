@@ -29,3 +29,9 @@
 - 缓存大盘生成器只新增或更新具有明确 cache 所有权的行/面板；当前行标记为 `description=navi_sched_cache`。已有公共行、targets、alias、filters、templating、用户 current/options 和 links 必须逐对象原样保留；指标名带 cache 前缀不代表公共行归 cache 所有。不得从 cache 入口调用全盘标准化、重排公共资源/网络行、迁移公共变量或修复公共配置；公共配置由其维护方负责。共享功能仅按 NaviSched 既有接口消费，禁止公共代码反向依赖 cache。
 - 缓存服务端和客户端面板共同引用已有 `deployment` 选择器，不创建或引用 `master_deployment` / `client_deployment` 两套选择器。缓存入口缺少必需共享接口时明确报错，不擅自新增变量或修改公共变量语义。
 - 缓存 Host targets 沿用原 NaviSched 的原生 `wildcard` / `[[host]]` 接口及共享 `All=None` 哨兵，不另套 `^${host:regex}$` 或改变共享 Host 的 allValue；bare `*`、单选、多选、All 和不存在值按既有机制处理。
+
+- 退出迁移不设置总时限或迁移预算，也不提供对应环境变量。收到 SIGUSR1/offline 停止信号及 SIGTERM、SIGINT、SIGHUP、SIGQUIT 后，通过既有 Navi 图尽快迁移，所有可处理任务收敛即退出。单次 RPC 仍须超时和失败切换；传不完允许丢失，未完成/未校验/未提交 chunk 必须不可见且不能污染已提交数据。并发与在途字节上限保留。平台的优雅退出等待时间可以配置，不把当前 60 秒写成协议硬上限。
+
+- `Action::CAPACITY` 是服务端向常驻通道推送的容量控制事件，ChannelR 会消费它而不派发请求 closure；禁止把它作为同步 Runtime.call() 的探测请求。测试要读取最新容量时，使用独立 key 的 LIST 回复中的 availableBytes，或读取 ChannelR 已维护的容量快照，不新造 RPC。
+
+- 未经用户针对具体修改明确同意，不得修改 Navi/GIG 源码、框架补丁、构建覆盖、共享库或既有行为；临时测试和打包路径同样适用。发现问题先复现并说明影响，普通修复/优化/上线授权不构成框架修改授权。优先在 cache 内使用已有接口适配。
