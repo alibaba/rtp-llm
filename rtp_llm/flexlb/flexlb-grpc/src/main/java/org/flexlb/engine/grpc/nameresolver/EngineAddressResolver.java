@@ -10,6 +10,7 @@ import org.flexlb.discovery.ServiceDiscovery;
 import org.flexlb.discovery.ServiceDiscoveryType;
 import org.flexlb.discovery.ServiceHostListener;
 import org.flexlb.util.Logger;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -51,6 +52,7 @@ public class EngineAddressResolver {
 
     private final List<Endpoint> serviceEndpoints;
 
+    @Autowired
     public EngineAddressResolver(
             ServiceDiscovery serviceDiscovery, ModelMetaConfig modelMetaConfig) {
         this(serviceDiscovery, modelMetaConfig, INITIAL_HOST_TIMEOUT_MS);
