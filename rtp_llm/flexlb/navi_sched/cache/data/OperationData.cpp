@@ -49,7 +49,7 @@ void OperationData::serialize(autil::DataBuffer &buffer) const {
     buffer.write(bytes);
     buffer.write(static_cast<uint32_t>(chunks.size()));
     for (const auto &value : chunks) { writeChunk(buffer, value); }
-    if (version == 3) {
+    if (version == 3 || version == 4) {
         buffer.write(parentHash);
         buffer.write(filePath);
         buffer.write(groupGeneration);
@@ -59,6 +59,9 @@ void OperationData::serialize(autil::DataBuffer &buffer) const {
             buffer.write(file.chunkCount); buffer.write(file.totalBytes);
         }
     }
+    if (version == 4) {
+        buffer.write(sourceVersion); buffer.write(remainingTtlUs); buffer.write(nodeId);
+    }
 }
 
 void OperationData::deserialize(autil::DataBuffer &buffer) {
@@ -66,8 +69,9 @@ void OperationData::deserialize(autil::DataBuffer &buffer) {
     uint32_t count = 0;
     buffer.read(version);
     buffer.read(operation);
-    if ((version != 2 && version != 3)
-        || operation > static_cast<uint32_t>(version == 3 ? Action::DELETE_FILES : Action::CAPACITY)) {
+    if ((version != 2 && version != 3 && version != 4)
+        || operation > static_cast<uint32_t>(version == 4 ? Action::HAS_CHUNK
+                                                       : version == 3 ? Action::DELETE_FILES : Action::CAPACITY)) {
         throw std::invalid_argument("unsupported cache operation");
     }
     action = static_cast<Action>(operation);
@@ -85,7 +89,7 @@ void OperationData::deserialize(autil::DataBuffer &buffer) {
     }
     chunks.resize(count);
     for (auto &value : chunks) { readChunk(buffer, value); }
-    if (version == 3) {
+    if (version == 3 || version == 4) {
         buffer.read(parentHash); buffer.read(filePath); buffer.read(groupGeneration);
         buffer.read(count);
         if (count > 16384 || filePath.size() > 4096 || groupGeneration.size() > 256) {
@@ -98,6 +102,12 @@ void OperationData::deserialize(autil::DataBuffer &buffer) {
             if (file.filePath.size() > 4096 || file.keyHash.size() != 64 || file.generation.size() > 256) {
                 throw std::invalid_argument("invalid file metadata");
             }
+        }
+    }
+    if (version == 4) {
+        buffer.read(sourceVersion); buffer.read(remainingTtlUs); buffer.read(nodeId);
+        if ((sourceVersion != 2 && sourceVersion != 3) || remainingTtlUs < 0 || nodeId.size() > 64) {
+            throw std::invalid_argument("invalid migration identity or lifetime");
         }
     }
 }

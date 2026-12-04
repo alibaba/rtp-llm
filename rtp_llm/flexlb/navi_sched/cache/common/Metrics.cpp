@@ -296,6 +296,15 @@ void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
             reporter->report(0, name, kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
         }
     } else {
+        for (const auto *outcome : {"migrated", "skipped", "already_present", "corrupt"}) {
+            const kmonitor::MetricsTags tags(std::map<std::string, std::string>{{"outcome", outcome}});
+            reporter->report(0, "cache.migration_chunk_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+            reporter->report(0, "cache.migration_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+        }
+        for (const auto *status : {"success", "failure"}) {
+            const kmonitor::MetricsTags tags(std::map<std::string, std::string>{{"status", status}});
+            reporter->report(0, "cache.migration_delete_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+        }
         for (const auto *reason : {"delete", "eviction", "quota_expired", "session_failed", "expired"}) {
             for (const auto *type : {"chunk", "metadata"}) {
                 const kmonitor::MetricsTags removalTags(std::map<std::string, std::string>{{"reason", reason}, {"record_type", type}});
@@ -405,6 +414,33 @@ void reportCapacity(const kmonitor::MetricsReporterPtr &reporter, size_t budget,
     const size_t used = budget - std::min(budget, remaining);
     reporter->report(used, "cache.used_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
     reporter->report(budget ? 100.0 * used / budget : 0.0, "cache.utilization_pct", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+}
+
+void reportMigrationState(const kmonitor::MetricsReporterPtr &reporter, bool draining,
+                          size_t chunks, size_t bytes) {
+    if (!reporter) { return; }
+    reporter->report(draining ? 1 : 0, "cache.draining", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(chunks, "cache.migration_inflight_chunks", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(bytes, "cache.migration_inflight_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+}
+
+void reportMigrationTransfer(const kmonitor::MetricsReporterPtr &reporter, const std::string &outcome,
+                             size_t bytes, double latencyMs) {
+    if (!reporter) { return; }
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{{"outcome", outcome}});
+    reporter->report(1, "cache.migration_chunk_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    if (outcome == "migrated") {
+        reporter->report(bytes, "cache.migration_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+        reporter->report(bytes, "cache.migration_chunk_bytes", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    }
+    reporter->report(latencyMs, "cache.migration_chunk_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+}
+
+void reportMigrationDelete(const kmonitor::MetricsReporterPtr &reporter, bool success, double latencyMs) {
+    if (!reporter) { return; }
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{{"status", success ? "success" : "failure"}});
+    reporter->report(1, "cache.migration_delete_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    reporter->report(latencyMs, "cache.migration_delete_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
 }
 } // namespace cache
 } // namespace navi_sched

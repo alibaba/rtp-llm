@@ -2,8 +2,10 @@
 #include <limits>
 #include <cstdlib>
 #include <stdexcept>
+#include <openssl/rand.h>
 
 #include "autil/TimeUtility.h"
+#include "autil/Scope.h"
 #include "autil/legacy/jsonizable.h"
 #include "common/Metrics.h"
 #include "resource/StoreR.h"
@@ -29,9 +31,16 @@ bool StoreR::config(navi::ResourceConfigContext &ctx) {
     NAVI_JSONIZE(ctx, "container_bytes", _containerBytes, _containerBytes);
     NAVI_JSONIZE(ctx, "execution_reserve_bytes", _executionReserveBytes, _executionReserveBytes);
     NAVI_JSONIZE(ctx, "ttl_us", _ttlUs, _ttlUs);
-    return _containerBytes > _executionReserveBytes && _executionReserveBytes > 0 && _ttlUs > 0;
+    NAVI_JSONIZE(ctx, "migration_receive_chunks", _migrationReceiveChunks, _migrationReceiveChunks);
+    NAVI_JSONIZE(ctx, "migration_receive_bytes", _migrationReceiveBytes, _migrationReceiveBytes);
+    return _containerBytes > _executionReserveBytes && _executionReserveBytes > 0 && _ttlUs > 0
+        && _migrationReceiveChunks > 0 && _migrationReceiveChunks <= 1024
+        && _migrationReceiveBytes >= 8 * 1024 * 1024 && _migrationReceiveBytes <= 256 * 1024 * 1024;
 }
 navi::ErrorCode StoreR::init(navi::ResourceInitContext &ctx) {
+    unsigned char identity[32];
+    if (RAND_bytes(identity, sizeof(identity)) != 1) { return navi::EC_ABORT; }
+    _instanceId = sha256(std::string(reinterpret_cast<const char *>(identity), sizeof(identity)));
     const auto reporter = _metricsReporterR ? _metricsReporterR->getReporter() : nullptr;
     _store = std::make_unique<MemoryStore>(_containerBytes - _executionReserveBytes,
         [reporter](const std::string &reason, size_t bytes, bool chunk) {
@@ -52,19 +61,30 @@ navi::ErrorCode StoreR::init(navi::ResourceInitContext &ctx) {
 
     reportCapacity(_metricsReporterR ? _metricsReporterR->getReporter() : nullptr,
                    _containerBytes - _executionReserveBytes, _store->remainingBytes());
+    reportMigrationState(reporter, false, 0, 0);
     return navi::EC_NONE;
 }
 
 std::shared_ptr<OperationData> StoreR::execute(const OperationData &request, uint64_t session) {
+    const bool write = request.action == Action::PUT || request.action == Action::RESERVE;
+    if (write) { _activeWrites.fetch_add(1, std::memory_order_acq_rel); }
+    autil::ScopeGuard completed([&] {
+        if (request.version == 4 && request.action == Action::PUT) {
+            releaseMigrationAdmission("reserve:" + std::to_string(session) + ":" + request.keyHash + ":" + request.recordId, session);
+        }
+        if (write) { _activeWrites.fetch_sub(1, std::memory_order_acq_rel); }
+    });
     const auto begin = autil::TimeUtility::monotonicTimeUs();
     auto reply = executeImpl(request, session);
     reply->requestId = request.requestId;
-    reply->availableBytes = _store ? static_cast<int64_t>(_store->remainingBytes()) : 0;
+    reply->sourceVersion = request.sourceVersion;
+    reply->nodeId = _instanceId;
+    reply->availableBytes = !draining() && _store ? static_cast<int64_t>(_store->remainingBytes()) : 0;
     const auto reporter = _metricsReporterR ? _metricsReporterR->getReporter() : nullptr;
     reportOperation(reporter, static_cast<uint32_t>(request.action), reply->status,
                     reply->status == 0 ? request.bytes.size() + reply->bytes.size() : 0,
                     (autil::TimeUtility::monotonicTimeUs() - begin) / 1000.0);
-    reportCapacity(reporter, _containerBytes - _executionReserveBytes, reply->availableBytes);
+    reportCapacity(reporter, _containerBytes - _executionReserveBytes, _store ? _store->remainingBytes() : 0);
     if (request.action == Action::PUT || request.action == Action::RESERVE || request.action == Action::DELETE_GENERATION || request.action == Action::DELETE_FILES) {
         publishCapacity();
     }
@@ -74,13 +94,72 @@ std::shared_ptr<OperationData> StoreR::execute(const OperationData &request, uin
 std::shared_ptr<OperationData> StoreR::capacityEvent() const {
     auto event = std::make_shared<OperationData>();
     event->action = Action::CAPACITY;
-    event->availableBytes = _store ? static_cast<int64_t>(_store->remainingBytes()) : 0;
+    event->availableBytes = !draining() && _store ? static_cast<int64_t>(_store->remainingBytes()) : 0;
     return event;
 }
 
+void StoreR::beginDraining() {
+    {
+        autil::ScopedLock lock(_catalogLock);
+        _draining.store(true, std::memory_order_release);
+    }
+    // Advertising zero only changes admission. Resource utilization continues
+    // to report actual occupancy, and reads/deletions remain available.
+    publishCapacity(true);
+}
+
+MemoryStore::ChunkPage StoreR::migrationPage(const std::string &afterId, size_t maxItems, size_t maxScanned) {
+    return _store->listCommittedChunks(afterId, maxItems, maxScanned, autil::TimeUtility::monotonicTimeUs());
+}
+
+StoreResult StoreR::readMigrationChunk(const StoredChunk &descriptor, std::string &bytes) {
+    const auto &chunk = descriptor.chunk;
+    const auto now = autil::TimeUtility::monotonicTimeUs();
+    StoredChunk current;
+    return _store->readCommittedChunk("chunk:" + chunk.keyHash + ":" + chunk.chainHash,
+                                      chunk.chainHash, now, current, bytes);
+}
+
+bool StoreR::hasMigrationChunk(const StoredChunk &descriptor) const {
+    const auto &chunk = descriptor.chunk;
+    return _store->containsCommittedChunk("chunk:" + chunk.keyHash + ":" + chunk.chainHash,
+                                          chunk.chainHash, autil::TimeUtility::monotonicTimeUs());
+}
+
+bool StoreR::completeMigration(const StoredChunk &descriptor) {
+    const auto &chunk = descriptor.chunk;
+    return _store->markChunkMigrated("chunk:" + chunk.keyHash + ":" + chunk.chainHash,
+                                     chunk.chainHash, autil::TimeUtility::monotonicTimeUs());
+}
+
+size_t StoreR::pendingMigrationOperations() const {
+    return _activeWrites.load(std::memory_order_acquire) + _store->pendingReservations();
+}
+
 void StoreR::subscribeCapacity(const navi::AsyncPipePtr &pipe) {
-    { autil::ScopedLock lock(_capacityLock); _subscribers.push_back(pipe); }
+    bool closed;
+    {
+        autil::ScopedLock lock(_capacityLock);
+        closed = closing();
+        if (!closed) { _subscribers.push_back(pipe); }
+    }
+    if (closed) { pipe->setEof(); return; }
     pipe->setDataOverride(capacityEvent(), true);
+}
+
+void StoreR::closeSessions() {
+    std::vector<navi::AsyncPipePtr> pipes;
+    {
+        autil::ScopedLock lock(_capacityLock);
+        _closing.store(true, std::memory_order_release);
+        for (const auto &weak : _subscribers) {
+            if (auto pipe = weak.lock()) { pipes.push_back(std::move(pipe)); }
+        }
+        _subscribers.clear();
+    }
+    // Wake each application stream through its existing Navi input pipe.
+    // The kernel aborts its graph and releases session-owned quota normally.
+    for (const auto &pipe : pipes) { pipe->setEof(); }
 }
 
 void StoreR::unsubscribeCapacity(const navi::AsyncPipePtr &pipe) {
@@ -94,6 +173,13 @@ void StoreR::unsubscribeCapacity(const navi::AsyncPipePtr &pipe) {
 void StoreR::endSession(uint64_t session, const navi::AsyncPipePtr &pipe) {
     unsubscribeCapacity(pipe);
     if (_store) { _store->releaseSession(session); }
+    {
+        autil::ScopedLock lock(_catalogLock);
+        for (auto it = _migrationAdmissions.begin(); it != _migrationAdmissions.end();) {
+            if (it->second.session == session) { _migrationAdmittedBytes -= it->second.bytes; it = _migrationAdmissions.erase(it); }
+            else { ++it; }
+        }
+    }
     reportCapacity(_metricsReporterR ? _metricsReporterR->getReporter() : nullptr,
                    _containerBytes - _executionReserveBytes, _store ? _store->remainingBytes() : 0);
     publishCapacity(true);
@@ -102,9 +188,37 @@ void StoreR::endSession(uint64_t session, const navi::AsyncPipePtr &pipe) {
 void StoreR::maintain() {
     if (!_store) { return; }
     _store->expire(autil::TimeUtility::monotonicTimeUs(), 4096);
+    { autil::ScopedLock lock(_catalogLock); expireMigrationAdmissions(autil::TimeUtility::monotonicTimeUs()); }
     const auto reporter = _metricsReporterR ? _metricsReporterR->getReporter() : nullptr;
     reportCapacity(reporter, _containerBytes - _executionReserveBytes, _store->remainingBytes());
     publishCapacity();
+}
+
+void StoreR::expireMigrationAdmissions(int64_t nowUs) {
+    for (auto it = _migrationAdmissions.begin(); it != _migrationAdmissions.end();) {
+        if (it->second.expiresAtUs <= nowUs) { _migrationAdmittedBytes -= it->second.bytes; it = _migrationAdmissions.erase(it); }
+        else { ++it; }
+    }
+}
+
+void StoreR::releaseMigrationAdmission(const std::string &id, uint64_t session) {
+    autil::ScopedLock lock(_catalogLock);
+    auto found = _migrationAdmissions.find(id);
+    if (found != _migrationAdmissions.end() && found->second.session == session) {
+        _migrationAdmittedBytes -= found->second.bytes; _migrationAdmissions.erase(found);
+    }
+}
+
+void StoreR::eraseMigrationAdmissions(const std::string &keyHash, const std::string &parentHash,
+                                      const std::string &generation) {
+    // Caller holds the same catalog lock as tombstone publication.
+    for (auto it = _migrationAdmissions.begin(); it != _migrationAdmissions.end();) {
+        const auto &admission = it->second;
+        if (admission.generation == generation && ((!keyHash.empty() && admission.keyHash == keyHash)
+            || (!parentHash.empty() && admission.parentHash == parentHash))) {
+            _migrationAdmittedBytes -= admission.bytes; it = _migrationAdmissions.erase(it);
+        } else { ++it; }
+    }
 }
 
 void StoreR::publishCapacity(bool force) {
@@ -137,8 +251,15 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
     reply->recordId = request.recordId;
     const int64_t now = autil::TimeUtility::monotonicTimeUs();
     reply->status = static_cast<uint32_t>(StoreResult::MISS);
-    if (!_store || (request.version != 2 && request.version != 3) || request.keyHash.size() != 64) { return reply; }
-    const bool fileRequest = request.version == 3;
+    if (!_store || (request.version != 2 && request.version != 3 && request.version != 4)
+        || request.keyHash.size() != 64) { return reply; }
+    const bool migration = request.version == 4;
+    const auto sourceVersion = migration ? request.sourceVersion : request.version;
+    if (sourceVersion != 2 && sourceVersion != 3) { return reply; }
+    const bool fileRequest = sourceVersion == 3;
+    const bool migrationWrite = migration && (request.action == Action::PUT || request.action == Action::RESERVE);
+    if (migrationWrite && request.remainingTtlUs <= 0) { return reply; }
+    const int64_t ttlUs = migrationWrite ? std::min(_ttlUs, request.remainingTtlUs) : _ttlUs;
     const bool parentRequest = request.action == Action::LIST_FILES || request.action == Action::DELETE_FILES;
     if (fileRequest) {
         if (request.parentHash.size() != 64 || request.groupGeneration.size() > 256) { return reply; }
@@ -201,12 +322,27 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             }
             if (result != StoreResult::OK) { break; }
             _store->eraseFiles(request.parentHash, group);
+            eraseMigrationAdmissions("", request.parentHash, group);
         }
         reply->status = static_cast<uint32_t>(result);
         return reply;
     }
     const std::string chunkPrefix = "chunk:" + request.keyHash + ":";
     const std::string reservationId = "reserve:" + std::to_string(session) + ":" + request.keyHash + ":" + request.recordId;
+    if (request.action == Action::HAS_CHUNK) {
+        if (!migration) { return reply; }
+        const auto &chunk = request.chunk;
+        if (chunk.keyHash != request.keyHash || chunk.generation != request.generation
+            || chunk.chainHash != request.recordId || chunk.chainHash != chunk.calculateHash()) {
+            reply->status = static_cast<uint32_t>(StoreResult::CORRUPT);
+        } else if (draining()) {
+            reply->status = static_cast<uint32_t>(StoreResult::FULL);
+        } else if (_store->containsCommittedChunk(chunkPrefix + chunk.chainHash, chunk.chainHash, now)) {
+            reply->chunk = chunk;
+            reply->status = static_cast<uint32_t>(StoreResult::OK);
+        }
+        return reply;
+    }
     if (request.action == Action::RESERVE) {
         const auto &chunk = request.chunk;
         if ((fileRequest && chunk.index == std::numeric_limits<uint64_t>::max())
@@ -217,15 +353,29 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             return reply;
         }
         autil::ScopedLock lock(_catalogLock);
+        if (draining()) { reply->status = static_cast<uint32_t>(StoreResult::FULL); return reply; }
         if (parentDeleted(request.groupGeneration)) { return reply; }
         std::string deleted;
         if (_store->get("deleted:" + request.keyHash + ":" + request.generation, "", now, deleted) == StoreResult::OK) {
             return reply;
         }
+        expireMigrationAdmissions(now);
+        if (migration && !_migrationAdmissions.count(reservationId)
+            && (_migrationAdmissions.size() >= _migrationReceiveChunks
+                || chunk.length > _migrationReceiveBytes - _migrationAdmittedBytes)) {
+            reply->status = static_cast<uint32_t>(StoreResult::FULL);
+            return reply;
+        }
         reply->status = static_cast<uint32_t>(_store->reserve(
             reservationId, chunkPrefix + chunk.chainHash, chunk.contentHash, chunk.length,
-            now, now + std::min<int64_t>(_ttlUs, 30000000LL), session,
+            now, now + std::min<int64_t>(ttlUs, 30000000LL), session,
             request.parentHash, request.generation));
+        if (migration && reply->status == 0 && !_migrationAdmissions.count(reservationId)) {
+            _migrationAdmissions.emplace(reservationId, MigrationAdmission{
+                session, static_cast<size_t>(chunk.length), now + std::min<int64_t>(ttlUs, 30000000LL),
+                request.keyHash, request.generation, request.parentHash});
+            _migrationAdmittedBytes += chunk.length;
+        }
         return reply;
     }
     if (request.action == Action::GET) {
@@ -236,6 +386,7 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             reply->status = static_cast<uint32_t>(StoreResult::CORRUPT);
             return reply;
         }
+        if (!_store->containsCommittedChunk(chunkPrefix + request.recordId, chunk.chainHash, now)) { return reply; }
         auto result = _store->get(chunkPrefix + request.recordId, chunk.contentHash, now, reply->bytes);
         if (result == StoreResult::OK) { reply->chunk = chunk; }
         reply->status = static_cast<uint32_t>(result);
@@ -250,11 +401,29 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             reply->status = static_cast<uint32_t>(StoreResult::CORRUPT);
             return reply;
         }
+        if (migration) {
+            autil::ScopedLock lock(_catalogLock);
+            const auto admitted = _migrationAdmissions.find(reservationId);
+            if (admitted == _migrationAdmissions.end() || admitted->second.session != session
+                || admitted->second.bytes != chunk.length || admitted->second.expiresAtUs <= now) {
+                reply->status = static_cast<uint32_t>(StoreResult::FULL);
+                return reply;
+            }
+        }
         // Data hashing and copying do not hold the directory lock. A racing
         // deletion is checked again before the new chunk becomes discoverable.
+        if (migration && draining()) { reply->status = static_cast<uint32_t>(StoreResult::FULL); return reply; }
+        StoredChunk descriptor;
+        descriptor.wireVersion = sourceVersion;
+        descriptor.chunk = chunk;
+        descriptor.parentHash = request.parentHash;
+        descriptor.filePath = request.filePath;
+        descriptor.groupGeneration = request.groupGeneration;
+        descriptor.expiresAtUs = now + ttlUs;
         const auto result = _store->put(chunkPrefix + chunk.chainHash, request.bytes,
-                                        chunk.contentHash, now + _ttlUs, false, reservationId, now, request.generation,
-                                        request.parentHash, request.filePath, chunk.offset + chunk.length, chunk.index + 1);
+                                        chunk.contentHash, now + ttlUs, false, reservationId, now, request.generation,
+                                        request.parentHash, request.filePath, chunk.offset + chunk.length, chunk.index + 1,
+                                        &descriptor);
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
     }
     constexpr size_t BUCKET_COUNT = 64;
@@ -278,6 +447,13 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
                            request.generation, request.parentHash, request.filePath);
     };
     autil::ScopedLock lock(_catalogLock);
+    if (migration && request.action == Action::PUT && draining()) {
+        if (!_store->containsCommittedChunk(chunkPrefix + request.chunk.chainHash, request.chunk.chainHash, now)) {
+            _store->erase(chunkPrefix + request.chunk.chainHash);
+        }
+        reply->status = static_cast<uint32_t>(StoreResult::FULL);
+        return reply;
+    }
     const std::string deletedId = "deleted:" + request.keyHash + ":" + request.generation;
     const std::string latestDeletionId = "last_deleted:" + request.keyHash;
     if (request.action == Action::LIST) {
@@ -324,6 +500,7 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
         // The ownership directory survives catalog eviction and bounded header truncation.
         _store->erasePrefix(chunkPrefix, request.generation);
+        eraseMigrationAdmissions(request.keyHash, "", request.generation);
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
             readCatalog(bucket, catalog);
@@ -359,6 +536,14 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         catalog.chunks.push_back(request.chunk);
     }
     reply->status = static_cast<uint32_t>(writeCatalog(bucket, catalog));
+    if (reply->status != 0 && !_store->containsCommittedChunk(chunkPrefix + request.chunk.chainHash,
+                                                            request.chunk.chainHash, now)) {
+        _store->erase(chunkPrefix + request.chunk.chainHash);
+    }
+    if (reply->status == 0 && !_store->markChunkCommitted(chunkPrefix + request.chunk.chainHash,
+                                                       request.chunk.chainHash)) {
+        reply->status = static_cast<uint32_t>(StoreResult::MISS);
+    }
     return reply;
 }
 REGISTER_RESOURCE(StoreR);

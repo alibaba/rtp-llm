@@ -12,7 +12,7 @@ H3 驱动和实际 GPU worker 可以使用不同镜像，插件必须进入执�
 
 客户端新增独立 `NAVI_SCHED_CACHE_WRITE_TIMEOUT_MS`，默认及上限 25s；控制/读取默认 5s、订阅等待默认 15s。旧显式超时、25s 写上限与 quota lease 的兼容规则，以及 H3 SPI 配置映射和测试边界见 [Append 数据阶段预算](append_deadline.md)。
 
-KMonitor 使用已有原生机制；没有额外采集线程池或网络客户端。`NAVI_SCHED_CACHE_KMON_ENABLE=1` 开启，Whale 包装器默认开启；客户端部署需显式设置。`NAVI_SCHED_CACHE_KMON_SINK_ADDRESS` 默认为 HIPPO_SLAVE_IP，`NAVI_SCHED_CACHE_KMON_PORT` 默认 4141，`NAVI_SCHED_CACHE_KMON_TENANT` 默认 default，`NAVI_SCHED_CACHE_KMON_SERVICE` 默认 navi_sched。`NAVI_SCHED_CACHE_DEPLOYMENT_NAME` 可指定部署标签，默认读取 DEPLOYMENT_NAME 或 HIPPO_ROLE。标签仅包含角色、部署和机器信息，不包含 key 或租户请求内容。 缓存两端同时以 STATUS 上报公共 `navi_sched.role.alive`，接入现有 Hippo App 下拉框；空闲时通过 Navi 常驻指标图维持 QPS 序列。缓存面板共用顶部 App、Deployment、Host 和容器角色，全页只有一个 Host 选择器，业务实例地址与 ASI 容器地址都使用它筛选，支持单选、多选和 All。容量指标不带操作/状态标签，操作/状态筛选仅作用于操作类面板。Whale 原生进程没有 Hippo 环境变量时，部署配置注入实际 Carbon App 和角色；容器地址、物理机地址分别使用 KMonitor 原生的主机地址发现与 `/etc/hostinfo` 获取，禁止将物理机当成容器地址。调度执行桶和预测残差桶不属于缓存语义，不伪造该类标签。`packaging/extend_dashboard.py` 同时标准化原有和缓存面板的筛选与图例，保留具体单选、多选，迁移旧的通配选择为 All。
+KMonitor 使用已有原生机制；没有额外采集线程池或网络客户端。`NAVI_SCHED_CACHE_KMON_ENABLE=1` 开启，Whale 包装器默认开启；客户端部署需显式设置。`NAVI_SCHED_CACHE_KMON_SINK_ADDRESS` 默认为 HIPPO_SLAVE_IP，`NAVI_SCHED_CACHE_KMON_PORT` 默认 4141，`NAVI_SCHED_CACHE_KMON_TENANT` 默认 default，`NAVI_SCHED_CACHE_KMON_SERVICE` 默认 navi_sched。`NAVI_SCHED_CACHE_DEPLOYMENT_NAME` 可指定部署标签，默认读取 DEPLOYMENT_NAME 或 HIPPO_ROLE。标签仅包含角色、部署和机器信息，不包含 key 或租户请求内容。 缓存两端同时以 STATUS 上报公共 `navi_sched.role.alive`，接入现有 Hippo App 下拉框；空闲时通过 Navi 常驻指标图维持 QPS 序列。缓存面板共用顶部 App、Deployment、Host 和容器角色，全页只有一个 Host 选择器，业务实例地址与 ASI 容器地址都使用它筛选，支持单选、多选和 All。容量指标不带操作/状态标签，操作/状态筛选仅作用于操作类面板。Whale 原生进程没有 Hippo 环境变量时，部署配置注入实际 Carbon App 和角色；容器地址、物理机地址分别使用 KMonitor 原生的主机地址发现与 `/etc/hostinfo` 获取，禁止将物理机当成容器地址。调度执行桶和预测残差桶不属于缓存语义，不伪造该类标签。`packaging/extend_dashboard.py` 仅更新明确标记为 cache 所有的行和面板；公共行、共享变量、已有筛选及用户选择保持原样，统一消费 NaviSched 已有的变量语义。
 
 缓存指标前缀为 `navi_sched.cache.`，图例只引用实际参与分组的标签，不包含 key。
 
@@ -125,7 +125,11 @@ delete 操作指定 generation，向所有已订阅节点发送请求，清理�
 
 get 返回最长已验证的 bytes 前缀；miss 返回 None。单实例支持并发读取，每次调用有独立的 collector、请求身份和完成 closure；同一查询的写入仍要求调用方串行化。append 返回追加后的累计字节数。key 的 Python 字段采用 snake_case，类型名沿用 C++ 命名。
 
-独立安装入口为 navi-sched-cache-server，也支持 python -m navi_sched.cache.server。配置逐项读取环境变量。NaviSchedCacheServer 负责配置、容器规格、native runtime 生命周期和健康检查。Whale/Carbon 负责就绪后的 VIPServer 发布及退出时的摘除。Python 不承担块传输与 hash。SIGINT/SIGTERM 使用 sigwait 等待，不增加轮询线程。SIGUSR1 迁移流程按用户要求暂缓。
+独立安装入口为 navi-sched-cache-server，也支持 python -m navi_sched.cache.server。配置逐项读取环境变量。NaviSchedCacheServer 负责配置、容器规格、native runtime 生命周期和健康检查。Whale/Carbon 负责就绪后的 VIPServer 发布及退出时的摘除。Python 不承担块传输与 hash。SIGUSR1、SIGTERM、SIGINT、SIGHUP、SIGQUIT 使用 sigwait 等待，不增加轮询线程。
+
+退出迁移实现位于 cache 内，尚须完成真实多节点及信号测试、打包和部署验收后才能视为上线。节点进入 draining 后拒绝新空间申请，由 Navi 常驻图适度并发迁移已提交且完整校验的 chunk；按剩余容量优先选择没有同一 chunk 的节点，先申请空间再传输。全局和单目标并发数、在途字节均有界，接收端也限制全部迁移发送方合计的申请量。没有迁移总预算；单次 RPC 超时后切换，任务收敛即退出，未完成的数据允许丢失且不可见。
+
+迁移复用服务端已有 GIG 订阅及客户端 ChannelR。出站图由不加载存储 biz 的独立 Navi 客户端实例执行，不另开监听、不自行建连接池；这样使用既有 directLocation 接口时不会被服务端本地同名 biz 截获。不修改 Navi/GIG。关闭时先取消本节点图和出站通道，再通过 StoreR 的已有 AsyncPipe 唤醒入站 StreamKernel，由应用 kernel 中止图并正常释放会话配额，随后按 Navi.stop、GigRpcServer::release 的顺序释放框架。StoreR 关闭标记同时拒绝新会话，避免仍存活的远端客户端阻止快照释放。
 
 服务端逐项配置服务域、监听端口、执行预留和 TTL。客户端通过 VIPServer 域和 jmenv 配置 GIG 订阅。客户端配置含副本数、块大小、超时和批次上限。缺少生产发现配置时明确失败，不自动切换固定 IP。
 

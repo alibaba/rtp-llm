@@ -4,6 +4,33 @@
 
 namespace navi_sched {
 namespace cache {
+TEST(OperationTest, MigrationEnvelopePreservesSourceIdentityAndRemainingLifetime) {
+    OperationData request;
+    request.version = 4;
+    request.sourceVersion = 3;
+    request.action = Action::HAS_CHUNK;
+    request.parentHash = sha256("tenant-request");
+    request.filePath = "step/state.tensor";
+    request.groupGeneration = "attempt-3";
+    request.remainingTtlUs = 1234567;
+    request.nodeId = sha256("source-instance");
+    request.keyHash = fileKeyHash(request.parentHash, request.filePath);
+    auto decoded = OperationData::decode(request.encode());
+    EXPECT_EQ(4, decoded->version);
+    EXPECT_EQ(3, decoded->sourceVersion);
+    EXPECT_EQ(Action::HAS_CHUNK, decoded->action);
+    EXPECT_EQ(request.parentHash, decoded->parentHash);
+    EXPECT_EQ(request.filePath, decoded->filePath);
+    EXPECT_EQ(request.groupGeneration, decoded->groupGeneration);
+    EXPECT_EQ(request.remainingTtlUs, decoded->remainingTtlUs);
+    EXPECT_EQ(request.nodeId, decoded->nodeId);
+    request.sourceVersion = 4;
+    EXPECT_THROW(OperationData::decode(request.encode()), std::invalid_argument);
+    request.sourceVersion = 2;
+    request.remainingTtlUs = -1;
+    EXPECT_THROW(OperationData::decode(request.encode()), std::invalid_argument);
+}
+
 TEST(OperationTest, HealthChecksStorageWithoutRequiringFreeCapacity) {
     StoreR resource;
     EXPECT_FALSE(resource.healthy());
@@ -259,6 +286,95 @@ TEST(OperationTest, ParentDeletionReclaimsAllFilesOrphansAndPendingQuota) {
     kept.action = Action::RESERVE;
     EXPECT_NE(0, resource.execute(kept, 7)->status);
     resource.endSession(7, nullptr);
+}
+
+TEST(OperationTest, FailedCatalogPublicationReclaimsOnlyUncommittedPayload) {
+    const auto run = [&](bool retryCommittedChunk) {
+        SCOPED_TRACE(retryCommittedChunk ? "repair previously committed chunk" : "publish new uncommitted chunk");
+        StoreR resource;
+        resource._store = std::make_unique<MemoryStore>(65536);
+        const auto prepare = [&](OperationData &op, const std::string &value, uint64_t index,
+                                 const std::string &previous) {
+            op.keyHash = sha256("catalog-admission-failure");
+            op.generation = "generation";
+            op.chunk.keyHash = op.keyHash; op.chunk.generation = op.generation;
+            op.chunk.attemptId = "attempt"; op.chunk.index = index;
+            op.chunk.offset = index * 1024; op.chunk.length = value.size();
+            op.chunk.previousHash = previous.empty() ? prefixRoot(op.keyHash, op.generation) : previous;
+            op.chunk.contentHash = sha256(value); op.chunk.chainHash = op.chunk.calculateHash();
+            op.recordId = op.chunk.chainHash;
+        };
+        OperationData prefix;
+        const std::string prefixBytes(1024, 'p');
+        prepare(prefix, prefixBytes, 0, "");
+        prefix.action = Action::RESERVE;
+        ASSERT_EQ(0, resource.execute(prefix, 7)->status);
+        prefix.action = Action::PUT; prefix.bytes = prefixBytes;
+        ASSERT_EQ(0, resource.execute(prefix, 7)->status);
+        const auto prefixId = "chunk:" + prefix.keyHash + ":" + prefix.chunk.chainHash;
+        const size_t prefixBucket = std::stoul(prefix.chunk.chainHash.substr(0, 2), nullptr, 16) % 64;
+        const auto prefixCatalog = "catalog:" + prefix.keyHash + ":" + std::to_string(prefixBucket);
+        const auto pin = [&](const std::string &id) {
+            auto *handle = resource._store->_cache->Lookup(id);
+            return std::shared_ptr<autil::CacheBase::Handle>(handle, [&](autil::CacheBase::Handle *value) {
+                if (value) { resource._store->_cache->Release(value); }
+            });
+        };
+        auto prefixPin = pin(prefixId);
+        auto catalogPin = pin(prefixCatalog);
+        ASSERT_TRUE(prefixPin); ASSERT_TRUE(catalogPin);
+        OperationData attempted;
+        std::shared_ptr<autil::CacheBase::Handle> attemptedPin;
+        std::string attemptedId;
+        const std::string nextBytes(1024, 'n');
+        if (retryCommittedChunk) {
+            // An absent catalog forces actual repair instead of an identical no-op retry.
+            resource._store->erase(prefixCatalog);
+            prepare(attempted, prefixBytes, 0, "");
+            attempted.bytes = prefixBytes;
+            attemptedId = prefixId;
+        } else {
+            prepare(attempted, nextBytes, 1, prefix.chunk.chainHash);
+            attempted.action = Action::RESERVE;
+            ASSERT_EQ(0, resource.execute(attempted, 7)->status);
+            attemptedId = "chunk:" + attempted.keyHash + ":" + attempted.chunk.chainHash;
+            StoredChunk descriptor;
+            descriptor.chunk = attempted.chunk;
+            descriptor.expiresAtUs = INT64_MAX;
+            const auto reservation = "reserve:7:" + attempted.keyHash + ":" + attempted.recordId;
+            // Materialize the same complete, hash-checked PUT stage so its handle
+            // can be pinned before forcing the following catalog admission to fail.
+            ASSERT_EQ(StoreResult::OK, resource._store->put(attemptedId, nextBytes,
+                attempted.chunk.contentHash, descriptor.expiresAtUs, false, reservation, 1,
+                attempted.generation, "", "", 2048, 2, &descriptor));
+            ASSERT_FALSE(resource._store->containsCommittedChunk(attemptedId, attempted.chunk.chainHash, 1));
+            attemptedPin = pin(attemptedId);
+            ASSERT_TRUE(attemptedPin);
+            attempted.bytes = nextBytes;
+        }
+        ASSERT_EQ(0, resource._store->pendingReservations());
+        // All current charges are pinned. Replacing/repairing the catalog now
+        // requires additional capacity and cannot evict the tested payloads.
+        resource._store->setCapacity(resource._store->usedBytes());
+        attempted.action = Action::PUT;
+        EXPECT_EQ(static_cast<uint32_t>(StoreResult::FULL), resource.execute(attempted, 7)->status);
+        EXPECT_EQ(0, resource._store->pendingReservations());
+        attempted.action = Action::GET;
+        const auto result = resource.execute(attempted);
+        if (retryCommittedChunk) {
+            EXPECT_EQ(0, result->status); EXPECT_EQ(prefixBytes, result->bytes);
+            EXPECT_TRUE(resource._store->containsCommittedChunk(attemptedId, attempted.chunk.chainHash, 1));
+        } else {
+            EXPECT_EQ(static_cast<uint32_t>(StoreResult::MISS), result->status);
+            EXPECT_TRUE(result->bytes.empty());
+            std::string removed;
+            EXPECT_EQ(StoreResult::MISS, resource._store->get(attemptedId, attempted.chunk.contentHash, 1, removed));
+        }
+        prefix.action = Action::GET;
+        EXPECT_EQ(prefixBytes, resource.execute(prefix)->bytes);
+    };
+    run(false);
+    run(true);
 }
 
 } // namespace cache

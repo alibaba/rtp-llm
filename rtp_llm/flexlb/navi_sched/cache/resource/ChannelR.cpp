@@ -69,6 +69,9 @@ std::shared_ptr<OperationData> copyRequest(const OperationData &source, uint64_t
     target->filePath = source.filePath;
     target->groupGeneration = source.groupGeneration;
     target->files = source.files;
+    target->sourceVersion = source.sourceVersion;
+    target->remainingTtlUs = source.remainingTtlUs;
+    target->nodeId = source.nodeId;
     target->requestId = id;
     return target;
 }

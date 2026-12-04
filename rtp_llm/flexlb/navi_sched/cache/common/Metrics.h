@@ -31,5 +31,10 @@ void reportClientKeys(const CacheMetrics &metrics, size_t keys, size_t bytes,
 void reportRemoval(const kmonitor::MetricsReporterPtr &reporter, const std::string &reason,
                    size_t bytes, bool chunk);
 void reportCapacity(const kmonitor::MetricsReporterPtr &reporter, size_t budget, size_t remaining);
+void reportMigrationState(const kmonitor::MetricsReporterPtr &reporter, bool draining,
+                          size_t chunks, size_t bytes);
+void reportMigrationTransfer(const kmonitor::MetricsReporterPtr &reporter, const std::string &outcome,
+                             size_t bytes, double latencyMs);
+void reportMigrationDelete(const kmonitor::MetricsReporterPtr &reporter, bool success, double latencyMs);
 } // namespace cache
 } // namespace navi_sched

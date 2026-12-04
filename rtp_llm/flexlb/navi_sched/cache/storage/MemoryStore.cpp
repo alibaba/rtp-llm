@@ -131,7 +131,8 @@ void MemoryStore::destroy(const autil::StringView &, void *value, const autil::C
 StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
                              const std::string &expectedHash, int64_t expiresAtUs, bool replace,
                              const std::string &reservationId, int64_t nowUs, const std::string &generation,
-                             const std::string &parentHash, const std::string &filePath, uint64_t fileEndOffset, uint64_t fileChunkCount) {
+                             const std::string &parentHash, const std::string &filePath, uint64_t fileEndOffset, uint64_t fileChunkCount,
+                             const StoredChunk *descriptor) {
     if (id.empty() || expiresAtUs <= 0 || sha256(bytes) != expectedHash) {
         return StoreResult::CORRUPT;
     }
@@ -150,7 +151,18 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     entry->bytes = bytes;
     entry->hash = expectedHash;
     entry->expiresAtUs = expiresAtUs;
-    const size_t charge = sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity()
+    size_t descriptorCharge = 0;
+    if (descriptor) {
+        entry->descriptor = std::make_unique<StoredChunk>(*descriptor);
+        if (!descriptorMatches(*entry, id, descriptor->chunk.chainHash)) { return StoreResult::CORRUPT; }
+        const auto &saved = *entry->descriptor;
+        const auto &chunk = saved.chunk;
+        descriptorCharge = sizeof(StoredChunk) + saved.parentHash.capacity() + saved.filePath.capacity()
+            + saved.groupGeneration.capacity() + chunk.keyHash.capacity() + chunk.generation.capacity()
+            + chunk.attemptId.capacity() + chunk.previousHash.capacity() + chunk.contentHash.capacity()
+            + chunk.chainHash.capacity();
+    }
+    const size_t charge = descriptorCharge + sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity()
         + entry->id.capacity() + entry->generation.capacity() + id.size()
         + entry->parentHash.capacity() + entry->filePath.capacity()
         + (parentHash.empty() ? 0 : parentHash.size() + 24 * sizeof(void *))
@@ -163,8 +175,16 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
         const auto *entry = static_cast<const Entry *>(_cache->Value(existing));
         const bool same = entry->hash == expectedHash && entry->bytes == bytes;
         const bool expired = nowUs > 0 && entry->expiresAtUs <= nowUs;
+        bool existingDescriptorMatches = true;
+        try {
+            existingDescriptorMatches = !descriptor || descriptorMatches(*entry, id, descriptor->chunk.chainHash);
+        } catch (...) { _cache->Release(existing); throw; }
         _cache->Release(existing);
         if (!expired && (same || !replace)) {
+            // A retry cannot attach uncharged metadata to an older entry.
+            if (same && !existingDescriptorMatches) {
+                return StoreResult::CONFLICT;
+            }
             if (same) {
                 auto lease = _leases.find(reservationId);
                 if (lease != _leases.end()) { releaseLease(lease); }
@@ -200,6 +220,148 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
         _cache->Release(handle);
         throw;
     }
+    _cache->Release(handle);
+    return StoreResult::OK;
+}
+
+bool MemoryStore::descriptorMatches(const Entry &entry, const std::string &id,
+                                     const std::string &chainHash) {
+    if (!entry.chunk || !entry.descriptor) { return false; }
+    const auto &saved = *entry.descriptor;
+    const auto &chunk = saved.chunk;
+    return (saved.wireVersion == 2 || saved.wireVersion == 3)
+        && chunk.chainHash == chainHash && chunk.chainHash == chunk.calculateHash()
+        && id == "chunk:" + chunk.keyHash + ":" + chunk.chainHash
+        && entry.id == id && entry.generation == chunk.generation
+        && entry.parentHash == saved.parentHash && entry.filePath == saved.filePath
+        && entry.expiresAtUs == saved.expiresAtUs && chunk.contentHash == entry.hash
+        && chunk.length == entry.bytes.size();
+}
+
+bool MemoryStore::markChunkCommitted(const std::string &id, const std::string &chainHash) {
+    autil::ScopedLock lock(_writeLock);
+    auto *handle = _cache->Lookup(id);
+    if (!handle) { return false; }
+    auto *entry = static_cast<Entry *>(_cache->Value(handle));
+    bool valid = false;
+    try {
+        valid = descriptorMatches(*entry, id, chainHash);
+        if (valid) { entry->committed = true; }
+    } catch (...) { _cache->Release(handle); throw; }
+    _cache->Release(handle);
+    return valid;
+}
+
+bool MemoryStore::markChunkMigrated(const std::string &id, const std::string &chainHash, int64_t nowUs) {
+    autil::ScopedLock lock(_writeLock);
+    auto *handle = _cache->Lookup(id);
+    if (!handle) { return false; }
+    auto *entry = static_cast<Entry *>(_cache->Value(handle));
+    bool valid = false;
+    try {
+        valid = entry->committed && entry->expiresAtUs > nowUs && descriptorMatches(*entry, id, chainHash);
+        if (valid) { entry->migrationComplete = true; }
+    } catch (...) { _cache->Release(handle); throw; }
+    _cache->Release(handle);
+    return valid;
+}
+
+bool MemoryStore::containsCommittedChunk(const std::string &id, const std::string &chainHash,
+                                        int64_t nowUs) const {
+    autil::ScopedLock lock(_writeLock);
+    auto *handle = _cache->Lookup(id);
+    if (!handle) { return false; }
+    const auto *entry = static_cast<const Entry *>(_cache->Value(handle));
+    bool present = false;
+    try {
+        present = entry->committed && entry->expiresAtUs > nowUs && descriptorMatches(*entry, id, chainHash);
+    } catch (...) { _cache->Release(handle); throw; }
+    _cache->Release(handle);
+    return present;
+}
+
+size_t MemoryStore::pendingReservations() const {
+    autil::ScopedLock lock(_writeLock);
+    return _leases.size();
+}
+
+MemoryStore::ChunkPage MemoryStore::listCommittedChunks(
+        const std::string &afterId, size_t maxItems, size_t maxScanned, int64_t nowUs) {
+    if (maxItems == 0 || maxScanned == 0) { throw std::invalid_argument("chunk page limits must be positive"); }
+    ChunkPage page;
+    page.nextId = afterId;
+    autil::ScopedLock lock(_writeLock);
+    size_t scanned = 0;
+    while (scanned < maxScanned && page.chunks.size() < maxItems) {
+        std::string id;
+        {
+            autil::ScopedLock directoryLock(_removals->directoryLock);
+            auto next = page.nextId < "chunk:" ? _removals->entries.lower_bound("chunk:")
+                                               : _removals->entries.upper_bound(page.nextId);
+            if (next == _removals->entries.end() || next->first.compare(0, 6, "chunk:") != 0) {
+                page.done = true; break;
+            }
+            id = next->first;
+        }
+        page.nextId = id;
+        ++scanned;
+        auto *handle = _cache->Lookup(id);
+        if (!handle) { continue; }
+        const auto *entry = static_cast<const Entry *>(_cache->Value(handle));
+        try {
+            if (entry->committed && !entry->migrationComplete && entry->descriptor && entry->expiresAtUs > nowUs
+                && descriptorMatches(*entry, id, entry->descriptor->chunk.chainHash)) {
+                page.chunks.push_back(*entry->descriptor);
+            }
+        } catch (...) { _cache->Release(handle); throw; }
+        _cache->Release(handle);
+    }
+    if (!page.done) {
+        autil::ScopedLock directoryLock(_removals->directoryLock);
+        auto next = page.nextId < "chunk:" ? _removals->entries.lower_bound("chunk:")
+                                           : _removals->entries.upper_bound(page.nextId);
+        page.done = next == _removals->entries.end() || next->first.compare(0, 6, "chunk:") != 0;
+    }
+    return page;
+}
+
+StoreResult MemoryStore::readCommittedChunk(const std::string &id, const std::string &chainHash,
+                                           int64_t nowUs, StoredChunk &descriptor, std::string &bytes) {
+    descriptor = StoredChunk(); bytes.clear();
+    autil::CacheBase::Handle *handle = nullptr;
+    const Entry *entry = nullptr;
+    StoredChunk saved;
+    {
+        autil::ScopedLock lock(_writeLock);
+        handle = _cache->Lookup(id);
+        if (!handle) { return StoreResult::MISS; }
+        entry = static_cast<const Entry *>(_cache->Value(handle));
+        if (!entry->committed || entry->expiresAtUs <= nowUs) {
+            _cache->Release(handle); return StoreResult::MISS;
+        }
+        try {
+            if (!descriptorMatches(*entry, id, chainHash)) {
+                _cache->Release(handle); return StoreResult::CORRUPT;
+            }
+            saved = *entry->descriptor; saved.migrationComplete = entry->migrationComplete;
+        } catch (...) { _cache->Release(handle); throw; }
+    }
+    // Hash and copy at most one immutable payload outside the write lock.
+    try {
+        if (sha256(entry->bytes) != saved.chunk.contentHash) {
+            _cache->Release(handle); return StoreResult::CORRUPT;
+        }
+        std::string copied = entry->bytes;
+        bool live = false;
+        {
+            autil::ScopedLock lock(_writeLock);
+            auto *current = _cache->Lookup(id);
+            live = current && _cache->Value(current) == entry && entry->committed && entry->expiresAtUs > nowUs;
+            if (current) { _cache->Release(current); }
+        }
+        if (!live) { _cache->Release(handle); return StoreResult::MISS; }
+        descriptor = std::move(saved); bytes.swap(copied);
+    } catch (...) { _cache->Release(handle); throw; }
     _cache->Release(handle);
     return StoreResult::OK;
 }

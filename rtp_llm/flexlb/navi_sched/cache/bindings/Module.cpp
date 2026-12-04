@@ -5,6 +5,7 @@
 #include "common/Prefix.h"
 #include "data/OperationData.h"
 #include "graph/Runtime.h"
+#include "resource/MigrationR.h"
 #include "storage/MemoryStore.h"
 
 namespace py = pybind11;
@@ -91,8 +92,21 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
         .def(py::init<>()).def_readwrite("host", &Node::host)
         .def_readwrite("port", &Node::port).def_readwrite("biz", &Node::biz)
         .def_readonly("available_bytes", &Node::availableBytes);
+    py::class_<MigrationOptions>(m, "_MigrationOptions")
+        .def(py::init<>())
+        .def_readwrite("enabled", &MigrationOptions::enabled)
+        .def_readwrite("rpc_timeout_ms", &MigrationOptions::rpcTimeoutMs)
+        .def_readwrite("max_chunks", &MigrationOptions::maxChunks)
+        .def_readwrite("max_bytes", &MigrationOptions::maxBytes)
+        .def_readwrite("per_target_chunks", &MigrationOptions::perTargetChunks)
+        .def_readwrite("per_target_bytes", &MigrationOptions::perTargetBytes)
+        .def_readwrite("max_targets", &MigrationOptions::maxTargets)
+        .def_readwrite("max_pending_deletes", &MigrationOptions::maxPendingDeletes)
+        .def_readwrite("max_delete_bytes", &MigrationOptions::maxDeleteBytes);
     py::class_<Runtime>(m, "_Runtime")
         .def(py::init<>())
+        .def("configure_migration", &Runtime::configureMigration)
+        .def("drain", &Runtime::drain, py::call_guard<py::gil_scoped_release>())
         .def("start", &Runtime::start, py::arg("name"), py::arg("biz"), py::arg("config"),
              py::arg("port"), py::arg("http_port") = 0, py::call_guard<py::gil_scoped_release>())
         .def("close", &Runtime::stop, py::call_guard<py::gil_scoped_release>())

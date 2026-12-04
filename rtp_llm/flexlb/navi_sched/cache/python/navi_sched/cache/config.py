@@ -5,6 +5,14 @@ import json
 import os
 
 
+def _boolean(value):
+    if type(value) is bool:
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false", "1", "0"):
+        return value.lower() in ("true", "1")
+    raise ValueError("boolean environment values must be true, false, 1 or 0")
+
+
 def _settings(fields):
     values = {}
     for name, (variable, convert, default) in fields.items():
@@ -88,17 +96,37 @@ class NaviSchedCacheServerConfig:
     ttl_seconds: int = 86400
     processing_size: int = 8192
     queue_size: int = 8192
+    jmenv_domain: str = "jmenv.tbsite.net"
+    migration_enabled: bool = True
+    migration_rpc_timeout_ms: int = 3000
+    migration_max_chunks: int = 8
+    migration_max_bytes: int = 64 * 1024 * 1024
+    migration_per_target_chunks: int = 2
+    migration_per_target_bytes: int = 16 * 1024 * 1024
+    migration_max_targets: int = 4096
+    migration_max_pending_deletes: int = 32
+    migration_max_delete_bytes: int = 16 * 1024 * 1024
 
     @classmethod
     def from_env(cls):
         return cls(**_settings({
             "vip_domain": ("VIP_DOMAIN", str, ""),
+            "jmenv_domain": ("JMENV_DOMAIN", str, "jmenv.tbsite.net"),
             "port": ("PORT", int, 0),
             "http_port": ("HTTP_PORT", int, 0),
             "execution_reserve_bytes": ("EXECUTION_RESERVE_BYTES", int, 5 * 1024 * 1024 * 1024),
             "ttl_seconds": ("TTL_SECONDS", int, 86400),
             "processing_size": ("SERVER_PROCESSING_SIZE", int, 8192),
             "queue_size": ("SERVER_QUEUE_SIZE", int, 8192),
+            "migration_enabled": ("MIGRATION_ENABLED", _boolean, True),
+            "migration_rpc_timeout_ms": ("MIGRATION_RPC_TIMEOUT_MS", int, 3000),
+            "migration_max_chunks": ("MIGRATION_MAX_CHUNKS", int, 8),
+            "migration_max_bytes": ("MIGRATION_MAX_BYTES", int, 64 * 1024 * 1024),
+            "migration_per_target_chunks": ("MIGRATION_PER_TARGET_CHUNKS", int, 2),
+            "migration_per_target_bytes": ("MIGRATION_PER_TARGET_BYTES", int, 16 * 1024 * 1024),
+            "migration_max_targets": ("MIGRATION_MAX_TARGETS", int, 4096),
+            "migration_max_pending_deletes": ("MIGRATION_MAX_PENDING_DELETES", int, 32),
+            "migration_max_delete_bytes": ("MIGRATION_MAX_DELETE_BYTES", int, 16 * 1024 * 1024),
         }))
 
     @property
@@ -113,12 +141,32 @@ class NaviSchedCacheServerConfig:
             raise ValueError("invalid execution reserve or TTL")
         if not (0 <= self.port < 65536 and 0 <= self.http_port < 65536):
             raise ValueError("invalid listen port")
+        if type(self.migration_enabled) is not bool:
+            raise ValueError("migration_enabled must be a boolean")
+        # Keep these bounds identical to MigrationOptions::valid(). Only RPCs
+        # have timeouts; migration has no overall time budget.
+        bounds = {
+            "migration_rpc_timeout_ms": (1, 25000),
+            "migration_max_chunks": (1, 1024),
+            "migration_max_bytes": (8 * 1024 * 1024, 256 * 1024 * 1024),
+            "migration_per_target_chunks": (1, self.migration_max_chunks),
+            "migration_per_target_bytes": (8 * 1024 * 1024, self.migration_max_bytes),
+            "migration_max_targets": (1, 65536),
+            "migration_max_pending_deletes": (1, 1024),
+            "migration_max_delete_bytes": (4 * 1024 * 1024, 256 * 1024 * 1024),
+        }
+        for name, (minimum, maximum) in bounds.items():
+            value = getattr(self, name)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{name} must be an integer in [{minimum}, {maximum}]")
+        if self.migration_enabled and self.vip_domain and not self.jmenv_domain:
+            raise ValueError("migration VIP subscription requires jmenv_domain")
 
 
 def runtime_config(config, *, server=False, container_bytes=0):
     biz = config.server_biz if server else "navi_sched.cache.client"
     subscriptions = {"local": []}
-    if config.vip_domain and not server:
+    if config.vip_domain and (not server or config.migration_enabled):
         subscriptions["vip"] = {
             "jmenv_dom": config.jmenv_domain,
             "services": [config.vip_domain],
@@ -144,6 +192,8 @@ def runtime_config(config, *, server=False, container_bytes=0):
                 "container_bytes": container_bytes,
                 "execution_reserve_bytes": config.execution_reserve_bytes,
                 "ttl_us": config.ttl_seconds * 1000000,
+                "migration_receive_chunks": config.migration_max_chunks,
+                "migration_receive_bytes": config.migration_max_bytes,
             },
         })
     return json.dumps({

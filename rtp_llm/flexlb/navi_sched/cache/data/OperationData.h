@@ -9,7 +9,7 @@ namespace cache {
 
 extern const std::string OPERATION_TYPE_ID;
 extern const std::string REQUEST_DATA_NAME;
-enum class Action : uint32_t { PUT = 0, LIST = 1, GET = 2, DELETE_GENERATION = 3, RESERVE = 4, CAPACITY = 5, LIST_FILES = 6, DELETE_FILES = 7 };
+enum class Action : uint32_t { PUT = 0, LIST = 1, GET = 2, DELETE_GENERATION = 3, RESERVE = 4, CAPACITY = 5, LIST_FILES = 6, DELETE_FILES = 7, HAS_CHUNK = 8 };
 
 struct FileInfo {
     std::string filePath;
@@ -42,6 +42,11 @@ public:
     std::string filePath;
     std::string groupGeneration;
     std::vector<FileInfo> files;
+    // Version 4 is internal migration traffic. Normal clients retain versions
+    // 2/3; the original identity and remaining lifetime survive another hop.
+    uint32_t sourceVersion = 2;
+    int64_t remainingTtlUs = 0;
+    std::string nodeId;
 };
 
 void writeChunk(autil::DataBuffer &buffer, const Chunk &chunk);

@@ -9,6 +9,7 @@
 #include "autil/Lock.h"
 #include "common/Metrics.h"
 #include "data/OperationData.h"
+#include "resource/MigrationR.h"
 
 namespace multi_call { class GigRpcServer; class SearchService; }
 namespace navi { class Navi; class NaviUserResult; }
@@ -22,6 +23,7 @@ struct Node {
 };
 
 class ChannelR;
+class StoreR;
 
 class Runtime {
 public:
@@ -30,6 +32,8 @@ public:
     void start(const std::string &name, const std::string &biz, const std::string &config,
                int32_t port, int32_t httpPort = 0);
     void stop();
+    void configureMigration(const MigrationOptions &options);
+    std::map<std::string, int64_t> drain();
     int32_t port() const;
     std::vector<Node> nodes(const std::string &biz) const;
     std::vector<Node> waitNodes(const std::string &biz, int64_t timeoutMs) const;
@@ -48,9 +52,14 @@ private:
     mutable autil::ThreadMutex _stateLock;
     std::string _biz;
     std::shared_ptr<navi::Navi> _navi;
+    std::shared_ptr<navi::Navi> _clientNavi;
     std::shared_ptr<multi_call::GigRpcServer> _server;
     std::shared_ptr<multi_call::SearchService> _search;
     std::shared_ptr<ChannelR> _channels;
+    std::shared_ptr<StoreR> _store;
+    MigrationOptions _migrationOptions;
+    std::shared_ptr<MigrationR> _migration;
+    std::shared_ptr<navi::NaviUserResult> _migrationGraph;
     CacheMetrics _metrics;
     std::shared_ptr<navi::NaviUserResult> _metricsGraph;
 };
