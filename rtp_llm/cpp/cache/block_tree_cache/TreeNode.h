@@ -19,6 +19,23 @@ struct TreeNode {
     std::vector<GroupSetResource>               group_set_resources;
     size_t                                      non_owner_transfer_ref_count{0};
     bool                                        is_resident{false};  // Must never change from true to false.
+
+    // A partial payload replacement can leave groups from different producers.
+    CacheBlockOrigin blockOrigin() const {
+        CacheBlockOrigin value = CacheBlockOrigin::Unknown;
+        bool have_value = false;
+        for (const auto& resource : group_set_resources) {
+            if (resource.getTopTier() == Tier::NONE) {
+                continue;
+            }
+            if (have_value && value != resource.origin) {
+                return CacheBlockOrigin::Unknown;
+            }
+            value = resource.origin;
+            have_value = true;
+        }
+        return value;
+    }
 };
 
 }  // namespace rtp_llm

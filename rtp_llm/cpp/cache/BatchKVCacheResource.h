@@ -252,6 +252,7 @@ public:
         std::swap(decode_eos_at_, other.decode_eos_at_);
         std::swap(decode_deadline_, other.decode_deadline_);
         std::swap(prefill_computed_end_, other.prefill_computed_end_);
+        handoff_origins_.swap(other.handoff_origins_);
         swapBlockStorage(other);
     }
 
@@ -365,6 +366,16 @@ public:
         return true;
     }
     const auto& prefillComputedEnd() const { return prefill_computed_end_; }
+    void recordHandoffOrigins(int64_t end, std::optional<CacheReuseOriginPrefix> prefill, CacheReuseOriginPrefix decode) {
+        handoff_origins_ = std::make_shared<const CacheHandoffOrigins>(
+            CacheHandoffOrigins{end, std::move(prefill), std::move(decode)});
+    }
+    CacheBlockOrigin handoffBlockOrigin(size_t index, size_t stride) const {
+        if (handoff_origins_) return handoff_origins_->origin(index, stride);
+        return blockComputeOrigin(index, stride, prefill_computed_end_.value_or(-1)) == CacheBlockOrigin::Decode
+                   ? CacheBlockOrigin::Decode : CacheBlockOrigin::Unknown;
+    }
+    void copyHandoffOriginsFrom(const BatchKVCacheResource& source) { handoff_origins_ = source.handoff_origins_; }
 
 private:
     mutable bool                 decode_completion_submitted_{false};
@@ -372,6 +383,7 @@ private:
     mutable size_t               decode_attempts_{0};
     mutable std::optional<DecodePublicationClock::time_point> decode_eos_at_, decode_deadline_;
     mutable std::optional<int64_t> prefill_computed_end_;
+    std::shared_ptr<const CacheHandoffOrigins> handoff_origins_;
     void resetDecodePublication() {
         decode_publication_keys.reset();
         dspark_decode_publication_unit = 0;
@@ -384,6 +396,7 @@ private:
         decode_completion_submitted_ = decode_preparing_ = false;
         decode_attempts_ = 0;
         decode_eos_at_.reset(); decode_deadline_.reset(); prefill_computed_end_.reset();
+        handoff_origins_.reset();
     }
     std::vector<KVCacheResource> batch_resource;  // [batch_size]
     bool                         cache_keys_initialized_{false};

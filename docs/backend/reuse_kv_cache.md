@@ -30,6 +30,23 @@ pipeline.stop()
 
 ```
 
+## Reuse length by block origin
+
+RTP attributes each complete logical block to the stage that finished computing it.
+For example, with 16 tokens per block and a Prefill handoff at token count 20,
+the first block is Prefill and a second block completed by Decode is Decode.
+Copying or writing back a block preserves its known origin.
+
+The metrics `rtp_llm_stream_cache_prefill_origin_reuse_length`,
+`rtp_llm_stream_cache_decode_origin_reuse_length`, and
+`rtp_llm_stream_cache_unknown_origin_reuse_length` count tokens in the prefix
+actually reused by a request. Their sum gives its total reuse length. Historical
+entries, unsupported metadata, and ambiguous sources contribute to unknown.
+
+Remote attribution requires a KVCM server that stores `cache_key_metas` and an
+RTP build linked against its matching client RPM (`KVCM_HAS_CACHE_KEY_META`).
+RTP writes the one-byte tags `P` and `D` alongside the existing cache keys.
+
 ## Cache Tiers (L1 / L2 / L3)
 
 Reused KV cache can live in three local tiers, each controlled by its own independent switch:

@@ -577,14 +577,23 @@ TEST(BlockTreeStorerTest, RemoteReuseIntervalFiltersWritesBeforePinningAndKeepsT
         resources[i][0].device_blocks = holder[i];
     }
 
-    env.cache->insert(keys, resources, Tier::DEVICE, false, {}, 0, keys.size());
+    using Origin = CacheBlockOrigin;
+    const std::vector<Origin> origins{Origin::Prefill, Origin::Unknown, Origin::Decode};
+    env.cache->insert(keys, resources, Tier::DEVICE, false, {}, 0, keys.size(), origins);
     EXPECT_EQ(backend->submittedCount(), 0u);
     EXPECT_EQ(env.cache->getKeySnapshot().keys, keys);
     for (const auto& blocks : holder) {
         EXPECT_EQ(env.device_pools[0]->refCount(blocks[0]), 2u);  // Request + tree, no remote pin.
     }
 
-    env.cache->insert(keys, resources, Tier::DEVICE, false, {}, 1, 2);
+    auto local = env.cache->match(keys, {}, false);
+    EXPECT_EQ(local.block_origins, origins);
+    releaseRequestRefsForTest(*env.cache, local.matched_device_resources);
+
+    backend->inspect_write = [](const StorageRequest& request) {
+        EXPECT_EQ(request.block_origins, (std::vector<Origin>{Origin::Prefill, Origin::Decode}));
+    };
+    env.cache->insert(keys, resources, Tier::DEVICE, false, {}, 1, 2, origins);
     EXPECT_EQ(backend->submittedCount(), 1u);
     EXPECT_EQ(env.device_pools[0]->refCount(holder[0][0]), 3u);
     EXPECT_EQ(env.device_pools[0]->refCount(holder[1][0]), 2u);
@@ -593,6 +602,7 @@ TEST(BlockTreeStorerTest, RemoteReuseIntervalFiltersWritesBeforePinningAndKeepsT
     EXPECT_EQ(backend->keys(), (CacheKeysType{100, 102}));
     EXPECT_EQ(backend->blocks(), (BlockIndicesType{holder[0][0], holder[2][0]}));
 
+    backend->inspect_write = {};
     // Without an adopted remote interval, all keys take the original write path.
     env.cache->insert(keys, resources, Tier::DEVICE);
     EXPECT_EQ(backend->submittedCount(), 2u);

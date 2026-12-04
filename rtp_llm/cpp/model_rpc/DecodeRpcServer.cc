@@ -688,11 +688,9 @@ void DecodeRpcServer::loadCacheFromPrefill(DecodeGenerateContext& decode_context
             serializeErrorMsg(decode_context.request_key, decode_context.request_info, client_error);
         return;
     }
-    if (remoteCacheDecodePublicationEnabled()) {
-        // No sampled token has been appended on D yet. Successful all-rank
-        // loading establishes the local Prefill-computed boundary.
-        decode_context.loaded_prefill_kv_end = decode_context.getStream()->seqLength();
-    }
+    // No sampled token has been appended on D yet. Successful all-rank
+    // loading establishes the local Prefill-computed boundary.
+    decode_context.loaded_prefill_kv_end = decode_context.getStream()->seqLength();
     RTP_LLM_LOG_DEBUG("request [%s] load cache from prefill done", decode_context.request_key.c_str());
 }
 
@@ -749,6 +747,22 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
                               *decode_context.loaded_prefill_kv_end),
                           grpc::StatusCode::INVALID_ARGUMENT,
                           "loaded prefill boundary changes an established boundary");
+    }
+    if (decode_context.loaded_prefill_kv_end) {
+        const auto end = *decode_context.loaded_prefill_kv_end;
+        std::optional<CacheReuseOriginPrefix> prefill;
+        if (generate_request.has_prefill_reuse_origins() && generate_request.request_id() == decode_context.request_id &&
+            generate_request.client_id() == decode_context.allocate_request.client_id()) {
+            const auto& wire = generate_request.prefill_reuse_origins();
+            const bool cold = wire.reused_tokens() == 0 && wire.origins().empty();
+            if (cold || (wire.reused_tokens() > 0 && wire.reused_tokens() <= end && wire.block_tokens() > 0 &&
+                         wire.origins().size() <= static_cast<size_t>(wire.reused_tokens() / wire.block_tokens()))) {
+                prefill = CacheReuseOriginPrefix{wire.reused_tokens(), wire.block_tokens(), wire.origins()};
+            }
+        }
+        auto local = generate_stream->streamCacheResource().adoptedOriginPrefix();
+        local.reused_tokens = std::min<int64_t>(local.reused_tokens, end);
+        generate_stream->kvCacheMutable().recordHandoffOrigins(end, std::move(prefill), std::move(local));
     }
     decode_context.time_info.updateGenerateBeginTime();
     generate_stream->setIsContextStream(false);

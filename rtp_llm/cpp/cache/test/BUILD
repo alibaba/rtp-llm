@@ -3,6 +3,15 @@ load("//bazel:arch_select.bzl", "torch_deps")
 
 cc_test = cc_test_wrapper
 
+cc_test(
+    name = "cache_block_origin_test",
+    srcs = ["CacheBlockOriginTest.cc"],
+    deps = [
+        "//rtp_llm/cpp/cache:cache_block_origin",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_import(
     name = "cuda13_torch_nvshmem",
     shared_library = "@pip_gpu_cuda13_torch_torch//:site-packages/torch/lib/libtorch_nvshmem.so",

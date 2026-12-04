@@ -806,6 +806,12 @@ void PrefillRpcServer::remoteGenerate(PrefillGenerateContext& prefill_context) {
     generate_request.set_client_id(process_id_);
     generate_request.set_request_id(prefill_context.request_id);
     generate_request.set_first_generate_token_id(first_token);
+    if (const auto& prefix = stream->streamCacheResource().prefillHandoffOrigins()) {
+        auto* wire = generate_request.mutable_prefill_reuse_origins();
+        wire->set_reused_tokens(prefix->reused_tokens);
+        wire->set_block_tokens(prefix->block_tokens);
+        wire->set_origins(prefix->origins);
+    }
     auto context_position_ids = stream->getContextPositionIds();
     if (context_position_ids.defined()) {
         generate_request.mutable_position_ids()->CopyFrom(

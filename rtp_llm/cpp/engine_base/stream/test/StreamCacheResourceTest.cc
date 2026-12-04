@@ -1656,6 +1656,29 @@ TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportWithoutCacheManager) {
     EXPECT_EQ(metrics.stream_cache_memory_reuse_length, 4);
     EXPECT_EQ(metrics.stream_cache_disk_reuse_length, 6);
     EXPECT_EQ(metrics.stream_cache_remote_reuse_length, 8);
+    EXPECT_EQ(metrics.stream_cache_unknown_origin_reuse_length, 20);
+}
+
+TEST_F(StreamCacheResourceTest, PublishesOriginsOnlyForAdoptedLocalAndRemoteBlocks) {
+    prepareResource(/*reuse_cache=*/true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    auto context = makeAllocatorLoadContext(1, {Tier::DEVICE});
+    context->setLocalMatchLengths(1, 1);
+    context->matched_blocks_ = 3;
+    using Origin = CacheBlockOrigin;
+    context->remote_block_origins_ = {Origin::Decode, Origin::Unknown};
+    resource.batch_kv_cache_resource_->cacheResource(0).reused_block_origins = {Origin::Prefill};
+
+    const auto stride = resource.reuseBlockTokens();
+    resource.publishAllocatorReuse(*context, false);
+    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length, stride);
+    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_decode_origin_reuse_length, stride);
+    EXPECT_EQ(stream_->initialReuseLength(), 3 * stride);
+
+    resource.publishAllocatorReuse(*context, true);
+    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length, stride);
+    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_decode_origin_reuse_length, 0);
+    EXPECT_EQ(stream_->initialReuseLength(), stride);
 }
 
 TEST_F(StreamCacheResourceTest, AllocatorReuseRejectsInvalidCountsBeforePublishing) {

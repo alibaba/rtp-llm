@@ -162,7 +162,15 @@ public:
                  const std::vector<int64_t>&,
                  const kv_cache_manager::BlockMask&,
                  const kv_cache_manager::ForwardContext&),
-                (override));
+                ());
+    std::vector<std::string> matched_key_metas;
+    std::pair<bool, kv_cache_manager::Locations>
+    match(const std::string& id, const std::string& trace, kv_cache_manager::QueryType type,
+          const std::vector<int64_t>& keys, const kv_cache_manager::BlockMask& mask,
+          const kv_cache_manager::ForwardContext& context, std::vector<std::string>* metas) override {
+        if (metas) *metas = matched_key_metas;
+        return match(id, trace, type, keys, mask, context);
+    }
     MOCK_METHOD((std::pair<bool, kv_cache_manager::WriteLocation>),
                 getWriteLocation,
                 (const std::string&,
@@ -172,7 +180,13 @@ public:
                  const std::vector<std::string>&,
                  int64_t,
                  int32_t),
-                (override));
+                ());
+    std::pair<bool, kv_cache_manager::WriteLocation>
+    getWriteLocation(const std::string& id, const std::string& trace, const std::vector<int64_t>& keys,
+                     const std::vector<int64_t>& tokens, const std::vector<std::string>& groups,
+                     int64_t timeout, int32_t replicas, const std::vector<CacheBlockOrigin>&) override {
+        return getWriteLocation(id, trace, keys, tokens, groups, timeout, replicas);
+    }
     MOCK_METHOD(bool, removeCache,
                 (const std::string&, const std::string&, const std::vector<int64_t>&,
                  const std::vector<int64_t>&, const kv_cache_manager::BlockMask&), (override));
@@ -182,7 +196,16 @@ public:
     MOCK_METHOD((std::pair<bool, kv_cache_manager::BackendLocations>), getCacheLocationsByBackend,
                 (const std::string&, const std::string&, const std::vector<int64_t>&,
                  const std::vector<int64_t>&, const kv_cache_manager::BlockMask&,
-                 const std::vector<std::string>&, kv_cache_manager::StorageType), (override));
+                 const std::vector<std::string>&, kv_cache_manager::StorageType), ());
+    std::vector<std::vector<std::string>> backend_key_metas;
+    std::pair<bool, kv_cache_manager::BackendLocations>
+    getCacheLocationsByBackend(const std::string& id, const std::string& trace, const std::vector<int64_t>& keys,
+                               const std::vector<int64_t>& tokens, const kv_cache_manager::BlockMask& mask,
+                               const std::vector<std::string>& names, kv_cache_manager::StorageType type,
+                               std::vector<std::vector<std::string>>* metas) override {
+        if (metas) *metas = backend_key_metas;
+        return getCacheLocationsByBackend(id, trace, keys, tokens, mask, names, type);
+    }
     MOCK_METHOD(bool,
                 finishWrite,
                 (const std::string&,

@@ -1161,6 +1161,9 @@ bool RtpLLMCacheReuseMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_memory_reuse_length_metric, "rtp_llm_stream_cache_memory_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_disk_reuse_length_metric, "rtp_llm_stream_cache_disk_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_remote_reuse_length_metric, "rtp_llm_stream_cache_remote_reuse_length");
+    REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_prefill_origin_reuse_length_metric, "rtp_llm_stream_cache_prefill_origin_reuse_length");
+    REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_decode_origin_reuse_length_metric, "rtp_llm_stream_cache_decode_origin_reuse_length");
+    REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_unknown_origin_reuse_length_metric, "rtp_llm_stream_cache_unknown_origin_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(reuse_block_first_hit_idletime_ms_metric,
                                   "rtp_llm_kv_cache_reuse_block_first_hit_idletime_ms");
     REGISTER_GAUGE_MUTABLE_METRIC(reuse_block_hit_idletime_ms_metric, "rtp_llm_kv_cache_reuse_block_hit_idletime_ms");
@@ -1184,6 +1187,9 @@ void RtpLLMCacheReuseMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMCa
         RTP_REPORT_MUTABLE_METRIC(stream_cache_memory_reuse_length_metric, collector->stream_cache_memory_reuse_length);
         REPORT_MUTABLE_METRIC(stream_cache_disk_reuse_length_metric, collector->stream_cache_disk_reuse_length);
         RTP_REPORT_MUTABLE_METRIC(stream_cache_remote_reuse_length_metric, collector->stream_cache_remote_reuse_length);
+        RTP_REPORT_MUTABLE_METRIC(stream_cache_prefill_origin_reuse_length_metric, collector->stream_cache_prefill_origin_reuse_length);
+        RTP_REPORT_MUTABLE_METRIC(stream_cache_decode_origin_reuse_length_metric, collector->stream_cache_decode_origin_reuse_length);
+        RTP_REPORT_MUTABLE_METRIC(stream_cache_unknown_origin_reuse_length_metric, collector->stream_cache_unknown_origin_reuse_length);
         if (collector->report_match_cost_time) {
             RTP_REPORT_MUTABLE_METRIC(match_cost_time_us_metric, collector->match_cost_time_us);
         }
