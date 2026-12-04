@@ -45,7 +45,7 @@ class EngineAddressResolverTest {
         IllegalStateException failure =
                 assertThrows(
                         IllegalStateException.class,
-                        () -> new EngineAddressResolver(discovery, modelConfig(endpoint)));
+                        () -> new EngineAddressResolver(discovery, modelConfig(endpoint), 0L));
 
         assertTrue(failure.getMessage().contains("vip-a"));
         assertSame(discoveryFailure, failure.getCause());
@@ -63,7 +63,7 @@ class EngineAddressResolverTest {
         IllegalStateException failure =
                 assertThrows(
                         IllegalStateException.class,
-                        () -> new EngineAddressResolver(discovery, modelConfig(first, second)));
+                        () -> new EngineAddressResolver(discovery, modelConfig(first, second), 0L));
 
         assertTrue(failure.getMessage().contains("vip-b"));
         verify(discovery).getHosts(first);
@@ -80,10 +80,26 @@ class EngineAddressResolverTest {
         IllegalStateException failure =
                 assertThrows(
                         IllegalStateException.class,
-                        () -> new EngineAddressResolver(discovery, modelConfig(endpoint)));
+                        () -> new EngineAddressResolver(discovery, modelConfig(endpoint), 0L));
 
         assertTrue(failure.getMessage().contains("vip-a"));
         verify(discovery, never()).listen(any(Endpoint.class), any());
+    }
+
+    @Test
+    void waitsForTheFirstHostListBeforeCompletingInitialDiscovery() {
+        Endpoint endpoint = endpoint("vip-a");
+        ServiceDiscovery discovery = mock(ServiceDiscovery.class);
+        WorkerHost host = workerHost("10.0.0.1", 8080);
+        when(discovery.getHosts(endpoint)).thenReturn(List.of(), List.of(host));
+
+        EngineAddressResolver resolver =
+                new EngineAddressResolver(discovery, modelConfig(endpoint), 5_000L);
+
+        verify(discovery, times(2)).getHosts(endpoint);
+        EngineAddressResolver.Listener listener = mock(EngineAddressResolver.Listener.class);
+        resolver.subscribe(listener);
+        verify(listener).onAddressUpdate(argThat(hosts -> hosts.size() == 1));
     }
 
     @Test

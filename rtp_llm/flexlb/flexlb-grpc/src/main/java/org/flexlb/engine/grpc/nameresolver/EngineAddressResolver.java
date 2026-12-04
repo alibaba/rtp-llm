@@ -33,6 +33,16 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @Slf4j
 @Component
 public class EngineAddressResolver {
+    /**
+     * Time allowed for the discovery client to deliver the first host list of every endpoint.
+     */
+    private static final long INITIAL_HOST_TIMEOUT_MS = 60_000L;
+
+    /**
+     * Interval between two attempts to read the first host list.
+     */
+    private static final long INITIAL_HOST_RETRY_INTERVAL_MS = 500L;
+
     private final Map<Endpoint, List<WorkerHost>> domainHostsMap = new ConcurrentHashMap<>();
     private final ServiceDiscovery serviceDiscovery;
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
@@ -43,10 +53,20 @@ public class EngineAddressResolver {
 
     public EngineAddressResolver(
             ServiceDiscovery serviceDiscovery, ModelMetaConfig modelMetaConfig) {
+        this(serviceDiscovery, modelMetaConfig, INITIAL_HOST_TIMEOUT_MS);
+    }
+
+    /**
+     * Creates a resolver that waits up to {@code initialHostTimeoutMs} for the first host list.
+     */
+    EngineAddressResolver(
+            ServiceDiscovery serviceDiscovery,
+            ModelMetaConfig modelMetaConfig,
+            long initialHostTimeoutMs) {
         this.serviceDiscovery = serviceDiscovery;
         this.serviceEndpoints = initServiceEndpoints(modelMetaConfig);
         log.info("EngineAddressResolver start subscribe endpoints:{} ", serviceEndpoints);
-        initializeDomainHosts();
+        initializeDomainHosts(initialHostTimeoutMs);
         setupListeners(serviceDiscovery, serviceEndpoints);
     }
 
@@ -108,26 +128,36 @@ public class EngineAddressResolver {
         }
     }
 
-    private void initializeDomainHosts() {
+    private void initializeDomainHosts(long initialHostTimeoutMs) {
+        long deadline = System.currentTimeMillis() + initialHostTimeoutMs;
         Map<Endpoint, List<WorkerHost>> initialHosts = new LinkedHashMap<>();
         for (Endpoint endpoint : serviceEndpoints) {
-            List<WorkerHost> hosts;
-            try {
-                hosts = serviceDiscovery.getHosts(endpoint);
-            } catch (Exception e) {
-                throw new IllegalStateException(
-                        "Failed to fetch initial engine hosts for endpoint: "
-                                + endpoint.getAddress(),
-                        e);
+            initialHosts.put(endpoint, List.copyOf(waitForInitialHosts(endpoint, deadline)));
+        }
+        initialHosts.forEach(this::updateEndpointHosts);
+    }
+
+    private List<WorkerHost> waitForInitialHosts(Endpoint endpoint, long deadline) {
+        while (true) {
+            List<WorkerHost> hosts = serviceDiscovery.getHosts(endpoint);
+            if (hosts != null && !hosts.isEmpty()) {
+                return hosts;
             }
-            if (hosts == null || hosts.isEmpty()) {
+            if (System.currentTimeMillis() >= deadline) {
                 throw new IllegalStateException(
                         "No initial engine hosts discovered for endpoint: "
                                 + endpoint.getAddress());
             }
-            initialHosts.put(endpoint, List.copyOf(hosts));
+            try {
+                Thread.sleep(INITIAL_HOST_RETRY_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(
+                        "Interrupted while waiting for initial engine hosts for endpoint: "
+                                + endpoint.getAddress(),
+                        e);
+            }
         }
-        initialHosts.forEach(this::updateEndpointHosts);
     }
 
     private void fetchAllDomainsHosts() {
