@@ -101,7 +101,8 @@ protected:
     void checkStopWaitsForDispatch(int max_new_tokens);
 
     std::shared_ptr<NormalEngine> createConfiguredEngine(const CustomConfig&                    config,
-                                                         std::function<void(EngineInitParams&)> configure) {
+                                                         std::function<void(EngineInitParams&)> configure,
+                                                         bool                                   start_loop = true) {
         ModelConfig   model_config;
         RuntimeConfig runtime_config;
         KVCacheConfig cache_config;
@@ -116,7 +117,9 @@ protected:
             }
         } guard;
         auto engine = std::make_shared<NormalEngine>(params, nullptr);
-        THROW_IF_STATUS_ERROR(engine->startLoop());
+        if (start_loop) {
+            THROW_IF_STATUS_ERROR(engine->startLoop());
+        }
         return engine;
     }
 };
@@ -371,6 +374,76 @@ TEST_P(EngineStopTest, BatchSchedulerStopReleasesExecutor) {
     EXPECT_EQ(engine->executor_, nullptr);
     EXPECT_EQ(engine->loop_thread_, nullptr);
     EXPECT_TRUE(engine->stop().ok());
+}
+
+TEST_P(EngineStopTest, AgreedDecodeCoordinatorClosesAdmissionAndStopsLoopCleanly) {
+    class StopCoordinator final: public DecodeReplicaCoordinator {
+    public:
+        const char* admissionError(const DecodeReplicaRequest&) const override {
+            return nullptr;
+        }
+        DecodeReplicaRound beginRound(bool, bool stopping) override {
+            if (stopping) {
+                saw_stop = true;
+                return DecodeReplicaRound::STOP;
+            }
+            return DecodeReplicaRound::EXECUTE;
+        }
+        DecodeReplicaRound agreeScheduledRequests(int64_t) override {
+            return DecodeReplicaRound::IDLE;
+        }
+        DecodeExecution resolveExecution(DecodeExecutionPhase phase, int token_width, int64_t) override {
+            return {DecodeExecutionMode::EAGER, phase, 0, token_width};
+        }
+        bool agreeSpeculativeStatus(bool local_ok) override {
+            return local_ok;
+        }
+
+        std::atomic<bool> saw_stop{false};
+    };
+
+    CustomConfig config;
+    config.output_dispatcher_worker_count = GetParam();
+    auto engine                           = createConfiguredEngine(config, [](EngineInitParams&) {});
+    ASSERT_TRUE(engine->stop().ok());
+
+    auto  coord = std::make_unique<StopCoordinator>();
+    auto* coord_ptr = coord.get();
+    engine->decode_replica_coordinator_ = std::move(coord);
+    engine->decode_scheduler_stopped_   = false;
+    auto               state            = std::make_shared<FinishState>();
+    std::promise<void> release;
+    state->release = release.get_future().share();
+    release.set_value();
+    engine->executor_ = std::make_unique<GatedFinishExecutor>(state, engine->running_);
+    ASSERT_TRUE(engine->startLoop().ok());
+
+    EXPECT_TRUE(engine->stop().ok());
+    EXPECT_TRUE(coord_ptr->saw_stop.load());
+    EXPECT_TRUE(engine->decode_scheduler_stopped_);
+    EXPECT_EQ(engine->executor_, nullptr);
+    EXPECT_EQ(engine->loop_thread_, nullptr);
+
+    auto late_input                                   = std::make_shared<GenerateInput>();
+    late_input->input_ids                             = torch::tensor({1, 2}, torch::kInt32);
+    late_input->generate_config                       = std::make_shared<GenerateConfig>();
+    late_input->generate_config->max_new_tokens       = 2;
+    late_input->generate_config->pd_separation        = true;
+    auto late_stream                                  = engine->createStream(late_input);
+    engine->enqueue(late_stream);
+    EXPECT_EQ(late_stream->statusInfo().code(), ErrorCode::CANCELLED);
+    EXPECT_TRUE(engine->stop().ok());
+
+    auto unstarted_engine = createConfiguredEngine(config, [](EngineInitParams&) {}, /*start_loop=*/false);
+    auto unstarted_coord  = std::make_unique<StopCoordinator>();
+    auto* unstarted_ptr   = unstarted_coord.get();
+    unstarted_engine->decode_replica_coordinator_ = std::move(unstarted_coord);
+    ASSERT_EQ(unstarted_engine->loop_thread_, nullptr);
+    EXPECT_TRUE(unstarted_engine->stop().ok());
+    EXPECT_FALSE(unstarted_ptr->saw_stop.load());
+    EXPECT_TRUE(unstarted_engine->decode_scheduler_stopped_);
+    EXPECT_EQ(unstarted_engine->executor_, nullptr);
+    EXPECT_EQ(unstarted_engine->loop_thread_, nullptr);
 }
 
 TEST_P(EngineStopTest, SystemPromptsDoNotConsumeProfilingWindow) {

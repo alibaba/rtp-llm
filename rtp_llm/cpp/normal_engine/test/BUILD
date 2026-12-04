@@ -136,6 +136,7 @@ cc_test(
         ":mock_engine",
         "//rtp_llm/cpp/cache",
         "//rtp_llm/cpp/engine_base/schedulers",
+        "//rtp_llm/cpp/normal_engine:agreed_dp_decode_coordinator",
         "//rtp_llm/cpp/telemetry",
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
         "//rtp_llm/cpp/metrics",
@@ -197,6 +198,7 @@ cc_test(
         deps = [
             ":mock_engine",
             "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+            "//rtp_llm/cpp/normal_engine:agreed_dp_decode_coordinator",
         ] + cuda13_torch_link_deps,
     )
     for mode, stream_async in [
@@ -232,6 +234,35 @@ cc_test(
     env = {"TEST_USING_DEVICE": "CUDA"},
     exec_properties = {"gpu": "H20_CU13"},
     tags = ["H20_CU13"],
+)
+
+cc_test(
+    name = "agreed_dp_decode_coordinator_test",
+    srcs = ["AgreedDpDecodeCoordinatorTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/normal_engine:agreed_dp_decode_coordinator",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_binary(
+    name = "agreed_dp_decode_coordinator_test_bindings",
+    testonly = True,
+    srcs = ["AgreedDpDecodeCoordinatorTestBindings.cc"],
+    copts = copts(),
+    deps = ["//rtp_llm/cpp/normal_engine:agreed_dp_decode_coordinator"] + torch_deps(),
+    linkshared = True,
+)
+
+py_test(
+    name = "agreed_dp_decode_coordinator_test_py",
+    srcs = ["agreed_dp_decode_coordinator_test.py"],
+    main = "agreed_dp_decode_coordinator_test.py",
+    data = [":agreed_dp_decode_coordinator_test_bindings"],
+    deps = ["//rtp_llm:torch"],
+    size = "medium",
 )
 
 cc_test(

@@ -2188,6 +2188,8 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
         EXPECT_EQ(expected_propose, toVec<int32_t>(propose_input.combo_tokens));
         EXPECT_EQ((std::vector<int32_t>{gamma, gamma}), toVec<int32_t>(propose_input.input_lengths));
         EXPECT_EQ(gamma * 2, propose_input.lm_output_indexes.numel());
+        EXPECT_TRUE(propose_input.is_target_verify);
+        EXPECT_TRUE(propose_input.uniform_verify_lengths);
 
         auto           proposals = torch::arange(1, gamma * 2 + 1, torch::kInt32).reshape({2, gamma}).to(torch::kCUDA);
         GptModelInputs verify_input;

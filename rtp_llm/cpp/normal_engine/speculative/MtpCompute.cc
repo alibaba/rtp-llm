@@ -344,6 +344,13 @@ AcceptedTokens getHostAcceptedTokens(const speculative::SpeculativeSamplerOutput
             output.accept_len_cpu.defined() ? output.accept_len_cpu : output.accept_len.cpu()};
 }
 
+torch::Tensor acceptedDecodeLanes(const torch::Tensor& accept_len, int64_t batch_size, int64_t width) {
+    RTP_LLM_CHECK_WITH_INFO(accept_len.defined() && accept_len.numel() == batch_size && width > 0,
+                            "invalid speculative decode acceptance geometry");
+    const auto offsets = torch::arange(width, accept_len.options()).reshape({1, width});
+    return (offsets < accept_len.reshape({batch_size, 1})).reshape({-1});
+}
+
 DraftInputLayout selectDraftInputLayout(bool device_state_enabled) {
     return device_state_enabled ? DraftInputLayout::FIXED_WIDTH : DraftInputLayout::COMPACT;
 }
@@ -417,8 +424,10 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     size_t                                       position_id_len_factor,
                                     torch::Tensor&                               hidden_states_d_t,
                                     TensorHolder&                                host_holder) {
-    model_input.is_target_verify = false;
+    model_input.is_target_verify       = false;
+    model_input.uniform_verify_lengths = true;
     if (layout == DraftInputLayout::COMPACT) {
+        model_input.uniform_verify_lengths = false;
         if (speculative_sampler_output.accept_len_cpu.defined()
             && speculative_sampler_output.accept_len_cpu.is_pinned()) {
             speculative_sampler_output.transfer_done_event->synchronize();
@@ -491,8 +500,9 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     /** Keep dense accept_tokens for CUDA graph reuse; lm_output_indexes selects
      * only the last accepted position. All outputs stay on CUDA so the next
      * stream-async step can prepare without waiting for worker D2H. */
-    model_input.is_target_verify = false;
-    const int64_t total_tokens   = (propose_step + 1) * static_cast<int64_t>(batch_size);
+    model_input.is_target_verify       = false;
+    model_input.uniform_verify_lengths = true;
+    const int64_t total_tokens         = (propose_step + 1) * static_cast<int64_t>(batch_size);
     model_input.combo_tokens =
         toCudaInt32(speculative_sampler_output.accept_tokens.reshape({(int64_t)total_tokens}), host_holder);
     auto accept_len_d = toCudaInt32(speculative_sampler_output.accept_len, host_holder);
@@ -667,7 +677,8 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     draft_input.sequence_lengths_plus_1 = torch::Tensor();
     draft_input.lm_output_indexes       = buffers.lm_output_indexes.narrow(0, 0, logits_rows);
     /** This flag selects multi-token CUDA graph geometry; forward_propose selects the model phase. */
-    draft_input.is_target_verify = true;
+    draft_input.is_target_verify       = true;
+    draft_input.uniform_verify_lengths = true;
 }
 
 torch::Tensor expandDSparkPositionIds(const torch::Tensor& position_bases, int64_t width) {

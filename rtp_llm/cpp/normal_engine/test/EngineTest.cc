@@ -36,6 +36,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PPScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
+#include "rtp_llm/cpp/normal_engine/AgreedDpDecodeCoordinator.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
 #include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
@@ -478,6 +479,54 @@ TEST_F(NormalEngineTest, testPpFakeStreamsOnlyFillEmptyBatchWithoutLocalProposal
     }
 }
 
+TEST_F(NormalEngineTest, testMtpRoleSpecificFakeStreamGuardsMixedBatches) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.dp_size  = 2;
+    engine->sp_config.type              = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle = 3;
+    EngineInitParams proposal_params;
+    proposal_params.model_id      = 0;
+    proposal_params.model_config_ = engine->model_config_;
+    proposal_params.sp_config     = engine->sp_config;
+    engine->propose_params_       = makeLocalProposalParams(proposal_params);
+
+    auto make_phase_stream = [&](bool is_context) {
+        auto query                             = std::make_shared<GenerateInput>();
+        query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 2;
+        auto stream                            = engine->makeStream(query);
+        EXPECT_FALSE(stream->hasError());
+        stream->setIsContextStream(is_context);
+        return stream;
+    };
+
+    engine->pd_sep_config.role_type            = RoleType::PREFILL;
+    auto                         decode_stream = make_phase_stream(false);
+    std::list<GenerateStreamPtr> prefill_role_decode_only{decode_stream};
+    engine->mayAddFakeStream(prefill_role_decode_only);
+    ASSERT_EQ(prefill_role_decode_only.size(), 2u);
+    EXPECT_TRUE(prefill_role_decode_only.back()->isFakeStream());
+    EXPECT_TRUE(prefill_role_decode_only.back()->isContextStream());
+
+    auto                         prefill_stream = make_phase_stream(true);
+    std::list<GenerateStreamPtr> prefill_role_has_prefill{prefill_stream};
+    engine->mayAddFakeStream(prefill_role_has_prefill);
+    ASSERT_EQ(prefill_role_has_prefill.size(), 1u);
+
+    engine->pd_sep_config.role_type = RoleType::DECODE;
+    std::list<GenerateStreamPtr> decode_role_prefill_only{prefill_stream};
+    engine->mayAddFakeStream(decode_role_prefill_only);
+    ASSERT_EQ(decode_role_prefill_only.size(), 2u);
+    EXPECT_TRUE(decode_role_prefill_only.back()->isFakeStream());
+    EXPECT_FALSE(decode_role_prefill_only.back()->isContextStream());
+
+    std::list<GenerateStreamPtr> decode_role_has_decode{decode_stream};
+    engine->mayAddFakeStream(decode_role_has_decode);
+    ASSERT_EQ(decode_role_has_decode.size(), 1u);
+}
+
 TEST_F(NormalEngineTest, testPpStepRejectsBeforeFakePaddingAndDefersRetirementToScheduler) {
     /** Record the real pp_step output without launching PP communication or model work. */
     class RecordingExecutor: public Executor {
@@ -747,6 +796,8 @@ TEST_F(NormalEngineTest, ServingDeviceFailureRejectsEveryAdmissionPath) {
         EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
         prepared->cancelHiddenStateCapture();
         EXPECT_EQ(cancellations, 1);
+        auto fake_stream = engine->createMinFakeStream(1);
+        EXPECT_EQ(fake_stream->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
         ASSERT_TRUE(engine->stop().ok());
         EXPECT_EQ(engine->checkHealth().code(), ErrorCode::EXECUTION_EXCEPTION);
     }
@@ -1519,6 +1570,140 @@ TEST_F(NormalEngineTest, testRejectMismatchedSpeculativeProposalBeforeWarmup) {
     check_error(SP_TYPE_MTP, 2, SP_TYPE_EAGLE, 2, "speculative type mismatch");
     check_error(SP_TYPE_MTP, 2, SP_TYPE_MTP, 3, "speculative gamma mismatch");
     check_error(SP_TYPE_MTP, -1, SP_TYPE_MTP, 2, "speculative gen_num_per_cycle must be non-negative");
+}
+
+TEST_F(NormalEngineTest, testMtpFusedStepPadsMissingPhases) {
+    auto engine = createMockEngine(CustomConfig{});
+    // Stop joins the engine and releases the executor while retaining the
+    // resource context; makeStream/mayAddFakeStream only need the retained
+    // cache manager and configs.
+    ASSERT_TRUE(engine->stop().ok());
+    ASSERT_FALSE(engine->running_);
+    ASSERT_EQ(engine->executor_, nullptr);
+    ASSERT_NE(engine->resource_context_.cache_manager, nullptr);
+
+    // Install an active-MTP proposal only inside this test. The guard restores
+    // the original proposal and configs before the engine is destroyed.
+    struct EngineStateGuard {
+        NormalEngine*                                 engine;
+        std::unique_ptr<ProposeModelEngineInitParams> saved_propose;
+        SpeculativeExecutionConfig                    saved_sp;
+        ParallelismConfig                             saved_parallelism;
+        PDSepConfig                                   saved_pd_sep;
+        RuntimeConfig                                 saved_runtime;
+        ~EngineStateGuard() {
+            engine->sp_config          = saved_sp;
+            engine->parallelism_config = saved_parallelism;
+            engine->pd_sep_config      = saved_pd_sep;
+            engine->runtime_config     = saved_runtime;
+            engine->propose_params_    = std::move(saved_propose);
+        }
+    } guard{engine.get(),
+            std::move(engine->propose_params_),
+            engine->sp_config,
+            engine->parallelism_config,
+            engine->pd_sep_config,
+            engine->runtime_config};
+
+    ModelConfig   draft_model_config;
+    RuntimeConfig draft_runtime_config;
+    KVCacheConfig draft_kv_cache_config;
+    auto          draft_params =
+        createEngineInitParams(CustomConfig{}, draft_model_config, draft_runtime_config, draft_kv_cache_config);
+    auto mtp_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    mtp_params->push_back(std::make_unique<EngineInitParams>(std::move(draft_params)));
+    engine->propose_params_ = std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(mtp_params));
+    engine->sp_config.type  = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle = 2;
+    engine->pd_sep_config.role_type     = RoleType::PDFUSION;
+
+    const int64_t hidden_width = engine->model_config_.hidden_size * engine->model_config_.hc_mult;
+
+    auto makeRealStream = [&](bool context) {
+        auto input                             = make_shared<GenerateInput>();
+        input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        input->generate_config                 = make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens = 8;
+        auto stream                            = engine->makeStream(input);
+        EXPECT_NE(stream, nullptr);
+        EXPECT_FALSE(stream->hasError());
+        stream->setIsContextStream(context);
+        return stream;
+    };
+
+    for (const int64_t dp_size : {int64_t{1}, int64_t{4}}) {
+        for (const bool bds : {false, true}) {
+            engine->parallelism_config.dp_size                = dp_size;
+            engine->runtime_config.use_batch_decode_scheduler = bds;
+            for (const bool has_prefill : {false, true}) {
+                for (const bool has_decode : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << "dp_size=" << dp_size << " bds=" << bds << " has_prefill="
+                                                      << has_prefill << " has_decode=" << has_decode);
+                    std::list<GenerateStreamPtr>               streams;
+                    std::vector<GenerateStreamPtr>             originals;
+                    std::vector<std::weak_ptr<GenerateStream>> weak_refs;
+                    if (has_prefill) {
+                        originals.push_back(makeRealStream(true));
+                    }
+                    if (has_decode) {
+                        originals.push_back(makeRealStream(false));
+                    }
+                    for (const auto& stream : originals) {
+                        streams.push_back(stream);
+                    }
+
+                    engine->mayAddFakeStream(streams);
+
+                    // Original streams keep their order at the head of the list.
+                    auto it = streams.begin();
+                    for (const auto& original : originals) {
+                        ASSERT_NE(it, streams.end());
+                        EXPECT_EQ(it->get(), original.get());
+                        ++it;
+                    }
+                    const size_t expect_prefill_fake = (!has_prefill && (!bds || dp_size > 1)) ? 1 : 0;
+                    const size_t expect_decode_fake  = has_decode ? 0 : 1;
+                    ASSERT_EQ(std::distance(it, streams.end()),
+                              static_cast<long>(expect_prefill_fake + expect_decode_fake));
+
+                    bool saw_prefill_fake = false;
+                    bool saw_decode_fake  = false;
+                    for (; it != streams.end(); ++it) {
+                        const auto& fake = *it;
+                        ASSERT_TRUE(fake->isFakeStream());
+                        weak_refs.push_back(fake);
+                        if (fake->isContextStream()) {
+                            saw_prefill_fake = true;
+                            EXPECT_EQ(fake->generateInput()->generate_config->max_new_tokens, 1);
+                        } else {
+                            saw_decode_fake = true;
+                            EXPECT_EQ(fake->generateInput()->generate_config->max_new_tokens,
+                                      engine->sp_config.gen_num_per_cycle);
+                            const auto& mtp_state = fake->getMtpAsyncDeviceState();
+                            ASSERT_TRUE(mtp_state.last_hidden_states_gpu.defined());
+                            EXPECT_EQ(mtp_state.last_hidden_states_gpu.size(1), hidden_width);
+                        }
+                    }
+                    EXPECT_EQ(saw_prefill_fake, expect_prefill_fake == 1);
+                    EXPECT_EQ(saw_decode_fake, expect_decode_fake == 1);
+                    if (dp_size == 4 && !has_prefill && !has_decode) {
+                        EXPECT_TRUE(saw_prefill_fake);
+                        EXPECT_TRUE(saw_decode_fake);
+                    }
+
+                    for (const auto& original : originals) {
+                        weak_refs.push_back(original);
+                    }
+                    streams.clear();
+                    originals.clear();
+                    for (const auto& ref : weak_refs) {
+                        EXPECT_TRUE(ref.expired());
+                    }
+                    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+                }
+            }
+        }
+    }
 }
 
 TEST_F(NormalEngineTest, testPdRolesIgnoreGenerationPrefillWithOrWithoutSpeculativeConfig) {
@@ -3008,6 +3193,759 @@ TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     auto         proposal = makeLocalProposalParams(params);
     NormalEngine engine(params, std::move(proposal));
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
+}
+
+namespace {
+
+class UnsupportedMtpTestProcessor: public BaseLogitsProcessor {
+public:
+    std::optional<ErrorInfo> process(const SamplerInputs&, size_t, size_t) override {
+        return std::nullopt;
+    }
+    void                     updateMultiSeqStatus(const std::vector<int>&) override {}
+    std::optional<ErrorInfo> updateStatus(const torch::Tensor&, int32_t) override {
+        return std::nullopt;
+    }
+};
+
+class StepRecordingExecutor: public Executor {
+public:
+    absl::Status process(const ScheduleOutput& output, int64_t) override {
+        calls.push_back(output);
+        return absl::OkStatus();
+    }
+    std::vector<ScheduleOutput> calls;
+};
+
+class ScriptedScheduler: public SchedulerBase {
+public:
+    explicit ScriptedScheduler(std::list<GenerateStreamPtr> next_batch): next_batch_(std::move(next_batch)) {}
+
+    absl::Status enqueue(const GenerateStreamPtr&) override {
+        return absl::OkStatus();
+    }
+    std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+    enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override {
+        return {std::vector<bool>(streams.size(), true), streams};
+    }
+    absl::StatusOr<ScheduleOutput> schedule() override {
+        ScheduleOutput out;
+        out.streams = std::move(next_batch_);
+        next_batch_.clear();
+        return out;
+    }
+    absl::Status stop() override {
+        return absl::OkStatus();
+    }
+    bool empty() override {
+        return next_batch_.empty();
+    }
+    int64_t lastScheduleTime() override {
+        return 0;
+    }
+    int64_t onflightStreams() override {
+        return static_cast<int64_t>(next_batch_.size());
+    }
+
+private:
+    std::list<GenerateStreamPtr> next_batch_;
+};
+
+struct MtpEngineTestGuard {
+    NormalEngine*                                 engine;
+    std::unique_ptr<ProposeModelEngineInitParams> saved_propose;
+    SpeculativeExecutionConfig                    saved_sp;
+    ParallelismConfig                             saved_parallelism;
+    PDSepConfig                                   saved_pd_sep;
+    RuntimeConfig                                 saved_runtime;
+    ~MtpEngineTestGuard() {
+        engine->executor_.reset();
+        engine->sp_config          = saved_sp;
+        engine->parallelism_config = saved_parallelism;
+        engine->pd_sep_config      = saved_pd_sep;
+        engine->runtime_config     = saved_runtime;
+        engine->propose_params_    = std::move(saved_propose);
+    }
+};
+
+std::unique_ptr<ProposeModelEngineInitParams> makeTestMtpProposalParams() {
+    ModelConfig   draft_model_config;
+    RuntimeConfig draft_runtime_config;
+    KVCacheConfig draft_kv_cache_config;
+    auto          draft_params =
+        createEngineInitParams(CustomConfig{}, draft_model_config, draft_runtime_config, draft_kv_cache_config);
+    auto mtp_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    mtp_params->push_back(std::make_unique<EngineInitParams>(std::move(draft_params)));
+    return std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(mtp_params));
+}
+
+}  // namespace
+
+TEST_F(NormalEngineTest, testMtpDpStepPadsFakePrefillAndDecodeAfterUnsupportedLogitsProcessorDrop) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    MtpEngineTestGuard guard{engine.get(),
+                             std::move(engine->propose_params_),
+                             engine->sp_config,
+                             engine->parallelism_config,
+                             engine->pd_sep_config,
+                             engine->runtime_config};
+    engine->propose_params_              = makeTestMtpProposalParams();
+    engine->sp_config.type               = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle  = 2;
+    engine->pd_sep_config.role_type      = RoleType::PDFUSION;
+    engine->parallelism_config.role_type = RoleType::PDFUSION;
+    engine->parallelism_config.dp_size   = 2;
+    engine->parallelism_config.pp_size   = 1;
+    engine->parallelism_config.tp_size   = 1;
+
+    auto  executor    = std::make_unique<StepRecordingExecutor>();
+    auto* recorded    = executor.get();
+    engine->executor_ = std::move(executor);
+
+    const size_t initial_free_blocks = engine->resource_context_.cache_manager->freeBlocksNum();
+
+    // Reject unsupported logits processor at enqueue/batchEnqueue time.
+    auto bad_input                             = make_shared<GenerateInput>();
+    bad_input->request_id                      = 501;
+    bad_input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    bad_input->generate_config                 = make_shared<GenerateConfig>();
+    bad_input->generate_config->max_new_tokens = 4;
+    auto bad_enqueue_stream                    = engine->createStream(bad_input);
+    bad_enqueue_stream->sampling_state_.logits_processors.push_back(std::make_shared<UnsupportedMtpTestProcessor>());
+    auto batch_out = engine->batchEnqueue({bad_enqueue_stream});
+    ASSERT_EQ(batch_out.size(), 1u);
+    EXPECT_TRUE(bad_enqueue_stream->hasError());
+    EXPECT_TRUE(bad_enqueue_stream->isFinished());
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+
+    // Reject incompatible streams in pre-padding step validation when reaching scheduler directly.
+    auto sched_input                             = make_shared<GenerateInput>();
+    sched_input->request_id                      = 502;
+    sched_input->input_ids                       = torch::tensor({1, 2, 3}, torch::kInt32);
+    sched_input->generate_config                 = make_shared<GenerateConfig>();
+    sched_input->generate_config->max_new_tokens = 4;
+    auto sched_stream                            = engine->createStream(sched_input);
+    sched_stream->setReserveStep(engine->reserve_step_);
+    sched_stream->sampling_state_.logits_processors.push_back(std::make_shared<UnsupportedMtpTestProcessor>());
+    ASSERT_TRUE(engine->scheduler_->enqueue(sched_stream).ok());
+
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_TRUE(sched_stream->hasError());
+    ASSERT_EQ(recorded->calls.size(), 1u);
+    const auto& scheduled    = recorded->calls[0].streams;
+    size_t      fake_prefill = 0;
+    size_t      fake_decode  = 0;
+    for (const auto& s : scheduled) {
+        EXPECT_TRUE(s->isFakeStream());
+        if (MtpExecutor::isPrefillPhaseStream(s)) {
+            ++fake_prefill;
+        } else {
+            ++fake_decode;
+        }
+    }
+    EXPECT_EQ(fake_prefill, 1u);
+    EXPECT_EQ(fake_decode, 1u);
+    recorded->calls.clear();
+
+    // Next step reaps the errored stream and releases its KV blocks.
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    EXPECT_EQ(engine->resource_context_.cache_manager->freeBlocksNum(), initial_free_blocks);
+}
+
+TEST_F(NormalEngineTest, testMtpDpStepPadsOnlyClearedPhaseOnMixedExecutionModes) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    MtpEngineTestGuard guard{engine.get(),
+                             std::move(engine->propose_params_),
+                             engine->sp_config,
+                             engine->parallelism_config,
+                             engine->pd_sep_config,
+                             engine->runtime_config};
+    engine->propose_params_              = makeTestMtpProposalParams();
+    engine->sp_config.type               = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle  = 2;
+    engine->pd_sep_config.role_type      = RoleType::PDFUSION;
+    engine->parallelism_config.role_type = RoleType::PDFUSION;
+    engine->parallelism_config.dp_size   = 2;
+    engine->parallelism_config.pp_size   = 1;
+    engine->parallelism_config.tp_size   = 1;
+
+    auto  executor    = std::make_unique<StepRecordingExecutor>();
+    auto* recorded    = executor.get();
+    engine->executor_ = std::move(executor);
+
+    auto make_stream = [&](int64_t id, int max_new_tokens, bool is_ctx) {
+        auto inp                             = make_shared<GenerateInput>();
+        inp->request_id                      = id;
+        inp->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        inp->generate_config                 = make_shared<GenerateConfig>();
+        inp->generate_config->max_new_tokens = max_new_tokens;
+        auto s                               = engine->makeStream(inp);
+        s->setIsContextStream(is_ctx);
+        EXPECT_FALSE(s->hasError());
+        return s;
+    };
+    auto prefill_only = make_stream(601, 0, true);
+    auto normal_ctx   = make_stream(602, 4, true);
+    auto active_dec   = make_stream(603, 4, false);
+    engine->scheduler_ =
+        std::make_unique<ScriptedScheduler>(std::list<GenerateStreamPtr>{prefill_only, normal_ctx, active_dec});
+
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_TRUE(prefill_only->hasError());
+    EXPECT_TRUE(normal_ctx->hasError());
+    EXPECT_FALSE(active_dec->hasError());
+    ASSERT_EQ(recorded->calls.size(), 1u);
+    size_t real_decode  = 0;
+    size_t fake_prefill = 0;
+    size_t fake_decode  = 0;
+    for (const auto& s : recorded->calls[0].streams) {
+        if (s->isFakeStream()) {
+            if (MtpExecutor::isPrefillPhaseStream(s)) {
+                ++fake_prefill;
+            } else {
+                ++fake_decode;
+            }
+        } else {
+            EXPECT_EQ(s.get(), active_dec.get());
+            ++real_decode;
+        }
+    }
+    EXPECT_EQ(real_decode, 1u);
+    EXPECT_EQ(fake_prefill, 1u);
+    EXPECT_EQ(fake_decode, 0u);
+    recorded->calls.clear();
+}
+
+TEST_F(NormalEngineTest, testMtpSingleDpEmptyAfterFilterSkipsExecutor) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    MtpEngineTestGuard guard{engine.get(),
+                             std::move(engine->propose_params_),
+                             engine->sp_config,
+                             engine->parallelism_config,
+                             engine->pd_sep_config,
+                             engine->runtime_config};
+    engine->propose_params_              = makeTestMtpProposalParams();
+    engine->sp_config.type               = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle  = 2;
+    engine->pd_sep_config.role_type      = RoleType::PDFUSION;
+    engine->parallelism_config.role_type = RoleType::PDFUSION;
+    engine->parallelism_config.dp_size   = 1;
+    engine->parallelism_config.pp_size   = 1;
+    engine->parallelism_config.tp_size   = 1;
+
+    auto  executor    = std::make_unique<StepRecordingExecutor>();
+    auto* recorded    = executor.get();
+    engine->executor_ = std::move(executor);
+
+    const size_t initial_free_blocks = engine->resource_context_.cache_manager->freeBlocksNum();
+
+    auto inp                             = make_shared<GenerateInput>();
+    inp->request_id                      = 701;
+    inp->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    inp->generate_config                 = make_shared<GenerateConfig>();
+    inp->generate_config->max_new_tokens = 4;
+    auto stream                          = engine->createStream(inp);
+    stream->setReserveStep(engine->reserve_step_);
+    stream->sampling_state_.logits_processors.push_back(std::make_shared<UnsupportedMtpTestProcessor>());
+    ASSERT_TRUE(engine->scheduler_->enqueue(stream).ok());
+
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_TRUE(stream->hasError());
+    EXPECT_TRUE(recorded->calls.empty());
+
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    EXPECT_EQ(engine->resource_context_.cache_manager->freeBlocksNum(), initial_free_blocks);
+}
+
+namespace {
+
+EngineInitParams makeValidAgreedDecodeGraphParams() {
+    EngineInitParams params;
+    params.model_config_.model_type                 = "generic_moe";
+    params.pd_sep_config.role_type                  = RoleType::DECODE;
+    params.parallelism_config.role_type             = RoleType::DECODE;
+    params.parallelism_config.pp_size               = 1;
+    params.parallelism_config.tp_size               = 1;
+    params.parallelism_config.dp_size               = 4;
+    params.parallelism_config.ep_size               = 4;
+    params.parallelism_config.world_size            = 4;
+    params.parallelism_config.local_world_size      = 4;
+    params.hw_kernel_config.enable_cuda_graph       = true;
+    params.hw_kernel_config.enable_agreed_dp_decode = true;
+    params.sp_config.type                           = SP_TYPE_NONE;
+    return params;
+}
+
+}  // namespace
+
+// This check runs before any CUDA or distributed state is created.
+TEST(NormalEngineAgreedDecodeCoordinatorTest, DecodeGraphCoordinatorRejectsUnsupportedOptions) {
+    {
+        auto params                                     = makeValidAgreedDecodeGraphParams();
+        params.hw_kernel_config.enable_agreed_dp_decode = false;
+        EXPECT_EQ(createAgreedDpDecodeCoordinator(params, /*has_draft=*/false), nullptr);
+    }
+
+    auto expect_rejects = [](const EngineInitParams& params, const char* needle) {
+        try {
+            (void)createAgreedDpDecodeCoordinator(params, /*has_draft=*/true);
+            FAIL() << "expected rejection for " << needle;
+        } catch (const std::exception& error) {
+            EXPECT_NE(std::string(error.what()).find(needle), std::string::npos) << error.what();
+        }
+    };
+
+    for (const auto mode : {SP_TYPE_MTP, SP_TYPE_DSPARK}) {
+        EngineInitParams params             = makeValidAgreedDecodeGraphParams();
+        params.sp_config.type               = mode;
+        params.sp_config.gen_num_per_cycle  = 2;
+        params.sp_config.tree_decode_config = "test-tree-config";
+        expect_rejects(params, "tree_decode_config");
+    }
+    {
+        auto params                            = makeValidAgreedDecodeGraphParams();
+        params.sp_config.type                  = SP_TYPE_DSPARK;
+        params.sp_config.gen_num_per_cycle     = 2;
+        params.sp_config.sp_dspark_verify_mode = "packed";
+        expect_rejects(params, "packed DSpARK");
+    }
+
+    {
+        auto params                                      = makeValidAgreedDecodeGraphParams();
+        params.runtime_config.use_batch_decode_scheduler = true;
+        expect_rejects(params, "use_batch_decode_scheduler");
+    }
+    {
+        auto params                        = makeValidAgreedDecodeGraphParams();
+        params.parallelism_config.pp_size  = 2;
+        expect_rejects(params, "single-host DECODE PP1/TP1");
+    }
+    {
+        auto params                                          = makeValidAgreedDecodeGraphParams();
+        params.model_config_.hidden_state_capture_layer_ids = {0};
+        expect_rejects(params, "hidden_state_capture_layer_ids");
+    }
+    {
+        auto params                                        = makeValidAgreedDecodeGraphParams();
+        params.model_config_.max_seq_len                   = 2048;
+        params.hw_kernel_config.decode_capture_batch_sizes = {1, 4, 16};
+        params.concurrency_config.concurrency_limit        = 64;
+        params.runtime_config.max_generate_batch_size      = 8;
+        expect_rejects(params, "bounded decode capture catalog");
+    }
+    {
+        auto params                                        = makeValidAgreedDecodeGraphParams();
+        params.model_config_.max_seq_len                   = 2048;
+        params.hw_kernel_config.decode_capture_batch_sizes = {1, 4};
+        params.concurrency_config.concurrency_limit        = 64;
+        params.runtime_config.max_generate_batch_size      = 8;
+        try {
+            (void)createAgreedDpDecodeCoordinator(params, /*has_draft=*/false);
+            FAIL() << "expected rejection for uninitialized Python";
+        } catch (const std::exception& error) {
+            EXPECT_NE(std::string(error.what()).find("initialized Python runtime"), std::string::npos) << error.what();
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testSm120SpeculativeAdmissionKeepsReplicaRoundsHealthy) {
+    class TestCoordinator final: public DecodeReplicaCoordinator {
+    public:
+        const char* admissionError(const DecodeReplicaRequest& request) const override {
+            return isAgreedDecodeRequestSupported(request) ? nullptr : "test: invalid stream geometry";
+        }
+        DecodeReplicaRound beginRound(bool, bool) override {
+            return DecodeReplicaRound::EXECUTE;
+        }
+        DecodeReplicaRound agreeScheduledRequests(int64_t local_requests) override {
+            votes.push_back(local_requests);
+            return classifyAgreedDecodeRound({local_requests, peer_requests, 0, 0});
+        }
+        DecodeExecution resolveExecution(DecodeExecutionPhase phase, int token_width, int64_t) override {
+            return {DecodeExecutionMode::EAGER, phase, 0, token_width};
+        }
+        bool agreeSpeculativeStatus(bool local_ok) override {
+            return local_ok;
+        }
+
+        int64_t              peer_requests = 0;
+        std::vector<int64_t> votes;
+    };
+    class RecordingExecutor final: public Executor {
+    public:
+        absl::Status process(const ScheduleOutput& output, int64_t) override {
+            if (fail_with_status) {
+                return absl::InternalError("injected executor status error");
+            }
+            if (throw_on_process) {
+                throw std::runtime_error("injected executor exception");
+            }
+            EXPECT_EQ(output.streams.size(), 1u);
+            if (!output.streams.empty()) {
+                calls.push_back(output.streams.front()->streamId());
+                fake_rows.push_back(output.streams.front()->isFakeStream());
+            }
+            return absl::OkStatus();
+        }
+
+        bool                 fail_with_status = false;
+        bool                 throw_on_process = false;
+        std::vector<int64_t> calls;
+        std::vector<bool>    fake_rows;
+    };
+
+    for (const auto mode : {SP_TYPE_MTP, SP_TYPE_DSPARK}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto engine = createMockEngine(CustomConfig{});
+        ASSERT_TRUE(engine->stop().ok());
+        engine->pd_sep_config.role_type     = RoleType::DECODE;
+        engine->resource_context_.role_type = RoleType::DECODE;
+        engine->sp_config.type              = mode;
+        engine->sp_config.gen_num_per_cycle = 2;
+        engine->parallelism_config.dp_size  = 4;
+        engine->initScheduler();
+
+        auto draft_params                      = std::make_unique<EngineInitParams>();
+        draft_params->model_config_.vocab_size = engine->model_config_.vocab_size;
+        auto draft                             = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+        draft->push_back(std::move(draft_params));
+        engine->propose_params_ = std::make_unique<ProposeModelEngineInitParams>(mode, 2, std::move(draft));
+
+        auto  coordinator                   = std::make_unique<TestCoordinator>();
+        auto* agreement                     = coordinator.get();
+        engine->decode_replica_coordinator_ = std::move(coordinator);
+        auto  executor                      = std::make_unique<RecordingExecutor>();
+        auto* execution                     = executor.get();
+        engine->executor_                   = std::move(executor);
+        engine->running_                    = true;
+        // Drive steps synchronously. The original loop was already joined.
+        struct ResetExecutor {
+            NormalEngine& engine;
+            ~ResetExecutor() {
+                engine.executor_.reset();
+            }
+        } reset_executor{*engine};
+
+        auto input = [](int64_t request_id, bool unsupported) {
+            auto query                               = std::make_shared<GenerateInput>();
+            query->request_id                        = request_id;
+            query->input_ids                         = torch::tensor({1, 2}, torch::kInt32);
+            query->generate_config                   = std::make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens   = 8;
+            query->generate_config->combo_token_size = unsupported ? 2 : 0;
+            return query;
+        };
+        auto make_handoff = [&](int64_t request_id, bool unsupported) {
+            auto stream = engine->createStream(input(request_id, unsupported));
+            stream->setReserveStep(engine->reserveStepForStream(false));
+            stream->reportEvent(StreamEvents::CanRun);
+            EXPECT_EQ(stream->moveToNext(), StreamState::WAITING);
+            stream->setIsContextStream(false);
+            EXPECT_GT(stream->curBlocksNum(), 0u);
+            return stream;
+        };
+
+        auto rejected = make_handoff(101, /*unsupported=*/true);
+        ASSERT_FALSE(rejected->hasError());
+        ASSERT_EQ(rejected->getAllLogitsProcessorPtr().size(), 1u);
+        engine->enqueue(rejected);
+        EXPECT_EQ(rejected->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_NE(rejected->statusInfo().ToString().find("MTP decode is incompatible with logits processor"),
+                  std::string::npos);
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+        rejected->moveToNext();
+
+        const auto [successes, streams] = engine->enqueueMultiple({input(102, true), input(103, false)});
+        EXPECT_EQ(successes, (std::vector<bool>{false, false}));
+        ASSERT_EQ(streams.size(), 2u);
+        EXPECT_NE(streams[0]->statusInfo().ToString().find("MTP decode is incompatible with logits processor"),
+                  std::string::npos);
+        EXPECT_NE(streams[1]->statusInfo().ToString().find("invalid stream geometry"), std::string::npos);
+
+        // validateAndFilterStreams runs BEFORE agreeScheduledRequests so filtered streams vote 0.
+        auto bypassed = make_handoff(107, /*unsupported=*/false);
+        bypassed->sampling_state_.logits_processors.push_back(std::make_shared<UnsupportedMtpTestProcessor>());
+        ASSERT_TRUE(engine->scheduler_->enqueue(bypassed).ok());
+        agreement->peer_requests = 0;
+        ASSERT_TRUE(engine->step().ok());
+        EXPECT_EQ(agreement->votes, (std::vector<int64_t>{0}));
+        EXPECT_TRUE(bypassed->hasError());
+        EXPECT_TRUE(execution->calls.empty());
+        ASSERT_TRUE(engine->step().ok());
+        EXPECT_EQ(agreement->votes, (std::vector<int64_t>{0, 0}));
+
+        // Another rank can run while this rank supplies only a fake row.
+        agreement->peer_requests = 1;
+        ASSERT_TRUE(engine->step().ok());
+        EXPECT_EQ(agreement->votes, (std::vector<int64_t>{0, 0, 0}));
+        EXPECT_EQ(execution->fake_rows, (std::vector<bool>{true}));
+
+        // The next round continues to accept real local work.
+        auto valid = make_handoff(104, /*unsupported=*/false);
+        engine->enqueue(valid);
+        ASSERT_FALSE(valid->hasError());
+        agreement->peer_requests = 0;
+        ASSERT_TRUE(engine->step().ok());
+        EXPECT_EQ(agreement->votes, (std::vector<int64_t>{0, 0, 0, 1}));
+        EXPECT_EQ(execution->fake_rows, (std::vector<bool>{true, false}));
+        ASSERT_EQ(execution->calls.size(), 2u);
+        EXPECT_EQ(execution->calls.back(), valid->streamId());
+
+        // Real PD handoff arrives fresh (context=true, curBlocksNum()==0) before scheduler KV init.
+        const int64_t inflight_before            = engine->getScheduler().onflightStreams();
+        auto          pd_input                   = input(105, /*unsupported=*/false);
+        pd_input->generate_config->pd_separation = true;
+        auto fresh_pd                            = engine->createStream(pd_input);
+        EXPECT_TRUE(fresh_pd->isContextStream());
+        EXPECT_EQ(fresh_pd->curBlocksNum(), 0u);
+        engine->enqueue(fresh_pd);
+        EXPECT_FALSE(fresh_pd->hasError()) << fresh_pd->statusInfo().ToString();
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), inflight_before + 1);
+
+        auto mismatched_sp_input                                   = input(106, /*unsupported=*/false);
+        mismatched_sp_input->generate_config->pd_separation        = true;
+        mismatched_sp_input->generate_config->force_disable_sp_run = true;
+        auto mismatched_sp                                         = engine->createStream(mismatched_sp_input);
+        engine->enqueue(mismatched_sp);
+        EXPECT_EQ(mismatched_sp->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_NE(mismatched_sp->statusInfo().ToString().find("invalid stream geometry"), std::string::npos);
+        mismatched_sp->moveToNext();
+
+        // Status error or exception from executor_->process() propagates without corrupting later rounds.
+        agreement->peer_requests    = 1;
+        execution->fail_with_status = true;
+        EXPECT_FALSE(engine->step().ok());
+        execution->fail_with_status = false;
+        execution->throw_on_process = true;
+        EXPECT_THROW((void)engine->step(), std::runtime_error);
+        execution->throw_on_process = false;
+        agreement->peer_requests    = 0;
+    }
+
+    // Ordinary coordinated decode (SP_TYPE_NONE) must accept fresh PD streams whose RPC sets
+    // force_disable_sp_run=true while still rejecting non-PD context streams.
+    {
+        auto engine = createMockEngine(CustomConfig{});
+        ASSERT_TRUE(engine->stop().ok());
+        engine->pd_sep_config.role_type     = RoleType::DECODE;
+        engine->resource_context_.role_type = RoleType::DECODE;
+        engine->sp_config.type              = SP_TYPE_NONE;
+        engine->parallelism_config.dp_size  = 4;
+        engine->initScheduler();
+
+        auto coordinator                    = std::make_unique<TestCoordinator>();
+        engine->decode_replica_coordinator_ = std::move(coordinator);
+        engine->executor_                   = std::make_unique<RecordingExecutor>();
+        engine->running_                    = true;
+        struct ResetExecutor {
+            NormalEngine& engine;
+            ~ResetExecutor() {
+                engine.executor_.reset();
+            }
+        } reset_executor{*engine};
+
+        auto ordinary_pd_input                                   = std::make_shared<GenerateInput>();
+        ordinary_pd_input->request_id                            = 201;
+        ordinary_pd_input->input_ids                             = torch::tensor({1, 2}, torch::kInt32);
+        ordinary_pd_input->generate_config                       = std::make_shared<GenerateConfig>();
+        ordinary_pd_input->generate_config->max_new_tokens       = 8;
+        ordinary_pd_input->generate_config->pd_separation        = true;
+        ordinary_pd_input->generate_config->force_disable_sp_run = true;
+        auto ordinary_pd                                         = engine->createStream(ordinary_pd_input);
+        engine->enqueue(ordinary_pd);
+        EXPECT_FALSE(ordinary_pd->hasError()) << ordinary_pd->statusInfo().ToString();
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 1);
+
+        auto direct_ctx_input                                   = std::make_shared<GenerateInput>();
+        direct_ctx_input->request_id                            = 202;
+        direct_ctx_input->input_ids                             = torch::tensor({1, 2}, torch::kInt32);
+        direct_ctx_input->generate_config                       = std::make_shared<GenerateConfig>();
+        direct_ctx_input->generate_config->max_new_tokens       = 8;
+        direct_ctx_input->generate_config->pd_separation        = false;
+        direct_ctx_input->generate_config->force_disable_sp_run = true;
+        auto direct_ctx                                         = engine->createStream(direct_ctx_input);
+        engine->enqueue(direct_ctx);
+        EXPECT_EQ(direct_ctx->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 1);
+        direct_ctx->moveToNext();
+    }
+}
+
+TEST_F(NormalEngineTest, testScheduleWithoutWaitingReturnsEmptyAndReadyStreamsImmediately) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->initScheduler();
+
+    const auto idle = engine->scheduler_->scheduleWithoutWaiting();
+    ASSERT_TRUE(idle.ok());
+    EXPECT_TRUE(idle->streams.empty());
+
+    auto query                             = std::make_shared<GenerateInput>();
+    query->request_id                      = 1;
+    query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                 = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens = 2;
+    auto stream                            = engine->createStream(query);
+    ASSERT_TRUE(engine->scheduler_->enqueue(stream).ok());
+    const auto ready = engine->scheduler_->scheduleWithoutWaiting();
+    ASSERT_TRUE(ready.ok());
+    ASSERT_EQ(ready->streams.size(), 1u);
+    EXPECT_EQ(ready->streams.front().get(), stream.get());
+}
+
+TEST_F(NormalEngineTest, testAgreedDecodeLoopExitClosesHealthAndFinishesOnStopAndError) {
+    class LoopExitCoordinator final: public DecodeReplicaCoordinator {
+    public:
+        const char* admissionError(const DecodeReplicaRequest& request) const override {
+            return isAgreedDecodeRequestSupported(request) ? nullptr : "test: invalid stream geometry";
+        }
+        DecodeReplicaRound beginRound(bool, bool) override {
+            return round_vote;
+        }
+        DecodeReplicaRound agreeScheduledRequests(int64_t local_requests) override {
+            return classifyAgreedDecodeRound({local_requests, peer_requests, 0, 0});
+        }
+        DecodeExecution resolveExecution(DecodeExecutionPhase phase, int token_width, int64_t) override {
+            return {DecodeExecutionMode::EAGER, phase, 0, token_width};
+        }
+        bool agreeSpeculativeStatus(bool local_ok) override {
+            return local_ok;
+        }
+        bool hasAgreedFailure() const override {
+            return agreed_failure;
+        }
+
+        DecodeReplicaRound round_vote     = DecodeReplicaRound::EXECUTE;
+        int64_t            peer_requests  = 1;
+        bool               agreed_failure = false;
+    };
+
+    class LoopExitExecutor final: public Executor {
+    public:
+        absl::Status process(const ScheduleOutput&, int64_t) override {
+            return absl::InternalError("agreed decode speculative vote failed");
+        }
+        absl::Status finish() override {
+            ++finish_calls;
+            return absl::OkStatus();
+        }
+
+        int finish_calls = 0;
+    };
+
+    auto make_handoff = [](NormalEngine& engine, int64_t request_id) {
+        auto query                             = std::make_shared<GenerateInput>();
+        query->request_id                      = request_id;
+        query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 8;
+        query->generate_config->pd_separation  = true;
+        return engine.createStream(query);
+    };
+
+    enum class ExitMode {
+        STOP,
+        AGREED_FAILURE,
+        LOCAL_ERROR
+    };
+    for (const auto mode : {ExitMode::STOP, ExitMode::AGREED_FAILURE, ExitMode::LOCAL_ERROR}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto engine = createMockEngine(CustomConfig{});
+        ASSERT_TRUE(engine->stop().ok());
+        engine->pd_sep_config.role_type     = RoleType::DECODE;
+        engine->resource_context_.role_type = RoleType::DECODE;
+        engine->sp_config.type              = SP_TYPE_MTP;
+        engine->sp_config.gen_num_per_cycle = 2;
+        engine->parallelism_config.dp_size  = 4;
+        engine->initScheduler();
+
+        auto draft_params                      = std::make_unique<EngineInitParams>();
+        draft_params->model_config_.vocab_size = engine->model_config_.vocab_size;
+        auto draft                             = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+        draft->push_back(std::move(draft_params));
+        engine->propose_params_ = std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(draft));
+
+        auto coordinator            = std::make_unique<LoopExitCoordinator>();
+        coordinator->round_vote     = mode == ExitMode::STOP ? DecodeReplicaRound::STOP : DecodeReplicaRound::EXECUTE;
+        coordinator->agreed_failure = mode == ExitMode::AGREED_FAILURE;
+        engine->decode_replica_coordinator_ = std::move(coordinator);
+        auto  executor                      = std::make_unique<LoopExitExecutor>();
+        auto* exec_ptr                      = executor.get();
+        engine->executor_                   = std::move(executor);
+        engine->running_                    = true;
+        engine->decode_stop_error_          = ErrorInfo::OkStatus();
+        engine->decode_admission_closed_.store(false, std::memory_order_release);
+        engine->decode_scheduler_stopped_ = false;
+        struct ResetExecutor {
+            NormalEngine& engine;
+            ~ResetExecutor() {
+                engine.executor_.reset();
+            }
+        } reset_executor{*engine};
+
+        auto queued         = make_handoff(*engine, 1);
+        auto single_pending = make_handoff(*engine, 2);
+        auto group_pending  = make_handoff(*engine, 3);
+        engine->enqueue(queued);
+        ASSERT_FALSE(queued->hasError());
+        ASSERT_FALSE(single_pending->hasError());
+        ASSERT_FALSE(group_pending->hasError());
+
+        EXPECT_TRUE(engine->checkHealth().ok());
+        if (mode == ExitMode::LOCAL_ERROR) {
+            try {
+                engine->loop();
+                FAIL() << "Expected loop() to throw step error";
+            } catch (const std::exception& e) {
+                EXPECT_NE(std::string(e.what()).find("agreed decode speculative vote failed"), std::string::npos)
+                    << e.what();
+            }
+            continue;
+        }
+        EXPECT_NO_THROW(engine->loop());
+
+        const auto expected_code = mode == ExitMode::STOP ? ErrorCode::CANCELLED : ErrorCode::EXECUTION_EXCEPTION;
+        EXPECT_EQ(exec_ptr->finish_calls, 1);
+        EXPECT_TRUE(engine->decode_scheduler_stopped_);
+        EXPECT_TRUE(queued->hasError());
+        EXPECT_EQ(queued->statusInfo().code(), ErrorCode::CANCELLED);
+
+        const auto health = engine->checkHealth();
+        EXPECT_FALSE(health.ok());
+        EXPECT_EQ(health.code(), expected_code);
+
+        // Pre-validated single and grouped enqueues hit the admission-lock rejection branch.
+        engine->enqueue(single_pending);
+        EXPECT_EQ(single_pending->statusInfo().code(), expected_code);
+        const auto [group_ok, group_out] = engine->enqueuePreparedGroup({group_pending});
+        ASSERT_EQ(group_ok.size(), 1u);
+        EXPECT_FALSE(group_ok[0]);
+        EXPECT_EQ(group_pending->statusInfo().code(), expected_code);
+
+        // Both closeDecodeAdmission() orders preserve agreed failure over ordinary STOP.
+        if (mode == ExitMode::STOP) {
+            engine->closeDecodeAdmission(absl::InternalError("late voted failure"));
+            EXPECT_EQ(engine->checkHealth().code(), ErrorCode::EXECUTION_EXCEPTION);
+        } else {
+            engine->closeDecodeAdmission();
+            EXPECT_EQ(engine->checkHealth().code(), ErrorCode::EXECUTION_EXCEPTION);
+        }
+
+        // Internal placeholder construction must survive admission closure without becoming context/error.
+        auto internal_fake = engine->createMinFakeStream(1);
+        EXPECT_FALSE(internal_fake->hasError());
+        EXPECT_FALSE(internal_fake->isContextStream());
+
+        auto post_stop = make_handoff(*engine, 4);
+        EXPECT_EQ(post_stop->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
+        engine->enqueue(post_stop);
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    }
 }
 
 }  // namespace rtp_llm

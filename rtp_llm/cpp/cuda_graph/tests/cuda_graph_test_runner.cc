@@ -76,26 +76,30 @@ public:
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
 
-    void init_mtp_draft_prefill(py::object py_instance,
-                                int64_t    max_requests,
-                                int64_t    hidden_size,
-                                int64_t    num_tokens_per_request,
-                                int64_t    hc_mult,
-                                bool       uses_glm5_buckets) {
+    void init_mtp_draft_prefill(py::object                          py_instance,
+                                int64_t                             max_requests,
+                                int64_t                             hidden_size,
+                                int64_t                             num_tokens_per_request,
+                                int64_t                             hc_mult,
+                                bool                                uses_glm5_buckets          = false,
+                                std::vector<int>                    decode_capture_batch_sizes = {},
+                                std::optional<DecodeExecutionPhase> agreed_decode_phase        = std::nullopt) {
         reset_runner();
         GraphParams params;
-        params.enable_cuda_graph        = true;
-        params.role                     = CudaGraphRole::MTP_DRAFT_PREFILL;
-        params.uses_glm5_buckets        = uses_glm5_buckets;
-        params.max_seq_len              = 64;
-        params.kernel_block_table_width = 1;
-        params.num_tokens_per_bs        = static_cast<int>(num_tokens_per_request);
-        params.max_context_batch_size   = static_cast<size_t>(max_requests);
-        params.hidden_size              = static_cast<size_t>(hidden_size);
-        params.input_hidden_size        = static_cast<size_t>(hidden_size * hc_mult);
-        params.model_data_type          = c10::ScalarType::BFloat16;
-        params.position_id_len_factor   = 1;
-        params.kv_cache_group_tags      = {"full"};
+        params.enable_cuda_graph          = true;
+        params.role                       = CudaGraphRole::MTP_DRAFT_PREFILL;
+        params.uses_glm5_buckets          = uses_glm5_buckets;
+        params.max_seq_len                = 64;
+        params.kernel_block_table_width   = 1;
+        params.num_tokens_per_bs          = static_cast<int>(num_tokens_per_request);
+        params.max_context_batch_size     = static_cast<size_t>(max_requests);
+        params.hidden_size                = static_cast<size_t>(hidden_size);
+        params.input_hidden_size          = static_cast<size_t>(hidden_size * hc_mult);
+        params.model_data_type            = c10::ScalarType::BFloat16;
+        params.position_id_len_factor     = 1;
+        params.kv_cache_group_tags        = {"full"};
+        params.decode_capture_batch_sizes = std::move(decode_capture_batch_sizes);
+        params.agreed_decode_phase        = agreed_decode_phase;
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
 
@@ -138,17 +142,18 @@ public:
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
 
-    void init_decode(py::object               py_instance,
-                     int64_t                  hidden_size,
-                     int64_t                  max_seq_len,
-                     int64_t                  kernel_block_table_width,
-                     std::vector<int>         decode_capture_batch_sizes,
-                     std::vector<std::string> group_tags,
-                     bool                     is_target_verify,
-                     int64_t                  num_tokens_per_bs,
-                     int64_t                  position_id_len_factor,
-                     int64_t                  max_context_batch_size,
-                     int64_t                  linear_replay_group_count) {
+    void init_decode(py::object                          py_instance,
+                     int64_t                             hidden_size,
+                     int64_t                             max_seq_len,
+                     int64_t                             kernel_block_table_width,
+                     std::vector<int>                    decode_capture_batch_sizes,
+                     std::vector<std::string>            group_tags,
+                     bool                                is_target_verify,
+                     int64_t                             num_tokens_per_bs,
+                     int64_t                             position_id_len_factor,
+                     int64_t                             max_context_batch_size,
+                     int64_t                             linear_replay_group_count,
+                     std::optional<DecodeExecutionPhase> agreed_decode_phase = std::nullopt) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph            = true;
@@ -167,6 +172,7 @@ public:
         params.position_id_len_factor     = static_cast<int>(position_id_len_factor);
         params.linear_replay_group_count  = static_cast<int>(linear_replay_group_count);
         params.kernel_block_table_width   = kernel_block_table_width;
+        params.agreed_decode_phase        = agreed_decode_phase;
 
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
@@ -419,9 +425,11 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("py_instance"),
              py::arg("max_requests"),
              py::arg("hidden_size"),
-             py::arg("num_tokens_per_request") = 4,
-             py::arg("hc_mult")                = 4,
-             py::arg("uses_glm5_buckets")      = false)
+             py::arg("num_tokens_per_request")     = 4,
+             py::arg("hc_mult")                    = 4,
+             py::arg("uses_glm5_buckets")          = false,
+             py::arg("decode_capture_batch_sizes") = std::vector<int>{},
+             py::arg("agreed_decode_phase")        = py::none())
         .def("init_decode",
              &CudaGraphTestRunner::init_decode,
              py::arg("py_instance"),
@@ -429,12 +437,13 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("max_seq_len"),
              py::arg("kernel_block_table_width"),
              py::arg("decode_capture_batch_sizes"),
-             py::arg("group_tags")             = std::vector<std::string>{},
-             py::arg("is_target_verify")       = false,
-             py::arg("num_tokens_per_bs")      = 1,
-             py::arg("position_id_len_factor") = 0,
-             py::arg("max_context_batch_size") = 128,
-             py::arg("linear_replay_group_count") = 0)
+             py::arg("group_tags")                = std::vector<std::string>{},
+             py::arg("is_target_verify")          = false,
+             py::arg("num_tokens_per_bs")         = 1,
+             py::arg("position_id_len_factor")    = 0,
+             py::arg("max_context_batch_size")    = 128,
+             py::arg("linear_replay_group_count") = 0,
+             py::arg("agreed_decode_phase")       = py::none())
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),

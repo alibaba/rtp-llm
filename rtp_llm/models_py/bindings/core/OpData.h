@@ -125,6 +125,8 @@ struct GptModelInputs {
     bool skip_run               = false;
     bool shutdown               = false;
     bool is_fake_stream         = false;
+    // Per-token validity mask for agreed fixed-width decode graphs; not synced across TP/PP.
+    torch::Tensor decode_row_validity;
 
     // Linear attention target verify should write draft tokens mamba states
     // to extra kv_cache blocks when normal inference only write last token mamba state.

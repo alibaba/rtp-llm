@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecBase.h"
+#include "rtp_llm/cpp/cuda_graph/decode_execution.h"
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include "rtp_llm/models_py/bindings/CacheStoreWriter.h"
 #include "rtp_llm/models_py/bindings/LinearReplay.h"
@@ -421,6 +422,11 @@ struct PyModelInputs {
     // scheduling can consume these without synchronizing device tensors.
     torch::Tensor input_ids_host;
     torch::Tensor text_tokens_mask_host;
+
+    std::optional<rtp_llm::DecodeExecution> decode_execution{};
+    // Flat CUDA bool tensor. True marks a token row with real request data.
+    // Graph replay refreshes this tensor in the captured input storage.
+    torch::Tensor decode_row_validity{};
 
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();

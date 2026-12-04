@@ -254,7 +254,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.shutdown, GptModelInputControlFlag::kControlShutdown);
     encode_flag(inputs.is_fake_stream, GptModelInputControlFlag::kControlFakeStream);
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
-    encode_flag(inputs.uniform_verify_lengths && inputs.is_target_verify,
+    encode_flag(inputs.uniform_verify_lengths && (inputs.is_target_verify || inputs.is_draft_extend),
                 GptModelInputControlFlag::kControlUniformVerify);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);

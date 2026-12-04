@@ -450,6 +450,13 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
                             token_num,
                             py_model_inputs.input_ids.numel());
     copy(inputs.input_ids, py_model_inputs.input_ids, token_num * sizeof(int));
+    if (agreed_decode_phase_) {
+        auto& captured_validity = py_model_inputs.decode_row_validity;
+        if (token_num < captured_validity.numel()) {
+            captured_validity.slice(0, token_num).zero_();
+        }
+        copy(inputs.decode_row_validity, captured_validity, static_cast<size_t>(token_num) * sizeof(bool));
+    }
     if (engram_window_size_ > 0) {
         RTP_LLM_CHECK_WITH_INFO(inputs.engram_token_windows.defined() && inputs.engram_token_windows.dim() == 2
                                     && inputs.engram_token_windows.size(0) == token_num
@@ -501,28 +508,48 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
     // The generation-prefill graph starts from input_ids and performs its own
     // embedding lookup. input_hiddens is a decode/MTP input and must not create
     // either a validation dependency or a capture buffer for this graph role.
-    if (!isGenerationPrefillCudaGraph() && inputs.input_hiddens.defined() && inputs.input_hiddens.numel() > 0) {
-        RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.is_contiguous(),
-                                "input_hiddens must be contiguous for the raw byte copy into the graph buffer");
-        RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.dim() == 2 && py_model_inputs.input_hiddens.dim() == 2,
-                                "input_hiddens must be rank 2, got input dim=%ld capture dim=%ld",
-                                inputs.input_hiddens.dim(),
-                                py_model_inputs.input_hiddens.dim());
-        RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.size(1) == py_model_inputs.input_hiddens.size(1),
-                                "input_hiddens row width mismatch: input=%ld capture=%ld",
-                                inputs.input_hiddens.size(1),
-                                py_model_inputs.input_hiddens.size(1));
-        RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.size(0) <= py_model_inputs.input_hiddens.size(0),
-                                "input_hiddens row count exceeds graph capacity: input=%ld capture=%ld",
-                                inputs.input_hiddens.size(0),
-                                py_model_inputs.input_hiddens.size(0));
-        RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.dtype() == py_model_inputs.input_hiddens.dtype(),
-                                "input_hiddens dtype mismatch: %s != %s",
-                                inputs.input_hiddens.dtype().name(),
-                                py_model_inputs.input_hiddens.dtype().name());
-        optimizedCopyAsync(inputs.input_hiddens,
-                           py_model_inputs.input_hiddens,
-                           inputs.input_hiddens.numel() * inputs.input_hiddens.element_size());
+    if (!isGenerationPrefillCudaGraph()) {
+        if (agreed_decode_phase_ && decodePhaseRequiresInputHiddens(*agreed_decode_phase_)
+            && py_model_inputs.input_hiddens.defined() && py_model_inputs.input_hiddens.numel() > 0) {
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.defined() && inputs.input_hiddens.numel() > 0,
+                                    "Agreed MTP graph replay requires non-empty input_hiddens");
+        }
+        if (inputs.input_hiddens.defined() && inputs.input_hiddens.numel() > 0) {
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.is_contiguous(),
+                                    "input_hiddens must be contiguous for the raw byte copy into the graph buffer");
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.dim() == 2 && py_model_inputs.input_hiddens.dim() == 2,
+                                    "input_hiddens must be rank 2, got input dim=%ld capture dim=%ld",
+                                    inputs.input_hiddens.dim(),
+                                    py_model_inputs.input_hiddens.dim());
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.size(1) == py_model_inputs.input_hiddens.size(1),
+                                    "input_hiddens row width mismatch: input=%ld capture=%ld",
+                                    inputs.input_hiddens.size(1),
+                                    py_model_inputs.input_hiddens.size(1));
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.size(0) <= py_model_inputs.input_hiddens.size(0),
+                                    "input_hiddens row count exceeds graph capacity: input=%ld capture=%ld",
+                                    inputs.input_hiddens.size(0),
+                                    py_model_inputs.input_hiddens.size(0));
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_hiddens.dtype() == py_model_inputs.input_hiddens.dtype(),
+                                    "input_hiddens dtype mismatch: %s != %s",
+                                    inputs.input_hiddens.dtype().name(),
+                                    py_model_inputs.input_hiddens.dtype().name());
+            optimizedCopyAsync(inputs.input_hiddens,
+                               py_model_inputs.input_hiddens,
+                               inputs.input_hiddens.numel() * inputs.input_hiddens.element_size());
+#if USING_CUDA || USING_ROCM
+            const int64_t live_input_tokens = is_prefill_cuda_graph_mode_ ? state.current_seq_len : state.seq_len_sum;
+            const bool    tail_already_zeroed =
+                copies != nullptr && inputs.input_hiddens.size(0) == token_num && token_num == live_input_tokens;
+#else
+            const bool tail_already_zeroed = false;
+#endif
+            if (agreed_decode_phase_ && !tail_already_zeroed
+                && inputs.input_hiddens.size(0) < py_model_inputs.input_hiddens.size(0)) {
+                py_model_inputs.input_hiddens
+                    .slice(0, inputs.input_hiddens.size(0), py_model_inputs.input_hiddens.size(0))
+                    .zero_();
+            }
+        }
     }
 }
 
@@ -1505,6 +1532,14 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
 #endif
     // decode or embedding model only
     RTP_LLM_LOG_DEBUG("Replay Start");
+    if (agreed_decode_phase_ || inputs.decode_execution) {
+        RTP_LLM_CHECK_WITH_INFO(agreed_decode_phase_ && inputs.decode_execution
+                                    && inputs.decode_execution->mode == DecodeExecutionMode::GRAPH
+                                    && inputs.decode_execution->phase == *agreed_decode_phase_
+                                    && inputs.decode_execution->token_width == num_tokens_per_bs_
+                                    && inputs.decode_execution->bucket == state.current_real_graph_bs,
+                                "Agreed decode graph replay requires matching execution decision");
+    }
     if (!prepared_attention_inputs_.load(std::memory_order_acquire)) {
         prepareInputs(inputs, state, metadata);
     } else {
@@ -1707,9 +1742,10 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
         }
         return false;
     }
-    auto it = std::lower_bound(capture_range_.begin(), capture_range_.end(), state.current_batch_size);
+    const auto bucket =
+        selectDecodeGraphBucket(capture_range_, std::nullopt, num_tokens_per_bs_, cuda_graph_bs, std::nullopt);
     // No captured graph for batch >= current (all captures smaller)
-    if (it == capture_range_.end()) {
+    if (!bucket) {
         if (observe_fallback) {
             RTP_LLM_LOG_WARNING("decode batch size %d exceeds max captured %d, fallback to normal run",
                                 state.current_batch_size,
@@ -1717,7 +1753,7 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
         }
         return false;
     }
-    state.current_real_graph_bs = *it;
+    state.current_real_graph_bs = *bucket;
     RTP_LLM_LOG_DEBUG(
         "batch size used in replay: %d (graph key %d)", state.current_batch_size, state.current_real_graph_bs);
 
@@ -1744,6 +1780,59 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
     return true;
 }
 
+bool CudaGraphRunner::tryGetAgreedDecodeGraph(const PyModelInputs& inputs,
+                                              CudaGraphState&      state,
+                                              CudaGraphCheckMode   mode) const {
+    const auto& attention = inputs.attention_inputs;
+    if (attention.is_target_verify != is_target_verify_
+        || attention.is_prefill != (is_prefill_cuda_graph_mode_ || is_target_verify_)
+        || !attention.input_lengths.defined() || attention.input_lengths.dim() != 1
+        || attention.input_lengths.scalar_type() != torch::kInt32 || !attention.input_lengths.is_contiguous()) {
+        return false;
+    }
+    const auto batch_size = attention.input_lengths.numel();
+    const auto bucket     = selectDecodeGraphBucket(
+        agreed_decode_buckets_, agreed_decode_phase_, num_tokens_per_bs_, batch_size, inputs.decode_execution);
+    if (!bucket) {
+        return false;
+    }
+    const int tokens = static_cast<int>(batch_size) * num_tokens_per_bs_;
+    if (attention.is_prefill && inferTotalTokensNoSync(inputs) != tokens) {
+        return false;
+    }
+    if (attention.is_prefill) {
+        if (attention.input_lengths.device().is_cpu()) {
+            const auto* lengths = attention.input_lengths.data_ptr<int32_t>();
+            if (!std::all_of(
+                    lengths, lengths + batch_size, [this](int32_t len) { return len == num_tokens_per_bs_; })) {
+                return false;
+            }
+        } else if (!attention.uniform_verify_lengths) {
+            return false;
+        }
+    }
+
+    const auto matches_token_rows = [mode, tokens](const torch::Tensor& tensor, c10::ScalarType dtype) {
+        if (!tensor.defined() && mode == CudaGraphCheckMode::PREPARE) {
+            return true;
+        }
+        return tensor.defined() && tensor.is_cuda() && tensor.scalar_type() == dtype && tensor.is_contiguous()
+               && tensor.dim() == 1 && tensor.numel() == tokens;
+    };
+    if (!matches_token_rows(inputs.input_ids, torch::kInt32)
+        || !matches_token_rows(inputs.decode_row_validity, torch::kBool)) {
+        return false;
+    }
+    state.current_batch_size    = static_cast<int>(batch_size);
+    state.current_real_graph_bs = *bucket;
+    state.current_seq_len       = tokens;
+    state.seq_len_sum           = tokens;
+    if (is_prefill_cuda_graph_mode_) {
+        state.current_real_graph_seq_len = *bucket * num_tokens_per_bs_;
+    }
+    return true;
+}
+
 bool CudaGraphRunner::validateComboPositionIds(const PyModelInputs&  inputs,
                                                const CudaGraphState& state,
                                                const torch::Tensor&  captured_position_ids,
@@ -1756,7 +1845,7 @@ bool CudaGraphRunner::validateComboPositionIds(const PyModelInputs&  inputs,
 bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
                                              const CudaGraphState& state,
                                              CudaGraphCheckMode    mode) const {
-    const bool observe_fallback = mode == CudaGraphCheckMode::FORWARD;
+    const bool observe_fallback = mode == CudaGraphCheckMode::FORWARD && !agreed_decode_phase_;
     const int  graph_key = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
     const auto graph_it  = graph_instances_.find(graph_key);
     if (graph_it == graph_instances_.end()) {
@@ -1832,6 +1921,29 @@ bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
         != captured_inputs.attention_inputs.linear_replay.has_value()) {
         return false;
     }
+    if (agreed_decode_phase_) {
+        const auto& row_validity      = inputs.decode_row_validity;
+        const auto& captured_validity = captured_inputs.decode_row_validity;
+        if (!captured_validity.defined()
+            || (row_validity.defined() && row_validity.device() != captured_validity.device())
+            || (inputs.input_ids.defined() && inputs.input_ids.device() != captured_inputs.input_ids.device())) {
+            return false;
+        }
+        const auto& hidden          = inputs.input_hiddens;
+        const auto& captured_hidden = captured_inputs.input_hiddens;
+        const bool  has_captured    = captured_hidden.defined() && captured_hidden.numel() > 0;
+        const bool  has_input       = hidden.defined() && hidden.numel() > 0;
+        if (decodePhaseRequiresInputHiddens(*agreed_decode_phase_) && has_captured && !has_input) {
+            return false;
+        }
+        if (has_input
+            && !(has_captured && hidden.is_contiguous() && hidden.dim() == 2 && hidden.size(0) == state.seq_len_sum
+                 && captured_hidden.dim() == 2 && hidden.size(1) == captured_hidden.size(1)
+                 && hidden.scalar_type() == captured_hidden.scalar_type()
+                 && hidden.device() == captured_hidden.device())) {
+            return false;
+        }
+    }
     if (isGenerationPrefillCudaGraph()) {
         const auto table_fits = [](const PyAttentionInputs& source, const PyAttentionInputs& destination) {
             return source.kv_cache_kernel_block_id.defined() && destination.kv_cache_kernel_block_id.defined()
@@ -1857,7 +1969,7 @@ bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
 bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state, CudaGraphCheckMode mode) {
     RTP_LLM_PROFILE_SCOPE("cuda_graph.canRun");
     const bool observe_fallback = mode == CudaGraphCheckMode::FORWARD;
-    if (!enable_cuda_graph_) {
+    if (!enable_cuda_graph_ || agreed_decode_phase_.has_value() != inputs.decode_execution.has_value()) {
         return false;
     }
     if (isGenerationPrefillCudaGraph()) {
@@ -2013,6 +2125,10 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state,
                 "Tagged kv cache input does not match a single-group CUDA graph, fallback to normal run.");
         }
         return false;
+    }
+
+    if (agreed_decode_phase_) {
+        return tryGetAgreedDecodeGraph(inputs, state, mode) && canReplaySelectedGraph(inputs, state, mode);
     }
 
     if (is_target_verify_) {
@@ -2309,7 +2425,14 @@ void CudaGraphRunner::initCapture() {
         if (is_prefill_cuda_graph_mode_) {
             RTP_LLM_LOG_INFO("CUDA graph capture for prefill, num_tokens_per_bs_: %d", num_tokens_per_bs_);
         }
-        if (is_prefill_cuda_graph_mode_) {
+        if (agreed_decode_phase_) {
+            capture_range_ = agreed_decode_buckets_;
+            if (is_prefill_cuda_graph_mode_) {
+                for (auto& key : capture_range_) {
+                    key *= num_tokens_per_bs_;
+                }
+            }
+        } else if (is_prefill_cuda_graph_mode_) {
             capture_range_ = getPrefillSequenceLengthsToCapture();
         } else {
             capture_range_ = getDecodeBatchSizesToCapture();
@@ -2329,6 +2452,11 @@ void CudaGraphRunner::initCapture() {
         // owns only attention metadata and must not replace this tensor because
         // the captured graph retains its address.
         inputs.input_ids = torch::zeros({max_num_token_}, options_cuda_int32_);
+        if (agreed_decode_phase_) {
+            inputs.decode_execution =
+                DecodeExecution{DecodeExecutionMode::GRAPH, *agreed_decode_phase_, int(max_bs_), num_tokens_per_bs_};
+            inputs.decode_row_validity = torch::ones({max_num_token_}, options_cuda_int32_.dtype(torch::kBool));
+        }
         if (engram_window_size_ > 0) {
             inputs.engram_token_windows = torch::full({max_num_token_, engram_window_size_}, -1, options_cuda_int32_);
         }
@@ -2455,6 +2583,17 @@ void CudaGraphRunner::initCapture() {
         } else {
             captureDecode();
         }
+        if (agreed_decode_phase_) {
+            RTP_LLM_CHECK_WITH_INFO(graph_instances_.size() == capture_range_.size(),
+                                    "agreed decode CUDA graph capture incomplete: captured=%zu expected=%zu",
+                                    graph_instances_.size(),
+                                    capture_range_.size());
+            for (const int key : capture_range_) {
+                RTP_LLM_CHECK_WITH_INFO(graph_instances_.find(key) != graph_instances_.end(),
+                                        "agreed decode CUDA graph missing captured key=%d",
+                                        key);
+            }
+        }
         logCudaGraphPoolMemory("after_capture");
     } else {
         initKernelInternalMemory();
@@ -2462,7 +2601,27 @@ void CudaGraphRunner::initCapture() {
     }
 }
 
+uint64_t CudaGraphRunner::agreedCaptureCatalogDigest() const {
+    uint64_t digest = kAgreedDecodeDigestBasis;
+    digest          = foldAgreedDecodeDigest(digest, agreed_decode_phase_ ? static_cast<uint64_t>(*agreed_decode_phase_) : UINT64_MAX);
+    digest          = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(static_cast<uint32_t>(num_tokens_per_bs_)));
+    digest          = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(is_prefill_cuda_graph_mode_));
+    digest          = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(agreed_decode_buckets_.size()));
+    for (const int bucket : agreed_decode_buckets_) {
+        const int key = is_prefill_cuda_graph_mode_ ? bucket * num_tokens_per_bs_ : bucket;
+        digest        = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(static_cast<uint32_t>(bucket)));
+        digest        = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(static_cast<uint32_t>(key)));
+        digest        = foldAgreedDecodeDigest(digest, static_cast<uint64_t>(graph_instances_.find(key) != graph_instances_.end()));
+    }
+    return digest;
+}
+
 void CudaGraphRunner::replayGraph(int key) {
+    if (agreed_decode_phase_) {
+        // Skip per-rank OOM cache-empty retry on agreed decode graphs to avoid cross-rank replay divergence.
+        graph_instances_.at(key).graph_.replay();
+        return;
+    }
     try {
         retryOnceOnTorchCudaOom(
             [&]() { graph_instances_[key].graph_.replay(); },
@@ -2746,6 +2905,12 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     const int token_slice_len = seq_len_or_tokens;
     inputs.input_ids          = capture_mem_hold_.py_model_inputs_.input_ids.slice(0, 0, token_slice_len);
     inputs.attention_inputs.is_packed_target_verify = is_packed_target_verify_;
+    if (agreed_decode_phase_) {
+        inputs.decode_execution =
+            DecodeExecution{DecodeExecutionMode::GRAPH, *agreed_decode_phase_, batch_size, num_tokens_per_bs_};
+        inputs.decode_row_validity =
+            capture_mem_hold_.py_model_inputs_.decode_row_validity.slice(0, 0, token_slice_len);
+    }
     if (engram_window_size_ > 0) {
         inputs.engram_token_windows =
             capture_mem_hold_.py_model_inputs_.engram_token_windows.slice(0, 0, token_slice_len);
