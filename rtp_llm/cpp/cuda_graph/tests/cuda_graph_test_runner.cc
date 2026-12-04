@@ -80,11 +80,13 @@ public:
                                 int64_t    max_requests,
                                 int64_t    hidden_size,
                                 int64_t    num_tokens_per_request,
-                                int64_t    hc_mult) {
+                                int64_t    hc_mult,
+                                bool       uses_glm5_buckets) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph        = true;
         params.role                     = CudaGraphRole::MTP_DRAFT_PREFILL;
+        params.uses_glm5_buckets        = uses_glm5_buckets;
         params.max_seq_len              = 64;
         params.kernel_block_table_width = 1;
         params.num_tokens_per_bs        = static_cast<int>(num_tokens_per_request);
@@ -418,7 +420,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("max_requests"),
              py::arg("hidden_size"),
              py::arg("num_tokens_per_request") = 4,
-             py::arg("hc_mult")                = 4)
+             py::arg("hc_mult")                = 4,
+             py::arg("uses_glm5_buckets")      = false)
         .def("init_decode",
              &CudaGraphTestRunner::init_decode,
              py::arg("py_instance"),

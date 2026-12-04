@@ -52,6 +52,8 @@ public:
     grpc::Status
     GetCacheStatus(grpc::ServerContext* context, const ::CacheVersionPB* request, ::CacheStatusPB* response);
 
+    grpc::Status runStartupPrefillWarmup(grpc::ServerContext* context, const StartupPrefillWarmupRequestPB& request);
+
     virtual grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                             const GenerateInputPB*                 request,
                                             grpc::ServerWriter<GenerateOutputsPB>* writer);
@@ -166,7 +168,7 @@ protected:
     grpc::Status authorizeTorchAllocatorDump(const TorchAllocatorDumpRequestPB& request) const;
     grpc::Status authorizeTorchAllocatorDumpInternal(grpc::ServerContext*               context,
                                                      const TorchAllocatorDumpRequestPB& request) const;
-    virtual bool isTorchAllocatorDumpInternalPeer(grpc::ServerContext* context) const;
+    virtual bool isConfiguredWorkerPeer(grpc::ServerContext* context) const;
     grpc::Status
     beginTorchAllocatorDump(const std::string& dump_id, bool internal_fanout = false, bool* owns_admission = nullptr);
     void                               finishTorchAllocatorDump();

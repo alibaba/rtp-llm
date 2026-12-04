@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
@@ -1073,6 +1075,84 @@ LocalRpcServer::GetCacheStatus(grpc::ServerContext* context, const CacheVersionP
     return grpc::Status::OK;
 }
 
+namespace {
+int maxStartupWarmupInputTokens(const EngineInitParams& params, const std::shared_ptr<KVCacheManager>& cache_manager) {
+    if (!cache_manager) {
+        return 0;
+    }
+    const int     reserve = NormalEngine::calculateReserveStep(params);
+    const int64_t limit   = std::min<int64_t>(params.model_config_.max_seq_len, std::numeric_limits<int>::max());
+    return limit > std::max(1, reserve) ?
+               cache_manager->maxWarmupInputTokens(static_cast<int>(warmUpInputLength(limit, reserve)), reserve) :
+               0;
+}
+}  // namespace
+
+grpc::Status LocalRpcServer::runStartupPrefillWarmup(grpc::ServerContext* context, const StartupPrefillWarmupRequestPB& request) {
+    const auto& params = maga_init_params_;
+    if (params.pd_sep_config.role_type != RoleType::PREFILL || params.model_config_.model_type != "glm_5"
+        || !params.runtime_config.warm_up || !params.runtime_config.model_warm_up) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "GLM5 Prefill startup warmup is disabled");
+    }
+    const auto gate = autil::EnvUtil::getEnv("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE", std::string());
+    if (gate.empty() || ::access(gate.c_str(), F_OK) == 0 || errno != ENOENT) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Prefill startup gate is not active");
+    }
+    const auto peer = context ? endpointHost(context->peer()) : std::string();
+    if (peer != "127.0.0.1" && peer != "::1" && !isConfiguredWorkerPeer(context)) {
+        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "Prefill startup warmup requires a worker peer");
+    }
+    const auto now = std::chrono::system_clock::now();
+    const auto deadline = std::min(context->deadline(), now + std::chrono::milliseconds(kDefaultRpcTimeoutMs));
+    const auto timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (timeout_ms <= 0) {
+        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Prefill startup warmup deadline expired");
+    }
+    if (request.input_tokens() <= 0) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Prefill warmup requires a positive input length");
+    }
+    const auto& model = params.model_config_;
+    const auto input_vocab_size = model.input_vocab_size ? model.input_vocab_size : model.vocab_size;
+    if (!engine_ || input_vocab_size <= 0) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Prefill model is not initialized");
+    }
+    const auto key = std::to_string(request.request_id());
+    if (request.input_tokens() > maxStartupWarmupInputTokens(params, engine_->getCacheManager())) {
+        return serializeErrorMsg(key, {ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN, "Prefill warmup exceeds available KV"});
+    }
+    BatchGenerateInputPB batch;
+    auto* input = batch.add_inputs();
+    input->set_request_id(request.request_id());
+    input->set_start_time(currentTimeUs());
+    const int warmup_token_id = static_cast<int>(std::min<int64_t>(100, input_vocab_size - 1));
+    input->mutable_token_ids()->Resize(request.input_tokens(), warmup_token_id);
+    auto* config = input->mutable_generate_config();
+    config->set_prefill_only(true);
+    config->set_num_beams(1);
+    config->set_num_return_sequences(1);
+    config->set_repetition_penalty(1.0f);
+    config->set_timeout_ms(static_cast<int32_t>(timeout_ms));
+    config->mutable_aux_info()->set_value(true);
+
+    BatchGenerateOutputsPB outputs;
+    auto status = generateLocalBatch(context, &batch, &outputs, nullptr);
+    if (!status.ok()) {
+        return status;
+    }
+    if (outputs.results_size() == 1) {
+        const auto& result = outputs.results(0);
+        if (result.has_error_info()) {
+            return serializeErrorMsg(key, {transRPCErrorCode(result.error_info().error_code()), result.error_info().error_message()});
+        }
+        const auto& out = result.final_output().flatten_output();
+        if (out.finished_size() == 1 && out.finished(0) && out.aux_info_size() == 1
+            && out.aux_info(0).input_len() >= request.input_tokens() && out.aux_info(0).output_len() == 0) {
+            return grpc::Status::OK;
+        }
+    }
+    return serializeErrorMsg(key, {ErrorCode::EXECUTION_EXCEPTION, "Prefill warmup did not return a completed prompt"});
+}
+
 grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
                                              const StatusVersionPB* request,
                                              WorkerStatusPB*        response) {
@@ -1167,6 +1247,9 @@ grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
     response->set_total_kv_cache(kv_info.total_kv_cache);
     auto       group_mode    = KV_CACHE_GROUP_MODE_UNSPECIFIED;
     const auto cache_manager = engine_->getCacheManager();
+    if (request->include_warmup_input_limit()) {
+        response->set_max_warmup_input_tokens(maxStartupWarmupInputTokens(maga_init_params_, cache_manager));
+    }
     if (cache_manager && cache_manager->cacheConfig().groupNums() > 0) {
         for (const auto& group : cache_manager->cacheConfig().topology().groups()) {
             // Match the HBM publisher's eligibility, including its exact tag exclusions.
@@ -1392,13 +1475,13 @@ grpc::Status LocalRpcServer::authorizeTorchAllocatorDumpInternal(grpc::ServerCon
     }
     const auto& parallelism_config = maga_init_params_.parallelism_config;
     if ((parallelism_config.tp_size <= 1 && parallelism_config.pp_size <= 1)
-        || !isTorchAllocatorDumpInternalPeer(context)) {
+        || !isConfiguredWorkerPeer(context)) {
         return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "allocator dump internal fanout denied");
     }
     return grpc::Status::OK;
 }
 
-bool LocalRpcServer::isTorchAllocatorDumpInternalPeer(grpc::ServerContext* context) const {
+bool LocalRpcServer::isConfiguredWorkerPeer(grpc::ServerContext* context) const {
     if (context == nullptr) {
         return false;
     }

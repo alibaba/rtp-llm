@@ -2316,6 +2316,43 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 ["full", "full"],
             )
 
+    def test_target_verify_honors_width_required_by_one_cache_group(self):
+        class GroupedModel(TaggedBlockTableModel):
+            def prepare_fmha_impl(self, inputs, is_cuda_graph=False):
+                inputs.attention_inputs["aux"].requires_uniform_verify_lengths = True
+
+        for model, allows_ragged in (
+            (GroupedModel(), False),
+            (TaggedBlockTableModel(), True),
+        ):
+            with self.subTest(model=type(model).__name__):
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    model,
+                    HIDDEN_SIZE,
+                    TOKENS_PER_BLOCK,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    [2],
+                    GROUP_TAGS,
+                    is_target_verify=True,
+                    num_tokens_per_bs=2,
+                )
+                inputs = _build_target_verify_inputs(
+                    GROUP_TAGS,
+                    {"full": 2, "aux": 1},
+                    batch_size=2,
+                    query_len=2,
+                    prefix_len=1,
+                )
+                self.assertTrue(runner.canRun(inputs))
+                # Keep four tokens and two request rows; only the split changes.
+                for group in inputs.attention_inputs.values():
+                    group.input_lengths.copy_(torch.tensor([1, 3], dtype=torch.int32))
+                    group.cu_seqlens[1] = 1
+                    group.cu_seqlens_device[1] = 1
+                    group.cu_kv_seqlens_device[1] = 2
+                self.assertEqual(runner.canRun(inputs), allows_ragged)
+
     def test_target_verify_validates_exact_tag_set(self) -> None:
         runner = CudaGraphRunner()
         runner.init_decode(

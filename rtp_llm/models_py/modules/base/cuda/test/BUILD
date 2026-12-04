@@ -8,12 +8,14 @@ cuda13_sm100_py_test(
     name = "glm5_fused_quant_test",
     srcs = ["glm5_fused_quant_test.py"],
     deps = py_test_deps,
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
     name = "glm5_indexer_fusion_test",
     srcs = ["glm5_indexer_fusion_test.py"],
     deps = py_test_deps,
+    only_x86 = True,
 )
 
 py_test (

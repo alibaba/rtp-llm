@@ -43,6 +43,7 @@ struct GraphParams {
     bool          enable_cuda_graph_debug_mode = false;
     bool          is_prefill_cuda_graph_mode   = false;
     bool          is_target_verify             = false;
+    bool          uses_glm5_buckets            = false;
     CudaGraphRole role                         = CudaGraphRole::AUTO;
     int           max_seq_len                  = 0;
     // Generation prefill may capture a longer discarded scratch sequence.

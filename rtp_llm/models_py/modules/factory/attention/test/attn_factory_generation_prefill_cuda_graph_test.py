@@ -5,7 +5,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from rtp_llm.models_py.modules.factory.attention import attn_factory
-from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
+from rtp_llm.models_py.modules.factory.attention.accuracy.recording_wrapper import (
+    RecordingWrapper,
+)
+from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
+    FMHAImplBase,
+    MlaImplBase,
+    get_mtp_attention_capabilities,
+)
 
 
 class _StubAttentionImpl:
@@ -268,6 +275,53 @@ class AttnFactoryRegistryDispatchTest(unittest.TestCase):
             factory.FMHA_IMPL_REGISTRY.pop("sparse_gqa", None)
             with self.assertRaisesRegex(ValueError, "Unsupported attention type"):
                 factory.get_fmha_impl_method("sparse_gqa")
+
+    def test_target_verify_capture_reads_selected_backend_contract(self):
+        factory = attn_factory.AttnImplFactory
+        positions = torch.tensor([0, 7])
+        inner = MlaImplBase.__new__(MlaImplBase)
+        inner.mtp_positions = positions
+        inner.requires_uniform_verify_lengths = True
+        wrapper = RecordingWrapper(inner, None, None)
+        self.assertIs(get_mtp_attention_capabilities(wrapper).mtp_positions, positions)
+        model = Mock()
+        model.getAttentionConfigs.return_value = types.SimpleNamespace(
+            use_mla=False, is_sparse=False
+        )
+        with patch.dict(
+            factory.FMHA_IMPL_REGISTRY, {"mha": Mock(return_value=wrapper)}
+        ):
+            for capture, target in ((True, True), (False, True), (True, False)):
+                with self.subTest(capture=capture, target=target):
+                    inputs = types.SimpleNamespace(
+                        is_target_verify=target, requires_uniform_verify_lengths=False
+                    )
+                    actual = factory.get_fmha_impl(
+                        model, Mock(), None, inputs, is_cuda_graph=capture
+                    )
+                    self.assertIs(actual, wrapper)
+                    self.assertEqual(
+                        inputs.requires_uniform_verify_lengths, capture and target
+                    )
+
+    def test_opaque_backend_preserves_target_verify_constraint(self):
+        factory = attn_factory.AttnImplFactory
+        model = Mock()
+        model.getAttentionConfigs.return_value = types.SimpleNamespace(
+            use_mla=False, is_sparse=False
+        )
+        inputs = types.SimpleNamespace(
+            is_target_verify=True, requires_uniform_verify_lengths=True
+        )
+        for backend in (object(), RecordingWrapper(object(), None, None)):
+            with patch.dict(
+                factory.FMHA_IMPL_REGISTRY, {"mha": Mock(return_value=backend)}
+            ):
+                actual = factory.get_fmha_impl(
+                    model, Mock(), None, inputs, is_cuda_graph=True
+                )
+                self.assertIs(actual, backend)
+                self.assertTrue(inputs.requires_uniform_verify_lengths)
 
     def test_registry_functions_accept_the_dispatcher_call(self):
         import inspect

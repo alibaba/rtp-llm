@@ -2204,6 +2204,7 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
         EXPECT_EQ((std::vector<int32_t>{gamma + 1, gamma + 1}), toVec<int32_t>(verify_input.input_lengths));
         EXPECT_EQ((gamma + 1) * 2, verify_input.lm_output_indexes.numel());
         EXPECT_TRUE(verify_input.is_target_verify);
+        EXPECT_TRUE(verify_input.uniform_verify_lengths);
     }
 }
 
@@ -2318,6 +2319,7 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkPrepareAndVerifyUsePerStreamDevice
 
     auto proposals = torch::tensor({{31, 32, 33}, {41, 42, 43}}, torch::kInt32).to(torch::kCUDA);
     prepareDSparkTargetVerifyModelInput(sp_config.gen_num_per_cycle, round_state, model_input, proposals, host_holder);
+    EXPECT_TRUE(model_input.uniform_verify_lengths);
     EXPECT_EQ((std::vector<int32_t>{102, 31, 32, 33, 22, 41, 42, 43}), toVec<int32_t>(model_input.combo_tokens));
     EXPECT_EQ((std::vector<int32_t>{gamma + 1, gamma + 1}), toVec<int32_t>(model_input.input_lengths));
     EXPECT_EQ((std::vector<int32_t>{9, 2}), toVec<int32_t>(model_input.prefix_lengths));
@@ -2328,6 +2330,12 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkPrepareAndVerifyUsePerStreamDevice
     EXPECT_EQ(toVec<int32_t>(model_input.engram_token_windows),
               (std::vector<int32_t>{102, 101, 11, 10, 31, 102, 101, 11, 32, 31, 102, 101, 33, 32, 31, 102,
                                     22,  21,  20, -1, 41, 22,  21,  20, 42, 41, 22,  21,  43, 42, 41, 22}));
+
+    auto full_lengths = torch::full({2}, gamma, proposals.options());
+    auto packed       = prepareDSparkPackedTargetVerifyModelInput(
+        gamma, round_state, model_input, proposals, full_lengths, 2 * gamma, host_holder, nullptr, true);
+    EXPECT_TRUE(packed.packed_to_dense.defined());
+    EXPECT_TRUE(model_input.uniform_verify_lengths);
 }
 
 #if USING_CUDA
@@ -2388,7 +2396,8 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkBoundedVerifyCaptureReplaysCurrent
     const auto     order_d = torch::tensor(order, ints.dtype(torch::kInt64));
     TensorHolder   holder;
     GptModelInputs captured;
-    torch::Tensor  captured_lengths, captured_owned;
+    captured.uniform_verify_lengths = true;
+    torch::Tensor captured_lengths, captured_owned;
     auto           run = [&]() {
         return prepareDSparkBoundedTargetVerifyModelInput(sp_config.gen_num_per_cycle,
                                                           state,
@@ -2421,6 +2430,8 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkBoundedVerifyCaptureReplaysCurrent
         auto           expected_owned  = proposals;
         auto           expected_layout = prepareDSparkPackedTargetVerifyModelInput(
             sp_config.gen_num_per_cycle, state, expected, proposals, expected_lengths, budget, holder, &expected_owned);
+        EXPECT_FALSE(captured.uniform_verify_lengths);
+        EXPECT_FALSE(expected.uniform_verify_lengths);
         EXPECT_TRUE(torch::equal(captured_lengths, expected_lengths));
         EXPECT_TRUE(torch::equal(captured_owned, expected_owned));
         expectDSparkBoundedVerifyInputsEqual(captured, captured_layout, expected, expected_layout);

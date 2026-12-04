@@ -22,6 +22,10 @@ public:
                                    const BatchGenerateInputPB* request,
                                    BatchGenerateOutputsPB*     response) override;
 
+    grpc::Status RunStartupPrefillWarmup(grpc::ServerContext* context,
+                                         const StartupPrefillWarmupRequestPB* request,
+                                         EmptyPB* response) override;
+
     grpc::Status ExecuteFunction(grpc::ServerContext*     context,
                                  const FunctionRequestPB* request,
                                  FunctionResponsePB*      response) override;
