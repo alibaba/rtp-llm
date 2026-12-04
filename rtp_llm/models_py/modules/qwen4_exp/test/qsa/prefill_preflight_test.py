@@ -78,6 +78,37 @@ class PrefillGeometryScopeTest(unittest.TestCase):
             self.assertEqual(first.args[2].dtype, torch.int32)
             self.assertFalse(first.kwargs["check_pages"])
 
+    def test_prefill_mode_is_consumed_once(self):
+        impl = SparseGqaFmhaImpl.__new__(SparseGqaFmhaImpl)
+        impl.is_prefill = True
+        impl.is_target_verify = False
+        impl._is_mtp_draft = False
+        impl._selected_indices = None
+        impl.attn_inputs = SimpleNamespace(is_cuda_graph=False)
+        qkv = torch.empty(1, 1)
+        ids = torch.zeros(1, 1, dtype=torch.int32)
+
+        with (
+            patch.object(
+                fmha_validation, "validate_qsa_before_side_write", return_value=True
+            ),
+            patch.object(impl, "_is_prefix_reuse_prefill", return_value=True) as detect,
+            patch.object(impl, "_paged_kv_scale_args"),
+            patch.object(
+                impl, "_prepare_incremental_prefill_inputs", side_effect=StopIteration
+            ) as prepare,
+        ):
+            impl.begin_qsa_cache_transaction()
+            impl.validate_qsa_before_side_write(None, None, qkv)
+            impl.set_selected_indices(ids)
+            with self.assertRaises(StopIteration):
+                impl.forward(qkv)
+            detect.assert_not_called()
+            self.assertTrue(prepare.call_args.kwargs["prefix_reuse_confirmed"])
+            with self.assertRaises(StopIteration):
+                impl.forward(qkv)
+            detect.assert_called_once()
+
     def test_hook_checks_only_apply_to_eager_qsa(self):
         model = torch.nn.Sequential(torch.nn.Identity())
         model.kv_cache = object()

@@ -91,6 +91,7 @@ def write_zero_prefix_prefill(
     page_size,
     norm_eps,
     emit_dense_keys=False,
+    collect_stats=True,
     host_cu_seqlens=None,
     host_kv_table=None,
     host_state_table=None,
@@ -169,6 +170,7 @@ def write_zero_prefix_prefill(
         page_size=page_size,
         norm_eps=norm_eps,
         emit_dense_keys=emit_dense_keys,
+        collect_stats=collect_stats,
     )
 
 
@@ -327,6 +329,7 @@ def _write_prefill_window(
     norm_eps,
     emit_dense_keys=False,
     packed_rope=False,
+    collect_stats=False,
 ):
     batch, maximum = len(lengths), max(lengths)
     pages, groups = triton.cdiv(maximum, page_size), maximum // 4
@@ -380,7 +383,7 @@ def _write_prefill_window(
             PAGE=page_size,
             num_warps=4,
         )
-    if not packed_rope:
+    if collect_stats:
         token_state_slots = torch.empty(
             raw_keys.shape[0], dtype=torch.int64, device=device
         )
@@ -430,7 +433,7 @@ def _write_prefill_window(
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-        if not packed_rope:
+        if collect_stats:
             _metadata[(batch, triton.cdiv(maximum, 128))](
                 cu_seqlens,
                 state_table,
@@ -447,14 +450,15 @@ def _write_prefill_window(
         restore_padded_indexer_cache(undo)
         torch.cuda.current_stream(device).synchronize()
         raise
-    if packed_rope:
-        return {"undo": undo}
-    return dict(
-        state_slots=token_state_slots,
-        kv_slots=token_kv_slots,
-        completed=completed,
-        num_state_writes=sum(lengths),
-        num_kv_writes=sum(n // 4 for n in lengths),
-        undo=undo,
-        **({"block_keys": dense_keys} if emit_dense_keys else {}),
-    )
+    result = {"undo": undo}
+    if emit_dense_keys:
+        result["block_keys"] = dense_keys
+    if collect_stats:
+        result.update(
+            state_slots=token_state_slots,
+            kv_slots=token_kv_slots,
+            completed=completed,
+            num_state_writes=sum(lengths),
+            num_kv_writes=sum(n // 4 for n in lengths),
+        )
+    return result

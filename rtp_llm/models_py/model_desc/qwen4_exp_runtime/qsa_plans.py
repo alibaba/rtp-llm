@@ -12,7 +12,8 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
 @dataclass(frozen=True)
 class IncrementalPrefillPlan:
     lengths: list[int]
-    batch_size: int
+    device_lengths: torch.Tensor
+    device_prefixes: torch.Tensor
     head_dim: int
     head_num: int
     ratio: int

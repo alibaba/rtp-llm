@@ -81,6 +81,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
         self._qsa_main_geometry = None
+        self._qsa_prefix_reuse: bool | None = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -155,6 +156,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
         self._qsa_main_geometry = None
+        self._qsa_prefix_reuse = None
 
     def qsa_main_cache_mutation_started(self) -> bool:
         """Whether the fused main KV writer may have mutated its cache."""
@@ -209,7 +211,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         indexer,
         hidden_states: torch.Tensor,
     ) -> None:
-        return fmha_validation.validate_qsa_before_side_write(
+        self._qsa_prefix_reuse = None
+        self._qsa_prefix_reuse = fmha_validation.validate_qsa_before_side_write(
             self, qsa_runtime, indexer, hidden_states
         )
 
@@ -492,6 +495,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         tensor directly. Both forms use packed ``[total_tokens, K]`` indices;
         the legacy uniform ``[B, S, K]`` form is accepted after validation.
         """
+        prefix_reuse = self._qsa_prefix_reuse
+        self._qsa_prefix_reuse = None
         if output_gate is not None and not (
             output_gate.shape == (qkv.shape[0], self.q_width)
             and output_gate.dtype == torch.bfloat16
@@ -529,7 +534,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
             return output
-        is_incremental_prefill = self._is_prefix_reuse_prefill()
+        is_incremental_prefill = (
+            prefix_reuse
+            if uses_stored_selection and prefix_reuse is not None
+            else self._is_prefix_reuse_prefill()
+        )
 
         paged_plan = None
         if is_incremental_prefill:
@@ -537,7 +546,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 qkv,
                 kv_cache,
                 selected_indices,
-                prefix_reuse_confirmed=is_incremental_prefill,
+                prefix_reuse_confirmed=True,
                 prefill_receipt=prefill_receipt,
             )
         elif self.is_target_verify or not self.is_prefill:

@@ -283,8 +283,8 @@ def validate_qsa_before_side_write(
     qsa_runtime,
     indexer,
     hidden_states: torch.Tensor,
-) -> None:
-    """Validate side and main paged geometry before either cache is written."""
+) -> bool | None:
+    """Validate cache geometry and return the mode of an ordinary Prefill."""
     if self._selected_indices is not None:
         raise RuntimeError("qwen4_exp sparse GQA has an unconsumed selection")
     self._paged_kv_scale_args(qsa_runtime.main_cache)
@@ -298,13 +298,18 @@ def validate_qsa_before_side_write(
                 "qwen4_exp draft Graph requires explicit fixed-capacity MTP inputs"
             )
         draft_graph_lanes(self.attn_inputs, int(hidden_states.shape[0]))
-        return
+        return None
     from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
         Qwen4ExpQSARuntimeContext,
     )
 
     combined = not self.attn_inputs.is_cuda_graph and isinstance(
         qsa_runtime, Qwen4ExpQSARuntimeContext
+    )
+    share_prefix_mode = (
+        combined
+        and qsa_runtime.metadata_cache is not None
+        and qsa_runtime.main_inputs is self.attn_inputs
     )
     if not combined:
         qsa_runtime.validate_before_projection(
@@ -320,7 +325,7 @@ def validate_qsa_before_side_write(
                 token_count=int(hidden_states.shape[0]),
                 device=hidden_states.device,
             )
-        return
+        return False if share_prefix_mode else None
     if qsa_runtime.main_cache is None:
         raise RuntimeError("qwen4_exp QSA paged attention requires the main KV cache")
     if qsa_runtime.main_inputs is not self.attn_inputs:
@@ -402,6 +407,7 @@ def validate_qsa_before_side_write(
             int(hidden_states.shape[0]),
             visible,
         )
+    return True if share_prefix_mode and is_incremental_prefill else None
 
 
 def consume_main_geometry(self, cache, table, bases, tokens):

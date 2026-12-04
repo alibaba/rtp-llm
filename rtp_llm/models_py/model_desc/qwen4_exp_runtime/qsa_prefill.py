@@ -219,6 +219,7 @@ def write_prefill_indexer_cache(
                 page_size=kv_tokens_per_block,
                 norm_eps=float(indexer.norm_eps),
                 emit_dense_keys=True,
+                collect_stats=collect_stats,
                 host_cu_seqlens=(
                     getattr(self.main_inputs, "cu_seqlens", None)
                     if not self.main_inputs.is_cuda_graph
@@ -611,10 +612,8 @@ def _incremental_prefill_selection(
         undo = write_draft_window_with_undo_(
             raw_keys,
             plan.cu_seqlens,
-            plan.prefixes.to(torch.int32).contiguous(),
-            self.main_inputs.input_lengths.to(
-                device=raw_keys.device, dtype=torch.int32
-            ).contiguous(),
+            plan.device_prefixes,
+            plan.device_lengths,
             plan.rope_cos,
             plan.rope_sin,
             indexer.k_norm_gamma,

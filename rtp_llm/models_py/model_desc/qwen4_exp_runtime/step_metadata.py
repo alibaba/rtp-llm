@@ -41,12 +41,13 @@ class PrefillRequestGeometry:
     logical_positions: torch.Tensor
     visible_lengths: torch.Tensor
     compressed_lengths: torch.Tensor
-    _device_lengths: torch.Tensor
+    device_lengths: torch.Tensor
+    device_prefixes: torch.Tensor
 
     # These references are used only when the corresponding validation runs.
     @cached_property
     def _visible_ends(self) -> torch.Tensor:
-        return self.prefixes + self._device_lengths
+        return self.prefixes + self.device_lengths
 
     @cached_property
     def cu_kv_seqlens(self) -> torch.Tensor:
@@ -82,19 +83,20 @@ def cached_prefill_geometry(context, lengths, prefixes, ratio, device):
             device_prefixes, cu, device_lengths = packed.split(
                 (batch, batch + 1, batch)
             )
-            device_prefixes = device_prefixes.long()
+            wide_prefixes = device_prefixes.long()
             logical, visible, compressed = prefix_rows(
                 cu,
-                device_prefixes,
+                wide_prefixes,
                 sum(lengths),
                 max(lengths),
                 ratio,
             )
         else:
             device_prefixes = source_prefixes.to(
-                device=device, dtype=torch.int64, non_blocking=True
+                device=device, dtype=torch.int32, non_blocking=True
             ).contiguous()
-            device_lengths = torch.tensor(lengths, dtype=torch.int64, device=device)
+            wide_prefixes = device_prefixes.long()
+            device_lengths = torch.tensor(lengths, dtype=torch.int32, device=device)
             cu = torch.zeros(len(lengths) + 1, dtype=torch.int32, device=device)
             cu[1:] = device_lengths.cumsum(0)
             logical = torch.cat(
@@ -108,16 +110,17 @@ def cached_prefill_geometry(context, lengths, prefixes, ratio, device):
             offsets = torch.arange(max(lengths), dtype=torch.int64, device=device)
             valid = offsets[None, :] < device_lengths[:, None]
             visible = torch.where(
-                valid, device_prefixes[:, None] + offsets[None, :] + 1, 0
+                valid, wide_prefixes[:, None] + offsets[None, :] + 1, 0
             )
             compressed = (visible // ratio).to(torch.int32)
         geometry = PrefillRequestGeometry(
-            device_prefixes,
+            wide_prefixes,
             cu,
             logical,
             visible,
             compressed,
             device_lengths,
+            device_prefixes,
         )
         # Retain native tensor owners along with derived values for this
         # invocation, even if a layer-local context is released first.

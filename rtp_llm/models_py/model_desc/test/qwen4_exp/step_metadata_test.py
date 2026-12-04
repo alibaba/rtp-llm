@@ -130,6 +130,10 @@ class StepMetadataTest(unittest.TestCase):
             [[32, 32, 32, 33, 33], [64, 64, 0, 0, 0]],
         )
         self.assertEqual(geometry.prefixes.dtype, torch.int64)
+        self.assertEqual(geometry.device_prefixes.dtype, torch.int32)
+        self.assertEqual(geometry.device_lengths.dtype, torch.int32)
+        self.assertEqual(geometry.device_prefixes.tolist(), [128, 256])
+        self.assertEqual(geometry.device_lengths.tolist(), [5, 2])
         self.assertEqual(geometry.prefixes.tolist(), [128, 256])
         context = contexts[0]
         other_ratio = cached_prefill_geometry(context, [5, 2], [128, 256], 8, device)

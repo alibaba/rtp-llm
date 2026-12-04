@@ -309,10 +309,18 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         args[3].fill_(1)
         args[4].zero_()
         args[5] = (torch.arange(128, device=raw.device, dtype=torch.float32) - 63) / 512
-        result = write_zero_prefix_prefill(
-            *args, page_size=128, norm_eps=1e-6, emit_dense_keys=True
-        )
-        self.assertIsNotNone(result)
+        with patch(
+            "rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill._metadata",
+            side_effect=AssertionError("unused per-token metadata launch"),
+        ):
+            result = write_zero_prefix_prefill(
+                *args,
+                page_size=128,
+                norm_eps=1e-6,
+                emit_dense_keys=True,
+                collect_stats=False,
+            )
+        self.assertEqual(result.keys(), {"block_keys", "undo"})
         cached = args[6][1, 0, [15, 73]]
         expected = cached.new_tensor([1.1640625, -0.12353515625])
         torch.testing.assert_close(cached, expected, rtol=0, atol=0)
