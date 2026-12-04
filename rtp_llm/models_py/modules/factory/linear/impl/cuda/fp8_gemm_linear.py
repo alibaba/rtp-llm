@@ -40,9 +40,7 @@ class CudaFp8GEMMLinear(LinearBase):
         # per-block; FP4-only weights have weight_scale_2/input_scale set, so they
         # still go to the FP4 dispatch path.
         if (
-            method == "modelopt_fp4"
-            and getattr(quant_config, "hybrid_attn_quant_method", None)
-            == "FP8_PER_BLOCK"
+            quant_config.is_hybrid_fp8_per_block()
             and weight_scale_2 is None
             and input_scale is None
         ):

@@ -216,6 +216,45 @@ TEST(CacheConfigCreatorTest, UnspecifiedKernelBlockDefaultsToPhysicalBlock) {
     EXPECT_EQ(config.kernelBlocksPerKvBlock(), 1u);
 }
 
+TEST(CacheConfigCreatorTest, UnspecifiedKernelBlockDefaultsToPhysicalBlockForMtp) {
+    auto score_model_config   = makeTestModelConfig(/*num_layers=*/2);
+    auto propose_model_config = makeTestModelConfig(/*num_layers=*/1);
+    for (auto* model_config : {&score_model_config, &propose_model_config}) {
+        model_config->attn_config.use_mla                 = true;
+        model_config->attn_config.tokens_per_block        = 64;
+        model_config->attn_config.kernel_tokens_per_block = 64;
+    }
+
+    ParallelismConfig parallelism_config;
+    RuntimeConfig     runtime_config;
+    KVCacheConfig     kv_cache_config;
+    kv_cache_config.seq_size_per_block        = 64;
+    kv_cache_config.kernel_seq_size_per_block = 0;
+    kv_cache_config.test_block_num            = 16;
+    SpeculativeExecutionConfig sp_config;
+    sp_config.type              = SP_TYPE_MTP;
+    sp_config.gen_num_per_cycle = 3;
+
+    const auto config = CacheConfigCreator::createSpConfig(score_model_config,
+                                                           propose_model_config,
+                                                           parallelism_config,
+                                                           runtime_config,
+                                                           kv_cache_config,
+                                                           sp_config,
+                                                           /*warm_up_result=*/std::nullopt,
+                                                           /*is_mtp=*/true,
+                                                           /*is_eagle=*/false);
+
+    EXPECT_EQ(config.seq_size_per_block, 64u);
+    EXPECT_EQ(config.kernel_seq_size_per_block, 64u);
+    EXPECT_EQ(config.kernelBlocksPerKvBlock(), 1u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 3u);
+    for (const auto& sub_config : config.mtp_sub_configs) {
+        EXPECT_EQ(sub_config->kernel_seq_size_per_block, 64u);
+        EXPECT_EQ(sub_config->kernelBlocksPerKvBlock(), 1u);
+    }
+}
+
 TEST_F(BlockPoolTest, GpuCacheTensorsCoverWholeMtpAllocation) {
     auto cache_config = makeMtpCacheConfigByCreateSpConfig(2, 2, 4);
     auto config       = BlockPoolConfigHelper::createConfig(cache_config);
@@ -277,6 +316,74 @@ TEST_F(BlockPoolTest, GpuCacheTensorsCoverTieredMlaIndexerAndHbm) {
         }
         EXPECT_FALSE(pool.allLayerCacheBase()[0].is_cuda());
     }
+}
+
+TEST_F(BlockPoolTest, Nvfp4SparseMlaAndIndexerStorageGeometry) {
+    auto model                                 = makeTestModelConfig(4);
+    model.attn_config.use_mla                  = true;
+    model.attn_config.is_sparse                = true;
+    model.attn_config.kv_cache_dtype           = KvCacheDataType::NVFP4;
+    model.attn_config.kv_lora_rank             = 512;
+    model.attn_config.rope_head_dim            = 64;
+    model.attn_config.indexer_head_dim         = 128;
+    model.attn_config.tokens_per_block         = 64;
+    model.model_type                           = "glm_5";
+    model.enable_glm52_shared_indexer_kv_cache = true;
+    model.glm52_indexer_kv_slot_mapping        = {0, 0, 1, 1};
+
+    auto cache      = SingleConfigCreator::createSingleConfig(model, ParallelismConfig{}, false);
+    cache.block_num = 8;
+    EXPECT_EQ(cache.dtype, DataType::TYPE_UINT8);
+    EXPECT_EQ(cache.kv_block_stride_bytes, 336u * 64u);
+    EXPECT_EQ(cache.kv_scale_stride_bytes, 132u * 64u);
+    EXPECT_EQ(cache.block_size_bytes, (336u * 4u + 132u * 2u) * 64u);
+    ASSERT_EQ(cache.cache_specs.size(), 1u);
+    EXPECT_EQ(cache.cache_specs[0]->k_block_size(), 288u * 64u);
+    EXPECT_EQ(cache.cache_specs[0]->v_block_size(), 48u * 64u);
+    EXPECT_EQ(cache.cache_specs[0]->k_block_size_bytes(), 288u * 64u);
+    EXPECT_EQ(cache.cache_specs[0]->v_block_size_bytes(), 48u * 64u);
+    EXPECT_EQ(cache.cache_specs[0]->block_size_bytes(), 336u * 64u);
+
+    BlockPool pool(BlockPoolConfigHelper::createConfig(cache), AllocationType::HOST);
+    ASSERT_TRUE(pool.init());
+    const auto& mla     = pool.allLayerCacheBase();
+    const auto& indexer = pool.allLayerScaleCacheBase();
+    ASSERT_EQ(mla.size(), 4u);
+    ASSERT_EQ(indexer.size(), 4u);
+    EXPECT_EQ(mla[0].scalar_type(), torch::kUInt8);
+    EXPECT_EQ(mla[0].sizes().vec(), (std::vector<int64_t>{8, 64, 336}));
+    EXPECT_EQ(indexer[0].sizes().vec(), (std::vector<int64_t>{8, 64, 132}));
+    EXPECT_FALSE(indexer[1].defined());
+    EXPECT_TRUE(indexer[2].defined());
+    EXPECT_FALSE(indexer[3].defined());
+
+    const auto parts = pool.convertIndexToBuffer(0, 3);
+    ASSERT_EQ(parts.size(), 2u);
+    EXPECT_EQ(parts[0].size_bytes, 336u * 64u);
+    EXPECT_EQ(parts[1].size_bytes, 132u * 64u);
+    EXPECT_EQ(parts[0].addr, mla[0][3].data_ptr());
+    EXPECT_EQ(parts[1].addr, indexer[0][3].data_ptr());
+    EXPECT_EQ(pool.convertIndexToBuffer(1, 3).size(), 1u);
+
+    EXPECT_EQ(cache.cacheLayoutTag(), "nvfp4_indexer_fp8");
+
+    model.attn_config.indexer_kv_cache_format = IndexerKvCacheFormat::MXFP8;
+    auto mxfp8_idx = SingleConfigCreator::createSingleConfig(model, ParallelismConfig{}, false);
+    EXPECT_EQ(mxfp8_idx.kv_block_stride_bytes, 336u * 64u);
+    EXPECT_EQ(mxfp8_idx.kv_scale_stride_bytes, 132u * 64u);
+    EXPECT_EQ(mxfp8_idx.cacheLayoutTag(), "nvfp4_indexer_mxfp8");
+
+    model.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+    auto fp8 = SingleConfigCreator::createSingleConfig(model, ParallelismConfig{}, false);
+    EXPECT_EQ(fp8.kv_block_stride_bytes, 656u * 64u);
+    EXPECT_EQ(fp8.kv_scale_stride_bytes, 132u * 64u);
+    EXPECT_EQ(fp8.cacheLayoutTag(), "fp8_indexer_mxfp8");
+
+    model.attn_config.indexer_kv_cache_format = IndexerKvCacheFormat::FP8;
+    auto legacy_fp8 = SingleConfigCreator::createSingleConfig(model, ParallelismConfig{}, false);
+    EXPECT_EQ(legacy_fp8.kv_block_stride_bytes, 656u * 64u);
+    EXPECT_EQ(legacy_fp8.kv_scale_stride_bytes, 132u * 64u);
+    EXPECT_EQ(legacy_fp8.cacheLayoutTag(), "");
 }
 
 // Initialization Test

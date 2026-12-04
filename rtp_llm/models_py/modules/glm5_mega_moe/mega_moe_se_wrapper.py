@@ -13,10 +13,17 @@ from .mega_moe_wrapper import MegaMoeWrapper
 
 
 class MegaMoeSEWrapper(MegaMoeWrapper):
-    """Consume routed FP4 and shared FP8 checkpoint weights independently."""
+    """Consume routed FP4/NVFP4 and shared FP8 checkpoint weights independently."""
 
     def _get_mega_moe_cls(self):
         return GLM5MegaMoESE
+
+    def _get_nvfp4_mega_moe_cls(self):
+        if type(self) is MegaMoeSEWrapper:
+            from .mega_moe_nvfp4 import GLM5MegaMoENVFP4SE
+
+            return GLM5MegaMoENVFP4SE
+        return None
 
     def __init__(
         self,
@@ -64,17 +71,6 @@ class MegaMoeSEWrapper(MegaMoeWrapper):
         del w1, s1, w2, s2
         torch.cuda.empty_cache()
         self.mega_moe.maybe_warmup_fused_shared_jit_once()
-
-    def clone_for_cuda_graph(
-        self, *, share_mega_buf: bool = False
-    ) -> "MegaMoeSEWrapper":
-        clone = object.__new__(type(self))
-        torch.nn.Module.__init__(clone)
-        clone.mega_moe = self.mega_moe.clone_for_cuda_graph(
-            share_mega_buf=share_mega_buf
-        )
-        clone.expert_num = self.expert_num
-        return clone
 
     def forward(
         self,

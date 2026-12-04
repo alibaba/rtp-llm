@@ -142,3 +142,11 @@ py_test(
     tags = ["open_skip", "H20_CU13"],
     exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
+
+py_test(
+    name = "paged_mqa_test",
+    srcs = ["paged_mqa_test.py"],
+    deps = py_test_deps,
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+)

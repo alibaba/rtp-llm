@@ -349,6 +349,11 @@ class AtomicWeight(WeightModule):
         )
         for ckpt_weight in self.weights:
             name = ckpt_weight.tensor_name(layer_id)
+            ckpt_convert_type = (
+                ckpt_weight.data_type
+                if ckpt_weight.data_type is not None
+                else convert_type
+            )
             try:
                 before_merge_tensors.append(
                     ckpt_weight.merge_fun(
@@ -358,7 +363,7 @@ class AtomicWeight(WeightModule):
                                 if "scale" in name and x.dim() == 1
                                 else x.to(device)
                             )
-                            for x in tensor_source.load_tensor(name, convert_type)
+                            for x in tensor_source.load_tensor(name, ckpt_convert_type)
                         ]
                     )
                 )

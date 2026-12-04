@@ -1,4 +1,5 @@
 import functools
+import math
 from contextlib import contextmanager
 from typing import Any, Callable, Generator, List, NoReturn, Optional, Tuple
 
@@ -6,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.utils.dsa_indexing import mqa_uses_mxfp8
 from rtp_llm.utils.module_util import has_module, resolve_symbol
 
 __all__ = [
@@ -18,7 +20,11 @@ __all__ = [
     "fp8_fp4_gemm_nt",
     "m_grouped_fp8_fp4_gemm_nt_contiguous",
     "m_grouped_fp8_fp4_gemm_nt_masked",
-    "fp8_fp4_paged_mqa_logits",
+    "fp8_mqa_logits",
+    "fp8_paged_mqa_logits",
+    "get_paged_mqa_logits_metadata",
+    "has_paged_mqa_logits_metadata",
+    "mqa_uses_mxfp8",
     "per_token_cast_to_fp4",
     "cast_back_from_fp4",
     "transpose_packed_fp4",
@@ -39,7 +45,6 @@ _deep_gemm_impl_new_map = {
     "fp8_fp4_gemm_nt": "fp8_fp4_gemm_nt",
     "m_grouped_fp8_fp4_gemm_nt_contiguous": "m_grouped_fp8_fp4_gemm_nt_contiguous",
     "m_grouped_fp8_fp4_gemm_nt_masked": "m_grouped_fp8_fp4_gemm_nt_masked",
-    "fp8_fp4_paged_mqa_logits": "fp8_fp4_paged_mqa_logits",
     "per_token_cast_to_fp4": "per_token_cast_to_fp4",
     "cast_back_from_fp4": "cast_back_from_fp4",
     "transpose_packed_fp4": "transpose_packed_fp4",
@@ -56,7 +61,6 @@ _deep_gemm_impl_old_map = {
     "fp8_fp4_gemm_nt": "fp8_fp4_gemm_nt",
     "m_grouped_fp8_fp4_gemm_nt_contiguous": "m_grouped_fp8_fp4_gemm_nt_contiguous",
     "m_grouped_fp8_fp4_gemm_nt_masked": "m_grouped_fp8_fp4_gemm_nt_masked",
-    "fp8_fp4_paged_mqa_logits": "fp8_fp4_paged_mqa_logits",
     "per_token_cast_to_fp4": "per_token_cast_to_fp4",
     "cast_back_from_fp4": "cast_back_from_fp4",
     "transpose_packed_fp4": "transpose_packed_fp4",
@@ -73,7 +77,10 @@ _m_grouped_bf16_gemm_nt_masked_impl: Callable[..., Any] | None = None
 _fp8_fp4_gemm_nt_impl: Callable[..., Any] | None = None
 _m_grouped_fp8_fp4_gemm_nt_contiguous_impl: Callable[..., Any] | None = None
 _m_grouped_fp8_fp4_gemm_nt_masked_impl: Callable[..., Any] | None = None
+_fp8_fp4_mqa_logits_impl: Callable[..., Any] | None = None
 _fp8_fp4_paged_mqa_logits_impl: Callable[..., Any] | None = None
+_get_paged_mqa_logits_metadata_impl: Callable[..., Any] | None = None
+_get_num_sms_impl: Callable[..., Any] | None = None
 _per_token_cast_to_fp4_impl: Callable[..., Any] | None = None
 _cast_back_from_fp4_impl: Callable[..., Any] | None = None
 _transpose_packed_fp4_impl: Callable[..., Any] | None = None
@@ -123,8 +130,7 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
     global _fp8_gemm_nt_impl, _m_grouped_fp8_gemm_nt_contiguous_impl, _m_grouped_fp8_gemm_nt_masked_impl
     global _bf16_gemm_nt_impl, _m_grouped_bf16_gemm_nt_contiguous_impl, _m_grouped_bf16_gemm_nt_masked_impl
     global _fp8_fp4_gemm_nt_impl, _m_grouped_fp8_fp4_gemm_nt_contiguous_impl, _m_grouped_fp8_fp4_gemm_nt_masked_impl
-    global _fp8_fp4_paged_mqa_logits_impl, _per_token_cast_to_fp4_impl
-    global _cast_back_from_fp4_impl, _transpose_packed_fp4_impl
+    global _per_token_cast_to_fp4_impl, _cast_back_from_fp4_impl, _transpose_packed_fp4_impl
     global _tf32_hc_prenorm_gemm_impl
 
     symbol_impls = [f"_{symbol}_impl" for symbol in symbols]
@@ -160,6 +166,8 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
 
 
 def _lazy_init_deep_gemm_once():
+    global _fp8_fp4_mqa_logits_impl, _fp8_fp4_paged_mqa_logits_impl
+    global _get_paged_mqa_logits_metadata_impl, _get_num_sms_impl
     _lazy_init_deep_gemm(
         [
             "fp8_gemm_nt",
@@ -171,12 +179,24 @@ def _lazy_init_deep_gemm_once():
             "fp8_fp4_gemm_nt",
             "m_grouped_fp8_fp4_gemm_nt_contiguous",
             "m_grouped_fp8_fp4_gemm_nt_masked",
-            "fp8_fp4_paged_mqa_logits",
             "per_token_cast_to_fp4",
             "cast_back_from_fp4",
             "transpose_packed_fp4",
         ]
     )
+    if has_deep_gemm():
+        import deep_gemm
+
+        # Keep MQA symbol lookup soft so GEMM-only callers do not fail at import
+        # time if optional MQA symbols are absent.
+        _fp8_fp4_mqa_logits_impl = getattr(deep_gemm, "fp8_fp4_mqa_logits", None)
+        _fp8_fp4_paged_mqa_logits_impl = getattr(
+            deep_gemm, "fp8_fp4_paged_mqa_logits", None
+        )
+        _get_paged_mqa_logits_metadata_impl = getattr(
+            deep_gemm, "get_paged_mqa_logits_metadata", None
+        )
+        _get_num_sms_impl = getattr(deep_gemm, "get_num_sms", None)
 
 
 _lazy_init_deep_gemm_once()
@@ -771,33 +791,148 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
     )
 
 
-def fp8_fp4_paged_mqa_logits(
-    q: Tuple[torch.Tensor, Optional[torch.Tensor]],
+class StaticConstTensorCache:
+    """Grow-only device cache for immutable 1D tensors shared across CUDA graphs."""
+
+    def __init__(self, min_capacity: int) -> None:
+        self._min_capacity = min_capacity
+        self._buffers: dict[Any, torch.Tensor] = {}
+        self._retired: list[torch.Tensor] = []
+
+    def get(
+        self,
+        key: Any,
+        numel: int,
+        device: torch.device,
+        build: Callable[[int], torch.Tensor],
+        *,
+        cache: bool = True,
+    ) -> torch.Tensor:
+        cached = self._buffers.get(key)
+        if cached is not None and cached.numel() >= numel:
+            return cached[:numel]
+        if not cache or torch.cuda.is_current_stream_capturing():
+            return build(numel)
+        new_cap = max(numel, self._min_capacity)
+        if cached is not None:
+            new_cap = max(new_cap, cached.numel() * 2)
+            # Retain prior buffers so already-captured CUDA graphs never dangle.
+            self._retired.append(cached)
+        buf = build(new_cap)
+        torch.cuda.current_stream(device).synchronize()
+        self._buffers[key] = buf
+        return buf[:numel]
+
+
+_UNIT_UE8M0_PACKED_I32 = 0x7F7F7F7F
+_UNIT_Q_SCALE_CACHE = StaticConstTensorCache(4096 * 64)
+
+
+def has_paged_mqa_logits_metadata() -> bool:
+    """Return True when DeepGEMM provides paged MQA scheduler metadata helpers."""
+    return (
+        _get_paged_mqa_logits_metadata_impl is not None
+        and _get_num_sms_impl is not None
+    )
+
+
+def _unit_mxfp8_q_scale(
+    shape: torch.Size, device: torch.device, *, cache: bool
+) -> torch.Tensor:
+    """Return packed unit UE8M0 (4 x 1.0 = 0x7F7F7F7F) scales for Q."""
+    return _UNIT_Q_SCALE_CACHE.get(
+        device,
+        math.prod(shape),
+        device,
+        lambda cap: torch.full(
+            (cap,), _UNIT_UE8M0_PACKED_I32, dtype=torch.int32, device=device
+        ),
+        cache=cache,
+    ).view(shape)
+
+
+def _prepare_mqa_query_and_weights(
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    cache_q_scale: bool,
+) -> Tuple[Tuple[torch.Tensor, Optional[torch.Tensor]], torch.Tensor]:
+    if mqa_uses_mxfp8():
+        # Indexer._get_logits_head_gate already folds per-head q_scale into
+        # weights; pass packed unit UE8M0 scales so FP8 Q stays intact.
+        q_scale = _unit_mxfp8_q_scale(
+            q_fp8.shape[:-1], q_fp8.device, cache=cache_q_scale
+        )
+        return (q_fp8, q_scale), weights.to(torch.bfloat16).contiguous()
+    return (q_fp8, None), weights
+
+
+def get_paged_mqa_logits_metadata(
+    context_lens_2d: torch.Tensor,
+    block_size: int,
+    query_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if _get_paged_mqa_logits_metadata_impl is None or _get_num_sms_impl is None:
+        return _missing_deep_gemm()
+    return _get_paged_mqa_logits_metadata_impl(
+        context_lens_2d, block_size, _get_num_sms_impl(), indices=query_indices
+    )
+
+
+def fp8_mqa_logits(
+    q_fp8: torch.Tensor,
+    kv: Tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    max_seq_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run DeepGEMM 2.8.2 ragged MQA logits (SM100 MXFP8 / SM90 FP8)."""
+    if _fp8_fp4_mqa_logits_impl is None:
+        return _missing_deep_gemm()
+
+    query, weights = _prepare_mqa_query_and_weights(
+        q_fp8, weights, cache_q_scale=False
+    )
+    logits = _fp8_fp4_mqa_logits_impl(query, kv, weights, ks, ke, max_seq_len)
+    del query, weights
+    if logits.dtype != torch.float32:
+        logits = logits.float()
+    # DeepGEMM 2.8.2 returns compact rows where column 0 corresponds to K[ks[row]].
+    return logits, torch.zeros_like(ks), ke - ks
+
+
+def fp8_paged_mqa_logits(
+    q_fp8: torch.Tensor,
     kv_cache: torch.Tensor,
     weights: torch.Tensor,
     context_lens: torch.Tensor,
     block_table: torch.Tensor,
     schedule_meta: torch.Tensor,
     max_context_len: int,
-    clean_logits: bool = False,
-    logits_dtype: torch.dtype = torch.float32,
+    query_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """FP8-query × FP4-packed paged-KV MQA logits — same kernel V3.2 DSA
-    uses for the lightning indexer score step."""
-    global _fp8_fp4_paged_mqa_logits_impl
+    """Run DeepGEMM 2.8.2 paged MQA logits (SM100 MXFP8 / SM90 FP8)."""
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing_deep_gemm()
-    return _fp8_fp4_paged_mqa_logits_impl(
-        q,
+
+    query, weights = _prepare_mqa_query_and_weights(
+        q_fp8, weights, cache_q_scale=True
+    )
+    logits = _fp8_fp4_paged_mqa_logits_impl(
+        query,
         kv_cache,
         weights,
         context_lens,
         block_table,
         schedule_meta,
         max_context_len,
-        clean_logits,
-        logits_dtype,
+        indices=query_indices,
     )
+    del query, weights
+    if logits.dtype != torch.float32:
+        logits = logits.float()
+    return logits
 
 
 def per_token_cast_to_fp4(*args: Any, **kwargs: Any) -> Any:

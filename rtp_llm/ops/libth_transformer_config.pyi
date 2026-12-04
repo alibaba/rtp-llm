@@ -6,8 +6,8 @@ import torch
 
 # REBASE CONFLICT CONTEXT(e2e00e570): source branch's generated stub lacked
 # `GrammarConfig`; new base already exposes it. Keep the new base symbol list.
-__all__: list[str] = ['ALLTOALL', 'ALL_GATHER', 'ALL_GATHER_WITH_OVERLAP', 'ActivationType', 'ArpcConfig', 'AttentionConfigs', 'BatchDecodeSchedulerConfig', 'CPRotateMethod', 'CacheStoreConfig', 'ConcurrencyConfig', 'DISABLED', 'DataType', 'DeviceResourceConfig', 'EPLBConfig', 'EplbMode', 'FIFOSchedulerConfig', 'FMHAConfig', 'FMHAType', 'FfnDisAggregateConfig', 'GrammarConfig', 'GrpcConfig', 'HWKernelConfig', 'HybridAttentionConfig', 'HybridAttentionType', 'KVCacheConfig', 'KvCacheDataType', 'LayerNormType', 'LinearAttentionConfig', 'MMModelConfig',
-                      'MiscellaneousConfig', 'MlaOpsType', 'ModelConfig', 'ModelSpecificConfig', 'MoeConfig', 'NcclCommConfig', 'NormType', 'PDSepConfig', 'PREFILL_CP', 'ParallelismConfig', 'PrefillCPConfig', 'ProfilingDebugLoggingConfig', 'QuantAlgo', 'QuantMethod', 'RoleSpecialTokens', 'RoleType', 'RopeCache', 'RopeConfig', 'RopeStyle', 'RuntimeConfig', 'SpecialTokens', 'SpeculativeExecutionConfig', 'SpeculativeType', 'TaskType', 'UNKNOWN', 'VitConfig', 'VitSeparation', 'check_rope_cache', 'get_block_cache_keys', 'get_rope_cache', 'get_rope_cache_once']
+__all__: list[str] = ['ALLTOALL', 'ALL_GATHER', 'ALL_GATHER_WITH_OVERLAP', 'ActivationType', 'ArpcConfig', 'AttentionConfigs', 'BatchDecodeSchedulerConfig', 'CPRotateMethod', 'CacheStoreConfig', 'ConcurrencyConfig', 'DISABLED', 'DataType', 'DeviceResourceConfig', 'EPLBConfig', 'EplbMode', 'FIFOSchedulerConfig', 'FMHAConfig', 'FMHAType', 'FfnDisAggregateConfig', 'GrammarConfig', 'GrpcConfig', 'HWKernelConfig', 'HybridAttentionConfig', 'HybridAttentionType', 'IndexerKvCacheFormat', 'KVCacheConfig', 'KvCacheDataType', 'LayerNormType', 'LinearAttentionConfig', 'MMModelConfig',
+                      'MiscellaneousConfig', 'MlaOpsType', 'ModelConfig', 'ModelSpecificConfig', 'MoeConfig', 'NVFP4_MLA_NOPE_BYTES', 'NVFP4_MLA_ROW_BYTES', 'NcclCommConfig', 'NormType', 'PDSepConfig', 'PREFILL_CP', 'ParallelismConfig', 'PrefillCPConfig', 'ProfilingDebugLoggingConfig', 'QuantAlgo', 'QuantMethod', 'RoleSpecialTokens', 'RoleType', 'RopeCache', 'RopeConfig', 'RopeStyle', 'RuntimeConfig', 'SpecialTokens', 'SpeculativeExecutionConfig', 'SpeculativeType', 'TaskType', 'UNKNOWN', 'VitConfig', 'VitSeparation', 'check_rope_cache', 'get_block_cache_keys', 'get_rope_cache', 'get_rope_cache_once']
 
 
 class ActivationType:
@@ -111,6 +111,7 @@ class AttentionConfigs:
     indexer_head_dim: int
     indexer_head_num: int
     indexer_topk: int
+    indexer_kv_cache_format: IndexerKvCacheFormat
     is_causal: bool
     is_sparse: bool
     kv_cache_dtype: KvCacheDataType
@@ -844,6 +845,7 @@ class KVCacheConfig:
     dsv4_fixed_pool_use_memory: bool
     fp8_kv_cache: int
     int8_kv_cache: int
+    nvfp4_kv_cache: int
     kv_cache_mem_mb: int
     linear_step: int
     max_block_size_per_item: int
@@ -877,6 +879,61 @@ class KVCacheConfig:
         ...
 
 
+NVFP4_MLA_NOPE_BYTES: int
+NVFP4_MLA_ROW_BYTES: int
+
+
+class IndexerKvCacheFormat:
+    """
+    Members:
+
+      FP8
+
+      MXFP8
+    """
+    FP8: typing.ClassVar[IndexerKvCacheFormat]  # value = <IndexerKvCacheFormat.FP8: 0>
+    MXFP8: typing.ClassVar[IndexerKvCacheFormat]  # value = <IndexerKvCacheFormat.MXFP8: 1>
+    __members__: typing.ClassVar[dict[str, IndexerKvCacheFormat]]
+
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+
+    def __getstate__(self) -> int:
+        ...
+
+    def __hash__(self) -> int:
+        ...
+
+    def __index__(self) -> int:
+        ...
+
+    def __init__(self, value: int) -> None:
+        ...
+
+    def __int__(self) -> int:
+        ...
+
+    def __ne__(self, other: typing.Any) -> bool:
+        ...
+
+    def __repr__(self) -> str:
+        ...
+
+    def __setstate__(self, state: int) -> None:
+        ...
+
+    def __str__(self) -> str:
+        ...
+
+    @property
+    def name(self) -> str:
+        ...
+
+    @property
+    def value(self) -> int:
+        ...
+
+
 class KvCacheDataType:
     """
     Members:
@@ -886,11 +943,13 @@ class KvCacheDataType:
       INT8
 
       FP8
+
+      NVFP4
     """
     BASE: typing.ClassVar[KvCacheDataType]  # value = <KvCacheDataType.BASE: 0>
     FP8: typing.ClassVar[KvCacheDataType]  # value = <KvCacheDataType.FP8: 2>
     INT8: typing.ClassVar[KvCacheDataType]  # value = <KvCacheDataType.INT8: 1>
-    # value = {'BASE': <KvCacheDataType.BASE: 0>, 'INT8': <KvCacheDataType.INT8: 1>, 'FP8': <KvCacheDataType.FP8: 2>}
+    NVFP4: typing.ClassVar[KvCacheDataType]  # value = <KvCacheDataType.NVFP4: 3>
     __members__: typing.ClassVar[dict[str, KvCacheDataType]]
 
     def __eq__(self, other: typing.Any) -> bool:

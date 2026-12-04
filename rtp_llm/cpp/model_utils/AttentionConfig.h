@@ -7,10 +7,24 @@
 namespace rtp_llm {
 
 enum class KvCacheDataType : int8_t {
-    BASE = 0,
-    INT8 = 1,
-    FP8  = 2
+    BASE  = 0,
+    INT8  = 1,
+    FP8   = 2,
+    NVFP4 = 3
 };
+
+enum class IndexerKvCacheFormat : int8_t {
+    FP8   = 0,
+    MXFP8 = 1
+};
+
+// Packed single-level block-16 NVFP4 sparse MLA KV row byte widths shared across C++ and Python
+// (288B kv_c = 256B FP4 + 32B E4M3 scales, 36B k_pe = 32B FP4 + 4B E4M3 scales, 12B align pad -> 336B).
+constexpr size_t kNvfp4MlaNopeBytes = 256 + 32;
+constexpr size_t kNvfp4MlaRowBytes  = 336;
+
+std::string kvCacheDataTypeToString(KvCacheDataType kv_cache_dtype);
+std::string indexerKvCacheFormatToString(IndexerKvCacheFormat format);
 
 KvCacheDataType inline loadKvCacheDataTypeFromString(const std::string& str) {
     if (str == "base" || str == "fp16") {
@@ -19,6 +33,8 @@ KvCacheDataType inline loadKvCacheDataTypeFromString(const std::string& str) {
         return KvCacheDataType::INT8;
     } else if (str == "fp8") {
         return KvCacheDataType::FP8;
+    } else if (str == "nvfp4") {
+        return KvCacheDataType::NVFP4;
     } else {
         return KvCacheDataType::BASE;
     }
@@ -55,10 +71,11 @@ struct AttentionConfigs {
     bool            need_rope_kv_cache  = true;
 
     // sparse attention config
-    bool is_sparse        = false;
-    int  indexer_head_dim = 0;
-    int  indexer_head_num = 0;
-    int  indexer_topk     = 0;
+    bool                 is_sparse               = false;
+    int                  indexer_head_dim        = 0;
+    int                  indexer_head_num        = 0;
+    int                  indexer_topk            = 0;
+    IndexerKvCacheFormat indexer_kv_cache_format = IndexerKvCacheFormat::FP8;
 
     // DeepSeek-V4 specific
     // Per-layer attention type schedule. Length == num_layers (+1 for MTP).

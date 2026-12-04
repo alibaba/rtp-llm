@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Union
 import torch
 
 from rtp_llm.config.quant_config import (
+    FP8_BLOCK_ALGOS,
     Fp8BlockWiseQuantConfig,
     Fp8MxBlockWiseQuantConfig,
     QuantizationConfig,
@@ -29,6 +30,8 @@ from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
     W,
     concat_0,
+    ffn_sp_0,
+    ffn_sp_neg1,
     identity,
     is_v4_weight,
     merge_block_scale,
@@ -103,7 +106,7 @@ def cast_to_fp8(x: torch.Tensor):
 
 
 def per_block_cast_to_fp8(
-    x: torch.Tensor, group_size: int
+    x: torch.Tensor, group_size: int, use_ue8m0: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     is_2d = x.dim() == 2
     if is_2d:
@@ -120,17 +123,20 @@ def per_block_cast_to_fp8(
         b, m_padded // group_size, group_size, n_padded // group_size, group_size
     )
     x_amax = x_view.abs().float().amax(dim=(2, 4), keepdim=True).clamp(1e-4)
-    x_scaled = (x_view * (FP8_E4M3_MAX / x_amax)).to(torch.float8_e4m3fn)
+    scales = x_amax / FP8_E4M3_MAX
+    if use_ue8m0:
+        scales = torch.pow(2.0, torch.ceil(torch.log2(scales)))
+        x_scaled = (x_view * scales.reciprocal()).to(torch.float8_e4m3fn)
+        scales = (
+            ((scales.view(torch.int32) >> 23) & 0xFF)
+            .to(torch.uint8)
+            .view(torch.float8_e8m0fnu)
+        )
+    else:
+        x_scaled = (x_view * (FP8_E4M3_MAX / x_amax)).to(torch.float8_e4m3fn)
+        scales = scales.to(torch.float32)
     x_quantized = x_scaled.view(b, m_padded, n_padded)[:, :m, :n]
-    scales = (x_amax / FP8_E4M3_MAX).to(torch.float32)
-    squeeze_dims = []
-
-    if scales.size(2) == 1:
-        squeeze_dims.append(2)
-    if scales.size(4) == 1:
-        squeeze_dims.append(4)
-    if squeeze_dims:
-        scales = scales.squeeze(dim=squeeze_dims)
+    scales = scales.squeeze(dim=(2, 4))
 
     if is_2d:
         x_quantized = x_quantized.squeeze(0)
@@ -145,14 +151,14 @@ def gemm_block_fp8_gpt_style_tp_strategy():
         W.attn_o_s: sp_neg1,
         W.attn_qkv_w: sp_head_gemm_a8,
         W.attn_qkv_s: sp_head_s_gemm_a8_block,
-        W.ffn_w1: sp_0,
-        W.ffn_s1: sp_0,
-        W.ffn_w3: sp_0,
-        W.ffn_s3: sp_0,
+        W.ffn_w1: ffn_sp_0,
+        W.ffn_s1: ffn_sp_0,
+        W.ffn_w3: ffn_sp_0,
+        W.ffn_s3: ffn_sp_0,
         W.ffn_w13: sp_0_w13,
         W.ffn_s13: sp_0_w13,
-        W.ffn_w2: sp_neg1,
-        W.ffn_s2: sp_neg1,
+        W.ffn_w2: ffn_sp_neg1,
+        W.ffn_s2: ffn_sp_neg1,
         # mla
         # W.mla_kv_a_w: sp_id,
         W.mla_kv_b_w: sp_0,
@@ -272,23 +278,23 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     def support(
         cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
     ) -> bool:
-        if not quant_config.is_quanted() or not isinstance(
-            quant_config, Fp8BlockWiseQuantConfig
-        ):
-            return False
-        # MXFP8 has a 1x32 scale layout and must use Mxfp8Weight rather than
-        # this loader's 128x128 block-scale transforms.
-        if isinstance(quant_config, Fp8MxBlockWiseQuantConfig):
+        if not quant_config.is_quanted():
             return False
         name = src_weight_info.name
-        if name not in cls.w8a8_weight_list:
-            return False
         # V4 names are dispatched to the V4-specific subclass
         # (V4PerBlockFp8Weight) — keep the base class out of contention so the
         # registry's "must be exactly one match" check passes.
-        if is_v4_weight(src_weight_info):
+        if name not in cls.w8a8_weight_list or is_v4_weight(src_weight_info):
             return False
-        return True
+        if quant_config.is_hybrid_fp8_per_block():
+            if name in (W.moe_w1, W.moe_w2):
+                return False
+            return quant_config.is_module_quantized(src_weight_info, FP8_BLOCK_ALGOS)
+        # MXFP8 has a 1x32 scale layout and must use Mxfp8Weight rather than
+        # this loader's 128x128 block-scale transforms.
+        return isinstance(quant_config, Fp8BlockWiseQuantConfig) and not isinstance(
+            quant_config, Fp8MxBlockWiseQuantConfig
+        )
 
     @staticmethod
     def _get_scale_dtype(scale_fmt: Optional[str]) -> torch.dtype:
@@ -315,13 +321,13 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     ):
         kernel: WeightModule
         scale: WeightModule
-        self.group_size = quant_config.group_size()
-        self.scale_dtype = self._get_scale_dtype(
-            getattr(quant_config, "scale_fmt", None)
-        )
-        self.qs_suffix = self._get_scale_suffix(
-            getattr(quant_config, "scale_fmt", None)
-        )
+        self.scale_dtype = self._get_scale_dtype(quant_config.scale_fmt)
+        if quant_config.is_hybrid_fp8_per_block():
+            self.group_size = Fp8BlockWiseQuantConfig.DEFAULT_FP8_QUANT_BLOCK_SIZE
+            self.qs_suffix = quant_config.checkpoint_scale_suffix
+        else:
+            self.group_size = quant_config.group_size()
+            self.qs_suffix = self._get_scale_suffix(quant_config.scale_fmt)
         if src_weight_info.name == W.attn_qkv_w:
             kernel, scale = self._get_qkv_quant_weight(src_weight_info, self.group_size)
         elif src_weight_info.name == W.attn_o_w:
@@ -586,12 +592,19 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
         w = W.mla_kc if is_k else W.mla_vc
 
+        # Load the FP8 weight and block scale with their native dtypes before
+        # dequantizing into compute_dtype; a shared bfloat16 convert_type would
+        # cast safetensors U8 UE8M0 biased exponents numerically (e.g. 120 -> 120.0).
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
             w,
             [
-                CkptWeightInfo(w_name + QW_SUFFIX, identity),
-                CkptWeightInfo(w_name + self.qs_suffix, identity),
+                CkptWeightInfo(
+                    w_name + QW_SUFFIX, identity, data_type=torch.float8_e4m3fn
+                ),
+                CkptWeightInfo(
+                    w_name + self.qs_suffix, identity, data_type=self.scale_dtype
+                ),
             ],
             functools.partial(
                 process_func,
@@ -936,6 +949,10 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         device: str,
         load_config: LoadConfig,
     ):
+        from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+            is_deep_gemm_e8m0_used,
+        )
+
         kernel = self.kernel._load_raw_tensor(
             tensor_source, layer_id, device, load_config
         )
@@ -944,7 +961,9 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         scale = None
         if self.scale:
             quant_kernel, scale = per_block_cast_to_fp8(
-                kernel.get(self.kernel.name), self.group_size
+                kernel.get(self.kernel.name),
+                self.group_size,
+                use_ue8m0=is_deep_gemm_e8m0_used() and self.group_size == 128,
             )
             if quant_kernel.dim() == 2:
                 scale = scale.reshape([scale.shape[0], -1])

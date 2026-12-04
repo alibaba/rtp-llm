@@ -51,9 +51,7 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             return True
         # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are FP8 per-block.
         if (
-            quant_method == "modelopt_fp4"
-            and getattr(quant_config, "hybrid_attn_quant_method", None)
-            == "FP8_PER_BLOCK"
+            quant_config.is_hybrid_fp8_per_block()
             and weight_scale_2 is None
             and input_scale is None
         ):

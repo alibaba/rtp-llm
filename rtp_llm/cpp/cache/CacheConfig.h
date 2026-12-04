@@ -178,6 +178,16 @@ struct CacheConfig {
         fixed_pool_reserve_bytes = reserve;
     }
 
+    std::string cacheLayoutTag() const {
+        for (const auto& spec : cache_specs) {
+            const std::string tag = spec->cacheLayoutTag();
+            if (!tag.empty()) {
+                return tag;
+            }
+        }
+        return "";
+    }
+
     std::string debugString(size_t indent = 0) const {
         const std::string indent_str = std::string(indent, ' ');
         const std::string indent1    = indent_str + "  ";

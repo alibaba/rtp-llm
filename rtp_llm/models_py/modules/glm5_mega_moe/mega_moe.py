@@ -218,6 +218,37 @@ class GLM5MegaMoeCfg:
     local_expert_end: int
     max_tokens_per_rank: int
 
+    @classmethod
+    def from_params(
+        cls,
+        layer_id: int,
+        dim: int = 6144,
+        moe_inter_dim: int = 2048,
+        n_routed_experts: int = 256,
+        n_activated_experts: int = 8,
+        swiglu_limit: float = 10.0,
+        ep_size: int = 4,
+        ep_rank: int = 0,
+        max_tokens_per_rank: int = 8192,
+    ) -> "GLM5MegaMoeCfg":
+        """Build a MegaMoE config with GLM-5 default dimensions."""
+        n_local_experts = n_routed_experts // max(ep_size, 1)
+        local_expert_start = ep_rank * n_local_experts
+        return cls(
+            layer_id=layer_id,
+            dim=dim,
+            moe_inter_dim=moe_inter_dim,
+            n_routed_experts=n_routed_experts,
+            n_activated_experts=n_activated_experts,
+            swiglu_limit=swiglu_limit,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            n_local_experts=n_local_experts,
+            local_expert_start=local_expert_start,
+            local_expert_end=local_expert_start + n_local_experts,
+            max_tokens_per_rank=max_tokens_per_rank,
+        )
+
 
 class GLM5MegaMoE(nn.Module):
     """GLM-5 MegaMoE: fused DeepGEMM fp8_fp4_mega_moe kernel.
@@ -291,23 +322,19 @@ class GLM5MegaMoE(nn.Module):
         max_tokens_per_rank: int = 8192,
     ) -> "GLM5MegaMoE":
         """Create GLM5MegaMoE with GLM-5 default parameters."""
-        n_local_experts = n_routed_experts // max(ep_size, 1)
-        local_expert_start = ep_rank * n_local_experts
-        cfg = GLM5MegaMoeCfg(
-            layer_id=layer_id,
-            dim=dim,
-            moe_inter_dim=moe_inter_dim,
-            n_routed_experts=n_routed_experts,
-            n_activated_experts=n_activated_experts,
-            swiglu_limit=swiglu_limit,
-            ep_size=ep_size,
-            ep_rank=ep_rank,
-            n_local_experts=n_local_experts,
-            local_expert_start=local_expert_start,
-            local_expert_end=local_expert_start + n_local_experts,
-            max_tokens_per_rank=max_tokens_per_rank,
+        return cls(
+            GLM5MegaMoeCfg.from_params(
+                layer_id=layer_id,
+                dim=dim,
+                moe_inter_dim=moe_inter_dim,
+                n_routed_experts=n_routed_experts,
+                n_activated_experts=n_activated_experts,
+                swiglu_limit=swiglu_limit,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+                max_tokens_per_rank=max_tokens_per_rank,
+            )
         )
-        return cls(cfg)
 
     def setup_weights_from_fp4(
         self,
@@ -671,34 +698,9 @@ class GLM5MegaMoE(nn.Module):
                 format_token_counts(token_counts),
             )
 
-    @torch.inference_mode()
     def _warmup_jit(self, token_counts: list[int]) -> None:
         """Compile MegaMoE JIT buckets with synthetic tokens."""
-        import torch.distributed as dist
-
-        cfg = self.cfg
-        device = self._mega_l1_w.device
-        max_tokens = max(token_counts)
-        x = torch.zeros((max_tokens, cfg.dim), dtype=torch.bfloat16, device=device)
-        weights = torch.zeros(
-            (max_tokens, cfg.n_activated_experts),
-            dtype=torch.float32,
-            device=device,
-        )
-        local_expert_ids = cfg.local_expert_start + torch.arange(
-            cfg.n_activated_experts, dtype=torch.long, device=device
-        ) % max(cfg.n_local_experts, 1)
-        indices = local_expert_ids.view(1, -1).expand(max_tokens, -1).contiguous()
-
-        for token_count in token_counts:
-            dist.barrier()
-            self.forward(
-                x[:token_count],
-                weights[:token_count],
-                indices[:token_count],
-            )
-            torch.cuda.synchronize(device)
-        dist.barrier()
+        _run_jit_warmup(self.cfg, self._mega_l1_w.device, token_counts, self.forward)
 
     def forward(
         self,
@@ -799,41 +801,92 @@ class GLM5MegaMoE(nn.Module):
         return y
 
     def _maybe_pre_kernel_barrier(self, tokens: int) -> None:
-        """Optional host-side rendezvous before the DeepGEMM MegaMoE kernel."""
-        if not _pre_kernel_barrier_enabled():
-            return
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                f"{_PRE_KERNEL_BARRIER_ENV}=1 is incompatible with CUDA graph "
-                "capture"
-            )
+        _run_pre_kernel_barrier(
+            self.cfg,
+            getattr(self, "_mega_group", None),
+            self._mega_l1_w.device,
+            tokens,
+        )
 
-        import torch.distributed as dist
 
-        if not dist.is_initialized():
-            raise RuntimeError(
-                f"{_PRE_KERNEL_BARRIER_ENV}=1 requires torch.distributed "
-                "to be initialized"
-            )
+def _run_pre_kernel_barrier(
+    cfg: GLM5MegaMoeCfg, group, device: torch.device, tokens: int
+) -> None:
+    """Optional host-side rendezvous before the DeepGEMM MegaMoE kernel."""
+    if not _pre_kernel_barrier_enabled():
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"{_PRE_KERNEL_BARRIER_ENV}=1 is incompatible with CUDA graph "
+            "capture"
+        )
 
-        cfg = self.cfg
-        group = getattr(self, "_mega_group", dist.group.WORLD)
-        rank = dist.get_rank(group)
-        world_size = dist.get_world_size(group)
-        device = self._mega_l1_w.device
-        _log_pre_kernel_barrier("enter", cfg.layer_id, rank, world_size, tokens, device)
+    import torch.distributed as dist
 
-        if device.type == "cuda":
-            with torch.cuda.device(device):
-                torch.cuda.current_stream().synchronize()
-                try:
-                    dist.barrier(
-                        group=group,
-                        device_ids=[torch.cuda.current_device()],
-                    )
-                except TypeError:
-                    dist.barrier(group=group)
+    if not dist.is_initialized():
+        raise RuntimeError(
+            f"{_PRE_KERNEL_BARRIER_ENV}=1 requires torch.distributed "
+            "to be initialized"
+        )
+
+    if group is None:
+        group = dist.group.WORLD
+    rank = dist.get_rank(group)
+    world_size = dist.get_world_size(group)
+    _log_pre_kernel_barrier("enter", cfg.layer_id, rank, world_size, tokens, device)
+
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.current_stream().synchronize()
+            try:
+                dist.barrier(
+                    group=group,
+                    device_ids=[torch.cuda.current_device()],
+                )
+            except TypeError:
+                dist.barrier(group=group)
+    else:
+        dist.barrier(group=group)
+
+    _log_pre_kernel_barrier("leave", cfg.layer_id, rank, world_size, tokens, device)
+
+
+@torch.inference_mode()
+def _run_jit_warmup(
+    cfg: GLM5MegaMoeCfg,
+    device: torch.device,
+    token_counts: list[int],
+    forward_fn,
+    *,
+    group=None,
+) -> None:
+    """Compile MegaMoE JIT buckets with synthetic tokens across EP peers."""
+    import torch.distributed as dist
+
+    def _barrier() -> None:
+        if group is None:
+            dist.barrier()
         else:
             dist.barrier(group=group)
 
-        _log_pre_kernel_barrier("leave", cfg.layer_id, rank, world_size, tokens, device)
+    max_tokens = max(token_counts)
+    x = torch.zeros((max_tokens, cfg.dim), dtype=torch.bfloat16, device=device)
+    weights = torch.zeros(
+        (max_tokens, cfg.n_activated_experts),
+        dtype=torch.float32,
+        device=device,
+    )
+    local_expert_ids = cfg.local_expert_start + torch.arange(
+        cfg.n_activated_experts, dtype=torch.long, device=device
+    ) % max(cfg.n_local_experts, 1)
+    indices = local_expert_ids.view(1, -1).expand(max_tokens, -1).contiguous()
+
+    for token_count in token_counts:
+        _barrier()
+        forward_fn(
+            x[:token_count],
+            weights[:token_count],
+            indices[:token_count],
+        )
+        torch.cuda.synchronize(device)
+    _barrier()

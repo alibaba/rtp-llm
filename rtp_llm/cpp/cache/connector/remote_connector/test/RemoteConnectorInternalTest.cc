@@ -185,6 +185,72 @@ TEST_F(RemoteConnectorInternalTest, test_genClientConfig) {
     }
 }
 
+TEST_F(RemoteConnectorInternalTest, test_genClientConfig_kvLayoutIsolation) {
+    auto make_layout_and_id = [&](KvCacheDataType      kv_dtype,
+                                  IndexerKvCacheFormat idx_fmt) -> std::pair<std::string, std::string> {
+        AttentionConfigs attn;
+        attn.use_mla                 = true;
+        attn.is_sparse               = true;
+        attn.kv_lora_rank            = 512;
+        attn.rope_head_dim           = 64;
+        attn.indexer_head_dim        = 128;
+        attn.tokens_per_block        = 64;
+        attn.kv_cache_dtype          = kv_dtype;
+        attn.indexer_kv_cache_format = idx_fmt;
+
+        auto spec        = std::make_shared<MLAKVCacheSpec>(attn, parallelism_config_);
+        spec->layer_num  = layer_num_;
+        spec->dtype      = (kv_dtype == KvCacheDataType::NVFP4) ? DataType::TYPE_UINT8 : DataType::TYPE_FP8_E4M3;
+
+        CacheConfig cfg;
+        cfg.layer_num             = layer_num_;
+        cfg.layer_all_num         = layer_num_;
+        cfg.block_num             = 8;
+        cfg.seq_size_per_block    = 64;
+        cfg.use_mla               = true;
+        cfg.is_sparse             = true;
+        cfg.dtype                 = spec->dtype;
+        cfg.kv_block_stride_bytes = spec->block_size_bytes();
+        cfg.kv_scale_stride_bytes = spec->scale_block_size_bytes();
+        cfg.kv_block_size_bytes   = static_cast<size_t>(layer_num_) * cfg.kv_block_stride_bytes;
+        cfg.kv_scale_size_bytes   = static_cast<size_t>(layer_num_) * cfg.kv_scale_stride_bytes;
+        cfg.block_size_bytes      = cfg.kv_block_size_bytes + cfg.kv_scale_size_bytes;
+        cfg.cache_specs.push_back(spec);
+        cfg.group_types.push_back(CacheGroupType::FULL);
+        cfg.full_group_num   = 1;
+        cfg.linear_group_num = 0;
+
+        auto allocator =
+            std::make_shared<FakeKVCacheAllocator>(cfg, std::vector<int32_t>{0}, std::vector<int32_t>{}, layer_num_);
+        KVCacheConfig kv_cfg;
+        kv_cfg.fp8_kv_cache   = (kv_dtype == KvCacheDataType::FP8) ? 1 : 0;
+        kv_cfg.nvfp4_kv_cache = (kv_dtype == KvCacheDataType::NVFP4) ? 1 : 0;
+        auto connector        = std::make_shared<RemoteConnector>(
+            cfg, kv_cfg, runtime_config_, parallelism_config_, sp_config_, nullptr, 0, allocator);
+        EXPECT_TRUE(connector->group_policy_->init());
+        auto config_map = connector->genClientConfig();
+        EXPECT_EQ(1u, config_map.size());
+        return {cfg.cacheLayoutTag(), config_map.at("")->instance_id_};
+    };
+
+    const auto [fp8_legacy_tag, fp8_legacy_id]   = make_layout_and_id(KvCacheDataType::FP8, IndexerKvCacheFormat::FP8);
+    const auto [fp8_mxfp8_tag, fp8_mxfp8_id]     = make_layout_and_id(KvCacheDataType::FP8, IndexerKvCacheFormat::MXFP8);
+    const auto [nvfp4_fp8_tag, nvfp4_fp8_id]     = make_layout_and_id(KvCacheDataType::NVFP4, IndexerKvCacheFormat::FP8);
+    const auto [nvfp4_mxfp8_tag, nvfp4_mxfp8_id] =
+        make_layout_and_id(KvCacheDataType::NVFP4, IndexerKvCacheFormat::MXFP8);
+
+    EXPECT_EQ(fp8_legacy_tag, "");
+    EXPECT_EQ(fp8_mxfp8_tag, "fp8_indexer_mxfp8");
+    EXPECT_EQ(nvfp4_fp8_tag, "nvfp4_indexer_fp8");
+    EXPECT_EQ(nvfp4_mxfp8_tag, "nvfp4_indexer_mxfp8");
+
+    // Identical 132B indexer rows with FP8 vs MXFP8 scales must not share keys.
+    EXPECT_NE(fp8_legacy_id, fp8_mxfp8_id);
+    EXPECT_NE(nvfp4_fp8_id, nvfp4_mxfp8_id);
+    EXPECT_NE(fp8_mxfp8_id, nvfp4_mxfp8_id);
+    EXPECT_NE(fp8_legacy_id, nvfp4_fp8_id);
+}
+
 TEST_F(RemoteConnectorInternalTest, test_genLocationSpecInfoMapAndGroups) {
     auto connector = getFullLinearPolicyConnector();
     ASSERT_TRUE(connector->group_policy_->init());

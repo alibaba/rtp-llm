@@ -69,6 +69,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=int,
         help="是否开启FP8的KV_CACHE",
     )
+    kv_cache_group.add_argument(
+        "--nvfp4_kv_cache",
+        env_name="NVFP4_KV_CACHE",
+        bind_to=(kv_cache_config, "nvfp4_kv_cache"),
+        type=int,
+        choices=(0, 1),
+        default=0,
+        help="是否开启 NVFP4 的 KV Cache（0 关闭，1 开启，默认 0）。仅支持 DSA 稀疏 MLA 模型，主 KV 按 NVFP4 存储，Indexer K 仍保持 8-bit。",
+    )
     # compatible with old version
     kv_cache_group.add_argument(
         "--blockwise_use_fp8_kv_cache",

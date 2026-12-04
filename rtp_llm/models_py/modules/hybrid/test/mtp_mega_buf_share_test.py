@@ -13,6 +13,7 @@ from rtp_llm.models_py.modules.glm5_mega_moe import (
     mega_moe_fp8,
     mega_moe_fp8_se,
     mega_moe_fused,
+    mega_moe_nvfp4,
     mega_moe_se,
 )
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_fp8_se_wrapper import (
@@ -33,19 +34,35 @@ VARIANTS = (
     (mega_moe_fp8.GLM5MegaMoEFP8, MegaMoeFp8Wrapper),
     (mega_moe_fp8_se.GLM5MegaMoEFP8SE, MegaMoeFp8SEWrapper),
     (mega_moe_fused.GLM5MegaMoEFused, MegaMoeFusedWrapper),
+    (mega_moe_nvfp4.GLM5MegaMoENVFP4, MegaMoeWrapper),
+    (mega_moe_nvfp4.GLM5MegaMoENVFP4SE, MegaMoeSEWrapper),
 )
 ALLOCATORS = (
     (mega_moe, "_get_or_create_cuda_graph_clone_buf"),
     (mega_moe_se, "get_or_create_mega_moe_se_clone_buf"),
     (mega_moe_fp8, "_get_or_create_cuda_graph_clone_buf_fp8"),
     (mega_moe_fused, "_get_or_create_cuda_graph_clone_buf_fused"),
+    (mega_moe_nvfp4, "get_or_create_mega_buf_nvfp4"),
+)
+NVFP4_CLASSES = (
+    mega_moe_nvfp4.GLM5MegaMoENVFP4,
+    mega_moe_nvfp4.GLM5MegaMoENVFP4SE,
 )
 
 
 def make_source(cls, wrapper_cls):
     model = cls.__new__(cls)
     nn.Module.__init__(model)
-    model.cfg = SimpleNamespace()
+    model.cfg = mega_moe.GLM5MegaMoeCfg.from_params(
+        layer_id=0,
+        dim=4,
+        moe_inter_dim=2,
+        n_routed_experts=4,
+        n_activated_experts=2,
+        ep_size=1,
+        ep_rank=0,
+        max_tokens_per_rank=8,
+    )
     model._mega_group = object()
     model._mega_buf = SimpleNamespace(
         num_max_tokens_per_rank=8,
@@ -55,21 +72,29 @@ def make_source(cls, wrapper_cls):
         topk_weights=torch.zeros(8, 2),
     )
     model._mega_y = torch.zeros(8, 4)
-    for name in (
-        "_mega_l1_w",
-        "_mega_l1_sf",
-        "_mega_l2_w",
-        "_mega_l2_sf",
-        "_shared_l1_w",
-        "_shared_l1_sf",
-        "_shared_l2_w",
-        "_shared_l2_sf",
-        "_shared_mid_fp8",
-        "_shared_mid_sf",
-    ):
-        setattr(model, name, torch.ones(2, 2))
-    model._num_shared_experts = 1
-    model._fp8_weight_recipe = (128, 128)
+    if cls in NVFP4_CLASSES:
+        model._l1 = (torch.ones(2, 2), torch.ones(2, 1), torch.ones(2))
+        model._l2 = (torch.ones(2, 2), torch.ones(2, 1), torch.ones(2))
+        if cls is mega_moe_nvfp4.GLM5MegaMoENVFP4SE:
+            model._shared_l1 = (torch.ones(2, 2), torch.ones(2, 1))
+            model._shared_l2 = (torch.ones(2, 2), torch.ones(2, 1))
+            model._num_shared_experts = 1
+    else:
+        for name in (
+            "_mega_l1_w",
+            "_mega_l1_sf",
+            "_mega_l2_w",
+            "_mega_l2_sf",
+            "_shared_l1_w",
+            "_shared_l1_sf",
+            "_shared_l2_w",
+            "_shared_l2_sf",
+            "_shared_mid_fp8",
+            "_shared_mid_sf",
+        ):
+            setattr(model, name, torch.ones(2, 2))
+        model._num_shared_experts = 1
+        model._fp8_weight_recipe = (128, 128)
     wrapper = wrapper_cls.__new__(wrapper_cls)
     nn.Module.__init__(wrapper)
     wrapper.mega_moe = model
@@ -89,41 +114,68 @@ class MtpMegaBufShareTest(unittest.TestCase):
                 clone = source.clone_for_cuda_graph(share_mega_buf=True)
                 self.assertIs(clone.mega_moe._mega_buf, source.mega_moe._mega_buf)
                 self.assertIs(clone.mega_moe._mega_group, source.mega_moe._mega_group)
-                for name in ("_mega_l1_w", "_mega_l1_sf", "_mega_l2_w", "_mega_l2_sf"):
-                    self.assertIs(
-                        getattr(clone.mega_moe, name), getattr(source.mega_moe, name)
-                    )
-                if cls in (
-                    mega_moe_se.GLM5MegaMoESE,
-                    mega_moe_fp8_se.GLM5MegaMoEFP8SE,
-                    mega_moe_fused.GLM5MegaMoEFused,
-                ):
+                if cls in NVFP4_CLASSES:
+                    for name in ("_l1", "_l2"):
+                        self.assertIs(
+                            getattr(clone.mega_moe, name),
+                            getattr(source.mega_moe, name),
+                        )
+                    if cls is mega_moe_nvfp4.GLM5MegaMoENVFP4SE:
+                        for name in ("_shared_l1", "_shared_l2"):
+                            self.assertIs(
+                                getattr(clone.mega_moe, name),
+                                getattr(source.mega_moe, name),
+                            )
+                        self.assertEqual(
+                            clone.mega_moe._num_shared_experts,
+                            source.mega_moe._num_shared_experts,
+                        )
+                else:
                     for name in (
-                        "_shared_l1_w",
-                        "_shared_l1_sf",
-                        "_shared_l2_w",
-                        "_shared_l2_sf",
+                        "_mega_l1_w",
+                        "_mega_l1_sf",
+                        "_mega_l2_w",
+                        "_mega_l2_sf",
                     ):
                         self.assertIs(
                             getattr(clone.mega_moe, name),
                             getattr(source.mega_moe, name),
                         )
+                    if cls in (
+                        mega_moe_se.GLM5MegaMoESE,
+                        mega_moe_fp8_se.GLM5MegaMoEFP8SE,
+                        mega_moe_fused.GLM5MegaMoEFused,
+                    ):
+                        for name in (
+                            "_shared_l1_w",
+                            "_shared_l1_sf",
+                            "_shared_l2_w",
+                            "_shared_l2_sf",
+                        ):
+                            self.assertIs(
+                                getattr(clone.mega_moe, name),
+                                getattr(source.mega_moe, name),
+                            )
                 clone.mega_moe._mega_y.fill_(7)
                 self.assertEqual(source.mega_moe._mega_y.count_nonzero().item(), 0)
                 for alloc in allocators:
                     alloc.assert_not_called()
-                # CMP producers must resolve the same storage even at different batch sizes.
-                for tokens in (1, 8, 3, 1):
-                    clone_views = clone.prepacked_input_views(tokens)
-                    source_views = source.prepacked_input_views(tokens)
-                    self.assertEqual(len(clone_views), 4)
-                    self.assertEqual(len(source_views), 4)
-                    for dst, src in zip(clone_views, source_views):
-                        self.assertEqual(dst.shape, src.shape)
-                        self.assertEqual(dst.shape[0], tokens)
-                        self.assertEqual(dst.data_ptr(), src.data_ptr())
-                        dst.fill_(tokens)
-                        torch.testing.assert_close(dst, src)
+                if cls in NVFP4_CLASSES:
+                    self.assertFalse(source.supports_fp8_prepack)
+                    self.assertFalse(clone.supports_fp8_prepack)
+                else:
+                    # CMP producers must resolve the same storage even at different batch sizes.
+                    for tokens in (1, 8, 3, 1):
+                        clone_views = clone.prepacked_input_views(tokens)
+                        source_views = source.prepacked_input_views(tokens)
+                        self.assertEqual(len(clone_views), 4)
+                        self.assertEqual(len(source_views), 4)
+                        for dst, src in zip(clone_views, source_views):
+                            self.assertEqual(dst.shape, src.shape)
+                            self.assertEqual(dst.shape[0], tokens)
+                            self.assertEqual(dst.data_ptr(), src.data_ptr())
+                            dst.fill_(tokens)
+                            torch.testing.assert_close(dst, src)
                 if cls is mega_moe_fused.GLM5MegaMoEFused:
                     for name in ("_shared_mid_fp8", "_shared_mid_sf"):
                         src = getattr(source.mega_moe, name)
@@ -148,19 +200,39 @@ class MtpMegaBufShareTest(unittest.TestCase):
                     mega_moe_fp8.GLM5MegaMoEFP8: 2,
                     mega_moe_fp8_se.GLM5MegaMoEFP8SE: 2,
                     mega_moe_fused.GLM5MegaMoEFused: 3,
+                    mega_moe_nvfp4.GLM5MegaMoENVFP4: 4,
+                    mega_moe_nvfp4.GLM5MegaMoENVFP4SE: 4,
                 }[cls]
                 source = make_source(cls, wrapper_cls)
                 clone = source.clone_for_cuda_graph()
                 self.assertIs(clone.mega_moe._mega_buf, buffers[expected_allocator])
                 self.assertIsNot(clone.mega_moe._mega_buf, source.mega_moe._mega_buf)
-                args = [
-                    source.mega_moe._mega_buf,
-                    source.mega_moe._mega_group,
-                    source.mega_moe.cfg,
-                ]
-                if expected_allocator in (1, 2):
-                    args.append(source.mega_moe._num_shared_experts)
-                allocators[expected_allocator].assert_called_once_with(*args)
+                if cls in NVFP4_CLASSES:
+                    cfg = source.mega_moe.cfg
+                    expected_shared = (
+                        source.mega_moe._num_shared_experts
+                        if cls is mega_moe_nvfp4.GLM5MegaMoENVFP4SE
+                        else 0
+                    )
+                    allocators[expected_allocator].assert_called_once_with(
+                        source.mega_moe._mega_group,
+                        cfg.n_routed_experts,
+                        cfg.max_tokens_per_rank,
+                        cfg.n_activated_experts,
+                        cfg.dim,
+                        cfg.moe_inter_dim,
+                        num_shared_experts=expected_shared,
+                        clone_key=id(source.mega_moe._mega_buf),
+                    )
+                else:
+                    args = [
+                        source.mega_moe._mega_buf,
+                        source.mega_moe._mega_group,
+                        source.mega_moe.cfg,
+                    ]
+                    if expected_allocator in (1, 2):
+                        args.append(source.mega_moe._num_shared_experts)
+                    allocators[expected_allocator].assert_called_once_with(*args)
 
     def test_uninitialized_shared_buffer_fails_before_capture(self):
         for cls, wrapper_cls in VARIANTS:

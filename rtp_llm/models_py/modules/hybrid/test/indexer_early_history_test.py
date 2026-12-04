@@ -45,7 +45,7 @@ class EarlyHistoryTest(unittest.TestCase):
         ]
         for cp in (2, 4, 8):
             for owner in (64, 128):
-                for scale in ("ue8m0", "float32"):
+                for scale in ("ue8m0", "float32", "mxfp8"):
                     for prefix, new in cases:
                         with self.subTest(
                             cp=cp, owner=owner, scale=scale, prefix=prefix, new=new
@@ -69,7 +69,7 @@ class EarlyHistoryTest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_production_finish_restores_rows_and_normalizes_cache_layout(self):
-        for scale in ("ue8m0", "float32"):
+        for scale in ("ue8m0", "float32", "mxfp8"):
             for prefix, new in (([257, 0, 65], [7, 0, 3]), ([128, 256], [0, 0])):
                 with self.subTest(scale=scale, prefix=prefix, new=new):
                     self.check_case(4, 128, scale, prefix, new, production_finish=True)

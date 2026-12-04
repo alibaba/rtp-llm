@@ -12,33 +12,44 @@
 namespace rtp_llm {
 
 struct MLAKVCacheSpec: public KVCacheSpec {
-    uint32_t kv_lora_rank;
-    uint32_t rope_head_dim;
+    uint32_t             kv_lora_rank;
+    uint32_t             rope_head_dim;
+    KvCacheDataType      kv_cache_dtype          = KvCacheDataType::BASE;
     // DSA (DeepSeek Sparse Attention) indexer K cache piggybacks on the kv_scale
-    // slot of the layout (132 bytes per token = 128B fp8 K + 4B fp32 scale per
+    // slot of the layout (132 bytes per token = 128B fp8 K + 4B scale per
     // 128-elem block, ×seq_size_per_block per cache block). When ``is_sparse``
     // is true (set from config.json index_topk for GLM-5 / DeepSeek-V3.2),
     // ``scale_block_size_bytes()`` returns this stride so BlockPool /
     // BlockPoolConfigHelper allocate the indexer scale buffer without needing
     // a special override at the helper. Mirrors SingleConfigCreator's existing
     // override on the main pool's ``kv_scale_stride_bytes`` (SingleConfigCreator.cc:49-53).
-    bool     is_sparse        = false;
-    uint32_t indexer_head_dim = 0;
+    bool                 is_sparse               = false;
+    uint32_t             indexer_head_dim        = 0;
+    IndexerKvCacheFormat indexer_kv_cache_format = IndexerKvCacheFormat::FP8;
+
+    bool isNvfp4() const {
+        return kv_cache_dtype == KvCacheDataType::NVFP4;
+    }
 
     MLAKVCacheSpec() = default;
 
     MLAKVCacheSpec(const AttentionConfigs& attn_config, const ParallelismConfig& parallelism_config) {
-        type               = KVCacheSpecType::MultiHeadLatentAttention;
-        layer_num          = 1;  // Will be set by caller
-        local_head_num_kv  = 1;  // mla set local_head_num_kv to 1
-        seq_size_per_block = static_cast<uint32_t>(attn_config.tokens_per_block);
-        kv_lora_rank       = static_cast<uint32_t>(attn_config.kv_lora_rank);
-        rope_head_dim      = static_cast<uint32_t>(attn_config.rope_head_dim);
-        is_sparse          = attn_config.is_sparse;
-        indexer_head_dim   = static_cast<uint32_t>(attn_config.indexer_head_dim);
+        type                    = KVCacheSpecType::MultiHeadLatentAttention;
+        layer_num               = 1;  // Will be set by caller
+        local_head_num_kv       = 1;  // mla set local_head_num_kv to 1
+        seq_size_per_block      = static_cast<uint32_t>(attn_config.tokens_per_block);
+        kv_lora_rank            = static_cast<uint32_t>(attn_config.kv_lora_rank);
+        rope_head_dim           = static_cast<uint32_t>(attn_config.rope_head_dim);
+        kv_cache_dtype          = attn_config.kv_cache_dtype;
+        is_sparse               = attn_config.is_sparse;
+        indexer_head_dim        = static_cast<uint32_t>(attn_config.indexer_head_dim);
+        indexer_kv_cache_format = attn_config.indexer_kv_cache_format;
     }
 
     size_t block_size() const override {
+        if (isNvfp4()) {
+            return kNvfp4MlaRowBytes * seq_size_per_block;
+        }
         auto is_fp8      = (dtype == DataType::TYPE_FP8_E4M3 || dtype == DataType::TYPE_FP8_E8M0);
         auto single_size = local_head_num_kv * (kv_lora_rank + rope_head_dim);
         if (is_fp8) {
@@ -51,9 +62,15 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         return single_size * seq_size_per_block;
     }
     size_t k_block_size() const override {
+        if (isNvfp4()) {
+            return kNvfp4MlaNopeBytes * seq_size_per_block;
+        }
         return local_head_num_kv * kv_lora_rank * seq_size_per_block;
     }
     size_t v_block_size() const override {
+        if (isNvfp4()) {
+            return (kNvfp4MlaRowBytes - kNvfp4MlaNopeBytes) * seq_size_per_block;
+        }
         return local_head_num_kv * rope_head_dim * seq_size_per_block;
     }
 
@@ -67,7 +84,7 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         return v_block_size() * rtp_llm::getTypeSize(dtype);
     }
 
-    // DSA indexer K cache: 128 bytes FP8 + 4 bytes FP32 scale per 128-elem
+    // DSA indexer K cache: 128 bytes FP8 + 4 bytes scale per 128-elem
     // quant block (`indexer_head_dim/128 * 4`), per token, times
     // seq_size_per_block tokens per cache block. Returns 0 when DSA is off.
     size_t scale_block_size_bytes() const override {
@@ -104,6 +121,19 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         return {0, k_block_bytes, k_block_bytes, v_block_bytes};
     }
 
+    std::string cacheLayoutTag() const override {
+        const bool non_legacy_kv      = isNvfp4();
+        const bool non_legacy_indexer = is_sparse && indexer_kv_cache_format != IndexerKvCacheFormat::FP8;
+        if (!non_legacy_kv && !non_legacy_indexer) {
+            return "";
+        }
+        std::string tag = kvCacheDataTypeToString(kv_cache_dtype);
+        if (is_sparse) {
+            tag += "_indexer_" + indexerKvCacheFormatToString(indexer_kv_cache_format);
+        }
+        return tag;
+    }
+
     std::string debugString(size_t indent = 0) const override {
         const std::string indent_str = std::string(indent, ' ');
         const std::string indent1    = indent_str + "  ";
@@ -112,6 +142,11 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         os << commonDebugString(indent);
         os << indent1 << "kv_lora_rank=" << kv_lora_rank << "\n";
         os << indent1 << "rope_head_dim=" << rope_head_dim << "\n";
+        os << indent1 << "kv_cache_dtype=" << kvCacheDataTypeToString(kv_cache_dtype) << "\n";
+        if (is_sparse) {
+            os << indent1 << "indexer_kv_cache_format=" << indexerKvCacheFormatToString(indexer_kv_cache_format)
+               << "\n";
+        }
         return os.str();
     }
 };

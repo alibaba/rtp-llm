@@ -1,4 +1,13 @@
+import functools
 from typing import Any, Optional, Sequence
+
+
+@functools.cache
+def mqa_uses_mxfp8() -> bool:
+    """Return True on SM100, where DeepGEMM 2.8.2 MQA consumes MXFP8 scales."""
+    import torch
+
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 
 
 def _normalise_pattern_entry(entry: Any) -> str:

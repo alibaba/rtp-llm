@@ -46,3 +46,9 @@ py_test(
     tags = ["SM103_CU13"],
     exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
+
+py_test(
+    name = "test_modelopt_nvfp4_loader",
+    srcs = ["test_modelopt_nvfp4_loader.py"],
+    deps = py_test_deps + ["//rtp_llm:models"],
+)

@@ -125,6 +125,8 @@ def run_case(rank, lengths, owner, fused, zero_queries, side, prologue=False):
     model.index_topk = 2048
     model._kv_owner_tokens_per_block = owner
     model.parallelism_config = NS(prefill_cp_config=NS(is_enabled=lambda: True))
+    model.decode_ignores_prefill_cp = False
+    model.packed_index_weight = None
     model._fuse_logits_head_gate = False
     model.softmax_scale = 128**-0.5
     model.weights_scale = 32**-0.5
@@ -148,17 +150,17 @@ def run_case(rank, lengths, owner, fused, zero_queries, side, prologue=False):
     logits_observed = []
     from rtp_llm.models_py.modules.base.cuda import indexer_op as indexer_module
 
-    original_logits = indexer_module.deep_gemm.fp8_mqa_logits
+    original_logits = indexer_module.fp8_mqa_logits
 
     def observe_logits(*args, **kwargs):
-        result = original_logits(*args, **kwargs)
-        q_input, _, gate, ks, ke = args[:5]
+        result, row_start, row_end = original_logits(*args, **kwargs)
+        q_input, _, gate = args[:3]
         cols = torch.arange(result.shape[1], device=result.device)[None, :]
-        valid = (cols >= ks[:, None]) & (cols < ke[:, None])
+        valid = (cols >= row_start[:, None]) & (cols < row_end[:, None])
         logits_observed.append(
             (q_input.clone(), gate.clone(), result.masked_fill(~valid, 0).clone())
         )
-        return result
+        return result, row_start, row_end
 
     original = model.indexer_op.prepare_cp_k
 
@@ -190,7 +192,7 @@ def run_case(rank, lengths, owner, fused, zero_queries, side, prologue=False):
                 return_value=side if async_mode else None,
             ):
                 with patch.object(
-                    indexer_module.deep_gemm, "fp8_mqa_logits", observe_logits
+                    indexer_module, "fp8_mqa_logits", observe_logits
                 ):
                     if prologue and async_mode:
                         with model.prefetch_cp_k(hidden, cache, attn, cp) as prepared:

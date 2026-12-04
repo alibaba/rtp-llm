@@ -218,13 +218,20 @@ class DeepSeekV2Weight(ModelDeployWeightInfo):
                     PackedIndexerWeight(
                         W.mla_indexer_k_gate_w,
                         [
-                            CkptWeightInfo(prefix + "wk.weight"),
+                            CkptWeightInfo(
+                                prefix + "wk.weight",
+                                data_type=torch.float8_e4m3fn,
+                            ),
                             CkptWeightInfo(
                                 prefix
                                 + "wk"
-                                + PerBlockFp8Weight._get_scale_suffix(scale_fmt)
+                                + PerBlockFp8Weight._get_scale_suffix(scale_fmt),
+                                data_type=PerBlockFp8Weight._get_scale_dtype(scale_fmt),
                             ),
-                            CkptWeightInfo(prefix + "weights_proj.weight"),
+                            CkptWeightInfo(
+                                prefix + "weights_proj.weight",
+                                data_type=torch.float32,
+                            ),
                         ],
                         pack_indexer_weight,
                         data_type=torch.float32,
@@ -759,6 +766,8 @@ class DeepSeekV2(BaseModel):
             ]
 
             config.config_dtype = config_json.get("torch_dtype", None)
+            if config.config_dtype is None:
+                config.config_dtype = config_json.get("dtype")
 
             if config_json.get("index_topk") is not None:
                 config.attn_config.is_sparse = True
@@ -777,6 +786,14 @@ class DeepSeekV2(BaseModel):
 
                 architectures = config_json.get("architectures") or []
                 config._is_glm52_architecture = "GlmMoeDsaForCausalLM" in architectures
+                if any(
+                    arch in ("GlmMoeDsaForCausalLM", "GlmMoeDsaMtpForCausalLM")
+                    for arch in architectures
+                ):
+                    # GLM-5 DSA indexer k_norm is LayerNorm(eps=1e-6), independent of rms_norm_eps=1e-5.
+                    config.indexer_layernorm_eps = float(
+                        config_json.get("indexer_layernorm_eps", 1e-6)
+                    )
 
     @staticmethod
     def get_weight_cls():

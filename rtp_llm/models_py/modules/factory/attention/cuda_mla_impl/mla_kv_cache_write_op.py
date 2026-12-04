@@ -19,12 +19,24 @@ class MlaKVCacheWriteOp:
     def __init__(
         self,
         kv_cache_dtype: KvCacheDataType,
+        *,
+        deinterleave_rope: bool = True,
     ) -> None:
-        self.kv_cache_type = (
-            "fp8_ds_mla" if kv_cache_dtype == KvCacheDataType.FP8 else "auto"
-        )
-        # Scale tensor is required for concat_and_cache_mla even in non-FP8 mode
-        self.scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+        if kv_cache_dtype == KvCacheDataType.NVFP4:
+            from .nvfp4_mla_cache import write_nvfp4_mla_cache
+
+            self.kv_cache_type = "nvfp4_ds_mla"
+            # GLM-5.3 QAD quantizes k_pe as [even | odd] halves with
+            # single-level block-16 NVFP4 (nvfp4_block16_no_gsf, no GSF);
+            # interleaved RoPE output must be de-interleaved before packing.
+            self.deinterleave_rope = deinterleave_rope
+            self._write_nvfp4_mla_cache = write_nvfp4_mla_cache
+        else:
+            self.kv_cache_type = (
+                "fp8_ds_mla" if kv_cache_dtype == KvCacheDataType.FP8 else "auto"
+            )
+            # concat_and_cache_mla also requires a scale tensor in non-FP8 mode.
+            self.scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
 
     def forward(
         self,
@@ -49,6 +61,15 @@ class MlaKVCacheWriteOp:
                 slot_mapping = fmha_params.slot_mapping
             else:
                 slot_mapping = fmha_params.slot_mapping[total_global_ids]
+            if self.kv_cache_type == "nvfp4_ds_mla":
+                self._write_nvfp4_mla_cache(
+                    append_ckv_t,
+                    key_pe,
+                    kv_cache.kv_cache_base,
+                    slot_mapping,
+                    deinterleave_rope=self.deinterleave_rope,
+                )
+                return
             compute_ops.concat_and_cache_mla(
                 append_ckv_t,
                 key_pe,

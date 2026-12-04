@@ -3,8 +3,7 @@
 
 namespace rtp_llm {
 
-// Helper function to convert KvCacheDataType enum to string
-static std::string kvCacheDataTypeToString(KvCacheDataType kv_cache_dtype) {
+std::string kvCacheDataTypeToString(KvCacheDataType kv_cache_dtype) {
     switch (kv_cache_dtype) {
         case KvCacheDataType::BASE:
             return "BASE";
@@ -12,8 +11,21 @@ static std::string kvCacheDataTypeToString(KvCacheDataType kv_cache_dtype) {
             return "INT8";
         case KvCacheDataType::FP8:
             return "FP8";
+        case KvCacheDataType::NVFP4:
+            return "NVFP4";
         default:
             return "UNKNOWN(" + std::to_string(static_cast<int>(kv_cache_dtype)) + ")";
+    }
+}
+
+std::string indexerKvCacheFormatToString(IndexerKvCacheFormat format) {
+    switch (format) {
+        case IndexerKvCacheFormat::FP8:
+            return "FP8";
+        case IndexerKvCacheFormat::MXFP8:
+            return "MXFP8";
+        default:
+            return "UNKNOWN(" + std::to_string(static_cast<int>(format)) + ")";
     }
 }
 
@@ -35,6 +47,7 @@ std::string AttentionConfigs::DebugAttentionConfigStr() const {
     oss << "  v_head_dim: " << v_head_dim << std::endl;
     oss << "  softmax_extra_scale: " << softmax_extra_scale << std::endl;
     oss << "  kv_cache_dtype: " << kvCacheDataTypeToString(kv_cache_dtype) << std::endl;
+    oss << "  indexer_kv_cache_format: " << indexerKvCacheFormatToString(indexer_kv_cache_format) << std::endl;
     oss << "  need_rope_kv_cache: " << need_rope_kv_cache << std::endl;
     oss << rope_config.DebugRopeConfigStr();
     return oss.str();

@@ -57,6 +57,12 @@ struct KVCacheSpec {
         return 0;
     }
 
+    // Non-empty when a spec's binary KV/indexer layout differs from the legacy
+    // block-size/dtype tuple (e.g. NVFP4 MLA rows or MXFP8 Indexer scales).
+    virtual std::string cacheLayoutTag() const {
+        return "";
+    }
+
     virtual std::string debugString(size_t indent = 0) const = 0;
 
 protected:

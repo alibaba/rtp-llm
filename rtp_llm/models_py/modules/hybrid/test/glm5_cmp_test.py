@@ -13,6 +13,7 @@ from rtp_llm.models_py.model_desc.generic_moe import (
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe import GLM5MegaMoE
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_fp8 import GLM5MegaMoEFP8
 from rtp_llm.models_py.modules.hybrid import glm5_cmp as bridge
+from rtp_llm.ops import AttentionConfigs, IndexerKvCacheFormat, ParallelismConfig
 
 
 def test_switch_defaults_off(monkeypatch) -> None:
@@ -70,6 +71,37 @@ def test_dense_cmp_requires_ue8m0_fp8_input() -> None:
     assert cmp._static_disabled_reason() == (
         "Dense GLM5 CMP requires FP8 input with UE8M0 scales"
     )
+
+
+def test_cmp_disables_for_mxfp8_indexer_kv_cache_format() -> None:
+    attn_config = AttentionConfigs()
+    attn_config.use_mla = True
+    attn_config.kernel_tokens_per_block = 64
+    attn_config.indexer_kv_cache_format = IndexerKvCacheFormat.MXFP8
+    config = SimpleNamespace(
+        model_type="glm_5",
+        moe_layer_index=(0,),
+        attn_config=attn_config,
+    )
+    parallelism = ParallelismConfig()
+    parallelism.tp_size = 1
+
+    cmp = bridge.Glm5Cmp(
+        layer_idx=0,
+        config=config,
+        parallelism_config=parallelism,
+        self_attn=SimpleNamespace(has_indexer=True),
+        input_layernorm=object(),
+        mlp=SimpleNamespace(),
+        post_attention_layernorm=object(),
+    )
+    assert (
+        cmp._disabled_reason
+        == "GLM5 CMP indexer_k_cache does not support MXFP8 scales"
+    )
+
+    attn_config.indexer_kv_cache_format = IndexerKvCacheFormat.FP8
+    assert cmp._static_disabled_reason() is None
 
 
 def test_parallelism_ignores_prefill_cp_metadata_on_decode() -> None:
