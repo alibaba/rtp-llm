@@ -20,7 +20,7 @@ def is_supported(q, weights):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "TABLE_WIDTH", "N_PAGES", "NEXT_N"])
 def _score(
     Q,
     K,
@@ -30,18 +30,18 @@ def _score(
     END,
     TABLE,
     OUT,
-    N: tl.constexpr,
+    N,
     H: tl.constexpr,
-    Q_ROW: tl.constexpr,
-    Q_HEAD: tl.constexpr,
-    K_ROW: tl.constexpr,
-    S_ROW: tl.constexpr,
-    W_ROW: tl.constexpr,
-    W_HEAD: tl.constexpr,
+    Q_ROW,
+    Q_HEAD,
+    K_ROW,
+    S_ROW,
+    W_ROW,
+    W_HEAD,
     PAGE: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
-    N_PAGES: tl.constexpr,
-    NEXT_N: tl.constexpr,
+    TABLE_WIDTH,
+    N_PAGES,
+    NEXT_N,
     PAGED: tl.constexpr,
     CLEAN: tl.constexpr,
     BH: tl.constexpr,
