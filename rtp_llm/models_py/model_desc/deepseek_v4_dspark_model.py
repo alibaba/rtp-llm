@@ -65,6 +65,11 @@ from rtp_llm.models_py.modules.dsv4.utils import _v4_fp8_linear
 from rtp_llm.models_py.modules.factory.attention.common import (
     create_write_cache_store_impl,
 )
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    DraftProposeOutputs,
+    MultimodalShiftMode,
+)
 from rtp_llm.models_py.speculative.dspark_proposer_mixin import (
     DSparkProposerMixin,
     optional_tensor,
@@ -180,11 +185,16 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             noise_token_id=int(noise_token_id),
             aux_feature_dim=len(self._dspark_target_layer_ids) * int(self._v4_args.dim),
             hidden_dim=int(self._v4_args.dim),
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=False,
+            sample_method="sample_draft",
         )
         # Model-level weights are attached by ``_load_extra_weights`` after
         # the inherited V4Transformer has consumed the per-layer dictionaries.
         self.main_norm: Optional[RMSNorm] = None
         self.main_proj = None
+        self.markov_w1: Optional[torch.Tensor] = None
+        self.markov_w2: Optional[torch.Tensor] = None
 
         logging.info(
             "[DeepSeekV4DSparkModel] fixed gamma=%d noise=%d target_layers=%s "
@@ -235,6 +245,14 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             support_cuda_graph=lambda: True,
         )
 
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
     def _load_extra_weights(self, weights: ModelWeights) -> None:
         gw = weights.global_weights
         self.main_norm = RMSNorm(
@@ -242,6 +260,46 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         )
         self.main_proj = _v4_fp8_linear(
             gw[W.v4_dspark_main_proj_w], gw[W.v4_dspark_main_proj_s]
+        )
+        try:
+            commit_only_prefill = bool(self._commit_only_prefill)
+        except AttributeError:
+            commit_only_prefill = False
+        if not commit_only_prefill:
+            if W.dspark_markov_w1 not in gw or W.dspark_markov_w2 not in gw:
+                raise KeyError(
+                    "DeepSeekV4DSparkModel requires W.dspark_markov_w1 and "
+                    "W.dspark_markov_w2 outside PREFILL commit-only mode"
+                )
+            self.markov_w1 = gw[W.dspark_markov_w1]
+            self.markov_w2 = gw[W.dspark_markov_w2]
+
+    def sample_draft(
+        self, propose_output: Any, sampling_ctx: Any
+    ) -> DraftProposeOutputs:
+        try:
+            commit_only_prefill = bool(self._commit_only_prefill)
+        except AttributeError:
+            commit_only_prefill = False
+        if commit_only_prefill:
+            raise RuntimeError(
+                "DSpARK PREFILL commit-only model cannot execute sample_draft"
+            )
+        try:
+            vocab_size = int(self.config.vocab_size or 0)
+        except AttributeError:
+            vocab_size = 0
+        if vocab_size <= 0:
+            try:
+                vocab_size = int(self._v4_args.vocab_size or 0)
+            except AttributeError:
+                vocab_size = 0
+        return self.sample_markov_draft(
+            propose_output,
+            sampling_ctx,
+            markov_w1=self.markov_w1,
+            markov_w2=self.markov_w2,
+            draft_vocab_size=vocab_size if vocab_size > 0 else None,
         )
 
     # ------------------------------------------------------------------

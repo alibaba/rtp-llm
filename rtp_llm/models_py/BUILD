@@ -5,6 +5,15 @@ exports_files(
     ["modules/factory/linear/fixed_m_linear.py"],
     visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
 )
+
+exports_files(
+    [
+        "speculative/draft_interface.py",
+        "speculative/draft_sampling.py",
+        "speculative/mtp_input_helpers.py",
+    ],
+    visibility = ["//rtp_llm/models_py/speculative/test:__pkg__"],
+)
 # Import-only dependency checks reuse the production Python 3.10 adapter.
 exports_files(["modules/dsv41/vision_swiglu.py"])
 
@@ -394,17 +403,30 @@ py_library(
 )
 
 py_library(
+    name = "speculative_interface",
+    srcs = [
+        "speculative/__init__.py",
+        "speculative/draft_interface.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "models",
     srcs = glob([
         "model_desc/*.py",
         "model_desc/cuda_graph/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
         "speculative/*.py",
+    ], exclude = [
+        "speculative/draft_interface.py",
+        "speculative/__init__.py",
     ]) + select({
         "@//:using_ppu": glob(["model_desc/deepseek_v4_ppu/**/*.py"]),
         "//conditions:default": [],
     }),
     deps = [
+        ":speculative_interface",
         ":utils",
         ":modules",
         ":kernels",

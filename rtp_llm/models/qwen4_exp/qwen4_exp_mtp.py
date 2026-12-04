@@ -107,6 +107,21 @@ class Qwen4ExpMTPWeight(Qwen4ExpWeight):
 class Qwen4ExpMTP(Qwen4Exp):
     """Released one-layer draft using the restricted QSA MTP correctness path."""
 
+    @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
+        )
+
     @staticmethod
     def _configure_precision_recipe(config: ModelConfig) -> None:
         Qwen4Exp._configure_precision_recipe(config)

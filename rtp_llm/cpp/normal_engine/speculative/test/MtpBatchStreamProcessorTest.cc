@@ -4545,4 +4545,87 @@ TEST_F(MtpBatchStreamProcessorTest, testSpecMaskExcludesPaddedSamplerLogitsWitho
     EXPECT_EQ(model_output.logits.data_ptr(), sampler_inputs.logits.data_ptr());
 }
 
+TEST_F(MtpBatchStreamProcessorTest, UpdatePrefillPostDraftWithCustomPolicyAndHook) {
+    ModelConfig                 model_config;
+    RuntimeConfig               runtime_config;
+    SpeculativeExecutionConfig  sp_config;
+    PDSepConfig                 pd_sep_config;
+    ProfilingDebugLoggingConfig profiling_debug_logging_config;
+    CacheConfig                 cache_config = makeProcessorCacheConfig();
+
+    model_config.max_seq_len                                = 128;
+    model_config.vocab_size                                 = 64;
+    model_config.num_layers                                 = 1;
+    model_config.mm_model_config.is_multimodal              = true;
+    runtime_config.fifo_scheduler_config.prefill_chunk_size = 4;
+    sp_config.gen_num_per_cycle                             = 1;
+    sp_config.type                                          = SP_TYPE_MTP;
+
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    auto query             = std::make_shared<GenerateInput>();
+    query->input_ids       = torch::tensor({10, 11, 12, 13, 14, 15}, torch::kInt32);
+    query->generate_config = std::make_shared<GenerateConfig>();
+    auto stream =
+        std::make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    BatchKVCacheResource addr;
+    addr.resetBatchSize(1);
+    addr.initGroups(cache_config.topologyPtr());
+    addr.setBatchBlocks(0, "default", {1, 2});
+    stream->setKVCache(addr);
+    auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    sp_output_buffer->tokens = torch::tensor({-1, -1}, torch::kInt32).reshape({1, 2});
+    stream->setSPOutputBuffer(sp_output_buffer);
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->setNeedReleaseResource(false);
+    stream->setChunkSize(4);
+    ASSERT_TRUE(stream->isMiddleChunk());
+
+    MtpBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    mtp::DraftInputPolicy policy;
+    policy.shift_prefill_tokens           = false;
+    policy.shift_prefill_positions        = false;
+    policy.multimodal_shift_mode          = mtp::MultimodalShiftMode::NONE;
+    policy.has_prepare_draft_prefill_hook = true;
+    processor.setDraftInputPolicy(policy);
+
+    bool hook_invoked = false;
+    processor.setDraftPrefillInputHook(
+        [&](GptModelInputs& draft_input, const mtp::DraftPrefillHookContext& ctx, TensorHolder&) {
+            hook_invoked = true;
+            EXPECT_TRUE(ctx.has_middle_chunk);
+            ASSERT_TRUE(ctx.middle_chunk_boundary_tokens.defined());
+            EXPECT_EQ(toVec<int>(ctx.middle_chunk_boundary_tokens), (std::vector<int>{14}));
+            EXPECT_EQ(toVec<int>(draft_input.combo_tokens), (std::vector<int>{10, 11, 12, 13}));
+        });
+
+    StreamGroups   groups({stream});
+    TensorHolder   gather_holder;
+    auto           gathered = processor.gatherModelInput(groups, gather_holder);
+    ASSERT_TRUE(gathered.ok()) << gathered.status().ToString();
+    GptModelInputs input = std::move(gathered.value());
+
+    GptModelOutputs output;
+    SamplerOutput   sampled;
+    sampled.token_ids = torch::tensor({{30}}, torch::kInt32);
+    TensorHolder draft_holder;
+    processor.updatePrefillPostDraftModelInput(groups, input, output, sampled, draft_holder);
+    EXPECT_TRUE(hook_invoked);
+    EXPECT_EQ(toVec<int>(input.combo_tokens), (std::vector<int>{10, 11, 12, 13}));
+
+    mtp::DraftInputPolicy skip_policy;
+    skip_policy.multimodal_shift_mode = mtp::MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT;
+    EXPECT_THROW(processor.setDraftInputPolicy(skip_policy), std::exception);
+
+    auto bad_sp_config                     = sp_config;
+    bad_sp_config.sp_multimodal_shift_mode = "skip_middle_chunk_shift";
+    EXPECT_THROW(MtpBatchStreamProcessor(
+                     model_config, pd_sep_config, profiling_debug_logging_config, cache_config, bad_sp_config, false),
+                 std::exception);
+}
+
 }  // namespace rtp_llm

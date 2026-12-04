@@ -41,6 +41,7 @@ public:
     int64_t                           mm_padding_size         = 0;
     int64_t                           mm_position_ids_style   = 0;  // 0 for default; 1 for chatglm4v; 2 for qwen2 vl
     bool                              hash_embedding_features = true;
+    bool                              reject_v41_inputs       = false;
 };
 
 class ModelConfig {

@@ -2,7 +2,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
+#include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
@@ -10,6 +15,7 @@
 namespace rtp_llm {
 
 struct CacheConfig;
+class StreamGroups;
 
 namespace mtp {
 
@@ -49,6 +55,23 @@ enum class DraftInputLayout {
 /** Fixed-width inputs avoid host synchronization on accept_len in device-state mode. */
 DraftInputLayout selectDraftInputLayout(bool device_state_enabled);
 
+ShiftedMultimodalInputs buildShiftedMultimodalInputsForDraftPrefill(const StreamGroups& stream_groups,
+                                                                    int64_t             expected_combo_tokens,
+                                                                    bool                mask_was_defined,
+                                                                    bool                spans_was_defined,
+                                                                    TensorHolder&       host_holder,
+                                                                    bool                prefer_cuda_features = false);
+
+void applyShiftedMultimodalInputsForDraftPrefill(GptModelInputs&                model_input,
+                                                 const ShiftedMultimodalInputs& shifted,
+                                                 TensorHolder&                  host_holder,
+                                                 bool                           prefer_cuda_features = false);
+
+void rebuildShiftedMultimodalInputsForDraftPrefill(const StreamGroups& stream_groups,
+                                                   GptModelInputs&     model_input,
+                                                   TensorHolder&       host_holder,
+                                                   bool                prefer_cuda_features);
+
 /** Target work may still read prefill inputs while sampling is pending; build shift-and-append tokens on CUDA
  * in separate storage and replace positions without modifying their source aliases.
  * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned. */
@@ -57,7 +80,23 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder);
+                                           TensorHolder&        host_holder,
+                                           bool                 skip_multimodal_shift = false);
+
+void prepareDraftPrefillAfterTargetPrefill(
+    GptModelInputs&                               draft_input,
+    const torch::Tensor&                          target_hidden_states,
+    const torch::Tensor&                          sampled_token_ids,
+    const torch::Tensor&                          next_position_ids,
+    size_t                                        position_id_len_factor,
+    TensorHolder&                                 host_holder,
+    const DraftInputPolicy&                       input_policy,
+    bool                                          has_middle_chunk             = false,
+    const std::optional<ShiftedMultimodalInputs>& prebuilt_shifted_mm          = std::nullopt,
+    const DraftPrefillInputHook&                  prefill_hook                 = {},
+    const torch::Tensor&                          middle_chunk_boundary_tokens = {},
+    bool                                          prefer_cuda_features         = false,
+    bool                                          is_multimodal                = false);
 
 /** Prepare draft KV prefill for tokens accepted by target verification.
  * accept_tokens: [batch_size, propose_step + 1]; accept_len includes any retained correction/bonus token.
@@ -147,6 +186,33 @@ std::string finishDSparkCachePublication(ModelBase*                       target
                                          const torch::Stream&             sync_stream,
                                          torch::Tensor&                   status,
                                          const std::function<bool(bool)>& reduce_status = {});
+
+/** Alias draft KV pool layers (e.g. draft shared_kv -> target layers) when all
+ * requested target layers exist in target_layout with matching buffer geometry.
+ * Leaves draft_layout unchanged and populates reason on any mismatch. */
+bool aliasSharedTargetKvLayout(const GroupedCacheLayerLayout&                      target_layout,
+                               GroupedCacheLayerLayout&                            draft_layout,
+                               const std::map<std::string, std::vector<int64_t>>& shared_tag_layers,
+                               std::string*                                        reason = nullptr);
+
+/** Apply aliasSharedTargetKvLayout() when draft capabilities declare shared_target_kv_layers. */
+bool maybeAliasSharedTargetKvLayout(const GroupedCacheLayerLayout&   target_layout,
+                                    GroupedCacheLayerLayout&         draft_layout,
+                                    const PySpeculativeCapabilities& draft_caps);
+
+/** Normalize Python-returned draft_tokens (+ optional draft_probs) into a SamplerOutput. */
+SamplerOutput buildSamplerOutputFromPythonDraft(const GptModelOutputs& propose_output,
+                                                int64_t                batch_size,
+                                                int64_t                propose_step);
+
+/** Stage per-request draft sampling parameters to device for Python-delegated draft sampling. */
+DraftSamplingInputs populateDraftSamplingInputs(const std::vector<float>&   temperatures,
+                                                const std::vector<int32_t>& top_k,
+                                                const std::vector<float>&   top_p,
+                                                const std::vector<bool>&    stochastic,
+                                                const torch::Tensor&        anchors,
+                                                c10::Device                 device,
+                                                TensorHolder&               holder);
 
 }  // namespace mtp
 }  // namespace rtp_llm

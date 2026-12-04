@@ -1,6 +1,6 @@
 """Qwen3 DSpark backbone on the shared DSpark proposer contract."""
 
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch import nn
@@ -13,6 +13,11 @@ from rtp_llm.models_py.model_desc.qwen3 import Qwen3Model
 from rtp_llm.models_py.modules import LinearFactory, RMSNorm
 from rtp_llm.models_py.modules.factory.attention.common import (
     create_write_cache_store_impl,
+)
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    DraftProposeOutputs,
+    MultimodalShiftMode,
 )
 from rtp_llm.models_py.speculative.dspark_proposer_mixin import DSparkProposerMixin
 from rtp_llm.ops import ParallelismConfig, check_rope_cache, get_rope_cache_once
@@ -195,6 +200,21 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
             noise_token_id=config.dspark_noise_token_id,
             aux_feature_dim=len(config.dspark_target_layer_ids) * config.hidden_size,
             hidden_dim=config.hidden_size,
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=False,
+            sample_method="sample_draft",
+        )
+        gw = weights.global_weights
+        self.markov_w1: Optional[torch.Tensor] = (
+            gw[W.dspark_markov_w1] if W.dspark_markov_w1 in gw else None
+        )
+        self.markov_w2: Optional[torch.Tensor] = (
+            gw[W.dspark_markov_w2] if W.dspark_markov_w2 in gw else None
+        )
+        self.d2t_map: Optional[torch.Tensor] = (
+            gw[W.multi_tokens_predict_d2t_map]
+            if W.multi_tokens_predict_d2t_map in gw
+            else None
         )
 
         self.attn_configs = config.getAttentionConfigs(
@@ -241,6 +261,34 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
 
     def cuda_graph_input_hidden_size(self) -> int:
         return self._dspark_aux_feature_dim
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    def sample_draft(
+        self, propose_output: Any, sampling_ctx: Any
+    ) -> DraftProposeOutputs:
+        try:
+            draft_vocab_size = int(self.config.vocab_size or 0)
+        except AttributeError:
+            draft_vocab_size = 0
+        try:
+            d2t_map = self.d2t_map
+        except AttributeError:
+            d2t_map = None
+        return self.sample_markov_draft(
+            propose_output,
+            sampling_ctx,
+            markov_w1=self.markov_w1,
+            markov_w2=self.markov_w2,
+            draft_vocab_size=draft_vocab_size if draft_vocab_size > 0 else None,
+            d2t_map=d2t_map,
+        )
 
     def combine_hidden_states(self, features: torch.Tensor) -> torch.Tensor:
         return self.fc(features)

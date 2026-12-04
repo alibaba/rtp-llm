@@ -247,3 +247,15 @@ py_test(
     tags = ["H20_CU13"],
     exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
+
+py_test(
+    name = "gpt_model_base_spec_hooks_test",
+    srcs = ["gpt_model_base_spec_hooks_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:models"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {
+        "gpu": "L20_CU13",
+        "gpu_count": "1",
+    },
+    tags = ["L20_CU13"],
+)

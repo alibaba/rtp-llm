@@ -949,6 +949,7 @@ class MMModelConfig:
     mm_position_ids_style: int
     mm_padding_size: int
     mm_sep_tokens: list[list[int]]
+    reject_v41_inputs: bool
     def __init__(self) -> None:
         ...
 class MMPreprocessConfig:
@@ -1093,6 +1094,7 @@ class ModelConfig:
     cache_key_hash_seed: int
     expert_num: int
     extra_data_path: str
+    gen_num_per_cycle: int
     has_lm_head: bool
     has_moe_norm: bool
     has_positional_encoding: bool
@@ -1699,6 +1701,9 @@ class SpeculativeExecutionConfig:
     sp_dspark_verify_budget: int
     sp_dspark_verify_mode: str
     sp_dspark_verify_budget_mode: str
+    sp_dspark_mask_token_id: int
+    sp_dspark_sample_from_anchor: bool
+    sp_multimodal_shift_mode: str
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:

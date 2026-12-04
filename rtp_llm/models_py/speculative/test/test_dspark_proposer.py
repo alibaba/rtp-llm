@@ -226,6 +226,125 @@ class ProposeStepTest(unittest.TestCase):
         self.assertIsNotNone(self.proposer.query_call)
         self.assertEqual(tuple(outputs.hidden_states.shape), (0, 4))
 
+    def test_m2_shared_mixin_helpers_and_capabilities(self) -> None:
+        delegated = DSparkProposerMixin()
+        delegated.init_dspark_proposer(
+            width=self.width,
+            noise_token_id=1,
+            aux_feature_dim=8,
+            hidden_dim=4,
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=True,
+            sample_method="sample_draft",
+        )
+        caps = delegated.get_speculative_capabilities()
+        self.assertTrue(caps.skips_lm_head_on_propose)
+        self.assertEqual(caps.sample_method, "sample_draft")
+        self.assertTrue(caps.owns_draft_sampling)
+
+        raw = torch.tensor([[11, 9, 9, 9, 9], [22, 8, 8, 8, 8]], dtype=torch.int32)
+        q_norm = delegated.normalize_query_ids(raw)
+        self.assertEqual(tuple(q_norm.shape), (2, self.width))
+        self.assertEqual(q_norm[:, 0].tolist(), [11, 22])
+        self.assertTrue((q_norm[:, 1:] == 1).all())
+
+        input_ids = torch.zeros(2 * self.width, dtype=torch.int32)
+        input_ids[0], input_ids[self.width] = 5, 8
+        block_inputs = _propose_inputs(
+            input_ids,
+            torch.tensor([self.width, self.width], dtype=torch.int32),
+            torch.tensor([4, 0], dtype=torch.int32),
+        )
+        query_ids, query_positions, prefix_lengths, active_mask, batch_size = (
+            delegated.build_propose_query_block(block_inputs, self.device)
+        )
+        self.assertEqual(batch_size, 2)
+        self.assertEqual(query_ids[:, 0].tolist(), [5, 8])
+        self.assertEqual(prefix_lengths.tolist(), [4, 0])
+        self.assertEqual(query_positions[0].tolist(), [4, 5, 6, 7, 8])
+        self.assertEqual(active_mask.tolist(), [True, False])
+
+        # run_commit_step supports default fmha_impl=None and empty batch safely.
+        empty_commit_inputs = _propose_inputs(
+            torch.zeros(0, dtype=torch.int32),
+            torch.zeros(0, dtype=torch.int32),
+            torch.zeros(0, dtype=torch.int32),
+        )
+        empty_commit_out = delegated.run_commit_step(empty_commit_inputs, self.device)
+        self.assertEqual(tuple(empty_commit_out.hidden_states.shape), (0, 4))
+
+    def test_sample_markov_draft_greedy_stochastic_d2t_and_padding(self) -> None:
+        from rtp_llm.models_py.speculative.draft_interface import DraftSamplingContext
+
+        proposer = DSparkProposerMixin()
+        proposer.init_dspark_proposer(
+            width=2,
+            noise_token_id=1,
+            aux_feature_dim=8,
+            hidden_dim=4,
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=False,
+            sample_method="sample_draft",
+        )
+        # Target vocab = 6, draft vocab = 4, padded lm_head logits = 6 cols.
+        markov_w1 = torch.eye(6, 4, dtype=torch.float32)
+        markov_w2 = torch.zeros((6, 4), dtype=torch.float32)
+        markov_w2[2, 0] = 5.0  # anchor 0 -> draft 2 -> d2t[2] = 1
+        markov_w2[3, 1] = 5.0  # prev 1 -> draft 3 -> d2t[3] = 4
+        markov_w2[0, 3] = 5.0  # anchor 3 -> draft 0 -> d2t[0] = 2
+        markov_w2[1, 2] = 5.0  # prev 2 -> draft 1 -> d2t[1] = 3
+        d2t_map = torch.tensor([2, 3, 1, 4], dtype=torch.int32)
+        logits_padded = torch.zeros((4, 6), dtype=torch.float32)
+        logits_padded[:, 4:] = 100.0  # padding columns must be sliced away
+        anchors = torch.tensor([0, 3], dtype=torch.int32)
+
+        greedy_out = proposer.sample_markov_draft(
+            SimpleNamespace(logits=logits_padded),
+            DraftSamplingContext(
+                anchors=anchors,
+                draft_vocab_size=4,
+                point_mass_greedy=True,
+                d2t_map=d2t_map,
+            ),
+            markov_w1=markov_w1,
+            markov_w2=markov_w2,
+        )
+        self.assertTrue(greedy_out.token_ids_are_point_mass)
+        self.assertIsNone(greedy_out.draft_probs)
+        self.assertEqual(greedy_out.draft_tokens.tolist(), [[1, 4], [2, 3]])
+
+        stoch_out = proposer.sample_markov_draft(
+            SimpleNamespace(logits=logits_padded),
+            DraftSamplingContext(
+                anchors=anchors,
+                temperatures=torch.tensor([0.8, 0.6]),
+                do_sample=torch.tensor(True),
+                draft_vocab_size=4,
+                point_mass_greedy=False,
+                d2t_map=d2t_map,
+            ),
+            markov_w1=markov_w1,
+            markov_w2=markov_w2,
+        )
+        self.assertFalse(stoch_out.token_ids_are_point_mass)
+        self.assertEqual(tuple(stoch_out.draft_tokens.shape), (2, 2))
+        self.assertEqual(tuple(stoch_out.draft_probs.shape), (2, 2, 4))
+
+        with self.assertRaises(RuntimeError):
+            proposer.sample_markov_draft(
+                SimpleNamespace(logits=None),
+                DraftSamplingContext(anchors=anchors),
+                markov_w1=markov_w1,
+                markov_w2=markov_w2,
+            )
+        with self.assertRaises(RuntimeError):
+            proposer.sample_markov_draft(
+                SimpleNamespace(logits=logits_padded),
+                DraftSamplingContext(anchors=None),
+                markov_w1=markov_w1,
+                markov_w2=markov_w2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

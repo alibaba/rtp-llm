@@ -1,13 +1,17 @@
 """Qwen3 DSpark draft-model registration."""
 
+import copy
+import logging
 from typing import Any, List
 
 import torch
 
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.device.device_type import is_hip
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.qwen_v3 import QwenV3, QWenV3Weight
+from rtp_llm.ops import SpeculativeType
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 from rtp_llm.utils.util import get_config_from_path
 
@@ -63,8 +67,75 @@ class Qwen3DSparkWeight(QWenV3Weight):
 
 
 class Qwen3DSpark(QwenV3):
+    _handles_speculative_runtime_config = True
+
     def support_pp(self) -> bool:
         return False
+
+    @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
+    def configure_speculative_runtime(
+        cls,
+        sp_config: Any,
+        target_model_config: ModelConfig,
+        draft_model_config: ModelConfig,
+    ) -> None:
+        from rtp_llm.model_factory import ModelFactory
+
+        try:
+            sp_type = sp_config.type
+        except AttributeError:
+            sp_type = SpeculativeType.DSPARK
+        if sp_type == SpeculativeType.DSPARK:
+            try:
+                draft_model_config.eplb_config = target_model_config.eplb_config
+            except AttributeError:
+                pass
+            ModelFactory._setup_dspark_configs(
+                sp_config, target_model_config, draft_model_config
+            )
+
+    @classmethod
+    def prepare_propose_hw_kernel_config(
+        cls,
+        sp_config: Any,
+        propose_model_config: ModelConfig,
+        hw_kernel_config: Any,
+    ) -> Any:
+        del propose_model_config
+        try:
+            sp_type = sp_config.type
+        except AttributeError:
+            sp_type = SpeculativeType.DSPARK
+        try:
+            use_swizzle = hw_kernel_config.use_swizzleA
+        except AttributeError:
+            use_swizzle = False
+        if sp_type == SpeculativeType.DSPARK and is_hip() and use_swizzle:
+            # The target's FP8 PTPC path benefits from ROCm swizzle, but the
+            # Qwen3 DSpark checkpoint is BF16. hipBLASLt on MI308X has no
+            # preshuffled BF16 solution for the draft's 5120x5120 GEMMs.
+            adjusted = copy.deepcopy(hw_kernel_config)
+            adjusted.use_swizzleA = False
+            logging.info(
+                "disable ROCm swizzleA for BF16 Qwen3 block-draft propose model"
+            )
+            return adjusted
+        return hw_kernel_config
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:

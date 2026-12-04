@@ -40,9 +40,30 @@ public:
         is_dspark_(sp_config.type == SP_TYPE_DSPARK),
         is_block_draft_(isBlockDraftType(sp_config.type)),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
-        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
+        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {
+        if (!sp_config.sp_multimodal_shift_mode.empty()) {
+            draft_input_policy_.multimodal_shift_mode =
+                mtp::parseMultimodalShiftMode(sp_config.sp_multimodal_shift_mode);
+        }
+        if (sp_config.type != SP_TYPE_NONE) {
+            validateDraftInputPolicy(draft_input_policy_);
+        }
+    }
 
     mtp::DraftInputLayout draftInputLayout() const;
+
+    void setDraftInputPolicy(const mtp::DraftInputPolicy& policy) {
+        validateDraftInputPolicy(policy);
+        draft_input_policy_ = policy;
+    }
+
+    const mtp::DraftInputPolicy& draftInputPolicy() const {
+        return draft_input_policy_;
+    }
+
+    void setDraftPrefillInputHook(mtp::DraftPrefillInputHook hook) {
+        draft_prefill_input_hook_ = std::move(hook);
+    }
 
     absl::Status dispatchPrefill(const StreamGroups& stream_groups,
                                  const MergedOutput& prefill_output,
@@ -213,16 +234,25 @@ protected:
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 
 protected:
+    void validateDraftInputPolicy(const mtp::DraftInputPolicy& policy) const {
+        RTP_LLM_CHECK_WITH_INFO(
+            !model_input_gatherer_config_.is_multimodal
+                || policy.multimodal_shift_mode != mtp::MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT,
+            "MultimodalShiftMode::skip_middle_chunk_shift cannot be combined with is_multimodal");
+    }
+
     int64_t dsparkQueryWidth() const {
         return propose_step_ + static_cast<int64_t>(!dspark_sample_from_anchor_);
     }
 
-    int     propose_step_;
-    size_t  vocab_size_                = 0;
-    bool    is_dspark_                 = false;
-    bool    is_block_draft_            = false;
-    int32_t dspark_mask_token_id_      = -1;
-    bool    dspark_sample_from_anchor_ = true;
+    int                        propose_step_;
+    size_t                     vocab_size_                = 0;
+    bool                       is_dspark_                 = false;
+    bool                       is_block_draft_            = false;
+    int32_t                    dspark_mask_token_id_      = -1;
+    bool                       dspark_sample_from_anchor_ = true;
+    mtp::DraftInputPolicy      draft_input_policy_;
+    mtp::DraftPrefillInputHook draft_prefill_input_hook_;
 
     // gatherSpecSamplerInput runs serially on the executor thread. Keep its
     // history uploads on one stream so allocator reuse stays stream-ordered.

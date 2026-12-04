@@ -71,54 +71,67 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
     const size_t weight_count          = py_layers_weights_vec.size();
     size_t       gen_num_per_cycle     = base_params.sp_config.gen_num_per_cycle;
 
-    if (isBlockDraftType(sp_type)) {
-        // DSpARK is one multi-layer draft model: gen_num_per_cycle controls the
-        // width of its draft block, not the number of one-layer MTP modules, so
-        // it keeps the full checkpoint config instead of an MTP module plan.
-        auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
-        mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
-                                                                          model_config,
-                                                                          base_params.parallelism_config,
-                                                                          base_params.runtime_config,
-                                                                          base_params.pd_sep_config,
-                                                                          base_params.concurrency_config,
-                                                                          base_params.fmha_config,
-                                                                          base_params.kv_cache_config,
-                                                                          base_params.profiling_debug_logging_config,
-                                                                          base_params.hw_kernel_config,
-                                                                          base_params.moe_config,
-                                                                          base_params.sp_config,
-                                                                          base_params.cache_store_config,
-                                                                          base_params.misc_config,
-                                                                          base_params.arpc_config,
-                                                                          base_params.grpc_config,
-                                                                          base_params.vit_config,
-                                                                          std::move(*gpt_weight))));
-        return std::move(
-            std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params)));
+    auto plan_options = resolveMTPModulePlanOptions(sp_type);
+    if (py::hasattr(sp_model, "py_model")) {
+        py::object py_sp_model = sp_model.attr("py_model");
+        if (!py_sp_model.is_none() && py::hasattr(py_sp_model, "get_speculative_capabilities")
+            && PyCallable_Check(py_sp_model.attr("get_speculative_capabilities").ptr()) != 0) {
+            py::object caps_obj = py_sp_model.attr("get_speculative_capabilities")();
+            if (!caps_obj.is_none()) {
+                auto read_opt_bool = [&caps_obj](const char* key) -> std::optional<bool> {
+                    if (py::isinstance<py::dict>(caps_obj)) {
+                        py::dict d = caps_obj.cast<py::dict>();
+                        if (d.contains(key) && !d[key].is_none()) {
+                            return d[key].cast<bool>();
+                        }
+                    } else if (py::hasattr(caps_obj, key)) {
+                        py::object val = caps_obj.attr(key);
+                        if (!val.is_none()) {
+                            return val.cast<bool>();
+                        }
+                    }
+                    return std::nullopt;
+                };
+                if (auto keep_full = read_opt_bool("keep_full_model_config_in_init")) {
+                    plan_options.keep_full_model_config = *keep_full;
+                }
+                if (auto single_only = read_opt_bool("single_module_only_in_init")) {
+                    plan_options.single_module_only = *single_only;
+                }
+            }
+        }
     }
 
-    if (gen_num_per_cycle > 1 && weight_count == 1) {
-        RTP_LLM_LOG_WARNING("duplicate py_layers_weights_vec from 1 to sp_config.gen_num_per_cycle: %ld",
-                            gen_num_per_cycle);
+    if (!plan_options.keep_full_model_config) {
+        if (gen_num_per_cycle > 1 && weight_count == 1) {
+            RTP_LLM_LOG_WARNING("duplicate py_layers_weights_vec from 1 to sp_config.gen_num_per_cycle: %ld",
+                                gen_num_per_cycle);
+        }
+        if (gen_num_per_cycle != weight_count && !(gen_num_per_cycle > 1 && weight_count == 1)) {
+            RTP_LLM_LOG_WARNING(
+                "sp_config.gen_num_per_cycle: %ld  != py_layers_weights_vec.size(): %ld",
+                gen_num_per_cycle,
+                weight_count);
+        }
     }
-    if (gen_num_per_cycle != weight_count && !(gen_num_per_cycle > 1 && weight_count == 1)) {
-        RTP_LLM_LOG_WARNING(
-            "sp_config.gen_num_per_cycle: %ld  != py_layers_weights_vec.size(): %ld", gen_num_per_cycle, weight_count);
-    }
-    const auto module_plan = buildMTPModuleConfigPlan(model_config, weight_count, gen_num_per_cycle, sp_type);
+    const auto module_plan = buildMTPModuleConfigPlan(model_config, weight_count, gen_num_per_cycle, plan_options);
     const auto model_num   = module_plan.module_configs.size();
 
     for (size_t i = 0; i < model_num; i++) {
-        const auto source_layer = module_plan.source_layer_indices[i];
-        RTP_LLM_CHECK_WITH_INFO(source_layer < py_layers_weights_vec.size(),
-                                "missing MTP layer weight for module %zu source layer %zu",
-                                i,
-                                source_layer);
-        auto     layer_weigths = py_layers_weights_vec[source_layer];
-        py::list tmp;
-        tmp.append(layer_weigths);
-        auto gpt_weight = convert.createGptWeights(tmp, py_global_weights);
+        std::unique_ptr<rtp_llm::Weights> gpt_weight;
+        if (plan_options.keep_full_model_config) {
+            gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
+        } else {
+            const auto source_layer = module_plan.source_layer_indices[i];
+            RTP_LLM_CHECK_WITH_INFO(source_layer < py_layers_weights_vec.size(),
+                                    "missing MTP layer weight for module %zu source layer %zu",
+                                    i,
+                                    source_layer);
+            auto     layer_weigths = py_layers_weights_vec[source_layer];
+            py::list tmp;
+            tmp.append(layer_weigths);
+            gpt_weight = convert.createGptWeights(tmp, py_global_weights);
+        }
         mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
                                                                            module_plan.module_configs[i],
                                                                            base_params.parallelism_config,
@@ -135,7 +148,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
                                                                            base_params.misc_config,
                                                                            base_params.arpc_config,
                                                                            base_params.grpc_config,
-                                                                            base_params.vit_config,
+                                                                           base_params.vit_config,
                                                                            std::move(*gpt_weight))));
         model_id++;
     }
@@ -351,12 +364,7 @@ std::unique_ptr<ProposeModelEngineInitParams> RtpLLMOp::initProposeModel(py::obj
         } else if (sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3
                    || isBlockDraftType(sp_type)) {
             params = prepareMTPEngineInitParams(model_id_, propose_model, base_params);
-            if (sp_type == SP_TYPE_MTP) {
-                size_t gen_num_per_cycle = base_params.sp_config.gen_num_per_cycle;
-                model_id_ += gen_num_per_cycle;
-            } else {
-                model_id_++;
-            }
+            model_id_ += (params && params->mtp_model_params_ ? params->mtp_model_params_->size() : 1);
         } else if (sp_type == SP_TYPE_DETERMINISTIC) {
             // Get gen_num_per_cycle directly from propose_model.gen_num_per_circle
             size_t gen_num_per_cycle = propose_model.attr("gen_num_per_circle").cast<size_t>();

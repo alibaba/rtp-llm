@@ -22,6 +22,11 @@ from rtp_llm.models_py.modules import (
     RMSNorm,
     RMSResNorm,
 )
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    MultimodalShiftMode,
+    SpeculativeCapabilities,
+)
 from rtp_llm.ops import HybridAttentionType, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
@@ -85,6 +90,23 @@ class Qwen3NextMTPModel(GptModelBase):
         )
         self.norm = RMSResNorm(
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
+        )
+
+    def get_speculative_capabilities(self) -> SpeculativeCapabilities:
+        caps = super().get_speculative_capabilities()
+        caps.propose_method = "forward"
+        caps.commit_method = None
+        caps.owns_draft_sampling = False
+        caps.skips_lm_head_on_propose = False
+        caps.cuda_graph_input_hidden_size = int(self.config.hidden_size)
+        return caps
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
         )
 
     def _get_fmha_group_tags(self) -> Optional[list[str]]:

@@ -84,7 +84,8 @@ public:
         position_id_len_factor_(graph_params.position_id_len_factor),
         metrics_reporter_(std::move(metrics_reporter)),
         generation_prefill_cuda_graph_max_requests_(graph_params.generation_prefill_cuda_graph_max_requests),
-        generation_prefill_cuda_graph_pad_token_id_(graph_params.generation_prefill_cuda_graph_pad_token_id) {
+        generation_prefill_cuda_graph_pad_token_id_(graph_params.generation_prefill_cuda_graph_pad_token_id),
+        needs_draft_sampling_inputs_(graph_params.needs_draft_sampling_inputs) {
         py::gil_scoped_acquire gil;
         if (!py_instance_ || py_instance_.is_none()) {
             throw std::runtime_error("CudaGraphRunner constructor: Python instance is null or none.");
@@ -314,6 +315,7 @@ private:
     int                                        engram_window_size_{0};
     int                                        generation_prefill_cuda_graph_max_requests_{0};
     int                                        generation_prefill_cuda_graph_pad_token_id_{0};
+    bool                                       needs_draft_sampling_inputs_{false};
     torch::Tensor                              generation_prefill_cuda_graph_padding_offset_host_;
     mutable std::atomic<uint64_t>              combo_position_fallback_count_{0};
     static constexpr size_t                    kGenerationPrefillCudaGraphStatusCount =

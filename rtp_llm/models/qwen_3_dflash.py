@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any, List
+import copy
+import logging
+from typing import Any
 
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.device.device_type import is_hip
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.qwen_v3 import QwenV3, QWenV3Weight
+from rtp_llm.ops import DataType, KvCacheDataType, SpeculativeType
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 from rtp_llm.utils.util import get_config_from_path
 
@@ -37,6 +41,264 @@ class Qwen3DFlashWeight(QWenV3Weight):
 
 class Qwen3DFlash(QwenV3):
     """Dense mixed-mask Qwen3 DFlash draft model."""
+
+    _handles_speculative_runtime_config = True
+
+    @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
+    def prepare_propose_hw_kernel_config(
+        cls,
+        sp_config: Any,
+        propose_model_config: ModelConfig,
+        hw_kernel_config: Any,
+    ) -> Any:
+        del propose_model_config
+        try:
+            sp_type = sp_config.type
+        except AttributeError:
+            sp_type = SpeculativeType.DFLASH
+        try:
+            use_swizzle = hw_kernel_config.use_swizzleA
+        except AttributeError:
+            use_swizzle = False
+        if sp_type == SpeculativeType.DFLASH and is_hip() and use_swizzle:
+            adjusted = copy.deepcopy(hw_kernel_config)
+            adjusted.use_swizzleA = False
+            logging.info(
+                "disable ROCm swizzleA for BF16 Qwen3 block-draft propose model"
+            )
+            return adjusted
+        return hw_kernel_config
+
+    @classmethod
+    def configure_speculative_runtime(
+        cls,
+        sp_config: Any,
+        target_model_config: ModelConfig,
+        draft_model_config: ModelConfig,
+    ) -> None:
+        """Validate DFlash V1 metadata and wire target hidden capture."""
+        try:
+            sp_type = sp_config.type
+        except AttributeError:
+            sp_type = SpeculativeType.DFLASH
+        if sp_type != SpeculativeType.DFLASH:
+            return
+        gamma = int(sp_config.gen_num_per_cycle)
+        if gamma not in tuple(range(1, 8)) + (15,):
+            raise ValueError(
+                "DFlash V1 supports proposal gamma=1..7 or native gamma=15 "
+                f"(query width gamma+1), got {gamma}"
+            )
+        try:
+            noise_token_id = draft_model_config.dflash_mask_token_id
+        except AttributeError:
+            noise_token_id = None
+        try:
+            layer_ids = draft_model_config.dflash_target_layer_ids
+        except AttributeError:
+            layer_ids = None
+        try:
+            layer_types = draft_model_config.dflash_layer_types
+        except AttributeError:
+            layer_types = None
+        try:
+            window = draft_model_config.dflash_sliding_window
+        except AttributeError:
+            window = None
+        try:
+            native_block_size = draft_model_config.dflash_native_block_size
+        except AttributeError:
+            native_block_size = None
+        if noise_token_id is None or layer_ids is None or layer_types is None:
+            raise ValueError(
+                "sp_type dflash requires mask token, target layer ids, and layer types"
+            )
+        try:
+            draft_input_vocab = draft_model_config.input_vocab_size
+        except AttributeError:
+            draft_input_vocab = 0
+        input_vocab = int(draft_input_vocab or draft_model_config.vocab_size)
+        noise_token_id = int(noise_token_id)
+        if noise_token_id < 0 or noise_token_id >= input_vocab:
+            raise ValueError(
+                f"invalid dflash_mask_token_id {noise_token_id} for input_vocab_size {input_vocab}"
+            )
+        layer_ids = [int(layer_id) for layer_id in layer_ids]
+        if not layer_ids or layer_ids != sorted(set(layer_ids)):
+            raise ValueError("dflash target layer ids must be unique and ordered")
+        if any(
+            layer_id < 0 or layer_id >= target_model_config.num_layers
+            for layer_id in layer_ids
+        ):
+            raise ValueError(
+                f"dflash target layer ids {layer_ids} are invalid for target layers={target_model_config.num_layers}"
+            )
+        layer_types = [str(layer_type) for layer_type in layer_types]
+        if len(layer_types) != draft_model_config.num_layers:
+            raise ValueError(
+                "dflash layer_types count must equal draft num_layers: "
+                f"{len(layer_types)} != {draft_model_config.num_layers}"
+            )
+        if any(
+            layer_type not in ("sliding_attention", "full_attention")
+            for layer_type in layer_types
+        ):
+            raise ValueError(f"unsupported dflash layer types: {layer_types}")
+        if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
+            raise ValueError(
+                "dflash sliding_attention requires a positive sliding_window"
+            )
+        if native_block_size is None:
+            raise ValueError(
+                "sp_type dflash requires checkpoint dflash_native_block_size "
+                "metadata"
+            )
+        if native_block_size != 16:
+            raise ValueError(
+                "DFlash V1 requires checkpoint native block_size=16, got "
+                f"{native_block_size}"
+            )
+        if int(draft_model_config.hidden_size) != int(target_model_config.hidden_size):
+            raise ValueError(
+                "dflash target/draft hidden sizes must match for shared target features: "
+                f"{target_model_config.hidden_size} != {draft_model_config.hidden_size}"
+            )
+        if int(draft_model_config.vocab_size) != int(target_model_config.vocab_size):
+            raise ValueError(
+                "dflash requires the target full vocabulary for the shared lm head: "
+                f"{draft_model_config.vocab_size} != {target_model_config.vocab_size}"
+            )
+        try:
+            raw_target_input_vocab = target_model_config.input_vocab_size
+        except AttributeError:
+            raw_target_input_vocab = 0
+        target_input_vocab = int(
+            raw_target_input_vocab or target_model_config.vocab_size
+        )
+        if input_vocab != target_input_vocab:
+            raise ValueError(
+                "dflash requires input_vocab_size to match the target shared embedding: "
+                f"{input_vocab} != {target_input_vocab}"
+            )
+        try:
+            raw_config_dtype = draft_model_config.config_dtype
+        except AttributeError:
+            raw_config_dtype = None
+        config_dtype = str(raw_config_dtype or "").lower()
+        try:
+            effective_dtype = draft_model_config.data_type
+        except AttributeError:
+            effective_dtype = None
+        if effective_dtype != DataType.TYPE_BF16 or config_dtype not in (
+            "",
+            "none",
+            "bfloat16",
+            "bf16",
+        ):
+            raise ValueError(
+                "DFlash V1 supports BF16 draft weights and activations only, got "
+                f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
+            )
+        try:
+            quantization = draft_model_config.quantization
+        except AttributeError:
+            quantization = None
+        if quantization not in (None, "", "none"):
+            raise ValueError("DFlash V1 does not support quantized draft weights")
+        try:
+            quant_config = draft_model_config.quant_config
+        except AttributeError:
+            quant_config = None
+        if quant_config is not None:
+            raise ValueError("DFlash V1 does not support a draft quant_config")
+        try:
+            quant_algo = draft_model_config.quant_algo
+        except AttributeError:
+            quant_algo = None
+        if quant_algo is not None and quant_algo.isQuant():
+            raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
+        try:
+            qk_norm = draft_model_config.qk_norm
+        except AttributeError:
+            qk_norm = False
+        if not bool(qk_norm):
+            raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
+        if target_model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
+            raise ValueError(
+                "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
+                f"got {target_model_config.attn_config.kv_cache_dtype}. FP8_KV_CACHE on "
+                "the target cannot back a BF16-only DFlash draft"
+            )
+        if int(draft_model_config.attn_config.kv_head_num) != int(
+            target_model_config.attn_config.kv_head_num
+        ):
+            raise ValueError(
+                f"DFlash draft/target attention geometry mismatch on "
+                f"kv_head_num: draft={int(draft_model_config.attn_config.kv_head_num)}, "
+                f"target={int(target_model_config.attn_config.kv_head_num)}; "
+                "the draft's default cache group must alias a byte-identical "
+                "target group"
+            )
+        if int(draft_model_config.attn_config.size_per_head) != int(
+            target_model_config.attn_config.size_per_head
+        ):
+            raise ValueError(
+                f"DFlash draft/target attention geometry mismatch on "
+                f"size_per_head: draft={int(draft_model_config.attn_config.size_per_head)}, "
+                f"target={int(target_model_config.attn_config.size_per_head)}; "
+                "the draft's default cache group must alias a byte-identical "
+                "target group"
+            )
+        try:
+            draft_tpb = draft_model_config.attn_config.tokens_per_block
+        except AttributeError:
+            draft_tpb = 0
+        try:
+            target_tpb = target_model_config.attn_config.tokens_per_block
+        except AttributeError:
+            target_tpb = 0
+        draft_tokens_per_block = int(draft_tpb or 0)
+        target_tokens_per_block = int(target_tpb or 0)
+        if (
+            draft_tokens_per_block > 0
+            and target_tokens_per_block > 0
+            and draft_tokens_per_block != target_tokens_per_block
+        ):
+            raise ValueError(
+                "DFlash draft/target tokens_per_block mismatch: "
+                f"draft={draft_tokens_per_block}, target={target_tokens_per_block}; "
+                "the draft's default cache group must alias a byte-identical "
+                "target group"
+            )
+        draft_model_config.attn_config.kv_cache_dtype = KvCacheDataType.BASE
+
+        sp_config.sp_dspark_mask_token_id = noise_token_id
+        sp_config.sp_dspark_sample_from_anchor = False
+        target_model_config.capture_aux_hidden_layer_ids = layer_ids
+        draft_model_config.capture_aux_hidden_layer_ids = layer_ids
+        logging.info(
+            "DFlash fixed-block wiring: gamma=%d, mask_token_id=%d, "
+            "target capture layer ids=%s, layer_types=%s",
+            gamma,
+            noise_token_id,
+            layer_ids,
+            layer_types,
+        )
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:

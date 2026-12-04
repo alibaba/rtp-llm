@@ -268,6 +268,7 @@ public:
     std::shared_ptr<GenerateInput>   generateInput() const;
     std::shared_ptr<GenerateConfig>& generateConfig() const;
     std::vector<int>                 textTokensMask() const;
+    std::vector<int>                 textTokensMaskRange(int64_t start, int64_t end) const;
     bool                             isStreaming() const;
     int64_t                          streamId() const;
     std::string                      streamLogTag() const;

@@ -355,6 +355,82 @@ class Qwen3DSparkRegistrationTest(unittest.TestCase):
 
         self.assertIs(selected, host)
 
+    def test_capabilities_policy_and_sample_draft_with_d2t_and_padding(self) -> None:
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            DraftSamplingContext,
+            MultimodalShiftMode,
+        )
+
+        model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(vocab_size=4)
+        model.init_dspark_proposer(
+            width=2,
+            query_width=3,
+            noise_token_id=1,
+            aux_feature_dim=16,
+            hidden_dim=8,
+            owns_draft_sampling=True,
+            skips_lm_head_on_propose=False,
+            sample_method="sample_draft",
+        )
+        # Target vocab=6, draft vocab=4, logits padded to 6.
+        model.markov_w1 = torch.eye(6, 4, dtype=torch.float32)
+        model.markov_w2 = torch.zeros((4, 4), dtype=torch.float32)
+        model.markov_w2[2, 0] = 5.0
+        model.markov_w2[3, 1] = 5.0
+        model.markov_w2[0, 3] = 5.0
+        model.markov_w2[1, 2] = 5.0
+        model.d2t_map = torch.tensor([2, 3, 1, 4], dtype=torch.int32)
+
+        caps = model.get_speculative_capabilities()
+        self.assertTrue(caps.owns_draft_sampling)
+        self.assertFalse(caps.skips_lm_head_on_propose)
+        self.assertEqual(caps.sample_method, "sample_draft")
+        self.assertEqual(caps.propose_method, "forward_propose")
+        self.assertEqual(caps.commit_method, "forward_commit")
+
+        policy = model.get_draft_input_policy()
+        self.assertEqual(
+            policy,
+            DraftInputPolicy(
+                shift_prefill_tokens=True,
+                shift_prefill_positions=True,
+                multimodal_shift_mode=MultimodalShiftMode.NONE,
+                has_prepare_draft_prefill_hook=False,
+            ),
+        )
+
+        logits = torch.zeros((4, 6), dtype=torch.float32)
+        logits[:, 4:] = 100.0
+        anchors = torch.tensor([0, 3], dtype=torch.int32)
+        greedy = model.sample_draft(
+            SimpleNamespace(logits=logits),
+            DraftSamplingContext(anchors=anchors, point_mass_greedy=True),
+        )
+        self.assertTrue(greedy.token_ids_are_point_mass)
+        self.assertIsNone(greedy.draft_probs)
+        self.assertEqual(greedy.draft_tokens.tolist(), [[1, 4], [2, 3]])
+
+        stochastic = model.sample_draft(
+            SimpleNamespace(logits=logits),
+            DraftSamplingContext(
+                anchors=anchors,
+                temperatures=torch.tensor([0.7, 0.9]),
+                do_sample=True,
+                point_mass_greedy=False,
+            ),
+        )
+        self.assertFalse(stochastic.token_ids_are_point_mass)
+        self.assertEqual(tuple(stochastic.draft_tokens.shape), (2, 2))
+        self.assertEqual(tuple(stochastic.draft_probs.shape), (2, 2, 4))
+        self.assertTrue(
+            torch.allclose(
+                stochastic.draft_probs.sum(dim=-1), torch.ones((2, 2)), atol=1e-5
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

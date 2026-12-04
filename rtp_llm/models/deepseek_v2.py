@@ -850,12 +850,41 @@ class DeepSeekV3MtpWeight(DeepSeekV2Weight):
 class DeepSeekV3Mtp(DeepSeekV2):
 
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)
         config.moe_layer_index = [i for i in range(config.num_layers)]
         config.reverse_e_h_norm = True
         config.is_mtp = True
+        config.supports_mtp_indexer_share = False
         return config
+
+    def _create_python_model(self):
+        from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
+
+        self.py_model = GenericMoeMTPModel(
+            self.model_config,
+            self.parallelism_config,
+            self.weight,
+            self.moe_config,
+            max_generate_batch_size=self.max_generate_batch_size,
+            fmha_config=self.fmha_config,
+            py_hw_kernel_config=self.hw_kernel_config,
+        )
 
     @staticmethod
     def get_weight_cls():

@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <pybind11/embed.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
+#include "rtp_llm/models_py/bindings/OpDefs.h"
 
 using namespace std;
 
@@ -576,8 +578,8 @@ TEST_F(MtpComputeTest, PrefillDropsFeaturesRemovedAtRequestStart) {
         EXPECT_EQ(toVec<int32_t>(draft_input.text_tokens_mask), (std::vector<int32_t>{1, 1, 1}));
         EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens_type_ids), (std::vector<int32_t>{0, 0, 0}));
         EXPECT_EQ(draft_input.mm_features_locs.numel(), 0);
-        EXPECT_TRUE(draft_input.multimodal_features->empty());
-        EXPECT_TRUE(draft_input.mm_extra_input->empty());
+        EXPECT_FALSE(draft_input.multimodal_features.has_value());
+        EXPECT_FALSE(draft_input.mm_extra_input.has_value());
         EXPECT_EQ(target_input.multimodal_features->size(), 2u);
         EXPECT_EQ(target_input.mm_extra_input->size(), 2u);
         EXPECT_EQ(toVec<int32_t>(target_input.mm_features_locs), (std::vector<int32_t>{0, 1}));
@@ -953,6 +955,425 @@ TEST_F(MtpComputeTest, SharedRejectionAppliesCapBeforeCpuTransfer) {
         EXPECT_EQ(accepted.processor_errors[1]->ToString(), "speculative cap failed");
         EXPECT_FALSE(accepted.processor_errors[2].has_value());
     }
+}
+
+TEST_F(MtpComputeTest, DraftInputPolicyControlsShiftAndHookInvocation) {
+    auto make_base_input = []() {
+        GptModelInputs in;
+        in.combo_tokens          = torch::tensor({10, 11, -1, -1}, torch::kInt32);
+        in.input_lengths         = torch::tensor({4}, torch::kInt32);
+        in.combo_position_ids    = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+        in.text_tokens_mask      = torch::tensor({1, 1, 0, 0}, torch::kInt32);
+        in.combo_tokens_type_ids = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+        in.mm_features_locs      = torch::tensor({2}, torch::kInt32);
+        in.multimodal_features   = std::vector<torch::Tensor>{torch::ones({2, 4}, torch::kFloat32)};
+        return in;
+    };
+    const auto target_hidden  = torch::ones({4, 4}, torch::TensorOptions().device(torch::kCUDA));
+    const auto sampled_tokens = torch::tensor({{99}}, torch::kInt32);
+    const auto next_pos       = torch::tensor({4}, torch::kInt32);
+    const auto boundary       = torch::tensor({{55}}, torch::kInt32);
+
+    // Policy NONE skips token, position, and multimodal shifts, and invokes custom hook with full context.
+    {
+        auto                  in = make_base_input();
+        TensorHolder          holder;
+        mtp::DraftInputPolicy policy;
+        policy.shift_prefill_tokens           = false;
+        policy.shift_prefill_positions        = false;
+        policy.multimodal_shift_mode          = mtp::MultimodalShiftMode::NONE;
+        policy.has_prepare_draft_prefill_hook = true;
+
+        bool hook_called = false;
+        mtp::prepareDraftPrefillAfterTargetPrefill(
+            in,
+            target_hidden,
+            sampled_tokens,
+            next_pos,
+            /*position_id_len_factor=*/1,
+            holder,
+            policy,
+            /*has_middle_chunk=*/true,
+            /*prebuilt_shifted_mm=*/std::nullopt,
+            [&](GptModelInputs& draft_input, const mtp::DraftPrefillHookContext& ctx, TensorHolder&) {
+                hook_called = true;
+                EXPECT_TRUE(ctx.has_middle_chunk);
+                EXPECT_TRUE(ctx.is_multimodal);
+                EXPECT_EQ(ctx.position_id_len_factor, 1u);
+                EXPECT_EQ(toVec<int32_t>(ctx.middle_chunk_boundary_tokens), (std::vector<int32_t>{55}));
+                EXPECT_EQ(ctx.policy.multimodal_shift_mode, mtp::MultimodalShiftMode::NONE);
+                EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{10, 11, -1, -1}));
+            },
+            boundary,
+            /*prefer_cuda_features=*/true,
+            /*is_multimodal=*/true);
+
+        EXPECT_TRUE(hook_called);
+        EXPECT_EQ(toVec<int32_t>(in.combo_tokens), (std::vector<int32_t>{10, 11, -1, -1}));
+        EXPECT_EQ(toVec<int32_t>(in.combo_position_ids), (std::vector<int32_t>{0, 1, 2, 3}));
+        EXPECT_EQ(toVec<int32_t>(in.text_tokens_mask), (std::vector<int32_t>{1, 1, 0, 0}));
+        EXPECT_EQ(toVec<int32_t>(in.mm_features_locs), (std::vector<int32_t>{2}));
+    }
+
+    // Policy SKIP_MIDDLE_CHUNK_SHIFT rejects multimodal inputs to avoid token/mask desync.
+    {
+        TensorHolder          holder;
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode = mtp::MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT;
+        for (bool middle : {false, true}) {
+            auto in = make_base_input();
+            EXPECT_THROW(
+                mtp::prepareDraftPrefillAfterTargetPrefill(
+                    in, target_hidden, sampled_tokens, next_pos, 1, holder, policy, middle),
+                std::exception);
+        }
+    }
+
+    // Policy SKIP_MIDDLE_CHUNK_SHIFT on non-multimodal middle chunk shifts tokens, positions, and type_ids.
+    {
+        GptModelInputs in;
+        in.combo_tokens          = torch::tensor({10, 11, 12, 13}, torch::kInt32);
+        in.input_lengths         = torch::tensor({4}, torch::kInt32);
+        in.combo_position_ids    = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+        in.combo_tokens_type_ids = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+        TensorHolder          holder;
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode = mtp::MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT;
+        mtp::prepareDraftPrefillAfterTargetPrefill(
+            in, target_hidden, sampled_tokens, next_pos, 1, holder, policy, /*has_middle_chunk=*/true);
+
+        EXPECT_EQ(toVec<int32_t>(in.combo_tokens), (std::vector<int32_t>{11, 12, 13, 99}));
+        EXPECT_EQ(toVec<int32_t>(in.combo_position_ids), (std::vector<int32_t>{1, 2, 3, 4}));
+        EXPECT_EQ(toVec<int32_t>(in.combo_tokens_type_ids), (std::vector<int32_t>{1, 2, 3, 0}));
+    }
+}
+
+TEST_F(MtpComputeTest, InvokePythonDraftPrefillHookPassesContextAndAppliesMutations) {
+    if (!Py_IsInitialized()) {
+        pybind11::initialize_interpreter();
+    }
+    pybind11::gil_scoped_acquire gil;
+    pybind11::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+    pybind11::module_::import("torch");
+    auto main_mod = pybind11::module_::import("__main__");
+    if (!pybind11::detail::get_type_info(typeid(torch_ext::PyModelInputs), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+
+    pybind11::dict scope;
+    pybind11::exec(R"(
+class HookDraftModel:
+    def __init__(self):
+        self.seen_ctx = None
+
+    def get_draft_input_policy(self):
+        return {
+            "shift_prefill_tokens": False,
+            "shift_prefill_positions": False,
+            "multimodal_shift_mode": "python_hook",
+            "has_prepare_draft_prefill_hook": True,
+        }
+
+    def prepare_draft_prefill_inputs(self, py_inputs, ctx):
+        self.seen_ctx = ctx
+        py_inputs.input_ids = py_inputs.input_ids + 100
+        py_inputs.combo_position_ids = py_inputs.combo_position_ids + 1
+        return py_inputs
+
+model = HookDraftModel()
+)",
+                   pybind11::globals(),
+                   scope);
+
+    const auto policy = mtp::queryDraftInputPolicy(scope["model"]);
+    EXPECT_FALSE(policy.shift_prefill_tokens);
+    EXPECT_FALSE(policy.shift_prefill_positions);
+    EXPECT_EQ(policy.multimodal_shift_mode, mtp::MultimodalShiftMode::PYTHON_HOOK);
+    EXPECT_TRUE(policy.has_prepare_draft_prefill_hook);
+
+    GptModelInputs draft_input;
+    draft_input.combo_tokens       = torch::tensor({1, 2, 3}, torch::kInt32);
+    draft_input.input_lengths      = torch::tensor({3}, torch::kInt32);
+    draft_input.combo_position_ids = torch::tensor({0, 1, 2}, torch::kInt32);
+    draft_input.lm_output_indexes  = torch::tensor({2}, torch::kInt32);
+
+    mtp::DraftPrefillHookContext ctx;
+    ctx.sampled_token_ids            = torch::tensor({{77}}, torch::kInt32);
+    ctx.next_position_ids            = torch::tensor({3}, torch::kInt32);
+    ctx.position_id_len_factor       = 1;
+    ctx.has_middle_chunk             = true;
+    ctx.is_multimodal                = false;
+    ctx.lm_output_indexes            = draft_input.lm_output_indexes;
+    ctx.middle_chunk_boundary_tokens = torch::tensor({{42}}, torch::kInt32);
+    ctx.policy                       = policy;
+
+    TensorHolder holder;
+    mtp::invokePythonDraftPrefillHook(scope["model"], draft_input, ctx, holder);
+
+    EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{101, 102, 103}));
+    EXPECT_EQ(toVec<int32_t>(draft_input.combo_position_ids), (std::vector<int32_t>{1, 2, 3}));
+    EXPECT_TRUE(draft_input.combo_position_ids.is_pinned());
+    pybind11::dict seen = scope["model"].attr("seen_ctx");
+    EXPECT_TRUE(seen["has_middle_chunk"].cast<bool>());
+    EXPECT_EQ(seen["multimodal_shift_mode"].cast<std::string>(), "python_hook");
+    EXPECT_EQ(toVec<int32_t>(seen["middle_chunk_boundary_tokens"].cast<torch::Tensor>()), (std::vector<int32_t>{42}));
+}
+
+TEST_F(MtpComputeTest, ShiftMtpMultimodalLocationsUpdatesSpansAndResetsEmpty) {
+    const auto target_hidden  = torch::ones({6, 4}, torch::TensorOptions().device(torch::kCUDA));
+    const auto sampled_tokens = torch::tensor({{99}}, torch::kInt32);
+    const auto next_pos       = torch::tensor({6}, torch::kInt32);
+
+    // Single-chunk request with a 1-token image at token 0: shift drops the feature, resets optionals, and empties spans.
+    {
+        GptModelInputs in;
+        in.combo_tokens          = torch::tensor({-1, 11, 12}, torch::kInt32);
+        in.input_lengths         = torch::tensor({3}, torch::kInt32);
+        in.combo_position_ids    = torch::tensor({0, 1, 2}, torch::kInt32);
+        in.text_tokens_mask      = torch::tensor({0, 1, 1}, torch::kInt32);
+        in.combo_tokens_type_ids = torch::tensor({1, 0, 0}, torch::kInt32);
+        in.mm_features_locs      = torch::tensor({0}, torch::kInt32);
+        in.mm_features_spans     = torch::tensor({{0, 0, 1}}, torch::kInt64);
+        in.multimodal_features   = std::vector<torch::Tensor>{torch::ones({1, 4}, torch::kFloat32)};
+        in.mm_extra_input        = std::vector<torch::Tensor>{torch::ones({8}, torch::kFloat32)};
+
+        TensorHolder          holder;
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode = mtp::MultimodalShiftMode::SHIFT_AFTER_TARGET;
+        mtp::prepareDraftPrefillAfterTargetPrefill(in,
+                                                   target_hidden.narrow(0, 0, 3),
+                                                   sampled_tokens,
+                                                   torch::tensor({3}, torch::kInt32),
+                                                   /*position_id_len_factor=*/1,
+                                                   holder,
+                                                   policy,
+                                                   /*has_middle_chunk=*/false);
+
+        EXPECT_FALSE(in.multimodal_features.has_value());
+        EXPECT_FALSE(in.mm_extra_input.has_value());
+        ASSERT_TRUE(in.mm_features_locs.defined());
+        EXPECT_EQ(in.mm_features_locs.numel(), 0);
+        ASSERT_TRUE(in.mm_features_spans.defined());
+        EXPECT_EQ(in.mm_features_spans.sizes().vec(), (std::vector<int64_t>{0, 3}));
+        EXPECT_EQ(in.mm_features_spans.scalar_type(), torch::kInt64);
+    }
+
+    // Single-chunk request with a dropped 1-token image at 0 and a surviving 2-token image at 3: spans filter to [1, 3].
+    {
+        GptModelInputs in;
+        in.combo_tokens          = torch::tensor({-1, 11, 12, -1, -1, 13}, torch::kInt32);
+        in.input_lengths         = torch::tensor({6}, torch::kInt32);
+        in.combo_position_ids    = torch::tensor({0, 1, 2, 3, 4, 5}, torch::kInt32);
+        in.text_tokens_mask      = torch::tensor({0, 1, 1, 0, 0, 1}, torch::kInt32);
+        in.combo_tokens_type_ids = torch::tensor({1, 0, 0, 2, 2, 0}, torch::kInt32);
+        in.mm_features_locs      = torch::tensor({0, 3}, torch::kInt32).cuda();
+        in.mm_features_spans     = torch::tensor({{0, 0, 1}, {0, 3, 5}}, torch::kInt64).cuda();
+        in.multimodal_features   = std::vector<torch::Tensor>{
+            torch::ones({1, 4}, torch::kFloat32).cuda(),
+            torch::full({2, 4}, 7.0f, torch::kFloat32).cuda(),
+        };
+        in.mm_extra_input = std::vector<torch::Tensor>{
+            torch::ones({8}, torch::kFloat32).cuda(),
+            torch::full({16}, 9.0f, torch::kFloat32).cuda(),
+        };
+
+        TensorHolder          holder;
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode = mtp::MultimodalShiftMode::SHIFT_AFTER_TARGET;
+        mtp::prepareDraftPrefillAfterTargetPrefill(in,
+                                                   target_hidden,
+                                                   sampled_tokens,
+                                                   next_pos,
+                                                   /*position_id_len_factor=*/1,
+                                                   holder,
+                                                   policy,
+                                                   /*has_middle_chunk=*/false);
+
+        ASSERT_TRUE(in.multimodal_features.has_value());
+        ASSERT_EQ(in.multimodal_features->size(), 1u);
+        EXPECT_TRUE(torch::equal(in.multimodal_features->at(0).cpu(), torch::full({2, 4}, 7.0f, torch::kFloat32)));
+        ASSERT_TRUE(in.mm_extra_input.has_value());
+        ASSERT_EQ(in.mm_extra_input->size(), 1u);
+        EXPECT_EQ(toVec<int32_t>(in.mm_features_locs), (std::vector<int32_t>{2}));
+        EXPECT_TRUE(in.mm_features_locs.is_cuda());
+        ASSERT_TRUE(in.mm_features_spans.defined());
+        EXPECT_TRUE(in.mm_features_spans.is_cuda());
+        EXPECT_EQ(in.mm_features_spans.sizes().vec(), (std::vector<int64_t>{1, 3}));
+        EXPECT_EQ(toVec<int64_t>(in.mm_features_spans), (std::vector<int64_t>{0, 3, 5}));
+    }
+}
+
+TEST_F(MtpComputeTest, InvokePythonDraftPrefillHookPinsUnpinnedLengthsClearsHostMirrorsAndFallsBackPos) {
+    if (!Py_IsInitialized()) {
+        pybind11::initialize_interpreter();
+    }
+    pybind11::gil_scoped_acquire gil;
+    auto                         main_mod = pybind11::module_::import("__main__");
+    if (!pybind11::detail::get_type_info(typeid(torch_ext::PyModelInputs), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+
+    pybind11::dict scope = pybind11::globals().attr("copy")();
+    pybind11::exec(R"(
+import torch
+
+class BoundaryHookModel:
+    def prepare_draft_prefill_inputs(self, py_inputs, ctx):
+        # Return fresh unpinned CPU tensors for lengths/seed rows and mutate only attention_inputs.combo_position_ids.
+        py_inputs.attention_inputs.input_lengths = torch.tensor([2], dtype=torch.int32)
+        py_inputs.attention_inputs.prefix_lengths = torch.tensor([1], dtype=torch.int32)
+        py_inputs.attention_inputs.sequence_lengths = torch.tensor([5], dtype=torch.int32)
+        py_inputs.attention_inputs.mtp_indexer_seed_rows = torch.tensor([1], dtype=torch.int32)
+        py_inputs.attention_inputs.combo_position_ids = torch.tensor([10, 11], dtype=torch.int32)
+        return py_inputs
+
+class UndefinedTopPosHookModel:
+    def prepare_draft_prefill_inputs(self, py_inputs, ctx):
+        py_inputs.attention_inputs.combo_position_ids = torch.tensor([20, 21], dtype=torch.int32)
+        return py_inputs
+
+boundary_model = BoundaryHookModel()
+undef_pos_model = UndefinedTopPosHookModel()
+)",
+                   scope,
+                   scope);
+
+    mtp::DraftPrefillHookContext ctx;
+    ctx.sampled_token_ids = torch::tensor({{77}}, torch::kInt32);
+    ctx.next_position_ids = torch::tensor({3}, torch::kInt32);
+
+    // Case 1: Unpinned CPU lengths/seed rows get pinned, attention_inputs.combo_position_ids wins.
+    {
+        GptModelInputs draft_input;
+        draft_input.combo_tokens       = torch::tensor({1, 2, 3}, torch::kInt32);
+        draft_input.input_lengths      = torch::tensor({3}, torch::kInt32);
+        draft_input.prefix_lengths     = torch::tensor({0}, torch::kInt32);
+        draft_input.sequence_lengths   = torch::tensor({0}, torch::kInt32);
+        draft_input.combo_position_ids = torch::tensor({0, 1, 2}, torch::kInt32);
+        draft_input.lm_output_indexes  = torch::tensor({2}, torch::kInt32);
+
+        TensorHolder holder;
+        mtp::invokePythonDraftPrefillHook(scope["boundary_model"], draft_input, ctx, holder);
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.input_lengths), (std::vector<int32_t>{2}));
+        EXPECT_TRUE(draft_input.input_lengths.is_pinned());
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.prefix_lengths), (std::vector<int32_t>{1}));
+        EXPECT_TRUE(draft_input.prefix_lengths.is_pinned());
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.sequence_lengths), (std::vector<int32_t>{5}));
+        EXPECT_TRUE(draft_input.sequence_lengths.is_pinned());
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.lm_output_indexes), (std::vector<int32_t>{1}));
+        EXPECT_TRUE(draft_input.lm_output_indexes.is_pinned());
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.combo_position_ids), (std::vector<int32_t>{10, 11}));
+        EXPECT_TRUE(draft_input.combo_position_ids.is_pinned());
+    }
+
+    // Case 2: Undefined top-level combo_position_ids falls back to attention_inputs.combo_position_ids.
+    {
+        GptModelInputs draft_input;
+        draft_input.combo_tokens      = torch::tensor({1, 2}, torch::kInt32);
+        draft_input.input_lengths     = torch::tensor({2}, torch::kInt32);
+        draft_input.lm_output_indexes = torch::tensor({1}, torch::kInt32);
+
+        TensorHolder holder;
+        mtp::invokePythonDraftPrefillHook(scope["undef_pos_model"], draft_input, ctx, holder);
+
+        EXPECT_EQ(toVec<int32_t>(draft_input.combo_position_ids), (std::vector<int32_t>{20, 21}));
+        EXPECT_TRUE(draft_input.combo_position_ids.is_pinned());
+    }
+}
+
+TEST_F(MtpComputeTest, BuildSamplerOutputFromPythonDraftAndPopulateSamplingInputs) {
+    // Point-mass output normalizes flat [B * gamma] -> [B, gamma] and keeps all_probs undefined.
+    GptModelOutputs pm_out;
+    pm_out.draft_tokens                   = torch::tensor({10, 11, 12, 13, 14, 15}, torch::kInt32).cuda();
+    pm_out.draft_token_ids_are_point_mass = true;
+    auto pm_sampler_out = mtp::buildSamplerOutputFromPythonDraft(pm_out, /*batch_size=*/2, /*propose_step=*/3);
+    EXPECT_TRUE(pm_sampler_out.token_ids_are_point_mass);
+    EXPECT_FALSE(pm_sampler_out.all_probs.defined());
+    EXPECT_EQ(pm_sampler_out.token_ids.sizes().vec(), (std::vector<int64_t>{2, 3}));
+    EXPECT_EQ(toVec<int32_t>(pm_sampler_out.token_ids), (std::vector<int32_t>{10, 11, 12, 13, 14, 15}));
+
+    // Dense output normalizes [B * gamma, V] probs -> [B, gamma, V].
+    GptModelOutputs dense_out;
+    dense_out.draft_tokens                   = torch::tensor({{1, 2}, {3, 0}}, torch::kInt32).cuda();
+    dense_out.draft_probs                    = torch::full({4, 5}, 0.2f, torch::kFloat32).cuda();
+    dense_out.draft_token_ids_are_point_mass = false;
+    auto dense_sampler_out = mtp::buildSamplerOutputFromPythonDraft(dense_out, /*batch_size=*/2, /*propose_step=*/2);
+    EXPECT_FALSE(dense_sampler_out.token_ids_are_point_mass);
+    ASSERT_TRUE(dense_sampler_out.all_probs.defined());
+    EXPECT_EQ(dense_sampler_out.all_probs.sizes().vec(), (std::vector<int64_t>{2, 2, 5}));
+
+    // populateDraftSamplingInputs stages temperatures/top_k/top_p/anchors/do_sample.
+    TensorHolder holder;
+    auto         anchors = torch::tensor({7, 8}, torch::kInt32).cuda();
+    auto         dsi     = mtp::populateDraftSamplingInputs(
+        {0.6f, 0.9f}, {4, 8}, {0.95f, 1.0f}, {true, false}, anchors, torch::Device(torch::kCUDA), holder);
+    ASSERT_TRUE(dsi.temperatures.defined());
+    ASSERT_TRUE(dsi.top_k.defined());
+    ASSERT_TRUE(dsi.top_p.defined());
+    ASSERT_TRUE(dsi.anchors.defined());
+    EXPECT_TRUE(dsi.do_sample);
+    EXPECT_TRUE(torch::equal(dsi.anchors, anchors));
+    EXPECT_EQ(dsi.temperatures.sizes().vec(), (std::vector<int64_t>{2}));
+}
+
+TEST_F(MtpComputeTest, InvokePythonDraftPrefillHookNormalizesNonContiguousCpuTensors) {
+    if (!Py_IsInitialized()) {
+        pybind11::initialize_interpreter();
+    }
+    pybind11::gil_scoped_acquire gil;
+    auto                         main_mod = pybind11::module_::import("__main__");
+    if (!pybind11::detail::get_type_info(typeid(torch_ext::PyModelInputs), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+
+    pybind11::dict scope = pybind11::globals().attr("copy")();
+    pybind11::exec(R"(
+import torch
+
+class NonContiguousHookModel:
+    def prepare_draft_prefill_inputs(self, py_inputs, ctx):
+        # Strided transposed CPU tensors must be normalized to contiguous (and pinned for pin_and_hold_cpu).
+        py_inputs.input_ids = torch.arange(6, dtype=torch.int32).reshape(2, 3).transpose(0, 1).reshape(-1)[:3]
+        py_inputs.attention_inputs.combo_position_ids = torch.arange(6, dtype=torch.int32).reshape(2, 3).transpose(0, 1)
+        py_inputs.attention_inputs.input_lengths = torch.tensor([3, 9], dtype=torch.int32)[::2]
+        return py_inputs
+
+model = NonContiguousHookModel()
+)",
+                   scope,
+                   scope);
+
+    mtp::DraftPrefillHookContext ctx;
+    GptModelInputs               draft_input;
+    draft_input.combo_tokens      = torch::tensor({1, 2, 3}, torch::kInt32);
+    draft_input.input_lengths     = torch::tensor({3}, torch::kInt32);
+    draft_input.lm_output_indexes = torch::tensor({2}, torch::kInt32);
+
+    TensorHolder holder;
+    mtp::invokePythonDraftPrefillHook(scope["model"], draft_input, ctx, holder);
+
+    EXPECT_TRUE(draft_input.combo_tokens.is_contiguous());
+    EXPECT_TRUE(draft_input.combo_position_ids.is_contiguous());
+    EXPECT_TRUE(draft_input.combo_position_ids.is_pinned());
+    EXPECT_TRUE(draft_input.input_lengths.is_contiguous());
+    EXPECT_TRUE(draft_input.input_lengths.is_pinned());
+    EXPECT_EQ(toVec<int32_t>(draft_input.input_lengths), (std::vector<int32_t>{3}));
+    EXPECT_EQ(toVec<int32_t>(draft_input.combo_position_ids), (std::vector<int32_t>{0, 3, 1, 4, 2, 5}));
 }
 
 }  // namespace rtp_llm

@@ -267,6 +267,12 @@ struct PyModelInitResources {
     int64_t                max_context_batch_size = 1;
 };
 
+struct PyDraftInitResources {
+    int64_t max_target_n_blocks{0};
+    bool    shared_target_kv_aliased{false};
+    bool    is_commit_wrapper{false};
+};
+
 struct PyCacheStoreInputs {
     // Eligible non-warmup PD-prefill work item, filtered by PyWrappedModel before entering Python.
     torch::Tensor                  input_lengths_host;     // int32, [decoder + context]
@@ -387,6 +393,18 @@ using AttentionInputsByTag = std::map<std::string, PyAttentionInputs>;
 // PP stage-boundary tensors; keys are model-defined ("hidden_states" + "residual" for fused-residual models).
 using PPIntermediates = std::map<std::string, torch::Tensor>;
 
+struct PyDraftSamplingInputs {
+    torch::Tensor temperatures;
+    torch::Tensor top_k;
+    torch::Tensor top_p;
+    torch::Tensor anchors;
+    bool          do_sample{false};
+
+    bool defined() const {
+        return temperatures.defined() || top_k.defined() || top_p.defined() || anchors.defined() || do_sample;
+    }
+};
+
 struct PyModelInputs {
     torch::Tensor      input_ids;
     torch::Tensor      input_hiddens;
@@ -418,6 +436,9 @@ struct PyModelInputs {
     torch::Tensor input_ids_host;
     torch::Tensor text_tokens_mask_host;
 
+    /** Optional per-request draft sampling metadata populated for owns_draft_sampling=True on DRAFT_PROPOSE. */
+    PyDraftSamplingInputs draft_sampling_inputs;
+
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
     }
@@ -440,6 +461,14 @@ struct PyModelOutputs {
     // computed from pre-norm proposal hidden. The sampler adds the Markov term.
     // Explicit output ownership lets CUDA graph replay return current values.
     torch::Tensor dspark_confidence_hidden_logits;
+    /** Optional Python-computed logits [rows, vocab_size] bypassing C++ lm_head. */
+    torch::Tensor logits;
+    /** Optional Python-sampled draft token IDs [B, gamma] bypassing C++ lm_head and C++ draft samplers. */
+    torch::Tensor draft_tokens;
+    /** Optional Python-computed draft probabilities [B, gamma, V]; undefined implies greedy point-mass. */
+    torch::Tensor draft_probs;
+    /** Explicit point-mass flag for Python-sampled draft_tokens. */
+    bool draft_token_ids_are_point_mass{false};
 
     PyModelOutputs() = default;
 
@@ -454,6 +483,21 @@ struct PyModelOutputs {
         hidden_states(std::move(hidden_states)),
         mtp_target_hidden_states(std::move(mtp_target_hidden_states)),
         dspark_confidence_hidden_logits(std::move(dspark_confidence_hidden_logits)) {}
+
+    PyModelOutputs(torch::Tensor   hidden_states,
+                   torch::Tensor   mtp_target_hidden_states,
+                   PPIntermediates pp_intermediates,
+                   torch::Tensor   logits                         = torch::Tensor(),
+                   torch::Tensor   draft_tokens                   = torch::Tensor(),
+                   torch::Tensor   draft_probs                    = torch::Tensor(),
+                   bool            draft_token_ids_are_point_mass = false):
+        hidden_states(std::move(hidden_states)),
+        mtp_target_hidden_states(std::move(mtp_target_hidden_states)),
+        pp_intermediates(std::move(pp_intermediates)),
+        logits(std::move(logits)),
+        draft_tokens(std::move(draft_tokens)),
+        draft_probs(std::move(draft_probs)),
+        draft_token_ids_are_point_mass(draft_token_ids_are_point_mass) {}
 };
 
 void registerPyOpDefs(pybind11::module& m);

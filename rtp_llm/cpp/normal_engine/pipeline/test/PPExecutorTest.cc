@@ -70,6 +70,7 @@
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPSerialization.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
+#include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
 #undef protected
@@ -335,7 +336,7 @@ struct RecordingDSparkCalls {
 
 class RecordingDSparkModel: public ModelBase {
 public:
-    RecordingDSparkModel(DSparkModelRole role, int64_t propose_step, std::shared_ptr<RecordingDSparkCalls> calls):
+    RecordingDSparkModel(PyModelRole role, int64_t propose_step, std::shared_ptr<RecordingDSparkCalls> calls):
         role_(role), propose_step_(propose_step), calls_(std::move(calls)) {}
 
     GptModelOutputs forward(const GptModelInputs& input) override {
@@ -345,8 +346,8 @@ public:
         calls_->inputs.push_back(snapshotInput(input));
 
         GptModelOutputs output;
-        EXPECT_EQ(input.last_hidden_states.defined(), role_ == DSparkModelRole::COMMIT);
-        if (role_ == DSparkModelRole::PROPOSE && !input.skip_lm_head) {
+        EXPECT_EQ(input.last_hidden_states.defined(), role_ == PyModelRole::DRAFT_COMMIT);
+        if (role_ == PyModelRole::DRAFT_PROPOSE && !input.skip_lm_head) {
             const auto batch_size = input.input_lengths.numel();
             output.logits         = torch::full({batch_size * propose_step_, 64},
                                         -100.0f,
@@ -372,12 +373,12 @@ public:
     }
 
     std::string waitCacheStorePublication() override {
-        EXPECT_EQ(role_, DSparkModelRole::COMMIT);
+        EXPECT_EQ(role_, PyModelRole::DRAFT_COMMIT);
         return calls_->wait_publication ? calls_->wait_publication() : std::string();
     }
 
 private:
-    const DSparkModelRole                 role_;
+    const PyModelRole                     role_;
     const int64_t                         propose_step_;
     std::shared_ptr<RecordingDSparkCalls> calls_;
 };
@@ -803,9 +804,9 @@ protected:
 
     static std::shared_ptr<RecordingDSparkCalls> installDSparkModels(PPExecutor& executor, int64_t width) {
         auto calls                   = std::make_shared<RecordingDSparkCalls>();
-        executor.draft_commit_model_ = std::make_unique<RecordingDSparkModel>(DSparkModelRole::COMMIT, width, calls);
+        executor.draft_commit_model_ = std::make_unique<RecordingDSparkModel>(PyModelRole::DRAFT_COMMIT, width, calls);
         if (executor.role_type_ != RoleType::PREFILL) {
-            executor.draft_model_ = std::make_unique<RecordingDSparkModel>(DSparkModelRole::PROPOSE, width, calls);
+            executor.draft_model_ = std::make_unique<RecordingDSparkModel>(PyModelRole::DRAFT_PROPOSE, width, calls);
         }
         return calls;
     }
@@ -1000,7 +1001,7 @@ protected:
     }
 
     static void cacheDSparkProposals(PPExecutor& executor, const PPExecutionPlan& plan) {
-        if (!executor.is_dspark_) {
+        if (!executor.is_block_draft_) {
             return;
         }
         const auto batch  = plan.sampling_plan.request_ids.numel();
@@ -7116,6 +7117,321 @@ TEST_F(PPExecutorTest, ChunkDraftPreparationDoesNotMutateTheTargetSnapshot) {
             EXPECT_FALSE(output.proposals.token_ids.defined());
         }
     }
+}
+
+TEST_F(PPExecutorTest, MiddleOnlyBlockDraftWithOwnedSamplingHandlesEmptySamplingPlan) {
+    auto       params                    = makeStageParams(2, SP_TYPE_DSPARK);
+    params.parallelism_config.dp_size    = 2;
+    params.parallelism_config.world_size *= 2;
+    params.parallelism_config.world_rank *= 2;
+    auto       propose                   = makeMtpProposeParams(params);
+    PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, propose.get());
+    executor.draft_caps_.owns_draft_sampling = true;
+    executor.draft_caps_.sample_method.clear();
+
+    auto  plan   = makeChunkPlan(params, /*finals=*/0);
+    auto* drafts = installDraftModel(executor, SP_TYPE_DSPARK, 3);
+
+    GptModelOutputs target_output;
+    target_output.all_hidden_states = torch::ones({4, 4}, torch::TensorOptions().device(torch::kCUDA));
+    const auto output               = executor.runDraftStep(plan, target_output, PPSamplingOutput{});
+    EXPECT_FALSE(output.proposals.token_ids.defined());
+    ASSERT_EQ(drafts->size(), 2u);
+    ASSERT_TRUE(drafts->at(1).draft_sampling_inputs.defined());
+    EXPECT_EQ(drafts->at(1).draft_sampling_inputs.temperatures.numel(), 1);
+    EXPECT_EQ(drafts->at(1).draft_sampling_inputs.top_k.numel(), 1);
+    EXPECT_EQ(drafts->at(1).draft_sampling_inputs.top_p.numel(), 1);
+    EXPECT_EQ(drafts->at(1).draft_sampling_inputs.anchors.numel(), 1);
+}
+
+TEST_F(PPExecutorTpTest, LastStageInitializesDraftResourcesAndClonesCommitWrapper) {
+    auto main_mod = py::module_::import("__main__");
+    if (!py::hasattr(main_mod, "PyModelInitResources")) {
+        py::class_<torch_ext::PyModelInitResources>(main_mod, "PyModelInitResources");
+    }
+    if (!py::hasattr(main_mod, "PyDraftInitResources")) {
+        py::class_<torch_ext::PyDraftInitResources>(main_mod, "PyDraftInitResources")
+            .def_readonly("max_target_n_blocks", &torch_ext::PyDraftInitResources::max_target_n_blocks)
+            .def_readonly("shared_target_kv_aliased", &torch_ext::PyDraftInitResources::shared_target_kv_aliased)
+            .def_readonly("is_commit_wrapper", &torch_ext::PyDraftInitResources::is_commit_wrapper);
+    }
+    py::dict scope;
+    py::exec(R"(
+class FakePythonStageModel:
+    def __init__(self, tag="base"):
+        self.tag = tag
+        self.init_resource_calls = []
+        self.initialize_called = False
+        self.clones = []
+
+    def get_speculative_capabilities(self):
+        return {
+            "propose_method": "forward_propose",
+            "commit_method": "forward_commit",
+            "supports_cuda_graph_clone": True,
+            "skip_post_layers_on_commit": False,
+            "needs_target_verify_seq_len_plus_1": False,
+        }
+
+    def forward(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_propose(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_commit(self, inputs, fmha_impl=None):
+        return None
+
+    def get_draft_input_policy(self):
+        return {
+            "multimodal_shift_mode": "none",
+            "has_prepare_draft_prefill_hook": True,
+        }
+
+    def prepare_draft_prefill_inputs(self, inputs, ctx):
+        return inputs
+
+    def initialize_draft_resources(self, resources):
+        self.init_resource_calls.append(
+            (self.tag, resources.max_target_n_blocks, resources.shared_target_kv_aliased, resources.is_commit_wrapper)
+        )
+
+    def clone_for_cuda_graph(self):
+        cloned = type(self)(tag="commit_clone")
+        self.clones.append(cloned)
+        return cloned
+
+    def run_post_layers(self, *args, **kwargs):
+        return None
+
+    def initialize(self, _resources):
+        self.initialize_called = True
+        return True
+
+target_model = FakePythonStageModel(tag="target")
+draft_model = FakePythonStageModel(tag="draft")
+)",
+             py::globals(),
+             scope);
+
+    auto params        = makeStageParams(2, SP_TYPE_DSPARK);
+    params.py_model    = scope["target_model"];
+    params.py_sp_model = scope["draft_model"];
+    auto       propose = makeMtpProposeParams(params);
+    PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, propose.get());
+
+    py::list base_calls = scope["draft_model"].attr("init_resource_calls");
+    ASSERT_EQ(py::len(base_calls), 1u);
+    auto base_tuple = base_calls[0].cast<py::tuple>();
+    EXPECT_EQ(base_tuple[0].cast<std::string>(), "draft");
+    EXPECT_FALSE(base_tuple[3].cast<bool>());
+
+    py::list clones = scope["draft_model"].attr("clones");
+    ASSERT_EQ(py::len(clones), 1u);
+    py::list clone_calls = clones[0].attr("init_resource_calls");
+    ASSERT_EQ(py::len(clone_calls), 1u);
+    auto clone_tuple = clone_calls[0].cast<py::tuple>();
+    EXPECT_EQ(clone_tuple[0].cast<std::string>(), "commit_clone");
+    EXPECT_TRUE(clone_tuple[3].cast<bool>());
+
+    ASSERT_NE(executor.draft_model_, nullptr);
+    ASSERT_NE(executor.draft_commit_model_, nullptr);
+    EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+              mtp::MultimodalShiftMode::NONE);
+    EXPECT_TRUE(executor.batch_stream_processor_->draft_input_policy_.has_prepare_draft_prefill_hook);
+}
+
+TEST_F(PPExecutorTpTest, FirstStageSyncsDraftInputPolicyAndGatherExecutionPlanHonorsMode) {
+    py::dict scope;
+    py::exec(R"(
+class Stage0PolicyModel:
+    def __init__(self, mode, has_hook=False):
+        self.mode = mode
+        self.has_hook = has_hook
+
+    def get_draft_input_policy(self):
+        return {
+            "multimodal_shift_mode": self.mode,
+            "has_prepare_draft_prefill_hook": self.has_hook,
+        }
+
+    def prepare_draft_prefill_inputs(self, inputs, ctx):
+        return inputs
+
+none_model = Stage0PolicyModel("none", has_hook=False)
+hook_model = Stage0PolicyModel("python_hook", has_hook=True)
+)",
+             py::globals(),
+             scope);
+
+    auto make_pp2_stage0_params = []() {
+        auto params                                        = makeMtpParams(1);
+        params.model_config_.num_layers                    = 2;
+        params.model_config_.mm_model_config.is_multimodal = true;
+        params.parallelism_config.pp_size                  = 2;
+        params.parallelism_config.world_size               = 2;
+        params.parallelism_config.pp_stage_layer_counts    = {1, 1};
+        params.parallelism_config.pp_rank                  = 0;
+        params.parallelism_config.world_rank               = 0;
+        params.sp_config.type                              = SP_TYPE_MTP;
+        params.sp_config.gen_num_per_cycle                 = 1;
+        return params;
+    };
+
+    auto make_middle_mm_stream = [](const ModelConfig& model_config) {
+        auto input                             = std::make_shared<GenerateInput>();
+        input->request_id                      = 9001;
+        input->input_ids                       = intTensor({10, 11, -1, -1, -1, -1, 12, 13});
+        input->generate_config                 = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens = 4;
+        input->mm_locs                         = torch::tensor({2}, torch::kInt32);
+        input->text_tokens_mask                = intTensor({1, 1, 0, 0, 0, 0, 1, 1});
+        input->multimodal_features             = std::vector<torch::Tensor>{torch::ones({4, 4}, torch::kFloat32)};
+        RuntimeConfig rt;
+        rt.fifo_scheduler_config.prefill_chunk_size = 0;
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, rt, ResourceContext{}, nullptr);
+        EXPECT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setNeedReleaseResource(false);
+        stream->setChunkSize(4);
+        EXPECT_TRUE(stream->isMiddleChunk());
+        return stream;
+    };
+
+    // Case 1: Stage 0 with py_sp_model declaring NONE omits draft_shifted_multimodal.
+    {
+        auto params        = make_pp2_stage0_params();
+        params.py_sp_model = scope["none_model"];
+        auto       propose = makeMtpProposeParams(params);
+        PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, propose.get());
+        EXPECT_EQ(executor.draft_model_, nullptr);
+        EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+                  mtp::MultimodalShiftMode::NONE);
+        EXPECT_FALSE(executor.batch_stream_processor_->draft_input_policy_.has_prepare_draft_prefill_hook);
+
+        auto stream   = make_middle_mm_stream(params.model_config_);
+        auto plan_res = executor.buildPlan(StreamGroups({stream}), {}, false);
+        ASSERT_TRUE(plan_res.ok());
+        EXPECT_TRUE(plan_res->has_middle_chunk);
+        EXPECT_FALSE(plan_res->draft_shifted_multimodal.has_value());
+    }
+
+    // Case 2: Stage 0 with py_sp_model declaring PYTHON_HOOK sets policy and omits draft_shifted_multimodal.
+    {
+        auto params        = make_pp2_stage0_params();
+        params.py_sp_model = scope["hook_model"];
+        auto       propose = makeMtpProposeParams(params);
+        PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, propose.get());
+        EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+                  mtp::MultimodalShiftMode::PYTHON_HOOK);
+        EXPECT_TRUE(executor.batch_stream_processor_->draft_input_policy_.has_prepare_draft_prefill_hook);
+
+        auto stream   = make_middle_mm_stream(params.model_config_);
+        auto plan_res = executor.buildPlan(StreamGroups({stream}), {}, false);
+        ASSERT_TRUE(plan_res.ok());
+        EXPECT_TRUE(plan_res->has_middle_chunk);
+        EXPECT_FALSE(plan_res->draft_shifted_multimodal.has_value());
+    }
+
+    // Case 3: Stage 0 with py_sp_model=None (real PP serving) honors sp_config.sp_multimodal_shift_mode.
+    {
+        auto params                               = make_pp2_stage0_params();
+        params.sp_config.sp_multimodal_shift_mode = "none";
+        PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, nullptr);
+        EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+                  mtp::MultimodalShiftMode::NONE);
+
+        auto stream   = make_middle_mm_stream(params.model_config_);
+        auto plan_res = executor.buildPlan(StreamGroups({stream}), {}, false);
+        ASSERT_TRUE(plan_res.ok());
+        EXPECT_TRUE(plan_res->has_middle_chunk);
+        EXPECT_FALSE(plan_res->draft_shifted_multimodal.has_value());
+    }
+
+    // Case 4: Default Stage 0 policy (SHIFT_AFTER_TARGET) builds draft_shifted_multimodal for middle chunk.
+    {
+        auto       params = make_pp2_stage0_params();
+        PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, nullptr);
+        EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+                  mtp::MultimodalShiftMode::SHIFT_AFTER_TARGET);
+
+        auto stream   = make_middle_mm_stream(params.model_config_);
+        auto plan_res = executor.buildPlan(StreamGroups({stream}), {}, false);
+        ASSERT_TRUE(plan_res.ok());
+        EXPECT_TRUE(plan_res->has_middle_chunk);
+        EXPECT_TRUE(plan_res->draft_shifted_multimodal.has_value());
+    }
+
+    // Case 5 (M1 Polish #2): py_sp_model without explicit get_draft_input_policy still preserves sp_multimodal_shift_mode.
+    {
+        py::exec(R"(
+class NoPolicyModel:
+    pass
+no_policy_model = NoPolicyModel()
+)",
+                 py::globals(),
+                 scope);
+        auto params                               = make_pp2_stage0_params();
+        params.py_sp_model                        = scope["no_policy_model"];
+        params.sp_config.sp_multimodal_shift_mode = "none";
+        PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, nullptr);
+        EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+                  mtp::MultimodalShiftMode::NONE);
+    }
+
+    // Case 6: SKIP_MIDDLE_CHUNK_SHIFT combined with is_multimodal fails eagerly at policy assembly.
+    {
+        auto params                               = make_pp2_stage0_params();
+        params.sp_config.sp_multimodal_shift_mode = "skip_middle_chunk_shift";
+        EXPECT_THROW(PPExecutor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, nullptr), std::exception);
+    }
+}
+
+TEST_F(PPExecutorTpTest, PPExecutorAllowsDFlashAndConsumesPythonOwnedDraftTokens) {
+    auto main_mod = py::module_::import("__main__");
+    if (!py::hasattr(main_mod, "PyModelInitResources")) {
+        py::class_<torch_ext::PyModelInitResources>(main_mod, "PyModelInitResources");
+    }
+    if (!py::hasattr(main_mod, "PyDraftInitResources")) {
+        py::class_<torch_ext::PyDraftInitResources>(main_mod, "PyDraftInitResources")
+            .def_readonly("max_target_n_blocks", &torch_ext::PyDraftInitResources::max_target_n_blocks)
+            .def_readonly("shared_target_kv_aliased", &torch_ext::PyDraftInitResources::shared_target_kv_aliased)
+            .def_readonly("is_commit_wrapper", &torch_ext::PyDraftInitResources::is_commit_wrapper);
+    }
+    py::dict scope;
+    py::exec(R"(
+class OwnedDFlashDraftModel:
+    def initialize(self, _resources):
+        return True
+
+    def forward(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_propose(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_commit(self, inputs, fmha_impl=None):
+        return None
+
+    def get_speculative_capabilities(self):
+        return {
+            "owns_draft_sampling": True,
+            "skips_lm_head_on_propose": True,
+        }
+dflash_model = OwnedDFlashDraftModel()
+)",
+             py::globals(),
+             scope);
+
+    auto params                        = makeStageParams(2, SP_TYPE_DFLASH);
+    params.sp_config.gen_num_per_cycle = 3;
+    params.py_sp_model                 = scope["dflash_model"];
+    auto       propose                 = makeMtpProposeParams(params);
+    PPExecutor executor(params, nullptr, /*warm_up=*/false, nullptr, nullptr, propose.get());
+    EXPECT_TRUE(executor.is_block_draft_);
+    EXPECT_TRUE(executor.is_dflash_);
+    EXPECT_TRUE(executor.draft_caps_.owns_draft_sampling);
 }
 
 }  // namespace rtp_llm

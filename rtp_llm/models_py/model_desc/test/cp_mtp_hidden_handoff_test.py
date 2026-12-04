@@ -63,6 +63,33 @@ class CpMtpHiddenHandoffTest(unittest.TestCase):
         model.capture_cp_mtp_hidden(torch.ones(5, 4))
         model.initialize(_resource())
         self.assertEqual(model.get_mtp_target_hidden_states(-1).shape[0], 0)
+        with self.assertRaises(AttributeError):
+            _ = model.get_mtp_last_hidden_states
+
+    def test_cp_mtp_last_hidden_handoff_variant(self):
+        class _LastModel(module.CpMtpLastHiddenHandoff, _Base):
+            def __init__(self, cp=True):
+                self.parallelism_config = SimpleNamespace(
+                    prefill_cp_config=SimpleNamespace(is_enabled=lambda: cp)
+                )
+                self.weight = SimpleNamespace(
+                    global_weights={"embedding": torch.ones(2, 4)}
+                )
+                self.config = SimpleNamespace(hidden_size=4)
+                self.fallback = torch.zeros(1, 4)
+
+        last_model = _LastModel()
+        self.assertTrue(last_model.initialize(_resource()))
+        self.assertEqual(last_model.get_mtp_last_hidden_states(-1).shape, (0, 4))
+        rows = torch.arange(12).view(3, 4).float()
+        last_model.capture_cp_mtp_last_hidden(rows)
+        torch.testing.assert_close(last_model.get_mtp_last_hidden_states(2), rows[:2])
+        with self.assertRaisesRegex(RuntimeError, "CP MTP last rows"):
+            last_model.get_mtp_last_hidden_states(4)
+
+        non_cp = _LastModel(cp=False)
+        non_cp.initialize(_resource())
+        self.assertIsNone(non_cp.get_mtp_last_hidden_states(1))
 
 
 if __name__ == "__main__":

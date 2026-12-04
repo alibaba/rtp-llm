@@ -68,15 +68,6 @@ inline void syncCudaGraphCaptureRanks(const ParallelismConfig& parallelism_confi
 
 class KVCacheManager;  // Forward declaration
 
-// Fixed construction-time role of a DSpARK Python-model wrapper. This is not
-// per-call phase metadata: propose and commit own different model wrappers and
-// different CUDA-graph input widths for the lifetime of the executor.
-enum class DSparkModelRole : uint8_t {
-    NONE,
-    PROPOSE,
-    COMMIT,
-};
-
 class PyWrappedModel: public ModelBase {
 public:
     // py_instance is `py_model` indeedly.
@@ -84,7 +75,7 @@ public:
                    const py::object&         py_instance,
                    bool                      is_prefill_cuda_graph_mode   = false,
                    bool                      use_spec_decoding            = false,
-                   DSparkModelRole           dspark_model_role            = DSparkModelRole::NONE,
+                   PyModelRole               model_role                   = PyModelRole::STANDARD,
                    bool                      allow_cuda_graph             = true,
                    bool                      track_cache_store_completion = false,
                    bool                      enable_cache_store           = true,
@@ -130,6 +121,18 @@ public:
     torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
+    mtp::DraftInputPolicy  draftInputPolicy() const override;
+    void                   prepareDraftPrefillInputs(GptModelInputs&                     draft_input,
+                                                     const mtp::DraftPrefillHookContext& ctx,
+                                                     TensorHolder&                       host_holder) override;
+    GptModelOutputs        samplePythonDraft(const std::string&         sample_method,
+                                             const GptModelOutputs&     propose_output,
+                                             const DraftSamplingInputs& sampling_inputs,
+                                             size_t                     draft_vocab_size,
+                                             int64_t                    valid_vocab_size,
+                                             bool                       point_mass_greedy,
+                                             const torch::Tensor&       d2t_map,
+                                             int64_t                    propose_step) override;
 
 private:
     friend struct test::PyWrappedModelTestPeer;
@@ -187,7 +190,9 @@ private:
     const rtp_llm::ExecProperties                   device_props_;
     const bool                                      enable_prefill_cp_;
     const MtpIndexerRole                            mtp_indexer_role_;
-    const DSparkModelRole                           dspark_model_role_;
+    const PyModelRole                               model_role_;
+    PySpeculativeCapabilities                       caps_;
+    mtp::DraftInputPolicy                           draft_input_policy_;
     const bool                                      track_cache_store_completion_;
     const bool                                      owns_py_model_;
     const size_t                                    layer_num_;
@@ -236,6 +241,8 @@ private:
     bool use_spec_decoding_{false};
     bool has_mtp_hidden_buffer_{false};
     bool supports_device_only_attention_metadata_{false};
+    bool has_before_mtp_target_hidden_read_hook_{false};
+    bool last_forward_used_cuda_graph_{false};
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
@@ -273,7 +280,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                       const py::object&         py_instance,
                                       bool                      is_prefill_cuda_graph_mode,
                                       bool                      use_spec_decoding,
-                                      DSparkModelRole           dspark_model_role,
+                                      PyModelRole               model_role,
                                       bool                      allow_cuda_graph,
                                       bool                      track_cache_store_completion,
                                       bool                      enable_cache_store,
@@ -288,7 +295,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // rejected at executor construction).
     enable_prefill_cp_(device_props_.enable_prefill_cp),
     mtp_indexer_role_(mtp_indexer_role),
-    dspark_model_role_(dspark_model_role),
+    model_role_(model_role),
     track_cache_store_completion_(track_cache_store_completion),
     owns_py_model_(params.owns_py_model),
     layer_num_(params.weights.layers.size()),
@@ -424,12 +431,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
+    caps_               = readPySpeculativeCapabilities(py_model_);
+    draft_input_policy_ = mtp::queryDraftInputPolicy(py_model_);
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
         && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
     if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
-        RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && dspark_model_role_ == DSparkModelRole::NONE,
+        RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && model_role_ == PyModelRole::STANDARD,
                                 "MTP index sharing requires a fixed ordinary CUDA graph wrapper");
         RTP_LLM_CHECK(py::hasattr(py_model_, "set_mtp_indexer_role"));
         py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
@@ -442,18 +451,16 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         throw;
     }
     expert_balancer_.initialize(py_model_);
+    has_before_mtp_target_hidden_read_hook_ = py::hasattr(py_model_, "on_before_mtp_target_hidden_read");
     // Registration enables the handler; only batches with selected prefill rows invoke it.
     if (py::hasattr(py_model_, "custom_output_handler")) {
         initializeCustomOutput();
     }
-    const char* forward_method = dspark_model_role_ == DSparkModelRole::PROPOSE ? "forward_propose" :
-                                 dspark_model_role_ == DSparkModelRole::COMMIT  ? "forward_commit" :
-                                                                                  "forward";
-    py_forward_method_         = py_model_.attr(forward_method);
+    const std::string forward_method = resolvePyModelForwardMethod(model_role_, caps_);
+    py_forward_method_               = py_model_.attr(forward_method.c_str());
     prepare_attention_in_forward_ =
         py::getattr(py_model_, "prepare_attention_in_forward", py::bool_(false)).cast<bool>();
     use_host_multimodal_locs_ = py::getattr(py_model_, "use_host_multimodal_locs", py::bool_(false)).cast<bool>();
-
     // NormalExecutor's cache-backed decode warmup does not set
     // use_spec_decoding, so identify target verification from the model too.
     const bool is_target_verify_decode = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
@@ -461,8 +468,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     const bool use_dspark_budget_graphs =
         params.parallelism_config.role_type == RoleType::DECODE && params.sp_config.type == SP_TYPE_DSPARK
         && params.sp_config.sp_dspark_verify_mode == "packed" && params.sp_config.sp_dspark_confidence_mode == "bounded"
-        && (dspark_model_role_ == DSparkModelRole::COMMIT
-            || (dspark_model_role_ == DSparkModelRole::NONE && is_target_verify_decode));
+        && (model_role_ == PyModelRole::DRAFT_COMMIT
+            || (model_role_ == PyModelRole::STANDARD && is_target_verify_decode));
     if (enable_cuda_graph_ && !params.kv_cache_layer_layout.has_value()) {
         // Synthetic no-cache memory warmup explicitly opts out of graphs at
         // construction. A served budget-graph model must not silently turn the
@@ -470,7 +477,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         RTP_LLM_CHECK_WITH_INFO(!use_dspark_budget_graphs,
                                 "DSpARK %s CUDA graph requires a published KV-cache topology; "
                                 "cannot initialize bounded packed Decode with eager fallback",
-                                dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target");
+                                model_role_ == PyModelRole::DRAFT_COMMIT ? "commit" : "target");
         // No published topology means there is no trustworthy model geometry
         // for any graph role (including prefill warmup). Keep the eager path.
         RTP_LLM_LOG_WARNING(
@@ -502,12 +509,11 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         if (weights_.token_type_embedding) {
             graph_params.token_type_embedding = weights_.token_type_embedding->kernel.cuda();
         }
-        // DSpARK consumes len(target_layer_ids) * hidden_size instead, which
-        // only the Python model knows.
-        if (dspark_model_role_ != DSparkModelRole::NONE) {
-            auto width = py_instance.attr("cuda_graph_input_hidden_size")().cast<int64_t>();
-            RTP_LLM_CHECK_WITH_INFO(width > 0, "DSpARK CUDA graph input hidden width must be positive, got %ld", width);
-            graph_params.input_hidden_size = static_cast<size_t>(width);
+        RTP_LLM_CHECK_WITH_INFO(caps_.cuda_graph_input_hidden_size >= 0,
+                                "CUDA graph input hidden width must be non-negative, got %ld",
+                                caps_.cuda_graph_input_hidden_size);
+        if (caps_.cuda_graph_input_hidden_size > 0) {
+            graph_params.input_hidden_size = static_cast<size_t>(caps_.cuda_graph_input_hidden_size);
         }
         graph_params.model_data_type = dtype;
         // Keep capture within both frontend concurrency and engine capacity.
@@ -536,8 +542,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.position_id_len_factor = (description_.attention_conf.rope_config.style == RopeStyle::Mrope) ?
                                                   description_.attention_conf.rope_config.index_factor :
                                                   0;
-        if (py::hasattr(py_instance, "cuda_graph_position_id_len_factor")) {
-            const int factor = py_instance.attr("cuda_graph_position_id_len_factor")().cast<int>();
+        if (caps_.cuda_graph_position_id_len_factor.has_value()) {
+            const int factor = *caps_.cuda_graph_position_id_len_factor;
             RTP_LLM_CHECK_WITH_INFO(factor > 0 && factor == description_.attention_conf.rope_config.index_factor,
                                     "CUDA graph position factor %d disagrees with model rope index factor %d",
                                     factor,
@@ -560,29 +566,20 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         // +---------------------------+--------------------------+----------------+----------+-------------------------+
         // clang-format on
 
-        if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
-            graph_params.num_tokens_per_bs =
-                params.sp_config.gen_num_per_cycle + static_cast<int>(!params.sp_config.sp_dspark_sample_from_anchor);
-        } else if (dspark_model_role_ == DSparkModelRole::COMMIT) {
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
-        } else if (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE) {
-            // for embedding model
-            graph_params.num_tokens_per_bs = params.max_seq_len;
-        } else if (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
-                   && (!params.model_id || is_prefill_cuda_graph_mode)) {
-            // for target model verify and draft model prefill
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
-        } else {
-            graph_params.num_tokens_per_bs = 1;
-        }
+        graph_params.num_tokens_per_bs = resolveGraphNumTokensPerBs(model_role_,
+                                                                    caps_,
+                                                                    is_prefill_cuda_graph_mode,
+                                                                    params.sp_config,
+                                                                    params.max_seq_len,
+                                                                    params.model_id);
         graph_params.is_target_verify =
-            dspark_model_role_ != DSparkModelRole::NONE || use_spec_decoding || is_target_verify_decode;
+            model_role_ != PyModelRole::STANDARD || use_spec_decoding || is_target_verify_decode;
         graph_params.is_packed_target_verify =
             params.parallelism_config.role_type == RoleType::DECODE
             && params.sp_config.sp_dspark_verify_mode == "packed"
             && params.sp_config.sp_dspark_confidence_mode == "bounded" && params.sp_config.sp_dspark_verify_budget >= 0
             && params.sp_config.sp_dspark_verify_budget < params.sp_config.gen_num_per_cycle
-            && (dspark_model_role_ == DSparkModelRole::COMMIT || is_target_verify_decode);
+            && (model_role_ == PyModelRole::DRAFT_COMMIT || is_target_verify_decode);
         if (graph_params.is_packed_target_verify) {
             // Total query capacity is (k+1)*B; each request's live query
             // length may still range from 1 to gamma+1.
@@ -596,6 +593,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.kernel_block_table_width = params.kernel_block_table_width;
         RTP_LLM_CHECK_WITH_INFO(graph_params.kernel_block_table_width > 0,
                                 "CUDA graph requires Executor to provide a positive kernel block table width");
+        graph_params.needs_draft_sampling_inputs =
+            (model_role_ == PyModelRole::DRAFT_PROPOSE && caps_.owns_draft_sampling && caps_.sample_method.empty());
 
         if (use_dspark_budget_graphs) {
             // Scheduler admission uses max_generate_batch_size, independently
@@ -627,7 +626,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     0;
 #endif
             RTP_LLM_LOG_INFO("[dspark-graph] role=%s mode=%s budgets=%zu gamma=%ld",
-                             dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
+                             model_role_ == PyModelRole::DRAFT_COMMIT ? "commit" : "target",
                              params.sp_config.sp_dspark_verify_budget_mode.c_str(),
                              dspark_graph_budgets_.size(),
                              params.sp_config.gen_num_per_cycle);
@@ -648,6 +647,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
                 py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
             }
+            if (py::hasattr(py_model_, "on_cuda_graph_capture_begin")) {
+                py_model_.attr("on_cuda_graph_capture_begin")();
+            }
             if (use_dspark_budget_graphs) {
                 for (const auto& budget : dspark_graph_budgets_) {
                     auto budget_params                        = graph_params;
@@ -655,7 +657,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     budget_params.dspark_capacity_query_width = dspark_capacity_query_width_;
                     budget_params.is_packed_target_verify     = budget.packed;
                     RTP_LLM_LOG_INFO("[dspark-graph] capture role=%s budget=%d packed=%d tokens_per_batch=%d",
-                                     dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
+                                     model_role_ == PyModelRole::DRAFT_COMMIT ? "commit" : "target",
                                      budget.budget,
                                      budget.packed,
                                      budget.tokensPerBatch());
@@ -664,14 +666,18 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     syncCudaGraphCaptureRanks(params.parallelism_config, "before_dspark_budget_capture");
                     DSparkBudgetGraph graph;
                     graph.runner.reset(CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(
-                        budget_params, py_instance, forward_method, params.metrics_reporter)));
+                        budget_params, py_instance, forward_method.c_str(), params.metrics_reporter)));
                     dspark_budget_graphs_.push_back(std::move(graph));
                 }
                 syncCudaGraphCaptureRanks(params.parallelism_config, "after_dspark_budget_capture");
             } else {
                 graph_runner_.reset(CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(
-                    graph_params, py_instance, forward_method, params.metrics_reporter)));
+                    graph_params, py_instance, forward_method.c_str(), params.metrics_reporter)));
             }
+            if (py::hasattr(py_model_, "on_cuda_graph_capture_end")) {
+                py_model_.attr("on_cuda_graph_capture_end")();
+            }
+            has_before_mtp_target_hidden_read_hook_ = py::hasattr(py_model_, "on_before_mtp_target_hidden_read");
         } catch (const DirtyCudaGraphCaptureError& e) {
             // initializeCapture retains the failed runner. Other candidates
             // also own CUDA resources and must not drain or destroy them while
@@ -881,8 +887,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // Graph initialization calls Python directly and may leave warmup counts.
     expert_balancer_.step(true);
 #if USING_CUDA
-    if (dspark_model_role_ == DSparkModelRole::PROPOSE && enable_cuda_graph_ && device_props_.tp_size == 1
-        && weights_.lm_head && weights_.lm_head->kernel.scalar_type() == torch::kBFloat16) {
+    if (model_role_ == PyModelRole::DRAFT_PROPOSE && !caps_.owns_draft_sampling && !caps_.skips_lm_head_on_propose
+        && enable_cuda_graph_ && device_props_.tp_size == 1 && weights_.lm_head
+        && weights_.lm_head->kernel.scalar_type() == torch::kBFloat16) {
         const int64_t rows =
             static_cast<int64_t>(params.concurrency_config.concurrency_limit) * params.sp_config.gen_num_per_cycle;
         try {

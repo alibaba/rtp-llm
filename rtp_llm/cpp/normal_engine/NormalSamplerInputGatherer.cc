@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include "torch/all.h"
@@ -327,6 +328,18 @@ void NormalSamplerInputGatherer::fillSamplerCommonInputs(SamplerInputs&         
                 top_k[batch_idx]       = 1;
                 top_p[batch_idx]       = 1;
                 temperature[batch_idx] = 1;
+            } else {
+                // Sanitize local sampler tensor entries without mutating stream->generateConfig()
+                // so downstream speculative samplers still receive and sanitize the raw config.
+                if (stream->generateConfig()->top_k < 0) {
+                    top_k[batch_idx] = 0;
+                }
+                if (!std::isfinite(top_p[batch_idx]) || top_p[batch_idx] <= 0.0f || top_p[batch_idx] > 1.0f) {
+                    top_p[batch_idx] = 1.0f;
+                }
+                if (!std::isfinite(temperature[batch_idx]) || temperature[batch_idx] < 0.0f) {
+                    temperature[batch_idx] = 1.0f;
+                }
             }
             if (no_repeat_ngram_size != nullptr) {
                 no_repeat_ngram_size[batch_idx] = stream->generateConfig()->no_repeat_ngram_size.value_or(0);

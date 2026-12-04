@@ -22,6 +22,14 @@ py_test(
 )
 
 py_test(
+    name = "deepseek_v4_speculative_hooks_test",
+    srcs = ["deepseek_v4_speculative_hooks_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
     name = "moe_config_propagation_test",
     srcs = ["moe_config_propagation_test.py"],
     deps = ["//rtp_llm:testlib"],

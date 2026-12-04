@@ -24,6 +24,7 @@
 #include "rtp_llm/cpp/models/ModelInputsLogger.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/models/Sampler.h"
+#include "rtp_llm/cpp/models/SpeculativeHooks.h"
 #include "rtp_llm/cpp/models/eplb/ExpertBalancer.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
@@ -270,8 +271,8 @@ void PPExecutor::validateConfig(const EngineInitParams& params) const {
                             "or KV sharding with tp_size > 1");
 
     RTP_LLM_CHECK_WITH_INFO(params.sp_config.type == SP_TYPE_NONE || params.sp_config.type == SP_TYPE_MTP
-                                || params.sp_config.type == SP_TYPE_EAGLE || params.sp_config.type == SP_TYPE_DSPARK,
-                            "pipeline parallelism only supports MTP, EAGLE and DSpARK speculative decoding");
+                                || params.sp_config.type == SP_TYPE_EAGLE || isBlockDraftType(params.sp_config.type),
+                            "pipeline parallelism only supports MTP, EAGLE, DSpARK and DFlash speculative decoding");
     RTP_LLM_CHECK_WITH_INFO(!sp_enabled || params.sp_config.gen_num_per_cycle > 0,
                             "PP speculative decoding requires a positive gen_num_per_cycle, got %ld",
                             params.sp_config.gen_num_per_cycle);
@@ -300,10 +301,11 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
     role_type_(params.pd_sep_config.role_type),
     cache_manager_(cache_manager),
     sp_enabled_(params.sp_config.type != SP_TYPE_NONE),
-    is_dspark_(params.sp_config.type == SP_TYPE_DSPARK),
+    is_block_draft_(isBlockDraftType(params.sp_config.type)),
+    is_dflash_(params.sp_config.type == SP_TYPE_DFLASH),
     propose_step_(params.sp_config.gen_num_per_cycle),
     position_id_len_factor_(params.model_config_.attn_config.rope_config.index_factor),
-    track_dspark_cache_store_(is_dspark_ && role_type_ == RoleType::PREFILL && !warm_up_),
+    track_dspark_cache_store_(is_block_draft_ && role_type_ == RoleType::PREFILL && !warm_up_),
     draft_input_layout_(readPPDraftInputLayout()),
     parallelism_config_(params.parallelism_config),
     pp_layout_(RankLayout::fromParallelismConfig(parallelism_config_)),
@@ -365,7 +367,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
                                                   params.py_model,
                                                   false,
                                                   sp_enabled_ && isLastStage() && !warm_up_,
-                                                  DSparkModelRole::NONE,
+                                                  PyModelRole::STANDARD,
                                                   false,
                                                   track_dspark_cache_store_);
     } else if (test_model_factory) {
@@ -376,11 +378,36 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
     }
 
     if (propose_params && propose_params->draftModel() && !warm_up_ && isLastStage()) {
+        draft_caps_            = readPySpeculativeCapabilities(params.py_sp_model);
+        const auto& draft_caps = draft_caps_;
+        size_t      max_target_n_blocks = 0;
+        if (cache_manager_) {
+            const auto& target_layout = cache_manager_->getMainModelGroupedCacheLayerLayout();
+            for (const auto& [tag, group] : target_layout.groups()) {
+                (void)tag;
+                for (const auto& layer : group.layers()) {
+                    if (layer.kv_addr.defined() && layer.kv_addr.dim() > 0) {
+                        max_target_n_blocks =
+                            std::max(max_target_n_blocks, static_cast<size_t>(layer.kv_addr.size(0)));
+                        break;
+                    }
+                }
+            }
+        }
         for (auto& draft_params : *propose_params->mtp_model_params_) {
             draft_vocab_size_ = draft_params->model_config_.vocab_size;
             std::optional<GroupedCacheLayerLayout> draft_cache_layer_layout;
+            bool                                   shared_target_kv_aliased = false;
             if (cache_manager_) {
                 draft_cache_layer_layout = cache_manager_->getMTPModuleGroupedCacheLayerLayout(0);
+                shared_target_kv_aliased = mtp::maybeAliasSharedTargetKvLayout(
+                    cache_manager_->getMainModelGroupedCacheLayerLayout(), *draft_cache_layer_layout, draft_caps);
+            }
+            if (!params.py_sp_model.is_none()) {
+                initializePythonDraftResources(params.py_sp_model,
+                                               static_cast<int64_t>(max_target_n_blocks),
+                                               shared_target_kv_aliased,
+                                               /*is_commit_wrapper=*/false);
             }
 
             GptModelInitParams draft_init_params({draft_params->gpt_weights,
@@ -406,30 +433,40 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             if (!params.py_sp_model.is_none()) {
                 RTP_LLM_LOG_INFO("init PP executor with python draft model");
                 /** PP stays eager: PyWrappedModel also requires pp_size == 1 to enable graphs. */
-                const bool draft_graph_allowed = !(is_dspark_ && role_type_ == RoleType::PREFILL);
-                if (!is_dspark_ || role_type_ != RoleType::PREFILL) {
+                const bool draft_graph_allowed = !(is_block_draft_ && role_type_ == RoleType::PREFILL);
+                if (!is_block_draft_ || role_type_ != RoleType::PREFILL) {
                     draft_model_ =
                         std::make_unique<PyWrappedModel>(draft_init_params,
                                                          params.py_sp_model,
                                                          false,
                                                          false,
-                                                         is_dspark_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
+                                                         is_block_draft_ ? PyModelRole::DRAFT_PROPOSE :
+                                                                           PyModelRole::STANDARD,
                                                          draft_graph_allowed);
                 }
-                if (is_dspark_) {
+                if (is_block_draft_) {
+                    py::object commit_py_model = params.py_sp_model;
+                    if (draft_caps.supports_cuda_graph_clone) {
+                        py::gil_scoped_acquire gil;
+                        commit_py_model = params.py_sp_model.attr("clone_for_cuda_graph")();
+                        initializePythonDraftResources(commit_py_model,
+                                                       static_cast<int64_t>(max_target_n_blocks),
+                                                       shared_target_kv_aliased,
+                                                       /*is_commit_wrapper=*/true);
+                    }
                     draft_commit_model_ = std::make_unique<PyWrappedModel>(draft_init_params,
-                                                                           params.py_sp_model,
+                                                                           commit_py_model,
                                                                            false,
                                                                            false,
-                                                                           DSparkModelRole::COMMIT,
+                                                                           PyModelRole::DRAFT_COMMIT,
                                                                            draft_graph_allowed,
                                                                            track_dspark_cache_store_);
                 }
             } else if (test_model_factory) {
-                if (!is_dspark_ || role_type_ != RoleType::PREFILL) {
+                if (!is_block_draft_ || role_type_ != RoleType::PREFILL) {
                     draft_model_ = test_model_factory(draft_init_params);
                 }
-                if (is_dspark_) {
+                if (is_block_draft_) {
                     draft_commit_model_ = test_model_factory(draft_init_params);
                 }
             } else {
@@ -440,7 +477,9 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
         }
         const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
         d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
-        if (is_dspark_ && role_type_ != RoleType::PREFILL) {
+        RTP_LLM_CHECK_WITH_INFO(!is_dflash_ || !d2t_map_.defined(),
+                                "DFlash does not use a draft-to-target vocabulary map");
+        if (is_block_draft_ && role_type_ != RoleType::PREFILL && !is_dflash_ && !draft_caps_.owns_draft_sampling) {
             dspark_markov_w1_ = draft_weights.dspark_markov_w1;
             dspark_markov_w2_ = draft_weights.dspark_markov_w2;
             RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
@@ -471,7 +510,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             }
         }
         speculative_sampler_ = std::make_unique<speculative::SpeculativeSampler>(d2t_map_, propose_step_);
-        if (!is_dspark_) {
+        if (!is_block_draft_) {
             /** Each TP rank needs a greedy sampler to advance draft tokens without another broadcast. */
             fast_topk_sampler_ = std::make_unique<speculative::FastTopKSampler>(d2t_map_);
         }
@@ -485,6 +524,46 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
                                                                        cache_config,
                                                                        params.sp_config,
                                                                        warm_up_);
+    auto merge_config_shift_mode = [&params](mtp::DraftInputPolicy policy) {
+        if (!policy.has_explicit_draft_input_policy && !params.sp_config.sp_multimodal_shift_mode.empty()) {
+            policy.multimodal_shift_mode = mtp::parseMultimodalShiftMode(params.sp_config.sp_multimodal_shift_mode);
+        }
+        return policy;
+    };
+    if (ModelBase* hook_model = draft_commit_model_ ? draft_commit_model_.get() : draft_model_.get()) {
+        batch_stream_processor_->setDraftInputPolicy(merge_config_shift_mode(hook_model->draftInputPolicy()));
+        batch_stream_processor_->setDraftPrefillInputHook(
+            [hook_model](GptModelInputs& draft_input, const mtp::DraftPrefillHookContext& ctx, TensorHolder& holder) {
+                hook_model->prepareDraftPrefillInputs(draft_input, ctx, holder);
+            });
+    } else if (sp_enabled_) {
+        const py::object* policy_model = nullptr;
+        if (!params.py_sp_model.is_none()) {
+            policy_model = &params.py_sp_model;
+        } else if (propose_params != nullptr) {
+            if (propose_params->vanilla_model_params && !propose_params->vanilla_model_params->py_sp_model.is_none()) {
+                policy_model = &propose_params->vanilla_model_params->py_sp_model;
+            } else if (propose_params->vanilla_model_params
+                       && !propose_params->vanilla_model_params->py_model.is_none()) {
+                policy_model = &propose_params->vanilla_model_params->py_model;
+            } else if (propose_params->mtp_model_params_ && !propose_params->mtp_model_params_->empty()) {
+                const auto& first_mtp = propose_params->mtp_model_params_->front();
+                if (first_mtp && !first_mtp->py_sp_model.is_none()) {
+                    policy_model = &first_mtp->py_sp_model;
+                } else if (first_mtp && !first_mtp->py_model.is_none()) {
+                    policy_model = &first_mtp->py_model;
+                }
+            }
+        }
+        if (policy_model != nullptr) {
+            batch_stream_processor_->setDraftInputPolicy(
+                merge_config_shift_mode(mtp::queryDraftInputPolicy(*policy_model)));
+        } else if (!params.sp_config.sp_multimodal_shift_mode.empty()) {
+            mtp::DraftInputPolicy policy;
+            policy.multimodal_shift_mode = mtp::parseMultimodalShiftMode(params.sp_config.sp_multimodal_shift_mode);
+            batch_stream_processor_->setDraftInputPolicy(policy);
+        }
+    }
     LogitsProcessorFactory::init(params.model_config_,
                                  params.grammar_config,
                                  params.sp_config.tree_decode_config,
@@ -621,9 +700,9 @@ std::optional<ErrorInfo> PPExecutor::validateStream(const GenerateStream& stream
     }
     /** Requests with max_new_tokens == 0 need no generated tokens, so skip sampling compatibility checks. */
     if (sp_enabled && !config.isPrefillOnly()) {
-        if (sp_type == SP_TYPE_DSPARK && stream.maxBatchSize() != 1) {
+        if (isBlockDraftType(sp_type) && stream.maxBatchSize() != 1) {
             return ErrorInfo(ErrorCode::INVALID_PARAMS,
-                             "PP DSpARK does not support num_return_sequences > 1");
+                             "PP block-draft speculative decoding does not support num_return_sequences > 1");
         }
         if (auto error = LogitsProcessorFactory::validateMtpCompatibility(stream.getAllLogitsProcessorPtr());
             error.has_value()) {
@@ -926,7 +1005,7 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
     /** 1. Run draft prefill/COMMIT and sample the first MTP/EAGLE proposal token. */
     {
         RTP_LLM_PROFILE_SCOPE("executor.pp.draft_prefill");
-        if (is_dspark_) {
+        if (is_block_draft_) {
             /** COMMIT consumes target features; synchronize the sampled anchor later with PROPOSE inputs. */
             batch_stream_processor_->prepareDSparkCommitInput(draft_input, target_hidden_states, cp_enabled);
         } else {
@@ -939,9 +1018,14 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                                                                             hidden_states_d_t,
                                                                             buffer_holder_);
                 } else {
-                    batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(
-                        draft_input, target_hidden_states, sampler_output.token_ids, draft_next_position_ids, buffer_holder_,
-                        plan.middle_chunk_boundary_tokens);
+                    batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                                                    target_hidden_states,
+                                                                                    sampler_output.token_ids,
+                                                                                    draft_next_position_ids,
+                                                                                    buffer_holder_,
+                                                                                    plan.middle_chunk_boundary_tokens,
+                                                                                    plan.has_middle_chunk,
+                                                                                    plan.draft_shifted_multimodal);
                 }
             } else if (is_verify && draft_input_layout_ == mtp::DraftInputLayout::FIXED_WIDTH) {
                 /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its CUDA broadcasts. */
@@ -962,16 +1046,16 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
             }
         }
 
-        auto* draft_prefill_model = is_dspark_ ? draft_commit_model_.get() : draft_model_.get();
+        auto* draft_prefill_model = is_block_draft_ ? draft_commit_model_.get() : draft_model_.get();
         RTP_LLM_CHECK_WITH_INFO(draft_prefill_model != nullptr,
                                 "PP %s model is not initialized",
-                                is_dspark_ ? "DSpARK commit" : "draft prefill");
+                                is_block_draft_ ? "DSpARK commit" : "draft prefill");
         auto draft_prefill_output = forwardDraftModel(*draft_prefill_model, draft_input);
         if (middle_only && (role_type_ == RoleType::PREFILL || parallelism_config_.dp_size <= 1)) {
             return output;
         }
         /** DSpARK proposals use committed KV, so no last-hidden gathering is needed. */
-        if (!is_dspark_ && isStageRoot()) {
+        if (!is_block_draft_ && isStageRoot()) {
             /** With no final rows, use the first middle request for DP alignment and discard its proposals. */
             const auto proposal_rows = std::max<int64_t>(sampling_plan.sequence_lengths.numel(), 1);
             auto draft_logits = PPBatchStreamProcessor::gatherMtpProposalLogits(draft_prefill_output.logits, proposal_rows);
@@ -1016,32 +1100,114 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
         return output;
     }
 
-    /** 3. Generate DSpARK proposals or the remaining MTP/EAGLE draft tokens. */
+    /** 3. Generate DSpARK/DFlash block proposals or the remaining MTP/EAGLE draft tokens. */
     {
-        RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.pp.draft_decode(is_dspark=%d)", static_cast<int>(is_dspark_));
-        if (is_dspark_) {
+        RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.pp.draft_decode(is_block_draft=%d)", static_cast<int>(is_block_draft_));
+        if (is_block_draft_) {
             mtp::DSparkRoundState round_state;
+            auto                  build_pp_draft_sampling_inputs =
+                [&](const torch::Tensor& anchors, c10::Device dev) -> DraftSamplingInputs {
+                const int64_t        n           = sampling_plan.request_ids.numel();
+                const int64_t        anchor_rows = anchors.defined() ? anchors.numel() : 0;
+                const int64_t        target_rows = anchors.defined() ? std::max<int64_t>(n, anchor_rows) : n;
+                std::vector<float>   temps(static_cast<size_t>(target_rows), 0.0f);
+                std::vector<int32_t> top_k(static_cast<size_t>(target_rows), 0);
+                std::vector<float>   top_p(static_cast<size_t>(target_rows), 1.0f);
+                std::vector<bool>    stochastic(static_cast<size_t>(target_rows), false);
+                if (n > 0) {
+                    const auto* t_ptr     = sampling_plan.temperature.data_ptr<float>();
+                    const auto* k_ptr     = sampling_plan.top_k.data_ptr<int32_t>();
+                    const auto* p_ptr     = sampling_plan.top_p.data_ptr<float>();
+                    const auto* stoch_ptr = sampling_plan.spec_do_sample.data_ptr<bool>();
+                    for (int64_t i = 0; i < n; ++i) {
+                        temps[static_cast<size_t>(i)]      = t_ptr[i];
+                        top_k[static_cast<size_t>(i)]      = k_ptr[i];
+                        top_p[static_cast<size_t>(i)]      = p_ptr[i];
+                        stochastic[static_cast<size_t>(i)] = stoch_ptr[i];
+                    }
+                }
+                return mtp::populateDraftSamplingInputs(
+                    temps, top_k, top_p, stochastic, anchors, dev, buffer_holder_);
+            };
             if (isStageRoot()) {
                 round_state = batch_stream_processor_->prepareDSparkProposeRound(
                     draft_input, plan, sampling_output, buffer_holder_);
+                if (draft_caps_.owns_draft_sampling && draft_caps_.sample_method.empty()) {
+                    const auto dev = draft_input.combo_tokens.defined() ? draft_input.combo_tokens.device() :
+                                                                          round_state.anchors.device();
+                    draft_input.draft_sampling_inputs = build_pp_draft_sampling_inputs(round_state.anchors, dev);
+                }
             }
             tpSyncModelInputs(draft_input, parallelism_config_);
             auto draft_output = forwardDraftModel(*draft_model_, draft_input);
             if (isStageRoot() && !middle_only) {
-                const auto batch_size        = draft_input.input_lengths.numel();
-                auto       draft_temperature = batch_stream_processor_->prepareDSparkDraftTemperature(
-                    sampling_plan, draft_output.logits.device(), buffer_holder_);
-                output.proposals = speculative_sampler_->sampleDSparkDraft(draft_output.logits,
-                                                                           round_state.anchors,
-                                                                           draft_temperature,
-                                                                           dspark_markov_w1_,
-                                                                           dspark_markov_w2_,
-                                                                           draft_vocab_size_,
-                                                                           /*greedy=*/false);  // PP caches dense q below.
+                const auto batch_size = draft_input.input_lengths.numel();
+                if (draft_output.draft_tokens.defined()) {
+                    output.proposals =
+                        mtp::buildSamplerOutputFromPythonDraft(draft_output, batch_size, propose_step_);
+                } else if (draft_caps_.owns_draft_sampling && !draft_caps_.sample_method.empty()) {
+                    const auto dev = draft_output.logits.defined()        ? draft_output.logits.device() :
+                                     draft_output.hidden_states.defined() ? draft_output.hidden_states.device() :
+                                                                            round_state.anchors.device();
+                    auto       sampling_inputs   = build_pp_draft_sampling_inputs(round_state.anchors, dev);
+                    const bool point_mass_greedy = !sampling_inputs.do_sample;
+                    auto       sampled_out       = draft_model_->samplePythonDraft(draft_caps_.sample_method,
+                                                                       draft_output,
+                                                                       sampling_inputs,
+                                                                       draft_vocab_size_,
+                                                                       /*valid_vocab_size=*/0,
+                                                                       point_mass_greedy,
+                                                                       d2t_map_,
+                                                                       propose_step_);
+                    output.proposals =
+                        mtp::buildSamplerOutputFromPythonDraft(sampled_out, batch_size, propose_step_);
+                } else if (!is_dflash_ && dspark_markov_w1_.defined() && dspark_markov_w2_.defined()) {
+                    auto draft_temperature = batch_stream_processor_->prepareDSparkDraftTemperature(
+                        sampling_plan, draft_output.logits.device(), buffer_holder_);
+                    output.proposals = speculative_sampler_->sampleDSparkDraft(draft_output.logits,
+                                                                               round_state.anchors,
+                                                                               draft_temperature,
+                                                                               dspark_markov_w1_,
+                                                                               dspark_markov_w2_,
+                                                                               draft_vocab_size_,
+                                                                               /*greedy=*/false);  // PP caches dense q below.
+                } else if (draft_output.logits.defined()) {
+                    const auto* req_ids_ptr = sampling_plan.request_ids.data_ptr<RequestId>();
+                    const auto* t_ptr       = sampling_plan.temperature.data_ptr<float>();
+                    const auto* k_ptr       = sampling_plan.top_k.data_ptr<int32_t>();
+                    const auto* p_ptr       = sampling_plan.top_p.data_ptr<float>();
+                    const auto* stoch_ptr   = sampling_plan.spec_do_sample.data_ptr<bool>();
+                    std::vector<speculative::BlockDraftSamplingRequest> requests;
+                    requests.reserve(static_cast<size_t>(batch_size));
+                    for (int64_t i = 0; i < batch_size; ++i) {
+                        speculative::BlockDraftSamplingRequest req;
+                        req.temperature = t_ptr[i];
+                        req.top_k       = k_ptr[i];
+                        req.top_p       = p_ptr[i];
+                        req.stochastic  = stoch_ptr[i];
+                        if (req.stochastic && req.temperature != 0.0f) {
+                            const auto st_it = sampling_states_.find(req_ids_ptr[i]);
+                            if (st_it != sampling_states_.end() && st_it->second.sampling.generator.defined()) {
+                                req.generator = st_it->second.sampling.generator;
+                            }
+                        }
+                        requests.push_back(std::move(req));
+                    }
+                    output.proposals = speculative_sampler_->sampleBlockDraftFromLogits(
+                        draft_output.logits, requests, draft_vocab_size_);
+                } else {
+                    RTP_LLM_FAIL(
+                        "PP block draft model must return draft_tokens, declare owns_draft_sampling+sample_method, "
+                        "use DSpARK Markov weights, or return logits");
+                }
                 if (should_cache_draft_probs) {
                     const auto* request_ids = sampling_plan.request_ids.data_ptr<RequestId>();
+                    const bool  has_probs =
+                        !output.proposals.token_ids_are_point_mass && output.proposals.all_probs.defined();
                     for (int64_t request_idx = 0; request_idx < batch_size; ++request_idx) {
-                        dspark_q_.insert_or_assign(request_ids[request_idx], output.proposals.all_probs[request_idx]);
+                        dspark_q_.insert_or_assign(
+                            request_ids[request_idx],
+                            has_probs ? output.proposals.all_probs[request_idx] : torch::Tensor());
                     }
                 }
             }

@@ -109,3 +109,31 @@ py_test(
         "//conditions:default": {"gpu": "SM100_ARM_CU13", "gpu_count": "2"},
     }),
 )
+
+py_test(
+    name = "test_draft_interface",
+    srcs = ["test_draft_interface.py"],
+    data = ["//rtp_llm/models_py:speculative/draft_interface.py"],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "test_draft_sampling",
+    srcs = ["test_draft_sampling.py"],
+    data = ["//rtp_llm/models_py:speculative/draft_sampling.py"],
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:speculative_interface",
+    ],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "test_mtp_input_helpers",
+    srcs = ["test_mtp_input_helpers.py"],
+    data = ["//rtp_llm/models_py:speculative/mtp_input_helpers.py"],
+    deps = [
+        "//rtp_llm:torch",
+    ],
+    env = {"GPU_COUNT": "0"},
+)

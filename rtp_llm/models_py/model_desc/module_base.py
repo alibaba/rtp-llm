@@ -19,6 +19,10 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
 )
 from rtp_llm.models_py.modules import AttnImplFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    SpeculativeCapabilities,
+)
 from rtp_llm.ops.compute_ops import (
     KVCache,
     PyModelInitResources,
@@ -376,6 +380,133 @@ class GptModelBase(nn.Module):
                 f"{hidden.shape[0]} captured rows"
             )
         return hidden[:num_tokens]
+
+    def get_speculative_capabilities(self) -> SpeculativeCapabilities:
+        """Return speculative capability descriptor, probing legacy hooks by default."""
+        try:
+            shared_kv_fn = self.shared_target_kv_layers
+        except AttributeError:
+            shared_kv_fn = None
+        shared_kv = dict(shared_kv_fn()) if callable(shared_kv_fn) else {}
+
+        try:
+            pos_factor_fn = self.cuda_graph_position_id_len_factor
+        except AttributeError:
+            pos_factor_fn = None
+        pos_factor = int(pos_factor_fn()) if callable(pos_factor_fn) else None
+
+        try:
+            needs_ctx_kv_fn = self.needs_context_total_kv_length
+        except AttributeError:
+            needs_ctx_kv_fn = None
+        needs_ctx_kv = bool(needs_ctx_kv_fn()) if callable(needs_ctx_kv_fn) else None
+
+        try:
+            needs_verify_p1_fn = self.needs_target_verify_seq_len_plus_1
+        except AttributeError:
+            needs_verify_p1_fn = None
+        needs_verify_p1 = (
+            bool(needs_verify_p1_fn()) if callable(needs_verify_p1_fn) else True
+        )
+
+        try:
+            eager_owned_fn = self.eager_outputs_owned
+        except AttributeError:
+            eager_owned_fn = None
+        eager_owned = bool(eager_owned_fn()) if callable(eager_owned_fn) else False
+
+        try:
+            cg_hidden_fn = self.cuda_graph_input_hidden_size
+        except AttributeError:
+            cg_hidden_fn = None
+        cg_hidden = int(cg_hidden_fn()) if callable(cg_hidden_fn) else 0
+
+        try:
+            req_lanes_fn = self.cuda_graph_draft_prefill_uses_request_lanes
+        except AttributeError:
+            req_lanes_fn = None
+        req_lanes = bool(req_lanes_fn()) if callable(req_lanes_fn) else False
+
+        try:
+            skips_lm_head_fn = self.skips_lm_head_on_propose
+        except AttributeError:
+            skips_lm_head_fn = None
+        skips_lm_head = (
+            bool(skips_lm_head_fn()) if callable(skips_lm_head_fn) else False
+        )
+
+        try:
+            owns_draft_sampling_attr = self.owns_draft_sampling
+        except AttributeError:
+            owns_draft_sampling_attr = None
+        owns_draft_sampling = (
+            bool(owns_draft_sampling_attr())
+            if callable(owns_draft_sampling_attr)
+            else bool(owns_draft_sampling_attr)
+        )
+
+        try:
+            sample_draft_fn = self.sample_draft
+        except AttributeError:
+            sample_draft_fn = None
+        sample_method = "sample_draft" if callable(sample_draft_fn) else None
+
+        try:
+            forward_propose_fn = self.forward_propose
+        except AttributeError:
+            forward_propose_fn = None
+        propose_method = "forward_propose" if callable(forward_propose_fn) else "forward"
+
+        try:
+            forward_commit_fn = self.forward_commit
+        except AttributeError:
+            forward_commit_fn = None
+        commit_method = "forward_commit" if callable(forward_commit_fn) else None
+
+        try:
+            mtp_indexer_share = bool(self._mtp_indexer_share_enabled)
+        except AttributeError:
+            mtp_indexer_share = False
+
+        try:
+            clone_fn = self.clone_for_cuda_graph
+        except AttributeError:
+            clone_fn = None
+
+        return SpeculativeCapabilities(
+            propose_method=propose_method,
+            commit_method=commit_method,
+            owns_draft_sampling=owns_draft_sampling,
+            skips_lm_head_on_propose=skips_lm_head,
+            sample_method=sample_method,
+            skip_post_layers_on_commit=True,
+            needs_target_verify_seq_len_plus_1=needs_verify_p1,
+            needs_context_total_kv_length=needs_ctx_kv,
+            eager_outputs_owned=eager_owned,
+            cuda_graph_input_hidden_size=cg_hidden,
+            cuda_graph_position_id_len_factor=pos_factor,
+            cuda_graph_draft_prefill_uses_request_lanes=req_lanes,
+            supports_mtp_indexer_share=mtp_indexer_share,
+            requires_prefill_role_for_speculative_cp=False,
+            supports_shared_target_kv=bool(shared_kv),
+            shared_target_kv_layers=shared_kv,
+            supports_cuda_graph_clone=callable(clone_fn),
+        )
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        """Return prefill-to-draft input preparation policy."""
+        return DraftInputPolicy()
+
+    def prepare_draft_prefill_inputs(
+        self, inputs: PyModelInputs, draft_prefill_ctx: dict[str, Any]
+    ) -> Optional[PyModelInputs]:
+        """Optional hook for model-specific draft prefill input preparation."""
+        del inputs, draft_prefill_ctx
+        return None
+
+    def initialize_draft_resources(self, resources: Any) -> None:
+        """Optional hook to prepare draft/target shared runtime resources."""
+        del resources
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         raise NotImplementedError("forward method must be implemented in subclass")

@@ -1995,12 +1995,17 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     if (model_input.combo_position_ids.defined()) {
         next_position_ids = torch::empty({(int64_t)(batch_size * position_id_len_factor)}, torch::kInt32);
     }
-    size_t row = 0;
+    std::vector<int32_t> middle_boundary_tokens_vec;
+    size_t               row = 0;
     for (const auto& stream : all_streams) {
         const bool middle_chunk = stream->isMiddleChunk();
         for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row, ++row) {
             if (middle_chunk) {
-                tail_tokens.narrow(0, row, 1).fill_(stream->nextChunkBoundaryToken());
+                const int32_t boundary_tok = stream->nextChunkBoundaryToken();
+                tail_tokens.narrow(0, row, 1).fill_(boundary_tok);
+                if (draft_input_policy_.has_prepare_draft_prefill_hook) {
+                    middle_boundary_tokens_vec.push_back(boundary_tok);
+                }
             }
             if (next_position_ids.defined()) {
                 auto* positions = next_position_ids.data_ptr<int>() + row * position_id_len_factor;
@@ -2008,12 +2013,47 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
             }
         }
     }
+
+    torch::Tensor middle_chunk_boundary_tokens;
+    if (!middle_boundary_tokens_vec.empty()) {
+        middle_chunk_boundary_tokens =
+            torch::empty({static_cast<int64_t>(middle_boundary_tokens_vec.size()), 1},
+                         torch::TensorOptions(torch::kInt32).pinned_memory(true));
+        std::memcpy(middle_chunk_boundary_tokens.data_ptr<int32_t>(),
+                    middle_boundary_tokens_vec.data(),
+                    middle_boundary_tokens_vec.size() * sizeof(int32_t));
+        host_holder.hold_host(middle_chunk_boundary_tokens);
+    }
+
+    const bool orig_features_cuda = model_input.multimodal_features.has_value()
+                                    && !model_input.multimodal_features->empty()
+                                    && model_input.multimodal_features->front().is_cuda();
+    const bool prefer_cuda_features =
+        orig_features_cuda || (model_output.all_hidden_states.defined() && model_output.all_hidden_states.is_cuda())
+        || (model_input.combo_tokens.defined() && model_input.combo_tokens.is_cuda());
+
+    std::optional<mtp::ShiftedMultimodalInputs> prebuilt_shifted_mm;
+    if (draft_input_policy_.multimodal_shift_mode == mtp::MultimodalShiftMode::SHIFT_AFTER_TARGET && has_middle_chunk
+        && model_input_gatherer_config_.is_multimodal && stream_groups.has_multimodal_input()) {
+        const int64_t expected_tokens   = model_input.combo_tokens.defined() ? model_input.combo_tokens.numel() : -1;
+        const bool    mask_was_defined  = model_input.text_tokens_mask.defined() && model_input.text_tokens_mask.numel() > 0;
+        const bool    spans_was_defined = model_input.mm_features_spans.defined();
+        prebuilt_shifted_mm             = mtp::buildShiftedMultimodalInputsForDraftPrefill(
+            stream_groups, expected_tokens, mask_was_defined, spans_was_defined, host_holder, prefer_cuda_features);
+    }
     mtp::prepareDraftPrefillAfterTargetPrefill(model_input,
                                                model_output.all_hidden_states,
                                                tail_tokens,
                                                next_position_ids,
                                                position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               draft_input_policy_,
+                                               has_middle_chunk,
+                                               prebuilt_shifted_mm,
+                                               draft_prefill_input_hook_,
+                                               middle_chunk_boundary_tokens,
+                                               prefer_cuda_features,
+                                               model_input_gatherer_config_.is_multimodal);
 }
 
 void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInputs& model_input) const {

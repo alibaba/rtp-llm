@@ -35,10 +35,28 @@ public:
         dspark_confidence_hidden_logits_ = hidden_logits;
     };
 
+    void setDraftTokens(at::Tensor draft_tokens) {
+        draft_tokens_ = draft_tokens;
+    };
+
+    void setDraftProbs(at::Tensor draft_probs) {
+        draft_probs_ = draft_probs;
+    };
+
+    void setLogits(at::Tensor logits, int64_t rows_per_batch) {
+        logits_                = logits;
+        logits_rows_per_batch_ = rows_per_batch;
+    };
+
+    void setDraftPointMass(bool point_mass) {
+        draft_token_ids_are_point_mass_ = point_mass;
+    };
+
     CaptureMemoryHold() {}
 
     CaptureMemoryHold(at::Tensor hidden_states, torch_ext::PyModelInputs& inputs, bool is_embedding):
-        decoder_layer_hidden_states_(hidden_states) {
+        decoder_layer_hidden_states_(hidden_states),
+        captured_draft_sampling_do_sample_(inputs.draft_sampling_inputs.do_sample) {
         py_model_inputs_.attention_inputs.input_lengths         = inputs.attention_inputs.input_lengths;
         py_model_inputs_.attention_inputs.input_lengths_device  = inputs.attention_inputs.input_lengths_device;
         py_model_inputs_.attention_inputs.linear_replay         = inputs.attention_inputs.linear_replay;
@@ -81,6 +99,7 @@ public:
         py_model_inputs_.attention_inputs.decode_cu_seqlens        = inputs.attention_inputs.decode_cu_seqlens;
         py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device =
             inputs.attention_inputs.sequence_lengths_plus_1_device;
+        py_model_inputs_.draft_sampling_inputs = inputs.draft_sampling_inputs;
     }
 
 public:
@@ -93,6 +112,12 @@ public:
     at::Tensor mtp_target_hidden_states_;
     // V4.1 confidence-head hidden contributions: FP32 [tokens, 1].
     at::Tensor               dspark_confidence_hidden_logits_;
+    at::Tensor               draft_tokens_;
+    at::Tensor               draft_probs_;
+    at::Tensor               logits_;
+    int64_t                  logits_rows_per_batch_{0};
+    bool                     draft_token_ids_are_point_mass_{false};
+    bool                     captured_draft_sampling_do_sample_{false};
     torch_ext::PyModelInputs py_model_inputs_;
 };
 

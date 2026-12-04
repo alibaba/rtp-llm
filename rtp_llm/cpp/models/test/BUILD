@@ -59,6 +59,22 @@ cc_test(
     tags = ["L20_CU13"],
 )
 
+cc_test(
+    name = "py_speculative_capabilities_test",
+    srcs = ["PySpeculativeCapabilitiesTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/models:models",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps() + cuda13_torch_link_deps,
+    env = {"GPU_COUNT": "0"},
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 py_test(
     name = "model_inputs_replay_test",
     srcs = ["model_inputs_replay_test.py"],

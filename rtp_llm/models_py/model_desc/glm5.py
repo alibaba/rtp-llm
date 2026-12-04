@@ -720,6 +720,11 @@ class Glm5MoeModel(Glm5ModelBase):
             self._capture_canonical_final,
         )
 
+    def get_speculative_capabilities(self):
+        caps = super().get_speculative_capabilities()
+        caps.requires_prefill_role_for_speculative_cp = True
+        return caps
+
     def _capture_canonical_final(
         self, hidden_states: torch.Tensor, residual: torch.Tensor | None
     ) -> torch.Tensor:

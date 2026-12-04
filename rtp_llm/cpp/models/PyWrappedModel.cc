@@ -244,6 +244,9 @@ torch::Tensor PyWrappedModel::getMtpTargetHiddenStates(int64_t num_tokens) {
         return torch::Tensor();
     }
     py::gil_scoped_acquire gil;
+    if (has_before_mtp_target_hidden_read_hook_) {
+        py_model_.attr("on_before_mtp_target_hidden_read")(last_forward_used_cuda_graph_);
+    }
     if (!py::hasattr(py_model_, "get_mtp_target_hidden_states")) {
         return torch::Tensor();
     }
@@ -283,6 +286,35 @@ void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
 torch::Tensor PyWrappedModel::snapshotMtpIndexerTopk(int64_t batch_size) {
     py::gil_scoped_acquire gil;
     return py_model_.attr("snapshot_mtp_indexer_topk")(batch_size).cast<torch::Tensor>();
+}
+
+mtp::DraftInputPolicy PyWrappedModel::draftInputPolicy() const {
+    return draft_input_policy_;
+}
+
+void PyWrappedModel::prepareDraftPrefillInputs(GptModelInputs&                     draft_input,
+                                               const mtp::DraftPrefillHookContext& ctx,
+                                               TensorHolder&                       host_holder) {
+    mtp::invokePythonDraftPrefillHook(py_model_, draft_input, ctx, host_holder);
+}
+
+GptModelOutputs PyWrappedModel::samplePythonDraft(const std::string&         sample_method,
+                                                  const GptModelOutputs&     propose_output,
+                                                  const DraftSamplingInputs& sampling_inputs,
+                                                  size_t                     draft_vocab_size,
+                                                  int64_t                    valid_vocab_size,
+                                                  bool                       point_mass_greedy,
+                                                  const torch::Tensor&       d2t_map,
+                                                  int64_t                    propose_step) {
+    return invokePythonDraftSampleMethod(py_model_,
+                                         sample_method,
+                                         propose_output,
+                                         sampling_inputs,
+                                         draft_vocab_size,
+                                         valid_vocab_size,
+                                         point_mass_greedy,
+                                         d2t_map,
+                                         propose_step);
 }
 
 PyWrappedModel::~PyWrappedModel() {
@@ -1140,7 +1172,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
         pending_attention_metadata_ = {};
 #endif
         attention_inputs = buildPyAttentionInputs(
-            inputs, enable_cuda_graph_ && (inputs.is_target_verify || dspark_model_role_ != DSparkModelRole::NONE));
+            inputs, enable_cuda_graph_ && (inputs.is_target_verify || model_role_ != PyModelRole::STANDARD));
         attention_inputs.is_s_padded = inputs.warmup || inputs.is_fake_stream;
     }
     if (!inputs.warmup && inputs.pd_separation) {
@@ -1416,6 +1448,25 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             py_model_inputs.engram_token_windows = inputs.engram_token_windows.to(torch::kCUDA, /*non_blocking=*/true);
         }
         py_model_inputs.pp_intermediates = inputs.pp_intermediates;
+        if (inputs.draft_sampling_inputs.defined()) {
+            auto stage_sampling_tensor = [this](const torch::Tensor& t) -> torch::Tensor {
+                if (!t.defined()) {
+                    return t;
+                }
+                if (t.is_cuda()) {
+                    return t;
+                }
+                buffer_holder_.hold_host(t);
+                return t.to(torch::kCUDA, /*non_blocking=*/true);
+            };
+            py_model_inputs.draft_sampling_inputs.temperatures =
+                stage_sampling_tensor(inputs.draft_sampling_inputs.temperatures);
+            py_model_inputs.draft_sampling_inputs.top_k = stage_sampling_tensor(inputs.draft_sampling_inputs.top_k);
+            py_model_inputs.draft_sampling_inputs.top_p = stage_sampling_tensor(inputs.draft_sampling_inputs.top_p);
+            py_model_inputs.draft_sampling_inputs.anchors =
+                stage_sampling_tensor(inputs.draft_sampling_inputs.anchors);
+            py_model_inputs.draft_sampling_inputs.do_sample = inputs.draft_sampling_inputs.do_sample;
+        }
 #if USING_CUDA
         if (pending_attention_metadata_.cu_seqlens) {
             // Async preparation can allocate on another stream. These live
@@ -1460,6 +1511,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         }
         const bool can_run_graph = moe_forward_allows_graph_ && !capture_hidden_states && enable_cuda_graph_ && graph_runner != nullptr
                                    && graph_runner->canRun(py_model_inputs, graph_state);
+        last_forward_used_cuda_graph_ = can_run_graph;
         if (!capture_hidden_states && !inputs.warmup && !dspark_graph_budgets_.empty()
             && py_model_inputs.attention_inputs.is_target_verify) {
             RTP_LLM_CHECK_WITH_INFO(
@@ -1468,7 +1520,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 "Normal decode requires a captured budget and batch bucket; eager fallback is disabled. "
                 "A seeded stream uses the same bounded geometry as the rest of its batch, so a miss here means "
                 "the round's width did not match any captured budget.",
-                dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
+                model_role_ == PyModelRole::DRAFT_COMMIT ? "commit" : "target",
                 py_model_inputs.attention_inputs.is_packed_target_verify,
                 py_model_inputs.attention_inputs.input_lengths.size(0),
                 py_model_inputs.input_ids.numel());
@@ -1520,7 +1572,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 const auto& budget = dspark_graph_budgets_[*index];
                 RTP_LLM_PROFILE_SCOPE_DYNAMIC(
                     "py_model.dspark_graph(role=%s,budget=%d,batch=%d,logical_rows=%d,graph_rows=%d)",
-                    dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
+                    model_role_ == PyModelRole::DRAFT_COMMIT ? "commit" : "target",
                     budget.budget,
                     graph_state.current_batch_size,
                     graph_state.seq_len_sum,
@@ -1601,28 +1653,79 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             /** Non-tail stages may return only boundary tensors; leave their layout intact for the next stage. */
             return finalize_outputs(attach_model_outputs(GptModelOutputs{}));
         }
+        const bool py_direct_outputs =
+            model_role_ != PyModelRole::STANDARD
+            && (py_model_outputs.draft_tokens.defined() || py_model_outputs.logits.defined()
+                || (model_role_ == PyModelRole::DRAFT_PROPOSE && caps_.skips_lm_head_on_propose));
+        const bool can_skip_role_clone =
+            (model_role_ == PyModelRole::DRAFT_COMMIT)
+            || (!py_direct_outputs && model_role_ == PyModelRole::DRAFT_PROPOSE && !inputs.skip_lm_head
+                && weights_.lm_head != nullptr && !inputs.need_all_logits && inputs.lm_output_indexes.defined()
+                && has_context_request);
+        auto clone_output = [](const torch::Tensor& src) -> torch::Tensor {
+            if (!src.defined()) {
+                return src;
+            }
+#if USING_CUDA
+            if (src.is_cuda() && src.is_contiguous() && src.nbytes() > 0) {
+                auto               dst = torch::empty_like(src);
+                FusedD2DCopyParams copy_params;
+                copy_params.add(src.data_ptr(), dst.data_ptr(), src.nbytes());
+                fusedCopy(copy_params);
+                return dst;
+            }
+#endif
+            return src.clone();
+        };
         // The Python output is always canonical final hidden state. Capture is
         // an optional packed side payload and must never replace this tensor.
         torch::Tensor hidden_states;
-        if (!capture_hidden_states || dspark_model_role_ != DSparkModelRole::NONE) {
-            hidden_states = dspark_model_role_ == DSparkModelRole::PROPOSE ?
-                                py_model_outputs.hidden_states : py_model_outputs.hidden_states.clone();
-        }
-        if (dspark_model_role_ != DSparkModelRole::NONE) {
-            if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
-                // Python returns normalized [B*gamma, hidden_dim]. Reuse the
-                // regular C++ lm_head and TP logits gather for every proposal
-                // row; the speculative executor owns only Markov sampling.
-                return finalize_outputs(
-                    attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
+        if (!capture_hidden_states || model_role_ != PyModelRole::STANDARD) {
+            const bool skip_hidden_clone =
+                capture_hidden_states || (!can_run_graph && resolveEagerOutputsOwned(model_role_, caps_))
+                || can_skip_role_clone;
+            if (skip_hidden_clone || !py_model_outputs.hidden_states.defined()) {
+                hidden_states = py_model_outputs.hidden_states;
+            } else {
+                hidden_states = clone_output(py_model_outputs.hidden_states);
             }
-            // Commit only updates the draft KV cache and has no logits
-            // consumer. Preserve its row-aligned hidden output for the common
-            // CUDA graph contract without running lm_head.
-            GptModelOutputs outputs;
-            outputs.hidden_states     = hidden_states;
-            outputs.all_hidden_states = hidden_states;
-            return finalize_outputs(attach_model_outputs(std::move(outputs)));
+        }
+        if (model_role_ != PyModelRole::STANDARD) {
+            const bool clone_graph_outputs = can_run_graph || !resolveEagerOutputsOwned(model_role_, caps_);
+            if (py_model_outputs.draft_tokens.defined()) {
+                GptModelOutputs outputs;
+                outputs.draft_tokens =
+                    clone_graph_outputs ? clone_output(py_model_outputs.draft_tokens) : py_model_outputs.draft_tokens;
+                outputs.draft_probs =
+                    clone_graph_outputs ? clone_output(py_model_outputs.draft_probs) : py_model_outputs.draft_probs;
+                outputs.logits = clone_graph_outputs ? clone_output(py_model_outputs.logits) : py_model_outputs.logits;
+                outputs.draft_token_ids_are_point_mass = py_model_outputs.draft_token_ids_are_point_mass;
+                outputs.hidden_states                  = hidden_states;
+                outputs.all_hidden_states              = hidden_states;
+                return finalize_outputs(attach_model_outputs(std::move(outputs)));
+            }
+            if (py_model_outputs.logits.defined()) {
+                GptModelOutputs outputs;
+                outputs.logits =
+                    clone_graph_outputs ? clone_output(py_model_outputs.logits) : py_model_outputs.logits;
+                outputs.hidden_states     = hidden_states;
+                outputs.all_hidden_states = hidden_states;
+                return finalize_outputs(attach_model_outputs(std::move(outputs)));
+            }
+            if (resolveSkipPostLayersOnCommit(model_role_, caps_)
+                || (model_role_ == PyModelRole::DRAFT_PROPOSE && caps_.skips_lm_head_on_propose)) {
+                GptModelOutputs outputs;
+                outputs.hidden_states     = hidden_states;
+                outputs.all_hidden_states = hidden_states;
+                return finalize_outputs(attach_model_outputs(std::move(outputs)));
+            }
+            RTP_LLM_CHECK_WITH_INFO(
+                !(model_role_ == PyModelRole::DRAFT_PROPOSE && caps_.owns_draft_sampling && !weights_.lm_head),
+                "DRAFT_PROPOSE with owns_draft_sampling=true returned neither draft_tokens nor logits "
+                "with skips_lm_head_on_propose=false and null lm_head");
+            // Python returns normalized [B*gamma, hidden_dim]. Reuse the
+            // regular C++ lm_head and TP logits gather for every proposal row.
+            return finalize_outputs(attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
         }
         if (capture_hidden_states) {
             enum class CaptureStatus : int32_t { FATAL = -1, HARD_ERROR = 0, RECOVERABLE_ERROR = 1, SUCCESS = 2 };
@@ -2119,6 +2222,10 @@ void PyWrappedModel::holdInputsHostBuffers(const GptModelInputs& inputs) {
     buffer_holder_.hold_host(inputs.request_pd_separation);
     buffer_holder_.hold_host(inputs.request_deadline_ms);
     buffer_holder_.hold_host(inputs.cache_keys);
+    buffer_holder_.hold_host(inputs.draft_sampling_inputs.temperatures);
+    buffer_holder_.hold_host(inputs.draft_sampling_inputs.top_k);
+    buffer_holder_.hold_host(inputs.draft_sampling_inputs.top_p);
+    buffer_holder_.hold_host(inputs.draft_sampling_inputs.anchors);
 }
 
 }  // namespace rtp_llm

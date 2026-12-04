@@ -523,6 +523,21 @@ class QwenV2MTPWeight(QWenV2Weight):
 
 class QwenV2MTP(QWenV2):
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config: ModelConfig):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:
         config = super()._create_config(ckpt_path)
         config.moe_layer_index = [i for i in range(config.num_layers)]

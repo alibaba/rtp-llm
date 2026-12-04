@@ -203,6 +203,21 @@ class Glm5MtpWeight(Glm5Weight):
 class Glm5Mtp(Glm5):
 
     @classmethod
+    def speculative_draft_input_policy(cls, draft_model_config):
+        from rtp_llm.models_py.speculative.draft_interface import (
+            DraftInputPolicy,
+            MultimodalShiftMode,
+        )
+
+        del draft_model_config
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.NONE,
+            has_prepare_draft_prefill_hook=False,
+        )
+
+    @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)
         num_main_layers = config.num_layers
@@ -222,6 +237,7 @@ class Glm5Mtp(Glm5):
         config.num_layers = num_mtp_layers
         config.moe_layer_index = [i for i in range(config.num_layers)]
         config.is_mtp = True
+        config.supports_mtp_indexer_share = True
         # Keep DSA enabled on the MTP layer to match HF ckpt (layer 78 ships
         # indexer weights) and to match sglang/vllm (both build the indexer
         # gated on ``hasattr(config, "index_topk")`` / ``is_deepseek_dsa(config)``

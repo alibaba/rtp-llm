@@ -57,6 +57,7 @@ extern char** environ;
 #include "rtp_llm/cpp/models/SampleInfos.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
+#include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -131,8 +132,35 @@ private:
 }  // namespace
 #endif
 
+namespace {
+
+void ensureMtpTestPythonInitialized() {
+    static const bool initialized = []() {
+        new py::scoped_interpreter();
+        /** Resolve Python OpenSSL modules before the executable's linked BoringSSL symbols. */
+        py::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+        py::module_::import("torch");
+        new py::gil_scoped_release();
+        return true;
+    }();
+    (void)initialized;
+}
+
+}  // namespace
+
 TEST(MtpExecutorPolicyTest, DraftInitKeepsEplbDisabled) {
-    py::scoped_interpreter interpreter;
+    ensureMtpTestPythonInitialized();
+    py::gil_scoped_acquire gil;
     EngineInitParams       base_params;
     py::dict               py_model;
     base_params.eplb_config.eplb_mode                    = EplbMode::ALL;
@@ -3227,9 +3255,10 @@ struct PublicationCase {
 class PublicationCollectives {
 public:
     explicit PublicationCollectives(std::function<bool(bool)> reduce) {
-        ops_ = py::module_::import("types").attr("ModuleType")("mtp_publication_test").cast<py::module_>();
-        registerExecCtxOps(ops_);
-        ops_.attr("register_comm_ops")(
+        py::gil_scoped_acquire gil;
+        ops_.emplace(py::module_::import("types").attr("ModuleType")("mtp_publication_test").cast<py::module_>());
+        registerExecCtxOps(*ops_);
+        ops_->attr("register_comm_ops")(
             py::cpp_function([](const std::vector<torch::Tensor>&, int64_t root, int mode) {
                 EXPECT_EQ(root, 0);
                 EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
@@ -3246,11 +3275,15 @@ public:
     }
 
     ~PublicationCollectives() {
-        ops_.attr("clear_comm_ops")();
+        py::gil_scoped_acquire gil;
+        if (ops_.has_value()) {
+            ops_->attr("clear_comm_ops")();
+            ops_.reset();
+        }
     }
 
 private:
-    py::module_ ops_;
+    std::optional<py::module_> ops_;
 };
 
 }  // namespace
@@ -3258,28 +3291,10 @@ private:
 class MtpExecutorPublicationTest: public MtpExecutorTest, public ::testing::WithParamInterface<PublicationCase> {
 public:
     static void SetUpTestSuite() {
-        interpreter_ = std::make_unique<py::scoped_interpreter>();
-        /** Resolve Python OpenSSL modules before the executable's linked BoringSSL symbols. */
-        py::exec(R"(
-import os
-import sys
-flags = sys.getdlopenflags()
-try:
-    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
-    import hashlib
-    import ssl
-finally:
-    sys.setdlopenflags(flags)
-)");
-        py::module_::import("torch");
+        ensureMtpTestPythonInitialized();
     }
 
-    static void TearDownTestSuite() {
-        interpreter_.reset();
-    }
-
-private:
-    inline static std::unique_ptr<py::scoped_interpreter> interpreter_;
+    static void TearDownTestSuite() {}
 };
 
 TEST_P(MtpExecutorPublicationTest, DispatchesOnlyAfterAllRanksPublishBothModels) {
@@ -6073,6 +6088,471 @@ TEST_F(MtpExecutorTest, testDSparkExactJointSmallTopKUsesFullVocabularyTopPAndRe
         EXPECT_GT(d[2], 0.0f);
         for (int i = 3; i < vocab; ++i)
             EXPECT_EQ(d[i], 0.0f);
+    }
+}
+
+TEST_F(MtpExecutorTest, AliasSharedTargetKvLayout) {
+    auto shared_spec = rtp_llm::test::makeResolvedMhaSpec(DataType::TYPE_BF16, 1, 1, 1, "shared_kv");
+    auto idx_spec    = rtp_llm::test::makeResolvedMhaSpec(DataType::TYPE_BF16, 1, 1, 1, "indexer_kv");
+    auto aux_spec    = rtp_llm::test::makeResolvedMhaSpec(DataType::TYPE_BF16, 1, 1, 1, "aux_kv");
+
+    std::vector<LayerBase> t_layers;
+    for (int i = 0; i < 6; ++i) {
+        t_layers.push_back(LayerBase{.layer_id = i, .group_tags = {"shared_kv", "indexer_kv"}});
+    }
+    std::vector<LayerBase> d_layers;
+    for (int i = 0; i < 2; ++i) {
+        d_layers.push_back(LayerBase{.layer_id = i, .group_tags = {"shared_kv", "aux_kv"}});
+    }
+
+    auto topo_target = CacheTopology::create(
+        std::vector<GroupBase>{
+            GroupBase{.tag = "shared_kv", .spec = shared_spec, .policy = {}},
+            GroupBase{.tag = "indexer_kv", .spec = idx_spec, .policy = {}},
+        },
+        std::move(t_layers));
+    auto topo_draft = CacheTopology::create(
+        std::vector<GroupBase>{
+            GroupBase{.tag = "shared_kv", .spec = shared_spec, .policy = {}},
+            GroupBase{.tag = "aux_kv", .spec = aux_spec, .policy = {}},
+        },
+        std::move(d_layers));
+
+    const auto                      opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+    std::vector<BlockBufferPtrInfo> t_shared(6), t_idx(6), d_shared(2), d_aux(2);
+    for (int i = 0; i < 6; ++i) {
+        t_shared[i].kv_addr = torch::full({4, 16}, static_cast<float>(100 + i), opts_bf16);
+        t_idx[i].kv_addr    = torch::full({4, 8}, static_cast<float>(200 + i), opts_bf16);
+    }
+    for (int i = 0; i < 2; ++i) {
+        d_shared[i].kv_addr = torch::full({4, 16}, static_cast<float>(i), opts_bf16);
+        d_aux[i].kv_addr    = torch::full({4, 8}, static_cast<float>(50 + i), opts_bf16);
+    }
+
+    GroupedCacheLayerLayout target_layout(
+        topo_target, {{"shared_kv", CacheLayerLayout(t_shared)}, {"indexer_kv", CacheLayerLayout(t_idx)}});
+    GroupedCacheLayerLayout draft_layout(
+        topo_draft, {{"shared_kv", CacheLayerLayout(d_shared)}, {"aux_kv", CacheLayerLayout(d_aux)}});
+
+    // 1. Out-of-range target layer id leaves draft_layout unchanged and reports reason.
+    std::string reason;
+    EXPECT_FALSE(mtp::aliasSharedTargetKvLayout(target_layout, draft_layout, {{"shared_kv", {2, 99}}}, &reason));
+    EXPECT_FALSE(reason.empty());
+    EXPECT_EQ(draft_layout.at("shared_kv", 0).kv_addr.data_ptr(), d_shared[0].kv_addr.data_ptr());
+
+    // 2. Shape mismatch leaves draft_layout unchanged.
+    auto bad_t_shared      = t_shared;
+    bad_t_shared[4].kv_addr = torch::empty({4, 32}, opts_bf16);
+    GroupedCacheLayerLayout bad_target(
+        topo_target, {{"shared_kv", CacheLayerLayout(bad_t_shared)}, {"indexer_kv", CacheLayerLayout(t_idx)}});
+    reason.clear();
+    EXPECT_FALSE(mtp::aliasSharedTargetKvLayout(bad_target, draft_layout, {{"shared_kv", {2, 4}}}, &reason));
+    EXPECT_FALSE(reason.empty());
+    EXPECT_EQ(draft_layout.at("shared_kv", 1).kv_addr.data_ptr(), d_shared[1].kv_addr.data_ptr());
+
+    // 3. Valid mapping aliases shared_kv[0,1] -> target[2,4] while preserving aux_kv.
+    reason.clear();
+    ASSERT_TRUE(mtp::aliasSharedTargetKvLayout(target_layout, draft_layout, {{"shared_kv", {2, 4}}}, &reason));
+    EXPECT_EQ(draft_layout.at("shared_kv", 0).kv_addr.data_ptr(), t_shared[2].kv_addr.data_ptr());
+    EXPECT_EQ(draft_layout.at("shared_kv", 1).kv_addr.data_ptr(), t_shared[4].kv_addr.data_ptr());
+    EXPECT_EQ(draft_layout.at("aux_kv", 0).kv_addr.data_ptr(), d_aux[0].kv_addr.data_ptr());
+    EXPECT_EQ(draft_layout.at("aux_kv", 1).kv_addr.data_ptr(), d_aux[1].kv_addr.data_ptr());
+}
+
+TEST_F(MtpExecutorPublicationTest, InitCallsInitializeDraftResourcesAndClonesViaCapabilities) {
+    py::gil_scoped_acquire gil;
+    auto                   main_mod = py::module_::import("__main__");
+    if (!py::detail::get_type_info(typeid(torch_ext::PyModelInitResources), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+
+    py::dict scope;
+    py::exec(R"(
+class FakeDraftModel:
+    def __init__(self, tag="base"):
+        self.tag = tag
+        self.init_resource_calls = []
+        self.clones = []
+        self.initialize_calls = 0
+
+    def get_speculative_capabilities(self):
+        return {
+            "propose_method": "forward_propose",
+            "commit_method": "forward_commit",
+            "supports_cuda_graph_clone": True,
+            "skip_post_layers_on_commit": False,
+        }
+
+    def get_draft_input_policy(self):
+        return {
+            "multimodal_shift_mode": "none",
+            "has_prepare_draft_prefill_hook": True,
+        }
+
+    def prepare_draft_prefill_inputs(self, draft_input, ctx):
+        return draft_input
+
+    def initialize_draft_resources(self, resources):
+        self.init_resource_calls.append(
+            (self.tag, resources.max_target_n_blocks, resources.shared_target_kv_aliased, resources.is_commit_wrapper)
+        )
+
+    def clone_for_cuda_graph(self, share_mega_buf=False):
+        cloned = type(self)(tag="commit_clone")
+        self.clones.append((cloned, share_mega_buf))
+        return cloned
+
+    def run_post_layers(self, *args, **kwargs):
+        return None
+
+    def initialize(self, _resources):
+        self.initialize_calls += 1
+        return True
+
+    def forward_propose(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_commit(self, inputs, fmha_impl=None):
+        return None
+
+draft_model = FakeDraftModel(tag="draft")
+)",
+             py::globals(),
+             scope);
+
+    CustomConfig               config;
+    ModelConfig                model_config;
+    RuntimeConfig              runtime_config;
+    KVCacheConfig              kv_cache_config;
+    SpeculativeExecutionConfig sp_config;
+    model_config.max_seq_len          = 64;
+    model_config.vocab_size           = 64;
+    model_config.num_layers           = 1;
+    sp_config.type                    = SP_TYPE_DSPARK;
+    sp_config.gen_num_per_cycle       = 3;
+    sp_config.sp_dspark_mask_token_id = 63;
+
+    EngineInitParams params                   = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.sp_config                          = sp_config;
+    params.hw_kernel_config.enable_cuda_graph = false;
+    params.py_model                           = py::none();
+    params.py_sp_model                        = scope["draft_model"];
+    {
+        auto markov_options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+        params.gpt_weights.dspark_markov_w1 =
+            torch::zeros({static_cast<int64_t>(model_config.vocab_size), 1}, markov_options);
+        params.gpt_weights.dspark_markov_w2 =
+            torch::zeros({static_cast<int64_t>(model_config.vocab_size), 1}, markov_options);
+    }
+
+    ModelConfig score_cache_cfg = params.model_config_;
+    score_cache_cfg.num_layers  = 1;
+    setDefaultMhaKVCacheSpecDescs(score_cache_cfg);
+    score_cache_cfg.data_type                           = rtp_llm::TYPE_INT8;
+    score_cache_cfg.attn_config.kv_head_num             = 128;
+    score_cache_cfg.attn_config.size_per_head           = 256;
+    score_cache_cfg.attn_config.tokens_per_block        = 2;
+    score_cache_cfg.attn_config.kernel_tokens_per_block = 2;
+    score_cache_cfg.attn_config.kv_cache_dtype          = KvCacheDataType::BASE;
+
+    ModelConfig   draft_cache_cfg = score_cache_cfg;
+    KVCacheConfig test_kv_cfg;
+    test_kv_cfg.test_block_num            = 10;
+    test_kv_cfg.seq_size_per_block        = 2;
+    test_kv_cfg.kernel_seq_size_per_block = 2;
+
+    auto cache_sp_cfg              = sp_config;
+    cache_sp_cfg.gen_num_per_cycle = 1;
+    auto cache_config              = CacheConfigCreator::createConfig(score_cache_cfg,
+                                                         params.parallelism_config,
+                                                         test_kv_cfg,
+                                                         cache_sp_cfg,
+                                                         &draft_cache_cfg,
+                                                         /*is_mtp=*/true,
+                                                         /*is_eagle=*/false);
+    cache_config.finalizeBlockNums(10, params.runtime_config);
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    auto mtp_model_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    auto mtp_params       = std::make_unique<EngineInitParams>(params);
+    mtp_model_params->push_back(std::move(mtp_params));
+    auto propose_params = std::make_unique<ProposeModelEngineInitParams>(
+        SP_TYPE_DSPARK, sp_config.gen_num_per_cycle, std::move(mtp_model_params));
+
+    MtpExecutor executor(params, propose_params, cache_manager, /*kv_cache_group_num=*/1, /*warm_up=*/false);
+
+    py::list base_calls = scope["draft_model"].attr("init_resource_calls");
+    ASSERT_EQ(py::len(base_calls), 1u);
+    auto base_tuple = base_calls[0].cast<py::tuple>();
+    EXPECT_EQ(base_tuple[0].cast<std::string>(), "draft");
+    EXPECT_GT(base_tuple[1].cast<int64_t>(), 0);
+    EXPECT_FALSE(base_tuple[2].cast<bool>());
+    EXPECT_FALSE(base_tuple[3].cast<bool>());
+
+    py::list clones = scope["draft_model"].attr("clones");
+    ASSERT_EQ(py::len(clones), 1u);
+    auto     cloned_pair = clones[0].cast<py::tuple>();
+    py::list clone_calls = cloned_pair[0].attr("init_resource_calls");
+    ASSERT_EQ(py::len(clone_calls), 1u);
+    auto clone_tuple = clone_calls[0].cast<py::tuple>();
+    EXPECT_EQ(clone_tuple[0].cast<std::string>(), "commit_clone");
+    EXPECT_EQ(clone_tuple[1].cast<int64_t>(), base_tuple[1].cast<int64_t>());
+    EXPECT_TRUE(clone_tuple[3].cast<bool>());
+
+    EXPECT_EQ(executor.batch_stream_processor_->draft_input_policy_.multimodal_shift_mode,
+              mtp::MultimodalShiftMode::NONE);
+    EXPECT_TRUE(executor.batch_stream_processor_->draft_input_policy_.has_prepare_draft_prefill_hook);
+}
+
+TEST_F(MtpExecutorPublicationTest, testOwnsDraftSamplingSkipsMarkovWeightsAndUsesPythonDraftTokens) {
+    py::gil_scoped_acquire gil;
+    auto                   main_mod = py::module_::import("__main__");
+    if (!py::detail::get_type_info(typeid(torch_ext::PyModelInitResources), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+    py::dict scope;
+    py::exec(R"(
+class OwnedSamplingDraftModel:
+    def initialize(self, _resources):
+        return True
+
+    def prepare_fmha_impl(self, *args, **kwargs):
+        return None
+
+    def run_post_layers(self, *args, **kwargs):
+        return None
+
+    def forward(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_propose(self, inputs, fmha_impl=None):
+        return None
+
+    def forward_commit(self, inputs, fmha_impl=None):
+        return None
+
+    def get_speculative_capabilities(self):
+        return {
+            "owns_draft_sampling": True,
+            "skips_lm_head_on_propose": True,
+        }
+owned_model = OwnedSamplingDraftModel()
+)",
+             py::globals(),
+             scope);
+
+    constexpr int32_t          gamma = 3;
+    CustomConfig               config;
+    ModelConfig                model_config;
+    RuntimeConfig              runtime_config;
+    KVCacheConfig              kv_cache_config;
+    SpeculativeExecutionConfig sp_config;
+    model_config.max_seq_len          = 64;
+    model_config.vocab_size           = 64;
+    model_config.num_layers           = 1;
+    sp_config.type                    = SP_TYPE_DSPARK;
+    sp_config.gen_num_per_cycle       = gamma;
+    sp_config.sp_dspark_mask_token_id = 63;
+
+    EngineInitParams params                   = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.sp_config                          = sp_config;
+    params.hw_kernel_config.enable_cuda_graph = false;
+    params.py_model                           = py::none();
+    params.py_sp_model                        = scope["owned_model"];
+
+    ModelConfig score_cache_cfg = params.model_config_;
+    score_cache_cfg.num_layers  = 1;
+    setDefaultMhaKVCacheSpecDescs(score_cache_cfg);
+    score_cache_cfg.data_type                           = rtp_llm::TYPE_INT8;
+    score_cache_cfg.attn_config.kv_head_num             = 128;
+    score_cache_cfg.attn_config.size_per_head           = 256;
+    score_cache_cfg.attn_config.tokens_per_block        = 2;
+    score_cache_cfg.attn_config.kernel_tokens_per_block = 2;
+    score_cache_cfg.attn_config.kv_cache_dtype          = KvCacheDataType::BASE;
+
+    ModelConfig   draft_cache_cfg = score_cache_cfg;
+    KVCacheConfig test_kv_cfg;
+    test_kv_cfg.test_block_num            = 10;
+    test_kv_cfg.seq_size_per_block        = 2;
+    test_kv_cfg.kernel_seq_size_per_block = 2;
+
+    auto cache_sp_cfg              = sp_config;
+    cache_sp_cfg.gen_num_per_cycle = 1;
+    auto cache_config              = CacheConfigCreator::createConfig(score_cache_cfg,
+                                                         params.parallelism_config,
+                                                         test_kv_cfg,
+                                                         cache_sp_cfg,
+                                                         &draft_cache_cfg,
+                                                         /*is_mtp=*/true,
+                                                         /*is_eagle=*/false);
+    cache_config.finalizeBlockNums(10, params.runtime_config);
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    // Deliberately construct with owns_draft_sampling == true without any legacy Markov weights.
+    auto mtp_model_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    auto mtp_params       = std::make_unique<EngineInitParams>(params);
+    mtp_model_params->push_back(std::move(mtp_params));
+    auto propose_params =
+        std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_DSPARK, gamma, std::move(mtp_model_params));
+
+    MtpExecutor owned_executor(params, propose_params, cache_manager, /*kv_cache_group_num=*/1, /*warm_up=*/false);
+    EXPECT_TRUE(owned_executor.draft_caps_.owns_draft_sampling);
+
+    // Verify runDSparkProposal consumes GptModelOutputs::draft_tokens directly without touching Markov.
+    auto stream = createContextStream(params.model_config_, params.runtime_config, ResourceContext{}, {0, 1});
+    auto sp_buffer          = std::make_shared<SpeculativeExecutorStreamOutput>();
+    sp_buffer->propose_step = gamma;
+    sp_buffer->tokens       = torch::empty({1, 1}, torch::kInt32);
+    stream->setSPOutputBuffer(sp_buffer);
+    StreamGroups stream_groups({stream});
+
+    GptModelOutputs propose_out;
+    propose_out.draft_tokens                   = torch::tensor({{2, 1, 3}}, torch::kInt32).cuda();
+    propose_out.draft_token_ids_are_point_mass = true;
+    auto fake_draft                            = std::make_unique<FakeModel>();
+    fake_draft->setSkipInputCheck(true);
+    fake_draft->setOutputs({propose_out});
+    owned_executor.draft_model_ = std::move(fake_draft);
+
+    GptModelInputs proposal_input;
+    proposal_input.combo_tokens      = torch::tensor({1, 63, 63}, torch::kInt32);
+    proposal_input.input_lengths     = torch::tensor({gamma}, torch::kInt32);
+    proposal_input.prefix_lengths    = torch::tensor({2}, torch::kInt32);
+    proposal_input.lm_output_indexes = torch::arange(0, gamma, torch::kInt32);
+
+    mtp::DSparkRoundState round_state;
+    round_state.anchors        = torch::tensor({1}, torch::kInt32).cuda();
+    round_state.committed_ends = torch::tensor({2}, torch::kInt32).cuda();
+    SamplerOutput draft_out;
+    int64_t       model_forward_us = 0;
+    owned_executor.runDSparkProposal(proposal_input, stream_groups, round_state, draft_out, model_forward_us);
+    EXPECT_TRUE(draft_out.token_ids_are_point_mass);
+    EXPECT_FALSE(draft_out.all_probs.defined());
+    EXPECT_TRUE(torch::equal(draft_out.token_ids.cpu(), torch::tensor({{2, 1, 3}}, torch::kInt32)));
+}
+
+TEST_F(MtpExecutorPublicationTest, PerfTestFakeDecodeUsesDraftCapsCudaGraphInputHiddenSize) {
+    py::gil_scoped_acquire gil;
+    auto                   main_mod = py::module_::import("__main__");
+    if (!py::detail::get_type_info(typeid(torch_ext::PyModelInitResources), /*throw_if_missing=*/false)) {
+        torch_ext::registerPyOpDefs(main_mod);
+    }
+    py::dict scope;
+    py::exec(R"(
+class WideHiddenDraftModel:
+    def __init__(self, hidden_width):
+        self.hidden_width = hidden_width
+
+    def initialize(self, _resources):
+        return True
+
+    def prepare_fmha_impl(self, *args, **kwargs):
+        return None
+
+    def run_post_layers(self, *args, **kwargs):
+        return None
+
+    def forward(self, inputs, fmha_impl=None):
+        return None
+
+    def get_speculative_capabilities(self):
+        return {"cuda_graph_input_hidden_size": self.hidden_width}
+
+wide_draft = WideHiddenDraftModel(192)
+default_draft = WideHiddenDraftModel(0)
+)",
+             py::globals(),
+             scope);
+
+    CustomConfig               config;
+    ModelConfig                model_config;
+    RuntimeConfig              runtime_config;
+    KVCacheConfig              kv_cache_config;
+    SpeculativeExecutionConfig sp_config;
+    model_config.max_seq_len    = 64;
+    model_config.vocab_size     = 64;
+    model_config.hidden_size    = 64;
+    model_config.num_layers     = 1;
+    sp_config.type              = SP_TYPE_MTP;
+    sp_config.gen_num_per_cycle = 1;
+
+    EngineInitParams params                   = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.sp_config                          = sp_config;
+    params.hw_kernel_config.enable_cuda_graph = false;
+    params.py_model                           = py::none();
+    params.py_sp_model                        = scope["wide_draft"];
+
+    ModelConfig score_cache_cfg = params.model_config_;
+    score_cache_cfg.num_layers  = 1;
+    setDefaultMhaKVCacheSpecDescs(score_cache_cfg);
+    score_cache_cfg.data_type                           = rtp_llm::TYPE_INT8;
+    score_cache_cfg.attn_config.kv_head_num             = 128;
+    score_cache_cfg.attn_config.size_per_head           = 256;
+    score_cache_cfg.attn_config.tokens_per_block        = 2;
+    score_cache_cfg.attn_config.kernel_tokens_per_block = 2;
+    score_cache_cfg.attn_config.kv_cache_dtype          = KvCacheDataType::BASE;
+
+    ModelConfig   draft_cache_cfg = score_cache_cfg;
+    KVCacheConfig test_kv_cfg;
+    test_kv_cfg.test_block_num            = 10;
+    test_kv_cfg.seq_size_per_block        = 2;
+    test_kv_cfg.kernel_seq_size_per_block = 2;
+
+    auto cache_config = CacheConfigCreator::createConfig(score_cache_cfg,
+                                                         params.parallelism_config,
+                                                         test_kv_cfg,
+                                                         sp_config,
+                                                         &draft_cache_cfg,
+                                                         /*is_mtp=*/true,
+                                                         /*is_eagle=*/false);
+    cache_config.finalizeBlockNums(10, params.runtime_config);
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    {
+        auto mtp_model_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+        mtp_model_params->push_back(std::make_unique<EngineInitParams>(params));
+        auto propose_params =
+            std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 1, std::move(mtp_model_params));
+        MtpExecutor executor(params, propose_params, cache_manager, /*kv_cache_group_num=*/1, /*warm_up=*/false);
+        EXPECT_EQ(executor.mtp_input_hidden_size_, 192u);
+
+        auto stream = createContextStream(params.model_config_, params.runtime_config, ResourceContext{}, {0, 1});
+        StreamUpdateInfo update_info{torch::zeros({1, 1}, torch::kInt32),
+                                     1,
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     torch::Tensor(),
+                                     false};
+        stream->update(update_info);
+        stream->setPerfTest(true);
+        ASSERT_EQ(stream->getSPOutputBuffer(), nullptr);
+
+        std::list<GenerateStreamPtr> prefill_streams;
+        std::list<GenerateStreamPtr> decode_streams;
+        executor.prepareStreams({stream}, prefill_streams, decode_streams);
+        ASSERT_EQ(decode_streams.size(), 1u);
+        auto sp_buffer = stream->getSPOutputBuffer();
+        ASSERT_NE(sp_buffer, nullptr);
+        ASSERT_TRUE(sp_buffer->hidden_states.defined());
+        EXPECT_EQ((std::vector<int64_t>{1, 192}), sp_buffer->hidden_states.sizes().vec());
+    }
+
+    {
+        params.py_sp_model    = scope["default_draft"];
+        auto mtp_model_params = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+        mtp_model_params->push_back(std::make_unique<EngineInitParams>(params));
+        auto propose_params =
+            std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 1, std::move(mtp_model_params));
+        MtpExecutor executor(params, propose_params, cache_manager, /*kv_cache_group_num=*/1, /*warm_up=*/false);
+        EXPECT_EQ(executor.mtp_input_hidden_size_, static_cast<size_t>(params.model_config_.getMtpInputHiddenSize()));
     }
 }
 

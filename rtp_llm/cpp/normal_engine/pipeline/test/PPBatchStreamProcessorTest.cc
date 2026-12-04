@@ -47,6 +47,7 @@
 #undef private
 
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
+#include "rtp_llm/cpp/normal_engine/pipeline/PPSerialization.h"
 
 namespace rtp_llm {
 namespace {
@@ -3126,6 +3127,159 @@ TEST_F(PPBatchStreamProcessorTest, PrefillOnlyCompletionFinishesOnlyTheFinalChun
     EXPECT_TRUE(middle->isContextStream());
     EXPECT_FALSE(final->isPPInflight());
     EXPECT_FALSE(middle->isPPInflight());
+}
+
+TEST_F(PPBatchStreamProcessorTest, ChunkedMultimodalMiddleChunkParityWithMtp) {
+    initCache();
+    model_config_.mm_model_config.is_multimodal = true;
+    RuntimeConfig runtime_config;
+    runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
+
+    auto make_chunked_mm_stream = [&](int64_t          request_id,
+                                      std::vector<int> ids,
+                                      std::vector<int> mask,
+                                      int              img_loc,
+                                      torch::Tensor    feat,
+                                      torch::Tensor    extra) {
+        auto query                 = std::make_shared<GenerateInput>();
+        query->request_id          = request_id;
+        query->input_ids           = intTensor(std::move(ids));
+        query->generate_config     = std::make_shared<GenerateConfig>(config());
+        query->mm_locs             = torch::tensor({img_loc}, torch::kInt32);
+        query->text_tokens_mask    = intTensor(std::move(mask));
+        query->multimodal_features = std::vector<torch::Tensor>{std::move(feat)};
+        query->mm_extra_input      = std::vector<torch::Tensor>{std::move(extra)};
+        auto stream =
+            std::make_shared<NormalGenerateStream>(query, model_config_, runtime_config, resources_, nullptr);
+        EXPECT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        BatchKVCacheResource addr;
+        addr.resetBatchSize(1);
+        addr.initGroups(cache_config_.topologyPtr());
+        addr.setBatchBlocks(0, "default", {1, 2});
+        stream->setKVCache(addr);
+        setProposals(stream, {0, 0});
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setNeedReleaseResource(false);
+        stream->setChunkSize(4);
+        return stream;
+    };
+
+    // Case A: chunk 0 [0, 4) ends inside image span [2, 6); chunk boundary prompt[4] is image row 2.
+    {
+        auto feat   = torch::arange(1, 17, torch::kFloat32).reshape({4, 4});
+        auto extra  = torch::arange(10, 42, torch::kFloat32).reshape({2, 4, 4}).flatten();
+        auto stream = make_chunked_mm_stream(
+            501, {10, 11, -1, -1, -1, -1, 12, 13}, {1, 1, 0, 0, 0, 0, 1, 1}, /*img_loc=*/2, feat, extra);
+        ASSERT_TRUE(stream->isMiddleChunk());
+
+        auto processor = makeProcessor(SP_TYPE_MTP, RoleType::PDFUSION, 1);
+        auto plan      = makePlan(processor, StreamGroups({stream}));
+        EXPECT_TRUE(plan.has_middle_chunk);
+        ASSERT_TRUE(plan.draft_shifted_multimodal.has_value());
+
+        const auto round_trip = pp_serialization::deserializePlan(pp_serialization::serializePlan(plan));
+        EXPECT_TRUE(round_trip.has_middle_chunk);
+        ASSERT_TRUE(round_trip.draft_shifted_multimodal.has_value());
+
+        GptModelInputs draft_input = round_trip.model_input;
+        TensorHolder   holder;
+        processor.prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                        torch::ones({4, 4}, torch::kFloat32),
+                                                        torch::Tensor(),
+                                                        round_trip.draft_next_position_ids,
+                                                        holder,
+                                                        round_trip.middle_chunk_boundary_tokens,
+                                                        round_trip.has_middle_chunk,
+                                                        round_trip.draft_shifted_multimodal);
+
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.combo_tokens)), (std::vector<int32_t>{11, -1, -1, -1}));
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.text_tokens_mask)), (std::vector<int32_t>{1, 0, 0, 0}));
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.mm_features_locs)), (std::vector<int32_t>{1}));
+        EXPECT_EQ((tensorToVector<int64_t>(draft_input.mm_features_spans)), (std::vector<int64_t>{0, 2, 6}));
+        ASSERT_TRUE(draft_input.multimodal_features.has_value());
+        ASSERT_EQ(draft_input.multimodal_features->size(), 1u);
+        EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(0).cpu(), feat.slice(0, 0, 3)));
+        ASSERT_TRUE(draft_input.mm_extra_input.has_value());
+        ASSERT_EQ(draft_input.mm_extra_input->size(), 1u);
+        EXPECT_TRUE(torch::equal(draft_input.mm_extra_input->at(0).cpu().reshape({2, 3, 4}),
+                                 extra.reshape({2, 4, 4}).slice(1, 0, 3)));
+    }
+
+    // Case B: chunk 0 [0, 4) is pure text, boundary prompt[4] is image row 0 of [4, 6).
+    {
+        auto feat   = torch::arange(100, 108, torch::kFloat32).reshape({2, 4});
+        auto extra  = torch::arange(200, 216, torch::kFloat32).reshape({2, 2, 4}).flatten();
+        auto stream = make_chunked_mm_stream(
+            502, {10, 11, 12, 13, -1, -1, 14, 15}, {1, 1, 1, 1, 0, 0, 1, 1}, /*img_loc=*/4, feat, extra);
+        ASSERT_TRUE(stream->isMiddleChunk());
+
+        auto processor = makeProcessor(SP_TYPE_MTP, RoleType::PDFUSION, 1);
+        auto plan      = makePlan(processor, StreamGroups({stream}));
+        // Target gatherer keeps un-reused multimodal features when feature_end > reuse_length;
+        // draft prefill preparation replaces them with the boundary-shifted [1, 5) slice.
+        EXPECT_TRUE(plan.has_middle_chunk);
+        ASSERT_TRUE(plan.draft_shifted_multimodal.has_value());
+
+        GptModelInputs draft_input = plan.model_input;
+        TensorHolder   holder;
+        processor.prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                        torch::ones({4, 4}, torch::kFloat32),
+                                                        torch::Tensor(),
+                                                        plan.draft_next_position_ids,
+                                                        holder,
+                                                        plan.middle_chunk_boundary_tokens,
+                                                        plan.has_middle_chunk,
+                                                        plan.draft_shifted_multimodal);
+
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.combo_tokens)), (std::vector<int32_t>{11, 12, 13, -1}));
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.text_tokens_mask)), (std::vector<int32_t>{1, 1, 1, 0}));
+        EXPECT_EQ((tensorToVector<int32_t>(draft_input.mm_features_locs)), (std::vector<int32_t>{3}));
+        EXPECT_EQ((tensorToVector<int64_t>(draft_input.mm_features_spans)), (std::vector<int64_t>{0, 4, 6}));
+        ASSERT_TRUE(draft_input.multimodal_features.has_value());
+        ASSERT_EQ(draft_input.multimodal_features->size(), 1u);
+        EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(0).cpu(), feat.slice(0, 0, 1)));
+    }
+
+    // Case C: DraftInputPolicy::multimodal_shift_mode=NONE + custom hook keeps unshifted features and invokes hook.
+    {
+        auto feat   = torch::arange(1, 17, torch::kFloat32).reshape({4, 4});
+        auto extra  = torch::arange(10, 42, torch::kFloat32).reshape({2, 4, 4}).flatten();
+        auto stream = make_chunked_mm_stream(
+            503, {10, 11, -1, -1, -1, -1, 12, 13}, {1, 1, 0, 0, 0, 0, 1, 1}, /*img_loc=*/2, feat, extra);
+        auto processor = makeProcessor(SP_TYPE_MTP, RoleType::PDFUSION, 1);
+
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode          = mtp::MultimodalShiftMode::NONE;
+        policy.has_prepare_draft_prefill_hook = true;
+        processor.setDraftInputPolicy(policy);
+
+        bool hook_called = false;
+        processor.setDraftPrefillInputHook(
+            [&](GptModelInputs& draft_input, const mtp::DraftPrefillHookContext& ctx, TensorHolder&) {
+                hook_called = true;
+                EXPECT_TRUE(ctx.has_middle_chunk);
+                EXPECT_EQ(ctx.position_id_len_factor, 1u);
+                EXPECT_TRUE(ctx.middle_chunk_boundary_tokens.defined());
+                EXPECT_EQ(tensorToVector<int32_t>(draft_input.mm_features_locs), (std::vector<int32_t>{2}));
+            });
+
+        auto plan = makePlan(processor, StreamGroups({stream}));
+        EXPECT_TRUE(plan.has_middle_chunk);
+        EXPECT_FALSE(plan.draft_shifted_multimodal.has_value());
+
+        GptModelInputs draft_input = plan.model_input;
+        TensorHolder   holder;
+        processor.prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                        torch::ones({4, 4}, torch::kFloat32),
+                                                        torch::Tensor(),
+                                                        plan.draft_next_position_ids,
+                                                        holder,
+                                                        plan.middle_chunk_boundary_tokens,
+                                                        plan.has_middle_chunk,
+                                                        plan.draft_shifted_multimodal);
+        EXPECT_TRUE(hook_called);
+        EXPECT_EQ(tensorToVector<int32_t>(draft_input.mm_features_locs), (std::vector<int32_t>{2}));
+    }
 }
 
 }  // namespace rtp_llm

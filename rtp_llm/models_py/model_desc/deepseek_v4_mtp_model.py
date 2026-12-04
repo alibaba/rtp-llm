@@ -33,6 +33,11 @@ from rtp_llm.models_py.modules.dsv4.chunk_env import (
     dsv4_chunk_tokens_from_env,
 )
 from rtp_llm.models_py.modules.dsv4.utils import _v4_fp8_linear
+from rtp_llm.models_py.speculative.draft_interface import (
+    DraftInputPolicy,
+    MultimodalShiftMode,
+    SpeculativeCapabilities,
+)
 from rtp_llm.utils.model_weight import W
 
 
@@ -109,6 +114,23 @@ class DeepSeekV4MtpModel(DeepSeekV4Model):
 
     def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
         return True
+
+    def get_speculative_capabilities(self) -> SpeculativeCapabilities:
+        caps = super().get_speculative_capabilities()
+        caps.propose_method = "forward"
+        caps.commit_method = None
+        caps.owns_draft_sampling = False
+        caps.skips_lm_head_on_propose = False
+        caps.cuda_graph_draft_prefill_uses_request_lanes = True
+        return caps
+
+    def get_draft_input_policy(self) -> DraftInputPolicy:
+        return DraftInputPolicy(
+            shift_prefill_tokens=True,
+            shift_prefill_positions=True,
+            multimodal_shift_mode=MultimodalShiftMode.SHIFT_AFTER_TARGET,
+            has_prepare_draft_prefill_hook=False,
+        )
 
     # ------------------------------------------------------------------
     # Weight loading hook (called by parent's _initialize_impl right

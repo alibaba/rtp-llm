@@ -161,10 +161,12 @@ class ModelConfig(CppModelConfig):
     _extra_weight_bytes: float = 0.0
     _replicated_extra_weight_bytes: float = 0.0
     _extra_weight_param_count: int = 0
+    supports_mtp_indexer_share: Optional[bool] = None
 
     # Python-only fields that are allowed to be set
     _python_fields = {
         "is_mtp",
+        "supports_mtp_indexer_share",
         "is_deepseek_v41",
         "deepseek_v41_config",
         "dspark_noise_token_id",
