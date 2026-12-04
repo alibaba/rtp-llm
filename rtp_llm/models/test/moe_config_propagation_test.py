@@ -195,6 +195,21 @@ class MoeConfigPropagationTest(unittest.TestCase):
         self.assertEqual(result.max_seq_len, 8192)
         self.assertEqual(result.moe_prefill_max_tokens_per_rank, 16384)
 
+        duck_draft = ModelConfig()
+        FakeDraftModel._create_config = staticmethod(lambda _ckpt_path: duck_draft)
+        with patch.object(
+            ModelFactory, "get_model_cls", return_value=FakeDraftModel
+        ), patch("rtp_llm.model_factory.build_model_config"):
+            duck_result = ModelFactory.create_propose_model_config(
+                engine_config=engine_config,
+                model_config=SimpleNamespace(max_seq_len=4096),
+                model_args=model_args,
+            )
+
+        self.assertIs(duck_result, duck_draft)
+        self.assertEqual(duck_result.max_seq_len, 4096)
+        self.assertIsNone(duck_result.moe_prefill_max_tokens_per_rank)
+
     def test_declared_prefill_capacity_reaches_adapter(self):
         config = ModelConfig()
         self.assertIsNone(config.moe_prefill_max_tokens_per_rank)
