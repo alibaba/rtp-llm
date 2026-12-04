@@ -8,6 +8,10 @@ from typing import Any, Optional
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
+    get_legacy_paged_mqa_schedule_getter,
+)
+
 from .mega_csa_weights import (
     COMPRESS_RATIO,
     GEOMETRY_BY_DIM,
@@ -100,7 +104,6 @@ _REQUIRED_EXTENSION_PARAMETERS = {
 _DEEP_GEMM_SYMBOLS_BY_COMPONENT = {
     "csa": (
         "get_num_sms",
-        "get_paged_mqa_logits_metadata",
         "tf32_hc_prenorm_gemm",
     ),
     "hca": ("tf32_hc_prenorm_gemm",),
@@ -110,6 +113,11 @@ _REQUIRED_DEEP_GEMM_SYMBOLS = tuple(
         {name for names in _DEEP_GEMM_SYMBOLS_BY_COMPONENT.values() for name in names}
     )
 )
+
+
+def mega_schedule_getter(deep_gemm):
+    """Return the paged-MQA schedule getter for DSV4 Mega CSA."""
+    return get_legacy_paged_mqa_schedule_getter(deep_gemm)
 
 
 def _model_geometry_reason(args: Any) -> Optional[str]:
@@ -209,6 +217,12 @@ def _runtime_unavailable_reason(
     missing = [name for name in deep_gemm_symbols if not hasattr(deep_gemm, name)]
     if missing:
         return "DeepGEMM is missing required DSV4 API: " + ", ".join(missing), None
+    if "csa" in components and mega_schedule_getter(deep_gemm) is None:
+        return (
+            "DeepGEMM is missing required DSV4 API: "
+            "get_legacy_paged_mqa_logits_metadata / get_paged_mqa_logits_metadata",
+            None,
+        )
     return None, dsv4_mega
 
 

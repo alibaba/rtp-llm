@@ -24,6 +24,7 @@ py_library(
     ]),
     visibility = ["//visibility:public"],
     deps = [
+        "//rtp_llm:device_type",
         "//rtp_llm:ops",
         "//rtp_llm:torch",
     ],

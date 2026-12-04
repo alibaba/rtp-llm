@@ -69,17 +69,18 @@ CUDA13_ANNOTATIONS = {
     "nvidia-cutlass-dsl-libs-cu13": package_annotation(data = [":dist_info"]),
 }
 CUDA13_ANNOTATIONS["deep-gemm"] = package_annotation(
+    data = [":dist_info"],
     whl_patches = {
         "@rtp_llm//patches/deep_gemm:0002-normal-gemm-pdl-trigger.patch": json.encode({
             "whls": [
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+dcf3b02.cu132-cp310-cp310-linux_x86_64.whl",
                 "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
             ],
             "patch_strip": 1,
         }),
         "@rtp_llm//patches/deep_gemm:0003-dsv41-swa-kv-numerical-boundaries.patch": json.encode({
             "whls": [
-                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+dcf3b02.cu132-cp310-cp310-linux_x86_64.whl",
                 "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
             ],
             "patch_strip": 1,

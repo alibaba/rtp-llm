@@ -77,6 +77,28 @@ class ArchTest(TestCase):
             self.assertFalse(arch.is_blackwell(2))
             self.assertEqual(queried_devices, [1, 0, 2])
 
+    def test_sm120_requires_exact_cuda_capability(self):
+        for capability in ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1)):
+            with (
+                self.subTest(capability=capability),
+                patch.object(arch, "is_cuda", return_value=True),
+                patch.object(arch, "get_sm", return_value=capability),
+            ):
+                self.assertEqual(arch.is_sm120(0), capability == (12, 0))
+
+    def test_sm10x_excludes_sm120(self):
+        with patch.object(arch, "is_cuda", return_value=True):
+            with patch.object(arch, "get_sm", return_value=(12, 0)):
+                self.assertFalse(arch.is_sm10x(0))
+                self.assertTrue(arch.is_sm120(0))
+                self.assertTrue(arch.is_sm12x(0))
+                self.assertTrue(arch.is_blackwell(0))
+            for sm10x_cap in ((10, 0), (10, 3)):
+                with self.subTest(capability=sm10x_cap):
+                    with patch.object(arch, "get_sm", return_value=sm10x_cap):
+                        self.assertTrue(arch.is_sm10x(0))
+                        self.assertFalse(arch.is_sm120(0))
+
 
 if __name__ == "__main__":
     main()

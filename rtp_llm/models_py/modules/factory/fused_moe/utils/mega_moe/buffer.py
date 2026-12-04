@@ -35,6 +35,7 @@ def estimate_mega_moe_symm_buffer_bytes(
     try:
         import deep_gemm
 
+        mma_type = "fp8xfp4" if use_fp8_dispatch else "bf16xbf16"
         return int(
             deep_gemm._C.get_symm_buffer_size_for_mega_moe(
                 group_size,
@@ -43,8 +44,9 @@ def estimate_mega_moe_symm_buffer_bytes(
                 num_topk,
                 hidden,
                 intermediate_hidden,
-                use_fp8_dispatch,
+                mma_type,
                 activation,
+                0,
             )[0]
         )
     except Exception:
@@ -195,6 +197,11 @@ def _mega_moe_unavailable_reason(
     cap = torch.cuda.get_device_capability()
     if cap[0] < 10:
         return f"CUDA device capability sm{cap[0]}{cap[1]} is below SM100"
+    # The DeepGEMM Mega kernels target datacenter Blackwell; SM120
+    # (compute capability 12.0) has no compatible cubin and uses the SM120
+    # executors instead.
+    if tuple(cap) == (12, 0):
+        return "MegaMoE is unavailable on SM120 (compute capability 12.0)"
     return None
 
 
