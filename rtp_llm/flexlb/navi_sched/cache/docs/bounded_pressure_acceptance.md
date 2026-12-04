@@ -32,3 +32,18 @@
 完整正常 driver 日志为 2,442,533 B，由官方文件 API 分 12 页读回，包含 396 个报告分片。服务端闭区间分页在相邻页重复 1 B：收集器先验证每个 page/currentPage/total/fsize 和全部 11 个边界字节一致，去掉确切重复后要求完整日志字节数等于 fsize，再校验原始 gzip SHA、报告 SHA 和片数。缺页、边界不等或哈希不等均失败。首次直接拼接失败及全部原始页均保留。原始报告为 3,939,108 B，SHA256 为 `4ca373dce39fc289c3e1839599773e33ecc95f7af04612c116d66fe3632957bf`。
 
 本次全部自建 Key 的目录为空且读取 MISS，允许保留墓碑等控制元数据；这不等同于底层 allocator 物理占用归零，也不替代 1500 客户端或满缓存验收。
+
+## 第三阶段：64 GiB 同时常驻、最终 SPI 包（2026-12-04）
+
+正式 workflow `6295014` / child `6295021` 为 SUCCESS。实际 CPU head 仍为 8 CPU / 32 GiB，原 Pod 的镜像 ID 为 `4d9fddeb`；实际导入文件分别核对 native `60ba3f48`、client `2ab5c99e` 和 checkpoint `15f2e007`。测试前先逐个核对并清理前一次诊断的 16384 个自有 Key，均为空/MISS；不把空 Key 计成释放了旧 64 GiB。
+
+8 个原 writer 各保留 2048 个 4 MiB 文件，共 64 GiB 逻辑数据、128 GiB 副本 payload。所有写入 ACK 后，原进程与 SDK 保持打开，真实驻留观察 30.047 s，再由另外 8 个新进程读取完整内容并逐文件 SHA256 校验。随后原 writer 删除全部 16384 个 Key，并在客户端关闭前确认 root placement hints 为零、目录为空且读取 MISS。24 个工作进程（含前置清理 8 个）全部退出码为零，没有 watchdog 或缓存故障注入。
+
+- 主测试耗时 368.722 s。32768 次 2 MiB append、16384 次 4 MiB 读取及 16384 次正常删除的原始样本 P99 分别为 73.36 / 47.43 / 29.54 ms，均已独立重算。
+- 前置清理完成到全量写 ACK 的流水时间为 159.028 s，逻辑写入 412.10 MiB/s；冷读及独立内容验证为 97.423 s、672.70 MiB/s。这些流水值包含客户端启动、目录和内容验证，不是纯网络带宽或集群上限。
+- 独立小 SPI 对象为 131089 B：put 后正常关闭 writer，由新 backend 做 cold head/get/delete/session cleanup。cold head 实际只发 2 个 metadata GET、收到 968 B，payload leaf GET 为零；完整 get 的 SHA 及删除后的 MISS 均通过。parent 是实际 checkpoint 模块导入和 SPI 执行证据；各 raw 压力 worker 核对已安装 checkpoint 文件，不把文件哈希说成重复执行了 SPI。
+- 原 `ru_maxrss` 测试护栏会继承 exec 前父进程峰值。已在同 ABI CPython 3.12.13 实测复现，并改用 Linux 当前 mm 的 `/proc/self/status` VmHWM，512 MiB 上限未扩大。本次 24 个 child 的旧 RU 值均会误触上限，实际当前 mm 峰值最大仅 225.60 MiB；父进程当前 RSS 为 589135872 B。原诊断子进程日志不可从平台正常路径回取，故不声称逐个复原了旧案首错；此前两个失败诊断保持 STOPPED，不计成功。
+
+本次完整正常 stdout 为 1030775 B，6 页读回的 166 个分片按完整 manifest 重建，原始报告 1618009 B，SHA256 为 `0bbb1701c7f70c186d1a4c9e75d39c508f6bb8abad137049bf67e54621b9e559`。SDK/Pod/源发布/官方终态与原始报告组成同一个 job/App 的证据链；独立验收 35 项通过。
+
+服务端 charge、RSS 与容器 usage 分别观测。逻辑删除及目录 MISS 不等于 allocator 立即向 OS 归还页面；独立十节点阶段采样按原始指标口径分析，不能用采样均值冒充进程硬高水位。本次不重启缓存或业务任务，也不替代 1500 客户端或填满整个集群的验收。
