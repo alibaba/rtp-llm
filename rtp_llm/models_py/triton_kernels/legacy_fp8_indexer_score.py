@@ -20,7 +20,7 @@ def is_supported(q, weights):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "TABLE_WIDTH", "N_PAGES", "NEXT_N"])
 def _score(
     Q,
     K,
@@ -30,25 +30,31 @@ def _score(
     END,
     TABLE,
     OUT,
-    N: tl.constexpr,
+    N,
     H: tl.constexpr,
-    Q_ROW: tl.constexpr,
-    Q_HEAD: tl.constexpr,
-    K_ROW: tl.constexpr,
-    S_ROW: tl.constexpr,
-    W_ROW: tl.constexpr,
-    W_HEAD: tl.constexpr,
+    Q_ROW,
+    Q_HEAD,
+    K_ROW,
+    S_ROW,
+    W_ROW,
+    W_HEAD,
     PAGE: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
-    N_PAGES: tl.constexpr,
-    NEXT_N: tl.constexpr,
+    TABLE_WIDTH,
+    N_PAGES,
+    NEXT_N,
     PAGED: tl.constexpr,
     CLEAN: tl.constexpr,
     BH: tl.constexpr,
     BN: tl.constexpr,
+    PAGED_FLAT: tl.constexpr = False,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    if PAGED and not PAGED_FLAT:
+        batch = tl.program_id(0).to(tl.int64)
+        row = batch * NEXT_N + tl.program_id(1).to(tl.int64)
+        n = (tl.program_id(2) * BN + tl.arange(0, BN)).to(tl.int64)
+    else:
+        row = tl.program_id(0).to(tl.int64)
+        n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
     h = tl.arange(0, BH)
     d = tl.arange(0, 128)
     q = tl.load(
@@ -57,8 +63,9 @@ def _score(
     if PAGED:
         length = tl.load(END + row)
         logical_page = n // PAGE
+        batch_idx = row // NEXT_N if PAGED_FLAT else batch
         physical_page = tl.load(
-            TABLE + (row // NEXT_N) * TABLE_WIDTH + logical_page,
+            TABLE + batch_idx * TABLE_WIDTH + logical_page,
             (n < N) & (n < length) & (logical_page < TABLE_WIDTH),
             -1,
         )
@@ -241,7 +248,13 @@ def legacy_fp8_paged_mqa_logits(
             )[0]
             output[row, ids] = scores
         return output
-    _score[(m, triton.cdiv(max_context_len, 64))](
+    paged_flat = next_n > 65535
+    grid = (
+        (m, triton.cdiv(max_context_len, 64))
+        if paged_flat
+        else (batch, next_n, triton.cdiv(max_context_len, 64))
+    )
+    _score[grid](
         q,
         kv_cache,
         context_lens,
@@ -266,6 +279,7 @@ def legacy_fp8_paged_mqa_logits(
         False,
         max(16, triton.next_power_of_2(heads)),
         64,
+        PAGED_FLAT=paged_flat,
         num_warps=4,
     )
     return output
