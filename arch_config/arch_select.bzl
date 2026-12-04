@@ -9,6 +9,11 @@ load("@pip_gpu_cuda12_torch//:requirements.bzl", requirement_gpu_cuda12 = "requi
 load("@pip_gpu_cuda13_torch//:requirements.bzl", requirement_gpu_cuda13 = "requirement")
 load("@pip_gpu_rocm_torch//:requirements.bzl", requirement_gpu_rocm = "requirement")
 load("@pip_ppu_torch//:requirements.bzl", requirement_ppu = "requirement")
+load(
+    "@rtp_cuda13_profile//:cuda13_requirements.bzl",
+    "CUDA13_ARM_WHEEL_REQUIREMENTS",
+    "CUDA13_X86_WHEEL_REQUIREMENTS",
+)
 load("@rtp_llm//bazel:defs.bzl", "copy_so")
 
 # Endpoint and mirror seams, shared by open- and closed-source builds:
@@ -146,7 +151,6 @@ def subscribe_deps():
 _CUDA13_FLASHINFER_WHEEL_DEPS = [
     "flashinfer-python[cu13]==0.7.5+57f949b8.cu132",
     "flashinfer-cubin==0.7.5+57f949b8.cu132",
-    "nvidia-cutlass-dsl[cu13]==4.8.1",
 ]
 
 def whl_deps():
@@ -197,7 +201,7 @@ def whl_deps():
             "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
             "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
             "torch-c-dlpack-ext==0.1.5",
-        ] + _CUDA13_FLASHINFER_WHEEL_DEPS,
+        ] + _CUDA13_FLASHINFER_WHEEL_DEPS + CUDA13_X86_WHEEL_REQUIREMENTS,
         "@rtp_llm//:using_cuda13_arm": [
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
@@ -217,7 +221,7 @@ def whl_deps():
             "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
             "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
             "torch-c-dlpack-ext==0.1.5",
-        ] + _CUDA13_FLASHINFER_WHEEL_DEPS,
+        ] + _CUDA13_FLASHINFER_WHEEL_DEPS + CUDA13_ARM_WHEEL_REQUIREMENTS,
         "@rtp_llm//:using_cuda12_9_x86": [
             # torch 2.8.0+cu129: the upstream wheel (http.bzl torch_2.8_py310_cuda
             # fetches the same file); the artlab pytorch mirror copy is the

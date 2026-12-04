@@ -207,6 +207,7 @@ py_library(
         "//conditions:default": [],
     }),
     data = [
+        "modules/hybrid/glm5_router.cc",
         ":cutlass_moe_config",
         ":dsv41_jit_sources",
         "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_jit_headers",
