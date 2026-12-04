@@ -25,3 +25,7 @@
 - 大盘全页统一使用既有 `host` 变量；删除 `client_host`，不得在任何缓存或非缓存面板、变量查询、链接里残留其引用。Host 单选、多选、All、`*` 必须通过真实数据源转换及查询验证。读写和回收分开命名，不用“操作 QPS”掩盖业务含义；空闲和从未失败的计数器初始化为零，延迟和大小没有真实样本时不得伪造零值。
 
 - 指标标签、变量筛选、面板分组、单位和验收方式遵循 NaviSched 公共规范 docs/monitoring_configuration.md（相对 NaviSched 根目录）。每次修改须验证实际数据源的 All、*、单选、多选、无匹配值及返回标签，全页只保留一个 Host，并把业务实例地址及 ASI 容器地址绑定到该选择器。
+
+- 缓存大盘生成器只新增或更新具有明确 cache 所有权的行/面板；当前行标记为 `description=navi_sched_cache`。已有公共行、targets、alias、filters、templating、用户 current/options 和 links 必须逐对象原样保留；指标名带 cache 前缀不代表公共行归 cache 所有。不得从 cache 入口调用全盘标准化、重排公共资源/网络行、迁移公共变量或修复公共配置；公共配置由其维护方负责。共享功能仅按 NaviSched 既有接口消费，禁止公共代码反向依赖 cache。
+- 缓存服务端和客户端面板共同引用已有 `deployment` 选择器，不创建或引用 `master_deployment` / `client_deployment` 两套选择器。缓存入口缺少必需共享接口时明确报错，不擅自新增变量或修改公共变量语义。
+- 缓存 Host targets 沿用原 NaviSched 的原生 `wildcard` / `[[host]]` 接口及共享 `All=None` 哨兵，不另套 `^${host:regex}$` 或改变共享 Host 的 allValue；bare `*`、单选、多选、All 和不存在值按既有机制处理。
