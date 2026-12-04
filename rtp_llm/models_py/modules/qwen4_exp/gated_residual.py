@@ -90,6 +90,10 @@ class Qwen4GatedResidual(GatedResidual):
                         quant, scale, normed.shape[:-1], normed.shape[0]
                     )
                     return self._forward_normed(residual, normed, down=down)
+                # The grouped producer uses the same support check.
+                return self(
+                    inject_into_residual(hyper_input, sublayer_out, inject_weights)
+                )
         # BF16 projections and the persistent mixer consume the unquantized norm.
         if use_grouped_norm and self.hc_mult == 4 and not has_hooks:
             from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (

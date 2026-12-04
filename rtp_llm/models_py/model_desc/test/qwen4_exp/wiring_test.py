@@ -145,6 +145,37 @@ class Qwen4ExpDecoderLayerTest(TestCase):
         probe.assert_called_once()
         fallback.assert_called_once()
 
+    def test_small_fp8_residual_skips_grouped_probe_after_quantized_rejection(self):
+        from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
+        from rtp_llm.models_py.triton_kernels.gated_residual import prefill_inject_norm
+
+        with torch.device("meta"):
+            unit = qwen4_exp.GatedResidual(
+                torch.empty(10240),
+                torch.empty(320, 10240),
+                torch.empty(10240, 320),
+                None,
+                hc_mult=4,
+                norm_eps=_EPS,
+            )
+            projection = Fp8Linear.__new__(Fp8Linear)
+            nn.Module.__init__(projection)
+            projection.weight = torch.empty(320, 10240)
+            projection.use_scaled_mm = True
+            unit.down_projection = projection
+            hyper = torch.empty(8, 10240, dtype=torch.bfloat16)
+            output = torch.empty(8, 2560, dtype=torch.bfloat16)
+            gates = torch.empty(8, 4, dtype=torch.bfloat16)
+
+        with (
+            patch.object(unit, "_can_use_persistent_mix", return_value=False),
+            patch.object(prefill_inject_norm, "try_inject_grouped_norm") as grouped,
+            patch.object(unit, "forward", return_value=output) as fallback,
+        ):
+            self.assertIs(unit.forward_with_injection(hyper, output, gates), output)
+        grouped.assert_not_called()
+        fallback.assert_called_once()
+
     def test_wiring_matches_a_hand_rolled_two_stage_reference(self):
         hyper_states = torch.randn(3, self.hc_hidden)
 
