@@ -131,6 +131,76 @@ def empty_workload_report():
 
 
 class VLLMV6DWireIntegrationTest(unittest.TestCase):
+    def test_cpp_snapshot_transport_uses_actual_agent_runtime_and_returns_bytes(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from navi_sched.adapters.vllm.VLLMV6DCacheSnapshotSource import V6DCacheSnapshotSource
+
+        requests = []
+        body = b'{"identities":[],"peer_cache_read_available":false}'
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((self.path, self.headers.get("X-Session-ID"),
+                                 self.rfile.read(int(self.headers.get("Content-Length", "0")))))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.navisched.resident-identities.v1+json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        agent = None
+        try:
+            agent = NaviSchedAgent(
+                "snapshot_prefill", server_ip="127.0.0.1", server_port=17300,
+                total_blocks=100, block_size=16, linear_step=1,
+                hybrid_tail_required=False, pd_separated=True,
+                runtime_config={"thread_num": 2}, name="snapshot_agent",
+                enable_kmon=False, enable_snapshot=False, wait_no_query=False,
+            ).init()
+            bridge = core._VLLMAgentBridge(agent, pd_separated=True)
+            source = V6DCacheSnapshotSource(bridge)
+            nodes = [SimpleNamespace(rpc=SimpleNamespace(
+                base_url=f"http://127.0.0.1:{server.server_port}", session_id=f"session-{i}"))
+                for i in range(4)]
+            scheduler = SimpleNamespace(_client_context=SimpleNamespace(
+                client=SimpleNamespace(_clients=nodes)))
+            query = source.submit(scheduler)
+            self.assertIsNotNone(query)
+            deadline = time.monotonic() + 3
+            while not query.done() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            self.assertTrue(query.done())
+            self.assertEqual([(True, body)] * 4, query.result())
+            events, peer_flags = [], []
+            observer = VLLMEngineObserver.__new__(VLLMEngineObserver)
+            observer._cache_policy = SimpleNamespace(group_roles=[0, 1])
+            observer._bridge = SimpleNamespace(report_peer_cache_read_available=peer_flags.append)
+            observer.on_block_lifecycle_event = lambda *args, **kwargs: events.append((args, kwargs))
+            observer.on_v6d_cache_snapshots(query.result())
+            self.assertEqual(1, len(events))
+            self.assertEqual(("snapshot", None, core.decode_v6d_cache_metadata([[]] * 4, 2)), events[0][0])
+            self.assertEqual({"cause": "v6d_resident_snapshot", "cache_key_type": 1}, events[0][1])
+            self.assertEqual([False], peer_flags)
+
+            self.assertEqual(4, len(requests))
+            self.assertEqual({f"session-{i}" for i in range(4)}, {r[1] for r in requests})
+            self.assertTrue(all(r[0] == "/objects/list" for r in requests))
+            self.assertTrue(all(r[2] == b'{"tier":"vineyard","metadata_keys":["navi_sched_cache"]}'
+                                for r in requests))
+        finally:
+            if agent is not None:
+                agent.stop()
+            server.shutdown()
+            thread.join(timeout=2)
+            server.server_close()
+
     def test_pp_native_timing_model_reaches_master(self):
         original_dir = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="navi-pp-capacity-") as directory:
@@ -260,8 +330,8 @@ class VLLMV6DWireIntegrationTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     {
-                        "agent_update_protocol": 43,
-                        "agent_update_batch_protocol": 44,
+                        "agent_update_protocol": 45,
+                        "agent_update_batch_protocol": 46,
                         "request_data": 28,
                     },
                     core.native_wire_versions(),

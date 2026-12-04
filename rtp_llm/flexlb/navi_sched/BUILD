@@ -2185,3 +2185,18 @@ cc_test(
         "//aios/unittest_framework:unittest_framework",
     ],
 )
+
+cc_test(
+    name = "cache_snapshot_http_test",
+    srcs = ["test/CacheSnapshotHttpTest.cpp"],
+    copts = ["-fno-access-control"],
+    deps = [":navi_sched_role_lib", "//aios/navi:navi_ops_testlib", "//aios/unittest_framework"],
+)
+
+py_test(
+    name = "vllm_v6d_snapshot_source_test",
+    srcs = ["test/vllm/VLLMV6DCacheSnapshotSourceTest.py"],
+    main = "test/vllm/VLLMV6DCacheSnapshotSourceTest.py",
+    data = ["adapters/vllm/VLLMV6DCacheSnapshotSource.py"],
+    python_version = "PY3",
+)

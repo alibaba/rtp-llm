@@ -1,3 +1,4 @@
+#include "aios/navi_sched/service/CacheSnapshotSource.h"
 #include "aios/navi_sched/service/NaviSchedAgent.h"
 #include "aios/navi_sched/data/NaviSchedRequestTrace.h"
 #include "aios/navi_sched/navi_sched_git_version.h"
@@ -1138,7 +1139,9 @@ bool NaviSchedAgentImpl::init()
     auto configStr = NaviSchedConfigBuilder::build(
         _agentConfig, kernels, false, kernelConfigs, resourceConfigs,
         {AgentInstanceR::RESOURCE_ID, AgentSchedulerConfigR::RESOURCE_ID,
-         AgentReportR::RESOURCE_ID});
+         AgentReportR::RESOURCE_ID}, 0, {}, {}, 0,
+        {{navi::GigClientR::RESOURCE_ID,
+          R"({"init_config":{"connection_config":{"http":{}}}})"}});
     if (!configStr.empty() && applyConfig(configStr)) {
         return true;
     }
@@ -2883,6 +2886,17 @@ void NaviSchedAgentImpl::reportMetrics() const
     reportMetric("agent.ready_without_running_max_ms", idleStats.maxTimeUs / 1000.0);
     reportMetric("agent.ready_without_running_current_ms",
                  idleStats.currentTimeUs / 1000.0);
+}
+
+std::shared_ptr<NaviSchedCacheSnapshotSource> NaviSchedAgent::createCacheSnapshotSource(
+    const std::vector<std::pair<std::string, std::string>> &nodes,
+    int64_t timeoutMs, size_t maxBodyBytes) const
+{
+    std::vector<CacheSnapshotBatch::Node> endpoints;
+    endpoints.reserve(nodes.size());
+    for (const auto &node : nodes) endpoints.push_back({node.first, node.second});
+    return std::make_shared<NaviSchedCacheSnapshotSource>(
+        _impl->getRuntimeNavi(), _impl->getRuntimeBizName(), std::move(endpoints), timeoutMs, maxBodyBytes);
 }
 
 const std::shared_ptr<navi::Navi> &NaviSchedAgentImpl::getRuntimeNavi() const

@@ -340,6 +340,7 @@ class VLLMV6DCacheSourceTest(unittest.TestCase):
     def test_poll_receives_native_data_and_does_not_queue_duplicate_reads(self):
         observer = self.observer()
         future = Future()
+        observer._v6d_snapshot_source = SimpleNamespace(submit=mock.Mock(return_value=future))
         observer._v6d_scheduler = SimpleNamespace(
             submit_local_cache_snapshots=mock.Mock(return_value=future)
         )
@@ -347,7 +348,8 @@ class VLLMV6DCacheSourceTest(unittest.TestCase):
         with mock.patch.object(time, "monotonic_ns", return_value=1_000_000_000):
             poll()
             poll()
-            observer._v6d_scheduler.submit_local_cache_snapshots.assert_called_once()
+            observer._v6d_snapshot_source.submit.assert_called_once_with(observer._v6d_scheduler)
+            observer._v6d_scheduler.submit_local_cache_snapshots.assert_not_called()
             observer.on_block_lifecycle_event.assert_not_called()
             future.set_result(self.snapshots())
             poll()

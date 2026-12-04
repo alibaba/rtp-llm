@@ -119,7 +119,8 @@ std::string NaviSchedConfigBuilder::build(
     const NamedConfigs &bizResourceConfigs,
     const std::vector<std::string> &bizResourceList, size_t grpcClientIoThreadNum,
     const std::map<std::string, size_t> &extraTaskQueueThreads,
-    const std::vector<std::string> &kernelBlacklist, size_t grpcUnaryIoThreadNum)
+    const std::vector<std::string> &kernelBlacklist, size_t grpcUnaryIoThreadNum,
+    const NamedConfigs &snapshotResourceConfigs)
 {
     if (config.bizName.empty()) {
         return "";
@@ -186,6 +187,10 @@ std::string NaviSchedConfigBuilder::build(
         gigResource["name"] = std::string("navi.buildin.gig_client");
         gigResource["config"] = std::move(gigConfig);
         resourceConfig.emplace_back(std::move(gigResource));
+    }
+
+    for (auto &resource : makeNamedConfigArray(snapshotResourceConfigs)) {
+        resourceConfig.emplace_back(std::move(resource));
     }
 
     autil::legacy::json::JsonMap naviConfig;

@@ -14,6 +14,7 @@ namespace navi_sched {
 struct TPUPrefillPP4TimingObservation;
 
 class NaviSchedAgentImpl;
+class NaviSchedCacheSnapshotSource;
 class NaviSchedLatencyFeatures;
 
 class NAVI_SCHED_API NaviSchedBatchFinishReporter {
@@ -160,6 +161,9 @@ public:
                                bool success, int64_t observedMonoNs = 0) const;
     bool cancelKVPreparation(uint64_t session, uint64_t requestId, uint64_t generation) const;
     bool retireKVPreparation(uint64_t session, uint64_t requestId, uint64_t generation) const;
+    std::shared_ptr<NaviSchedCacheSnapshotSource> createCacheSnapshotSource(
+        const std::vector<std::pair<std::string, std::string>> &nodes,
+        int64_t timeoutMs, size_t maxBodyBytes) const;
     int32_t getGrpcPort() const;
 
 private:

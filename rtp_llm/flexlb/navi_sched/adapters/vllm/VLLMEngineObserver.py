@@ -59,6 +59,7 @@ from .VLLMNativePipelineState import (
     NativePipelineState,
     native_prefill_slot_release,
 )
+from .VLLMV6DCacheSnapshotSource import V6DCacheSnapshotSource
 
 logger = logging.getLogger("vllm.navi_sched.agent")
 
@@ -1844,6 +1845,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         self._v6d_publication_restore = []
         self._v6d_unpublished_candidates = {}
         self._v6d_snapshot_future = None
+        self._v6d_snapshot_source = None
         self._next_v6d_snapshot_poll_ns = 0
         self._block_size = self._cache_policy.block_size
         if os.environ.get("PYTHONHASHSEED") != "0":
@@ -2736,9 +2738,9 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         if now >= self._next_v6d_snapshot_poll_ns:
             self._next_v6d_snapshot_poll_ns = now + _CACHE_SNAPSHOT_INTERVAL_NS
             try:
-                self._v6d_snapshot_future = (
-                    self._v6d_scheduler.submit_local_cache_snapshots()
-                )
+                if self._v6d_snapshot_source is None:
+                    self._v6d_snapshot_source = V6DCacheSnapshotSource(self._bridge)
+                self._v6d_snapshot_future = self._v6d_snapshot_source.submit(self._v6d_scheduler)
             except Exception:
                 # Keep the last state explicitly supplied by the upstream cache.
                 logger.exception("failed to submit V6D resident cache snapshot")
@@ -7822,11 +7824,52 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             self._mark_forward_batch_released(state)
         self._cleanup_released_forward_batch(state)
 
+    @staticmethod
+    def _decode_negotiated_v6d_snapshots(replies, group_count):
+        native = naviSchedModule()
+        if not any(compact for compact, _ in replies):
+            return native.decode_v6d_cache_snapshots([body for _, body in replies], group_count)
+
+        import orjson
+
+        all_compact = all(compact for compact, _ in replies)
+        available = True
+        nodes = []
+        for compact, body in replies:
+            if not compact:
+                nodes.append(body)
+                continue
+            snapshot = orjson.loads(body)
+            identities = snapshot["identities"]
+            peer_read = snapshot["peer_cache_read_available"]
+            if type(peer_read) is not bool or not isinstance(identities, list):
+                raise ValueError("invalid V6D resident identity snapshot")
+            if not all(isinstance(identity, str) for identity in identities):
+                raise ValueError("invalid V6D resident identity")
+            available = available and peer_read
+            if all_compact:
+                nodes.append(identities)
+            else:
+                # During a rolling upgrade the existing decoder validates and
+                # intersects all nodes in their original physical order.
+                nodes.append(orjson.dumps({
+                    "peer_cache_read_available": peer_read,
+                    "objects": [{"tier": "vineyard", "sealedResident": True,
+                                 "meta": {"navi_sched_cache": identity}} for identity in identities],
+                }))
+        if all_compact:
+            return native.decode_v6d_cache_metadata(nodes, group_count), available
+        return native.decode_v6d_cache_snapshots(nodes, group_count)
+
     def on_v6d_cache_snapshots(self, snapshots: list[dict | bytes]) -> None:
         """Feed existing resident-object snapshots into the original KV path."""
         if not snapshots:
             raise ValueError("V6D snapshot requires every physical node")
-        if isinstance(snapshots[0], (bytes, str)):
+        if isinstance(snapshots[0], tuple):
+            common, peer_cache_read_available = self._decode_negotiated_v6d_snapshots(
+                snapshots, len(self._cache_policy.group_roles)
+            )
+        elif isinstance(snapshots[0], (bytes, str)):
             (
                 common,
                 peer_cache_read_available,

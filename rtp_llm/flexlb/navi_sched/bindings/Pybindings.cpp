@@ -1,3 +1,4 @@
+#include "aios/navi_sched/service/CacheSnapshotSource.h"
 #include "aios/navi_sched/common/TPUPrefillPP4Timing.h"
 #include <array>
 #include <iterator>
@@ -1260,6 +1261,13 @@ public:
         return _agent && _agent->reportObservedCoreStep(elapsedMs, futureWait);
     }
 
+    std::shared_ptr<NaviSchedCacheSnapshotSource> createCacheSnapshotSource(
+        const std::vector<std::pair<std::string, std::string>> &nodes,
+        int64_t timeoutMs, size_t maxBodyBytes) const
+    {
+        return _agent ? _agent->createCacheSnapshotSource(nodes, timeoutMs, maxBodyBytes) : nullptr;
+    }
+
     bool reportPeerCacheReadAvailable(bool available) const
     {
         return _agent && _agent->reportPeerCacheReadAvailable(available);
@@ -1789,6 +1797,20 @@ void bindNaviSchedData(py::module_ &m)
                      return callback(checked, full, tail);
                  });
              });
+    py::class_<NaviSchedCacheSnapshotQuery, std::shared_ptr<NaviSchedCacheSnapshotQuery>>(
+        m, "_NaviSchedCacheSnapshotQuery")
+        .def("done", &NaviSchedCacheSnapshotQuery::done)
+        .def("cancel", &NaviSchedCacheSnapshotQuery::cancel, py::call_guard<py::gil_scoped_release>())
+        .def("result", [](const NaviSchedCacheSnapshotQuery &query) {
+            const auto responses = query.result();
+            py::list result;
+            for (const auto &response : responses)
+                result.append(py::make_tuple(response.first, py::bytes(response.second)));
+            return result;
+        });
+    py::class_<NaviSchedCacheSnapshotSource, std::shared_ptr<NaviSchedCacheSnapshotSource>>(
+        m, "_NaviSchedCacheSnapshotSource")
+        .def("submit", &NaviSchedCacheSnapshotSource::submit, py::call_guard<py::gil_scoped_release>());
     py::class_<VLLMAgentBridge>(m, "_VLLMAgentBridge")
         .def(py::init<const std::shared_ptr<NaviSchedAgent> &, bool, bool, bool>(),
              py::arg("agent"), py::arg("pd_separated") = false,
@@ -1939,6 +1961,9 @@ void bindNaviSchedData(py::module_ &m)
              py::call_guard<py::gil_scoped_release>())
         .def("end_backend_execution", &VLLMAgentBridge::endBackendExecution,
              py::arg("event_time_us") = 0, py::call_guard<py::gil_scoped_release>())
+        .def("create_cache_snapshot_source", &VLLMAgentBridge::createCacheSnapshotSource,
+             py::arg("nodes"), py::arg("timeout_ms"), py::arg("max_body_bytes"),
+             py::call_guard<py::gil_scoped_release>())
         .def("report_peer_cache_read_available",
              &VLLMAgentBridge::reportPeerCacheReadAvailable, py::arg("available"))
         .def("report_workload", &VLLMAgentBridge::reportWorkload,
