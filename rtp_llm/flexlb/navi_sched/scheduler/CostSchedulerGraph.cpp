@@ -1,3 +1,4 @@
+#include "aios/navi_sched/common/SchedulePerformanceTrace.h"
 #include "aios/navi_sched/scheduler/CostSchedulerGraph.h"
 
 #include "aios/navi_sched/scheduler/CostSchedulerColdStartStrategy.h"
@@ -224,6 +225,10 @@ struct CostSchedulerGraphState::WorkerState {
     int64_t preparationCpuUs = 0;
     int64_t weightInitializationUs = 0;
     bool prepared = false;
+    ScheduleCacheMatchTiming                                     cacheMatchTiming;
+    int64_t                                                      phaseStartUs = 0;
+    int64_t                                                      phaseEndUs   = 0;
+    int64_t                                                      phaseCpuUs   = 0;
 };
 
 class CostSchedulerGraphKernelUtil {
@@ -347,6 +352,8 @@ bool CostSchedulerGraphState::init(
         _replayCollectionBaselineUs = _context->getReplayCollectionTimeUs();
     }
     _requestCount = _context->requestCount();
+    _tracePerformance =
+        shouldTraceSchedulePerformance(_context->_scheduleId) && (_requestCount >= 5000 || _context->_scheduleId < 10);
     _nodeCount = _context->nodeCount();
     if (0 == _requestCount || 0 == _nodeCount ||
         _nodeCount > std::numeric_limits<uint32_t>::max() ||
@@ -441,7 +448,7 @@ bool CostSchedulerGraphState::init(
     }
     _preparationInitCpuUs = autil::TimeUtility::cpuThreadTimeUs() - initCpuBeginUs;
     _preparationReadyUs = autil::TimeUtility::monotonicTimeUs();
-    if (_context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
+    if (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
         NAVI_KERNEL_LOG(INFO,
                         "[navi-cost-boundary-timing] schedule_id=%lu phase=init "
                         "activation_to_init_us=%ld init_us=%ld workers=%lu",
@@ -454,6 +461,7 @@ bool CostSchedulerGraphState::init(
 
 void CostSchedulerGraphState::beginOptimization()
 {
+    _gradientReadyUs = autil::TimeUtility::monotonicTimeUs();
     _lastLoopEndUs = _optimizationBeginUs;
     _runBeginUs = bool(_replayInfo) ? _optimizationBeginUs : 0;
     _stepBeginUs = _runBeginUs;
@@ -481,6 +489,7 @@ bool CostSchedulerGraphState::prepareWorker(size_t workerIndex)
     auto requests = requestRange(workerIndex);
     worker.preparationStartUs = autil::TimeUtility::monotonicTimeUs();
     const auto cpuBeginUs = autil::TimeUtility::cpuThreadTimeUs();
+    ScheduleCacheMatchTimingScope timingScope(_tracePerformance ? &worker.cacheMatchTiming : nullptr);
     if (!CostSchedulerKernelInternal::fillCostsForNodeRange(
             *_context, _requestTokenCounts.get(), nodes.first, nodes.second, _costs.get(),
             &worker.preparationTiming)) {
@@ -515,6 +524,34 @@ bool CostSchedulerGraphState::finishPreparation()
     }
     const auto endUs = autil::TimeUtility::monotonicTimeUs();
     _context->_costPrepareUs = endUs - _preparationBeginUs;
+    if (_tracePerformance) {
+        for (size_t index = 0; index < _workers.size(); ++index) {
+            const auto& worker = *_workers[index];
+            const auto& cache  = worker.cacheMatchTiming;
+            NAVI_KERNEL_LOG(INFO,
+                            "[navi-schedule-perf-worker] schedule_id=%lu phase=prepare worker=%lu "
+                            "requests=%lu nodes=%lu ready_us=%ld start_us=%ld end_us=%ld cpu_us=%ld "
+                            "match_calls=%ld physical_lock_wait_us=%ld physical_lock_wait_max_us=%ld "
+                            "pending_lock_wait_us=%ld pending_lock_wait_max_us=%ld cache_match_us=%ld "
+                            "cost_eval_us=%ld weights_us=%ld",
+                            _context->_scheduleId,
+                            index,
+                            _requestCount,
+                            _nodeCount,
+                            _preparationReadyUs,
+                            worker.preparationStartUs,
+                            worker.preparationEndUs,
+                            worker.preparationCpuUs,
+                            cache.calls,
+                            cache.physicalLockWaitUs,
+                            cache.maxPhysicalLockWaitUs,
+                            cache.pendingLockWaitUs,
+                            cache.maxPendingLockWaitUs,
+                            cache.matchUs,
+                            worker.preparationTiming.costEvaluationUs,
+                            worker.weightInitializationUs);
+        }
+    }
     if (_context->_costPrepareUs >= 10'000) {
         static std::atomic<int64_t> lastLogUs{0};
         auto previousLogUs = lastLogUs.load(std::memory_order_relaxed);
@@ -567,7 +604,7 @@ bool CostSchedulerGraphState::finishPreparation()
     if (_parallelPreparation) {
         beginOptimization();
     }
-    if (_context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
+    if (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
         NAVI_KERNEL_LOG(INFO,
                         "[navi-cost-boundary-timing] schedule_id=%lu phase=prepared "
                         "activation_elapsed_us=%ld",
@@ -587,6 +624,47 @@ std::pair<size_t, size_t> CostSchedulerGraphState::requestRange(size_t workerInd
 {
     return {_requestCount * workerIndex / _workerCount,
             _requestCount * (workerIndex + 1) / _workerCount};
+}
+
+void CostSchedulerGraphState::traceWorkerPhase(const char* phase, size_t iteration, int64_t readyUs) {
+    if (!_tracePerformance)
+        return;
+    const auto barrierUs = autil::TimeUtility::monotonicTimeUs();
+    int64_t    cpuSumUs = 0, cpuMaxUs = 0, startMinUs = barrierUs, endMaxUs = 0;
+    int64_t    dispatchMaxUs = 0, wallMaxUs = 0;
+    size_t     slowestWorker = 0;
+    for (size_t index = 0; index < _workers.size(); ++index) {
+        const auto& worker = *_workers[index];
+        cpuSumUs += worker.phaseCpuUs;
+        cpuMaxUs        = std::max(cpuMaxUs, worker.phaseCpuUs);
+        startMinUs      = std::min(startMinUs, worker.phaseStartUs);
+        endMaxUs        = std::max(endMaxUs, worker.phaseEndUs);
+        dispatchMaxUs   = std::max(dispatchMaxUs, worker.phaseStartUs - readyUs);
+        const auto wall = worker.phaseEndUs - worker.phaseStartUs;
+        if (wall > wallMaxUs) {
+            wallMaxUs     = wall;
+            slowestWorker = index;
+        }
+    }
+    const auto& slowest = *_workers[slowestWorker];
+    NAVI_KERNEL_LOG(INFO,
+                    "[navi-schedule-perf-phase] schedule_id=%lu phase=%s iteration=%lu "
+                    "ready_us=%ld start_min_us=%ld end_max_us=%ld barrier_us=%ld "
+                    "dispatch_max_us=%ld worker_wall_max_us=%ld worker_cpu_max_us=%ld "
+                    "worker_cpu_sum_us=%ld slowest_worker=%lu slowest_cpu_us=%ld",
+                    _context->_scheduleId,
+                    phase,
+                    iteration + 1,
+                    readyUs,
+                    startMinUs,
+                    endMaxUs,
+                    barrierUs,
+                    dispatchMaxUs,
+                    wallMaxUs,
+                    cpuMaxUs,
+                    cpuSumUs,
+                    slowestWorker,
+                    slowest.phaseCpuUs);
 }
 
 void CostSchedulerGraphState::fail() { _failed.store(true, std::memory_order_relaxed); }
@@ -665,6 +743,8 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto phaseCpuBeginUs = _tracePerformance ? autil::TimeUtility::cpuThreadTimeUs() : 0;
+    worker.phaseStartUs        = beginUs;
     _locks.materialize(_weights.get(), range.first, range.second);
     worker.forwardValue = CostSchedulerKernelInternal::forwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
@@ -688,6 +768,9 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     worker.forwardUs = forwardEndUs - beginUs;
     worker.backwardUs = backwardEndUs - forwardEndUs;
     worker.updateUs = updateEndUs - backwardEndUs;
+    worker.phaseEndUs                  = updateEndUs;
+    if (_tracePerformance)
+        worker.phaseCpuUs = autil::TimeUtility::cpuThreadTimeUs() - phaseCpuBeginUs;
     return true;
 }
 
@@ -699,6 +782,7 @@ bool CostSchedulerGraphState::finishRow(size_t iteration)
     if (iteration >= _allowedLoopCount) {
         return true;
     }
+    traceWorkerPhase("gradient", iteration, _gradientReadyUs);
     _forwardValue = CostSchedulerGraphKernelUtil::sumWorkerValue(
         _workers, &WorkerState::forwardValue);
     if (!std::isfinite(_forwardValue)) {
@@ -755,6 +839,7 @@ bool CostSchedulerGraphState::finishRow(size_t iteration)
         _context->addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                             updateBeginUs);
     }
+    _projectionReadyUs = autil::TimeUtility::monotonicTimeUs();
     return true;
 }
 
@@ -773,6 +858,8 @@ bool CostSchedulerGraphState::runProjection(size_t workerIndex, size_t iteration
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto phaseCpuBeginUs = _tracePerformance ? autil::TimeUtility::cpuThreadTimeUs() : 0;
+    worker.phaseStartUs        = beginUs;
     if (!CostSchedulerKernelInternal::projectWithLocks(
             _weights.get(), _requestCount, _nodeCount, range.first, range.second,
             worker.projectionWorkspace.get(), _candidateNodeIndexes.get(),
@@ -781,7 +868,10 @@ bool CostSchedulerGraphState::runProjection(size_t workerIndex, size_t iteration
         fail();
         return false;
     }
-    worker.projectionUs = autil::TimeUtility::monotonicTimeUs() - beginUs;
+    worker.phaseEndUs   = autil::TimeUtility::monotonicTimeUs();
+    worker.projectionUs = worker.phaseEndUs - beginUs;
+    if (_tracePerformance)
+        worker.phaseCpuUs = autil::TimeUtility::cpuThreadTimeUs() - phaseCpuBeginUs;
     return true;
 }
 
@@ -793,6 +883,7 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
     if (iteration >= _allowedLoopCount) {
         return true;
     }
+    traceWorkerPhase("projection", iteration, _projectionReadyUs);
     auto nowUs = autil::TimeUtility::monotonicTimeUs();
     _actualLoopCount = iteration + 1;
     _context->recordCostGradientIteration(
@@ -822,8 +913,7 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
         0, nowUs - _lastLoopEndUs);
     _lastLoopEndUs = nowUs;
     _lastLoopReplayCollectionUs = replayCollectionUs;
-    if (iteration == 0 &&
-        (_context->_scheduleId < 10 || _context->_scheduleId % 100 == 0)) {
+    if (iteration == 0 && (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0)) {
         NAVI_KERNEL_LOG(
             INFO,
             "[navi-cost-boundary-timing] schedule_id=%lu phase=first_projection "
@@ -908,6 +998,7 @@ bool CostSchedulerGraphState::setReplayLockCounts(const std::vector<size_t> &cou
         counts.back() != _requestCount || !std::is_sorted(counts.begin(), counts.end()))) return false;
     _replayingLocks = true;
     _recordedLockCounts = counts;
+    _gradientReadyUs    = autil::TimeUtility::monotonicTimeUs();
     return true;
 }
 
@@ -1042,7 +1133,7 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
                             _nodeCount);
     }
     const auto replayEndUs = autil::TimeUtility::monotonicTimeUs();
-    if (_context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
+    if (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
         NAVI_KERNEL_LOG(
             INFO,
             "[navi-cost-phase-timing] schedule_id=%lu requests=%lu candidates=%lu "

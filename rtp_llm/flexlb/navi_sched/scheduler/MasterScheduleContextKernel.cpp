@@ -1,3 +1,4 @@
+#include "aios/navi_sched/common/SchedulePerformanceTrace.h"
 #include "aios/navi_sched/scheduler/MasterScheduleContextKernel.h"
 
 #include "aios/navi_sched/scheduler/CostSchedulerColdStartStrategy.h"
@@ -392,8 +393,8 @@ void MasterScheduleContextKernel::buildReadyContexts(int64_t activationTimeUs)
         const auto preparedUs = autil::TimeUtility::monotonicTimeUs();
         context->context->_contextPrepareUs += preparedUs - admissionEndUs;
         context->context->_masterPrepareUs = preparedUs - activationTimeUs;
-        if (context->context->_scheduleId < 10 ||
-            context->context->_scheduleId % 100 == 0) {
+        if (shouldTraceSchedulePerformance(context->context->_scheduleId) || context->context->_scheduleId < 10
+            || context->context->_scheduleId % 100 == 0) {
             NAVI_KERNEL_LOG(
                 INFO,
                 "[navi-master-prepare-timing] schedule_id=%lu requests=%lu "

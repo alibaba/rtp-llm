@@ -225,7 +225,7 @@ cc_library(
     ], exclude = [
         "**/*Test.cpp",
     ]),
-    hdrs = ["common/NaviSchedCommon.h"] + glob([
+    hdrs = ["common/NaviSchedCommon.h", "common/SchedulePerformanceTrace.h"] + glob([
         "adapters/**/*.h",
         "config/*.h",
         "graph/*.h",

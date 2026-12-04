@@ -62,6 +62,7 @@ private:
     bool writeIncidentCapture(double initialLoss,
         const CostSchedulerKernelInternal::DiscreteRefinementStats &refinementStats);
     void beginOptimization();
+    void                      traceWorkerPhase(const char* phase, size_t iteration, int64_t readyUs);
     void fail();
     bool updateBestResult(double loss);
     bool evaluateDiscreteCandidate(size_t iteration, double continuousLoss);
@@ -120,7 +121,9 @@ private:
     std::string _incidentCaptureDirectory;
     size_t _incidentMinimumNodeRequests = 4900;
     std::vector<autil::legacy::json::JsonMap> _incidentSteps;
-
+    bool                                                     _tracePerformance  = false;
+    int64_t                                                  _gradientReadyUs   = 0;
+    int64_t                                                  _projectionReadyUs = 0;
 };
 
 NAVI_TYPEDEF_PTR(CostSchedulerGraphState);

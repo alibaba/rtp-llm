@@ -1,3 +1,4 @@
+#include "aios/navi_sched/common/SchedulePerformanceTrace.h"
 #include "aios/navi_sched/resource/MasterStateR.h"
 
 #include <algorithm>
@@ -1608,6 +1609,15 @@ bool MasterStateR::NodeState::matchCacheBatch(
     MasterPendingCacheR::BatchMatchTiming timing;
     autil::ScopeGuard recordMatchTiming([&]() {
     const auto endUs = autil::TimeUtility::monotonicTimeUs();
+    if (auto* trace = ScheduleCacheMatchTiming::current()) {
+        ++trace->calls;
+        const auto physicalWait = cacheAcquiredUs - beginUs;
+        trace->physicalLockWaitUs += physicalWait;
+        trace->pendingLockWaitUs += timing.lockWaitUs;
+        trace->matchUs += timing.matchUs;
+        trace->maxPhysicalLockWaitUs = std::max(trace->maxPhysicalLockWaitUs, physicalWait);
+        trace->maxPendingLockWaitUs  = std::max(trace->maxPendingLockWaitUs, timing.lockWaitUs);
+    }
     if (endUs - beginUs >= 10'000) {
         // Emit after releasing both cache locks, at most once per second process-wide.
         static std::atomic<int64_t> lastLogUs{0};
