@@ -542,6 +542,53 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineLoadBudgetLetsOneFittingRequestPassT
     RunningPrefillWorkers workers(*scheduler);
 }
 
+class FIFOSchedulerLoadBudgetTest: public FIFOSchedulerAsyncCacheTest {
+protected:
+    void SetUp() override {
+        EngineBaseTest::SetUp();
+    }
+};
+
+TEST_F(FIFOSchedulerLoadBudgetTest, ChunkedLoadBudgetCountsPendingLoadsAndUncomputedReadyQueries) {
+    auto scheduler                 = createScheduler(4, 0, 0, true);
+    scheduler->prefill_chunk_size_ = 4;
+    auto ready   = createStream({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    auto loading = createStream({10, 11, 12, 13});
+    auto head    = createStream({14, 15});
+    auto fitting = createStream({16});
+    ready->setReuseLength(6);
+    ready->setChunkSize(2);
+    ready->enableWarmupChunkWindow();
+    scheduler->cache_ready_streams_.push_back(ready);
+
+    scheduler->waiting_streams_ = {loading, head, fitting};
+    scheduler->dispatchPrefillLoads();
+    // Three remaining ready queries plus five reserved by the two loads.
+    EXPECT_EQ(scheduler->prefill_load_jobs_, (std::list<GenerateStreamPtr>{loading, fitting}));
+    EXPECT_EQ(scheduler->prefill_load_reserved_tokens_, 5u);
+    EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{head}));
+
+    scheduler->dispatchPrefillLoads();
+    EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{head}));
+
+    scheduler->cache_ready_streams_.pop_front();
+    scheduler->dispatchPrefillLoads();
+    EXPECT_TRUE(scheduler->waiting_streams_.empty());
+    EXPECT_EQ(scheduler->prefill_load_jobs_, (std::list<GenerateStreamPtr>{loading, fitting, head}));
+}
+
+TEST_F(FIFOSchedulerLoadBudgetTest, ChunkedLoadBudgetAllowsOneOversizedRequestWhenEmpty) {
+    auto scheduler                 = createScheduler(4, 0, 0, true);
+    scheduler->prefill_chunk_size_ = 4;
+    auto oversized = createStream({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    auto next      = createStream({10});
+
+    scheduler->waiting_streams_ = {oversized, next};
+    scheduler->dispatchPrefillLoads();
+    EXPECT_EQ(scheduler->prefill_load_jobs_, (std::list<GenerateStreamPtr>{oversized}));
+    EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{next}));
+}
+
 TEST_F(FIFOSchedulerAsyncCacheTest, PipelinePendingGroupReservesCreditBeforePageMaterialization) {
     auto scheduler = createScheduler(2, /*max_inited_kv_cache_streams=*/1, 0, true);
     auto group     = createStream({1, 2, 3}, /*reuse_cache=*/true);
@@ -3242,7 +3289,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, ChunkedPipelineUsesMaxBatchKvLenForConcurren
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                        = 4;
     runtime_config.fifo_scheduler_config.prefill_async_scheduling = true;
-    runtime_config.fifo_scheduler_config.prefill_chunk_size       = 4;
+    runtime_config.fifo_scheduler_config.prefill_chunk_size       = 8;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size    = 8;
     runtime_config.fifo_scheduler_config.max_batch_kv_len         = 20;
     PDSepConfig pd_sep_config;
@@ -3266,8 +3313,8 @@ TEST_F(FIFOSchedulerAsyncCacheTest, ChunkedPipelineUsesMaxBatchKvLenForConcurren
         return std::make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
     };
 
-    // s1 (8 tokens) + s2 (8 tokens) = 16 <= max_batch_kv_len (20), even though
-    // max_batch_tokens_size is 8. Both loads must be dispatched concurrently!
+    // Both loads fit the 16-token query budget and max_batch_kv_len, even
+    // though max_batch_tokens_size is 8.
     auto s1   = make_chunk_stream(8);
     auto s2   = make_chunk_stream(8);
     auto ctx1 = makeControlledAllocatorContext();
@@ -3291,8 +3338,8 @@ TEST_F(FIFOSchedulerAsyncCacheTest, ChunkedPipelineUsesMaxBatchKvLenForConcurren
     ASSERT_TRUE(ctx1->completeTransfers(1, true));
     ASSERT_TRUE(ctx2->completeTransfers(1, true));
 
-    // Drain both 6-token streams across 3 chunks (4, 2+2, 4).
-    for (int step = 0; step < 3; ++step) {
+    // Drain both 6-token streams with an 8-token chunk budget.
+    for (int step = 0; step < 2; ++step) {
         ASSERT_TRUE(workers.waitForCandidate());
         auto batch = scheduler->claimQueuedPrefill();
         ASSERT_TRUE(batch);

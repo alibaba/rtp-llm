@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,7 @@ namespace rtp_llm {
 namespace {
 
 constexpr size_t kDefaultPrefillLoadBudgetBatches = 4;
+constexpr size_t kPrefillLoadQueryBudgetChunks    = 2;
 // A transfer may need short polling without retrying a full allocator on every poll.
 constexpr auto kPrefillCapacityRetryInterval = std::chrono::milliseconds(100);
 constexpr auto kPrefillMetricsInterval       = std::chrono::milliseconds(20);
@@ -1343,7 +1345,7 @@ size_t FIFOScheduler::prefillLoadStreamLimit() const {
 }
 
 bool FIFOScheduler::dispatchPrefillLoads() {
-    if (prefill_serial_load_pending_
+    if (waiting_streams_.empty() || prefill_serial_load_pending_
         || (!loading_cache_group_queue_.empty()
             && std::any_of(loading_cache_group_queue_.front().begin(),
                            loading_cache_group_queue_.front().end(),
@@ -1368,6 +1370,19 @@ bool FIFOScheduler::dispatchPrefillLoads() {
     const bool   chunked_prefill = usesChunkedPrefillAdmission();
     const size_t wave_token_limit =
         chunked_prefill && max_batch_kv_len_ > 0 ? max_batch_kv_len_ : max_batch_tokens_size_;
+    const size_t query_token_limit =
+        chunked_prefill ? kPrefillLoadQueryBudgetChunks * static_cast<size_t>(prefill_chunk_size_) : 0;
+    size_t query_tokens_after_ready = query_token_limit;
+    for (const auto& ready : cache_ready_streams_) {
+        if (query_tokens_after_ready == 0) {
+            break;
+        }
+        if (reservesExecution(ready) && ready->isContextStream()) {
+            const auto remaining = static_cast<size_t>(std::max(ready->seqLength() - ready->reuseLength(), 0));
+            const auto queries   = remaining * static_cast<size_t>(ready->currentBatchSize());
+            query_tokens_after_ready -= std::min(query_tokens_after_ready, queries);
+        }
+    }
     const size_t      limit  = prefillLoadStreamLimit();
     size_t            inited = countInitedKVCacheStreams();
     StreamGroup       admitted;
@@ -1416,17 +1431,25 @@ bool FIFOScheduler::dispatchPrefillLoads() {
         const auto load_tokens =
             chunked_prefill ? prefillAdmissionSeqLen(stream, true) * static_cast<size_t>(stream->maxBatchSize()) :
                               prefillTokenCostWithCache(stream);
+        size_t remaining = std::numeric_limits<size_t>::max();
         if (wave_token_limit > 0 && prefill_load_reserved_ > 0) {
-            const auto remaining = wave_token_limit - std::min(wave_token_limit, prefill_load_reserved_tokens_);
-            if (load_tokens > remaining) {
-                if (remaining == 0 || stream == bypassed_head) {
-                    break;
-                }
-                if (!blocked_head) {
-                    blocked_head = stream;
-                }
-                continue;
+            remaining = wave_token_limit - std::min(wave_token_limit, prefill_load_reserved_tokens_);
+        }
+        // Reuse is finalized when the load is published, so charge pending loads
+        // at their reserved size. One long request can still enter an empty queue.
+        if (query_token_limit > 0 && (query_tokens_after_ready < query_token_limit || prefill_load_reserved_ > 0)) {
+            const auto query_remaining =
+                query_tokens_after_ready - std::min(query_tokens_after_ready, prefill_load_reserved_tokens_);
+            remaining = std::min(remaining, query_remaining);
+        }
+        if (load_tokens > remaining) {
+            if (remaining == 0 || stream == bypassed_head) {
+                break;
             }
+            if (!blocked_head) {
+                blocked_head = stream;
+            }
+            continue;
         }
         if (telemetry::TelemetryRuntime::isActive()) {
             stream->recordPrefillLoadAdmissionTime(autil::TimeUtility::currentTimeInMicroSeconds());
