@@ -106,6 +106,7 @@ class Qwen2VLRenderer(QwenRenderer):
         request: ChatCompletionRequest,
         add_vision_id: bool,
         enable_thinking: Optional[bool] = None,
+        tokenize_segments: bool = False,
     ) -> PromptWithMMInput:
         urls = []
         types = []
@@ -188,15 +189,26 @@ class Qwen2VLRenderer(QwenRenderer):
             chat_template_kwargs.update(request_chat_template_kwargs)
         if enable_thinking is not None:
             chat_template_kwargs["enable_thinking"] = enable_thinking
-        prompt = self.tokenizer.apply_chat_template(
-            final_messages, **chat_template_kwargs
-        )
+        input_ids = None
+        if tokenize_segments:
+            # Preserve the distinction between template control tokens and
+            # identical literal strings supplied in a message.
+            chat_template_kwargs.update(tokenize=True, return_dict=False)
+            input_ids = self.tokenizer.apply_chat_template(
+                final_messages, **chat_template_kwargs
+            )
+            prompt = self.tokenizer.decode(input_ids)
+        else:
+            prompt = self.tokenizer.apply_chat_template(
+                final_messages, **chat_template_kwargs
+            )
 
         return PromptWithMMInput(
             prompt=prompt,
             urls=urls,
             mm_types=types,
             preprocess_configs=preprocess_configs,
+            input_ids=input_ids,
         )
 
     def render_chat(self, request: ChatCompletionRequest) -> RenderedInputs:
