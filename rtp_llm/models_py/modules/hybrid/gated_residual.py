@@ -9,6 +9,17 @@ from rtp_llm.models_py.modules.base.common.fp8_linear import (
     make_projection,
 )
 
+try:
+    from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
+        can_use_persistent_hc_mix,
+        get_persistent_counters,
+        try_persistent_hc_mix,
+    )
+except ImportError:
+    can_use_persistent_hc_mix = None
+    get_persistent_counters = None
+    try_persistent_hc_mix = None
+
 
 def grouped_rms_norm(
     x: torch.Tensor, gamma: torch.Tensor, group_size: int, eps: float
@@ -123,11 +134,11 @@ class GatedResidual(nn.Module):
             else None
         )
         self._persistent_counters = None
-        if mix_down.is_cuda and torch.version.hip is None:
-            from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
-                get_persistent_counters,
-            )
-
+        if (
+            get_persistent_counters is not None
+            and mix_down.is_cuda
+            and torch.version.hip is None
+        ):
             self._persistent_counters = get_persistent_counters(mix_down.device)
         self.merged_down_inject = None
         if (
@@ -205,16 +216,20 @@ class GatedResidual(nn.Module):
                 try_inject_grouped_norm,
             )
 
+            persistent_inputs = self._resolve_persistent_mix(hyper_input)
             fused = try_inject_grouped_norm(
                 hyper_input,
                 sublayer_out,
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
-                collect_scale=not self._can_use_persistent_mix(hyper_input),
+                collect_scale=persistent_inputs is None,
             )
             if fused is not None:
                 residual, normed, scale = fused
+                persisted = self._run_persistent_mix(normed, persistent_inputs)
+                if persisted is not None:
+                    return persisted[0], residual, persisted[1]
                 return self._forward_normed(residual, normed, down_input_scale=scale)
         return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
 
@@ -263,25 +278,23 @@ class GatedResidual(nn.Module):
             w_inj = None
         elif inj_p is None:
             w_inj = self.inject
-        else:
+        elif inj_p.compute_weight is not None:
             w_inj = inj_p.compute_weight
+        else:
+            return None
         return w_down, s_down, w_up, s_up, w_inj
 
-    def _can_use_persistent_mix(self, x: torch.Tensor) -> bool:
-        if self._has_forward_hooks():
-            return False
+    def _resolve_persistent_mix(self, x: torch.Tensor):
+        if can_use_persistent_hc_mix is None or self._has_forward_hooks():
+            return None
         for proj in (self.down_projection, self.up_projection, self.inject_projection):
             if proj is not None and (proj._forward_pre_hooks or proj._forward_hooks):
-                return False
+                return None
         inputs = self._persistent_mix_inputs()
         if inputs is None:
-            return False
+            return None
         w_down, s_down, w_up, s_up, w_inj = inputs
-        from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
-            can_use_persistent_hc_mix,
-        )
-
-        return can_use_persistent_hc_mix(
+        if not can_use_persistent_hc_mix(
             x,
             w_down,
             w_up,
@@ -289,41 +302,37 @@ class GatedResidual(nn.Module):
             scale_down=s_down,
             scale_up=s_up,
             w_inj=w_inj,
+        ):
+            return None
+        return inputs
+
+    def _can_use_persistent_mix(self, x: torch.Tensor) -> bool:
+        return self._resolve_persistent_mix(x) is not None
+
+    def _run_persistent_mix(self, normed: torch.Tensor, persistent_inputs):
+        if persistent_inputs is None or try_persistent_hc_mix is None:
+            return None
+        w_down, s_down, w_up, s_up, w_inj = persistent_inputs
+        return try_persistent_hc_mix(
+            normed,
+            w_down,
+            w_up,
+            self.hc_mult,
+            scale_down=s_down,
+            scale_up=s_up,
+            w_inj=w_inj,
+            counters=self._persistent_counters,
+            validated=True,
         )
 
     def _forward_normed(
         self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if not self._has_forward_hooks():
-            hooked = any(
-                proj is not None and (proj._forward_pre_hooks or proj._forward_hooks)
-                for proj in (
-                    self.down_projection,
-                    self.up_projection,
-                    self.inject_projection,
-                )
-            )
-            if not hooked:
-                inputs = self._persistent_mix_inputs()
-                if inputs is not None:
-                    from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
-                        try_persistent_hc_mix,
-                    )
-
-                    w_down, s_down, w_up, s_up, w_inj = inputs
-                    persisted = try_persistent_hc_mix(
-                        normed,
-                        w_down,
-                        w_up,
-                        self.hc_mult,
-                        scale_down=s_down,
-                        scale_up=s_up,
-                        w_inj=w_inj,
-                        counters=self._persistent_counters,
-                    )
-                    if persisted is not None:
-                        mixed, inject_weights = persisted
-                        return mixed, hyper_input, inject_weights
+        persisted = self._run_persistent_mix(
+            normed, self._resolve_persistent_mix(normed)
+        )
+        if persisted is not None:
+            return persisted[0], hyper_input, persisted[1]
 
         inject_weights = None
         merged = self.merged_down_inject

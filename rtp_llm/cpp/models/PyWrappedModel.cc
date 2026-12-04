@@ -689,7 +689,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             if (!cached_decode_arange_device_.defined() || cached_decode_arange_device_.numel() < decode_need) {
                 cached_decode_arange_device_ = torch::arange(0, std::max<int64_t>(decode_need, 64), 1, cuda_i32);
             }
-            const auto empty_host_i32 = cached_zeros.numel() >= 0 ? torch::empty({0}, host_i32) : torch::Tensor();
+            const auto empty_host_i32 = torch::empty({0}, host_i32);
             py_attn_inputs.cu_seqlens               = empty_host_i32;
             py_attn_inputs.decode_cu_seqlens        = empty_host_i32;
             py_attn_inputs.decode_cu_seqlens_device = cached_decode_arange_device_.narrow(0, 0, decode_need);
@@ -1090,6 +1090,34 @@ torch_ext::PyMultimodalInputs PyWrappedModel::buildPyMultimodalInputs(const GptM
     return multimodal_input;
 }
 
+void PyWrappedModel::resolveDeferredContextTotalKvLength(torch_ext::PyAttentionInputs&    attn_inputs,
+                                                         torch_ext::AttentionInputsByTag& tagged_inputs,
+                                                         torch_ext::PyAttentionInputs*    extra_attn_inputs,
+                                                         torch_ext::AttentionInputsByTag* extra_tagged_inputs) {
+    if (!deferred_context_total_kv_length_) {
+        return;
+    }
+    if (attn_inputs.prefix_lengths.defined() && attn_inputs.prefix_lengths.numel() > 0) {
+        const int full_kv =
+            attn_inputs.total_tokens + static_cast<int>(attn_inputs.prefix_lengths.sum().item<int64_t>());
+        attn_inputs.context_total_kv_length = full_kv;
+        for (auto& [tag, tagged] : tagged_inputs) {
+            (void)tag;
+            tagged.context_total_kv_length = full_kv;
+        }
+        if (extra_attn_inputs != nullptr) {
+            extra_attn_inputs->context_total_kv_length = full_kv;
+        }
+        if (extra_tagged_inputs != nullptr) {
+            for (auto& [tag, tagged] : *extra_tagged_inputs) {
+                (void)tag;
+                tagged.context_total_kv_length = full_kv;
+            }
+        }
+    }
+    deferred_context_total_kv_length_ = false;
+}
+
 void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs) {
     prepareAttentionInputs(inputs, false);
 }
@@ -1185,23 +1213,11 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
     if (moe_forward_allows_graph_ && !inputs.capture_hidden_states && enable_cuda_graph_ && runner != nullptr && !metadata_deferred
         && (!defer_graph_prepare || runner == generation_prefill_graph_runner_.get())
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
-        if (deferred_context_total_kv_length_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
-            if (attention_inputs_.prefix_lengths.defined() && attention_inputs_.prefix_lengths.numel() > 0) {
-                const int full_kv =
-                    attention_inputs_.total_tokens
-                    + static_cast<int>(attention_inputs_.prefix_lengths.sum().item<int64_t>());
-                attention_inputs_.context_total_kv_length                = full_kv;
-                py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                for (auto& [tag, tagged_inputs] : attention_inputs_by_tag_) {
-                    (void)tag;
-                    tagged_inputs.context_total_kv_length = full_kv;
-                }
-                for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                    (void)tag;
-                    tagged_inputs.context_total_kv_length = full_kv;
-                }
-            }
-            deferred_context_total_kv_length_ = false;
+        if (deferred_context_total_kv_length_ && !runner->skipsHostMirrorD2H(state)) {
+            resolveDeferredContextTotalKvLength(attention_inputs_,
+                                                attention_inputs_by_tag_,
+                                                &py_model_inputs.attention_inputs,
+                                                &py_model_inputs.attention_inputs_by_tag);
         }
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
@@ -1432,19 +1448,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 graph_state.current_real_graph_bs);
             py_model_inputs.attention_inputs.is_s_padded = true;
             if (deferred_context_total_kv_length_) {
-                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)
-                    && py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
-                    }
+                if (graph_runner->skipsHostMirrorD2H(graph_state)) {
+                    deferred_context_total_kv_length_ = false;
+                } else {
+                    resolveDeferredContextTotalKvLength(py_model_inputs.attention_inputs,
+                                                        py_model_inputs.attention_inputs_by_tag);
                 }
-                deferred_context_total_kv_length_ = false;
             }
             auto forward_graph                           = [&]() {
 #if USING_CUDA
@@ -1481,18 +1490,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
         } else {
             if (deferred_context_total_kv_length_) {
-                if (py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
-                    }
-                }
-                deferred_context_total_kv_length_ = false;
+                resolveDeferredContextTotalKvLength(py_model_inputs.attention_inputs,
+                                                    py_model_inputs.attention_inputs_by_tag);
             }
 #if USING_CUDA
             // Shape/backend eligibility is decided after building the inputs.

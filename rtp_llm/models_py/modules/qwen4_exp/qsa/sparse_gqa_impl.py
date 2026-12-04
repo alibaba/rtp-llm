@@ -360,8 +360,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
     @property
-    def skip_host_block_table_mirror_d2h(self) -> bool:
-        """Target-verify and decode graph replay read device block tables only."""
+    def skip_host_mirror_d2h(self) -> bool:
+        """Target-verify and decode graph replay read device metadata only."""
         return bool(self.is_target_verify or not self.is_prefill)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:

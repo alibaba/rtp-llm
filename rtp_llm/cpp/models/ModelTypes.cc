@@ -89,6 +89,9 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
         const char* src_base = static_cast<const char*>(tensor.data_ptr());
         char*       dst_base = static_cast<char*>(result.data_ptr());
         for (size_t i = 0; i < rows.size(); ++i) {
+            RTP_LLM_CHECK_WITH_INFO(rows[i] >= 0 && rows[i] < tensor.size(0),
+                                    "cache payload row index out of range: %lld",
+                                    static_cast<long long>(rows[i]));
             std::memcpy(dst_base + i * row_bytes, src_base + static_cast<size_t>(rows[i]) * row_bytes, row_bytes);
         }
         return result;
