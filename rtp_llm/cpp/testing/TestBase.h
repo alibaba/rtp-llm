@@ -103,7 +103,7 @@ protected:
                                                    uint              size_per_head,
                                                    uint              tokens_per_block,
                                                    rtp_llm::DataType dtype) {
-        // Delegate to the unified cache/test helper so derived fields (stride/bytes, layer_all_num, etc.)
+        // Delegate to the unified cache/test helper so derived fields (stride/bytes, layer_num, etc.)
         // are always initialized consistently.
         return rtp_llm::test::makeSimpleMhaCacheConfig(/*layer_num=*/static_cast<int>(layer_num),
                                                        /*block_num=*/static_cast<int>(block_num),
@@ -201,7 +201,7 @@ protected:
 
         auto batch_kv_cache = std::make_shared<rtp_llm::BatchKVCacheResource>();
         batch_kv_cache->resetBatchSize(batch_size);
-        batch_kv_cache->initGroups(cache_config.topologyPtr());
+        batch_kv_cache->initGroups(cache_config);
 
         auto complete_token_ids =
             std::make_shared<rtp_llm::CompleteTokenIds>(static_cast<int>(batch_size),
@@ -220,10 +220,10 @@ protected:
         rtp_llm::MallocInfo malloc_info{batch_kv_cache, complete_token_ids};
         auto                malloc_result = cache_manager_->malloc(malloc_info);
         EXPECT_TRUE(malloc_result.success);
-        RTP_LLM_CHECK_WITH_INFO(cache_config.groupNums() == 1,
+        RTP_LLM_CHECK_WITH_INFO(cache_config.allGroupNums() == 1,
                                 "DeviceTestBase::allocateKVBlocks requires exactly one cache group, got %d",
-                                cache_config.groupNums());
-        const auto& cache_tag = cache_config.topology().soleGroupForLayer(0).tag;
+                                cache_config.allGroupNums());
+        const auto& cache_tag = cache_config.mainTopology().layer(0).group_tags.at(0);
 
         for (size_t i = 0; i < batch_size; i++) {
             const auto& indices = batch_kv_cache->blocks(static_cast<int>(i), cache_tag);

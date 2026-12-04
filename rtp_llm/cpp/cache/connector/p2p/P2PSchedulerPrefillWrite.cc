@@ -93,7 +93,7 @@ void P2PSchedulerPrefillWrite::stop(int64_t steady_deadline_ms) {
 }
 
 bool P2PSchedulerPrefillWrite::init() {
-    if (initialized_ || !coordinator_manager_ || !client_ || !config_.topology
+    if (initialized_ || !coordinator_manager_ || !client_ || !config_.cache_config
         || config_.p2p_cancel_broadcast_timeout_ms <= 0
         || config_.load_cache_timeout_ms <= 0 || config_.p2p_lease_query_timeout_ms <= 0
         || !validWritebackMaxKvRatio(config_.p2p_writeback_max_kv_ratio)

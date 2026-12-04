@@ -1643,8 +1643,7 @@ TEST_F(PPBatchStreamProcessorTest, VerifyModelInputUsesCurrentAnchorAndPreserves
             EXPECT_EQ(tensorToVector<int32_t>(input.kv_cache_block_id), (std::vector<int32_t>{1, 2, 3, 4}));
             EXPECT_TRUE(torch::equal(input.kv_cache_block_id, ordinary->kv_cache_block_id));
             EXPECT_TRUE(torch::equal(input.kv_cache_kernel_block_id, ordinary->kv_cache_kernel_block_id));
-            EXPECT_EQ(input.kv_block_stride_bytes, ordinary->kv_block_stride_bytes);
-            EXPECT_EQ(input.seq_size_per_block, ordinary->seq_size_per_block);
+            EXPECT_EQ(input.kv_cache_group_tags, ordinary->kv_cache_group_tags);
             EXPECT_EQ(tensorToVector<int32_t>(first->getSPOutputBuffer()->tokens), first_proposals);
             EXPECT_EQ(tensorToVector<int32_t>(second->getSPOutputBuffer()->tokens), second_proposals);
             EXPECT_EQ(first->completeTokenIdsVec(0), (std::vector<int>{1, 2, 10}));
@@ -2710,8 +2709,8 @@ TEST_F(PPBatchStreamProcessorTest, MtpDispatchCommitsAcceptedLinearState) {
         SCOPED_TRACE(::testing::Message() << "input_len=" << c.input_len << " num_new_tokens=" << c.num_new_tokens
                                           << " max_new_tokens=" << c.max_new_tokens);
         cache_config_            = test::makeSimpleHybridMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16, 1);
-        auto groups = cache_config_.topology().groups();
-        auto layers = cache_config_.topology().layers();
+        auto groups = cache_config_.mainTopology().groups();
+        auto layers = cache_config_.mainTopology().layers();
         for (const std::string tag : {"ple_conv_state", "ple_ngram_ctx"}) {
             auto spec = test::makeTestFixedStateSpec(4);
             spec->tag = tag;
@@ -2719,7 +2718,7 @@ TEST_F(PPBatchStreamProcessorTest, MtpDispatchCommitsAcceptedLinearState) {
             groups.push_back({tag, spec, policy, groups.front().block_num});
             layers.front().group_tags.push_back(tag);
         }
-        cache_config_.setTopology(std::move(groups), std::move(layers));
+        cache_config_.setTopology(kMainCacheModuleId, std::move(groups), std::move(layers));
         resources_.cache_manager = std::make_shared<KVCacheManager>(cache_config_);
         GenerateConfig cfg;
         cfg.num_return_sequences                 = 0;

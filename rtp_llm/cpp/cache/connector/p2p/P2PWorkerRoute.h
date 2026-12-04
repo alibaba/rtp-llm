@@ -32,6 +32,7 @@ struct P2PWorkerRoute {
     /// 接收侧不使用这两个字段。
     std::string dst_ip;
     uint32_t    dst_port = 0;
+    // Layer IDs are module-local across PP cuts.
     std::set<int> prefill_layer_ids;
     // Empty means that the worker publishes every local key for this route.
     std::set<int64_t> prefill_cache_keys;

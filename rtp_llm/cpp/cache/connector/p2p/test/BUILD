@@ -80,6 +80,7 @@ cc_test(
     name = "p2p_connector_test",
     srcs = [
         "P2PConnectorTest.cc",
+        "P2PLayoutTestUtils.h",
         "main.cc",
     ],
     deps = [
@@ -104,6 +105,7 @@ cc_test(
         "KVCacheManagerP2PReadTest.cc",
         "P2PQueueSaturationTest.cc",
         "P2PConnectorSchedulerTest.cc",
+        "P2PLayoutTestUtils.h",
         "P2PConnectorWriteSchedulerTest.cc",
         "P2PConnectorMetricsTest.cc",
         "main.cc",
@@ -153,7 +155,7 @@ cc_test(
 
 cc_test(
     name = "decode_writeback_integration_test",
-    srcs = ["DecodeWritebackIntegrationTest.cc", "main.cc"],
+    srcs = ["DecodeWritebackIntegrationTest.cc", "P2PLayoutTestUtils.h", "main.cc"],
     linkstatic = True,
     deps = [
         "//rtp_llm/cpp/cache/connector/p2p:connector",

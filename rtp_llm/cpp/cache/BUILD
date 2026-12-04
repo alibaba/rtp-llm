@@ -118,6 +118,7 @@ cc_library(
         ":cache_group_type",
         ":kv_cache_specs",
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/models_py/bindings/core:types",
     ],
@@ -158,6 +159,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":cache_config",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/cpp/utils:core_utils",
     ] + torch_deps(),
 )
@@ -240,7 +242,7 @@ cc_library(
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
-        ":cache_types",
+        ":cache_config",
         "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
     ],
 )

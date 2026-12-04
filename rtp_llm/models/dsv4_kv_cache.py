@@ -242,6 +242,7 @@ def build_dsv4_kv_cache_spec_descs(
         4 * head_dim,
         DataType.TYPE_FP32,
     )
+    csa_state.publish_hbm_events = False
     hca_state = _make_dsv4_desc(
         HCA_STATE_TAG,
         _FIXED_STATE_KIND,
@@ -254,6 +255,7 @@ def build_dsv4_kv_cache_spec_descs(
         kv_entry_elems,
         DataType.TYPE_UINT8,
     )
+    swa_kv.publish_hbm_events = False
 
     ratios = list(layer_compress_ratios)
     layer_descs: list[list[KVCacheSpecDesc]] = []

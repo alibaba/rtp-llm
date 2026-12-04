@@ -161,6 +161,7 @@ class ModelFactory:
             or sp_type == SpeculativeType.DSPARK
             or sp_type == SpeculativeType.DFLASH
         ):
+            assert propose_model_config is not None
             model_type = propose_model_config.model_type
             if model_type == "deepseek-v3-mtp" or model_type == "mixtbstars-mtp":
                 logging.warning(
@@ -175,21 +176,6 @@ class ModelFactory:
                 engine_config.sp_config.type = SpeculativeType.EAGLE3
                 sp_type = SpeculativeType.EAGLE3
 
-            parallelism_config = engine_config.parallelism_config
-            if not is_last_stage(
-                parallelism_config.pp_rank, parallelism_config.pp_size
-            ):
-                return None
-
-            load_method = engine_config.load_config.load_method
-            if parallelism_config.pp_size > 1:
-                # Only the last PP stage loads draft weights, but fastsafetensors
-                # requires all WORLD ranks to participate in its collectives.
-                # Force SCRATCH here because AUTO may select fastsafetensors.
-                load_method = "scratch"
-
-            # Need to create GPT model for propose model
-            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
             if propose_model_config.model_type in ("deepseek_v4", "deepseek_v4_mtp"):
@@ -201,6 +187,48 @@ class ModelFactory:
                 )
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
+            if (
+                sp_type
+                in (
+                    SpeculativeType.MTP,
+                    SpeculativeType.EAGLE,
+                    SpeculativeType.EAGLE3,
+                )
+                and propose_model_config.num_layers > 1
+            ):
+                # The iterative draft runs layer 0 for every proposal step.
+                # Select it before PP stages split into topology-only and weight-loading paths.
+                propose_model_config.num_layers = 1
+                propose_model_config.kv_cache_spec_descs = (
+                    propose_model_config.kv_cache_spec_descs[:1]
+                )
+                hybrid_config = propose_model_config.hybrid_attention_config
+                hybrid_config.hybrid_attention_types = (
+                    hybrid_config.hybrid_attention_types[:1]
+                )
+                propose_model_config.moe_layer_index = [
+                    layer_id
+                    for layer_id in propose_model_config.moe_layer_index
+                    if layer_id == 0
+                ]
+
+            parallelism_config = engine_config.parallelism_config
+            if not is_last_stage(
+                parallelism_config.pp_rank, parallelism_config.pp_size
+            ):
+                return ProposeModel(
+                    sp_type, gen_num_per_circle, model_config=propose_model_config
+                )
+
+            load_method = engine_config.load_config.load_method
+            if parallelism_config.pp_size > 1:
+                # Only the last PP stage loads draft weights, but fastsafetensors
+                # requires all WORLD ranks to participate in its collectives.
+                # Force SCRATCH here because AUTO may select fastsafetensors.
+                load_method = "scratch"
+
+            # Need to create GPT model for propose model
+            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             alias_names = ()
             if target_model is not None:
                 alias_names = tuple(
@@ -270,7 +298,9 @@ class ModelFactory:
                     aliased_local_bytes / (1024**3),
                 )
             logging.info(f"create propose model {engine_config.sp_config.type}")
-            return ProposeModel(sp_type, gen_num_per_circle, gpt_model)
+            return ProposeModel(
+                sp_type, gen_num_per_circle, gpt_model, model_config=propose_model_config
+            )
         elif sp_type == SpeculativeType.DETERMINISTIC:
             logging.info(f"create propose model {engine_config.sp_config.type}")
             return ProposeModel(sp_type, gen_num_per_circle)
@@ -826,33 +856,6 @@ class ModelFactory:
             raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
         if not bool(getattr(propose_model_config, "qk_norm", False)):
             raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
-        # The draft reuses the target's full-attention cache pool through
-        # CacheConfig::mergeMTPModule's default-group alias, which requires a
-        # byte-identical target group (dtype, KV geometry, block token span).
-        # DFlash writer/attention kernels are BF16-only, so an FP8 target
-        # cache can never back the draft, and a geometry/span mismatch would
-        # likewise leave mergeMTPModule without a compatible target group.
-        # Both cases otherwise only fail deep inside engine construction
-        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
-        # with an actionable message.
-        if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
-            raise ValueError(
-                "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
-                f"got {model_config.attn_config.kv_cache_dtype}. FP8_KV_CACHE on "
-                "the target cannot back a BF16-only DFlash draft"
-            )
-        for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
-            target_value = int(getattr(model_config.attn_config, geometry_field))
-            if draft_value != target_value:
-                raise ValueError(
-                    f"DFlash draft/target attention geometry mismatch on "
-                    f"{geometry_field}: draft={draft_value}, target={target_value}; "
-                    "the draft's default cache group must alias a byte-identical "
-                    "target group"
-                )
         draft_tokens_per_block = int(
             getattr(propose_model_config.attn_config, "tokens_per_block", 0) or 0
         )
@@ -867,8 +870,7 @@ class ModelFactory:
             raise ValueError(
                 "DFlash draft/target tokens_per_block mismatch: "
                 f"draft={draft_tokens_per_block}, target={target_tokens_per_block}; "
-                "the draft's default cache group must alias a byte-identical "
-                "target group"
+                "main and draft must share the cache-key token span"
             )
         # The draft has its own cache allocation.  Never inherit the target's
         # FP8 cache request into the BF16-only DFlash writer/attention kernels.

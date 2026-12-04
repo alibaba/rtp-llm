@@ -109,6 +109,11 @@ TEST_F(DeferredEngineStartTest, PdMtpCacheIsPreparedBeforeTransportAndConnectedA
     auto modules = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
     auto draft = std::make_unique<EngineInitParams>(params);
     draft->model_id = 1;
+    for (auto& layer_descs : draft->model_config_.kv_cache_spec_descs) {
+        for (auto& desc : layer_descs) {
+            desc.tag = "mtp_" + desc.tag;
+        }
+    }
     modules->push_back(std::move(draft));
     auto proposal = std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(modules));
     auto* proposal_identity = proposal.get();
@@ -121,7 +126,10 @@ TEST_F(DeferredEngineStartTest, PdMtpCacheIsPreparedBeforeTransportAndConnectedA
     EXPECT_EQ(server.propose_maga_init_params_, proposal_identity);
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine->executor_.get()), nullptr);
     const auto manager = engine->resourceContext().cache_manager;
-    ASSERT_EQ(manager->cacheConfig().mtp_sub_configs.size(), 2u);
+    const auto& cache_config = manager->cacheConfig();
+    ASSERT_EQ(cache_config.moduleCount(), 2u);  // Main model and one MTP draft model.
+    ASSERT_NE(cache_config.topologyPtr(kMainCacheModuleId), nullptr);
+    ASSERT_NE(cache_config.topologyPtr(1), nullptr);
     const auto checkpoint_tensors = manager->gpuCacheTensors();
     ASSERT_FALSE(checkpoint_tensors.empty());
     // Before release the template holds only device allocations: no loop,

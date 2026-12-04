@@ -412,7 +412,7 @@ TEST(DecodeRpcServerTest, UpdateAuxInfoUsesPrefillReuseAsTopLevelAndPreservesDec
     auto outputs_pb = makeOutputsWithDecodeReuse(/*total=*/7, /*local=*/3, /*remote=*/4, /*memory=*/1, /*disk=*/2);
 
     stream->setPrefillReuseLength(
-        /*total=*/128, /*local=*/32, /*remote=*/96, /*memory=*/8, /*disk=*/4, /*independent_pools=*/false);
+        /*total=*/128, /*local=*/32, /*remote=*/96, /*memory=*/8, /*disk=*/4);
 
     server.updateAuxInfo(outputs_pb, stream);
 
@@ -440,51 +440,47 @@ TEST(DecodeRpcServerTest, UpdateAuxInfoUsesPrefillReuseAsTopLevelAndPreservesDec
 }
 
 TEST(DecodeRpcServerTest, WritebackFirstUseIsDeductedFromPrefillReuse) {
-    for (bool independent : {false, true}) {
-        for (int decode_total : {64, 128, 256}) {
-            DecodeRpcServer server;
-            auto            stream = makeStream({11, 12, 13});
-            stream->setPrefillReuseLength(128, 32, 96, 8, 4, independent, 32);
-            for (size_t chunk = 0; chunk < 2; ++chunk) {
-                auto outputs = makeOutputsWithDecodeReuse(decode_total, 16, decode_total - 16, 2, 1);
-                server.updateAuxInfo(outputs, stream);
-                const auto& aux    = outputs.flatten_output().aux_info(0);
-                const int   actual = 128;
-                EXPECT_EQ(aux.total_reuse_len(), actual - 32);
-                EXPECT_EQ(aux.writeback_first_use_len(), 32);
-                EXPECT_EQ(aux.prefill_total_reuse_len(), 128);
-                EXPECT_EQ(aux.decode_total_reuse_len(), decode_total);
-            }
+    for (int decode_total : {64, 128, 256}) {
+        DecodeRpcServer server;
+        auto            stream = makeStream({11, 12, 13});
+        stream->setPrefillReuseLength(128, 32, 96, 8, 4, 32);
+        for (size_t chunk = 0; chunk < 2; ++chunk) {
+            auto outputs = makeOutputsWithDecodeReuse(decode_total, 16, decode_total - 16, 2, 1);
+            server.updateAuxInfo(outputs, stream);
+            const auto& aux    = outputs.flatten_output().aux_info(0);
+            const int   actual = 128;
+            EXPECT_EQ(aux.total_reuse_len(), actual - 32);
+            EXPECT_EQ(aux.writeback_first_use_len(), 32);
+            EXPECT_EQ(aux.prefill_total_reuse_len(), 128);
+            EXPECT_EQ(aux.decode_total_reuse_len(), decode_total);
         }
     }
 }
 
-TEST(DecodeRpcServerTest, GenericReuseAlwaysDescribesPrefillAcrossPoolLayouts) {
-    for (bool independent : {false, true}) {
-        for (int prefill_total : {0, 128}) {
-            for (int decode_total : {64, 128, 256, 2048}) {
-                DecodeRpcServer server;
-                auto            stream = makeStream({11, 12, 13});
-                const int       local  = prefill_total == 0 ? 0 : 32;
-                const int       remote = prefill_total - local;
-                const int       memory = prefill_total == 0 ? 0 : 8;
-                const int       disk   = prefill_total == 0 ? 0 : 4;
-                stream->setPrefillReuseLength(prefill_total, local, remote, memory, disk, independent);
-                auto outputs = makeOutputsWithDecodeReuse(decode_total, 16, decode_total - 16, 2, 1);
-                server.updateAuxInfo(outputs, stream);
-                const auto& aux = outputs.flatten_output().aux_info(0);
-                EXPECT_EQ(aux.total_reuse_len(), prefill_total);
-                EXPECT_EQ(aux.local_reuse_len(), local);
-                EXPECT_EQ(aux.remote_reuse_len(), remote);
-                EXPECT_EQ(aux.memory_reuse_len(), memory);
-                EXPECT_EQ(aux.disk_reuse_len(), disk);
-                EXPECT_EQ(aux.prefill_total_reuse_len(), prefill_total);
-                EXPECT_EQ(aux.decode_total_reuse_len(), decode_total);
-                EXPECT_EQ(aux.decode_local_reuse_len(), 16);
-                EXPECT_EQ(aux.decode_remote_reuse_len(), decode_total - 16);
-                EXPECT_EQ(aux.decode_memory_reuse_len(), 2);
-                EXPECT_EQ(aux.decode_disk_reuse_len(), 1);
-            }
+TEST(DecodeRpcServerTest, GenericReuseAlwaysDescribesPrefill) {
+    for (int prefill_total : {0, 128}) {
+        for (int decode_total : {64, 128, 256, 2048}) {
+            DecodeRpcServer server;
+            auto            stream = makeStream({11, 12, 13});
+            const int       local  = prefill_total == 0 ? 0 : 32;
+            const int       remote = prefill_total - local;
+            const int       memory = prefill_total == 0 ? 0 : 8;
+            const int       disk   = prefill_total == 0 ? 0 : 4;
+            stream->setPrefillReuseLength(prefill_total, local, remote, memory, disk);
+            auto outputs = makeOutputsWithDecodeReuse(decode_total, 16, decode_total - 16, 2, 1);
+            server.updateAuxInfo(outputs, stream);
+            const auto& aux = outputs.flatten_output().aux_info(0);
+            EXPECT_EQ(aux.total_reuse_len(), prefill_total);
+            EXPECT_EQ(aux.local_reuse_len(), local);
+            EXPECT_EQ(aux.remote_reuse_len(), remote);
+            EXPECT_EQ(aux.memory_reuse_len(), memory);
+            EXPECT_EQ(aux.disk_reuse_len(), disk);
+            EXPECT_EQ(aux.prefill_total_reuse_len(), prefill_total);
+            EXPECT_EQ(aux.decode_total_reuse_len(), decode_total);
+            EXPECT_EQ(aux.decode_local_reuse_len(), 16);
+            EXPECT_EQ(aux.decode_remote_reuse_len(), decode_total - 16);
+            EXPECT_EQ(aux.decode_memory_reuse_len(), 2);
+            EXPECT_EQ(aux.decode_disk_reuse_len(), 1);
         }
     }
 }

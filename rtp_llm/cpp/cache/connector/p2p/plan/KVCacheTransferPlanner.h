@@ -13,8 +13,7 @@ struct PipelineTransferLayout {
     struct Stage {
         int main_layer_begin = 0;
         int main_layer_count = 0;
-        // Indexed by stage-local layer ID. The last stage can append draft layers
-        // in publication order; Decode may have additional draft layers after those.
+        // RPC stage ordinals: local main bindings followed by backed draft layers.
         std::vector<std::vector<std::string>> layer_tags;
         std::vector<int>                      worker_indices;  // TP lane -> index in the side's worker list
         ShardLayout                           main_shards;
@@ -35,7 +34,7 @@ struct PipelineTransferLayout {
 /// (src.pc, dst.pc, topology, source_replica_offset) 缓存。
 class KVCacheTransferPlanner {
 public:
-    /// Match global layers across PP cuts, then reuse plan() for every stage
+    /// Match module layers across PP cuts, then reuse plan() for every stage
     /// intersection and its cache tags. No per-request block window is needed.
     static PlanResult planStages(const PipelineTransferLayout&   source,
                                  const PipelineTransferLayout&   target,
@@ -58,11 +57,8 @@ public:
     /// 行为：两侧规则相同故一致判空，decode 不注册、prefill 不发送。
     ///
     /// @param logical_count **必须是全序列的 cache_keys 数量，不是 block_range 窗口长度。**
-    ///        这与 LayerCacheBufferUtil::convertLayerTag 的既有约定一致——它把
-    ///        `cache_keys.size()` 传给 physicalBlockPosition，而 `[start_block_idx, +block_count)`
-    ///        只是**额外**的窗口裁剪。prefill 侧不知道 decode 的 block_range（prefix 部分命中的
-    ///        结果），若两侧用不同的 count，`include_final_key` 与 `tail_count` 会算出不同的键，
-    ///        破坏键集包含契约。窗口裁剪只在 decode 侧叠加在本函数结果之上。
+    ///        两侧按全序列计算 include_final_key 和 tail_count。decode 在解析后才裁剪窗口，
+    ///        这样部分 prefix 命中不会改变尾键及其物理位置。
     static std::vector<size_t> resolveKeys(const KeyShardSpec& spec, size_t logical_count);
 
 

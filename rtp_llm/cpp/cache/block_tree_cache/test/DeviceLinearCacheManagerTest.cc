@@ -34,12 +34,12 @@ TEST_F(DeviceLinearCacheManagerTest, DefaultPolicyDrivesBehaviorInterfaces) {
     auto                     spec = makeLinearSpec(/*seq_size_per_block=*/4);
     DeviceLinearCacheManager group(/*layer_ids=*/{}, spec, block_pool, /*group_id=*/0, /*tail_blocks=*/2);
 
-    EXPECT_TRUE(group.prefixReusable());
+    EXPECT_TRUE(group.prefixReuseEnabled());
     EXPECT_TRUE(group.hasSparseSlots());
-    EXPECT_FALSE(group.hasKernelBlockSubdiv());
-    EXPECT_TRUE(group.transferTailBlocks());
+    EXPECT_EQ(group.policy().group_type, CacheGroupType::LINEAR);
+    EXPECT_GT(group.activeTailBlocks(), 0u);
     EXPECT_TRUE(group.isReservable());
-    EXPECT_NE(group.memoryPlacement(), CacheMemoryPlacement::HOST_PINNED);
+    EXPECT_NE(group.policy().memory_placement, CacheMemoryPlacement::HOST_PINNED);
 }
 
 TEST_F(DeviceLinearCacheManagerTest, PrefillNeedBlocksIgnoresDecodeReserveWithReuseDisabled) {

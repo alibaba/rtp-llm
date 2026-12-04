@@ -1054,6 +1054,7 @@ class CacheCpPolicyDesc:
     def __init__(self) -> None: ...
 
 class KVCacheSpecDesc:
+    publish_hbm_events: bool
     tp_transfer_mode: TpCacheTransferMode
     tag: str
     cache_type: KVCacheSpecType

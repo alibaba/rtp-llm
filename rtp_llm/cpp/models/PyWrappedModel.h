@@ -698,7 +698,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE;
                 RTP_LLM_LOG_WARNING("generation prefill CUDA graph disabled reason=kv_cache_unavailable");
             } else if (!supportsGenerationPrefillCudaGraphCacheTopology(
-                           params.cache_manager->cacheConfig().topology().groups())) {
+                           params.kv_cache_layer_layout->topology().groups())) {
                 generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::MODEL_NOT_SUPPORTED;
                 RTP_LLM_LOG_WARNING("generation prefill CUDA graph disabled reason=unsupported_cache_topology; "
                                     "the first version requires "
@@ -718,7 +718,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 // Real request and decode tables retain their original width.
                 generation_prefill_cuda_graph_params.kernel_block_table_width = std::max<int64_t>(
                     params.kernel_block_table_width,
-                    CudaGraphRunner::captureKernelBlockTableWidth(params.cache_manager->cacheConfig().topology(),
+                    CudaGraphRunner::captureKernelBlockTableWidth(params.kv_cache_layer_layout->topology(),
                                                                   generation_prefill_cuda_graph_params.max_seq_len,
                                                                   /*max_reserved_step=*/0));
                 generation_prefill_cuda_graph_params.prefill_capture_seq_lens = generation_prefill_cuda_graph_buckets;

@@ -372,7 +372,7 @@ public:
     }
 
     ScopedReferencedBlocks(const BackendEnvironment& environment, size_t count) {
-        for (const auto& tag : environment.cache_config.groupTags()) {
+        for (const auto& tag : environment.cache_config.allGroupTags()) {
             const auto& pool   = environment.pools_by_tag.at(tag);
             const auto  blocks = pool->malloc(count);
             RTP_LLM_CHECK(blocks.has_value());
@@ -419,9 +419,9 @@ T await(std::future<T>& future) {
 }
 
 void initializeEnvironmentPools(BackendEnvironment& environment, const std::string& name, size_t count) {
-    for (const auto& group : environment.cache_config.topology().groups()) {
+    for (const GroupBase& group : environment.cache_config.allGroups()) {
         std::vector<block_tree_cache_test::DeviceLayerBufferSpec> layers(
-            environment.cache_config.layerIdsForGroup(group.tag).size(),
+            environment.cache_config.backedLayerIdsForGroup(group.tag).size(),
             {group.kvBlockStrideBytes(), group.kvScaleStrideBytes()});
         auto       pool  = block_tree_cache_test::makeDevicePool(layers, count, name + "_" + group.tag);
         const auto block = pool->malloc();
@@ -438,7 +438,7 @@ void initializeEnvironmentPools(BackendEnvironment& environment, const std::stri
 
 std::vector<BlockInfo>
 environmentBuffers(const BackendEnvironment& environment, int layer, const std::string& tag, int block) {
-    const auto layers = environment.cache_config.layerIdsForGroup(tag);
+    const auto layers = environment.cache_config.backedLayerIdsForGroup(tag);
     const auto it     = std::find(layers.begin(), layers.end(), layer);
     RTP_LLM_CHECK(it != layers.end());
     return environment.pools_by_tag.at(tag)->convertIndexToBuffer(std::distance(layers.begin(), it), block);
@@ -473,10 +473,8 @@ environmentBuffers(const BackendEnvironment& environment, int layer, const std::
 makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group_count, size_t linear_group_count) {
     RTP_LLM_CHECK(full_group_count > 0 && linear_group_count > 0);
     BackendEnvironment result;
-    const size_t       group_count         = full_group_count + linear_group_count;
-    result.cache_config.dtype              = DataType::TYPE_FP16;
-    result.cache_config.layer_num          = static_cast<uint32_t>(group_count);
-    result.cache_config.seq_size_per_block = 8;
+    const size_t       group_count            = full_group_count + linear_group_count;
+    result.cache_config.seq_size_per_block    = 8;
 
     std::vector<KVCacheSpecPtr>   specs;
     std::vector<std::vector<int>> layers_by_group;
@@ -496,7 +494,8 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
         types.push_back(is_full ? CacheGroupType::FULL : CacheGroupType::LINEAR);
         tags.push_back(tag);
     }
-    result.cache_config.fromGroupedSpecs(specs, layers_by_group, types, tags);
+    test::setGroupedSpecs(result.cache_config, specs, static_cast<uint32_t>(group_count), layers_by_group, types, tags);
+    ::rtp_llm::test::setTestModuleAttributes(result.cache_config, DataType::TYPE_FP16);
     result.cache_config.finalizeBlockNums(/*baseline_block_num=*/8, RuntimeConfig{});
 
     initializeEnvironmentPools(result, pool_name, 12);
@@ -547,7 +546,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     RTP_LLM_CHECK(block_ids.empty() || block_ids.size() == request.keys->size());
     for (size_t key_index = 0; key_index < request.handles.size(); ++key_index) {
         const auto block_id = block_ids.empty() ? environment.block_id : block_ids[key_index];
-        request.handles[key_index].push_back({environment.cache_config.groupTags().front(), block_id});
+        request.handles[key_index].push_back({environment.cache_config.mainTopology().groupTags().front(), block_id});
     }
     request.local_matched_blocks_num = local_matched_blocks;
     return request;
@@ -562,7 +561,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     if (groups_by_key.empty()) {
         groups_by_key.resize(keys.size());
         for (auto& groups : groups_by_key) {
-            groups = environment.cache_config.groupTags();
+            groups = environment.cache_config.mainTopology().groupTags();
         }
     }
     RTP_LLM_CHECK(groups_by_key.size() == keys.size());
@@ -581,7 +580,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
 }
 
 [[maybe_unused]] void* blockBase(const BackendEnvironment& environment, const std::string& tag, BlockIdxType block_id) {
-    const auto layer_ids = environment.cache_config.layerIdsForGroup(tag);
+    const auto layer_ids = environment.cache_config.backedLayerIdsForGroup(tag);
     RTP_LLM_CHECK(layer_ids.size() == 1u);
     const auto info = environmentBuffers(environment, layer_ids.front(), tag, block_id);
     RTP_LLM_CHECK(info.size() == 1u);
@@ -627,11 +626,11 @@ read(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<Storag
 }
 
 [[maybe_unused]] bool initSingleRank(KVCMStorageBackend& backend, const BackendEnvironment& environment) {
-    return backend.init(environment.cache_config.topologyPtr(),
-                        environment.pools_by_tag,
-                        [&](int layer_id, const std::string& tag, int block_id) {
-                            return environmentBuffers(environment, layer_id, tag, block_id);
-                        });
+    auto cache_config = std::make_shared<CacheConfig>(environment.cache_config);
+    auto pools        = environment.pools_by_tag;
+    return backend.init(cache_config, pools, [pools](int layer_ordinal, const std::string& tag, int block_id) {
+        return pools.at(tag)->convertIndexToBuffer(layer_ordinal, block_id);
+    });
 }
 
 }  // namespace

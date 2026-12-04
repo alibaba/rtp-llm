@@ -9,7 +9,7 @@ namespace rtp_llm::test {
 void validateBasicConfig(const ModelConfig& model_config) {
     ParallelismConfig parallelism_config;
     parallelism_config.tp_size = 1;
-    (void)CacheConfigCreator::createWarmupConfig(model_config, parallelism_config, /*gen_num_per_cycle=*/0);
+    (void)CacheConfigCreator::createWarmupConfig(model_config, parallelism_config, KVCacheConfig{});
 }
 
 py::dict describeBasicConfig(const ModelConfig& model_config, int cp_size, bool prefill) {
@@ -28,8 +28,9 @@ py::dict describeBasicConfig(const ModelConfig& model_config, int cp_size, bool 
     options.seq_size_per_block        = 0;
     options.kernel_seq_size_per_block = 0;
     const auto config                 = CacheConfigCreator::createConfig(model_config, parallelism_config, options);
-    py::dict   groups;
-    for (const auto& group : config.topology().groups()) {
+    const auto& topology              = config.mainTopology();
+    py::dict    groups;
+    for (const auto& group : topology.groups()) {
         py::dict result;
         result["seq_size_per_block"]         = group.seqSizePerBlock();
         result["kernel_seq_size_per_block"]  = group.kernelSeqSizePerBlock();
@@ -41,7 +42,7 @@ py::dict describeBasicConfig(const ModelConfig& model_config, int cp_size, bool 
             result["entries_per_kernel_block"] = opaque->entriesPerBlock() / group.kernelBlocksPerKvBlock();
         }
         py::list layers;
-        for (const auto layer_id : config.layerIdsForGroup(group.tag)) {
+        for (const auto layer_id : topology.layerIdsForGroup(group.tag)) {
             layers.append(layer_id);
         }
         result["layer_ids"]        = std::move(layers);

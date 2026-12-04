@@ -90,7 +90,7 @@ inline void setGroupBlockLayout(CacheConfig&                    config,
                                 const std::vector<uint32_t>&    block_nums,
                                 const std::vector<size_t>&      kv_strides,
                                 const std::vector<size_t>&      scale_strides) {
-    auto groups = config.topology().groups();
+    auto groups = config.mainTopology().groups();
     RTP_LLM_CHECK(groups.size() == group_tags.size());
     RTP_LLM_CHECK(groups.size() == block_nums.size());
     RTP_LLM_CHECK(groups.size() == kv_strides.size());
@@ -104,10 +104,7 @@ inline void setGroupBlockLayout(CacheConfig&                    config,
         group->block_num = block_nums[row];
         setGroupLayout(*group, kv_strides[row], scale_strides[row]);
     }
-    auto candidate = config;
-    candidate.setTopology(std::move(groups), config.topology().layers());
-    candidate.setGroupBlockLayout(group_tags, block_nums, kv_strides, scale_strides);
-    config = std::move(candidate);
+    config.setTopology(kMainCacheModuleId, std::move(groups), config.mainTopology().layers());
 }
 
 }  // namespace rtp_llm::test

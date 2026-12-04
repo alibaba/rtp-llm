@@ -16,9 +16,7 @@ namespace rtp_llm {
 
 /// @brief 一侧（Prefill 或 Decode）的 KV cache 分片布局。
 ///
-/// 全部字段都可以从本端的 ParallelismConfig + CacheTopology 推导，对端布局则由
-/// forPeer() 以替换后的 ParallelismConfig 重算 —— 因此 GetPeerInfo / StartLoad
-/// 无需新增字段。参见设计文档 §3.2。
+/// Describes the sharding geometry advertised for one cache topology.
 struct ShardLayout {
     /// @brief 单个 cache group（以 tag 标识）在本侧的布局。
     struct GroupLayout {
@@ -127,7 +125,7 @@ struct ShardLayout {
         return groups.at(tag);
     }
 
-    // ---- 生效的 CP 语义：镜像 CPSlotMapper::layoutForGroup ----
+    // ---- 生效的 CP 语义 ----
 
     /// FULL follows local CP ownership; compact state retains its physical CP geometry.
     CpBlockMappingMode effectiveMapping(const std::string& tag) const {
@@ -173,13 +171,6 @@ struct ShardLayout {
             }
         }
     }
-
-    /// @brief 由本端布局推导对端布局。
-    ///
-    /// 依据 same-build 契约：两侧的 group policy / spec 类型 / 全局 block 字节数相同，
-    /// 只有并行度不同。等价于「拷一份 ParallelismConfig、替换 tp_size 与 prefill_cp_config，
-    /// 再调 localKvHeadNumForSpec」，但这里改用「还原全局再除对端因子」，避免依赖 config creator。
-    static ShardLayout forPeer(const ShardLayout& self, const ParallelismConfig& peer_pc, bool peer_is_prefill_role);
 };
 
 }  // namespace rtp_llm

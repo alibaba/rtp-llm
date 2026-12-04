@@ -78,6 +78,7 @@ using block_tree_cache_test::releaseLowerTierSeedRefs;
 using block_tree_cache_test::reserveEvictionSourceForTest;
 using ScriptedTransferEngine = block_tree_cache_test::ScriptedPerRankBlockTransferEngine;
 using block_tree_cache_test::unreferenceDeviceBlocksForTest;
+using block_transfer_engine_test::makeTestCacheConfig;
 
 double snapshotQps(kmonitor::MutableMetric* metric, const kmonitor::MetricsTags& tags) {
     if (metric == nullptr) {
@@ -277,15 +278,16 @@ void initializeGroups(const std::vector<GroupSetPtr>&                          g
     RTP_LLM_CHECK(groups.size() == device_pools.size());
     RTP_LLM_CHECK(groups.size() == group_bases.size());
     auto   topology     = block_transfer_engine_test::makeTestTopology(std::move(group_bases));
+    const auto cache_config = makeTestCacheConfig(*topology);
     size_t group_set_id = 0;
     for (const auto& tag : topology->groupTags()) {
         groups[group_set_id]->initialize(group_set_id,
-                                         topology,
+                                         cache_config,
                                          {tag},
                                          {},
                                          groups[group_set_id]->diskPool() ?
                                              groups[group_set_id]->diskPool()->strideBytes() :
-                                             topology->blockSizeBytesForGroup(tag));
+                                             cache_config->blockSizeBytesForGroup(tag));
         ++group_set_id;
     }
 }
@@ -2378,7 +2380,7 @@ TEST_F(BlockTreeEvictorTest, PendingReleasesCountEveryDeviceMemberBlock) {
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ =
         std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool_, device_pool_}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, makeTestCacheConfig(*topology), topology->groupTags());
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -2447,7 +2449,7 @@ TEST_F(BlockTreeEvictorTest, PendingReleaseSettlementIsTransactionalAcrossDevice
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ = std::make_shared<FullGroupSet>(
         std::vector<DeviceBlockPoolPtr>{device_pool_, second_device_pool}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, makeTestCacheConfig(*topology), topology->groupTags());
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -3657,7 +3659,7 @@ TEST_F(BlockTreeEvictorTest, DeviceWatermarkUsesMaximumDeficitAcrossMemberPools)
         block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(policy, {0}, 16),
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{narrow_pool, wide_pool}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, makeTestCacheConfig(*topology), topology->groupTags());
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -5094,8 +5096,9 @@ TEST(BlockTreeEvictorPrefixTest, ReclaimAccountsForMultiBlockCascade) {
     ASSERT_EQ(tags.size(), 2u);
     auto full   = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
     auto linear = std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
-    full->initialize(0, topology, {tags[0]}, {}, 0);
-    linear->initialize(1, topology, {tags[1]}, {}, 0);
+    const auto cache_config = makeTestCacheConfig(*topology);
+    full->initialize(0, cache_config, {tags[0]}, {}, 0);
+    linear->initialize(1, cache_config, {tags[1]}, {}, 0);
     BlockTree          tree({full, linear});
     TestEvictorRuntime runtime;
     auto               evictor   = runtime.make(&tree);
@@ -5250,8 +5253,9 @@ TEST(BlockTreeEvictorPrefixTest, ReclaimStopsOnRequestedMemberPhysicalFreeDelta)
         auto full =
             std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{first_pool, second_pool}, nullptr, nullptr);
         auto linear = std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{first_pool}, nullptr, nullptr);
-        full->initialize(0, topology, {tags[0], tags[1]}, {}, 0);
-        linear->initialize(1, topology, {tags[2]}, {}, 0);
+        const auto cache_config = makeTestCacheConfig(*topology);
+        full->initialize(0, cache_config, {tags[0], tags[1]}, {}, 0);
+        linear->initialize(1, cache_config, {tags[2]}, {}, 0);
         BlockTree          tree({full, linear});
         TestEvictorRuntime runtime;
         auto               evictor = runtime.make(&tree);
@@ -6124,7 +6128,7 @@ TEST_F(BlockTreeEvictorTest, DeviceWatermarkSkipsHeldMemberAndMigratesIdleCandid
              block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
         group_ = std::make_shared<FullGroupSet>(
             std::vector<DeviceBlockPoolPtr>{device_pool_, second_pool}, host_pool, disk_pool);
-        group_->initialize(0, topology, topology->groupTags(), {}, 0);
+        group_->initialize(0, block_transfer_engine_test::makeTestCacheConfig(*topology), topology->groupTags());
         groups_ = {group_};
         tree_   = std::make_unique<BlockTree>(groups_);
         BlockTreeTaskPool task_pool(1, 4, "held_device_watermark");
@@ -7646,7 +7650,7 @@ TEST(BlockTreeEvictorAsyncTest, HostExecutionFailurePreservesSourceForRetry) {
     ASSERT_TRUE(environment.init());
     const auto& group = environment.groups_[0];
     group->initialize(group->groupSetId(),
-                      group->topologyPtr(),
+                      group->cacheConfig(),
                       group->groupTags(),
                       block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
                       group->evictionBlockBytes());
@@ -7668,7 +7672,7 @@ TEST(BlockTreeEvictorAsyncTest, DeviceStoreFailurePreservesDeviceSource) {
     ASSERT_TRUE(environment.init());
     const auto& group = environment.groups_[0];
     group->initialize(group->groupSetId(),
-                      group->topologyPtr(),
+                      group->cacheConfig(),
                       group->groupTags(),
                       block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
                       group->evictionBlockBytes());

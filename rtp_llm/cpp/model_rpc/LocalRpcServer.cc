@@ -1167,12 +1167,10 @@ grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
     response->set_total_kv_cache(kv_info.total_kv_cache);
     auto       group_mode    = KV_CACHE_GROUP_MODE_UNSPECIFIED;
     const auto cache_manager = engine_->getCacheManager();
-    if (cache_manager && cache_manager->cacheConfig().groupNums() > 0) {
-        for (const auto& group : cache_manager->cacheConfig().topology().groups()) {
-            // Match the HBM publisher's eligibility, including its exact tag exclusions.
-            if (!cacheGroupPublishesEvents(group.policy)
-                || group.policy.memory_placement != CacheMemoryPlacement::DEVICE || group.tag == "csa_state"
-                || group.tag == "swa_kv") {
+    if (cache_manager) {
+        const auto& config = cache_manager->cacheConfig();
+        for (const GroupBase& group : config.allGroups()) {
+            if (!cacheGroupPublishesEvents(group.policy)) {
                 continue;
             }
             if (group.policy.group_type == CacheGroupType::LINEAR) {

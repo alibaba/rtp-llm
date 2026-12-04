@@ -181,7 +181,7 @@ protected:
         config_    = test::makeSimpleMhaCacheConfig(2, 4, 4, DataType::TYPE_FP16, 2, 8);
         allocator_ = std::make_shared<CoordinatorCacheManager>(config_, AllocationType::DEVICE);
         ASSERT_TRUE(allocator_->init());
-        pool_ = allocator_->groupBlockPools().front();
+        pool_ = allocator_->allGroupBlockPools().front();
         ASSERT_NE(pool_, nullptr);
         initial_free_ = pool_->freeBlocksNum();
         ASSERT_GT(initial_free_, 1u);
@@ -192,6 +192,7 @@ protected:
         worker_config.tp_size       = 1;
         worker_config.tp_rank       = 0;
         worker_config.layer_all_num = 2;
+        worker_config.cache_config  = std::make_shared<CacheConfig>(config_);
         worker_         = std::make_unique<P2PWorkerDecodeRead>(worker_config, converter, nullptr, receiver_);
         service_.worker = worker_.get();
         grpc::ServerBuilder builder;
@@ -206,7 +207,7 @@ protected:
         ASSERT_TRUE(control_pool_->start());
         checker_ = std::make_shared<P2PConnectorAsyncReadContextChecker>();
         P2PConnectorSchedulerConfig scheduler_config;
-        scheduler_config.topology = config_.topologyPtr();
+        scheduler_config.cache_config = worker_config.cache_config;
         ASSERT_TRUE(checker_->init(nullptr, client_, control_pool_, scheduler_config));
     }
 
@@ -246,7 +247,7 @@ protected:
         }
         pool_->incRef(*blocks);
         KVCacheResource source;
-        source.initGroups(config_.topologyPtr());
+        source.initGroups(config_);
         source.mutableBlockIds(source.groupTags().at(0)).assign(*blocks);
         for (const auto block : *blocks) {
             source.cacheKeys().push_back(1000 + block);
@@ -257,7 +258,7 @@ protected:
     }
 
     std::vector<BlockInfo> buffers(BlockIdxType block, int layer) const {
-        return allocator_->convertIndexToBuffer(layer, block);
+        return allocator_->convertIndexToBuffer(layer, config_.mainTopology().groupTags().at(0), block);
     }
 
     void fill(const KVCacheResource& resource, uint8_t value) {
@@ -310,7 +311,7 @@ TEST_P(DecodeLeaseMemoryTest, CancelRetainsBlockUntilLastWriteAndProtectsReusedB
 
     P2PWorkerRoute route;
     route.route_id  = 0;
-    route.cache_tag = config_.topologyPtr()->groups()[0].tag;
+    route.cache_tag = config_.topologyPtr(kMainCacheModuleId)->groups()[0].tag;
     route.partition = {1, 0};
     for (int layer = 0; layer < 2; ++layer) {
         auto buffer = std::make_shared<LayerCacheBuffer>(layer, route.cache_tag);

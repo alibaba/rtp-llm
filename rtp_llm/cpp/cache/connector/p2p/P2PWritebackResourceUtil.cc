@@ -54,13 +54,14 @@ WritebackSourceBudget::tryReserve(const std::vector<SingleTypeCacheManagerPtr>& 
 bool WritebackRetainedKv::init(const P2PConnectorSchedulerConfig& config,
                                bool                               prefill,
                                kmonitor::MetricsReporterPtr       metrics_reporter) {
-    const auto& topology = config.topology;
+    const auto& topology = config.cache_config;
     if (!topology) {
         return false;
     }
     group_block_bytes_.clear();
     total_bytes_ = 0;
-    for (const auto& group : topology->groups()) {
+    for (const auto& tag : topology->allGroupTags()) {
+        const auto& group = topology->group(tag);
         if (group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
             continue;
         }

@@ -48,6 +48,7 @@
 #include "autil/TimeUtility.h"
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "kmonitor/client/common/MinMaxCalculator.h"
 #include "kmonitor/client/core/MetricsCollector.h"
 
@@ -3177,7 +3178,8 @@ TEST_F(PPExecutorTest, MiddleStageDecodesCacheUpdateMappingByGroup) {
     auto       params       = makeStageParams(/*pp_rank=*/1);
     auto       cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
     const auto peer         = test::makeSimpleLinearCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-    cache_config.setTopology({cache_config.group("default"), peer.group("linear")}, cache_config.topology().layers());
+    cache_config.setTopology(
+        0, {cache_config.group("default"), peer.group("linear")}, cache_config.mainTopology().layers());
     ResourceContext resources;
     resources.cache_manager = std::make_shared<KVCacheManager>(cache_config);
     ASSERT_TRUE(resources.cache_manager->init());
@@ -5929,20 +5931,27 @@ TEST_F(PPExecutorTest, LastVerifyIgnoresSamplerFailuresAfterTheRejectedPrefix) {
     EXPECT_TRUE(result.propose_token_ids.defined());
 }
 
-TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
+TEST_F(PPExecutorTest, LastDraftForwardPreservesTaggedBlockTables) {
     for (bool multiple_groups : {false, true}) {
         SCOPED_TRACE(multiple_groups);
-        auto       params       = makeStageParams(2, SP_TYPE_MTP, 1);
-        auto       cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-        const auto draft_config = cache_config;
+        auto params       = makeStageParams(2, SP_TYPE_MTP, 1);
+        auto cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+        auto draft_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+        test::setGroupedSpecs(draft_config,
+                              {test::makeMhaSpec("mtp_default", 4, TYPE_FP16, 1, 1)},
+                              /*layer_num=*/1,
+                              {{0}},
+                              {CacheGroupType::FULL});
         if (multiple_groups) {
-            cache_config.layer_num = 2;
-            cache_config.fromGroupedSpecs(
+            test::setGroupedSpecs(
+                cache_config,
                 {test::makeMhaSpec("default", 4, TYPE_FP16, 1, 1), test::makeMhaSpec("extra", 4, TYPE_FP16, 1, 1)},
+                /*layer_num=*/2,
                 {{0}, {1}},
                 {CacheGroupType::FULL, CacheGroupType::FULL});
         }
-        cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+        cache_config = ::rtp_llm::test::createCacheConfigWithModules(
+            cache_config, {cache_config.topologyPtr(0), draft_config.topologyPtr(0)});
         cache_config.finalizeBlockNums(16, RuntimeConfig{});
         auto cache = std::make_shared<KVCacheManager>(cache_config);
         ASSERT_TRUE(cache->init());
@@ -5952,8 +5961,11 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         executor.draft_model_                  = std::move(draft);
         executor.fast_topk_sampler_            = std::make_unique<speculative::FastTopKSampler>();
         auto plan                              = makePlan(params);
-        plan.model_input.kv_block_stride_bytes = 17;
-        plan.model_input.kv_scale_stride_bytes = 19;
+        const auto tags                              = cache_config.allGroupTags();
+        const auto blocks = torch::arange(static_cast<int64_t>(tags.size()) * 2, torch::kInt32).reshape({-1, 2, 1});
+        plan.model_input.kv_cache_group_tags      = tags;
+        plan.model_input.kv_cache_block_id        = blocks;
+        plan.model_input.kv_cache_kernel_block_id = blocks + 1;
         const auto       hidden = torch::zeros({5, 4}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
         PPSamplingOutput sampling;
         sampling.sampler_output.token_ids = intTensor({7, 8}).reshape({2, 1});
@@ -5961,19 +5973,9 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         target_output.all_hidden_states = hidden;
         executor.runDraftStep(plan, target_output, sampling);
         ASSERT_EQ(recorded->inputs.size(), 1u);
-        const auto& expected = cache->getMTPModuleCacheConfig(0);
-        ASSERT_EQ(expected.groupNums(), multiple_groups ? 2 : 1);
-        if (multiple_groups) {
-            /** Multiple cache groups require group-specific strides, including groups without local draft layers. */
-            EXPECT_TRUE(expected.layerIdsForGroup("extra").empty());
-            EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, 0u);
-            EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, 0u);
-        } else {
-            EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, expected.group("default").kvBlockStrideBytes());
-            EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, expected.group("default").kvScaleStrideBytes());
-        }
-        EXPECT_EQ(plan.model_input.kv_block_stride_bytes, 17);
-        EXPECT_EQ(plan.model_input.kv_scale_stride_bytes, 19);
+        EXPECT_EQ(recorded->inputs[0].kv_cache_group_tags, tags);
+        EXPECT_TRUE(torch::equal(recorded->inputs[0].kv_cache_block_id.cpu(), blocks));
+        EXPECT_TRUE(torch::equal(recorded->inputs[0].kv_cache_kernel_block_id.cpu(), blocks + 1));
     }
 }
 
@@ -6993,12 +6995,14 @@ TEST_F(PPExecutorTest, DSparkP2PPublicationDrainsBothWritersBeforeReturning) {
     params.pd_sep_config.role_type = RoleType::PREFILL;
     auto       propose             = makeMtpProposeParams(params);
     auto       cache_config        = test::makeSimpleMhaCacheConfig(3, 16, 4, DataType::TYPE_FP16);
-    const auto draft_config        = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-    cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+    const auto draft_config = test::makeSingleLayerCacheConfig(
+        test::makeMhaSpec("mtp_default", 4, DataType::TYPE_FP16, 1, 1), CacheGroupType::FULL, 16);
+    cache_config = test::createCacheConfigWithModules(
+        cache_config, {cache_config.topologyPtr(0), draft_config.topologyPtr(0)});
     cache_config.finalizeBlockNums(16, RuntimeConfig{});
     auto cache = std::make_shared<KVCacheManager>(cache_config);
     ASSERT_TRUE(cache->init());
-    ASSERT_EQ(cache->getMTPModuleCacheConfig(0).layer_num, 1u);
+    ASSERT_EQ(cache->getMTPCacheTopology(0).layerCount(), 1u);
     PPExecutor executor(params, cache, false, nullptr, nullptr, propose.get());
     auto*      wire           = attachTransport(executor);
     auto*      target         = installModel<RecordingDraftModel>(executor);

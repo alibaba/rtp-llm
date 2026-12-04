@@ -10,8 +10,8 @@
 
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/test/AlignedSwaTestSpecs.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 
 namespace rtp_llm {
@@ -225,32 +225,7 @@ TEST(KVCacheLayoutViewTest, Cp5ByteSlicedRingEntryCountExcludesAlignmentPadding)
 
 TEST(KVCacheLayoutViewTest, AlignedSwaRingSharesFullStrideAcrossPrefillAndDecode) {
     for (const uint32_t cp_size : {3u, 5u, 7u}) {
-        KVCacheSpecDesc desc;
-        desc.tag                          = "swa_kv";
-        desc.cache_type                   = KVCacheSpecType::OpaqueState;
-        desc.entry_dtype                  = DataType::TYPE_UINT8;
-        desc.entry_elems                  = 528;
-        desc.explicit_entry_count         = 136;
-        desc.block_stride_bytes_alignment = 16896;  // LCM(512, 528)
-        desc.cp                           = CacheCpPolicyDesc{};
-        desc.cp->align_payload            = true;
-        desc.cp->prefill_slice_layout     = CpPrefillSliceLayout::BLOCK_STRIDE;
-        ParallelismConfig prefill;
-        prefill.role_type                          = RoleType::PREFILL;
-        prefill.tp_size                            = cp_size;
-        prefill.prefill_cp_config.kv_cache_sharded = true;
-        ParallelismConfig decode;
-        decode.role_type                          = RoleType::DECODE;
-        decode.prefill_cp_config.method           = CPRotateMethod::PREFILL_CP;
-        decode.prefill_cp_config.kv_cache_sharded = true;
-        decode.prefill_cp_config.prefill_cp_size  = cp_size;
-        SpecBuildContext ctx;
-        ctx.seq_size_per_block      = 128 * cp_size;
-        ctx.kernel_tokens_per_block = 128;
-        ctx.parallelism_config      = &prefill;
-        auto prefill_spec           = FixedStateCacheSpec::build(desc, ctx);
-        ctx.parallelism_config      = &decode;
-        auto       decode_spec      = FixedStateCacheSpec::build(desc, ctx);
+        const auto [prefill_spec, decode_spec] = test::makeAlignedSwaTestSpecs(cp_size);
         const auto full_stride      = decode_spec->block_size_bytes();
         EXPECT_EQ(full_stride % 528, 0u) << cp_size;
         EXPECT_EQ(full_stride % cp_size, 0u) << cp_size;
@@ -259,36 +234,37 @@ TEST(KVCacheLayoutViewTest, AlignedSwaRingSharesFullStrideAcrossPrefillAndDecode
         const size_t logical_entries = ((136 + cp_size - 1) / cp_size) * cp_size;
         EXPECT_EQ(decode_spec->block_payload_bytes(), logical_entries * 528);
         GroupBase group;
-        group.tag               = desc.tag;
+        group.tag               = decode_spec->tag;
         group.policy.group_type = CacheGroupType::LINEAR;
         group.block_num         = 2;
         for (const auto& spec : {prefill_spec, decode_spec}) {
             group.spec              = spec;
             auto               base = torch::zeros({2, static_cast<int64_t>(spec->block_size_bytes())},
                                      torch::TensorOptions().dtype(torch::kUInt8));
-            torch_ext::KVCache cache(makeLayout({group}, {desc.tag}, {{base, {}}}));
-            EXPECT_EQ(cache.getEntriesPerBlock(desc.tag), logical_entries) << cp_size;
-        }
-        // EQUAL_BYTES transport must tile the complete destination exactly,
-        // with every sender publishing its local physical stride.
-        group.spec            = decode_spec;
-        group.policy.cp_slice = CpBlockSliceMode::EQUAL_BYTES;
-        CacheConfig config;
-        config.seq_size_per_block = 128;
-        config.layer_num          = 1;
-        config.setTopology({group}, {{0, {desc.tag}}});
-        CPSlotMapper      mapper(0, cp_size, 128);
-        std::vector<char> destination(full_stride);
-        BlockInfo         block;
-        block.addr       = destination.data();
-        block.size_bytes = full_stride;
-        for (uint32_t rank = 0; rank < cp_size; ++rank) {
-            const auto slices = mapper.sliceBlockForPeer(config, desc.tag, {block}, rank);
-            ASSERT_EQ(slices.size(), 1u);
-            EXPECT_EQ(slices[0].size_bytes, prefill_spec->block_size_bytes());
-            EXPECT_EQ(slices[0].addr, destination.data() + rank * prefill_spec->block_size_bytes());
+            torch_ext::KVCache cache(makeLayout({group}, {decode_spec->tag}, {{base, {}}}));
+            EXPECT_EQ(cache.getEntriesPerBlock(decode_spec->tag), logical_entries) << cp_size;
         }
     }
+}
+
+TEST(KVCacheLayoutViewTest, StageLayerZeroUsesBackedModuleLayer) {
+    auto remote = makeGroup("remote", KVCacheSpecType::MultiHeadAttention, CacheGroupType::FULL, 8, 8, 32, 32);
+    auto local  = makeGroup("local", KVCacheSpecType::MultiHeadAttention, CacheGroupType::FULL, 8, 8, 32, 32);
+    auto topology = CacheTopology::create({std::move(remote), std::move(local)}, {{0, {"remote"}}, {1, {"local"}}});
+    const auto                            tensor = torch::zeros({2, 64}, torch::TensorOptions().dtype(torch::kFloat16));
+    GroupedCacheLayerLayout::GroupLayouts layouts;
+    layouts.emplace("remote", CacheLayerLayout(std::vector<BlockBufferPtrInfo>(2)));
+    layouts.emplace("local", CacheLayerLayout(std::vector<BlockBufferPtrInfo>{{}, {tensor, {}}}));
+    torch_ext::KVCache cache(GroupedCacheLayerLayout(std::move(topology), std::move(layouts), LayerRange{1, 1}));
+
+    EXPECT_EQ(cache.layerCount(), 1u);
+    EXPECT_EQ(cache.getLayerCache(0).tag, "local");
+    EXPECT_EQ(cache.getLayerCache(0, "local").kv_cache_base.data_ptr(), tensor.data_ptr());
+    const auto groups = cache.getLayerCacheGroups(0);
+    ASSERT_EQ(groups.size(), 1u);
+    EXPECT_EQ(groups.front().tag, "local");
+    EXPECT_ANY_THROW(cache.getLayerCache(0, "remote"));
+    EXPECT_ANY_THROW(cache.getLayerCache(1));
 }
 
 TEST(KVCacheLayoutViewTest, MultiGroupRequiresTagAndEnumerationSkipsPlaceholder) {

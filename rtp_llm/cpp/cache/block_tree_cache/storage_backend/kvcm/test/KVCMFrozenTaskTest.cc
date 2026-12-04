@@ -60,7 +60,7 @@ TEST(KVCMFrozenTaskTest, TargetsExcludeLocalPrefixFilteredLinearStateAndUnsentTa
         {environment.pools_by_tag.at("full0").get(), blocks[1]},
         {environment.pools_by_tag.at("full0").get(), blocks[2]},
         {environment.pools_by_tag.at("linear0").get(), blocks[2]}}));
-    for (const auto& tag : environment.cache_config.groupTags()) {
+    for (const auto& tag : environment.cache_config.allGroupTags()) {
         const auto& pool = environment.pools_by_tag.at(tag);
         for (size_t i = 0; i < blocks.size(); ++i) {
             const bool frozen = i == 2 || (tag == "full0" && i == 1);

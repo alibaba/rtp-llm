@@ -305,10 +305,6 @@ TEST_F(PPSerializationTest, PlanPreservesEveryModelInputTensorAndScalar) {
         plan.model_input.*tensor_fields[i].second = torch::tensor({value, value + 100}, torch::kInt64);
     }
     plan.model_input.kv_cache_group_tags       = {"linear", "full"};
-    plan.model_input.kv_block_stride_bytes     = 1024;
-    plan.model_input.kv_scale_stride_bytes     = 2048;
-    plan.model_input.seq_size_per_block        = 128;
-    plan.model_input.kernel_seq_size_per_block = 16;
     plan.model_input.trace_ids                 = {"trace-a", "trace-b"};
     plan.model_input.pp_intermediates = {
         {"hidden", torch::tensor({1.5f, 2.5f})},
@@ -318,6 +314,7 @@ TEST_F(PPSerializationTest, PlanPreservesEveryModelInputTensorAndScalar) {
     plan.model_input.multimodal_features = std::vector<torch::Tensor>{torch::tensor({3.5f})};
     plan.model_input.mm_extra_input      = std::vector<torch::Tensor>{torch::tensor({4.5f})};
     plan.model_input.input_embeddings    = std::vector<torch::Tensor>{torch::tensor({5.5f})};
+    plan.model_input.seq_size_per_block   = 128;
     plan.model_input.p2p_deadline_clock_offset_ms = -1234;
     plan.is_decode                      = true;
     plan.draft_next_position_ids        = torch::tensor({71, 72}, torch::kInt32);
@@ -334,11 +331,8 @@ TEST_F(PPSerializationTest, PlanPreservesEveryModelInputTensorAndScalar) {
         EXPECT_TRUE(torch::equal(actual, torch::tensor({value, value + 100}, torch::kInt64)));
     }
     EXPECT_EQ(received.model_input.kv_cache_group_tags, (std::vector<std::string>{"linear", "full"}));
-    EXPECT_EQ(received.model_input.p2p_deadline_clock_offset_ms, -1234);
-    EXPECT_EQ(received.model_input.kv_block_stride_bytes, 1024u);
-    EXPECT_EQ(received.model_input.kv_scale_stride_bytes, 2048u);
     EXPECT_EQ(received.model_input.seq_size_per_block, 128u);
-    EXPECT_EQ(received.model_input.kernel_seq_size_per_block, 16u);
+    EXPECT_EQ(received.model_input.p2p_deadline_clock_offset_ms, -1234);
     EXPECT_EQ(received.model_input.trace_ids, (std::vector<std::string>{"trace-a", "trace-b"}));
     const auto& intermediates = received.model_input.pp_intermediates;
     ASSERT_EQ(intermediates.size(), 3u);
@@ -364,7 +358,6 @@ TEST_F(PPSerializationTest, PlanPreservesEveryModelInputTensorAndScalar) {
 TEST_F(PPSerializationTest, PlanExecutionFlagsAreIndependent) {
     const std::vector<std::pair<const char*, bool GptModelInputs::*>> flags = {
         {"pd_separation", &GptModelInputs::pd_separation},
-        {"use_opaque_kv_cache_store", &GptModelInputs::use_opaque_kv_cache_store},
         {"need_all_logits", &GptModelInputs::need_all_logits},
         {"need_all_hidden_states", &GptModelInputs::need_all_hidden_states},
         {"skip_lm_head", &GptModelInputs::skip_lm_head},

@@ -40,9 +40,9 @@ void P2PSchedulerDecodeWrite::stop(int64_t steady_deadline_ms) {
 }
 
 bool P2PSchedulerDecodeWrite::init() {
-    if (async_write_pool_ || !client_ || !config_.topology
-        || config_.load_cache_timeout_ms <= 0 || config_.p2p_lease_query_timeout_ms <= 0
-        || config_.p2p_cancel_broadcast_timeout_ms <= 0 || config_.parallelism_config.tp_size <= 0
+    if (async_write_pool_ || !client_ || !config_.cache_config || config_.load_cache_timeout_ms <= 0
+        || config_.p2p_lease_query_timeout_ms <= 0 || config_.p2p_cancel_broadcast_timeout_ms <= 0
+        || config_.parallelism_config.tp_size <= 0
         || config_.worker_grpc_addrs.size()
                != static_cast<size_t>(config_.parallelism_config.tp_size * config_.parallelism_config.pp_size)) {
         return false;
@@ -96,8 +96,8 @@ ErrorInfo P2PSchedulerDecodeWrite::selectSourceBlocks(KVCacheResource&          
                                                       size_t                         kv_ready_token_count,
                                                       const Meta::P2PRoutingContext& routing) {
     const auto range = writeRange(input_length, kv_ready_token_count, routing);
-    if (!range || !config_.topology || resource.cacheKeysAreCpCanonical()
-        || resource.groupNums() != config_.topology->groups().size()) {
+    if (!range || !config_.cache_config || resource.cacheKeysAreCpCanonical()
+        || resource.groupNums() != config_.cache_config->allGroupNums()) {
         return ErrorInfo(ErrorCode::INVALID_PARAMS, "invalid writeback source snapshot");
     }
     const bool use_positions = resource.cacheKeys().empty();
@@ -124,23 +124,22 @@ ErrorInfo P2PSchedulerDecodeWrite::selectSourceBlocks(KVCacheResource&          
             }
         }
     }
-    for (const auto& group : config_.topology->groups()) {
+    for (const auto& tag : config_.cache_config->allGroupTags()) {
+        const auto&            group = config_.cache_config->group(tag);
         std::set<BlockIdxType> retained;
         const auto             sent = sent_positions.find(group.tag);
         if (sent != sent_positions.end() && !sent->second.empty()) {
             const std::vector<size_t> positions(sent->second.begin(), sent->second.end());
-            const auto                buffer = LayerCacheBufferUtil::convertLayerTagForRoute(resource,
-                                                                              group,
-                                                                              /*layer_id=*/0,
-                                                                              positions,
-                                                                              0,
-                                                                              1,
-                                                                              config_.cache_key_tokens_per_block,
-                                                                              /*shared_pp_block_table=*/true);
-            if (!buffer.ok()) {
-                return buffer.status();
+            const auto                blocks = LayerCacheBufferUtil::projectGroupRouteBlocks(resource,
+                                                                                             group,
+                                                                                             positions,
+                                                                                             0,
+                                                                                             1,
+                                                                                             config_.cache_key_tokens_per_block);
+            if (!blocks.ok()) {
+                return blocks.status();
             }
-            for (const auto& [key, block_id] : buffer.value()->blockIdMap()) {
+            for (const auto& [key, block_id] : blocks.value()) {
                 retained.insert(block_id);
             }
         }
@@ -292,9 +291,7 @@ void P2PSchedulerDecodeWrite::startAsyncWriteCalls(const std::shared_ptr<P2PConn
         request.set_input_length(input_length);
         request.set_decode_tp_size(config_.parallelism_config.tp_size);
         request.set_writeback_kv_step(routing.writeback_kv_step);
-        if (!routing.prefill_pipeline_layout.empty()) {
-            request.set_decode_pipeline_layout(config_.pipeline_layout);
-        }
+        request.set_decode_pipeline_layout(config_.pipeline_layout);
         for (const auto key : resource.cacheKeys()) {
             request.add_cache_keys(key);
         }

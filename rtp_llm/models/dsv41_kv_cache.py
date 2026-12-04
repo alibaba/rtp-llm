@@ -60,9 +60,11 @@ def build_v41_kv_cache_spec_descs(
     state = _make_dsv4_desc(
         "csa_state", "fixed_state", 2 * head_dim, DataType.TYPE_FP32
     )
+    state.publish_hbm_events = False
     state.compression_ratio = 2
     state.state_ring_overlap = 0
     swa = _make_dsv4_desc("swa_kv", "sliding_window_kv", 528, DataType.TYPE_UINT8)
+    swa.publish_hbm_events = False
     # Native TMA needs whole token rows as well as the allocator alignment.
     # Main combines this with CP divisibility before slicing the block.
     swa.block_stride_bytes_alignment = 16896  # lcm(512, 528)

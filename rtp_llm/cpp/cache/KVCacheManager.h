@@ -68,8 +68,8 @@ public:
         return parallelism_config_.pp_rank == 0 && parallelism_config_.tp_rank == 0;
     }
 
-    const CacheConfig& cacheConfig() const;
-    const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
+    const CacheConfig&       cacheConfig() const;
+    const CacheTopology&     getMTPCacheTopology(int mtp_module_id) const;
 
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
@@ -120,33 +120,31 @@ public:
                        bool                            copy_last_block,
                        std::vector<TaggedBlockIdPair>& block_update_mapping);
 
-    // 地址转换和缓冲区访问
-    BlockAddrInfo          convertIndexToAddr(int block_index, int layer_id) const;
-    std::vector<BlockInfo> convertIndexToBuffer(int block_index, int layer_id) const;
-    std::vector<BlockInfo>
-                  convertIndexToBuffer(int block_index, int layer_id, int partition_count, int partition_id) const;
+    // Layer IDs are local to the module that owns the tag.
     BlockAddrInfo convertIndexToAddr(int layer_id, const std::string& group_tag, int block_id) const;
     std::vector<BlockInfo> convertIndexToBuffer(int layer_id, const std::string& group_tag, int block_id) const;
     std::vector<BlockInfo> convertIndexToBuffer(
         int layer_id, const std::string& group_tag, int block_id, int partition_count, int partition_id) const;
 
-    GroupedCacheLayerLayout allLayerCacheBase() const;
     // SCR: every owning GPU KV allocation, including speculative caches, must be
     // registered with the checkpoint so a restore rebinds the captured device memory.
+    // Per-module pools own disjoint layer ranges, so every module layout must be visited.
     std::vector<torch::Tensor> gpuCacheTensors() const {
         std::vector<torch::Tensor> tensors;
         if (!coordinator_manager_) {
             return tensors;
         }
-        const auto layout = coordinator_manager_->allLayerCacheBase();
-        for (const auto& group_config : layout.topology().groups()) {
-            for (const auto& buffer : layout.group(group_config.tag).layers()) {
-                // Pinned-host groups (CacheMemoryPlacement::HOST_PINNED) are not
-                // device state; registering them would make the checkpoint
-                // consumer reject the whole KV hint.
-                for (const auto* tensor : {&buffer.kv_addr, &buffer.kv_scale_addr}) {
-                    if (tensor->defined() && tensor->is_cuda()) {
-                        tensors.push_back(*tensor);
+        for (size_t module_id = 0; module_id < config_.moduleCount(); ++module_id) {
+            const auto layout = getModuleGroupedCacheLayerLayout(module_id);
+            for (const auto& group_config : layout.topology().groups()) {
+                for (const auto& buffer : layout.group(group_config.tag).layers()) {
+                    // Pinned-host groups (CacheMemoryPlacement::HOST_PINNED) are not
+                    // device state; registering them would make the checkpoint
+                    // consumer reject the whole KV hint.
+                    for (const auto* tensor : {&buffer.kv_addr, &buffer.kv_scale_addr}) {
+                        if (tensor->defined() && tensor->is_cuda()) {
+                            tensors.push_back(*tensor);
+                        }
                     }
                 }
             }
@@ -154,9 +152,8 @@ public:
         return tensors;
     }
 
-    // for main model; grouped layout preserves layers that own multiple cache groups
+    GroupedCacheLayerLayout getModuleGroupedCacheLayerLayout(size_t module_id) const;
     GroupedCacheLayerLayout getMainModelGroupedCacheLayerLayout() const;
-    // for mtp module
     GroupedCacheLayerLayout getMTPModuleGroupedCacheLayerLayout(int mtp_module_id) const;
 
     const std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>>&
@@ -225,8 +222,7 @@ public:
                               const torch::Tensor& request_ids,
                               const torch::Tensor& deadlines,
                               int64_t              clock_offset_ms);
-    bool writeP2PLayer(size_t                               model_id,
-                       int                                  local_layer_id,
+    bool writeP2PLayer(int                                  module_layer_id,
                        const std::string&                   tag,
                        const std::vector<int64_t>&          cache_keys,
                        const std::vector<int32_t>&          block_ids,

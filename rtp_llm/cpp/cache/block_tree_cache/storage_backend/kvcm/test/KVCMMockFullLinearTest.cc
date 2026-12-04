@@ -9,8 +9,8 @@ TEST(KVCMMockFullLinearTest, PaceReadAndWriteForwardAllGroupsAndIovsInOneCall) {
         for (auto operation : {REMOTE_OPERATION_READ, REMOTE_OPERATION_WRITE}) {
             SCOPED_TRACE(::testing::Message() << "split_iovs=" << split_iovs << " operation=" << operation);
             auto environment = makeMultiGroupBackendEnvironment("kvcm_pace_direct", 2, 1);
-            auto resolver    = [&](int layer, const std::string& tag, int block) {
-                const auto original = environmentBuffers(environment, layer, tag, block);
+            auto resolver    = [&](int layer_ordinal, const std::string& tag, int block) {
+                const auto original = environment.pools_by_tag.at(tag)->convertIndexToBuffer(layer_ordinal, block);
                 if (!split_iovs) {
                     return original;
                 }
@@ -32,7 +32,7 @@ TEST(KVCMMockFullLinearTest, PaceReadAndWriteForwardAllGroupsAndIovsInOneCall) {
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
             auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(), environment.pools_by_tag, resolver));
+            ASSERT_TRUE(backend->init(std::make_shared<CacheConfig>(environment.cache_config), environment.pools_by_tag, resolver));
             // Interleave tags and repeat groups. The split case also leaves the
             // aggregate client's own pool absent from the request.
             const std::vector<std::string> tags =
@@ -53,8 +53,7 @@ TEST(KVCMMockFullLinearTest, PaceReadAndWriteForwardAllGroupsAndIovsInOneCall) {
                 ASSERT_EQ(buffers.size(), tags.size());
                 for (size_t i = 0; i < buffers.size(); ++i) {
                     const auto& tag = tags[i];
-                    const auto  expected =
-                        resolver(environment.cache_config.layerIdsForGroup(tag).front(), tag, environment.block_id);
+                    const auto  expected = resolver(/*layer_ordinal=*/0, tag, environment.block_id);
                     ASSERT_EQ(buffers[i].iovs.size(), expected.size());
                     for (size_t j = 0; j < expected.size(); ++j) {
                         EXPECT_EQ(buffers[i].iovs[j].base, expected[j].addr);
@@ -100,11 +99,7 @@ TEST(KVCMMockFullLinearTest, PaceTransferPreservesFailureTimeoutAndWriteResponse
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
             auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                                      environment.pools_by_tag,
-                                      [&](int layer, const std::string& tag, int block) {
-                                          return environmentBuffers(environment, layer, tag, block);
-                                      }));
+            ASSERT_TRUE(initSingleRank(*backend.backend, environment));
             RemoteOperationRequestPB request;
             request.set_op(operation);
             identifyReadRequest(request);
@@ -149,11 +144,7 @@ TEST(KVCMMockFullLinearTest, MooncakeKeepsTagRoutingAndPublishesUrisOnlyAfterAll
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
             auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                                      environment.pools_by_tag,
-                                      [&](int layer, const std::string& tag, int block) {
-                                          return environmentBuffers(environment, layer, tag, block);
-                                      }));
+            ASSERT_TRUE(initSingleRank(*backend.backend, environment));
             RemoteOperationRequestPB request;
             request.set_op(operation);
             identifyReadRequest(request);
@@ -175,8 +166,11 @@ TEST(KVCMMockFullLinearTest, MooncakeKeepsTagRoutingAndPublishesUrisOnlyAfterAll
                 const bool success       = !fail_last || std::string(tag) != "linear0";
                 auto       check_buffers = [&, tag = std::string(tag)](const auto& buffers) {
                     ASSERT_EQ(buffers.size(), 2u);
-                    const auto expected = environmentBuffers(
-                        environment, environment.cache_config.layerIdsForGroup(tag).front(), tag, environment.block_id);
+                    const auto expected =
+                        environmentBuffers(environment,
+                                           environment.cache_config.backedLayerIdsForGroup(tag).front(),
+                                           tag,
+                                           environment.block_id);
                     for (const auto& buffer : buffers) {
                         ASSERT_EQ(buffer.iovs.size(), expected.size());
                         EXPECT_EQ(buffer.iovs.front().base, expected.front().addr);
@@ -216,15 +210,16 @@ TEST(KVCMMockFullLinearTest, MooncakeKeepsTagRoutingAndPublishesUrisOnlyAfterAll
 
 TEST(KVCMMockFullLinearTest, RegistersFullLinearWriteShapeBeforeSwaBecomesComplete) {
     auto environment = makeMultiGroupBackendEnvironment("kvcm_hybrid_write_mask", 1, 2);
-    auto groups      = environment.cache_config.topology().groups();
+    auto groups      = environment.cache_config.mainTopology().groups();
     for (auto& group : groups) {
         if (group.tag == "linear1") {
+            group.spec = test::makeMhaSpec(group.tag, group.seqSizePerBlock(), DataType::TYPE_FP16, 1, 2);
             group.policy.group_type          = CacheGroupType::SWA;
             group.policy.sliding_window_size = 16;
         }
     }
-    auto topology = CacheTopology::create(std::move(groups), environment.cache_config.topology().layers());
-    kvcm::FullLinearLayerGroupPolicy policy(*topology,
+    environment.cache_config.setTopology(0, std::move(groups), environment.cache_config.mainTopology().layers());
+    kvcm::FullLinearLayerGroupPolicy policy(std::make_shared<CacheConfig>(environment.cache_config),
                                             [](int, const std::string&, int) { return std::vector<BlockInfo>{}; },
                                             {"full0"},
                                             {"linear0", "linear1"});
@@ -331,8 +326,6 @@ void expectTaggedTransfers(MockClientWrapper&                 client,
 
 TEST(KVCMMockFullLinearTest, ReuseDisabledGroupsAreExcludedFromRemoteProtocolAndPayloads) {
     BackendEnvironment environment;
-    environment.cache_config.dtype              = DataType::TYPE_FP16;
-    environment.cache_config.layer_num          = 4;
     environment.cache_config.seq_size_per_block = 8;
     auto disabled_full                          = defaultCacheGroupPolicy(CacheGroupType::FULL);
     disabled_full.enable_prefix_reuse           = false;
@@ -341,15 +334,17 @@ TEST(KVCMMockFullLinearTest, ReuseDisabledGroupsAreExcludedFromRemoteProtocolAnd
     auto window                                 = defaultCacheGroupPolicy(CacheGroupType::SWA);
     window.enable_prefix_reuse                  = true;
     window.sliding_window_size                  = 16;
-    environment.cache_config.fromGroupedSpecs(
-        {test::makeMhaSpec("full0", 8, DataType::TYPE_FP16, 1, 2),
-         test::makeMhaSpec("full1", 8, DataType::TYPE_FP16, 1, 2),
-         test::makeMhaSpec("hca_state", 8, DataType::TYPE_FP16, 1, 2),
-         test::makeMhaSpec("window0", 8, DataType::TYPE_FP16, 1, 2)},
-        {{0}, {1}, {2}, {3}},
-        {CacheGroupType::FULL, CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::SWA},
-        {"full0", "full1", "hca_state", "window0"},
-        {defaultCacheGroupPolicy(CacheGroupType::FULL), disabled_full, hca_state, window});
+    test::setGroupedSpecs(environment.cache_config,
+                          {test::makeMhaSpec("full0", 8, DataType::TYPE_FP16, 1, 2),
+                           test::makeMhaSpec("full1", 8, DataType::TYPE_FP16, 1, 2),
+                           test::makeMhaSpec("hca_state", 8, DataType::TYPE_FP16, 1, 2),
+                           test::makeMhaSpec("window0", 8, DataType::TYPE_FP16, 1, 2)},
+                          /*layer_num=*/4,
+                          {{0}, {1}, {2}, {3}},
+                          {CacheGroupType::FULL, CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::SWA},
+                          {"full0", "full1", "hca_state", "window0"},
+                          {defaultCacheGroupPolicy(CacheGroupType::FULL), disabled_full, hca_state, window});
+    ::rtp_llm::test::setTestModuleAttributes(environment.cache_config, DataType::TYPE_FP16);
     environment.cache_config.finalizeBlockNums(8, RuntimeConfig{});
     initializeEnvironmentPools(environment, "kvcm_reusable_groups", 12);
     auto client = std::make_shared<MockClientWrapper>();
@@ -653,12 +648,12 @@ TEST(KVCMMockFullLinearTest, FullLinearWriteRoutesEachGroupToItsOwnLayerBuffers)
 
     std::vector<void*> expected_full_bases;
     std::vector<void*> expected_linear_bases;
-    for (const int layer_id : environment.cache_config.layerIdsForGroup("full1")) {
+    for (const int layer_id : environment.cache_config.mainTopology().layerIdsForGroup("full1")) {
         const auto block_info = environmentBuffers(environment, layer_id, "full1", environment.block_id);
         ASSERT_EQ(block_info.size(), 1u);
         expected_full_bases.push_back(block_info.front().addr);
     }
-    for (const int layer_id : environment.cache_config.layerIdsForGroup("linear")) {
+    for (const int layer_id : environment.cache_config.mainTopology().layerIdsForGroup("linear")) {
         const auto block_info = environmentBuffers(environment, layer_id, "linear", environment.block_id);
         ASSERT_EQ(block_info.size(), 1u);
         expected_linear_bases.push_back(block_info.front().addr);
@@ -704,8 +699,8 @@ TEST(KVCMMockFullLinearTest, FullLinearWriteRoutesEachGroupToItsOwnLayerBuffers)
 
     StorageRequest request;
     request.keys    = std::make_shared<const CacheKeysType>(CacheKeysType{101});
-    request.handles = {{{environment.cache_config.groupTags().at(0), environment.block_id},
-                        {environment.cache_config.groupTags().at(1), environment.block_id}}};
+    request.handles = {{{environment.cache_config.mainTopology().groupTags().at(0), environment.block_id},
+                        {environment.cache_config.mainTopology().groupTags().at(1), environment.block_id}}};
     backend->write(backend->prepareWrite(std::move(request)));
     ASSERT_TRUE(waitForBackendOperationsForTest(*backend.backend));
     for (const auto& [tag, pool] : environment.pools_by_tag) {

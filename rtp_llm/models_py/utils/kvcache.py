@@ -1,10 +1,94 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from rtp_llm.ops.compute_ops import LayerKVCache
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import KVCache, LayerKVCache
+
+DRAFT_CACHE_TAG_PREFIX = "mtp_"
+
+
+def canonical_cache_tag(tag: str) -> str:
+    tag = str(tag)
+    if tag.startswith(DRAFT_CACHE_TAG_PREFIX):
+        return tag[len(DRAFT_CACHE_TAG_PREFIX) :]
+    return tag
+
+
+def declare_draft_cache_tags(
+    model_config: Any, prefix: str = DRAFT_CACHE_TAG_PREFIX
+) -> None:
+    """Declare globally unique draft tags before C++ validates the topology."""
+    descs = getattr(model_config, "kv_cache_spec_descs", None)
+    if not descs:
+        return
+
+    for layer_id, layer_descs in enumerate(descs):
+        for desc in layer_descs:
+            tag = getattr(desc, "tag", None)
+            if not tag or tag == prefix:
+                raise ValueError(
+                    f"Draft cache tag at layer {layer_id} must include a pool name"
+                )
+
+    declared = []
+    for layer_descs in descs:
+        for desc in layer_descs:
+            tag = str(desc.tag)
+            if not tag.startswith(prefix):
+                desc.tag = prefix + tag
+            declared.append(str(desc.tag))
+
+    model_config.cache_tag_prefix = prefix
+    logging.info(
+        "draft module declares module-scoped cache tags: %s",
+        sorted(set(declared)),
+    )
+
+
+class ModuleLocalKVCache:
+    """Expose canonical tags to Python while preserving published buffer tags for C++."""
+
+    def __init__(self, kv_cache: KVCache) -> None:
+        self._kv_cache = kv_cache
+        published = [str(tag) for tag in kv_cache.group_tags or []]
+        self._group_tags = [canonical_cache_tag(tag) for tag in published]
+        self._published_tags = {canonical_cache_tag(tag): tag for tag in published}
+
+    @property
+    def group_tags(self) -> list[str]:
+        return self._group_tags
+
+    @property
+    def layer_count(self) -> int:
+        return self._kv_cache.layer_count
+
+    def _published_tag(self, tag: str) -> str:
+        return self._published_tags.get(str(tag), str(tag))
+
+    def get_layer_cache(self, layer_id: int, tag: str | None = None) -> LayerKVCache:
+        if tag is None:
+            return self._kv_cache.get_layer_cache(layer_id)
+        return self._kv_cache.get_layer_cache(layer_id, self._published_tag(tag))
+
+    def get_layer_cache_groups(self, layer_id: int) -> list[LayerKVCache]:
+        return self._kv_cache.get_layer_cache_groups(layer_id)
+
+    def get_seq_size_per_block(self, tag: str) -> int:
+        return self._kv_cache.get_seq_size_per_block(self._published_tag(tag))
+
+    def get_kernel_seq_size_per_block(self, tag: str) -> int:
+        return self._kv_cache.get_kernel_seq_size_per_block(self._published_tag(tag))
+
+    def get_entries_per_block(self, tag: str) -> int:
+        return self._kv_cache.get_entries_per_block(self._published_tag(tag))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._kv_cache, name)
 
 
 class SingleGroupKVCacheAdapter:
@@ -59,6 +143,9 @@ class SingleGroupKVCacheAdapter:
             raise RuntimeError(f"KV cache tag {tag!r} is not available")
 
     def get_layer_cache(self, layer_id: int, tag: str | None = None) -> LayerKVCache:
+        # Keep config-time tag helpers importable on CPU-only workers.
+        from rtp_llm.ops.compute_ops import LayerKVCache
+
         self._validate_layer(layer_id)
         self._validate_tag(self._tag if tag is None else str(tag))
         return LayerKVCache(

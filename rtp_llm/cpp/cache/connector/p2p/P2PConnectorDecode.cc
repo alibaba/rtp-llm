@@ -198,32 +198,31 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
         worker_route.linear_qkv_segments = local.linear_qkv_segments;
 
         for (const auto& layer_block_pb : route_pb.layer_blocks()) {
-            auto layer_id           = layer_block_pb.layer_id();
-            auto cache_keys         = layer_block_pb.cache_keys();
-            auto block_ids          = layer_block_pb.block_ids();
+            const auto& cache_keys = layer_block_pb.cache_keys();
+            const auto& block_ids  = layer_block_pb.block_ids();
             if (cache_keys.size() != block_ids.size()) {
                 const std::string error_message = "cache_keys size " + std::to_string(cache_keys.size())
                                                   + " != block_ids size " + std::to_string(block_ids.size())
                                                   + " for unique_key=" + unique_key
-                                                  + ", layer_id=" + std::to_string(layer_id);
-                RTP_LLM_LOG_WARNING("executeRead rejected malformed request, request_id=%ld, unique_key=%s, layer_id=%d, "
+                                                  + ", stage_layer_id=" + std::to_string(layer_block_pb.layer_id());
+                RTP_LLM_LOG_WARNING("executeRead rejected malformed request, request_id=%ld, unique_key=%s, stage_layer_id=%u, "
                                     "cache_keys=%d, block_ids=%d",
                                     request_id,
                                     unique_key.c_str(),
-                                    layer_id,
+                                    layer_block_pb.layer_id(),
                                     cache_keys.size(),
                                     block_ids.size());
                 return reject_read(error_message);
             }
-            if (cache_keys.empty() || !config_.worker_config.topology
-                || static_cast<size_t>(layer_id) >= config_.worker_config.topology->layers().size()) {
+            if (cache_keys.empty()) {
                 return reject_read("READ request has empty blocks or invalid layer");
             }
-            const auto& layer = config_.worker_config.topology->layer(layer_id);
-            if (std::find(layer.group_tags.begin(), layer.group_tags.end(), layer_block_pb.cache_tag())
-                == layer.group_tags.end()) {
+            const auto coordinate = p2pModuleLayerId(
+                config_.worker_config.cache_config.get(), layer_block_pb.cache_tag(), layer_block_pb.layer_id());
+            if (!coordinate) {
                 return reject_read("READ request cache tag is not owned by layer");
             }
+            const int layer_id = *coordinate;
             // A validated layer tag also establishes route topology membership.
             // Reject the mismatch before worker code performs a group lookup.
             if (worker_route.cache_tag != layer_block_pb.cache_tag()) {
@@ -390,13 +389,13 @@ bool P2PConnectorDecode::writePerRank(const P2PConnectorBroadcastTpRequestPB& re
         route.dst_ip   = peer.ip();
         route.dst_port = peer.cache_store_port();
         for (const auto& layer : pb.layer_blocks()) {
-            if (layer.layer_id() < config_.worker_config.global_layer_begin
-                || layer.layer_id() > static_cast<uint32_t>(std::numeric_limits<int>::max())
-                || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
+            const auto* cache = config_.worker_config.cache_config.get();
+            const auto  module_layer = p2pModuleLayerId(cache, layer.cache_tag(), layer.layer_id(), P2PLayerIdSpace::Wire);
+            if (!module_layer || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
                 return reject("write route has invalid layer or key/block pairs");
             }
             auto buffer = std::make_shared<LayerCacheBuffer>(
-                layer.layer_id() - config_.worker_config.global_layer_begin, layer.cache_tag());
+                *module_layer, layer.cache_tag());
             std::set<int64_t> keys;
             for (int i = 0; i < layer.cache_keys_size(); ++i) {
                 if (layer.block_ids(i) == 0

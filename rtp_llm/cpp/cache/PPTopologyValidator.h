@@ -12,7 +12,7 @@
 
 namespace rtp_llm {
 
-/** Per-group cache geometry of one PP stage; tag is the cross-stage identity, gid is stage-private. */
+/** Per-group cache geometry of one PP stage; the tag identifies the group on every stage. */
 struct StageCacheGroupSnapshot {
     std::string    tag;
     CacheGroupType type                      = CacheGroupType::FULL;
@@ -39,7 +39,7 @@ struct StageCacheSnapshot {
     static StageCacheSnapshot deserialize(const std::string& payload);
 };
 
-/** One row of the agreed group table: cross-stage union of cache groups in stage-0 order. */
+/** One row of the agreed group table: logical cache groups in stage-0 order. */
 struct CanonicalGroupEntry {
     std::string    tag;
     CacheGroupType type                      = CacheGroupType::FULL;
@@ -54,7 +54,7 @@ struct CanonicalGroupEntry {
 struct PPValidationResult {
     bool        ok = false;
     std::string error;
-    // Cross-stage union of cache groups; valid only when ok.
+    // Logical cache groups; valid only when ok.
     std::vector<CanonicalGroupEntry> canonical_groups;
     NegotiatedCapacity               agreed;  // construction inputs, valid when ok
 };

@@ -69,7 +69,8 @@ uint32_t SpecBuilder::kernelSeqSizePerBlock(const KVCacheSpecDesc&  desc,
 }
 
 CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
-    CacheGroupPolicy policy = defaultCacheGroupPolicy(groupType(desc));
+    CacheGroupPolicy policy   = defaultCacheGroupPolicy(groupType(desc));
+    policy.publish_hbm_events = desc.publish_hbm_events;
     if (desc.is_state_cache) {
         policy.enable_prefix_reuse = true;
     }

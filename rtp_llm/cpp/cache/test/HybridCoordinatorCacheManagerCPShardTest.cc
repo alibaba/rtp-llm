@@ -53,26 +53,31 @@ private:
 // Two-group hybrid with rank-local FULL pages and unsharded LINEAR state.
 CacheConfig makeCPHybridConfig() {
     CacheConfig config;
-    config.dtype              = rtp_llm::DataType::TYPE_FP16;
-    config.layer_num          = 4;
-    config.seq_size_per_block = 4;
+    config.seq_size_per_block                        = 4;
     config.reuse_cache_tail_blocks = 2;
 
-    auto linear_spec = makeResolvedLinearSpec(config.dtype,
+    const auto dtype = rtp_llm::DataType::TYPE_FP16;
+    auto linear_spec = makeResolvedLinearSpec(dtype,
                                               1,
                                               1,
                                               1,
                                               1,
                                               2,
                                               static_cast<uint32_t>(config.seq_size_per_block),
-                                              config.dtype,
-                                              config.dtype,
+                                              dtype,
+                                              dtype,
                                               "linear");
-    auto full_spec = makeResolvedMhaSpec(config.dtype, 1, 1, static_cast<uint32_t>(config.seq_size_per_block), "full");
+    auto full_spec =
+        makeResolvedMhaSpec(dtype, 1, 1, static_cast<uint32_t>(config.seq_size_per_block), "full");
     full_spec->kernel_seq_size_per_block = 2;
 
-    config.fromGroupedSpecs(
-        {linear_spec, full_spec}, {{0, 1}, {2, 3}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    setGroupedSpecs(config,
+                    {linear_spec, full_spec},
+                    /*layer_num=*/4,
+                    {{0, 1}, {2, 3}},
+                    {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                    {"linear", "full"});
+    ::rtp_llm::test::setTestModuleAttributes(config, dtype);
 
     config.finalizeBlockNums(32, RuntimeConfig{});  // headroom for cp_size=2 expansion
     return config;
@@ -95,7 +100,7 @@ CompleteTokenIdsPtr makeTokens(int batch_size, int seq_length, int seq_size_per_
 BatchKVCacheResourcePtr makeBatchRes(int batch_size, const CacheConfig& config, CacheKeysType keys) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(batch_size);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     for (int b = 0; b < batch_size; ++b) {
         res->setBatchCacheKeys(b, keys);
     }
@@ -119,10 +124,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroups
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto       resource    = makeBatchRes(1, config, {});
-    const auto& pools       = allocator->groupBlockPools();
-    const auto& topology    = config.topology();
-    const auto& linear_pool = pools[topology.groupIdForTag("linear")];
-    const auto& full_pool   = pools[topology.groupIdForTag("full")];
+    const auto linear_pool = allocator->cacheGroupForTag("linear")->blockPool();
+    const auto full_pool   = allocator->cacheGroupForTag("full")->blockPool();
     const auto linear      = linear_pool->malloc(1).value();
     const auto full        = full_pool->malloc(2).value();
     linear_pool->incRef(linear);
@@ -140,10 +143,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     auto       allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
-    const auto& pools        = allocator->groupBlockPools();
-    const auto& topology     = config.topology();
-    const auto& linear_pool  = pools[topology.groupIdForTag("linear")];
-    const auto& pool         = pools[topology.groupIdForTag("full")];
+    const auto linear_pool   = allocator->cacheGroupForTag("linear")->blockPool();
+    const auto pool          = allocator->cacheGroupForTag("full")->blockPool();
     auto       resource      = makeBatchRes(1, config, {100, 101, 102, 103});
     auto       linear_blocks = linear_pool->malloc(2);
     ASSERT_TRUE(linear_blocks.has_value());
@@ -281,9 +282,9 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ConnectorRefPreservesKeysAndDif
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::HOST);
         ASSERT_TRUE(allocator->init());
         allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
-        ASSERT_EQ(allocator->groupBlockPools().size(), 2u);
-        auto linear_pool = allocator->groupBlockPools()[0];
-        auto full_pool = allocator->groupBlockPools()[1];
+        ASSERT_EQ(allocator->allGroupBlockPools().size(), 2u);
+        auto       linear_pool = allocator->allGroupBlockPools()[0];
+        auto       full_pool   = allocator->allGroupBlockPools()[1];
         const auto free_before = allocator->freeBlocksNum();
         auto linear_ids = linear_pool->malloc(1).value();
         auto full_ids = full_pool->malloc(2).value();
@@ -291,7 +292,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ConnectorRefPreservesKeysAndDif
         full_pool->incRef(full_ids);
 
         KVCacheResource resource;
-        resource.initGroups(config.topologyPtr());
+        resource.initGroups(config);
         resource.cacheKeys() = {100, 101, 102, 103};
         resource.rebuildLinearBlockDependencies();
         resource.setLastBlockAligned(aligned);
@@ -482,12 +483,13 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonica
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto resource = makeBatchRes(3, config, {100, 101, 102, 103, 104, 105});
-    const auto& pools = allocator->groupBlockPools();
+    const auto linear_pool = allocator->cacheGroupForTag("linear")->blockPool();
+    const auto full_pool = allocator->cacheGroupForTag("full")->blockPool();
     for (int batch = 0; batch < 3; ++batch) {
-        const auto linear = pools[0]->malloc(3).value();
-        const auto full = pools[1]->malloc(3).value();
-        pools[0]->incRef(linear);
-        pools[1]->incRef(full);
+        const auto linear = linear_pool->malloc(3).value();
+        const auto full = full_pool->malloc(3).value();
+        linear_pool->incRef(linear);
+        full_pool->incRef(full);
         resource->setBatchBlocks(batch, "linear", {NULL_BLOCK_IDX, linear[0], NULL_BLOCK_IDX, linear[1],
                                                   NULL_BLOCK_IDX, linear[2]});
         resource->setBatchBlocks(batch, "full", full);

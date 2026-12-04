@@ -206,6 +206,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     sp_config(params.sp_config),
     metrics_reporter_(params.metrics_reporter),
     propose_params_(std::move(propose_params)),
+    draft_topology_config_(params.draft_topology_config),
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
@@ -341,7 +342,7 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             propose_params_.get()));
     } else if (sp_config.type != SP_TYPE_NONE) {
         auto mtp_executor = std::make_unique<MtpExecutor>(
-            params, propose_params_, resource_context_.cache_manager, kv_cache_group_num_);
+            params, propose_params_, resource_context_.cache_manager);
         mtp_executor->setModelForwardCallbacks([this]() { step_profiler_.startStep(); },
                                                [this]() { step_profiler_.finishStep(); });
         executor_ = std::move(mtp_executor);
@@ -847,7 +848,6 @@ void NormalEngine::normalizeSystemPromptCacheConfig() {
 }
 
 void NormalEngine::initializeAndPublishCacheManager(ResourceContext&                            resource_context,
-                                                    int&                                        kv_cache_group_num,
                                                     RoleType                                    role_type,
                                                     std::shared_ptr<KVCacheManager>             cache_manager,
                                                     const std::function<bool(KVCacheManager&)>& initializer) {
@@ -859,8 +859,10 @@ void NormalEngine::initializeAndPublishCacheManager(ResourceContext&            
     const auto& cache_config = cache_manager->cacheConfig();
     RTP_LLM_LOG_INFO("cache manager initialized with config %s", cache_config.debugString().c_str());
 
-    // Publish the allocations only after the selected preparation has succeeded.
-    kv_cache_group_num             = cache_config.groupNums();
+    // Publish the cache state only after allocation, BlockTree/backend setup,
+    // and callback registration have all completed successfully.
+    // The published cache config carries the per-module group layout, so no
+    // separate group-count member needs to be propagated from here.
     resource_context.cache_manager = std::move(cache_manager);
     resource_context.role_type     = role_type;
 }
@@ -939,8 +941,9 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     check_config.enable_disk_cache   = false;
     check_config.enable_remote_cache = false;
     auto cache_config = CacheConfigCreator::createConfig(model_config_, parallelism_config, check_config);
-    if (cache_config.groupNums() != 1
-        || cache_config.topology().groups().front().policy.group_type != CacheGroupType::FULL) {
+    const auto& groups               = cache_config.mainTopology().groups();
+    if (groups.size() != 1
+        || groups.front().policy.group_type != CacheGroupType::FULL) {
         RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
                             "attention accuracy check requires one FULL KV cache group");
         return false;
@@ -952,7 +955,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
         runtime_config);
     accuracy_scenarios = accuracyScenariosForStartup(
         model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
-        cache_config.topology().groups().front().block_num);
+        cache_config.mainTopology().groups().front().block_num);
     ResourceContext check_context;
     check_context.initCacheConfig(check_config);
     check_context.role_type  = pd_sep_config.role_type;
@@ -1044,13 +1047,13 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
-    const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
-                                                  &propose_params_->getEngineInitParams().model_config_ :
-                                                  nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
-        model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
-    CacheConfigCreator::configureLinearReplay(
-        config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
+    const ModelConfig* draft_model_config = draft_topology_config_ ? &*draft_topology_config_ : nullptr;
+    if (propose_params_ && propose_params_->draftModel()) {
+        RTP_LLM_CHECK(draft_model_config == nullptr);
+        draft_model_config = &propose_params_->getEngineInitParams().model_config_;
+    }
+    auto config            = CacheConfigCreator::createConfig(
+        model_config_, parallelism_config, kv_cache_config,sp_config, draft_model_config, isMTPEagle(), &runtime_config);
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
     const auto local_block_num     = CacheConfigCreator::computeLocalBlockNum(config,
@@ -1084,7 +1087,6 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                      use_device_malloc_block_pool,
                                                      std::move(block_tree_layout));
     initializeAndPublishCacheManager(resource_context_,
-                                     kv_cache_group_num_,
                                      pd_sep_config.role_type,
                                      std::move(cache_manager),
                                      [](KVCacheManager& manager) { return manager.prepare(); });

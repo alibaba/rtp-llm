@@ -287,7 +287,7 @@ public:
         s.parallelism_config.world_size = kRanks;
         s.parallelism_config.world_rank = rank;
         s.parallelism_config.role_type = role;
-        s.topology = config.topologyPtr();
+        s.cache_config                  = std::make_shared<const CacheConfig>(config);
         s.cache_key_tokens_per_block = config.seq_size_per_block;
         s.load_cache_timeout_ms = load_ms;
         s.p2p_lease_query_timeout_ms = 60000;
@@ -298,7 +298,7 @@ public:
         auto& w = c.worker_config;
         w.tp_size = kRanks;
         w.tp_rank = rank;
-        w.topology = s.topology;
+        w.cache_config                                         = s.cache_config;
         w.cache_key_tokens_per_block = s.cache_key_tokens_per_block;
         w.layer_all_num = kLayers;
         w.load_cache_timeout_ms = load_ms;
@@ -310,12 +310,12 @@ public:
         service.connector = connector.get();
     }
     KVCacheResourcePtr allocate(size_t count) {
-        const auto pool = allocator->groupBlockPools().front();
+        const auto pool   = allocator->allGroupBlockPools().front();
         const auto blocks = pool->malloc(count);
         check(blocks.has_value(), "GPU pool allocation failed");
         pool->incRef(*blocks);
         KVCacheResource source;
-        source.initGroups(config.topologyPtr());
+        source.initGroups(config);
         source.mutableBlockIds(source.groupTags().at(0)).assign(*blocks);
         for (size_t i = 0; i < count; ++i) source.cacheKeys().push_back(1000 + i);
         auto ref = allocator->incrKVCacheRef(source, source.cacheKeys(), true);
@@ -329,7 +329,8 @@ public:
     void fill(const KVCacheResource& resource, int64_t id, int rank, bool poison = false) {
         for (int l = 0; l < kLayers; ++l) {
             for (size_t b = 0; b < resource.blocks(resource.groupTags().at(0)).size(); ++b) {
-                for (const auto& info : allocator->convertIndexToBuffer(l, resource.blocks(resource.groupTags().at(0))[b])) {
+                for (const auto& info : allocator->convertIndexToBuffer(
+                         l, resource.groupTags().at(0), resource.blocks(resource.groupTags().at(0))[b])) {
                     std::vector<uint8_t> bytes(info.size_bytes);
                     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = poison ? 0xff : value(id, rank, l, b, i);
                     checkCuda(cudaMemcpy(info.addr, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
@@ -341,7 +342,8 @@ public:
     void verify(const KVCacheResource& resource, int64_t id, int rank) {
         for (int l = 0; l < kLayers; ++l) {
             for (size_t b = 0; b < resource.blocks(resource.groupTags().at(0)).size(); ++b) {
-                for (const auto& info : allocator->convertIndexToBuffer(l, resource.blocks(resource.groupTags().at(0))[b])) {
+                for (const auto& info : allocator->convertIndexToBuffer(
+                         l, resource.groupTags().at(0), resource.blocks(resource.groupTags().at(0))[b])) {
                     std::vector<uint8_t> bytes(info.size_bytes);
                     checkCuda(cudaMemcpy(bytes.data(), info.addr, bytes.size(), cudaMemcpyDeviceToHost));
                     for (size_t i = 0; i < bytes.size(); ++i) {
@@ -534,13 +536,14 @@ TEST_F(P2PMultiRankPeer, DISABLED_Serve) {
                 check(source.deadline > 0, "publish before registration");
                 for (int r = 0; r < kRanks; ++r) {
                     for (int l = 0; l < (command.op == '1' ? 1 : kLayers); ++l) {
-                        check(ranks[r]->connector->writeByLayerTag(l,
-                                                                   ranks[r]->config.topologyPtr()->groups()[0].tag,
-                                                                   source.resources[r],
-                                                                   command.id,
-                                                                   nullptr,
-                                                                   source.deadline,
-                                                                   0),
+                        check(ranks[r]->connector->writeByLayerTag(
+                                  l,
+                                  ranks[r]->config.topologyPtr(kMainCacheModuleId)->groups()[0].tag,
+                                  source.resources[r],
+                                  command.id,
+                                  nullptr,
+                                  source.deadline,
+                                  0),
                               "batch publication failed");
                     }
                     if (command.op == 'p') {
@@ -577,13 +580,14 @@ TEST_F(P2PMultiRankPeer, DISABLED_Serve) {
             } else if (command.op == 'P') {
                 for (const auto& rank : ranks) {
                     for (int l = 0; l < kLayers; ++l) {
-                        check(rank->connector->writeByLayerTag(l,
-                                                               rank->config.topologyPtr()->groups()[0].tag,
-                                                               rank->resource,
-                                                               id,
-                                                               nullptr,
-                                                               deadline,
-                                                               0),
+                        check(rank->connector->writeByLayerTag(
+                                  l,
+                                  rank->config.topologyPtr(kMainCacheModuleId)->groups()[0].tag,
+                                  rank->resource,
+                                  id,
+                                  nullptr,
+                                  deadline,
+                                  0),
                               "Prefill publication failed");
                     }
                     rank->connector->finishP2PPublication(id, deadline, 0);

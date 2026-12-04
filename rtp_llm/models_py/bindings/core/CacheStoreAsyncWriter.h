@@ -115,11 +115,13 @@ private:
     int                                         device_id_{-1};
     const std::chrono::milliseconds             store_completion_timeout_;
 
-    std::shared_ptr<KVCacheManager>    cache_manager_;
-    std::shared_ptr<const CacheConfig> cache_config_;
-    size_t                             cache_model_id_{0};
-    int                                cp_rank_{0};
-    int                                cp_size_{1};
+    std::shared_ptr<KVCacheManager>        cache_manager_;
+    // Capture publication parameters so workers never read live config state.
+    std::shared_ptr<const CacheTopology>   cache_topology_;
+    size_t                                 cache_model_id_{0};
+    size_t                                 cache_module_id_{0};
+    int                                    cp_rank_{0};
+    int                                    cp_size_{1};
 
     // CacheStore can be injected after model construction, so resolve it once per forward.
     std::shared_ptr<CacheStore> active_cache_store_;

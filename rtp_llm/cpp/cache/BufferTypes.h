@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -10,6 +12,7 @@
 #include <torch/extension.h>
 
 #include "rtp_llm/cpp/cache/CacheTopology.h"
+#include "rtp_llm/cpp/config/StageLayerRange.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
@@ -26,18 +29,12 @@ class CacheLayerLayout {
 public:
     CacheLayerLayout() = default;
 
-    explicit CacheLayerLayout(std::vector<BlockBufferPtrInfo> layers): layers_(std::move(layers)) {
-        for (const auto& layer : layers_) {
-            active_layer_count_ += layer.kv_addr.defined() ? 1 : 0;
-        }
-    }
+    explicit CacheLayerLayout(std::vector<BlockBufferPtrInfo> layers):
+        layers_(std::move(layers)),
+        empty_(std::none_of(layers_.begin(), layers_.end(), [](const auto& l) { return l.kv_addr.defined(); })) {}
 
     bool empty() const noexcept {
-        return active_layer_count_ == 0;
-    }
-
-    size_t activeLayerCount() const noexcept {
-        return active_layer_count_;
+        return empty_;
     }
 
     size_t size() const noexcept {
@@ -62,7 +59,7 @@ public:
 
 private:
     std::vector<BlockBufferPtrInfo> layers_;
-    size_t                          active_layer_count_ = 0;
+    bool                            empty_ = true;
 };
 
 // Canonical KV-cache buffer layout: semantic group tag -> dense all-layer
@@ -73,13 +70,18 @@ public:
 
     GroupedCacheLayerLayout() = default;
 
-    GroupedCacheLayerLayout(std::shared_ptr<const CacheTopology> topology, GroupLayouts groups):
+    GroupedCacheLayerLayout(std::shared_ptr<const CacheTopology> topology,
+                            GroupLayouts                         groups,
+                            std::optional<LayerRange>            backing = std::nullopt):
         topology_(std::move(topology)), groups_(std::move(groups)) {
         RTP_LLM_CHECK_WITH_INFO(topology_ != nullptr, "GroupedCacheLayerLayout requires a topology");
         RTP_LLM_CHECK_WITH_INFO(groups_.size() == topology_->groups().size(),
                                 "GroupedCacheLayerLayout group count=%zu topology count=%zu",
                                 groups_.size(),
                                 topology_->groups().size());
+        backed_module_layers_ = backing.value_or(LayerRange{0, static_cast<uint32_t>(topology_->layerCount())});
+        RTP_LLM_CHECK(backed_module_layers_.begin <= topology_->layerCount()
+                      && backed_module_layers_.size <= topology_->layerCount() - backed_module_layers_.begin);
         for (const auto& group_config : topology_->groups()) {
             const auto it = groups_.find(group_config.tag);
             RTP_LLM_CHECK_WITH_INFO(
@@ -126,8 +128,8 @@ public:
         return groups_;
     }
 
-    bool hasGroupData(std::string_view tag) const {
-        return !group(tag).empty();
+    LayerRange backedModuleLayers() const {
+        return backed_module_layers_;
     }
 
     const CacheTopology& topology() const {
@@ -143,6 +145,7 @@ public:
 private:
     std::shared_ptr<const CacheTopology> topology_;
     GroupLayouts                         groups_;
+    LayerRange                           backed_module_layers_;
 };
 
 struct KVCacheBuffer {

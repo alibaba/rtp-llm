@@ -2,7 +2,6 @@
 
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/RouteCodec.h"
-#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include <algorithm>
@@ -29,21 +28,8 @@ std::shared_ptr<const PlanResult> P2PSchedulerPrefillRead::planFor(int          
             return it->second;
         }
     }
-    std::shared_ptr<const PlanResult> result;
-    if (config_.parallelism_config.pp_size > 1 || !decode_pipeline_layout.empty()) {
-        result = std::make_shared<const PlanResult>(
-            planP2PPipelineTransfer(config_.pipeline_layout, decode_pipeline_layout, unique_key));
-    } else {
-        auto src_layout = ShardLayoutFactory::fromTopology(
-            *config_.topology, config_.parallelism_config, RoleType::PREFILL, config_.cache_key_tokens_per_block);
-        src_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
-        src_layout.use_mla                         = config_.use_mla;
-        const auto dst_layout =
-            ShardLayoutFactory::peerOf(src_layout, decode_tp_size, src_layout.cpSize() > 1, RoleType::DECODE);
-        result = std::make_shared<const PlanResult>(KVCacheTransferPlanner::plan(
-            src_layout, dst_layout, ShardLayoutFactory::tagsOf(*config_.topology), offset));
-    }
-
+    auto result = std::make_shared<const PlanResult>(
+        planP2PPipelineTransfer(config_.pipeline_layout, decode_pipeline_layout, unique_key));
     if (!result->ok()) {
         return result;
     }
@@ -54,8 +40,7 @@ std::shared_ptr<const PlanResult> P2PSchedulerPrefillRead::planFor(int          
     }
     // Bound the cache by the number of local replica offsets. StartLoad's
     // peer TP can vary across requests.
-    const auto cache_limit = decode_pipeline_layout.empty() ? std::max<size_t>(1, config_.parallelism_config.tp_size) :
-                                                              std::max<size_t>(64, config_.parallelism_config.tp_size);
+    const auto cache_limit = std::max<size_t>(64, config_.parallelism_config.tp_size);
     if (plan_cache_.size() >= cache_limit) {
         plan_cache_.erase(plan_cache_.begin());
     }
@@ -72,21 +57,16 @@ P2PSchedulerPrefillRead::preparePlan(int                decode_tp_size,
                                      std::set<int>      active_route_ids,
                                      const std::string& decode_pipeline_layout,
                                      const google::protobuf::RepeatedPtrField<PrefillRouteKeysPB>& prefill_route_keys) {
-    const bool pipeline = config_.parallelism_config.pp_size > 1 || !decode_pipeline_layout.empty();
     P2PPipelineLayoutPB decode_layout;
-    if (decode_tp_size < 0 || static_cast<size_t>(decode_tp_size) > decode_worker_count
-        || (pipeline && (active_route_ids.empty() || !decode_layout.ParseFromString(decode_pipeline_layout)
-                         || decode_layout.worker_count() != decode_worker_count))) {
+    if (decode_tp_size <= 0 || static_cast<size_t>(decode_tp_size) > decode_worker_count || active_route_ids.empty()
+        || !decode_layout.ParseFromString(decode_pipeline_layout) || decode_layout.worker_count() != decode_worker_count
+        || decode_layout.stages().empty() || decode_layout.stages(0).main_shards().tp_size() != decode_tp_size) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                          "invalid StartLoad Decode worker list or PP layout");
     }
-    if (!config_.topology) {
+    if (!config_.cache_config) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                          "StartLoad plan digest check: cache topology is null");
-    }
-    if (decode_tp_size <= 0) {
-        return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
-                         "StartLoad plan digest check: decode worker list is empty");
     }
     auto plan = planFor(decode_tp_size, unique_key, decode_pipeline_layout);
     if (!plan->ok()) {

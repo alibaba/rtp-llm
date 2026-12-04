@@ -232,7 +232,7 @@ TEST_F(ModelDataTest, testTpSyncBlockTableShapesPreserve2DAnd3D) {
               (std::vector<int64_t>{4, 2, 7}));
 }
 
-TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
+TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlane) {
     GptModelInputs inputs;
     inputs.need_all_logits           = true;
     inputs.need_all_hidden_states    = true;
@@ -244,14 +244,11 @@ TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     inputs.is_target_verify          = true;
     inputs.is_draft_extend           = true;
     inputs.pd_separation             = true;
-    inputs.use_opaque_kv_cache_store = true;
-    inputs.kv_block_stride_bytes     = 4096;
-    inputs.kv_scale_stride_bytes     = 256;
-    inputs.seq_size_per_block        = 64;
-    inputs.kernel_seq_size_per_block = 16;
     inputs.is_middle_chunk_only      = true;
+    inputs.seq_size_per_block        = 64;
 
     const auto hints = getModelInputShapeHints(inputs);
+    EXPECT_EQ(hints[GptModelInputIndex::seqSizePerBlock], 64);
     const auto flags = static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags]);
     auto       has   = [&](GptModelInputControlFlag flag) { return (flags & flag) != 0; };
 
@@ -265,15 +262,8 @@ TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlTargetVerify));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlDraftExtend));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlPdSeparation));
-    // All current control flags are set; the removed decode-entrance bit 8 stays clear.
-    EXPECT_EQ(flags,
-              ((1u << 8) - 1u) | kControlOpaqueKvCacheStore | kControlShutdown | kControlMiddleChunkOnly
-                  | kControlDraftExtend);
-    EXPECT_TRUE(has(GptModelInputControlFlag::kControlOpaqueKvCacheStore));
-    EXPECT_EQ(hints[GptModelInputIndex::kvBlockStrideBytes], 4096);
-    EXPECT_EQ(hints[GptModelInputIndex::kvScaleStrideBytes], 256);
-    EXPECT_EQ(hints[GptModelInputIndex::seqSizePerBlock], 64);
-    EXPECT_EQ(hints[GptModelInputIndex::kernelSeqSizePerBlock], 16);
+    // All current control flags are set; reserved bits 8 and 9 stay clear.
+    EXPECT_EQ(flags, ((1u << 8) - 1u) | kControlShutdown | kControlMiddleChunkOnly | kControlDraftExtend);
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlMiddleChunkOnly));
 }
 

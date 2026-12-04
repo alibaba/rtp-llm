@@ -166,7 +166,7 @@ public:
         BatchKVCacheResource addr;
         // New (refactored) BatchKVCacheResource: [batch_id][group_id] -> block_indices
         addr.resetBatchSize(1);
-        addr.initGroups(makeProcessorCacheConfig().topologyPtr());
+        addr.initGroups(makeProcessorCacheConfig());
         addr.setBatchBlocks(0, "default", {block_id});
         stream->setKVCache(addr);
 
@@ -1448,7 +1448,7 @@ TEST_F(MtpBatchStreamProcessorTest, testGatherDecodeModelInput) {
     TensorHolder holder;
     auto         model_input = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input.ok());
-    const std::vector<std::string> expected_tags = {cache_config.topology().groups().front().tag};
+    const std::vector<std::string> expected_tags = {cache_config.mainTopology().groups().front().tag};
     EXPECT_EQ(model_input->kv_cache_group_tags, expected_tags);
     auto async_input = model_input.value();
     model_input->kv_cache_group_tags.clear();
@@ -2164,7 +2164,8 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
         sp_config.gen_num_per_cycle            = gamma;
         sp_config.sp_dspark_mask_token_id      = 255;
         sp_config.sp_dspark_sample_from_anchor = true;
-        MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
+        MtpBatchStreamProcessor processor(
+            model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
 
         TensorHolder          holder;
         auto                  anchors   = torch::tensor({101, 202}, torch::kInt32).to(torch::kCUDA);
@@ -3304,8 +3305,8 @@ TEST_F(MtpBatchStreamProcessorTest, ReplaySnapshotsDoNotRequirePerProposalPages)
         MtpBatchStreamProcessor::advanceLinearCacheBlockTable(table,
                                                               torch::tensor({2}, torch::kInt32).to(torch::kCUDA),
                                                               torch::tensor({8}, torch::kInt32).to(torch::kCUDA),
-                                                              {false, false},
-                                                              /*group_spans=*/{0, 0});
+                                                              {},
+                                                              CacheBlockTableKind::Physical);
     EXPECT_TRUE(torch::equal(actual.cpu(), table.cpu()));
     EXPECT_NE(actual.data_ptr(), table.data_ptr());
 }
@@ -3323,8 +3324,8 @@ TEST_F(MtpBatchStreamProcessorTest, testAdvanceLinearCacheBlockTableMatchesHostC
                       current.to(torch::kCUDA),
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false, true},
-                      /*seq_size_per_block=*/64)
+                      {{0, "a", 64, 64}, {2, "b", 64, 64}},
+                      CacheBlockTableKind::Physical)
                       .cpu();
 
     auto expected = current.clone();
@@ -3373,8 +3374,8 @@ TEST_F(MtpBatchStreamProcessorTest, testAdvanceLinearCacheBlockTableMatchesEvery
                       current.to(torch::kCUDA),
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false},
-                      block_size)
+                      {{0, "linear", block_size, block_size}},
+                      CacheBlockTableKind::Physical)
                       .cpu();
 
     auto expected = current.clone();
@@ -3449,8 +3450,8 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseLinearSnapshotCommitsAcceptedState
                       device_current,
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false, true},
-                      block_size)
+                      {{0, "a", 2 * block_size, block_size}, {2, "b", 2 * block_size, block_size}},
+                      CacheBlockTableKind::Kernel)
                       .cpu();
 
     EXPECT_TRUE(torch::equal(device_current.cpu(), current));
@@ -3522,6 +3523,7 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseSnapshotOverlayDoesNotResurrectHos
     steady->setMtpAsyncDeviceState(std::move(state));
 
     GptModelInputs model_input;
+    model_input.kv_cache_group_tags = cache_config.allGroupTags();
     const auto     pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     // The host view intentionally disagrees with the committed device snapshot.
     model_input.kv_cache_block_id        = torch::full({1, 2, block_count}, 71, pinned_i32);
@@ -3556,8 +3558,8 @@ TEST_F(MtpBatchStreamProcessorTest, testNonLinearCacheSnapshotOwnsUnchangedTable
             MtpBatchStreamProcessor::advanceLinearCacheBlockTable(source,
                                                                   torch::tensor({32768, 32771}, cuda_i32),
                                                                   torch::tensor({1, 6}, cuda_i32),
-                                                                  {false, false},
-                                                                  /*seq_size_per_block=*/64);
+                                                                  {},
+                                                                  CacheBlockTableKind::Physical);
         ASSERT_NE(snapshot.data_ptr(), source.data_ptr());
         source.fill_(-1);
         EXPECT_TRUE(torch::equal(snapshot.cpu(), expected));
@@ -3590,6 +3592,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayKeepsPhysicalKernelP
     steady->setMtpAsyncDeviceState(std::move(state));
 
     GptModelInputs model_input;
+    model_input.kv_cache_group_tags = cache_config.allGroupTags();
     auto           pinned_i32            = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     model_input.kv_cache_block_id        = torch::zeros({1, 2, 5}, pinned_i32);
     model_input.kv_cache_kernel_block_id = torch::zeros({1, 2, 7}, pinned_i32);
@@ -3628,13 +3631,14 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayRestoresReplayPagesI
     SpeculativeExecutionConfig sp_config;
     sp_config.gen_num_per_cycle = 3;
     CacheConfig cache_config;
-    cache_config.layer_num = model_config.num_layers;
-    cache_config.fromGroupedSpecs(
+    test::setGroupedSpecs(
+        cache_config,
         {test::makeLinearSpec("linear", 1, TYPE_FP16, 1, 1), test::makeMhaSpec("full", 1, TYPE_FP16, 1, 1)},
+        static_cast<uint32_t>(model_config.num_layers),
         {{0}, {1}},
         {CacheGroupType::LINEAR, CacheGroupType::FULL},
         {"linear", "full"});
-    cache_config.linear_replay.group_ids = {0};
+    cache_config.linear_replay.group_tags = {"linear"};
     TestableMtpBatchStreamProcessor processor(model_config, {}, {}, cache_config, sp_config, false);
 
     auto steady = createContextStream(model_config, runtime_config, {}, {1}, 1);
@@ -3662,6 +3666,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayRestoresReplayPagesI
     for (bool device_tables : {false, true}) {
         SCOPED_TRACE(device_tables);
         GptModelInputs inputs;
+        inputs.kv_cache_group_tags = cache_config.allGroupTags();
         inputs.kv_cache_block_id        = expected_physical.pin_memory();
         inputs.kv_cache_kernel_block_id = expected_kernel.pin_memory();
         // This is the gather contract for snapshot-backed streams: both
@@ -3732,7 +3737,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     ModelConfig model_config;
     model_config.max_seq_len = 2048;
     model_config.vocab_size  = 8;
-    model_config.num_layers  = 1;
+    model_config.num_layers  = 2;
     RuntimeConfig   runtime_config;
     ResourceContext resource_context;
     auto            first  = createContextStream(model_config, runtime_config, resource_context, {1}, 1);
@@ -3741,8 +3746,9 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     second->setIsContextStream(false);
     SpeculativeExecutionConfig speculative;
     speculative.gen_num_per_cycle = 3;
+    const auto cache_config = test::makeSimpleHybridMhaCacheConfig(2, 2, 1, TYPE_FP16, 1);
     TestableMtpBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), speculative, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, speculative, false);
     const auto cuda_i32   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     const auto pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
 
@@ -3750,6 +3756,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     // destinations and distinct snapshot widths must retain all host padding.
     for (int mode : {0, 1, 2, 3}) {
         GptModelInputs input;
+        input.kv_cache_group_tags                        = cache_config.allGroupTags();
         input.kv_cache_block_id                          = torch::full({2, 2, mode == 0 ? 3 : 5}, -7, pinned_i32);
         input.kv_cache_kernel_block_id                   = torch::full({2, 2, mode == 0 ? 4 : 7}, -9, pinned_i32);
         auto                           expected_physical = input.kv_cache_block_id.clone();
@@ -3785,16 +3792,18 @@ TEST_F(MtpBatchStreamProcessorTest, CacheSnapshotGatherHandlesChunkedMixedRagged
     ModelConfig model;
     model.max_seq_len = 2048;
     model.vocab_size  = 8;
-    model.num_layers  = 1;
+    model.num_layers  = 2;
     RuntimeConfig              runtime;
     ResourceContext            resources;
     SpeculativeExecutionConfig speculative;
     speculative.gen_num_per_cycle = 3;
+    const auto cache_config = test::makeSimpleHybridMhaCacheConfig(2, 2, 1, TYPE_FP16, 1);
     TestableMtpBatchStreamProcessor processor(
-        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), speculative, false);
+        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, speculative, false);
     const auto host_options = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     for (int batch : {7, 65, 129}) {
         GptModelInputs input;
+        input.kv_cache_group_tags                      = cache_config.allGroupTags();
         input.kv_cache_block_id                        = torch::full({2, batch, 5}, -7, host_options);
         input.kv_cache_kernel_block_id                 = torch::full({2, batch, 7}, -9, host_options);
         auto                         expected_physical = input.kv_cache_block_id.clone();

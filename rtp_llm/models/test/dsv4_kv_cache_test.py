@@ -117,6 +117,13 @@ class Dsv4KvCacheSpecTest(TestCase):
             self.assertEqual(by_tag[tag].entry_dtype, DataType.TYPE_FP32, tag)
         self.assertEqual(by_tag[SWA_KV_TAG].dtype, DataType.TYPE_UINT8)
 
+    def test_declares_hbm_visibility_for_each_pool(self):
+        by_tag = self._by_tag(self._build())
+        self.assertEqual(
+            {tag for tag, desc in by_tag.items() if not desc.publish_hbm_events},
+            {CSA_STATE_TAG, SWA_KV_TAG},
+        )
+
     def test_fp8_entry_elems(self):
         by_tag = self._by_tag(self._build(fp8_kv=True))
         self.assertEqual(by_tag[CSA_KV_TAG].entry_elems, DSV4_FP8_KV_ENTRY_BYTES)

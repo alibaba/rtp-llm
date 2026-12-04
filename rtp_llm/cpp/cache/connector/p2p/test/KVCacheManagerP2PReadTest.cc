@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/test/MockGenerateStream.h"
 #include "rtp_llm/cpp/cache/connector/p2p/test/TestRpcServer.h"
+#include "rtp_llm/cpp/cache/connector/p2p/test/P2PLayoutTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
@@ -46,12 +47,12 @@ protected:
             /*layer_num=*/2, /*block_num=*/8, /*tokens_per_block=*/1, DataType::TYPE_FP16);
         allocator_ = std::make_shared<CoordinatorCacheManager>(config, AllocationType::HOST);
         ASSERT_TRUE(allocator_->init());
-        const auto pool = allocator_->groupBlockPools().front();
+        const auto pool      = allocator_->allGroupBlockPools().front();
         const auto allocated = pool->malloc(5);
         ASSERT_TRUE(allocated.has_value());
         pool->incRef(*allocated);
         KVCacheResource source;
-        source.initGroups(config.topologyPtr());
+        source.initGroups(config);
         // Neither key values nor physical IDs encode logical prefix positions.
         source.cacheKeys() = {901, 103, 705, 207, 509};
         source.mutableBlockIds(source.groupTags().at(0)).assign(
@@ -66,10 +67,12 @@ protected:
         auto& scheduler_config = connector_config.scheduler_config;
         scheduler_config.role_type = RoleType::DECODE;
         scheduler_config.parallelism_config.role_type = RoleType::DECODE;
-        scheduler_config.topology = config.topologyPtr();
+        scheduler_config.cache_config                 = std::make_shared<CacheConfig>(config);
         scheduler_config.load_cache_timeout_ms = 10000;
         scheduler_config.worker_grpc_addrs = {"127.0.0.1:" + std::to_string(worker_->listenPort())};
         scheduler_config.worker_addrs = {"127.0.0.1:12345:" + std::to_string(worker_->listenPort())};
+        scheduler_config.pipeline_layout              = test::singleStageP2PTestLayout(
+            config, scheduler_config.parallelism_config, RoleType::DECODE, scheduler_config.cache_key_tokens_per_block);
         auto broadcast = std::make_shared<P2PBroadcastClient>(scheduler_config.worker_grpc_addrs);
         ASSERT_TRUE(broadcast->init());
         auto connector = std::make_shared<P2PConnector>(connector_config, nullptr, nullptr);
@@ -111,6 +114,7 @@ protected:
         meta_->setPrefillAddr("127.0.0.1", prefill_->listenPort());
         meta_->setPrefillTpSize(1);
         meta_->setPrefillCpSize(1);
+        meta_->setPrefillPipelineLayout(scheduler_config.pipeline_layout);
         meta_->setGenerateStream(stream_.get());
     }
 

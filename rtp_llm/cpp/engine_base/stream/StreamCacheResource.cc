@@ -189,7 +189,6 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                                       payload.remote_reuse_len,
                                       payload.memory_reuse_len,
                                       payload.disk_reuse_len,
-                                      payload.prefill_use_independent_block_pools,
                                       payload.writeback_first_use_len);
     }
 
@@ -247,7 +246,7 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
 }
 
 bool hasLinearCheckpointHole(const BatchKVCacheResource& resource, const CacheConfig& config, int prefix, int length) {
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.allGroups()) {
         const auto& policy = group.policy;
         if (policy.group_type != CacheGroupType::LINEAR || !policy.enable_prefix_reuse || policy.shared_chunk_state) {
             continue;
@@ -266,8 +265,8 @@ bool hasLinearCheckpointHole(const BatchKVCacheResource& resource, const CacheCo
     return false;
 }
 
-std::shared_ptr<const CacheTopology> warmupCacheTopology() {
-    static const auto topology = []() {
+const CacheConfig& warmupCacheConfig() {
+    static const auto config = []() {
         constexpr auto kWarmupCacheTag  = "__warmup__";
         auto           spec             = std::make_shared<MHAKVCacheSpec>();
         spec->tag                       = kWarmupCacheTag;
@@ -278,9 +277,9 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
         group.tag    = kWarmupCacheTag;
         group.spec   = std::move(spec);
         group.policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
-        return CacheTopology::create({std::move(group)}, {{0, {kWarmupCacheTag}}});
+        return CacheConfig({CacheTopology::create({std::move(group)}, {{0, {kWarmupCacheTag}}})});
     }();
-    return topology;
+    return config;
 }
 
 }  // namespace
@@ -288,10 +287,11 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 void StreamCacheResource::init(int batch_size) {
     batch_kv_cache_resource_->resetBatchSize(batch_size);
     // cache manager is null when warmup
-    const auto topology = resource_context_.cache_manager ?
-                              resource_context_.cache_manager->cacheConfig().topologyPtr() :
-                              warmupCacheTopology();
-    batch_kv_cache_resource_->initGroups(topology);
+    if (resource_context_.cache_manager) {
+        batch_kv_cache_resource_->initGroups(resource_context_.cache_manager->cacheConfig());
+    } else {
+        batch_kv_cache_resource_->initGroups(warmupCacheConfig());
+    }
     resource_released_ = false;
     pending_linear_history_committed_tokens_ = 0;
 }
@@ -321,9 +321,8 @@ bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& ta
     if (stream_->prefixLength() == 0 && !stream_->isMiddleChunk()) {
         return false;
     }
-    const bool reuse = reuseCache();
-    const int  group_reserve =
-        config.isLinearReplayGroup(static_cast<int>(config.topology().groupIdForTag(tag))) ? 0 : stream_->reserveStep();
+    const bool reuse         = reuseCache();
+    const int  group_reserve = config.isLinearReplayGroup(tag) ? 0 : stream_->reserveStep();
     const auto banks =
         group.chunkCacheBlockCount(stream_->seqLength(), stream_->maxChunkSize(), reuse, group_reserve);
     if (banks == 0) {
@@ -559,7 +558,7 @@ absl::Status StreamCacheResource::initKVBlock() {
     malloc_info.verbose                 = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
 
     const bool disable_first_malloc_reuse =
-        resource_context_.cache_manager->cacheConfig().disable_decode_first_malloc_device_reuse;
+        resource_context_.cache_manager->cacheConfig().disable_decode_first_malloc_device_reuse();
     const bool is_decode_role  = (resource_context_.role_type == RoleType::DECODE);
     const bool is_first_malloc = (batch_kv_cache_resource_->curBlocksNum() == 0);
 
@@ -794,7 +793,7 @@ bool StreamCacheResource::deferAllocatorLoadRelease() {
     }
     auto replacement = std::make_shared<BatchKVCacheResource>();
     replacement->resetBatchSize(batch_kv_cache_resource_->batchSize());
-    replacement->initGroups(resource_context_.cache_manager->cacheConfig().topologyPtr());
+    replacement->initGroups(resource_context_.cache_manager->cacheConfig());
     context->deferRelease(batch_kv_cache_resource_);
     batch_kv_cache_resource_ = std::move(replacement);
     allocator_load_context_.reset();
@@ -965,12 +964,16 @@ absl::Status StreamCacheResource::prepareLinearReplayResources(bool prepare_tail
     }
     if (linear_replay_.initial_block_ids.empty() && !linear_replay_.window) {
         const int processed = std::max(0, stream_->seqLength() - 1);
-        linear_replay_.initial_block_ids.assign(config.groupNums(), -1);
+        const auto& groups    = config.mainTopology().groups();
+        linear_replay_.initial_block_ids.assign(groups.size(), -1);
         if (processed > 0) {
             linear_replay_.initial_state_hold =
                 manager->holdLinearReplayBlocks(batch_kv_cache_resource_, processed - 1);
-            for (const int group_id : config.linear_replay.group_ids) {
-                const auto& group = config.groups().at(static_cast<size_t>(group_id));
+            for (size_t group_row = 0; group_row < groups.size(); ++group_row) {
+                const auto& group = groups[group_row];
+                if (!config.isLinearReplayGroup(group.tag)) {
+                    continue;
+                }
                 const size_t position = static_cast<size_t>(processed - 1) / group.seqSizePerBlock();
                 const auto& blocks = batch_kv_cache_resource_->blocks(0, group.tag);
                 if (position >= blocks.size() || blocks[position] <= 0) {
@@ -978,7 +981,7 @@ absl::Status StreamCacheResource::prepareLinearReplayResources(bool prepare_tail
                     linear_replay_.clearInitialState();
                     return absl::FailedPreconditionError("LINEAR replay canonical state is missing");
                 }
-                linear_replay_.initial_block_ids[static_cast<size_t>(group_id)] = blocks[position];
+                linear_replay_.initial_block_ids[group_row] = blocks[position];
             }
         }
         manager->markLinearReplayStarted(batch_kv_cache_resource_, processed);
@@ -995,7 +998,7 @@ absl::Status StreamCacheResource::prepareLinearReplayResources(bool prepare_tail
 }
 
 void StreamCacheResource::reclaimLinearHistory(int committed_tokens) {
-    if (!resource_context_.cache_manager || !resource_context_.cache_manager->cacheConfig().enable_linear_cache_reclaim
+    if (!resource_context_.cache_manager || !resource_context_.cache_manager->cacheConfig().anyLinearCacheReclaim()
         || committed_tokens <= 0) {
         return;
     }
@@ -1003,7 +1006,7 @@ void StreamCacheResource::reclaimLinearHistory(int committed_tokens) {
 }
 
 bool StreamCacheResource::canReclaimLinearHistory(int target_batch_size) const {
-    if (!resource_context_.cache_manager || !resource_context_.cache_manager->cacheConfig().enable_linear_cache_reclaim
+    if (!resource_context_.cache_manager || !resource_context_.cache_manager->cacheConfig().anyLinearCacheReclaim()
         || fake_inited_ || resource_released_ || !need_release_resource_ || allocator_load_context_
         || stream_->hasErrorWithoutLock() || stream_->hasNumBeams() || batch_kv_cache_resource_->batchSize() != 1
         || target_batch_size != 1 || stream_->maxBatchSize() != 1 || !block_update_mapping_.empty()
@@ -1022,9 +1025,15 @@ bool StreamCacheResource::canReclaimLinearHistory(int target_batch_size) const {
     }
     // Replay retires its own checkpoints. Only legacy LINEAR groups need the
     // scheduler to wait for the host reclamation watermark.
-    for (int group_id = 0; group_id < config.groupNums(); ++group_id) {
-        if (config.isLegacyLinearGroup(group_id)) {
-            return true;
+    for (size_t module_id = 0; module_id < config.moduleCount(); ++module_id) {
+        const auto& topology = config.topology(module_id);
+        if (!topology.enable_linear_cache_reclaim) {
+            continue;
+        }
+        for (const auto& group : topology.groups()) {
+            if (config.isLegacyLinearGroup(group)) {
+                return true;
+            }
         }
     }
     return false;
@@ -1250,10 +1259,11 @@ const CacheKeysType& StreamCacheResource::cacheKeys(int32_t batch_id) const {
 void StreamCacheResource::fakeInitKVBlock(size_t reserved_blocks, BlockIdxType block_id) {
     fake_inited_ = true;
     batch_kv_cache_resource_->resetBatchSize(stream_->maxBatchSize());
-    const auto topology = resource_context_.cache_manager ?
-                              resource_context_.cache_manager->cacheConfig().topologyPtr() :
-                              warmupCacheTopology();
-    batch_kv_cache_resource_->initGroups(topology);
+    if (resource_context_.cache_manager) {
+        batch_kv_cache_resource_->initGroups(resource_context_.cache_manager->cacheConfig());
+    } else {
+        batch_kv_cache_resource_->initGroups(warmupCacheConfig());
+    }
 
     reserved_blocks = std::max(1ul, reserved_blocks);
     batch_kv_cache_resource_->resizeBlocks(reserved_blocks, block_id);
@@ -1347,9 +1357,8 @@ void StreamCacheResource::swapLinearBlocks(int32_t batch_id, size_t rhs, size_t 
     }
 
     const auto& config = resource_context_.cache_manager->cacheConfig();
-    for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
-        const auto& group = config.groups()[group_id];
-        if (config.isLegacyLinearGroup(static_cast<int>(group_id))) {
+    for (const GroupBase& group : config.allGroups()) {
+        if (config.isLegacyLinearGroup(group)) {
             batch_kv_cache_resource_->swapBlocks(batch_id, group.tag, rhs, lhs);
         }
     }

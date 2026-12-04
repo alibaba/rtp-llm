@@ -34,8 +34,7 @@ private:
                          int                peer_cp,
                          const std::string& peer_layout,
                          int                peer_workers,
-                         const std::string& unique_key,
-                         size_t             source_replica_offset) const;
+                         const std::string& unique_key) const;
     const P2PConnectorSchedulerConfig&                                                          config_;
     const RoleType                                                                              role_;
     std::mutex                                                                                  mutex_;

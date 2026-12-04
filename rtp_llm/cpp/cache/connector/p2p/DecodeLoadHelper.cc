@@ -253,7 +253,6 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
         side_channel_payload.frontend_context_execute_time_with_cache_us =
             payload.frontend_context_execute_time_with_cache_us();
         side_channel_payload.generation_prefill_cuda_graph_status = payload.generation_prefill_cuda_graph_status();
-        side_channel_payload.prefill_use_independent_block_pools  = payload.prefill_use_independent_block_pools();
         side_channel_payload.total_reuse_len  = payload.total_reuse_len();
         side_channel_payload.writeback_first_use_len              = payload.writeback_first_use_len();
         side_channel_payload.local_reuse_len  = payload.local_reuse_len();

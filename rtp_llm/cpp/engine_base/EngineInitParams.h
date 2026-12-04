@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <optional>
 #include <tuple>
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
@@ -91,6 +92,7 @@ struct EngineInitParams {
     size_t                       model_id;
     ModelConfig                  model_config_;
     ParallelismConfig            parallelism_config;
+    std::optional<ModelConfig>   draft_topology_config;  // Draft topology on PP stages without a loaded draft model.
     NcclCommConfig               nccl_comm_config;  // NCCL ip/ports
     py::object                   server_config;     // Python ServerConfig; RPC ports read from it
     RuntimeConfig                runtime_config;

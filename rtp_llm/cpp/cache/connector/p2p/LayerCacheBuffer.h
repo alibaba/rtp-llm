@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <map>
 #include <string>
 
@@ -10,7 +11,7 @@ namespace rtp_llm {
 
 class LayerCacheBuffer {
 public:
-    LayerCacheBuffer(int layer_id, std::string cache_tag, int chunk_id = 0);
+    LayerCacheBuffer(int layer_id, std::string cache_tag, int chunk_id = 0, std::map<int64_t, int> block_ids = {});
     ~LayerCacheBuffer() = default;
 
 public:

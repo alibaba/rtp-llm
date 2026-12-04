@@ -855,7 +855,7 @@ message TransferRoutePB {
     int32 partition_count = 4;
     int32 partition_id = 5;
 
-    // This side's CP byte slice, fed to CPSlotMapper::sliceBlockForPeer.
+    // This side's CP byte slice, fed to LayerCacheBufferUtil::buildKeyBlockInfosSliced.
     // slice_mode mirrors CpBlockSliceMode: 0=NONE, 1=EQUAL_BYTES, 2=PAYLOAD_BYTES.
     int32 slice_mode = 6;
     int32 slice_count = 7;
@@ -1083,7 +1083,7 @@ message SideChannelPayloadPB {
     int32  disk_reuse_len          = 8;
     // GenerationPrefillCudaGraphStatus value; zero means NOT_REQUESTED.
     uint32 generation_prefill_cuda_graph_status = 9;
-    bool prefill_use_independent_block_pools = 10;
+    reserved 10;
     // Post-Prefill request-local CUDA RNG position; seed is in GenerateConfigPB.
     bool has_rng_state = 11;
     uint64 rng_offset = 12;

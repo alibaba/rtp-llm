@@ -36,20 +36,22 @@ TestGroupConfig makeTestGroupBase(CacheGroupPolicy policy    = defaultCacheGroup
                                   uint32_t         block_num             = 128,
                                   size_t           seq_size_per_block    = 1);
 
-std::shared_ptr<const CacheTopology> makeTestTopology(std::vector<TestGroupConfig> groups);
+std::shared_ptr<CacheTopology> makeTestTopology(std::vector<TestGroupConfig> groups);
 
 void encodeTestRecord(void* data, size_t payload_bytes);
 
+std::shared_ptr<const CacheConfig> makeTestCacheConfig(const CacheTopology& topology);
+
 BackingLayout makeTestBackingLayout(size_t payload_bytes, bool enable_crc, bool physical_geometry = false);
 
-GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
-                             std::shared_ptr<const CacheTopology> topology,
-                             std::vector<std::string>             group_tags,
-                             std::vector<DeviceBlockPoolPtr>      device_pools,
-                             std::shared_ptr<HostBlockPool>       host_pool              = nullptr,
-                             DiskBlockPoolPtr                     disk_pool              = nullptr,
-                             bool                                 enable_crc             = false,
-                             size_t                               physical_payload_bytes = 0);
+GroupSetPtr makeTestGroupSet(size_t                          group_set_id,
+                             std::shared_ptr<CacheTopology>  topology,
+                             std::vector<std::string>        group_tags,
+                             std::vector<DeviceBlockPoolPtr> device_pools,
+                             std::shared_ptr<HostBlockPool>  host_pool              = nullptr,
+                             DiskBlockPoolPtr                disk_pool              = nullptr,
+                             bool                            enable_crc             = false,
+                             size_t                          physical_payload_bytes = 0);
 
 DeviceBlockPoolPtr makeTestDevicePool(const std::vector<std::pair<size_t, size_t>>& layer_bytes,
                                       size_t                                        usable_count,

@@ -104,6 +104,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     tp_rank_                   = params.parallelism_config.tp_rank;
     parallelism_config_        = params.parallelism_config;
     role_type_                 = params.pd_sep_config.role_type;
+    const CacheConfig empty_cache_config;
+    const auto&       cache_config = cache_manager_ ? cache_manager_->cacheConfig() : empty_cache_config;
     // First instance() call may carry the arg+env resolved engine config; a
     // null/disabled config leaves the recorder Disabled.
     auto& recorder = ExecutionRecorder::instance(&params.profiling_debug_logging_config);
@@ -121,9 +123,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                          {"scope", std::string("normal_executor")}};
         // Cache details are optional metadata; recording also supports executors without a cache manager.
         if (cache_manager_) {
-            const auto& cache_config       = cache_manager_->cacheConfig();
             metadata["cache_block_tokens"] = cache_config.seq_size_per_block;
-            metadata["cache_groups"]       = cache_config.groupNums();
+            metadata["cache_groups"]       = cache_config.allGroupNums();
             metadata["cache_config"]       = cache_config.debugString();
         }
         const bool configured =
@@ -197,9 +198,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
-        const auto& model_cache_config =
-            is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) : cache_manager->cacheConfig();
-        const size_t runtime_tokens_per_block = model_cache_config.seq_size_per_block;
+        const size_t runtime_tokens_per_block = cache_config.seq_size_per_block;
         const size_t max_reserved_step        = params.sp_config.speculativeReserveStep();
         const auto&  topology                 = model_init_params.kv_cache_layer_layout->topology();
         RTP_LLM_CHECK_WITH_INFO(params.model_config_.max_seq_len > 0,
@@ -249,12 +248,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     } else {
         RTP_LLM_LOG_WARNING("py_model is None — model will not be initialized (test mode)");
     }
-
-    // when warmup, cache manager maybe nullptr
-    const auto& cache_config = cache_manager ?
-                                   (is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) :
-                                                  cache_manager->cacheConfig()) :
-                                   CacheConfig();
 
     const int async_worker_count = tp_rank_ > 0 || warm_up_ || is_propose_ || accuracy_check_mode ?
                                        0 :

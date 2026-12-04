@@ -175,12 +175,8 @@ c10::impl::GenericDict snapshotPayload(const GptModelInputs&     inputs,
         payload.insert("request_is_multimodal", c10::IValue());
     }
     payload.insert("float8_dtypes", std::move(float8_dtypes));
-    payload.insert("kv_block_stride_bytes", static_cast<int64_t>(inputs.kv_block_stride_bytes));
-    payload.insert("kv_scale_stride_bytes", static_cast<int64_t>(inputs.kv_scale_stride_bytes));
     payload.insert("seq_size_per_block", static_cast<int64_t>(inputs.seq_size_per_block));
-    payload.insert("kernel_seq_size_per_block", static_cast<int64_t>(inputs.kernel_seq_size_per_block));
     payload.insert("pd_separation", inputs.pd_separation);
-    payload.insert("use_opaque_kv_cache_store", inputs.use_opaque_kv_cache_store);
     payload.insert("need_all_logits", inputs.need_all_logits);
     payload.insert("need_all_hidden_states", inputs.need_all_hidden_states);
     payload.insert("need_moe_gating", inputs.need_moe_gating);

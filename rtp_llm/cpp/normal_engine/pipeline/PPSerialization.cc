@@ -400,12 +400,8 @@ void modelInputFields(IO& io, Input& in) {
     optionalTensorListFields(io, in.multimodal_features);
     optionalTensorListFields(io, in.mm_extra_input);
     optionalTensorListFields(io, in.input_embeddings);
-    io.template scalar<uint64_t>(in.kv_block_stride_bytes);
-    io.template scalar<uint64_t>(in.kv_scale_stride_bytes);
     io.template scalar<uint64_t>(in.seq_size_per_block);
-    io.template scalar<uint64_t>(in.kernel_seq_size_per_block);
     io.flag(in.pd_separation);
-    io.flag(in.use_opaque_kv_cache_store);
     io.flag(in.need_all_logits);
     io.flag(in.skip_lm_head);
     io.flag(in.is_middle_chunk_only);

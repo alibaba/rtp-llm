@@ -272,7 +272,7 @@ public:
 
     uint64_t blockRefs() const {
         // The target already enables -fno-access-control for test observations.
-        const auto pool = getCacheManager()->coordinator_manager_->groupBlockPools().front();
+        const auto pool = getCacheManager()->coordinator_manager_->allGroupBlockPools().front();
         // Snapshot under the pool lock: refCount() rejects unallocated blocks,
         // and checking isAllocated() separately would race with reclamation.
         std::lock_guard<std::mutex> lock(pool->mutex_);
@@ -325,7 +325,7 @@ private:
             if (prefill && fault == Fault::OmitLastLayer && layer == kLayers - 1) {
                 continue;
             }
-            const auto& ids = resource.blocksForLayer(layer, "default");
+            const auto& ids = resource.blocks("default");
             require(ids.size() >= prompt_blocks && (!prefill || resource.cacheKeys().size() >= prompt_blocks),
                     "missing allocated prompt blocks/cache keys");
             for (size_t block = 0; block < prompt_blocks; ++block) {
@@ -361,8 +361,7 @@ private:
                 // layer-ready seam; no fabricated transfer completion or event.
                 const CacheKeysType    keys(resource.cacheKeys().begin(), resource.cacheKeys().begin() + prompt_blocks);
                 const BlockIndicesType blocks(ids.begin(), ids.begin() + prompt_blocks);
-                require(getCacheManager()->writeP2PLayer(0,
-                                                         layer,
+                require(getCacheManager()->writeP2PLayer(layer,
                                                          "default",
                                                          keys,
                                                          blocks,
@@ -1189,9 +1188,9 @@ protected:
         const auto& cache_config   = decode_engine_->getCacheManager()->cacheConfig();
         if (dtype == DataType::TYPE_INT8) {
             size_t scale_bytes = 0;
-            for (const auto& group : cache_config.topology().groups()) {
-                for (int layer : cache_config.layerIdsForGroup(group.tag)) {
-                    scale_bytes += cache_config.physicalGroupForLayer(layer, group.tag).kvScaleStrideBytes();
+            for (const auto& group : cache_config.mainTopology().groups()) {
+                for (int layer : cache_config.mainTopology().layerIdsForGroup(group.tag)) {
+                    scale_bytes += cache_config.mainTopology().groupForLayer(layer, group.tag).kvScaleStrideBytes();
                 }
             }
             ASSERT_GT(scale_bytes, 0u);
@@ -1228,8 +1227,8 @@ protected:
             EXPECT_EQ(prefill.published_layers, requests * kLayers);
             EXPECT_EQ(decode_engine_->checked_requests.load(), requests);
             EXPECT_GT(decode_engine_->checked_bytes.load(), 0u);
-            expected_bytes +=
-                ((prompt_length + kTokensPerBlock - 1) / kTokensPerBlock) * cache_config.totalGroupBlockSizeBytes();
+            expected_bytes += ((prompt_length + kTokensPerBlock - 1) / kTokensPerBlock)
+                              * cache_config.totalAllModulesBlockSizeBytes();
             EXPECT_EQ(decode_engine_->checked_bytes.load(), expected_bytes);
             EXPECT_EQ(prefill.published_bytes, decode_engine_->checked_bytes.load());
             EXPECT_TRUE(std::string(prefill.failure).empty()) << std::string(prefill.failure);

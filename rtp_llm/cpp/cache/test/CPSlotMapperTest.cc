@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include <limits>
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
@@ -54,7 +55,6 @@ TEST_F(CPSlotMapperTest, ReuseWithoutFullGroupUsesCanonicalStride) {
     for (const auto type : {CacheGroupType::LINEAR, CacheGroupType::SWA}) {
         CacheConfig config;
         config.seq_size_per_block = 256;
-        config.layer_num          = 1;
         GroupBase group;
         group.tag    = type == CacheGroupType::LINEAR ? "linear" : "swa";
         group.policy = defaultCacheGroupPolicy(type);
@@ -63,7 +63,7 @@ TEST_F(CPSlotMapperTest, ReuseWithoutFullGroupUsesCanonicalStride) {
         } else {
             group.spec = std::make_shared<MHAKVCacheSpec>(group.tag, 256, 256);
         }
-        config.setTopology({group}, {{0, {group.tag}}});
+        config.setTopology(0, {group}, {{0, {group.tag}}});
 
         EXPECT_EQ(CPSlotMapper(0, 8, 256).reuseBlockTokens(config), 2048);
         EXPECT_EQ(CPSlotMapper(0, 1, 256).reuseBlockTokens(config), 256);
@@ -208,34 +208,36 @@ TEST_F(CPSlotMapperTest, BuildStorePlanUsesPolicyActiveTailBlocks) {
     EXPECT_EQ(custom_swa[0].offset_index, 2);
 }
 
-TEST_F(CPSlotMapperTest, FullGroupIgnoresByteSlicePolicy) {
+TEST_F(CPSlotMapperTest, ResolvesMtpGroupOutsideMainTopology) {
     CacheConfig config;
     config.seq_size_per_block = 8;
-    config.layer_num          = 1;
 
-    auto full_spec = std::make_shared<MHAKVCacheSpec>();
-    full_spec->tag = "full";
-    GroupBase full_group;
-    full_group.tag               = full_spec->tag;
-    full_group.spec              = full_spec;
-    full_group.policy            = defaultCacheGroupPolicy(CacheGroupType::FULL);
-    full_group.policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
-    full_group.policy.cp_slice   = CpBlockSliceMode::EQUAL_BYTES;
+    GroupBase main_group;
+    main_group.tag    = "full";
+    main_group.spec   = std::make_shared<MHAKVCacheSpec>("full", 8, 8, 1);
+    main_group.policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    config.setTopology(0, {main_group}, {{0, {"full"}}});
 
-    auto swa_spec = std::make_shared<MHAKVCacheSpec>();
-    swa_spec->tag = "swa";
-    GroupBase swa_group;
-    swa_group.tag             = swa_spec->tag;
-    swa_group.spec            = swa_spec;
-    swa_group.policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
-    swa_group.policy.cp_slice = CpBlockSliceMode::EQUAL_BYTES;
-    config.setTopology({std::move(full_group), std::move(swa_group)}, {{0, {"full", "swa"}}});
+    GroupBase mtp_group;
+    mtp_group.tag    = "mtp_swa";
+    mtp_group.spec   = std::make_shared<MHAKVCacheSpec>("mtp_swa", 16, 8, 1);
+    mtp_group.policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    config           = ::rtp_llm::test::createCacheConfigWithModules(
+        config, {config.topologyPtr(0), CacheTopology::create({mtp_group}, {{0, {"mtp_swa"}}})});
 
     CPSlotMapper mapper(0, 2, 8);
+    EXPECT_EQ(mapper.logicalSeqSizePerBlock(config, "mtp_swa"), 16u);
+    EXPECT_TRUE(mapper.blockRoundRobinGroup(config, "full"));
+    EXPECT_FALSE(mapper.blockRoundRobinGroup(config, "mtp_swa"));
+    EXPECT_TRUE(mapper.compactLastRankGroup(config, "mtp_swa"));
+    EXPECT_FALSE(mapper.compactLastRankGroup(config, "full"));
+    EXPECT_NO_THROW(mapper.buildStorePlan(config, "mtp_swa", 2, 0, true));
 
-    EXPECT_EQ(mapper.layoutForGroup(config, "full").mapping, CpBlockMappingMode::BLOCK_ROUND_ROBIN);
-    EXPECT_EQ(mapper.layoutForGroup(config, "full").slice, CpBlockSliceMode::NONE);
-    EXPECT_EQ(mapper.layoutForGroup(config, "swa").slice, CpBlockSliceMode::EQUAL_BYTES);
+    CPSlotMapper single_rank;
+    EXPECT_FALSE(single_rank.blockRoundRobinGroup(config, "full"));
+    EXPECT_FALSE(single_rank.compactLastRankGroup(config, "mtp_swa"));
+    EXPECT_ANY_THROW(single_rank.blockRoundRobinGroup(config, "missing"));
+    EXPECT_ANY_THROW(single_rank.compactLastRankGroup(config, "missing"));
 }
 
 }  // namespace test

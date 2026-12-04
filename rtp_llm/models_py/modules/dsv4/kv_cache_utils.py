@@ -27,6 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 
+from rtp_llm.models_py.utils.kvcache import DRAFT_CACHE_TAG_PREFIX, canonical_cache_tag
+
 # ---------------------------------------------------------------------------
 # Canonical cache-group tags. These are the *consumer* side of the tags that
 # ``rtp_llm/models/dsv4_kv_cache.py`` (``CSA_KV_TAG`` ... ``SWA_KV_TAG``) hands
@@ -80,6 +82,18 @@ def group_tags(kv_cache: Optional[Any]) -> List[str]:
     return [str(tag) for tag in tags]
 
 
+def resolve_dsv4_tag(kv_cache: Optional[Any], tag: str) -> str:
+    """Resolve an exact tag or its draft-prefixed form, leaving misses to callers."""
+    tag = str(tag)
+    tags = group_tags(kv_cache)
+    if not tags or tag in tags:
+        return tag
+    declared = DRAFT_CACHE_TAG_PREFIX + tag
+    if declared in tags:
+        return declared
+    return tag
+
+
 def as_attention_inputs_by_tag(
     attention_inputs: Any,
     kv_cache: Optional[Any] = None,
@@ -104,7 +118,9 @@ def as_attention_inputs_by_tag(
         if attention_inputs is None:
             return {}
     if isinstance(attention_inputs, Mapping):
-        return {str(tag): value for tag, value in attention_inputs.items()}
+        return {
+            canonical_cache_tag(tag): value for tag, value in attention_inputs.items()
+        }
     tags = group_tags(kv_cache)
     tag = tags[0] if len(tags) == 1 else DEFAULT_TAG
     return {tag: attention_inputs}

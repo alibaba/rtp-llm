@@ -33,7 +33,7 @@ void P2PWorkerPrefillWrite::stopCleanupThread() {
 }
 
 bool P2PWorkerPrefillWrite::init() {
-    if (!receiver_ || !converter_ || !config_.topology || cleanup_thread_.joinable()) {
+    if (!receiver_ || !converter_ || !config_.cache_config || cleanup_thread_.joinable()) {
         return false;
     }
     stopping_       = false;

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <algorithm>
 #include <limits>
 #include <string>
@@ -101,7 +102,7 @@ private:
 
 static CacheConfig makeLinearReplayLifetimeConfig(int block_num) {
     auto config                      = makeSimpleLinearCacheConfig(1, block_num, 4, DataType::TYPE_BF16, 1, 2);
-    config.linear_replay = LinearReplayPlan::create({0}, 1, 2, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+    config.linear_replay = LinearReplayPlan::create({"linear"}, 1, 2, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
     return config;
 }
 
@@ -109,14 +110,14 @@ TEST_F(KVCacheManagerTest, LinearReplayOwnLifetimeHoldsDoNotRequireCopyOnWrite) 
     auto           config = makeLinearReplayLifetimeConfig(2);
     KVCacheManager manager(config);
     ASSERT_TRUE(manager.init());
-    auto pool  = manager.coordinator_manager_->groupBlockPools().front();
+    auto pool  = manager.coordinator_manager_->allGroupBlockPools().front();
     auto block = pool->malloc();
     ASSERT_TRUE(block.has_value());
     pool->incRef(*block);
     ASSERT_EQ(pool->freeBlocksNum(), 0u);
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     resource->setBatchBlocks(0, "linear", {*block});
     auto hold = manager.holdLinearReplayBlocks(resource);
     ASSERT_EQ(pool->refCount(*block), 2u);
@@ -147,14 +148,14 @@ TEST_F(KVCacheManagerTest, LinearReplayRetainsOnlyItsAnchorAcrossPageCrossing) {
     auto           config = makeLinearReplayLifetimeConfig(3);
     KVCacheManager manager(config);
     ASSERT_TRUE(manager.init());
-    auto pool   = manager.coordinator_manager_->groupBlockPools().front();
+    auto pool   = manager.coordinator_manager_->allGroupBlockPools().front();
     auto blocks = pool->malloc(2);
     ASSERT_TRUE(blocks.has_value());
     pool->incRef(*blocks);
     ASSERT_EQ(pool->freeBlocksNum(), 0u);
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     resource->setBatchBlocks(0, "linear", *blocks);
     auto anchor = manager.holdLinearReplayBlocks(resource, 4);
     EXPECT_EQ(pool->refCount((*blocks)[0]), 1u);
@@ -179,9 +180,10 @@ TEST_F(KVCacheManagerTest, LinearReplayRetainsOnlyItsAnchorAcrossPageCrossing) {
 
 static void assertBlockBytesEq(const std::shared_ptr<rtp_llm::KVCacheManager>& cache_manager,
                                int                                             layer_id,
+                               const std::string&                              tag,
                                int                                             block_id,
                                const std::vector<int8_t>&                      expected) {
-    auto addr_info = cache_manager->convertIndexToAddr(block_id, layer_id);
+    auto addr_info = cache_manager->convertIndexToAddr(layer_id, tag, block_id);
     ASSERT_NE(addr_info.kv_addr, nullptr);
     auto dev_t = torch::from_blob(
         addr_info.kv_addr, {(int64_t)expected.size()}, torch::TensorOptions(torch::kInt8).device(torch::kCUDA));
@@ -197,7 +199,7 @@ static void assertScaleEq(const std::shared_ptr<rtp_llm::KVCacheManager>& cache_
                           int                                             block_id,
                           const std::vector<float>&                       expected_k,
                           const std::vector<float>&                       expected_v) {
-    auto addr_info = cache_manager->convertIndexToAddr(block_id, layer_id);
+    auto addr_info = cache_manager->convertIndexToAddr(layer_id, "default", block_id);
     ASSERT_NE(addr_info.kv_scale_addr, nullptr);
     ASSERT_EQ(expected_k.size(), expected_v.size());
 
@@ -256,8 +258,8 @@ static void setGroupBlockNumsForTest(CacheConfig&                    config,
                                      const std::vector<uint32_t>&    block_nums) {
     std::vector<size_t> kv_strides;
     std::vector<size_t> scale_strides;
-    kv_strides.reserve(static_cast<size_t>(config.groupNums()));
-    scale_strides.reserve(static_cast<size_t>(config.groupNums()));
+    kv_strides.reserve(config.mainTopology().groups().size());
+    scale_strides.reserve(config.mainTopology().groups().size());
     for (const auto& tag : tags) {
         kv_strides.push_back(config.group(tag).kvBlockStrideBytes());
         scale_strides.push_back(config.group(tag).kvScaleStrideBytes());
@@ -269,9 +271,10 @@ static CacheConfig makeCompactDSV4ManagerConfig(uint32_t block_num = 16) {
     ParallelismConfig pc;
     auto              mc = makeDSV4ManagerFlashModelConfig();
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 0);
-    auto config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
-    setGroupBlockNumsForTest(
-        config, config.groupTags(), std::vector<uint32_t>(static_cast<size_t>(config.groupNums()), block_num));
+    auto config = CacheConfigCreator::createWarmupConfig(mc, pc, KVCacheConfig{});
+    setGroupBlockNumsForTest(config,
+                             config.mainTopology().groupTags(),
+                             std::vector<uint32_t>(config.mainTopology().groups().size(), block_num));
     return config;
 }
 
@@ -285,7 +288,7 @@ static bool isHcaStateGroup(const CacheConfig& config, const std::string& tag) {
 
 static std::vector<std::string> dsv4GroupTagsByType(const CacheConfig& config, CacheGroupType type) {
     std::vector<std::string> tags;
-    for (const auto& group : config.groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         if (group.policy.group_type == type) {
             tags.push_back(group.tag);
         }
@@ -295,7 +298,7 @@ static std::vector<std::string> dsv4GroupTagsByType(const CacheConfig& config, C
 
 static std::vector<std::string> dsv4FixedTailGroupTags(const CacheConfig& config) {
     std::vector<std::string> tags;
-    for (const auto& group : config.groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         if (group.policy.group_type != CacheGroupType::FULL) {
             tags.push_back(group.tag);
         }
@@ -308,7 +311,7 @@ static int dsv4ActiveTailBlocks(const CacheConfig& config, const std::string& ta
 }
 
 static DeviceBlockPoolPtr poolForTag(const CoordinatorCacheManager& allocator, const std::string& tag) {
-    for (const auto& group : allocator.cacheGroups()) {
+    for (const auto& group : allocator.allCacheGroups()) {
         if (group->tag() == tag) {
             return group->blockPool();
         }
@@ -341,9 +344,9 @@ static CacheConfig makeDSV4ConfigWithConcurrencyPool(uint32_t full_block_num, ui
     ParallelismConfig pc;
     auto              mc = makeDSV4ManagerFlashModelConfig();
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 0);
-    auto                          config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
+    auto                          config = CacheConfigCreator::createWarmupConfig(mc, pc, KVCacheConfig{});
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : config.topology().groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         policies.push_back(group.policy);
     }
     for (auto& policy : policies) {
@@ -352,12 +355,12 @@ static CacheConfig makeDSV4ConfigWithConcurrencyPool(uint32_t full_block_num, ui
         }
     }
     setTestGroupPolicies(config, policies);
-    std::vector<uint32_t> block_nums(static_cast<size_t>(config.groupNums()), full_block_num);
-    for (int gid = 0; gid < config.groupNums(); ++gid) {
+    std::vector<uint32_t> block_nums(config.mainTopology().groups().size(), full_block_num);
+    for (size_t gid = 0; gid < config.mainTopology().groups().size(); ++gid) {
         block_nums[static_cast<size_t>(gid)] =
-            isFullGroup(config, config.groupTags()[gid]) ? full_block_num : (2u * swa_batch_size);
+            isFullGroup(config, config.mainTopology().groupTags()[gid]) ? full_block_num : (2u * swa_batch_size);
     }
-    setGroupBlockNumsForTest(config, config.groupTags(), block_nums);
+    setGroupBlockNumsForTest(config, config.mainTopology().groupTags(), block_nums);
     return config;
 }
 
@@ -379,7 +382,7 @@ makeProductionDSV4Config(uint32_t full_block_num, uint32_t max_concurrency, uint
 static BatchKVCacheResourcePtr makeDSV4BatchResource(const CacheConfig& config) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(1);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     return res;
 }
 
@@ -486,15 +489,18 @@ static CacheConfig makeEventPublicationCacheConfig(bool                 reversed
                                                    CacheMemoryPlacement swa_placement = CacheMemoryPlacement::DEVICE) {
     auto                              config = makeSimpleMhaCacheConfig(4, 128, 1, DataType::TYPE_FP16);
     std::vector<GroupBase>            groups;
-    const std::vector<std::string>    tags{"full", "swa", "csa_state", "disabled"};
+    const std::vector<std::string>    tags{"csa_state", "swa", "private_state", "disabled"};
     const std::vector<CacheGroupType> types{
         CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::LINEAR, CacheGroupType::FULL};
     for (size_t i = 0; i < tags.size(); ++i) {
         auto group                       = config.group("default");
         group.tag                        = tags[i];
-        group.spec                       = makeResolvedMhaSpec(config.dtype, 1, 1, config.seq_size_per_block, tags[i]);
+        group.spec = makeResolvedMhaSpec(config.mainTopology().dtype, 1, 1, config.seq_size_per_block, tags[i]);
         group.policy                     = defaultCacheGroupPolicy(types[i]);
         group.policy.enable_prefix_reuse = tags[i] != "disabled";
+        if (tags[i] == "private_state") {
+            group.policy.publish_hbm_events = false;
+        }
         if (tags[i] == "swa") {
             group.policy.sliding_window_size = 2;
             group.policy.memory_placement    = swa_placement;
@@ -504,7 +510,8 @@ static CacheConfig makeEventPublicationCacheConfig(bool                 reversed
     if (reversed) {
         std::reverse(groups.begin(), groups.end());
     }
-    config.setTopology(std::move(groups), {{0, {"full"}}, {1, {"swa"}}, {2, {"csa_state"}}, {3, {"disabled"}}});
+    config.setTopology(
+        0, std::move(groups), {{0, {"csa_state"}}, {1, {"swa"}}, {2, {"private_state"}}, {3, {"disabled"}}});
     return config;
 }
 
@@ -538,7 +545,7 @@ TEST_F(KVCacheManagerTest, DisabledEventsWithoutRemoteBackendDoNotCreateControlP
     KVCacheManager manager(config, false, nullptr, KVCacheConfig{});
     auto           full = std::make_shared<FullGroupSet>(
         std::vector<DeviceBlockPoolPtr>{block_tree_cache_test::makeStructuralDevicePool(0)}, nullptr, nullptr);
-    full->initialize(0, config.topologyPtr(), {"default"}, {}, 0);
+    full->initialize(0, std::make_shared<const CacheConfig>(config), {"default"});
     manager.block_tree_cache_ = block_tree_cache_test::makeBlockTreeCacheForTest({full});
     auto reporter             = std::make_shared<EventPublicationReporter>();
     manager.initCacheEventPublisher(reporter);
@@ -553,7 +560,7 @@ TEST_F(KVCacheManagerTest, EventControlUpdatesRemoteBackendThroughRegistrationAn
     KVCacheManager manager(config, false, nullptr, makeEventPublicationRuntimeConfig(), {}, runtime);
     auto           full = std::make_shared<FullGroupSet>(
         std::vector<DeviceBlockPoolPtr>{block_tree_cache_test::makeStructuralDevicePool(0)}, nullptr, nullptr);
-    full->initialize(0, config.topologyPtr(), {"default"}, {}, 0);
+    full->initialize(0, std::make_shared<const CacheConfig>(config), {"default"});
     manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
     auto backend                                = std::make_shared<EventControlStorageBackend>();
     manager.block_tree_cache_->storage_backend_ = backend;
@@ -603,9 +610,9 @@ TEST_F(KVCacheManagerTest, EventPublisherWiresEligibleGroupsInTopologyOrder) {
                     std::vector<DeviceBlockPoolPtr>{block_tree_cache_test::makeStructuralDevicePool(2)},
                     nullptr,
                     nullptr)};
-            const std::vector<std::string> group_tags{"full", "swa", "csa_state"};
+            const std::vector<std::string> group_tags{"csa_state", "swa", "private_state"};
             for (size_t i = 0; i < groups.size(); ++i) {
-                groups[i]->initialize(i, config.topologyPtr(), {group_tags[i]}, {}, 0);
+                groups[i]->initialize(i, std::make_shared<const CacheConfig>(config), {group_tags[i]});
             }
             manager.block_tree_cache_ = block_tree_cache_test::makeBlockTreeCacheForTest(std::move(groups));
             const auto cache          = manager.block_tree_cache_;
@@ -619,7 +626,7 @@ TEST_F(KVCacheManagerTest, EventPublisherWiresEligibleGroupsInTopologyOrder) {
             manager.initCacheEventPublisher();
             ASSERT_NE(manager.cache_event_publisher_, nullptr);
             EXPECT_EQ(cache->tree()->event_publisher_, manager.cache_event_publisher_);
-            const std::vector<std::string> expected_tags{"full", "swa"};
+            const std::vector<std::string> expected_tags{"csa_state", "swa"};
             const auto&                    publication_groups = cache->tree()->publication_groups_;
             ASSERT_EQ(publication_groups.size(), expected_tags.size());
             for (size_t i = 0; i < publication_groups.size(); ++i) {
@@ -631,7 +638,6 @@ TEST_F(KVCacheManagerTest, EventPublisherWiresEligibleGroupsInTopologyOrder) {
             EXPECT_EQ(cache->logicalCacheSnapshot().block_groups, full_only);
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 0u);
 
-            // A component excluded by tag produces neither a snapshot component nor an event.
             resources[0][2].device_blocks = {47};
             cache->insert({100, 200}, resources, Tier::DEVICE);
             EXPECT_EQ(cache->logicalCacheSnapshot().block_groups, full_only);
@@ -657,14 +663,15 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
             SCOPED_TRACE("placement=" + std::to_string(static_cast<int>(placement))
                          + " reversed=" + std::to_string(reversed));
             auto config          = makeEventPublicationCacheConfig(reversed, placement);
-            auto topology_groups = config.topology().groups();
-            auto layers          = config.topology().layers();
-            auto second_full     = config.group("full");
+            auto topology_groups = config.mainTopology().groups();
+            auto layers          = config.mainTopology().layers();
+            auto second_full     = config.group("csa_state");
             second_full.tag      = "second_full";
-            second_full.spec     = makeResolvedMhaSpec(config.dtype, 2, 1, config.seq_size_per_block, second_full.tag);
+            second_full.spec =
+                makeResolvedMhaSpec(config.mainTopology().dtype, 2, 1, config.seq_size_per_block, second_full.tag);
             topology_groups.insert(topology_groups.begin() + 2, second_full);
-            layers.push_back(LayerBase{static_cast<int>(config.layer_num++), {second_full.tag}});
-            config.setTopology(std::move(topology_groups), std::move(layers));
+            layers.push_back(LayerBase{static_cast<int>(layers.size()), {second_full.tag}});
+            config.setTopology(0, std::move(topology_groups), std::move(layers));
             RuntimeConfig runtime;
             runtime.model_name = "event_wiring_model";
             KVCacheManager manager(config, false, nullptr, makeEventPublicationRuntimeConfig(), {}, runtime);
@@ -679,8 +686,8 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
                 std::vector<DeviceBlockPoolPtr>{block_tree_cache_test::makeStructuralDevicePool(2)},
                 nullptr,
                 nullptr);
-            full->initialize(0, config.topologyPtr(), {"full", "second_full"}, {}, 0);
-            swa->initialize(1, config.topologyPtr(), {"swa"}, {}, 0);
+            full->initialize(0, std::make_shared<const CacheConfig>(config), {"csa_state", "second_full"});
+            swa->initialize(1, std::make_shared<const CacheConfig>(config), {"swa"});
             manager.block_tree_cache_ = block_tree_cache_test::makeBlockTreeCacheForTest({full, swa});
             const auto cache          = manager.block_tree_cache_;
             ASSERT_NE(cache, nullptr);
@@ -693,7 +700,7 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
             manager.initCacheEventPublisher(reporter);
             ASSERT_NE(manager.cache_event_publisher_, nullptr);
             ASSERT_TRUE(waitForEventPublisherReady(*manager.cache_event_publisher_));
-            const std::vector<std::string> expected_tags{"full", "second_full"};
+            const std::vector<std::string> expected_tags{"csa_state", "second_full"};
             rapidjson::Document            registration;
             registration.Parse(reporter->waitForRequest("/api/registerInstance").c_str());
             ASSERT_FALSE(registration.HasParseError());
@@ -740,6 +747,67 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
     }
 }
 
+TEST_F(KVCacheManagerTest, MainAndDraftStatePoolsRemainReusableWhenExcludedFromHbmRegistration) {
+    ScopedEnvVar no_proxy("no_proxy", "*");
+    ScopedEnvVar upper_no_proxy("NO_PROXY", "*");
+    ModelConfig  model;
+    model.num_layers                          = 1;
+    model.attn_config.tokens_per_block        = 128;
+    model.attn_config.kernel_tokens_per_block = 128;
+    model.attn_config.sliding_window          = 128;
+    model.attn_config.size_per_head           = 8;
+    model.attn_config.indexer_head_dim        = 4;
+    setDsv4KvCacheSpecs(model, {4});
+    auto draft = model;
+    declareModuleScopedTags(draft);
+    SpeculativeExecutionConfig sp;
+    sp.type              = SP_TYPE_MTP;
+    sp.gen_num_per_cycle = 2;
+    const auto config    = finalizeCacheConfig(CacheConfigCreator::createConfig(model, {}, {}, sp, &draft, true), 8);
+
+    RuntimeConfig runtime;
+    runtime.model_name = "state_pool_model";
+    KVCacheManager manager(config, false, nullptr, makeEventPublicationRuntimeConfig(), {}, runtime, sp);
+    ASSERT_TRUE(manager.init());
+    ASSERT_NE(manager.block_tree_cache_, nullptr);
+    std::set<std::string> reusable_tags;
+    for (const auto& group_set : manager.block_tree_cache_->groupSets()) {
+        const auto& tags = group_set->groupTags();
+        reusable_tags.insert(tags.begin(), tags.end());
+    }
+    for (const auto* tag : {"csa_state", "swa_kv", "mtp_csa_state", "mtp_swa_kv"}) {
+        EXPECT_EQ(reusable_tags.count(tag), 1u) << tag;
+    }
+
+    manager.stopCacheEventPublisher();
+    auto reporter = std::make_shared<EventPublicationReporter>();
+    manager.initCacheEventPublisher(reporter);
+    ASSERT_NE(manager.cache_event_publisher_, nullptr);
+    rapidjson::Document registration;
+    registration.Parse(reporter->waitForRequest("/api/registerInstance").c_str());
+    ASSERT_FALSE(registration.HasParseError());
+    std::vector<std::string> spec_names;
+    for (const auto& spec : registration["location_spec_infos"].GetArray()) {
+        spec_names.emplace_back(spec["name"].GetString());
+    }
+    EXPECT_EQ(spec_names,
+              (std::vector<std::string>{"rtp_llm_hbm_128_csa_kv",
+                                        "F2",
+                                        "rtp_llm_hbm_128_indexer_state",
+                                        "rtp_llm_hbm_128_mtp_csa_kv",
+                                        "rtp_llm_hbm_128_mtp_indexer_kv",
+                                        "rtp_llm_hbm_128_mtp_indexer_state"}));
+}
+
+TEST_F(KVCacheManagerTest, RejectsConflictingHbmVisibilityForSamePool) {
+    auto model = makeDSV4ManagerFlashModelConfig();
+    ASSERT_NO_THROW(CacheConfigCreator::createConfig(model, {}, {}));
+    auto& desc = model.kv_cache_spec_descs.front().front();
+    ASSERT_EQ(desc.tag, "swa_kv");
+    desc.publish_hbm_events = true;
+    EXPECT_THROW(CacheConfigCreator::createConfig(model, {}, {}), std::exception);
+}
+
 TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwnership) {
     ScopedEnvVar no_proxy("no_proxy", "*");
     ScopedEnvVar upper_no_proxy("NO_PROXY", "*");
@@ -759,8 +827,9 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             model.attn_config.tokens_per_block        = 128;
             model.attn_config.kernel_tokens_per_block = 128;
             model.attn_config.sliding_window          = 128;
-            model.kv_cache_spec_descs = {{makeDsv4Desc("global_kv_1", "compressed_kv", 8, DataType::TYPE_UINT8),
-                                          makeDsv4Desc("swa_kv", "sliding_window_kv", 8, DataType::TYPE_UINT8)}};
+            auto swa                  = makeDsv4Desc("swa_kv", "sliding_window_kv", 8, DataType::TYPE_UINT8);
+            swa.publish_hbm_events    = false;
+            model.kv_cache_spec_descs = {{makeDsv4Desc("global_kv_1", "compressed_kv", 8, DataType::TYPE_UINT8), swa}};
             const auto    config = finalizeCacheConfig(CacheConfigCreator::createConfig(model, parallelism, {}), 32);
             RuntimeConfig runtime;
             runtime.model_name = "event_cp_model";
@@ -800,7 +869,7 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             ASSERT_EQ(raw_keys.size(), 8u);
             const CacheKeysType expected_keys{raw_keys[3], raw_keys[7]};
             EXPECT_EQ(manager.cpSlotMapper()->canonicalCacheKeys(raw_keys), expected_keys);
-            for (const auto& tag : config.groupTags()) {
+            for (const auto& tag : config.allGroupTags()) {
                 EXPECT_EQ(resource->blocksNum(0, tag), 2);
             }
             size_t resident_prefix = 0;
@@ -845,7 +914,7 @@ TEST_F(KVCacheManagerTest, WarmupConfigSmoke) {
     KVCacheSpecDesc desc;
     desc.tag                  = "default";
     model.kv_cache_spec_descs = {{desc}};
-    auto cache_config         = CacheConfigCreator::createWarmupConfig(model, ParallelismConfig{});
+    auto cache_config         = CacheConfigCreator::createWarmupConfig(model, ParallelismConfig{}, KVCacheConfig{});
 
     auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/true);
     ASSERT_TRUE(cache_manager->init());
@@ -854,16 +923,20 @@ TEST_F(KVCacheManagerTest, WarmupConfigSmoke) {
     EXPECT_EQ(cache_manager->totalBlocksNum(), 1u);
     EXPECT_EQ(cache_manager->freeBlocksNum(), 1u);
     EXPECT_EQ(cache_manager->availableBlocksNum(), 1u);
-    EXPECT_NE(cache_manager->convertIndexToAddr(/*block_index=*/0, /*layer_id=*/0).kv_addr, nullptr);
+    EXPECT_NE(cache_manager->convertIndexToAddr(0, "default", 0).kv_addr, nullptr);
 }
 
 TEST_F(KVCacheManagerTest, TaggedAddressLookupIgnoresGroupOrderAndPreservesLayerBlockOrder) {
     for (const bool reversed : {false, true}) {
         auto config      = makeSimpleMhaCacheConfig(2, 5, 2, DataType::TYPE_FP16);
-        auto narrow_spec = makeResolvedMhaSpec(config.dtype, 1, 1, 2, "narrow");
-        auto wide_spec   = makeResolvedMhaSpec(config.dtype, 2, 4, 2, "wide");
-        config.fromGroupedSpecs(
-            {narrow_spec, wide_spec}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"narrow", "wide"});
+        auto narrow_spec = makeResolvedMhaSpec(config.mainTopology().dtype, 1, 1, 2, "narrow");
+        auto wide_spec   = makeResolvedMhaSpec(config.mainTopology().dtype, 2, 4, 2, "wide");
+        setGroupedSpecs(config,
+                        {narrow_spec, wide_spec},
+                        /*layer_num=*/2,
+                        {{0}, {1}},
+                        {CacheGroupType::FULL, CacheGroupType::FULL},
+                        {"narrow", "wide"});
         rtp_llm::test::setGroupBlockLayout(
             config,
             {"narrow", "wide"},
@@ -871,9 +944,9 @@ TEST_F(KVCacheManagerTest, TaggedAddressLookupIgnoresGroupOrderAndPreservesLayer
             {narrow_spec->block_size_bytes(), wide_spec->block_size_bytes()},
             {narrow_spec->scale_block_size_bytes(), wide_spec->scale_block_size_bytes()});
         if (reversed) {
-            auto groups = config.topology().groups();
+            auto groups = config.mainTopology().groups();
             std::reverse(groups.begin(), groups.end());
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(0, std::move(groups), config.mainTopology().layers());
         }
         KVCacheManager manager(config);
         ASSERT_TRUE(manager.init());
@@ -884,7 +957,6 @@ TEST_F(KVCacheManagerTest, TaggedAddressLookupIgnoresGroupOrderAndPreservesLayer
             const auto    buffers  = manager.convertIndexToBuffer(layer_id, tag, block_id);
             ASSERT_FALSE(buffers.empty());
             EXPECT_EQ(addr.kv_addr, buffers.front().addr);
-            EXPECT_EQ(addr.kv_addr, manager.convertIndexToAddr(block_id, layer_id).kv_addr);
             EXPECT_EQ(buffers.front().size_bytes, config.group(tag).kvBlockStrideBytes());
             const auto base = manager.convertIndexToAddr(layer_id, tag, 0);
             EXPECT_EQ(static_cast<char*>(addr.kv_addr) - static_cast<char*>(base.kv_addr),
@@ -905,8 +977,8 @@ TEST_F(KVCacheManagerTest, AvailableBlocksUsesCanonicalPoolCount) {
     auto manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/false);
     ASSERT_TRUE(manager->init());
 
-    ASSERT_EQ(manager->coordinator_manager_->groupBlockPools().size(), 1u);
-    const DeviceBlockPoolPtr pool = manager->coordinator_manager_->groupBlockPools().front();
+    ASSERT_EQ(manager->coordinator_manager_->allGroupBlockPools().size(), 1u);
+    const DeviceBlockPoolPtr pool = manager->coordinator_manager_->allGroupBlockPools().front();
     ASSERT_NE(pool, nullptr);
     const size_t total_blocks = pool->totalBlocksNum();
     ASSERT_EQ(manager->availableBlocksNum(), total_blocks);
@@ -931,7 +1003,7 @@ TEST_F(KVCacheManagerTest, WarmupPreservesExplicitChargedIndependentPoolPolicy) 
     auto config = makeCompactDSV4ManagerConfig(/*block_num=*/16);
 
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : config.topology().groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         auto policy = group.policy;
         if (group.tag == "hca_state") {
             policy.explicit_block_num     = 4;
@@ -963,12 +1035,15 @@ TEST_F(KVCacheManagerTest, WarmupPreservesCompletedCapacity) {
 
 TEST_F(KVCacheManagerTest, TestBlockWriterChecksSelectedGroupCapacity) {
     auto config = makeSimpleMhaCacheConfig(2, 5, 2, DataType::TYPE_FP16);
-    auto small  = makeResolvedMhaSpec(config.dtype, 1, 1, 2, "small");
-    auto large  = makeResolvedMhaSpec(config.dtype, 1, 1, 2, "large");
-    config.fromGroupedSpecs(
-        {small, large}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"small", "large"});
-    config.setGroupBlockLayout(
-        {"small", "large"}, {3, 5}, {small->block_size_bytes(), large->block_size_bytes()}, {0, 0});
+    auto small  = makeResolvedMhaSpec(config.mainTopology().dtype, 1, 1, 2, "small");
+    auto large  = makeResolvedMhaSpec(config.mainTopology().dtype, 1, 1, 2, "large");
+    setGroupedSpecs(config,
+                    {small, large},
+                    /*layer_num=*/2,
+                    {{0}, {1}},
+                    {CacheGroupType::FULL, CacheGroupType::FULL},
+                    {"small", "large"});
+    setTestBlockNums(config, {{"small", 3}, {"large", 5}});
     KVCacheManager manager(config, /*warmup=*/true);
     ASSERT_TRUE(manager.init());
     const auto k = torch::zeros({2}, torch::kFloat16);
@@ -981,9 +1056,9 @@ TEST_F(KVCacheManagerTest, TestBlockWriterChecksSelectedGroupCapacity) {
 
 TEST_F(KVCacheManagerTest, LayoutWithoutCapacityCannotAllocatePool) {
     auto config              = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_FP16);
-    auto groups              = config.topology().groups();
+    auto groups              = config.mainTopology().groups();
     groups.front().block_num = 0;
-    ASSERT_NO_THROW(config.setTopology(std::move(groups), config.topology().layers()));
+    ASSERT_NO_THROW(config.setTopology(0, std::move(groups), config.mainTopology().layers()));
     EXPECT_EQ(config.group("default").block_num, 0u);
     EXPECT_ANY_THROW(DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("default")));
     EXPECT_ANY_THROW(KVCacheManager(config, /*warmup=*/true));
@@ -1020,9 +1095,10 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     target.attn_config.size_per_head    = 2;
     target.attn_config.tokens_per_block = 4;
     KVCacheSpecDesc desc;
-    desc.tag                        = "default";
-    target.kv_cache_spec_descs      = {{desc}};
-    auto draft                      = target;
+    desc.tag                   = "default";
+    target.kv_cache_spec_descs = {{desc}};
+    auto draft                 = target;
+    test::declareModuleScopedTags(draft);
     draft.attn_config.size_per_head = 4;
     KVCacheConfig options;
     options.kv_cache_mem_mb = 1;
@@ -1033,13 +1109,11 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     const auto candidate =
         CacheConfigCreator::computeLocalBlockNum(candidate_config, target, {}, options, {}, std::nullopt, sp);
     EXPECT_EQ(candidate_config.group("default").block_num, 0u);
-    ASSERT_EQ(candidate_config.mtp_sub_configs.size(), 2u);
-    for (const auto& sub : candidate_config.mtp_sub_configs) {
-        EXPECT_EQ(sub->group("default").block_num, 0u);
-    }
+    ASSERT_EQ(candidate_config.moduleCount(), 2u);
+    EXPECT_EQ(candidate_config.topology(1).group("mtp_default").block_num, 0u);
     candidate_config.finalizeBlockNums(candidate, RuntimeConfig{});
-    const auto     child    = candidate_config.mtp_sub_configs[0];
-    const auto     topology = candidate_config.topologyPtr();
+    const auto        child    = candidate_config.topologyPtr(1);
+    const auto        topology = candidate_config.topologyPtr(kMainCacheModuleId);
     ParallelismConfig parallelism;
     parallelism.role_type = RoleType::PREFILL;
     RuntimeConfig runtime;
@@ -1052,34 +1126,32 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     CacheStoreConfig store;
     store.p2p_writeback_enable = true;
     KVCacheManager manager(candidate_config, false, nullptr, options, parallelism, runtime, sp, pd, store);
+    EXPECT_ANY_THROW(candidate_config.finalizeBlockNums(candidate + 1, runtime));
     ASSERT_TRUE(manager.init());
     ASSERT_TRUE(manager.hasP2PWriteback());
     const auto& config = manager.cacheConfig();
     EXPECT_EQ(config.group("default").block_num, candidate);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    ASSERT_EQ(manager.coordinator_manager_->groupBlockPools().size(), 1u);
-    const auto& pool        = manager.coordinator_manager_->groupBlockPools()[0];
-    const auto  pool_config = std::dynamic_pointer_cast<const DeviceBlockPoolConfig>(pool->config_);
-    ASSERT_NE(pool_config, nullptr);
-    ASSERT_EQ(pool_config->memory_layouts.size(), 3u);
-    // FP16 K+V: 4 tokens/block * 2 bytes/element * (2 target + 2*4 draft elements/token).
-    constexpr size_t bytes_per_block = 4 * 2 * 2 * (2 + 2 * 4);
-    const auto&      writeback_bytes = manager.p2p_connector_->config_.scheduler_config.physical_block_bytes_by_group;
-    const auto       entry           = writeback_bytes.find("default");
-    ASSERT_NE(entry, writeback_bytes.end());
-    EXPECT_EQ(entry->second, bytes_per_block);
+    ASSERT_EQ(config.moduleCount(), 2u);
+    EXPECT_EQ(config.topology(1).group("mtp_default").block_num, candidate);
+    ASSERT_EQ(manager.coordinator_manager_->allGroupBlockPools().size(), 2u);
+    const auto&  main_pool  = manager.coordinator_manager_->allGroupBlockPools()[0];
+    const auto&  mtp_pool   = manager.coordinator_manager_->allGroupBlockPools()[1];
+    const size_t main_bytes = config.blockSizeBytesForGroup("default");
+    const size_t mtp_bytes  = config.blockSizeBytesForGroup("mtp_default");
+    ASSERT_GT(main_bytes, 0u);
+    ASSERT_GT(mtp_bytes, 0u);
+    const auto& writeback_bytes = manager.p2p_connector_->config_.scheduler_config.physical_block_bytes_by_group;
+    EXPECT_EQ(writeback_bytes.at("default"), main_bytes);
+    EXPECT_EQ(writeback_bytes.at("mtp_default"), mtp_bytes);
     constexpr size_t budget_bytes = 1024 * 1024;
-    EXPECT_EQ(config.group("default").block_num, budget_bytes / bytes_per_block);
-    EXPECT_EQ(pool->getTotalSizeBytes(), static_cast<size_t>(config.group("default").block_num) * bytes_per_block);
-    EXPECT_LE(pool->getTotalSizeBytes(), budget_bytes);
-    EXPECT_GT(pool->getTotalSizeBytes() + bytes_per_block, budget_bytes);
-    for (const auto& sub : config.mtp_sub_configs) {
-        EXPECT_EQ(sub->group("default").block_num, candidate);
-    }
+    EXPECT_EQ(main_pool->getTotalSizeBytes(), static_cast<size_t>(candidate) * main_bytes);
+    EXPECT_EQ(mtp_pool->getTotalSizeBytes(), static_cast<size_t>(candidate) * mtp_bytes);
+    EXPECT_LE(main_pool->getTotalSizeBytes() + mtp_pool->getTotalSizeBytes(), budget_bytes);
+    EXPECT_GT(main_pool->getTotalSizeBytes() + mtp_pool->getTotalSizeBytes() + main_bytes + mtp_bytes, budget_bytes);
     // Manager consumes the completed topology without cloning or changing child capacities.
-    EXPECT_EQ(manager.cacheConfig().mtp_sub_configs[0], child);
-    EXPECT_EQ(manager.cacheConfig().topologyPtr(), topology);
-    EXPECT_EQ(candidate_config.mtp_sub_configs[0]->group("default").block_num, candidate);
+    EXPECT_EQ(manager.cacheConfig().topologyPtr(1), child);
+    EXPECT_EQ(manager.cacheConfig().topologyPtr(kMainCacheModuleId), topology);
+    EXPECT_EQ(candidate_config.topology(1).group("mtp_default").block_num, candidate);
 }
 
 TEST_F(KVCacheManagerTest, DecodeWritebackRejectsLocalShardedKvCache) {
@@ -1133,9 +1205,9 @@ TEST_F(KVCacheManagerTest, InitAcceptsSingleIndependentLinearGroup) {
     auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/false);
     ASSERT_TRUE(cache_manager->init());
     ASSERT_NE(cache_manager->coordinator_manager_, nullptr);
-    ASSERT_EQ(cache_manager->coordinator_manager_->groupBlockPools().size(), 1u);
-    ASSERT_EQ(cache_manager->coordinator_manager_->groupBlockPools().size(), 1u);
-    EXPECT_NE(cache_manager->coordinator_manager_->groupBlockPools().front(), nullptr);
+    ASSERT_EQ(cache_manager->coordinator_manager_->allGroupBlockPools().size(), 1u);
+    ASSERT_EQ(cache_manager->coordinator_manager_->allGroupBlockPools().size(), 1u);
+    EXPECT_NE(cache_manager->coordinator_manager_->allGroupBlockPools().front(), nullptr);
 }
 
 TEST_F(KVCacheManagerTest, InitAcceptsFullAndLinearGroups) {
@@ -1144,8 +1216,10 @@ TEST_F(KVCacheManagerTest, InitAcceptsFullAndLinearGroups) {
 
     auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/false);
     ASSERT_TRUE(cache_manager->init());
-    EXPECT_NE(cache_manager->convertIndexToAddr(/*block_index=*/1, /*layer_id=*/0).kv_addr, nullptr);
-    EXPECT_NE(cache_manager->convertIndexToAddr(/*block_index=*/1, /*layer_id=*/3).kv_addr, nullptr);
+    EXPECT_NE(cache_manager->convertIndexToAddr(0, cache_config.mainTopology().layer(0).group_tags.at(0), 1).kv_addr,
+              nullptr);
+    EXPECT_NE(cache_manager->convertIndexToAddr(3, cache_config.mainTopology().layer(3).group_tags.at(0), 1).kv_addr,
+              nullptr);
 }
 
 TEST_F(KVCacheManagerTest, InitPublishesSameSharedBlockTreeCacheToAllocator) {
@@ -1160,8 +1234,8 @@ TEST_F(KVCacheManagerTest, InitPublishesSameSharedBlockTreeCacheToAllocator) {
     ASSERT_NE(coordinator_cache, nullptr);
     EXPECT_EQ(coordinator_cache, cache_manager->blockTreeCache());
 
-    const auto target_groups = cache_manager->coordinator_manager_->cacheGroups();
-    ASSERT_EQ(target_groups.size(), static_cast<size_t>(cache_config.groupNums()));
+    const auto target_groups = cache_manager->coordinator_manager_->allCacheGroups();
+    ASSERT_EQ(target_groups.size(), cache_config.mainTopology().groups().size());
     for (size_t group_id = 0; group_id < target_groups.size(); ++group_id) {
         const auto& target_group = target_groups[group_id];
         ASSERT_NE(target_group, nullptr);
@@ -1196,7 +1270,7 @@ TEST_F(KVCacheManagerTest, TeardownKeepsBlockTreeCacheAliveWithSurvivingAllocato
 
     EXPECT_EQ(surviving_allocator->blockTreeCache(), cache_lifetime.lock());
     EXPECT_FALSE(cache_lifetime.expired());
-    EXPECT_FALSE(surviving_allocator->cacheGroups().empty());
+    EXPECT_FALSE(surviving_allocator->allCacheGroups().empty());
     EXPECT_FALSE(surviving_allocator->blockTreeCache()->reclaimer().stopped_.load());
 
     surviving_allocator.reset();
@@ -1250,10 +1324,10 @@ TEST_F(KVCacheManagerTest, ProductionHybridConfigUsesHybridPoolWithDistinctPhysi
     ASSERT_TRUE(cache_manager->init());
     auto allocator = std::dynamic_pointer_cast<CoordinatorCacheManager>(cache_manager->coordinator_manager_);
     ASSERT_NE(allocator, nullptr);
-    EXPECT_EQ(publishedGroupTags(cache_config.topology()), std::vector<std::string>({"full", "linear"}));
+    EXPECT_EQ(publishedGroupTags(cache_config.mainTopology()), std::vector<std::string>({"full", "linear"}));
     EXPECT_NE(cache_config.blockSizeBytesForGroup("full"), cache_config.blockSizeBytesForGroup("linear"));
 
-    const auto& pools = allocator->groupBlockPools();
+    const auto& pools = allocator->allGroupBlockPools();
     ASSERT_EQ(pools.size(), 2u);
     EXPECT_NE(poolForTag(*allocator, "full"), poolForTag(*allocator, "linear"));
 
@@ -1282,9 +1356,11 @@ TEST_F(KVCacheManagerTest, DecodeConnectorReportsOnlyLocallyBackedGroupsIncludin
     for (const bool with_draft : {false, true}) {
         SCOPED_TRACE(with_draft);
         auto config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
-        config.setTopology({config.group("default"), draft.group("linear")}, config.topology().layers());
         if (with_draft) {
-            config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+            config =
+                ::rtp_llm::test::createCacheConfigWithModules(config, {config.topologyPtr(0), draft.topologyPtr(0)});
+        } else {
+            config.setTopology(0, {config.group("default"), draft.group("linear")}, config.mainTopology().layers());
         }
         config.finalizeBlockNums(4, RuntimeConfig{});
         auto manager = std::make_shared<KVCacheManager>(
@@ -1322,11 +1398,11 @@ TEST_F(KVCacheManagerTest, DSV4IndependentPoolsUseGpuBacking) {
 
         auto allocator = std::dynamic_pointer_cast<CoordinatorCacheManager>(cache_manager->coordinator_manager_);
         ASSERT_NE(allocator, nullptr);
-        ASSERT_EQ(allocator->groupBlockPools().size(), static_cast<size_t>(config.groupNums()));
+        ASSERT_EQ(allocator->allGroupBlockPools().size(), static_cast<size_t>(config.allGroupNums()));
 
-        for (size_t gid = 0; gid < allocator->groupBlockPools().size(); ++gid) {
-            const auto& tag = config.groupTags()[gid];
-            EXPECT_EQ(allocator->groupBlockPools()[gid]->where(), MemoryType::MEMORY_GPU)
+        for (size_t gid = 0; gid < allocator->allGroupBlockPools().size(); ++gid) {
+            const auto& tag = config.mainTopology().groupTags()[gid];
+            EXPECT_EQ(allocator->allGroupBlockPools()[gid]->where(), MemoryType::MEMORY_GPU)
                 << "role=" << static_cast<int>(role_type) << " gid=" << gid << " tag=" << tag;
         }
     };
@@ -1367,8 +1443,8 @@ TEST_F(KVCacheManagerTest, AllocationWaitObservesReleaseGeneration) {
     ASSERT_TRUE(cache_manager->init());
 
     const auto release_capacity = [&] {
-        ASSERT_EQ(cache_manager->coordinator_manager_->groupBlockPools().size(), 1u);
-        auto       pool  = cache_manager->coordinator_manager_->groupBlockPools().front();
+        ASSERT_EQ(cache_manager->coordinator_manager_->allGroupBlockPools().size(), 1u);
+        auto       pool  = cache_manager->coordinator_manager_->allGroupBlockPools().front();
         const auto block = pool->malloc();
         ASSERT_TRUE(block.has_value());
         pool->incRef(*block);
@@ -1400,7 +1476,7 @@ TEST_F(KVCacheManagerTest, ConnectorReferenceReleaseWakesAllocationWaiter) {
 
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(cache_config.topologyPtr());
+    resource->initGroups(cache_config);
     auto tokens = makeDSV4CompleteTokenIds(/*initial_seq_len=*/2, /*max_seq_len=*/4, /*seq_size_per_block=*/2);
 
     MallocInfo malloc_info{resource, tokens};
@@ -1436,7 +1512,7 @@ TEST_F(KVCacheManagerTest, UpdateKVBlockReleaseWakesAllocationWaiter) {
 
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(2);
-    resource->initGroups(cache_config.topologyPtr());
+    resource->initGroups(cache_config);
     auto tokens = makeDSV4CompleteTokenIds(
         /*initial_seq_len=*/2, /*max_seq_len=*/4, /*seq_size_per_block=*/2, /*batch_size=*/2);
 
@@ -1484,8 +1560,12 @@ TEST_F(KVCacheManagerTest, WriteKVBlockUsesTargetLayerSpec) {
     auto config     = makeSimpleMhaCacheConfig(2, 4, 2, DataType::TYPE_INT8);
     auto large_spec = makeResolvedMhaSpec(DataType::TYPE_INT8, 1, 8, 2, "large");
     auto small_spec = makeResolvedMhaSpec(DataType::TYPE_INT8, 1, 4, 2, "small");
-    config.fromGroupedSpecs(
-        {large_spec, small_spec}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"large", "small"});
+    setGroupedSpecs(config,
+                    {large_spec, small_spec},
+                    /*layer_num=*/2,
+                    {{0}, {1}},
+                    {CacheGroupType::FULL, CacheGroupType::FULL},
+                    {"large", "small"});
     rtp_llm::test::setGroupBlockLayout(config,
                                        {"large", "small"},
                                        {4, 4},
@@ -1499,7 +1579,7 @@ TEST_F(KVCacheManagerTest, WriteKVBlockUsesTargetLayerSpec) {
     ASSERT_TRUE(writeKVBlockForTest(*manager, 1, 1, k, v));
     std::vector<int8_t> expected(small_spec->block_size_bytes(), 9);
     std::fill(expected.begin(), expected.begin() + small_spec->k_block_size_bytes(), 7);
-    assertBlockBytesEq(manager, 1, 1, expected);
+    assertBlockBytesEq(manager, 1, "small", 1, expected);
     EXPECT_FALSE(writeKVBlockForTest(*manager, 1, 0, k, v));
     EXPECT_ANY_THROW(writeKVBlockForTest(*manager, 1, 2, k, v));
 }
@@ -1508,8 +1588,12 @@ TEST_F(KVCacheManagerTest, WriteKVBlockRejectsMultiGroupLayer) {
     auto config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
     auto first  = makeResolvedMhaSpec(DataType::TYPE_INT8, 1, 4, 2, "first");
     auto second = makeResolvedMhaSpec(DataType::TYPE_INT8, 1, 4, 2, "second");
-    config.fromGroupedSpecs(
-        {first, second}, {{0}, {0}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"first", "second"});
+    setGroupedSpecs(config,
+                    {first, second},
+                    /*layer_num=*/1,
+                    {{0}, {0}},
+                    {CacheGroupType::FULL, CacheGroupType::FULL},
+                    {"first", "second"});
     rtp_llm::test::setGroupBlockLayout(config,
                                        {"first", "second"},
                                        {4, 4},
@@ -1555,13 +1639,13 @@ TEST_F(KVCacheManagerTest, SetKVBlockValueAndBlockCopy) {
     std::fill(expected_block.begin() + k_bytes, expected_block.end(), 9);
 
     // Check both layers in source block
-    assertBlockBytesEq(cache_manager, /*layer_id=*/0, block_src, expected_block);
-    assertBlockBytesEq(cache_manager, /*layer_id=*/1, block_src, expected_block);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/0, "default", block_src, expected_block);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/1, "default", block_src, expected_block);
 
     // Copy src -> dst and validate
     cache_manager->blockCopy(block_src, block_dst);
-    assertBlockBytesEq(cache_manager, /*layer_id=*/0, block_dst, expected_block);
-    assertBlockBytesEq(cache_manager, /*layer_id=*/1, block_dst, expected_block);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/0, "default", block_dst, expected_block);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/1, "default", block_dst, expected_block);
 
     // Now overwrite only layer 0 on dst block; layer 1 should remain unchanged.
     std::vector<int8_t> k2_vec(k_bytes, 1);
@@ -1573,8 +1657,8 @@ TEST_F(KVCacheManagerTest, SetKVBlockValueAndBlockCopy) {
     std::vector<int8_t> expected_layer0(k_bytes + v_bytes, 0);
     std::fill(expected_layer0.begin(), expected_layer0.begin() + k_bytes, 1);
     std::fill(expected_layer0.begin() + k_bytes, expected_layer0.end(), 2);
-    assertBlockBytesEq(cache_manager, /*layer_id=*/0, block_dst, expected_layer0);
-    assertBlockBytesEq(cache_manager, /*layer_id=*/1, block_dst, expected_block);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/0, "default", block_dst, expected_layer0);
+    assertBlockBytesEq(cache_manager, /*layer_id=*/1, "default", block_dst, expected_block);
 }
 
 TEST_F(KVCacheManagerTest, FailedPrefillPublicationTerminatesRequestAndWakesPayloadWait) {
@@ -1587,7 +1671,7 @@ TEST_F(KVCacheManagerTest, FailedPrefillPublicationTerminatesRequestAndWakesPayl
     config.worker_config.tp_size       = 1;
     config.worker_config.tp_rank       = 0;
     config.worker_config.layer_all_num = 1;
-    config.worker_config.topology      = cache_config.topologyPtr();
+    config.worker_config.cache_config  = std::make_shared<const CacheConfig>(cache_config);
     auto worker = std::make_shared<P2PWorkerPrefillRead>(config.worker_config, nullptr, nullptr, nullptr);
     ASSERT_TRUE(worker->init());
     auto connector                     = std::make_shared<P2PConnector>(config, nullptr, nullptr);
@@ -1627,9 +1711,13 @@ TEST_F(KVCacheManagerTest, FailedPrefillPublicationTerminatesRequestAndWakesPayl
     EXPECT_EQ(buffer->error().code(), ErrorCode::CACHE_STORE_STORE_FAILED);
 }
 
-TEST_F(KVCacheManagerTest, WriteP2PLayer_HoldsAllocatorReferenceUntilLayerCleanup) {
+TEST_F(KVCacheManagerTest, WriteP2PLayer_HoldsDraftAllocatorReferenceUntilLayerCleanup) {
     auto cache_config = makeSimpleMhaCacheConfig(
         /*layer_num=*/1, /*block_num=*/6, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
+    const auto draft_config = makeSingleLayerCacheConfig(
+        makeMhaSpec("mtp_default", 2, DataType::TYPE_INT8, 1, 1), CacheGroupType::FULL, /*block_num=*/6);
+    cache_config = ::rtp_llm::test::createCacheConfigWithModules(
+        cache_config, {cache_config.topologyPtr(0), draft_config.topologyPtr(0)});
     auto manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/false);
     ASSERT_TRUE(manager->init());
 
@@ -1638,8 +1726,8 @@ TEST_F(KVCacheManagerTest, WriteP2PLayer_HoldsAllocatorReferenceUntilLayerCleanu
     connector_config.role_type                   = RoleType::PREFILL;
     connector_config.worker_config.tp_size       = 1;
     connector_config.worker_config.tp_rank       = 0;
-    connector_config.worker_config.layer_all_num = 1;
-    connector_config.worker_config.topology      = cache_config.topologyPtr();
+    connector_config.worker_config.layer_all_num = 2;
+    connector_config.worker_config.cache_config  = std::make_shared<const CacheConfig>(cache_config);
     auto worker = std::make_shared<P2PWorkerPrefillRead>(connector_config.worker_config, nullptr, nullptr, nullptr);
     ASSERT_TRUE(worker->init());
     auto connector = std::make_shared<P2PConnector>(connector_config, nullptr, nullptr);
@@ -1654,25 +1742,25 @@ TEST_F(KVCacheManagerTest, WriteP2PLayer_HoldsAllocatorReferenceUntilLayerCleanu
     allocation.reuse_cache         = false;
     allocation.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(allocation).success);
-    const auto& tag    = cache_config.topology().soleGroupForLayer(0).tag;
-    const auto  blocks = resource->blocks(0, tag);
+    const std::string tag = "mtp_default";
+    const auto        blocks = resource->blocks(0, tag);
     ASSERT_EQ(blocks.size(), 1u);
-    const auto& pool = manager->blockTreeCache()->groupSets().front()->devicePools().front();
+    const auto& pool = manager->coordinator_manager_->allGroupBlockPools().back();
     EXPECT_EQ(pool->refCount(blocks.front()), 1u);
 
     const int64_t request_id  = 7010;
     const int64_t deadline_ms = currentTimeMs() + 10000;
     // Missing blocks must publish a request error without touching pool refs.
-    EXPECT_FALSE(manager->writeP2PLayer(0, 0, tag, {7001}, {NULL_BLOCK_IDX}, request_id + 1, nullptr, deadline_ms, 0));
+    EXPECT_FALSE(manager->writeP2PLayer(0, tag, {7001}, {NULL_BLOCK_IDX}, request_id + 1, nullptr, deadline_ms, 0));
     auto rejected = worker->getComputedBuffersStore()->getBuffer(request_id + 1, deadline_ms);
     ASSERT_NE(rejected, nullptr);
     EXPECT_EQ(rejected->error().code(), ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED);
-    EXPECT_FALSE(manager->writeP2PLayer(0, 0, tag, {7001}, {}, request_id + 2, nullptr, deadline_ms, 0));
+    EXPECT_FALSE(manager->writeP2PLayer(0, tag, {7001}, {}, request_id + 2, nullptr, deadline_ms, 0));
     auto mismatched = worker->getComputedBuffersStore()->getBuffer(request_id + 2, deadline_ms);
     ASSERT_NE(mismatched, nullptr);
     EXPECT_NE(mismatched->error().ToString().find("mismatched key and block counts"), std::string::npos);
     EXPECT_EQ(pool->refCount(blocks.front()), 1u);
-    ASSERT_TRUE(manager->writeP2PLayer(0, 0, tag, {7001}, blocks, request_id, nullptr, deadline_ms, 0));
+    ASSERT_TRUE(manager->writeP2PLayer(0, tag, {7001}, blocks, request_id, nullptr, deadline_ms, 0));
     EXPECT_EQ(pool->refCount(blocks.front()), 2u);
     EXPECT_NE(worker->getComputedBuffersStore()->getBuffer(request_id, deadline_ms), nullptr);
 
@@ -1703,7 +1791,7 @@ TEST_F(KVCacheManagerTest, BlockCopyAlsoCopiesScaleWhenQuantized) {
     ASSERT_EQ(src_v.size(), scale_elems);
 
     for (int layer_id = 0; layer_id < 2; ++layer_id) {
-        auto addr = cache_manager->convertIndexToAddr(block_src, layer_id);
+        auto addr = cache_manager->convertIndexToAddr(layer_id, "default", block_src);
         ASSERT_NE(addr.kv_scale_addr, nullptr);
 
         auto host_k_t = torch::tensor(src_k, torch::kFloat32);
@@ -1777,8 +1865,8 @@ TEST_F(KVCacheManagerTest, BlockBatchCopy) {
         std::fill(expected.begin(), expected.begin() + k_bytes, static_cast<int8_t>(src_block));
         std::fill(expected.begin() + k_bytes, expected.end(), static_cast<int8_t>(src_block + 10));
 
-        assertBlockBytesEq(cache_manager, /*layer_id=*/0, dst_block, expected);
-        assertBlockBytesEq(cache_manager, /*layer_id=*/1, dst_block, expected);
+        assertBlockBytesEq(cache_manager, /*layer_id=*/0, "default", dst_block, expected);
+        assertBlockBytesEq(cache_manager, /*layer_id=*/1, "default", dst_block, expected);
     }
 }
 
@@ -1801,7 +1889,7 @@ TEST_F(KVCacheManagerTest, DSV4MallocIncrFreeExposesSevenTypedRegions) {
     ASSERT_TRUE(malloc_result.success);
     ASSERT_EQ(resource->groupNums(), kDsv4PoolNum);
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(resource->blocksNum(0, tag), 3) << "group " << tag;
         const auto& blocks = resource->blocks(0, tag);
         if (isFullGroup(manager_config, tag)) {
@@ -1820,17 +1908,18 @@ TEST_F(KVCacheManagerTest, DSV4MallocIncrFreeExposesSevenTypedRegions) {
     auto incr_result              = manager->malloc(incr_info);
     ASSERT_TRUE(incr_result.success);
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         EXPECT_EQ(resource->blocksNum(0, tag), 4) << "group " << tag;
     }
 
     auto layout = manager->getMainModelGroupedCacheLayerLayout();
     ASSERT_EQ(layout.topology().groups().size(), static_cast<size_t>(kDsv4PoolNum));
     EXPECT_EQ(publishedGroupTags(layout.topology()), kDsv4Tags);
-    EXPECT_EQ(layout.topology().layers().size(), static_cast<size_t>(manager_config.layer_num));
+    EXPECT_EQ(layout.topology().layers().size(),
+              static_cast<size_t>(manager_config.backedModuleLayerRange(kMainCacheModuleId).size));
 
-    const int csa_layer = manager_config.layerIdsForGroup("csa_kv")[0];
-    const int hca_layer = manager_config.layerIdsForGroup("hca_kv")[0];
+    const int csa_layer = manager_config.mainTopology().layerIdsForGroup("csa_kv")[0];
+    const int hca_layer = manager_config.mainTopology().layerIdsForGroup("hca_kv")[0];
     EXPECT_NE(manager->convertIndexToAddr(csa_layer, "csa_kv", resource->blocks(0, "csa_kv")[0]).kv_addr, nullptr);
     EXPECT_NE(manager->convertIndexToAddr(csa_layer, "indexer_kv", resource->blocks(0, "indexer_kv")[0]).kv_addr,
               nullptr);
@@ -1864,34 +1953,30 @@ TEST_F(KVCacheManagerTest, DSV4LayerRegionBlockTablesMatchInferenceAccessPattern
     ASSERT_TRUE(manager->malloc(malloc_info).success);
 
     auto expectTagGroup = [&](int layer_id, const std::string& tag) {
-        EXPECT_EQ(&manager_config.groupForLayer(layer_id, tag), &manager_config.group(tag))
-            << "layer=" << layer_id << " tag=" << tag;
-        EXPECT_EQ(resource->blocksForLayer(/*batch_id=*/0, layer_id, tag), resource->blocks(0, tag))
-            << "layer=" << layer_id << " tag=" << tag;
-        EXPECT_EQ(resource->kernelBlocksForLayer(/*batch_id=*/0, layer_id, tag), resource->kernelBlocks(0, tag))
+        EXPECT_EQ(&manager_config.mainTopology().groupForLayer(layer_id, tag), &manager_config.group(tag))
             << "layer=" << layer_id << " tag=" << tag;
     };
 
     // Flash DSV4 layers 0/1 are SWA-only. Inference resolves typed block tables by semantic tag.
     expectTagGroup(/*layer_id=*/0, "swa_kv");
-    EXPECT_THROW((void)manager_config.groupForLayer(/*layer_id=*/0, "csa_kv"), std::exception);
-    EXPECT_THROW((void)manager_config.groupForLayer(/*layer_id=*/0, "hca_kv"), std::exception);
+    EXPECT_THROW((void)manager_config.mainTopology().groupForLayer(/*layer_id=*/0, "csa_kv"), std::exception);
+    EXPECT_THROW((void)manager_config.mainTopology().groupForLayer(/*layer_id=*/0, "hca_kv"), std::exception);
 
     // Layer 2 is CSA: CSA_KV + INDEXER_KV + INDEXER_STATE + CSA_STATE + SWA_KV.
-    const int csa_layer = manager_config.layerIdsForGroup("csa_kv")[0];
+    const int csa_layer = manager_config.mainTopology().layerIdsForGroup("csa_kv")[0];
     expectTagGroup(csa_layer, "csa_kv");
     expectTagGroup(csa_layer, "indexer_kv");
     expectTagGroup(csa_layer, "indexer_state");
     expectTagGroup(csa_layer, "csa_state");
     expectTagGroup(csa_layer, "swa_kv");
-    EXPECT_THROW((void)manager_config.groupForLayer(csa_layer, "hca_kv"), std::exception);
+    EXPECT_THROW((void)manager_config.mainTopology().groupForLayer(csa_layer, "hca_kv"), std::exception);
 
     // Layer 3 is HCA: HCA_KV + HCA_STATE + SWA_KV.
-    const int hca_layer = manager_config.layerIdsForGroup("hca_kv")[0];
+    const int hca_layer = manager_config.mainTopology().layerIdsForGroup("hca_kv")[0];
     expectTagGroup(hca_layer, "hca_kv");
     expectTagGroup(hca_layer, "hca_state");
     expectTagGroup(hca_layer, "swa_kv");
-    EXPECT_THROW((void)manager_config.groupForLayer(hca_layer, "csa_kv"), std::exception);
+    EXPECT_THROW((void)manager_config.mainTopology().groupForLayer(hca_layer, "csa_kv"), std::exception);
 
     FreeInfo free_info{resource, tokens};
     manager->free(free_info);
@@ -1914,11 +1999,11 @@ TEST_F(KVCacheManagerTest, DSV4BlockCopyPreservesTypedRegionBytes) {
 
     const int src_block      = 1;
     const int dst_block      = 2;
-    const int csa_layer      = manager_config.layerIdsForGroup("csa_kv")[0];
-    const int hca_layer      = manager_config.layerIdsForGroup("hca_kv")[0];
+    const int csa_layer      = manager_config.mainTopology().layerIdsForGroup("csa_kv")[0];
+    const int hca_layer      = manager_config.mainTopology().layerIdsForGroup("hca_kv")[0];
     const int swa_only_layer = 0;
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         const auto& blocks = resource->blocks(0, tag);
         EXPECT_NE(std::find(blocks.begin(), blocks.end(), src_block), blocks.end()) << "group " << tag;
         if (!isHcaStateGroup(manager_config, tag)) {
@@ -1954,8 +2039,8 @@ TEST_F(KVCacheManagerTest, DSV4BlockCopyPreservesTypedRegionBytes) {
     }
 
     std::vector<TaggedBlockIdPair> copy_mapping;
-    copy_mapping.reserve(manager_config.topology().groups().size());
-    for (const auto& group : manager_config.topology().groups()) {
+    copy_mapping.reserve(manager_config.mainTopology().groups().size());
+    for (const auto& group : manager_config.mainTopology().groups()) {
         copy_mapping.push_back({group.tag, src_block, dst_block});
     }
     manager->blockBatchCopyByGroup(copy_mapping);
@@ -1988,7 +2073,7 @@ TEST_F(KVCacheManagerTest, DSV4InsertIntoDeviceBlockCacheThenReuseSamePrefix) {
     ASSERT_TRUE(manager->malloc(first_malloc).success);
 
     std::unordered_map<std::string, BlockIndicesType> first_blocks;
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         first_blocks.emplace(tag, first_resource->blocks(0, tag));
     }
 
@@ -2223,7 +2308,8 @@ protected:
         ASSERT_GE(req.resource->blocksNum(0, "default"), block_count);
         for (int block = 0; block < block_count; ++block) {
             for (int layer = 0; layer < 3; ++layer) {
-                const auto addr = manager_->convertIndexToAddr(req.resource->blocks(0, "default")[block], layer);
+                const auto addr =
+                    manager_->convertIndexToAddr(layer, "default", req.resource->blocks(0, "default")[block]);
                 for (bool scale : {false, true}) {
                     SCOPED_TRACE(::testing::Message() << "request=" << req.pattern_id << " block=" << block
                                                       << " layer=" << layer << " scale=" << scale);
@@ -2590,12 +2676,12 @@ static std::shared_ptr<KVCacheManager> makeStageTransferManager(int pp_size) {
     parallelism_config.world_rank        = parallelism_config.pp_rank;
     if (pp_size > 1) {
         const auto peer = makeSimpleLinearCacheConfig(1, 4, 2, DataType::TYPE_INT8);
-        cache_config.setTopology({cache_config.group("default"), peer.group("linear")},
-                                 cache_config.topology().layers());
+        cache_config.setTopology(
+            0, {cache_config.group("default"), peer.group("linear")}, cache_config.mainTopology().layers());
     }
     auto plan = planBlockTreeCacheLayout(cache_config, kv_cache_config);
     plan->block_nums.emplace();
-    for (const auto& group : cache_config.groups()) {
+    for (const auto& group : cache_config.mainTopology().groups()) {
         plan->block_nums->host.emplace(group.policy.group_type, 4);
     }
     return std::make_shared<KVCacheManager>(cache_config,
@@ -2982,7 +3068,7 @@ TEST_F(KVCacheManagerTest, ExecuteFunctionReportsInvalidRequestForMixedPartialAn
         const std::string tag = item->group_blocks(0).tag();
         item->mutable_group_blocks(0)->set_block_id(usable + 1);
         EXPECT_EQ(item->group_blocks(0).tag(), tag);
-        const auto         backing     = tiered_manager->coordinator_manager_->cacheGroups().front()->blockPool();
+        const auto         backing     = tiered_manager->coordinator_manager_->allCacheGroups().front()->blockPool();
         const size_t       free_before = backing->freeBlocksNum();
         const size_t       used_before = backing->usedBlocksNum();
         const size_t       unreferenced_before = block_tree_cache_test::unreferencedBlocksNum(*backing);
@@ -3286,12 +3372,13 @@ TEST_F(KVCacheManagerTest, GetKVCacheInfo_UsesSmallestFullGroupTokenCapacity) {
 
     size_t      expected_total_tokens     = std::numeric_limits<size_t>::max();
     size_t      expected_available_tokens = std::numeric_limits<size_t>::max();
-    const auto& pools                     = hybrid_allocator->groupBlockPools();
+    const auto& pools                     = hybrid_allocator->allGroupBlockPools();
     ASSERT_GT(pools.size(), 1u);
 
     for (size_t gid = 0; gid < pools.size(); ++gid) {
         ASSERT_NE(pools[gid], nullptr);
-        if (cache_config.group(cache_config.groupTags()[gid]).policy.group_type != CacheGroupType::FULL) {
+        if (cache_config.group(cache_config.mainTopology().groupTags()[gid]).policy.group_type
+            != CacheGroupType::FULL) {
             continue;
         }
         const size_t seq_size     = cache_config.seq_size_per_block;
@@ -3322,10 +3409,11 @@ TEST_F(KVCacheManagerTest, MaxAvailableTokensNumUsesCPVirtualBlockSizeForHybridP
     hybrid_allocator->setCPSlotMapper(cp_slot_mapper);
 
     size_t      expected_logical_capacity = std::numeric_limits<size_t>::max();
-    const auto& pools                     = hybrid_allocator->groupBlockPools();
+    const auto& pools                     = hybrid_allocator->allGroupBlockPools();
     for (size_t gid = 0; gid < pools.size(); ++gid) {
-        if (gid < static_cast<size_t>(cache_config.groupNums())
-            && cache_config.group(cache_config.groupTags()[gid]).policy.group_type != CacheGroupType::FULL) {
+        if (gid < cache_config.mainTopology().groups().size()
+            && cache_config.group(cache_config.mainTopology().groupTags()[gid]).policy.group_type
+                   != CacheGroupType::FULL) {
             continue;
         }
         expected_logical_capacity =
@@ -3460,7 +3548,7 @@ TEST_F(KVCacheManagerTest, DSV4AllocationPressureEvictsCachedResources) {
 
     // Verify block structure for request C.
     ASSERT_EQ(res_c->groupNums(), kDsv4PoolNum);
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(res_c->blocksNum(0, tag), 3) << "group " << tag;
         const auto& blocks = res_c->blocks(0, tag);
         if (isFullGroup(manager_config, tag)) {
@@ -3486,7 +3574,7 @@ TEST_F(KVCacheManagerTest, DSV4AllocationPressureEvictsCachedResources) {
 TEST_F(KVCacheManagerTest, DSV4MaxConcurrencyOneReuseOneBlockAndAllocTwoTailBlocks) {
     auto manager_config =
         makeProductionDSV4Config(/*full_block_num=*/8, /*max_concurrency=*/1, /*hca_state_pool_blocks=*/12);
-    ASSERT_EQ(manager_config.topology().groups().size(), static_cast<size_t>(kDsv4PoolNum));
+    ASSERT_EQ(manager_config.mainTopology().groups().size(), static_cast<size_t>(kDsv4PoolNum));
     for (const auto& tag : dsv4FixedTailGroupTags(manager_config)) {
         const uint32_t expected = isHcaStateGroup(manager_config, tag) ? 12u : 8u;
         ASSERT_EQ(manager_config.group(tag).block_num, expected) << "group " << tag;
@@ -3742,7 +3830,7 @@ TEST_F(KVCacheManagerTest, DSV4EvictionOnSWAGroupsDuringInferenceWithDecodeConti
 
     // Verify block structure.
     ASSERT_EQ(res_c->groupNums(), kDsv4PoolNum);
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(res_c->blocksNum(0, tag), 3) << "group " << tag;
         const auto& blocks = res_c->blocks(0, tag);
         if (isFullGroup(manager_config, tag)) {
@@ -3766,7 +3854,7 @@ TEST_F(KVCacheManagerTest, DSV4EvictionOnSWAGroupsDuringInferenceWithDecodeConti
     incr1.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(incr1).success) << "First incr must succeed via eviction";
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(res_c->blocksNum(0, tag), 4) << "group " << tag << " after incr to 4*spb";
     }
     // SWA/state fixed groups retain the current tail window.
@@ -3783,7 +3871,7 @@ TEST_F(KVCacheManagerTest, DSV4EvictionOnSWAGroupsDuringInferenceWithDecodeConti
     incr2.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(incr2).success) << "Second incr must succeed (removeSkipped frees block)";
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(res_c->blocksNum(0, tag), 5) << "group " << tag << " after incr to 5*spb";
     }
     // SWA/state fixed groups keep only the active tail window.
@@ -3825,7 +3913,7 @@ TEST_F(KVCacheManagerTest, DSV4InitThenIncrWithRemoveSkippedBlocksFullLifecycle)
 
     // After init: FULL groups (0,1,2) have 4 real blocks each.
     //             SWA groups keep the active tail window; HCA_STATE keeps a one-block tail.
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(resource->blocksNum(0, tag), 4) << "group " << tag;
         const auto& blocks = resource->blocks(0, tag);
         if (isFullGroup(manager_config, tag)) {
@@ -3839,7 +3927,7 @@ TEST_F(KVCacheManagerTest, DSV4InitThenIncrWithRemoveSkippedBlocksFullLifecycle)
 
     // Record block IDs allocated after init for later validation.
     std::unordered_map<std::string, BlockIndicesType> init_blocks;
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         init_blocks[tag] = resource->blocks(0, tag);
     }
     const size_t free_after_init = manager->freeBlocksNum();
@@ -3853,7 +3941,7 @@ TEST_F(KVCacheManagerTest, DSV4InitThenIncrWithRemoveSkippedBlocksFullLifecycle)
     incr1_info.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(incr1_info).success);
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(resource->blocksNum(0, tag), 5) << "group " << tag << " after incr1";
     }
     // FULL groups: all 5 blocks should be real.
@@ -3899,7 +3987,7 @@ TEST_F(KVCacheManagerTest, DSV4InitThenIncrWithRemoveSkippedBlocksFullLifecycle)
     incr2_info.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(incr2_info).success);
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(resource->blocksNum(0, tag), 6) << "group " << tag << " after incr2";
     }
 
@@ -3940,7 +4028,7 @@ TEST_F(KVCacheManagerTest, DSV4InitThenIncrWithRemoveSkippedBlocksFullLifecycle)
     incr3_info.enable_cache_lookup = false;
     ASSERT_TRUE(manager->malloc(incr3_info).success);
 
-    for (const auto& tag : manager_config.groupTags()) {
+    for (const auto& tag : manager_config.allGroupTags()) {
         ASSERT_EQ(resource->blocksNum(0, tag), 7) << "group " << tag << " after incr3";
     }
 
@@ -3963,8 +4051,8 @@ TEST_F(KVCacheManagerTest, AllocationWaitBackoffBoundsRepeatedPrefixRollback) {
     auto config  = makeSimpleMhaCacheConfig(1, 4, 2, rtp_llm::DataType::TYPE_INT8);
     auto manager = std::make_shared<KVCacheManager>(config, false);
     ASSERT_TRUE(manager->init());
-    ASSERT_EQ(manager->coordinator_manager_->groupBlockPools().size(), 1u);
-    auto pool  = manager->coordinator_manager_->groupBlockPools().front();
+    ASSERT_EQ(manager->coordinator_manager_->allGroupBlockPools().size(), 1u);
+    auto pool  = manager->coordinator_manager_->allGroupBlockPools().front();
     auto block = pool->malloc();
     ASSERT_TRUE(block.has_value());
     pool->incTreeRef(*block, BlockTreeRefType::CACHE);

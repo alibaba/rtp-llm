@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "c10/util/Exception.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "c10/util/intrusive_ptr.h"
 #include "autil/TimeUtility.h"
 #include "autil/EnvUtil.h"
@@ -22,6 +23,7 @@
 #include <vector>
 
 #define private public
+#include "rtp_llm/cpp/config/StageLayerRange.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #undef private
@@ -136,6 +138,11 @@ std::unique_ptr<ProposeModelEngineInitParams> makeLocalProposalParams(const Engi
     auto modules    = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
     auto draft      = std::make_unique<EngineInitParams>(params);
     draft->model_id = params.model_id + 1;
+    for (auto& layer_descs : draft->model_config_.kv_cache_spec_descs) {
+        for (auto& desc : layer_descs) {
+            desc.tag = "mtp_" + desc.tag;
+        }
+    }
     if (params.sp_config.type == SP_TYPE_DSPARK) {
         const auto options                  = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
         draft->gpt_weights.dspark_markov_w1 = torch::zeros({params.model_config_.vocab_size, 1}, options);
@@ -244,13 +251,15 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
     model.attn_config.tokens_per_block        = 2;
     model.attn_config.kernel_tokens_per_block = 2;
     CacheConfig config;
-    config.layer_num          = 2;
-    config.seq_size_per_block = 2;
-    config.dtype              = DataType::TYPE_FP16;
-    config.fromGroupedSpecs({test::makeResolvedMhaSpec(config.dtype, 1, 4, 2, "first"),
-                             test::makeResolvedMhaSpec(config.dtype, 1, 4, 2, "second")},
-                            {{0}, {1}},
-                            {CacheGroupType::FULL, CacheGroupType::FULL});
+    config.seq_size_per_block          = 2;
+    const auto dtype                   = DataType::TYPE_FP16;
+    test::setGroupedSpecs(
+        config,
+        {test::makeResolvedMhaSpec(dtype, 1, 4, 2, "first"), test::makeResolvedMhaSpec(dtype, 1, 4, 2, "second")},
+        /*layer_num=*/2,
+        {{0}, {1}},
+        {CacheGroupType::FULL, CacheGroupType::FULL});
+    ::rtp_llm::test::setTestModuleAttributes(config, dtype);
     config.finalizeBlockNums(4, RuntimeConfig{});
     auto manager = std::make_shared<KVCacheManager>(config);
     ASSERT_TRUE(manager->init());
@@ -295,7 +304,7 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         auto stream = std::make_shared<NormalGenerateStream>(query, model, RuntimeConfig{}, ResourceContext{}, nullptr);
         BatchKVCacheResource resource;
         resource.resetBatchSize(1);
-        resource.initGroups(config.topologyPtr());
+        resource.initGroups(config);
         resource.mutableBlockIds(0, "first").assign({1, 2});
         resource.mutableBlockIds(0, "second").assign({1, 2});
         stream->setKVCache(resource);
@@ -1443,20 +1452,18 @@ TEST_F(NormalEngineTest, testCacheManagerInitFailureDoesNotPublishPartialState) 
     model.attn_config.tokens_per_block        = 1;
     model.attn_config.kernel_tokens_per_block = 1;
     model.kv_cache_spec_descs                 = {{{"default", KVCacheSpecType::MultiHeadAttention}}};
-    const auto config                         = CacheConfigCreator::createWarmupConfig(model, {});
+    const auto config                         = CacheConfigCreator::createWarmupConfig(model, {}, KVCacheConfig{});
 
     auto            previous  = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
     auto            candidate = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
     ResourceContext resource_context;
     resource_context.cache_manager = previous;
     resource_context.role_type     = RoleType::PREFILL;
-    int group_num                  = 17;
 
     EXPECT_ANY_THROW(NormalEngine::initializeAndPublishCacheManager(
-        resource_context, group_num, RoleType::DECODE, candidate, [](KVCacheManager&) { return false; }));
+        resource_context, RoleType::DECODE, candidate, [](KVCacheManager&) { return false; }));
     EXPECT_EQ(resource_context.cache_manager, previous);
     EXPECT_EQ(resource_context.role_type, RoleType::PREFILL);
-    EXPECT_EQ(group_num, 17);
 }
 
 TEST_F(NormalEngineTest, testRejectGenerationPrefillWithSpeculativeBeforeRunnerCreation) {
@@ -1719,11 +1726,15 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
                 EXPECT_TRUE(init.kv_cache_layer_layout.has_value());
                 if (init.cache_manager) {
                     const auto& cache = init.cache_manager->cacheConfig();
-                    EXPECT_EQ(cache.layer_num, 1u);
-                    EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
-                    EXPECT_EQ(cache.groupTags(), expected_tags);
-                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
-                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.backedModuleLayerRange(kMainCacheModuleId).size, 1u);
+                    EXPECT_EQ(cache.backedModuleLayerRange(kMainCacheModuleId).begin,
+                              static_cast<uint32_t>(stage));
+                    EXPECT_EQ(cache.allGroupTags(), expected_tags);
+                    EXPECT_EQ(cache.mainTopology().layerIdsForGroup(expected_tags[stage]), std::vector<int>{stage});
+                    EXPECT_EQ(cache.mainTopology().layerIdsForGroup(expected_tags[1 - stage]),
+                              std::vector<int>{1 - stage});
+                    EXPECT_EQ(cache.backedLayerIdsForGroup(expected_tags[stage]), std::vector<int>{stage});
+                    EXPECT_TRUE(cache.backedLayerIdsForGroup(expected_tags[1 - stage]).empty());
                     EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
                 }
                 // Stop on the final system-prompt shape, after the real chunk loop and row-heavy shape.
@@ -1783,7 +1794,13 @@ TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom)
             std::unique_ptr<ProposeModelEngineInitParams> proposal;
             if (stage == 1 && type != SP_TYPE_NONE) {
                 auto modules = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
-                modules->push_back(std::make_unique<EngineInitParams>(params));
+                auto draft   = std::make_unique<EngineInitParams>(params);
+                for (auto& layer_descs : draft->model_config_.kv_cache_spec_descs) {
+                    for (auto& desc : layer_descs) {
+                        desc.tag = "mtp_" + desc.tag;
+                    }
+                }
+                modules->push_back(std::move(draft));
                 proposal = std::make_unique<ProposeModelEngineInitParams>(type, 3, std::move(modules));
             }
 
@@ -1794,11 +1811,15 @@ TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom)
                 EXPECT_TRUE(init.kv_cache_layer_layout.has_value());
                 if (init.cache_manager) {
                     const auto& cache = init.cache_manager->cacheConfig();
-                    EXPECT_EQ(cache.layer_num, 1u);
-                    EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
-                    EXPECT_EQ(cache.groupTags(), expected_tags);
-                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
-                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.backedModuleLayerRange(kMainCacheModuleId).size, 1u);
+                    EXPECT_EQ(cache.backedModuleLayerRange(kMainCacheModuleId).begin,
+                              static_cast<uint32_t>(stage));
+                    EXPECT_EQ(cache.allGroupTags(), expected_tags);
+                    EXPECT_EQ(cache.mainTopology().layerIdsForGroup(expected_tags[stage]), std::vector<int>{stage});
+                    EXPECT_EQ(cache.mainTopology().layerIdsForGroup(expected_tags[1 - stage]),
+                              std::vector<int>{1 - stage});
+                    EXPECT_EQ(cache.backedLayerIdsForGroup(expected_tags[stage]), std::vector<int>{stage});
+                    EXPECT_TRUE(cache.backedLayerIdsForGroup(expected_tags[1 - stage]).empty());
                     EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
                 }
                 return std::make_unique<PPWarmupProbeModel>(stage, [&](const GptModelInputs& input) {
@@ -2511,8 +2532,8 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupStartup) {
                   {7, 0, 1},
                   {7, 0, 1}}));
     const auto& cache_config = engine->resourceContext().cache_manager->cacheConfig();
-    ASSERT_EQ(cache_config.groups().size(), 1u);
-    ASSERT_EQ(cache_config.groups().front().block_num, 100u);
+    ASSERT_EQ(cache_config.mainTopology().groups().size(), 1u);
+    ASSERT_EQ(cache_config.mainTopology().groups().front().block_num, 100u);
 }
 
 TEST_F(NormalEngineTest, testChunkedPrefillWarmupCapsIntMaxBudgetByContextBatchSize) {

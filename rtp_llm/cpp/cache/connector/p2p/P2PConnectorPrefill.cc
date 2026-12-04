@@ -270,8 +270,7 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     for (const auto& worker : request.workers()) {
         decode_transfer_servers.emplace_back(worker.ip(), worker.cache_store_port());
     }
-    // Older Decode peers did not send their TP width.
-    const int decode_tp_size = request.decode_tp_size() == 0 ? request.workers_size() : request.decode_tp_size();
+    const int                                            decode_tp_size = request.decode_tp_size();
     std::optional<P2PSchedulerPrefillRead::PreparedPlan> prepared_plan;
     if (!request.no_transfer()) {
         const auto check_plan_start_us = currentTimeUs();
@@ -493,19 +492,12 @@ bool P2PConnectorPrefill::processReadPerRank(int64_t                            
         worker_route.linear_qkv_segments = local.linear_qkv_segments;
         worker_route.prefill_cache_keys.insert(route_pb.prefill_cache_keys().begin(),
                                                route_pb.prefill_cache_keys().end());
-        for (auto layer_id : route_pb.prefill_layer_ids()) {
-            if (!config_.worker_config.topology || layer_id >= config_.worker_config.topology->layers().size()
-                || !worker_route.prefill_layer_ids.insert(layer_id).second) {
+        for (const auto stage_layer : route_pb.prefill_layer_ids()) {
+            const auto layer_id =
+                p2pModuleLayerId(config_.worker_config.cache_config.get(), local.cache_tag, stage_layer);
+            if (!layer_id || !worker_route.prefill_layer_ids.insert(*layer_id).second) {
                 const ErrorInfo error(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                       "HANDLE_READ route contains an invalid or duplicate Prefill layer");
-                read_worker_->cancelRequest(request_id, unique_key, deadline_ms, p2p_request.request_deadline_ms());
-                setP2PResponse(response, error);
-                return false;
-            }
-            const auto& tags = config_.worker_config.topology->layer(layer_id).group_tags;
-            if (std::find(tags.begin(), tags.end(), local.cache_tag) == tags.end()) {
-                const ErrorInfo error(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                                      "HANDLE_READ route cache tag is not owned by its Prefill layer");
                 read_worker_->cancelRequest(request_id, unique_key, deadline_ms, p2p_request.request_deadline_ms());
                 setP2PResponse(response, error);
                 return false;
@@ -641,13 +633,13 @@ bool P2PConnectorPrefill::processWritePerRank(const P2PConnectorBroadcastTpReque
         route.slice     = local.slice;
         route.slice_payload_bytes = pb.slice_payload_bytes();
         for (const auto& layer : pb.layer_blocks()) {
-            if (layer.layer_id() < config_.worker_config.global_layer_begin
-                || layer.layer_id() > static_cast<uint32_t>(std::numeric_limits<int>::max())
-                || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
+            const auto* cache = config_.worker_config.cache_config.get();
+            const auto  module_layer = p2pModuleLayerId(cache, layer.cache_tag(), layer.layer_id(), P2PLayerIdSpace::Wire);
+            if (!module_layer || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
                 return reject("write route has invalid layer or key/block pairs");
             }
             auto buffer = std::make_shared<LayerCacheBuffer>(
-                layer.layer_id() - config_.worker_config.global_layer_begin, layer.cache_tag());
+                *module_layer, layer.cache_tag());
             std::set<int64_t> keys;
             for (int i = 0; i < layer.cache_keys_size(); ++i) {
                 if (layer.block_ids(i) == 0

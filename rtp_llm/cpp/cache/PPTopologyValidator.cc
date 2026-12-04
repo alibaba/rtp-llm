@@ -154,21 +154,25 @@ StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&     
     /** Tier weights use the first reusable tag of each type in local layer order. */
     std::unordered_set<std::string>                 local_tags;
     std::unordered_map<CacheGroupType, std::string> first_local_tag;
-    for (const auto& layer : config.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
-            if (!local_tags.insert(tag).second) {
-                continue;
-            }
-            const auto& policy = config.group(tag).policy;
-            if (cacheGroupParticipatesInBlockTree(policy)) {
-                first_local_tag.try_emplace(policy.group_type, tag);
+    for (size_t module_id = 0; module_id < config.moduleCount(); ++module_id) {
+        const auto& topology = config.topology(module_id);
+        const auto  range    = config.backedModuleLayerRange(module_id);
+        for (auto layer_id = range.begin; layer_id < range.end(); ++layer_id) {
+            for (const auto& tag : topology.layer(layer_id).group_tags) {
+                if (!local_tags.insert(tag).second) {
+                    continue;
+                }
+                const auto& policy = topology.group(tag).policy;
+                if (cacheGroupParticipatesInBlockTree(policy)) {
+                    first_local_tag.try_emplace(policy.group_type, tag);
+                }
             }
         }
     }
 
     StageCacheSnapshot snapshot;
-    snapshot.groups.reserve(config.topology().groups().size());
-    for (const auto& group : config.topology().groups()) {
+    snapshot.groups.reserve(config.allGroupNums());
+    for (const GroupBase& group : config.allGroups()) {
         StageCacheGroupSnapshot captured;
         captured.tag                       = group.tag;
         captured.type                      = group.policy.group_type;
@@ -177,7 +181,8 @@ StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&     
         captured.seq_size_per_block        = group.seqSizePerBlock();
         captured.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
         captured.cache_key_token_stride    = group.cacheKeyTokenStride();
-        captured.block_num                 = captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
+        captured.block_num =
+            captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
         captured.explicit_block_num        = group.policy.explicit_block_num;
         captured.policy_fingerprint        = group.policy.policyFingerprint();
         snapshot.groups.push_back(std::move(captured));
@@ -194,6 +199,7 @@ namespace {
 constexpr char kFieldSep = '|';
 constexpr char kTagSep   = '\x1f';
 constexpr char kNumSep   = ',';
+constexpr uint8_t kBlockTreeMember = 1;
 
 std::vector<std::string> splitFields(const std::string& s, char sep) {
     std::vector<std::string> parts;
@@ -286,14 +292,17 @@ std::string StageCacheSnapshot::serialize() const {
 }
 
 StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
-    const auto fields = splitFields(payload, kFieldSep);
+    auto fields = splitFields(payload, kFieldSep);
+    if (!payload.empty() && payload.back() == kFieldSep) {
+        fields.emplace_back();
+    }
     RTP_LLM_CHECK_WITH_INFO(fields.size() == 15, "PP snapshot payload is malformed (field count)");
     auto group_tags = splitFields(fields[0], kTagSep);
     if (fields[0].empty()) {
         group_tags.clear();
     }
     const auto group_types                 = parseNums<CacheGroupType>(fields[1], group_tags.size());
-    const auto block_tree_group_membership = parseNums<uint8_t>(fields[2], group_tags.size());
+    const auto group_flags = parseNums<uint8_t>(fields[2], group_tags.size());
     const auto seq_size_per_block          = parseNums<size_t>(fields[3], group_tags.size());
     const auto kernel_seq_size_per_block   = parseNums<size_t>(fields[4], group_tags.size());
     const auto cache_key_token_strides     = parseNums<size_t>(fields[5], group_tags.size());
@@ -308,18 +317,17 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
                             "PP snapshot policy fingerprint field has %zu entries, expected %zu",
                             policy_fingerprints.size(),
                             group_tags.size());
-    RTP_LLM_CHECK_WITH_INFO(std::all_of(block_tree_group_membership.begin(),
-                                        block_tree_group_membership.end(),
-                                        [](uint8_t value) { return value == 0 || value == 1; }),
-                            "PP snapshot block-tree membership field must contain only 0 or 1");
-
+    RTP_LLM_CHECK_WITH_INFO(std::all_of(group_flags.begin(),
+                                        group_flags.end(),
+                                        [](uint8_t value) { return value <= kBlockTreeMember; }),
+                            "PP snapshot contains unknown group flags");
     StageCacheSnapshot snapshot;
     snapshot.groups.reserve(group_tags.size());
     for (size_t i = 0; i < group_tags.size(); ++i) {
         StageCacheGroupSnapshot group;
         group.tag                       = std::move(group_tags[i]);
         group.type                      = group_types[i];
-        group.block_tree_group_member   = block_tree_group_membership[i] != 0;
+        group.block_tree_group_member   = group_flags[i] != 0;
         group.has_local_backing         = local_backing_flags[i] != 0;
         group.seq_size_per_block        = seq_size_per_block[i];
         group.kernel_seq_size_per_block = kernel_seq_size_per_block[i];

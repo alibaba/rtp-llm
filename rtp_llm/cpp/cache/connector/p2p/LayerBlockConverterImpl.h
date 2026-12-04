@@ -24,7 +24,7 @@ public:
     }
 
     std::vector<std::pair<BlockInfo, size_t>> getAllBuffers() const override {
-        const auto                                layout = coordinator_manager_->allLayerCacheBase();
+        const auto                                layouts = coordinator_manager_->allLayerCacheBase();
         std::vector<std::pair<BlockInfo, size_t>> result;
         using BufferKey = std::tuple<uintptr_t, size_t, bool, int32_t, int32_t>;
         std::set<BufferKey> seen;
@@ -51,14 +51,16 @@ public:
             }
             result.push_back({info, aligned});
         };
-        for (const auto& [tag, group_layout] : layout.groups()) {
-            (void)tag;
-            if (group_layout.empty()) {
-                continue;
-            }
-            for (const auto& layer : group_layout.layers()) {
-                append_tensor(layer.kv_addr);
-                append_tensor(layer.kv_scale_addr);
+        for (const auto& module_layout : layouts) {
+            for (const auto& [tag, group_layout] : module_layout.groups()) {
+                (void)tag;
+                if (group_layout.empty()) {
+                    continue;
+                }
+                for (const auto& layer : group_layout.layers()) {
+                    append_tensor(layer.kv_addr);
+                    append_tensor(layer.kv_scale_addr);
+                }
             }
         }
         return result;

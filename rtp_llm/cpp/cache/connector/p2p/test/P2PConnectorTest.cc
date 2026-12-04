@@ -1,8 +1,12 @@
 #include <atomic>
 #include <future>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <gtest/gtest.h>
 #include "grpc++/grpc++.h"
 
@@ -17,6 +21,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
+#include "rtp_llm/cpp/cache/connector/p2p/test/P2PLayoutTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorResourceStore.h"
 #include "rtp_llm/cpp/cache/connector/p2p/test/MockGenerateStream.h"
@@ -30,6 +35,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverter.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverterImpl.h"
 #include "rtp_llm/cpp/cache/BlockInfo.h"
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
 
@@ -52,6 +58,45 @@ public:
     std::vector<std::pair<BlockInfo, size_t>> getAllBuffers() const override {
         return {};
     }
+
+};
+
+class RecordingModuleLayerBlockConverter: public LayerBlockConverter {
+public:
+    struct ConversionCall {
+        int         layer_id;
+        std::string cache_tag;
+    };
+
+    std::vector<BlockInfo> convertIndexToBuffer(int                layer_id,
+                                                const std::string& cache_tag,
+                                                int /*block_id*/,
+                                                int /*partition_count*/,
+                                                int /*partition_id*/) const override {
+        {
+            std::lock_guard<std::mutex> lock(calls_mutex_);
+            conversion_calls_.push_back({layer_id, cache_tag});
+        }
+        static char mock_block[1024];
+        BlockInfo   info;
+        info.is_cuda    = true;
+        info.addr       = mock_block;
+        info.size_bytes = 1024;
+        return {info};
+    }
+
+    std::vector<std::pair<BlockInfo, size_t>> getAllBuffers() const override {
+        return {};
+    }
+
+    std::vector<ConversionCall> conversionCalls() const {
+        std::lock_guard<std::mutex> lock(calls_mutex_);
+        return conversion_calls_;
+    }
+
+private:
+    mutable std::mutex                  calls_mutex_;
+    mutable std::vector<ConversionCall> conversion_calls_;
 };
 
 class P2PConnectorTest: public ::testing::Test {
@@ -87,9 +132,11 @@ protected:
                                              pd_sep_config,
                                              /*layer_all_num=*/2,
                                              /*llm_kv_block_size_bytes=*/0);
-        config_.scheduler_config.topology =
-            test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}});
-        config_.worker_config.topology    = config_.scheduler_config.topology;
+        config_.scheduler_config.cache_config =
+            test::shareTestCacheConfig(test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}}));
+        config_.worker_config.cache_config = config_.scheduler_config.cache_config;
+        config_.scheduler_config.pipeline_layout = testLayout(RoleType::PREFILL, 2);
+        config_.scheduler_config.worker_addrs    = {"127.0.0.1:12345:10001", "127.0.0.1:12346:10002"};
 
         mock_layer_block_converter_ = std::make_shared<MockLayerBlockConverter>();
 
@@ -110,7 +157,7 @@ protected:
         for (int i = 0; i < num_layers; ++i) {
             layer_group_ids.push_back({i});
         }
-        resource->initGroups(test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids));
+        resource->initGroups(CacheConfig({test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids)}));
 
         for (int layer_id = 0; layer_id < num_layers; ++layer_id) {
             for (int i = 0; i < blocks_per_layer; ++i) {
@@ -123,6 +170,13 @@ protected:
         }
 
         return resource;
+    }
+
+    std::string testLayout(RoleType role, int tp_size) const {
+        const auto& scheduler = config_.scheduler_config;
+        auto        pc        = scheduler.parallelism_config;
+        pc.tp_size            = tp_size;
+        return test::singleStageP2PTestLayout(*scheduler.cache_config, pc, role, scheduler.cache_key_tokens_per_block);
     }
 
     // 创建有效的 P2PConnectorStartLoadRequest
@@ -138,9 +192,14 @@ protected:
             worker->set_cache_store_port(12345 + i);
         }
         P2PSchedulerPrefillRead scheduler(config_.scheduler_config, nullptr, nullptr);
-        const auto                   plan = scheduler.planFor(num_workers, unique_key);
+        request.set_decode_tp_size(num_workers);
+        request.set_decode_pipeline_layout(testLayout(RoleType::DECODE, num_workers));
+        const auto plan = scheduler.planFor(num_workers, unique_key, request.decode_pipeline_layout());
         RTP_LLM_CHECK_WITH_INFO(plan && plan->ok(), "test StartLoad plan must be valid");
         request.set_plan_digest(plan->plan.digest());
+        for (const auto& route : plan->plan.routes) {
+            request.add_active_route_ids(route.route_id);
+        }
 
         return request;
     }
@@ -177,6 +236,7 @@ protected:
         meta->setDeadlineMs(stream->deadlineMs());
         meta->setPrefillTpSize(prefill_tp_size);
         meta->setPrefillCpSize(1);
+        meta->setPrefillPipelineLayout(testLayout(RoleType::PREFILL, prefill_tp_size));
         meta->setGenerateStream(stream);
         return meta;
     }
@@ -185,9 +245,38 @@ protected:
         auto decode_config                        = config_;
         decode_config.role_type                   = RoleType::DECODE;
         decode_config.scheduler_config.role_type  = RoleType::DECODE;
+        decode_config.scheduler_config.pipeline_layout = testLayout(RoleType::DECODE, 2);
         decode_config.tp_rank                     = 1;
         decode_config.worker_config.tp_rank       = 1;
         return decode_config;
+    }
+
+    P2PConnectorConfig createDecodeConfig(const CacheConfig& cache_config) const {
+        RuntimeConfig runtime_config;
+        runtime_config.worker_grpc_addrs = tp_broadcast_addrs_;
+
+        CacheStoreConfig cache_store_config;
+        cache_store_config.cache_store_rdma_mode        = false;
+        cache_store_config.messager_io_thread_count     = 1;
+        cache_store_config.messager_worker_thread_count = 1;
+
+        ParallelismConfig parallelism_config;
+        parallelism_config.tp_size = 2;
+        parallelism_config.tp_rank = 1;
+
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type               = RoleType::DECODE;
+        pd_sep_config.cache_store_listen_port = 0;
+        pd_sep_config.cache_store_rdma_mode   = false;
+
+        return P2PConnectorConfig::create(
+            runtime_config,
+            cache_store_config,
+            parallelism_config,
+            pd_sep_config,
+            cache_config.backedModuleLayerRange(kMainCacheModuleId).size,
+            /*llm_kv_block_size_bytes=*/0,
+            cache_config);
     }
 
 protected:
@@ -225,7 +314,7 @@ TEST(P2PConnectorRegistrationTest, RegistersLayerStorageWithPhysicalBlockAlignme
     const auto              buffers = converter.getAllBuffers();
     ASSERT_EQ(buffers.size(), 2u);
 
-    const auto& group = config.topology().groups().front();
+    const auto& group = config.mainTopology().groups().front();
     for (const auto& [buffer, alignment] : buffers) {
         EXPECT_EQ(alignment, group.kvBlockStrideBytes());
         EXPECT_EQ(buffer.size_bytes, alignment * group.block_num);
@@ -594,12 +683,14 @@ TEST_F(P2PConnectorTest, StartLoadUsesDecodeTpPlanWithMultiplePipelineStages) {
             for (int rank = 0; rank < tp_size; ++rank) {
                 stage->add_worker_indices((layout.stages_size() - 1) * tp_size + rank);
             }
-            const auto shards = ShardLayoutFactory::fromTopology(
-                *config.topology, config.parallelism_config, role, config.cache_key_tokens_per_block);
+            const auto shards = ShardLayoutFactory::fromTopology(config.cache_config->mainTopology(),
+                                                                 config.parallelism_config,
+                                                                 role,
+                                                                 config.cache_key_tokens_per_block);
             encodeP2PShardLayout(shards, stage->mutable_main_shards());
             for (int layer = 0; layer < layer_count; ++layer) {
                 auto* metadata = stage->add_layers();
-                for (const auto& tag : config.topology->layer(layer_index++).group_tags) {
+                for (const auto& tag : config.cache_config->mainTopology().layer(layer_index++).group_tags) {
                     metadata->add_tags(tag);
                 }
             }
@@ -683,7 +774,7 @@ TEST_F(P2PConnectorTest, StartLoadUsesDecodeTpPlanWithMultiplePipelineStages) {
 TEST_F(P2PConnectorTest, HandleReadRejectsTailKeyPlanMismatchBeforeResourceWait) {
     auto request = createValidStartLoadRequest("plan-tail-mismatch", currentTimeMs() + 5000, 2);
     P2PSchedulerPrefillRead scheduler(config_.scheduler_config, nullptr, nullptr);
-    const auto                   result = scheduler.planFor(2, request.unique_key());
+    const auto              result = scheduler.planFor(2, request.unique_key(), request.decode_pipeline_layout());
     ASSERT_NE(result, nullptr);
     ASSERT_TRUE(result->ok()) << result->error.ToString();
     auto decode_plan = result->plan;
@@ -910,7 +1001,7 @@ TEST_F(P2PConnectorTest, ExecuteFunction_ReturnsError_WhenReadRequestHasInvalidB
     group.tag                       = "full";
     group.spec                      = std::move(spec);
     auto topology   = CacheTopology::create({std::move(group)}, {{0, {"full"}}});
-    config.worker_config.topology = topology;
+    config.worker_config.cache_config    = test::shareTestCacheConfig(topology);
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
 
@@ -946,7 +1037,8 @@ TEST_F(P2PConnectorTest, ExecuteFunction_RejectsMismatchedRouteTagBeforeWorkerLo
         group.spec = std::move(spec);
         groups.push_back(std::move(group));
     }
-    config.worker_config.topology = CacheTopology::create(std::move(groups), {{0, {"full", "other"}}});
+    config.worker_config.cache_config =
+        test::shareTestCacheConfig(CacheTopology::create(std::move(groups), {{0, {"full", "other"}}}));
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
     for (const std::string route_tag : {"other", "missing", ""}) {
@@ -984,7 +1076,7 @@ TEST_F(P2PConnectorTest, ExecuteFunction_ReturnsError_WhenReadRequestRepeatsLaye
     group.tag                       = "full";
     group.spec                      = std::move(spec);
     auto topology                   = CacheTopology::create({std::move(group)}, {{0, {"full"}}});
-    config.worker_config.topology   = topology;
+    config.worker_config.cache_config    = test::shareTestCacheConfig(topology);
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
 
@@ -1010,6 +1102,59 @@ TEST_F(P2PConnectorTest, ExecuteFunction_ReturnsError_WhenReadRequestRepeatsLaye
     EXPECT_FALSE(connector->executeFunction(request, response));
     EXPECT_NE(response.p2p_response().error_code(), ErrorCodePB::NONE_ERROR);
     EXPECT_NE(response.p2p_response().error_message().find("duplicate layer/tag"), std::string::npos);
+}
+
+TEST_F(P2PConnectorTest, DecodeReadUsesDraftModuleTopologyFromCacheConfig) {
+    auto cache_config = test::makeSimpleMhaCacheConfig(/*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/1,
+                                                       DataType::TYPE_FP16);
+    const auto draft_config =
+        test::makeSimpleMhaCacheConfig(/*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/1, DataType::TYPE_FP16);
+    cache_config = ::rtp_llm::test::createCacheConfigWithModules(
+        cache_config, {cache_config.topologyPtr(0), test::declareModuleScopedTags(draft_config.topology(0))});
+
+    const auto main_tag  = cache_config.topology(0).groupTags().front();
+    const auto draft_tag = cache_config.topology(1).groupTags().front();
+    ASSERT_NE(main_tag, draft_tag);
+
+    auto converter = std::make_shared<RecordingModuleLayerBlockConverter>();
+    auto connector = std::make_unique<P2PConnector>(createDecodeConfig(cache_config), converter, nullptr);
+    ASSERT_TRUE(connector->init());
+
+    FunctionRequestPB request;
+    auto*             p2p_request = request.mutable_p2p_request();
+    p2p_request->set_type(P2PConnectorBroadcastType::READ);
+    p2p_request->set_request_id(6101);
+    p2p_request->set_unique_key("draft-module-topology-read");
+    p2p_request->set_deadline_ms(currentTimeMs() + 5000);
+    p2p_request->set_transfer_timeout_ms(50);
+    p2p_request->set_request_deadline_ms(currentTimeMs() + 5000);
+    for (const auto& tag : {main_tag, draft_tag}) {
+        auto* route = p2p_request->add_routes();
+        route->set_route_id(static_cast<int32_t>(p2p_request->routes_size() - 1));
+        route->set_cache_tag(tag);
+        route->set_partition_count(1);
+        route->set_partition_id(0);
+        route->set_slice_mode(static_cast<int32_t>(CpBlockSliceMode::NONE));
+        route->set_slice_count(1);
+        route->set_slice_index(0);
+        auto* layer_block = route->add_layer_blocks();
+        layer_block->set_layer_id(tag == main_tag ? 0 : 1);
+        layer_block->set_cache_tag(tag);
+        layer_block->add_cache_keys(tag == main_tag ? 101 : 102);
+        layer_block->add_block_ids(0);
+    }
+
+    FunctionResponsePB response;
+    connector->executeFunction(request, response);
+
+    const auto calls = converter->conversionCalls();
+    ASSERT_EQ(calls.size(), 2u);
+    std::set<std::string> tags;
+    for (const auto& call : calls) {
+        EXPECT_EQ(call.layer_id, 0);
+        tags.insert(call.cache_tag);
+    }
+    EXPECT_EQ(tags, (std::set<std::string>{main_tag, draft_tag}));
 }
 
 TEST_F(P2PConnectorTest, Rank1DoesNotInitializeRequestResourceStore) {

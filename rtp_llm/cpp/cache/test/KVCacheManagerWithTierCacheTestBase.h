@@ -356,26 +356,12 @@ inline ModelConfig makeCompactDsv4ModelConfig() {
     return config;
 }
 
-inline void setGroupBlockNums(CacheConfig& config, uint32_t block_num) {
-    std::vector<uint32_t> block_nums(static_cast<size_t>(config.groupNums()), block_num);
-    std::vector<size_t>   kv_strides;
-    std::vector<size_t>   scale_strides;
-    kv_strides.reserve(block_nums.size());
-    scale_strides.reserve(block_nums.size());
-    for (const auto& group : config.groups()) {
-        kv_strides.push_back(group.kvBlockStrideBytes());
-        scale_strides.push_back(group.kvScaleStrideBytes());
-    }
-    config.setGroupBlockLayout(
-        config.groupTags(), std::move(block_nums), std::move(kv_strides), std::move(scale_strides));
-}
-
 inline CacheConfig makeCompactDsv4CacheConfig(uint32_t block_num, int cp_size = 1) {
     ParallelismConfig parallelism;
     parallelism.role_type                          = RoleType::PREFILL;
     parallelism.tp_size                            = cp_size;
     parallelism.prefill_cp_config.kv_cache_sharded = cp_size > 1;
-    auto config = CacheConfigCreator::createWarmupConfig(makeCompactDsv4ModelConfig(), parallelism, 0);
+    auto config = CacheConfigCreator::createWarmupConfig(makeCompactDsv4ModelConfig(), parallelism, KVCacheConfig{});
     config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     config.finalizeBlockNums(block_num, RuntimeConfig{});
     return config;
@@ -406,7 +392,7 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
 inline BatchKVCacheResourcePtr makeResource(const CacheConfig& config, size_t batch_size = 1) {
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(batch_size);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     return resource;
 }
 
@@ -483,7 +469,7 @@ inline PoolSnapshot snapshotPool(const DeviceBlockPoolPtr& pool) {
 
 inline std::vector<PoolSnapshot> snapshotDevicePools(const std::shared_ptr<KVCacheManager>& manager) {
     std::vector<PoolSnapshot> snapshots;
-    const auto                groups = manager->coordinator_manager_->cacheGroups();
+    const auto                groups = manager->coordinator_manager_->allCacheGroups();
     snapshots.reserve(groups.size());
     for (const auto& group : groups) {
         snapshots.push_back(snapshotPool(group->blockPool()));
@@ -628,25 +614,25 @@ expectDsv4TierTopology(const std::shared_ptr<KVCacheManager>& manager, const Cac
     ASSERT_NE(manager, nullptr);
     const auto cache = manager->blockTreeCache();
     ASSERT_NE(cache, nullptr);
-    ASSERT_EQ(config.groupNums(), kDsv4GroupCount);
-    ASSERT_EQ(publishedGroupTags(config.topology()), kDsv4Tags);
-    ASSERT_EQ(publishedGroupTypes(config.topology()), kDsv4Types);
+    ASSERT_EQ(config.mainTopology().groups().size(), kDsv4GroupCount);
+    ASSERT_EQ(publishedGroupTags(config.mainTopology()), kDsv4Tags);
+    ASSERT_EQ(publishedGroupTypes(config.mainTopology()), kDsv4Types);
     ASSERT_EQ(config.reuse_cache_tail_blocks, std::numeric_limits<int>::max());
 
-    const auto coordinator_groups = manager->coordinator_manager_->cacheGroups();
+    const auto coordinator_groups = manager->coordinator_manager_->allCacheGroups();
     ASSERT_EQ(coordinator_groups.size(), static_cast<size_t>(kDsv4GroupCount));
     std::unordered_set<const IBlockPool*> unique_device_pools;
     for (int group_id = 0; group_id < kDsv4GroupCount; ++group_id) {
         const auto& group = coordinator_groups[static_cast<size_t>(group_id)];
         ASSERT_NE(group, nullptr);
         // Subsequent pool snapshots retain this verified topology order.
-        ASSERT_EQ(group->tag(), config.groupTags()[static_cast<size_t>(group_id)]);
+        ASSERT_EQ(group->tag(), config.mainTopology().groupTags()[static_cast<size_t>(group_id)]);
         ASSERT_NE(group->blockPool(), nullptr);
         EXPECT_TRUE(unique_device_pools.emplace(group->blockPool().get()).second)
             << "device pool must be independent, group=" << group_id;
         EXPECT_GT(group->blockPool()->freeBlocksNum(), 0u) << "group=" << group_id;
-        EXPECT_EQ(isReusableGroup(config, config.groupTags()[static_cast<size_t>(group_id)]),
-                  config.groupTags()[static_cast<size_t>(group_id)] != "hca_state");
+        EXPECT_EQ(isReusableGroup(config, config.mainTopology().groupTags()[static_cast<size_t>(group_id)]),
+                  config.mainTopology().groupTags()[static_cast<size_t>(group_id)] != "hca_state");
     }
     EXPECT_EQ(unique_device_pools.size(), static_cast<size_t>(kDsv4GroupCount));
 
@@ -686,7 +672,7 @@ expectDsv4TierTopology(const std::shared_ptr<KVCacheManager>& manager, const Cac
             ++membership_count[tag];
         }
     }
-    for (const auto& tag : config.groupTags()) {
+    for (const auto& tag : config.allGroupTags()) {
         const bool hca_state = tag == "hca_state";
         EXPECT_EQ(membership_count[tag], hca_state ? 0u : 1u) << "group=" << tag;
     }
@@ -877,17 +863,17 @@ inline bool fillGroupBlockPayload(const std::shared_ptr<KVCacheManager>& manager
     if (manager == nullptr) {
         return false;
     }
-    const auto groups = manager->coordinator_manager_->cacheGroups();
+    const auto groups = manager->coordinator_manager_->allCacheGroups();
     const auto group  = std::find_if(
         groups.begin(), groups.end(), [&](const auto& candidate) { return candidate && candidate->tag() == tag; });
-    const auto& tags        = config.groupTags();
+    const auto& tags        = config.allGroupTags();
     const auto  pattern_row = std::find(tags.begin(), tags.end(), tag);
     if (group == groups.end() || pattern_row == tags.end()) {
         return false;
     }
     // Preserve the fixture's original payload bytes; this row does not select a pool.
     const int   group_id  = static_cast<int>(std::distance(tags.begin(), pattern_row));
-    const auto& layer_ids = config.layerIdsForGroup(tag);
+    const auto& layer_ids = config.backedLayerIdsForGroup(tag);
     if (layer_ids.empty()) {
         return false;
     }
@@ -911,17 +897,17 @@ inline bool groupBlockPayloadMatches(const std::shared_ptr<KVCacheManager>& mana
     if (manager == nullptr) {
         return false;
     }
-    const auto groups = manager->coordinator_manager_->cacheGroups();
+    const auto groups = manager->coordinator_manager_->allCacheGroups();
     const auto group  = std::find_if(
         groups.begin(), groups.end(), [&](const auto& candidate) { return candidate && candidate->tag() == tag; });
-    const auto& tags        = config.groupTags();
+    const auto& tags        = config.allGroupTags();
     const auto  pattern_row = std::find(tags.begin(), tags.end(), tag);
     if (group == groups.end() || pattern_row == tags.end()) {
         return false;
     }
     // Preserve the fixture's original payload bytes; this row does not select a pool.
     const int   group_id  = static_cast<int>(std::distance(tags.begin(), pattern_row));
-    const auto& layer_ids = config.layerIdsForGroup(tag);
+    const auto& layer_ids = config.backedLayerIdsForGroup(tag);
     if (layer_ids.empty()) {
         return false;
     }
@@ -936,14 +922,14 @@ inline bool groupBlockPayloadMatches(const std::shared_ptr<KVCacheManager>& mana
 
 inline bool
 fillSeedPayload(const std::shared_ptr<KVCacheManager>& manager, const CacheConfig& config, const SeededPrefix& seed) {
-    if (manager == nullptr || seed.blocks_by_group.size() != static_cast<size_t>(config.groupNums())) {
+    if (manager == nullptr || seed.blocks_by_group.size() != static_cast<size_t>(config.allGroupNums())) {
         return false;
     }
-    const auto groups = manager->coordinator_manager_->cacheGroups();
+    const auto groups = manager->coordinator_manager_->allCacheGroups();
     if (groups.size() != seed.blocks_by_group.size()) {
         return false;
     }
-    for (const auto& tag : config.groupTags()) {
+    for (const auto& tag : config.allGroupTags()) {
         if (!isReusableGroup(config, tag)) {
             continue;
         }
@@ -974,10 +960,10 @@ inline bool fillCpCanonicalSeedPayload(const std::shared_ptr<KVCacheManager>& ma
                                        const CacheConfig&                     config,
                                        const CPSlotMapper&                    mapper,
                                        const SeededPrefix&                    seed) {
-    if (manager == nullptr || seed.blocks_by_group.size() != static_cast<size_t>(config.groupNums())) {
+    if (manager == nullptr || seed.blocks_by_group.size() != static_cast<size_t>(config.allGroupNums())) {
         return false;
     }
-    for (const auto& tag : config.groupTags()) {
+    for (const auto& tag : config.allGroupTags()) {
         if (!isReusableGroup(config, tag)) {
             continue;
         }
@@ -1091,7 +1077,7 @@ inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&          
         const size_t reuse_begin = logical_reuse_blocks - reuse_count;
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
             const auto& tag        = group_set->groupTags()[member_index];
-            const auto  group_type = config.topology().group(tag).policy.group_type;
+            const auto  group_type = config.group(tag).policy.group_type;
             if ((group_type == CacheGroupType::FULL && !mapper.blockRoundRobinGroup(config, tag))
                 || (group_type == CacheGroupType::SWA && !mapper.compactLastRankGroup(config, tag))) {
                 return false;
@@ -1242,7 +1228,7 @@ inline std::optional<SeededPrefix> seedDevicePrefix(const std::shared_ptr<KVCach
     }
 
     // Transfer tests seed a complete historical path independently of request retention.
-    for (const auto& group : manager->coordinator_manager_->cacheGroups()) {
+    for (const auto& group : manager->coordinator_manager_->allCacheGroups()) {
         if (!group->prefixReuseEnabled()) {
             continue;
         }
@@ -1259,8 +1245,8 @@ inline std::optional<SeededPrefix> seedDevicePrefix(const std::shared_ptr<KVCach
 
     seed.full_cache_keys = seed.resource->cacheKeys();
     seed.cache_keys      = seed.full_cache_keys;
-    seed.blocks_by_group.reserve(static_cast<size_t>(config.groupNums()));
-    for (const auto& tag : config.groupTags()) {
+    seed.blocks_by_group.reserve(static_cast<size_t>(config.allGroupNums()));
+    for (const auto& tag : config.allGroupTags()) {
         seed.blocks_by_group.emplace(tag, seed.resource->blocks(0, tag));
     }
 
@@ -1301,8 +1287,8 @@ inline std::optional<SeededPrefix> seedCpCanonicalDevicePrefix(const std::shared
 
     seed.full_cache_keys = seed.resource->cacheKeys();
     seed.cache_keys      = mapper->canonicalCacheKeys(seed.full_cache_keys);
-    seed.blocks_by_group.reserve(static_cast<size_t>(config.groupNums()));
-    for (const auto& tag : config.groupTags()) {
+    seed.blocks_by_group.reserve(static_cast<size_t>(config.allGroupNums()));
+    for (const auto& tag : config.allGroupTags()) {
         seed.blocks_by_group.emplace(tag, seed.resource->blocks(0, tag));
     }
 

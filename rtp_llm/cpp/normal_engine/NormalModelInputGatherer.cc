@@ -584,14 +584,10 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
         model_input.mm_features_spans = torch::empty({(int64_t)multimodal_features_len, 3}, pinned_i64);
     }
 
-    model_input.kv_block_stride_bytes     = config_.block_stride_bytes;
-    model_input.kv_scale_stride_bytes     = config_.scale_stride_bytes;
-    model_input.seq_size_per_block        = config_.seq_size_per_block;
-    model_input.kernel_seq_size_per_block = config_.kernel_seq_size_per_block;
-    model_input.pd_separation             = config_.role_type == RoleType::PREFILL;
-    model_input.warmup                    = config_.warm_up;
-    model_input.use_opaque_kv_cache_store = config_.use_opaque_kv_cache_store;
-    model_input.is_fake_stream            = stream_groups.isFakeStream();
+    model_input.seq_size_per_block = config_.seq_size_per_block;
+    model_input.pd_separation      = config_.role_type == RoleType::PREFILL;
+    model_input.warmup             = config_.warm_up;
+    model_input.is_fake_stream     = stream_groups.isFakeStream();
 
     return model_input;
 }
@@ -986,6 +982,8 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
 
     auto fill_one_stream = [&](const GenerateStreamPtr& stream, int& batch_idx, bool decode) {
         if (decode && stream->hasMtpCacheSnapshot()) {
+            RTP_LLM_CHECK_WITH_INFO(group_tags == config_.kv_cache_group_tags,
+                                    "MTP kernel snapshot requires configured cache group order");
             ++batch_idx;
             return;
         }
@@ -1035,15 +1033,9 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
                                     "MTP kernel snapshot group count differs from gathered table");
             RTP_LLM_CHECK_WITH_INFO(source.size(2) <= device_tensor.size(2),
                                     "MTP kernel snapshot exceeds gathered table width");
-            for (size_t row = 0; row < group_tags.size(); ++row) {
-                const auto position =
-                    std::find(config_.kv_cache_group_tags.begin(), config_.kv_cache_group_tags.end(), group_tags[row]);
-                const auto source_row = std::distance(config_.kv_cache_group_tags.begin(), position);
-                device_tensor.select(0, row)
-                    .select(0, batch_idx)
-                    .narrow(0, 0, source.size(2))
-                    .copy_(source.select(0, source_row).select(0, 0), /*non_blocking=*/true);
-            }
+            device_tensor.select(1, batch_idx)
+                .narrow(1, 0, source.size(2))
+                .copy_(source.select(1, 0), /*non_blocking=*/true);
             ++batch_idx;
         } else {
             batch_idx += stream->currentBatchSize();

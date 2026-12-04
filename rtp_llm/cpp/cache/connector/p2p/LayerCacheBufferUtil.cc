@@ -2,10 +2,8 @@
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/LinearTpCacheLayout.h"
-#include <algorithm>
 #include <exception>
 #include <map>
-#include <stdexcept>
 #include <utility>
 
 namespace rtp_llm {
@@ -21,255 +19,110 @@ std::string bufferContext(const LayerCacheBuffer& buffer, int64_t key, int32_t b
 }
 // The same physical-tail/end-key projection used by ExecOps publication.
 // A state block can cover multiple base keys even when transport CP is one.
-std::map<size_t, size_t> stateProjection(const GroupBase& group, size_t key_count, size_t key_tokens) {
-    if (key_tokens == 0 || group.seqSizePerBlock() == 0 || group.seqSizePerBlock() % key_tokens != 0) {
-        throw std::invalid_argument("invalid group/cache-key token stride");
-    }
-    const size_t             span  = group.seqSizePerBlock() / key_tokens;
+std::map<size_t, size_t> stateProjection(const CacheGroupPolicy& policy, size_t span, size_t key_count) {
     const size_t             slots = key_count / span + (key_count % span != 0);
     std::map<size_t, size_t> result;
     // The group span already incorporates CP scaling. Do not compact it again.
-    for (const auto& pair : buildCacheStorePlan(group.policy, slots, 0, true, 0, 1, span, key_count)) {
+    for (const auto& pair : buildCacheStorePlan(policy, slots, 0, true, 0, 1, span, key_count)) {
         result.emplace(static_cast<size_t>(pair.key_index), static_cast<size_t>(pair.offset_index));
     }
     return result;
 }
-}  // namespace
 
-ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
-LayerCacheBufferUtil::convert(KVCacheResource&     resource,
-                              const CacheTopology& topology,
-                              int                  start_block_idx,
-                              int                  block_count,
-                              int                  cp_rank,
-                              int                  cp_size,
-                              size_t               cache_key_tokens_per_block) {
-    std::vector<std::shared_ptr<LayerCacheBuffer>> result;
-    for (const auto& layer : topology.layers()) {
-        auto buffers = convertLayer(resource,
-                                    topology,
-                                    layer.layer_id,
-                                    start_block_idx,
-                                    block_count,
-                                    cp_rank,
-                                    cp_size,
-                                    cache_key_tokens_per_block);
-        if (!buffers.ok()) {
-            return buffers.status();
-        }
-        for (auto& buffer : buffers.value()) {
-            result.push_back(std::move(buffer));
-        }
-    }
-    return std::move(result);
-}
-
-ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
-LayerCacheBufferUtil::convertLayer(KVCacheResource&     resource,
-                                   const CacheTopology& topology,
-                                   int                  layer_id,
-                                   int                  start_block_idx,
-                                   int                  block_count,
-                                   int                  cp_rank,
-                                   int                  cp_size,
-                                   size_t               cache_key_tokens_per_block) {
-    std::vector<std::shared_ptr<LayerCacheBuffer>> result;
-    if (layer_id < 0 || static_cast<size_t>(layer_id) >= topology.layers().size()) {
-        return conversionError("layer=" + std::to_string(layer_id) + ": invalid layer");
-    }
-    for (const auto& group : topology.groupsForLayer(layer_id)) {
-        auto buffer = convertLayerTag(resource,
-                                      group.get(),
-                                      layer_id,
-                                      start_block_idx,
-                                      block_count,
-                                      cp_rank,
-                                      cp_size,
-                                      cache_key_tokens_per_block);
-        if (!buffer.ok()) {
-            return buffer.status();
-        }
-        if (buffer.value()) {
-            result.push_back(std::move(buffer.value()));
-        }
-    }
-    return std::move(result);
-}
-
-ErrorResult<std::shared_ptr<LayerCacheBuffer>>
-LayerCacheBufferUtil::convertLayerTag(KVCacheResource& resource,
-                                      const GroupBase& group,
-                                      int              layer_id,
-                                      int              start_block_idx,
-                                      int              block_count,
-                                      int              cp_rank,
-                                      int              cp_size,
-                                      size_t           cache_key_tokens_per_block) {
-    const size_t      count   = resource.cacheKeys().size();
-    const std::string context = "layer=" + std::to_string(layer_id) + " tag=" + group.tag;
-    if (cp_size <= 0 || cp_rank < 0 || cp_rank >= cp_size || start_block_idx < 0 || block_count < -1
-        || static_cast<size_t>(start_block_idx) > count) {
-        return conversionError(context + ": invalid range or CP rank/size");
-    }
-    size_t begin = static_cast<size_t>(start_block_idx);
-    if (block_count > 0 && static_cast<size_t>(block_count) > count - begin) {
-        return conversionError(context + ": requested block range exceeds cache keys");
-    }
-    const size_t end = block_count >= 0 ? begin + static_cast<size_t>(block_count) : count;
-    std::vector<size_t> positions;
-    if (group.policy.group_type != CacheGroupType::FULL) {
-        try {
-            for (const auto& [pos, slot] : stateProjection(group, count, cache_key_tokens_per_block)) {
-                (void)slot;
-                if (pos >= begin && pos < end) {
-                    positions.push_back(pos);
-                }
-            }
-        } catch (const std::exception& error) {
-            return conversionError(context + ": " + error.what());
-        }
-    } else {
-        if (group.policy.active_tail_blocks > 0) {
-            const size_t tail = static_cast<size_t>(group.policy.active_tail_blocks);
-            begin             = std::max(begin, end > tail ? end - tail : 0);
-        }
-        for (size_t pos = begin; pos < end; ++pos) {
-            if (CPSlotMapper::physicalBlockPosition(group.policy, pos, count, cp_rank, cp_size)) {
-                positions.push_back(pos);
-            }
-        }
-    }
-    try {
-        const auto& blocks = resource.blocksForLayer(layer_id, group.tag);
-        const bool state_group = group.policy.group_type != CacheGroupType::FULL;
-        const auto state_slots = state_group ? stateProjection(group, count, cache_key_tokens_per_block) :
-                                               std::map<size_t, size_t>{};
-        std::vector<size_t> available;
-        for (size_t pos : positions) {
-            std::optional<size_t> physical;
-            if (state_group) {
-                const auto it = state_slots.find(pos);
-                if (it != state_slots.end()) {
-                    physical = it->second;
-                }
-            } else {
-                physical = CPSlotMapper::physicalBlockPosition(group.policy, pos, count, cp_rank, cp_size);
-            }
-            if (!physical || *physical >= blocks.size()) {
-                return conversionError(context + ": physical block position out of range");
-            }
-            // Inventory publishes only available blocks; required routes remain strict below.
-            if (!isNullBlockIdx(blocks[*physical])) {
-                available.push_back(pos);
-            }
-        }
-        return convertLayerTagForRoute(
-            resource, group, layer_id, available, cp_rank, cp_size, cache_key_tokens_per_block);
-    } catch (const std::exception& error) {
-        return conversionError(context + ": " + error.what());
-    }
-}
-
-ErrorResult<std::shared_ptr<LayerCacheBuffer>>
-LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resource,
-                                              const GroupBase&           group,
-                                              int                        layer_id,
-                                              const std::vector<size_t>& logical_positions,
-                                              int                        cp_rank,
-                                              int                        cp_size,
-                                              size_t                     cache_key_tokens_per_block,
-                                              bool                       shared_pp_block_table) {
-    const std::string context = "layer=" + std::to_string(layer_id) + " tag=" + group.tag;
+ErrorResult<std::map<int64_t, int>> projectRouteBlocks(const KVCacheResource&     resource,
+                                                       const std::string&         tag,
+                                                       const std::string&         context,
+                                                       const CacheGroupPolicy&    policy,
+                                                       size_t                     group_tokens,
+                                                       const std::vector<size_t>& logical_positions,
+                                                       int                        cp_rank,
+                                                       int                        cp_size,
+                                                       size_t                     cache_key_tokens_per_block) try {
+    const auto& keys   = resource.cacheKeys();
+    const auto& blocks = resource.blocks(tag);
     if (cp_size <= 0 || cp_rank < 0 || cp_rank >= cp_size) {
         return conversionError(context + ": invalid CP rank/size");
     }
-    if (logical_positions.empty()) {
-        return std::shared_ptr<LayerCacheBuffer>{};
+    const bool state_group = policy.group_type != CacheGroupType::FULL;
+    if (state_group
+        && (cache_key_tokens_per_block == 0 || group_tokens == 0 || group_tokens % cache_key_tokens_per_block != 0)) {
+        return conversionError(context + ": invalid group/cache-key token stride");
     }
-    try {
-        const auto& keys   = resource.cacheKeys();
-        // The PP scheduler has already checked target-layer ownership. The
-        // shared allocation is keyed by tag in the Stage 0 resource.
-        const auto& blocks =
-            shared_pp_block_table ? resource.blocks(group.tag) : resource.blocksForLayer(layer_id, group.tag);
-        auto        buffer = std::make_shared<LayerCacheBuffer>(layer_id, group.tag);
-        const bool  state_group = group.policy.group_type != CacheGroupType::FULL;
-        const auto  state_slots =
-            state_group ? stateProjection(group, keys.size(), cache_key_tokens_per_block) : std::map<size_t, size_t>{};
-        // Resolve every requested key exactly; an inactive/missing slot is an error, never a silent skip.
-        for (size_t pos : logical_positions) {
-            const std::string pos_context = context + " logical_pos=" + std::to_string(pos);
-            if (pos >= keys.size()) {
-                return conversionError(pos_context
-                                       + " cache_key=<missing> block_id=<missing>: logical position out of range");
-            }
-            std::optional<size_t> physical;
-            if (state_group) {
-                const auto it = state_slots.find(pos);
-                if (it != state_slots.end()) {
-                    physical = it->second;
-                }
-            } else {
-                physical = CPSlotMapper::physicalBlockPosition(group.policy, pos, keys.size(), cp_rank, cp_size);
-            }
-            const std::string key_context = pos_context + " cache_key=" + std::to_string(keys[pos]);
-            if (!physical || *physical >= blocks.size()) {
-                return conversionError(key_context + " block_id=<missing> physical_pos="
-                                       + (physical ? std::to_string(*physical) : "<missing>")
-                                       + " key_tokens=" + std::to_string(cache_key_tokens_per_block)
-                                       + " group_tokens=" + std::to_string(group.seqSizePerBlock())
-                                       + ": required physical block is missing");
-            }
-            if (isNullBlockIdx(blocks[*physical]) || blocks[*physical] < 0) {
-                return conversionError(key_context + " block_id=" + std::to_string(blocks[*physical])
-                                       + " physical_pos=" + std::to_string(*physical)
-                                       + " key_tokens=" + std::to_string(cache_key_tokens_per_block) + " group_tokens="
-                                       + std::to_string(group.seqSizePerBlock()) + ": null/invalid block");
-            }
-            if (buffer->blockIdMap().count(keys[pos])) {
-                return conversionError(bufferContext(*buffer, keys[pos], blocks[*physical]) + ": duplicate cache key");
-            }
-            buffer->addBlockId(keys[pos], blocks[*physical]);
+    std::map<int64_t, int> block_ids;
+    const auto state_slots = state_group
+                                 ? stateProjection(policy, group_tokens / cache_key_tokens_per_block, keys.size())
+                                 : std::map<size_t, size_t>{};
+    // An inactive or missing publication key fails the request.
+    for (size_t pos : logical_positions) {
+        const std::string pos_context = context + " logical_pos=" + std::to_string(pos);
+        if (pos >= keys.size()) {
+            return conversionError(pos_context
+                                   + " cache_key=<missing> block_id=<missing>: logical position out of range");
         }
-        if (buffer->blockIdMap().size() != logical_positions.size()) {
-            return conversionError(context + ": incomplete route key set");
+        std::optional<size_t> physical;
+        if (state_group) {
+            const auto it = state_slots.find(pos);
+            if (it != state_slots.end()) {
+                physical = it->second;
+            }
+        } else {
+            physical = CPSlotMapper::physicalBlockPosition(policy, pos, keys.size(), cp_rank, cp_size);
         }
-        return std::move(buffer);
-    } catch (const std::exception& error) {
-        return conversionError(context + ": " + error.what());
+        const std::string key_context = pos_context + " cache_key=" + std::to_string(keys[pos]);
+        if (!physical || *physical >= blocks.size()) {
+            return conversionError(
+                key_context + " block_id=<missing> physical_pos=" + (physical ? std::to_string(*physical) : "<missing>")
+                + " key_tokens=" + std::to_string(cache_key_tokens_per_block)
+                + " group_tokens=" + std::to_string(group_tokens) + ": required physical block is missing");
+        }
+        if (isNullBlockIdx(blocks[*physical]) || blocks[*physical] < 0) {
+            return conversionError(key_context + " block_id=" + std::to_string(blocks[*physical])
+                                   + " physical_pos=" + std::to_string(*physical)
+                                   + " key_tokens=" + std::to_string(cache_key_tokens_per_block)
+                                   + " group_tokens=" + std::to_string(group_tokens) + ": null/invalid block");
+        }
+        if (!block_ids.emplace(keys[pos], blocks[*physical]).second) {
+            return conversionError(key_context + " block_id=" + std::to_string(blocks[*physical]) + ": duplicate cache key");
+        }
     }
+    return std::move(block_ids);
+} catch (const std::exception& error) {
+    return conversionError(context + ": " + error.what());
 }
 
-ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
-LayerCacheBufferUtil::convertTagForRoute(KVCacheResource&           resource,
-                                         const CacheTopology&       topology,
-                                         const std::string&         cache_tag,
-                                         const std::vector<size_t>& positions,
-                                         int                        cp_rank,
-                                         int                        cp_size,
-                                         size_t                     cache_key_tokens_per_block,
-                                         int                        layer_end) {
-    std::vector<std::shared_ptr<LayerCacheBuffer>> result;
-    if (positions.empty()) {
-        return std::move(result);
-    }
-    const auto group = std::find_if(
-        topology.groups().begin(), topology.groups().end(), [&](const auto& entry) { return entry.tag == cache_tag; });
-    if (group == topology.groups().end() || topology.layerIdsForGroup(cache_tag).empty()) {
-        return conversionError("tag=" + cache_tag + ": non-empty route has no topology layers");
-    }
-    for (int layer_id : topology.layerIdsForGroup(cache_tag)) {
-        if (layer_id >= layer_end) {
-            continue;
-        }
-        auto buffer = convertLayerTagForRoute(
-            resource, *group, layer_id, positions, cp_rank, cp_size, cache_key_tokens_per_block);
-        if (!buffer.ok()) {
-            return buffer.status();
-        }
-        result.push_back(std::move(buffer.value()));
-    }
-    return std::move(result);
+}  // namespace
+
+ErrorResult<std::map<int64_t, int>>
+LayerCacheBufferUtil::projectGroupRouteBlocks(const KVCacheResource&     resource,
+                                              const GroupBase&           group,
+                                              const std::vector<size_t>& positions,
+                                              int                        cp_rank,
+                                              int                        cp_size,
+                                              size_t                     cache_key_tokens_per_block) {
+    const std::string context = "tag=" + group.tag;
+    return projectRouteBlocks(resource,
+                              group.tag,
+                              context,
+                              group.policy,
+                              group.seqSizePerBlock(),
+                              positions,
+                              cp_rank,
+                              cp_size,
+                              cache_key_tokens_per_block);
+}
+
+ErrorResult<std::map<int64_t, int>> LayerCacheBufferUtil::projectPipelineRouteBlocks(
+    const KVCacheResource& resource, const TransferRoute& route, const std::vector<size_t>& positions) {
+    const std::string context = "PP route=" + std::to_string(route.route_id) + " tag=" + route.cache_tag;
+    return projectRouteBlocks(resource,
+                              route.cache_tag,
+                              context,
+                              route.dst_group_policy,
+                              route.group_tokens_per_block,
+                              positions,
+                              route.dst_physical_cp_rank,
+                              route.dst_physical_cp_size,
+                              route.cache_key_tokens_per_block);
 }
 
 ErrorResult<transfer::KeyBlockInfoMap>

@@ -24,6 +24,7 @@
 #include <torch/library.h>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "kmonitor/client/MetricType.h"
 #include "kmonitor/client/core/MetricsRecord.h"
@@ -443,10 +444,7 @@ struct GroupSpec {
 
 CacheConfig makeCacheConfig(const std::vector<GroupSpec>& groups) {
     CacheConfig config;
-    config.dtype                     = DataType::TYPE_INT8;
-    config.layer_num                 = 1;
-    config.seq_size_per_block        = groups.front().tokens_per_block;
-    config.use_opaque_kv_cache_store = true;
+    config.seq_size_per_block = groups.front().tokens_per_block;
 
     std::vector<GroupBase>   topology_groups;
     std::vector<std::string> layer_tags;
@@ -466,7 +464,8 @@ CacheConfig makeCacheConfig(const std::vector<GroupSpec>& groups) {
     LayerBase layer;
     layer.layer_id   = kLayerId;
     layer.group_tags = std::move(layer_tags);
-    config.setTopology(std::move(topology_groups), {std::move(layer)});
+    config.setTopology(0, std::move(topology_groups), {std::move(layer)});
+    ::rtp_llm::test::setTestModuleAttributes(config, DataType::TYPE_INT8, false, false, false, true);
     return config;
 }
 
@@ -542,9 +541,11 @@ struct LayoutAndBases {
 LayoutAndBases makeLayout(const CacheConfig& config) {
     GroupedCacheLayerLayout::GroupLayouts layouts;
     std::map<std::string, uintptr_t>      bases;
-    for (const auto& group : config.topology().groups()) {
-        if (config.topology().layerIdsForGroup(group.tag).empty()) {
-            layouts.emplace(group.tag, CacheLayerLayout(std::vector<BlockBufferPtrInfo>(config.layer_num)));
+    for (const auto& group : config.mainTopology().groups()) {
+        if (config.mainTopology().layerIdsForGroup(group.tag).empty()) {
+            layouts.emplace(group.tag,
+                            CacheLayerLayout(std::vector<BlockBufferPtrInfo>(
+                                config.backedModuleLayerRange(kMainCacheModuleId).size)));
             continue;
         }
         auto storage =
@@ -554,7 +555,7 @@ LayoutAndBases makeLayout(const CacheConfig& config) {
         layouts.emplace(group.tag,
                         CacheLayerLayout(std::vector<BlockBufferPtrInfo>{{std::move(storage), torch::Tensor()}}));
     }
-    return {GroupedCacheLayerLayout(config.topologyPtr(), std::move(layouts)), std::move(bases)};
+    return {GroupedCacheLayerLayout(config.topologyPtr(kMainCacheModuleId), std::move(layouts)), std::move(bases)};
 }
 
 class RecordingCacheStore: public CacheStore {
@@ -678,9 +679,7 @@ GptModelInputs makeInputs(const std::vector<int32_t>&     input_lengths,
                           size_t                          cache_keys_width,
                           const std::vector<int32_t>&     block_ids,
                           const std::vector<std::string>& group_tags,
-                          size_t                          block_table_width,
-                          size_t                          global_tokens_per_block,
-                          size_t                          global_stride_bytes) {
+                          size_t                          block_table_width) {
     const size_t batch_size = input_lengths.size();
     const size_t token_count =
         static_cast<size_t>(std::accumulate(input_lengths.begin(), input_lengths.end(), int32_t{0}));
@@ -715,12 +714,7 @@ GptModelInputs makeInputs(const std::vector<int32_t>&     input_lengths,
     inputs.request_pd_separation    = pinnedBoolTensor(batch_size, true);
     inputs.cache_keys =
         pinnedLongTensor(cache_keys, {static_cast<int64_t>(batch_size), static_cast<int64_t>(cache_keys_width)});
-    inputs.seq_size_per_block        = global_tokens_per_block;
-    inputs.kernel_seq_size_per_block = global_tokens_per_block;
-    inputs.kv_block_stride_bytes     = global_stride_bytes;
-    inputs.kv_scale_stride_bytes     = 0;
     inputs.pd_separation             = true;
-    inputs.use_opaque_kv_cache_store = true;
     return inputs;
 }
 
@@ -857,9 +851,7 @@ Scenario makeMultiTagScenario() {
                              /*cache_keys_width=*/4,
                              /*block_ids=*/{1, 2, -1, -1, 3, 4, 5, 6},
                              /*group_tags=*/{"full", "linear"},
-                             /*block_table_width=*/4,
-                             /*global_tokens_per_block=*/2,
-                             /*global_stride_bytes=*/24);
+                             /*block_table_width=*/4);
     return {std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
 }
 
@@ -872,9 +864,7 @@ Scenario makeContextParallelScenario(size_t tp_rank) {
                              /*cache_keys_width=*/6,
                              /*block_ids=*/{3, 4, 5, 6, 7, 8, 1, 2, 3, -1, -1, -1},
                              /*group_tags=*/{"linear", "full"},
-                             /*block_table_width=*/6,
-                             /*global_tokens_per_block=*/1,
-                             /*global_stride_bytes=*/24);
+                             /*block_table_width=*/6);
     Scenario scenario{std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
     scenario.parallelism.tp_size                            = 2;
     scenario.parallelism.tp_rank                            = tp_rank;
@@ -894,9 +884,7 @@ Scenario makeCaptureScenario(bool context_parallel, bool publisher_owner, bool f
                    /*cache_keys_width=*/context_parallel ? 3 : 2,
                    /*block_ids=*/context_parallel ? std::vector<int32_t>{1, 2, 3} : std::vector<int32_t>{1, -1, 2, 3},
                    /*group_tags=*/{"default"},
-                   /*block_table_width=*/context_parallel ? 3 : 2,
-                   /*global_tokens_per_block=*/2,
-                   /*global_stride_bytes=*/16);
+                   /*block_table_width=*/context_parallel ? 3 : 2);
     Scenario scenario{std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
     scenario.inputs.skip_lm_head          = true;
     scenario.inputs.capture_hidden_states = true;
@@ -931,19 +919,20 @@ Scenario makeFinalNormParityScenario(bool capture_hidden_states) {
 }
 
 Scenario makeMtpScenario() {
-    auto main_config  = makeCacheConfig({{"main", 4, 16}});
-    auto draft_config = std::make_shared<CacheConfig>(makeCacheConfig({{"draft", 2, 32}}));
-    auto layout       = makeLayout(*draft_config);
-    main_config.mtp_sub_configs.push_back(draft_config);
+    auto main_config = ::rtp_llm::test::makeSingleLayerCacheConfig(
+        ::rtp_llm::test::makeMhaSpec("main", 4, DataType::TYPE_FP16, 1, 1), CacheGroupType::FULL, kPhysicalBlocks);
+    auto draft_config = makeCacheConfig({{"draft", 2, 32}});
+    main_config.seq_size_per_block = draft_config.seq_size_per_block;
+    auto layout = makeLayout(draft_config);
+    main_config                    = ::rtp_llm::test::createCacheConfigWithModules(
+        main_config, {main_config.topologyPtr(0), draft_config.topologyPtr(0)});
     auto     inputs = makeInputs(/*input_lengths=*/{4},
                              /*request_ids=*/{401},
                              /*cache_keys=*/{4101, 4102},
                              /*cache_keys_width=*/2,
                              /*block_ids=*/{1, 2},
                              /*group_tags=*/{"draft"},
-                             /*block_table_width=*/2,
-                             /*global_tokens_per_block=*/2,
-                             /*global_stride_bytes=*/32);
+                             /*block_table_width=*/2);
     Scenario scenario{
         std::move(main_config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
     scenario.model_id               = 7;
@@ -954,14 +943,14 @@ Scenario makeMtpScenario() {
 Scenario makeScenario(const std::string& name) {
     if (name == "cyclic_chunk_views") {
         auto config      = makeCacheConfig({{"swa", 2, 24}, {"full", 2, 16}});
-        auto groups      = config.topology().groups();
-        auto& swa_group                      = groups.at(config.topology().groupIdForTag("swa"));
-        auto& full_group                     = groups.at(config.topology().groupIdForTag("full"));
+        auto  groups      = config.mainTopology().groups();
+        auto& swa_group   = groups.at(::rtp_llm::test::groupRowForTest(config.mainTopology(), "swa"));
+        auto& full_group  = groups.at(::rtp_llm::test::groupRowForTest(config.mainTopology(), "full"));
         swa_group.policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
         auto full_spec                      = full_group.spec->clone();
         full_spec->kernel_seq_size_per_block = 1;
         full_group.spec                      = std::move(full_spec);
-        config.setTopology(std::move(groups), {LayerBase{kLayerId, {"swa", "full"}}});
+        config.setTopology(0, std::move(groups), {LayerBase{kLayerId, {"swa", "full"}}});
         auto layout = makeLayout(config);
         // Both chunk rows use cyclic execution banks, but only the final
         // SWA row exposes its owned tail blocks to cache-store publication.
@@ -971,9 +960,7 @@ Scenario makeScenario(const std::string& name) {
                                  /*cache_keys_width=*/4,
                                  /*block_ids=*/{-1, -1, 3, 4, -1, -1, -1, -1, 1, 2, 3, 4, 5, 6, 0, 0},
                                  /*group_tags=*/{"swa", "full"},
-                                 /*block_table_width=*/4,
-                                 /*global_tokens_per_block=*/2,
-                                 /*global_stride_bytes=*/24);
+                                 /*block_table_width=*/4);
         inputs.prefix_lengths                   = pinnedTensor({4, 0}, {2});
         inputs.cache_store_publish_start_tokens = pinnedTensor({4, 0}, {2});
         inputs.kv_cache_kernel_block_id         = pinnedTensor(
@@ -984,15 +971,8 @@ Scenario makeScenario(const std::string& name) {
     if (name == "cuda_lengths_host_prefix") {
         auto config           = makeCacheConfig({{"full", 128, 256}});
         auto layout           = makeLayout(config);
-        auto inputs           = makeInputs({1, 3, 4},
-                                           {501, 502, 503},
-                                           std::vector<int64_t>(24, 0),
-                                           8,
-                                           std::vector<int32_t>(24, 1),
-                                           {"full"},
-                                           8,
-                                           128,
-                                           256);
+        auto inputs           = makeInputs(
+            {1, 3, 4}, {501, 502, 503}, std::vector<int64_t>(24, 0), 8, std::vector<int32_t>(24, 1), {"full"}, 8);
         inputs.input_lengths  = inputs.input_lengths.cuda();
         inputs.prefix_lengths = pinnedTensor({128, 256, 512}, {3});
         inputs.pd_separation  = false;
@@ -1003,22 +983,22 @@ Scenario makeScenario(const std::string& name) {
     if (name == "mtp_placeholders" || name == "mtp_placeholders_extra_payload" || name == "mtp_missing_placeholder"
         || name == "single_model_extra_payload") {
         const bool single_group = name == "single_model_extra_payload";
-        auto       main_config  = makeCacheConfig({{"unused", 2, 16}, {"draft", 2, 32}, {"other", 2, 24}});
-        auto       draft_config = std::make_shared<CacheConfig>(makeCacheConfig({{"draft", 2, 32}}));
+        auto       main_config  = makeCacheConfig({{"target_only", 2, 16}});
+        auto       draft_config = makeCacheConfig({{"draft", 2, 32}});
         if (!single_group) {
-            draft_config->setTopology(main_config.topology().groups(), {LayerBase{kLayerId, {"draft"}}});
+            const auto model_groups = makeCacheConfig({{"unused", 2, 16}, {"draft", 2, 32}, {"other", 2, 24}});
+            draft_config.setTopology(0, model_groups.mainTopology().groups(), {LayerBase{kLayerId, {"draft"}}});
         }
-        auto layout = makeLayout(*draft_config);
-        main_config.mtp_sub_configs.push_back(draft_config);
+        auto layout = makeLayout(draft_config);
+        main_config = ::rtp_llm::test::createCacheConfigWithModules(
+            main_config, {main_config.topologyPtr(0), draft_config.topologyPtr(0)});
         auto inputs = makeInputs(/*input_lengths=*/{4},
                                  /*request_ids=*/{401},
                                  /*cache_keys=*/{4101, 4102},
                                  /*cache_keys_width=*/2,
                                  /*block_ids=*/{5, 6, 1, 2, 3, 4},
                                  /*group_tags=*/{"other", "draft", "unused"},
-                                 /*block_table_width=*/2,
-                                 /*global_tokens_per_block=*/2,
-                                 /*global_stride_bytes=*/16);
+                                 /*block_table_width=*/2);
         if (name == "mtp_placeholders_extra_payload") {
             inputs.kv_cache_group_tags.push_back("target_only");
             inputs.kv_cache_block_id =
@@ -1084,10 +1064,11 @@ Scenario makeScenario(const std::string& name) {
         return scenario;
     }
     if (name == "pp_boundary") {
-        auto scenario                = makeMultiTagScenario();
-        scenario.parallelism.pp_size = 3;
-        scenario.parallelism.pp_rank = 1;
-        const auto rows              = scenario.inputs.combo_tokens.numel();
+        auto scenario                              = makeMultiTagScenario();
+        scenario.parallelism.pp_size               = 3;
+        scenario.parallelism.pp_rank               = 1;
+        scenario.parallelism.pp_stage_layer_counts = {1, 1, 1};
+        const auto rows                            = scenario.inputs.combo_tokens.numel();
         const auto hidden =
             torch::arange(rows, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA)).reshape({rows, 1});
         scenario.inputs.pp_intermediates = {{"hidden_states", hidden},
@@ -1907,9 +1888,7 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
                                      /*cache_keys_width=*/1,
                                      /*block_ids=*/{0},
                                      /*group_tags=*/{"full"},
-                                     /*block_table_width=*/1,
-                                     config.group("full").seqSizePerBlock(),
-                                     config.group("full").kvBlockStrideBytes());
+                                     /*block_table_width=*/1);
             inputs.combo_tokens.add_(static_cast<int32_t>(i));
             inputs.combo_position_ids = pinnedTensor(i % 2 == 0 ? std::vector<int32_t>{0, 1, 2} :
                                                                  std::vector<int32_t>{2, 1, 0},
@@ -2033,7 +2012,7 @@ runCustomOutput(py::object py_model, py::object handler, torch::Tensor indexes, 
     }
     PyWrappedModel model(params, std::move(py_model));
 
-    auto inputs         = makeInputs({3, 3}, {1, 2}, {1, 2, 3, 4}, 2, {1, 2, 3, 4}, {"full"}, block_table_width, 4, 64);
+    auto inputs         = makeInputs({3, 3}, {1, 2}, {1, 2, 3, 4}, 2, {1, 2, 3, 4}, {"full"}, block_table_width);
     inputs.combo_tokens = torch::arange(6, torch::kInt32).pin_memory();
     inputs.pd_separation            = false;
     inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);

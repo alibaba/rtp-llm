@@ -273,7 +273,7 @@ public:
     std::vector<DeviceBlockPoolPtr>                      device_pools;
     std::vector<std::shared_ptr<HostBlockPool>>          host_pools;
     std::vector<std::shared_ptr<DiskBlockPool>>          disk_pools;
-    std::shared_ptr<const CacheTopology>                 topology;
+    std::shared_ptr<CacheTopology>                       topology;
     std::vector<MultiNodeBlocks>                         request_blocks;
     std::shared_ptr<ScriptedPerRankBlockTransferEngine>  scripted_per_rank_transfer_engine;
     std::unique_ptr<BlockTreeCache>                      cache;

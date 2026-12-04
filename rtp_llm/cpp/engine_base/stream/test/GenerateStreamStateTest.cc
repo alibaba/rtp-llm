@@ -170,9 +170,10 @@ TEST_F(GenerateStreamStateTest, testMtpSnapshotSkipsBookkeepingJoinWithinReserve
 }
 
 TEST_F(GenerateStreamStateTest, testMtpSnapshotJoinsBookkeepingAtCapacityBoundary) {
-    auto config                        = test::makeSimpleLinearCacheConfig(1, 16, 2, DataType::TYPE_FP16);
-    config.enable_linear_cache_reclaim = true;
-    auto stream                        = createStream({1, 2, 3}, false, RoleType::PDFUSION, &config);
+    auto config = test::makeSimpleLinearCacheConfig(1, 16, 2, DataType::TYPE_FP16);
+    test::setTestModuleAttributes(
+        config, DataType::TYPE_FP16, /*use_mla=*/false, /*is_sparse=*/false, /*enable_linear_cache_reclaim=*/true);
+    auto stream = createStream({1, 2, 3}, false, RoleType::PDFUSION, &config);
     stream->setReserveStep(0);
     stream->reportEvent(StreamEvents::CanRun);
     ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
@@ -355,18 +356,18 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
 
 TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthPrunesOnlyBeyondRetainedTail) {
     auto config                          = test::makeSimpleMhaCacheConfig(1, 16, 32, DataType::TYPE_INT8);
-    auto groups                          = config.topology().groups();
+    auto groups                          = config.mainTopology().groups();
     groups[0].policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
     groups[0].policy.sliding_window_size = 4;
     groups[0].policy.active_tail_blocks  = 2;
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(kMainCacheModuleId, std::move(groups), config.mainTopology().layers());
     auto stream = createStream(std::vector<int>(31, 1), false, RoleType::PDFUSION, &config);
     stream->setReserveStep(1);
     stream->reportEvent(StreamEvents::CanRun);
     ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
     stream->setIsContextStream(false);
     const auto cuda_i32       = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
-    const auto tag            = config.groupTags().front();
+    const auto tag            = config.mainTopology().groupTags().front();
     bool       observed_prune = false;
     int        host_length    = 31;
     for (int round = 0; round < 48; ++round) {
@@ -816,8 +817,8 @@ TEST_F(GenerateStreamStateTest, testIncrementalAsyncAllocationTerminatesBeforeMo
     ASSERT_EQ(stream->curBlocksNum(), 1u);
 
     const auto real_allocator = cache_manager_->coordinator_manager_;
-    ASSERT_EQ(real_allocator->groupBlockPools().size(), 1u);
-    const auto device_pool = real_allocator->groupBlockPools().front();
+    ASSERT_EQ(real_allocator->allGroupBlockPools().size(), 1u);
+    const auto device_pool = real_allocator->allGroupBlockPools().front();
     ASSERT_NE(device_pool, nullptr);
     const auto& request_blocks = stream->streamCacheResource().kvCache().blocks(/*batch_id=*/0, "default");
     ASSERT_EQ(request_blocks.size(), 1u);

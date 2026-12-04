@@ -890,12 +890,14 @@ TEST_F(PerRankBlockTransferEngineCrcTest, CorruptionDumpIncludesPhysicalLayoutAn
                               "\"layout\": \"physical_pool_geometry\"",
                               "\"layout_tile_count\": \"10\"",
                               "\"member_0_tag\": \"group1\"",
-                              "\"layout_tile_0_layer_id\": \"1\"",
+                              "\"layout_tile_0_module_id\": \"0\"",
+                              "\"layout_tile_0_module_layer_id\": \"0:1\"",
                               "\"staging_captured\": \"true\"",
                               "\"output_written\": \"true\"",
                               "\"tile_copy_stage\": \"scatter_completed\"",
                               "\"gpu_snapshot_role\": \"checked_source\""})
         EXPECT_NE(manifest.find(field), std::string::npos) << field << "\n" << manifest;
+    EXPECT_EQ(manifest.find("\"layout_tile_0_layer_id\""), std::string::npos);
     EXPECT_EQ(std::filesystem::file_size(dumps[0] / "cpu.bin"), encoded_);
     EXPECT_EQ(std::filesystem::file_size(dumps[0] / "gpu_staging.bin"), payload_);
     EXPECT_EQ(std::filesystem::file_size(dumps[0] / "checked_footer.bin"), 4u);
@@ -1051,8 +1053,8 @@ TEST_F(PerRankBlockTransferEngineCrcTest, PhysicalLayersWithReorderedTagsAndScal
     ASSERT_NO_FATAL_FAILURE(initialize(false, false, 3, 1, true));
     ASSERT_TRUE(group_->usesPhysicalPayloadGeometry());
     ASSERT_EQ(group_->groupTags(), (std::vector<std::string>{"group1", "group0"}));
-    ASSERT_EQ(group_->topologyPtr()->layerIdsForGroup("group0"), (std::vector<int>{0, 2, 4}));
-    ASSERT_EQ(group_->topologyPtr()->layerIdsForGroup("group1"), (std::vector<int>{1, 3, 5}));
+    ASSERT_EQ(group_->localLayerIdsForMember("group0"), (std::vector<int>{0, 2, 4}));
+    ASSERT_EQ(group_->localLayerIdsForMember("group1"), (std::vector<int>{1, 3, 5}));
     // 10 physical tiles rather than 9 logical tiles, with larger MTP layers.
     ASSERT_EQ(payload_, 312u);
     ASSERT_TRUE(execute(Tier::DEVICE, Tier::HOST)->success());

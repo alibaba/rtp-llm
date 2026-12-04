@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferBackendConfig.h"
@@ -9,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rtp_llm {
@@ -28,6 +31,52 @@ inline int64_t getP2PTransferListenPort(int64_t cache_store_listen_port) {
     return cache_store_listen_port > 0 ? cache_store_listen_port + 1 : cache_store_listen_port;
 }
 
+// Rendezvous keys and writeback RPCs concatenate the full module topologies on every stage.
+inline std::optional<uint32_t> p2pWireLayerId(const CacheConfig& config, size_t module_id, uint32_t module_layer) {
+    if (module_id >= config.moduleCount() || !config.topologyPtr(module_id)
+        || module_layer >= config.topology(module_id).layerCount()) {
+        return std::nullopt;
+    }
+    uint32_t wire_layer = module_layer;
+    for (size_t id = 0; id < module_id; ++id) {
+        wire_layer += static_cast<uint32_t>(config.topology(id).layerCount());
+    }
+    return wire_layer;
+}
+
+enum class P2PLayerIdSpace { Stage, Wire };
+
+inline std::optional<int> p2pModuleLayerId(const CacheConfig* config,
+                                           std::string_view   tag,
+                                           uint32_t           layer,
+                                           P2PLayerIdSpace    space = P2PLayerIdSpace::Stage) {
+    if (!config) {
+        return std::nullopt;
+    }
+    for (size_t id = 0; id < config->moduleCount(); ++id) {
+        const auto  backed   = config->backedModuleLayerRange(id);
+        const auto& topology = config->topologyPtr(id);
+        if (!topology) {
+            return std::nullopt;
+        }
+        const auto count = space == P2PLayerIdSpace::Stage ? backed.size : topology->layerCount();
+        if (layer >= count) {
+            layer -= count;
+            continue;
+        }
+        const auto module_layer = space == P2PLayerIdSpace::Stage ? backed.begin + layer : layer;
+        if (module_layer < backed.begin || module_layer >= backed.end()) {
+            return std::nullopt;
+        }
+        const auto& tags = topology->layer(module_layer).group_tags;
+        if (std::find(tags.begin(), tags.end(), tag) != tags.end()) {
+            return static_cast<int>(module_layer);
+        }
+        break;
+    }
+    return std::nullopt;
+}
+
 struct P2PConnectorSchedulerConfig {
     int64_t load_cache_timeout_ms = 5000;
     std::vector<std::string> worker_grpc_addrs;
@@ -38,11 +87,8 @@ struct P2PConnectorSchedulerConfig {
     int64_t                     p2p_cancelled_keys_ttl_ms    = 3600 * 1000;
     bool                                 p2p_writeback_require_device_prefix           = true;
     double                               p2p_writeback_max_kv_ratio                    = 0.3;
-    std::shared_ptr<const CacheTopology> topology;
-    bool                                 use_group_cache_transfer_policy = false;
-    bool                                 use_mla                         = false;
+    std::shared_ptr<const CacheConfig>   cache_config;
     bool                                 local_full_page_rr              = false;
-    int                                  decode_transfer_layer_end       = std::numeric_limits<int>::max();
     std::map<std::string, size_t>        physical_block_bytes_by_group;
     size_t                               cache_key_tokens_per_block = 1;
     int64_t                              cache_key_hash_seed        = 0;
@@ -85,21 +131,22 @@ struct P2PConnectorWorkerConfig {
     int64_t  tp_size       = 1;
     int64_t  tp_rank       = 0;
     uint32_t layer_all_num = 0;
-    uint32_t global_layer_begin = 0;
-
-    std::shared_ptr<const CacheTopology> topology;
-    size_t                               cache_key_tokens_per_block = 1;
-    int                                  cp_size = 1;
-
     size_t writeback_max_request_entries = kMaxWritebackRequestEntries;
 
-    // Only LINEAR_QKV needs the physical spec to build byte ranges. A tag may
-    // be shared by the main model and a draft with different local geometry.
-    std::vector<std::map<std::string, std::shared_ptr<const KVCacheSpec>>> linear_specs_by_layer;
-
-    const KVCacheSpec* linearSpecForLayer(size_t layer_id, const std::string& tag) const {
-        return linear_specs_by_layer[layer_id].at(tag).get();
+    uint32_t wireLayerId(std::string_view tag, uint32_t module_layer) const {
+        RTP_LLM_CHECK(cache_config != nullptr);
+        const auto owner = cache_config->moduleOfTag(tag);
+        const auto layer = p2pWireLayerId(*cache_config, owner, module_layer);
+        RTP_LLM_CHECK_WITH_INFO(layer.has_value(), "invalid P2P module %zu layer %u", owner, module_layer);
+        return *layer;
     }
+
+    std::shared_ptr<const CacheConfig> cache_config;
+    size_t                             cache_key_tokens_per_block = 1;
+    // PageRR maps local block i to cache_keys[cp_rank + i * cp_size].
+    int  cp_rank          = 0;
+    int  cp_size          = 1;
+    bool kv_cache_sharded = false;
 
     static P2PConnectorWorkerConfig create(const CacheStoreConfig&  cache_store_config,
                                            const PDSepConfig&       pd_sep_config,
@@ -137,6 +184,11 @@ struct P2PConnectorWorkerConfig {
         config.tp_size                                 = parallelism_config.tp_size;
         config.tp_rank                                 = parallelism_config.tp_rank;
         config.layer_all_num                           = layer_all_num;
+        config.kv_cache_sharded                         = parallelism_config.prefill_cp_config.kv_cache_sharded;
+        if (config.kv_cache_sharded && parallelism_config.tp_size > 1) {
+            config.cp_size = static_cast<int>(parallelism_config.tp_size);
+            config.cp_rank = static_cast<int>(parallelism_config.tp_rank);
+        }
         return config;
     }
 };
@@ -177,6 +229,24 @@ struct P2PConnectorConfig {
                                                             PDSepConfig{}.load_cache_timeout_ms;
         config.scheduler_config.load_cache_timeout_ms = normalized_timeout;
         config.worker_config.load_cache_timeout_ms    = normalized_timeout;
+        return config;
+    }
+
+    static P2PConnectorConfig create(const RuntimeConfig&     runtime_config,
+                                     const CacheStoreConfig&  cache_store_config,
+                                     const ParallelismConfig& parallelism_config,
+                                     const PDSepConfig&       pd_sep_config,
+                                     uint32_t                 layer_all_num,
+                                     size_t                   llm_kv_block_size_bytes,
+                                     const CacheConfig&       cache_config) {
+        P2PConnectorConfig config            = create(runtime_config,
+                                           cache_store_config,
+                                           parallelism_config,
+                                           pd_sep_config,
+                                           layer_all_num,
+                                           llm_kv_block_size_bytes);
+        config.scheduler_config.cache_config = std::make_shared<const CacheConfig>(cache_config);
+        config.worker_config.cache_config    = config.scheduler_config.cache_config;
         return config;
     }
 };

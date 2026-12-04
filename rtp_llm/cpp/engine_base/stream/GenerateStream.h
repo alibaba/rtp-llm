@@ -19,6 +19,7 @@
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPrompt.h"
 #include "rtp_llm/cpp/models/position_ids/PositionIdsGenerator.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -31,6 +32,7 @@
 #include <mutex>
 #include <functional>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -337,7 +339,6 @@ public:
                                   int64_t remote,
                                   int64_t memory,
                                   int64_t disk,
-                                  bool    independent_pools,
                                   int     writeback_first_use_len = 0);
     int     prefillWritebackFirstUseLength() const;
     int64_t prefillTotalReuseLen() const;
@@ -345,7 +346,6 @@ public:
     int64_t prefillRemoteReuseLen() const;
     int64_t prefillMemoryReuseLen() const;
     int64_t prefillDiskReuseLen() const;
-    bool    prefillUsesIndependentBlockPools() const;
 
     // ---- chunked prefill (PREFILL / PDFUSION roles) ----
     // reuse_length_ is the current chunk start. Ordinary result handling advances middle chunks;
@@ -1199,7 +1199,6 @@ protected:
     bool warmup_chunk_window_ = false;
     int64_t speculative_verified_draft_tokens_ = 0;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
-    bool    prefill_independent_block_pools_ = false;
     int     prefill_writeback_first_use_length_ = 0;
     int64_t prefill_total_reuse_len_  = 0;
     int64_t prefill_local_reuse_len_  = 0;

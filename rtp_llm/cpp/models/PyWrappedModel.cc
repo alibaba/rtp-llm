@@ -1014,8 +1014,7 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
         cache_store_inputs.p2p_layer_write = [manager         = cache_manager_,
                                               clock_offset_ms = inputs.p2p_deadline_clock_offset_ms,
                                               chunk_ids       = std::make_shared<const ChunkIds>(std::move(chunk_ids))](
-                                                 size_t                               model_id,
-                                                 int                                  layer_id,
+                                                 int                                  module_layer_id,
                                                  const std::string&                   tag,
                                                  const std::vector<int64_t>&          keys,
                                                  const std::vector<int32_t>&          blocks,
@@ -1025,7 +1024,7 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
             const auto chunk    = chunk_ids->find({request_id, deadline_ms});
             const int  chunk_id = chunk == chunk_ids->end() ? -1 : chunk->second;
             return manager->writeP2PLayer(
-                model_id, layer_id, tag, keys, blocks, request_id, event, deadline_ms, clock_offset_ms, chunk_id);
+                module_layer_id, tag, keys, blocks, request_id, event, deadline_ms, clock_offset_ms, chunk_id);
         };
     }
     cache_store_inputs.cache_keys = inputs.cache_keys;

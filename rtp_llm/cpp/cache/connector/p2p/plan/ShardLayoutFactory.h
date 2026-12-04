@@ -32,7 +32,7 @@ public:
         layout.cache_key_tokens_per_block = cache_key_tokens_per_block;
         layout.local_full_page_rr         = local_full_page_rr;
 
-        for (const auto& group : topology.groups()) {
+        for (const GroupBase& group : topology.groups()) {
             ShardLayout::GroupLayout g;
             g.policy                = group.policy;
             g.kv_block_stride_bytes = group.kvBlockStrideBytes();
@@ -65,46 +65,6 @@ public:
             g.pre_sliced = is_prefill_role && layout.effectiveSlice(tag) != CpBlockSliceMode::NONE;
         }
         return layout;
-    }
-
-    /// @brief 由本端布局推导对端布局（跨端协议零改动的落点，见设计文档 §3.2）。
-    /// @param peer_tp_size 对端 tp_size。decode 侧取自 Meta::P2PRoutingContext::prefill_tp_size，
-    ///        prefill 侧取自 decode_transfer_servers.size()。
-    /// @param peer_kv_cache_sharded 对端实际是否开 KV cache CP 分片；Decode 使用握手结果，
-    ///        不使用本端的 Prefill CP 配置推导对端分片。
-    static ShardLayout peerOf(const ShardLayout& self,
-                              int                peer_tp_size,
-                              bool               peer_kv_cache_sharded,
-                              RoleType           peer_role) {
-        ParallelismConfig peer_pc                     = self.pc;
-        peer_pc.tp_size                               = peer_tp_size;
-        // method 是角色相关配置，不能从本端直接复制。planner 只需要它所表达的
-        // attention TP 语义：Prefill 开启 CP 时 attention cache 不按 TP 切 head，
-        // Decode 则仍按自身 TP 切 head。双方用下列规范值即可镜像还原对端布局，
-        // 无需在 P2P 协议中新增 method 字段。
-        if (peer_role == RoleType::PREFILL) {
-            peer_pc.prefill_cp_config.method =
-                peer_kv_cache_sharded ? CPRotateMethod::ALL_GATHER : CPRotateMethod::DISABLED;
-        } else {
-            peer_pc.prefill_cp_config.method = self.pc.prefill_cp_config.is_enabled() ?
-                                                   CPRotateMethod::PREFILL_CP :
-                                                   CPRotateMethod::DISABLED;
-        }
-        peer_pc.prefill_cp_config.kv_cache_sharded    = peer_kv_cache_sharded;
-        peer_pc.prefill_cp_config.prefill_cp_size     = peer_kv_cache_sharded ?
-            (peer_role == RoleType::PREFILL ? peer_tp_size : static_cast<int>(self.pc.tp_size)) : 0;
-        peer_pc.role_type                             = peer_role;
-        return ShardLayout::forPeer(self, peer_pc, peer_role == RoleType::PREFILL);
-    }
-
-    /// @brief 该拓扑下需要编排的 tag 列表（顺序稳定，保证两侧 route_id 一致）。
-    static std::vector<std::string> tagsOf(const CacheTopology& topology) {
-        std::vector<std::string> tags;
-        tags.reserve(topology.groups().size());
-        for (const auto& group : topology.groups()) {
-            tags.push_back(group.tag);
-        }
-        return tags;
     }
 };
 

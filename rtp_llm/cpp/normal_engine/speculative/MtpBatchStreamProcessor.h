@@ -17,6 +17,18 @@ namespace rtp_llm {
 
 int64_t maxMtpActiveContentTopLogprobs(const StreamGroups& stream_groups);
 
+struct LinearCacheSwapRow {
+    int64_t     row;
+    std::string tag;
+    int64_t     physical_span;
+    int64_t     kernel_span;
+};
+
+enum class CacheBlockTableKind {
+    Physical,
+    Kernel
+};
+
 class MtpBatchStreamProcessor: public NormalBatchStreamProcessor {
 public:
     static torch::Tensor
@@ -27,20 +39,9 @@ public:
                             const CacheConfig&                 cache_config,
                             const SpeculativeExecutionConfig&  sp_config,
                             bool                               warm_up,
-                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr):
-        NormalBatchStreamProcessor(model_config,
-                                   pd_sep_config,
-                                   profiling_debug_logging_config,
-                                   cache_config,
-                                   warm_up,
-                                   /*async_worker_count=*/0,
-                                   capture_metrics_reporter),
-        propose_step_(sp_config.gen_num_per_cycle),
-        vocab_size_(model_config.vocab_size),
-        is_dspark_(sp_config.type == SP_TYPE_DSPARK),
-        is_block_draft_(isBlockDraftType(sp_config.type)),
-        dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
-        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
+                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr);
+
+    const std::vector<LinearCacheSwapRow>& linearCacheSwapRows(const std::vector<std::string>& tags) const;
 
     mtp::DraftInputLayout draftInputLayout() const;
 
@@ -89,16 +90,11 @@ public:
     // state-block permutation used by GenerateStream::specUpdate. Other
     // cache groups are copied unchanged.  Keeping this operation tensor-native lets
     // proposal/verify overlap host bookkeeping without a per-round D2H join.
-    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
-                                                      const torch::Tensor&               previous_seq_lengths,
-                                                      const torch::Tensor&               accept_lengths,
-                                                      const std::vector<bool>&           state_block_groups,
-                                                      int64_t                            seq_size_per_block);
-    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
-                                                      const torch::Tensor&               previous_seq_lengths,
-                                                      const torch::Tensor&               accept_lengths,
-                                                      const std::vector<bool>&           state_block_groups,
-                                                      const std::vector<int64_t>&        group_spans);
+    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&                   current_table,
+                                                      const torch::Tensor&                   previous_seq_lengths,
+                                                      const torch::Tensor&                   accept_lengths,
+                                                      const std::vector<LinearCacheSwapRow>& rows,
+                                                      CacheBlockTableKind                    kind);
 
     // Build full logical-row history on the current stream when penalties need it.
     // The executor applies precomputed masks before passing these inputs to Sampler.
@@ -217,6 +213,7 @@ protected:
         return propose_step_ + static_cast<int64_t>(!dspark_sample_from_anchor_);
     }
 
+    std::vector<LinearCacheSwapRow> linear_cache_swap_rows_;
     int     propose_step_;
     size_t  vocab_size_                = 0;
     bool    is_dspark_                 = false;

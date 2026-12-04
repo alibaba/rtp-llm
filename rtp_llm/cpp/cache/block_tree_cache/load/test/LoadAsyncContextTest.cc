@@ -21,6 +21,13 @@
 namespace rtp_llm {
 namespace {
 
+std::shared_ptr<const CacheConfig> wrapTopologyAsConfig(std::shared_ptr<CacheTopology> topology) {
+    auto config                            = std::make_shared<CacheConfig>();
+    config->seq_size_per_block             = topology->groups().front().seqSizePerBlock();
+    config->setTopology(0, topology->groups(), topology->layers());
+    return config;
+}
+
 struct TestMatchMeta: StorageBackendMatchMeta {
     size_t remote_version{0};
 };
@@ -202,7 +209,7 @@ private:
     bool                                  timeout_read_{false};
 };
 
-std::shared_ptr<const CacheTopology> makeTopology(std::vector<CacheGroupType> types = {CacheGroupType::FULL}) {
+std::shared_ptr<CacheTopology> makeTopology(std::vector<CacheGroupType> types = {CacheGroupType::FULL}) {
     std::vector<GroupBase>   groups;
     std::vector<std::string> tags;
     for (size_t group_id = 0; group_id < types.size(); ++group_id) {
@@ -222,20 +229,22 @@ std::shared_ptr<const CacheTopology> makeTopology(std::vector<CacheGroupType> ty
 }
 
 void initBackend(ManualBackend& backend, const DeviceBlockPoolPtr& pool) {
-    RTP_LLM_CHECK(backend.init(
-        makeTopology(), {{"group_0", pool}}, [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
+    RTP_LLM_CHECK(backend.init(wrapTopologyAsConfig(makeTopology()),
+                               {{"group_0", pool}},
+                               [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
 }
 
 void initBackend(ManualBackend&                         backend,
-                 std::shared_ptr<const CacheTopology>   topology,
+                 std::shared_ptr<CacheTopology>         topology,
                  const std::vector<DeviceBlockPoolPtr>& pools) {
     StorageBackend::PoolsByTag pools_by_tag;
     RTP_LLM_CHECK(topology->groupTags().size() == pools.size());
     for (size_t i = 0; i < pools.size(); ++i) {
         RTP_LLM_CHECK(pools_by_tag.emplace(topology->groupTags()[i], pools[i]).second);
     }
-    RTP_LLM_CHECK(backend.init(
-        topology, std::move(pools_by_tag), [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
+    RTP_LLM_CHECK(backend.init(wrapTopologyAsConfig(topology),
+                               std::move(pools_by_tag),
+                               [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
 }
 
 StorageRequest makeRequest(size_t key_count) {

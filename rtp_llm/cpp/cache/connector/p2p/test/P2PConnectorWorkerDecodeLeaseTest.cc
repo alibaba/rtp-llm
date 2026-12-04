@@ -17,6 +17,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBuffer.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/IKVCacheReceiver.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferErrorCode.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
@@ -276,12 +277,17 @@ public:
 class DecodeLeaseRaceTest: public ::testing::Test {
 protected:
     void SetUp() override {
-        config_.tp_size                            = 1;
-        config_.tp_rank                            = 0;
-        config_.layer_all_num                      = 2;
         mock_converter_    = std::make_shared<LeaseTestMockLayerBlockConverter>();
         inflight_receiver_ = std::make_shared<InflightMockReceiver>();
+        resetWorker(2);
+    }
 
+    void resetWorker(int layer_count) {
+        config_.tp_size       = 1;
+        config_.tp_rank       = 0;
+        config_.layer_all_num = layer_count;
+        config_.cache_config  = std::make_shared<CacheConfig>(makeSingleGroupCacheConfig(
+            makeMhaSpec("full", 1, DataType::TYPE_FP16, 1, 1), CacheGroupType::FULL, layer_count, 4));
         decode_ = std::make_unique<P2PWorkerDecodeRead>(config_, mock_converter_, nullptr, inflight_receiver_);
     }
 
@@ -529,8 +535,7 @@ TEST_F(DecodeLeaseRaceTest, A2_CancelAllPending_LeaseStoppedImmediately) {
 //     Lease must not be marked stopped until the TRANSFERRING tasks finish.
 TEST_F(DecodeLeaseRaceTest, A3_CancelMixedPendingAndTransferring_LeaseWaitsForInflight) {
     // We need more tasks to have a mix. Use 4 layers.
-    config_.layer_all_num = 4;
-    decode_ = std::make_unique<P2PWorkerDecodeRead>(config_, mock_converter_, nullptr, inflight_receiver_);
+    resetWorker(4);
 
     // Start all in PENDING, then manually transition some to TRANSFERRING
     inflight_receiver_->setStartInTransferring(false);
@@ -730,8 +735,7 @@ TEST_F(DecodeLeaseRaceTest, B2_TransferNotDone_StolenTasksStillComplete) {
 TEST_F(DecodeLeaseRaceTest, D1_QueryLeaseStatus_CallbackDrivenFinishCounting) {
     const std::string key     = "d1_incremental";
     auto              buffers = makeBuffers(3);
-    config_.layer_all_num     = 3;
-    decode_ = std::make_unique<P2PWorkerDecodeRead>(config_, mock_converter_, nullptr, inflight_receiver_);
+    resetWorker(3);
 
     int64_t deadline_ms = currentTimeMs() + 60;
 
@@ -983,9 +987,6 @@ TEST_F(DecodeLeaseRaceTest, E2_MultiTP_4Partitions_LastOneInflight) {
 // E3: Multi-layer + multi-partition: 2 layers × 2 partitions = 4 tasks.
 //     Cancel with tasks completing staggered.
 TEST_F(DecodeLeaseRaceTest, E3_MultiLayerMultiPartition_StaggeredCompletion) {
-    config_.layer_all_num = 2;
-    decode_ = std::make_unique<P2PWorkerDecodeRead>(config_, mock_converter_, nullptr, inflight_receiver_);
-
     const std::string key            = "e3_multi_layer_multi_part";
     auto              buffers        = makeBuffers(2);
     int64_t           deadline_ms    = currentTimeMs() + 5000;

@@ -48,7 +48,7 @@ CacheConfig flashCacheConfig() {
     parallel.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
     parallel.prefill_cp_config.kv_cache_sharded = true;
     parallel.prefill_cp_config.prefill_cp_size  = 4;
-    return CacheConfigCreator::createWarmupConfig(model, parallel, /*gen_num_per_cycle=*/0);
+    return CacheConfigCreator::createWarmupConfig(model, parallel, KVCacheConfig{});
 }
 
 Layout deriveLayout(const CacheConfig& config, bool full) {
@@ -56,11 +56,11 @@ Layout deriveLayout(const CacheConfig& config, bool full) {
     result.name            = full ? "full" : "prefill_cp4_no_spec_swa";
     const auto type        = full ? CacheGroupType::FULL : CacheGroupType::SWA;
     size_t     pool_offset = 0, member = 0;
-    for (const auto& group : config.topology().groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         if (!group.policy.enable_prefix_reuse || group.policy.group_type != type)
             continue;
         const auto  pool        = DeviceBlockPoolConfigHelper::createConfigForGroup(config, group);
-        const auto& layer_ids   = config.layerIdsForGroup(group.tag);
+        const auto& layer_ids   = config.mainTopology().layerIdsForGroup(group.tag);
         size_t      local_layer = 0;
         for (const auto& memory : pool.memory_layouts) {
             for (size_t layer = 0; layer < memory.layer_num; ++layer, ++local_layer) {

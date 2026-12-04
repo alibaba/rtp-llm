@@ -70,12 +70,12 @@ TEST_F(DeviceSWACacheManagerTest, DefaultPolicyDrivesBehaviorInterfaces) {
     spec->seq_size_per_block = 4;
     DeviceSWACacheManager group({}, spec, block_pool_, 0);
 
-    EXPECT_FALSE(group.prefixReusable());
+    EXPECT_FALSE(group.prefixReuseEnabled());
     EXPECT_TRUE(group.hasSparseSlots());
-    EXPECT_FALSE(group.hasKernelBlockSubdiv());
-    EXPECT_TRUE(group.transferTailBlocks());
+    EXPECT_EQ(group.policy().group_type, CacheGroupType::SWA);
+    EXPECT_GT(group.activeTailBlocks(), 0u);
     EXPECT_TRUE(group.isReservable());
-    EXPECT_NE(group.memoryPlacement(), CacheMemoryPlacement::HOST_PINNED);
+    EXPECT_NE(group.policy().memory_placement, CacheMemoryPlacement::HOST_PINNED);
 }
 
 // ==================== needBlocksNum ====================

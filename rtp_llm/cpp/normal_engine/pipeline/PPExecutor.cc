@@ -478,8 +478,9 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
         spec_logits_verify_runner_ = std::make_unique<SpecLogitsVerifyRunner>();
     }
 
-    const auto& cache_config = cache_manager_ ? cache_manager_->cacheConfig() : CacheConfig();
-    batch_stream_processor_  = std::make_unique<PPBatchStreamProcessor>(params.model_config_,
+    const CacheConfig empty_cache_config;
+    const auto&       cache_config = cache_manager_ ? cache_manager_->cacheConfig() : empty_cache_config;
+    batch_stream_processor_ = std::make_unique<PPBatchStreamProcessor>(params.model_config_,
                                                                        params.pd_sep_config,
                                                                        params.profiling_debug_logging_config,
                                                                        cache_config,
@@ -833,9 +834,6 @@ void PPExecutor::broadcastPostRejectionInputs(GptModelInputs& draft_input) {
 }
 
 GptModelOutputs PPExecutor::forwardDraftModel(ModelBase& draft_model, GptModelInputs& draft_input) {
-    if (cache_manager_) {
-        mtp::applyCacheStrideToModelInput(draft_input, cache_manager_->getMTPModuleCacheConfig(0));
-    }
     if (model_inputs_logger_) {
         model_inputs_logger_->log(draft_input, ModelInputsModelRole::DRAFT, draft_model.model_id_);
     }

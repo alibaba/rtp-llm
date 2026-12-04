@@ -66,7 +66,6 @@ std::string GptModelInputs::debugString(bool force) const {
     if (cache_keys.defined()) {
         debug_string << ", cache_keys: " << tb(cache_keys);
     }
-    debug_string << ", kv_block_stride_bytes: " << kv_block_stride_bytes;
     debug_string << ", pd_separation: " << pd_separation;
     debug_string << ", skip_lm_head: " << skip_lm_head;
     debug_string << ", is_middle_chunk_only: " << is_middle_chunk_only;

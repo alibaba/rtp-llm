@@ -130,6 +130,7 @@ cc_library(
         ":device_data",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_util",
     ] + torch_deps() + select({
         "@//:using_rocm": ["@local_config_rocm//rocm:rocm_headers"],
@@ -162,6 +163,7 @@ cc_library(
         "//rtp_llm/cpp/utils:debug_utils",
         "//rtp_llm/cpp/model_utils:model_utils",
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/models/models_weight:weights_define",
         "//rtp_llm/cpp/cache:cache_group_type",
@@ -245,6 +247,7 @@ cc_library(
         "//rtp_llm/cpp/utils:debug_utils",
         "//rtp_llm/cpp/model_utils:model_utils",
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/models/models_weight:weights_define",
         "//rtp_llm/cpp/cache:cache_group_type",
