@@ -84,6 +84,39 @@ def extract_trace_id(headers: Optional[Mapping[str, Any]]) -> str:
     return ""
 
 
+QOS_PRIORITY_HEADER = "x-dashscope-inner-qos-level"
+MIN_QOS_PRIORITY = 1
+MAX_QOS_PRIORITY = 100
+DEFAULT_QOS_PRIORITY = 50
+
+
+def resolve_qos_priority(
+    headers: Optional[Mapping[str, Any]],
+    generate_config: Any = None,
+    default: int = DEFAULT_QOS_PRIORITY,
+) -> int:
+    """Resolve the QoS priority carried to FlexLB and the engine (1..100).
+
+    A valid HTTP header wins; generate_config.qos_priority is the IPC-safe
+    fallback when headers are absent; missing or invalid values return `default`.
+    """
+    normalized_headers = extract_request_headers(headers)
+    candidates = (
+        normalized_headers.get(QOS_PRIORITY_HEADER),
+        getattr(generate_config, "qos_priority", None),
+    )
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            priority = int(str(candidate).strip())
+        except (TypeError, ValueError):
+            continue
+        if MIN_QOS_PRIORITY <= priority <= MAX_QOS_PRIORITY:
+            return priority
+    return default
+
+
 def dashscope_greennet_metadata(headers: Optional[Mapping[str, Any]]) -> tuple:
     """Carry request UID and service identity to downstream ViT / LLM RPCs."""
     normalized = extract_request_headers(headers)

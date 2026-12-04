@@ -78,6 +78,19 @@ public:
     }
     void         reclaimHistory(BlockIds& block_ids, size_t end);
     virtual int  needBlocksNum(int seq_len, int current_blocks, int reserve_step = 0) const                      = 0;
+    // Exact physical blocks needed by one incremental malloc/mallocForDecode call on `block_ids`.
+    // Returns < 0 if a non-capacity precondition fails (e.g. reclaimed linear history).
+    virtual int  incrMallocNeedBlocks(const BlockIds&          block_ids,
+                                      int                      seq_len,
+                                      bool                     is_decode,
+                                      bool                     enable_reuse_cache = false,
+                                      int                      reserve_step       = 0,
+                                      const RequiredPositions& required_positions = {}) const {
+        (void)is_decode;
+        (void)enable_reuse_cache;
+        (void)required_positions;
+        return std::max(0, needBlocksNum(seq_len, static_cast<int>(block_ids.blocksNum()), reserve_step));
+    }
     // Estimate peak additional blocks needed when generating remaining_tokens more tokens.
     // reclaim_history opts into the group's committed-history policy only when
     // the caller guarantees it will also run before future physical growth.

@@ -18,6 +18,7 @@ namespace rtp_llm {
 
 class AsyncContext;
 class LoadAsyncContext;
+struct StorageMatchRetry;
 class GenerateStream;
 struct MallocResult;
 
@@ -51,13 +52,9 @@ public:
     StreamCacheResource(GenerateStream*        stream,
                         const ResourceContext& resource_context,
                         bool                   need_release_resource = true,
-                        const std::string&     adapter_name          = ""):
-        stream_(stream),
-        batch_kv_cache_resource_(std::make_shared<BatchKVCacheResource>()),
-        resource_context_(resource_context),
-        need_release_resource_(need_release_resource) {}
+                        const std::string&     adapter_name          = "");
 
-    ~StreamCacheResource() = default;
+    ~StreamCacheResource();
 
     void                 init(int batch_size);
     bool                 hasCacheKeys() const;
@@ -234,6 +231,7 @@ private:
     uint64_t                         writeback_kv_step_ = 0;
     std::shared_ptr<torch::Event>     kv_cache_write_event_;
     std::shared_ptr<AsyncContext>    allocator_load_context_;
+    std::unique_ptr<StorageMatchRetry> allocator_match_retry_;
     ReuseAccounting                  reuse_accounting_;
     bool                             reuse_accounting_done_ = false;
     RtpLLMCacheReuseMetricsCollector cache_reuse_metrics_;

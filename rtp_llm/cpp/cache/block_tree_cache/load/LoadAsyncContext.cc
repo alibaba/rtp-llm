@@ -165,12 +165,36 @@ void LoadAsyncContext::setSettlementReadyCallback(SettlementReadyCallback callba
     settlement_ready_callback_ = std::move(callback);
 }
 
-void LoadAsyncContext::startBackendMatch() {
+std::unique_ptr<StorageMatchRetry> LoadAsyncContext::takeMatchForRetry() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_.load() != State::FAILED || deadlineExceeded()) {
+        return nullptr;
+    }
+    return std::move(retry_match_);
+}
+
+MallocStatus LoadAsyncContext::startBackendMatch(std::unique_ptr<StorageMatchRetry> retry) {
     RTP_LLM_CHECK(need_backend_match_ && match_callback_ && !backend_started_);
     if (done()) {
-        return;
+        return MallocStatus::NONE;
     }
-    backend_started_                     = true;
+    backend_started_ = true;
+    // makeStorageRequest projects the same group tags for every key.
+    const auto& projection = storage_request_.handles.front();
+    if (retry && retry->coordinator.lock() == coordinator_ && retry->backend.lock() == storage_backend_
+        && request_id_ && retry->task.requestId() == request_id_ && !retry->task.expired()
+        && local_matched_blocks_ == retry->local_blocks && storage_request_.keys
+        && *storage_request_.keys == *retry->keys
+        && std::equal(projection.begin(), projection.end(), retry->group_tags.begin(), retry->group_tags.end(),
+                      [](const auto& handle, const auto& tag) { return handle.tag == tag; })) {
+        storage_request_.transfer_task = std::move(retry->task);
+        if (retry->match && storage_backend_->remoteCacheEnabled()) {
+            onBackendMatch(retry->match->matched_blocks_num, std::move(retry->match->match_meta), true, false);
+        } else {
+            onBackendMatch(local_matched_blocks_, nullptr, false, false);
+        }
+        return mallocStatus();
+    }
     std::weak_ptr<LoadAsyncContext> weak = weak_from_this();
     storage_backend_->match(
         storage_request_,
@@ -179,6 +203,7 @@ void LoadAsyncContext::startBackendMatch() {
                 context->onBackendMatch(matched_blocks_num, std::move(match_meta), success);
             }
         });
+    return MallocStatus::NONE;
 }
 
 void LoadAsyncContext::setTargetBlocks(size_t desc_index, std::vector<BlockIdxType> target_blocks) {
@@ -261,7 +286,8 @@ const std::vector<std::vector<StorageBlockHandle>>& LoadAsyncContext::backendHan
 
 void LoadAsyncContext::onBackendMatch(size_t                                   matched_blocks_num,
                                       std::shared_ptr<StorageBackendMatchMeta> match_meta,
-                                      bool                                     success) {
+                                      bool                                     success,
+                                      bool                                     remember_shortage) {
     if (!coordinator_->beginActiveCallback()) {
         return;
     }
@@ -281,6 +307,15 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
                   && matched_blocks_num <= storage_request_.handles.size());
     while (matched_blocks_num > local_matched_blocks_ && valid_prefix_ && !valid_prefix_(matched_blocks_num)) {
         --matched_blocks_num;
+    }
+    const auto match_keys = storage_request_.keys;
+    // makeStorageRequest uses the same projection for every key. Preserve it
+    // before per-position filtering changes the target handles.
+    std::vector<std::string> group_tags;
+    if (remember_shortage) {
+        for (const auto& handle : storage_request_.handles.front()) {
+            group_tags.push_back(handle.tag);
+        }
     }
     backend_matched_blocks_ = matched_blocks_num;
     if (matched_blocks_num < storage_request_.handles.size()) {
@@ -304,6 +339,16 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
     }
     const LoadMatchResult match_result = match_callback_(*this, matched_blocks_num);
     if (!match_result.success) {
+        if (remember_shortage && match_result.malloc_status == MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED) {
+            auto retry = std::make_unique<StorageMatchRetry>(StorageMatchRetry{
+                coordinator_, storage_backend_, backend_task_.subtask({}), local_matched_blocks_,
+                match_keys, std::move(group_tags), std::nullopt});
+            if (success) {
+                retry->match.emplace(StorageMatchResult{matched_blocks_num, std::move(match_meta)});
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            retry_match_ = std::move(retry);
+        }
         malloc_status_.store(match_result.malloc_status, std::memory_order_release);
         failBeforeCommit();
         return;

@@ -23,6 +23,11 @@ struct LinearReplayPlan {
     DataType               conv_dtype    = DataType::TYPE_INVALID;
     size_t                 reserve_bytes = 0;
 
+    // The last two sequence slots are mutable replay working state, independent of proposal slots.
+    static size_t mutableTailBegin(size_t sequence_slots) {
+        return sequence_slots > 2 ? sequence_slots - 2 : 0;
+    }
+
     bool enabled() const {
         return !group_ids.empty();
     }

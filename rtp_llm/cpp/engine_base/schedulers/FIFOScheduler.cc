@@ -157,7 +157,9 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
             stream->recordSchedulerEnqueueTime(enqueue_time_us);
         }
         if (fallback_to_individual_streams) {
-            waiting_streams_.insert(waiting_streams_.end(), valid_streams.begin(), valid_streams.end());
+            for (const auto& stream : valid_streams) {
+                pushWaitingStream(stream);
+            }
             pending_group_fallback_count_.fetch_add(1, std::memory_order_relaxed);
         } else {
             waiting_group_queue_.emplace_back(valid_streams.begin(), valid_streams.end());
@@ -402,6 +404,15 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         last_waiting_oldest_age_us_ =
             std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - oldest_enqueue_time_us);
     }
+    GenerateStreamPtr  blocked_waiter;
+    WaitingBlockReason blocked_reason = WaitingBlockReason::NONE;
+    GenerateStreamPtr  kv_blocked_waiter;
+    const auto         record_block = [&](const GenerateStreamPtr& waiter, WaitingBlockReason reason) {
+        if (!blocked_waiter) {
+            blocked_waiter = waiter;
+            blocked_reason = reason;
+        }
+    };
     const size_t inited_kv_streams = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
 
     // Explicit groups are scheduled through enqueueGroup() and the dedicated group
@@ -476,26 +487,48 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         const bool already_inited_kv = stream->curBlocksNum() > 0;
         if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv
             && inited_kv_streams + schedule_runtime.newly_inited_kv_streams >= max_inited_kv_cache_streams_) {
+            record_block(stream, WaitingBlockReason::MAX_INITED_KV_STREAMS);
             continue;
         }
 
-        bool newly_reserved = false;
-        if (!evaluateRunningBatch(schedule_runtime, stream)
-            || !stream->streamCacheResource().reserveLinearReplaySlot(&newly_reserved)) {
-            continue;
-        }
-
-        const auto state                 = stream->getStatus();
         const bool load_initiated_before = stream->hasEvent(StreamEvents::LoadInitiated);
+        if (!already_inited_kv && !load_initiated_before
+            && shouldSkipWaitingAfterKvBlock(stream, kv_blocked_waiter)) {
+            stream->checkTimeoutAndHasError();
+            continue;
+        }
+
+        if (!evaluateRunningBatch(schedule_runtime, stream)) {
+            const size_t active_concurrency =
+                running_streams_.size() + pending_decode_streams_.size() + schedule_runtime.admitted_stream_count + 1;
+            if (active_concurrency > max_generate_batch_size_) {
+                record_block(stream, WaitingBlockReason::CONCURRENCY_SLOT);
+            }
+            continue;
+        }
+        bool newly_reserved = false;
+        if (!stream->streamCacheResource().reserveLinearReplaySlot(&newly_reserved)) {
+            continue;
+        }
+
+        const auto state = stream->getStatus();
         if (!stream->hasEvent(StreamEvents::CanRun)) {
             stream->reportEvent(StreamEvents::CanRun);
         }
 
-        const auto new_state           = stream->moveToNext();
-        const bool kv_initialized      = !already_inited_kv && stream->curBlocksNum() > 0;
-        const bool load_initiated      = !load_initiated_before && stream->hasEvent(StreamEvents::LoadInitiated);
-        const bool scheduling_progress = new_state == StreamState::RUNNING || new_state == StreamState::LOADING_CACHE
-                                         || (new_state == StreamState::WAITING && (kv_initialized || load_initiated));
+        const auto new_state      = stream->moveToNext();
+        const bool kv_initialized = !already_inited_kv && stream->curBlocksNum() > 0;
+        const bool load_initiated = !load_initiated_before && stream->hasEvent(StreamEvents::LoadInitiated);
+        const bool scheduling_progress =
+            new_state == StreamState::RUNNING || new_state == StreamState::LOADING_CACHE
+            || (new_state == StreamState::WAITING && (kv_initialized || load_initiated));
+        if (!scheduling_progress && new_state == StreamState::WAITING && !already_inited_kv && !load_initiated_before
+            && !stream->hasError()) {
+            if (!kv_blocked_waiter) {
+                kv_blocked_waiter = stream;
+            }
+            record_block(stream, WaitingBlockReason::KV_ALLOCATION_FAILED);
+        }
 
         if (newly_reserved && !scheduling_progress) {
             stream->streamCacheResource().releaseUnusedLinearReplaySlot();
@@ -531,6 +564,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             addStreamToNewState(stream, new_state);
             waiting_streams.erase(current);
         }
+    }
+    if (blocked_waiter) {
+        onWaitingAdmissionBlocked(blocked_waiter, blocked_reason);
     }
 }
 
@@ -813,7 +849,7 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
             partitionChunkContinuations();
         }
         // RUNNING -> DONE: error / finished
-        evaluateAndUpdateStreams(running_streams_);
+        updateRunningStreams(running_streams_);
     }
 
     const size_t waiting_size_before_admission = waiting_streams_.size();
@@ -923,7 +959,7 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         // or hide context streams behind a decode row.
         partitionChunkContinuations();
         if (!running_streams_.empty() && !running_streams_.front()->isContextStream()) {
-            evaluateAndUpdateStreams(running_streams_);
+            updateRunningStreams(running_streams_);
         }
     }
 
@@ -936,7 +972,7 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         }
         // All context candidates were terminal/invalid. Restore any deferred decode work now.
         if (partitionChunkContinuations()) {
-            evaluateAndUpdateStreams(running_streams_);
+            updateRunningStreams(running_streams_);
         }
     }
 

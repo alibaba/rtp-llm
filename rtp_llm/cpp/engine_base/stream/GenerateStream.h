@@ -488,7 +488,14 @@ public:
     size_t reserveStep() const {
         return reserve_step_;
     }
+    using RunningStepResult = GenerateStateMachine::RunningStepResult;
+
     StreamState moveToNext();
+    // Advance a RUNNING stream without terminating it on KV allocation failure.
+    RunningStepResult tryAdvanceRunning();
+    // Atomically abort a RUNNING, non-finished, non-PP-inflight stream with an
+    // error under this stream's lock. Returns false if the stream already ended.
+    bool tryAbortRunning(ErrorCode code, const std::string& msg);
 
     /** Each submitted PP execution holds one inflight reference until result dispatch commits or discards it.
      * The release/acquire pair publishes that update before terminal cleanup can reclaim the stream. */
@@ -714,7 +721,8 @@ public:
         return generate_input_->group_size;
     }
 
-    // Auto-TPM QoS priority (task40): 0 = not set; TPS metrics tagging only.
+    // QoS priority (1-100, higher first; 0 = unset). Used for TPS metrics and
+    // PriorityScheduler admission/preemption.
     int32_t priority() const {
         return generate_input_->priority;
     }
@@ -1123,8 +1131,9 @@ protected:
 
     int64_t subGenerateOutputLength(size_t batch_id) const;
 
-    void reportStreamMetrics();
-    void reportMetricOnce();
+    RunningStepResult advanceStateMachine(bool defer_running_malloc_error);
+    void              reportStreamMetrics();
+    void              reportMetricOnce();
 
 protected:
     bool hasFullContextCaptureGeometry() const;

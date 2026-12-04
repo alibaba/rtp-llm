@@ -111,6 +111,9 @@ struct MallocInfo {
     // pruning pages that an unfinished decode round may still use.
     bool preserve_inflight = false;
 
+    // Initial PD allocation keeps prompt transfer targets while materializing the first decode step.
+    bool reserve_first_decode_step = false;
+
     int incrSeqLen() const;
 };
 

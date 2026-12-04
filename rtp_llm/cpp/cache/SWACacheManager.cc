@@ -253,6 +253,49 @@ bool SWACacheManager::mallocForDecode(BlockIds&            block_ids,
                       required_positions);
 }
 
+int SWACacheManager::incrMallocNeedBlocks(const BlockIds&          block_ids,
+                                          int                      seq_len,
+                                          bool                     is_decode,
+                                          bool                     enable_reuse_cache,
+                                          int                      reserve_step,
+                                          const RequiredPositions& required_positions) const {
+    const bool is_prefill  = !is_decode;
+    const int  eff_reserve = is_prefill ? 0 : reserve_step;
+    const int  tail_blocks = is_prefill ? prefillTailBlocks(tail_blocks_, enable_reuse_cache) : activeTailBlockCount();
+    const int  current_blocks_len = static_cast<int>(block_ids.blocksNum());
+    const int  seq_slots          = needBlocksNum(seq_len, 0, 0);
+    const int  new_blocks_len     = needBlocksNum(seq_len, current_blocks_len, eff_reserve);
+
+    if (is_prefill && required_positions.empty() && new_blocks_len == 0) {
+        return 0;
+    }
+
+    auto is_required = [&](int pos) {
+        return required_positions.find(static_cast<size_t>(pos)) != required_positions.end();
+    };
+    auto should_allocate = [&](int pos) {
+        return shouldAllocateBlock(pos, seq_slots, eff_reserve, tail_blocks) || is_required(pos);
+    };
+
+    int need_alloc_blocks = 0;
+    if (!is_prefill || !required_positions.empty()) {
+        const auto& existing_blocks = block_ids.blocks();
+        const int   existing_scan   = std::min(current_blocks_len, needBlocksNum(seq_len, 0, eff_reserve));
+        for (int i = 0; i < existing_scan; ++i) {
+            if ((is_required(i) || (!is_prefill && should_allocate(i)))
+                && isNullBlockIdx(existing_blocks[static_cast<size_t>(i)])) {
+                ++need_alloc_blocks;
+            }
+        }
+    }
+    for (int i = current_blocks_len; i < current_blocks_len + new_blocks_len; ++i) {
+        if (should_allocate(i)) {
+            ++need_alloc_blocks;
+        }
+    }
+    return need_alloc_blocks;
+}
+
 bool SWACacheManager::mallocImpl(BlockIds&                block_ids,
                                  int                      seq_len,
                                  int                      reserve_step,

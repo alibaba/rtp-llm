@@ -204,7 +204,7 @@ absl::Status FIFOSchedulerBase::enqueue(const GenerateStreamPtr& stream) {
     stream->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
     {
         std::lock_guard<std::mutex> lock(lock_);
-        waiting_streams_.emplace_back(stream);
+        pushWaitingStream(stream);
         schedule_trigger_ = true;
     }
     cond_.notify_all();
@@ -240,7 +240,9 @@ FIFOSchedulerBase::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
             stream->recordSchedulerEnqueueTime(enqueue_time_us);
         }
         std::lock_guard<std::mutex> lock(lock_);
-        waiting_streams_.insert(waiting_streams_.end(), valid_streams.begin(), valid_streams.end());
+        for (const auto& stream : valid_streams) {
+            pushWaitingStream(stream);
+        }
         schedule_trigger_ = true;
     }
     cond_.notify_all();
@@ -432,10 +434,18 @@ size_t FIFOSchedulerBase::countInitedKVCacheStreams() const {
     return count_inited(waiting_streams_) + count_inited(loading_cache_streams_) + count_inited(running_streams_);
 }
 
+void FIFOSchedulerBase::pushWaitingStream(const GenerateStreamPtr& stream) {
+    waiting_streams_.emplace_back(stream);
+}
+
+void FIFOSchedulerBase::updateRunningStreams(std::list<GenerateStreamPtr>& streams) {
+    evaluateAndUpdateStreams(streams);
+}
+
 void FIFOSchedulerBase::addStreamToNewState(const GenerateStreamPtr& stream, StreamState new_state) {
     switch (new_state) {
         case StreamState::WAITING:
-            waiting_streams_.push_back(stream);
+            pushWaitingStream(stream);
             break;
         case StreamState::LOADING_CACHE:
             loading_cache_streams_.push_back(stream);

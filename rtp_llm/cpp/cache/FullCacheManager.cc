@@ -1,7 +1,29 @@
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
+
+#include <algorithm>
+#include <utility>
+
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
+namespace {
+
+int missingFullBlocks(const BlockIds& block_ids, int total_slots, std::vector<size_t>* holes = nullptr) {
+    const auto&  blocks  = block_ids.blocks();
+    const size_t limit   = std::min(blocks.size(), static_cast<size_t>(total_slots));
+    int          missing = total_slots - static_cast<int>(limit);
+    for (size_t i = 0; i < limit; ++i) {
+        if (isNullBlockIdx(blocks[i])) {
+            ++missing;
+            if (holes != nullptr) {
+                holes->push_back(i);
+            }
+        }
+    }
+    return missing;
+}
+
+}  // namespace
 
 int FullCacheManager::needBlocksNum(int seq_len, int current_blocks, int reserve_step) const {
     const int block_size = seqSizePerBlock();
@@ -59,6 +81,18 @@ NeedBlocksInfo FullCacheManager::getNeedBlocks(int                      common_s
     return info;
 }
 
+int FullCacheManager::incrMallocNeedBlocks(const BlockIds&          block_ids,
+                                           int                      seq_len,
+                                           bool                     is_decode,
+                                           bool                     enable_reuse_cache,
+                                           int                      reserve_step,
+                                           const RequiredPositions& required_positions) const {
+    (void)is_decode;
+    (void)enable_reuse_cache;
+    (void)required_positions;
+    return missingFullBlocks(block_ids, needBlocksNum(seq_len, 0, reserve_step));
+}
+
 bool FullCacheManager::malloc(BlockIds&            block_ids,
                               int                  seq_len,
                               bool                 enable_reuse_cache,
@@ -69,19 +103,10 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
         backfilled_positions->clear();
     }
     (void)enable_reuse_cache;
-    const int total_slots = needBlocksNum(seq_len, /*current_blocks=*/0, reserve_step);
-
     std::vector<size_t> positions_to_backfill;
-    const auto&         existing_blocks = block_ids.blocks();
-    const size_t        existing_scan   = std::min(existing_blocks.size(), static_cast<size_t>(total_slots));
-    for (size_t i = 0; i < existing_scan; ++i) {
-        if (isNullBlockIdx(existing_blocks[i])) {
-            positions_to_backfill.push_back(i);
-        }
-    }
-
-    const int new_slots       = std::max(total_slots - static_cast<int>(block_ids.blocksNum()), 0);
-    const int need_blocks_num = static_cast<int>(positions_to_backfill.size()) + new_slots;
+    const int need_blocks_num =
+        missingFullBlocks(block_ids, needBlocksNum(seq_len, 0, reserve_step), &positions_to_backfill);
+    const int new_slots = need_blocks_num - static_cast<int>(positions_to_backfill.size());
     if (need_blocks_num == 0) {
         return true;
     }
@@ -105,7 +130,7 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
         block_ids.setAt(position, (*result)[allocated_index++]);
     }
     if (backfilled_positions != nullptr) {
-        *backfilled_positions = positions_to_backfill;
+        *backfilled_positions = std::move(positions_to_backfill);
     }
 
     BlockIndicesType new_blocks;

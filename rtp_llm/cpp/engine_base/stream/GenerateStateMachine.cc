@@ -37,7 +37,7 @@ StreamState GenerateStateMachine::moveToNext() {
             handleLoading();
             break;
         case StreamState::RUNNING:
-            handleRunning();
+            handleRunning(/*defer_malloc_error=*/false);
             break;
         case StreamState::FINISHED:
             break;
@@ -51,6 +51,14 @@ StreamState GenerateStateMachine::moveToNext() {
             break;
     }
     return status.load(std::memory_order_acquire);
+}
+
+GenerateStateMachine::RunningStepResult GenerateStateMachine::tryAdvanceRunning() {
+    if (events_.has(StreamEvents::Error) || status.load(std::memory_order_acquire) != StreamState::RUNNING) {
+        return {moveToNext(), false};
+    }
+    const bool ok = handleRunning(/*defer_malloc_error=*/true);
+    return {status.load(std::memory_order_acquire), !ok};
 }
 
 void GenerateStateMachine::handleWaiting() {
@@ -156,16 +164,16 @@ void GenerateStateMachine::transitionToRunning() {
     status.store(StreamState::RUNNING, std::memory_order_release);
 }
 
-void GenerateStateMachine::handleRunning() {
+bool GenerateStateMachine::handleRunning(bool defer_malloc_error) {
     // in pd sep case，kvcache could be released after remote load done.
     if (events_.has(StreamEvents::GenerateDone)) {
         status.store(StreamState::FINISHED, std::memory_order_release);
         releaseResource();
-        return;
+        return true;
     }
     if (stream_cache_resource_->resourceContext().role_type == RoleType::PREFILL
         && stream_cache_resource_->isContextStream()) {
-        return;
+        return true;
     }
     // A pending MTP round may already own a complete device page-table
     // snapshot for the next execution.  If the existing allocation also has
@@ -193,7 +201,7 @@ void GenerateStateMachine::handleRunning() {
             && stream_cache_resource_->singleBatchNeedBlocks(mtp_state.next_seq_len_upper_bound,
                                                              static_cast<int>(reserve_step_))
                    == 0) {
-            return;
+            return true;
         }
 
         // Only use publish-time overrides while the host commit is still in
@@ -230,11 +238,15 @@ void GenerateStateMachine::handleRunning() {
     }
     auto result = stream_cache_resource_->incrKVBlock(seq_len_override);
     if (!result.ok()) {
+        if (defer_malloc_error && absl::IsUnavailable(result)) {
+            return false;
+        }
         // Report Error event so moveToNext() won't be called again on this stream
         reportEvent(StreamEvents::Error, ErrorCode::MALLOC_FAILED, "incrKVBlock failed: LACK MEM");
         status.store(StreamState::FINISHED, std::memory_order_release);
         releaseResource();
     }
+    return true;
 }
 
 void GenerateStateMachine::releaseResource() {

@@ -322,9 +322,8 @@ message GenerateInputPB {
     int32 group_size = 7;
     google.protobuf.Int64Value group_id = 8;
     RequestInfoPB request_info = 9;
-    // Auto-TPM QoS priority (task40): 1-100; 0 = not set (request carries no
-    // priority). Used as a metrics tag on engine-side TPS
-    // reporting; never affects engine scheduling.
+    // QoS priority (1-100, higher first; 0 = unset). Used for TPS metrics
+    // tagging and PriorityScheduler admission/preemption.
     int32 priority = 10;
     // token_ids are already expanded when this field is present.
     MultimodalTokenLayoutPB multimodal_token_layout = 11;

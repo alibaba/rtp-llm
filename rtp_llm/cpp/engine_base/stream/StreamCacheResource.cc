@@ -285,6 +285,17 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 
 }  // namespace
 
+StreamCacheResource::StreamCacheResource(GenerateStream*        stream,
+                                         const ResourceContext& resource_context,
+                                         bool                   need_release_resource,
+                                         const std::string&     adapter_name):
+    stream_(stream),
+    batch_kv_cache_resource_(std::make_shared<BatchKVCacheResource>()),
+    resource_context_(resource_context),
+    need_release_resource_(need_release_resource) {}
+
+StreamCacheResource::~StreamCacheResource() = default;
+
 void StreamCacheResource::init(int batch_size) {
     batch_kv_cache_resource_->resetBatchSize(batch_size);
     // cache manager is null when warmup
@@ -399,6 +410,7 @@ void StreamCacheResource::releaseResource() {
         resource_context_.cache_manager->cancelP2PLoad(p2p_load_context_);
         trackReleasedP2PLoad();
     }
+    allocator_match_retry_.reset();
     allocator_load_error_ = absl::OkStatus();
     p2p_cancel_requested_ = false;
     // do not reuse cache from stopped beam search streams, whose states are likely corrupted
@@ -570,13 +582,28 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.reuse_cache         = reuseCache();
         malloc_info.enable_cache_lookup = enableCacheLookup();
     }
+    // For PD Decode requests that will decode after handoff, reserve capacity for the
+    // prompt plus the first decode token in the same initial allocation transaction.
+    // Prompt length and P2P transfer length remain unchanged; if capacity is insufficient,
+    // initMalloc rolls back completely and the request stays WAITING with 0 blocks.
+    if (is_decode_role && is_first_malloc && stream_->queryPdSep()) {
+        if (stream_->needsDecodeAfterPrefill()) {
+            malloc_info.reserve_first_decode_step = true;
+            malloc_info.incr_seq_len_override = std::max(malloc_info.incr_seq_len_override, stream_->seqLength() + 1);
+        } else if (malloc_info.complete_token_ids->getReserveStep() > 0) {
+            // A prompt-only transfer needs no speculative destinations. Keep the stream's original reserve step.
+            malloc_info.complete_token_ids =
+                std::make_shared<CompleteTokenIds>(*malloc_info.complete_token_ids, /*share=*/true);
+            malloc_info.complete_token_ids->setReserveStep(0);
+        }
+    }
     malloc_info.enable_remove_skipped_blocks = false;
     malloc_info.enable_storage_backend     = !skip_remote_cache_;
     malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
 
-    MallocResult result = resource_context_.cache_manager->malloc(malloc_info);
+    MallocResult result = resource_context_.cache_manager->malloc(malloc_info, std::move(allocator_match_retry_));
     recordCacheReuseMallocResult(result);
     if (!result.success) {
         malloc_failed_times_++;
@@ -878,6 +905,15 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override, bool preserv
     auto result = resource_context_.cache_manager->malloc(malloc_info);
     if (!result.success) {
         malloc_failed_times_++;
+        switch (result.status) {
+            case MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED:
+                return absl::UnavailableError("kv cache is temporarily unavailable");
+            case MallocStatus::PERMANENT_RESOURCE_EXHAUSTED:
+                return absl::ResourceExhaustedError("request exceeds usable kv cache capacity");
+            case MallocStatus::INTERNAL_ERROR:
+            case MallocStatus::NONE:
+                break;
+        }
         return absl::InternalError("malloc failed");
     }
 
@@ -988,7 +1024,7 @@ absl::Status StreamCacheResource::prepareLinearReplayResources(bool prepare_tail
             linear_replay_.initial_state_hold, stream_->linearReplayStateBlockHold()};
         if (!manager->makeLinearReplayTailsPrivate(
                 batch_kv_cache_resource_, std::max(0, stream_->seqLength() - 1), request_holds)) {
-            return absl::ResourceExhaustedError("LINEAR replay tail copy-on-write allocation failed");
+            return absl::UnavailableError("LINEAR replay tail copy-on-write allocation failed");
         }
     }
     return absl::OkStatus();
@@ -1121,6 +1157,9 @@ bool StreamCacheResource::loadCacheDone() {
         if ((absl::IsUnavailable(status) || retry_prefill_without_remote) && !p2p_load_context_) {
             // On an overall deadline, finalization deferred the old allocation.
             // Re-admit with fresh blocks and allow local cache lookup.
+            if (absl::IsUnavailable(status) && load_context) {
+                allocator_match_retry_ = load_context->takeMatchForRetry();
+            }
             skip_remote_cache_ = skip_remote_cache_ || retry_prefill_without_remote;
             ++malloc_failed_times_;
             stream_->generate_status_->clearLoadInitiated();
