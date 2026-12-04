@@ -154,6 +154,8 @@ public:
         return tensors;
     }
 
+    void notifyCacheBlocksWritten(const BlockIdList& blocks) const;
+
     // for main model; grouped layout preserves layers that own multiple cache groups
     GroupedCacheLayerLayout getMainModelGroupedCacheLayerLayout() const;
     // for mtp module

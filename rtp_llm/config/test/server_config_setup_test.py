@@ -24,7 +24,13 @@ from rtp_llm.config.server_config_setup import (
     set_parallelism_config,
     setup_and_configure_server,
 )
-from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod, KvCacheDataType, NcclCommConfig, RoleType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    CPRotateMethod,
+    KvCacheDataType,
+    NcclCommConfig,
+    RoleType,
+)
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.start_backend_server import start_backend_server
 
@@ -755,8 +761,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 86)
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 91)
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)
@@ -790,8 +796,7 @@ class GenerateConfigTest(TestCase):
             value.__setstate__(pickle_state)
             return value
 
-        # The v25 tail flags (linear reclaim, pool weights) also fall back to
-        # their defaults after a legacy v6 state round-trips.
+        # Fields appended after the legacy v6 payload use current defaults.
         event_state = (*state[:63], *KVCacheConfig().__getstate__()[63:])
         # Version 6 carried the retired host-placement flag at index 53.
         state = (state[0], 6, *state[2:53], True, *state[53:63])
@@ -824,7 +829,9 @@ class GenerateConfigTest(TestCase):
         restored_source = restore(source_state)
         self.assertEqual(restored_source.dsv4_fixed_pool_blocks, 512)
         self.assertEqual(restored_source.dsv4_hca_state_pool_blocks, 256)
-        self.assertEqual(restored_source.memory_cache_max_descriptors_per_transfer_batch, 17)
+        self.assertEqual(
+            restored_source.memory_cache_max_descriptors_per_transfer_batch, 17
+        )
         self.assertFalse(hasattr(restored_source, "write_cache_sync"))
 
         write_sync_state = (state[0], 2, *legacy_state[2:57], True)
@@ -873,6 +880,11 @@ class GenerateConfigTest(TestCase):
             "enable_crc": "bool",
             "kv_cache_pool_block_weights": "str",
             "enable_linear_cache_reclaim": "bool",
+            "dsa_prefill_layout": "int",
+            "dsa_prefill_staging_layers": "int",
+            "dsa_mla_host_cache_mb": "int",
+            "dsa_mla_resident_tokens": "int",
+            "dsa_mla_hbm_share_denominator": "int",
             "block_tree_task_pool_size": "int",
             "block_tree_transfer_worker_count": "int",
             "block_tree_business_queue_max_size": "int",
