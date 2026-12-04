@@ -238,3 +238,41 @@ cc_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+cc_test(
+    name = "mtp_multi_step_draft_graph_test",
+    srcs = [
+        "MtpMultiStepDraftGraphTest.cc",
+    ],
+    data = [
+        "//:rtp_compute_ops",
+        "//rtp_llm:device",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/distributed:distributed_argmax",
+        "//rtp_llm/models_py/distributed:rank_layout",
+    ],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache",
+        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/engine_base/schedulers",
+        "//rtp_llm/cpp/models",
+        "//rtp_llm/cpp/normal_engine",
+        "//rtp_llm/cpp/normal_engine/test:mock_engine",
+        "//rtp_llm/cpp/testing:device_test_utils",
+        "//rtp_llm/models_py/bindings:op_defs",
+        "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+        "//rtp_llm/models_py/bindings/cuda/kernels:mtp_target_verify_prepare",
+        "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps() + cuda13_torch_link_deps,
+    env = {
+        "TEST_USING_DEVICE": "CUDA",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

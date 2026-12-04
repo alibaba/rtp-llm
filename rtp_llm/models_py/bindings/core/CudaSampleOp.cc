@@ -298,7 +298,7 @@ void fusedGreedyTop1Renorm(const torch::Tensor& logits,
 
 int64_t samplingCandidateWidth(const GreedyParams& params, const SamplingMode& mode) {
     if (params.force_topk <= 0 || !params.skip_logits_probs_restore || params.return_original_all_probs
-        || params.cum_log_probs.has_value() || !params.output_all_probs.has_value()) {
+        || params.capture_original_probs || params.cum_log_probs.has_value() || !params.output_all_probs.has_value()) {
         return 0;
     }
     if (params.output_all_probs_indices.has_value()) {
@@ -344,7 +344,7 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
     // renorm == one-hot(argmax), computed without a softmax pass).
     const bool fused_greedy_top1 = [&]() {
         if (!params.skip_logits_probs_restore || params.cum_log_probs.has_value() || params.return_original_all_probs
-            || !params.output_all_probs.has_value()) {
+            || params.capture_original_probs || !params.output_all_probs.has_value()) {
             return false;
         }
         const auto& all_probs = params.output_all_probs.value();
@@ -650,8 +650,13 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     const auto& mode              = params.mode;
     const bool  has_not_do_sample = mode.has_not_do_sample;
     const bool  need_do_sample    = mode.need_do_sample;
-    const bool  topk1_fast_path   = mode.all_top_k_one && !params.output_all_probs.has_value()
-                                 && !params.cum_log_probs.has_value() && !params.return_sampling_probs;
+    const bool  can_write_one_hot_probs =
+        !params.output_all_probs.has_value()
+        || (!need_do_sample && !params.return_original_all_probs && !params.all_probs_point_mass
+            && !params.skip_logits_probs_restore && params.output_all_probs->defined()
+            && params.output_all_probs->size(0) == batch_size && params.output_all_probs->size(1) == params.logits.size(1));
+    const bool topk1_fast_path = mode.all_top_k_one && can_write_one_hot_probs && !params.cum_log_probs.has_value()
+                                 && !params.return_sampling_probs && !params.capture_original_probs;
 
     // [step + 1, batch_size] transposed history clone. Exactly two consumers:
     // the repetition/presence/frequency penalty kernel (step-major layout) and
@@ -706,6 +711,11 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
         torch::Tensor probs_t         = params.logits;
         torch::Tensor selected_tokens = torch::argmax(probs_t, -1, /*keepdim=*/false);
         samples_t.copy_(selected_tokens, true);
+        if (params.output_all_probs.has_value()) {
+            auto out_probs = params.output_all_probs.value();
+            out_probs.zero_();
+            out_probs.scatter_(1, selected_tokens.unsqueeze(1), 1.0f);
+        }
 
         auto output_tokens = transposed_tokens.transpose(0, 1).contiguous();
         params.token_ids.copy_(output_tokens, true);
@@ -1144,7 +1154,7 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     // 3. Fast path for topk = 1
     const bool all_top_k_one = params.mode.all_top_k_one;
     if (all_top_k_one && !params.cum_log_probs.has_value() && !params.return_original_all_probs
-        && !params.return_sampling_probs
+        && !params.return_sampling_probs && !params.capture_original_probs
         && (!params.output_all_probs.has_value() || params.output_all_probs->size(1) == vocab_size_padded)) {
         torch::Tensor samples_t =
             transposed_tokens.slice(0, transposed_tokens.size(0) - 1, transposed_tokens.size(0)).squeeze(0);
@@ -1578,7 +1588,8 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     auto top_k_ptr = params.top_k.data_ptr<int32_t>();
     // TODO: Support output_all_probs and cum_log_probs in this top-k=1 fast path.
     if (std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto top_k) { return top_k == 1; })
-        && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value() && !params.return_sampling_probs) {
+        && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value()
+        && !params.return_sampling_probs && !params.capture_original_probs) {
         auto samples = transposed_tokens.select(0, transposed_tokens.size(0) - 1);
         samples.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false));
         params.token_ids.copy_(transposed_tokens.transpose(0, 1).contiguous());

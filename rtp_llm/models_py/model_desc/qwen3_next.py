@@ -286,6 +286,19 @@ class _QwenGdnGraphDelegate:
         if self.delegate is not None:
             self.delegate.prepare_cuda_graph(inputs)
 
+    @property
+    def requires_host_mirrors(self) -> bool:
+        return True if (self.bounds_by_tag or self.delegate is None) else bool(self.delegate.requires_host_mirrors)
+
+    def direct_graph_replay_spec(
+        self, attn_inputs: PyAttentionInputs, *, is_draft_extend: bool = False, position_id_len_factor: int = 0
+    ):
+        if self.bounds_by_tag or self.delegate is None:
+            return None
+        return self.delegate.direct_graph_replay_spec(
+            attn_inputs, is_draft_extend=is_draft_extend, position_id_len_factor=position_id_len_factor
+        )
+
 
 class _GdnDecodeGraphReplay:
     """Qwen ROCm-only replay hook using the existing attention callback.

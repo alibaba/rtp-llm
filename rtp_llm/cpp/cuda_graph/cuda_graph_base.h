@@ -3,6 +3,9 @@
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace rtp_llm {
@@ -81,9 +84,23 @@ struct GraphParams {
     // setting them after capture leaves the graph bound to undefined tensors.
     torch::Tensor position_encoding;
     torch::Tensor token_type_embedding;
-
     // Shared by eager forwards and every graph bucket; owned by the monitor.
-    torch::Tensor expert_token_counts;
+    torch::Tensor    expert_token_counts;
+    bool             capture_in_graph_lm_head{false}, in_graph_select_lm_output{false};
+    bool             in_graph_emit_bf16_logits{false}, in_graph_use_distributed_argmax{false};
+    std::vector<int> multi_step_draft_k_steps;
+    bool             stream_async_replay_prep{false};
+};
+
+struct DirectGraphForwardRequest {
+    int                                                batch_size{0}, tokens_per_bs{1};
+    torch::Tensor                                      token_ids, input_hiddens, combo_position_ids;
+    torch::Tensor                                      sequence_lengths, prefix_lengths, sequence_lengths_plus_1;
+    torch::Tensor                                      lm_output_indexes;
+    std::vector<std::pair<std::string, torch::Tensor>> block_tables_by_tag;
+    torch::Tensor                                      raw_block_table_tensor;
+    std::optional<LinearReplayInputs>                  linear_replay;
+    bool                                               is_draft_extend{false}, allow_arm_continuation{false};
 };
 
 class GraphBase {
@@ -114,6 +131,15 @@ public:
     virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
     }
+
+    virtual bool supportsDirectReplay(size_t, size_t) const { return false; }
+    virtual bool tryForwardDirect(const DirectGraphForwardRequest&, PyModelOutputs&) { return false; }
+    virtual bool tryForwardDirectContinuation(const DirectGraphForwardRequest&, PyModelOutputs&) { return false; }
+    virtual bool tryForwardMultiStepDraft(const DirectGraphForwardRequest&, int, torch::Tensor&) { return false; }
+    virtual void invalidateDecodeContinuation() {}
+    virtual bool hasValidDecodeContinuation() const { return false; }
+    virtual int  decodeContinuationHeadroom() const { return 0; }
+    virtual void armDecodeContinuation(const CudaGraphState&, bool, const torch::Tensor&) {}
 
     py::object py_instance_;
 };

@@ -5,7 +5,12 @@ import torch
 
 from rtp_llm.models_py.modules.base.common.kvcache_store import WriteCacheStoreOp
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
-from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
+from rtp_llm.ops.compute_ops import (
+    LayerKVCache,
+    ParamsBase,
+    PyAttentionInputs,
+    PyDirectGraphReplaySpec,
+)
 
 
 class MlaImplBase(object):
@@ -107,6 +112,13 @@ class FMHAImplBase(ABC):
     """
 
     accepts_fmha_config = False
+    _cg: Any = None
+    fmha_params: Any = None
+    rope_params: Any = None
+    write_cache_store_impl: Any = None
+    _use_fused_rope_fp8: bool = False
+    _fused_decode_seq_lens: Optional[torch.Tensor] = None
+    _q_len_per_req: int = 0
 
     @abstractmethod
     def forward(
@@ -181,6 +193,24 @@ class FMHAImplBase(ABC):
     @classmethod
     def support_prefill_cp(cls) -> bool:
         return False
+
+    @property
+    def requires_host_mirrors(self) -> bool:
+        return True
+
+    def _get_fusable_rope_seq_lens_buffer(self) -> Optional[torch.Tensor]:
+        return None
+
+    def direct_graph_replay_spec(
+        self,
+        attn_inputs: PyAttentionInputs,
+        *,
+        is_draft_extend: bool = False,
+        position_id_len_factor: int = 0,
+    ) -> Optional[PyDirectGraphReplaySpec]:
+        """Return fixed device buffers for 0-GIL direct CUDA graph replay, or None."""
+        del attn_inputs, is_draft_extend, position_id_len_factor
+        return None
 
     # def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs):
     #     pass

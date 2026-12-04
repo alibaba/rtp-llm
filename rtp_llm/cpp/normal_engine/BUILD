@@ -1,5 +1,19 @@
-load("//:def.bzl", "copts")
+load("//:def.bzl", "copts", "cuda_copts")
 load("@arch_config//:arch_select.bzl", "torch_deps")
+
+cc_library(
+    name = "mtp_device_prepare_kernels",
+    srcs = ["speculative/MtpDevicePrepareKernels.cu"],
+    hdrs = ["speculative/MtpDevicePrepareKernels.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_direct_prepare",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
 
 # Header-only PP wire types so consumers can depend on them without the whole executor.
 cc_library(
@@ -30,20 +44,27 @@ cc_library(
 
 cc_library(
     name = "normal_engine",
-    hdrs = glob([
-        "*.h",
-        "speculative/*.h",
-        "accuracy/*.h",
-    ]) + [
+    hdrs = glob(
+        [
+            "*.h",
+            "speculative/*.h",
+            "accuracy/*.h",
+        ],
+        exclude = [
+            "speculative/MtpDevicePrepareKernels.h",
+        ],
+    ) + [
         "pipeline/PPBatchStreamProcessor.h",
         "pipeline/PPExecutor.h",
         "pipeline/PPSerialization.h",
         "pipeline/PPTransport.h",
     ],
-    srcs = glob([
-        "*.cc",
-        "speculative/*.cc",
-    ]) + [
+    srcs = glob(
+        [
+            "*.cc",
+            "speculative/*.cc",
+        ],
+    ) + [
         "pipeline/PPBatchStreamProcessor.cc",
         "pipeline/PPExecutor.cc",
         "pipeline/PPSerialization.cc",
@@ -100,6 +121,7 @@ cc_library(
         "//rtp_llm/models_py/bindings:op_defs",
     ] + select({
         "//:using_cuda": [
+            ":mtp_device_prepare_kernels",
             "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",
             "//rtp_llm/models_py/bindings/cuda/ops:standalone_ops",
             "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",

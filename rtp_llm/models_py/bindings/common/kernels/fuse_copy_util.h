@@ -65,6 +65,8 @@ struct FusedStridedCopyParams {
     size_t      row_bytes[MAX_FUSED_STRIDED_COPIES];
     size_t      src_row_stride[MAX_FUSED_STRIDED_COPIES];
     size_t      dst_row_stride[MAX_FUSED_STRIDED_COPIES];
+    uint32_t    dst_num_rows[MAX_FUSED_STRIDED_COPIES];
+    uint32_t    dst_row_bytes[MAX_FUSED_STRIDED_COPIES];
     int         num_copies = 0;
 
     void add(const void* src_ptr, void* dst_ptr, size_t rows, size_t row_b, size_t src_stride, size_t dst_stride) {
@@ -78,7 +80,25 @@ struct FusedStridedCopyParams {
         row_bytes[num_copies]      = row_b;
         src_row_stride[num_copies] = src_stride;
         dst_row_stride[num_copies] = dst_stride;
+        dst_num_rows[num_copies]   = 0;
+        dst_row_bytes[num_copies]  = 0;
         ++num_copies;
+    }
+
+    void addWithZeroPad(const void* src_ptr,
+                        void*       dst_ptr,
+                        size_t      rows,
+                        size_t      row_b,
+                        size_t      src_stride,
+                        size_t      total_dst_rows,
+                        size_t      total_dst_row_b,
+                        size_t      dst_stride) {
+        if (total_dst_rows == 0 || total_dst_row_b == 0) {
+            return;
+        }
+        add(src_ptr, dst_ptr, rows, row_b, src_stride, dst_stride);
+        dst_num_rows[num_copies - 1]  = static_cast<uint32_t>(total_dst_rows);
+        dst_row_bytes[num_copies - 1] = static_cast<uint32_t>(total_dst_row_b);
     }
 
     void clear() {

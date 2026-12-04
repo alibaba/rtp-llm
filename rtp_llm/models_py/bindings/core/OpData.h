@@ -63,6 +63,10 @@ struct GptModelInputs {
     // scheduling redesign no longer populates it (stays undefined).
     torch::Tensor lm_output_lengths;  // [total_batch_size]
     torch::Tensor prefix_lengths;     // [context_batch_size]
+    torch::Tensor prefix_lengths_host;    // [context_batch_size], optional
+    int64_t       prefix_lengths_sum = -1;
+    torch::Tensor input_lengths_host;     // [total_batch_size], optional
+    torch::Tensor sequence_lengths_host;  // [decoder_batch_size], optional
     // First token of this request's FULL cache-store write; zero on its first chunk.
     torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional
@@ -111,7 +115,8 @@ struct GptModelInputs {
     bool   pd_separation             = false;
     bool   use_opaque_kv_cache_store = false;
 
-    bool need_all_logits = false;
+    bool need_all_logits              = false;
+    bool allow_borrowed_graph_outputs = false;
     // Set when any stream requests return_all_hidden_states. Gates whether the
     // CP prefill exit must materialize the full [seq, hidden] all_hidden_states
     // (true) or may gather only the last-token rows lm_head needs (false).
@@ -124,7 +129,8 @@ struct GptModelInputs {
     bool warmup                 = false;
     bool skip_run               = false;
     bool shutdown               = false;
-    bool is_fake_stream         = false;
+    bool is_fake_stream               = false;
+    bool has_pending_async_bookkeeping = false;
 
     // Linear attention target verify should write draft tokens mamba states
     // to extra kv_cache blocks when normal inference only write last token mamba state.
@@ -140,7 +146,10 @@ struct GptModelInputs {
     // MTP draft model state extension after target verification. The outer
     // input remains prefill-shaped (input_lengths + prefix_lengths), while
     // MLA/Indexer must execute as flattened multi-token paged decode.
-    bool is_draft_extend = false;
+    bool is_draft_extend           = false;
+    bool prefer_distributed_argmax = false;
+    int  draft_decode_steps        = 0;
+    bool allow_decode_continuation = false;
 
     // not sync to other tp rank
     std::vector<std::string> trace_ids;
@@ -195,6 +204,11 @@ struct GptModelOutputs {
 
     /** Downstream activations from a non-last target stage. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+    // Optional pre-computed top-1 greedy token IDs [rows, 1] int32 produced by
+    // distributed argmax over TP-sharded logits (avoids full-vocab AllGather).
+    torch::Tensor token_ids;
+    // [K, B] int32 CUDA token IDs emitted by a fused multi-step draft decode graph.
+    torch::Tensor multi_step_token_ids;
 };
 
 struct CopyParams {
@@ -356,7 +370,6 @@ struct GreedyParams {
     std::optional<torch::Tensor> do_sample;
 
     std::vector<at::Generator> generator;
-
     // Caller declares params.logits private to this sampling round (discarded
     // afterwards): sampleGreedy may skip restoring softmax probabilities into
     // logits and take the fused greedy top-1 path (CUDA). Default false keeps
@@ -382,6 +395,9 @@ struct GreedyParams {
     SamplingMode  mode;
     torch::Tensor seed, offset, inverse_temperature, sequence_last_indexes, output_ids_ptrs;
     int64_t       decoder_batch_size = 0;
+    // Keep the normalized, unfiltered logits available for MTP responses.
+    // In particular, the top-k=1 fast path must run softmax when this is set.
+    bool capture_original_probs = false;
 };
 
 // Select the CUDA sampling implementation; ROCm and generic use their own backend.

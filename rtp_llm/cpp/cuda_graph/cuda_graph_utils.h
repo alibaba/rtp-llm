@@ -8,6 +8,7 @@
 #include <torch/version.h>
 
 #include <string>
+#include <vector>
 
 namespace rtp_llm {
 
@@ -16,8 +17,8 @@ void printTensorInfo(const std::string& name, const torch::Tensor& tensor, int m
 void debugPrintPyModelInputs(const torch_ext::PyModelInputs& inputs);
 // Copy common attention metadata to every tag while retaining each tag's block tables.
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs);
-// Returns true iff every attention backend in attn_pyobj explicitly opts out of host block-table mirror D2H copies.
-bool shouldSkipHostBlockTableMirrorD2H(const py::object& attn_pyobj);
+// Returns true if any attention backend in attn_pyobj requires host metadata/block-table mirrors.
+bool attnBackendRequiresHostMirrors(const py::object& attn_pyobj);
 
 }  // namespace rtp_llm
 
@@ -33,6 +34,18 @@ public:
 
     void setDsparkConfidenceHiddenLogits(at::Tensor hidden_logits) {
         dspark_confidence_hidden_logits_ = hidden_logits;
+    };
+
+    void setLmHeadLogits(at::Tensor logits) {
+        lm_head_logits_ = logits;
+    };
+
+    void setLmHeadTokenIds(at::Tensor token_ids) {
+        lm_head_token_ids_ = token_ids;
+    };
+
+    void setLmHeadSelectedHidden(at::Tensor hidden_states) {
+        lm_head_selected_hidden_ = hidden_states;
     };
 
     CaptureMemoryHold() {}
@@ -81,18 +94,61 @@ public:
         py_model_inputs_.attention_inputs.decode_cu_seqlens        = inputs.attention_inputs.decode_cu_seqlens;
         py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device =
             inputs.attention_inputs.sequence_lengths_plus_1_device;
+        py_model_inputs_.lm_output_indexes = inputs.lm_output_indexes;
     }
 
 public:
-    py::object attn_pyobj_{py::none()};
+    py::object              attn_pyobj_{py::none()};
     // Opt-in backend contract: prepare/replay do not read host metadata
     // values. Cached at capture so replay does not need a Python lookup.
-    bool       uses_device_metadata_{false};
-    bool       skip_host_block_table_mirror_d2h_{false};
-    at::Tensor decoder_layer_hidden_states_;
-    at::Tensor mtp_target_hidden_states_;
+    bool                    uses_device_metadata_{false};
+    bool                    skip_host_block_table_mirror_d2h_{false};
+    bool                    requires_host_mirrors_{true}, direct_continuation_ready_{false}, logits_are_sharded_{false};
+    std::vector<at::Tensor> direct_fmha_seq_lens_buffers_, direct_rope_seq_lens_buffers_, direct_fmha_kv_offset_buffers_;
+    struct DirectStep0SeqTarget {
+        int32_t* ptr{nullptr};
+        int32_t  cg_n{0};
+        bool     is_rope_buf{false};
+    };
+    struct DirectStep0BlockTableDst {
+        std::string tag;
+        int32_t*    ptr{nullptr};
+        int32_t     rows{0}, cols{0};
+    };
+    struct DirectStep0KvOffsetTarget {
+        int32_t* ptr{nullptr};
+        int32_t  block_table_idx{0}, rows{0}, cols{0};
+    };
+    struct DirectCommonCache {
+        bool                                   ready{false}, has_hiddens{false};
+        int32_t                                captured_bs{0}, cap_input_ids{0}, cap_pos_ids{0}, cap_seq_plus_1{0};
+        int32_t *                              input_ids_ptr{nullptr}, *pos_ids_ptr{nullptr}, *seq_plus_1_ptr{nullptr};
+        void*                                  hiddens_ptr{nullptr};
+        int64_t                                cap_hiddens_rows{0}, hiddens_cols{0}, cap_hiddens_bytes{0};
+        size_t                                 hiddens_elem_size{0};
+        c10::ScalarType                        hiddens_dtype{c10::ScalarType::BFloat16};
+        c10::Device                            device{c10::DeviceType::CUDA, 0};
+        std::vector<DirectStep0SeqTarget>      seq_targets;
+        std::vector<DirectStep0BlockTableDst>  block_tables;
+        std::vector<DirectStep0KvOffsetTarget> kv_offset_targets;
+    };
+    struct DirectMultiTokenCache: DirectCommonCache {
+        bool     is_draft_extend{false}, has_lm_output_indexes{false}, has_linear_replay{false};
+        int32_t  tokens_per_bs{0}, cap_tokens{0}, cap_lm_output_indexes{0}, linear_replay_groups{0};
+        int32_t *prefix_lengths_ptr{nullptr}, *input_lengths_ptr{nullptr}, *cu_seqlens_ptr{nullptr};
+        int32_t *cu_kv_seqlens_ptr{nullptr}, *lm_output_indexes_ptr{nullptr};
+        int32_t *lr_slot_ids_ptr{nullptr}, *lr_prev_accept_lengths_ptr{nullptr}, *lr_history_valid_lengths_ptr{nullptr};
+        int32_t *lr_history_log_banks_ptr{nullptr}, *lr_init_kinds_ptr{nullptr}, *lr_anchor_processed_lengths_ptr{nullptr};
+        int32_t *lr_active_block_ids_ptr{nullptr}, *lr_state_read_block_ids_ptr{nullptr};
+        int32_t  lr_active_dst_row_stride{0}, lr_state_read_dst_row_stride{0};
+    };
+    DirectCommonCache        direct_step0_cache_;
+    DirectMultiTokenCache    direct_multi_token_cache_;
+    at::Tensor               decoder_layer_hidden_states_;
+    at::Tensor               mtp_target_hidden_states_;
     // V4.1 confidence-head hidden contributions: FP32 [tokens, 1].
     at::Tensor               dspark_confidence_hidden_logits_;
+    at::Tensor               lm_head_logits_, lm_head_token_ids_, lm_head_selected_hidden_;
     torch_ext::PyModelInputs py_model_inputs_;
 };
 
@@ -113,6 +169,7 @@ public:
     CaptureMemoryHold               mem_hold_;
     rtp_llm::CudaGraphPrepareReplay prepare_replay_;
     rtp_llm::CudaGraphPrepareReplay metadata_replay_;
+    bool                            is_captured_{false};
 };
 
 class CudaGraphStreamLife {

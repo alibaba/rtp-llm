@@ -5,9 +5,9 @@
 namespace rtp_llm {
 void CudaGraphRunner::capturePrefill() {
     RTP_LLM_LOG_INFO("Capture Prefill Start");
-    // Pre-initialize all graph instances with keep_graph based on debug mode
+    // Pre-initialize all graph instances with keep_graph based on debug/merged-graph mode
     for (int seq_len : capture_range_) {
-        graph_instances_.try_emplace(seq_len, enable_cuda_graph_debug_mode_);
+        graph_instances_.try_emplace(seq_len, shouldKeepRawCudaGraph());
     }
     int capture_range_size = capture_range_.size();
     for (int i = capture_range_size - 1; i >= 0; i--) {
@@ -104,6 +104,9 @@ void CudaGraphRunner::capturePrefill() {
         inputs.attention_inputs.context_total_kv_length = seq_len;
         inputs.attention_inputs.prefill_cuda_graph_copy_params =
             capture_mem_hold_.py_model_inputs_.attention_inputs.prefill_cuda_graph_copy_params;
+        if (inputs.attention_inputs.prefill_cuda_graph_copy_params.has_value()) {
+            inputs.attention_inputs.prefill_cuda_graph_copy_params->max_batch_size = capture_batch_size;
+        }
         if (isGenerationPrefillCudaGraph()) {
             if (inputs.bert_embedding_inputs.combo_position_ids.defined()) {
                 inputs.bert_embedding_inputs.combo_position_ids =
@@ -125,8 +128,8 @@ void CudaGraphRunner::capturePrefill() {
         graph_instances_[seq_len].mem_hold_ = createCaptureMemoryHold(inputs, output_capacity);
         graph_instances_[seq_len].mem_hold_.attn_pyobj_ =
             prepareFmhaImpl(graph_instances_[seq_len].mem_hold_.py_model_inputs_, true);
-        graph_instances_[seq_len].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
+        graph_instances_[seq_len].mem_hold_.requires_host_mirrors_ =
+            computeRequiresHostMirrors(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.
@@ -137,6 +140,7 @@ void CudaGraphRunner::capturePrefill() {
         capturePrefillOneSeqLen(seq_len);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(seq_len, "seq len");
+        initDirectMultiToken(graph_instances_[seq_len].mem_hold_);
         // Generation-prefill capture uses a discarded sentinel sequence whose
         // logical KV pages intentionally alias reserved block 0. For prompts
         // longer than one block, concurrent writes make that dummy output an
@@ -153,18 +157,44 @@ void CudaGraphRunner::capturePrefill() {
 }
 
 std::vector<int> CudaGraphRunner::getPrefillSequenceLengthsToCapture() {
-    // MTP draft prefill: capture at multiples of num_tokens_per_bs_
+    // MTP draft prefill: use pre-configured tier sequence lengths when explicitly overridden
+    // (filtering to valid positive multiples of num_tokens_per_bs_ within [1, max_bs_ * num_tokens_per_bs_]),
+    // otherwise capture every multiple 1..max_bs_ of num_tokens_per_bs_.
+    // Python CLI --prefill_capture_config defaults to "160:1" ([1..160]) for embedding prefill;
+    // ignore that generic unit-step default so MTP draft prefill neither crashes when
+    // max_bs_ * num_tokens_per_bs_ < 160 nor captures redundant/unaligned lengths.
     if (isMtpDraftPrefillCudaGraph()) {
+        const int max_tokens = static_cast<int>(max_bs_) * num_tokens_per_bs_;
+        auto      is_default = [](const std::vector<int>& lens) {
+            if (lens.size() != 160) {
+                return false;
+            }
+            for (size_t i = 0; i < lens.size(); ++i) {
+                if (lens[i] != static_cast<int>(i + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        };
         std::vector<int> result;
-        for (int i = 1; i <= max_bs_; ++i) {
-            result.push_back(i * num_tokens_per_bs_);
+        if (!prefill_capture_seq_lens_.empty() && !is_default(prefill_capture_seq_lens_)) {
+            for (int seq_len : prefill_capture_seq_lens_) {
+                if (seq_len > 0 && seq_len <= max_tokens && (seq_len % num_tokens_per_bs_) == 0) {
+                    result.push_back(seq_len);
+                }
+            }
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
         }
-        RTP_LLM_LOG_INFO(
-            "Draft model prefill: capture seq_lens at %d intervals, %zu total (max_bs=%d, num_tokens_per_bs=%d)",
-            num_tokens_per_bs_,
-            result.size(),
-            max_bs_,
-            num_tokens_per_bs_);
+        if (result.empty()) {
+            for (int i = 1; i <= max_bs_; ++i) {
+                result.push_back(i * num_tokens_per_bs_);
+            }
+        }
+        RTP_LLM_LOG_INFO("Draft model prefill: capture %zu seq_lens (max_bs=%zu, tokens_per_bs=%d)",
+                         result.size(),
+                         max_bs_,
+                         num_tokens_per_bs_);
         return result;
     }
 

@@ -93,6 +93,7 @@ protected:
         model_config.max_seq_len = 8192;
         RuntimeConfig runtime_config;
         runtime_config.max_generate_batch_size                     = max_generate_batch_size;
+        runtime_config.fifo_scheduler_config.max_context_batch_size = static_cast<int64_t>(max_generate_batch_size);
         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
         PDSepConfig pd_sep_config;
         pd_sep_config.role_type = RoleType::PDFUSION;

@@ -99,6 +99,7 @@ private:
     std::shared_ptr<ModelInputsLogger>                                       model_inputs_logger_;
     bool                                                                     warm_up_;
     bool                                                                     accuracy_check_mode_;
+    bool                                                                     stream_async_enabled_ = false;
     bool                                                                     use_all_gather_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;

@@ -275,6 +275,29 @@ class TestCudaGraphDecodePadding(unittest.TestCase):
             self._test_single(bs)
             print(f"success for batch size: {bs}")
 
+    def test_cuda_resident_decode_padding_strided_d2h(self):
+        batch_size = 3
+        inputs = self.build_inputs(batch_size, self.max_seq_len, self.kernel_tokens_per_block)
+        ai = inputs.attention_inputs
+        wide_blocks = torch.full((batch_size, 4), 999, dtype=torch.int32, device=self.device)
+        wide_blocks[:, 0] = ai.kv_cache_kernel_block_id_device[:, 0]
+        ai.input_lengths = ai.input_lengths.cuda()
+        ai.sequence_lengths = ai.sequence_lengths.cuda()
+        ai.kv_cache_kernel_block_id = wide_blocks
+        ai.kv_cache_kernel_block_id_device = wide_blocks
+        ai.kv_cache_block_id = wide_blocks
+        ai.kv_cache_block_id_device = wide_blocks
+
+        self.assertTrue(self.op.canRun(inputs))
+        outputs1 = self.op.forward(inputs)
+        torch.cuda.synchronize()
+        real_graph_bs = self.op.getCurrentRealGraphSize()
+        self.assertEqual(real_graph_bs, 5)
+
+        outputs_full = self.op.forward(self.build_inputs(real_graph_bs, self.max_seq_len, self.kernel_tokens_per_block))
+        torch.cuda.synchronize()
+        self.assertGreaterEqual(self._isclose_ratio(outputs1.hidden_states, outputs_full.hidden_states, batch_size), 0.999)
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=print)

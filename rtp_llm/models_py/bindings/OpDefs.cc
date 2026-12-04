@@ -109,9 +109,35 @@ void registerPyOpDefs(pybind11::module& m) {
              &KVCache::getEntriesPerBlock,
              "Return opaque logical entries per layer-cache block, excluding padding; zero for other specs");
 
+    pybind11::class_<PyLmHeadInitParams>(m, "PyLmHeadInitParams").def(pybind11::init<>())
+        .def_readwrite("kernel", &PyLmHeadInitParams::kernel).def_readwrite("scales", &PyLmHeadInitParams::scales)
+        .def_readwrite("bias", &PyLmHeadInitParams::bias).def_readwrite("d2t_map", &PyLmHeadInitParams::d2t_map)
+        .def_readwrite("output_vocab_size", &PyLmHeadInitParams::output_vocab_size)
+        .def_readwrite("output_vocab_padded_size", &PyLmHeadInitParams::output_vocab_padded_size)
+        .def_readwrite("tp_size", &PyLmHeadInitParams::tp_size).def_readwrite("tp_rank", &PyLmHeadInitParams::tp_rank)
+        .def_readwrite("lm_head_replicated", &PyLmHeadInitParams::lm_head_replicated)
+        .def_readwrite("emit_bf16_logits", &PyLmHeadInitParams::emit_bf16_logits)
+        .def_readwrite("emit_bf16_target_verify_logits", &PyLmHeadInitParams::emit_bf16_target_verify_logits)
+        .def_readwrite("enable_distributed_argmax", &PyLmHeadInitParams::enable_distributed_argmax)
+        .def_readwrite("max_graph_logits_rows", &PyLmHeadInitParams::max_graph_logits_rows);
+
+    pybind11::class_<PyDirectGraphReplaySpec>(m, "PyDirectGraphReplaySpec")
+        .def(pybind11::init([](bool is_decode, int64_t cg_n, std::optional<torch::Tensor> fmha_seq_lens,
+                               std::optional<torch::Tensor> rope_seq_lens, std::optional<torch::Tensor> kv_cache_offset,
+                               std::optional<torch::Tensor> fmha_block_tables) {
+                 return PyDirectGraphReplaySpec{is_decode, cg_n, fmha_seq_lens.value_or(torch::Tensor()),
+                                                rope_seq_lens.value_or(torch::Tensor()), kv_cache_offset.value_or(torch::Tensor()),
+                                                fmha_block_tables.value_or(torch::Tensor())};
+             }), pybind11::arg("is_decode") = false, pybind11::arg("cg_n") = 0, pybind11::arg("fmha_seq_lens") = std::nullopt,
+             pybind11::arg("rope_seq_lens") = std::nullopt, pybind11::arg("kv_cache_offset") = std::nullopt, pybind11::arg("fmha_block_tables") = std::nullopt)
+        .def_readwrite("is_decode", &PyDirectGraphReplaySpec::is_decode).def_readwrite("cg_n", &PyDirectGraphReplaySpec::cg_n)
+        .def_readwrite("fmha_seq_lens", &PyDirectGraphReplaySpec::fmha_seq_lens).def_readwrite("rope_seq_lens", &PyDirectGraphReplaySpec::rope_seq_lens)
+        .def_readwrite("kv_cache_offset", &PyDirectGraphReplaySpec::kv_cache_offset).def_readwrite("fmha_block_tables", &PyDirectGraphReplaySpec::fmha_block_tables);
+
     pybind11::class_<PyModelInitResources>(m, "PyModelInitResources")
         .def(pybind11::init<>())
         .def_readonly("kv_cache", &PyModelInitResources::kv_cache, "KV cache for all layers")
+        .def_readwrite("lm_head_init_params", &PyModelInitResources::lm_head_init_params)
         .def_readonly("is_speculative", &PyModelInitResources::is_speculative)
         .def_readonly("is_decode_role", &PyModelInitResources::is_decode_role)
         .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size);
@@ -182,8 +208,11 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("linear_replay", &PyAttentionInputs::linear_replay)
         .def_readwrite("is_packed_target_verify", &PyAttentionInputs::is_packed_target_verify)
         .def_readwrite("prefix_lengths", &PyAttentionInputs::prefix_lengths)
+        .def_readwrite("prefix_lengths_host", &PyAttentionInputs::prefix_lengths_host)
         .def_readwrite("sequence_lengths", &PyAttentionInputs::sequence_lengths)
+        .def_readwrite("sequence_lengths_host", &PyAttentionInputs::sequence_lengths_host)
         .def_readwrite("input_lengths", &PyAttentionInputs::input_lengths)
+        .def_readwrite("input_lengths_host", &PyAttentionInputs::input_lengths_host)
         .def_readwrite("mtp_indexer_seed_rows", &PyAttentionInputs::mtp_indexer_seed_rows)
         .def_readwrite("kv_cache_kernel_block_id", &PyAttentionInputs::kv_cache_kernel_block_id)
         .def_readwrite("kv_cache_kernel_block_id_device", &PyAttentionInputs::kv_cache_kernel_block_id_device)
@@ -291,6 +320,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("text_tokens_mask_host", &PyModelInputs::text_tokens_mask_host, "Optional host text token mask")
         .def_readwrite("input_hiddens", &PyModelInputs::input_hiddens, "Input hidden states tensor")
         .def_readwrite("combo_position_ids", &PyModelInputs::combo_position_ids, "Combo position IDs tensor")
+        .def_readwrite("lm_output_indexes", &PyModelInputs::lm_output_indexes)
         .def_readwrite("embedding_inputs", &PyModelInputs::embedding_inputs, "Embedding inputs structure")
         .def_readwrite("multimodal_inputs", &PyModelInputs::multimodal_inputs, "Multimodal inputs structure")
         .def_property(
@@ -340,6 +370,18 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("mtp_target_hidden_states"),
              pybind11::arg("dspark_confidence_hidden_logits"),
              "Initialize with hidden states, target features and scalar V4.1 confidence contributions")
+        .def(pybind11::init([](std::optional<torch::Tensor> hidden_states, std::optional<torch::Tensor> logits,
+                               std::optional<torch::Tensor> selected_hidden_states, std::optional<torch::Tensor> token_ids,
+                               bool logits_are_sharded, std::optional<torch::Tensor> mtp_target_hidden_states, PPIntermediates pp_intermediates) {
+                 PyModelOutputs out;
+                 out.hidden_states = hidden_states.value_or(torch::Tensor()); out.logits = logits.value_or(torch::Tensor());
+                 out.selected_hidden_states = selected_hidden_states.value_or(torch::Tensor()); out.token_ids = token_ids.value_or(torch::Tensor());
+                 out.logits_are_sharded = logits_are_sharded; out.mtp_target_hidden_states = mtp_target_hidden_states.value_or(torch::Tensor());
+                 out.pp_intermediates = std::move(pp_intermediates); return out;
+             }), pybind11::kw_only(), pybind11::arg("hidden_states") = std::nullopt, pybind11::arg("logits") = std::nullopt,
+             pybind11::arg("selected_hidden_states") = std::nullopt, pybind11::arg("token_ids") = std::nullopt,
+             pybind11::arg("logits_are_sharded") = false, pybind11::arg("mtp_target_hidden_states") = std::nullopt,
+             pybind11::arg("pp_intermediates") = PPIntermediates())
         .def_readwrite("hidden_states", &PyModelOutputs::hidden_states, "Canonical hidden states output tensor")
         .def_readwrite("captured_hidden_states",
                        &PyModelOutputs::captured_hidden_states,
@@ -353,7 +395,9 @@ void registerPyOpDefs(pybind11::module& m) {
                        "PP stage-boundary tensors to send to the downstream stage (empty on last stage)")
         .def_readwrite("dspark_confidence_hidden_logits",
                        &PyModelOutputs::dspark_confidence_hidden_logits,
-                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits");
+                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits")
+        .def_readwrite("logits", &PyModelOutputs::logits).def_readwrite("selected_hidden_states", &PyModelOutputs::selected_hidden_states)
+        .def_readwrite("token_ids", &PyModelOutputs::token_ids).def_readwrite("logits_are_sharded", &PyModelOutputs::logits_are_sharded);
 }
 
 }  // namespace torch_ext

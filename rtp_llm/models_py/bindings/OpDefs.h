@@ -260,11 +260,26 @@ private:
     const rtp_llm::GroupedCacheLayerLayout grouped_layout_;
 };
 
+struct PyLmHeadInitParams {
+    torch::Tensor kernel, scales, bias, d2t_map;
+    int64_t       output_vocab_size{0}, output_vocab_padded_size{0}, tp_size{1}, tp_rank{0};
+    bool          lm_head_replicated{false}, emit_bf16_logits{false}, emit_bf16_target_verify_logits{false},
+        enable_distributed_argmax{false};
+    int64_t max_graph_logits_rows{0};
+};
+
+struct PyDirectGraphReplaySpec {
+    bool          is_decode{false};
+    int64_t       cg_n{0};
+    torch::Tensor fmha_seq_lens, rope_seq_lens, kv_cache_offset, fmha_block_tables;
+};
+
 struct PyModelInitResources {
-    std::optional<KVCache> kv_cache;
-    bool                   is_speculative         = false;
-    bool                   is_decode_role         = false;
-    int64_t                max_context_batch_size = 1;
+    std::optional<KVCache>            kv_cache;
+    std::optional<PyLmHeadInitParams> lm_head_init_params;
+    bool                              is_speculative         = false;
+    bool                              is_decode_role         = false;
+    int64_t                           max_context_batch_size = 1;
 };
 
 struct PyCacheStoreInputs {
@@ -314,8 +329,11 @@ struct PyAttentionInputs {
     std::optional<rtp_llm::LinearReplayInputs> linear_replay;
     bool          is_packed_target_verify{false};
     torch::Tensor prefix_lengths;
+    torch::Tensor prefix_lengths_host;
     torch::Tensor sequence_lengths;
+    torch::Tensor sequence_lengths_host;
     torch::Tensor input_lengths;
+    torch::Tensor input_lengths_host;
     torch::Tensor mtp_indexer_seed_rows;
     // Group-local kernel-granularity block IDs for attention compute.
     // Shape: [batch, max_kernel_blocks].
@@ -391,6 +409,7 @@ struct PyModelInputs {
     torch::Tensor      input_ids;
     torch::Tensor      input_hiddens;
     torch::Tensor      combo_position_ids;
+    torch::Tensor      lm_output_indexes;
     PyEmbeddingInputs  embedding_inputs;
     PyMultimodalInputs multimodal_inputs;
     // C++ common/single-group fast path. Python sees this field through a
@@ -439,7 +458,11 @@ struct PyModelOutputs {
     // Optional V4.1 confidence-head hidden contribution: CUDA FP32 [B*gamma, 1],
     // computed from pre-norm proposal hidden. The sampler adds the Markov term.
     // Explicit output ownership lets CUDA graph replay return current values.
-    torch::Tensor dspark_confidence_hidden_logits;
+    torch::Tensor   dspark_confidence_hidden_logits;
+    torch::Tensor   logits;
+    torch::Tensor   selected_hidden_states;
+    torch::Tensor   token_ids;
+    bool            logits_are_sharded{false};
 
     PyModelOutputs() = default;
 

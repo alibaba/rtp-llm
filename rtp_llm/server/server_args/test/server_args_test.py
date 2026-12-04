@@ -1518,6 +1518,7 @@ class ServerArgsSetTest(TestCase):
             py_env_configs.runtime_config.fifo_scheduler_config.prefill_chunk_size,
             256,
         )
+        self.assertTrue(py_env_configs.runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size)
         self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.cp_force_single_prefill,
             False,
@@ -1532,6 +1533,7 @@ class ServerArgsSetTest(TestCase):
             16384,
         )
         self.assertEqual(restored_fifo_config.max_batch_kv_len, 16384)
+        self.assertTrue(restored_fifo_config.adaptive_prefill_chunk_size)
         # Old pickles carry only the two original slots; every field added later
         # must fall back to its default instead of raising.
         fifo_config_type = type(py_env_configs.runtime_config.fifo_scheduler_config)
@@ -1541,6 +1543,7 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(legacy_fifo_config.max_batch_tokens_size, 8192)
         self.assertEqual(legacy_fifo_config.max_inited_kv_cache_streams, 0)
         self.assertEqual(legacy_fifo_config.max_batch_tokens_without_cache, 0)
+        self.assertTrue(legacy_fifo_config.adaptive_prefill_chunk_size)
         seven_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
         seven_slot_fifo_config.__setstate__((32, 8192, "ratio", "2", False, 16, 2048))
         self.assertEqual(seven_slot_fifo_config.max_batch_tokens_without_cache, 2048)
@@ -1557,9 +1560,11 @@ class ServerArgsSetTest(TestCase):
             current_fifo_config = fifo_config_type()
             current_fifo_config.force_single_prefill = single_prefill
             current_fifo_config.max_batch_kv_len = 16384
+            current_fifo_config.adaptive_prefill_chunk_size = single_prefill
             restored = pickle.loads(pickle.dumps(current_fifo_config))
             self.assertEqual(restored.force_single_prefill, single_prefill)
             self.assertEqual(restored.max_batch_kv_len, 16384)
+            self.assertEqual(restored.adaptive_prefill_chunk_size, single_prefill)
         for slot, single_prefill, kv_limit in (
             (False, False, 0),
             (True, True, 0),
@@ -1574,6 +1579,9 @@ class ServerArgsSetTest(TestCase):
                 )
                 self.assertEqual(restored.force_single_prefill, single_prefill)
                 self.assertEqual(restored.max_batch_kv_len, kv_limit)
+        ten_slot = fifo_config_type.__new__(fifo_config_type)
+        ten_slot.__setstate__((32, 8192, "ratio", "2", False, 16, 2048, 256, True, 16384))
+        self.assertTrue(ten_slot.force_single_prefill and ten_slot.adaptive_prefill_chunk_size)
 
         # Verify frontend and DashSc pre-stop windows are configured independently.
         self.assertEqual(
@@ -1657,6 +1665,7 @@ class ServerArgsSetTest(TestCase):
             "32768",
             "--prefill_chunk_size",
             "512",
+            "--adaptive_prefill_chunk_size", "false",
             "--cp_force_single_prefill",
             "false",
             "--max_inited_kv_cache_streams",
@@ -1722,6 +1731,7 @@ class ServerArgsSetTest(TestCase):
             py_env_configs.runtime_config.fifo_scheduler_config.prefill_chunk_size,
             512,
         )
+        self.assertFalse(py_env_configs.runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size)
         self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.cp_force_single_prefill,
             False,

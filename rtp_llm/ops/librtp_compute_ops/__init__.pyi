@@ -19,7 +19,9 @@ __all__: list[str] = [
     "PyAttentionInputs",
     "PyCacheStoreInputs",
     "PyContextParallelParams",
+    "PyDirectGraphReplaySpec",
     "PyEmbeddingInputs",
+    "PyLmHeadInitParams",
     "PyModelInitResources",
     "PyModelInputs",
     "PyModelOutputs",
@@ -258,6 +260,7 @@ class PyAttentionInputs:
     decode_cu_seqlens: torch.Tensor
     dtype: TypeMeta
     input_lengths: torch.Tensor
+    input_lengths_host: torch.Tensor
     is_cuda_graph: bool
     is_prefill: bool
     is_s_padded: bool
@@ -269,7 +272,9 @@ class PyAttentionInputs:
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
+    prefix_lengths_host: torch.Tensor
     sequence_lengths: torch.Tensor
+    sequence_lengths_host: torch.Tensor
     sequence_lengths_plus_1_device: torch.Tensor
     total_tokens: int
     headwise_config: dict | None
@@ -320,7 +325,33 @@ class PyEmbeddingInputs:
     @text_tokens_mask.setter
     def text_tokens_mask(self, arg0: torch.Tensor) -> None: ...
 
+class PyLmHeadInitParams:
+    kernel: torch.Tensor
+    scales: torch.Tensor
+    bias: torch.Tensor
+    d2t_map: torch.Tensor
+    output_vocab_size: int
+    output_vocab_padded_size: int
+    tp_size: int
+    tp_rank: int
+    lm_head_replicated: bool
+    emit_bf16_logits: bool
+    emit_bf16_target_verify_logits: bool
+    enable_distributed_argmax: bool
+    max_graph_logits_rows: int
+    def __init__(self) -> None: ...
+
+class PyDirectGraphReplaySpec:
+    is_decode: bool
+    cg_n: int
+    fmha_seq_lens: torch.Tensor
+    rope_seq_lens: torch.Tensor
+    kv_cache_offset: torch.Tensor
+    fmha_block_tables: torch.Tensor
+    def __init__(self, is_decode: bool = False, cg_n: int = 0, fmha_seq_lens: torch.Tensor | None = None, rope_seq_lens: torch.Tensor | None = None, kv_cache_offset: torch.Tensor | None = None, fmha_block_tables: torch.Tensor | None = None) -> None: ...
+
 class PyModelInitResources:
+    lm_head_init_params: PyLmHeadInitParams | None
     def __init__(self) -> None: ...
     @property
     def kv_cache(self) -> KVCache | None:
@@ -341,6 +372,7 @@ class PyModelInputs:
     expert_token_counts: torch.Tensor | None
     input_ids_host: torch.Tensor | None
     text_tokens_mask_host: torch.Tensor | None
+    lm_output_indexes: torch.Tensor
     @typing.overload
     def __init__(self) -> None: ...
     @typing.overload
@@ -455,6 +487,13 @@ class PyModelOutputs:
         dspark_confidence_hidden_logits: torch.Tensor,
     ) -> None:
         """Initialize with hidden states, target features and scalar confidence contributions."""
+    @typing.overload
+    def __init__(self, *, hidden_states: torch.Tensor | None = None, logits: torch.Tensor | None = None, selected_hidden_states: torch.Tensor | None = None, token_ids: torch.Tensor | None = None, logits_are_sharded: bool = False, mtp_target_hidden_states: torch.Tensor | None = None, pp_intermediates: dict[str, torch.Tensor] = ...) -> None: ...
+
+    logits: torch.Tensor
+    selected_hidden_states: torch.Tensor
+    token_ids: torch.Tensor
+    logits_are_sharded: bool
 
     @property
     def hidden_states(self) -> torch.Tensor:

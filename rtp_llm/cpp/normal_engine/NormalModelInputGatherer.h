@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -71,7 +74,25 @@ private:
                                          const StreamGroups& stream_groups,
                                          TensorHolder&       host_holder) const;
 
-    NormalModelInputGathererConfig config_;
+    struct PinnedHostFieldPool {
+        static constexpr size_t kMaxSlots = 8;
+        static constexpr int64_t kMaxPoolElems = 4LL * 1024 * 1024;
+        mutable std::mutex mu;
+        mutable std::array<torch::Tensor, kMaxSlots> slots{};
+        mutable size_t cursor = 0;
+        torch::Tensor acquire(c10::IntArrayRef sizes, c10::ScalarType dtype, bool zero_init) const;
+    };
+
+    struct PinnedHostPools {
+        PinnedHostFieldPool combo_tokens, engram_token_windows, input_lengths, sequence_lengths, prefix_lengths,
+            cache_store_publish_start_tokens, custom_output_indexes, request_id, request_pd_separation,
+            kv_cache_kernel_block_id, kv_cache_block_id, cache_keys, kv_cache_group_types,
+            kv_cache_update_mapping, kv_cache_copy_token_lengths, combo_position_ids, text_tokens_mask,
+            mm_features_locs, mm_features_spans, lm_output_indexes, gathered_kernel_block_id;
+    };
+
+    NormalModelInputGathererConfig       config_;
+    std::unique_ptr<PinnedHostPools>     pinned_pools_;
 };
 
 }  // namespace rtp_llm

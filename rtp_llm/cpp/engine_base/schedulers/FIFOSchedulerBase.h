@@ -63,8 +63,14 @@ protected:
     virtual int64_t extraOnflightStreams() const {
         return 0;
     }
+    virtual size_t extraInitedKVCacheStreams() const {
+        return 0;
+    }
     virtual void fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const {}
     virtual void appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const {}
+    virtual int64_t effectivePrefillChunkSize() const {
+        return prefill_chunk_size_;
+    }
 
     bool   checkInputLength(const GenerateStreamPtr& stream);
     absl::Status checkChunkedPrefillRequest(const GenerateStreamPtr& stream);
@@ -109,6 +115,15 @@ protected:
 
     std::vector<EngineScheduleInfo::TaskInfo> waiting_task_list_;
     std::vector<EngineScheduleInfo::TaskInfo> running_task_list_;
+
+private:
+    int64_t computeMaterializedChunkGrant(const GenerateStreamPtr& stream,
+                                          int64_t                  budget,
+                                          int64_t                  rows,
+                                          int64_t                  reuse,
+                                          int64_t                  remaining,
+                                          int64_t                  block_size,
+                                          bool                     allow_exceed_budget) const;
 };
 
 }  // namespace rtp_llm

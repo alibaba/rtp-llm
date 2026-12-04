@@ -95,6 +95,9 @@ public:
     std::optional<SamplingRowMapping> row_mapping;
     torch::Tensor raw_logprobs_logits;
     torch::Tensor raw_logprobs_row_indices;
+    // MTP rejection consumes filtered all_probs while an ORIGINAL response
+    // needs the distribution before top-k/top-p filtering.
+    bool capture_original_probs = false;
 };
 
 struct SamplerOutput {
@@ -124,6 +127,7 @@ public:
     // full-width rejection path. The physical draft/target strides stay gamma
     // and gamma+1; confidence never changes the sampled draft distribution.
     torch::Tensor valid_draft_lengths;
+    torch::Tensor original_all_probs;
 };
 
 struct SamplingLogprobs {

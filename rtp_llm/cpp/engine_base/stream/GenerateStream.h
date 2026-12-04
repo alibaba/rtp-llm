@@ -68,6 +68,8 @@ struct StreamUpdateInfo {
     const torch::Tensor top_logprobs{};
     int32_t             logprobs_offset = 0;
     int                 kv_ready_token_count = -1;
+    // Absolute start of per-token MTP probabilities [batch, tokens, vocab].
+    int64_t speculative_token_begin = -1;
 };
 
 struct StreamSpecUpdateInfo {
@@ -98,6 +100,9 @@ struct StreamSpecUpdateInfo {
     int32_t       logprobs_offset = 0;
     int           kv_ready_token_count = -1;
     int64_t verified_draft_tokens = -1;
+    // Per-accepted-token target distributions [stream_batch, accepted, vocab].
+    // Never populated from draft_token_probs.
+    torch::Tensor all_probs;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -249,6 +254,7 @@ public:
     void                 fakeInitKVBlock(size_t reserved_blocks = 0, BlockIdxType block_id = 0);
     virtual absl::Status initKVBlock();
     virtual absl::Status incrKVBlock();
+    bool                 preReserveMtpKvBlocks(int target_seq_len);
     virtual void         releaseResource();
     void                 setKVCacheWriteProgress(uint64_t step, const std::shared_ptr<torch::Event>& event = {});
     // Observe Engine release and Connector lease completion during cancellation.
@@ -380,6 +386,18 @@ public:
     // Prompt token right after the current chunk; valid only for middle chunks.
     // Used as speculative draft prefill tail instead of a sampled token.
     int nextChunkBoundaryToken() const;
+    // Text-token mask value (1 for text, 0 for multimodal placeholder) at the
+    // prompt position right after the current chunk; defaults to 1 if unset or OOB.
+    int     nextChunkBoundaryTextTokenMask() const;
+    int64_t prefillDeferRounds() const {
+        return prefill_defer_rounds_;
+    }
+    void incPrefillDeferRounds() {
+        ++prefill_defer_rounds_;
+    }
+    void resetPrefillDeferRounds() {
+        prefill_defer_rounds_ = 0;
+    }
 
     bool                 isContextStream() const;
     const torch::Tensor& cumLogProbs() const;
@@ -1095,6 +1113,9 @@ protected:
     // same mutex to commit accepted tokens/cache swaps. Reserve under that
     // mutex; return false if the caller must join outside it before proceeding.
     bool prepareMtpCacheForNextStep();
+    // Decide whether a capacity-boundary join is needed before taking mutex_.
+    bool needsAsyncBookkeepingJoinForKvReservation() const;
+    int  speculativeTokenCount(const torch::Tensor& new_tokens, int num_new_tokens) const;
 
     void                               notifyLocalCleanupProgress();
     std::mutex                         cleanup_observers_mutex_;
@@ -1193,10 +1214,11 @@ protected:
     int                                disk_reuse_length_    = 0;
     // Chunked prefill normally gates on RUNNING so admission-time calls keep whole-segment
     // semantics. Prefill warmup explicitly opts in because it bypasses the scheduler.
-    int  chunk_size_          = 0;
-    int  max_chunk_size_      = 0;
-    bool chunk_advanced_      = false;
-    bool warmup_chunk_window_ = false;
+    int     chunk_size_                        = 0;
+    int     max_chunk_size_                    = 0;
+    int64_t prefill_defer_rounds_              = 0;
+    bool    chunk_advanced_                    = false;
+    bool    warmup_chunk_window_               = false;
     int64_t speculative_verified_draft_tokens_ = 0;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
     bool    prefill_independent_block_pools_ = false;

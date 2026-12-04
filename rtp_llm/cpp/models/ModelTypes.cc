@@ -51,52 +51,6 @@ std::vector<int64_t> sortedCacheGroupRows(const std::vector<std::string>& tags) 
     return rows;
 }
 
-torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, bool block_table) {
-    if (!tensor.defined()) {
-        return tensor;
-    }
-    if (block_table && tensor.dim() == 2) {
-        RTP_LLM_CHECK_WITH_INFO(rows.size() == 1, "2-D cache table requires exactly one group");
-        return tensor;
-    }
-    RTP_LLM_CHECK_WITH_INFO(tensor.dim() == (block_table ? 3 : 1)
-                                && tensor.size(0) == static_cast<int64_t>(rows.size()),
-                            "cache payload row count must match its group tags (groups)");
-    if (rows.size() <= 1) {
-        return tensor;
-    }
-    bool is_identity = true;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i] != static_cast<int64_t>(i)) {
-            is_identity = false;
-            break;
-        }
-    }
-    if (is_identity) {
-        return tensor;
-    }
-    if (tensor.is_cuda()) {
-        auto host_idx = torch::empty({static_cast<int64_t>(rows.size())},
-                                     torch::TensorOptions(torch::kInt64).pinned_memory(true));
-        std::memcpy(host_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
-        auto cuda_idx = host_idx.to(tensor.device(), /*non_blocking=*/true);
-        return tensor.index_select(0, cuda_idx);
-    }
-    if (tensor.is_contiguous() && tensor.size(0) > 0) {
-        auto result = torch::empty(tensor.sizes(), tensor.options().pinned_memory(tensor.is_pinned()));
-        const size_t row_bytes =
-            static_cast<size_t>(tensor.numel() / tensor.size(0)) * static_cast<size_t>(tensor.element_size());
-        const char* src_base = static_cast<const char*>(tensor.data_ptr());
-        char*       dst_base = static_cast<char*>(result.data_ptr());
-        for (size_t i = 0; i < rows.size(); ++i) {
-            std::memcpy(dst_base + i * row_bytes, src_base + static_cast<size_t>(rows[i]) * row_bytes, row_bytes);
-        }
-        return result;
-    }
-    auto result = tensor.index_select(0, torch::tensor(rows, torch::kInt64).to(tensor.device()));
-    return tensor.is_pinned() && !result.is_pinned() ? result.pin_memory() : result;
-}
-
 torch::Tensor reorderCacheCopyRows(const torch::Tensor& mapping, const std::vector<int64_t>& rows) {
     if (!mapping.defined()) {
         return mapping;
@@ -122,6 +76,55 @@ torch::Tensor reorderCacheCopyRows(const torch::Tensor& mapping, const std::vect
 }
 
 }  // namespace
+
+torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, bool block_table) {
+    if (!tensor.defined()) {
+        return tensor;
+    }
+    if (block_table && tensor.dim() == 2) {
+        RTP_LLM_CHECK_WITH_INFO(rows.size() == 1, "2-D cache table requires exactly one group");
+        return tensor;
+    }
+    RTP_LLM_CHECK_WITH_INFO(tensor.dim() == (block_table ? 3 : 1)
+                                && tensor.size(0) == static_cast<int64_t>(rows.size()),
+                            "cache payload row count must match its group tags (groups)");
+    if (rows.size() <= 1) {
+        return tensor;
+    }
+    bool is_identity = true;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] != static_cast<int64_t>(i)) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        return tensor;
+    }
+    if (tensor.is_cuda()) {
+        std::vector<torch::Tensor> slices;
+        slices.reserve(rows.size());
+        for (const auto row : rows) {
+            RTP_LLM_CHECK_WITH_INFO(row >= 0 && row < tensor.size(0), "cache payload row is out of range");
+            slices.push_back(tensor.select(0, row));
+        }
+        return torch::stack(slices, 0);
+    }
+    if (tensor.is_contiguous() && tensor.size(0) > 0) {
+        auto result = torch::empty(tensor.sizes(), tensor.options().pinned_memory(tensor.is_pinned()));
+        const size_t row_bytes =
+            static_cast<size_t>(tensor.numel() / tensor.size(0)) * static_cast<size_t>(tensor.element_size());
+        const char* src_base = static_cast<const char*>(tensor.data_ptr());
+        char*       dst_base = static_cast<char*>(result.data_ptr());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            RTP_LLM_CHECK_WITH_INFO(rows[i] >= 0 && rows[i] < tensor.size(0), "cache payload row is out of range");
+            std::memcpy(dst_base + i * row_bytes, src_base + static_cast<size_t>(rows[i]) * row_bytes, row_bytes);
+        }
+        return result;
+    }
+    auto res = tensor.index_select(0, torch::tensor(rows, torch::kInt64).to(tensor.device()));
+    return tensor.is_pinned() && !res.is_pinned() ? res.pin_memory() : res;
+}
 
 PPIntermediateTensors ModelBase::makePPWarmUpInputTensors(const GptModelInputs&, bool) {
     RTP_LLM_FAIL("PP warmup input construction is not implemented by this model");
@@ -236,6 +239,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
+    encode_flag(inputs.prefer_distributed_argmax, GptModelInputControlFlag::kControlPreferDistributedArgmax);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
@@ -401,6 +405,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
     inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
     inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
+    inputs.prefer_distributed_argmax = has_flag(GptModelInputControlFlag::kControlPreferDistributedArgmax);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
     inputs.use_opaque_kv_cache_store = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     inputs.kv_block_stride_bytes =
@@ -500,6 +505,13 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
 
     bool is_non_root = parallelism_config.tp_rank != 0;
     if (is_non_root) {
+        // Host length shadows are optional optimizations populated only on rank 0
+        // (or explicitly broadcast afterwards for prefill); clear any stale host
+        // shadows on non-root ranks so reused GptModelInputs cannot leak across
+        // target verify and draft passes.
+        inputs.input_lengths_host    = torch::Tensor();
+        inputs.sequence_lengths_host = torch::Tensor();
+        inputs.prefix_lengths_host   = torch::Tensor();
         // Optional multimodal fields may disappear on the next batch. Clear
         // old storage before conditional allocation, otherwise a text-only
         // batch can inherit stale MM metadata and enter the MM CP path.

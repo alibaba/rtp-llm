@@ -597,6 +597,30 @@ TEST_F(FusedStridedCopyTest, AlignmentAndTailPreservePadding) {
     }
 }
 
+TEST_F(FusedStridedCopyTest, AddWithZeroPadVectorized16And4) {
+    for (const auto& [src_cols, dst_cols] : std::vector<std::pair<size_t, size_t>>{{16, 64}, {5, 19}}) {
+        constexpr size_t SRC_ROWS = 3, DST_ROWS = 7;
+        std::vector<int32_t> host_src(SRC_ROWS * src_cols);
+        for (size_t i = 0; i < host_src.size(); ++i) {
+            host_src[i] = static_cast<int32_t>(100 + i);
+        }
+        int32_t* d_src = deviceAlloc(host_src);
+        int32_t* d_dst = deviceAlloc(std::vector<int32_t>(DST_ROWS * dst_cols, 0x5A5A5A5A));
+        rtp_llm::FusedStridedCopyParams params;
+        params.addWithZeroPad(d_src, d_dst, SRC_ROWS, src_cols * 4, src_cols * 4, DST_ROWS, dst_cols * 4, dst_cols * 4);
+        rtp_llm::invokeFusedStridedCopy(params, stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        auto result = deviceToHost(d_dst, DST_ROWS * dst_cols);
+        for (size_t r = 0; r < DST_ROWS; ++r) {
+            for (size_t c = 0; c < dst_cols; ++c) {
+                ASSERT_EQ(result[r * dst_cols + c], (r < SRC_ROWS && c < src_cols) ? host_src[r * src_cols + c] : 0);
+            }
+        }
+        cudaFree(d_src);
+        cudaFree(d_dst);
+    }
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -388,9 +388,14 @@ void PPBatchStreamProcessor::fillTargetVerifyModelInput(const std::list<Generate
     model_input.combo_tokens       = verify_tokens.reshape({-1});
     model_input.combo_position_ids = std::move(verify_position_ids);
     model_input.prefix_lengths     = model_input.sequence_lengths.clone();
+    model_input.prefix_lengths_sum = -1;
     model_input.sequence_lengths   = torch::empty({0}, model_input.sequence_lengths.options());
     model_input.input_lengths      = torch::full({stream_count}, score_len, model_input.input_lengths.options());
+    // Same-numel in-place rewrite: drop the gather-time host shadow so
+    // buildPyAttentionInputs cannot substitute stale prompt lengths here.
+    model_input.input_lengths_host.reset();
     model_input.lm_output_indexes  = torch::arange(stream_count * score_len, model_input.input_lengths.options());
+    model_input.text_tokens_mask   = torch::Tensor();
     model_input.is_target_verify   = true;
 }
 
@@ -1094,9 +1099,12 @@ void PPBatchStreamProcessor::prepareDraftDecodeAfterPrefill(GptModelInputs&     
                                                             const torch::Tensor& draft_last_hidden_states,
                                                             const torch::Tensor& draft_token_ids) const {
     const auto batch_size = draft_token_ids.numel();
-    draft_input.input_lengths = draft_input.input_lengths.narrow(0, 0, batch_size);
-    draft_input.prefix_lengths = draft_input.prefix_lengths.narrow(0, 0, batch_size);
-    draft_input.lm_output_indexes = draft_input.lm_output_indexes.narrow(0, 0, batch_size);
+    draft_input.input_lengths      = draft_input.input_lengths.narrow(0, 0, batch_size);
+    draft_input.prefix_lengths     = draft_input.prefix_lengths.narrow(0, 0, batch_size);
+    // The narrowed rows are a subset of the rows the launch-time hint summed,
+    // so the hint no longer describes this tensor.
+    draft_input.prefix_lengths_sum = -1;
+    draft_input.lm_output_indexes  = draft_input.lm_output_indexes.narrow(0, 0, batch_size);
     const auto position_indexes = draft_input.lm_output_indexes;
     /** Derive valid lengths from physical row offsets on CUDA, keeping fixed-layout acceptance off the CPU. */
     const auto output_indexes = draft_input.lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true).to(torch::kLong);

@@ -10,7 +10,7 @@ from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.draft_prefill_graph import (
     draft_graph_rows,
 )
-from rtp_llm.ops.compute_ops import PyModelOutputs
+from rtp_llm.ops.compute_ops import PyModelOutputs, cuda_graph_copy_small2large
 
 
 class PackedDraftCapacityModel:
@@ -34,6 +34,7 @@ class DraftCapacityModel(PackedDraftCapacityModel):
     def __init__(self, num_tokens_per_request=4, hc_mult=4):
         super().__init__(hc_mult)
         self.num_tokens_per_request = num_tokens_per_request
+        self._aligned_copy_bufs: dict[int, torch.Tensor] = {}
 
     def cuda_graph_draft_prefill_uses_request_lanes(self):
         return True
@@ -45,6 +46,20 @@ class DraftCapacityModel(PackedDraftCapacityModel):
             rows == metadata.input_lengths_device.numel() * self.num_tokens_per_request
         )
         outputs = super().forward(inputs, fmha_impl)
+        cp = metadata.prefill_cuda_graph_copy_params
+        if cp is not None:
+            assert cp.max_batch_size == metadata.input_lengths_device.numel()
+            if self.num_tokens_per_request > 1 and cp.max_seq_len == self.num_tokens_per_request:
+                compact = outputs.hidden_states.contiguous()
+                aligned = self._aligned_copy_bufs.get(cp.max_batch_size)
+                shape = (cp.max_batch_size * cp.max_seq_len, compact.shape[1])
+                if aligned is None or aligned.shape != shape or aligned.dtype != compact.dtype or aligned.device != compact.device:
+                    aligned = torch.zeros(shape, dtype=compact.dtype, device=compact.device)
+                    self._aligned_copy_bufs[cp.max_batch_size] = aligned
+                cuda_graph_copy_small2large(
+                    compact, aligned, cp.cuda_graph_prefill_batch_size, cp.max_batch_size,
+                    cp.max_seq_len, metadata.input_lengths_device, compact.shape[1], metadata.cu_seqlens_device,
+                )
         _, _, _, positions, _ = draft_graph_rows(metadata, rows)
         return PyModelOutputs(
             outputs.hidden_states + positions.to(outputs.hidden_states.dtype)[:, None]

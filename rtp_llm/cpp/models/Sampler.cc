@@ -58,9 +58,10 @@ std::vector<SamplingGroup> prepareSamplingGroups(const SamplerInputs& inputs) {
             params.no_repeat_ngram_size      = optional_slice(inputs.no_repeat_ngram_size);
             params.do_sample                 = optional_slice(inputs.do_sample);
             params.cum_log_probs             = optional_slice(inputs.cum_log_probs);
-            params.force_topk                = inputs.force_topk;
-            params.skip_logits_probs_restore = inputs.skip_logits_probs_restore;
+            params.force_topk                = inputs.capture_original_probs ? 0 : inputs.force_topk;
+            params.skip_logits_probs_restore = inputs.skip_logits_probs_restore && !inputs.capture_original_probs;
             params.return_original_all_probs = inputs.return_original_all_probs;
+            params.capture_original_probs    = inputs.capture_original_probs;
             params.return_sampling_probs     = inputs.return_logprobs;
             if (inputs.generator.empty()) {
                 params.generator.resize(rows);
@@ -113,10 +114,16 @@ void samplePreparedGroups(const SamplerInputs& inputs, std::vector<SamplingGroup
                                torch::empty({batch_size_out}, inputs.logits.options().dtype(torch::kFloat32)) :
                                torch::Tensor();
 
+    if (inputs.capture_original_probs) {
+        RTP_LLM_CHECK_WITH_INFO(!has_beams && inputs.probability_output != SamplerProbabilityOutput::NONE
+                                    && !inputs.return_original_all_probs,
+                                "capturing MTP original probabilities requires filtered greedy probabilities");
+    }
     // Only whole-batch single-beam outputs can use a compact distribution.
     const bool distribution = inputs.probability_output == SamplerProbabilityOutput::DISTRIBUTION
                               && enableCudaSampling() && !has_beams && inputs.skip_logits_probs_restore
-                              && !inputs.return_original_all_probs && !inputs.cum_log_probs.defined();
+                              && !inputs.return_original_all_probs && !inputs.capture_original_probs
+                              && !inputs.cum_log_probs.defined();
     output.token_ids_are_point_mass =
         distribution && !inputs.return_logprobs && std::all_of(groups.begin(), groups.end(), [](const auto& group) {
             return std::get<GreedyParams>(group.params).mode.all_top_k_one;
@@ -257,11 +264,29 @@ SamplerOutput Sampler::forward(const SamplerInputs& requested_inputs) {
             token_ids;
     samplePreparedGroups(inputs, groups, output);
     output.processor_errors = std::move(processor_errors);
+    const int64_t orig_width =
+        inputs.vocab_size > 0 && static_cast<int64_t>(inputs.vocab_size) < inputs.logits.size(1) ?
+            static_cast<int64_t>(inputs.vocab_size) :
+            inputs.logits.size(1);
+    auto original_all_probs =
+        inputs.capture_original_probs ? inputs.logits.narrow(1, 0, orig_width).clone() : torch::Tensor();
     if (mapped) {
         output = scatterSamplingRows(output, inputs.row_mapping->dense_to_packed);
+        if (original_all_probs.defined()) {
+            const auto& inverse = inputs.row_mapping->dense_to_packed;
+            if (original_all_probs.size(0) == 0) {
+                original_all_probs =
+                    torch::zeros({inverse.numel(), original_all_probs.size(1)}, original_all_probs.options());
+            } else {
+                auto valid         = inverse.ge(0);
+                auto safe_idx      = inverse.clamp_min(0).to(torch::kLong);
+                original_all_probs = original_all_probs.index_select(0, safe_idx).masked_fill(~valid.unsqueeze(1), 0.0f);
+            }
+        }
     }
     output.raw_logprobs_logits = inputs.raw_logprobs_logits;
     output.raw_logprobs_row_indices = inputs.raw_logprobs_row_indices;
+    output.original_all_probs = std::move(original_all_probs);
     return output;
 }
 

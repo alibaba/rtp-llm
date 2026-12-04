@@ -12,10 +12,12 @@ from rtp_llm.ops.compute_ops import (
     FusedRopeKVCacheDecodeOp,
     LayerKVCache,
     PyAttentionInputs,
+    PyDirectGraphReplaySpec,
 )
 
 # Constants
 DEFAULT_XQA_WORKSPACE_SIZE_MB = 248
+_prepare_cg_decode_kernel = None
 
 # Global workspace buffer pool
 _g_xqa_workspace_pool: list[torch.Tensor] = []
@@ -69,6 +71,7 @@ class XQADecodeImpl(FMHAImplBase):
         self.fmha_params = self.fmha_impl.prepare(attn_inputs)
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
+        self._cg = None
 
     @classmethod
     def support(
@@ -126,6 +129,41 @@ class XQADecodeImpl(FMHAImplBase):
             old_offset = self.rope_params.kv_cache_offset
             common.copy_kv_cache_offset(old_offset, new_offset)
             self.rope_params.sequence_lengths = new_rope_params.sequence_lengths
+
+    def _get_fusable_rope_seq_lens_buffer(self) -> Optional[torch.Tensor]:
+        if not self.need_rope_kv_cache or self._cg is None:
+            return None
+        buf = self.rope_kvcache_impl._sequence_lengths_device
+        return buf if (buf is not None and buf.is_cuda and buf.dtype == torch.int32 and buf.is_contiguous() and buf.numel() == self._cg.N) else None
+
+    @property
+    def requires_host_mirrors(self) -> bool:
+        if self._cg is None or _prepare_cg_decode_kernel is None or self.fmha_impl is None or self.fmha_impl._q_len_per_req != 1:
+            return True
+        return self.need_rope_kv_cache and self._get_fusable_rope_seq_lens_buffer() is None
+
+    def direct_graph_replay_spec(
+        self, attn_inputs: PyAttentionInputs, *, is_draft_extend: bool = False, position_id_len_factor: int = 0
+    ) -> Optional[PyDirectGraphReplaySpec]:
+        del attn_inputs, is_draft_extend, position_id_len_factor
+        cg = self._cg
+        if cg is None or _prepare_cg_decode_kernel is None or self.fmha_impl is None or self.fmha_impl._q_len_per_req != 1 or self.write_cache_store_impl is not None:
+            return None
+        rope_buf = None
+        if self.need_rope_kv_cache:
+            rope_buf = self._get_fusable_rope_seq_lens_buffer()
+            if rope_buf is None:
+                return None
+            rp = self.rope_params
+            if rp is not None and (
+                (rp.sequence_lengths is not None and rp.sequence_lengths.data_ptr() != rope_buf.data_ptr())
+                or (rp.kv_cache_offset is not None and (cg.kv_cache_offset is None or rp.kv_cache_offset.data_ptr() != cg.kv_cache_offset.data_ptr()))
+            ):
+                return None
+        return PyDirectGraphReplaySpec(
+            is_decode=True, cg_n=int(cg.N), fmha_seq_lens=cg.seq_lens, rope_seq_lens=rope_buf,
+            kv_cache_offset=cg.kv_cache_offset, fmha_block_tables=self.fmha_params.page_table if self.fmha_params is not None else None,
+        )
 
 
 def _load_xqa_fn():

@@ -85,6 +85,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     cache_manager_(cache_manager),
     warm_up_(warm_up),
     accuracy_check_mode_(accuracy_check_mode),
+    stream_async_enabled_(!accuracy_check_mode
+                          && readEnvFlagOnce("RTP_LLM_STREAM_ASYNC", "normal-stream-async", "useStreamAsync")),
     use_all_gather_(params.moe_config.use_all_gather && !params.moe_config.use_deepep_low_latency),
     metrics_reporter_(accuracy_check_mode ? nullptr : params.metrics_reporter),
     tps_reporter_(MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector>(
@@ -175,6 +177,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         // Disable EPLB metrics during warmup.
         model_init_params.eplb_config.eplb_metrics_report_interval = 0;
     }
+    model_init_params.enable_distributed_argmax = false;
+    model_init_params.stream_async_replay_prep  = useStreamAsync();
     model_init_params.hidden_state_capture_layer_ids = selectHiddenStateCaptureLayerIds(
         is_propose_ ? HiddenStateCaptureModelRole::DRAFT : HiddenStateCaptureModelRole::TARGET,
         role_type_,
@@ -625,10 +629,7 @@ bool NormalExecutor::useStreamAsync() const {
     if (accuracy_check_mode_) {
         return false;
     }
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_STREAM_ASYNC", "normal-stream-async", "useStreamAsync");
-    }();
-    return enabled;
+    return stream_async_enabled_;
 }
 
 bool NormalExecutor::useDropBroadSync() const {
@@ -680,6 +681,15 @@ void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const 
         buffer_holder_.hold_host(tensor);
         tensor = tensor.to(torch::kCUDA, /*non_blocking=*/true);
     };
+
+    auto preserve_host = [](const torch::Tensor& src, torch::Tensor& dst) {
+        if (src.defined() && !src.is_cuda() && src.numel() > 0 && !dst.defined()) {
+            dst = src;
+        }
+    };
+    preserve_host(model_input.input_lengths, model_input.input_lengths_host);
+    preserve_host(model_input.sequence_lengths, model_input.sequence_lengths_host);
+    preserve_host(model_input.prefix_lengths, model_input.prefix_lengths_host);
 
     to_cuda(model_input.combo_tokens, "combo_tokens");
     to_cuda(model_input.input_lengths, "input_lengths");
@@ -866,11 +876,14 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
                 // The first publication (including PD admission) owns stable
                 // host history. Later rounds use the immutable GPU tail.
                 auto                 history = stream->completeTokenIdsVec(0);
-                std::vector<int32_t> tail(3, -1);
+                auto                 tail_host = torch::full(
+                    {1, 3}, -1, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+                auto* tail_ptr = tail_host.data_ptr<int32_t>();
                 for (int lag = 0; lag < 3 && lag < static_cast<int>(history.size()); ++lag) {
-                    tail[lag] = history[history.size() - 1 - lag];
+                    tail_ptr[lag] = history[history.size() - 1 - lag];
                 }
-                previous = torch::tensor(tail, cuda_i32).reshape({1, 3});
+                buffer_holder_.hold_host(tail_host);
+                previous = tail_host.to(cuda_i32, /*non_blocking=*/true);
             }
             state.engram_token_window_gpu =
                 torch::cat({state.last_sample_token_gpu.reshape({1, 1}), previous.narrow(1, 0, 3)}, 1);

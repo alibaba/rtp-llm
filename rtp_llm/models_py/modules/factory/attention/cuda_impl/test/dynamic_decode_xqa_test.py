@@ -1,9 +1,11 @@
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 from base_attention_test import BaseAttentionTest
 
+from rtp_llm.models_py.modules.factory.attention.cuda_impl import xqa as xqa_mod
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.xqa import XQADecodeImpl
 from rtp_llm.ops import KvCacheDataType, RopeStyle
 from rtp_llm.ops.compute_ops import LayerKVCache
@@ -83,6 +85,46 @@ class DynamicDecodeXQATest(BaseAttentionTest):
 
     def test_fp8_kv_capture_replay(self):
         self._check_replay(True)
+
+    def test_real_init_requires_host_mirrors_and_replay_spec(self):
+        cfg = self._create_config(head_num=8, head_num_kv=4, size_per_head=128, seq_size_per_block=64, data_type="bf16")
+        ac = cfg.attn_configs
+        ac.max_seq_len, ac.need_rope_kv_cache, ac.kv_cache_dtype = 128, True, KvCacheDataType.BASE
+        ac.rope_config.style, ac.rope_config.dim, ac.rope_config.base, ac.rope_config.max_pos = RopeStyle.Base, cfg.size_per_head, 10000, 128
+        inputs = self._create_attention_inputs_base(2, [128, 128], 64, torch.bfloat16)
+        inputs.decode_cu_seqlens = torch.arange(3, dtype=torch.int32)
+        inputs.is_cuda_graph = True
+        inputs.sequence_lengths_plus_1_device = inputs.sequence_lengths.to(self.device) + 1
+        impl = XQADecodeImpl(ac, inputs, cfg.parallelism_config)
+        self.assertIsNotNone(impl.fmha_params.page_table)
+        if impl._cg is None:
+            self.assertTrue(impl.requires_host_mirrors)
+            self.assertIsNone(impl.direct_graph_replay_spec(inputs))
+            return
+        saved_buf = impl.rope_kvcache_impl._sequence_lengths_device
+        impl.rope_kvcache_impl._sequence_lengths_device = None
+        self.assertIsNone(impl._get_fusable_rope_seq_lens_buffer())
+        self.assertTrue(impl.requires_host_mirrors)
+        self.assertIsNone(impl.direct_graph_replay_spec(inputs))
+        valid_buf = saved_buf if (saved_buf is not None and saved_buf.is_cuda and saved_buf.dtype == torch.int32 and saved_buf.is_contiguous() and saved_buf.numel() == impl._cg.N) else torch.empty(impl._cg.N, dtype=torch.int32, device=self.device)
+        impl.rope_kvcache_impl._sequence_lengths_device = valid_buf
+        if impl.rope_params is not None:
+            impl.rope_params.sequence_lengths = valid_buf
+        self.assertIs(impl._get_fusable_rope_seq_lens_buffer(), valid_buf)
+        self.assertFalse(impl.requires_host_mirrors)
+        spec = impl.direct_graph_replay_spec(inputs)
+        self.assertTrue(spec is not None and spec.is_decode and spec.cg_n == impl._cg.N and spec.fmha_block_tables.data_ptr() == impl.fmha_params.page_table.data_ptr())
+        saved_cg, impl._cg = impl._cg, None
+        self.assertTrue(impl.requires_host_mirrors)
+        self.assertIsNone(impl.direct_graph_replay_spec(inputs))
+        impl._cg = saved_cg
+        saved_q, impl.fmha_impl._q_len_per_req = impl.fmha_impl._q_len_per_req, 2
+        self.assertTrue(impl.requires_host_mirrors)
+        self.assertIsNone(impl.direct_graph_replay_spec(inputs))
+        impl.fmha_impl._q_len_per_req = saved_q
+        with mock.patch.object(xqa_mod, "_prepare_cg_decode_kernel", None):
+            self.assertTrue(impl.requires_host_mirrors)
+            self.assertIsNone(impl.direct_graph_replay_spec(inputs))
 
 
 if __name__ == "__main__":

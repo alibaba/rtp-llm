@@ -244,7 +244,7 @@ bool NormalGenerateStream::canDeferTerminalOutput(const StreamUpdateInfo& update
                    && cumLogProbs().dim() >= 1));
 }
 
-AuxInfo NormalGenerateStream::prepareAuxInfo(size_t output_len) const {
+AuxInfo NormalGenerateStream::prepareAuxInfo(size_t output_end) const {
     AuxInfo aux;
     aux.iter_count = iter_count_;
     if (!generate_input_->generate_config->aux_info) {
@@ -255,8 +255,8 @@ AuxInfo NormalGenerateStream::prepareAuxInfo(size_t output_len) const {
     aux.wait_time_us                        = wait_time_us_;
     aux.input_len                           = generate_input_->promptLength();
     aux.prefix_len                          = generate_input_->prefix_length;
-    aux.output_len                          = seqLength() - generate_input_->inputLength();
-    aux.step_output_len                     = output_len;
+    aux.output_len                          = output_end - generate_input_->inputLength();
+    aux.step_output_len                     = output_end - last_output_pos_;
     aux.writeback_first_use_len             = std::min(initialReuseLength(), writeback_first_use_length_);
     aux.reuse_len                           = initialReuseLength() - aux.writeback_first_use_len;
     aux.pd_sep                              = queryPdSep();
@@ -287,7 +287,7 @@ GenerateOutputs NormalGenerateStream::snapshotTerminalOutput(const StreamUpdateI
                                .narrow(1, last_output_pos_, output_len)
                                .clone()
                                .unsqueeze(1);
-    snapshot->aux_info = prepareAuxInfo(output_len);
+    snapshot->aux_info = prepareAuxInfo(seqLength());
     if (generate_input_->generate_config->aux_info && update_info.cum_log_probs.defined()) {
         // Dispatcher has completed D2H before entering update(). Clone only
         // this request's final scores to detach from reusable sampler input.
@@ -340,8 +340,8 @@ torch::Tensor NormalGenerateStream::selectLogits(const torch::Tensor& logits) co
     return logits.index_select(1, select_indices);
 }
 
-GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateInfo& update_info) {
-    size_t          output_len = seqLength() - last_output_pos_;
+GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateInfo& update_info, size_t output_end) {
+    size_t          output_len = output_end - last_output_pos_;
     GenerateOutputs generate_results;
     const auto&     cum_log_probs_             = sampling_state_.cum_log_probs;
     const auto&     all_probs_                 = sampling_state_.all_probs;
@@ -353,6 +353,14 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
     torch::Tensor logits_result;
     if (returnLogits() && update_info.logits.defined()) {
         logits_result = selectLogits(update_info.logits);
+    }
+
+    auto output_all_probs = all_probs_;
+    if (output_all_probs.defined() && output_all_probs.dim() == 3 && update_info.speculative_token_begin >= 0) {
+        const int64_t row = static_cast<int64_t>(output_end) - update_info.speculative_token_begin - 1;
+        RTP_LLM_CHECK_WITH_INFO(row >= 0 && row < output_all_probs.size(1),
+                               "MTP probabilities do not cover output position");
+        output_all_probs = output_all_probs.select(1, row);
     }
 
     // CompleteTokenIds has already applied this step, so currentBatchSize is the output row count.
@@ -376,11 +384,15 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             RTP_LLM_CHECK(last_output_pos_ >= (size_t)inputLength());
             const int64_t total_output_len   = seqLength() - inputLength();
             const int64_t chunk_output_start = last_output_pos_ - inputLength();
+            // Split streaming frames cover [last_output_pos_, output_end) only; narrow the logprobs window to it.
+            const int64_t chunk_output_end = static_cast<int64_t>(output_end) - inputLength();
+            RTP_LLM_CHECK(chunk_output_end >= chunk_output_start && chunk_output_end <= total_output_len);
             RTP_LLM_CHECK(logprobs_history_size_ <= total_output_len);
             const int64_t content_output_start = total_output_len - logprobs_history_size_;
-            const int64_t compact_output_start = std::max<int64_t>(chunk_output_start, content_output_start);
-            const int64_t logprobs_offset      = compact_output_start - chunk_output_start;
-            const int64_t logprobs_count       = total_output_len - compact_output_start;
+            const int64_t compact_output_start =
+                std::clamp<int64_t>(content_output_start, chunk_output_start, chunk_output_end);
+            const int64_t logprobs_offset = compact_output_start - chunk_output_start;
+            const int64_t logprobs_count  = chunk_output_end - compact_output_start;
             RTP_LLM_CHECK(logprobs_offset >= 0 && logprobs_offset <= static_cast<int64_t>(output_len));
             RTP_LLM_CHECK(logprobs_count >= 0 && logprobs_offset + logprobs_count == static_cast<int64_t>(output_len));
             generate_output.logprobs_offset = static_cast<int32_t>(logprobs_offset);
@@ -437,8 +449,8 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             generate_output.prompt_logits = update_info.prompt_logits;
         }
 
-        generate_output.finished = isSubGenerateDoneWithoutLock(i);
-        generate_output.aux_info = prepareAuxInfo(output_len);
+        generate_output.finished = output_end == static_cast<size_t>(seqLength()) && isSubGenerateDoneWithoutLock(i);
+        generate_output.aux_info = prepareAuxInfo(output_end);
         if (generate_input_->generate_config->aux_info) {
             if (calculateSoftmaxProbs() && softmax_probs_.defined()) {
                 generate_output.aux_info.softmax_probs =
@@ -454,7 +466,7 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             if (!update_info.all_probs.defined()) {
                 throw std::runtime_error("all_probs is not while generate_config return_all_probs is true");
             }
-            generate_output.aux_info.all_probs = all_probs_.narrow(0, i, 1).clone();
+            generate_output.aux_info.all_probs = output_all_probs.narrow(0, i, 1).clone();
         }
         // hidden_states post process
         if (generate_output.finished && generate_input_->generate_config->return_hidden_states
@@ -616,9 +628,9 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
             // the longer proven Decode reuse phase.
             side_data.prefill_use_independent_block_pools = rc.cache_manager->cacheConfig().groupNums() > 1;
             // Chunk advancement changes the execution cursor, not the cache hit.
-            side_data.total_reuse_len  = initialReuseLength();
-            side_data.writeback_first_use_len = writebackFirstUseLength();
-            side_data.local_reuse_len  = localReuseLength();
+            side_data.total_reuse_len          = initialReuseLength();
+            side_data.writeback_first_use_len  = writebackFirstUseLength();
+            side_data.local_reuse_len          = localReuseLength();
             side_data.remote_reuse_len = remoteReuseLength();
             side_data.memory_reuse_len = hostReuseLength();
             side_data.disk_reuse_len   = diskReuseLength();
@@ -775,15 +787,21 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
         // GenerateDone and the result become visible together when update()
         // unlocks the stream mutex. Queue draining precedes FINISHED.
         enqueueGenerateOutput(std::move(result));
-    } else {
-        enqueueGenerateOutput(prepareGenerateOutput(update_info));
-    }
-
-    if (hasErrorWithoutLock()) {
+        if (!hasErrorWithoutLock()) {
+            last_output_pos_ = seqLength();
+        }
         return;
     }
 
-    last_output_pos_                 = seqLength();
+    const bool split_output = isStreaming() && update_info.speculative_token_begin >= 0;
+    do {
+        const size_t output_end = split_output ? last_output_pos_ + 1 : seqLength();
+        enqueueGenerateOutput(prepareGenerateOutput(update_info, output_end));
+        if (hasErrorWithoutLock()) {
+            return;
+        }
+        last_output_pos_ = output_end;
+    } while (last_output_pos_ < static_cast<size_t>(seqLength()));
     last_frontend_metric_output_pos_ = last_output_pos_;
 }
 

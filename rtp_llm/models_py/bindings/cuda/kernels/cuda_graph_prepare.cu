@@ -277,13 +277,49 @@ bool tryInvokeCudaGraphPrepare(const CudaGraphPrepareFillParams& fills,
         }
     }
     for (int i = 0; i < strided_copies.num_copies; ++i) {
+        const size_t rows       = strided_copies.num_rows[i];
+        const size_t row_bytes  = strided_copies.row_bytes[i];
+        const size_t dst_stride = strided_copies.dst_row_stride[i];
+        const bool   zero_pad   = strided_copies.dst_num_rows[i] > 0 || strided_copies.dst_row_bytes[i] > 0;
+        if (zero_pad && (!rows || !row_bytes)) {
+            return false;
+        }
+        const int task_idx = params.count;
         if (!addCopy(strided_copies.src[i],
                      strided_copies.dst[i],
-                     strided_copies.num_rows[i],
-                     strided_copies.row_bytes[i],
+                     rows,
+                     row_bytes,
                      strided_copies.src_row_stride[i],
-                     strided_copies.dst_row_stride[i])) {
+                     dst_stride)) {
             return false;
+        }
+        if (zero_pad) {
+            const size_t total_rows = strided_copies.dst_num_rows[i] > 0 ? strided_copies.dst_num_rows[i] : rows;
+            const size_t total_row_bytes =
+                strided_copies.dst_row_bytes[i] > 0 ? strided_copies.dst_row_bytes[i] : row_bytes;
+            if (total_rows < rows || total_row_bytes < row_bytes || dst_stride == 0
+                || total_row_bytes != dst_stride || dst_stride % sizeof(int32_t) != 0
+                || row_bytes % sizeof(int32_t) != 0
+                || total_rows > std::numeric_limits<size_t>::max() / dst_stride) {
+                return false;
+            }
+            const size_t total_bytes = total_rows * dst_stride;
+            const size_t total_i32   = total_bytes / sizeof(int32_t);
+            if (total_i32 > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            PrepareRange full_dst_range;
+            if (!prepareRange(strided_copies.dst[i], 1, 0, total_bytes, full_dst_range)) {
+                return false;
+            }
+            auto& task             = params.tasks[task_idx];
+            task.fill.ptr          = static_cast<int32_t*>(strided_copies.dst[i]);
+            task.fill.count        = static_cast<int64_t>(total_i32);
+            task.fill.value        = 0;
+            task.fill.value_ptr    = nullptr;
+            task.fill.value_offset = 0;
+            task.fill.step         = 0;
+            writes[task_idx]       = full_dst_range;
         }
     }
     for (int i = 0; i < fills.region_count; ++i) {

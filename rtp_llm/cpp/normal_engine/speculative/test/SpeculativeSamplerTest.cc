@@ -357,6 +357,97 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
     EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
 }
 
+TEST(SpeculativeSamplerTest, ForwardGreedyDirectMatchesBatchSampleAcrossShapesAndForceAccept) {
+    const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    torch::manual_seed(2026);
+
+    for (const int64_t batch : {1, 2, 4, 7, 12}) {
+        for (const int64_t gamma : {1, 2, 4, 8, 12}) {
+            constexpr int64_t vocab = 64;
+            SpeculativeSampler sampler({}, static_cast<size_t>(gamma));
+            SpeculativeSampler reference({}, static_cast<size_t>(gamma));
+
+            auto logits = torch::randn({batch * (gamma + 1), vocab}, f32);
+            FastTopKSampler fast_argmax(torch::Tensor(), /*materialize_all_probs=*/false);
+            auto target_ids = fast_argmax.forward(logits, 1).token_ids;
+
+            auto draft_ids = torch::randint(0, vocab, {batch, gamma}, i32);
+            if (batch >= 1) {
+                // Guarantee row 0 exercises full acceptance + bonus token path.
+                draft_ids[0].copy_(target_ids.reshape({batch, gamma + 1})[0].narrow(0, 0, gamma));
+            }
+            if (batch >= 2 && gamma >= 2) {
+                // Guarantee row 1 accepts a strict prefix and rejects mid-sequence.
+                draft_ids[1].copy_(target_ids.reshape({batch, gamma + 1})[1].narrow(0, 0, gamma));
+                draft_ids[1][gamma - 1] = (draft_ids[1][gamma - 1] + 1) % vocab;
+            }
+            if (batch >= 3) {
+                // Guarantee row 2 mismatches immediately at column 0.
+                draft_ids[2][0] = (target_ids.reshape({batch, gamma + 1})[2][0] + 1) % vocab;
+            }
+
+            // Build reference rejection sampling inputs with one-hot point-mass probs.
+            SamplerOutput ref_draft;
+            ref_draft.token_ids                = draft_ids;
+            ref_draft.token_ids_are_point_mass = true;
+
+            SamplerOutput ref_target;
+            ref_target.token_ids = target_ids;
+            ref_target.all_probs = torch::zeros({batch * (gamma + 1), vocab}, f32);
+            ref_target.all_probs.scatter_(1, target_ids.to(torch::kLong), 1.0f);
+            ref_target.all_probs = ref_target.all_probs.reshape({batch, gamma + 1, vocab});
+
+            for (int force_mode : {0, 1, 2}) {
+                SpeculativeSamplingParams params;
+                params.do_sample = torch::zeros({batch}, torch::kBool);
+                if (force_mode == 0) {
+                    params.force_accept = torch::zeros({batch}, torch::kBool);
+                } else if (force_mode == 1) {
+                    params.force_accept = torch::ones({batch}, torch::kBool);
+                } else {
+                    params.force_accept = torch::zeros({batch}, torch::kBool);
+                    params.force_accept.data_ptr<bool>()[batch - 1] = true;
+                }
+
+                SCOPED_TRACE(testing::Message()
+                             << "batch=" << batch << " gamma=" << gamma << " force_mode=" << force_mode);
+                const auto actual   = sampler.forwardGreedyDirect(params, draft_ids, target_ids);
+                const auto expected = reference.forward(params, ref_draft, ref_target);
+                EXPECT_EQ(actual.accept_len.scalar_type(), torch::kInt32);
+                EXPECT_EQ(actual.accept_tokens.scalar_type(), torch::kInt32);
+                EXPECT_TRUE(torch::equal(actual.accept_len.cpu(), expected.accept_len.cpu()));
+                EXPECT_TRUE(torch::equal(actual.accept_tokens.cpu(), expected.accept_tokens.cpu()));
+            }
+        }
+    }
+
+    // Verify padding-safe negative clamping when negative target/draft tokens appear.
+    SpeculativeSampler        clamp_sampler({}, 2);
+    SpeculativeSamplingParams clamp_params;
+    clamp_params.do_sample    = torch::zeros({1}, torch::kBool);
+    clamp_params.force_accept = torch::zeros({1}, torch::kBool);
+    auto neg_draft            = torch::tensor({{5, 6}}, i32);
+    auto neg_target           = torch::tensor({{-1}, {7}, {8}}, i32);
+    auto neg_out              = clamp_sampler.forwardGreedyDirect(clamp_params, neg_draft, neg_target);
+    EXPECT_TRUE(torch::equal(neg_out.accept_len.cpu(), torch::tensor({1}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(neg_out.accept_tokens.cpu(), torch::tensor({{0, 0, 0}}, torch::kInt32)));
+
+    // Verify matching negative tokens clamp output to 0 while counting as a match,
+    // and multi-column target_token_ids reads the trailing column (stride - 1).
+    auto neg_match_draft  = torch::tensor({{-1, 6}}, i32);
+    auto neg_match_target = torch::tensor({{-1}, {7}, {8}}, i32);
+    auto neg_match_out    = clamp_sampler.forwardGreedyDirect(clamp_params, neg_match_draft, neg_match_target);
+    EXPECT_TRUE(torch::equal(neg_match_out.accept_len.cpu(), torch::tensor({2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(neg_match_out.accept_tokens.cpu(), torch::tensor({{0, 7, 0}}, torch::kInt32)));
+
+    auto strided_draft  = torch::tensor({{5, 9}}, i32);
+    auto strided_target = torch::tensor({{10, 20, 5}, {11, 21, 9}, {12, 22, 4}}, i32);
+    auto strided_out    = clamp_sampler.forwardGreedyDirect(clamp_params, strided_draft, strided_target);
+    EXPECT_TRUE(torch::equal(strided_out.accept_len.cpu(), torch::tensor({3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(strided_out.accept_tokens.cpu(), torch::tensor({{5, 9, 4}}, torch::kInt32)));
+}
+
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm

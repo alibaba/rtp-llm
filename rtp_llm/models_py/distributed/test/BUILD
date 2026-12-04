@@ -289,3 +289,17 @@ py_test(
     tags = ["L20_CU13"],
     timeout = "moderate",
 )
+
+py_test(
+    name = "distributed_argmax_test",
+    srcs = ["distributed_argmax_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/distributed:distributed_argmax",
+    ],
+    env = {"GPU_COUNT": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    timeout = "short",
+)
