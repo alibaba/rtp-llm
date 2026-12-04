@@ -203,6 +203,12 @@ py_test(
 )
 
 py_test(
+    name = "mm_cuda_stream_test",
+    srcs = ["mm_cuda_stream_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "qwen3_vl_embedding_test",
     srcs = ["qwen3_vl_embedding_test.py"],
     deps = ["//rtp_llm:testlib"],

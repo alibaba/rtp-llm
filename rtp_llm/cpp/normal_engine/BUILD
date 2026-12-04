@@ -72,6 +72,7 @@ cc_library(
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/cpp/multimodal_processor:multimodal_input_utils",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
+        "//rtp_llm/models_py/bindings/core:host_release_queue",
         "//rtp_llm/models_py/bindings/core:op_data",
         "//rtp_llm/models_py/bindings/core:tensor_holder",
         "@com_google_absl//absl/status",

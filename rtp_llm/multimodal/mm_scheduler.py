@@ -18,6 +18,7 @@ import torch.profiler
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
+from rtp_llm.multimodal.mm_cuda_stream import run_on_mm_stream
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MMWorkEstimate,
     MultiModalEmbeddingInterface,
@@ -949,7 +950,14 @@ class MMScheduler:
                 with torch.profiler.record_function(
                     f"mm_forward(batch_size={batch_size})"
                 ):
-                    _run_embedding(self._mm_part, items)
+                    # The engine forwards on the legacy default stream; keep the
+                    # ViT off it. A legacy-stream forward also serializes
+                    # host-side with engine launches, so a slow image would stall
+                    # every coordinated rank instead of only this request.
+                    run_on_mm_stream(
+                        lambda: _run_embedding(self._mm_part, items),
+                        device=self._device,
+                    )
         except Exception as e:
             source_type, source_message, is_oom = self._failure_details(e)
             logging.error(
@@ -1008,8 +1016,12 @@ class MMScheduler:
         # its Futures are already RUNNING and the executor join below treats that
         # batch as in flight. The executor drains queued requests in its finally,
         # so close must not touch _pending / _waiting while it is alive.
-        with self._preparation:
+        # _preparation wraps this same lock in production; acquiring _lock here
+        # keeps the stopped transition serialized with claim even if a test swaps
+        # the lock object under the condition.
+        with self._lock:
             self._stopped.set()
+        with self._preparation:
             self._preparation.notify_all()
         self._executor.join(timeout=timeout)
         if self._executor.is_alive():

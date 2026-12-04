@@ -22,21 +22,18 @@ ErrorInfo pinMultimodalTensors(std::vector<torch::Tensor>& tensors, const char* 
 #if USING_CUDA
     try {
         for (auto& tensor : tensors) {
-            if (!tensor.defined() || tensor.is_pinned()) {
+            // Keep CUDA-resident multimodal features on GPU so request threads
+            // avoid a redundant GPU->CPU->GPU roundtrip and never block the
+            // CUDA driver's rwlock on a synchronous D2H copy. Only pin tensors
+            // that are already on CPU (e.g. remote transport or CPU cache).
+            if (!tensor.defined() || tensor.is_cuda() || tensor.is_pinned()) {
                 continue;
             }
-            if (tensor.is_cuda()) {
-                auto options =
-                    torch::TensorOptions().dtype(tensor.scalar_type()).device(torch::kCPU).pinned_memory(true);
-                // Downstream TP serialization can read the host tensor immediately.
-                tensor = tensor.to(options, /*non_blocking=*/false);
-            } else {
-                tensor = tensor.pin_memory();
-            }
+            tensor = tensor.pin_memory();
         }
     } catch (const std::exception& e) {
         return ErrorInfo(ErrorCode::MM_PROCESS_ERROR,
-                         std::string("failed to move multimodal ") + tensor_name + " to pinned CPU: " + e.what());
+                         std::string("failed to pin multimodal ") + tensor_name + " on CPU: " + e.what());
     }
 #else
     (void)tensors;

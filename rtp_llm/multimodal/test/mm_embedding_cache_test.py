@@ -746,5 +746,31 @@ class HashCapacityTest(unittest.TestCase):
             cache.resize(0, -1)
 
 
+class MaterializationStreamTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cross_device_materialization_uses_request_stream(self):
+        import rtp_llm.multimodal.mm_embedding_cache as cache_mod
+
+        source = torch.ones(16, device="cuda")
+        real = cache_mod.run_on_mm_stream
+        seen = []
+
+        def spy(fn, device=None, sync=True):
+            seen.append((torch.device(device), sync))
+            return real(fn, device=device, sync=sync)
+
+        with patch.object(cache_mod, "run_on_mm_stream", side_effect=spy):
+            to_cpu = cache_mod._copy_result_to_devices(
+                (source,), (torch.device("cpu"),)
+            )
+            to_gpu = cache_mod._copy_result_to_devices(
+                (torch.ones(8),), (source.device,)
+            )
+
+        self.assertEqual(to_cpu[0].device.type, "cpu")
+        self.assertEqual(to_gpu[0].device, source.device)
+        self.assertEqual(seen, [(source.device, True), (source.device, True)])
+
+
 if __name__ == "__main__":
     unittest.main()

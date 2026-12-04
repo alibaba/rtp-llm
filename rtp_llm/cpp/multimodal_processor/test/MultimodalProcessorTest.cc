@@ -523,4 +523,41 @@ TEST_F(MultimodalProcessorTest, testFeatureHashRealisticShape) {
     EXPECT_EQ(cpu_hashes, gpu_hashes);
 }
 
+TEST_F(MultimodalProcessorTest, testApplyMultimodalOutputKeepsCudaTensorsOnDevice) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA required";
+    }
+    class CudaFeatureProcessor: public FakeMultimodalProcessor {
+    public:
+        CudaFeatureProcessor(): FakeMultimodalProcessor(py::none(), {{90, 91}}, false, 100) {}
+        torch::Tensor cuda_feature = torch::ones({2, 4}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+        torch::Tensor cpu_extra    = torch::arange(2, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+
+    protected:
+        ErrorResult<MultimodalOutput> MultimodalEmbedding(const std::vector<rtp_llm::MultimodalInput>,
+                                                          std::string,
+                                                          int64_t,
+                                                          grpc::ServerContext*) override {
+            MultimodalOutput output;
+            output.mm_features.push_back(cuda_feature);
+            output.mm_extra_input = std::vector<torch::Tensor>{cpu_extra};
+            return output;
+        }
+    };
+
+    CudaFeatureProcessor processor;
+    auto                 input = std::make_shared<GenerateInput>();
+    input->input_ids           = torch::tensor({1, 90, 5, 91, 2}, torch::kInt32);
+    input->multimodal_inputs   = std::vector<MultimodalInput>{MultimodalInput("2")};
+    ASSERT_TRUE(processor.updateMultimodalFeatures(input).ok());
+    ASSERT_TRUE(input->multimodal_features.has_value());
+    ASSERT_EQ(input->multimodal_features->size(), 1u);
+    EXPECT_TRUE(input->multimodal_features->at(0).is_cuda());
+    EXPECT_EQ(input->multimodal_features->at(0).data_ptr(), processor.cuda_feature.data_ptr());
+    ASSERT_TRUE(input->mm_extra_input.has_value());
+    ASSERT_EQ(input->mm_extra_input->size(), 1u);
+    EXPECT_TRUE(input->mm_extra_input->at(0).is_cpu());
+    EXPECT_TRUE(input->mm_extra_input->at(0).is_pinned());
+}
+
 }  // namespace rtp_llm

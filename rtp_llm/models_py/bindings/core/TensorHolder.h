@@ -10,7 +10,7 @@ namespace rtp_llm {
 struct TensorHolder {
     static constexpr size_t kReleasedHoldRounds = 2;
 
-    std::vector<torch::Tensor>              tensors;
+    std::vector<torch::Tensor>             tensors;
     std::queue<std::vector<torch::Tensor>> clear_tensors;
 
     void hold_host(const torch::Tensor& tensor) {
@@ -32,6 +32,19 @@ struct TensorHolder {
         clear_tensors.push(std::move(tensors));
         tensors.clear();
         while (clear_tensors.size() > kReleasedHoldRounds) {
+            clear_tensors.pop();
+        }
+    }
+
+    // Same retention, but pushes expired rounds to a sink instead of destroying
+    // them on the caller thread. Pinned tensor destruction can block in the
+    // CUDA driver, which is unsafe on the coordinated forward path.
+    template<typename Sink>
+    void releaseDeferred(Sink& sink) {
+        clear_tensors.push(std::move(tensors));
+        tensors.clear();
+        while (clear_tensors.size() > kReleasedHoldRounds) {
+            sink.submit(std::move(clear_tensors.front()));
             clear_tensors.pop();
         }
     }

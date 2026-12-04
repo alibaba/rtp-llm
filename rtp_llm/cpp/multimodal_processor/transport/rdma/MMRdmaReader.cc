@@ -10,6 +10,11 @@
 
 #include <torch/python.h>
 
+#if USING_CUDA
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
+
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include "rtp_llm/cpp/rdma_transport/RdmaTransport.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -33,13 +38,34 @@ bool assembleMMRdmaOutput(const std::vector<torch::Tensor>&      mm_tensors,
                 case MMRdmaSlotPB::EMBEDDING:
                     embedding_chunks.emplace_back(mm_tensors[i]);
                     break;
-                case MMRdmaSlotPB::POS_ID:
+                case MMRdmaSlotPB::POS_ID: {
                     if (has_pos_id) {
                         return false;
                     }
-                    mm_position_id = mm_tensors[i].to(torch::kCPU);
-                    has_pos_id     = true;
+#if USING_CUDA
+                    if (mm_tensors[i].is_cuda()) {
+                        // Stage through a true pinned buffer on a non-blocking pool
+                        // stream: pageable D2H holds libcuda's rwlock while spinning
+                        // on GPU completion and stalls the engine's default stream.
+                        const auto device     = mm_tensors[i].get_device();
+                        const auto aux_stream = c10::cuda::getStreamFromPool(/*isHighPriority=*/false, device);
+                        const c10::cuda::CUDAStreamGuard stream_guard(aux_stream);
+                        const auto                       src = mm_tensors[i].contiguous();
+                        auto                             pinned = torch::empty(
+                            src.sizes(),
+                            torch::TensorOptions().dtype(src.scalar_type()).device(torch::kCPU).pinned_memory(true));
+                        pinned.copy_(src, /*non_blocking=*/false);
+                        mm_position_id =
+                            torch::empty(src.sizes(), torch::TensorOptions().dtype(src.scalar_type()).device(torch::kCPU));
+                        mm_position_id.copy_(pinned);
+                    } else
+#endif
+                    {
+                        mm_position_id = mm_tensors[i].to(torch::kCPU);
+                    }
+                    has_pos_id = true;
                     break;
+                }
                 case MMRdmaSlotPB::EXTRA_INPUT:
                     extra_inputs.emplace_back(mm_tensors[i]);
                     break;

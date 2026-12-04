@@ -12,6 +12,7 @@
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
+#include "rtp_llm/models_py/bindings/core/HostReleaseQueue.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/models/eplb/ExpertBalancer.h"
 
@@ -125,7 +126,8 @@ private:
 
     // Keeps async copy source tensors alive across release points. NormalExecutor
     // uses this for model-input H2D staging and sampler-input staging.
-    TensorHolder buffer_holder_;
+    TensorHolder     buffer_holder_;
+    HostReleaseQueue host_release_queue_;
 };
 
 }  // namespace rtp_llm

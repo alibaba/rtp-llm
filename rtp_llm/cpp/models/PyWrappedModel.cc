@@ -161,7 +161,8 @@ void PyWrappedModel::releaseBuffers() {
     }
     // TensorHolder release point (PyWrappedModel): advances model-internal
     // host staging buffers from tensorHoldHostAndToCuda()/holdInputsHostBuffers().
-    buffer_holder_.release();
+    // Pinned tensor destruction runs on the drain thread; see HostReleaseQueue.
+    buffer_holder_.releaseDeferred(host_release_queue_);
 }
 
 torch::Tensor PyWrappedModel::getMtpTargetHiddenStates(int64_t num_tokens) {
@@ -769,14 +770,29 @@ torch_ext::PyMultimodalInputs PyWrappedModel::buildPyMultimodalInputs(const GptM
     if (inputs.multimodal_features && !inputs.multimodal_features.value().empty()) {
         std::vector<torch::Tensor> multimodal_features;
         for (const auto& feature : inputs.multimodal_features.value()) {
-            multimodal_features.emplace_back(feature.cuda());
+            auto cuda_feature = feature.cuda();
+#if USING_CUDA
+            // Multimodal embeddings may be allocated on the private ViT CUDA
+            // stream and consumed here on the engine stream; record_stream
+            // prevents CUDACachingAllocator from recycling VRAM early.
+            if (feature.is_cuda()) {
+                cuda_feature.record_stream(c10::cuda::getCurrentCUDAStream(cuda_feature.get_device()));
+            }
+#endif
+            multimodal_features.emplace_back(std::move(cuda_feature));
         }
         multimodal_input.multimodal_features = multimodal_features;
     }
     if (inputs.mm_extra_input && !inputs.mm_extra_input.value().empty()) {
         std::vector<torch::Tensor> mm_extra_input;
         for (const auto& embed : inputs.mm_extra_input.value()) {
-            mm_extra_input.emplace_back(embed.cuda());
+            auto cuda_embed = embed.cuda();
+#if USING_CUDA
+            if (embed.is_cuda()) {
+                cuda_embed.record_stream(c10::cuda::getCurrentCUDAStream(cuda_embed.get_device()));
+            }
+#endif
+            mm_extra_input.emplace_back(std::move(cuda_embed));
         }
         multimodal_input.mm_extra_input = mm_extra_input;
     }

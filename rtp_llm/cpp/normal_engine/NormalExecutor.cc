@@ -407,11 +407,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
     }
 
-    // make sure last model input is released before forward
-    // TensorHolder release point (NormalExecutor): after current TP sync has
-    // consumed model-input H2D staging, advance the one-extra-round hold window
-    // for model-input sources and previous sampler-input host tensors.
-    buffer_holder_.release();
+    // Pinned tensor destruction can block in the CUDA driver host allocator; drain it on the
+    // host-release thread so it never delays the coordinated collective.
+    buffer_holder_.releaseDeferred(host_release_queue_);
     // PyWrappedModel TensorHolder release point for the previous model forward.
     model_->releaseBuffers();
 

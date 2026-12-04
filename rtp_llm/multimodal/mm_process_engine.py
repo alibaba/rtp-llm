@@ -23,6 +23,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import MultimodalInputsPB
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.greennet_hook import GreenNetVerdict, get_greennet_provider
+from rtp_llm.multimodal.mm_cuda_stream import copy_tensor_to_cpu_pinned, mm_cuda_scope
 from rtp_llm.multimodal.mm_embedding_cache import (
     MMEmbeddingAsyncCache,
     MMEmbeddingCache,
@@ -132,7 +133,13 @@ def _feature_hashes_from_result(result: Any) -> List[torch.Tensor]:
     """Build one sidecar hash tensor for every validated embedding tensor."""
     _validate_embedding_result(result)
     embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
-    hashes = [get_multimodal_feature_hash(embedding) for embedding in embeddings]
+    hashes = []
+    for embedding in embeddings:
+        if embedding.is_cuda:
+            with mm_cuda_scope(embedding.device):
+                hashes.append(get_multimodal_feature_hash(embedding))
+        else:
+            hashes.append(get_multimodal_feature_hash(embedding))
     extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
     if (
         extra
@@ -1497,7 +1504,12 @@ class MMProcessEngine:
         )
         try:
             with cuda_graph_gate.operation():
-                res.position_ids = [pos.cpu() for pos in res.position_ids]
+                # Stage CUDA position_ids through true pinned memory on the
+                # private stream so pageable D2H never holds libcuda's rwlock.
+                res.position_ids = [
+                    copy_tensor_to_cpu_pinned(pos, device=self.device)
+                    for pos in res.position_ids
+                ]
         except Exception as error:
             self.report_vit_error(error)
             raise
@@ -1603,7 +1615,10 @@ class MMProcessEngine:
                     mm_inputs, request_id=request_id
                 )
                 with cuda_graph_gate.operation():
-                    result.position_ids = [pos.cpu() for pos in result.position_ids]
+                    result.position_ids = [
+                        copy_tensor_to_cpu_pinned(pos, device=self.device)
+                        for pos in result.position_ids
+                    ]
                 return result
         finally:
             self._release_async_slots()

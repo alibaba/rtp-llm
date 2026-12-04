@@ -228,6 +228,28 @@ TEST_F(MMRdmaTransportTest, reassemblesChunkedMultimodalOutput) {
     ASSERT_TRUE(output.mm_position_ids.has_value());
 }
 
+TEST_F(MMRdmaTransportTest, reassemblesCudaPosIdOffTheDefaultStream) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA required";
+    }
+    const auto embedding = rowMarkedTensor(4, 8);
+    const auto pos_id    = torch::arange(0, 12, torch::kInt32)
+                            .reshape({4, 3})
+                            .to(torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    MultimodalOutputPB output_pb;
+    output_pb.add_split_size(2);
+    output_pb.add_split_size(2);
+    MultimodalOutput output;
+    ASSERT_TRUE(assembleMMRdmaOutput(
+        {embedding, pos_id}, {MMRdmaSlotPB::EMBEDDING, MMRdmaSlotPB::POS_ID}, &output_pb, &output));
+    ASSERT_TRUE(output.mm_position_ids.has_value());
+    const auto first = output.mm_position_ids->at(0);
+    EXPECT_EQ(first.device().type(), torch::kCPU);
+    EXPECT_FALSE(first.is_pinned());
+    EXPECT_TRUE(torch::equal(first, torch::arange(0, 6, torch::kInt32).reshape({2, 3})));
+    EXPECT_TRUE(torch::equal(output.mm_position_ids->at(1), torch::arange(6, 12, torch::kInt32).reshape({2, 3})));
+}
+
 TEST_F(MMRdmaTransportTest, rejectsUnsetRoleAndInconsistentSplit) {
     const auto embedding = rowMarkedTensor(4, 4);
     MultimodalOutput output;

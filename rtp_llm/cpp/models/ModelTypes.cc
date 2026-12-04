@@ -2,6 +2,9 @@
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
+#if USING_CUDA
+#include <c10/cuda/CUDAStream.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -667,11 +670,21 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     }
     if (mm_features_num) {
         for (auto& f : inputs.multimodal_features.value()) {
+#if USING_CUDA
+            if (f.defined() && f.is_cuda()) {
+                f.record_stream(c10::cuda::getCurrentCUDAStream(f.get_device()));
+            }
+#endif
             collect(f);
         }
     }
     if (mm_extra_input_num) {
         for (auto& e : inputs.mm_extra_input.value()) {
+#if USING_CUDA
+            if (e.defined() && e.is_cuda()) {
+                e.record_stream(c10::cuda::getCurrentCUDAStream(e.get_device()));
+            }
+#endif
             collect(e);
         }
     }

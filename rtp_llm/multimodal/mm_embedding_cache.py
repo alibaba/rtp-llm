@@ -15,11 +15,96 @@ import torch
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.greennet_hook import GreenNetVerdict
+from rtp_llm.multimodal.mm_cuda_stream import run_on_mm_stream
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
 
 class _PoolCapacityError(RuntimeError):
     pass
+
+
+def _copy_off_stream(
+    source: torch.Tensor, destination: torch.device, **kwargs
+) -> torch.Tensor:
+    """Cross-device copies run on the private stream via true pinned memory.
+
+    Pageable D2H/H2D holds libcuda's rwlock while spinning on GPU completion and
+    blocks the engine's legacy default stream (see mm_cuda_stream.py). Staging
+    through pinned host memory lets cudaMemcpyAsync release the driver lock
+    immediately before stream synchronization.
+    """
+    source = source.detach()
+    if source.device == destination:
+        return source.to(device=destination, **kwargs)
+    if destination.type == "cpu" and source.device.type == "cuda":
+
+        def _d2h() -> torch.Tensor:
+            src = source.contiguous()
+            pinned = torch.empty(
+                src.shape, dtype=src.dtype, device="cpu", pin_memory=True
+            )
+            pinned.copy_(src, non_blocking=False)
+            out = torch.empty(src.shape, dtype=src.dtype, device="cpu")
+            out.copy_(pinned)
+            return out
+
+        return run_on_mm_stream(_d2h, device=source.device)
+    if destination.type == "cuda" and source.device.type == "cpu":
+
+        def _h2d() -> torch.Tensor:
+            src = source.contiguous()
+            if not src.is_pinned():
+                src = src.pin_memory()
+            out = torch.empty(src.shape, dtype=src.dtype, device=destination)
+            out.copy_(src, non_blocking=False)
+            return out
+
+        return run_on_mm_stream(_h2d, device=destination)
+    stream_device = destination if destination.type == "cuda" else source.device
+    return run_on_mm_stream(
+        lambda: source.to(device=destination, **kwargs), device=stream_device
+    )
+
+
+def _copy_into_off_stream(destination: torch.Tensor, source: torch.Tensor) -> None:
+    source = source.detach()
+    if destination.device == source.device:
+        destination.copy_(source, non_blocking=False)
+        return
+    if destination.device.type == "cpu" and source.device.type == "cuda":
+        if destination.is_pinned():
+            run_on_mm_stream(
+                lambda: destination.copy_(source.contiguous(), non_blocking=False),
+                device=source.device,
+            )
+            return
+
+        def _d2h_into() -> None:
+            src = source.contiguous()
+            pinned = torch.empty(
+                src.shape, dtype=src.dtype, device="cpu", pin_memory=True
+            )
+            pinned.copy_(src, non_blocking=False)
+            destination.copy_(pinned)
+
+        run_on_mm_stream(_d2h_into, device=source.device)
+        return
+    if destination.device.type == "cuda" and source.device.type == "cpu":
+
+        def _h2d_into() -> None:
+            src = source.contiguous()
+            if not src.is_pinned():
+                src = src.pin_memory()
+            destination.copy_(src, non_blocking=False)
+
+        run_on_mm_stream(_h2d_into, device=destination.device)
+        return
+    stream_device = (
+        destination.device if destination.device.type == "cuda" else source.device
+    )
+    run_on_mm_stream(
+        lambda: destination.copy_(source, non_blocking=False), device=stream_device
+    )
 
 
 def _wait_event(event, timeout, cancellation_event):
@@ -314,7 +399,7 @@ def _pool_result(
                             tensor.dtype,
                             tensor.shape,
                         )
-                    destination.copy_(tensor.detach(), non_blocking=False)
+                    _copy_into_off_stream(destination, tensor)
                 copied[identity] = destination
 
         def rebuild(value: Any, target: Any) -> Any:
@@ -354,8 +439,9 @@ def _copy_pooled_result_to_devices(result: Any, devices: Any) -> Any:
             device = torch.device(target)
             identity = (id(value), device)
             if identity not in copied:
-                copied[identity] = value.detach().to(
-                    device=device,
+                copied[identity] = _copy_off_stream(
+                    value,
+                    device,
                     non_blocking=False,
                     copy=True,
                     memory_format=torch.contiguous_format,
@@ -430,8 +516,9 @@ def _copy_result_to_devices(result: Any, devices: Any) -> Any:
                 return value
             identity = (id(value), target)
             if identity not in copied:
-                copied[identity] = value.detach().to(
-                    device=target,
+                copied[identity] = _copy_off_stream(
+                    value,
+                    torch.device(target),
                     non_blocking=False,
                     memory_format=torch.contiguous_format,
                 )

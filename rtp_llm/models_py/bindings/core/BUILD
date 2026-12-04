@@ -85,6 +85,18 @@ cc_library(
 )
 
 cc_library(
+    name = "host_release_queue",
+    hdrs = [
+        "HostReleaseQueue.h",
+    ],
+    deps = torch_deps() + [
+        "//rtp_llm/cpp/utils:core_utils",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "op_data",
     hdrs = [
         "OpData.h",
