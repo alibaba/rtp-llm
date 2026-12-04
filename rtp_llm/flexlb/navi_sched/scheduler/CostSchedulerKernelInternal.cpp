@@ -461,7 +461,7 @@ bool CostSchedulerKernelInternal::ProjectionLocks::finishStep(
     apply(weights, indexes, nodeCount, targetCount);
     if (!reserveFeedback) return next;
     if (locked != 0) return true;
-    // Integral rows did not need a partial lock. Only materialize the output.
+    // No partial quota was requested. Only materialize the output.
     apply(weights, indexes, nodeCount, nodes.size());
     return false;
 }
@@ -476,16 +476,11 @@ void CostSchedulerKernelInternal::ProjectionLocks::apply(
     selected.assign(requestCount, 0);
     const size_t take = target - locked;
     if (target < requestCount) {
-        bool fractional = false;
         for (size_t r = 0; r < requestCount; ++r) {
             if (nodes[r] != UINT32_MAX) continue;
             const double weight = weights[size_t(indexes[r]) * requestCount + r];
             candidates.push_back({r, weight});
-            fractional |= weight < 1.0 - 1e-12;
         }
-        // Already-discrete projections can oscillate between vertices. Freezing
-        // such a projection changes the search without resolving any rounding.
-        if (!fractional) return;
         std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(),
                          [](const Candidate &a, const Candidate &b) {
                              return a.weight > b.weight || (a.weight == b.weight && a.request < b.request);
