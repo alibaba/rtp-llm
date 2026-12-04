@@ -67,3 +67,20 @@
 - `cache_client_inventory_status_collision.json`
 - `dashboard_accounting_text_publication.json`
 - `h3_read_attribution_v3_release_and_continuation.json`
+
+## 不完整传输与会话释放的隔离回归
+
+`//aios/navi_sched/cache/test/upstream_gig:partial_frame_test` 的两项原生回归已通过。
+测试在最终 `93fb7ba19700` 的完整 native 源码快照上构建；25 个生产源码文件逐个匹配
+`_native_build.json`，只新增测试文件与 Bazel 目标。构建结束后恢复原源码映射，未更新线上二进制。
+
+- `TruncatedByteBufferNeverDeliversAnOperation` 用生产 GIG 编解码器先验证完整消息可交付，再测试
+  五处 `grpc::ByteBuffer` 截断及实际 `receiveCallback(false)` 入口：均未交付消息，结束回调只取消一次。
+- `ClosingRealNaviStreamReleasesQuotaAndPreservesCommittedPrefix` 启动真实 Navi server/client：先提交
+  4 KiB 前缀，再预约但不提交下一块 64 KiB；关闭客户端真实常驻图后，5 秒内可用容量精确恢复，
+  远小于 30 秒预约有效期。未提交块 GET 不命中，LIST 只有原前缀，原数据内容 hash 正确。
+  未手工调用 `StoreR::endSession` 或 `MemoryStore::releaseSession`。
+
+这是解码边界与真实图生命周期的分层回归，未宣称做过真实 TCP 半包故障端到端注入，也不要求
+分配器 RSS 立即归零。工作区安全验收为 `outputs/cache_partial_frame_acceptance.json`；完整本轮
+测试日志 SHA256 为 `70bdae2a4aec52b2b30ee0115a22b5565ef1807f6966adf07f1f769420374edf`。
