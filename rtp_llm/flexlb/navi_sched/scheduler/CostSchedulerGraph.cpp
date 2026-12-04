@@ -967,21 +967,21 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
     }
     _context->recordDiscreteSearchLosses(initialLoss, _bestLoss);
     _forwardValue = _bestLoss;
+    NAVI_KERNEL_LOG(
+        INFO,
+        "[navi-geometry-search-audit] path=parallel_graph schedule_id=%lu "
+        "schedule_time_us=%ld requests=%lu candidates=%lu budget_us=%ld "
+        "evaluations=%lu moves=%lu budget_exhausted=%d "
+        "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s",
+        _context->_scheduleId, _context->getScheduleTimeUs(), _requestCount,
+        _nodeCount, refinementBudget, _context->_discreteSearchEvaluations,
+        refinementStats.moves, refinementStats.budgetExhausted, initialLoss,
+        _bestLoss, _actualLoopCount, _stopReason.c_str());
     if (auditAssignment) {
         std::vector<size_t> finalNodeRequests(_nodeCount, 0);
         for (size_t i = 0; i < _requestCount; ++i) {
             ++finalNodeRequests[_bestNodeIndexes[i]];
         }
-        NAVI_KERNEL_LOG(
-            INFO,
-            "[navi-geometry-search-audit] path=parallel_graph schedule_id=%lu "
-            "schedule_time_us=%ld requests=%lu candidates=%lu budget_us=%ld "
-            "evaluations=%lu moves=%lu budget_exhausted=%d "
-            "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s",
-            _context->_scheduleId, _context->getScheduleTimeUs(), _requestCount,
-            _nodeCount, refinementBudget, _context->_discreteSearchEvaluations,
-            refinementStats.moves, refinementStats.budgetExhausted, initialLoss,
-            _bestLoss, _actualLoopCount, _stopReason.c_str());
         for (size_t i = 0; i < _nodeCount; ++i) {
             const auto &node = _context->getNode(i);
             NAVI_KERNEL_LOG(
