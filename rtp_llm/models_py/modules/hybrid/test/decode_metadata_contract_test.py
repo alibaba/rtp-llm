@@ -38,6 +38,20 @@ class DecodeMetadataContractTest(unittest.TestCase):
         )
         gathered.reshape.assert_called_once_with(-1, 576)
 
+    def test_cp_host_indices_reuses_matching_mirror_or_copies_device_indices(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_cp_impl import (
+            _host_cp_indices,
+        )
+
+        indices = torch.tensor([2, 1], device="cuda")
+        mirror = indices.cpu()
+        self.assertIs(_host_cp_indices(mirror, indices), mirror)
+        for invalid in (None, mirror[:0], mirror.reshape(2, 1), indices.flip(0)):
+            result = _host_cp_indices(invalid, indices)
+            torch.testing.assert_close(result, mirror)
+        empty = mirror[:0]
+        self.assertIs(_host_cp_indices(empty, indices[:0]), empty)
+
     def test_multi_token_ragged_metadata_and_graph_replay(self):
         for batch in (3, 257):
             with self.subTest(batch=batch):
