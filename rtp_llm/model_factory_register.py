@@ -293,7 +293,7 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "qwen4_exp",
         "rtp_llm.models.qwen4_exp.qwen4_exp",
-        ["Qwen4ExpForConditionalGeneration"],
+        ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
     )
     register_lazy_model(
         "qwen4_exp_mtp",
