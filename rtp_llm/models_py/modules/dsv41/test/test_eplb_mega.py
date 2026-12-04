@@ -303,17 +303,17 @@ class EplbPrivateMegaTest(unittest.TestCase):
                 join=True,
             )
 
+    @unittest.skip("debug: isolate the two fast-FF mega_se cases on ARM")
     def test_native32_shared_standalone_materialized_gate(self):
         self._run("mega", 32, gate_pack=False)
 
+    @unittest.skip("debug: isolate the two fast-FF mega_se cases on ARM")
     def test_native32_shared_standalone_mega(self):
         self._run("mega", 32)
 
-    @unittest.skip("debug: capture FF tracebacks without the mega_se hang")
     def test_native32_shared_fused_mega_se(self):
         self._run("mega_se", 32)
 
-    @unittest.skip("debug: capture FF tracebacks without the mega_se hang")
     def test_block128_shared_fused_mega_se(self):
         import inspect
 
