@@ -439,6 +439,12 @@ py_library(
 )
 
 py_library(
+    name = "cuda_graph_config",
+    srcs = ["config/cuda_graph.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "config",
     srcs = glob([
         "config/*.py",

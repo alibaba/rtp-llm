@@ -9,7 +9,7 @@ import librtp_compute_ops
 import libth_transformer_config
 import torch
 import typing
-__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'debug_kernel', 'dispose_communicator', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'layernorm', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
+__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'debug_kernel', 'dispose_communicator', 'dsv4_fused_inv_rope_fp8_quant', 'dsv4_fused_rmsnorm_rope', 'dsv4_indexer_q_rope_fp8_fold', 'dsv4_mhc_post_fwd', 'dsv4_persistent_topk', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'layernorm', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
 
 
 class FlashInferMlaAttnParams(librtp_compute_ops.ParamsBase):
@@ -236,7 +236,27 @@ def dispose_communicator(comm_ptr: int) -> None:
     """
     Dispose UbCommunicator with python address and release resources
     """
-def dsv4_top_k_per_row_prefill(logits: torch.Tensor, row_starts: torch.Tensor, row_ends: torch.Tensor, indices_out: torch.Tensor, num_rows: int, stride0: int, stride1: int, top_k: int, force_radix_sort: bool = False) -> None:
+def dsv4_fused_inv_rope_fp8_quant(o: torch.Tensor, freqs_ri: torch.Tensor, position_ids: torch.Tensor | None, fp8_work: torch.Tensor, scale_work: torch.Tensor, q_len_per_b: int, n_groups: int, heads_per_group: int, nope_dim: int, rope_head_dim: int, quant_group_size: int, fp8_max: float, eps: float, scale_zero_rows: int) -> None:
+    """
+    Fused inverse-RoPE + block-128 UE8M0 FP8 quant
+    """
+def dsv4_fused_rmsnorm_rope(x: torch.Tensor, weight: torch.Tensor | None, freqs_ri: torch.Tensor, position_ids: torch.Tensor | None, out: torch.Tensor, freq_stride_n: int, rope_head_dim: int, eps: float, inverse: bool = False) -> None:
+    """
+    Fused RMSNorm + partial RoPE
+    """
+def dsv4_indexer_q_rope_fp8_fold(q_bf16: torch.Tensor, weights: torch.Tensor, freqs_ri: torch.Tensor, q_fp8: torch.Tensor, w_fold: torch.Tensor, freq_stride_n: int, rope_head_dim: int, fp8_max: float) -> None:
+    """
+    Fused indexer Q RoPE + per-head FP8 quant + weight fold
+    """
+def dsv4_mhc_post_fwd(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor, out: torch.Tensor) -> None:
+    """
+    Vectorized DeepSeek-V4 mHC post-residual merge
+    """
+def dsv4_persistent_topk(logits: torch.Tensor, lengths: torch.Tensor, output: torch.Tensor, workspace: torch.Tensor, k: int, max_seq_len: int) -> None:
+    """
+    DSv4 persistent radix-select TopK (K∈{512,1024,2048})
+    """
+def dsv4_top_k_per_row_prefill(logits: torch.Tensor, row_starts: torch.Tensor, row_ends: torch.Tensor, indices_out: torch.Tensor, num_rows: int, stride0: int, stride1: int, top_k: int, force_radix_sort: bool = False, row_indices: torch.Tensor | None = None) -> None:
     """
     Per-row TopK for DSv4 indexer prefill
     """
@@ -248,7 +268,7 @@ def embedding_bert(output: torch.Tensor, input: torch.Tensor, weight: torch.Tens
     """
     EmbeddingBert lookup kernel; text_tokens_mask=0 skips word-embedding lookup for that token
     """
-def fast_topk_transform_fused(score: torch.Tensor, lengths: torch.Tensor, dst_page_table: torch.Tensor, src_page_table: torch.Tensor | None = None, cu_seqlens_q: torch.Tensor, row_starts: torch.Tensor | None = None) -> None:
+def fast_topk_transform_fused(score: torch.Tensor, lengths: torch.Tensor, dst_page_table: torch.Tensor, src_page_table: torch.Tensor | None, cu_seqlens_q: torch.Tensor, row_starts: torch.Tensor | None = None) -> None:
     """
     Fast TopK Transform Fused kernel
     """
@@ -304,11 +324,11 @@ def mla_k_merge(k_out: torch.Tensor, k_nope: torch.Tensor, k_pe: torch.Tensor) -
     """
     Fused kernel to merge k_nope and k_pe efficiently
     """
-def moe_post_reorder(permuted_hidden_states: torch.Tensor, topk_weights: torch.Tensor, inv_permuted_idx: torch.Tensor, expert_first_token_offset: torch.Tensor | None = None, topk: int, hidden_states: torch.Tensor) -> None:
+def moe_post_reorder(permuted_hidden_states: torch.Tensor, topk_weights: torch.Tensor, inv_permuted_idx: torch.Tensor, expert_first_token_offset: torch.Tensor | None, topk: int, hidden_states: torch.Tensor) -> None:
     """
     moe ep unpermute kernel
     """
-def moe_pre_reorder(input: torch.Tensor, topk_ids: torch.Tensor, token_expert_indices: torch.Tensor, expert_map: torch.Tensor | None = None, n_expert: int, n_local_expert: int, topk: int, align_block_size: int | None = None, permuted_input: torch.Tensor, expert_first_token_offset: torch.Tensor, inv_permuted_idx: torch.Tensor, permuted_idx: torch.Tensor) -> None:
+def moe_pre_reorder(input: torch.Tensor, topk_ids: torch.Tensor, token_expert_indices: torch.Tensor, expert_map: torch.Tensor | None, n_expert: int, n_local_expert: int, topk: int, align_block_size: int | None, permuted_input: torch.Tensor, expert_first_token_offset: torch.Tensor, inv_permuted_idx: torch.Tensor, permuted_idx: torch.Tensor) -> None:
     """
     moe ep permute kernel
     """

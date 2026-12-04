@@ -83,6 +83,8 @@ py_test(
     name = "test_mega_moe_gate_pack",
     srcs = ["test_mega_moe_gate_pack.py"],
     deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
         "//rtp_llm/models_py/triton_kernels:moe",
     ] + [
         ":torch",

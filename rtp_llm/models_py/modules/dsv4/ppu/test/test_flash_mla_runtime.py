@@ -3,12 +3,11 @@
 import unittest
 
 import torch
+
 from rtp_llm.device.device_type import is_ppu
 
-@unittest.skipUnless(
-    is_ppu(),
-    "requires a PPU",
-)
+
+@unittest.skipUnless(is_ppu(), "requires a PPU")
 class FlashMlaRuntimeTest(unittest.TestCase):
     def test_sparse_prefill_with_sink_and_masked_indices(self):
         from flash_mla import flash_mla_sparse_fwd
@@ -18,26 +17,27 @@ class FlashMlaRuntimeTest(unittest.TestCase):
         q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16) * 0.1
         kv = torch.randn(tokens, 1, dim, device="cuda", dtype=torch.bfloat16) * 0.1
         sink = torch.linspace(-1, 1, heads, device="cuda")
-        indices = torch.randint(tokens, (rows, topk), device="cuda", dtype=torch.int32)
-        indices[:, -32:] = -1
-        selected = kv[indices.clamp_min(0).long(), 0].float()
-        logits = torch.einsum("shd,skd->shk", q.float(), selected) * dim**-0.5
-        logits.masked_fill_(indices[:, None, :] < 0, -torch.inf)
-        normalizer = torch.logsumexp(
+        idx = torch.randint(tokens, (rows, topk), device="cuda", dtype=torch.int32)
+        idx[:, -32:] = -1
+        sel = kv[idx.clamp_min(0).long(), 0].float()
+        logits = (
+            torch.einsum("shd,skd->shk", q.float(), sel) * dim**-0.5
+        ).masked_fill(idx[:, None, :] < 0, -torch.inf)
+        norm = torch.logsumexp(
             torch.cat((logits, sink[None, :, None].expand(rows, -1, -1)), dim=-1),
             dim=-1,
             keepdim=True,
         )
-        expected = torch.einsum("shk,skd->shd", (logits - normalizer).exp(), selected)
-        output, _, _ = flash_mla_sparse_fwd(
-            q, kv, indices[:, None, :], dim**-0.5, attn_sink=sink
+        exp = torch.einsum("shk,skd->shd", (logits - norm).exp(), sel)
+        out, _, _ = flash_mla_sparse_fwd(
+            q, kv, idx[:, None, :], dim**-0.5, attn_sink=sink
         )
         torch.cuda.synchronize()
-        self.assertEqual(output.shape, q.shape)
-        self.assertEqual(output.dtype, torch.bfloat16)
-        self.assertTrue(bool(output.isfinite().all()))
-        relative_mean = (output.float() - expected).abs().mean() / expected.abs().mean()
-        self.assertLess(float(relative_mean), 5e-3)
+        self.assertEqual((out.shape, out.dtype), (q.shape, torch.bfloat16))
+        self.assertTrue(bool(out.isfinite().all()))
+        self.assertLess(
+            float((out.float() - exp).abs().mean() / exp.abs().mean()), 5e-3
+        )
 
 
 if __name__ == "__main__":

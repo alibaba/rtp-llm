@@ -3,146 +3,137 @@
 import torch
 import torch.nn.functional as F
 
-from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
-from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor import CompressorFP8, _linear_bf16_bf16_fp32
-from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.indexer import IndexerFP8
+from rtp_llm.models_py.kernels.ppu.attention import ppu_fp4_indexer_cache as _cache
+from rtp_llm.models_py.kernels.ppu.attention import ppu_inverse_rope as _inv_rope
+from rtp_llm.models_py.kernels.ppu.attention.ppu_fp4_indexer_cache import gather_k
+from rtp_llm.models_py.kernels.ppu.jit import ppu_fp4_indexer as _jit
+from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import quantize_q, topk_bf16
+from rtp_llm.models_py.modules.dsv4._profiler import record_function_range as _rec
+from rtp_llm.models_py.modules.dsv4.kv_cache_utils import INDEXER_KV, INDEXER_STATE
+from rtp_llm.models_py.modules.dsv4.ppu.attention import ppu_decode_attention as _da
+from rtp_llm.models_py.modules.dsv4.ppu.attention import ppu_decode_indexer as _di
+from rtp_llm.models_py.modules.dsv4.ppu.attention import ppu_wo_a as _wa
+from rtp_llm.models_py.modules.dsv4.ppu.attention.decode_query import (
+    slice_compressor_query as _scq,
+)
+from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8 import attention as _fp8_a
+from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8 import compressor as _fp8_c
+from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8 import indexer as _fp8_i
+from rtp_llm.models_py.modules.factory.linear.ppu_impl import fp8_linear as _fl
 from rtp_llm.utils.model_weight import W
 
-from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import compress4, compress4_decode, norm_rope_store, paged_score, quantize_q, topk_bf16, topk_decode
-from rtp_llm.models_py.kernels.ppu.attention.ppu_fp4_indexer_cache import build_decode_plan, build_plans, gather_k
-from rtp_llm.models_py.modules.dsv4.ppu.attention.decode_query import slice_compressor_query
-from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.attention import AttentionFP8
-from rtp_llm.models_py.kernels.ppu.attention.ppu_inverse_rope import inverse_rope_inplace
+
+def _freqs_2d(freqs_cis):
+    return torch.view_as_real(freqs_cis).flatten(-2)
 
 
-class PpuFP4Compressor(CompressorFP8):
-    def try_forward_decode_queries(self, x, meta):
-        """Use one warp per request for chronological MTP C4 state updates."""
-        if not getattr(self, "_fuse_decode_queries", False):
-            return False
-        if self._state_pool_3d is None or self._kv_pool_view is None:
-            return False
-        from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import (
-            project_compress4_decode_queries_store,
-        )
+def _check_no_cp(obj):
+    if obj._cp_ctx is not None and obj._cp_ctx.cp_size > 1:
+        raise ValueError("FP4 Indexer CP is not qualified")
 
-        return project_compress4_decode_queries_store(
-            self._state_pool_3d,
-            x,
-            self._wkv_wgate_fused,
-            self.ape,
-            self.norm.weight,
-            self.norm_eps,
-            torch.view_as_real(self.freqs_cis).flatten(-2),
-            meta,
-            self._state_block_table,
-            self._state_eb,
-            self._state_tokens_per_block,
-            self._kv_pool_view,
-            self._kv_eb,
-        )
+
+class PpuFP4Compressor(_fp8_c.CompressorFP8):
+    _fuse_decode_queries = False
+    _fuse_decode_store = False
 
     def __init__(self, *args, compressor_weights, **kwargs):
         super().__init__(*args, compressor_weights=compressor_weights, **kwargs)
         if (self.head_dim, self.rope_head_dim, self.compress_ratio) != (128, 64, 4):
             raise ValueError("FP4 Indexer compressor requires head128/rope64/C4")
         self._pool_entry_bytes = 68
-        self.norm.weight = torch.nn.Parameter(
-            compressor_weights["norm"].float().contiguous(), requires_grad=False
+        nw = compressor_weights["norm"].float().contiguous()
+        self.norm.weight = torch.nn.Parameter(nw, requires_grad=False)
+        ape = torch.cat(self.ape.chunk(2, dim=-1), dim=0).contiguous()
+        self.ape = torch.nn.Parameter(ape, requires_grad=False)
+
+    def _scfg(self):
+        return self._state_block_table, self._state_eb, self._state_tokens_per_block
+
+    def _sargs(self):
+        return self.norm.weight, self.norm_eps, _freqs_2d(self.freqs_cis)
+
+    def try_forward_decode_queries(self, x, meta):
+        """Use one warp per request for chronological MTP C4 state updates."""
+        st, kv = self._state_pool_3d, self._kv_pool_view
+        if not self._fuse_decode_queries or st is None or kv is None:
+            return False
+        bt, eb, tpb = self._scfg()
+        nw, eps, f = self._sargs()
+        return _jit.project_compress4_decode_queries_store(
+            st,
+            x,
+            self._wkv_wgate_fused,
+            self.ape,
+            nw,
+            eps,
+            f,
+            meta,
+            bt,
+            eb,
+            tpb,
+            kv,
+            self._kv_eb,
         )
-        # SG reorders overlap/current APE rows once after loading, privately.
-        self.ape = torch.nn.Parameter(
-            torch.cat(self.ape.chunk(2, dim=-1), dim=0).contiguous(),
-            requires_grad=False,
+
+    def _store_kv(self, cmp, plan, slots, *, is_decode=False):
+        kw = {"is_decode": True} if is_decode else {}
+        nw, eps, f = self._sargs()
+        _jit.norm_rope_store(
+            cmp, plan, nw, eps, f, slots, self._kv_pool_view, self._kv_eb, **kw
         )
 
     def _launch(self, kv_flat, score_flat, meta, seq_start=None):
-        if self._state_pool_3d is None or self._kv_pool_view is None:
+        st, kv = self._state_pool_3d, self._kv_pool_view
+        if st is None or kv is None:
             return
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
+        _check_no_cp(self)
         n = kv_flat.shape[0]
         if not n:
             return
-        # Parent projection supplies two views of one contiguous FP32 [N,512].
-        if (
-            kv_flat.stride() != (512, 1)
-            or score_flat.stride() != (512, 1)
-            or score_flat.data_ptr() != kv_flat.data_ptr() + 256 * 4
-        ):
+        ok = kv_flat.stride() == (512, 1) and score_flat.stride() == (512, 1)
+        if not ok or score_flat.data_ptr() != kv_flat.data_ptr() + 256 * 4:
             raise ValueError("FP4 compressor requires the fused KV/score projection")
-        fused = kv_flat.as_strided((n, 512), (512, 1))
-        c, w, slots = build_plans(
-            meta,
-            self._state_block_table,
-            self._state_eb,
-            self._state_tokens_per_block,
-            seq_start,
-        )
-        with record_function_range("dsv4.ppu.fp4.indexer.compress"):
-            compressed = compress4(self._state_pool_3d, fused, self.ape, c, w)
-        freqs = torch.view_as_real(self.freqs_cis).flatten(-2)
-        with record_function_range("dsv4.ppu.fp4.indexer.norm_rope_store"):
-            norm_rope_store(
-                compressed,
-                c,
-                self.norm.weight,
-                self.norm_eps,
-                freqs,
-                slots,
-                self._kv_pool_view,
-                self._kv_eb,
+        c, w, slots = _cache.build_plans(meta, *self._scfg(), seq_start)
+        with _rec("dsv4.ppu.fp4.indexer.compress"):
+            cmp = _jit.compress4(
+                st, kv_flat.as_strided((n, 512), (512, 1)), self.ape, c, w
             )
+        with _rec("dsv4.ppu.fp4.indexer.norm_rope_store"):
+            self._store_kv(cmp, c, slots)
 
     def forward_decode_vectorized(self, x, start_pos, meta=None, position_ids=None):
+        st, kv = self._state_pool_3d, self._kv_pool_view
         if x.ndim != 3 or x.shape[1] != 1:
             raise ValueError("FP4 Decode compressor requires one token per request")
         if meta is None or meta.positions.numel() != x.shape[0]:
             raise ValueError("FP4 Decode compressor requires step-level metadata")
-        if self._state_pool_3d is None or self._kv_pool_view is None:
+        if st is None or kv is None:
             raise RuntimeError("FP4 Decode compressor pools were not bound")
         if not x.shape[0]:
             return
-        fused = _linear_bf16_bf16_fp32(
+        fused = _fp8_c._linear_bf16_bf16_fp32(
             x, self._wkv_wgate_fused, linear_op=self._bf16_fp32_linear
-        ).reshape(x.shape[0], 512)
-        plan, slots = build_decode_plan(
-            meta, self._state_block_table, self._state_eb, self._state_tokens_per_block
         )
-        if getattr(self, "_fuse_decode_store", False):
-            from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import compress4_decode_store
-
-            if compress4_decode_store(
-                self._state_pool_3d,
-                fused,
-                self.ape,
-                plan,
-                self.norm.weight,
-                self.norm_eps,
-                torch.view_as_real(self.freqs_cis).flatten(-2),
-                slots,
-                self._kv_pool_view,
-                self._kv_eb,
-            ):
-                return
-        compressed = compress4_decode(self._state_pool_3d, fused, self.ape, plan)
-        norm_rope_store(
-            compressed,
+        fused = fused.reshape(x.shape[0], 512)
+        plan, slots = _cache.build_decode_plan(meta, *self._scfg())
+        if self._fuse_decode_store and _jit.compress4_decode_store(
+            st, fused, self.ape, plan, *self._sargs(), slots, kv, self._kv_eb
+        ):
+            return
+        self._store_kv(
+            _jit.compress4_decode(st, fused, self.ape, plan),
             plan,
-            self.norm.weight,
-            self.norm_eps,
-            torch.view_as_real(self.freqs_cis).flatten(-2),
             slots,
-            self._kv_pool_view,
-            self._kv_eb,
             is_decode=True,
         )
 
 
-class PpuFP4Indexer(IndexerFP8):
+class PpuFP4Indexer(_fp8_i.IndexerFP8):
     CACHE_ENTRY_BYTES = 68
     _request_local_scoring = True
     _batch_mtp_queries = False
+    _fuse_query_slices = False
+    _fuse_topk_order = False
 
     def __init__(self, *args, layer_weights, **kwargs):
         super().__init__(
@@ -153,13 +144,77 @@ class PpuFP4Indexer(IndexerFP8):
         )
         import deep_gemm
 
-        if not callable(getattr(deep_gemm, "fp8_fp4_mqa_logits", None)):
+        try:
+            score_fn = deep_gemm.fp8_fp4_mqa_logits
+        except AttributeError as err:
+            raise RuntimeError("PPU DeepGEMM FP4 MQA is required") from err
+        if not callable(score_fn):
             raise RuntimeError("PPU DeepGEMM FP4 MQA is required")
-        self._score = deep_gemm.fp8_fp4_mqa_logits
-        self.weights_proj = (
-            layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
+        self._score = score_fn
+        w = layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
+        self.weights_proj, self.weight_scale = (
+            w,
+            self.softmax_scale * self.n_heads**-0.5,
         )
-        self.weight_scale = self.softmax_scale * self.n_heads**-0.5
+
+    def _quant_qw(self, x, qr, positions, n):
+        q = (
+            self._compute_indexer_q(qr, None, apply_rope=False)
+            .reshape(n, self.n_heads, 128)
+            .contiguous()
+        )
+        w = F.linear(x.reshape(n, -1), self.weights_proj)
+        return quantize_q(q, w, self.weight_scale, _freqs_2d(self.freqs_cis), positions)
+
+    def _slice_query(self, x, queries, start_pos, meta, index):
+        b, width = x.shape[:2]
+        if b > 1 and self._fuse_query_slices:
+            from rtp_llm.models_py.kernels.ppu.attention.ppu_query_slice import (
+                prepare_indexer_query,
+            )
+
+            prep = prepare_indexer_query(x, queries, start_pos, meta, index)
+            if prep is not None:
+                return prep
+        step = _scq(meta, b, width, index)
+        sq = None if queries is None else queries[:, index : index + 1].contiguous()
+        return x[:, index : index + 1].contiguous(), sq, start_pos + index, step
+
+    def _score_topk(self, q, qs, weights, table, meta, out_buf, n):
+        lens = meta.compressed_lens_per_token
+        if lens is None:
+            lens = (meta.positions + 1) // self.compress_ratio
+        lens = lens.reshape(n, 1).to(torch.int32).contiguous()
+        cap, nh, pv = table.shape[1] * self._kv_eb, self.n_heads, self._kv_pool_view
+        sw = max(32, min(cap, self._kv_cache_t or cap))
+        logits = _jit.paged_score(
+            q.reshape(n, 1, nh, 64), qs.reshape(n, 1, nh), weights, pv, table, lens, sw
+        )
+        out, canon = out_buf.reshape(n, self.index_topk), self._fuse_topk_order
+        _jit.topk_decode(
+            logits.reshape(n, sw), lens.reshape(n), out, canonical_in_kernel=canon
+        )
+
+    def _check_decode_pools(self):
+        _check_no_cp(self)
+        if self._kv_pool_view is None or self._kv_block_table is None:
+            raise RuntimeError("FP4 Indexer Decode pools were not bound")
+
+    def _with_pools(self, fn):
+        self.compressor.freqs_cis = self.freqs_cis
+        self._propagate_pool_to_nested()
+        try:
+            return fn()
+        finally:
+            self._clear_nested_pool()
+
+    def _decode_with_pools(self, out_buf, meta, tbl, n, prep_fn):
+        def _run():
+            q, qs, w = prep_fn()
+            self._score_topk(q, qs, w, tbl, meta, out_buf, n)
+            return out_buf
+
+        return self._with_pools(_run)
 
     def forward(
         self,
@@ -171,82 +226,47 @@ class PpuFP4Indexer(IndexerFP8):
         cp_gather_stream=None,
         post_gather_stream=None,
     ):
-        meta = attention_inputs
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
-        if (
-            self._kv_pool_view is None
-            or self._kv_block_table is None
-            or self._kv_eb <= 0
-        ):
-            return torch.empty((*x.shape[:-1], 0), device=x.device, dtype=torch.int32)
-        self.compressor.freqs_cis = self.freqs_cis
-        self._propagate_pool_to_nested()
-        try:
-            with record_function_range("dsv4.ppu.fp4.indexer.q_projection"):
-                q = (
-                    self._compute_indexer_q(qr, meta.freqs_cis_slice, apply_rope=False)
-                    .reshape(meta.M, self.n_heads, 128)
-                    .contiguous()
-                )
-            self.compressor(
-                x, meta.sp_int, meta=meta.compressor_meta, workspace=workspace
-            )
-            if meta.T == 0:
-                return torch.empty(
-                    (*x.shape[:-1], 0), device=x.device, dtype=torch.int32
-                )
-            with record_function_range("dsv4.ppu.fp4.indexer.weights_quant_q"):
-                weights = F.linear(x.reshape(meta.M, -1), self.weights_proj)
-                q, qs, weights = quantize_q(
-                    q,
-                    weights,
-                    self.weight_scale,
-                    torch.view_as_real(self.freqs_cis).flatten(-2),
-                    meta.compressor_meta.positions,
-                )
-            with record_function_range("dsv4.ppu.fp4.indexer.gather_k"):
-                k, ks = gather_k(
-                    self._kv_pool_view,
-                    meta.block_table_i32,
-                    meta.cu_kv_seqlens,
-                    meta.T,
-                    self._kv_eb,
-                )
+        m, empty = attention_inputs, lambda: torch.empty(
+            (*x.shape[:-1], 0), device=x.device, dtype=torch.int32
+        )
+        _check_no_cp(self)
+        if None in (self._kv_pool_view, self._kv_block_table) or self._kv_eb <= 0:
+            return empty()
+
+        def _run():
+            with _rec("dsv4.ppu.fp4.indexer.q_projection"):
+                q = self._compute_indexer_q(qr, m.freqs_cis_slice, apply_rope=False)
+                q = q.reshape(m.M, self.n_heads, 128).contiguous()
+            self.compressor(x, m.sp_int, meta=m.compressor_meta, workspace=workspace)
+            if m.T == 0:
+                return empty()
+            with _rec("dsv4.ppu.fp4.indexer.weights_quant_q"):
+                w = F.linear(x.reshape(m.M, -1), self.weights_proj)
+                pos, f2d = m.compressor_meta.positions, _freqs_2d(self.freqs_cis)
+                q, qs, w = quantize_q(q, w, self.weight_scale, f2d, pos)
+            with _rec("dsv4.ppu.fp4.indexer.gather_k"):
+                pv, eb = self._kv_pool_view, self._kv_eb
+                k, ks = gather_k(pv, m.block_table_i32, m.cu_kv_seqlens, m.T, eb)
             out = torch.empty(
-                (meta.M, self.index_topk), device=x.device, dtype=torch.int32
+                (m.M, self.index_topk), device=x.device, dtype=torch.int32
             )
-            chunk = self._prefill_score_chunk_rows or meta.M
-            # Varlen K is gathered once in request-concatenated order, but score
-            # each request against only its own K slice. Besides matching the
-            # per-request index contract, this avoids a B-times-wider logits
-            # tensor for B long contexts (SGLang uses the same request-bounded
-            # sparse-indexer chunking strategy). Graph capture keeps the legacy
-            # fixed-shape global path through request_score_slices=None.
-            request_slices = meta.request_score_slices or ((0, meta.M, 0, meta.T),)
-            for q_begin, q_end, k_begin, k_end in request_slices:
-                request_k = k[k_begin:k_end]
-                request_k_scale = ks[k_begin:k_end]
-                for start in range(q_begin, q_end, chunk):
-                    end = min(q_end, start + chunk)
-                    local_ks = meta.ks[start:end] - k_begin
-                    local_ke = meta.ke[start:end] - k_begin
-                    with record_function_range("dsv4.ppu.fp4.indexer.score"):
+            chunk = self._prefill_score_chunk_rows or m.M
+            skw = {"clean_logits": False, "logits_dtype": torch.bfloat16}
+            for qb, qe, kb, ke in m.request_score_slices or ((0, m.M, 0, m.T),):
+                rk, rks = k[kb:ke], ks[kb:ke]
+                for s in range(qb, qe, chunk):
+                    e = min(qe, s + chunk)
+                    lks, lke = m.ks[s:e] - kb, m.ke[s:e] - kb
+                    with _rec("dsv4.ppu.fp4.indexer.score"):
                         logits = self._score(
-                            (q[start:end], qs[start:end]),
-                            (request_k, request_k_scale),
-                            weights[start:end],
-                            local_ks,
-                            local_ke,
-                            clean_logits=False,
-                            logits_dtype=torch.bfloat16,
+                            (q[s:e], qs[s:e]), (rk, rks), w[s:e], lks, lke, **skw
                         )
-                    with record_function_range("dsv4.ppu.fp4.indexer.topk"):
-                        topk_bf16(logits, local_ks, local_ke, out[start:end])
+                    with _rec("dsv4.ppu.fp4.indexer.topk"):
+                        topk_bf16(logits, lks, lke, out[s:e])
                     del logits
             return out.view(*x.shape[:-1], self.index_topk)
-        finally:
-            self._clear_nested_pool()
+
+        return self._with_pools(_run)
 
     def forward_decode_vectorized(
         self,
@@ -264,146 +284,55 @@ class PpuFP4Indexer(IndexerFP8):
             raise ValueError(
                 "FP4 Indexer requires Decode or MTP1/MTP2/MTP3 verify queries"
             )
+        ob, pids, meta = out_topk_buffer, position_ids, compressor_meta
+        qps, ds = q_producer_stream, decode_streams
         if x.shape[1] == 1:
-            return self._forward_decode_step(
-                x,
-                qr,
-                start_pos,
-                out_topk_buffer,
-                position_ids,
-                compressor_meta,
-                q_producer_stream=q_producer_stream,
-                decode_streams=decode_streams,
-            )
-        if q_producer_stream is not None or decode_streams is not None:
+            kw = {"q_producer_stream": qps, "decode_streams": ds}
+            return self._forward_decode_step(x, qr, start_pos, ob, pids, meta, **kw)
+        if qps is not None or ds is not None:
             raise ValueError(
                 "Multi-token Indexer requires the sequential attention path"
             )
-        if compressor_meta is None:
+        if meta is None:
             raise ValueError("FP4 Indexer verify requires compressor metadata")
-        batch, query_length = x.shape[:2]
-        if not batch:
-            return out_topk_buffer
+        b, qlen = x.shape[:2]
+        if not b:
+            return ob
         if self._batch_mtp_queries:
-            return self._forward_decode_queries_batched(
-                x, qr, start_pos, out_topk_buffer, compressor_meta
-            )
-        queries = qr.reshape(batch, query_length, -1)
-        output = out_topk_buffer.reshape(batch, query_length, self.index_topk)
-        # Reuse contiguous scratch across query positions. Output slices have
-        # a request stride of query_length * index_topk and cannot be passed
-        # directly to kernels that require contiguous per-request rows.
-        step_output = torch.empty(
-            (batch, 1, self.index_topk),
-            device=x.device,
-            dtype=out_topk_buffer.dtype,
-        )
-        # Tokens from one request mutate the same state ring. Process query
-        # positions in order, batching independent requests at each position.
-        # This also preserves the pre-rollback state in the speculative ring.
-        for index in range(query_length):
-            prepared = None
-            # For B=1 the original slices are already contiguous views.
-            if batch > 1 and getattr(self, "_fuse_query_slices", False):
-                from rtp_llm.models_py.kernels.ppu.attention.ppu_query_slice import prepare_indexer_query
-
-                prepared = prepare_indexer_query(
-                    x, queries, start_pos, compressor_meta, index
-                )
-            if prepared is None:
-                meta = slice_compressor_query(
-                    compressor_meta, batch, query_length, index
-                )
-                step_x = x[:, index : index + 1].contiguous()
-                step_q = queries[:, index : index + 1].contiguous()
-                step_start = start_pos + index
-            else:
-                step_x, step_q, step_start, meta = prepared
+            return self._forward_decode_queries_batched(x, qr, start_pos, ob, meta)
+        queries, out = qr.reshape(b, qlen, -1), ob.reshape(b, qlen, self.index_topk)
+        step_out = torch.empty((b, 1, self.index_topk), device=x.device, dtype=ob.dtype)
+        for idx in range(qlen):
+            sx, sq, sp, step = self._slice_query(x, queries, start_pos, meta, idx)
             self._forward_decode_step(
-                step_x,
-                step_q,
-                step_start,
-                step_output,
-                meta.positions.reshape(batch, 1),
-                meta,
+                sx, sq, sp, step_out, step.positions.reshape(b, 1), step
             )
-            output[:, index : index + 1].copy_(step_output)
-        return out_topk_buffer
+            out[:, idx : idx + 1].copy_(step_out)
+        return ob
 
     def _forward_decode_queries_batched(self, x, qr, start_pos, out_topk_buffer, meta):
         """Batch stateless work; retain chronological C4 state transitions."""
-        batch, width = x.shape[:2]
-        tokens = batch * width
-        x, qr = x.contiguous(), qr.contiguous()
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
-        if self._kv_pool_view is None or self._kv_block_table is None:
-            raise RuntimeError("FP4 Indexer Decode pools were not bound")
-        if meta.positions.numel() != tokens or not out_topk_buffer.is_contiguous():
+        b, width = x.shape[:2]
+        n, x, qr = b * width, x.contiguous(), qr.contiguous()
+        self._check_decode_pools()
+        if meta.positions.numel() != n or not out_topk_buffer.is_contiguous():
             raise ValueError(
                 "Batched Indexer requires request-major metadata and contiguous output"
             )
-        self.compressor.freqs_cis = self.freqs_cis
-        self._propagate_pool_to_nested()
-        try:
-            q = self._compute_indexer_q(qr, None, apply_rope=False)
-            q = q.reshape(tokens, self.n_heads, 128).contiguous()
-            weights = F.linear(x.reshape(tokens, -1), self.weights_proj)
-            q, qs, weights = quantize_q(
-                q,
-                weights,
-                self.weight_scale,
-                torch.view_as_real(self.freqs_cis).flatten(-2),
-                meta.positions,
-            )
-            fused_compressor = self.compressor.try_forward_decode_queries(x, meta)
-            for index in range(0 if fused_compressor else width):
-                prepared = None
-                if batch > 1 and getattr(self, "_fuse_query_slices", False):
-                    from rtp_llm.models_py.kernels.ppu.attention.ppu_query_slice import prepare_indexer_query
 
-                    prepared = prepare_indexer_query(x, None, start_pos, meta, index)
-                if prepared is None:
-                    step = slice_compressor_query(meta, batch, width, index)
-                    step_x = x[:, index : index + 1].contiguous()
-                    step_start = start_pos + index
-                else:
-                    step_x, _, step_start, step = prepared
-                self.compressor.forward_decode_vectorized(
-                    step_x,
-                    step_start,
-                    meta=step,
-                    position_ids=step.positions.reshape(batch, 1),
-                )
-            # C4 writes only newly completed compressed entries. Each query's
-            # own length excludes later appended entries; state writes above
-            # must remain ordered even though score/TopK can now be batched.
-            lengths = meta.compressed_lens_per_token
-            if lengths is None:
-                lengths = (meta.positions + 1) // self.compress_ratio
-            lengths = lengths.reshape(tokens, 1).to(torch.int32).contiguous()
-            table = self._kv_block_table[:batch].to(torch.int32)
-            table = table.repeat_interleave(width, dim=0).contiguous()
-            capacity = table.shape[1] * self._kv_eb
-            score_width = max(32, min(capacity, self._kv_cache_t or capacity))
-            logits = paged_score(
-                q.reshape(tokens, 1, self.n_heads, 64),
-                qs.reshape(tokens, 1, self.n_heads),
-                weights,
-                self._kv_pool_view,
-                table,
-                lengths,
-                score_width,
-            )
-            topk_decode(
-                logits.reshape(tokens, score_width),
-                lengths.reshape(tokens),
-                out_topk_buffer.reshape(tokens, self.index_topk),
-                canonical_in_kernel=getattr(self, "_fuse_topk_order", False),
-            )
-            return out_topk_buffer
-        finally:
-            self._clear_nested_pool()
+        def _prep():
+            q, qs, w = self._quant_qw(x, qr, meta.positions, n)
+            if not self.compressor.try_forward_decode_queries(x, meta):
+                for idx in range(width):
+                    sx, _, sp, st = self._slice_query(x, None, start_pos, meta, idx)
+                    self.compressor.forward_decode_vectorized(
+                        sx, sp, meta=st, position_ids=st.positions.reshape(b, 1)
+                    )
+            return q, qs, w
+
+        tbl = self._kv_block_table[:b].to(torch.int32)
+        tbl = tbl.repeat_interleave(width, dim=0).contiguous()
+        return self._decode_with_pools(out_topk_buffer, meta, tbl, n, _prep)
 
     def _forward_decode_step(
         self,
@@ -417,115 +346,56 @@ class PpuFP4Indexer(IndexerFP8):
         q_producer_stream=None,
         decode_streams=None,
     ):
-        if (q_producer_stream is None) != (decode_streams is None):
+        qps, ds, meta = q_producer_stream, decode_streams, compressor_meta
+        if (qps is None) != (ds is None):
             raise ValueError("Indexer overlap requires producer and auxiliary streams")
         if x.ndim != 3 or x.shape[1] != 1:
             raise ValueError("FP4 Indexer Decode requires one token per request")
-        if compressor_meta is None:
+        if meta is None:
             raise ValueError(
                 "FP4 Indexer Decode requires step-level compressor metadata"
             )
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
-        if self._kv_pool_view is None or self._kv_block_table is None:
-            raise RuntimeError("FP4 Indexer Decode pools were not bound")
+        self._check_decode_pools()
         bsz = x.shape[0]
-        if compressor_meta.positions.numel() != bsz:
+        if meta.positions.numel() != bsz:
             raise ValueError("FP4 Indexer Decode metadata row counts differ")
         if not bsz:
             return out_topk_buffer
-        self.compressor.freqs_cis = self.freqs_cis
-        self._propagate_pool_to_nested()
-        try:
-            if decode_streams is not None:
-                from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_decode_indexer import prepare_decode_indexer_overlap
+        tbl = self._kv_block_table[:bsz].to(torch.int32).contiguous()
 
-                q, qs, weights = prepare_decode_indexer_overlap(
-                    self,
-                    x,
-                    qr,
-                    start_pos,
-                    position_ids,
-                    compressor_meta,
-                    q_producer_stream,
-                    decode_streams,
-                )
-            else:
-                self.compressor.forward_decode_vectorized(
-                    x, start_pos, meta=compressor_meta, position_ids=position_ids
-                )
-                q = (
-                    self._compute_indexer_q(qr, None, apply_rope=False)
-                    .reshape(bsz, self.n_heads, 128)
-                    .contiguous()
-                )
-                weights = F.linear(x.reshape(bsz, -1), self.weights_proj)
-                q, qs, weights = quantize_q(
-                    q,
-                    weights,
-                    self.weight_scale,
-                    torch.view_as_real(self.freqs_cis).flatten(-2),
-                    compressor_meta.positions,
-                )
-            lengths = compressor_meta.compressed_lens_per_token
-            if lengths is None:
-                lengths = (compressor_meta.positions + 1) // self.compress_ratio
-            lengths = lengths.reshape(bsz, 1).to(torch.int32).contiguous()
-            table = self._kv_block_table[:bsz].to(torch.int32).contiguous()
-            capacity = table.shape[1] * self._kv_eb
-            width = max(32, min(capacity, self._kv_cache_t or capacity))
-            logits = paged_score(
-                q.reshape(bsz, 1, self.n_heads, 64),
-                qs.reshape(bsz, 1, self.n_heads),
-                weights,
-                self._kv_pool_view,
-                table,
-                lengths,
-                width,
+        def _prep():
+            if ds is not None:
+                a = (self, x, qr, start_pos, position_ids, meta, qps, ds)
+                return _di.prepare_decode_indexer_overlap(*a)
+            self.compressor.forward_decode_vectorized(
+                x, start_pos, meta=meta, position_ids=position_ids
             )
-            topk_decode(
-                logits.reshape(bsz, width),
-                lengths.reshape(bsz),
-                out_topk_buffer.reshape(bsz, self.index_topk),
-                canonical_in_kernel=getattr(self, "_fuse_topk_order", False),
-            )
-            return out_topk_buffer
-        finally:
-            self._clear_nested_pool()
+            return self._quant_qw(x, qr, meta.positions, bsz)
+
+        return self._decode_with_pools(out_topk_buffer, meta, tbl, bsz, _prep)
 
 
-class PpuFP4Attention(AttentionFP8):
+class PpuFP4Attention(_fp8_a.AttentionFP8):
+    _fuse_qkv_quant = False
+
     def _wo_a_from_bf16(self, o, freqs_cis, B, S):
         if self.wo_a is None:
             raise RuntimeError("PPU grouped output projection was not bound")
-        output = o.view(B, S, self.n_heads, self.head_dim)
-        if getattr(self.wo_a, "fuse_inverse_rope_quant", False):
-            from rtp_llm.models_py.kernels.ppu.attention.ppu_decode_fused_quant import (
-                inverse_rope_fp8_permute,
-                supports_inverse_rope_fp8_permute,
+        out, wo = o.view(B, S, self.n_heads, self.head_dim), self.wo_a
+        ok_wo = type(wo) is _wa.PpuWoAFp8Linear and wo.fuse_inverse_rope_quant
+        if ok_wo and wo.sglang_layout and wo.quantization == "v2_row":
+            from rtp_llm.models_py.kernels.ppu.attention import (
+                ppu_decode_fused_quant as _fq,
             )
-            from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_wo_a import PpuWoAFp8Linear
 
-            if (
-                type(self.wo_a) is PpuWoAFp8Linear
-                and self.wo_a.sglang_layout
-                and self.wo_a.quantization == "v2_row"
-                and supports_inverse_rope_fp8_permute(
-                    output, freqs_cis, self.rope_head_dim, self.n_groups
+            rd, ng = self.rope_head_dim, self.n_groups
+            if _fq.supports_inverse_rope_fp8_permute(out, freqs_cis, rd, ng):
+                p, s = _fq.inverse_rope_fp8_permute(
+                    out, freqs_cis, rd, ng, column_major_scales=True
                 )
-            ):
-                payload, scale = inverse_rope_fp8_permute(
-                    output,
-                    freqs_cis,
-                    self.rope_head_dim,
-                    self.n_groups,
-                    column_major_scales=True,
-                )
-                projected = self.wo_a.forward_permuted(payload, scale)
-                return projected.view(B, S, self.n_groups, self.wo_a.rank)
-        inverse_rope_inplace(output, freqs_cis, self.rope_head_dim)
-        return self.wo_a(output.reshape(B, S, self.n_groups, -1))
-
+                return wo.forward_permuted(p, s).view(B, S, ng, wo.rank)
+        _inv_rope.inverse_rope_inplace(out, freqs_cis, self.rope_head_dim)
+        return wo(out.reshape(B, S, self.n_groups, -1))
 
     def __init__(
         self,
@@ -537,47 +407,40 @@ class PpuFP4Attention(AttentionFP8):
         decode_mtp_batch_indexer=False,
         **kwargs,
     ):
-        if decode_qkv_mode not in ("separate", "merged"):
-            raise ValueError("PPU Decode QKV must be separate or merged")
+        q_ok = decode_qkv_mode in ("separate", "merged")
+        i_ok = decode_indexer_mode in ("sequential", "overlap")
+        if not q_ok or not i_ok:
+            raise ValueError("Invalid PPU Decode QKV or Indexer mode")
+        pool = decode_stream_pool
+        if pool is None and (
+            decode_qkv_mode == "merged" or decode_indexer_mode == "overlap"
+        ):
+            raise ValueError(
+                "Merged QKV or overlap Indexer requires model-owned streams"
+            )
         self._decode_mtp_overlap = decode_mtp_overlap
-        if decode_qkv_mode == "merged" and decode_stream_pool is None:
-            raise ValueError("Merged PPU Decode QKV requires model-owned streams")
-        if decode_indexer_mode not in ("sequential", "overlap"):
-            raise ValueError("PPU Decode Indexer must be sequential or overlap")
-        if decode_indexer_mode == "overlap" and decode_stream_pool is None:
-            raise ValueError("PPU Indexer overlap requires model-owned streams")
         super().__init__(*args, indexer_factory=PpuFP4Indexer, **kwargs)
         if self.indexer is not None:
             self.indexer._batch_mtp_queries = bool(decode_mtp_batch_indexer)
-        self._decode_streams = None
-        self._decode_indexer_streams = None
+        self._decode_streams = self._decode_indexer_streams = None
         self._decode_qkv_projection = None
         if decode_qkv_mode == "merged":
-            from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import (
-                concatenate_ppu_fp8_linears,
-            )
-
             if (self.q_lora_rank, self.head_dim, self.rope_head_dim) != (1024, 512, 64):
                 raise ValueError(
                     "Merged PPU Decode QKV requires Flash 1024/512/64 geometry"
                 )
-            self._decode_qkv_projection = concatenate_ppu_fp8_linears(
+            self._decode_qkv_projection = _fl.concatenate_ppu_fp8_linears(
                 (self.wq_a, self.wkv)
             )
-        if decode_stream_pool is not None:
-            self._decode_streams = {
-                role: decode_stream_pool.get(
-                    "attention_" + role, self.wq_a.weight.device
-                )
-                for role in ("kv", "compressor", "indexer")
-            }
+        if pool is not None:
+            dev = self.wq_a.weight.device
+            roles = ("kv", "compressor", "indexer")
+            self._decode_streams = {r: pool.get(f"attention_{r}", dev) for r in roles}
             if decode_indexer_mode == "overlap" and self.indexer is not None:
-                self._decode_indexer_streams = {
-                    role: decode_stream_pool.get(
-                        "attention_indexer_" + role, self.wq_a.weight.device
-                    )
-                    for role in ("q", "weights")
+                ds = {
+                    r: pool.get(f"attention_indexer_{r}", dev) for r in ("q", "weights")
                 }
+                self._decode_indexer_streams = ds
 
     def _decode_update_indexer(
         self,
@@ -591,72 +454,54 @@ class PpuFP4Attention(AttentionFP8):
         *,
         q_producer_stream=None,
     ):
-        if q_producer_stream is None:
+        qps, ds, md = q_producer_stream, self._decode_indexer_streams, attn_metadata
+        if qps is None:
             return super()._decode_update_indexer(
-                x, qr, bsz, q_len, start_pos, position_ids, attn_metadata
+                x, qr, bsz, q_len, start_pos, position_ids, md
             )
-        from rtp_llm.models_py.modules.dsv4.kv_cache_utils import (
-            INDEXER_KV,
-            INDEXER_STATE,
-        )
-
-        if self.indexer is None or self._decode_indexer_streams is None:
+        if self.indexer is None or ds is None:
             raise ValueError("Indexer overlap was not prepared for this layer")
-        meta = self._decode_compressor_meta_from_metadata(
-            attn_metadata,
-            state_attn_type=INDEXER_STATE,
-            kv_attn_type=INDEXER_KV,
-            bsz=bsz,
-            q_len=q_len,
+        st, kv = INDEXER_STATE, INDEXER_KV
+        m = self._decode_compressor_meta_from_metadata(
+            md, state_attn_type=st, kv_attn_type=kv, bsz=bsz, q_len=q_len
         )
+        kw = {"position_ids": position_ids, "compressor_meta": m}
+        kw["q_producer_stream"], kw["decode_streams"] = qps, ds
         return self.indexer.forward_decode_vectorized(
-            x,
-            qr,
-            start_pos,
-            attn_metadata.topk_buffer_compressed[:bsz],
-            position_ids=position_ids,
-            compressor_meta=meta,
-            q_producer_stream=q_producer_stream,
-            decode_streams=self._decode_indexer_streams,
+            x, qr, start_pos, md.topk_buffer_compressed[:bsz], **kw
         )
 
     def _forward_decode_body(self, x, attn_metadata):
-        if self._decode_streams is None or (x.shape[1] != 1 and not self._decode_mtp_overlap):
+        if self._decode_streams is None or (
+            x.shape[1] != 1 and not self._decode_mtp_overlap
+        ):
             return super()._forward_decode_body(x, attn_metadata)
-        from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_decode_attention import decode_attention_overlap
-
-        return decode_attention_overlap(self, x, attn_metadata, self._decode_streams)
-
+        return _da.decode_attention_overlap(
+            self, x, attn_metadata, self._decode_streams
+        )
 
     def forward_decode_with_hc_pre(self, x, metadata, hc, norm, *, kv_cache=None):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import PpuFp8Linear
-
+        proj = self._decode_qkv_projection
+        mtp_ok = x.ndim == 4 and (x.shape[1] == 1 or self._decode_mtp_overlap)
+        proj_ok = type(proj) is _fl.PpuFp8Linear and proj.quantization == "v2_column"
+        hc_ok = hc.can_fuse_pre_quant(x, norm)
         if (
-            not getattr(self, "_fuse_qkv_quant", False)
-            or x.ndim != 4
+            not self._fuse_qkv_quant
+            or not mtp_ok
             or self._decode_streams is None
-            or (x.shape[1] != 1 and not self._decode_mtp_overlap)
-            or type(self._decode_qkv_projection) is not PpuFp8Linear
-            or self._decode_qkv_projection.quantization != "v2_column"
-            or not callable(getattr(hc, "can_fuse_pre_quant", None))
-            or not hc.can_fuse_pre_quant(x, norm)
+            or not proj_ok
+            or not hc_ok
         ):
             return None
         from rtp_llm.models_py.modules.dsv4.fp8.attention import bind_attn_cache
-
-        from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_decode_attention import decode_attention_overlap
 
         y, post, comb, quantized = hc.pre_norm_quantized(x, norm)
         with bind_attn_cache(self, kv_cache, metadata.pool_block_tables):
             self._set_compressor_pool_context()
             try:
-                output = decode_attention_overlap(
-                    self,
-                    y,
-                    metadata,
-                    self._decode_streams,
-                    input_quantized=quantized,
+                out = _da.decode_attention_overlap(
+                    self, y, metadata, self._decode_streams, input_quantized=quantized
                 )
             finally:
                 self._clear_compressor_pool_context()
-        return output, post, comb
+        return out, post, comb

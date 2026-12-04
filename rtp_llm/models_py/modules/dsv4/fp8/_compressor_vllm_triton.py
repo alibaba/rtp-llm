@@ -1,55 +1,4 @@
-"""DSV4 CompressorFP8 Triton kernels (ported from vLLM, RTP-LLM-adapted).
-
-Three kernels backing the DSV4 sparse-attention compressor. The state
-pool layout is page-aligned: the framework supplies sparse absolute
-logical-block tables over physical blocks of ``entries_per_block`` (=256)
-fp32 slots; ``slot_mapping[t]`` resolves to the slot reserved for token
-``t`` when its logical block is present.
-
-  * ``_save_partial_states_kernel`` — per-token write of (kv | score+ape)
-    into the fp32 state cache. One program per token; non-boundary tokens
-    still write so that the boundary writer can read them later.
-    Source: vLLM ``deepseek_compressor.py``.
-
-  * ``_fused_kv_compress_norm_rope_insert_sparse_attn`` — head=512 fused
-    boundary writer (gather → softmax-reduce → RMSNorm → FP8 quant nope →
-    RoPE bf16 → 584B KV-pool slot store). Source: vLLM
-    ``fused_compress_quant_cache.py``.
-
-  * ``_fused_kv_compress_norm_rope_insert_indexer_attn`` — head=128 fused
-    boundary writer (same pipeline; whole token is one quant block, 132B
-    per KV-pool slot).
-
-Boundary writer source dispatch (raw vs state cache):
-
-  The writer needs the prior ``(1+OVERLAP)*COMPRESS_RATIO`` positions of
-  kv/score for the boundary token. There are two sources:
-
-    raw   — ``kv_raw[flat_idx]`` / ``score_raw[flat_idx]`` where
-             ``flat_idx = pos - seq_start``. ``kv_raw/score_raw`` is the
-             authoritative copy of every token whose kv/score the caller
-             materialised for this launch (prefill: the current chunk
-             passed through linear projections). Used whenever
-             ``0 <= flat_idx < n_raw``.
-
-    cache — ``state_cache[block_table[req_idx, pos // block_size], ...]``.
-             Used for ``flat_idx < 0``, i.e. positions belonging to a
-             prefix-cache hit: they were written into the framework state pool
-             by a prior request, and the framework reuses those physical
-             blocks via this request's sparse absolute ``block_table``.
-             Positions routed to cache must resolve to a non-negative physical
-             block; negative ids are invalid.
-
-  Decode passes ``disable_raw_path=True`` → ``n_raw == 0``, so every
-  position routes through the cache branch.
-
-Both fused writers self-skip non-boundary tokens via early-exit on
-``(position+1) % COMPRESS_RATIO != 0``, so the caller hands in a flat
-``[N_tok]`` slot_mapping without pre-filtering.
-
-The thin wrappers ``run_save_partial_states`` / ``run_fused_compress_kv_write``
-hide the per-``head_dim`` constexpr table.
-"""
+"""DSV4 CompressorFP8 Triton kernels (ported from vLLM, RTP-LLM-adapted)."""
 
 from __future__ import annotations
 
@@ -59,825 +8,519 @@ import torch
 import triton
 import triton.language as tl
 
+_HCA_NUM_T_SPLITS, _HCA_SPLIT_GRID = 4, 32
+_HCA_SPLIT_WS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_DNS_BASE = ["nw", "kvs", "scs", "bts", "sp", "nr", "kbs", "cs_s"]
+_FUSED_CONSTEXPR_BY_HEAD_DIM = {
+    512: dict(quant_block=64, token_stride=576, scale_dim=8, num_warps=8),
+    128: dict(quant_block=128, token_stride=128, scale_dim=4, num_warps=4),
+}
+
 
 @triton.jit
 def _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS: tl.constexpr) -> None:
     if TRAP_INVALID_KV_ACCESS:
         tl.inline_asm_elementwise(
-            "trap; // dummy $0",
-            "=r",
-            [],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
+            "trap; // dummy $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1
         )
 
 
-# =============================================================================
-# Per-token state-cache writer (fp32). ape is added to score in-kernel.
-# =============================================================================
-@triton.jit(do_not_specialize=["num_state_blocks"])
-def _save_partial_states_kernel(
-    kv_ptr,
-    kv_stride,
-    score_ptr,
-    score_stride,
-    ape_ptr,
-    ape_stride,
-    positions_ptr,
-    state_cache_ptr,
-    state_cache_stride0,
-    state_cache_stride1,
-    slot_mapping_ptr,
-    block_size,
-    num_state_blocks,
-    HEAD_SIZE: tl.constexpr,
-    TRITON_BLOCK_SIZE: tl.constexpr,
-    STATE_WIDTH: tl.constexpr,
-    COMPRESS_RATIO: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-):
-    token_idx = tl.program_id(0).to(tl.int64)
-    slot_id = tl.load(slot_mapping_ptr + token_idx)
-    if slot_id < 0:
-        return
+@triton.jit
+def _m4(v, ALIGN4: tl.constexpr):
+    return tl.multiple_of(v, 4) if ALIGN4 else v
 
-    block_idx = (slot_id // block_size).to(tl.int64)
-    pos_in_block = slot_id % block_size
-    if block_idx < 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    if block_idx >= num_state_blocks:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
 
-    base_ptr = (
-        state_cache_ptr
-        + block_idx * state_cache_stride0
-        + pos_in_block * state_cache_stride1
+@triton.jit
+def _ld(p, m, EV: tl.constexpr):
+    if EV:
+        x = tl.load(p, mask=m, other=0.0, eviction_policy="evict_first")
+        return x.to(tl.float32)
+    return tl.load(p, mask=m, other=0.0).to(tl.float32)
+
+
+@triton.jit
+def _resolve_win(req, sp, nr, ss_p, cu_p, rm, BAT: tl.constexpr, BM: tl.constexpr):
+    if not BAT:
+        z = tl.zeros((BM,), dtype=tl.int64) if BM > 0 else tl.zeros((), dtype=tl.int64)
+        return z + sp, z, z + nr
+    m = rm if BM > 0 else None
+    if BM > 0:
+        rs = tl.load(ss_p + req, mask=m, other=0).to(tl.int64)
+        lo = tl.load(cu_p + req, mask=m, other=0).to(tl.int64)
+        return rs, lo, tl.load(cu_p + req + 1, mask=m, other=0).to(tl.int64) - lo
+    rs, lo = tl.load(ss_p + req).to(tl.int64), tl.load(cu_p + req).to(tl.int64)
+    return rs, lo, tl.load(cu_p + req + 1).to(tl.int64) - lo
+
+
+@triton.jit
+def _raw_src_idx(cpos, mp, rs, lo, rn, up_ptr, UNPAD: tl.constexpr):
+    ur = mp & (cpos - rs >= 0) & (cpos - rs < rn)
+    fs = tl.where(ur, lo + (cpos - rs), 0)
+    return ur, tl.load(up_ptr + fs, mask=ur, other=0).to(tl.int64) if UNPAD else fs
+
+
+@triton.jit
+def _cache_slot_off(bt_p, bts, blk_sz, req, cpos, uc, NSB, RING: tl.constexpr):
+    bi = (cpos // blk_sz) % tl.maximum(bts, 1)
+    bn = tl.load(bt_p + req * bts + tl.where(uc, bi, 0), mask=uc, other=0)
+    if tl.max((uc & (bn >= NSB)).to(tl.int32), axis=0) != 0:
+        _trap_invalid_kv_access(True)
+    vb, off = uc & (bn > 0), tl.where(uc, cpos % RING, 0).to(tl.int64)
+    return vb, tl.where(vb, bn, 0).to(tl.int64) * RING + off
+
+
+@triton.jit
+def _softmax_acc(mi, di, acc, st, lm, kv, REDUCE: tl.constexpr):
+    mn = tl.maximum(mi, tl.max(st, axis=0) if REDUCE else st)
+    mns = tl.where(mn > float("-inf"), mn, 0.0)
+    al = tl.where(mi > float("-inf"), tl.exp(mi - mns), 0.0)
+    pt = tl.where(lm, tl.exp(st - (mns[None, :] if REDUCE else mns)), 0.0)
+    ds = tl.sum(pt, axis=0) if REDUCE else pt
+    ks = tl.sum(kv * pt, axis=0) if REDUCE else kv * pt
+    return mn, di * al + ds, acc * al + ks
+
+
+@triton.jit
+def _rmsnorm_ckv(di, acc, w_ptr, eps, col, cm, HS: tl.constexpr, IS_2D: tl.constexpr):
+    ckv = tl.where(di > 0.0, acc / tl.where(di > 0.0, di, 1.0), 0.0)
+    w = tl.load(w_ptr + col, mask=cm, other=0.0)
+    r = tl.rsqrt(tl.sum(ckv * ckv, axis=1 if IS_2D else 0) / HS + eps)
+    return ckv * (r[:, None] * w[None, :] if IS_2D else r * w)
+
+
+@triton.jit
+def _quant_e4m3_ue8m0(x_2d):
+    xf = x_2d.to(tl.bfloat16).to(tl.float32)
+    exp = tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(xf), axis=1), 1e-4) / 448.0))
+    u8 = tl.clamp(xf * tl.exp2(-exp)[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    return u8.to(tl.uint8, bitcast=True), exp
+
+
+@triton.jit
+def _rope(x, cp, csp, css, act, RP: tl.constexpr, BM: tl.constexpr):
+    HS: tl.constexpr = 128 if BM > 1 else 512
+    H2: tl.constexpr = RP // 2
+    NP: tl.constexpr = HS // 2
+    rp = tl.arange(0, NP) - ((HS - RP) // 2)
+    ir, idx = rp >= 0, tl.maximum(rp, 0)
+    ev, od = tl.split(tl.reshape(x, (BM, NP, 2) if BM > 1 else (NP, 2)))
+    if BM > 1:
+        cb, rm, iv = csp + cp[:, None] * css, act[:, None] & ir[None, :], idx[None, :]
+    else:
+        cb, rm, iv = csp + cp * css, ir, idx
+    cv, sv = tl.load(cb + iv, mask=rm, other=1.0), tl.load(
+        cb + H2 + iv, mask=rm, other=0.0
     )
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-
-    kv = tl.load(kv_ptr + token_idx * kv_stride + block, mask=mask)
-    tl.store(base_ptr + block, kv, mask=mask)
-
-    position = tl.load(positions_ptr + token_idx)
-    ape_row = position % COMPRESS_RATIO
-    ape = tl.load(ape_ptr + ape_row * ape_stride + block, mask=mask)
-    score = tl.load(score_ptr + token_idx * score_stride + block, mask=mask)
-    tl.store(base_ptr + STATE_WIDTH + block, score + ape, mask=mask)
+    return tl.interleave(ev * cv - od * sv, od * cv + ev * sv)
 
 
-# =============================================================================
-# DeepseekV4 attention path: head_dim=512 (CSA / HCA), 584B per slot
-# =============================================================================
+@triton.jit
+def _store584(x, cp, fp, sp, csp, css, RP: tl.constexpr):
+    col, NOPE, nnb, si = tl.arange(0, 512), 512 - RP, (512 - RP) // 64, tl.arange(0, 8)
+    xu8, exp = _quant_e4m3_ue8m0(tl.reshape(x, (8, 64)))
+    tl.store(fp + col, tl.reshape(xu8, (512,)), mask=col < NOPE)
+    tl.store(sp + si, tl.clamp(exp + 127.0, 0.0, 255.0).to(tl.uint8), mask=si < nnb)
+    tl.store(sp + nnb, tl.zeros((), dtype=tl.uint8))
+    rope = _rope(x, cp, csp, css, True, RP, 1)
+    dst = (fp + NOPE).to(tl.pointer_type(tl.bfloat16)) + (col - NOPE)
+    tl.store(dst, rope.to(tl.bfloat16), mask=col >= NOPE)
+
+
+# fmt: off
+@triton.jit(do_not_specialize=["N", "kv_s", "sc_s", "blk_sz", "num_st"])
+def _save_partial_states_kernel(
+    kv_ptr, kv_s, sc_ptr, sc_s, ap_ptr, pos_ptr, st_ptr, slot_ptr, up_ptr, act_ptr,
+    N, blk_sz, num_st, HS: tl.constexpr, TB: tl.constexpr, SW: tl.constexpr,
+    CR: tl.constexpr, USE_UP: tl.constexpr, USE_ACT: tl.constexpr, ALIGN4: tl.constexpr,
+):
+    # fmt: on
+    idx = tl.program_id(0).to(tl.int64)
+    if idx >= N:
+        return
+    tid = tl.load(act_ptr + idx).to(tl.int64) if USE_ACT else idx
+    slot = tl.load(slot_ptr + tid)
+    if slot < 0:
+        return
+    bidx, boff = (slot // blk_sz).to(tl.int64), slot % blk_sz
+    if bidx < 0 or bidx >= num_st:
+        _trap_invalid_kv_access(True)
+    pos = tl.load(pos_ptr + tid)
+    rid = tl.load(up_ptr + tid).to(tl.int64) if USE_UP else tid
+    col, m = _m4(tl.arange(0, TB), ALIGN4), tl.arange(0, TB) < HS
+    base = st_ptr + (bidx * blk_sz + boff).to(tl.int64) * (2 * SW)
+    kvs, scs = _m4(kv_s.to(tl.int64), ALIGN4), _m4(sc_s.to(tl.int64), ALIGN4)
+    tl.store(base + col, tl.load(kv_ptr + rid * kvs + col, mask=m), mask=m)
+    ap = tl.load(ap_ptr + (pos % CR) * HS + col, mask=m)
+    tl.store(base + SW + col, tl.load(sc_ptr + rid * scs + col, mask=m) + ap, mask=m)
+
+
+def _get_hca_split_ws(nw: int, hd: int, dev: torch.device) -> torch.Tensor:
+    n, sh = 3 * nw * _HCA_NUM_T_SPLITS * hd, (3, nw, _HCA_NUM_T_SPLITS, hd)
+    if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.empty(sh, dtype=torch.float32, device=dev)
+    sid = int(torch.cuda.current_stream(dev).cuda_stream) if dev.type == "cuda" else 0
+    did = (
+        (0 if dev.type != "cuda" else torch.cuda.current_device())
+        if dev.index is None
+        else dev.index
+    )
+    cache_key = (did, sid)
+    b = _HCA_SPLIT_WS_CACHE[cache_key] if cache_key in _HCA_SPLIT_WS_CACHE else None
+    if b is None or int(b.numel()) < n:
+        _HCA_SPLIT_WS_CACHE[cache_key] = b = torch.empty(
+            (n,), dtype=torch.float32, device=dev
+        )
+    return b[:n].view(*sh)
+
+
+def clear_hca_split_ws_cache() -> None:
+    _HCA_SPLIT_WS_CACHE.clear()
+
+
+# fmt: off
+@triton.jit(do_not_specialize=["nw", "kvs", "scs", "bts", "sp", "nr", "NSB"])
+def _hca_compress_split_stage1_kernel(
+    sc_ptr, reqs, pos_p, bt_ptr, bts, blk_sz, kvr, kvs, scr, scs, ap_ptr, sp, nr, ssp,
+    cup, kslot, up_ptr, act_ptr, ws_ptr, nw, NSB, BATCHED: tl.constexpr,
+    RING: tl.constexpr, CACHE: tl.constexpr, UNPAD: tl.constexpr, ALIGN4: tl.constexpr,
+):
+    # fmt: on
+    rid = tl.program_id(0).to(tl.int64)
+    if rid >= nw:
+        return
+    tid = tl.load(act_ptr + rid).to(tl.int64)
+    pos = tl.load(pos_p + tid).to(tl.int64)
+    if tl.load(kslot + tid) < 0 or (pos + 1) % 128 != 0:
+        return
+    sp_t, dc, req = (
+        tl.program_id(1) // 8,
+        tl.program_id(1) % 8,
+        tl.load(reqs + tid).to(tl.int64),
+    )
+    rs, lo, rn = _resolve_win(req, sp, nr, ssp, cup, True, BATCHED, 0)
+    cpos = pos - 127 + (sp_t * 32 + tl.arange(0, 32)).to(tl.int64)
+    kva, sca = _m4(kvs.to(tl.int64), ALIGN4), _m4(scs.to(tl.int64), ALIGN4)
+    ur, rw_id = _raw_src_idx(cpos, cpos >= 0, rs, lo, rn, up_ptr, UNPAD)
+    scb, kvb, fv = scr + rw_id * sca, kvr + rw_id * kva, ur
+    if CACHE:
+        vb, coff = _cache_slot_off(
+            bt_ptr, bts, blk_sz, req, cpos, (cpos >= 0) & ~ur, NSB, RING
+        )
+        cb = sc_ptr + coff * 1024
+        fv, scb, kvb = ur | vb, tl.where(ur, scb, cb + 512), tl.where(ur, kvb, cb)
+    doff = _m4(dc * 64 + tl.arange(0, 64), ALIGN4)
+    sr = _ld(scb[:, None] + doff[None, :], fv[:, None], True)
+    ap_i = tl.where(ur, cpos % 128, 0)[:, None] * 512 + doff[None, :]
+    ap, kv = _ld(ap_ptr + ap_i, ur[:, None], False), _ld(
+        kvb[:, None] + doff[None, :], fv[:, None], True
+    )
+    m0, z = tl.full((64,), float("-inf"), dtype=tl.float32), tl.zeros(
+        (64,), dtype=tl.float32
+    )
+    ms, ls, acs = _softmax_acc(
+        m0, z, z, tl.where(fv[:, None], sr + ap, float("-inf")), fv[:, None], kv, True
+    )
+    off, pl = _m4((rid * 4 + sp_t) * 512 + doff, ALIGN4), nw.to(tl.int64) * 2048
+    tl.store(ws_ptr + off, ms)
+    tl.store(ws_ptr + pl + off, ls)
+    tl.store(ws_ptr + 2 * pl + off, acs)
+
+
+# fmt: off
+@triton.jit(do_not_specialize=["nw", "kbs", "KV_BLOCK_STRIDE", "NUM_KV_BLOCKS", "cs_s"])
+def _hca_compress_split_finalize_kernel(
+    pos_p, nw_ptr, neps, cs_ptr, cs_s, kc_ptr, kslot, kbs, act_ptr, ws_ptr, nw,
+    ROPE: tl.constexpr, KV_BLOCK_STRIDE, NUM_KV_BLOCKS, ALIGN4: tl.constexpr,
+):
+    # fmt: on
+    rid = tl.program_id(0).to(tl.int64)
+    if rid >= nw:
+        return
+    tid = tl.load(act_ptr + rid).to(tl.int64)
+    ks, pos = tl.load(kslot + tid), tl.load(pos_p + tid).to(tl.int64)
+    if ks < 0 or (pos + 1) % 128 != 0:
+        return
+    kb, kpos = ks // kbs, ks % kbs
+    if kb < 0 or kb >= NUM_KV_BLOCKS:
+        _trap_invalid_kv_access(True)
+    col, pl, base = _m4(tl.arange(0, 512), ALIGN4), nw.to(tl.int64) * 2048, rid * 2048
+    mg = tl.full((512,), float("-inf"), dtype=tl.float32)
+    lg = tl.zeros((512,), dtype=tl.float32)
+    ag = tl.zeros((512,), dtype=tl.float32)
+    for s in tl.static_range(4):
+        w = ws_ptr + base + s * 512 + col
+        ms = tl.load(w, eviction_policy="evict_first")
+        ls = tl.load(w + pl, eviction_policy="evict_first")
+        acs = tl.load(w + 2 * pl, eviction_policy="evict_first")
+        mn = tl.maximum(mg, ms)
+        mns = tl.where(mn > float("-inf"), mn, 0.0)
+        al = tl.where(mg > float("-inf"), tl.exp(mg - mns), 0.0)
+        be = tl.where(ms > float("-inf"), tl.exp(ms - mns), 0.0)
+        lg, ag, mg = lg * al + ls * be, ag * al + acs * be, mn
+    nrm = _rmsnorm_ckv(lg, ag, nw_ptr, neps, col, col < 512, 512, False)
+    blk = kc_ptr + kb.to(tl.int64) * KV_BLOCK_STRIDE.to(tl.int64)
+    fp, sp_ = blk + kpos * 576, blk + kbs * 576 + kpos * 8
+    _store584(nrm, (pos // 128) * 128, fp, sp_, cs_ptr, cs_s, ROPE)
+
+
+# fmt: off
 @triton.jit(
-    do_not_specialize=[
-        "block_table_stride",
-        "seq_start",
-        "n_raw",
-        "kv_cache_block_size",
-        "KV_BLOCK_STRIDE",
-        "NUM_STATE_BLOCKS",
-        "NUM_KV_BLOCKS",
-    ]
+    do_not_specialize=_DNS_BASE
+    + ["KV_BLOCK_STRIDE", "NUM_STATE_BLOCKS", "NUM_KV_BLOCKS"]
 )
 def _fused_kv_compress_norm_rope_insert_sparse_attn(
-    state_cache_ptr,
-    state_cache_stride0,
-    state_cache_stride1,
-    token_to_req_indices_ptr,
-    positions_ptr,
-    slot_mapping_ptr,
-    block_table_ptr,
-    block_table_stride,
-    block_size,
-    # Raw kv/score for the tokens supplied to this launch + ape table.
-    # ``seq_start`` = absolute position of ``kv_raw[0]`` (prefill: the
-    # current chunk's start = sp_int). ``n_raw`` = ``kv_raw.shape[0]``,
-    # i.e. how many leading positions ``kv_raw`` covers (NOT a batch
-    # size — DSV4 prefill runs bsz=1, so this is the chunk length).
-    # See module docstring for the source-dispatch rules.
-    kv_raw_ptr,
-    kv_raw_stride,
-    score_raw_ptr,
-    score_raw_stride,
-    ape_ptr,
-    ape_stride,
-    seq_start,
-    n_raw,
-    # Phase-3a part 4c — varlen raw path. When ``BATCHED=True`` these
-    # arrays carry per-request data so the kernel can compute the flat
-    # ``kv_raw`` offset for each request independently:
-    #   seq_start_per_req[b]  = absolute position of req b's first new token
-    #   cu_seq_per_req[b+1]   = end offset of req b in the flat kv_raw axis
-    # ``BATCHED=False`` falls back to scalar ``seq_start`` + global
-    # ``[0, n_raw)`` check, byte-equal to the legacy single-request path.
-    seq_start_per_req_ptr,
-    cu_seq_per_req_ptr,
-    rms_norm_weight_ptr,
-    rms_norm_eps,
-    cos_sin_cache_ptr,
-    cos_sin_stride,
-    k_cache_ptr,
-    kv_slot_mapping_ptr,
-    kv_cache_block_size,
-    HEAD_SIZE: tl.constexpr,
-    TRITON_BLOCK_SIZE: tl.constexpr,
-    STATE_WIDTH: tl.constexpr,
-    COMPRESS_RATIO: tl.constexpr,
-    OVERLAP: tl.constexpr,
-    ROPE_HEAD_DIM: tl.constexpr,
-    FP8_MAX: tl.constexpr,
-    QUANT_BLOCK: tl.constexpr,
-    TOKEN_STRIDE: tl.constexpr,
-    SCALE_DIM: tl.constexpr,
-    KV_BLOCK_STRIDE,
-    NUM_STATE_BLOCKS,
-    NUM_KV_BLOCKS,
-    BATCHED: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-    STATE_RING_ENTRIES: tl.constexpr,
+    sc_ptr, reqs, pos_p, bt_ptr, bts, blk_sz, kvr, kvs, scr, scs, ap_ptr, sp, nr, ssp,
+    cup, nw_ptr, neps, cs_ptr, cs_s, kc_ptr, kslot, kbs, up_ptr, act_ptr, nw,
+    CR: tl.constexpr, OVERLAP: tl.constexpr, ROPE: tl.constexpr, KV_BLOCK_STRIDE,
+    NUM_STATE_BLOCKS, NUM_KV_BLOCKS, BATCHED: tl.constexpr, RING: tl.constexpr,
+    CACHE: tl.constexpr, UNPAD: tl.constexpr, USE_ACT: tl.constexpr,
+    ALIGN4: tl.constexpr,
 ):
-    token_idx = tl.program_id(0).to(tl.int64)
-
-    position = tl.load(positions_ptr + token_idx).to(tl.int64)
-    if (position + 1) % COMPRESS_RATIO != 0:
+    # fmt: on
+    idx = tl.program_id(0).to(tl.int64)
+    if idx >= nw:
         return
-
-    req_idx = tl.load(token_to_req_indices_ptr + token_idx).to(tl.int64)
-
-    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
-    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
-    pos = start + tokens
-    mask_pos = pos >= 0
-    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-
-    # ── Source dispatch (see module docstring) ──
-    #   flat_idx in [0, n_raw)  → raw   (covered by this launch's kv_raw)
-    #   flat_idx <  0           → cache (prefix-cache hit; resolve via
-    #                                    block_table[req_idx])
-    # Decode: disable_raw_path → n_raw == 0, every position → cache.
-    # BATCHED: per-request raw window — req b's tokens live in
-    #   kv_raw[cu_seq_per_req[b] : cu_seq_per_req[b+1]] and cover abs
-    #   positions [seq_start_per_req[b], seq_start_per_req[b]+req_n_raw).
-    if BATCHED:
-        req_seq_start = tl.load(seq_start_per_req_ptr + req_idx).to(tl.int64)
-        req_cu_lo = tl.load(cu_seq_per_req_ptr + req_idx).to(tl.int64)
-        req_cu_hi = tl.load(cu_seq_per_req_ptr + req_idx + 1).to(tl.int64)
-        req_n_raw = req_cu_hi - req_cu_lo
-        flat_idx_in_req = pos - req_seq_start
-        use_raw = mask_pos & (flat_idx_in_req >= 0) & (flat_idx_in_req < req_n_raw)
-        flat_idx = req_cu_lo + flat_idx_in_req
-    else:
-        flat_idx = pos - seq_start
-        use_raw = mask_pos & (flat_idx >= 0) & (flat_idx < n_raw)
-    flat_idx_safe = tl.where(use_raw, flat_idx, 0)
-
-    raw_mask = use_raw[:, None] & mask[None, :]
-    kv_from_raw = tl.load(
-        kv_raw_ptr
-        + flat_idx_safe[:, None] * kv_raw_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    score_from_raw = tl.load(
-        score_raw_ptr
-        + flat_idx_safe[:, None] * score_raw_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    ape_rows = pos % COMPRESS_RATIO
-    ape_rows_safe = tl.where(use_raw, ape_rows, 0)
-    ape_vals = tl.load(
-        ape_ptr
-        + ape_rows_safe[:, None] * ape_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    score_from_raw = score_from_raw + ape_vals
-
-    # State-cache path: prefix-cache hit region. The framework supplies sparse
-    # absolute logical-block tables. Any non-negative physical block id is
-    # readable; negative entries are invalid. Do not clamp here: a
-    # block index beyond the table width means the framework failed to grow the
-    # table before this launch.
-    use_cache = mask_pos & ~use_raw
-    block_indices = (pos // block_size) % block_table_stride
-    block_indices_safe = tl.where(use_cache, block_indices, 0)
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices_safe,
-        mask=use_cache,
-        other=0,
-    )
-    invalid_state_block = use_cache & (block_numbers >= NUM_STATE_BLOCKS)
-    if tl.max(invalid_state_block.to(tl.int32), axis=0) != 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    valid_block = use_cache & (block_numbers > 0)
-    block_numbers_i64 = tl.where(valid_block, block_numbers, 0).to(tl.int64)
-    ring_mod = STATE_RING_ENTRIES
-    block_offsets_raw = pos % ring_mod
-    block_offsets = tl.where(mask_pos, block_offsets_raw, 0)
-
-    row_base = (
-        state_cache_ptr
-        + block_numbers_i64 * state_cache_stride0.to(tl.int64)
-        + block_offsets.to(tl.int64) * state_cache_stride1.to(tl.int64)
-        + head_offset
-    )
-    cache_mask = valid_block[:, None] & mask[None, :]
-    kv_from_cache = tl.load(
-        row_base[:, None] + block[None, :], mask=cache_mask, other=0.0
-    )
-    score_from_cache = tl.load(
-        row_base[:, None] + STATE_WIDTH + block[None, :],
-        mask=cache_mask,
-        other=0.0,
-    )
-
-    kv = tl.where(use_raw[:, None], kv_from_raw, kv_from_cache)
-    score = tl.where(use_raw[:, None], score_from_raw, score_from_cache)
-
-    final_valid = use_raw | (use_cache & valid_block)
-    combined_mask = final_valid[:, None] & mask[None, :]
-
-    score = tl.where(combined_mask, score, float("-inf"))
-    score = tl.softmax(score, dim=0)
-    kv = tl.where(combined_mask, kv, 0.0)
-    compressed_kv = tl.sum(kv * score, axis=0)
-
-    rms_w = tl.load(rms_norm_weight_ptr + block, mask=mask, other=0.0)
-    variance = tl.sum(compressed_kv * compressed_kv, axis=0) / HEAD_SIZE
-    rrms = tl.rsqrt(variance + rms_norm_eps)
-    normed = compressed_kv * rrms * rms_w
-
-    kv_slot_idx = tl.load(kv_slot_mapping_ptr + token_idx)
-    if kv_slot_idx < 0:
+    tid = tl.load(act_ptr + idx).to(tl.int64) if USE_ACT else idx
+    ks, pos = tl.load(kslot + tid).to(tl.int64), tl.load(pos_p + tid).to(tl.int64)
+    if ks < 0 or (pos + 1) % CR != 0:
         return
-    kv_block_idx = kv_slot_idx // kv_cache_block_size
-    kv_pos_in_block = kv_slot_idx % kv_cache_block_size
-    if kv_block_idx < 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    if kv_block_idx >= NUM_KV_BLOCKS:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-    cache_block_ptr = k_cache_ptr + kv_block_idx.to(tl.int64) * KV_BLOCK_STRIDE.to(
-        tl.int64
-    )
-    fp8_ptr = cache_block_ptr + kv_pos_in_block * TOKEN_STRIDE
-    scale_ptr = (
-        cache_block_ptr
-        + kv_cache_block_size * TOKEN_STRIDE
-        + kv_pos_in_block * SCALE_DIM
-    )
-
-    NOPE_HEAD_DIM: tl.constexpr = HEAD_SIZE - ROPE_HEAD_DIM
-    HALF_ROPE: tl.constexpr = ROPE_HEAD_DIM // 2
-
-    N_QUANT_BLOCKS: tl.constexpr = TRITON_BLOCK_SIZE // QUANT_BLOCK
-    N_NOPE_BLOCKS: tl.constexpr = NOPE_HEAD_DIM // QUANT_BLOCK
-    INV_FP8_MAX: tl.constexpr = 1.0 / FP8_MAX
-
-    quant_input = normed.to(tl.bfloat16).to(tl.float32)
-    quant_2d = tl.reshape(quant_input, (N_QUANT_BLOCKS, QUANT_BLOCK))
-    abs_2d = tl.abs(quant_2d)
-    block_absmax = tl.max(abs_2d, axis=1)
-    block_absmax = tl.maximum(block_absmax, 1e-4)
-
-    raw_scales = block_absmax * INV_FP8_MAX
-    exponents = tl.ceil(tl.log2(raw_scales))
-    inv_scales = tl.exp2(-exponents)
-    inv_scales_col = tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
-    x_scaled = quant_2d * inv_scales_col
-    x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
-    x_uint8_flat = tl.reshape(x_uint8, (TRITON_BLOCK_SIZE,))
-
-    nope_mask = block < NOPE_HEAD_DIM
-    tl.store(fp8_ptr + block, x_uint8_flat, mask=nope_mask)
-
-    scale_idx = tl.arange(0, N_QUANT_BLOCKS)
-    encoded = exponents + 127.0
-    encoded = tl.maximum(tl.minimum(encoded, 255.0), 0.0)
-    tl.store(
-        scale_ptr + scale_idx,
-        encoded.to(tl.uint8),
-        mask=scale_idx < N_NOPE_BLOCKS,
-    )
-    tl.store(scale_ptr + N_NOPE_BLOCKS, tl.zeros((), dtype=tl.uint8))
-
-    NUM_PAIRS: tl.constexpr = TRITON_BLOCK_SIZE // 2
-    NOPE_PAIRS: tl.constexpr = NOPE_HEAD_DIM // 2
-
-    pair_2d = tl.reshape(normed, (NUM_PAIRS, 2))
-    even, odd = tl.split(pair_2d)
-
-    pair_idx = tl.arange(0, NUM_PAIRS)
-    rope_pair_local = pair_idx - NOPE_PAIRS
-    is_rope_pair = rope_pair_local >= 0
-    cs_idx = tl.maximum(rope_pair_local, 0)
-
-    compressed_pos = (position // COMPRESS_RATIO) * COMPRESS_RATIO
-    cache_base = cos_sin_cache_ptr + compressed_pos * cos_sin_stride
-    cos_v = tl.load(cache_base + cs_idx, mask=is_rope_pair, other=1.0)
-    sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope_pair, other=0.0)
-
-    new_even = even * cos_v - odd * sin_v
-    new_odd = odd * cos_v + even * sin_v
-    result = tl.interleave(new_even, new_odd)
-
-    bf16_ptr = (fp8_ptr + NOPE_HEAD_DIM).to(tl.pointer_type(tl.bfloat16))
-    rope_local = block - NOPE_HEAD_DIM
-    is_rope = (block >= NOPE_HEAD_DIM) & mask
-    tl.store(bf16_ptr + rope_local, result.to(tl.bfloat16), mask=is_rope)
+    kb, kpos = ks // kbs, ks % kbs
+    if kb < 0 or kb >= NUM_KV_BLOCKS:
+        _trap_invalid_kv_access(True)
+    req, col = tl.load(reqs + tid).to(tl.int64), _m4(tl.arange(0, 512), ALIGN4)
+    cmask, WIN, SW = col < 512, (1 + OVERLAP) * CR, (1 + OVERLAP) * 512
+    rs, lo, rn = _resolve_win(req, sp, nr, ssp, cup, True, BATCHED, 0)
+    kva, sca = _m4(kvs.to(tl.int64), ALIGN4), _m4(scs.to(tl.int64), ALIGN4)
+    start, mi = pos - WIN + 1, tl.full((512,), float("-inf"), dtype=tl.float32)
+    di = tl.zeros((512,), dtype=tl.float32)
+    acc = tl.zeros((512,), dtype=tl.float32)
+    for ts in tl.range(0, WIN, 4, num_stages=1):
+        tok = ts + tl.arange(0, 4)
+        cpos, ho = start + tok.to(tl.int64), (tok >= CR).to(tl.int32) * 512
+        mp = (cpos >= 0) & (tok < WIN)
+        ur, rw_id = _raw_src_idx(cpos, mp, rs, lo, rn, up_ptr, UNPAD)
+        scb, kvb, fv = scr + rw_id * sca + ho, kvr + rw_id * kva + ho, ur
+        if CACHE:
+            uc, NSB = mp & ~ur, NUM_STATE_BLOCKS
+            vb, coff = _cache_slot_off(bt_ptr, bts, blk_sz, req, cpos, uc, NSB, RING)
+            cb = sc_ptr + coff * (2 * SW) + ho
+            fv, scb, kvb = ur | vb, tl.where(ur, scb, cb + SW), tl.where(ur, kvb, cb)
+        lm, am = fv[:, None] & cmask[None, :], ur[:, None] & cmask[None, :]
+        sr = _ld(scb[:, None] + col[None, :], lm, True)
+        ap_i = tl.where(ur, cpos % CR, 0)[:, None] * SW + ho[:, None] + col[None, :]
+        ap_v = _ld(ap_ptr + ap_i, am, False)
+        kv = _ld(kvb[:, None] + col[None, :], lm, True)
+        st = tl.where(lm, sr + ap_v, float("-inf"))
+        mi, di, acc = _softmax_acc(mi, di, acc, st, lm, kv, True)
+    nrm = _rmsnorm_ckv(di, acc, nw_ptr, neps, col, cmask, 512, False)
+    blk = kc_ptr + kb.to(tl.int64) * KV_BLOCK_STRIDE.to(tl.int64)
+    fp, sp_ = blk + kpos * 576, blk + kbs * 576 + kpos * 8
+    _store584(nrm, (pos // CR) * CR, fp, sp_, cs_ptr, cs_s, ROPE)
 
 
-# =============================================================================
-# Indexer path: head_dim=128, single quant block, 132B per slot
-# =============================================================================
+# fmt: off
 @triton.jit(
-    do_not_specialize=[
-        "block_table_stride",
-        "seq_start",
-        "n_raw",
-        "kv_cache_block_size",
-        "KV_BLOCK_STRIDE",
-        "NUM_STATE_BLOCKS",
-        "NUM_KV_BLOCKS",
-    ]
+    do_not_specialize=_DNS_BASE
+    + ["KV_BLOCK_STRIDE", "NUM_STATE_BLOCKS", "NUM_KV_BLOCKS"]
 )
 def _fused_kv_compress_norm_rope_insert_indexer_attn(
-    state_cache_ptr,
-    state_cache_stride0,
-    state_cache_stride1,
-    token_to_req_indices_ptr,
-    positions_ptr,
-    slot_mapping_ptr,
-    block_table_ptr,
-    block_table_stride,
-    block_size,
-    # Raw kv/score for the tokens supplied to this launch + ape table.
-    # ``seq_start`` = absolute position of ``kv_raw[0]`` (prefill: the
-    # current chunk's start = sp_int). ``n_raw`` = ``kv_raw.shape[0]``,
-    # i.e. how many leading positions ``kv_raw`` covers (NOT a batch
-    # size — DSV4 prefill runs bsz=1, so this is the chunk length).
-    # See module docstring for the source-dispatch rules.
-    kv_raw_ptr,
-    kv_raw_stride,
-    score_raw_ptr,
-    score_raw_stride,
-    ape_ptr,
-    ape_stride,
-    seq_start,
-    n_raw,
-    # Phase-3a part 4c — varlen raw path. When ``BATCHED=True`` these
-    # arrays carry per-request data so the kernel can compute the flat
-    # ``kv_raw`` offset for each request independently:
-    #   seq_start_per_req[b]  = absolute position of req b's first new token
-    #   cu_seq_per_req[b+1]   = end offset of req b in the flat kv_raw axis
-    # ``BATCHED=False`` falls back to scalar ``seq_start`` + global
-    # ``[0, n_raw)`` check, byte-equal to the legacy single-request path.
-    seq_start_per_req_ptr,
-    cu_seq_per_req_ptr,
-    rms_norm_weight_ptr,
-    rms_norm_eps,
-    cos_sin_cache_ptr,
-    cos_sin_stride,
-    k_cache_ptr,
-    kv_slot_mapping_ptr,
-    kv_cache_block_size,
-    HEAD_SIZE: tl.constexpr,
-    TRITON_BLOCK_SIZE: tl.constexpr,
-    STATE_WIDTH: tl.constexpr,
-    COMPRESS_RATIO: tl.constexpr,
-    OVERLAP: tl.constexpr,
-    ROPE_HEAD_DIM: tl.constexpr,
-    FP8_MAX: tl.constexpr,
-    QUANT_BLOCK: tl.constexpr,
-    TOKEN_STRIDE: tl.constexpr,
-    SCALE_DIM: tl.constexpr,
-    KV_BLOCK_STRIDE,
-    NUM_STATE_BLOCKS,
-    NUM_KV_BLOCKS,
-    BATCHED: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-    STATE_RING_ENTRIES: tl.constexpr,
+    sc_ptr, reqs, pos_p, bt_ptr, bts, blk_sz, kvr, kvs, scr, scs, ap_ptr, sp, nr, ssp,
+    cup, nw_ptr, neps, cs_ptr, cs_s, kc_ptr, kslot, kbs, up_ptr, act_ptr, nw,
+    CR: tl.constexpr, OVERLAP: tl.constexpr, ROPE: tl.constexpr, KV_BLOCK_STRIDE,
+    NUM_STATE_BLOCKS, NUM_KV_BLOCKS, BATCHED: tl.constexpr, RING: tl.constexpr,
+    CACHE: tl.constexpr, UNPAD: tl.constexpr, USE_ACT: tl.constexpr,
+    ALIGN4: tl.constexpr,
 ):
-    token_idx = tl.program_id(0).to(tl.int64)
-
-    position = tl.load(positions_ptr + token_idx).to(tl.int64)
-    if (position + 1) % COMPRESS_RATIO != 0:
+    # fmt: on
+    ro = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
+    tv = ro < nw
+    tid = tl.load(act_ptr + ro, mask=tv, other=0).to(tl.int64) if USE_ACT else ro
+    ks = tl.load(kslot + tid, mask=tv, other=-1).to(tl.int64)
+    pos = tl.load(pos_p + tid, mask=tv, other=0).to(tl.int64)
+    ra = tv & (ks >= 0) & (((pos + 1) % CR) == 0)
+    if tl.max(ra.to(tl.int32), axis=0) == 0:
         return
-
-    req_idx = tl.load(token_to_req_indices_ptr + token_idx).to(tl.int64)
-
-    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
-    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
-    pos = start + tokens
-    mask_pos = pos >= 0
-    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-
-    # ── Source dispatch (see module docstring) ──
-    #   flat_idx in [0, n_raw)  → raw   (covered by this launch's kv_raw)
-    #   flat_idx <  0           → cache (prefix-cache hit; resolve via
-    #                                    block_table[req_idx])
-    # Decode: disable_raw_path → n_raw == 0, every position → cache.
-    if BATCHED:
-        req_seq_start = tl.load(seq_start_per_req_ptr + req_idx).to(tl.int64)
-        req_cu_lo = tl.load(cu_seq_per_req_ptr + req_idx).to(tl.int64)
-        req_cu_hi = tl.load(cu_seq_per_req_ptr + req_idx + 1).to(tl.int64)
-        req_n_raw = req_cu_hi - req_cu_lo
-        flat_idx_in_req = pos - req_seq_start
-        use_raw = mask_pos & (flat_idx_in_req >= 0) & (flat_idx_in_req < req_n_raw)
-        flat_idx = req_cu_lo + flat_idx_in_req
-    else:
-        flat_idx = pos - seq_start
-        use_raw = mask_pos & (flat_idx >= 0) & (flat_idx < n_raw)
-    flat_idx_safe = tl.where(use_raw, flat_idx, 0)
-
-    raw_mask = use_raw[:, None] & mask[None, :]
-    kv_from_raw = tl.load(
-        kv_raw_ptr
-        + flat_idx_safe[:, None] * kv_raw_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    score_from_raw = tl.load(
-        score_raw_ptr
-        + flat_idx_safe[:, None] * score_raw_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    # state_cache stores score+ape pre-summed; raw path adds ape here.
-    ape_rows = pos % COMPRESS_RATIO
-    ape_rows_safe = tl.where(use_raw, ape_rows, 0)
-    ape_vals = tl.load(
-        ape_ptr
-        + ape_rows_safe[:, None] * ape_stride
-        + head_offset[:, None]
-        + block[None, :],
-        mask=raw_mask,
-        other=0.0,
-    )
-    score_from_raw = score_from_raw + ape_vals
-
-    # State-cache path: prefix-cache hit region. The framework supplies sparse
-    # absolute logical-block tables. Any non-negative physical block id is
-    # readable; negative entries are invalid. Do not clamp here: a
-    # block index beyond the table width means the framework failed to grow the
-    # table before this launch.
-    use_cache = mask_pos & ~use_raw
-    block_indices = (pos // block_size) % block_table_stride
-    block_indices_safe = tl.where(use_cache, block_indices, 0)
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices_safe,
-        mask=use_cache,
-        other=0,
-    )
-    invalid_state_block = use_cache & (block_numbers >= NUM_STATE_BLOCKS)
-    if tl.max(invalid_state_block.to(tl.int32), axis=0) != 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    valid_block = use_cache & (block_numbers > 0)
-    block_numbers_i64 = tl.where(valid_block, block_numbers, 0).to(tl.int64)
-    ring_mod = STATE_RING_ENTRIES
-    block_offsets_raw = pos % ring_mod
-    block_offsets = tl.where(mask_pos, block_offsets_raw, 0)
-
-    row_base = (
-        state_cache_ptr
-        + block_numbers_i64 * state_cache_stride0.to(tl.int64)
-        + block_offsets.to(tl.int64) * state_cache_stride1.to(tl.int64)
-        + head_offset
-    )
-    cache_mask = valid_block[:, None] & mask[None, :]
-    kv_from_cache = tl.load(
-        row_base[:, None] + block[None, :], mask=cache_mask, other=0.0
-    )
-    score_from_cache = tl.load(
-        row_base[:, None] + STATE_WIDTH + block[None, :],
-        mask=cache_mask,
-        other=0.0,
-    )
-
-    # ── Combine: pick raw or cache per position ──
-    kv = tl.where(use_raw[:, None], kv_from_raw, kv_from_cache)
-    score = tl.where(use_raw[:, None], score_from_raw, score_from_cache)
-
-    # Final mask: position must contribute (either source produced data)
-    final_valid = use_raw | (use_cache & valid_block)
-    combined_mask = final_valid[:, None] & mask[None, :]
-
-    score = tl.where(combined_mask, score, float("-inf"))
-    score = tl.softmax(score, dim=0)
-
-    kv = tl.where(combined_mask, kv, 0.0)
-
-    compressed_kv = tl.sum(kv * score, axis=0)
-
-    rms_w = tl.load(rms_norm_weight_ptr + block, mask=mask, other=0.0)
-    variance = tl.sum(compressed_kv * compressed_kv, axis=0) / HEAD_SIZE
-    rrms = tl.rsqrt(variance + rms_norm_eps)
-    normed = compressed_kv * rrms * rms_w
-
-    kv_slot_idx = tl.load(kv_slot_mapping_ptr + token_idx)
-    if kv_slot_idx < 0:
-        return
-    kv_block_idx = kv_slot_idx // kv_cache_block_size
-    kv_pos_in_block = kv_slot_idx % kv_cache_block_size
-    if kv_block_idx < 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    if kv_block_idx >= NUM_KV_BLOCKS:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-    cache_block_ptr = k_cache_ptr + kv_block_idx.to(tl.int64) * KV_BLOCK_STRIDE.to(
-        tl.int64
-    )
-    fp8_ptr = cache_block_ptr + kv_pos_in_block * TOKEN_STRIDE
-    scale_ptr = (
-        cache_block_ptr
-        + kv_cache_block_size * TOKEN_STRIDE
-        + kv_pos_in_block * SCALE_DIM
-    )
-
-    NOPE_HEAD_DIM: tl.constexpr = HEAD_SIZE - ROPE_HEAD_DIM
-    HALF_ROPE: tl.constexpr = ROPE_HEAD_DIM // 2
-
-    NUM_PAIRS: tl.constexpr = TRITON_BLOCK_SIZE // 2
-    NOPE_PAIRS: tl.constexpr = NOPE_HEAD_DIM // 2
-
-    normed_2d = tl.reshape(normed, (NUM_PAIRS, 2))
-    even, odd = tl.split(normed_2d)
-
-    pair_idx = tl.arange(0, NUM_PAIRS)
-    rope_pair_local = pair_idx - NOPE_PAIRS
-    is_rope_pair = rope_pair_local >= 0
-    cs_idx = tl.maximum(rope_pair_local, 0)
-
-    compressed_pos = (position // COMPRESS_RATIO) * COMPRESS_RATIO
-    cache_base = cos_sin_cache_ptr + compressed_pos * cos_sin_stride
-    cos_v = tl.load(cache_base + cs_idx, mask=is_rope_pair, other=1.0)
-    sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope_pair, other=0.0)
-
-    new_even = even * cos_v - odd * sin_v
-    new_odd = odd * cos_v + even * sin_v
-    result = tl.interleave(new_even, new_odd)
-
-    tl.static_assert(
-        TRITON_BLOCK_SIZE == QUANT_BLOCK,
-        "Indexer expects one quant block (QUANT_BLOCK == TRITON_BLOCK_SIZE)",
-    )
-    INV_FP8_MAX: tl.constexpr = 1.0 / FP8_MAX
-
-    result_bf16 = result.to(tl.bfloat16).to(tl.float32)
-    absmax = tl.max(tl.abs(result_bf16), axis=0)
-    absmax = tl.maximum(absmax, 1e-4)
-    raw_scale = absmax * INV_FP8_MAX
-    exponent = tl.ceil(tl.log2(raw_scale))
-    inv_scale = tl.exp2(-exponent)
-
-    x_scaled = result_bf16 * inv_scale
-    x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
-
-    tl.store(fp8_ptr + block, x_uint8, mask=mask)
-
-    scale_val = tl.exp2(exponent)
-    tl.store(scale_ptr.to(tl.pointer_type(tl.float32)), scale_val)
-
-
-# =============================================================================
-# Python wrappers
-# =============================================================================
-# Per-head_dim constexpr table for the boundary fused kernel.
-#   head_dim 512 (CSA / HCA): nope=448 fp8 + rope=64 bf16, 7 ue8m0 scales (+1 pad)
-#   head_dim 128 (indexer)  : 128 fp8 + 1 fp32 scale (4 bytes)
-_FUSED_CONSTEXPR_BY_HEAD_DIM = {
-    512: dict(quant_block=64, token_stride=576, scale_dim=8, num_warps=4),
-    128: dict(quant_block=128, token_stride=128, scale_dim=4, num_warps=1),
-}
+    kb, kpos = tl.where(ra, ks // kbs, 0), tl.where(ra, ks % kbs, 0)
+    if tl.max((ra & ((kb < 0) | (kb >= NUM_KV_BLOCKS))).to(tl.int32), axis=0) != 0:
+        _trap_invalid_kv_access(True)
+    req = tl.load(reqs + tid, mask=ra, other=0).to(tl.int64)
+    rs, lo, rn = _resolve_win(req, sp, nr, ssp, cup, ra, BATCHED, 4)
+    col = _m4(tl.arange(0, 128), ALIGN4)
+    cmask, WIN, SW = col < 128, (1 + OVERLAP) * CR, (1 + OVERLAP) * 128
+    kva, sca = _m4(kvs.to(tl.int64), ALIGN4), _m4(scs.to(tl.int64), ALIGN4)
+    start, mi = pos - WIN + 1, tl.full((4, 128), float("-inf"), dtype=tl.float32)
+    di = tl.zeros((4, 128), dtype=tl.float32)
+    acc = tl.zeros((4, 128), dtype=tl.float32)
+    for step in tl.range(0, WIN, num_stages=1):
+        cpos, ho = start + step, tl.where(step >= CR, 128, 0)
+        mp = ra & (cpos >= 0)
+        ur, rw_id = _raw_src_idx(cpos, mp, rs, lo, rn, up_ptr, UNPAD)
+        scb, kvb, fv = scr + rw_id * sca + ho, kvr + rw_id * kva + ho, ur
+        if CACHE:
+            uc, NSB = mp & ~ur, NUM_STATE_BLOCKS
+            vb, coff = _cache_slot_off(bt_ptr, bts, blk_sz, req, cpos, uc, NSB, RING)
+            cb = sc_ptr + coff * (2 * SW) + ho
+            fv, scb, kvb = ur | vb, tl.where(ur, scb, cb + SW), tl.where(ur, kvb, cb)
+        tm, am = fv[:, None] & cmask[None, :], ur[:, None] & cmask[None, :]
+        sr = _ld(scb[:, None] + col[None, :], tm, False)
+        ap_i = tl.where(ur, cpos % CR, 0)[:, None] * SW + ho + col[None, :]
+        ap_v = _ld(ap_ptr + ap_i, am, False)
+        kv = _ld(kvb[:, None] + col[None, :], tm, False)
+        st = tl.where(tm, sr + ap_v, float("-inf"))
+        mi, di, acc = _softmax_acc(mi, di, acc, st, tm, kv, False)
+    nrm = _rmsnorm_ckv(di, acc, nw_ptr, neps, col, cmask, 128, True)
+    res = _rope(nrm, (pos // CR) * CR, cs_ptr, cs_s, ra, ROPE, 4) if ROPE > 0 else nrm
+    xu8, exp = _quant_e4m3_ue8m0(res)
+    bp, mo = kc_ptr + kb * KV_BLOCK_STRIDE.to(tl.int64), ra[:, None] & cmask[None, :]
+    tl.store((bp + kpos * 128)[:, None] + col[None, :], xu8, mask=mo)
+    sp_p = (bp + kbs * 128 + kpos * 4).to(tl.pointer_type(tl.float32))
+    tl.store(sp_p, tl.exp2(exp), mask=ra)
 
 
 def _fused_num_warps(head_dim: int, compress_ratio: int, cfg: dict) -> int:
-    """Pick num_warps for the boundary fused kernel.
-
-    Why: the head_dim=512 kernel materialises a ``[(1+overlap)*ratio, 512]``
-    fp32 register tile per boundary program for both the gather and the
-    softmax reduction. CSA (ratio=4, overlap=1) -> ``[8, 512]`` = 16 KB
-    fits comfortably in 4 warps (128 threads, 32 fp32 per thread). HCA
-    (ratio=128, overlap=0) -> ``[128, 512]`` = 256 KB blows past the
-    SM100 per-thread 256-register limit at 4 warps (~512 fp32/thread)
-    and spills into local memory -- the decode timeline showed 20 HCA
-    boundary programs at ~650 us each (all of step 0's Top1 13 ms).
-    Bumping to 16 warps brings per-thread tile slice down to
-    ``128 * 512 / (16*32) = 128`` fp32 ~= 64 registers, well under the
-    limit, and also speeds the cross-warp softmax reduce over dim=0.
-    """
-    if head_dim == 512 and compress_ratio >= 64:
-        return 16
-    return cfg["num_warps"]
+    return 4 if head_dim == 512 and int(compress_ratio) >= 64 else int(cfg["num_warps"])
 
 
-def run_save_partial_states(
-    kv: torch.Tensor,  # [N, coff*head_dim] bf16/fp32, row-strided OK
-    score: torch.Tensor,  # [N, coff*head_dim] bf16/fp32, row-strided OK
-    ape: torch.Tensor,  # [compress_ratio, coff*head_dim] fp32
-    positions: torch.Tensor,  # [N] int64
-    state_cache: torch.Tensor,  # [num_blocks, block_size, 2*coff*head_dim] fp32
-    slot_mapping: torch.Tensor,  # [N] int64; -1 = skip
-    compress_ratio: int,
-) -> None:
-    """Per-token write of (kv | score+ape) into the fp32 state cache."""
-    N = int(slot_mapping.shape[0])
-    if N == 0:
-        return
-    head_size = int(kv.shape[-1])
-    state_width = int(state_cache.shape[-1] // 2)
-    block_size = int(state_cache.shape[1])
-    _save_partial_states_kernel[(N,)](
-        kv,
-        kv.stride(0),
-        score,
-        score.stride(0),
-        ape,
-        ape.stride(0),
-        positions,
-        state_cache,
-        state_cache.stride(0),
-        state_cache.stride(1),
-        slot_mapping,
-        block_size,
-        num_state_blocks=int(state_cache.shape[0]),
-        HEAD_SIZE=head_size,
-        TRITON_BLOCK_SIZE=triton.next_power_of_2(head_size),
-        STATE_WIDTH=state_width,
-        COMPRESS_RATIO=compress_ratio,
-        TRAP_INVALID_KV_ACCESS=True,
+def _is_16b_aligned(kv, sc, ape, st, hd: int) -> bool:
+    if (hd % 4) or any((t.data_ptr() % 16) or (t.stride(0) % 4) for t in (kv, sc, ape)):
+        return False
+    return st is None or (
+        st.data_ptr() % 16 == 0 and st.stride(0) % 4 == 0 and st.stride(1) % 4 == 0
     )
 
 
+def _resolve_active_and_unpad(n: int, pos, act, up):
+    if n == 0 or (act is not None and int(act.shape[0]) == 0):
+        return 0, False, pos, False, pos
+    ua, aa = (True, act.contiguous()) if act is not None else (False, pos)
+    nw = int(aa.shape[0]) if ua else n
+    if up is None:
+        return nw, ua, aa, False, pos
+    assert int(up.shape[0]) == n
+    return nw, ua, aa, True, up.contiguous()
+
+
+def run_save_partial_states(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    ape: torch.Tensor,
+    positions: torch.Tensor,
+    state_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    compress_ratio: int,
+    unpad_restore: Optional[torch.Tensor] = None,
+    active_indices: Optional[torch.Tensor] = None,
+) -> None:
+    """Per-token write of (kv | score+ape) into the fp32 state cache."""
+    nw, ua, aa, uu, up_arg = _resolve_active_and_unpad(
+        int(slot_mapping.shape[0]), positions, active_indices, unpad_restore
+    )
+    if nw == 0:
+        return
+    hs, sc, ap = int(kv.shape[-1]), state_cache.contiguous(), ape.contiguous()
+    tb, sw = triton.next_power_of_2(hs), int(sc.shape[-1] // 2)
+    p1 = (kv, kv.stride(0), score, score.stride(0), ap, positions)
+    p2 = (sc, slot_mapping, up_arg, aa, nw, int(sc.shape[1]), int(sc.shape[0]))
+    p3 = (hs, tb, sw, compress_ratio, uu, ua, _is_16b_aligned(kv, score, ap, sc, hs))
+    nwps = 1 if hs <= 256 else (2 if hs <= 512 else 4)
+    _save_partial_states_kernel[(nw,)](*p1, *p2, *p3, num_warps=nwps)
+
+
 def run_fused_compress_kv_write(
-    state_cache: torch.Tensor,  # [num_blocks, block_size, 2*coff*head_dim] fp32
-    token_to_req_indices: torch.Tensor,  # [N] int32
-    positions: torch.Tensor,  # [N] int64
-    slot_mapping: torch.Tensor,  # [N] int64 — state-pool slot per token
-    block_table: torch.Tensor,  # [B, max_state_blocks] int — state-pool block table
-    rms_norm_weight: torch.Tensor,  # [head_dim] bf16
+    state_cache: Optional[torch.Tensor],
+    token_to_req_indices: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    block_table: Optional[torch.Tensor],
+    rms_norm_weight: torch.Tensor,
     rms_norm_eps: float,
-    cos_sin_cache: torch.Tensor,  # [max_pos, rope_head_dim] fp32
-    kv_cache: torch.Tensor,  # [num_blocks, kv_block_size, ENTRY_BYTES] uint8 (per-block padded)
-    kv_slot_mapping: torch.Tensor,  # [N] int64 — KV-pool slot per token (-1 if non-boundary)
-    # Raw kv/score for the tokens supplied to this launch + ape table.
-    # In prefill these cover the current chunk (kv_raw.shape[0] = chunk
-    # length, NOT a batch dim — DSV4 prefill is bsz=1). The kernel reads
-    # from them whenever ``flat_idx = pos - seq_start`` falls in
-    # ``[0, kv_raw.shape[0])``; positions before ``seq_start`` are
-    # prefix-cache hits and route to the state pool via block_table.
-    kv_raw: torch.Tensor,  # [n_raw, (1+overlap)*head_dim], row-strided OK
-    score_raw: torch.Tensor,  # [n_raw, (1+overlap)*head_dim], row-strided OK
-    ape: torch.Tensor,  # [compress_ratio, (1+overlap)*head_dim] fp32
-    seq_start: int,  # absolute position of kv_raw[0] (prefill: == sp_int)
-    disable_raw_path: bool = False,  # decode path: skip raw, read cache only
+    cos_sin_cache: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_slot_mapping: torch.Tensor,
+    kv_raw: torch.Tensor,
+    score_raw: torch.Tensor,
+    ape: torch.Tensor,
+    seq_start: int,
+    disable_raw_path: bool = False,
     *,
     head_dim: int,
     rope_head_dim: int,
     compress_ratio: int,
     overlap: bool,
-    # Phase-3a part 4c — varlen raw path. When both arrays are passed
-    # (and ``disable_raw_path=False``) the kernel computes per-request
-    # ``flat_idx`` so B>1 batched prefill keeps the raw fast path that
-    # avoids state-cache readback. Scalar ``seq_start`` is
-    # ignored in that mode.
-    seq_start_per_req: Optional[torch.Tensor] = None,  # [B] int64
-    cu_seq_per_req: Optional[torch.Tensor] = None,  # [B+1] int64
+    seq_start_per_req: Optional[torch.Tensor] = None,
+    cu_seq_per_req: Optional[torch.Tensor] = None,
     state_tokens_per_block: int,
+    may_use_cache: bool = True,
+    unpad_restore: Optional[torch.Tensor] = None,
+    active_token_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    """Boundary-token compress→norm→rope→fp8 quant→KV-pool store.
-
-    For each boundary token (``(position+1) % compress_ratio == 0``), the
-    kernel gathers the prior ``(1+overlap)*compress_ratio`` positions of
-    kv/score, softmax-reduces over positions, RMSNorms, FP8-quantises the
-    nope segment + RoPEs the rope segment, and writes the result into
-    ``kv_cache`` at ``kv_slot_mapping[t]``. Non-boundary tokens self-skip
-    (early-exit); pass a flat ``[N_tok]`` slot_mapping.
-
-    Source dispatch for each gathered position is described in the module
-    docstring. The wrapper materialises ``n_raw`` from ``kv_raw.shape[0]``
-    (or 0 if ``disable_raw_path``) and forwards everything else verbatim.
-    """
-    N = int(slot_mapping.shape[0])
-    if N == 0:
+    """Boundary-token compress->norm->rope->fp8 quant->KV-pool store."""
+    raw_up = None if disable_raw_path else unpad_restore
+    nw, ua, aa, uu, up_arg = _resolve_active_and_unpad(
+        int(slot_mapping.shape[0]), positions, active_token_indices, raw_up
+    )
+    if nw == 0:
         return
-    cfg = _FUSED_CONSTEXPR_BY_HEAD_DIM.get(head_dim)
-    if cfg is None:
-        raise ValueError(f"Unsupported head_dim {head_dim} for fused compressor write")
-
-    state_width = int(state_cache.shape[-1] // 2)
-    state_ring_entries = int(state_cache.shape[1])
-    state_block_size = state_tokens_per_block
-    kv_block_size = int(kv_cache.shape[1])
-    kv_block_stride = int(kv_cache.stride(0))
-    n_raw = 0 if disable_raw_path else int(kv_raw.shape[0])
-
-    batched = (
-        not disable_raw_path
-        and seq_start_per_req is not None
-        and cu_seq_per_req is not None
-    )
-    if batched:
-        seq_start_per_req = seq_start_per_req.contiguous()
-        cu_seq_per_req = cu_seq_per_req.contiguous()
+    if head_dim not in _FUSED_CONSTEXPR_BY_HEAD_DIM:
+        raise ValueError(f"Unsupported head_dim {head_dim}")
+    cfg = _FUSED_CONSTEXPR_BY_HEAD_DIM[head_dim]
+    if kv_raw.dtype != torch.float32 or score_raw.dtype != torch.float32:
+        raise TypeError("run_fused_compress_kv_write requires float32 kv_raw/score_raw")
+    bt = block_table
+    bt_ok = bt is None or (bt.dim() == 2 and bt.shape[1] > 0 and bt.stride(0) > 0)
+    eff_c = bool(may_use_cache) and bt_ok
+    if eff_c:
+        if state_cache is None or bt is None:
+            raise ValueError(
+                "state_cache and block_table are required when may_use_cache=True"
+            )
+        sc_al = sc_arg = state_cache.contiguous()
+        assert sc_arg.dtype == kv_raw.dtype == score_raw.dtype
+        assert int(sc_arg.shape[-1]) == 2 * (1 + int(overlap)) * head_dim
+        ring, nsb = int(sc_arg.shape[1]), int(sc_arg.shape[0])
+        bt_arg, bts = bt, int(bt.stride(0))
     else:
-        # Triton requires a non-None pointer arg even when BATCHED=False.
-        # Pass ``positions`` as a stand-in — the kernel never reads from
-        # these tensors when BATCHED=False, but the launcher needs a
-        # valid CUDA address to bind.
-        seq_start_per_req = positions
-        cu_seq_per_req = positions
-
-    if head_dim == 512:
-        kernel = _fused_kv_compress_norm_rope_insert_sparse_attn
-    else:
-        kernel = _fused_kv_compress_norm_rope_insert_indexer_attn
-
-    kernel[(N,)](
-        state_cache,
-        state_cache.stride(0),
-        state_cache.stride(1),
-        token_to_req_indices,
-        positions,
-        slot_mapping,
-        block_table,
-        block_table.stride(0),
-        state_block_size,
-        # raw path
-        kv_raw,
-        kv_raw.stride(0),
-        score_raw,
-        score_raw.stride(0),
-        ape,
-        ape.stride(0),
-        seq_start,
-        n_raw,
-        seq_start_per_req,
-        cu_seq_per_req,
-        rms_norm_weight,
-        rms_norm_eps,
-        cos_sin_cache,
-        cos_sin_cache.stride(0),
-        kv_cache,
-        kv_slot_mapping,
-        kv_block_size,
-        HEAD_SIZE=head_dim,
-        TRITON_BLOCK_SIZE=triton.next_power_of_2(head_dim),
-        STATE_WIDTH=state_width,
-        COMPRESS_RATIO=compress_ratio,
-        OVERLAP=overlap,
-        ROPE_HEAD_DIM=rope_head_dim,
-        FP8_MAX=448.0,
-        QUANT_BLOCK=cfg["quant_block"],
-        TOKEN_STRIDE=cfg["token_stride"],
-        SCALE_DIM=cfg["scale_dim"],
-        KV_BLOCK_STRIDE=kv_block_stride,
-        NUM_STATE_BLOCKS=int(state_cache.shape[0]),
-        NUM_KV_BLOCKS=int(kv_cache.shape[0]),
-        BATCHED=batched,
-        TRAP_INVALID_KV_ACCESS=True,
-        STATE_RING_ENTRIES=state_ring_entries,
-        num_warps=_fused_num_warps(head_dim, compress_ratio, cfg),
+        sc_al, nsb, bt_arg, bts = None, 0, positions, 1
+        sc_arg, ring = kv_raw, state_tokens_per_block
+    ap, kvc, ks_m, cs = ape.contiguous(), kv_cache, kv_slot_mapping, cos_sin_cache
+    cr, rhd, kbs = compress_ratio, rope_head_dim, int(kvc.shape[1])
+    k_stride, nkb = int(kvc.stride(0)), int(kvc.shape[0])
+    n_raw = 0 if disable_raw_path else int((raw_up if uu else kv_raw).shape[0])
+    ss_raw, cu_raw = seq_start_per_req, cu_seq_per_req
+    bat = not disable_raw_path and ss_raw is not None and cu_raw is not None
+    ss_arg = ss_raw.contiguous() if bat else positions
+    cu_arg = cu_raw.contiguous() if bat else positions
+    al4 = _is_16b_aligned(kv_raw, score_raw, ap, sc_al, head_dim)
+    a = (sc_arg, token_to_req_indices, positions, bt_arg, bts, state_tokens_per_block)
+    b = (kv_raw, kv_raw.stride(0), score_raw, score_raw.stride(0), ap, seq_start)
+    c = (n_raw, ss_arg, cu_arg)
+    if head_dim == 512 and cr == 128 and not overlap and ua:
+        ws = _get_hca_split_ws(nw, head_dim, kvc.device)
+        d = (ks_m, up_arg, aa, ws, nw, nsb, bat, ring, eff_c, uu, al4)
+        f1 = (positions, rms_norm_weight, rms_norm_eps, cs, cs.stride(0), kvc)
+        f2 = (ks_m, kbs, aa, ws, nw, rhd, k_stride, nkb, al4)
+        g1 = (nw, _HCA_SPLIT_GRID)
+        _hca_compress_split_stage1_kernel[g1](*a, *b, *c, *d, num_warps=4, num_stages=1)
+        _hca_compress_split_finalize_kernel[(nw,)](*f1, *f2, num_warps=4)
+        return
+    d1 = (rms_norm_weight, rms_norm_eps, cs, cs.stride(0), kvc, ks_m, kbs)
+    d2 = (up_arg, aa, nw, cr, overlap, rhd, k_stride, nsb, nkb)
+    d3 = (bat, ring, eff_c, uu, ua, al4)
+    is_sp = head_dim == 512
+    k = (
+        _fused_kv_compress_norm_rope_insert_sparse_attn
+        if is_sp
+        else _fused_kv_compress_norm_rope_insert_indexer_attn
     )
+    kw = {"num_warps": _fused_num_warps(head_dim, cr, cfg)}
+    if is_sp and cr >= 64:
+        kw["num_stages"] = 1
+    k[(nw,) if is_sp else (triton.cdiv(nw, 4),)](*a, *b, *c, *d1, *d2, *d3, **kw)
 
 
 def build_cos_sin_cache(freqs_cis: torch.Tensor) -> Tuple[torch.Tensor, int]:
-    """Pack ``freqs_cis [max_pos, rope_head_dim/2] complex64`` into the
-    ``[max_pos, rope_head_dim]`` fp32 cache that the fused kernels expect.
-
-    Layout (matches vLLM ``RotaryEmbedding.cos_sin_cache``):
-      - first ``HALF_ROPE = rope_head_dim // 2`` cols  → cos
-      - next  ``HALF_ROPE`` cols                       → sin
-    """
-    assert (
-        freqs_cis.dtype == torch.complex64
-    ), f"freqs_cis must be complex64, got {freqs_cis.dtype}"
-    cos = freqs_cis.real.contiguous().to(torch.float32)
-    sin = freqs_cis.imag.contiguous().to(torch.float32)
-    cache = torch.cat([cos, sin], dim=-1).contiguous()
-    rope_head_dim = int(cache.shape[-1])
-    return cache, rope_head_dim
+    """Pack ``freqs_cis [max_pos, rope_head_dim/2] complex64`` to ``[max_pos, rope_head_dim]`` fp32."""
+    dt = freqs_cis.dtype
+    assert dt == torch.complex64, f"freqs_cis must be complex64, got {dt}"
+    c = torch.cat((freqs_cis.real, freqs_cis.imag), dim=-1).float().contiguous()
+    return c, int(c.shape[-1])

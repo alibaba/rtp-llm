@@ -1,14 +1,22 @@
-py_test(
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+
+cuda13_sm100_py_test(
+    name = "fast_launch_test",
+    srcs = ["fast_launch_test.py"],
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:fast_launch",
+        "//rtp_llm:testlib",
+    ],
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
     name = "legacy_fp8_indexer_score_test",
     srcs = ["legacy_fp8_indexer_score_test.py"],
     deps = ["//rtp_llm:testlib"],
-    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
-    tags = ["SM103_CU13"],
-    target_compatible_with = select({
-        "@//:using_cuda13_x86": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
+    only_x86 = True,
 )
+
 py_test(
     name = "linear_replay_test",
     srcs = ["linear_replay_test.py"],

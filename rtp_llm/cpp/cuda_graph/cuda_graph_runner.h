@@ -248,7 +248,9 @@ private:
     // Common memory hold creation logic
     CaptureMemoryHold createCaptureMemoryHold(PyModelInputs& inputs, int tokens_count);
     void              initKernelInternalMemory();
-    py::object prepareFmhaImpl(const PyModelInputs& inputs, bool is_cuda_graph, bool* requires_uniform = nullptr);
+    py::object        prepareFmhaImpl(const PyModelInputs& inputs, bool is_cuda_graph, bool* requires_uniform = nullptr);
+    void              bindGraphFmhaImpl(int key);
+    void              refreshGraphFmhaFlags(int key);
     void              logCudaGraphPoolMemory(const char* phase);
     void              setPositionEncoding(torch::Tensor position_encoding) override;
     void              setTokenTypeEmbedding(torch::Tensor token_type_embedding) override;

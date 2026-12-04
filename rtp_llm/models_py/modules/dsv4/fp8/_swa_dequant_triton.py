@@ -1,634 +1,216 @@
-"""DSV4 SWA FP8 KV cache → BF16 dequant + gather (prefill side).
-
-Vendored from vLLM ``vllm/v1/attention/ops/deepseek_v4_ops/cache_utils.py``
-``_dequantize_and_gather_k_kernel`` / ``dequantize_and_gather_k_cache``.
-The byte layout (584B/token = 448 fp8 e4m3fn + 128 bf16 + 8 ue8m0 scale
-bytes, with scales placed at the END of every block) is identical to
-RTP-LLM's existing decode-side ``fp8_kv_quant_decode_op.py`` / vLLM's
-``fp8_ds_mla``, so the same kernel reads both.
-
-Only used for prefill: decode reads packed FP8 directly via
-``flash_mla_with_kvcache(is_fp8_kvcache=True)`` and never dequantizes.
-Prefill goes through TileLang's ``sparse_attn`` which expects BF16 KV,
-so we dequant a per-request SWA window into a workspace buffer first
-(matches vLLM's prefill flow).
-"""
+"""DSV4 SWA FP8 KV cache -> BF16 dequant + gather (prefill side)."""
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Optional, Tuple
+from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
-from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_byte_sliced import (
-    CPByteSlicedSlotCompaction,
+from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_prefetch import (  # noqa: F401
+    CPByteSlicedSwaPrefixPending,
+    _acquire_cp_buffer,
+    _cp_tp_all_gather,
+    _fill_out_slices,
+    _prep_extract,
+    _scatter_cp_swa,
+    _sync_p,
+    _validate_runtime_gather_lens,
+    build_pre_gathered_swa_pending,
+    dequantize_and_gather_k_cache_slots_cp_byte_sliced,
+    extract_swa_local_slices,
+    prepare_dequantize_and_gather_k_cache_slots_cp_byte_sliced,
+    start_dequantize_and_gather_k_cache_slots_cp_byte_sliced,
+    wait_dequantize_and_gather_k_cache_slots_cp_byte_sliced,
 )
 
-
-@dataclass
-class CPByteSlicedSwaPrefixPending:
-    cp_size: int
-    B: int
-    W: int
-    offset: int
-    full_entries_per_block: int
-    gathered: torch.Tensor
-    unique_blocks: torch.Tensor
-    compact_slots: torch.Tensor
-    gather_lens: torch.Tensor
-    gather_lens_cpu: Tuple[int, ...]
-    work: Any
-    stream: Any
-    producer_stream: Any
-    completion_event: Any
-    local_slices: torch.Tensor
-    out: Optional[torch.Tensor] = None
-    out_stream: Any = None
-    ready_event: Any = None
-    work_waited: bool = False
-
-
-# Layout constants — must stay byte-aligned with
-# ``decode/fp8_kv_quant_decode_op.py`` and vLLM ``cache_utils.py``.
-NOPE_DIM = 448
-ROPE_DIM = 64
-HEAD_DIM = NOPE_DIM + ROPE_DIM  # 512
-TILE_SIZE = 64  # quant tile (UE8M0 scale per 64 NoPE elements)
-NOPE_TILES = NOPE_DIM // TILE_SIZE  # 7
-NOPE_BYTES = NOPE_DIM
-ROPE_BYTES = ROPE_DIM * 2  # bf16
-TOKEN_DATA_SIZE = NOPE_BYTES + ROPE_BYTES  # 576
-SCALE_BYTES_PER_TOKEN = 8  # 7 real + 1 padding
-ENTRY_BYTES = TOKEN_DATA_SIZE + SCALE_BYTES_PER_TOKEN  # 584
-FP8_MAX = 448.0
-_DIRECT_TRITON_SUPPORTED_CC_MAJORS = frozenset((9, 10))
+NOPE_DIM, ROPE_DIM, HEAD_DIM, TILE_SIZE, NOPE_TILES = 448, 64, 512, 64, 7
+TOKEN_DATA_SIZE, SCALE_BYTES_PER_TOKEN, ENTRY_BYTES = 576, 8, 584
+TILE_T, TILE_T_RESTORE, FP8_DIM_POW2, N_SCALE_GROUPS, _MIN_CARRY = 4, 2, 512, 8, 512
+_K_ND, _K_RD, _K_HD, _K_TS, _K_NT, _K_TDS = (
+    tl.constexpr(v) for v in (448, 64, 512, 64, 7, 576)
+)
+_K_SBT, _K_EB, _K_TT, _K_TTR, _K_FDP, _K_NSG = (
+    tl.constexpr(v) for v in (8, 584, 4, 2, 512, 8)
+)
 
 
 @lru_cache(maxsize=32)
-def _direct_triton_fast_path_supported_cached(
-    device_type: str, device_index: Optional[int]
-) -> bool:
-    if device_type != "cuda":
-        return False
+def _cc_ok(dt: str, idx: int | None) -> bool:
     try:
-        major, _ = torch.cuda.get_device_capability(device_index)
+        return dt == "cuda" and int(torch.cuda.get_device_capability(idx)[0]) in (9, 10)
     except Exception:
         return False
-    return int(major) in _DIRECT_TRITON_SUPPORTED_CC_MAJORS
 
 
 def direct_triton_fast_path_supported(device: torch.device) -> bool:
-    """Return whether direct DSV4 Triton paths support ``device``.
-
-    Capability discovery is cached by CUDA device index and never reads tensor
-    data, so checking the gate on the per-layer path does not introduce D2H
-    synchronization. Unsupported or unknown architectures retain the existing
-    PyTorch fallback.
-    """
-    device = torch.device(device)
-    return _direct_triton_fast_path_supported_cached(device.type, device.index)
-
-
-@triton.jit
-def _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS: tl.constexpr) -> None:
-    if TRAP_INVALID_KV_ACCESS:
-        tl.inline_asm_elementwise(
-            "trap; // dummy $0",
-            "=r",
-            [],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
-
-
-@triton.jit(do_not_specialize=["offset", "max_blocks_per_seq"])
-def _dequantize_and_gather_k_kernel(
-    out_ptr,
-    out_stride0,
-    out_stride1,
-    k_cache_ptr,
-    seq_lens_ptr,
-    block_table_ptr,
-    offset,
-    gather_lens_ptr,
-    max_blocks_per_seq,
-    fp8_dim: tl.constexpr,
-    bf16_dim: tl.constexpr,
-    scale_dim: tl.constexpr,
-    quant_block: tl.constexpr,
-    cache_block_size: tl.constexpr,
-    token_data_size: tl.constexpr,
-    block_stride: tl.constexpr,
-    num_cache_blocks: tl.constexpr,
-    output_dim: tl.constexpr,
-    fp8_max: tl.constexpr,
-    n_quant_blocks: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-):
-    """One program per (request, worker); workers stripe across the gathered
-    tokens in the request. Mirrors vLLM's kernel exactly — see the V4 paper
-    or vLLM's cache_utils.py for the math."""
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
-
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
-    if gather_lens_ptr is not None:  # noqa: SIM108
-        gather_len = tl.load(gather_lens_ptr + batch_idx)
-    else:
-        gather_len = seq_len
-    start_pos = seq_len - gather_len
-
-    for i in range(worker_id, gather_len, num_workers):
-        pos = start_pos + i
-        block_in_seq = pos // cache_block_size
-        pos_in_block = pos % cache_block_size
-
-        if pos < 0:
-            _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-        if block_in_seq >= max_blocks_per_seq:
-            _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
-        physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)
-        if physical_block_idx < 0:
-            _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-        if physical_block_idx >= num_cache_blocks:
-            _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-        # int64: physical_block_idx * block_stride can exceed 2^31 with many
-        # KV-cache blocks. Match vLLM.
-        cache_block_ptr = k_cache_ptr + physical_block_idx.to(tl.int64) * block_stride
-
-        token_data_ptr = cache_block_ptr + pos_in_block * token_data_size
-        token_scale_ptr = (
-            cache_block_ptr
-            + cache_block_size * token_data_size
-            + pos_in_block * scale_dim
-        )
-        token_fp8_ptr = token_data_ptr
-        token_bf16_ptr = token_data_ptr + fp8_dim
-
-        # Keep the row offset in int64. Production prefill workspaces can have
-        # very large per-request strides, so batch_idx * out_stride0 may exceed
-        # signed int32 even though the underlying tensor allocation is valid.
-        output_row = offset.to(tl.int64) + i.to(tl.int64)
-        output_row_ptr = (
-            out_ptr
-            + batch_idx.to(tl.int64) * out_stride0.to(tl.int64)
-            + output_row * out_stride1.to(tl.int64)
-        )
-
-        # NoPE dequant (7 tiles × 64 elements, UE8M0 scale per tile)
-        for qblock_idx in tl.static_range(n_quant_blocks):
-            qblock_start = qblock_idx * quant_block
-            if qblock_start < fp8_dim:
-                offsets = qblock_start + tl.arange(0, quant_block)
-                mask = offsets < fp8_dim
-
-                x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
-                x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-                x_float = x_fp8.to(tl.float32)
-
-                encoded_scale = tl.load(token_scale_ptr + qblock_idx)
-                exponent = encoded_scale.to(tl.float32) - 127.0
-                scale = tl.exp2(exponent)
-
-                x_dequant = x_float * scale
-                tl.store(output_row_ptr + offsets, x_dequant.to(tl.bfloat16), mask=mask)
-
-        # RoPE: bf16 passthrough
-        bf16_output_offset = fp8_dim
-        bf16_cache_ptr = token_bf16_ptr.to(tl.pointer_type(tl.bfloat16))
-        for j in tl.static_range(bf16_dim // 16):
-            chunk_offsets = j * 16 + tl.arange(0, 16)
-            bf16_vals = tl.load(bf16_cache_ptr + chunk_offsets)
-            tl.store(output_row_ptr + bf16_output_offset + chunk_offsets, bf16_vals)
-
-
-def dequantize_and_gather_k_cache(
-    out: torch.Tensor,
-    k_cache: torch.Tensor,
-    seq_lens: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
-    block_table: torch.Tensor,
-    block_size: int,
-    offset: int,
-) -> None:
-    """Dequantize + gather FP8 K cache into a BF16 workspace.
-
-    Direct port of vLLM ``dequantize_and_gather_k_cache``.
-
-    Args:
-      out:          ``[num_reqs, max_num_tokens, 512]`` bf16 — workspace; this
-                    function writes into ``out[:, offset:offset+gather_len, :]``.
-      k_cache:      ``[num_blocks, block_size, 584]`` uint8 — the FP8 SWA pool
-                    in ``fp8_ds_mla`` layout.
-      seq_lens:     ``[num_reqs]`` int — total tokens per request in ``k_cache``.
-      gather_lens:  optional ``[num_reqs]`` int — tokens to gather (suffix);
-                    ``None`` ⇒ gather all ``seq_lens[r]`` tokens for request r.
-      block_table:  ``[num_reqs, max_blocks_per_seq]`` int — physical block id
-                    per logical block per request.
-      block_size:   tokens per cache block (matches the 3D shape of k_cache).
-      offset:       column offset in ``out`` to start writing.
-    """
-    assert out.dim() == 3 and out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16
-    assert (
-        k_cache.dim() == 3
-        and k_cache.shape[-1] == ENTRY_BYTES
-        and k_cache.dtype == torch.uint8
-    )
-    # k_cache.stride(0) is in bytes (uint8 elements). The C++ side may pad
-    # the per-block stride to satisfy FlashMLA TMA alignment (e.g. 149504
-    # → 149760 for SWA bs=256), so this MUST come from the actual tensor
-    # stride and NOT be reconstructed as block_size * ENTRY_BYTES.
-    assert k_cache.stride(2) == 1 and k_cache.stride(1) == ENTRY_BYTES, (
-        "k_cache must be packed within each token (stride[1]=584, stride[2]=1); "
-        f"got stride={k_cache.stride()}"
-    )
-
-    # Caller invariant — int32 contig block tables; negative physical ids are
-    # rejected before launch.
-    assert block_table.dtype == torch.int32 and block_table.is_contiguous(), (
-        "block_table must be int32 and contiguous; "
-        f"got dtype={block_table.dtype} contig={block_table.is_contiguous()} "
-        f"dev={block_table.device} (k_cache dev={k_cache.device})"
-    )
-
-    num_reqs = seq_lens.shape[0]
-    NUM_WORKERS = 128
-    _dequantize_and_gather_k_kernel[(num_reqs, NUM_WORKERS)](
-        out,
-        out.stride(0),
-        out.stride(1),
-        k_cache,
-        seq_lens,
-        block_table,
-        offset,
-        gather_lens,
-        max_blocks_per_seq=block_table.shape[-1],
-        fp8_dim=NOPE_DIM,
-        bf16_dim=ROPE_DIM,
-        scale_dim=SCALE_BYTES_PER_TOKEN,
-        quant_block=TILE_SIZE,
-        cache_block_size=block_size,
-        token_data_size=TOKEN_DATA_SIZE,
-        block_stride=k_cache.stride(0),
-        num_cache_blocks=int(k_cache.shape[0]),
-        output_dim=HEAD_DIM,
-        fp8_max=FP8_MAX,
-        n_quant_blocks=NOPE_TILES,
-        TRAP_INVALID_KV_ACCESS=True,
-    )
-
-
-@triton.jit
-def _packed_slot_byte_ptr(
-    k_cache_ptr,
-    physical_block_idx,
-    full_byte_offset,
-    block_stride,
-    num_cache_blocks,
-    CP_RANK_MAJOR_RAW: tl.constexpr,
-):
-    if CP_RANK_MAJOR_RAW:
-        byte_rank = full_byte_offset // block_stride
-        byte_in_rank = full_byte_offset - byte_rank * block_stride
-        rank_major_row = byte_rank * num_cache_blocks + physical_block_idx
-        return k_cache_ptr + rank_major_row * block_stride + byte_in_rank
-    return k_cache_ptr + physical_block_idx * block_stride + full_byte_offset
-
-
-@triton.jit(
-    do_not_specialize=[
-        "out_stride0",
-        "out_stride1",
-        "slot_mapping_stride0",
-        "offset",
-        "max_gather_len",
-        "block_stride",
-        "num_cache_blocks",
-    ]
-)
-def _dequantize_and_gather_k_slots_kernel(
-    out_ptr,
-    out_stride0,
-    out_stride1,
-    k_cache_ptr,
-    slot_mapping_ptr,
-    slot_mapping_stride0,
-    offset,
-    gather_lens_ptr,
-    max_gather_len,
-    fp8_dim: tl.constexpr,
-    bf16_dim: tl.constexpr,
-    scale_dim: tl.constexpr,
-    quant_block: tl.constexpr,
-    cache_block_size: tl.constexpr,
-    token_data_size: tl.constexpr,
-    block_stride,
-    num_cache_blocks,
-    fp8_max: tl.constexpr,
-    n_quant_blocks: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-    CP_RANK_MAJOR_RAW: tl.constexpr,
-):
-    """Gather/dequant using pre-translated flat global slot ids.
-
-    ``slot < 0`` is the sentinel used by writers and metadata builders; it
-    zero-fills the output row and never touches the cache pointer.
-    """
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
-
-    if gather_lens_ptr is not None:  # noqa: SIM108
-        gather_len = tl.load(gather_lens_ptr + batch_idx)
-    else:
-        gather_len = max_gather_len
-
-    slot_row_ptr = slot_mapping_ptr + batch_idx.to(tl.int64) * slot_mapping_stride0
-
-    for i in range(worker_id, gather_len, num_workers):
-        slot = tl.load(slot_row_ptr + i).to(tl.int64)
-        output_row = offset.to(tl.int64) + i.to(tl.int64)
-        output_row_ptr = (
-            out_ptr
-            + batch_idx.to(tl.int64) * out_stride0.to(tl.int64)
-            + output_row * out_stride1.to(tl.int64)
-        )
-
-        if slot < 0:
-            for j in tl.static_range((fp8_dim + bf16_dim) // 16):
-                chunk_offsets = j * 16 + tl.arange(0, 16)
-                zero_vec = tl.zeros((16,), dtype=tl.bfloat16)
-                tl.store(output_row_ptr + chunk_offsets, zero_vec)
-        else:
-            physical_block_idx = slot // cache_block_size
-            pos_in_block = slot % cache_block_size
-
-            if physical_block_idx >= num_cache_blocks.to(tl.int64):
-                _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-            token_data_offset = pos_in_block * token_data_size
-            token_scale_offset = (
-                cache_block_size * token_data_size + pos_in_block * scale_dim
-            )
-
-            for qblock_idx in tl.static_range(n_quant_blocks):
-                qblock_start = qblock_idx * quant_block
-                if qblock_start < fp8_dim:
-                    offsets = qblock_start + tl.arange(0, quant_block)
-                    mask = offsets < fp8_dim
-
-                    token_fp8_ptr = _packed_slot_byte_ptr(
-                        k_cache_ptr,
-                        physical_block_idx,
-                        token_data_offset + offsets,
-                        block_stride,
-                        num_cache_blocks,
-                        CP_RANK_MAJOR_RAW,
-                    )
-                    x_uint8 = tl.load(token_fp8_ptr, mask=mask, other=0)
-                    x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-                    x_float = x_fp8.to(tl.float32)
-
-                    token_scale_ptr = _packed_slot_byte_ptr(
-                        k_cache_ptr,
-                        physical_block_idx,
-                        token_scale_offset + qblock_idx,
-                        block_stride,
-                        num_cache_blocks,
-                        CP_RANK_MAJOR_RAW,
-                    )
-                    encoded_scale = tl.load(token_scale_ptr)
-                    exponent = encoded_scale.to(tl.float32) - 127.0
-                    scale = tl.exp2(exponent)
-
-                    x_dequant = x_float * scale
-                    tl.store(
-                        output_row_ptr + offsets, x_dequant.to(tl.bfloat16), mask=mask
-                    )
-
-            bf16_output_offset = fp8_dim
-            for j in tl.static_range(bf16_dim // 16):
-                chunk_offsets = j * 16 + tl.arange(0, 16)
-                bf16_byte_offsets = token_data_offset + fp8_dim + chunk_offsets * 2
-                bf16_cache_ptr = _packed_slot_byte_ptr(
-                    k_cache_ptr,
-                    physical_block_idx,
-                    bf16_byte_offsets,
-                    block_stride,
-                    num_cache_blocks,
-                    CP_RANK_MAJOR_RAW,
-                ).to(tl.pointer_type(tl.bfloat16))
-                bf16_vals = tl.load(bf16_cache_ptr)
-                tl.store(output_row_ptr + bf16_output_offset + chunk_offsets, bf16_vals)
-
-
-def _launch_dequantize_and_gather_k_slots_unchecked(
-    out: torch.Tensor,
-    k_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
-    offset: int,
-    *,
-    cache_block_size: int,
-    block_stride: int,
-    num_cache_blocks: int,
-    cp_rank_major_raw: bool,
-) -> None:
-    """Launch after the caller has established the packed-slot contracts."""
-    batch_size = int(slot_mapping.shape[0])
-    max_gather_len = int(slot_mapping.shape[1])
-    if batch_size == 0 or max_gather_len == 0:
-        return
-
-    num_workers = 128
-    _dequantize_and_gather_k_slots_kernel[(batch_size, num_workers)](
-        out,
-        out.stride(0),
-        out.stride(1),
-        k_cache,
-        slot_mapping,
-        slot_mapping.stride(0),
-        int(offset),
-        gather_lens,
-        max_gather_len,
-        fp8_dim=NOPE_DIM,
-        bf16_dim=ROPE_DIM,
-        scale_dim=SCALE_BYTES_PER_TOKEN,
-        quant_block=TILE_SIZE,
-        cache_block_size=int(cache_block_size),
-        token_data_size=TOKEN_DATA_SIZE,
-        block_stride=int(block_stride),
-        num_cache_blocks=int(num_cache_blocks),
-        fp8_max=FP8_MAX,
-        n_quant_blocks=NOPE_TILES,
-        TRAP_INVALID_KV_ACCESS=True,
-        CP_RANK_MAJOR_RAW=bool(cp_rank_major_raw),
-    )
-
-
-def _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked(
-    out: torch.Tensor,
-    gathered: torch.Tensor,
-    compact_slots: torch.Tensor,
-    gather_lens: torch.Tensor,
-    offset: int,
-    *,
-    full_entries_per_block: int,
-    num_unique_blocks: int,
-) -> None:
-    """Launch after start/compaction established rank-major raw contracts."""
-    _launch_dequantize_and_gather_k_slots_unchecked(
-        out,
-        gathered,
-        compact_slots,
-        gather_lens,
-        offset,
-        cache_block_size=int(full_entries_per_block),
-        block_stride=int(gathered.shape[1]),
-        num_cache_blocks=int(num_unique_blocks),
-        cp_rank_major_raw=True,
-    )
-
-
-def dequantize_and_gather_k_cache_slots(
-    out: torch.Tensor,
-    k_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
-    offset: int,
-) -> None:
-    """Dequantize + gather FP8 K cache using flat global slot ids.
-
-    ``slot_mapping`` is request-major ``[B, max_gather_len]``. Entries with
-    ``-1`` zero-fill the corresponding output row and skip all cache reads.
-    This is the SWA prefill path for layouts where block-table row coverage
-    differs from the per-block ring entry count.
-    """
-    assert out.dim() == 3 and out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16
-    assert (
-        k_cache.dim() == 3
-        and k_cache.shape[-1] == ENTRY_BYTES
-        and k_cache.dtype == torch.uint8
-    )
-    assert k_cache.stride(2) == 1 and k_cache.stride(1) == ENTRY_BYTES, (
-        "k_cache must be packed within each token (stride[1]=584, stride[2]=1); "
-        f"got stride={k_cache.stride()}"
-    )
-    assert (
-        slot_mapping.dim() == 2
-    ), f"slot_mapping must be [num_reqs, max_gather_len], got {slot_mapping.shape}"
-    assert int(slot_mapping.shape[0]) == int(out.shape[0]), (
-        f"slot_mapping batch ({slot_mapping.shape[0]}) must match out batch "
-        f"({out.shape[0]})"
-    )
-    if gather_lens is not None:
-        assert int(gather_lens.shape[0]) == int(slot_mapping.shape[0]), (
-            f"gather_lens batch ({gather_lens.shape[0]}) must match slot_mapping "
-            f"batch ({slot_mapping.shape[0]})"
-        )
-
-    max_gather_len = int(slot_mapping.shape[1])
-    if max_gather_len == 0 or int(slot_mapping.shape[0]) == 0:
-        return
-
-    slots_i64 = slot_mapping.to(device=out.device, dtype=torch.int64).contiguous()
-    gather_lens_i32 = (
-        None
-        if gather_lens is None
-        else gather_lens.to(device=out.device, dtype=torch.int32).contiguous()
-    )
-
-    _launch_dequantize_and_gather_k_slots_unchecked(
-        out,
-        k_cache,
-        slots_i64,
-        gather_lens_i32,
-        offset,
-        cache_block_size=int(k_cache.shape[1]),
-        block_stride=int(k_cache.stride(0)),
-        num_cache_blocks=int(k_cache.shape[0]),
-        cp_rank_major_raw=False,
-    )
+    d = torch.device(device)
+    return _cc_ok(d.type, d.index)
 
 
 def cp_swa_direct_dequant_scatter_enabled() -> bool:
-    """Whether CP byte-sliced SWA dequant writes directly to the workspace."""
-    return os.environ.get("DSV4_CP_SWA_DIRECT_DEQUANT_SCATTER", "1") != "0"
-
-
-def try_dequantize_and_gather_k_cache_slots_to_workspace(
-    out: torch.Tensor,
-    k_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    gather_lens: torch.Tensor,
-    offset: int,
-) -> bool:
-    """Dequantize compact slots directly into their final workspace rows.
-
-    Unsupported layouts return ``False`` without modifying ``out``. The
-    caller can then retain the previous temporary-dequant + copy fallback.
-    """
-    if not cp_swa_direct_dequant_scatter_enabled():
-        return False
-    if not direct_triton_fast_path_supported(out.device):
-        return False
-
-    tensors = (out, k_cache, slot_mapping, gather_lens)
-    if (
-        any(not tensor.is_cuda for tensor in tensors)
-        or any(tensor.device != out.device for tensor in tensors[1:])
-        or out.dim() != 3
-        or out.dtype != torch.bfloat16
-        or int(out.shape[-1]) != HEAD_DIM
-        or int(out.stride(2)) != 1
-        or k_cache.dim() != 3
-        or k_cache.dtype != torch.uint8
-        or int(k_cache.shape[-1]) != ENTRY_BYTES
-        or int(k_cache.stride(2)) != 1
-        or int(k_cache.stride(1)) != ENTRY_BYTES
-        or int(k_cache.shape[0]) <= 0
-        or int(k_cache.shape[1]) <= 0
-        or slot_mapping.dim() != 2
-        or slot_mapping.dtype != torch.int64
-        or not slot_mapping.is_contiguous()
-        or int(slot_mapping.shape[0]) != int(out.shape[0])
-        or gather_lens.dim() != 1
-        or gather_lens.dtype != torch.int32
-        or not gather_lens.is_contiguous()
-        or int(gather_lens.shape[0]) != int(slot_mapping.shape[0])
-        or int(offset) < 0
-        or int(offset) + int(slot_mapping.shape[1]) > int(out.shape[1])
-    ):
-        return False
-
-    batch_size = int(slot_mapping.shape[0])
-    max_gather_len = int(slot_mapping.shape[1])
-    if batch_size == 0 or max_gather_len == 0:
-        return True
-
-    _launch_dequantize_and_gather_k_slots_unchecked(
-        out,
-        k_cache,
-        slot_mapping,
-        gather_lens,
-        offset,
-        cache_block_size=int(k_cache.shape[1]),
-        block_stride=int(k_cache.stride(0)),
-        num_cache_blocks=int(k_cache.shape[0]),
-        cp_rank_major_raw=False,
-    )
     return True
+
+
+def cp_direct_flat_pack_enabled() -> bool:
+    return True
+
+
+@triton.jit
+def _trap_invalid_kv_access(TRAP: tl.constexpr) -> None:
+    if TRAP:
+        tl.inline_asm_elementwise(
+            "trap; // dummy $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+
+
+def build_dequant_cu_tiles_from_host(
+    lens_host: Any, device: torch.device, tile_t: int = TILE_T
+):
+    cu, acc = [0], 0
+    for v in lens_host:
+        acc += (int(v) + tile_t - 1) // tile_t if int(v) > 0 else 0
+        cu.append(acc)
+    return torch.tensor(cu, dtype=torch.int32, device=device), acc
+
+
+def build_dequant_cu_tiles_device(lens, tile_t: int = TILE_T) -> torch.Tensor:
+    cu = torch.zeros(int(lens.numel()) + 1, dtype=torch.int32, device=lens.device)
+    if lens.numel() > 0:
+        t = (lens.to(torch.int32).clamp_min(0) + tile_t - 1) // tile_t
+        torch.cumsum(t, dim=0, dtype=torch.int32, out=cu[1:])
+    return cu
+
+
+@triton.jit
+def _sp2d(kc, phys, roff, cols, bs, nblk, RM: tl.constexpr, GC: tl.constexpr):
+    if RM:
+        br = roff // bs
+        rel = (roff - br * bs)[:, None] + cols.to(tl.int64)[None, :]
+        c = (rel >= bs).to(tl.int64) if GC else rel // bs
+        b0 = (br[:, None] + c) * nblk * bs + phys[:, None] * bs
+        return kc + b0 + (rel - c * bs)
+    return kc + (phys * bs + roff)[:, None] + cols[None, :]
+
+
+@triton.jit
+def _dq_tile_2d(
+    out, oroff, kc, phys, td, ts, lm, sm, bs, nblk, RM: tl.constexpr, GC: tl.constexpr
+):
+    fc, sc = tl.arange(0, _K_FDP), tl.arange(0, _K_NSG)
+    rc, fm = tl.arange(0, _K_RD), lm[:, None] & (fc < _K_ND)[None, :]
+    xf = tl.load(_sp2d(kc, phys, td, fc, bs, nblk, RM, GC), mask=fm, other=0)
+    xf = xf.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    m_sc = lm[:, None] & (sc < _K_NT)[None, :]
+    es = tl.load(_sp2d(kc, phys, ts, sc, bs, nblk, RM, GC), mask=m_sc, other=0)
+    sc_f = tl.exp2(es.to(tl.float32) - 127.0)[:, :, None]
+    x3 = tl.reshape(xf, (_K_TT, _K_NSG, _K_TS)) * sc_f
+    xo = tl.reshape(x3, (_K_TT, _K_FDP)).to(tl.bfloat16)
+    m_st = sm[:, None] & (fc < _K_ND)[None, :]
+    tl.store(out + oroff[:, None] + fc[None, :], xo, mask=m_st)
+    rp = _sp2d(kc, phys, td + _K_ND, rc * 2, bs, nblk, RM, GC)
+    rb = tl.load(rp.to(tl.pointer_type(tl.bfloat16)), mask=lm[:, None], other=0)
+    tl.store(out + oroff[:, None] + _K_ND + rc[None, :], rb, mask=sm[:, None])
+
+
+@triton.jit
+def _dq_row_1d(or_, fp, sp, bp, ok):
+    fc, sc = tl.arange(0, _K_FDP), tl.arange(0, _K_NSG)
+    rc, fm = tl.arange(0, _K_RD), ok & (fc < _K_ND)
+    xf = tl.load(fp + fc, mask=fm, other=0).to(tl.float8e4nv, bitcast=True)
+    es = tl.load(sp + sc, mask=ok & (sc < _K_NT), other=0)
+    x2 = tl.reshape(xf.to(tl.float32), (_K_NSG, _K_TS))
+    xo = tl.reshape(x2 * tl.exp2(es.to(tl.float32) - 127.0)[:, None], (_K_FDP,))
+    tl.store(or_ + fc, xo.to(tl.bfloat16), mask=fm)
+    rb = tl.load(bp.to(tl.pointer_type(tl.bfloat16)) + rc, mask=ok, other=0)
+    tl.store(or_ + _K_ND + rc, rb, mask=ok)
+
+
+@triton.jit
+def _copy_entry(or_, td, ts, m):
+    do, so = tl.arange(0, 1024), tl.arange(0, 8)
+    dm, sm = do < _K_TDS, so < _K_SBT
+    tl.store(or_ + do, tl.load(td + do, mask=m & dm, other=0), mask=dm)
+    v = tl.load(ts + so, mask=m & sm, other=0)
+    tl.store(or_ + _K_TDS + so, v, mask=sm)
+
+
+@triton.jit(do_not_specialize=["os0", "os1", "off", "mb", "s0", "bs_s", "nb", "nr"])
+def _dequantize_and_gather_k_kernel(
+    out,
+    os0,
+    os1,
+    kc,
+    a1,
+    a2,
+    off,
+    glp,
+    mb,
+    s0,
+    cut,
+    cud,
+    nr,
+    bs: tl.constexpr,
+    bs_s,
+    nb,
+    TRAP: tl.constexpr,
+    SLOTS: tl.constexpr,
+    RM: tl.constexpr,
+    GC: tl.constexpr,
+    FL: tl.constexpr,
+    CD: tl.constexpr,
+):
+    if FL:
+        tid = tl.program_id(0)
+        lo, hi = tid * 0, tid * 0 + nr
+        while hi - lo > 1:
+            mid = (lo + hi) >> 1
+            lt = tid < tl.load(cut + mid)
+            hi, lo = tl.where(lt, mid, hi), tl.where(lt, lo, mid)
+        b, wid, nw = lo, tid - tl.load(cut + lo), 1
+    else:
+        b, wid, nw = tl.program_id(0), tl.program_id(1), tl.num_programs(1)
+    if SLOTS:
+        gl = tl.load(glp + b) if glp is not None else mb
+        srp = a1 + b.to(tl.int64) * s0
+    else:
+        sl = tl.load(a1 + b)
+        gl = tl.load(glp + b) if glp is not None else sl
+        sp = sl - gl
+    nt_raw = (gl + _K_TT - 1) // _K_TT
+    nt = tl.minimum(nt_raw, wid + 1) if FL else nt_raw
+    o64, st0, st1 = off.to(tl.int64), os0.to(tl.int64), os1.to(tl.int64)
+    for tile in range(wid, nt, nw):
+        iv = tile * _K_TT + tl.arange(0, _K_TT)
+        rv = iv < gl
+        if SLOTS:
+            slts = tl.load(srp + iv, mask=rv, other=-1).to(tl.int64)
+            sv, px = slts >= 0, slts // bs
+            if tl.max((sv & (px >= nb.to(tl.int64))).to(tl.int32), axis=0) > 0:
+                _trap_invalid_kv_access(TRAP)
+            phys, pos, lm = tl.where(sv, px, 0), tl.where(sv, slts % bs, 0), rv & sv
+        else:
+            pv = sp + iv
+            pr = tl.where(rv, pv, 0)
+            bis = pr // bs
+            if tl.max((rv & ((pv < 0) | (bis >= mb))).to(tl.int32), axis=0) > 0:
+                _trap_invalid_kv_access(TRAP)
+            px = tl.load(a2 + b * mb + bis, mask=rv, other=0)
+            if tl.max((rv & ((px < 0) | (px >= nb))).to(tl.int32), axis=0) > 0:
+                _trap_invalid_kv_access(TRAP)
+            phys, pos, lm = px.to(tl.int64), (pr % bs).to(tl.int64), rv
+        orow = o64 + iv.to(tl.int64)
+        if CD:
+            oro = (tl.load(cud + b).to(tl.int64) + orow) * st0
+        else:
+            oro = b.to(tl.int64) * st0 + orow * st1
+        td, ts = pos * _K_TDS, bs * _K_TDS + pos * _K_SBT
+        _dq_tile_2d(out, oro, kc, phys, td, ts, lm, rv, bs_s, nb, RM, GC)
+
+
+_dequantize_and_gather_k_slots_kernel = _dequantize_and_gather_k_kernel
 
 
 @triton.jit(
@@ -651,231 +233,314 @@ def _gather_k_cache_packed_kernel(
     gather_lens_ptr,
     max_blocks_per_seq,
     cache_block_size: tl.constexpr,
-    token_data_size: tl.constexpr,
-    scale_dim: tl.constexpr,
     block_stride,
 ):
-    """Gather paged FP8 cache into true per-token packed slots.
+    b, wid, nw = tl.program_id(0), tl.program_id(1), tl.num_programs(1)
+    sl = tl.load(seq_lens_ptr + b)
+    gl = tl.load(gather_lens_ptr + b) if gather_lens_ptr is not None else sl
+    sp, bt_row = sl - gl, block_table_ptr + b.to(tl.int64) * max_blocks_per_seq.to(
+        tl.int64
+    )
+    s0, s1 = out_stride0.to(tl.int64), out_stride1.to(tl.int64)
+    o64, bsz, bs_s = offset.to(tl.int64), cache_block_size, block_stride.to(tl.int64)
+    for i in range(wid, gl, nw):
+        pos = sp + i
+        px = tl.load(bt_row + pos // bsz)
+        tl.device_assert(px >= 0, "block_table contains -1")
+        pib, cb = pos % bsz, k_cache_ptr + px.to(tl.int64) * bs_s
+        orow = out_ptr + b.to(tl.int64) * s0 + (o64 + i.to(tl.int64)) * s1
+        td = cb + pib * _K_TDS
+        ts = cb + bsz * _K_TDS + pib * _K_SBT
+        _copy_entry(orow, td, ts, True)
 
-    The physical block layout stores all token data first and all per-token
-    scales at the end of the block. The output layout is compact per token:
-    ``[448 fp8 NoPE | 128 bf16 RoPE | 8 UE8M0 scale]``.
-    """
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
 
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
-    if gather_lens_ptr is not None:  # noqa: SIM108
-        gather_len = tl.load(gather_lens_ptr + batch_idx)
+@triton.jit(do_not_specialize=["bsz", "t_loc", "bt_sb", "mb", "cbs", "csb", "nblk"])
+def _gather_k_cache_packed_to_flat_kernel(
+    out,
+    kc,
+    bt,
+    pad_l,
+    act_l,
+    bsz,
+    t_loc,
+    bt_sb,
+    mb,
+    cbs,
+    csb,
+    nblk,
+    BB: tl.constexpr,
+    TRAP: tl.constexpr,
+):
+    tid = tl.program_id(0).to(tl.int64)
+    if tid >= t_loc:
+        return
+    bo = tl.arange(0, BB)
+    bm = bo < bsz
+    pl = tl.load(pad_l + bo, mask=bm, other=0).to(tl.int64)
+    pe = tl.cumsum(pl, axis=0)
+    b = tl.sum((tid >= pe).to(tl.int32), axis=0)
+    mb_m = bo == b
+    tr = tid - tl.sum(tl.where(mb_m, pe - pl, 0), axis=0)
+    av = tl.load(act_l + bo, mask=bm, other=0).to(tl.int64)
+    al = tl.sum(tl.where(mb_m, av, 0), axis=0)
+    lb, vl = tr // cbs, (tr < al) & ((tr // cbs) < mb)
+    cx = tl.load(bt + b.to(tl.int64) * bt_sb + lb, mask=vl, other=-1).to(tl.int64)
+    vb = vl & (cx >= 0) & (cx < nblk)
+    if vl & ~vb:
+        _trap_invalid_kv_access(TRAP)
+    tib, cb = tr % cbs, kc + tl.where(vb, cx, 0) * csb
+    td, ts = cb + tib * _K_TDS, cb + cbs * _K_TDS + tib * _K_SBT
+    _copy_entry(out + tid * _K_EB, td, ts, vb)
+
+
+@triton.jit(do_not_specialize=["os0", "n_tok"])
+def _dequantize_packed_k_cache_flat_kernel(out, os0, packed, n_tok):
+    toffs = tl.program_id(0).to(tl.int64) * _K_TT + tl.arange(0, _K_TT)
+    rv, toff = toffs < n_tok, toffs * _K_EB
+    zp = tl.zeros((_K_TT,), dtype=tl.int64)
+    orow, ts = toffs * os0.to(tl.int64), toff + _K_TDS
+    _dq_tile_2d(out, orow, packed, zp, toff, ts, rv, rv, 0, 1, False, False)
+
+
+@triton.jit(do_not_specialize=["os0", "os1", "obs", "orb", "gr", "bsz", "nt", "off"])
+def _restore_dequantize_scatter_packed_k_cache_flat_kernel(
+    out,
+    os0,
+    os1,
+    obs,
+    orb,
+    gat,
+    gr,
+    ridx,
+    slp,
+    cud,
+    bsz,
+    nt,
+    off,
+    BB: tl.constexpr,
+    CD: tl.constexpr,
+):
+    tb, bo = tl.program_id(0).to(tl.int64) * _K_TTR, tl.arange(0, BB)
+    sl = tl.load(slp + bo, mask=bo < bsz, other=0).to(tl.int64)
+    se = tl.cumsum(sl, axis=0)
+    ss, o64, s0, s1 = se - sl, off.to(tl.int64), os0.to(tl.int64), os1.to(tl.int64)
+    for lt in tl.static_range(_K_TTR):
+        t = tb + lt
+        tv, b = t < nt, tl.sum((t >= se).to(tl.int32), axis=0)
+        vb, mb = tv & (b >= 0) & (b < bsz), bo == b
+        ssl, tr = tl.sum(tl.where(mb, sl, 0), axis=0), t - tl.sum(
+            tl.where(mb, ss, 0), axis=0
+        )
+        sb = tl.where(vb, b, 0).to(tl.int64)
+        dr = (tl.load(cud + sb, mask=vb, other=0).to(tl.int64) if CD else 0) + o64 + tr
+        vd = vb & (ssl >= 0) & (tr >= 0) & (tr < ssl) & (dr >= 0) & (dr < orb)
+        vd = vd if CD else (vd & (b < obs))
+        dc = tl.where(vd, dr, 0)
+        op = out + (dc * s0 if CD else sb * s0 + dc * s1)
+        ri = tl.load(ridx + t, mask=tv, other=-1).to(tl.int64)
+        vr = tv & (ri >= 0) & (ri < gr)
+        tp = gat + tl.where(vr, ri, 0) * _K_EB
+        _dq_row_1d(op, tp, tp + _K_TDS, tp + _K_ND, vd & vr)
+
+
+@triton.jit(do_not_specialize=["out_stride0", "pool_block_stride", "num_cache_blocks"])
+def _dequantize_slots_kernel(
+    out_ptr,
+    out_stride0,
+    pool_ptr,
+    pool_block_stride,
+    slot_indices_ptr,
+    block_size: tl.constexpr,
+    num_cache_blocks,
+    TRAP: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    slot, orow = tl.load(slot_indices_ptr + pid), out_ptr + pid.to(
+        tl.int64
+    ) * out_stride0.to(tl.int64)
+    if slot < 0:
+        tl.store(orow + tl.arange(0, _K_HD), tl.zeros((_K_HD,), dtype=tl.bfloat16))
+        return
+    blk, off = (slot // block_size).to(tl.int64), slot % block_size
+    if blk < 0 or blk >= num_cache_blocks:
+        _trap_invalid_kv_access(TRAP)
+    cb = pool_ptr + blk * pool_block_stride.to(tl.int64)
+    td, ts = cb + off * _K_TDS, cb + block_size * _K_TDS + off * _K_SBT
+    _dq_row_1d(orow, td, ts, td + _K_ND, True)
+
+
+def _ok_cuda(t, dev, dt, d=None, cg=True) -> bool:
+    if not (t.is_cuda and t.device == dev and t.dtype == dt):
+        return False
+    return (d is None or t.dim() == d) and (not cg or t.is_contiguous())
+
+
+def _ok_kc(kc, dev=None) -> bool:
+    ok = kc.dim() == 3 and kc.shape[-1] == ENTRY_BYTES and kc.dtype == torch.uint8
+    ok = ok and kc.stride(2) == 1 and kc.stride(1) == ENTRY_BYTES
+    return ok and (dev is None or (kc.is_cuda and kc.device == dev))
+
+
+def _ok_direct_bf16(out, offset: int) -> bool:
+    dev = out.device
+    return (
+        direct_triton_fast_path_supported(dev)
+        and int(offset) >= 0
+        and _ok_cuda(out, dev, torch.bfloat16, cg=False)
+        and int(out.shape[-1]) == HEAD_DIM
+    )
+
+
+def _ok_out(out, B, cud, req=0, total=False, strict=False) -> bool:
+    assert not strict or (out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16)
+    if cud is not None:
+        ok = out.dim() == 2 and int(out.stride(1)) == 1
+        ok = ok and _ok_cuda(cud, out.device, torch.int32, 1) and int(cud.numel()) >= B
+        assert not strict or ok
+        return strict or (ok and (not total or req <= int(out.shape[0])))
+    ok = out.dim() == 3
+    if strict:
+        assert ok
+        return True
+    ok = ok and int(out.stride(2)) == 1 and req <= int(out.shape[1])
+    return ok and (int(out.shape[0]) >= B if total else B == int(out.shape[0]))
+
+
+def _launch_dq(out, kc, a1, a2, cfg, raw, tiles):
+    off, gl, mb, hint = cfg
+    nr, (cu_t, tt, cu_d) = int(a1.shape[0]), tiles
+    if nr == 0 or (cu_t is not None and tt is not None and int(tt) <= 0):
+        return
+    slots = a2 is None
+    if cu_t is not None and tt is not None:
+        assert (
+            _ok_cuda(cu_t, out.device, torch.int32, 1) and int(cu_t.numel()) == nr + 1
+        )
+        grid, fl, cua = (int(tt),), True, cu_t
     else:
-        gather_len = seq_len
-    start_pos = seq_len - gather_len
-
-    data_offsets = tl.arange(0, 1024)
-    data_mask = data_offsets < token_data_size
-    scale_offsets = tl.arange(0, 8)
-    scale_mask = scale_offsets < scale_dim
-
-    for i in range(worker_id, gather_len, num_workers):
-        pos = start_pos + i
-        block_in_seq = pos // cache_block_size
-        pos_in_block = pos % cache_block_size
-
-        block_table_row_ptr = block_table_ptr + batch_idx.to(
-            tl.int64
-        ) * max_blocks_per_seq.to(tl.int64)
-        physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)
-        tl.device_assert(physical_block_idx >= 0, "block_table contains -1")
-
-        cache_block_ptr = k_cache_ptr + physical_block_idx.to(
-            tl.int64
-        ) * block_stride.to(tl.int64)
-        token_data_ptr = cache_block_ptr + pos_in_block * token_data_size
-        token_scale_ptr = (
-            cache_block_ptr
-            + cache_block_size * token_data_size
-            + pos_in_block * scale_dim
-        )
-        output_row_ptr = (
-            out_ptr
-            + batch_idx.to(tl.int64) * out_stride0.to(tl.int64)
-            + (offset.to(tl.int64) + i.to(tl.int64)) * out_stride1.to(tl.int64)
-        )
-
-        data = tl.load(token_data_ptr + data_offsets, mask=data_mask, other=0)
-        tl.store(output_row_ptr + data_offsets, data, mask=data_mask)
-        scales = tl.load(token_scale_ptr + scale_offsets, mask=scale_mask, other=0)
-        tl.store(
-            output_row_ptr + token_data_size + scale_offsets,
-            scales,
-            mask=scale_mask,
-        )
+        tgt = max(128, (2048 + nr - 1) // nr)
+        cap = min(tgt, max(1, (int(hint) + TILE_T - 1) // TILE_T)) if hint > 0 else tgt
+        grid, fl, cua = (nr, min(1024, cap)), False, None
+    k3 = (int(kc.shape[1]), int(kc.stride(0)), int(kc.shape[0]))
+    bs, bs_s, nb = k3 if raw is None else raw
+    a2e, me, s0 = (a1, hint, int(a1.stride(0))) if slots else (a2, mb, 0)
+    p1 = (out, out.stride(0), out.stride(1), kc, a1, a2e, int(off))
+    p2 = (gl, me, s0, cua, cu_d, nr)
+    kw = {"bs": int(bs), "bs_s": int(bs_s), "nb": int(nb), "TRAP": True, "SLOTS": slots}
+    kw.update(
+        RM=raw is not None, GC=int(bs_s) >= _MIN_CARRY, FL=fl, CD=cu_d is not None
+    )
+    _dequantize_and_gather_k_kernel[grid](*p1, *p2, **kw, num_warps=4)
 
 
-def gather_k_cache_packed(
+def dequantize_and_gather_k_cache(
     out: torch.Tensor,
     k_cache: torch.Tensor,
     seq_lens: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
+    gather_lens: torch.Tensor | None,
     block_table: torch.Tensor,
     block_size: int,
     offset: int,
+    *,
+    cu_tiles=None,
+    total_tiles=None,
+    cu_dst_offsets=None,
+    max_tokens_hint: int = 0,
 ) -> None:
-    """Gather FP8 K cache into compact per-token packed slots.
-
-    Args mirror :func:`dequantize_and_gather_k_cache`, but ``out`` is
-    ``[B, max_tokens, 584] uint8`` rather than BF16.
-    """
-    assert out.dim() == 3 and out.shape[-1] == ENTRY_BYTES and out.dtype == torch.uint8
-    assert out.stride(2) == 1, f"out must have packed byte stride; got {out.stride()}"
-    assert (
-        k_cache.dim() == 3
-        and k_cache.shape[-1] == ENTRY_BYTES
-        and k_cache.dtype == torch.uint8
-    )
-    assert k_cache.stride(2) == 1 and k_cache.stride(1) == ENTRY_BYTES, (
-        "k_cache must be packed within each token (stride[1]=584, stride[2]=1); "
-        f"got stride={k_cache.stride()}"
-    )
-    assert (
-        block_table.dtype == torch.int32
-        and block_table.is_contiguous()
-        and block_table.device == k_cache.device
-    ), (
-        "block_table must be int32, contiguous, and on the same device as k_cache; "
-        f"got dtype={block_table.dtype} contig={block_table.is_contiguous()} "
-        f"dev={block_table.device} (k_cache dev={k_cache.device})"
-    )
-
-    NUM_WORKERS = 128
-    _gather_k_cache_packed_kernel[(seq_lens.shape[0], NUM_WORKERS)](
-        out,
-        out.stride(0),
-        out.stride(1),
-        k_cache,
-        seq_lens,
-        block_table,
-        offset,
-        gather_lens,
-        max_blocks_per_seq=block_table.shape[-1],
-        cache_block_size=block_size,
-        token_data_size=TOKEN_DATA_SIZE,
-        scale_dim=SCALE_BYTES_PER_TOKEN,
-        block_stride=k_cache.stride(0),
-    )
+    del block_size
+    kc, sl, bt, cu_d = k_cache, seq_lens, block_table, cu_dst_offsets
+    _ok_out(out, int(sl.shape[0]), cu_d, strict=True)
+    assert _ok_kc(kc) and bt.dtype == torch.int32 and bt.is_contiguous()
+    h = int(max_tokens_hint) or int(out.shape[0] if cu_d is not None else out.shape[1])
+    cfg = (offset, gather_lens, int(bt.shape[-1]), h)
+    _launch_dq(out, kc, sl, bt, cfg, None, (cu_tiles, total_tiles, cu_d))
 
 
-def cp_direct_flat_pack_enabled() -> bool:
-    """Whether CP pool reads use the direct rank-local flat gather."""
-    return os.environ.get("DSV4_CP_DIRECT_FLAT_PACK", "1") != "0"
-
-
-@triton.jit(
-    do_not_specialize=[
-        "batch_size",
-        "total_local_tokens",
-        "block_table_stride_b",
-        "max_blocks_per_request",
-        "cache_block_size",
-        "cache_stride_b",
-        "num_cache_blocks",
-    ]
-)
-def _gather_k_cache_packed_to_flat_kernel(
-    out_ptr,
-    k_cache_ptr,
-    block_table_ptr,
-    padded_lens_ptr,
-    actual_lens_ptr,
-    batch_size,
-    total_local_tokens,
-    block_table_stride_b,
-    max_blocks_per_request,
-    cache_block_size,
-    cache_stride_b,
-    num_cache_blocks,
-    token_data_size: tl.constexpr,
-    scale_dim: tl.constexpr,
-    entry_bytes: tl.constexpr,
-    BATCH_BLOCK: tl.constexpr,
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
+def _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked(
+    out,
+    gathered,
+    compact_slots,
+    gather_lens,
+    offset,
+    *,
+    full_entries_per_block,
+    num_unique_blocks,
+    cu_tiles=None,
+    total_tiles=None,
+    cu_dst_offsets=None,
 ):
-    """Gather grouped cache bytes directly into padded rank-local flat order."""
-    token_idx = tl.program_id(0).to(tl.int64)
-    if token_idx >= total_local_tokens:
-        return
+    cs, g, feb, ub = compact_slots, gathered, full_entries_per_block, num_unique_blocks
+    if int(cs.shape[0]) > 0 and (W := int(cs.shape[1])) > 0:
+        cfg, raw = (offset, gather_lens, 0, W), (feb, int(g.shape[1]), ub)
+        _launch_dq(out, g, cs, None, cfg, raw, (cu_tiles, total_tiles, cu_dst_offsets))
 
-    batch_offsets = tl.arange(0, BATCH_BLOCK)
-    batch_mask = batch_offsets < batch_size
-    padded_lens = tl.load(
-        padded_lens_ptr + batch_offsets, mask=batch_mask, other=0
-    ).to(tl.int64)
-    padded_ends = tl.cumsum(padded_lens, axis=0)
-    batch_idx = tl.sum((token_idx >= padded_ends).to(tl.int32), axis=0)
-    padded_start = tl.sum(
-        tl.where(batch_offsets == batch_idx, padded_ends - padded_lens, 0),
-        axis=0,
-    )
-    token_in_request = token_idx - padded_start
-    actual_len = tl.sum(
-        tl.where(
-            batch_offsets == batch_idx,
-            tl.load(actual_lens_ptr + batch_offsets, mask=batch_mask, other=0).to(
-                tl.int64
-            ),
-            0,
-        ),
-        axis=0,
-    )
 
-    is_actual = token_in_request < actual_len
-    logical_block_idx = token_in_request // cache_block_size
-    valid_table_lookup = is_actual & (logical_block_idx < max_blocks_per_request)
-    cache_block_idx = tl.load(
-        block_table_ptr
-        + batch_idx.to(tl.int64) * block_table_stride_b
-        + logical_block_idx,
-        mask=valid_table_lookup,
-        other=-1,
-    ).to(tl.int64)
-    valid_cache_block = (
-        valid_table_lookup
-        & (cache_block_idx >= 0)
-        & (cache_block_idx < num_cache_blocks)
+def dequantize_and_gather_k_cache_slots(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    gather_lens: torch.Tensor | None,
+    offset: int,
+    *,
+    cu_tiles=None,
+    total_tiles=None,
+    cu_dst_offsets=None,
+) -> None:
+    sm, kc, cu_d = slot_mapping, k_cache, cu_dst_offsets
+    assert sm.dim() == 2 and _ok_kc(kc)
+    B, W = int(sm.shape[0]), int(sm.shape[1])
+    _ok_out(out, B, cu_d, strict=True)
+    assert (cu_d is not None or B == int(out.shape[0])) and (
+        gather_lens is None or int(gather_lens.shape[0]) == B
     )
-    if valid_table_lookup & ~valid_cache_block:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
+    if B > 0 and W > 0:
+        sm_c = sm.to(device=out.device, dtype=torch.int64).contiguous()
+        gl = (
+            None
+            if gather_lens is None
+            else gather_lens.to(device=out.device, dtype=torch.int32).contiguous()
+        )
+        _launch_dq(
+            out, kc, sm_c, None, (offset, gl, 0, W), None, (cu_tiles, total_tiles, cu_d)
+        )
 
-    safe_cache_block_idx = tl.where(valid_cache_block, cache_block_idx, 0)
-    token_in_block = token_in_request % cache_block_size
-    cache_block_base = k_cache_ptr + safe_cache_block_idx * cache_stride_b
-    output_row = out_ptr + token_idx * entry_bytes
 
-    data_offsets = tl.arange(0, 1024)
-    data_mask = data_offsets < token_data_size
-    cache_data = tl.load(
-        cache_block_base + token_in_block * token_data_size + data_offsets,
-        mask=valid_cache_block & data_mask,
-        other=0,
-    )
-    tl.store(output_row + data_offsets, cache_data, mask=data_mask)
+def try_dequantize_and_gather_k_cache_slots_to_workspace(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    gather_lens: torch.Tensor,
+    offset: int,
+    *,
+    cu_tiles=None,
+    total_tiles=None,
+    cu_dst_offsets=None,
+) -> bool:
+    dev, kc, sm, gl = out.device, k_cache, slot_mapping, gather_lens
+    B, W = int(sm.shape[0]), int(sm.shape[1])
+    ok = _ok_direct_bf16(out, offset) and _ok_kc(kc, dev) and kc.shape[0] > 0
+    ok = ok and kc.shape[1] > 0 and _ok_cuda(sm, dev, torch.int64, 2)
+    ok = ok and _ok_cuda(gl, dev, torch.int32, 1) and int(gl.numel()) == B
+    if not (ok and _ok_out(out, B, cu_dst_offsets, int(offset) + W)):
+        return False
+    if B > 0 and W > 0:
+        tl = (cu_tiles, total_tiles, cu_dst_offsets)
+        _launch_dq(out, kc, sm, None, (offset, gl, 0, W), None, tl)
+    return True
 
-    scale_offsets = tl.arange(0, 8)
-    scale_mask = scale_offsets < scale_dim
-    cache_scales = tl.load(
-        cache_block_base
-        + cache_block_size * token_data_size
-        + token_in_block * scale_dim
-        + scale_offsets,
-        mask=valid_cache_block & scale_mask,
-        other=0,
-    )
-    tl.store(
-        output_row + token_data_size + scale_offsets,
-        cache_scales,
-        mask=scale_mask,
-    )
+
+def gather_k_cache_packed(
+    out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
+) -> None:
+    kc, sl, bt, gl, bs = k_cache, seq_lens, block_table, gather_lens, block_size
+    o_ok = out.dim() == 3 and out.shape[-1] == ENTRY_BYTES and out.dtype == torch.uint8
+    assert o_ok and out.stride(2) == 1 and _ok_kc(kc)
+    assert bt.dtype == torch.int32 and bt.is_contiguous() and bt.device == kc.device
+    if (nr := int(sl.shape[0])) > 0:
+        a1 = (out, out.stride(0), out.stride(1), kc, sl, bt)
+        _gather_k_cache_packed_kernel[(nr, 128)](
+            *a1, offset, gl, bt.shape[-1], bs, kc.stride(0)
+        )
 
 
 def try_gather_k_cache_packed_to_flat(
@@ -888,289 +553,45 @@ def try_gather_k_cache_packed_to_flat(
     block_size: int,
     has_actual_tokens: bool,
 ) -> bool:
-    """Fuse paged gather, zero padding, and flattening for CP all-gather.
-
-    Unsupported layouts return ``False`` without modifying ``out`` so callers
-    can use the previous padded-gather implementation as a fallback.
-    """
-    if not cp_direct_flat_pack_enabled():
-        return False
-    if not direct_triton_fast_path_supported(out.device):
-        return False
-
-    batch_size = int(per_req_padded_lens.numel())
-    total_local_tokens = int(out.shape[0]) if out.dim() == 2 else -1
-    block_size = int(block_size)
-    tensors = (
-        out,
-        k_cache,
-        block_table,
-        per_req_padded_lens,
-        per_req_actual_lens,
+    dev, B, bs = out.device, int(per_req_padded_lens.numel()), int(block_size)
+    tl_ = int(out.shape[0]) if out.dim() == 2 else -1
+    kc, bt, pl, al = k_cache, block_table, per_req_padded_lens, per_req_actual_lens
+    ok = cp_direct_flat_pack_enabled() and direct_triton_fast_path_supported(dev)
+    ok = ok and 0 < B <= 64 and tl_ >= 0 and _ok_cuda(out, dev, torch.uint8, 2)
+    ok = ok and tuple(out.shape) == (tl_, ENTRY_BYTES) and _ok_kc(kc, dev)
+    ok = ok and int(kc.shape[1]) == bs and _ok_cuda(bt, dev, torch.int32, 2, False)
+    ok = (
+        ok and int(bt.shape[0]) >= B and int(bt.stride(1)) == 1 and int(al.numel()) == B
     )
-    if (
-        batch_size <= 0
-        or batch_size > 64
-        or total_local_tokens < 0
-        or any(not tensor.is_cuda for tensor in tensors)
-        or any(tensor.device != out.device for tensor in tensors[1:])
-        or out.dtype != torch.uint8
-        or tuple(out.shape) != (total_local_tokens, ENTRY_BYTES)
-        or not out.is_contiguous()
-        or k_cache.dim() != 3
-        or k_cache.dtype != torch.uint8
-        or int(k_cache.shape[-1]) != ENTRY_BYTES
-        or int(k_cache.stride(2)) != 1
-        or int(k_cache.stride(1)) != ENTRY_BYTES
-        or int(k_cache.shape[1]) != block_size
-        or block_table.dim() != 2
-        or block_table.dtype != torch.int32
-        or int(block_table.shape[0]) < batch_size
-        or int(block_table.stride(1)) != 1
-        or per_req_padded_lens.dim() != 1
-        or per_req_padded_lens.dtype != torch.int32
-        or not per_req_padded_lens.is_contiguous()
-        or per_req_actual_lens.dim() != 1
-        or int(per_req_actual_lens.numel()) != batch_size
-        or per_req_actual_lens.dtype != torch.int32
-        or not per_req_actual_lens.is_contiguous()
+    if not (
+        ok and _ok_cuda(pl, dev, torch.int32, 1) and _ok_cuda(al, dev, torch.int32, 1)
     ):
         return False
-    if total_local_tokens == 0:
+    if tl_ == 0:
         return True
     if (
-        int(k_cache.shape[0]) <= 0
-        or int(k_cache.shape[1]) <= 0
-        or (bool(has_actual_tokens) and int(block_table.shape[1]) <= 0)
+        int(kc.shape[0]) <= 0
+        or bs <= 0
+        or (has_actual_tokens and int(bt.shape[1]) <= 0)
     ):
         return False
-
-    batch_block = triton.next_power_of_2(batch_size)
-    _gather_k_cache_packed_to_flat_kernel[(total_local_tokens,)](
-        out,
-        k_cache,
-        block_table,
-        per_req_padded_lens,
-        per_req_actual_lens,
-        batch_size,
-        total_local_tokens,
-        int(block_table.stride(0)),
-        int(block_table.shape[1]),
-        block_size,
-        int(k_cache.stride(0)),
-        int(k_cache.shape[0]),
-        token_data_size=TOKEN_DATA_SIZE,
-        scale_dim=SCALE_BYTES_PER_TOKEN,
-        entry_bytes=ENTRY_BYTES,
-        BATCH_BLOCK=batch_block,
-        TRAP_INVALID_KV_ACCESS=True,
-        num_warps=4,
+    a1 = (out, kc, bt, pl, al, B, tl_, int(bt.stride(0)))
+    a2 = (int(bt.shape[1]), bs, int(kc.stride(0)), int(kc.shape[0]))
+    _gather_k_cache_packed_to_flat_kernel[(tl_,)](
+        *a1, *a2, BB=triton.next_power_of_2(B), TRAP=True, num_warps=4
     )
     return True
 
 
-@triton.jit
-def _dequantize_packed_k_cache_flat_kernel(
-    out_ptr,
-    out_stride0,
-    packed_ptr,
-    n_tokens,
-    fp8_dim: tl.constexpr,
-    bf16_dim: tl.constexpr,
-    quant_block: tl.constexpr,
-    token_data_size: tl.constexpr,
-    entry_bytes: tl.constexpr,
-    n_quant_blocks: tl.constexpr,
-):
-    token_idx = tl.program_id(0)
-    if token_idx >= n_tokens:
-        return
-
-    token_ptr = packed_ptr + token_idx * entry_bytes
-    token_fp8_ptr = token_ptr
-    token_bf16_ptr = token_ptr + fp8_dim
-    token_scale_ptr = token_ptr + token_data_size
-    output_row_ptr = out_ptr + token_idx * out_stride0
-
-    for qblock_idx in tl.static_range(n_quant_blocks):
-        qblock_start = qblock_idx * quant_block
-        if qblock_start < fp8_dim:
-            offsets = qblock_start + tl.arange(0, quant_block)
-            mask = offsets < fp8_dim
-
-            x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
-            x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-            x_float = x_fp8.to(tl.float32)
-
-            encoded_scale = tl.load(token_scale_ptr + qblock_idx)
-            exponent = encoded_scale.to(tl.float32) - 127.0
-            scale = tl.exp2(exponent)
-            x_dequant = x_float * scale
-            tl.store(output_row_ptr + offsets, x_dequant.to(tl.bfloat16), mask=mask)
-
-    bf16_output_offset = fp8_dim
-    bf16_cache_ptr = token_bf16_ptr.to(tl.pointer_type(tl.bfloat16))
-    for j in tl.static_range(bf16_dim // 16):
-        chunk_offsets = j * 16 + tl.arange(0, 16)
-        bf16_vals = tl.load(bf16_cache_ptr + chunk_offsets)
-        tl.store(output_row_ptr + bf16_output_offset + chunk_offsets, bf16_vals)
-
-
-@triton.jit(
-    do_not_specialize=[
-        "out_stride0",
-        "out_stride1",
-        "out_batch_size",
-        "out_rows_per_batch",
-        "gathered_rows",
-        "batch_size",
-        "n_tokens",
-        "offset",
-    ]
-)
-def _restore_dequantize_scatter_packed_k_cache_flat_kernel(
-    out_ptr,
-    out_stride0,
-    out_stride1,
-    out_batch_size,
-    out_rows_per_batch,
-    gathered_ptr,
-    gathered_rows,
-    restore_indices_ptr,
-    seq_lens_ptr,
-    batch_size,
-    n_tokens,
-    offset,
-    fp8_dim: tl.constexpr,
-    bf16_dim: tl.constexpr,
-    quant_block: tl.constexpr,
-    token_data_size: tl.constexpr,
-    entry_bytes: tl.constexpr,
-    n_quant_blocks: tl.constexpr,
-    BATCH_BLOCK: tl.constexpr,
-):
-    """Restore, dequantize, and scatter one packed row per program.
-
-    Every metadata-derived address is independently masked. The host validates
-    the expected total before launch, while these guards keep stale or divergent
-    device metadata from turning into gathered/output OOB accesses.
-    """
-    token_idx = tl.program_id(0).to(tl.int64)
-    token_valid = token_idx < n_tokens
-
-    batch_offsets = tl.arange(0, BATCH_BLOCK)
-    batch_mask = batch_offsets < batch_size
-    seq_lens = tl.load(seq_lens_ptr + batch_offsets, mask=batch_mask, other=0).to(
-        tl.int64
-    )
-    seq_ends = tl.cumsum(seq_lens, axis=0)
-    batch_idx = tl.sum((token_idx >= seq_ends).to(tl.int32), axis=0)
-    valid_batch = token_valid & (batch_idx >= 0) & (batch_idx < batch_size)
-    selected_seq_len = tl.sum(
-        tl.where(batch_offsets == batch_idx, seq_lens, 0), axis=0
-    )
-    seq_start = tl.sum(
-        tl.where(batch_offsets == batch_idx, seq_ends - seq_lens, 0), axis=0
-    )
-    token_in_request = token_idx - seq_start
-    destination_row = offset.to(tl.int64) + token_in_request
-    valid_destination = (
-        valid_batch
-        & (batch_idx < out_batch_size)
-        & (selected_seq_len >= 0)
-        & (token_in_request >= 0)
-        & (token_in_request < selected_seq_len)
-        & (destination_row >= 0)
-        & (destination_row < out_rows_per_batch)
-    )
-
-    restored_idx = tl.load(
-        restore_indices_ptr + token_idx, mask=token_valid, other=-1
-    ).to(tl.int64)
-    valid_restore = (
-        token_valid & (restored_idx >= 0) & (restored_idx < gathered_rows)
-    )
-    valid_row = valid_destination & valid_restore
-    safe_restored_idx = tl.where(valid_restore, restored_idx, 0)
-    token_ptr = gathered_ptr + safe_restored_idx * entry_bytes
-    token_fp8_ptr = token_ptr
-    token_bf16_ptr = token_ptr + fp8_dim
-    token_scale_ptr = token_ptr + token_data_size
-    safe_batch_idx = tl.where(valid_batch, batch_idx, 0).to(tl.int64)
-    safe_destination_row = tl.where(valid_destination, destination_row, 0)
-    output_row_ptr = (
-        out_ptr
-        + safe_batch_idx * out_stride0.to(tl.int64)
-        + safe_destination_row * out_stride1.to(tl.int64)
-    )
-
-    for qblock_idx in tl.static_range(n_quant_blocks):
-        qblock_start = qblock_idx * quant_block
-        if qblock_start < fp8_dim:
-            offsets = qblock_start + tl.arange(0, quant_block)
-            element_mask = valid_row & (offsets < fp8_dim)
-
-            x_uint8 = tl.load(token_fp8_ptr + offsets, mask=element_mask, other=0)
-            x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-            x_float = x_fp8.to(tl.float32)
-
-            encoded_scale = tl.load(
-                token_scale_ptr + qblock_idx, mask=valid_row, other=0
-            )
-            exponent = encoded_scale.to(tl.float32) - 127.0
-            scale = tl.exp2(exponent)
-            x_dequant = x_float * scale
-            tl.store(
-                output_row_ptr + offsets,
-                x_dequant.to(tl.bfloat16),
-                mask=element_mask,
-            )
-
-    bf16_output_offset = fp8_dim
-    bf16_cache_ptr = token_bf16_ptr.to(tl.pointer_type(tl.bfloat16))
-    for j in tl.static_range(bf16_dim // 16):
-        chunk_offsets = j * 16 + tl.arange(0, 16)
-        bf16_vals = tl.load(
-            bf16_cache_ptr + chunk_offsets, mask=valid_row, other=0
-        )
-        tl.store(
-            output_row_ptr + bf16_output_offset + chunk_offsets,
-            bf16_vals,
-            mask=valid_row,
-        )
-
-
 def dequantize_packed_k_cache_flat(out: torch.Tensor, packed: torch.Tensor) -> None:
-    """Dequant compact packed FP8 slots into flat BF16 rows.
-
-    ``packed`` is ``[N, 584] uint8`` with per-token compact layout
-    ``[576 data | 8 scale]``. ``out`` is ``[N, 512] bf16``.
-    """
-    assert out.dim() == 2 and out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16
-    assert out.stride(1) == 1, f"out must be contiguous by row; got {out.stride()}"
-    assert (
-        packed.dim() == 2
-        and packed.shape[-1] == ENTRY_BYTES
-        and packed.dtype == torch.uint8
-    )
-    assert packed.stride() == (
-        ENTRY_BYTES,
-        1,
-    ), f"packed must be contiguous [N, {ENTRY_BYTES}]; got {packed.stride()}"
-    if packed.numel() == 0:
-        return
-    _dequantize_packed_k_cache_flat_kernel[(packed.shape[0],)](
-        out,
-        out.stride(0),
-        packed,
-        packed.shape[0],
-        fp8_dim=NOPE_DIM,
-        bf16_dim=ROPE_DIM,
-        quant_block=TILE_SIZE,
-        token_data_size=TOKEN_DATA_SIZE,
-        entry_bytes=ENTRY_BYTES,
-        n_quant_blocks=NOPE_TILES,
-    )
+    o_ok = out.dim() == 2 and out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16
+    assert o_ok and out.stride(1) == 1 and packed.dim() == 2
+    p_ok = packed.shape == (out.shape[0], ENTRY_BYTES) and packed.dtype == torch.uint8
+    assert p_ok and packed.stride() == (ENTRY_BYTES, 1)
+    if (nt := int(out.shape[0])) > 0:
+        _dequantize_packed_k_cache_flat_kernel[(triton.cdiv(nt, TILE_T),)](
+            out, out.stride(0), packed, nt, num_warps=4
+        )
 
 
 def try_restore_dequantize_scatter_packed_k_cache_flat(
@@ -1181,692 +602,47 @@ def try_restore_dequantize_scatter_packed_k_cache_flat(
     offset: int,
     *,
     seq_lens_total: int,
+    cu_dst_offsets: torch.Tensor | None = None,
 ) -> bool:
-    """Fuse packed-row restore, BF16 dequantization, and workspace scatter.
-
-    ``seq_lens_total`` is the host-side total computed while request metadata is
-    built. It must match the restore row count; this validates the launch without
-    synchronizing ``seq_lens`` back to the host on every layer. Unsupported
-    layouts return ``False`` without modifying ``out`` so callers can use the
-    exact existing PyTorch fallback.
-    """
-    batch_size = int(seq_lens.numel())
-    n_tokens = int(restore_indices.numel())
-    seq_lens_total = int(seq_lens_total)
-    if seq_lens_total < 0:
-        raise ValueError(f"seq_lens_total must be non-negative, got {seq_lens_total}")
-    if n_tokens != seq_lens_total:
+    g, ri, sl, cud = gathered, restore_indices, seq_lens, cu_dst_offsets
+    B, nt, slt = int(sl.numel()), int(ri.numel()), int(seq_lens_total)
+    if slt < 0 or nt != slt:
         raise ValueError(
-            f"restore row count ({n_tokens}) != host seq_lens total "
-            f"({seq_lens_total})"
+            f"restore row count ({nt}) does not match host seq_lens total ({slt})"
         )
-    if batch_size == 0:
-        return n_tokens == 0
-    if not direct_triton_fast_path_supported(out.device):
+    if B == 0:
+        return nt == 0
+    dev, hcd = out.device, cud is not None
+    ok = _ok_direct_bf16(out, offset) and B <= 64 and _ok_cuda(g, dev, torch.uint8, 2)
+    ok = ok and g.shape[-1] == ENTRY_BYTES and _ok_cuda(ri, dev, torch.int64, 1)
+    ok = ok and _ok_cuda(sl, dev, torch.int32, 1)
+    if not (ok and _ok_out(out, B, cud, nt if hcd else int(offset) + 1, total=hcd)):
         return False
-    tensors = (out, gathered, restore_indices, seq_lens)
-    if (
-        batch_size > 64
-        or any(not tensor.is_cuda for tensor in tensors)
-        or any(tensor.device != out.device for tensor in tensors[1:])
-        or out.dim() != 3
-        or out.dtype != torch.bfloat16
-        or int(out.shape[0]) < batch_size
-        or int(out.shape[-1]) != HEAD_DIM
-        or int(out.stride(2)) != 1
-        or gathered.dim() != 2
-        or gathered.dtype != torch.uint8
-        or int(gathered.shape[-1]) != ENTRY_BYTES
-        or tuple(gathered.stride()) != (ENTRY_BYTES, 1)
-        or restore_indices.dim() != 1
-        or restore_indices.dtype != torch.int64
-        or not restore_indices.is_contiguous()
-        or seq_lens.dim() != 1
-        or seq_lens.dtype != torch.int32
-        or not seq_lens.is_contiguous()
-        or int(offset) < 0
-        or int(offset) >= int(out.shape[1])
-        or n_tokens > batch_size * (int(out.shape[1]) - int(offset))
-    ):
+    if not hcd and nt > B * (int(out.shape[1]) - int(offset)):
         return False
-    if n_tokens == 0:
-        return True
-
-    batch_block = triton.next_power_of_2(batch_size)
-    _restore_dequantize_scatter_packed_k_cache_flat_kernel[(n_tokens,)](
-        out,
-        out.stride(0),
-        out.stride(1),
-        int(out.shape[0]),
-        int(out.shape[1]),
-        gathered,
-        int(gathered.shape[0]),
-        restore_indices,
-        seq_lens,
-        batch_size,
-        n_tokens,
-        int(offset),
-        fp8_dim=NOPE_DIM,
-        bf16_dim=ROPE_DIM,
-        quant_block=TILE_SIZE,
-        token_data_size=TOKEN_DATA_SIZE,
-        entry_bytes=ENTRY_BYTES,
-        n_quant_blocks=NOPE_TILES,
-        BATCH_BLOCK=batch_block,
-        num_warps=4,
-    )
+    if nt > 0:
+        obs, orb = (
+            (1, int(out.shape[0])) if hcd else (int(out.shape[0]), int(out.shape[1]))
+        )
+        a1 = (out, out.stride(0), out.stride(1), obs, orb, g, int(g.shape[0]))
+        a2 = (ri, sl, cud, B, nt, int(offset))
+        grid = (triton.cdiv(nt, TILE_T_RESTORE),)
+        _restore_dequantize_scatter_packed_k_cache_flat_kernel[grid](
+            *a1, *a2, BB=triton.next_power_of_2(B), CD=hcd, num_warps=1
+        )
     return True
 
 
-def dequantize_swa_window_to_bf16(
-    kv_cache_packed: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    win: int,
-    block_size: int,
-) -> torch.Tensor:
-    """High-level convenience wrapper for the prefill SWA-only site.
-
-    Reconstructs a ``[B, win, 512]`` BF16 tensor from the FP8 SWA pool, with
-    the same column convention the BF16 prefill path expects (the
-    ``_get_window_topk_idxs`` indices address columns ``[0, win)`` of this
-    tensor in ring order — same as the live SWA pool).
-
-    Args:
-      kv_cache_packed: ``[num_blocks, block_size, 584]`` uint8.
-      block_table:     ``[B, max_blocks_per_seq]`` int — per-request block id.
-      seq_lens:        ``[B]`` int — number of valid tokens already in the
-                       SWA ring for each request (i.e. ``min(start_pos +
-                       seqlen, win)``).
-      win:             logical SWA window length.
-      block_size:      tokens per packed block (must match kv_cache_packed.shape[1]).
-
-    Returns: ``[B, win, 512]`` bf16. Untouched (out-of-window) positions
-      stay zero — matches the BF16 register_buffer's pre-write state.
-    """
-    assert kv_cache_packed.dim() == 3 and kv_cache_packed.shape[1] == block_size
-    B = int(block_table.shape[0])
-    out = torch.zeros(
-        (B, win, HEAD_DIM), dtype=torch.bfloat16, device=kv_cache_packed.device
-    )
-    # Gather seq_lens[r] tokens (the entire SWA window for request r) starting
-    # at ring position 0. The kernel addresses kv_cache_packed via block_table
-    # so the physical layout is fully driven by the framework's allocation.
-    seq_i32 = seq_lens.to(dtype=torch.int32, device=kv_cache_packed.device)
-    if not seq_i32.is_contiguous():
-        seq_i32 = seq_i32.contiguous()
-    bt_i32 = block_table.to(dtype=torch.int32, device=kv_cache_packed.device)
-    if not bt_i32.is_contiguous():
-        bt_i32 = bt_i32.contiguous()
-    dequantize_and_gather_k_cache(
-        out=out,
-        k_cache=kv_cache_packed,
-        seq_lens=seq_i32,
-        gather_lens=None,
-        block_table=bt_i32,
-        block_size=block_size,
-        offset=0,
-    )
-    return out
-
-
-# --------------------------------------------------------------------------
-# Per-slot fancy-index dequant (striped-layout aware).
-#
-# Used by dual-pool decode paths that already have flat slot indices
-# (`block_id * block_size + pos_in_block`) and need a small N of tokens
-# dequant'd. Cannot use `pool[slot, :]` fancy-index because the canonical
-# 584B layout is per-block striped (data in the first `bs*576` bytes,
-# scales in the trailing `bs*8` bytes) — bytes [0:584] of one pool row
-# do NOT correspond to one token's data + scale.
-# --------------------------------------------------------------------------
-
-
-@triton.jit(
-    do_not_specialize=[
-        "out_stride0",
-        "pool_block_stride",
-        "num_cache_blocks",
-    ]
-)
-def _dequantize_slots_kernel(
-    out_ptr,  # [N, 512] bf16
-    out_stride0,
-    pool_ptr,  # [num_blocks, block_size, 584] uint8
-    pool_block_stride,  # bytes per block (may be padded > bs*584)
-    slot_indices_ptr,  # [N] int64
-    block_size: tl.constexpr,
-    fp8_dim: tl.constexpr,  # 448
-    bf16_dim: tl.constexpr,  # 64
-    scale_dim: tl.constexpr,  # 8
-    quant_block: tl.constexpr,  # 64
-    token_data_size: tl.constexpr,  # 576
-    num_cache_blocks,
-    n_quant_blocks: tl.constexpr,  # 7
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
-):
-    """One program per output slot. Sentinel slots (slot < 0) write zeros."""
-    pid = tl.program_id(0)
-    slot = tl.load(slot_indices_ptr + pid)
-
-    output_row_ptr = out_ptr + pid.to(tl.int64) * out_stride0.to(tl.int64)
-
-    if slot < 0:
-        # Sentinel: zero the row.
-        for j in tl.static_range((fp8_dim + bf16_dim) // 16):
-            chunk_offsets = j * 16 + tl.arange(0, 16)
-            zero_vec = tl.zeros((16,), dtype=tl.bfloat16)
-            tl.store(output_row_ptr + chunk_offsets, zero_vec)
-        return
-
-    blk = (slot // block_size).to(tl.int64)
-    off = slot % block_size
-    if blk < 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    if blk >= num_cache_blocks:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-    cache_block_ptr = pool_ptr + blk * pool_block_stride.to(tl.int64)
-    token_data_ptr = cache_block_ptr + off * token_data_size
-    token_scale_ptr = cache_block_ptr + block_size * token_data_size + off * scale_dim
-    token_fp8_ptr = token_data_ptr
-    token_bf16_ptr = token_data_ptr + fp8_dim
-
-    # NoPE: 7 tiles × 64 elements, UE8M0 scale per tile.
-    for qblock_idx in tl.static_range(n_quant_blocks):
-        qblock_start = qblock_idx * quant_block
-        if qblock_start < fp8_dim:
-            offsets = qblock_start + tl.arange(0, quant_block)
-            mask = offsets < fp8_dim
-            x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
-            x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-            x_float = x_fp8.to(tl.float32)
-            encoded_scale = tl.load(token_scale_ptr + qblock_idx)
-            exponent = encoded_scale.to(tl.float32) - 127.0
-            scale = tl.exp2(exponent)
-            x_dequant = x_float * scale
-            tl.store(output_row_ptr + offsets, x_dequant.to(tl.bfloat16), mask=mask)
-
-    # RoPE: bf16 passthrough.
-    bf16_output_offset = fp8_dim
-    bf16_cache_ptr = token_bf16_ptr.to(tl.pointer_type(tl.bfloat16))
-    for j in tl.static_range(bf16_dim // 16):
-        chunk_offsets = j * 16 + tl.arange(0, 16)
-        bf16_vals = tl.load(bf16_cache_ptr + chunk_offsets)
-        tl.store(output_row_ptr + bf16_output_offset + chunk_offsets, bf16_vals)
-
-
 def dequantize_slots_to_bf16(
-    pool_3d: torch.Tensor,  # [num_blocks, block_size, 584] uint8
-    slot_indices: torch.Tensor,  # [N] int (flat slot ids; <0 = sentinel)
+    pool_3d: torch.Tensor, slot_indices: torch.Tensor
 ) -> torch.Tensor:
-    """Per-slot fancy-index dequant of canonical 584B FP8 KV → [N, 512] bf16.
-
-    Replacement for the deleted ``_kv_fp8_dequant_canonical.unpack_kv_fp8_canonical``.
-    Striped-layout aware: addresses data and scale regions independently.
-    Sentinel rows (slot < 0) are zero-filled.
-    """
-    assert (
-        pool_3d.dim() == 3
-        and pool_3d.shape[-1] == ENTRY_BYTES
-        and pool_3d.dtype == torch.uint8
-    ), (
-        f"pool_3d must be [num_blocks, block_size, {ENTRY_BYTES}] uint8; "
-        f"got shape={tuple(pool_3d.shape)} dtype={pool_3d.dtype}"
-    )
-    assert pool_3d.stride(2) == 1 and pool_3d.stride(1) == ENTRY_BYTES, (
-        "pool_3d must be packed within each token (stride[1]=584, stride[2]=1); "
-        f"got stride={pool_3d.stride()}"
-    )
-    block_size = int(pool_3d.shape[1])
+    assert _ok_kc(pool_3d)
     N = int(slot_indices.numel())
     out = torch.empty((N, HEAD_DIM), dtype=torch.bfloat16, device=pool_3d.device)
-    if N == 0:
-        return out
-    slots_i64 = slot_indices.reshape(-1).to(torch.int64).contiguous()
-    _dequantize_slots_kernel[(N,)](
-        out,
-        out.stride(0),
-        pool_3d,
-        pool_block_stride=int(pool_3d.stride(0)),
-        slot_indices_ptr=slots_i64,
-        block_size=block_size,
-        fp8_dim=NOPE_DIM,
-        bf16_dim=ROPE_DIM,
-        scale_dim=SCALE_BYTES_PER_TOKEN,
-        quant_block=TILE_SIZE,
-        token_data_size=TOKEN_DATA_SIZE,
-        num_cache_blocks=int(pool_3d.shape[0]),
-        n_quant_blocks=NOPE_TILES,
-        TRAP_INVALID_KV_ACCESS=True,
-    )
+    if N > 0:
+        si = slot_indices.reshape(-1).to(torch.int64).contiguous()
+        a1 = (out, out.stride(0), pool_3d, int(pool_3d.stride(0)), si)
+        _dequantize_slots_kernel[(N,)](
+            *a1, int(pool_3d.shape[1]), int(pool_3d.shape[0]), TRAP=True
+        )
     return out
-
-
-def _device_gather_lens(
-    gather_lens: Optional[torch.Tensor],
-    *,
-    batch_size: int,
-    max_gather_len: int,
-    device: torch.device,
-) -> torch.Tensor:
-    if gather_lens is None:
-        return torch.full(
-            (batch_size,),
-            max_gather_len,
-            dtype=torch.int32,
-            device=device,
-        )
-    if (
-        gather_lens.dim() == 1
-        and gather_lens.dtype == torch.int32
-        and gather_lens.device == device
-        and gather_lens.is_contiguous()
-    ):
-        return gather_lens
-    return gather_lens.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
-
-
-def _validate_runtime_gather_lens(
-    gather_lens: Optional[torch.Tensor],
-    compaction: CPByteSlicedSlotCompaction,
-    *,
-    batch_size: int,
-    max_gather_len: int,
-) -> Optional[torch.Tensor]:
-    """Return compaction-owned lengths without reading runtime CUDA values."""
-    expected = tuple(int(value) for value in compaction.gather_lens_cpu)
-    saved = compaction.gather_lens
-    if gather_lens is None:
-        if expected or saved is not None:
-            raise ValueError(
-                "runtime gather_lens is None but CP SWA compaction captured lengths"
-            )
-        return None
-    if saved is None or not expected:
-        raise ValueError(
-            "runtime gather_lens was provided but CP SWA compaction has no lengths"
-        )
-    if gather_lens.dim() != 1 or int(gather_lens.numel()) != batch_size:
-        raise ValueError(
-            "runtime gather_lens shape does not match the CP SWA batch: "
-            f"shape={tuple(gather_lens.shape)}, batch_size={batch_size}"
-        )
-    if len(expected) != batch_size or int(saved.numel()) != batch_size:
-        raise ValueError(
-            "CP SWA compaction gather_lens metadata is inconsistent: "
-            f"host_count={len(expected)}, device_count={saved.numel()}, "
-            f"batch_size={batch_size}"
-        )
-    if any(value < 0 or value > max_gather_len for value in expected):
-        raise ValueError(
-            "CP SWA compaction gather_lens is outside the slot-mapping width: "
-            f"lengths={expected}, max_gather_len={max_gather_len}"
-        )
-    return saved
-
-
-def start_dequantize_and_gather_k_cache_slots_cp_byte_sliced(
-    *,
-    k_cache_raw: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
-    offset: int,
-    full_entries_per_block: int,
-    cp_rank: int,
-    cp_size: int,
-    compaction: CPByteSlicedSlotCompaction,
-    stream: Optional[Any] = None,
-    profile_name: str = "dsv4.cp.all_gather.swa_prefix",
-) -> Optional[CPByteSlicedSwaPrefixPending]:
-    """Launch only the NCCL stage for CP byte-sliced SWA prefix reads."""
-    assert slot_mapping.dim() == 2
-    full_entries_per_block = int(full_entries_per_block)
-    cp_size = int(cp_size)
-    cp_rank = int(cp_rank)
-    assert full_entries_per_block > 0 and cp_size > 1 and 0 <= cp_rank < cp_size
-    B = int(slot_mapping.shape[0])
-    W = int(slot_mapping.shape[1])
-    if B == 0 or W == 0:
-        return None
-    assert (
-        compaction is not None
-    ), "CP byte-sliced SWA gather requires metadata-precomputed compaction"
-    saved_gather_lens = _validate_runtime_gather_lens(
-        gather_lens,
-        compaction,
-        batch_size=B,
-        max_gather_len=W,
-    )
-    unique_blocks = compaction.unique_blocks
-    compact_slots = compaction.compact_slots
-    if unique_blocks.numel() == 0:
-        return None
-    assert k_cache_raw.is_cuda, "CP byte-sliced async SWA gather requires CUDA"
-    if not torch.distributed.is_initialized():
-        return None
-
-    from rtp_llm.models_py.distributed import collective_torch
-    from rtp_llm.models_py.distributed.collective_torch import Group
-
-    process_group = collective_torch._get_group(Group.TP)
-    world_size = torch.distributed.get_world_size(process_group)
-    if world_size != cp_size:
-        raise RuntimeError(
-            f"CP byte-sliced SWA gather world_size({world_size}) != cp_size({cp_size})"
-        )
-
-    device = k_cache_raw.device
-    gather_lens_i32 = _device_gather_lens(
-        saved_gather_lens,
-        batch_size=B,
-        max_gather_len=W,
-        device=device,
-    )
-    current_stream = torch.cuda.current_stream(device)
-    if stream is None:
-        raise ValueError("CP byte-sliced SWA async gather requires a stream")
-    gather_stream = stream
-    gather_stream.wait_stream(current_stream)
-
-    with torch.cuda.stream(gather_stream):
-        if compaction.contiguous_block_start >= 0 and k_cache_raw.is_contiguous():
-            local_slices = k_cache_raw.narrow(
-                0,
-                compaction.contiguous_block_start,
-                int(unique_blocks.numel()),
-            )
-        else:
-            local_slices = k_cache_raw.index_select(0, unique_blocks).contiguous()
-        gathered = torch.empty(
-            (
-                cp_size * int(unique_blocks.numel()),
-                int(k_cache_raw.shape[1]),
-            ),
-            dtype=k_cache_raw.dtype,
-            device=device,
-        )
-        with record_function_range(f"{profile_name}.launch"):
-            work = torch.distributed.all_gather_into_tensor(
-                gathered,
-                local_slices,
-                group=process_group,
-                async_op=True,
-            )
-        try:
-            completion_event = torch.cuda.Event()
-            completion_event.record(gather_stream)
-        except Exception:
-            # Drain the in-flight NCCL Work before propagating; the caller
-            # never sees the pending handle so nothing else will wait it.
-            work.wait()
-            current_stream.wait_stream(gather_stream)
-            raise
-
-    return CPByteSlicedSwaPrefixPending(
-        cp_size=cp_size,
-        B=B,
-        W=W,
-        offset=int(offset),
-        full_entries_per_block=full_entries_per_block,
-        gathered=gathered,
-        unique_blocks=unique_blocks,
-        compact_slots=compact_slots,
-        gather_lens=gather_lens_i32,
-        gather_lens_cpu=compaction.gather_lens_cpu,
-        work=work,
-        stream=gather_stream,
-        producer_stream=current_stream,
-        completion_event=completion_event,
-        local_slices=local_slices,
-    )
-
-
-def prepare_dequantize_and_gather_k_cache_slots_cp_byte_sliced(
-    pending: CPByteSlicedSwaPrefixPending,
-    *,
-    out: torch.Tensor,
-    stream: Optional[Any] = None,
-) -> None:
-    """Enqueue restore/dequant/copy for a pending CP byte-sliced SWA read."""
-    if pending.ready_event is not None:
-        return
-    device = pending.gathered.device
-    if stream is None:
-        raise ValueError("CP byte-sliced SWA async prepare requires a stream")
-    assemble_stream = stream
-    current_stream = torch.cuda.current_stream(out.device)
-    # ``out`` is the shared attention workspace.  Keep postprocess ordered after
-    # current-stream workspace writes; the caller decides how early to invoke
-    # prepare based on which ranges are disjoint.
-    assemble_stream.wait_stream(current_stream)
-    pending.out = out
-    pending.out_stream = current_stream
-    with torch.cuda.stream(assemble_stream):
-        assemble_stream.wait_event(pending.completion_event)
-        # Fence NCCL on the stream that will read the gathered bytes below.
-        with record_function_range("dsv4.cp.all_gather.swa_prefix.wait_host"):
-            _wait_swa_prefix_work_once(pending)
-        try:
-            if cp_swa_direct_dequant_scatter_enabled() and direct_triton_fast_path_supported(
-                out.device
-            ):
-                _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked(
-                    out,
-                    pending.gathered,
-                    pending.compact_slots,
-                    pending.gather_lens,
-                    pending.offset,
-                    full_entries_per_block=pending.full_entries_per_block,
-                    num_unique_blocks=int(pending.unique_blocks.numel()),
-                )
-            else:
-                full_raw = (
-                    pending.gathered.view(
-                        pending.cp_size,
-                        int(pending.unique_blocks.numel()),
-                        int(pending.gathered.shape[1]),
-                    )
-                    .permute(1, 0, 2)
-                    .reshape(
-                        int(pending.unique_blocks.numel()),
-                        pending.cp_size * int(pending.gathered.shape[1]),
-                    )
-                    .contiguous()
-                )
-                full_view = full_raw.as_strided(
-                    (
-                        int(pending.unique_blocks.numel()),
-                        pending.full_entries_per_block,
-                        ENTRY_BYTES,
-                    ),
-                    (int(full_raw.shape[1]), ENTRY_BYTES, 1),
-                )
-                restored = dequantize_slots_to_bf16(
-                    full_view,
-                    pending.compact_slots.reshape(-1),
-                )
-                restored_3d = restored.view(pending.B, pending.W, HEAD_DIM)
-                if pending.gather_lens_cpu:
-                    # CPU lengths are captured during compaction; avoid per-request
-                    # device synchronizations in the fallback hot path.
-                    for b, gl in enumerate(pending.gather_lens_cpu):
-                        if gl > 0:
-                            out[b, pending.offset : pending.offset + gl, :].copy_(
-                                restored_3d[b, :gl, :]
-                            )
-                else:
-                    out[:, pending.offset : pending.offset + pending.W, :].copy_(
-                        restored_3d
-                    )
-        finally:
-            try:
-                ready_event = torch.cuda.Event()
-                ready_event.record(assemble_stream)
-                pending.ready_event = ready_event
-            except Exception:
-                # The caller cannot wait on a terminal event that was not
-                # created/recorded. Drain queued post-gather reads/writes before
-                # gathered/out ownership can unwind through the exception path.
-                assemble_stream.synchronize()
-                raise
-
-
-def wait_dequantize_and_gather_k_cache_slots_cp_byte_sliced(
-    pending: CPByteSlicedSwaPrefixPending,
-) -> None:
-    if pending.ready_event is None:
-        raise RuntimeError("CP byte-sliced SWA prefix pending was not prepared")
-    current_stream = torch.cuda.current_stream(pending.gathered.device)
-    current_stream.wait_event(pending.ready_event)
-    if pending.producer_stream != current_stream:
-        pending.producer_stream.wait_event(pending.ready_event)
-    if pending.out_stream != current_stream:
-        pending.out_stream.wait_event(pending.ready_event)
-    pending.stream.wait_event(pending.ready_event)
-    _wait_swa_prefix_work_once(pending)
-
-
-def discard_dequantize_and_gather_k_cache_slots_cp_byte_sliced(
-    pending: Optional[CPByteSlicedSwaPrefixPending],
-) -> None:
-    if pending is None:
-        return
-    current_stream = torch.cuda.current_stream(pending.gathered.device)
-    event = pending.ready_event or pending.completion_event
-    current_stream.wait_event(event)
-    if pending.producer_stream != current_stream:
-        pending.producer_stream.wait_event(event)
-    if pending.out_stream is not None and pending.out_stream != current_stream:
-        pending.out_stream.wait_event(event)
-    if pending.ready_event is not None:
-        pending.stream.wait_event(pending.ready_event)
-    _wait_swa_prefix_work_once(pending)
-
-
-def _wait_swa_prefix_work_once(pending: CPByteSlicedSwaPrefixPending) -> None:
-    if not pending.work_waited:
-        pending.work.wait()
-        pending.work_waited = True
-
-
-def dequantize_and_gather_k_cache_slots_cp_byte_sliced(
-    out: torch.Tensor,
-    k_cache_raw: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    gather_lens: Optional[torch.Tensor],
-    offset: int,
-    full_entries_per_block: int,
-    cp_rank: int,
-    cp_size: int,
-    compaction: CPByteSlicedSlotCompaction,
-) -> None:
-    """Reconstruct CP byte-sliced SWA entries with all_gather, then dequantize.
-
-    Args:
-        out: BF16 destination workspace with shape ``[B, M, HEAD_DIM]``.
-            M is max_b(max(prefix_len, window_size - 1) + input_len))
-            Restored rows are written to ``out[:, offset:offset + W, :]``,
-            clipped per request by ``gather_lens`` when it is provided.
-        k_cache_raw: Current rank's SWA_KV raw byte pool with shape
-            ``[num_blocks, local_slice_bytes]``. Each row is this CP rank's
-            byte slice of one physical SWA block.
-        slot_mapping: Canonical SWA slot ids with shape ``[B, W]``. Each
-            non-negative slot is encoded as
-            ``physical_block_id * full_entries_per_block + offset_in_block``;
-            ``-1`` means skip.
-            W is max_b(min(prefix_len, window_size - 1))
-        gather_lens: Optional per-request valid length with shape ``[B]``.
-            If ``None``, all ``W`` columns are copied for every request.
-        offset: Column offset in ``out`` where restored SWA rows begin.
-            This is ``0`` for SWA-only attention. For CSA/HCA workspace
-            attention, ``out[:, :offset, :]`` holds compressed K, so SWA rows
-            start after that compressed prefix.
-        full_entries_per_block: Entry count of the reconstructed full SWA
-            block, i.e. the divisor used to decode ``slot_mapping``.
-        cp_rank: Current CP rank id. Used for contract validation only; the
-            input pool already contains this rank's local byte slice.
-        cp_size: Number of CP ranks whose byte slices form one full SWA block.
-    """
-    assert out.dim() == 3 and out.shape[-1] == HEAD_DIM and out.dtype == torch.bfloat16
-    assert slot_mapping.dim() == 2
-    full_entries_per_block = int(full_entries_per_block)
-    cp_size = int(cp_size)
-    cp_rank = int(cp_rank)
-    assert full_entries_per_block > 0 and cp_size > 1 and 0 <= cp_rank < cp_size
-    B = int(slot_mapping.shape[0])
-    W = int(slot_mapping.shape[1])
-    if B == 0 or W == 0:
-        return
-    assert (
-        compaction is not None
-    ), "CP byte-sliced SWA gather requires metadata-precomputed compaction"
-    saved_gather_lens = _validate_runtime_gather_lens(
-        gather_lens,
-        compaction,
-        batch_size=B,
-        max_gather_len=W,
-    )
-    unique_blocks = compaction.unique_blocks
-    compact_slots = compaction.compact_slots
-    if unique_blocks.numel() == 0:
-        out[:, offset : offset + W, :].zero_()
-        return
-
-    from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
-
-    if compaction.contiguous_block_start >= 0 and k_cache_raw.is_contiguous():
-        local_slices = k_cache_raw.narrow(
-            0,
-            compaction.contiguous_block_start,
-            int(unique_blocks.numel()),
-        )
-    else:
-        local_slices = k_cache_raw.index_select(
-            0, unique_blocks
-        ).contiguous()  # [num_unique_blocks, local_slice_bytes]
-    with record_function_range("dsv4.cp.all_gather.swa_prefix.sync.launch"):
-        gathered = all_gather(local_slices, group=Group.TP)
-    gather_lens_i32 = _device_gather_lens(
-        saved_gather_lens,
-        batch_size=B,
-        max_gather_len=W,
-        device=out.device,
-    )
-    if cp_swa_direct_dequant_scatter_enabled() and direct_triton_fast_path_supported(
-        out.device
-    ):
-        _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked(
-            out,
-            gathered,
-            compact_slots,
-            gather_lens_i32,
-            offset,
-            full_entries_per_block=full_entries_per_block,
-            num_unique_blocks=int(unique_blocks.numel()),
-        )
-        return
-    gathered = gathered.view(
-        cp_size, int(unique_blocks.numel()), int(k_cache_raw.shape[1])
-    )
-    full_raw = (
-        gathered.permute(1, 0, 2)
-        .reshape(int(unique_blocks.numel()), cp_size * int(k_cache_raw.shape[1]))
-        .contiguous()
-    )  # [num_unique_blocks, full_block_bytes]
-    full_view = full_raw.as_strided(
-        (int(unique_blocks.numel()), full_entries_per_block, ENTRY_BYTES),
-        (int(full_raw.shape[1]), ENTRY_BYTES, 1),
-    )
-    restored = dequantize_slots_to_bf16(full_view, compact_slots.reshape(-1))
-    restored_3d = restored.view(B, W, HEAD_DIM)
-    if gather_lens is None:
-        out[:, offset : offset + W, :].copy_(restored_3d)
-        return
-    gather_lens_cpu = compaction.gather_lens_cpu
-    assert (
-        len(gather_lens_cpu) == B
-    ), "CP byte-sliced SWA gather compaction must include per-request gather_lens_cpu"
-    for b, gl in enumerate(gather_lens_cpu):
-        if gl > 0:
-            out[b, offset : offset + gl, :].copy_(restored_3d[b, :gl, :])

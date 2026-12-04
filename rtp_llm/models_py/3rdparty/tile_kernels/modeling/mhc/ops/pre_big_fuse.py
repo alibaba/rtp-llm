@@ -12,8 +12,8 @@ def _ceil_div(x: int, y: int) -> int:
 
 
 @functools.cache
-def _compute_num_split(block_k: int, k: int, grid_size: int) -> int:
-    device_props = torch.cuda.get_device_properties(0)
+def _compute_num_split(block_k: int, k: int, grid_size: int, device_idx: int) -> int:
+    device_props = torch.cuda.get_device_properties(device_idx)
     n_sms = device_props.multi_processor_count
     split_k = n_sms // max(grid_size, 1)
     num_block_k = _ceil_div(k, block_k)
@@ -105,15 +105,22 @@ def mhc_pre_big_fuse(
 
     outer_shape = residual.shape[:-2]
 
-    residual_flat = residual.view(-1, mhc_mult, hidden_size)
+    residual_flat = residual.contiguous().view(-1, mhc_mult, hidden_size)
     num_tokens = residual_flat.shape[0]
     fn_flat = fn
 
     backend = gemm_backend or _requested_backend()
     block_k = 64
     block_m = 64
+    device_idx = (
+        residual.device.index
+        if residual.device.index is not None
+        else (torch.cuda.current_device() if residual.device.type == "cuda" else 0)
+    )
     n_splits = (
-        _compute_num_split(block_k, mhc_hidden_size, _ceil_div(num_tokens, block_m))
+        _compute_num_split(
+            block_k, mhc_hidden_size, _ceil_div(num_tokens, block_m), device_idx
+        )
         if backend in ("deepgemm", "tilelang_splitk")
         else 1
     )
@@ -173,6 +180,7 @@ def mhc_pre_big_fuse(
             f"{backend!r}; expected deepgemm, tilelang_splitk, or tilelang_single."
         )
 
+    h_split = 4 if num_tokens <= 256 else 1
     _mhc_pre_big_fuse(
         hidden_size,
         rms_eps,
@@ -183,6 +191,7 @@ def mhc_pre_big_fuse(
         n_splits=n_splits,
         mhc_mult=mhc_mult,
         delayed=delayed,
+        h_split=h_split,
     )(
         gemm_out_mul,
         gemm_out_sqrsum,

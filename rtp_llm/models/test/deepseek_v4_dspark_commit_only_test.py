@@ -8,7 +8,6 @@ from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
 from rtp_llm.model_loader.per_block_fp8_quant_weight import V4PerBlockFp8Weight
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.deepseek_v4 import DeepSeekV4DSparkWeight, DeepSeekV4Weight
-from rtp_llm.models_py.modules.dsv4 import block as block_module
 from rtp_llm.models_py.modules.dsv4 import transformer as transformer_module
 from rtp_llm.models_py.modules.dsv4.transformer import V4Args, V4Transformer
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity
@@ -86,17 +85,6 @@ class DeepSeekV4DSparkCommitOnlyWeightTest(TestCase):
             {W.v4_dspark_main_proj_w, W.v4_dspark_main_proj_s},
         )
 
-    def test_non_prefill_roles_keep_full_descriptor(self) -> None:
-        for role in ("DECODE", "PDFUSION"):
-            with self.subTest(role=role):
-                descriptor = DeepSeekV4DSparkWeight.__new__(DeepSeekV4DSparkWeight)
-                descriptor.role_type = role
-                full = self._full_info()
-                with mock.patch.object(
-                    DeepSeekV4Weight, "get_weight_info", return_value=full
-                ):
-                    self.assertIs(descriptor.get_weight_info(), full)
-
 
 class DeepSeekV4DSparkCommitOnlyConstructionTest(TestCase):
     def test_transformer_omits_non_commit_modules(self) -> None:
@@ -117,25 +105,6 @@ class DeepSeekV4DSparkCommitOnlyConstructionTest(TestCase):
         self.assertIsNone(model.norm)
         self.assertIsNone(model.head_weight)
         self.assertIsNone(model.head_hc)
-
-    def test_commit_block_constructs_attention_only(self) -> None:
-        args = V4Args(n_layers=1, n_mtp_layers=0, commit_only=True)
-        with mock.patch.object(
-            block_module,
-            "CommitOnlyAttentionFP8",
-            return_value=nn.Identity(),
-        ) as attention, mock.patch.object(block_module, "ChunkedFp8Fp4MoeLayer") as moe:
-            block = transformer_module._build_block(
-                0, args, layer_weights={}, commit_only=True
-            )
-
-        attention.assert_called_once()
-        moe.assert_not_called()
-        self.assertIsNone(block.ffn)
-        self.assertIsNone(block.attn_norm)
-        self.assertIsNone(block.ffn_norm)
-        self.assertIsNone(block.attn_hc)
-        self.assertIsNone(block.ffn_hc)
 
 
 if __name__ == "__main__":

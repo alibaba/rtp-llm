@@ -105,7 +105,8 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
         self,
         x: torch.Tensor,
         gate_payload: ExpertGatePayload,
-        expert_load: Optional[ExpertLoadContext],
+        expert_load: Optional[ExpertLoadContext] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return output plus the packed top-k weights and ids."""
 
@@ -142,10 +143,12 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
         if apply_router_weight_on_input:
             raise ValueError("FP8/FP4 MoE applies router weights during output combine")
         if payload.gate_payload is not None:
+            kwargs = {"out": payload.out} if payload.out is not None else {}
             output, topk_weights, topk_ids = self.forward_gate_pack(
                 payload.expert_x,
                 payload.gate_payload,
                 expert_load=payload.expert_load,
+                **kwargs,
             )
             payload.expert_topk_weights = topk_weights
             payload.expert_topk_ids = topk_ids

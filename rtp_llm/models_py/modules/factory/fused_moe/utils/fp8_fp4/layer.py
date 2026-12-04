@@ -11,6 +11,9 @@ import torch.nn as nn
 from rtp_llm.models_py.kernels.cuda.quant_layouts import FP8_BLOCK
 from rtp_llm.models_py.modules.factory.fused_moe.factory import FusedMoeFactory
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.gate import Gate
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+    can_use_bf16_mega_gate,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.quantized_linear import (
     MXFP8_BLOCK,
     is_mxfp8_scale,
@@ -298,8 +301,18 @@ class Fp8Fp4MoeLayer(nn.Module):
         gate_payload = None
         topk_weights = None
         topk_ids = None
-        use_gate_pack = (
+        try:
+            supports_mega_gate = self.fused_moe.supports_mega_gate
+        except AttributeError:
+            supports_mega_gate = False
+        use_mega_gate = (
             observer is None
+            and supports_mega_gate
+            and can_use_bf16_mega_gate(self.gate, x, flat_ids)
+        )
+        use_gate_pack = (
+            not use_mega_gate
+            and observer is None
             and self.fused_moe.supports_gate_pack
             and self.gate.can_prepare_gate_payload(x, flat_ids)
         )
@@ -320,13 +333,24 @@ class Fp8Fp4MoeLayer(nn.Module):
                 observer("topk_weights", topk_weights)
                 observer("topk_indices", topk_ids)
 
+        direct_out = out_flat if self._shared_executor is None else None
+
         def run_routed_experts() -> torch.Tensor:
+            if use_mega_gate:
+                return self.fused_moe.forward_mega_gate(
+                    hidden_states=x,
+                    gate=self.gate,
+                    input_ids=flat_ids,
+                    out=direct_out,
+                )
             if gate_payload is not None:
+                kwargs = {"out": direct_out} if direct_out is not None else {}
                 return self.fused_moe.forward_gate_pack(
                     hidden_states=x,
                     gate_payload=gate_payload,
                     activation="silu",
                     expert_load=expert_load,
+                    **kwargs,
                 )
             assert topk_weights is not None and topk_ids is not None
             return self.fused_moe(
@@ -338,15 +362,21 @@ class Fp8Fp4MoeLayer(nn.Module):
             )
 
         if self._shared_executor is None:
-            prepare_routes()
+            if not use_mega_gate:
+                prepare_routes()
             with record_function_range("moe.routed_experts"):
                 output = run_routed_experts()
             if observer is not None:
                 observer("routed_y", output)
             with record_function_range("moe.add_shared"):
-                output = output.to(dtype=x.dtype)
+                if output.dtype != x.dtype:
+                    output = output.to(dtype=x.dtype)
                 if out_flat is not None:
-                    out_flat.copy_(output)
+                    if (
+                        output is not out_flat
+                        and output.data_ptr() != out_flat.data_ptr()
+                    ):
+                        out_flat.copy_(output)
                     output = out_flat
                 output = output.view(shape)
             if observer is not None:
@@ -356,7 +386,8 @@ class Fp8Fp4MoeLayer(nn.Module):
         # Match the original MegaMoE scheduling: its standalone shared expert
         # starts before the BF16 gate GEMM and fused route/input pack, maximizing
         # overlap. Ordinary gate paths keep gate selection ahead of shared work.
-        if not use_gate_pack:
+        fused_route_in_executor = use_mega_gate or use_gate_pack
+        if not fused_route_in_executor:
             prepare_routes()
         with record_function_range("moe.shared_expert_start"):
             self._shared_executor.start(self.shared_experts, x)

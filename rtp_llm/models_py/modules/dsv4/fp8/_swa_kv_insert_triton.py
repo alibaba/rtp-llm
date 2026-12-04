@@ -1,21 +1,4 @@
-"""DSV4 SWA FP8 KV insert — vLLM-aligned Triton kernel.
-
-Vendored verbatim (signature + math) from vLLM
-``vllm/v1/attention/ops/deepseek_v4_ops/cache_utils.py``
-(``quantize_and_insert_k_kernel`` / ``quantize_and_insert_k_cache``).
-
-One Triton program per token: quantize BF16 K → UE8M0 FP8 NoPE + BF16 RoPE,
-write packed bytes into ``[num_blocks, block_size, 584]`` uint8 cache.
-
-Per-token byte layout (fp8_ds_mla / fp8_model1_mla — identical):
-    [0,   448) NoPE FP8 e4m3fn (7 quant tiles × 64 elements)
-    [448, 576) RoPE BF16        (64 elements)
-    [scales region @ block end] 7 ue8m0 scale bytes + 1 padding
-
-Replaces the legacy two-step write (torch slot_mapping calc + CUDA
-``concat_and_cache_mla``) used in ``_prefill_write_swa_fp8_paged`` —
-single Triton launch covers the full prefill chunk.
-"""
+"""DSV4 SWA FP8 KV insert — vLLM-aligned Triton kernel."""
 
 from __future__ import annotations
 
@@ -23,190 +6,242 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.modules.dsv4.fp8._kv_cache_utils import fast_launch
 from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_byte_sliced import (
     CPByteSlicedSlotCompaction,
 )
+
+_FP8_D, _BF16_D, _SC_D, _QBS = 448, 64, 8, 64
+_FMAX, _TDATA, _IDIM, _NQB = 448.0, 576, 512, 8
+_K_FP8, _K_BF16, _K_SC, _K_QBS = (tl.constexpr(v) for v in (448, 64, 8, 64))
+_K_FMAX, _K_TD, _K_ID, _K_NQB = (tl.constexpr(v) for v in (448.0, 576, 512, 8))
 
 
 @triton.jit
 def _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS: tl.constexpr) -> None:
     if TRAP_INVALID_KV_ACCESS:
         tl.inline_asm_elementwise(
-            "trap; // dummy $0",
-            "=r",
-            [],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
+            "trap; // dummy $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1
         )
+
+
+@triton.jit
+def _qrow(rp):
+    xg = tl.reshape(tl.load(rp + tl.arange(0, _K_ID)), (_K_NQB, _K_QBS))
+    mx = tl.maximum(tl.max(tl.abs(xg), axis=1), 1e-4) / _K_FMAX
+    rnd = (mx.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0xFF800000
+    sc = tl.maximum(rnd.to(tl.float32, bitcast=True), 1e-30)
+    fp = (xg.to(tl.float32) / sc[:, None]).to(tl.float8e4nv)
+    u8 = tl.reshape(fp.to(tl.uint8, bitcast=True), (_K_ID,))
+    rope = tl.load(rp + _K_FP8 + tl.arange(0, _K_BF16))
+    return u8, ((rnd >> 23) & 0xFF).to(tl.uint8), rope
 
 
 @triton.jit(do_not_specialize=["num_tokens", "block_stride", "num_cache_blocks"])
 def _quantize_and_insert_k_kernel(
-    # Inputs
-    k_ptr,  # [num_tokens, 512] bf16
-    slot_mapping_ptr,  # [num_tokens] int64; -1 = skip
-    # Output (in-place)
-    k_cache_ptr,  # [num_blocks, block_size, 584] uint8 (3D)
-    # Dimensions / constexprs
+    k_ptr,
+    slot_mapping_ptr,
+    k_cache_ptr,
     num_tokens,
-    input_dim: tl.constexpr,  # 512
-    fp8_dim: tl.constexpr,  # 448
-    bf16_dim: tl.constexpr,  # 64
-    scale_dim: tl.constexpr,  # 8 (7 real scale bytes + 1 pad)
-    quant_block: tl.constexpr,  # 64 (NoPE quantization tile size)
-    cache_block_size: tl.constexpr,  # tokens per pool block (RTP-LLM: 256)
-    token_data_size: tl.constexpr,  # 576 = 448 + 128
-    block_stride,  # bytes per block (TMA-padded; from k_cache.stride(0))
+    cache_block_size: tl.constexpr,
+    block_stride,
     num_cache_blocks,
-    fp8_max: tl.constexpr,  # 448.0
-    n_quant_blocks: tl.constexpr,  # 8 (7 real + 1 padding tile-loop iter)
-    TRAP_INVALID_KV_ACCESS: tl.constexpr,
+    TRAP: tl.constexpr,
 ):
-    """One program per token. Block layout per pool block:
-    [0, cache_block_size * 576)             — token data (NoPE+RoPE interleaved)
-    [cache_block_size * 576,
-     cache_block_size * 576 + cache_block_size * 8)  — scales
-    [..., block_stride)                      — TMA padding
-    """
     pid = tl.program_id(0).to(tl.int64)
     if pid >= num_tokens:
         return
-
     slot_idx = tl.load(slot_mapping_ptr + pid)
     if slot_idx == -1:
         return
-
-    block_idx = slot_idx // cache_block_size
-    pos_in_block = slot_idx % cache_block_size
-    if block_idx < 0:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    if block_idx >= num_cache_blocks:
-        _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-
-    input_row_ptr = k_ptr + pid * input_dim
-
-    # int64: block_idx * block_stride can overflow int32 with many blocks
-    # (e.g. >= 14K at block_stride 149504 → 2^31). Matches dequant kernel.
-    cache_block_ptr = k_cache_ptr + block_idx.to(tl.int64) * block_stride.to(tl.int64)
-
-    token_data_ptr = cache_block_ptr + pos_in_block * token_data_size
-    token_scale_ptr = (
-        cache_block_ptr + cache_block_size * token_data_size + pos_in_block * scale_dim
-    )
-
-    token_fp8_ptr = token_data_ptr
-    token_bf16_ptr = token_data_ptr + fp8_dim
-
-    # NoPE: 7 quantization tiles of 64 elements each (UE8M0 power-of-2 scale).
-    for qblock_idx in tl.static_range(n_quant_blocks):
-        qblock_start = qblock_idx * quant_block
-        if qblock_start < fp8_dim:
-            offsets = qblock_start + tl.arange(0, quant_block)
-            mask = offsets < fp8_dim
-
-            x = tl.load(input_row_ptr + offsets, mask=mask, other=0.0)
-
-            abs_x = tl.abs(x)
-            block_max = tl.max(abs_x, axis=0)
-            block_max = tl.maximum(block_max, 1e-4)  # match CUDA fmaxf(amax, 1e-4)
-
-            # UE8M0: scale = 2^ceil(log2(block_max / fp8_max))
-            raw_scale = block_max / fp8_max
-            log_scale = tl.log2(raw_scale)
-            exponent = tl.ceil(log_scale)
-            scale = tl.exp2(exponent)
-
-            x_scaled = x / scale
-            x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
-            x_fp8 = x_clamped.to(tl.float8e4nv)
-            x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
-
-            tl.store(token_fp8_ptr + offsets, x_uint8, mask=mask)
-
-            # UE8M0 scale byte = exponent + 127 (clamp [0, 255]).
-            encoded_scale = exponent + 127.0
-            encoded_scale = tl.maximum(tl.minimum(encoded_scale, 255.0), 0.0)
-            tl.store(token_scale_ptr + qblock_idx, encoded_scale.to(tl.uint8))
-
-    # Padding scale at index 7 (8 - 1).
-    tl.store(token_scale_ptr + 7, tl.zeros((), dtype=tl.uint8))
-
-    # RoPE: bf16 passthrough, 64 elements = 128 bytes.
-    bf16_input_offset = fp8_dim
-    bf16_out_ptr = token_bf16_ptr.to(tl.pointer_type(tl.bfloat16))
-    for i in tl.static_range(bf16_dim // 16):
-        chunk_offsets = i * 16 + tl.arange(0, 16)
-        bf16_vals = tl.load(input_row_ptr + bf16_input_offset + chunk_offsets)
-        tl.store(bf16_out_ptr + chunk_offsets, bf16_vals)
-
-
-# Layout constants (mirror decode/fp8_kv_quant_decode_op.py).
-_TOKEN_FP8_DIM = 448
-_TOKEN_BF16_DIM = 64
-_TOKEN_SCALE_DIM = 8
-_QUANT_BLOCK_SIZE = 64
-_FP8_MAX = 448.0
-_TOKEN_DATA_SIZE = _TOKEN_FP8_DIM + _TOKEN_BF16_DIM * 2  # 576
-_INPUT_DIM = 512
+    blk, pos = slot_idx // cache_block_size, slot_idx % cache_block_size
+    if blk < 0 or blk >= num_cache_blocks:
+        _trap_invalid_kv_access(TRAP)
+    u8, sc_b, rope = _qrow(k_ptr + pid * _K_ID)
+    cb = k_cache_ptr + blk.to(tl.int64) * block_stride.to(tl.int64)
+    td, ro, so = cb + pos * _K_TD, tl.arange(0, _K_ID), tl.arange(0, _K_SC)
+    tl.store(td + ro, u8, mask=ro < _K_FP8)
+    sb_off = cache_block_size * _K_TD + pos * _K_SC + so
+    tl.store(cb + sb_off, tl.where(so < 7, sc_b, 0).to(tl.uint8))
+    rp = (td + _K_FP8).to(tl.pointer_type(tl.bfloat16))
+    tl.store(rp + tl.arange(0, _K_BF16), rope)
 
 
 def quantize_and_insert_k_cache(
-    k: torch.Tensor,  # [num_tokens, 512] bf16
-    k_cache: torch.Tensor,  # [num_blocks, block_size, 584] uint8
-    slot_mapping: torch.Tensor,  # [num_tokens] int64; -1 = skip
+    k: torch.Tensor, k_cache: torch.Tensor, slot_mapping: torch.Tensor
 ) -> None:
-    """One-launch quantize-and-write into the FP8 SWA pool.
-
-    Args mirror vLLM ``quantize_and_insert_k_cache`` exactly. ``block_size``
-    is read from ``k_cache.shape[1]`` so this works with both vLLM (64)
-    and RTP-LLM (256) page sizes. ``block_stride`` is read from
-    ``k_cache.stride(0)`` so the C++-side TMA padding (576B alignment via
-    ``block_size_bytes``) is honored automatically.
-
-    Slots with value ``-1`` are skipped. The caller decides which logical
-    blocks are writable by passing a per-token slot mapping; sparse positive
-    block-table entries are written just like contiguous tail entries.
-    """
-    assert (
-        k.dim() == 2 and k.shape[1] == _INPUT_DIM
-    ), f"K must be [num_tokens, 512], got {tuple(k.shape)}"
-    assert k.dtype == torch.bfloat16, f"K must be bf16, got {k.dtype}"
+    """One-launch quantize-and-write into the FP8 SWA pool."""
+    assert k.dim() == 2 and k.shape[1] == _IDIM and k.dtype == torch.bfloat16
     assert (
         k_cache.dim() == 3 and k_cache.shape[-1] == 584 and k_cache.dtype == torch.uint8
-    ), (
-        f"k_cache must be [num_blocks, block_size, 584] uint8, got "
-        f"{tuple(k_cache.shape)} / {k_cache.dtype}"
     )
-    if slot_mapping.dtype != torch.long:
-        slot_mapping = slot_mapping.to(torch.long)
+    k = k if k.is_contiguous() else k.contiguous()
+    s = (
+        slot_mapping
+        if slot_mapping.dtype == torch.long
+        else slot_mapping.to(torch.long)
+    )
+    s = s if s.is_contiguous() else s.contiguous()
+    if (n := int(s.shape[0])) > 0:
+        bs, b0, nb = (
+            int(k_cache.shape[1]),
+            int(k_cache.stride(0)),
+            int(k_cache.shape[0]),
+        )
+        fast_launch(
+            _quantize_and_insert_k_kernel, (n,), k, s, k_cache, n, bs, b0, nb, TRAP=True
+        )
 
-    num_tokens = int(slot_mapping.shape[0])
-    if num_tokens == 0:
+
+@triton.jit(do_not_specialize=["N", "D", "Md", "sr0", "sc", "dr0", "dc"])
+def _row_scatter_kernel(
+    dp,
+    slp,
+    sp,
+    N,
+    D,
+    Md,
+    sr0,
+    sc,
+    dr0,
+    dc,
+    BN: tl.constexpr,
+    BD: tl.constexpr,
+    MN: tl.constexpr,
+    SU: tl.constexpr,
+    TR: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64) * BN + tl.arange(0, BN)
+    c0, rm = tl.program_id(1).to(tl.int64) * BD, r < N
+    sl = tl.load(slp + r, mask=rm, other=0).to(tl.int64)
+    act = (rm & (sl >= 0)) if MN else rm
+    oob = (sl >= Md) if MN else ((sl < 0) | (sl >= Md))
+    if tl.max((act & oob).to(tl.int32), axis=0) != 0:
+        _trap_invalid_kv_access(TR)
+        act = act & (sl < Md) & (sl >= 0)
+    if tl.max(act.to(tl.int32), axis=0) == 0:
         return
+    rb = r[:, None] * sr0.to(tl.int64)
+    sb = tl.where(act, sl, 0)[:, None] * dr0.to(tl.int64)
+    if SU > 1:
+        co = tl.max_contiguous(tl.multiple_of(c0 + tl.arange(0, BD), [2]), [BD])
+        cm = (co // 2) < (D // 2)
+        sf = tl.max_contiguous(tl.multiple_of(rb * 2 + co[None, :], [1, 2]), [1, BD])
+        df = tl.max_contiguous(tl.multiple_of(sb * 2 + co[None, :], [1, 2]), [1, BD])
+    else:
+        co = c0 + tl.arange(0, BD)
+        cm = co < D
+        sf = rb + co[None, :].to(tl.int64) * sc
+        df = sb + co[None, :].to(tl.int64) * dc
+    m = act[:, None] & cm[None, :]
+    tl.store(dp + df, tl.load(sp + sf, mask=m, other=0), mask=m)
 
-    block_size = int(k_cache.shape[1])
-    block_stride = int(k_cache.stride(0))  # bytes per block (TMA-padded)
 
-    grid = (num_tokens,)
-    _quantize_and_insert_k_kernel[grid](
-        k,
-        slot_mapping,
-        k_cache,
-        num_tokens,
-        input_dim=_INPUT_DIM,
-        fp8_dim=_TOKEN_FP8_DIM,
-        bf16_dim=_TOKEN_BF16_DIM,
-        scale_dim=_TOKEN_SCALE_DIM,
-        quant_block=_QUANT_BLOCK_SIZE,
-        cache_block_size=block_size,
-        token_data_size=_TOKEN_DATA_SIZE,
-        block_stride=block_stride,
-        num_cache_blocks=int(k_cache.shape[0]),
-        fp8_max=_FP8_MAX,
-        n_quant_blocks=8,
-        TRAP_INVALID_KV_ACCESS=True,
-    )
+def _al(t: torch.Tensor, nb: int) -> bool:
+    eb = t.element_size()
+    if eb >= nb or nb % eb != 0:
+        return False
+    vs = (t.shape[1] * eb, t.stride(0) * eb, t.storage_offset() * eb, t.data_ptr())
+    return not any(v % nb for v in vs)
+
+
+def _reinterpret_for_scatter(dst: torch.Tensor, src: torch.Tensor):
+    if dst.stride(1) == 1 and src.stride(1) == 1:
+        specs = (
+            (torch.int64, 16, 2),
+            (torch.int64, 8, 1),
+            (torch.int32, 4, 1),
+            (torch.int16, 2, 1),
+        )
+        for dt, nb, su in specs:
+            if _al(dst, nb) and _al(src, nb):
+                d2 = dst if dst.dtype == dt else dst.view(dt)
+                s2 = src if src.dtype == dt else src.view(dt)
+                return d2, s2, su
+    if dst.element_size() == 1 and dst.dtype != torch.uint8:
+        return dst.view(torch.uint8), src.view(torch.uint8), 1
+    return dst, src, 1
+
+
+def row_scatter(
+    dst: torch.Tensor,
+    slots: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    mask_negative: bool = False,
+    trap_invalid_kv_access: bool = True,
+) -> None:
+    """In-place 2D row scatter ``dst[slots[r]] = src[r]``."""
+    assert dst.dim() == src.dim() == 2
+    assert dst.shape[1] == src.shape[1] and dst.dtype == src.dtype
+    sl, nr, dc = slots.reshape(-1), int(src.shape[0]), int(src.shape[1])
+    assert int(sl.numel()) == nr
+    if nr == 0 or dc == 0:
+        return
+    if not (dst.is_cuda and src.is_cuda and sl.is_cuda):
+        s64 = sl if sl.dtype == torch.long else sl.to(torch.long)
+        if not mask_negative:
+            dst.index_copy_(0, s64, src)
+        elif (idx := (s64 >= 0).nonzero(as_tuple=False).flatten()).numel() > 0:
+            dst.index_copy_(0, s64.index_select(0, idx), src.index_select(0, idx))
+        return
+    sl = sl if sl.is_contiguous() else sl.contiguous()
+    dw, sw, su = _reinterpret_for_scatter(dst, src)
+    de, md = int(sw.shape[1]), int(dw.shape[0])
+    bd = 64 if de <= 64 else (128 if de <= 128 else 256)
+    sr0, sc = int(sw.stride(0)) // su, int(sw.stride(1))
+    dr0, d_c = int(dw.stride(0)) // su, int(dw.stride(1))
+    a = (dw, sl, sw, nr, de, md, sr0, sc, dr0, d_c)
+    g = (triton.cdiv(nr, 8), triton.cdiv(de, bd))
+    kw = {
+        "BN": 8,
+        "BD": bd,
+        "MN": mask_negative,
+        "SU": su,
+        "TR": trap_invalid_kv_access,
+    }
+    fast_launch(_row_scatter_kernel, g, *a, **kw, num_warps=4)
+
+
+@triton.jit(do_not_specialize=["nt", "k0", "c0", "np", "nu", "bs", "s0", "s1"])
+def _quantize_and_insert_k_cp_byte_sliced_kernel(
+    kp, k0, csp, ubp, kcp, c0, nt, np, nu, bs, s0, s1, TR: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    if pid >= nt:
+        return
+    slot = tl.load(csp + pid).to(tl.int64)
+    if slot == -1:
+        return
+    blk, pos = slot // bs, slot % bs
+    if blk < 0 or blk >= nu:
+        _trap_invalid_kv_access(TR)
+        return
+    pblk = tl.load(ubp + blk).to(tl.int64)
+    if pblk < 0 or pblk >= np:
+        _trap_invalid_kv_access(TR)
+        return
+    db, sb = pos * _K_TD, bs * _K_TD + pos * _K_SC
+    dh, sh = (db + _K_TD > s0) & (db < s1), (sb + _K_SC > s0) & (sb < s1)
+    if not (dh or sh):
+        return
+    u8, sc_b, rope = _qrow(kp + pid * k0.to(tl.int64))
+    dst = kcp + pblk * c0.to(tl.int64)
+    if dh:
+        ro, bp = tl.arange(0, _K_ID), db + tl.arange(0, _K_ID)
+        tl.store(dst + (bp - s0), u8, mask=(ro < _K_FP8) & (bp >= s0) & (bp < s1))
+        u16, lp = (
+            rope.to(tl.uint16, bitcast=True),
+            db + _K_FP8 + tl.arange(0, _K_BF16) * 2,
+        )
+        lm, hm = (lp >= s0) & (lp < s1), (lp + 1 >= s0) & (lp + 1 < s1)
+        tl.store(dst + tl.where(lm, lp - s0, 0), (u16 & 0xFF).to(tl.uint8), mask=lm)
+        hi = ((u16 >> 8) & 0xFF).to(tl.uint8)
+        tl.store(dst + tl.where(hm, lp + 1 - s0, 0), hi, mask=hm)
+    if sh:
+        qi, sp = tl.arange(0, _K_NQB), sb + tl.arange(0, _K_NQB)
+        sm, v = (sp >= s0) & (sp < s1), tl.where(qi < 7, sc_b, 0).to(tl.uint8)
+        tl.store(dst + tl.where(sm, sp - s0, 0), v, mask=sm)
 
 
 def quantize_and_insert_k_cache_cp_byte_sliced(
@@ -218,51 +253,38 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
     cp_size: int,
     compaction: CPByteSlicedSlotCompaction,
 ) -> None:
-    assert (
-        k.dim() == 2 and k.shape[1] == _INPUT_DIM
-    ), f"K must be [num_tokens, 512], got {tuple(k.shape)}"
-    assert k.dtype == torch.bfloat16, f"K must be bf16, got {k.dtype}"
-    assert k_cache_raw.dim() == 2 and k_cache_raw.dtype == torch.uint8, (
-        f"k_cache_raw must be [num_blocks, local_slice_bytes] uint8, got "
-        f"{tuple(k_cache_raw.shape)} / {k_cache_raw.dtype}"
-    )
-    assert (
-        k_cache_raw.stride(1) == 1
-    ), f"k_cache_raw must be byte-contiguous, got {k_cache_raw.stride()}"
-    full_entries_per_block = int(full_entries_per_block)
-    cp_rank = int(cp_rank)
-    cp_size = int(cp_size)
-    assert full_entries_per_block > 0 and cp_size > 1 and 0 <= cp_rank < cp_size
-    num_tokens = int(slot_mapping.shape[0])
-    if num_tokens == 0:
-        return
+    kc = k_cache_raw
+    assert k.dim() == 2 and k.shape[1] == _IDIM and k.dtype == torch.bfloat16
+    assert kc.dim() == 2 and kc.dtype == torch.uint8 and kc.stride(1) == 1
+    feb, cpr, cps = int(full_entries_per_block), int(cp_rank), int(cp_size)
+    assert feb > 0 and cps > 1 and 0 <= cpr < cps
     assert (
         compaction is not None
     ), "CP byte-sliced SWA insert requires metadata-precomputed compaction"
-    unique_blocks = compaction.unique_blocks
-    compact_slots = compaction.compact_slots
-    if unique_blocks.numel() == 0:
+    ub, cs = compaction.unique_blocks, compaction.compact_slots
+    nt, lb = int(slot_mapping.shape[0]), int(kc.shape[1])
+    if nt == 0 or (nu := int(ub.numel())) == 0:
         return
-
-    local_slice_bytes = int(k_cache_raw.shape[1])
-    full_stride_bytes = local_slice_bytes * cp_size
-    slice_start = cp_rank * local_slice_bytes
-    slice_end = slice_start + local_slice_bytes
-
-    full_raw = torch.zeros(
-        (int(unique_blocks.numel()), full_stride_bytes),
-        dtype=torch.uint8,
-        device=k_cache_raw.device,
-    )
-    full_view = full_raw.as_strided(
-        (int(unique_blocks.numel()), full_entries_per_block, 584),
-        (full_stride_bytes, 584, 1),
-    )
+    if k.stride(1) != 1:
+        k = k.contiguous()
+    ub = ub if ub.is_contiguous() else ub.contiguous()
+    cs = cs if cs.is_contiguous() else cs.contiguous()
+    s0 = cpr * lb
+    if kc.is_cuda:
+        ks0, c0 = int(k.stride(0)), int(kc.stride(0))
+        np_, s1 = int(kc.shape[0]), s0 + lb
+        a = (k, ks0, cs, ub, kc, c0, nt, np_, nu, feb, s0, s1)
+        fast_launch(
+            _quantize_and_insert_k_cp_byte_sliced_kernel,
+            (nt,),
+            *a,
+            TR=True,
+            num_warps=4,
+        )
+        return
+    full = torch.zeros((nu, lb * cps), dtype=torch.uint8, device=kc.device)
+    full[:, s0 : s0 + lb].copy_(kc.index_select(0, ub.long()))
     quantize_and_insert_k_cache(
-        k,
-        full_view,
-        compact_slots,
+        k, full.as_strided((nu, feb, 584), (lb * cps, 584, 1)), cs
     )
-    k_cache_raw.index_copy_(
-        0, unique_blocks, full_raw[:, slice_start:slice_end].contiguous()
-    )
+    row_scatter(kc, ub, full[:, s0 : s0 + lb])
