@@ -90,6 +90,7 @@ public:
         const std::shared_ptr<const NaviSchedLatencyModelSnapshot> &snapshot);
     bool setInflightTracker(
         const std::shared_ptr<ConcurrentRequestLatencyTracker> &tracker);
+    void setTokenThroughputSource(const std::shared_ptr<const std::atomic<double>> &source);
     bool setExecutionUtilizationSource(
         const std::shared_ptr<const std::atomic<double>> &source,
         const std::shared_ptr<const std::atomic<double>> &busySource = nullptr);
@@ -287,6 +288,8 @@ private:
     std::shared_ptr<const std::atomic<double>> _executionBusyUtilizationOwner;
     std::atomic<const std::atomic<double> *> _executionBusyUtilizationSource{nullptr};
     std::shared_ptr<const std::atomic<double>> _executionUtilizationOwner;
+    std::shared_ptr<const std::atomic<double>> _tokenThroughputOwner;
+    std::atomic<const std::atomic<double> *> _tokenThroughputSource{nullptr};
     std::atomic<const std::atomic<double> *> _executionUtilizationSource{nullptr};
     std::atomic<uint64_t> _inflightRecomputeCount{0};
     std::atomic<uint64_t> _inflightRecomputedRequestCount{0};

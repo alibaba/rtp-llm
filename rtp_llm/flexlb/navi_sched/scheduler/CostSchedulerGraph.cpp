@@ -380,6 +380,7 @@ bool CostSchedulerGraphState::init(
         _context->addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                             replayBeginUs);
     }
+    _locks = CostSchedulerKernelInternal::ProjectionLocks(_requestCount);
     _allowedLoopCount = static_cast<size_t>(_config.maxLoopCount);
     _weights.reset(new double[_weightCount]);
     _bestNodeIndexes.reset(new uint32_t[_requestCount]);
@@ -654,6 +655,7 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    _locks.materialize(_weights.get(), range.first, range.second);
     worker.forwardValue = CostSchedulerKernelInternal::forwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
@@ -761,11 +763,11 @@ bool CostSchedulerGraphState::runProjection(size_t workerIndex, size_t iteration
     }
     auto &worker = *_workers[workerIndex];
     auto beginUs = autil::TimeUtility::monotonicTimeUs();
-    if (!CostSchedulerKernelInternal::projectRequestRange(
+    if (!CostSchedulerKernelInternal::projectWithLocks(
             _weights.get(), _requestCount, _nodeCount, range.first, range.second,
             worker.projectionWorkspace.get(), _candidateNodeIndexes.get(),
             _gradientSpans.data(), _gradientSpans.size(), _stepAlpha,
-            _config.initialWeightSeed)) {
+            _config.initialWeightSeed, _replayingLocks && _recordedLockCounts.empty() ? nullptr : &_locks)) {
         fail();
         return false;
     }
@@ -825,18 +827,52 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
             CostSchedulerGraphKernelUtil::maxWorkerTime(_workers,
                                                         &WorkerState::projectionUs));
     }
-    if (!CostSchedulerKernelInternal::shouldRunNextLoop(
-            _actualLoopCount, static_cast<size_t>(_config.maxLoopCount),
-            _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs,
-            _config.minLoopCount)) {
+    const auto maximum = static_cast<size_t>(_config.maxLoopCount);
+    bool next = CostSchedulerKernelInternal::shouldRunNextLoop(
+        _actualLoopCount, maximum, _config.optimizationTimeBudgetUs,
+        elapsedUs, lastLoopUs, _config.minLoopCount);
+    if (!_replayingLocks || !_recordedLockCounts.empty()) {
+        const bool reserve = !_replayingLocks && _locks.canReserveFeedback(next, _actualLoopCount, maximum);
+        size_t target = _replayingLocks ? _recordedLockCounts[iteration] :
+            _locks.target(_actualLoopCount, _config.maxLoopCount, _config.minLoopCount,
+                          _config.optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next && !reserve);
+        // Rounding can improve balance while raising the discrete objective.
+        // Retain the unrounded candidate before changing its indexes in place.
+        if (target > _locks.locked) {
+            const auto loss = CostSchedulerKernelInternal::forwardDiscrete(
+                *_context, _costs.get(), _candidateNodeIndexes.get(), _requestTokenCounts.get(),
+                _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
+                _config.latencyWeightConcavity, _discreteForwardWorkspace);
+            if (!std::isfinite(loss)) { fail(); return false; }
+            if (loss < _bestLoss) {
+                _bestLoss = loss;
+                std::copy_n(_candidateNodeIndexes.get(), _requestCount, _bestNodeIndexes.get());
+            }
+        }
+        next = _locks.finishStep(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target, next, reserve);
+        if (_replayInfo) {
+            _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(_locks.locked);
+            _locks.materialize(_weights.get(), 0, _nodeCount);
+            _locks.finishMaterialization();
+            if (next) _weightsBeforeUpdate.assign(_weights.get(), _weights.get() + _weightCount);
+        }
+    }
+    if (!next) {
         _allowedLoopCount = _actualLoopCount;
-        _stopReason = _actualLoopCount >= static_cast<size_t>(_config.maxLoopCount)
-                          ? "max_loop_count"
-                          : "time_budget";
+        _stopReason = _actualLoopCount >= maximum ? "max_loop_count" : "time_budget";
     }
     _context->recordCostOptimizerProgress(_actualLoopCount,
                                           static_cast<size_t>(_config.maxLoopCount),
                                           _stopReason == "time_budget");
+    return true;
+}
+
+bool CostSchedulerGraphState::setReplayLockCounts(const std::vector<size_t> &counts)
+{
+    if (!counts.empty() && (counts.size() != static_cast<size_t>(_config.maxLoopCount) ||
+        counts.back() != _requestCount || !std::is_sorted(counts.begin(), counts.end()))) return false;
+    _replayingLocks = true;
+    _recordedLockCounts = counts;
     return true;
 }
 
@@ -856,6 +892,7 @@ bool CostSchedulerGraphState::runFinalRow(size_t workerIndex)
         return true;
     }
     auto &worker = *_workers[workerIndex];
+    _locks.materialize(_weights.get(), range.first, range.second);
     worker.finalForwardValue = CostSchedulerKernelInternal::forwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
@@ -868,7 +905,7 @@ bool CostSchedulerGraphState::runFinalRow(size_t workerIndex)
     return true;
 }
 
-bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
+bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool replayAdoptedGreedy)
 {
     const auto finalizeBeginUs = autil::TimeUtility::monotonicTimeUs();
     const auto optimizationEndUs = autil::TimeUtility::monotonicTimeUs();
@@ -908,12 +945,15 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
             ++initialNodeRequests[_bestNodeIndexes[i]];
         }
     }
+    using DiscreteStart = CostSchedulerKernelInternal::DiscreteStart;
+    const auto start = replayRefinementEvaluations < 0 ? DiscreteStart::Compare
+        : (replayAdoptedGreedy ? DiscreteStart::Greedy : DiscreteStart::Original);
     if (refinementBudget != 0 &&
         !CostSchedulerKernelInternal::refineDiscreteAssignment(
             *_context, _costs.get(), _bestNodeIndexes.get(), _requestTokenCounts.get(),
             _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator,
             _config.lambda, _config.latencyWeightConcavity, _bestLoss, refinementBudget,
-            maxEvaluations, refinementStats)) {
+            maxEvaluations, refinementStats, start)) {
         fail();
         _context->fail("scheduler_error");
         return false;
@@ -939,7 +979,7 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
             "evaluations=%lu moves=%lu budget_exhausted=%d "
             "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s",
             _context->_scheduleId, _context->getScheduleTimeUs(), _requestCount,
-            _nodeCount, refinementBudget, refinementStats.evaluations,
+            _nodeCount, refinementBudget, _context->_discreteSearchEvaluations,
             refinementStats.moves, refinementStats.budgetExhausted, initialLoss,
             _bestLoss, _actualLoopCount, _stopReason.c_str());
         for (size_t i = 0; i < _nodeCount; ++i) {
@@ -962,7 +1002,7 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations)
                                _bestNodeIndexes.get(), _requestCount,
                                autil::TimeUtility::monotonicTimeUs() - _runBeginUs,
                                _actualLoopCount, _stopReason, refinementStats.evaluations,
-                               refinementStats.moves);
+                               refinementStats.moves, refinementStats.adoptedGreedy);
         _replayInfo->finish(*_context, _costs.get(), _weights.get(), _requestCount,
                             _nodeCount);
     }

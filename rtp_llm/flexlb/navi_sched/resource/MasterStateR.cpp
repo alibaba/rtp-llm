@@ -580,6 +580,11 @@ void MasterStateR::NodeState::rebuildInfoSnapshot()
                                std::memory_order_release);
 }
 
+double MasterStateR::NodeState::getTokenThroughput() const
+{
+    return _tokenThroughput.load(std::memory_order_relaxed);
+}
+
 double MasterStateR::NodeState::getExecutionUtilization() const
 {
     return _executionUtilization.load(std::memory_order_relaxed);
@@ -2124,6 +2129,7 @@ bool MasterStateR::resetAgentState(const NodeStatePtr &state,
             autil::ScopedLock runtimeLock(state->_runtimeLock);
             state->_acceptReservations = false;
             state->_runtimeState = NodeState::RuntimeState();
+            state->_tokenThroughput.store(-1.0, std::memory_order_relaxed);
             state->_executionUtilization.store(-1.0, std::memory_order_relaxed);
             state->_executionBusyUtilization.store(-1.0, std::memory_order_relaxed);
             for (const auto &reservationPtr : state->_pendingBatchReservations) {
@@ -2851,6 +2857,7 @@ bool MasterStateR::reportAgent(const NodeStatePtr &state,
                 state->_pendingCacheR->clear(agentIdHash);
                 handshakePendingCleared = true;
             }
+            state->_tokenThroughput.store(-1.0, std::memory_order_relaxed);
             state->_executionUtilization.store(-1.0, std::memory_order_relaxed);
             state->_executionBusyUtilization.store(-1.0, std::memory_order_relaxed);
             runtime.workload = workload ? *workload : NaviSchedWorkloadSnapshot();
@@ -2887,6 +2894,9 @@ bool MasterStateR::reportAgent(const NodeStatePtr &state,
                 completeLocalBatch(*requestLocalBatch, !request->abnormalBatchFinished);
         }
         if (reservationStateValid) {
+            if (update->tokenThroughput >= 0.0) {
+                state->_tokenThroughput.store(update->tokenThroughput, std::memory_order_relaxed);
+            }
             if (update->executionUtilization >= 0.0) {
                 state->_executionUtilization.store(update->executionUtilization,
                                                    std::memory_order_relaxed);

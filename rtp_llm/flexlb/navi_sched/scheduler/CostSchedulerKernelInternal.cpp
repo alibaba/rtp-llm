@@ -255,6 +255,17 @@ bool CostSchedulerKernelInternal::projectRequestRange(
     const GradientSpan *gradientSpans, size_t gradientSpanCount, double alpha,
     uint64_t selectionRandomSeed)
 {
+    return projectWithLocks(weights, requestCount, nodeCount, requestBegin, requestEnd,
+                            workspace, nodeIndexes, gradientSpans, gradientSpanCount,
+                            alpha, selectionRandomSeed, nullptr);
+}
+
+bool CostSchedulerKernelInternal::projectWithLocks(
+    double *weights, size_t requestCount, size_t nodeCount, size_t requestBegin,
+    size_t requestEnd, double *workspace, uint32_t *nodeIndexes,
+    const GradientSpan *gradientSpans, size_t gradientSpanCount, double alpha,
+    uint64_t selectionRandomSeed, ProjectionLocks *locks)
+{
     if (!weights || !workspace || 0 == requestCount || 0 == nodeCount ||
         requestBegin >= requestEnd || requestEnd > requestCount ||
         (nodeIndexes && nodeCount > std::numeric_limits<uint32_t>::max())) {
@@ -279,8 +290,29 @@ bool CostSchedulerKernelInternal::projectRequestRange(
             return false;
         }
     }
-    for (; requestBegin < requestEnd; requestBegin += PROJECTION_REQUEST_TILE_SIZE) {
-        auto tileSize = std::min(PROJECTION_REQUEST_TILE_SIZE, requestEnd - requestBegin);
+    for (size_t tileSize; requestBegin < requestEnd; requestBegin += tileSize) {
+        tileSize = std::min(PROJECTION_REQUEST_TILE_SIZE, requestEnd - requestBegin);
+        std::array<double, PROJECTION_REQUEST_TILE_SIZE> quantiles{};
+        if (locks) {
+            if (locks->nodes[requestBegin] != UINT32_MAX) {
+                tileSize = 1;
+                nodeIndexes[requestBegin] = locks->nodes[requestBegin];
+                continue;
+            }
+            for (size_t k = 0; k < tileSize; ++k) {
+                if (locks->nodes[requestBegin + k] != UINT32_MAX) {
+                    tileSize = k;
+                    break;
+                }
+                const auto r = requestBegin + k;
+                locks->support[r].count = 0;
+                locks->support[r].stratifiedNode = UINT32_MAX;
+                // A deterministic low-discrepancy sequence spreads equal rows
+                // over their projected CDF, independently of worker partitioning.
+                const uint64_t phase = (uint64_t(r) + 1) * UINT64_C(0x9e3779b97f4a7c15) + selectionRandomSeed;
+                quantiles[k] = static_cast<double>(phase >> 11) * 0x1.0p-53;
+            }
+        }
         std::array<double, PROJECTION_REQUEST_TILE_SIZE> activeSums{};
         std::array<double, PROJECTION_REQUEST_TILE_SIZE> maxValues;
         std::array<size_t, PROJECTION_REQUEST_TILE_SIZE> maxIndexes{};
@@ -351,6 +383,12 @@ bool CostSchedulerKernelInternal::projectRequestRange(
                                               thresholds[requestOffset]);
                         weightRow[requestIndex] = projectedWeight;
                         projectedSums[requestOffset] += projectedWeight;
+                        if (locks && projectedWeight > 0.0) {
+                            auto &row = locks->support[requestIndex];
+                            row.add(nodeIndex);
+                            if (row.stratifiedNode == UINT32_MAX && projectedSums[requestOffset] > quantiles[requestOffset])
+                                row.stratifiedNode = static_cast<uint32_t>(nodeIndex);
+                        }
                         updateSelectionMaximum(nodeCount, requestIndex, nodeIndex,
                                                projectedWeight, selectionRandomSeed,
                                                selectionMaxValues[requestOffset],
@@ -368,6 +406,12 @@ bool CostSchedulerKernelInternal::projectRequestRange(
                         0.0, weightRow[requestIndex] - thresholds[requestOffset]);
                     weightRow[requestIndex] = projectedWeight;
                     projectedSums[requestOffset] += projectedWeight;
+                    if (locks && projectedWeight > 0.0) {
+                        auto &row = locks->support[requestIndex];
+                        row.add(nodeIndex);
+                        if (row.stratifiedNode == UINT32_MAX && projectedSums[requestOffset] > quantiles[requestOffset])
+                            row.stratifiedNode = static_cast<uint32_t>(nodeIndex);
+                    }
                     updateSelectionMaximum(nodeCount, requestIndex, nodeIndex,
                                            projectedWeight, selectionRandomSeed,
                                            selectionMaxValues[requestOffset],
@@ -385,6 +429,111 @@ bool CostSchedulerKernelInternal::projectRequestRange(
         }
     }
     return true;
+}
+
+size_t CostSchedulerKernelInternal::ProjectionLocks::target(
+    size_t completed, size_t maximum, size_t minimum, int64_t budget,
+    int64_t elapsed, int64_t last, bool final) const
+{
+    if (final) return nodes.size();
+    size_t horizon = maximum;
+    if (budget >= 0) {
+        auto estimate = std::max<int64_t>({1, last, elapsed / static_cast<int64_t>(completed)});
+        auto remaining = std::max<int64_t>(0, budget - elapsed);
+        horizon = completed + std::min(maximum - completed, static_cast<size_t>(remaining / estimate));
+        horizon = std::clamp(horizon, std::min(minimum, maximum), maximum);
+    }
+    // A partial lock must leave both a free request and a subsequent projection.
+    if (nodes.size() < 2 || completed >= maximum) return locked;
+    horizon = std::max(horizon, completed + 1);
+    size_t first = std::min((horizon + 1) / 2, horizon - 1);
+    if (locked == 0 && completed < first) return locked;
+    // Spread the remaining unlocked requests over the remaining projections.
+    size_t rounds = std::max(horizon, completed) - completed + 1;
+    size_t remaining = nodes.size() - locked;
+    return std::min(nodes.size() - 1, locked + remaining / rounds + (remaining % rounds != 0));
+}
+
+bool CostSchedulerKernelInternal::ProjectionLocks::finishStep(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t targetCount,
+    bool next, bool reserveFeedback)
+{
+    apply(weights, indexes, nodeCount, targetCount);
+    if (!reserveFeedback) return next;
+    if (locked != 0) return true;
+    // Integral rows did not need a partial lock. Only materialize the output.
+    apply(weights, indexes, nodeCount, nodes.size());
+    return false;
+}
+
+void CostSchedulerKernelInternal::ProjectionLocks::apply(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t target)
+{
+    pendingDense.clear();
+    if (target <= locked) return;
+    size_t requestCount = nodes.size();
+    candidates.clear();
+    selected.assign(requestCount, 0);
+    const size_t take = target - locked;
+    if (target < requestCount) {
+        bool fractional = false;
+        for (size_t r = 0; r < requestCount; ++r) {
+            if (nodes[r] != UINT32_MAX) continue;
+            const double weight = weights[size_t(indexes[r]) * requestCount + r];
+            candidates.push_back({r, weight});
+            fractional |= weight < 1.0 - 1e-12;
+        }
+        // Already-discrete projections can oscillate between vertices. Freezing
+        // such a projection changes the search without resolving any rounding.
+        if (!fractional) return;
+        std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(),
+                         [](const Candidate &a, const Candidate &b) {
+                             return a.weight > b.weight || (a.weight == b.weight && a.request < b.request);
+                         });
+        for (size_t k = 0; k < take; ++k) selected[candidates[k].request] = 1;
+    }
+    debt.assign(nodeCount, 0.0);
+    for (size_t r = 0; r < requestCount; ++r) {
+        if (nodes[r] != UINT32_MAX || (target < requestCount && !selected[r])) continue;
+        auto &row = support[r];
+        if (row.count > ProjectedSupport::LIMIT) {
+            // The projection worker already selected this dense row by share.
+            // Write it one-hot in node order at the next forward pass.
+            auto pick = row.stratifiedNode == UINT32_MAX ? indexes[r] : row.stratifiedNode;
+            nodes[r] = indexes[r] = pick;
+            pendingDense.push_back(r);
+            continue;
+        }
+        uint32_t pick = UINT32_MAX;
+        double best = -std::numeric_limits<double>::infinity(), bestWeight = 0;
+        auto visit = [&](uint32_t node) {
+            double &w = weights[size_t(node) * requestCount + r];
+            if (w <= 0) return;
+            debt[node] += w;
+            if (debt[node] > best || (debt[node] == best && w > bestWeight)) {
+                pick = node;
+                best = debt[node];
+                bestWeight = w;
+            }
+            w = 0;
+        };
+        for (uint32_t k = 0; k < row.count; ++k) visit(row.nodes[k]);
+        if (pick == UINT32_MAX) pick = indexes[r];
+        weights[size_t(pick) * requestCount + r] = 1;
+        nodes[r] = indexes[r] = pick;
+        debt[pick] -= 1;
+    }
+    locked = target;
+}
+
+void CostSchedulerKernelInternal::ProjectionLocks::materialize(
+    double *weights, size_t nodeBegin, size_t nodeEnd) const
+{
+    if (pendingDense.empty()) return;
+    for (size_t node = nodeBegin; node < nodeEnd; ++node) {
+        auto row = weights + node * nodes.size();
+        for (size_t request : pendingDense) row[request] = double(nodes[request] == node);
+    }
 }
 
 bool CostSchedulerKernelInternal::selectWeightRequestRange(
@@ -1294,7 +1443,7 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(
             workspace.lookupMemberWeightSums[nodeIndex] = lookupMembers;
             return true;
         };
-        if (!reuseSourceNode) {
+        if (!reuseSourceNode && firstNode != secondNode) {
             if (!accumulateNode(firstNode, true)) return std::numeric_limits<double>::infinity();
         }
         if (!accumulateNode(secondNode, false)) return std::numeric_limits<double>::infinity();
@@ -1412,6 +1561,106 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
     double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
     double &value, int64_t timeBudgetUs, size_t maxEvaluations,
+    DiscreteRefinementStats &stats, DiscreteStart start)
+{
+    if (start == DiscreteStart::Original || context.nodeCount() < 2 || timeBudgetUs == 0) {
+        const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+        const auto ok = improveDiscreteAssignment(
+            context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
+            tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
+            timeBudgetUs, maxEvaluations, stats);
+        if (ok && stats.evaluations > 0) {
+            context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                         stats.evaluations, stats.moves);
+        }
+        return ok;
+    }
+    const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto requestCount = context.requestCount();
+    const auto nodeCount = context.nodeCount();
+    const auto remainingBudget = [&]() -> int64_t {
+        if (timeBudgetUs < 0) return -1;
+        return std::max<int64_t>(0, timeBudgetUs -
+            (autil::TimeUtility::monotonicTimeUs() - beginUs));
+    };
+    // Reserve time for the original search when building a candidate is expensive.
+    const auto constructionBudget = timeBudgetUs < 0 ? -1 : timeBudgetUs / 2;
+    // Build an alternative using only round-local queues. Score each addition
+    // with the same node objective used for discrete moves and final selection.
+    DiscreteForwardWorkspace trial;
+    std::vector<std::vector<size_t>> queues(nodeCount);
+    std::vector<double> committedValues(nodeCount, 0.0);
+    std::vector<uint32_t> candidate;
+    candidate.reserve(requestCount);
+    const auto expired = [&]() {
+        return timeBudgetUs >= 0 &&
+               autil::TimeUtility::monotonicTimeUs() - beginUs >= constructionBudget;
+    };
+    for (size_t request = 0; request < requestCount; ++request) {
+        size_t winner = nodeCount;
+        double bestDelta = std::numeric_limits<double>::infinity();
+        double winnerValue = 0.0;
+        for (size_t node = 0; node < nodeCount; ++node) {
+            if (expired()) break;
+            const auto score = forwardDiscreteImpl(
+                context, costs, nodeIndexes, requestTokenCounts,
+                inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+                latencyWeightConcavity, trial, node, node, &queues, request);
+            const auto delta = score - committedValues[node];
+            if (std::isfinite(delta) && delta < bestDelta) {
+                winner = node;
+                winnerValue = score;
+                bestDelta = delta;
+            }
+        }
+        if (winner == nodeCount || expired()) break;
+        queues[winner].push_back(request);
+        committedValues[winner] = winnerValue;
+        candidate.push_back(static_cast<uint32_t>(winner));
+    }
+    const bool complete = candidate.size() == requestCount && !expired();
+    const auto improve = [&](uint32_t *assignment, double &loss, int64_t budget,
+                             DiscreteRefinementStats &work) {
+        return improveDiscreteAssignment(context, costs, assignment, requestTokenCounts,
+            inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+            latencyWeightConcavity, loss, budget, maxEvaluations, work);
+    };
+    if (start == DiscreteStart::Greedy && !complete) return false;
+    // Replay executes only the winning start with its recorded evaluation count.
+    // Live searches compare both refined assignments against the same full objective.
+    size_t totalEvaluations = 0;
+    if (start == DiscreteStart::Compare) {
+        auto budget = remainingBudget();
+        if (complete && budget >= 0) budget /= 2;
+        if (!improve(nodeIndexes, value, budget, stats)) return false;
+        totalEvaluations = stats.evaluations;
+    }
+    if (complete) {
+        double candidateValue = 0.0;
+        DiscreteRefinementStats candidateStats;
+        if (improve(candidate.data(), candidateValue, remainingBudget(), candidateStats)) {
+            totalEvaluations += candidateStats.evaluations;
+            if (start == DiscreteStart::Greedy || candidateValue < value) {
+                std::copy(candidate.begin(), candidate.end(), nodeIndexes);
+                stats = candidateStats;
+                stats.adoptedGreedy = true;
+                value = candidateValue;
+            }
+        } else if (start == DiscreteStart::Greedy) {
+            return false;
+        }
+    }
+    if (timeBudgetUs >= 0) stats.budgetExhausted = remainingBudget() == 0;
+    context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                 totalEvaluations, stats.moves);
+    return true;
+}
+
+bool CostSchedulerKernelInternal::improveDiscreteAssignment(
+    const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    double &value, int64_t timeBudgetUs, size_t maxEvaluations,
     DiscreteRefinementStats &stats)
 {
     stats = {};
@@ -1504,8 +1753,6 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
         value = originalValue;
         stats.moves = 0;
     }
-    context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
-                                 stats.evaluations, stats.moves);
     return true;
 }
 
@@ -1644,6 +1891,7 @@ bool CostSchedulerKernelInternal::optimize(
         return false;
     }
     std::vector<uint32_t> bestNodeIndexes(requestCount);
+    ProjectionLocks locks(requestCount);
     std::vector<uint32_t> candidateNodeIndexes(requestCount);
     auto bestLoss = std::numeric_limits<double>::infinity();
     DiscreteForwardWorkspace discreteForwardWorkspace;
@@ -1702,6 +1950,7 @@ bool CostSchedulerKernelInternal::optimize(
         double discreteGap = 0.0;
         auto stepAlpha = getStepAlpha(alpha, alphaDecay, minAlpha, iteration);
         auto stepBeginUs = autil::TimeUtility::monotonicTimeUs();
+        locks.materialize(weights, 0, nodeCount);
         auto value = forwardNodeRange(
             context, costs, weights, requestTokenCounts, inverseRequestTokenCounts.data(),
             tokenNormalizationDenominator, lambda, latencyWeightConcavity, 0, nodeCount,
@@ -1773,9 +2022,9 @@ bool CostSchedulerKernelInternal::optimize(
         }
         GradientSpan gradientSpan{gradients.data(), 0, nodeCount};
         const auto projectionBeginUs = autil::TimeUtility::monotonicTimeUs();
-        if (!projectRequestRange(weights, requestCount, nodeCount, 0, requestCount,
+        if (!projectWithLocks(weights, requestCount, nodeCount, 0, requestCount,
                                  projectionBuffer.data(), candidateNodeIndexes.data(),
-                                 &gradientSpan, 1, stepAlpha, initialWeightSeed)) {
+                                 &gradientSpan, 1, stepAlpha, initialWeightSeed, &locks)) {
             return false;
         }
         auto projectionEndUs = autil::TimeUtility::monotonicTimeUs();
@@ -1799,8 +2048,27 @@ bool CostSchedulerKernelInternal::optimize(
         auto lastLoopUs = std::max<int64_t>(
             0, budgetEndUs - lastLoopEndUs);
         lastLoopEndUs = budgetEndUs;
-        if (!shouldRunNextLoop(actualLoopCount, maxLoopCount, optimizationTimeBudgetUs,
-                               elapsedUs, lastLoopUs, minLoopCount)) {
+        bool next = shouldRunNextLoop(actualLoopCount, maxLoopCount, optimizationTimeBudgetUs,
+                                      elapsedUs, lastLoopUs, minLoopCount);
+        const bool reserve = locks.canReserveFeedback(next, actualLoopCount, maxLoopCount);
+        auto target = locks.target(actualLoopCount, maxLoopCount, minLoopCount,
+                                   optimizationTimeBudgetUs, elapsedUs, lastLoopUs, !next && !reserve);
+        if (target > locks.locked) {
+            auto loss = forwardDiscrete(context, costs, candidateNodeIndexes.data(),
+                                        requestTokenCounts, inverseRequestTokenCounts.data(),
+                                        tokenNormalizationDenominator, lambda, latencyWeightConcavity,
+                                        discreteForwardWorkspace);
+            if (!std::isfinite(loss)) return false;
+            if (loss < bestLoss) {
+                bestLoss = loss;
+                bestNodeIndexes = candidateNodeIndexes;
+            }
+        }
+        next = locks.finishStep(weights, candidateNodeIndexes.data(), nodeCount, target, next, reserve);
+        if (replayInfo && replayInfo->enabled) {
+            replayInfo->optimizationRuns.back().projectionLockCounts.push_back(locks.locked);
+        }
+        if (!next) {
             stopReason =
                 actualLoopCount >= maxLoopCount ? "max_loop_count" : "time_budget";
             break;
@@ -1808,6 +2076,7 @@ bool CostSchedulerKernelInternal::optimize(
     }
     context.recordCostOptimizerProgress(actualLoopCount, maxLoopCount,
                                         stopReason == "time_budget");
+    locks.materialize(weights, 0, nodeCount);
     auto finalForwardValue = forwardNodeRange(
         context, costs, weights, requestTokenCounts, inverseRequestTokenCounts.data(),
         tokenNormalizationDenominator, lambda, latencyWeightConcavity, 0, nodeCount,
@@ -1838,7 +2107,8 @@ bool CostSchedulerKernelInternal::optimize(
                                   requestTokenCounts, inverseRequestTokenCounts.data(),
                                   tokenNormalizationDenominator, lambda,
                                   latencyWeightConcavity, bestLoss, refinementBudget,
-                                  std::numeric_limits<size_t>::max(), refinementStats)) {
+                                  std::numeric_limits<size_t>::max(), refinementStats,
+                                  DiscreteStart::Compare)) {
         return false;
     }
     context.recordDiscreteSearchLosses(initialDiscreteLoss, bestLoss);
@@ -1851,7 +2121,7 @@ bool CostSchedulerKernelInternal::optimize(
             requestCount,
             collectTiming ? autil::TimeUtility::monotonicTimeUs() - runBeginUs : 0,
             actualLoopCount, stopReason, refinementStats.evaluations,
-            refinementStats.moves);
+            refinementStats.moves, refinementStats.adoptedGreedy);
         context.addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                           collectionBeginUs);
     }
@@ -1867,10 +2137,7 @@ bool CostSchedulerKernelInternal::shouldRunNextLoop(size_t completedLoopCount,
     if (completedLoopCount >= maxLoopCount) {
         return false;
     }
-    if (optimizationTimeBudgetUs > 0 && elapsedUs >= optimizationTimeBudgetUs) {
-        return false;
-    }
-    const auto minimumLoopCount = std::min(minLoopCount, maxLoopCount);
+    const auto minimumLoopCount = std::min(std::max<size_t>(2, minLoopCount), maxLoopCount);
     if (completedLoopCount < minimumLoopCount ||
         optimizationTimeBudgetUs < 0) {
         return true;
@@ -1908,6 +2175,7 @@ void CostSchedulerKernelInternal::ReplayInfo::OptimizationStep::Jsonize(JsonWrap
 
 void CostSchedulerKernelInternal::ReplayInfo::OptimizationRun::Jsonize(JsonWrapper &json)
 {
+    json.Jsonize("projection_lock_counts", projectionLockCounts, projectionLockCounts);
     json.Jsonize("initial_weights", initialWeights);
     json.Jsonize("steps", steps);
     json.Jsonize("final_weights", finalWeights);
@@ -1917,6 +2185,7 @@ void CostSchedulerKernelInternal::ReplayInfo::OptimizationRun::Jsonize(JsonWrapp
     json.Jsonize("elapsed_us", elapsedUs);
     json.Jsonize("actual_loop_count", actualLoopCount, actualLoopCount);
     json.Jsonize("stop_reason", stopReason, stopReason);
+    json.Jsonize("adopted_greedy", adoptedGreedy, false);
     json.Jsonize("refinement_evaluations", refinementEvaluations, refinementEvaluations);
     json.Jsonize("refinement_moves", refinementMoves, refinementMoves);
 }
@@ -2034,7 +2303,7 @@ void CostSchedulerKernelInternal::ReplayInfo::finishRun(
     const double *weights, size_t weightCount, double finalValue, double bestValue,
     const uint32_t *nodeIndexes, size_t requestCount, int64_t elapsedUsValue,
     size_t actualLoopCountValue, const std::string &stopReasonValue,
-    size_t refinementEvaluationsValue, size_t refinementMovesValue)
+    size_t refinementEvaluationsValue, size_t refinementMovesValue, bool adoptedGreedy)
 {
     if (!enabled) {
         return;
@@ -2049,6 +2318,7 @@ void CostSchedulerKernelInternal::ReplayInfo::finishRun(
     run.stopReason = stopReasonValue;
     run.refinementEvaluations = refinementEvaluationsValue;
     run.refinementMoves = refinementMovesValue;
+    run.adoptedGreedy = adoptedGreedy;
 }
 
 void CostSchedulerKernelInternal::ReplayInfo::finish(NaviSchedScheduleContext &context,
