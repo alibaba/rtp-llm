@@ -1,5 +1,6 @@
 """Local protocol/cleanup tests; no SDK import, network, or real subprocess."""
 import copy
+import contextlib
 import hashlib
 from dataclasses import dataclass
 import importlib.util
@@ -206,6 +207,27 @@ class ResidentPressureTests(unittest.TestCase):
         with patch.object(Client,'list_files',listing):code,result=self.run_child('cleanup_known')
         self.assertEqual(1,code);self.assertEqual(2,result['roots_verified_empty_and_miss']);self.assertFalse(Client.data)
         self.assertEqual('previous_catalog_statistics',result['errors'][0]['stage'])
+
+    def test_stdlib_artifact_path_requires_existing_candidate(self):
+        with tempfile.TemporaryDirectory()as temp:
+            root=Path(temp);output=io.StringIO()
+            with contextlib.redirect_stdout(output):folder=m.artifact_folder('a'*32,[root])
+            self.assertEqual(root,folder.parent);self.assertTrue((folder/'sentinel.json').exists());self.assertIn('not_yet_platform_verified',output.getvalue())
+
+    def test_missing_ray_path_uses_explicit_stdout_primary_temp_without_ray_import(self):
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):folder=m.artifact_folder('b'*32,[])
+        try:self.assertTrue((folder/'sentinel.json').exists());self.assertIn('stdout_report_is_primary',output.getvalue())
+        finally:
+            (folder/'sentinel.json').unlink();folder.rmdir()
+
+    def test_ray_log_formula_is_stdlib_and_appends_ray_to_system_root(self):
+        source=Path(m.__file__).read_text();self.assertNotIn('from ray.',source);self.assertNotIn('import ray',source)
+        with tempfile.TemporaryDirectory()as temp:
+            expected=Path(temp)/'ray'/'session_latest'/'logs';expected.mkdir(parents=True)
+            output=io.StringIO()
+            with patch.dict(m.os.environ,{'RAY_TMPDIR':temp,'TMPDIR':'/unselected'},clear=False),contextlib.redirect_stdout(output):folder=m.artifact_folder('c'*32)
+            self.assertEqual(expected,folder.parent)
 
     def test_atomic_evidence_is_private(self):
         with tempfile.TemporaryDirectory()as temp:
