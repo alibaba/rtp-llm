@@ -206,41 +206,6 @@ void CacheConfig::setGroupBlockLayout(const std::vector<std::string>& group_tags
     cache_topology = CacheTopology::create(std::move(groups), topology().layers());
 }
 
-std::shared_ptr<const CacheTopology> CacheConfig::p2pTransferTopologyPtr() const {
-    const auto&                     topology = topologyPtr();
-    std::unordered_set<std::string> removed_tags;
-    std::vector<GroupBase>          groups;
-    groups.reserve(topology->groups().size());
-    for (const auto& group : topology->groups()) {
-        if (group.tag == "m3pro_dspark_window") {
-            removed_tags.emplace(group.tag);
-            continue;
-        }
-        groups.push_back(group);
-    }
-    if (removed_tags.empty()) {
-        return topology;
-    }
-    std::vector<LayerBase> layers;
-    layers.reserve(topology->layers().size());
-    for (const auto& layer : topology->layers()) {
-        bool kept = true;
-        for (const auto& tag : layer.group_tags) {
-            if (removed_tags.count(tag) != 0) {
-                kept = false;
-                break;
-            }
-        }
-        if (!kept) {
-            continue;
-        }
-        LayerBase projected = layer;
-        projected.layer_id  = static_cast<int>(layers.size());
-        layers.push_back(std::move(projected));
-    }
-    return CacheTopology::create(std::move(groups), std::move(layers));
-}
-
 std::shared_ptr<const CacheTopology> CacheConfig::activeModelTopologyPtr() const {
     const auto& allocated_topology = topologyPtr();
     if (mtp_sub_configs.empty()) {
@@ -277,8 +242,10 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
         const auto& tag              = propose_group.tag;
         const bool  has_exact_target = std::any_of(
             target_groups.begin(), target_groups.end(), [&tag](const auto& group) { return group.tag == tag; });
-        if (!has_exact_target && tag == "m3pro_dspark_window" && propose_group.policy.group_type == CacheGroupType::SWA
-            && propose_group.policy.sliding_window_size > 0) {
+        if (!has_exact_target && tag == "m3pro_dspark_window"
+            && ((propose_group.policy.group_type == CacheGroupType::SWA
+                 && propose_group.policy.sliding_window_size > 0)
+                || (local_kv_cache_sharded && propose_group.policy.group_type == CacheGroupType::FULL))) {
             // The coordinator owns this pool, but only draft layers use it.
             target_groups.push_back(propose_group);
         } else {

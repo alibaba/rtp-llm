@@ -33,11 +33,13 @@ from rtp_llm.ops import (
     DataType,
     KVCacheSpecDesc,
     KVCacheSpecType,
+    RoleType,
 )
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 
 DSPARK_HIDDEN_NORM = "minimax_m3pro_dspark.hidden_norm"
 DSPARK_FINAL_NORM = "minimax_m3pro_dspark.final_norm"
+DSPARK_WINDOW_KV_TAG = "m3pro_dspark_window"
 PREFIX = "language_model.model.dspark."
 
 
@@ -190,7 +192,9 @@ class MiniMaxM3ProDSparkWeight(MiniMaxM3ProWeight):
 
 class MiniMaxM3ProDSpark(MiniMaxM3Pro):
     @classmethod
-    def _apply_kv_cache_config(cls, model_config, kv_cache_config) -> None:
+    def _apply_kv_cache_config(
+        cls, model_config, kv_cache_config, *, sharded_prefill: bool = False
+    ) -> None:
         # DSpARK keeps BF16 GQA data in its own MHA pool. The M3 Pro
         # target finalizes its m3pro_kv group to 16-token pages, and
         # CacheConfig::mergeMTPModule requires the draft's same-tag group
@@ -212,24 +216,44 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
             window_pages = (window + 30) // 16
             if window <= 0 or pool_blocks <= window_pages:
                 raise ValueError("DSpARK SWA pool must hold a complete sliding window")
-            desc.tag = "m3pro_dspark_window"
-            desc.group_type = CacheGroupType.SWA
-            reuse = CacheReusePolicyDesc()
-            reuse.enable_prefix_reuse = False
-            desc.reuse = reuse
-            capacity = CacheCapacityPolicyDesc()
-            capacity.explicit_block_num = pool_blocks
-            capacity.charge_to_paged_budget = True
-            desc.capacity = capacity
-            tail = CacheTailPolicyDesc()
-            tail.active_tail_blocks = window_pages
-            desc.tail = tail
-            cp = CacheCpPolicyDesc()
-            cp.mapping = CpBlockMappingMode.NONE
-            desc.cp = cp
+            desc.tag = DSPARK_WINDOW_KV_TAG
+            if sharded_prefill:
+                # CP Prefill commits to rank-owned full-history pages. The
+                # common tag lets Decode request its tail from those pages.
+                desc.group_type = CacheGroupType.FULL
+            else:
+                desc.group_type = CacheGroupType.SWA
+                reuse = CacheReusePolicyDesc()
+                reuse.enable_prefix_reuse = False
+                desc.reuse = reuse
+                capacity = CacheCapacityPolicyDesc()
+                capacity.explicit_block_num = pool_blocks
+                capacity.charge_to_paged_budget = True
+                desc.capacity = capacity
+                tail = CacheTailPolicyDesc()
+                tail.active_tail_blocks = window_pages
+                desc.tail = tail
+                cp = CacheCpPolicyDesc()
+                cp.mapping = CpBlockMappingMode.NONE
+                desc.cp = cp
         model_config.kv_cache_spec_descs = [
             [desc] for _ in range(model_config.num_layers)
         ]
+
+    def load(self, skip_python_model: bool = False):
+        parallelism = self.parallelism_config
+        cp = parallelism.prefill_cp_config
+        if (
+            parallelism.role_type != RoleType.DECODE
+            and cp.is_enabled()
+            and cp.kv_cache_sharded
+            and parallelism.tp_size > 1
+            and self.model_config.kv_cache_spec_descs[0][0].tag == DSPARK_WINDOW_KV_TAG
+        ):
+            self._apply_kv_cache_config(
+                self.model_config, self.kv_cache_config, sharded_prefill=True
+            )
+        return super().load(skip_python_model=skip_python_model)
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:

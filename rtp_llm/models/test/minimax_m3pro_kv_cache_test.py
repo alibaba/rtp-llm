@@ -7,13 +7,23 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models.base_model import BaseModel
 from rtp_llm.models.minimax_m3pro import MiniMaxM3Pro
 from rtp_llm.models.minimax_m3pro_config import finalize_m3pro_kv_cache
+from rtp_llm.models.minimax_m3pro_dspark import (
+    DSPARK_WINDOW_KV_TAG,
+    MiniMaxM3ProDSpark,
+)
 from rtp_llm.models.minimax_m3pro_kv_cache import (
     INDEX_K_TAG,
     INDEX_TAIL_TAG,
     MAIN_KV_TAG,
     build_m3pro_kv_cache_descs,
 )
-from rtp_llm.ops import DataType, KVCacheSpecType
+from rtp_llm.ops import (
+    CacheGroupType,
+    CpBlockMappingMode,
+    DataType,
+    KVCacheSpecType,
+    RoleType,
+)
 
 
 class MiniMaxM3ProKVCacheTest(unittest.TestCase):
@@ -79,6 +89,42 @@ class MiniMaxM3ProKVCacheTest(unittest.TestCase):
                     else:
                         model.load()
                         load.assert_called_once_with(skip_python_model=False)
+
+    def test_dspark_window_tag_matches_across_sharded_prefill_and_decode(self):
+        with patch.dict(os.environ, {"RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS": "512"}):
+            for role, tp_size in ((RoleType.PREFILL, 8), (RoleType.DECODE, 1)):
+                with self.subTest(role=role, tp_size=tp_size):
+                    config = ModelConfig()
+                    config.num_layers = 1
+                    config.attn_config.sliding_window = 1024
+                    model = MiniMaxM3ProDSpark.__new__(MiniMaxM3ProDSpark)
+                    model.model_config = config
+                    model.kv_cache_config = None
+                    model.parallelism_config = SimpleNamespace(
+                        role_type=role,
+                        tp_size=tp_size,
+                        prefill_cp_config=SimpleNamespace(
+                            is_enabled=lambda: True, kv_cache_sharded=True
+                        ),
+                    )
+                    model._apply_kv_cache_config(config, model.kv_cache_config)
+                    with patch.object(MiniMaxM3Pro, "load"):
+                        model.load()
+                    desc = config.kv_cache_spec_descs[0][0]
+                    self.assertEqual(desc.tag, DSPARK_WINDOW_KV_TAG)
+                    self.assertEqual(desc.dtype, DataType.TYPE_BF16)
+                    self.assertEqual(config.attn_config.tokens_per_block, 16)
+                    if role == RoleType.PREFILL:
+                        self.assertEqual(desc.group_type, CacheGroupType.FULL)
+                        self.assertIsNone(desc.capacity)
+                        self.assertIsNone(desc.cp)
+                        self.assertIsNone(desc.reuse)
+                    else:
+                        self.assertEqual(desc.group_type, CacheGroupType.SWA)
+                        self.assertEqual(desc.capacity.explicit_block_num, 512)
+                        self.assertEqual(desc.cp.mapping, CpBlockMappingMode.NONE)
+                        self.assertFalse(desc.reuse.enable_prefix_reuse)
+                        self.assertEqual(desc.tail.active_tail_blocks, 65)
 
     def test_rejects_invalid_geometry(self):
         for dims in (

@@ -59,10 +59,13 @@ struct KeyShardSpec {
     int replica_split_count = 1;
     int replica_split_index = 0;
 
+    // Limit the logical request suffix before applying the CP ownership rule.
+    size_t logical_tail_count = 0;
+
     bool operator==(const KeyShardSpec& o) const {
         return modulus == o.modulus && residue == o.residue && include_final_key == o.include_final_key
                && tail_count == o.tail_count && replica_split_count == o.replica_split_count
-               && replica_split_index == o.replica_split_index;
+               && replica_split_index == o.replica_split_index && logical_tail_count == o.logical_tail_count;
     }
     bool operator!=(const KeyShardSpec& o) const {
         return !(*this == o);

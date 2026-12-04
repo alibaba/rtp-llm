@@ -1336,9 +1336,6 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
                 verified_proposals,
                 sampler_inputs.step);
             batch_idx += rows_per_history;
-            RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
-                              stream->streamLogTag().c_str(),
-                              tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
         }
 
         // The sampler already needs token history on device. Fill every proposal
@@ -1376,10 +1373,8 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         SpecLogitsVerifyRunner::applyMaskToLogits(sampler_inputs.logits, spec_logits_result, sampler_inputs.vocab_size);
     }
 
-    // TODO(async): debug formatting is CPU-only. Keep the .cpu() explicit
-    // and do not route this through the model-input fast path.
-    RTP_LLM_LOG_DEBUG("sampler inputs logits [%s]",
-                      tensorDebugStringWithData<float>(sampler_inputs.logits.cpu(), 10).c_str());
+    RTP_LLM_LOG_DEBUG("sampler inputs logits [%s]", tensorDebugString(sampler_inputs.logits).c_str());
+    RTP_LLM_LOG_DEBUG("sampler inputs token ids [%s]", tensorDebugString(sampler_inputs.token_ids).c_str());
 
     RTP_LLM_LOG_DEBUG("gatherSamplerInput done");
     return sampler_inputs;
@@ -1975,7 +1970,7 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
     const auto& new_all_token_ids         = sampler_output.token_ids;
     const auto& propose_new_all_token_ids = draft_sampler_output.token_ids;
 
-    RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugStringWithData<int32_t>(new_all_token_ids).c_str());
+    RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugString(new_all_token_ids).c_str());
     RTP_LLM_LOG_DEBUG("propose_new_all_token_ids = [%s]", tensorDebugString(propose_new_all_token_ids).c_str());
 
     const size_t total_batch_size_out = stream_groups.totalSamplerBatchSizeOut();

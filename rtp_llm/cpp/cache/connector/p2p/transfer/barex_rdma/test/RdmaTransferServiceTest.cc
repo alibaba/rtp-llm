@@ -1102,6 +1102,56 @@ TEST(RdmaReadDeadlineTest, DiscardedCallbackDoesNotCompleteDmaOrRecycleStaging) 
     EXPECT_FALSE(staging_pool->mallocBatchWithBackoff(1, std::chrono::milliseconds(1)).has_value());
 }
 
+TEST(RdmaReadCancellationTest, FirstReadDrainsBeforeDestinationReuse) {
+    auto store  = std::make_shared<TransferTaskStore>();
+    auto client = std::make_shared<HangingRdmaClient>();
+    RdmaTransferService service(store, client);
+    service.per_connection_block_count_ = 1;
+
+    char source[64]{};
+    char target[64]{};
+    const auto deadline = currentTimeMs() + 60000;
+    MockRpcController controller;
+
+    auto first = store->addTask("cancel-first-read", makeKvBlocks(1, target, sizeof(target)), deadline);
+    ASSERT_NE(first, nullptr);
+    auto first_request = makeRequest("cancel-first-read", deadline);
+    addRdmaBlock(first_request, 1, source, sizeof(source));
+    ::rdma_transfer::RdmaLayerBlockTransferResponse first_response;
+    BlockingClosure first_closure;
+    auto first_context =
+        std::make_shared<RdmaTaskContext>(&controller, &first_request, &first_response, &first_closure, nullptr);
+    first_context->setTask(first);
+    service.transferViaRdma(first_context);
+    ASSERT_EQ(client->conn_->heldCount(), 1u);
+
+    first->cancel();
+    EXPECT_FALSE(first->done());
+    EXPECT_FALSE(first_closure.waitFor(std::chrono::milliseconds(0)));
+    client->conn_->completeAll(true);
+    ASSERT_TRUE(first_closure.waitFor(std::chrono::milliseconds(0)));
+    ASSERT_TRUE(first->done());
+    EXPECT_EQ(first_response.error_code(), ::rdma_transfer::RDMA_TRANSFER_TASK_CANCELLED);
+
+    auto next = store->addTask("next-after-cancel", makeKvBlocks(1, target, sizeof(target)), deadline);
+    ASSERT_NE(next, nullptr);
+    auto next_request = makeRequest("next-after-cancel", deadline);
+    addRdmaBlock(next_request, 1, source, sizeof(source));
+    ::rdma_transfer::RdmaLayerBlockTransferResponse next_response;
+    BlockingClosure next_closure;
+    auto next_context =
+        std::make_shared<RdmaTaskContext>(&controller, &next_request, &next_response, &next_closure, nullptr);
+    next_context->setTask(next);
+    service.transferViaRdma(next_context);
+    ASSERT_EQ(client->conn_->heldCount(), 1u);
+    client->conn_->completeAll(true);
+    ASSERT_TRUE(next_closure.waitFor(std::chrono::milliseconds(0)));
+    EXPECT_TRUE(next->done());
+    EXPECT_EQ(next_response.error_code(), ::rdma_transfer::RDMA_TRANSFER_NONE_ERROR);
+    service.transferDeadlineCheckProc();
+    EXPECT_TRUE(service.active_transfers_.empty());
+}
+
 TEST(RdmaReadDeadlineTest, CloseWithoutCompletionKeepsTransferActive) {
     char       source[64]{};
     char       target[64]{};

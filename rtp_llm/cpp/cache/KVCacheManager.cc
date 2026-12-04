@@ -1243,12 +1243,11 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncLoadCache(const KVCacheResour
     const int p2p_start_block =
         static_cast<int>(std::min(tree_covered_block_num, static_cast<size_t>(std::max(matched_blocks, 0))));
     if (matched_blocks <= p2p_start_block) {
-        // Even when Tree cache covers the full matched range, complete the
-        // StartLoad handshake so Prefill can return side-channel data and
-        // release the request-scoped KV resource. A zero-sized range is an
-        // explicit P2P no-transfer request; Decode will not register buffers
-        // or issue RDMA READs.
-        return p2p_connector_->asyncRead(resource, meta, matched_blocks, 0);
+        // Complete the handshake to receive side-channel data and release
+        // Prefill. A private draft window still needs pages when target KV hits.
+        const auto& tags = config_.topology().groupTags();
+        const bool transfer_draft = std::find(tags.begin(), tags.end(), "m3pro_dspark_window") != tags.end();
+        return p2p_connector_->asyncRead(resource, meta, matched_blocks, transfer_draft ? -1 : 0);
     }
     return p2p_connector_->asyncRead(resource, meta, p2p_start_block, matched_blocks - p2p_start_block);
 }
@@ -1570,7 +1569,7 @@ bool KVCacheManager::initP2PConnector() {
                                                  pd_sep_config_,
                                                  static_cast<uint32_t>(topology->layers().size()),
                                                  config_.totalGroupBlockSizeBytes());
-    p2p_config.scheduler_config.topology                        = config_.p2pTransferTopologyPtr();
+    p2p_config.scheduler_config.topology                        = config_.topologyPtr();
     p2p_config.scheduler_config.pipeline_layout                 = p2p_pipeline_layout_;
     p2p_config.scheduler_config.use_group_cache_transfer_policy = config_.usesGroupCacheTransferPolicy();
     p2p_config.scheduler_config.use_mla                         = config_.use_mla;

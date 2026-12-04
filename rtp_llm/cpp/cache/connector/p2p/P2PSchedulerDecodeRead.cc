@@ -198,11 +198,14 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
     for (size_t worker_rank = 0; worker_rank < worker_num; ++worker_rank) {
         for (const auto* route : plan.forDecodeRank(static_cast<int>(worker_rank))) {
             auto positions = KVCacheTransferPlanner::resolveKeys(route->src_keys, logical_count);
-            // block_range 窗口只在 decode 侧叠加在 resolveKeys 结果之上。
-            positions.erase(std::remove_if(positions.begin(),
-                                           positions.end(),
-                                           [&](size_t pos) { return pos < window_begin || pos >= window_end; }),
-                            positions.end());
+            // Draft pages are private to this request even when Decode reuses
+            // target-model pages through the tree cache.
+            if (route->src_keys.logical_tail_count == 0) {
+                positions.erase(std::remove_if(positions.begin(),
+                                               positions.end(),
+                                               [&](size_t pos) { return pos < window_begin || pos >= window_end; }),
+                                positions.end());
+            }
             if (positions.empty()) {
                 // 该 route 在本请求长度 / 窗口下解析为空是预期行为（两侧规则相同故一致判空）。
                 continue;
@@ -259,7 +262,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
             }
             if (!pb.layer_blocks().empty()) {
                 if (route->filter_prefill_keys) {
-                    // FULL PageRR projects the same logical keys for every layer on the route.
+                    // All layers on a route share the same logical slot projection.
                     auto& filter = prefill_route_keys.emplace_back();
                     filter.set_route_id(route->route_id);
                     *filter.mutable_cache_keys() = pb.layer_blocks(0).cache_keys();

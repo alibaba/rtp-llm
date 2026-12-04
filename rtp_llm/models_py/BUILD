@@ -262,6 +262,27 @@ cuda13_sm100_py_test(
 )
 
 cuda13_sm100_py_test(
+    name = "minimax_m3pro_index_cache_test",
+    srcs = ["modules/minimax_m3pro/test_index_cache.py"],
+    main = "modules/minimax_m3pro/test_index_cache.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_indexer_test",
+    srcs = ["modules/minimax_m3pro/test_indexer.py"],
+    main = "modules/minimax_m3pro/test_indexer.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_vision_routing_test",
+    srcs = ["modules/minimax_m3pro/test_vision_routing.py"],
+    main = "modules/minimax_m3pro/test_vision_routing.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
     name = "minimax_m3pro_moe_pack_test",
     srcs = ["modules/minimax_m3pro/test_moe_pack.py"],
     main = "modules/minimax_m3pro/test_moe_pack.py",

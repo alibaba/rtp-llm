@@ -33,6 +33,20 @@ bool supportsAsymmetricPageRR(const ShardLayout& src, const ShardLayout& dst, co
            && src.group(tag).policy.active_tail_blocks == 0 && std::max(src_cp, dst_cp) % std::min(src_cp, dst_cp) == 0;
 }
 
+bool transfersDraftWindow(const ShardLayout& src, const ShardLayout& dst, const std::string& tag) {
+    if (tag != "m3pro_dspark_window") {
+        return false;
+    }
+    const auto& from = src.group(tag);
+    const auto& to = dst.group(tag);
+    return from.policy.group_type == CacheGroupType::FULL && from.policy.active_tail_blocks == 0
+           && src.routeCpSize(tag) > 1 && src.effectiveMapping(tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN
+           && src.effectiveSlice(tag) == CpBlockSliceMode::NONE
+           && to.policy.group_type == CacheGroupType::SWA && to.policy.active_tail_blocks > 0
+           && dst.routeCpSize(tag) == 1 && dst.effectiveMapping(tag) == CpBlockMappingMode::NONE
+           && dst.effectiveSlice(tag) == CpBlockSliceMode::NONE;
+}
+
 bool validLinearQkvPayload(const ShardLayout::GroupLayout& group) {
     if (group.kv_scale_stride_bytes != 0 || group.pre_sliced || group.linear_history_rows == 0
         || group.k_block_payload_bytes == 0 || group.k_block_payload_bytes >= group.kv_block_stride_bytes) {
@@ -115,7 +129,11 @@ std::vector<size_t> KVCacheTransferPlanner::resolveKeys(const KeyShardSpec& spec
     const size_t split_count = static_cast<size_t>(std::max(1, spec.replica_split_count));
     const size_t split_index = static_cast<size_t>(std::max(0, spec.replica_split_index));
 
-    for (size_t pos = residue; pos < logical_count; pos += modulus) {
+    const size_t begin = spec.logical_tail_count == 0 ?
+                             0 :
+                             logical_count - std::min(logical_count, spec.logical_tail_count);
+    const size_t first = begin + (residue + modulus - begin % modulus) % modulus;
+    for (size_t pos = first; pos < logical_count; pos += modulus) {
         // 副本均分（Step 3b）：默认 split_count == 1，该判断恒为真。
         if (split_count > 1 && (pos / modulus) % split_count != split_index) {
             continue;
@@ -167,7 +185,8 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
     const auto& sg = src.group(tag);
     const auto& dg = dst.group(tag);
 
-    if (sg.policy.group_type != dg.policy.group_type) {
+    const bool draft_window = transfersDraftWindow(src, dst, tag);
+    if (sg.policy.group_type != dg.policy.group_type && !draft_window) {
         return planError(std::string("group_type mismatch for tag '") + tag + "': src="
                          + cacheGroupTypeName(sg.policy.group_type) + " dst=" + cacheGroupTypeName(dg.policy.group_type));
     }
@@ -190,7 +209,7 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
         return planError("FULL P2P group must cover exactly one cache key per block for tag '" + tag + "'");
     }
 
-    if (sg.policy.active_tail_blocks != dg.policy.active_tail_blocks) {
+    if (sg.policy.active_tail_blocks != dg.policy.active_tail_blocks && !draft_window) {
         std::ostringstream oss;
         oss << "active_tail_blocks mismatch for tag '" << tag << "': src=" << sg.policy.active_tail_blocks
             << " dst=" << dg.policy.active_tail_blocks
@@ -421,6 +440,19 @@ ErrorInfo KVCacheTransferPlanner::buildCpPairs(const ShardLayout&   src,
             pair.keys.modulus = modulus;
             pair.keys.residue = residue;
             pair.filter_prefill_keys = src_cp_size < dst_cp_size;
+            out.push_back(pair);
+        }
+        return ErrorInfo::OkStatus();
+    }
+
+    if (transfersDraftWindow(src, dst, tag)) {
+        for (int owner = 0; owner < src_cp_size; ++owner) {
+            CpPair pair;
+            pair.src_cp = owner;
+            pair.keys.modulus = src_cp_size;
+            pair.keys.residue = owner;
+            pair.keys.logical_tail_count = dst.group(tag).policy.active_tail_blocks;
+            pair.filter_prefill_keys = true;
             out.push_back(pair);
         }
         return ErrorInfo::OkStatus();
@@ -952,6 +984,9 @@ uint64_t TransferPlan::digest() const {
         mix(static_cast<uint64_t>(r.src_keys.tail_count));
         mix(static_cast<uint64_t>(r.src_keys.replica_split_count));
         mix(static_cast<uint64_t>(r.src_keys.replica_split_index));
+        if (r.src_keys.logical_tail_count != 0) {
+            mix(static_cast<uint64_t>(r.src_keys.logical_tail_count));
+        }
         mix(static_cast<uint64_t>(r.src_partition.count));
         mix(static_cast<uint64_t>(r.src_partition.id));
         mix(static_cast<uint64_t>(r.dst_partition.count));

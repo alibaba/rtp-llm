@@ -129,11 +129,6 @@ public:
 
     std::shared_ptr<const CacheTopology> activeModelTopologyPtr() const;
 
-    /// @brief Topology visible to the P2P P/D transfer contract. Coordinator-only
-    /// pools (e.g. the DSpARK draft window) have no peer-stage counterpart and
-    /// must not appear in transfer plans.
-    std::shared_ptr<const CacheTopology> p2pTransferTopologyPtr() const;
-
     const GroupBase& group(const std::string& tag) const {
         return topology().group(tag);
     }

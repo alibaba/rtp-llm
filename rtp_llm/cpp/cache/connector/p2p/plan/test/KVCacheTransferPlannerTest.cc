@@ -339,6 +339,43 @@ TEST(PlannerPipeline, RejectsMissingDecodeDraftLayers) {
     }
 }
 
+TEST(PlannerPipeline, CP8TransfersOnlyThePrivateDraftWindow) {
+    const std::string tag = "m3pro_dspark_window";
+    auto full = makeMhaFullGroup();
+    auto swa = full;
+    swa.policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    swa.policy.cp_mapping = CpBlockMappingMode::NONE;
+    swa.policy.active_tail_blocks = 11;
+    auto prefill = makeLayout(8, CPRotateMethod::ALL_GATHER, true, {{tag, full}});
+    auto decode = makeLayout(1, CPRotateMethod::DISABLED, false, {{tag, swa}});
+    auto update_role = [](ShardLayout& layout, RoleType role) {
+        layout.pc.role_type = role;
+        layout.deriveHeadShardCounts();
+        layout.groups.begin()->second.kv_block_stride_bytes = kGlobalMhaBlockBytes;
+    };
+    update_role(prefill, RoleType::PREFILL);
+    update_role(decode, RoleType::DECODE);
+
+    const auto result = KVCacheTransferPlanner::plan(prefill, decode, {tag});
+    ASSERT_TRUE(result.ok()) << result.error.ToString();
+    ASSERT_EQ(result.plan.routes.size(), 8u);
+    for (size_t count : {3u, 17u, 5000u, 5001u}) {
+        std::set<size_t> covered;
+        for (const auto& route : result.plan.routes) {
+            EXPECT_TRUE(route.filter_prefill_keys);
+            EXPECT_EQ(route.dst_rank, 0);
+            for (const auto pos : KVCacheTransferPlanner::resolveKeys(route.src_keys, count)) {
+                EXPECT_EQ(pos % 8, static_cast<size_t>(route.src_rank));
+                EXPECT_TRUE(covered.insert(pos).second);
+            }
+        }
+        const size_t begin = count - std::min(count, size_t{11});
+        std::vector<size_t> expected(count - begin);
+        std::iota(expected.begin(), expected.end(), begin);
+        EXPECT_EQ((std::vector<size_t>(covered.begin(), covered.end())), expected);
+    }
+}
+
 TEST(PlannerPipeline, WireHandoffRequiresMainIndexAndDraftPools) {
     const std::string main_tag   = "m3pro_kv";
     const std::string index_tag  = "m3pro_index_k";
