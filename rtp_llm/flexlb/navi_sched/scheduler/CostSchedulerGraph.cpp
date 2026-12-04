@@ -5,12 +5,22 @@
 #include "aios/navi_sched/scheduler/MasterScheduleContextData.h"
 #include "aios/navi_sched/scheduler/SchedulerBaseKernel.h"
 #include "autil/TimeUtility.h"
+#include "autil/EnvUtil.h"
+#include "autil/DataBuffer.h"
+#include "autil/DataBuffer.h"
+#include "autil/DataBuffer.h"
+#include "autil/DataBuffer.h"
+#include "autil/DataBuffer.h"
 #include "autil/legacy/json.h"
 #include "navi/builder/GraphBuilder.h"
 #include "navi/engine/Type.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
+#include <fstream>
+#include <sys/stat.h>
+#include "autil/legacy/jsonizable.h"
 #include <random>
 #include <sched.h>
 #include <unistd.h>
@@ -861,6 +871,31 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
         _allowedLoopCount = _actualLoopCount;
         _stopReason = _actualLoopCount >= maximum ? "max_loop_count" : "time_budget";
     }
+    if (!_incidentCaptureDirectory.empty()) {
+      try {
+        using autil::legacy::ToJson;
+        autil::legacy::json::JsonMap step;
+        step["iteration"] = _actualLoopCount;
+        step["elapsed_us"] = elapsedUs;
+        step["last_loop_us"] = lastLoopUs;
+        step["alpha"] = _stepAlpha;
+        step["continuous_loss"] = _forwardValue;
+        step["best_discrete_loss"] = _bestLoss;
+        step["locked_requests"] = _locks.locked;
+        step["continue"] = next;
+        std::vector<size_t> selected(_nodeCount, 0), locked(_nodeCount, 0);
+        for (size_t r = 0; r < _requestCount; ++r) {
+            if (_candidateNodeIndexes[r] < _nodeCount) ++selected[_candidateNodeIndexes[r]];
+            if (_locks.nodes[r] < _nodeCount) ++locked[_locks.nodes[r]];
+        }
+        step["selected_per_node"] = ToJson(selected);
+        step["locked_per_node"] = ToJson(locked);
+        _incidentSteps.push_back(std::move(step));
+      } catch (...) {
+        _incidentCaptureDirectory.clear();
+        _incidentSteps.clear();
+      }
+    }
     _context->recordCostOptimizerProgress(_actualLoopCount,
                                           static_cast<size_t>(_config.maxLoopCount),
                                           _stopReason == "time_budget");
@@ -1020,8 +1055,118 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
             replayEndUs - replayBeginUs, replayEndUs - finalizeBeginUs, _actualLoopCount,
             static_cast<int>(bool(_replayInfo)));
     }
+    try {
+        if (!_incidentCaptureDirectory.empty() &&
+            !writeIncidentCapture(initialLoss, refinementStats)) {
+            NAVI_KERNEL_LOG(WARN, "one-shot incident capture failed, schedule_id=%lu", _context->_scheduleId);
+        }
+    } catch (...) {
+        NAVI_KERNEL_LOG(WARN, "one-shot incident capture threw, schedule_id=%lu", _context->_scheduleId);
+    }
     _context->clearScheduleView();
     return true;
+}
+
+void CostSchedulerGraphState::armIncidentCapture(const std::string &directory, size_t minimumNodeRequests)
+{
+    if (directory.size() <= 2048 && !directory.empty() && directory.front() == '/' && minimumNodeRequests > 0 &&
+        ::access((directory + "/capture").c_str(), F_OK) != 0) {
+        _incidentCaptureDirectory = directory;
+        _incidentMinimumNodeRequests = minimumNodeRequests;
+    }
+}
+
+bool CostSchedulerGraphState::writeIncidentCapture(
+    double initialLoss, const CostSchedulerKernelInternal::DiscreteRefinementStats &stats)
+{
+    // Bound matrices below 320 MiB: 32M cells * (2 floats + one queue-hit byte)
+    // plus one 32MiB random table. Metadata is separately limited to 64MiB.
+    constexpr size_t MAX_CELLS = 32'000'000;
+    if (_weightCount > MAX_CELLS || !_parallelPreparation || !_randomWeights) return true;
+    std::vector<size_t> finalCounts(_nodeCount, 0);
+    for (size_t r = 0; r < _requestCount; ++r) {
+        if (_bestNodeIndexes[r] < _nodeCount) ++finalCounts[_bestNodeIndexes[r]];
+    }
+    if (*std::max_element(finalCounts.begin(), finalCounts.end()) <
+        _incidentMinimumNodeRequests) return true;
+    // This format records exact ordinary/capacity-split cost inputs. Geometry
+    // requires a different observation schema and must not silently use this one.
+    for (size_t n = 0; n < _nodeCount; ++n) {
+        if (NonLinearPrefillModelR::usesGeometryForVersion(_context->getNode(n).getLatencyBinaryVersion()))
+            return true;
+    }
+    if (::access(_incidentCaptureDirectory.c_str(), F_OK) != 0) return true;
+    const auto directory = _incidentCaptureDirectory + "/capture";
+    // Atomic directory claim: at most one writer/attempt for this explicit arm.
+    if (::mkdir(directory.c_str(), 0700) != 0) return errno == EEXIST;
+    const auto begin = autil::TimeUtility::monotonicTimeUs();
+    const auto write = [&](const char *name, const void *data, size_t bytes) {
+        std::ofstream out(directory + "/" + name, std::ios::binary);
+        out.write(static_cast<const char *>(data), bytes);
+        out.close();
+        return bool(out);
+    };
+    try {
+        using autil::legacy::ToJson;
+        autil::legacy::json::JsonMap metadata;
+        metadata["format_version"] = int64_t(1);
+        metadata["schedule_id"] = _context->_scheduleId;
+        metadata["schedule_time_us"] = _context->getScheduleTimeUs();
+        metadata["queue_prediction_time_us"] = _context->_queuePredictionTimeUs;
+        metadata["time_compression"] = _context->_timeCompression;
+        metadata["config"] = ToJson(_config);
+        metadata["requests"] = _requestCount;
+        metadata["nodes"] = _nodeCount;
+        metadata["workers"] = _workerCount;
+        metadata["random_weight_count"] = _randomWeightCount;
+        metadata["actual_loop_count"] = _actualLoopCount;
+        metadata["stop_reason"] = _stopReason;
+        metadata["initial_discrete_loss"] = initialLoss;
+        metadata["final_discrete_loss"] = _bestLoss;
+        metadata["refinement_evaluations"] = stats.evaluations;
+        metadata["refinement_moves"] = stats.moves;
+        metadata["refinement_adopted_greedy"] = stats.adoptedGreedy;
+        metadata["steps"] = ToJson(_incidentSteps);
+        metadata["final_per_node"] = ToJson(finalCounts);
+        NaviSchedScheduleReplay replay;
+        replay.scheduleTimeUs = _context->getScheduleTimeUs();
+        replay.bizName = _context->getRequest(0).request.bizName;
+        auto &requests = replay.requests;
+        auto &nodes = replay.nodes;
+        for (size_t r = 0; r < _requestCount; ++r) requests.push_back(_context->getRequest(r));
+        for (size_t n = 0; n < _nodeCount; ++n)
+            nodes.push_back(_context->getNode(n).makeReplayInfo(_context->getScheduleTimeUs()));
+        autil::DataBuffer input;
+        replay.serialize(input);
+        if (input.getDataLen() > 64 * 1024 * 1024 ||
+            !write("inputs.bin", input.getData(), input.getDataLen())) return false;
+        // Queue member prediction needs hit membership, not a new cache query.
+        // Its forward pass has already frozen this immutable batch observation.
+        std::ofstream hits(directory + "/queue_hits.bin", std::ios::binary);
+        std::vector<uint8_t> row(_requestCount);
+        for (size_t n = 0; n < _nodeCount; ++n) {
+            std::fill(row.begin(), row.end(), 0);
+            if (_context->getNode(n).usesCacheMemberQueuePrediction()) {
+                const auto counts = _context->getCacheHitBlockCountsSnapshot(n);
+                if (!counts) return false;
+                for (size_t r = 0; r < _requestCount; ++r)
+                    row[r] = _context->getCacheHitBlockCount(*counts, r) > 0;
+            }
+            hits.write(reinterpret_cast<const char *>(row.data()), row.size());
+        }
+        hits.close();
+        if (!hits || !write("costs.bin", _costs.get(), _weightCount * 2 * sizeof(float)) ||
+            !write("random_weights.bin", _randomWeights->data(), _randomWeightCount * sizeof(double)) ||
+            !write("selected_nodes.bin", _bestNodeIndexes.get(), _requestCount * sizeof(uint32_t)))
+            return false;
+        metadata["capture_io_us"] = autil::TimeUtility::monotonicTimeUs() - begin;
+        const auto encoded = autil::legacy::ToJsonString(metadata, true);
+        if (encoded.size() > 64 * 1024 * 1024) return false;
+        // Written last: absence means incomplete, never a replayable capture.
+        return write("complete.json", encoded.data(), encoded.size());
+    } catch (...) {
+        return false; // Diagnostics cannot fail or change a selected schedule.
+    }
 }
 
 bool CostSchedulerGraphState::resetWeights(const double *weights, size_t weightCount)
@@ -1136,6 +1281,8 @@ navi::ErrorCode CostSchedulerPrepareKernel::init(navi::KernelInitContext &)
                     _config.latencyTokenNormalizationPower, _config.initialWeightSeed,
                     _config.discreteCheckInterval, _config.discreteGapThreshold,
                     _config.discreteRepairAlphaDecay);
+    _incidentCaptureDirectory = autil::EnvUtil::getEnv(
+        "NAVI_SCHED_INCIDENT_CAPTURE_DIRECTORY", std::string());
     _randomWeightSeed = _config.initialWeightSeed > 0
                             ? _config.initialWeightSeed
                             : static_cast<uint64_t>(autil::TimeUtility::currentTime());
@@ -1204,6 +1351,8 @@ navi::ErrorCode CostSchedulerPrepareKernel::compute(navi::KernelComputeContext &
             } else {
                 auto state = CostSchedulerGraphState::create(
                     context, config, _workerCount, _randomWeights);
+                if (state && !_incidentCaptureDirectory.empty())
+                    state->armIncidentCapture(_incidentCaptureDirectory);
                 if (!state) {
                     context->fail("scheduler_error");
                     output = std::make_shared<CostSchedulerGraphData>(nullptr, context);

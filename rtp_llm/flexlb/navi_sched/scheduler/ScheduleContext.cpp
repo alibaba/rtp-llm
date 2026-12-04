@@ -1339,6 +1339,62 @@ bool NaviSchedScheduleContext::activateScheduleView(
     return true;
 }
 
+NaviSchedNodeInfo NaviSchedScheduleNode::makeReplayInfo(int64_t scheduleTimeUs) const
+{
+    NaviSchedNodeInfo nodeInfo =
+        _info ? *_info : NaviSchedNodeInfo();
+    nodeInfo.totalBlocks = _totalBlocks;
+    nodeInfo.inflightRequests = _inflightRequests;
+    nodeInfo.inflightPredictedLatencySumMs =
+        _inflightPredictedLatencySumMs;
+    nodeInfo.batchWaitingRequests = _batchWaitingRequests;
+    nodeInfo.queuedBatchRequests = _queuedBatchRequests;
+    nodeInfo.runningRequests = _runningRequests;
+    nodeInfo.batchTimeoutCount = _batchTimeoutCount;
+    nodeInfo.abnormalBatchFinishCount = _abnormalBatchFinishCount;
+    nodeInfo.queueModel = _queueModel;
+    nodeInfo.queueModel.setBaseMs(
+        getEstimatedQueueBaseMsAt(scheduleTimeUs),
+        nodeInfo.queueTotalPredictedLatencyMs);
+    const auto elapsedMs =
+        _queueReportReceiveTimeUs > 0
+            ? std::max<int64_t>(0, scheduleTimeUs -
+                                               _queueReportReceiveTimeUs) /
+                  1000.0 * _timeCompression
+            : 0.0;
+    nodeInfo.queueDecayHeadRemainingMs = std::max(
+        0.0, _queueDecayHeadRemainingMs -
+             std::min(_queueDecayHeadRemainingMs, elapsedMs));
+    nodeInfo.queueReportReceiveTimeUs = scheduleTimeUs;
+    nodeInfo.unifiedLatencyPrediction = _unifiedLatencyPrediction;
+    nodeInfo.workload = _workload;
+    nodeInfo.reservedWorkloadFeatures = _reservedWorkloadFeatures;
+    nodeInfo.workloadFeatureSnapshotValid = true;
+    nodeInfo.workloadFeatures = _workloadFeatures;
+    nodeInfo.maxRunningRequestCount = _maxRunningRequestCount;
+    nodeInfo.workloadRunningCapacitySlotCount =
+        _workloadRunningCapacitySlotCount;
+    nodeInfo.reservedRunningCapacitySlotCount =
+        _reservedRunningCapacitySlotCount;
+    nodeInfo.workloadReportReceiveTimeUs = _workloadReportReceiveTimeUs;
+    if (_latencyModel) {
+        nodeInfo.latencyFormula = _latencyModel->formula;
+        nodeInfo.latencyBinaryVersion = _latencyModel->binaryVersion;
+        nodeInfo.latencyModelRevision = _latencyModel->revision;
+        nodeInfo.latencyParameters = _latencyModel->parameters;
+        nodeInfo.latencyResidualVersion = _latencyModel->residualVersion;
+        nodeInfo.latencyResidualParameters =
+            _latencyModel->residualParameters;
+        nodeInfo.latencyResidualLastUpdateTimeUs =
+            _latencyModel->residualLastUpdateTimeUs;
+        nodeInfo.latencyModelTrusted =
+            _latencyModel->overloadPredictionTrusted;
+        nodeInfo.latencyModelWarmStarted = _latencyModel->warmStarted;
+    }
+    nodeInfo.bizName.clear();
+    return nodeInfo;
+}
+
 void NaviSchedScheduleContext::clearScheduleView()
 {
     _cacheMatchCommonPrefixes.clear();

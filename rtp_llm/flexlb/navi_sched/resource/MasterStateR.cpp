@@ -3566,57 +3566,7 @@ std::shared_ptr<NaviSchedScheduleReplay> MasterStateR::makeScheduleReplay(
         } else {
             pendingStates.emplace_back();
         }
-        NaviSchedNodeInfo nodeInfo =
-            scheduleNode._info ? *scheduleNode._info : NaviSchedNodeInfo();
-        nodeInfo.totalBlocks = scheduleNode._totalBlocks;
-        nodeInfo.inflightRequests = scheduleNode._inflightRequests;
-        nodeInfo.inflightPredictedLatencySumMs =
-            scheduleNode._inflightPredictedLatencySumMs;
-        nodeInfo.batchWaitingRequests = scheduleNode._batchWaitingRequests;
-        nodeInfo.queuedBatchRequests = scheduleNode._queuedBatchRequests;
-        nodeInfo.runningRequests = scheduleNode._runningRequests;
-        nodeInfo.batchTimeoutCount = scheduleNode._batchTimeoutCount;
-        nodeInfo.abnormalBatchFinishCount = scheduleNode._abnormalBatchFinishCount;
-        nodeInfo.queueModel = scheduleNode._queueModel;
-        nodeInfo.queueModel.setBaseMs(
-            scheduleNode.getEstimatedQueueBaseMsAt(context._scheduleTimeUs),
-            nodeInfo.queueTotalPredictedLatencyMs);
-        const auto elapsedMs =
-            scheduleNode._queueReportReceiveTimeUs > 0
-                ? std::max<int64_t>(0, context._scheduleTimeUs -
-                                           scheduleNode._queueReportReceiveTimeUs) /
-                      1000.0 * context._timeCompression
-                : 0.0;
-        nodeInfo.queueDecayHeadRemainingMs = std::max(
-            0.0, scheduleNode._queueDecayHeadRemainingMs -
-                     std::min(scheduleNode._queueDecayHeadRemainingMs, elapsedMs));
-        nodeInfo.queueReportReceiveTimeUs = context._scheduleTimeUs;
-        nodeInfo.unifiedLatencyPrediction = scheduleNode._unifiedLatencyPrediction;
-        nodeInfo.workload = scheduleNode._workload;
-        nodeInfo.reservedWorkloadFeatures = scheduleNode._reservedWorkloadFeatures;
-        nodeInfo.workloadFeatureSnapshotValid = true;
-        nodeInfo.workloadFeatures = scheduleNode._workloadFeatures;
-        nodeInfo.maxRunningRequestCount = scheduleNode._maxRunningRequestCount;
-        nodeInfo.workloadRunningCapacitySlotCount =
-            scheduleNode._workloadRunningCapacitySlotCount;
-        nodeInfo.reservedRunningCapacitySlotCount =
-            scheduleNode._reservedRunningCapacitySlotCount;
-        nodeInfo.workloadReportReceiveTimeUs = scheduleNode._workloadReportReceiveTimeUs;
-        if (scheduleNode._latencyModel) {
-            nodeInfo.latencyFormula = scheduleNode._latencyModel->formula;
-            nodeInfo.latencyBinaryVersion = scheduleNode._latencyModel->binaryVersion;
-            nodeInfo.latencyModelRevision = scheduleNode._latencyModel->revision;
-            nodeInfo.latencyParameters = scheduleNode._latencyModel->parameters;
-            nodeInfo.latencyResidualVersion = scheduleNode._latencyModel->residualVersion;
-            nodeInfo.latencyResidualParameters =
-                scheduleNode._latencyModel->residualParameters;
-            nodeInfo.latencyResidualLastUpdateTimeUs =
-                scheduleNode._latencyModel->residualLastUpdateTimeUs;
-            nodeInfo.latencyModelTrusted =
-                scheduleNode._latencyModel->overloadPredictionTrusted;
-            nodeInfo.latencyModelWarmStarted = scheduleNode._latencyModel->warmStarted;
-        }
-        nodeInfo.bizName.clear();
+        auto nodeInfo = scheduleNode.makeReplayInfo(context._scheduleTimeUs);
         replay->nodes.emplace_back(std::move(nodeInfo));
         if (node && !capturedMatches) {
             if (!context.getCacheHitBlockCounts(nodeIndex, matchedBlockCounts)) {

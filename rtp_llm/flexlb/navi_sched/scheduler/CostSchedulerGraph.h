@@ -41,6 +41,7 @@ public:
     bool runFinalRow(size_t workerIndex);
     bool finalize(int64_t replayRefinementEvaluations = -1, bool replayAdoptedGreedy = false);
     bool resetWeights(const double *weights, size_t weightCount);
+    void armIncidentCapture(const std::string &directory, size_t minimumNodeRequests = 4900);
 
     const NaviSchedScheduleContextPtr &context() const;
     const double *weights() const;
@@ -58,6 +59,8 @@ private:
     CostSchedulerGraphState(NaviSchedScheduleContextPtr context,
                             CostSchedulerConfig config, size_t workerCount);
     bool init(std::shared_ptr<const std::vector<double>> randomWeights);
+    bool writeIncidentCapture(double initialLoss,
+        const CostSchedulerKernelInternal::DiscreteRefinementStats &refinementStats);
     void beginOptimization();
     void fail();
     bool updateBestResult(double loss);
@@ -114,6 +117,10 @@ private:
     bool _discreteEvaluated = false;
     double _discreteForwardValue = 0.0;
     double _discreteGap = 0.0;
+    std::string _incidentCaptureDirectory;
+    size_t _incidentMinimumNodeRequests = 4900;
+    std::vector<autil::legacy::json::JsonMap> _incidentSteps;
+
 };
 
 NAVI_TYPEDEF_PTR(CostSchedulerGraphState);
@@ -151,6 +158,8 @@ private:
     std::shared_ptr<const std::vector<double>> _randomWeights;
     uint64_t _randomWeightSeed = 0;
     multi_call::RandomGenerator _randomGenerator;
+    std::string _incidentCaptureDirectory;
+
 };
 
 class CostSchedulerRowKernel final : public navi::Kernel {
