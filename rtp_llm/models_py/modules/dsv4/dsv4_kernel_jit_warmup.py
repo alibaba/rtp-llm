@@ -1091,6 +1091,14 @@ def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[str, int, int], di
 
     shapes: Dict[tuple[str, int, int], dict] = {}
     for module_name, module in model.named_modules():
+        try:
+            warmup_backend = module.dense_fp8_warmup_backend
+        except AttributeError:
+            warmup_backend = None
+        if callable(warmup_backend):
+            module = warmup_backend()
+            if module is None:
+                continue  # owner has not built its runtime layout
         cls_name = module.__class__.__name__
         if (
             cls_name == "CudaFp8DeepGEMMLinear"
@@ -1167,7 +1175,7 @@ def _collect_dsv4_mhc_prenorm_shapes(model: Any) -> Dict[tuple[int, int], dict]:
 
     shapes: Dict[tuple[int, int], dict] = {}
     for module_name, module in model.named_modules():
-        if module.__class__.__name__ != "TileLangHCUnit":
+        if not any(cls.__name__ == "TileLangHCUnit" for cls in type(module).__mro__):
             continue
         fn = getattr(module, "fn", None)
         if not isinstance(fn, torch.Tensor) or fn.dim() != 2:
@@ -1209,7 +1217,7 @@ def _collect_dsv4_mhc_head_fused_shapes(model: Any) -> Dict[tuple[int, int], dic
 
     shapes: Dict[tuple[int, int], dict] = {}
     for module_name, module in model.named_modules():
-        if module.__class__.__name__ != "TileLangHCHead":
+        if not any(cls.__name__ == "TileLangHCHead" for cls in type(module).__mro__):
             continue
         fn = getattr(module, "fn", None)
         if not isinstance(fn, torch.Tensor) or fn.dim() != 2:
@@ -1282,7 +1290,7 @@ def _collect_dsv4_fp8_mqa_logits_shapes(model: Any) -> Dict[tuple[int, int], dic
 
     shapes: Dict[tuple[int, int], dict] = {}
     for module_name, module in model.named_modules():
-        if module.__class__.__name__ != "IndexerFP8":
+        if not any(cls.__name__ == "IndexerFP8" for cls in type(module).__mro__):
             continue
         num_heads = int(getattr(module, "n_heads", 0) or 0)
         head_dim = int(getattr(module, "head_dim", 0) or 0)

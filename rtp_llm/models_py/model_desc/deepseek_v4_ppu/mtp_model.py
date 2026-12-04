@@ -2,7 +2,7 @@
 
 import torch
 
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v4_mtp_model import DeepSeekV4MtpModel
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv4.ppu.utils import _v4_fp8_linear

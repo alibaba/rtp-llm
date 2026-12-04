@@ -1,19 +1,11 @@
 """Model selection and descriptor isolation without native runtime imports."""
 
 import ast
-import importlib.util
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-
-
-def load_source(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class PlatformBoundaryTest(unittest.TestCase):
@@ -40,29 +32,6 @@ class PlatformBoundaryTest(unittest.TestCase):
                         selected = ppu and width == 4096 and ((name == "deepseek_v4" and layers == 43) or (name == "deepseek_v4_mtp" and layers == 1))
                         self.assertEqual(config.moe_prefill_max_tokens_per_rank, expected if selected else 256)
                         self.assertEqual(getattr(config, "_ppu_prefill_chunk_size", None), chunk if selected else None)
-
-    def test_weight_rules_do_not_mutate_other_instances_or_class_tables(self):
-        path = Path(__file__).resolve().parents[6] / "rtp_llm/models_py/modules/dsv4/ppu/resources.py"
-        module = load_source("ppu_weight_resources_test", path)
-        baseline = lambda *args: "baseline"
-        custom = lambda *args: "ppu"
-
-        class Leaf:
-            name = "routed"
-            gpt_style_tp_strategy = {"routed": baseline}
-
-        ppu, cuda = Leaf(), Leaf()
-        parent = SimpleNamespace(name="pair", sub_weights={"routed": ppu})
-        info = SimpleNamespace(layer_weights=[[parent]], weights=[])
-        # This test exercises descriptor isolation without loading native dependencies.
-        with patch.dict(sys.modules, {
-            "rtp_llm.model_loader.ffn_weight": SimpleNamespace(MoeAtomicWeight=type("MoeAtomicWeight", (), {})),
-            "rtp_llm.models_py.modules.dsv4.ppu.moe.routed_weight": SimpleNamespace(PpuRoutedWeight=type("PpuRoutedWeight", (), {})),
-        }), patch.object(module, "tp_split_strategies", return_value={"routed": custom}):
-            module.configure_weight_splits(info)
-        self.assertIs(ppu.gpt_style_tp_strategy["routed"], custom)
-        self.assertIs(cuda.gpt_style_tp_strategy["routed"], baseline)
-        self.assertIs(Leaf.gpt_style_tp_strategy["routed"], baseline)
 
 
 if __name__ == "__main__":

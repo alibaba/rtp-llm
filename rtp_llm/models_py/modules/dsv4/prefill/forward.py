@@ -123,18 +123,18 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 from rtp_llm.ops import ParallelismConfig
-from rtp_llm.ops.compute_ops import (
-    KVCache,
-    PyAttentionInputs,
-    PyModelInputs,
-    PyModelOutputs,
-)
 
 if TYPE_CHECKING:
     # Kept behind TYPE_CHECKING to avoid an import cycle — ``transformer``
     # doesn't depend on ``prefill`` today but this guard makes that
     # non-load-bearing (module loads fine even if the cycle reappears).
     from rtp_llm.models_py.modules.dsv4.transformer import V4Transformer
+    from rtp_llm.ops.compute_ops import (
+        KVCache,
+        PyAttentionInputs,
+        PyModelInputs,
+        PyModelOutputs,
+    )
 
 
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
@@ -701,6 +701,8 @@ def forward_layers(
     # Layer metadata references are already cleared; ws drops on return for MTP.
     if capture_context is not None and capture_context.enabled:
         return capture_context.finalize(h)
+    from rtp_llm.ops.compute_ops import PyModelOutputs
+
     return PyModelOutputs(h)
 
 
@@ -824,6 +826,10 @@ def forward_prefill(
 
     block_tables_by_type = build_block_tables_batched(kv_cache, attn_inputs)
 
+    try:
+        expert_token_counts = inputs.expert_token_counts
+    except AttributeError:
+        expert_token_counts = None
     return forward_layers(
         v4,
         kv_cache,
@@ -835,5 +841,5 @@ def forward_prefill(
         attention_inputs=attn_inputs,
         prepare_hidden_fn=prepare_hidden_fn,
         capture_context=capture_context,
-        expert_token_counts=inputs.expert_token_counts,
+        expert_token_counts=expert_token_counts,
     )

@@ -22,7 +22,7 @@ from typing import Any, Optional
 import torch
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v4_model import (
     DeepSeekV4Model,
     Dsv4SharedRuntimeBufferStore,
