@@ -4288,4 +4288,130 @@ TEST_F(NormalBatchStreamProcessorTest, WritebackReadinessExcludesSampledToken) {
     EXPECT_EQ(stream->writebackKVReadyTokenCount(), 2);
 }
 
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testPackedSwaMiddleChunkMasksPaddingAndFinalChunkPublishes) {
+    CacheConfig cache_config;
+    cache_config.layer_num          = 1;
+    cache_config.seq_size_per_block = 128;
+    const std::string tag           = "swa_state";
+    cache_config.fromGroupedSpecs(
+        {std::make_shared<FixedStateCacheSpec>(tag, 128, 128, 1)}, {{0}}, {CacheGroupType::SWA}, {tag});
+    auto group                       = cache_config.groups().front();
+    group.block_num                  = 64;
+    group.policy.shared_chunk_state  = true;
+    group.policy.enable_prefix_reuse = false;
+    group.policy.active_tail_blocks  = 1;
+    group.policy.sliding_window_size = 128;
+    cache_config.setTopology({group}, {{0, {tag}}});
+
+    ResourceContext context;
+    context.cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    RuntimeConfig runtime;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 128;
+    NormalBatchStreamProcessor processor(
+        model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+
+    auto makeStream = [&](int64_t request_id, size_t prompt_len, const BlockIndicesType& owning) {
+        std::vector<int32_t> tokens(prompt_len, 1);
+        auto                 input   = std::make_shared<GenerateInput>();
+        input->request_id            = request_id;
+        input->input_ids             = hostIntBuffer(tokens);
+        input->generate_config       = std::make_shared<GenerateConfig>();
+        input->need_release_resource = false;
+        auto stream = std::make_shared<NormalGenerateStream>(input, model_config_, runtime, context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->kvCachePtr()->mutableBlockIds(0, tag).assign(owning);
+        return stream;
+    };
+
+    // Row 0 has 4 block entries, row 1 has 2 so row 1 leaves 2 trailing padding columns in the batch table.
+    auto long_stream  = makeStream(1, 400, {NULL_BLOCK_IDX, NULL_BLOCK_IDX, NULL_BLOCK_IDX, 41});
+    auto short_stream = makeStream(2, 200, {NULL_BLOCK_IDX, 141});
+    long_stream->setChunkSize(128);
+    short_stream->setChunkSize(128);  // middle chunk: prefix=0, len=128 < 200
+
+    TensorHolder holder;
+    auto         mid = processor.gatherModelInput(StreamGroups({long_stream, short_stream}), holder);
+    ASSERT_TRUE(mid.ok()) << mid.status().ToString();
+    ASSERT_EQ(mid.value().kv_cache_block_id.size(2), 4);
+    EXPECT_EQ(toVec<int32_t>(mid.value().kv_cache_block_id[0][1]), (BlockIndicesType(4, NULL_BLOCK_IDX)));
+
+    // Advance short_stream onto its final chunk (prefix=128, len=72); long_stream remains middle.
+    short_stream->advanceChunk();
+    short_stream->setChunkSize(72);
+    auto fin = processor.gatherModelInput(StreamGroups({long_stream, short_stream}), holder);
+    ASSERT_TRUE(fin.ok()) << fin.status().ToString();
+    EXPECT_EQ(toVec<int32_t>(fin.value().kv_cache_block_id[0][0]), (BlockIndicesType(4, NULL_BLOCK_IDX)));
+    EXPECT_EQ(toVec<int32_t>(fin.value().kv_cache_block_id[0][1]), (BlockIndicesType{NULL_BLOCK_IDX, 141, 0, 0}));
+}
+
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testUnborrowedCpSlicedSwaMiddleChunkDefersPublication) {
+    auto runCase = [&](CpBlockSliceMode slice_mode, bool cp_sharded) {
+        CacheConfig cache_config;
+        cache_config.layer_num              = 1;
+        cache_config.seq_size_per_block     = 128;
+        cache_config.local_kv_cache_sharded = cp_sharded;
+        const std::string tag               = "swa_cp";
+        cache_config.fromGroupedSpecs(
+            {std::make_shared<FixedStateCacheSpec>(tag, 128, 128, 1)}, {{0}}, {CacheGroupType::SWA}, {tag});
+        auto group                       = cache_config.groups().front();
+        group.block_num                  = 64;
+        group.policy.shared_chunk_state  = false;
+        group.policy.enable_prefix_reuse = true;
+        group.policy.cp_slice            = slice_mode;
+        group.policy.active_tail_blocks  = 1;
+        group.policy.sliding_window_size = 128;
+        cache_config.setTopology({group}, {{0, {tag}}});
+
+        ParallelismConfig parallelism_config;
+        if (cp_sharded) {
+            parallelism_config.tp_size = 2;
+            parallelism_config.tp_rank = 0;
+        }
+        ResourceContext context;
+        context.cache_manager =
+            std::make_shared<KVCacheManager>(cache_config, false, nullptr, KVCacheConfig{}, parallelism_config);
+        context.reuse_cache = true;
+        RuntimeConfig runtime;
+        runtime.fifo_scheduler_config.prefill_chunk_size = 128;
+        NormalBatchStreamProcessor processor(
+            model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+
+        std::vector<int32_t> tokens(200, 1);
+        auto                 input = std::make_shared<GenerateInput>();
+        input->request_id =
+            10 + (cp_sharded ? 2 : 0) + (slice_mode == CpBlockSliceMode::NONE ? 0 : 1);
+        input->input_ids             = hostIntBuffer(tokens);
+        input->generate_config       = std::make_shared<GenerateConfig>();
+        input->need_release_resource = false;
+        auto stream = std::make_shared<NormalGenerateStream>(input, model_config_, runtime, context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->kvCachePtr()->mutableBlockIds(0, tag).assign({11, 12});
+        stream->setChunkSize(128);  // middle chunk, borrowed == false
+
+        TensorHolder holder;
+        auto         mid = processor.gatherModelInput(StreamGroups({stream}), holder);
+        EXPECT_TRUE(mid.ok()) << mid.status().ToString();
+        auto mid_ids = toVec<int32_t>(mid.value().kv_cache_block_id[0][0]);
+
+        stream->advanceChunk();
+        stream->setChunkSize(72);  // final chunk
+        auto fin = processor.gatherModelInput(StreamGroups({stream}), holder);
+        EXPECT_TRUE(fin.ok()) << fin.status().ToString();
+        auto fin_ids = toVec<int32_t>(fin.value().kv_cache_block_id[0][0]);
+        return std::pair{mid_ids, fin_ids};
+    };
+
+    const auto [sliced_mid, sliced_fin] = runCase(CpBlockSliceMode::PAYLOAD_BYTES, /*cp_sharded=*/true);
+    EXPECT_EQ(sliced_mid, (BlockIndicesType(2, NULL_BLOCK_IDX)));
+    EXPECT_EQ(sliced_fin, (BlockIndicesType{11, 12}));
+
+    const auto [unsharded_mid, unsharded_fin] = runCase(CpBlockSliceMode::PAYLOAD_BYTES, /*cp_sharded=*/false);
+    EXPECT_EQ(unsharded_mid, (BlockIndicesType{11, 12}));
+    EXPECT_EQ(unsharded_fin, (BlockIndicesType{11, 12}));
+
+    const auto [plain_mid, plain_fin] = runCase(CpBlockSliceMode::NONE, /*cp_sharded=*/true);
+    EXPECT_EQ(plain_mid, (BlockIndicesType{11, 12}));
+    EXPECT_EQ(plain_fin, (BlockIndicesType{11, 12}));
+}
+
 }  // namespace rtp_llm

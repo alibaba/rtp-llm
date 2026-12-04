@@ -476,11 +476,17 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
                                              bool                                             is_eagle) {
     RTP_LLM_CHECK_WITH_INFO(draft_model_config == nullptr || sp_config.has_value(),
                             "draft cache configuration requires speculative execution configuration");
+    // Every PP stage builds the target's speculative ring geometry. The
+    // physical draft cache and its checkpoint still belong to the tail.
+    const bool use_speculative_geometry =
+        draft_model_config != nullptr
+        || (parallelism_config.pp_size > 1 && sp_config.has_value() && sp_config->type != SP_TYPE_NONE
+            && sp_config->type != SP_TYPE_DETERMINISTIC);
     RTP_LLM_CHECK_WITH_INFO(
-        draft_model_config == nullptr
+        !use_speculative_geometry
             || (sp_config->gen_num_per_cycle >= 0 && sp_config->gen_num_per_cycle <= std::numeric_limits<int>::max()),
         "draft proposal token count must fit a non-negative int");
-    const int  gen_num_per_cycle  = draft_model_config != nullptr ? sp_config->gen_num_per_cycle : 0;
+    const int gen_num_per_cycle = use_speculative_geometry ? sp_config->gen_num_per_cycle : 0;
     auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
     if (draft_model_config != nullptr) {
         const auto layout = RankLayout::fromParallelismConfig(parallelism_config);

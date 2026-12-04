@@ -13,6 +13,7 @@
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/MemoryEvaluationHelper.h"
+#include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
@@ -2384,6 +2385,104 @@ TEST(CacheConfigTest, ExactBlockBudgetHandlesIndependentPools) {
     EXPECT_EQ(maxKVCacheBlockNumForBudget(34, budget), 3u);
     EXPECT_EQ(maxKVCacheBlockNumForBudget(10, KVCacheBlockBudget{10, 0, 0}), 1u);
     EXPECT_EQ(maxKVCacheBlockNumForBudget(9, KVCacheBlockBudget{10, 0, 0}), 0u);
+}
+
+TEST(CacheConfigTest, Dsv4CepStageGeometryAndDraftOwnershipMatchDecode) {
+    auto model                       = makeFlashModelConfig();
+    model.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+    setDsv4KvCacheSpecs(model, model.attn_config.layer_compress_ratios);
+    KVCacheConfig options;
+    options.seq_size_per_block        = 256;
+    options.kernel_seq_size_per_block = 128;
+
+    ParallelismConfig prefill;
+    prefill.role_type                          = RoleType::PREFILL;
+    prefill.pp_size                            = 2;
+    prefill.tp_size                            = 4;
+    prefill.ep_size                            = 4;
+    prefill.world_size                         = 8;
+    prefill.local_world_size                   = 8;
+    prefill.pp_stage_layer_counts              = {22, 21};
+    prefill.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
+    prefill.prefill_cp_config.kv_cache_sharded = true;
+
+    ParallelismConfig decode;
+    decode.role_type                          = RoleType::DECODE;
+    decode.dp_size                            = 8;
+    decode.ep_size                            = 8;
+    decode.world_size                         = 8;
+    decode.local_world_size                   = 8;
+    decode.prefill_cp_config.method           = CPRotateMethod::PREFILL_CP;
+    decode.prefill_cp_config.prefill_cp_size  = 4;
+    decode.prefill_cp_config.kv_cache_sharded = true;
+
+    for (const auto type : {SP_TYPE_NONE, SP_TYPE_MTP, SP_TYPE_DSPARK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        SpeculativeExecutionConfig speculative;
+        speculative.type                 = type;
+        speculative.gen_num_per_cycle    = type == SP_TYPE_NONE ? 0 : 3;
+        const bool has_draft             = type != SP_TYPE_NONE;
+        auto       draft                 = makeFlashMtpModelConfig();
+        draft.num_layers                 = type == SP_TYPE_DSPARK ? 3 : 1;
+        draft.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+        draft.attn_config.layer_compress_ratios.assign(draft.num_layers, 0);
+        setDsv4KvCacheSpecs(draft, draft.attn_config.layer_compress_ratios);
+
+        prefill.pp_rank    = 0;
+        prefill.world_rank = 0;
+        auto head       = CacheConfigCreator::createConfig(model, prefill, options, speculative, nullptr, false, false);
+        prefill.pp_rank = 1;
+        prefill.world_rank = 4;
+        auto tail          = CacheConfigCreator::createConfig(
+            model, prefill, options, speculative, has_draft ? &draft : nullptr, has_draft, false);
+        const auto decoder = CacheConfigCreator::createConfig(
+            model, decode, options, speculative, has_draft ? &draft : nullptr, has_draft, false);
+        head.finalizeBlockNums(64, RuntimeConfig{});
+        tail.finalizeBlockNums(64, RuntimeConfig{});
+
+        ASSERT_EQ(head.layer_num, 22u);
+        ASSERT_EQ(tail.layer_num, 21u);
+        EXPECT_EQ(head.cacheKeyLayerId(21), 21);
+        EXPECT_EQ(tail.cacheKeyLayerId(0), 22);
+        EXPECT_EQ(tail.cacheKeyLayerId(20), 42);
+        EXPECT_TRUE(head.mtp_sub_configs.empty());
+        EXPECT_EQ(tail.mtp_sub_configs.size(), type == SP_TYPE_MTP ? 3u : has_draft ? 1u : 0u);
+        if (has_draft) {
+            EXPECT_EQ(tail.mtp_sub_configs.front()->layer_num, draft.num_layers);
+            EXPECT_EQ(tail.mtp_sub_configs.front()->group("swa_kv").spec->block_payload_bytes(),
+                      head.group("swa_kv").spec->block_payload_bytes());
+        }
+
+        const auto agreed = validatePPTopology({StageCacheSnapshot::captureLocalStage(head, 64u, {}),
+                                                StageCacheSnapshot::captureLocalStage(tail, 64u, {})});
+        ASSERT_TRUE(agreed.ok) << agreed.error;
+        EXPECT_EQ(agreed.canonical_groups.size(), static_cast<size_t>(kDsv4PoolNum));
+        for (const auto& tag : kDsv4Tags) {
+            SCOPED_TRACE(tag);
+            EXPECT_EQ(head.group(tag).spec->block_payload_bytes(), tail.group(tag).spec->block_payload_bytes());
+            EXPECT_EQ(head.group(tag).spec->block_size_bytes(), tail.group(tag).spec->block_size_bytes());
+        }
+
+        // Each P stage serves four disjoint slices for the mutable STATE/SWA
+        // rows. Decode owns their full FP8/BF16 destination.
+        for (const auto& tag : dsv4StateSwaTags()) {
+            SCOPED_TRACE(tag);
+            CPSlotMapper         mapper(0, 4, static_cast<int>(decoder.group(tag).seqSizePerBlock()));
+            const auto           bytes = decoder.group(tag).spec->block_size_bytes();
+            std::vector<uint8_t> destination(bytes);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                const auto parts =
+                    mapper.sliceBlockForPeer(decoder, tag, {{false, 0, 0, destination.data(), bytes}}, lane);
+                ASSERT_EQ(parts.size(), 1u);
+                const auto& p_group  = head.group(tag);
+                const auto  expected = p_group.policy.cp_slice == CpBlockSliceMode::PAYLOAD_BYTES ?
+                                           p_group.spec->block_payload_bytes() :
+                                           p_group.spec->block_size_bytes();
+                EXPECT_EQ(parts[0].size_bytes, expected);
+                EXPECT_EQ(parts[0].addr, destination.data() + lane * expected);
+            }
+        }
+    }
 }
 
 TEST(CacheConfigTest, FinalizeBlockNumsUpdatesHybridPerGroupBlockNums) {

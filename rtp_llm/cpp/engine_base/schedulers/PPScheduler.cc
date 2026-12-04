@@ -124,7 +124,7 @@ bool PPScheduler::grantChunk(const GenerateStreamPtr& stream, int64_t& budget) {
     const int64_t rows      = stream->currentBatchSize();
     const int64_t begin     = stream->reuseLength();
     const int64_t remaining = stream->seqLength() - begin;
-    const int64_t block     = stream->seqSizePerBlock();
+    const int64_t block     = stream->streamCacheResource().prefillChunkAlignment();
     if (remaining <= 0 || block <= 0 || begin < 0 || begin % block != 0) {
         stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "invalid PP chunk window");
         return false;

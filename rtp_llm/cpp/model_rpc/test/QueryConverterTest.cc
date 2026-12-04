@@ -58,6 +58,58 @@ TEST_F(QueryConverterTest, MainPrefillWireFieldsKeepTheirMeaningWithCompactLogpr
     EXPECT_FALSE(config->aux_info);
 }
 
+TEST(QueryConverterDecodeShapeTest, WireDefaultsPopulatePositiveSamplerBeamWidth) {
+    struct TestCase {
+        int              wire_num_beams;
+        int              wire_num_sequences;
+        std::vector<int> variable_beams;
+        int              expected_num_beams;
+    };
+    const TestCase cases[] = {
+        {0, 0, {}, 1},  // Raw proto3 client omits both fields.
+        {1, 0, {}, 1},  // Python defaults to one beam and leaves n unset.
+        {1, 1, {}, 1},
+        {-1, 1, {}, -1},
+        {2, 1, {}, 2},
+        {1, -1, {}, 1},
+        {1, 2, {}, 1},
+        {0, 0, {1}, 0},
+        {1, 1, {1}, 1},
+        {1, 1, {1, 2}, 1},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(::testing::Message()
+                     << "beams=" << test_case.wire_num_beams << " sequences=" << test_case.wire_num_sequences
+                     << " variable_steps=" << test_case.variable_beams.size());
+        GenerateInputPB wire;
+        wire.add_token_ids(3);
+        auto* config = wire.mutable_generate_config();
+        config->set_max_new_tokens(4);
+        config->set_num_beams(test_case.wire_num_beams);
+        config->set_num_return_sequences(test_case.wire_num_sequences);
+        for (int beams : test_case.variable_beams) {
+            config->add_variable_num_beams(beams);
+        }
+        GenerateInputPB received;
+        ASSERT_TRUE(received.ParseFromString(wire.SerializeAsString()));
+        const auto  input = QueryConverter::transQuery(&received);
+        const auto& cfg   = *input->generate_config;
+        EXPECT_EQ(cfg.num_beams, test_case.expected_num_beams);
+        EXPECT_EQ(cfg.num_return_sequences, test_case.wire_num_sequences);
+        EXPECT_EQ(cfg.variable_num_beams, test_case.variable_beams);
+        if (test_case.expected_num_beams == 1
+            && (test_case.wire_num_sequences == 0 || test_case.wire_num_sequences == 1)
+            && test_case.variable_beams.empty()) {
+            ModelConfig model;
+            model.max_seq_len                  = 16;
+            model.attn_config.tokens_per_block = 2;
+            NormalGenerateStream stream(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+            EXPECT_EQ(stream.nextBatchSize(), 1);
+            EXPECT_EQ(stream.nextNumBeams(), 1);
+        }
+    }
+}
+
 TEST_F(QueryConverterTest, PrefillOnlyFlagWithZeroMaxNewTokensMeansPrefillOnly) {
     for (const bool enable_disk_cache : {false, true}) {
         SCOPED_TRACE(enable_disk_cache);

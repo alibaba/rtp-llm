@@ -68,6 +68,27 @@ TEST(PrefillRpcServerTest, GetPeerInfoRejectsInvalidTpSize) {
     EXPECT_NE(status.error_message().find("invalid tp_size=0"), std::string::npos);
 }
 
+TEST(PrefillRpcServerTest, Cep4Pp2PeerInfoReportsStageCp4) {
+    PrefillRpcServer server;
+    auto&            pc                   = server.maga_init_params_.parallelism_config;
+    pc.role_type                          = RoleType::PREFILL;
+    pc.pp_size                            = 2;
+    pc.tp_size                            = 4;
+    pc.dp_size                            = 1;
+    pc.ep_size                            = 4;
+    pc.world_size                         = 8;
+    pc.local_world_size                   = 8;
+    pc.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
+    pc.prefill_cp_config.kv_cache_sharded = true;
+
+    grpc::ServerContext   context;
+    GetPeerInfoRequestPB  request;
+    GetPeerInfoResponsePB response;
+    ASSERT_TRUE(server.GetPeerInfo(&context, &request, &response).ok());
+    EXPECT_EQ(response.tp_size(), 4);
+    EXPECT_EQ(response.cp_size(), 4);
+}
+
 TEST(PrefillRpcServerTest, OnflightScopeTracksStepAndCleansOnReturn) {
     PrefillRpcServer server;
 
