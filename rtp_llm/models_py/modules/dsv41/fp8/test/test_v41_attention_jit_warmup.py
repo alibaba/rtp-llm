@@ -23,6 +23,8 @@ _SPEC.loader.exec_module(warmup)
 def attention(layer, ratio=2, producer=False):
     return SimpleNamespace(
         layer_id=layer,
+        swa_bounded_replay=False,
+        prefill_balanced_score=True,
         v41_config={},
         compress_ratio=ratio,
         n_heads=64,
@@ -38,6 +40,7 @@ def attention(layer, ratio=2, producer=False):
 
 
 class V41AttentionWarmupCPU(unittest.TestCase):
+
     def test_bounded_l20_warms_replay_index_plan_for_both_metadata_layouts(self):
         import torch
 
@@ -45,15 +48,23 @@ class V41AttentionWarmupCPU(unittest.TestCase):
         module = "rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_index_plan"
         attn = attention(20, ratio=1, producer=True)
         attn.swa_bounded_replay = True
+        from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_index_plan import (
+            BatchedSwaReplay,
+        )
+
         with patch.dict(
-            sys.modules, {module: SimpleNamespace(try_build_index_plan=build)}
+            sys.modules,
+            {
+                module: SimpleNamespace(
+                    try_build_index_plan=build, BatchedSwaReplay=BatchedSwaReplay
+                )
+            },
         ):
             warmup._warm_index_plan(attn, "cpu")
         replay = [call for call in build.call_args_list if call.kwargs]
-        self.assertTrue(replay)
         self.assertEqual(
-            {type(call.kwargs["swa_replay"]) for call in replay},
-            {int, tuple},
+            {key for call in replay for key in call.kwargs},
+            {"replay_start", "batch_replay"},
         )
         self.assertTrue(all(call.args[1].dtype == torch.int64 for call in replay))
 
@@ -695,38 +706,24 @@ class V41AttentionWarmupCPU(unittest.TestCase):
     def test_joint_pool_is_scheduled_for_single_request_and_cp1(self):
         from rtp_llm.models_py.modules.dsv41.attn_type import HCA_KV, INDEXER_KV
 
-        tree = ast.parse((_FP8 / "_v41_attention_jit_warmup.py").read_text())
-        gate = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and node.body
-            and isinstance(node.body[0], ast.ImportFrom)
-            and node.body[0].module == "rtp_llm.models_py.modules.dsv41.attn_type"
-        )
         main = warmup.PoolLayout(HCA_KV, 128, 128 * 288, 128, 256, 1)
         index = warmup.PoolLayout(INDEXER_KV, 128, 128 * 68, 128, 256, 1)
-        code = compile(ast.Module(body=[gate], type_ignores=[]), "warmup_gate", "exec")
         for cp in (1, 2, 4):
             for batch in (1, 2, 31, 32, 128):
                 with self.subTest(cp=cp, batch=batch):
                     run = Mock()
-                    namespace = dict(
-                        partial=warmup.partial,
-                        _warm_joint_pool=warmup._warm_joint_pool,
-                        _warm_fused_producer_metadata=warmup._warm_fused_producer_metadata,
-                        cp_size=cp,
-                        cp_rank=cp - 1,
-                        kv_cache_sharded=cp > 1,
-                        max_batch_size=batch,
-                        layouts={
+                    warmup._schedule_joint_pools(
+                        run,
+                        {
                             (main, "same-layer"): object(),
                             (index, "same-layer"): object(),
                         },
-                        device="private-device",
-                        run=run,
+                        cp,
+                        cp - 1,
+                        cp > 1,
+                        batch,
+                        "private-device",
                     )
-                    exec(code, namespace)
                     joint_calls = [
                         call
                         for call in run.call_args_list
@@ -1419,14 +1416,15 @@ class V41AttentionWarmupCPU(unittest.TestCase):
                 self.assertEqual(counts.tolist(), [16392, 16392])
                 self.assertEqual(lookup.args[2], 16640 + 16392)
             capability.return_value = (10, 3)
-            for flag, expected in (("1", [False, False, True]), ("0", [False, False])):
-                with patch.dict(
-                    warmup.os.environ, {"DSV41_PREFILL_INDEXER_BALANCED_SCORE": flag}
-                ):
-                    grouped_score.reset_mock()
-                    warmup._warm_indexer_layout(
-                        attn, 32768, "cpu", rows=1, vector_stride=1, vector_offset=0
-                    )
+            for enabled, expected in (
+                (True, [False, False, True]),
+                (False, [False, False]),
+            ):
+                attn.prefill_balanced_score = enabled
+                grouped_score.reset_mock()
+                warmup._warm_indexer_layout(
+                    attn, 32768, "cpu", rows=1, vector_stride=1, vector_offset=0
+                )
                 self.assertEqual(
                     [
                         call.kwargs.get("balance_kv_tiles", False)

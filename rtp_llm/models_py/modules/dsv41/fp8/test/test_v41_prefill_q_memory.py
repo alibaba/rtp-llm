@@ -443,6 +443,8 @@ class PrefillQMemoryTest(unittest.TestCase):
                     ffn=lambda x, ids, expert_load=None: x,
                     _try_mega_mhc=lambda *a, **kw: None,
                     _sync_after_first_cp_prefill_attention=lambda: None,
+                    _prefill_attn_norm=lambda x: x,
+                    _prefill_ffn_norm=lambda x: x,
                     _prefill_fast_hc_impls=lambda: (
                         lambda x: (x, None, None),
                         lambda x: (x, None, None),
@@ -450,14 +452,9 @@ class PrefillQMemoryTest(unittest.TestCase):
                         lambda out, res, p, c: out,
                     ),
                 )
-                with (
-                    patch.object(
-                        block_mod, "_prefill_fast_norm", side_effect=lambda n, t: t
-                    ),
-                    patch(
-                        "rtp_llm.models_py.modules.dsv41.fp8.attention.bind_attn_cache",
-                        side_effect=lambda *a, **kw: nullcontext(),
-                    ),
+                with patch(
+                    "rtp_llm.models_py.modules.dsv41.fp8.attention.bind_attn_cache",
+                    side_effect=lambda *a, **kw: nullcontext(),
                 ):
                     block_mod.Block.forward_prefill_ced_l20(
                         blk,
@@ -586,7 +583,7 @@ class PrefillQRopeCudaTest(unittest.TestCase):
             self.skipTest("MXFP8 prefill Q projection requires SM10x")
         from rtp_llm.models_py.modules.dsv41._v41_fused_qkv import strided_q_rmsnorm
         from rtp_llm.models_py.modules.dsv41._v41_query_quant import query_norm_quant
-        from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
+        from rtp_llm.models_py.modules.dsv41.utils import FP8Projection, V41MXFP8Linear
 
         torch.manual_seed(31)
         owner = attention.AttentionV41FP8.__new__(attention.AttentionV41FP8)
@@ -605,6 +602,8 @@ class PrefillQRopeCudaTest(unittest.TestCase):
                 torch.float8_e8m0fnu
             ),
         )
+        owner._qb_projection = FP8Projection(owner.wq_b, owner.wq_b)
+        owner._index_q_projection = FP8Projection(owner.index_wq, owner.index_wq)
         q_norm = torch.randn(q_rank, device="cuda", dtype=torch.bfloat16)
         for rows, chunk_rows in ((257, 128), (1025, 384)):
             with self.subTest(rows=rows, chunk_rows=chunk_rows):

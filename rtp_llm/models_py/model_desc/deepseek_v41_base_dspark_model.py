@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
 
 import torch
@@ -64,7 +64,6 @@ from rtp_llm.models_py.modules.dsv41.fp8.decode.compute_qkv import decode_comput
 from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (
     get_or_build_sched_meta,
 )
-from rtp_llm.models_py.modules.dsv41.fp8.decode.output_proj import decode_output_proj
 from rtp_llm.models_py.modules.dsv41.fp8.decode.write_swa import decode_write_swa_fp8
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import (
     as_tagged_attention_inputs,
@@ -83,7 +82,7 @@ from rtp_llm.models_py.speculative.dspark_proposer_mixin import (
     optional_tensor,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
-from rtp_llm.ops import RoleType
+from rtp_llm.ops import ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
 
@@ -117,6 +116,22 @@ def _write_dspark_swa(*, kv, slot_mapping, swa_pool_3d, bsz, q_len, head_dim):
         )
 
 
+@dataclass
+class DSparkGraphMetadata:
+    """One FlashMLA scheduler cache per proposal forward or CUDA graph."""
+
+    sched_meta_cache: dict[tuple[int, Optional[int]], Any] = field(default_factory=dict)
+    _sched_meta_capturing: bool = False
+    cuda_graph_uses_device_metadata = True
+    cuda_graph_preparation_in_graph = True
+
+    def prepare_cuda_graph(self, attention_inputs) -> None:
+        pass
+
+    def support_cuda_graph(self) -> bool:
+        return True
+
+
 class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
     """DeepSeek-V4 implementation of the shared DSpark proposer.
 
@@ -133,19 +148,22 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
     # Draft side: carries the capture ids for the shared-buffer row-width
     # derivation but consumes the features — only the target captures.
+    _commit_only_prefill = False
     _captures_aux_hidden = False
     _dspark_confidence_enabled = False
 
     def __init__(
         self,
         model_config: ModelConfig,
-        parallelism_config,
+        parallelism_config: Optional[ParallelismConfig],
         weights: ModelWeights,
         moe_config,
         max_generate_batch_size: int,
         fmha_config=None,
         py_hw_kernel_config=None,
     ) -> None:
+        if parallelism_config is None:
+            parallelism_config = ParallelismConfig()
         super().__init__(
             model_config,
             parallelism_config,
@@ -162,19 +180,15 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         # Record the role once at construction so both the descriptor loader
         # and V4Transformer take the identical path without consulting env
         # variables or duplicating role policy in lower modules.
-        role_type = getattr(parallelism_config, "role_type", None)
+        role_type = parallelism_config.role_type
         self._commit_only_prefill = (
             role_type == RoleType.PREFILL
             or str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
         )
         self._commit_wkv_projection = None
         self._v4_args.commit_only = self._commit_only_prefill
-        try:
-            confidence_enabled = model_config.dspark_confidence_enabled
-        except AttributeError:
-            confidence_enabled = False
         self._dspark_confidence_enabled = (
-            bool(confidence_enabled) and not self._commit_only_prefill
+            model_config.dspark_confidence_enabled and not self._commit_only_prefill
         )
         self._dspark_confidence_hidden_weight: Optional[torch.Tensor] = None
         if self._commit_only_prefill:
@@ -183,9 +197,9 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 "weight/transformer path"
             )
 
-        noise_token_id = getattr(model_config, "dspark_noise_token_id", None)
-        target_layer_ids = getattr(model_config, "dspark_target_layer_ids", None)
-        markov_rank = getattr(model_config, "dspark_markov_rank", None)
+        noise_token_id = model_config.dspark_noise_token_id
+        target_layer_ids = model_config.dspark_target_layer_ids
+        markov_rank = model_config.dspark_markov_rank
         if noise_token_id is None or int(noise_token_id) < 0:
             raise ValueError(
                 "DeepSeekV4DSparkModel requires a non-negative " "dspark_noise_token_id"
@@ -199,20 +213,18 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
         self._dspark_target_layer_ids = tuple(int(v) for v in target_layer_ids)
         self._dspark_markov_rank = int(markov_rank)
-        self.tp_size = int(getattr(parallelism_config, "tp_size", 1) or 1)
-        self.tp_rank = int(getattr(parallelism_config, "tp_rank", 0) or 0)
+        self.tp_size = parallelism_config.tp_size
+        self.tp_rank = parallelism_config.tp_rank
         # Commit-side CP context. Target features remain rank-local after the
         # target model's zigzag prefill; the commit forward goes through the
         # standard CP handleInputs, so its row map is derived per call from
         # the attached context_parallel_info (see map_commit_rows).
         self._dspark_commit_cp_enabled = False
         self._dspark_kv_cache_sharded = False
-        _cp_cfg = getattr(parallelism_config, "prefill_cp_config", None)
-        if _cp_cfg is not None and bool(_cp_cfg.is_enabled()) and self.tp_size > 1:
+        cp_config = parallelism_config.prefill_cp_config
+        if cp_config is not None and cp_config.is_enabled() and self.tp_size > 1:
             self._dspark_commit_cp_enabled = True
-            self._dspark_kv_cache_sharded = bool(
-                getattr(_cp_cfg, "kv_cache_sharded", False)
-            )
+            self._dspark_kv_cache_sharded = cp_config.kv_cache_sharded
 
         if self._gen_num_per_cycle <= 0:
             raise ValueError(
@@ -264,7 +276,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
     def prepare_fmha_impl(
         self, inputs: PyModelInputs, is_cuda_graph: bool = False
-    ) -> Any:
+    ) -> Optional[DSparkGraphMetadata]:
         """Build the per-graph DSpARK metadata owner.
 
         DSpARK does not use the regular ``DSv4DecodeFmhaImpl`` metadata: its
@@ -276,15 +288,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         """
         if not is_cuda_graph:
             return None
-        return SimpleNamespace(
-            sched_meta_cache={},
-            prepare_cuda_graph=lambda _attention_inputs: None,
-            support_cuda_graph=lambda: True,
-            # Commit/proposal math reads device length mirrors and block
-            # tables; no host metadata values are consumed during replay.
-            cuda_graph_uses_device_metadata=True,
-            cuda_graph_preparation_in_graph=True,
-        )
+        return DSparkGraphMetadata()
 
     def _load_extra_weights(self, weights: ModelWeights) -> None:
         gw = weights.global_weights
@@ -310,10 +314,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             gw[W.v4_dspark_main_proj_w], gw[W.v4_dspark_main_proj_s]
         )
         linears = [layer.attn.wkv for layer in self.v4.layers]
-        try:
-            projection = self._commit_wkv_projection
-        except AttributeError:
-            projection = None
+        projection = self._commit_wkv_projection
         if projection is not None:
             if not projection.matches(linears):
                 raise RuntimeError(
@@ -322,14 +323,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             projection.reload(weights.weights)
         else:
             layer_weights = weights.weights
-            merged_linears = []
-            for layer in self.v4.layers:
-                attention = layer.attn
-                try:
-                    merged_linear = attention.wq_a_wkv
-                except AttributeError:
-                    merged_linear = None
-                merged_linears.append(merged_linear)
+            merged_linears = [layer.attn.wq_a_wkv for layer in self.v4.layers]
             self._commit_wkv_projection = prepare_dspark_commit_wkv(
                 linears, layer_weights=layer_weights, merged_linears=merged_linears
             )
@@ -758,14 +752,16 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         attached — the packed ``starts``/``lengths`` layout only describes
         the non-CP row order."""
         attention_inputs = as_tagged_attention_inputs(inputs.attention_inputs)
-        cp_info = getattr(attention_inputs, "context_parallel_info", None)
-        if not self._dspark_commit_cp_enabled or cp_info is None:
+        cp_info = (
+            attention_inputs.context_parallel_info
+            if self._dspark_commit_cp_enabled
+            else None
+        )
+        if cp_info is None:
             return super().map_commit_rows(
                 starts, lengths, committed_ends, row_count, inputs
             )
-        padding_mask = optional_tensor(
-            getattr(cp_info, "prefill_qkv_padding_mask", None)
-        )
+        padding_mask = optional_tensor(cp_info.prefill_qkv_padding_mask)
         if padding_mask is None or int(padding_mask.numel()) == 0:
             # No CP-split prefill stream in this forward (e.g. a dense
             # decode-phase commit): the packed layout applies unchanged.
@@ -776,15 +772,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         prefix_lengths = optional_tensor(
             device_attention_metadata(attention_inputs, "prefix_lengths")
         )
-        try:
-            host_prefixes = cp_info.prefill_prefix_lengths_cpu
-        except AttributeError:
-            host_prefixes = None
-        prefix_lengths_host = optional_tensor(host_prefixes)
-        try:
-            device_lengths = attention_inputs.input_lengths_device
-        except AttributeError:
-            device_lengths = None
+        prefix_lengths_host = optional_tensor(cp_info.prefill_prefix_lengths_cpu)
+        device_lengths = attention_inputs.input_lengths_device
         cp_ctx = build_cp_context_for_forward(
             cp_info,
             self.tp_size,
@@ -855,10 +844,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 attention_inputs,
                 cached_swa_region(self, self.kv_cache, 0),
             )
-        try:
-            projection = self._commit_wkv_projection
-        except AttributeError:
-            projection = None
+        projection = self._commit_wkv_projection
         projected = None
         if projection is not None and projection.matches(
             [layer.attn.wkv for layer in self.v4.layers]
@@ -899,7 +885,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         active_requests: torch.Tensor,
         block_table: Optional[torch.Tensor],
         tokens_per_block: int,
-        graph_metadata: Any,
+        graph_metadata: DSparkGraphMetadata,
         metadata_by_geometry: dict[Tuple[int, int], DSparkMetadata],
     ) -> torch.Tensor:
         batch_size, gamma, _ = x.shape
@@ -921,10 +907,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 metadata_by_geometry,
             )
             topk = int(global_indices.shape[-1])
-            try:
-                mega = attn._mega_attention
-            except AttributeError:
-                mega = None
+            mega = attn._mega_attention
             mega_indices = global_indices.view(batch_size * gamma, topk).contiguous()
             if mega is not None and not (
                 mega.supports_input(x) and mega.supports_decode(pool, mega_indices)
@@ -985,12 +968,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 sched_meta=sched_meta,
                 topk_length=topk_length,
             )
-            if hasattr(attn, "_project_output"):
-                # V4.1 uses block-32 MXFP8 grouped wo_a weights.
-                projected = attn._project_output(output, qkv.freqs_cis)
-                attn._prefill_output_all_reduce(projected)
-                return projected.reshape(batch_size, gamma, -1)
-            return decode_output_proj(attn, output, qkv.freqs_cis, batch_size, gamma)
+            return attn.project_dspark_output(output, qkv.freqs_cis, batch_size, gamma)
 
     def _forward_layers(
         self,
@@ -1000,7 +978,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         active_requests: torch.Tensor,
         block_table: Optional[torch.Tensor],
         tokens_per_block: int,
-        graph_metadata: Any,
+        graph_metadata: DSparkGraphMetadata,
         expert_token_counts: Optional[torch.Tensor],
     ) -> torch.Tensor:
         hidden = self.v4.embed(query_ids)
@@ -1012,6 +990,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         # fixed-block variant.
         layer_forward_range = _profiler.make_layer_forward_range()
         from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
+            DecodePostState,
             forward_decode_layer,
         )
         from rtp_llm.models_py.modules.dsv41.moe.routing_metadata import (
@@ -1019,12 +998,14 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         )
 
         routing_metadata = prepare_model_gate_routing_metadata(self.v4, query_ids)
+        post_state = DecodePostState(native_blocks=self.v4.native_blocks)
         for layer_idx, layer in enumerate(self.v4.layers):
             with layer_forward_range(layer_idx):
                 hidden = forward_decode_layer(
                     layer,
                     hidden,
                     attn_metadata=None,
+                    post_state=post_state,
                     input_ids=query_ids,
                     routing_metadata=routing_metadata,
                     next_layer=(
@@ -1046,6 +1027,9 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     ),
                 )
 
+        assert (
+            post_state.pending is None
+        ), "final draft layer left an unconsumed HC post"
         return hidden
 
     # ------------------------------------------------------------------
@@ -1059,7 +1043,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         prefix_lengths: torch.Tensor,
         active_requests: torch.Tensor,
         inputs: PyModelInputs,
-        fmha_impl: Any,
+        fmha_impl: Optional[DSparkGraphMetadata],
     ) -> torch.Tensor:
         batch_size = int(query_ids.shape[0])
         attention_inputs = as_tagged_attention_inputs(inputs.attention_inputs)
@@ -1076,11 +1060,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
         # Eager forwards get a fresh owner each round, while CUDA graph capture
         # receives the persistent object created by ``prepare_fmha_impl``.
-        graph_metadata = (
-            fmha_impl
-            if fmha_impl is not None and hasattr(fmha_impl, "sched_meta_cache")
-            else SimpleNamespace(sched_meta_cache={})
-        )
+        graph_metadata = fmha_impl if fmha_impl is not None else DSparkGraphMetadata()
         return self._forward_layers(
             query_ids,
             query_positions,
@@ -1130,7 +1110,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         return outputs
 
     def _forward_device(self) -> torch.device:
-        if getattr(self, "_commit_only_prefill", False):
+        if self._commit_only_prefill:
             # ``main_proj`` is a LinearFactory module with the actual bound
             # checkpoint tensor; commit-only transformers intentionally do not
             # materialize an embedding just to answer a device query.
@@ -1141,12 +1121,12 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
     @torch.inference_mode()
     def forward_propose(
-        self, inputs: PyModelInputs, fmha_impl: Any = None
+        self, inputs: PyModelInputs, fmha_impl: Optional[DSparkGraphMetadata] = None
     ) -> PyModelOutputs:
         device = self._forward_device()
         # PyWrappedModel warmup intentionally has no KVCache.  Produce stable
         # shapes without invoking any paged-cache or FlashMLA kernels.
-        if getattr(self, "kv_cache", None) is None:
+        if self.kv_cache is None:
             gamma = self._gen_num_per_cycle
             input_tokens = int(inputs.input_ids.numel())
             batch_size = max((input_tokens + gamma - 1) // gamma, 1)
@@ -1160,10 +1140,10 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
     @torch.inference_mode()
     def forward_commit(
-        self, inputs: PyModelInputs, fmha_impl: Any = None
+        self, inputs: PyModelInputs, fmha_impl: Optional[DSparkGraphMetadata] = None
     ) -> PyModelOutputs:
         device = self._forward_device()
-        if getattr(self, "kv_cache", None) is None:
+        if self.kv_cache is None:
             return PyModelOutputs(
                 torch.zeros(
                     (0, int(self._v4_args.dim)),
@@ -1177,37 +1157,21 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             and self.tp_size in SUPPORTED_CP_SIZES
         ):
             attn = as_tagged_attention_inputs(inputs.attention_inputs)
-            try:
-                cp_info = attn.context_parallel_info
-            except AttributeError:
-                cp_info = None
-            try:
-                padding_mask = cp_info.prefill_qkv_padding_mask
-            except AttributeError:
-                padding_mask = None
-            try:
-                is_prefill = attn.is_prefill
-            except AttributeError:
-                is_prefill = False
-            eager_prefill = bool(is_prefill)
-            if eager_prefill:
-                try:
-                    target_verify = attn.is_target_verify
-                except AttributeError:
-                    target_verify = False
-                eager_prefill = not target_verify
-            if eager_prefill:
-                try:
-                    cuda_graph = attn.is_cuda_graph
-                except AttributeError:
-                    cuda_graph = False
-                eager_prefill = not cuda_graph
+            cp_info = attn.context_parallel_info
+            padding_mask = (
+                cp_info.prefill_qkv_padding_mask if cp_info is not None else None
+            )
+            eager_prefill = (
+                attn.is_prefill and not attn.is_target_verify and not attn.is_cuda_graph
+            )
             if eager_prefill and padding_mask is not None and padding_mask.numel() > 0:
                 with reuse_prefill_cp_collectives(device, cp_size=self.tp_size):
                     return self.run_commit_step(inputs, device)
         return self.run_commit_step(inputs, device)
 
-    def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+    def forward(
+        self, inputs: PyModelInputs, fmha_impl: Optional[DSparkGraphMetadata] = None
+    ) -> PyModelOutputs:
         raise RuntimeError(
             "DeepSeekV4DSparkModel requires a fixed forward_propose or "
             "forward_commit entrypoint"

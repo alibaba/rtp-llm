@@ -9,6 +9,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer as indexer
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_sparse_decode as sparse
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
 
 
@@ -36,7 +37,7 @@ class SparseLengthReuseCPU(unittest.TestCase):
             torch.ones(2, 256, dtype=torch.int32), 32768, 128,
         )
         self.shared = {
-            "global": {20: keys},
+            "global": {20: IndexerKeySource("decode_paged", keys)},
             "candidates": torch.zeros(6, 2048, dtype=torch.int32),
         }
         self.layer = SimpleNamespace(

@@ -93,11 +93,10 @@ Padding-token slots are nulled via ``cp_info.prefill_qkv_padding_mask``.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 
@@ -141,12 +140,10 @@ if TYPE_CHECKING:
     # doesn't depend on ``prefill`` today but this guard makes that
     # non-load-bearing (module loads fine even if the cycle reappears).
     from rtp_llm.models_py.modules.dsv41.transformer import V4Transformer
+    from rtp_llm.models_py.modules.dsv41.hc.decode_transition import PendingDecodePost
 
 
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
-_PREFILL_FAST_LAYER_CALLS_ATTR = "_dsv4_prefill_fast_layer_calls"
-
-_PrefillFastLayerCall = Callable[..., torch.Tensor]
 
 
 def _env_flag(name: str, default: str = "0") -> bool:
@@ -164,103 +161,6 @@ def _cp_prepare_fusion_supported(v4: "V4Transformer") -> bool:
         return cp_metadata_fusion_supported()
     except (ImportError, ModuleNotFoundError):
         return False
-
-
-def _prefill_fast_path_layer_calls(
-    v4: "V4Transformer",
-) -> Optional[Tuple[_PrefillFastLayerCall, ...]]:
-    if hasattr(v4, _PREFILL_FAST_LAYER_CALLS_ATTR):
-        return getattr(v4, _PREFILL_FAST_LAYER_CALLS_ATTR)
-
-    layer_calls: Optional[Tuple[_PrefillFastLayerCall, ...]] = None
-    layers = getattr(v4, "layers", None)
-    if getattr(v4, "fp8_kv_cache", False) and layers:
-        from rtp_llm.models_py.modules.dsv41.block import Block
-        from rtp_llm.models_py.modules.dsv41.fp8.attention import AttentionFP8
-
-        calls = []
-        for layer in layers:
-            if not isinstance(layer, Block):
-                calls = []
-                break
-            if not isinstance(getattr(layer, "attn", None), AttentionFP8):
-                calls = []
-                break
-            fast_callable_fn = getattr(layer, "prefill_fast_callable", None)
-            if fast_callable_fn is None:
-                calls = []
-                break
-            fast_call = fast_callable_fn()
-            if fast_call is None:
-                if (
-                    getattr(layer.attn, "v41_config", None) is not None
-                    and getattr(layer, "engram", None) is not None
-                ):
-                    # Engram runs before HC only on these layers; compatible
-                    # neighbors can still use the existing FP8 fast body.
-                    fast_call = layer
-                else:
-                    calls = []
-                    break
-            calls.append(fast_call)
-        if calls:
-            layer_calls = tuple(calls)
-
-    # The layer stack is static after model construction. Cache both the
-    # supported and unsupported outcomes so the hot path does not rescan every
-    # Block. If a future maintainer mutates ``v4.layers`` at runtime, this cache
-    # must be invalidated together with that mutation.
-    setattr(v4, _PREFILL_FAST_LAYER_CALLS_ATTR, layer_calls)
-    return layer_calls
-
-
-def _prefill_post_boundaries(v4, layer_calls) -> Tuple[Optional[bool], ...]:
-    """None selects the ordinary block. A fast block may defer to a linked fast successor."""
-    try:
-        cached = v4._dsv41_prefill_post_boundaries
-    except AttributeError:
-        cached = None
-    if cached is not None and cached[0] is layer_calls:
-        return cached[1]
-
-    from rtp_llm.models_py.modules.dsv41.block import Block
-    from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
-        has_delayed_post_connection,
-    )
-
-    fast_body = Block._forward_prefill_fast_fp8
-    boundaries = [
-        False if inspect.ismethod(call) and call.__func__ is fast_body else None
-        for call in layer_calls
-    ]
-    for i in range(len(boundaries) - 1):
-        if boundaries[i] is None or boundaries[i + 1] is None:
-            continue
-        layer, successor = v4.layers[i], v4.layers[i + 1]
-        boundaries[i] = (
-            type(layer) is Block
-            and type(successor) is Block
-            and has_delayed_post_connection(layer, successor)
-        )
-    result = tuple(boundaries)
-    v4._dsv41_prefill_post_boundaries = (layer_calls, result)
-    return result
-
-
-def _prefill_fast_path_enabled(
-    v4: "V4Transformer",
-    prepare_hidden_fn: Optional[Any],
-    layer_calls: Optional[Tuple[_PrefillFastLayerCall, ...]] = None,
-) -> bool:
-    # Default-on production fast path. The normal path remains the source of
-    # truth for debug/recording, BF16, custom-hidden, and unsupported modules.
-    if not _env_flag("DSV4_PREFILL_FAST_PATH", "1"):
-        return False
-    if prepare_hidden_fn is not None:
-        return False
-    if layer_calls is None:
-        layer_calls = _prefill_fast_path_layer_calls(v4)
-    return layer_calls is not None
 
 
 def _int64_on_device(source: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -528,22 +428,21 @@ def forward_layers(
     capture_ids = frozenset(v4.capture_aux_hidden_layer_ids)
     capture_aux = bool(capture_ids)
 
-    prefill_fast_layer_calls = _prefill_fast_path_layer_calls(v4)
-    use_prefill_fast_path = _prefill_fast_path_enabled(
-        v4, prepare_hidden_fn, prefill_fast_layer_calls
+    plan = (
+        v4.prefill_layer_plan
+        if prepare_hidden_fn is None and _env_flag("DSV4_PREFILL_FAST_PATH", "1")
+        else None
     )
-    post_boundaries: Tuple[Optional[bool], ...] = ()
+    use_prefill_fast_path = plan is not None
+    prefill_fast_layer_calls = plan.calls if plan is not None else None
+    post_boundaries = plan.post_boundaries if plan is not None else ()
     defer_posts = False
-    if not use_prefill_fast_path:
-        prefill_fast_layer_calls = None
-    else:
+    if plan is not None:
         from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
-            PendingDecodePost,
             cross_layer_mhc_enabled,
         )
         from rtp_llm.models_py.modules.dsv41.hc.v41_mega_mhc import try_fused_post_pre
 
-        post_boundaries = _prefill_post_boundaries(v4, prefill_fast_layer_calls)
         defer_posts = cross_layer_mhc_enabled()
     record_range_ctx = (
         _profiler.disable_record_function_ranges
@@ -674,6 +573,12 @@ def forward_layers(
                 engram_prefetch = v4._engram_lookup_prefetch
             except AttributeError:
                 engram_prefetch = None
+            pending_post: Optional[PendingDecodePost] = None
+
+            def save_post(post: PendingDecodePost) -> None:
+                nonlocal pending_post
+                pending_post = post
+
             for layer_idx, layer_call in enumerate(layer_calls):
                 if layer_idx == 19 and ced_requested:
                     ced_tail = CEDPlan.create(
@@ -688,12 +593,7 @@ def forward_layers(
                     if ced_tail is None and v4.fp8_kv_cache:
                         build_and_propagate_prefill_meta_fp8(
                             v4,
-                            (
-                                h.output
-                                if use_prefill_fast_path
-                                and isinstance(h, PendingDecodePost)
-                                else h
-                            ),
+                            h,
                             sp_int_for_meta,
                             kv_cache,
                             block_tables_by_type,
@@ -714,22 +614,29 @@ def forward_layers(
                 if engram_prefetch is not None:
                     engram_prefetch.before_layer(layer_idx)
                 prepared_attn = None
-                if use_prefill_fast_path and isinstance(h, PendingDecodePost):
+                if pending_post is not None:
                     next_layer = v4.layers[layer_idx]
                     prepared_attn = try_fused_post_pre(
-                        h.output,
-                        h.residual,
-                        h.post,
-                        h.comb,
-                        h.previous,
+                        pending_post.output,
+                        pending_post.residual,
+                        pending_post.post,
+                        pending_post.comb,
+                        pending_post.previous,
                         next_layer.attn_hc,
                         next_layer.attn_norm,
                         use_prepared=True,
                         reuse_residual=(
-                            h.residual.numel() * h.residual.element_size() > 1 << 30
+                            pending_post.residual.numel()
+                            * pending_post.residual.element_size()
+                            > 1 << 30
                         ),
                     )
-                    h = h.materialize() if prepared_attn is None else prepared_attn[0]
+                    h = (
+                        pending_post.materialize()
+                        if prepared_attn is None
+                        else prepared_attn[0]
+                    )
+                    pending_post = None
                 expert_load = expert_load_for_layer(expert_token_counts, layer_idx)
                 if layer_idx == 21 and ced_tail is not None:
                     with _profiler.record_function_range("dsv41.ced.compact"):
@@ -810,7 +717,7 @@ def forward_layers(
                                 call_kwargs = {
                                     **routing_kwargs,
                                     "_prepared_attn": prepared_attn,
-                                    "_defer_ffn_post": defer,
+                                    "_save_ffn_post": save_post if defer else None,
                                 }
                             h = layer_call(
                                 h,  # [T, hc, dim]
@@ -821,7 +728,7 @@ def forward_layers(
                                 block_tables_by_type=block_tables_by_type,
                                 **call_kwargs,
                                 expert_load=expert_load,
-                            )  # [T, hc, dim]
+                            )
                     if shared_prefill is not None:
                         release_v41_prefill_shared(shared_prefill, layer_idx)
                     if write_cache_store_impl is not None:

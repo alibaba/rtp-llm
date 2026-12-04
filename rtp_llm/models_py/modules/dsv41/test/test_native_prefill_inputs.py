@@ -201,6 +201,7 @@ class NativePrefillInputsTest(unittest.TestCase):
             gen_num_per_cycle=8,
             inter_size=0,
             ckpt_path="unused",
+            dspark_confidence_enabled=False,
             dspark_noise_token_id=1,
             dspark_target_layer_ids=[37, 38, 39],
             dspark_markov_rank=2,

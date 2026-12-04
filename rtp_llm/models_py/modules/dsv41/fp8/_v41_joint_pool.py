@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import triton
@@ -25,7 +26,20 @@ _PAYLOAD = codec.FP4_INDEXER_HEAD_DIM // 2
 _SCALE = codec.FP4_INDEXER_HEAD_DIM // codec.FP4_INDEXER_GROUP
 _RAW = codec.FP4_GLOBAL_ENTRY_BYTES
 _PACKED = _PAYLOAD + _SCALE + _RAW
-_READY = {}
+if TYPE_CHECKING:
+    from triton.compiler.compiler import CompiledKernel
+
+
+class _PoolKernels(NamedTuple):
+    metadata: CompiledKernel
+    gather: CompiledKernel
+    dequant: CompiledKernel
+    direct_metadata: CompiledKernel
+    direct_dequant: CompiledKernel
+    owned: tuple[CompiledKernel, ...] | None
+
+
+_READY: dict[tuple, _PoolKernels] = {}
 _LOCK = threading.Lock()
 _INDEX_DIM = tl.constexpr(codec.FP4_INDEXER_HEAD_DIM)
 _INDEX_GROUP = tl.constexpr(codec.FP4_INDEXER_GROUP)
@@ -224,11 +238,11 @@ def _metadata_args(
     )
 
 
-def is_supported_layout(main_layout, index_layout, *, cp_size):
+def is_supported_layout(
+    main_layout: PoolLayout | None, index_layout: PoolLayout | None, *, cp_size: int
+) -> bool:
     """Qualify native V4.1 capacity separately from raw-token page coverage."""
-    if cp_size < 1 or not all(
-        isinstance(x, PoolLayout) for x in (main_layout, index_layout)
-    ):
+    if cp_size < 1 or main_layout is None or index_layout is None:
         return False
     if not all(
         type(x.entries_per_block) is int
@@ -381,9 +395,7 @@ def warmup(main_layout, index_layout, *, cp_size, cp_rank, device):
 
         owned_kernels = _v41_owned_pool.warmup(layout, device, _gather)
         torch.cuda.current_stream().synchronize()
-        # Preserve legacy indices 0..2; direct output uses metadata/dequant 3/4
-        # with the same gather handle at index 1. Both paths are startup-warmed.
-        _READY[key] = (*kernels, *direct_kernels, owned_kernels)
+        _READY[key] = _PoolKernels(*kernels, *direct_kernels, owned_kernels)
     return True
 
 
@@ -440,8 +452,9 @@ def _split_rows(tensor, partitions):
 
 def _resolve_layout(attn, main, index):
     """Resolve native block tables and their physical pool layout."""
-    cp, cache = getattr(attn, "_cp_ctx", None), getattr(attn, "_kv_cache", None)
-    tables = getattr(attn, "_block_tables_by_type", None)
+    if attn is None:
+        return None
+    cp, cache = attn._cp_ctx, attn._kv_cache
     if (
         cp is None
         or cp.cp_size < 1
@@ -450,10 +463,13 @@ def _resolve_layout(attn, main, index):
         or cache is None
     ):
         return None
+    tables = attn._block_tables_by_type
     if tables is None:
         raise ValueError("Joint pool requires bound native block tables")
     region = attn._global_region()
-    mt, it = tables.get(region), tables.get(INDEXER_KV)
+    if region not in tables or INDEXER_KV not in tables:
+        raise ValueError("Joint pool requires both main and index block tables")
+    mt, it = tables[region], tables[INDEXER_KV]
     if not torch.is_tensor(mt) or not torch.is_tensor(it):
         raise ValueError("Joint pool requires both main and index block tables")
     mtpb = require_pool_tokens_per_block(cache, region=region)
@@ -496,7 +512,7 @@ def try_gather(
     main,
     index,
     ends,
-    seq_ends,
+    seq_ends: torch.Tensor | None,
     *,
     groups,
     workspace=None,
@@ -515,11 +531,14 @@ def try_gather(
         return None
     mt, it, layout = resolved
     ratio = layout[0]
-    if not isinstance(seq_ends, torch.Tensor):
+    if seq_ends is None:
         raise ValueError("Joint pool requires the prepared sequence-end tensor")
-    kernels = _READY.get((seq_ends.device.index, *layout))
-    if kernels is None:
-        raise RuntimeError("Joint pool kernels were not prepared by startup warmup")
+    try:
+        kernels = _READY[(seq_ends.device.index, *layout)]
+    except KeyError:
+        raise RuntimeError(
+            "Joint pool kernels were not prepared by startup warmup"
+        ) from None
     from . import _v41_owned_pool
 
     owned = _v41_owned_pool.try_gather(
@@ -530,7 +549,7 @@ def try_gather(
         mt,
         it,
         layout,
-        kernels[5],
+        kernels.owned,
         workspace=workspace,
         swa=swa,
         output_stream=output_stream,
@@ -543,10 +562,11 @@ def try_gather(
         PrefillIndexerKeys,
     )
 
-    counts = tuple(x // ratio for x in ends)
-    if workspace is None and swa is not None:
-        from ._v41_prefill_kv_workspace import prepare_global_workspace
+    from ._v41_prefill_kv_workspace import GlobalRows, prepare_global_workspace
 
+    counts = tuple(x // ratio for x in ends)
+
+    if workspace is None and swa is not None:
         workspace = prepare_global_workspace(swa, counts, output_stream=output_stream)
     if workspace is not None:
         _validate_workspace(workspace, counts, seq_ends.device)
@@ -555,6 +575,7 @@ def try_gather(
             _row_partitions(counts, workspace.global_starts, workspace.output.shape[0]),
         )
     result = []
+    allocations = []
     for first, stop, rows in groups:
         packet = torch.empty(rows * _PACKED, dtype=torch.uint8, device=seq_ends.device)
         q, s, raw = _views(packet, rows)
@@ -564,7 +585,10 @@ def try_gather(
                 dtype=torch.int64,
                 device=seq_ends.device,
             )
-            kernels[3 if workspace is not None else 0][(triton.cdiv(rows, 128), 1, 1)](
+            metadata = (
+                kernels.metadata if workspace is None else kernels.direct_metadata
+            )
+            metadata[(triton.cdiv(rows, 128), 1, 1)](
                 *_metadata_args(
                     seq_ends,
                     mt,
@@ -579,7 +603,7 @@ def try_gather(
                     ),
                 )
             )
-            kernels[1][(rows, 1, 1)](
+            kernels.gather[(rows, 1, 1)](
                 slots,
                 main,
                 index,
@@ -606,8 +630,12 @@ def try_gather(
             else workspace.output
         )
         oq, os = torch.empty_like(q), torch.empty_like(s)
+        if workspace is None:
+            allocations.append(out)
+        allocations.extend((oq, os))
         if rows:
-            kernels[4 if workspace is not None else 2][(rows, 1, 1)](
+            dequant = kernels.dequant if workspace is None else kernels.direct_dequant
+            dequant[(rows, 1, 1)](
                 raw,
                 q,
                 s,
@@ -638,4 +666,8 @@ def try_gather(
             )
         )
         del out, oq, os
-    return result if workspace is None else workspace.publish(result)
+    return (
+        GlobalRows(result, allocations=allocations)
+        if workspace is None
+        else workspace.publish(result, allocations)
+    )

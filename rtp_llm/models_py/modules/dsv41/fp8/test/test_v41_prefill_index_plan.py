@@ -197,7 +197,7 @@ class IndexPlanCUDA(unittest.TestCase):
         positions = torch.arange(1024, device=device)
         selected = torch.full((1024, 1), -1, dtype=torch.int32, device=device)
         full, lengths = fused.try_build_index_plan(
-            selected, positions, 0, 0, 0, swa_replay=895
+            selected, positions, 0, 0, 0, replay_start=895
         )
         compact, compact_lengths = fused.try_build_index_plan(
             selected[895:], positions[895:], 895, 0, 895
@@ -218,7 +218,7 @@ class IndexPlanCUDA(unittest.TestCase):
             offsets,
             offsets,
             starts,
-            swa_replay=(requests, fresh, 129),
+            batch_replay=fused.BatchedSwaReplay(requests, fresh, 129),
         )
         self.assertEqual(lengths.tolist(), [1, 2, 128, 1])
         self.assertEqual(indices[:, 0].tolist(), [2, 2, 855, 983])

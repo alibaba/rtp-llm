@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-import os
 from bisect import bisect_left
+from typing import NamedTuple
 
 import torch
 
 from .._prefill_stream import prefill_stream_is_capturing
 from ..cp import cp_swa_replay_starts
+
+
+class _BatchKeyCounts(NamedTuple):
+    prefixes: torch.Tensor
+    lengths: torch.Tensor
+    counts: torch.Tensor
 
 
 def _try_publish_with_tokens(
@@ -94,14 +100,13 @@ def try_select_batched(
     # query positions/IDs change, while these write-side KV lengths stay full.
     cache = shared.setdefault("prefill_score_bounds", {})
     counts_key = ("batch_key_counts", attn.compress_ratio)
-    entry = cache.get(counts_key)
+    entry = cache[counts_key] if counts_key in cache else None
     if (
-        isinstance(entry, tuple)
-        and len(entry) == 3
-        and entry[0] is cp.prefix_lengths
-        and entry[1] is cp.input_lengths_global
+        entry is not None
+        and entry.prefixes is cp.prefix_lengths
+        and entry.lengths is cp.input_lengths_global
     ):
-        key_counts = entry[2]
+        key_counts = entry.counts
     else:
         # Replacing CP tensors invalidates bounds as well as the cached counts.
         if entry is not None:
@@ -111,7 +116,9 @@ def try_select_batched(
             cp.prefix_lengths + cp.input_lengths_global
         ) // attn.compress_ratio
         key_counts = key_counts.to(torch.int32)
-        cache[counts_key] = (cp.prefix_lengths, cp.input_lengths_global, key_counts)
+        cache[counts_key] = _BatchKeyCounts(
+            cp.prefix_lengths, cp.input_lengths_global, key_counts
+        )
     candidates = shared.get("candidates")
     if (
         candidates is not None
@@ -164,7 +171,7 @@ def try_select_batched(
     # DeepInfer's compact boundary uses the dense scorer without schedule metadata.
     compact_l20 = attn.layer_id == 20 and cp_swa_replay_starts(cp) is not None
     schedule_builder = (
-        os.environ.get("DSV41_PREFILL_INDEXER_BALANCED_SCORE", "1") == "1"
+        attn.prefill_balanced_score
         and not compact_l20
         and return_bf16
         and (attn.layer_id, attn.compress_ratio) in ((2, 2), (8, 2), (14, 2), (20, 1))

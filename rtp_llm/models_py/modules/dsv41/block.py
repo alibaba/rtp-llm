@@ -6,7 +6,7 @@ twice — once for Attention and once for MoE FFN.
 
 import logging
 import os
-from typing import Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -20,28 +20,31 @@ from rtp_llm.models_py.modules.dsv41.fp8.attention import (
 from rtp_llm.models_py.modules.dsv41.hc import build_hc_unit
 from rtp_llm.models_py.modules.dsv41.moe import MoE
 from rtp_llm.models_py.modules.dsv41.moe.routing_metadata import GateRoutingMetadata
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import (
+    PrefillAttentionLayout,
+    PrefillLayerEntry,
+)
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
+
+if TYPE_CHECKING:
+    from rtp_llm.models_py.modules.dsv41.hc.decode_transition import PendingDecodePost
+    from rtp_llm.models_py.modules.dsv41.hc.delayed import DelayedHCUnit
 
 _PrefillFastHCImpls = Tuple[Callable, Callable, Callable, Callable]
 
 
-def _prefill_fast_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    if (
-        isinstance(norm, RMSNorm)
-        and norm.__class__.__module__ == "rtp_llm.models_py.modules.base.cuda.norm"
-    ):
-        return norm(x, output=x)
-    return norm(x)
-
-
-def _has_v41_attention(attn):
-    try:
-        return attn.v41_config is not None
-    except AttributeError:
-        return False
+class AttentionCapabilities(NamedTuple):
+    attention: nn.Module
+    prefill_layout: PrefillAttentionLayout
+    supports_delayed_decode_quant: Optional[Callable[[torch.Tensor], bool]] = None
 
 
 class Block(nn.Module):
+    _prefill_fast_hc_impls_cached: Optional[_PrefillFastHCImpls] = None
+    _supports_prefill_transitions = False
+    _delayed_hc_units: Optional[Tuple["DelayedHCUnit", "DelayedHCUnit"]] = None
+    _attention_capabilities: Optional[AttentionCapabilities] = None
+    _prefill_norms: Tuple[Optional[nn.Module], Optional[nn.Module]] = (None, None)
 
     def __init__(
         self,
@@ -148,6 +151,15 @@ class Block(nn.Module):
             tp_rank=tp_rank,
             **attn_extra,
         )
+        self._attention_capabilities = AttentionCapabilities(
+            self.attn,
+            self.attn.prefill_layout,
+            (
+                self.attn.supports_delayed_decode_quant
+                if v41_config is not None and not commit_only
+                else None
+            ),
+        )
         self._cp_sync_after_attn_done = False
         if commit_only:
             # The prefill DSpARK worker only projects target features into the
@@ -193,6 +205,7 @@ class Block(nn.Module):
 
         self.attn_norm = RMSNorm(layer_weights[W.v4_attn_norm], norm_eps)
         self.ffn_norm = RMSNorm(layer_weights[W.v4_ffn_norm], norm_eps)
+        self._prefill_norms = (self.attn_norm, self.ffn_norm)
 
         hc_factory = build_hc_unit
         if v41_config is not None:
@@ -223,7 +236,27 @@ class Block(nn.Module):
             layer_id=layer_id,
             name="ffn",
         )
+        if v41_config is not None:
+            self._delayed_hc_units = (self.attn_hc, self.ffn_hc)
         self._prefill_fast_hc_impls_cached = self._resolve_prefill_fast_hc_impls()
+
+    @property
+    def delayed_ffn_hc(self) -> Optional["DelayedHCUnit"]:
+        units = self._delayed_hc_units
+        if units is not None and units[1] is self.ffn_hc:
+            return units[1]
+        return None
+
+    def accepts_delayed_post(self, previous: Optional["DelayedHCUnit"]) -> bool:
+        units = self._delayed_hc_units
+        if (
+            previous is None
+            or units is None
+            or self.engram is not None
+            or units[0] is not self.attn_hc
+        ):
+            return False
+        return units[0].has_previous(previous)
 
     def _sync_after_first_cp_prefill_attention(self) -> None:
         if self._cp_sync_after_attn_done:
@@ -258,36 +291,66 @@ class Block(nn.Module):
         )
 
     def _resolve_prefill_fast_hc_impls(self) -> _PrefillFastHCImpls:
-        attn_hc_pre = getattr(self.attn_hc, "_pre_impl_prefill_fast", None)
-        if attn_hc_pre is None:
-            attn_hc_pre = self.attn_hc._pre_impl
-        ffn_hc_pre = getattr(self.ffn_hc, "_pre_impl_prefill_fast", None)
-        if ffn_hc_pre is None:
-            ffn_hc_pre = self.ffn_hc._pre_impl
-        attn_hc_post = getattr(self.attn_hc, "_post_impl_prefill_fast", None)
-        if attn_hc_post is None:
-            attn_hc_post = self.attn_hc._post_impl
-        ffn_hc_post = getattr(self.ffn_hc, "_post_impl_prefill_fast", None)
-        if ffn_hc_post is None:
-            ffn_hc_post = self.ffn_hc._post_impl
-        return attn_hc_pre, ffn_hc_pre, attn_hc_post, ffn_hc_post
+        return (
+            self.attn_hc._pre_impl,
+            self.ffn_hc._pre_impl,
+            self.attn_hc._post_impl,
+            self.ffn_hc._post_impl,
+        )
 
     def _prefill_fast_hc_impls(self) -> _PrefillFastHCImpls:
-        impls = getattr(self, "_prefill_fast_hc_impls_cached", None)
+        impls = self._prefill_fast_hc_impls_cached
         if impls is None:
             impls = self._resolve_prefill_fast_hc_impls()
             self._prefill_fast_hc_impls_cached = impls
         return impls
 
+    def _prefill_attn_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.attn_norm is self._prefill_norms[0]:
+            return self.attn_norm.forward_allow_inplace(x)
+        return self.attn_norm(x)
+
+    def _prefill_ffn_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.ffn_norm is self._prefill_norms[1]:
+            return self.ffn_norm.forward_allow_inplace(x)
+        return self.ffn_norm(x)
+
+    @property
+    def prefill_attention_layout(self) -> PrefillAttentionLayout:
+        binding = self._attention_capabilities
+        if binding is not None and binding.attention is self.attn:
+            return binding.prefill_layout
+        return PrefillAttentionLayout.PADDED
+
+    def supports_delayed_decode_quant(self, x: torch.Tensor) -> bool:
+        binding = self._attention_capabilities
+        return (
+            binding is not None
+            and binding.attention is self.attn
+            and binding.supports_delayed_decode_quant is not None
+            and binding.supports_delayed_decode_quant(x)
+        )
+
     def prefill_fast_callable(self):
-        if self.engram is not None and not _has_v41_attention(self.attn):
+        layout = self.prefill_attention_layout
+        if layout is PrefillAttentionLayout.PADDED:
             return None
-        if not isinstance(self.attn, AttentionFP8):
+        if self.engram is not None and layout is not PrefillAttentionLayout.V41_FLAT:
             return None
-        # ``prefill.forward_layers`` caches this private callable only after the
-        # layer has passed the production FP8 support matrix. Keep the public
-        # ``forward_prefill_fast`` wrapper defensive for tests/manual calls.
         return self._forward_prefill_fast_fp8
+
+    def prefill_layer_entry(self) -> Optional[PrefillLayerEntry]:
+        call = self.prefill_fast_callable()
+        if call is None:
+            if (
+                self.engram is not None
+                and self.prefill_attention_layout is PrefillAttentionLayout.V41_FLAT
+            ):
+                return PrefillLayerEntry(self)
+            return None
+        return PrefillLayerEntry(
+            call, self if self._supports_prefill_transitions else None
+        )
 
     def _inject_engram(self, hidden: torch.Tensor) -> torch.Tensor:
         if self.engram is None:
@@ -325,7 +388,7 @@ class Block(nn.Module):
         attn_hc_pre, _, _, _ = self._prefill_fast_hc_impls()
         residual = x
         x_pre, post, comb = attn_hc_pre(x)
-        x_pre = _prefill_fast_norm(self.attn_norm, x_pre)
+        x_pre = self._prefill_attn_norm(x_pre)
         return residual, x_pre, post, comb
 
     def prefill_fast_attn_body(
@@ -359,7 +422,7 @@ class Block(nn.Module):
         _, ffn_hc_pre, _, _ = self._prefill_fast_hc_impls()
         residual = x
         x_pre, post, comb = ffn_hc_pre(x)
-        x_pre = _prefill_fast_norm(self.ffn_norm, x_pre)
+        x_pre = self._prefill_ffn_norm(x_pre)
         return residual, x_pre, post, comb
 
     def prefill_fast_ffn_body(
@@ -389,7 +452,7 @@ class Block(nn.Module):
         kv_cache=None,
         attn_fn=None,
         _prepared_attn=None,
-        _defer_ffn_post: bool = False,
+        _post_state: Optional["DecodePostState"] = None,
         routing_metadata: Optional[GateRoutingMetadata] = None,
     ):
         """Decode-only block forward — mirrors prefill ``forward`` but
@@ -470,12 +533,15 @@ class Block(nn.Module):
                     routing_metadata=routing_metadata,
                 )
             )
-        if _defer_ffn_post:
+        if _post_state is not None:
             from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
                 PendingDecodePost,
             )
 
-            return PendingDecodePost(ffn_out, residual, post, comb, self.ffn_hc)
+            _post_state.pending = PendingDecodePost(
+                ffn_out, residual, post, comb, self.ffn_hc
+            )
+            return ffn_out
         x = self.ffn_hc.post(ffn_out, residual, post, comb)
         return x
 
@@ -540,7 +606,7 @@ class Block(nn.Module):
         block_tables_by_type=None,
         routing_metadata: Optional[GateRoutingMetadata] = None,
         _prepared_attn=None,
-        _defer_ffn_post: bool = False,
+        _save_ffn_post: Optional[Callable[["PendingDecodePost"], None]] = None,
     ) -> torch.Tensor:
         """Validated FP8 prefill fast body.
 
@@ -585,7 +651,7 @@ class Block(nn.Module):
                 block_tables_by_type=block_tables_by_type,
             )
         elif _prepared_attn is None:
-            x_pre = _prefill_fast_norm(self.attn_norm, x_pre)
+            x_pre = self._prefill_attn_norm(x_pre)
             attn_out = self.attn(
                 x_pre,
                 positions,
@@ -612,7 +678,7 @@ class Block(nn.Module):
         residual = x
         if fused_mhc is None:
             x_pre, post, comb = ffn_hc_pre(x)
-            x_pre = _prefill_fast_norm(self.ffn_norm, x_pre)
+            x_pre = self._prefill_ffn_norm(x_pre)
         else:
             _, x_pre, post, comb = fused_mhc
         if moe_inputs is not None:
@@ -628,12 +694,15 @@ class Block(nn.Module):
                 expert_load=expert_load,
                 routing_metadata=routing_metadata,
             )
-        if _defer_ffn_post:
+        if _save_ffn_post is not None:
             from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
                 PendingDecodePost,
             )
 
-            return PendingDecodePost(ffn_out, residual, post, comb, self.ffn_hc)
+            _save_ffn_post(
+                PendingDecodePost(ffn_out, residual, post, comb, self.ffn_hc)
+            )
+            return ffn_out
         return ffn_hc_post(ffn_out, residual, post, comb)
 
     def forward_prefill_ced_l20(
@@ -663,7 +732,7 @@ class Block(nn.Module):
                 x_pre, self.attn_norm.weight.data, self.attn_norm.variance_epsilon
             )
         else:
-            x_pre = _prefill_fast_norm(self.attn_norm, x_pre)
+            x_pre = self._prefill_attn_norm(x_pre)
         with bind_attn_cache(self.attn, kv_cache, block_tables_by_type):
             self.attn._set_compressor_pool_context()
             try:
@@ -702,7 +771,7 @@ class Block(nn.Module):
         residual = x
         if fused is None:
             x_pre, post, comb = ffn_pre(x)
-            x_pre = _prefill_fast_norm(self.ffn_norm, x_pre)
+            x_pre = self._prefill_ffn_norm(x_pre)
         else:
             _, x_pre, post, comb = fused
         with plan.router_projection(self.ffn):
@@ -740,9 +809,9 @@ class Block(nn.Module):
         residual = x
         x_pre, post, comb = self.attn_hc.pre(x, dbg_tag=None)  # [T, dim], [T, hc, 1], [T, hc, hc]
         shared_input_quant = None
+        layout = self.prefill_attention_layout
         if (
-            isinstance(self.attn, AttentionFP8)
-            and _has_v41_attention(self.attn)
+            layout is PrefillAttentionLayout.V41_FLAT
             and self.attn.can_fuse_prefill_attn_norm_input_quant(
                 x_pre, self.attn_norm.weight.data
             )
@@ -756,8 +825,8 @@ class Block(nn.Module):
         # AttentionFP8 is flat-native: takes [T, dim] + per-token positions,
         # no padding / per-request scalars. The runtime kv-cache dtype flag can
         # be false while this branch still constructs AttentionFP8, so dispatch
-        # on the module type instead of only the cache config.
-        if isinstance(self.attn, AttentionFP8):
+        # on the layout provided by the attention implementation.
+        if layout is not PrefillAttentionLayout.PADDED:
             if shared_input_quant is not None:
                 attn_out = self.attn.forward_with_shared_input_quant(
                     x_pre,
@@ -861,7 +930,6 @@ class Block(nn.Module):
         return x  # [T, hc, dim]
 
 
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:
     from .decode.decode_attn_metadata import DSv4DecodeAttnMetadata
+    from .hc.decode_transition import DecodePostState

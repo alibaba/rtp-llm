@@ -19,7 +19,7 @@ from rtp_llm.models_py.modules.dsv41._v41_query_quant import (
     query_norm_quant,
     try_project_quantized_qkv,
 )
-from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
+from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear, build_fp8_projection
 
 
 @triton.jit
@@ -49,6 +49,28 @@ def reference(x, weight):
 
 
 class QueryQuantGateTest(unittest.TestCase):
+
+    def test_quantized_entry_requires_a_group32_projection(self):
+        class OtherFP8Linear(torch.nn.Module):
+            def forward_quantized(self, values, scales):
+                raise AssertionError("different scale layout")
+
+        weight = torch.empty((64, 64), dtype=torch.float8_e4m3fn)
+        other = OtherFP8Linear()
+        with patch(
+            "rtp_llm.models_py.modules.dsv41.utils.LinearFactory.create_linear_from_weights",
+            return_value=other,
+        ):
+            generic = build_fp8_projection(weight, torch.ones(1, 1))
+        self.assertIs(generic.linear, other)
+        self.assertIsNone(generic.group32_for(other))
+
+        scales = torch.ones(2, 2).to(torch.float8_e8m0fnu)
+        with patch.object(V41MXFP8Linear, "pack_scales", return_value=scales):
+            native = build_fp8_projection(weight, scales)
+        self.assertIs(native.group32_for(native.linear), native.linear)
+        self.assertIsNone(native.group32_for(other))
+
     def test_shared_fp8_input_and_pdl_are_independent(self):
         x = torch.empty(1, 2, 512, dtype=torch.bfloat16)
         projected = torch.randn(1, 2, 640, dtype=torch.bfloat16)
@@ -59,7 +81,7 @@ class QueryQuantGateTest(unittest.TestCase):
                 linear = Mock(return_value=projected, N=640)
                 linear.forward_quantized.return_value = projected.flatten(0, 1)
                 attn = SimpleNamespace(
-                    wq_b=Mock(spec=V41MXFP8Linear),
+                    group32_qb=Mock(spec=V41MXFP8Linear),
                     wq_a_wkv=linear,
                     q_norm=torch.ones(128, dtype=torch.bfloat16),
                     q_lora_rank=128,
@@ -103,12 +125,12 @@ class QueryQuantGateTest(unittest.TestCase):
             self.assertIsNone(try_project_quantized_qkv(None, None))
 
     def test_non_native_consumer_keeps_original_path(self):
-        attn = SimpleNamespace(wq_b=torch.nn.Identity())
+        attn = SimpleNamespace(wq_a_wkv=object(), group32_qb=None)
         self.assertIsNone(try_project_quantized_qkv(attn, None))
 
     def test_quant_backend_selection_falls_back_before_projection(self):
         attn = SimpleNamespace(
-            wq_b=Mock(spec=V41MXFP8Linear),
+            group32_qb=Mock(spec=V41MXFP8Linear),
             wq_a_wkv=Mock(),
             q_norm=None,
             q_lora_rank=1280,
@@ -551,6 +573,8 @@ class QueryQuantCudaTest(unittest.TestCase):
             wq_a_wkv=wq_a_wkv,
             wq_b=wq_b,
             index_wq=index_wq,
+            group32_qb=wq_b,
+            group32_index_q=index_wq,
             is_index_source=True,
             q_norm=q_norm,
             q_lora_rank=1280,
@@ -576,9 +600,9 @@ class QueryQuantCudaTest(unittest.TestCase):
         self.assertIsNone(
             try_project_prefill_quantized_qkv(attn, x, quant_kernel="triton")
         )
-        with patch.object(attn, "index_wq", object()):
+        with patch.object(attn, "group32_index_q", None):
             self.assertIsNone(try_project_prefill_quantized_qkv(attn, x))
-        with patch.object(attn, "wq_b", object()):
+        with patch.object(attn, "group32_qb", None):
             self.assertIsNone(try_project_prefill_quantized_qkv(attn, x))
 
     @unittest.skipUnless(os.environ.get("V41_QUERY_QUANT_BENCH"), "opt-in benchmark")

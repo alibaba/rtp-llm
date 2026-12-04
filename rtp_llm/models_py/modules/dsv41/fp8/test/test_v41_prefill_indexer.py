@@ -16,6 +16,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.fp8 import _indexer_score as score_backend
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_indexer as indexer
 from rtp_llm.models_py.modules.dsv41.fp8 import attention_v41 as attention
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (
     mask_candidate_logits,
     select_candidate_blocks,
@@ -690,7 +691,11 @@ class V41PrefillIndexerCUDA(unittest.TestCase):
         )
         x = torch.empty(rows, 1, device=self.device)
         shared = {
-            "global": {2: [(None, indexer.PrefillIndexerKeys(kp, ks))]},
+            "global": {
+                2: IndexerKeySource(
+                    "prefill_fp4", [(None, indexer.PrefillIndexerKeys(kp, ks))]
+                )
+            },
             "ced_indexer_projection": lambda value, weight: weights,
         }
         owner = SimpleNamespace(

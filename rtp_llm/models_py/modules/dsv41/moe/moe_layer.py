@@ -210,8 +210,16 @@ class MoE(nn.Module):
         self.local_expert_end = self.local_expert_start + self.n_local_experts
         from rtp_llm.utils.model_weight import W
 
-        logical_to_physical = resolved_layer_weights.get(W.log2phy)
-        logical_count = resolved_layer_weights.get(W.logic_expert_cnt)
+        logical_to_physical = (
+            resolved_layer_weights[W.log2phy]
+            if W.log2phy in resolved_layer_weights
+            else None
+        )
+        logical_count = (
+            resolved_layer_weights[W.logic_expert_cnt]
+            if W.logic_expert_cnt in resolved_layer_weights
+            else None
+        )
         if (logical_to_physical is None) != (logical_count is None):
             raise ValueError("EPLB requires both log2phy and logic_expert_cnt")
         self.eplb_layer = None
@@ -297,8 +305,10 @@ class MoE(nn.Module):
             self._shared_executor.prepare(self.shared_experts)
         self._final_out: torch.Tensor | None = None
         self._strategy = strategy_cls(cfg)
-        self.strategy_name = {"mega": "mega_moe", "mega_se": "mega_moe_se"}.get(
-            self._strategy.name, self._strategy.name
+        strategy_aliases = {"mega": "mega_moe", "mega_se": "mega_moe_se"}
+        name = self._strategy.name
+        self.strategy_name = (
+            strategy_aliases[name] if name in strategy_aliases else name
         )
         self.chunking_enabled = chunked_moe_enabled()
         self._gate_pack_static = os.environ.get(

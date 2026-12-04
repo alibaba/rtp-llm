@@ -84,6 +84,9 @@ class DelayedHCUnit(HCUnitBase):
         self._mega_mhc_supported = None
         self._previous_ref = weakref.ref(previous) if previous is not None else None
 
+    def has_previous(self, previous: "DelayedHCUnit") -> bool:
+        return self._previous_ref is not None and self._previous_ref() is previous
+
     def _pre_impl(self, x: torch.Tensor, dbg_tag=None):
         shape = x.shape
         if x.is_cuda and x.dtype == torch.bfloat16 and not _env_disabled():

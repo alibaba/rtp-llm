@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from rtp_llm.models_py.modules.dsv41.fp8 import attention_v41 as attention
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention import PrefillMeta
 
 
@@ -140,13 +141,18 @@ class PrefillRequestRowsCPU(unittest.TestCase):
                         _lin=lambda weight, value: value,
                         _shared_attention={
                             "global": {
-                                0: [
-                                    (
-                                        None,
-                                        torch.arange(n).float()[:, None].expand(n, 2),
-                                    )
-                                    for n in counts
-                                ]
+                                0: IndexerKeySource(
+                                    "dense",
+                                    [
+                                        (
+                                            None,
+                                            torch.arange(n)
+                                            .float()[:, None]
+                                            .expand(n, 2),
+                                        )
+                                        for n in counts
+                                    ],
+                                )
                             },
                             "ced_indexer_projection": projection,
                         },
@@ -221,7 +227,7 @@ class PrefillRequestRowsCPU(unittest.TestCase):
             freqs_cis=torch.ones(8, 1, dtype=torch.complex64),
             _lin=project_q,
             _shared_attention={
-                "global": {0: [(None, keys)]},
+                "global": {0: IndexerKeySource("dense", [(None, keys)])},
                 "ced_indexer_projection": project_weights,
                 "prefill_pool_ready": pending,
             },
@@ -253,7 +259,10 @@ class PrefillRequestRowsCPU(unittest.TestCase):
             order = []
             pending = SimpleNamespace(wait=lambda: order.append("wait"))
             selected = torch.tensor([[0, -1]], dtype=torch.int32)
-            shared = {"global": {2: []}, "prefill_pool_ready": pending}
+            shared = {
+                "global": {2: IndexerKeySource("dense", [])},
+                "prefill_pool_ready": pending,
+            }
 
             def select(*args, **kwargs):
                 self.assertIn("prefill_pool_ready", shared)
@@ -299,7 +308,7 @@ class PrefillRequestRowsCPU(unittest.TestCase):
             kv_source_layer_id=20,
             window_size=128,
             _shared_attention={
-                "global": {20: []},
+                "global": {20: IndexerKeySource("dense", [])},
                 "ced_l20_swa_replay_starts": (11, 895),
             },
             _select_indices=lambda *args, **kwargs: selected,
@@ -393,7 +402,7 @@ class PrefillRequestRowsCPU(unittest.TestCase):
             )
             for n in key_counts
         ]
-        shared = {"global": {20: keys}}
+        shared = {"global": {20: IndexerKeySource("prefill_fp4", keys)}}
         if not publish:
             shared["candidates"] = (torch.arange(rows) % 4).int()[:, None]
         attn = SimpleNamespace(
@@ -573,16 +582,19 @@ class PrefillRequestRowsCPU(unittest.TestCase):
         candidates[:, 2] = -1
         shared = {
             "global": {
-                20: [
-                    (
-                        None,
-                        attention.prefill_indexer.PrefillIndexerKeys(
-                            torch.zeros(n, 64, dtype=torch.int8),
-                            torch.zeros(n, dtype=torch.int32),
-                        ),
-                    )
-                    for n in key_counts
-                ]
+                20: IndexerKeySource(
+                    "prefill_fp4",
+                    [
+                        (
+                            None,
+                            attention.prefill_indexer.PrefillIndexerKeys(
+                                torch.zeros(n, 64, dtype=torch.int8),
+                                torch.zeros(n, dtype=torch.int32),
+                            ),
+                        )
+                        for n in key_counts
+                    ],
+                )
             },
             "candidates": candidates,
         }

@@ -385,7 +385,9 @@ class PrefillProducerIntegrationCPU(unittest.TestCase):
                 )
         else:
             self.assertEqual(writes, [])
-        return main_pool, index_pool, shared["global"][2], writes, latents
+        source = shared["global"][2]
+        self.assertEqual(source.layout, "dense")
+        return main_pool, index_pool, source.keys, writes, latents
 
     def test_ratio1_and_2_all_fast_slow_combinations_match_across_tiles(self):
         for ratio in (1, 2):

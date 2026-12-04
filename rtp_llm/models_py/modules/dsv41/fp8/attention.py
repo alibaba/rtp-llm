@@ -69,11 +69,14 @@ from rtp_llm.models_py.modules.dsv41.fp8._swa_cp_byte_sliced import (
 from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_kv import swa_kv_norm_rope
 from rtp_llm.models_py.modules.dsv41.fp8.compressor import CompressorFP8, CompressorMeta
 from rtp_llm.models_py.modules.dsv41.fp8.indexer import IndexerFP8
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import PrefillAttentionLayout
 from rtp_llm.models_py.modules.dsv41.prefill_workspace import PrefillWorkspace
 from rtp_llm.models_py.modules.dsv41.rope import precompute_freqs_cis
 from rtp_llm.models_py.modules.dsv41.utils import (
+    FP8Projection,
     V41MXFP8Linear,
     _v4_fp8_linear,
+    build_fp8_projection,
     merge_v41_qkv_weights,
 )
 from rtp_llm.models_py.utils.memory import dispose_tensor
@@ -714,7 +717,22 @@ class PrefillQKV(NamedTuple):
 
 
 class AttentionFP8(nn.Module):
+    prefill_layout = PrefillAttentionLayout.FLAT
+
     _prefill_cp_overlap_hard_on: bool = False
+
+    _qb_projection: Optional[FP8Projection] = None
+    _index_q_projection: Optional[FP8Projection] = None
+
+    @property
+    def group32_qb(self) -> Optional[V41MXFP8Linear]:
+        binding = self._qb_projection
+        return binding.group32_for(self.wq_b) if binding is not None else None
+
+    @property
+    def group32_index_q(self) -> Optional[V41MXFP8Linear]:
+        binding = self._index_q_projection
+        return binding.group32_for(self.index_wq) if binding is not None else None
 
     def __init__(
         self,
@@ -750,6 +768,7 @@ class AttentionFP8(nn.Module):
         for the outer compressor, ``W.v4_indexer_*`` (forwarded) for the
         indexer."""
         super().__init__()
+        self._mega_attention = None
         _configure_flash_mla_l2_persist()
         self.layer_id = layer_id
         self.dim = dim
@@ -783,7 +802,7 @@ class AttentionFP8(nn.Module):
 
         def _fp8_w_s(w_tag, s_tag, row_slice=None, col_slice=None):
             """Pull (weight, scale) by W tag with optional TP slicing,
-            then build a CudaFp8DeepGEMMLinear via ``_v4_fp8_linear``.
+            then select the FP8 projection from its sliced checkpoint scales.
 
             Scale slicing depends on layout:
               * legacy raw UE8M0 [N//128, K//128]: row/col strides are
@@ -815,8 +834,7 @@ class AttentionFP8(nn.Module):
             if row_slice is not None or col_slice is not None:
                 w = w.contiguous()
                 s = s.contiguous()
-            linear = _v4_fp8_linear(w, s)
-            return linear
+            return build_fp8_projection(w, s)
 
         self.wq_a_wkv = merge_v41_qkv_weights(
             layer_weights,
@@ -825,13 +843,14 @@ class AttentionFP8(nn.Module):
             W.v4_attn_wkv_w,
             W.v4_attn_wkv_s,
         )
-        self.wq_a = _fp8_w_s(W.v4_attn_wq_a_w, W.v4_attn_wq_a_s)
-        self.wq_b = _fp8_w_s(
+        self.wq_a = _fp8_w_s(W.v4_attn_wq_a_w, W.v4_attn_wq_a_s).linear
+        self._qb_projection = _fp8_w_s(
             W.v4_attn_wq_b_w,
             W.v4_attn_wq_b_s,
             row_slice=wq_b_row_slice if tp_size > 1 else None,
         )
-        self.wkv = _fp8_w_s(W.v4_attn_wkv_w, W.v4_attn_wkv_s)
+        self.wq_b = self._qb_projection.linear
+        self.wkv = _fp8_w_s(W.v4_attn_wkv_w, W.v4_attn_wkv_s).linear
         wo_a_w = layer_weights[W.v4_attn_wo_a_w]
         wo_a_s = layer_weights[W.v4_attn_wo_a_s]
         wo_a_raw_w = wo_a_w
@@ -859,7 +878,7 @@ class AttentionFP8(nn.Module):
             W.v4_attn_wo_b_w,
             W.v4_attn_wo_b_s,
             col_slice=wo_b_col_slice if tp_size > 1 else None,
-        )
+        ).linear
         self.q_norm = layer_weights[W.v4_attn_q_norm]
         self.kv_norm = layer_weights[W.v4_attn_kv_norm]
         attn_sink_full = layer_weights[W.v4_attn_sink]
@@ -4486,10 +4505,11 @@ class AttentionFP8(nn.Module):
         except AttributeError:
             qr_q = None
         with record_function_range("dsv4.fp8.attn.qkv.q_lora_b_rope"):
-            if qr_q is not None and isinstance(self.wq_b, V41MXFP8Linear):
+            quantized_qb = self.group32_qb if qr_q is not None else None
+            if quantized_qb is not None:
                 seqlen = int(qr_q[0].shape[0])
                 q_out = common.workspace.prefill_q(seqlen)
-                q_local_flat = self.wq_b.forward_quantized(
+                q_local_flat = quantized_qb.forward_quantized(
                     *qr_q, out=q_out.view(seqlen, self.n_heads * self.head_dim)
                 )
             else:
@@ -4728,6 +4748,11 @@ class AttentionFP8(nn.Module):
             profile_name="dsv4.fp8.attn.swa_concat.flash_mla",
         )
 
+    def project_dspark_output(self, output, freqs, batch_size: int, query_len: int):
+        from .decode.output_proj import decode_output_proj
+
+        return decode_output_proj(self, output, freqs, batch_size, query_len)
+
     def _prefill_output_all_reduce(self, out: torch.Tensor) -> None:
         if self.tp_size <= 1:
             return
@@ -4856,6 +4881,7 @@ class CommitOnlyAttentionFP8(AttentionFP8):
         )
         self.kv_norm = layer_weights[W.v4_attn_kv_norm]
         self.attn_sink = None
+        self.wq_a_wkv = None
         self.wq_a = None
         self.wq_b = None
         self.wo_a_w = None

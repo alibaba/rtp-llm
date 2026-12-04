@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -19,13 +20,14 @@ from rtp_llm.models_py.modules.dsv41._profiler import record_function_range
 
 from .warmup_sync import cuda_graph_warmup_forward_enabled
 
+if TYPE_CHECKING:
+    from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
+
 try:
-    from ..utils import V41MXFP8Linear
     from ._silu_mul_bf16_triton import silu_mul_fp8_g32_quant
 
     _MXFP8_FUSED_SILU_OK = True
 except Exception:
-    V41MXFP8Linear = ()
     silu_mul_fp8_g32_quant = None
     _MXFP8_FUSED_SILU_OK = False
 
@@ -53,7 +55,9 @@ class _SharedExpertWorkspace:
     views: dict[int, _SharedExpertWorkspaceViews] = field(default_factory=dict)
 
 
-_SHARED_EXPERT_WORKSPACE_CACHE: dict[tuple, _SharedExpertWorkspace] = {}
+_SHARED_EXPERT_WORKSPACE_CACHE: dict[
+    tuple[torch.device, int, int], _SharedExpertWorkspace
+] = {}
 _SHARED_EXPERT_STREAM_CACHE: dict[int, torch.cuda.Stream] = {}
 
 
@@ -152,7 +156,7 @@ class W13SharedExpert(nn.Module):
         swiglu_limit: float = 0.0,
     ) -> None:
         super().__init__()
-        from rtp_llm.models_py.modules.dsv41.utils import _v4_fp8_linear
+        from rtp_llm.models_py.modules.dsv41.utils import build_fp8_projection
 
         w13_w = expert_weights["w13_w"]
         w13_s = expert_weights["w13_s"]
@@ -162,8 +166,12 @@ class W13SharedExpert(nn.Module):
             raise RuntimeError(
                 f"shared w13 weight shape mismatch: got {tuple(w13_w.shape)}, expected {(2 * inter_dim, dim)}"
             )
-        self.w13 = _v4_fp8_linear(w13_w, w13_s)
-        self.w2 = _v4_fp8_linear(expert_weights["w2_w"], expert_weights["w2_s"])
+        self._w13_projection = build_fp8_projection(w13_w, w13_s)
+        self._w2_projection = build_fp8_projection(
+            expert_weights["w2_w"], expert_weights["w2_s"]
+        )
+        self.w13 = self._w13_projection.linear
+        self.w2 = self._w2_projection.linear
         self.swiglu_limit = swiglu_limit
 
     def _apply_layer(self, layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -175,8 +183,9 @@ class W13SharedExpert(nn.Module):
     def forward(
         self, x: torch.Tensor, weights: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if weights is None and self._can_run_mxfp8_fused_silu(x):
-            return self._forward_mxfp8_fused_silu(x)
+        down = self._fused_down_projection(x) if weights is None else None
+        if down is not None:
+            return self._forward_mxfp8_fused_silu(x, down)
         dtype = x.dtype
         with record_function_range("dsv4.shared_expert.w13"):
             gate_up = self._apply_layer(self.w13, x).float()
@@ -192,7 +201,7 @@ class W13SharedExpert(nn.Module):
         with record_function_range("dsv4.shared_expert.w2"):
             return self._apply_layer(self.w2, hidden.to(dtype))
 
-    def _can_run_mxfp8_fused_silu(self, x: torch.Tensor) -> bool:
+    def _fused_down_projection(self, x: torch.Tensor) -> V41MXFP8Linear | None:
         """V4.1 MXFP8 fused SiLU gate (explicit V4.1-only path).
 
         The fused kernel reads the merged BF16 gate_up halves in place, so the
@@ -201,16 +210,19 @@ class W13SharedExpert(nn.Module):
         result goes directly to group32 FP8, matching native MegaMoE shared
         experts without an extra intermediate BF16 rounding.
         """
-        return (
+        if (
             _MXFP8_FUSED_SILU_OK
             and x.is_cuda
-            and (x.dtype == torch.bfloat16)
-            and (x.dim() == 2)
-            and isinstance(self.w13, V41MXFP8Linear)
-            and isinstance(self.w2, V41MXFP8Linear)
-        )
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and self._w13_projection.group32_for(self.w13) is not None
+        ):
+            return self._w2_projection.group32_for(self.w2)
+        return None
 
-    def _forward_mxfp8_fused_silu(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_mxfp8_fused_silu(
+        self, x: torch.Tensor, down: V41MXFP8Linear
+    ) -> torch.Tensor:
         with record_function_range("dsv4.shared_expert.w13"):
             gate_up = self.w13(x)
         with record_function_range("dsv4.shared_expert.silu_mul"):
@@ -218,7 +230,7 @@ class W13SharedExpert(nn.Module):
                 gate_up, clamp_limit=self.swiglu_limit, round_to_bf16=False
             )
         with record_function_range("dsv4.shared_expert.w2"):
-            return self.w2.forward_quantized(hidden_q, hidden_s)
+            return down.forward_quantized(hidden_q, hidden_s)
 
 
 class FusedSharedExpertFastPath:
@@ -354,10 +366,11 @@ class FusedSharedExpertFastPath:
         ):
             return workspace
         key = (x.device, D, inter)
-        workspace = _SHARED_EXPERT_WORKSPACE_CACHE.get(key)
-        if workspace is not None and workspace.capacity >= capacity:
-            self._workspace = workspace
-            return workspace
+        if key in _SHARED_EXPERT_WORKSPACE_CACHE:
+            workspace = _SHARED_EXPERT_WORKSPACE_CACHE[key]
+            if workspace.capacity >= capacity:
+                self._workspace = workspace
+                return workspace
         x_fp8 = torch.empty((capacity, D), dtype=torch.float8_e4m3fn, device=x.device)
         x_scale_storage = self._scale_storage((D // 128 + 3) // 4, capacity, x.device)
         gate_up_bf16 = torch.empty(
@@ -387,9 +400,8 @@ class FusedSharedExpertFastPath:
     def _workspace_views(
         self, workspace: _SharedExpertWorkspace, tokens: int
     ) -> _SharedExpertWorkspaceViews:
-        cached = workspace.views.get(tokens)
-        if cached is not None:
-            return cached
+        if tokens in workspace.views:
+            return workspace.views[tokens]
         workspace.views.clear()
         cached = _SharedExpertWorkspaceViews(
             x_fp8=workspace.x_fp8[:tokens],

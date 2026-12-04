@@ -16,7 +16,7 @@ from inspect import signature
 import torch
 
 _MEGA_BUF_CACHE: dict = {}
-_MEGA_OUTPUT_CACHE: dict = {}
+_MEGA_OUTPUT_CACHE: dict[tuple[torch.device, int, torch.dtype], torch.Tensor] = {}
 
 
 def estimate_mega_moe_symm_buffer_bytes(
@@ -168,11 +168,15 @@ def _get_or_create_mega_buf(
     return buf
 
 
-def _get_or_create_mega_output(capacity, hidden, dtype, device):
+def _get_or_create_mega_output(
+    capacity: int, hidden: int, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
     key = (device, hidden, dtype)
     cached = _MEGA_OUTPUT_CACHE.get(key)
-    if cached is not None and cached.size(0) >= capacity:
-        return cached
+    if cached is not None:
+        if cached.size(0) >= capacity:
+            return cached
+        del _MEGA_OUTPUT_CACHE[key], cached
     cached = torch.empty((max(capacity, 1), hidden), dtype=dtype, device=device)
     _MEGA_OUTPUT_CACHE[key] = cached
     return cached

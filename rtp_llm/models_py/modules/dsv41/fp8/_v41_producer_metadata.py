@@ -32,6 +32,42 @@ class SlotLayout:
     cp_size: int
     cp_rank: int
 
+    def supports(
+        self, ratio: int, batch: int, device: torch.device, *, state_table: bool
+    ) -> bool:
+        table = self.table
+        return (
+            torch.is_tensor(table)
+            and table.layout == torch.strided
+            and not table.is_nested
+            and table.device == device
+            and table.ndim == 2
+            and table.shape[0] == batch
+            and table.shape[1] > 0
+            and table.dtype in (torch.int32, torch.int64)
+            and table.stride(1) == 1
+            and table.stride(0) >= table.shape[1]
+            and all(
+                type(v) is int and v > 0
+                for v in (
+                    self.entries_per_block,
+                    self.tokens_per_block,
+                    self.owner_tokens_per_block,
+                    self.cp_size,
+                )
+            )
+            and type(self.cp_rank) is int
+            and 0 <= self.cp_rank < self.cp_size
+            and (
+                state_table
+                or (
+                    self.owner_tokens_per_block % self.tokens_per_block == 0
+                    and self.tokens_per_block % ratio == 0
+                    and self.entries_per_block >= self.tokens_per_block // ratio
+                )
+            )
+        )
+
 
 @dataclass(frozen=True)
 class ProducerMetadata:
@@ -75,24 +111,36 @@ class ProducerMetadata:
         )
 
 
+HostRows = tuple[int, ...] | list[int]
+
+
+def _valid_request_spans(
+    lengths: HostRows | None, prefixes: HostRows | None, min_count: int, max_count: int
+) -> bool:
+    # Only host-owned builtins may be measured or iterated. An arbitrary
+    # sequence can read device storage even in len() or the first iteration.
+    if type(lengths) not in (tuple, list) or type(prefixes) not in (tuple, list):
+        return False
+    if not min_count <= len(lengths) == len(prefixes) <= max_count:
+        return False
+    return all(
+        type(n) is int and type(p) is int and n > 0 and 0 <= p <= 2**63 - 1 - n
+        for n, p in zip(lengths, prefixes)
+    )
+
+
 def _raw_plan(cp, ratio, tile_rows=_RAW_TILE_ROWS, ranges=None):
-    lengths = getattr(cp, "input_lengths_global_host", None)
-    starts = getattr(cp, "prefix_lengths_host", None)
     if (
-        type(tile_rows) is not int
+        cp is None
+        or cp.cp_size < 1
+        or type(tile_rows) is not int
         or tile_rows != _RAW_TILE_ROWS
-        or getattr(cp, "cp_size", 0) < 1
         or ratio not in (1, 2)
-        or not isinstance(lengths, (tuple, list))
-        or not isinstance(starts, (tuple, list))
-        or not 2 <= len(lengths) <= 128
-        or len(starts) != len(lengths)
-        or any(type(n) is not int or n <= 0 for n in lengths)
-        or any(
-            type(p) is not int or p < 0 or p > 2**63 - 1 - n
-            for p, n in zip(starts, lengths)
-        )
     ):
+        return None
+    lengths = cp.input_lengths_global_host
+    starts = cp.prefix_lengths_host
+    if not _valid_request_spans(lengths, starts, 2, 128):
         return None
     rows = sum(lengths)
     count = sum((n + p % ratio) // ratio for p, n in zip(starts, lengths))
@@ -125,36 +173,28 @@ def _raw_plan(cp, ratio, tile_rows=_RAW_TILE_ROWS, ranges=None):
 
 
 def raw_tile_geometry_supported(
-    lengths,
-    prefixes,
+    lengths: HostRows | None,
+    prefixes: HostRows | None,
     ratio,
     cp_size,
     cp_rank,
     owner_tokens_per_block,
     tile_rows=_RAW_TILE_ROWS,
 ):
-    return not (
-        not isinstance(lengths, (tuple, list))
-        or not isinstance(prefixes, (tuple, list))
-        or ratio not in (1, 2)
-        or tile_rows != _RAW_TILE_ROWS
-        or len(lengths) != len(prefixes)
-        or not 1 <= len(lengths) <= _MAX_REQUESTS
-        or cp_size < 1
-        or not 0 <= cp_rank < cp_size
-        or owner_tokens_per_block <= 0
-        or owner_tokens_per_block % ratio != 0
-        or any(type(n) is not int or n <= 0 for n in lengths)
-        or any(
-            type(p) is not int or p < 0 or p > 2**63 - 1 - n
-            for p, n in zip(prefixes, lengths)
-        )
+    return (
+        ratio in (1, 2)
+        and tile_rows == _RAW_TILE_ROWS
+        and cp_size >= 1
+        and 0 <= cp_rank < cp_size
+        and owner_tokens_per_block > 0
+        and owner_tokens_per_block % ratio == 0
+        and _valid_request_spans(lengths, prefixes, 1, _MAX_REQUESTS)
     )
 
 
 def raw_tile_plan(
-    lengths,
-    prefixes,
+    lengths: HostRows,
+    prefixes: HostRows,
     ratio,
     cp_size,
     cp_rank,
@@ -214,47 +254,22 @@ def raw_tile_plan(
         raise ValueError("source tile ranges must cover the rows in order")
 
 
-def _slot_layouts_supported(layouts, ratio, batch, device):
-    if not isinstance(layouts, tuple) or len(layouts) != (3 if ratio == 2 else 2):
+def _slot_layouts_supported(
+    layouts: tuple[SlotLayout, ...], ratio: int, batch: int, device: torch.device
+) -> bool:
+    if ratio not in (1, 2) or type(layouts) is not tuple or len(layouts) != ratio + 1:
         return False
-    for i, layout in enumerate(layouts):
-        if not isinstance(layout, SlotLayout):
-            return False
-        table = layout.table
-        if not (
-            isinstance(table, torch.Tensor)
-            and table.device == device
-            and table.ndim == 2
-            and table.shape[0] == batch
-            and table.shape[1] > 0
-            and table.dtype in (torch.int32, torch.int64)
-            and table.stride(1) == 1
-            and table.stride(0) >= table.shape[1]
-            and all(
-                type(v) is int and v > 0
-                for v in (
-                    layout.entries_per_block,
-                    layout.tokens_per_block,
-                    layout.owner_tokens_per_block,
-                    layout.cp_size,
-                )
-            )
-            and type(layout.cp_rank) is int
-            and 0 <= layout.cp_rank < layout.cp_size
-            and (
-                i == 2
-                or (
-                    layout.owner_tokens_per_block % layout.tokens_per_block == 0
-                    and layout.tokens_per_block % ratio == 0
-                    and layout.entries_per_block >= layout.tokens_per_block // ratio
-                )
-            )
+    for index, layout in enumerate(layouts):
+        if type(layout) is not SlotLayout or not layout.supports(
+            ratio, batch, device, state_table=index == 2
         ):
             return False
-    return (
-        len({(x.cp_size, x.cp_rank) for x in layouts}) == 1
-        and len({x.owner_tokens_per_block for x in layouts[:2]}) == 1
-        and len({x.table.dtype for x in layouts}) == 1
+    main, indexer = layouts[:2]
+    return main.owner_tokens_per_block == indexer.owner_tokens_per_block and all(
+        layout.cp_size == main.cp_size
+        and layout.cp_rank == main.cp_rank
+        and layout.table.dtype == main.table.dtype
+        for layout in layouts[1:]
     )
 
 
@@ -799,7 +814,7 @@ def prepare_raw(
     regions,
     *,
     tile_rows=_RAW_TILE_ROWS,
-    slot_layouts=None,
+    slot_layouts: tuple[SlotLayout, ...] | None = None,
     ranges=None,
 ):
     """Metadata for global raw tiles, including request crossings.
@@ -819,7 +834,7 @@ def prepare_raw(
     alignment. Each descriptor retains its own physical entries/page geometry.
     """
     plan = _raw_plan(cp, ratio, tile_rows, ranges)
-    if plan is None or triton is None or not isinstance(positions, torch.Tensor):
+    if plan is None or triton is None or not torch.is_tensor(positions):
         return None
     segments, rows, count = plan
     batch = len(cp.input_lengths_global_host)
@@ -829,7 +844,7 @@ def prepare_raw(
         or len(regions) != 3
         or not callable(slots)
         or any(
-            not isinstance(t, torch.Tensor)
+            not torch.is_tensor(t)
             or t.shape != (n,)
             or t.dtype
             not in (
@@ -1023,7 +1038,9 @@ def _prepare_fused_raw(
     )
 
 
-def prepare_fused_tile(starts, lengths, ratio, slot_layouts, tile, scratch):
+def prepare_fused_tile(
+    starts, lengths, ratio, slot_layouts: tuple[SlotLayout, ...], tile, scratch
+):
     """Generate one bounded source tile's row and pool metadata."""
     if triton is None:
         raise RuntimeError("Triton is required for fused source tile metadata")

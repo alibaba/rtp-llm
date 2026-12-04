@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple
 
 import torch
 
@@ -340,8 +340,13 @@ def update_decoder_swa_metadata(meta, entries_per_block, *, batch_size=None):
     child.total_tokens = count
 
 
+class FlashMLAScheduleOwner(Protocol):
+    sched_meta_cache: dict[tuple[int, Optional[int]], Any]
+    _sched_meta_capturing: bool
+
+
 def get_or_build_sched_meta(
-    metadata: "DSv4DecodeAttnMetadataFP8",
+    metadata: FlashMLAScheduleOwner,
     *,
     batch_size: int,
     q_len: int,
@@ -394,10 +399,8 @@ def get_or_build_sched_meta(
         )
     except Exception:
         capturing = False
-    # On the non-capturing -> capturing transition (entry into the captured
-    # forward, after the warmup forwards), discard every warmup-built sched_meta
-    # so the schedule build is (re)captured inside the graph.
-    if capturing and not metadata._sched_meta_capturing:
+    # A schedule belongs to the capture or eager pass that built it.
+    if capturing != metadata._sched_meta_capturing:
         metadata.sched_meta_cache.clear()
     metadata._sched_meta_capturing = capturing
 

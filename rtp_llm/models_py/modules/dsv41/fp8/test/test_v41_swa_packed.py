@@ -582,7 +582,9 @@ class PackedSwaCudaTest(unittest.TestCase):
                     )
                     for i in range(len(case.lengths))
                 ]
-                combined = workspace.combine_kv({}, globals_by_req, rows)
+                combined = workspace.combine_kv(
+                    {}, workspace.GlobalRows(globals_by_req), rows
+                )
                 expected = torch.cat(
                     [
                         value

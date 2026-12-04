@@ -32,6 +32,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from rtp_llm.models_py.modules.dsv41.attn_type import DECODER_SWA_KV, SWA_KV
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention import AttentionFP8  # noqa: E402
 from rtp_llm.models_py.modules.dsv41.fp8.attention import bind_attn_cache
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (  # noqa: E402
@@ -256,7 +257,11 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         layers = {9: future, 3: SimpleNamespace(), 1: SimpleNamespace()}
         shared = {
             "layers": layers,
-            "global": {None: object(), 2: object(), 7: object()},
+            "global": {
+                None: IndexerKeySource("dense", object()),
+                2: IndexerKeySource("dense", object()),
+                7: IndexerKeySource("dense", object()),
+            },
             "topk": {4: object(), 7: object()},
             "candidates": object(),
             "prefill_chunk_meta": object(),
@@ -282,7 +287,7 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         events = []
         global_rows = torch.ones(3, 8)
         reference = weakref.ref(global_rows)
-        shared = {"global": {2: [(global_rows, object())]}}
+        shared = {"global": {2: IndexerKeySource("dense", [(global_rows, object())])}}
 
         def wait(kind):
             # Pending producers still depend on the same metadata/storage
@@ -343,13 +348,13 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         }
         shared = {
             "layers": layers,
-            "global": {2: torch.ones(2)},
+            "global": {2: IndexerKeySource("dense", torch.ones(2))},
             "topk": {2: torch.ones(2)},
             "candidates": torch.ones(2),
             "prefill_chunk_meta": torch.ones(2),
         }
         shared["prefill_index_plan"] = (shared["topk"][2], torch.ones(2))
-        global_ref = weakref.ref(shared["global"][2])
+        global_ref = weakref.ref(shared["global"][2].keys)
         topk_ref = weakref.ref(shared["topk"][2])
         candidate_ref = weakref.ref(shared["candidates"])
 
@@ -1181,10 +1186,14 @@ class V41CedMetadataPrologueTest(unittest.TestCase):
             _fwd_dbg=SimpleNamespace(enabled=lambda: False),
             CEDPlan=SimpleNamespace(create=events.create),
             v4=SimpleNamespace(
-                fp8_kv_cache=True, swa_bounded_replay=True, layers=[None] * 40
+                fp8_kv_cache=True,
+                swa_bounded_replay=True,
+                args=SimpleNamespace(swa_replay_tokens=4),
+                layers=[None] * 40,
             ),
             cp_ctx=SimpleNamespace(
                 first_position_host=0,
+                input_lengths_global_host=(8,),
                 prefix_lengths=torch.tensor([0]),
                 req_id_per_token=torch.zeros(8, dtype=torch.int32),
             ),

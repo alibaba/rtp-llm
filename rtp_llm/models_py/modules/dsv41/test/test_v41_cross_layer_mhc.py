@@ -3,15 +3,15 @@
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from rtp_llm.models_py.modules.dsv41 import _prefill_stream
-from rtp_llm.models_py.modules.dsv41.block import Block
+from rtp_llm.models_py.modules.dsv41.block import AttentionCapabilities, Block
 from rtp_llm.models_py.modules.dsv41.hc import decode_transition as transition
 from rtp_llm.models_py.modules.dsv41.hc.delayed import DelayedHCHead, DelayedHCUnit
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import PrefillAttentionLayout
 
 _ENV = {"DSV41_FUSED_CROSS_LAYER_MHC": "1", "DSV41_MEGA_MHC": "1"}
 
@@ -119,6 +119,13 @@ class TestAttention(torch.nn.Module):
         return x * 0.25
 
 
+def bind_v41_attention(block):
+    block.attn = TestAttention()
+    block._attention_capabilities = AttentionCapabilities(
+        block.attn, PrefillAttentionLayout.V41_FLAT
+    )
+
+
 class TestFFN(torch.nn.Module):
     def forward(self, x, input_ids, expert_load):
         return (
@@ -169,6 +176,7 @@ def make_blocks(dim=8, device="cpu", count=3, engram_layers=()):
                     torch.ones(dim, device=device, dtype=torch.bfloat16), 1e-6
                 )
             setattr(block, name + "_norm", norm)
+        block._delayed_hc_units = (block.attn_hc, block.ffn_hc)
         blocks.append(block)
     return blocks
 
@@ -176,6 +184,7 @@ def make_blocks(dim=8, device="cpu", count=3, engram_layers=()):
 def run_blocks(blocks, hidden, input_ids, captures=(), attn_fn=None):
     hidden = hidden.clone()
     captured = []
+    post_state = transition.DecodePostState(native_blocks=blocks)
     for index, block in enumerate(blocks):
         hidden = transition.forward_decode_layer(
             block,
@@ -183,6 +192,7 @@ def run_blocks(blocks, hidden, input_ids, captures=(), attn_fn=None):
             None,
             input_ids,
             next_layer=blocks[index + 1] if index + 1 < len(blocks) else None,
+            post_state=post_state,
             preserve_output=index in captures,
             attn_fn=attn_fn,
             expert_load=None,
@@ -229,10 +239,17 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         expected = baseline[1]._forward_prefill_fast_fp8(
             first, ids, positions, cu_seqlens, expert_load=None
         )
-        pending = candidate[0]._forward_prefill_fast_fp8(
-            hidden, ids, positions, cu_seqlens, expert_load=None, _defer_ffn_post=True
+        saved = []
+        output = candidate[0]._forward_prefill_fast_fp8(
+            hidden,
+            ids,
+            positions,
+            cu_seqlens,
+            expert_load=None,
+            _save_ffn_post=saved.append,
         )
-        self.assertIsInstance(pending, transition.PendingDecodePost)
+        (pending,) = saved
+        self.assertIs(pending.output, output)
         prepared = reference_transition(
             pending.output,
             pending.residual,
@@ -263,9 +280,8 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         hidden = torch.randn(10, 4, 8, dtype=torch.bfloat16)
         baseline = make_blocks(count=2, engram_layers=(1,))
         candidate = make_blocks(count=2, engram_layers=(1,))
-        candidate[1].attn.v41_config = {}
-        with patch("rtp_llm.models_py.modules.dsv41.block.AttentionFP8", TestAttention):
-            self.assertIsNotNone(candidate[1].prefill_fast_callable())
+        bind_v41_attention(candidate[1])
+        self.assertIsNotNone(candidate[1].prefill_fast_callable())
         for block in (*baseline, *candidate):
             block._cp_sync_after_attn_done = True
         args = (ids, ids.clone(), torch.tensor([0, 10]))
@@ -275,10 +291,12 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
             expert_load=None,
         )
         first = candidate[0]._forward_prefill_fast_fp8(hidden, *args, expert_load=None)
-        pending = candidate[1]._forward_prefill_fast_fp8(
-            first, *args, expert_load=None, _defer_ffn_post=True
+        saved = []
+        output = candidate[1]._forward_prefill_fast_fp8(
+            first, *args, expert_load=None, _save_ffn_post=saved.append
         )
-        self.assertIsInstance(pending, transition.PendingDecodePost)
+        (pending,) = saved
+        self.assertIs(pending.output, output)
         torch.testing.assert_close(pending.materialize(), expected, rtol=0, atol=0)
 
     def setUp(self):
@@ -355,6 +373,12 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         layer = make_blocks()[0]
         layer.attn = AttentionV41FP8.__new__(AttentionV41FP8)
         torch.nn.Module.__init__(layer.attn)
+        layer._attention_capabilities = AttentionCapabilities(
+            layer.attn,
+            PrefillAttentionLayout.V41_FLAT,
+            layer.attn.supports_delayed_decode_quant,
+        )
+        layer.attn.wq_a_wkv = None
         layer.attn.q_norm = torch.ones(8)
         layer.attn.q_lora_rank = 8
         with patch(
@@ -373,6 +397,36 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
 
     def test_two_transitions_and_final_delayed_head(self):
         self.assertEqual(self.compare(backend=reference_transition), 2)
+
+    def test_deferred_and_materialized_layers_capture_the_same_entry(self):
+        def run(blocks, capture_state):
+            hidden = self.hidden.clone()
+            entries = []
+            for index, block in enumerate(blocks):
+                hidden = transition.forward_decode_layer(
+                    block,
+                    hidden,
+                    None,
+                    self.ids,
+                    expert_load=None,
+                    next_layer=blocks[index + 1] if index + 1 < len(blocks) else None,
+                    post_state=capture_state,
+                    capture_input=lambda value: entries.append(value.clone()),
+                )
+            return [*entries, hidden]
+
+        eager = run(make_blocks(), None)
+        for backend in (reference_transition, lambda *args, **kwargs: None):
+            blocks = make_blocks()
+            state = transition.DecodePostState(native_blocks=blocks)
+            with patch.object(
+                transition, "try_fused_post_pre", side_effect=backend
+            ) as fused:
+                outputs = run(blocks, state)
+            self.assertEqual(fused.call_count, 2)
+            self.assertIsNone(state.pending)
+            for actual, expected in zip(outputs, eager):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_attention_override_uses_prepared_input(self):
         self.assertEqual(
@@ -411,26 +465,53 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         for got, ref in zip(second, expected):
             torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
+    def test_prefill_norm_calls_only_the_bound_inplace_implementation(self):
+        class InplaceNorm(ReferenceNorm):
+            def forward_allow_inplace(self, x):
+                return x.mul_(2)
+
+        block = make_blocks(count=1)[0]
+        block.attn_norm = InplaceNorm()
+        block.ffn_norm = InplaceNorm()
+        block._prefill_norms = (block.attn_norm, block.ffn_norm)
+        value = torch.ones(1, 8)
+        self.assertIs(block._prefill_attn_norm(value), value)
+        self.assertIs(block._prefill_ffn_norm(value), value)
+        torch.testing.assert_close(value, torch.full_like(value, 4))
+        block.attn_norm = ReferenceNorm()
+        expected = block.attn_norm(value)
+        torch.testing.assert_close(block._prefill_attn_norm(value), expected)
+
     def test_prefill_post_boundaries_follow_cached_layer_calls(self):
-        from rtp_llm.models_py.modules.dsv41.prefill.forward import (
-            _prefill_post_boundaries,
-        )
+        from rtp_llm.models_py.modules.dsv41.transformer import V4Transformer
+
+        def model_for(layers):
+            model = V4Transformer.__new__(V4Transformer)
+            torch.nn.Module.__init__(model)
+            model.fp8_kv_cache = True
+            model.native_blocks = tuple(layers)
+            model.layers = torch.nn.ModuleList(layers)
+            return model
 
         layers = make_blocks(count=5, engram_layers=(3,))
-        model = SimpleNamespace(layers=layers)
-        calls = tuple(layer._forward_prefill_fast_fp8 for layer in layers)
+        for block in layers:
+            bind_v41_attention(block)
+            block._supports_prefill_transitions = True
+        model = model_for(layers)
         with patch.dict(os.environ, {"DSV41_FUSED_CROSS_LAYER_MHC": "0"}):
-            plan = _prefill_post_boundaries(model, calls)
-        self.assertEqual(plan, (True, True, False, True, False))
-        self.assertIs(_prefill_post_boundaries(model, calls), plan)
+            plan = model.prefill_layer_plan
+        self.assertEqual(plan.post_boundaries, (True, True, False, True, False))
+        self.assertIs(model.prefill_layer_plan, plan)
 
-        # A replacement dispatch table may contain an ordinary callable, and a
-        # rebuilt layer stack may have different predecessor links.
         layers[2].attn_hc.set_previous(layers[0].ffn_hc)
-        calls = (*calls[:4], layers[4])
-        self.assertEqual(
-            _prefill_post_boundaries(model, calls), (True, False, False, False, None)
-        )
+        layers[4]._supports_prefill_transitions = False
+        rebuilt = model_for(layers).prefill_layer_plan
+        self.assertEqual(rebuilt.post_boundaries, (True, False, False, False, None))
+        custom = model_for(layers)
+        custom.layers[0] = torch.nn.Identity()
+        self.assertIsNone(custom.prefill_layer_plan)
+        layers[4].attn = TestAttention()
+        self.assertIsNone(model_for(layers).prefill_layer_plan)
 
     def test_enable_gate_and_predecessor_guards(self):
         left, right, _ = make_blocks()
@@ -442,18 +523,24 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
                 self.assertFalse(transition.can_defer_decode_post(left, right, False))
         right.attn_hc.set_previous(left.attn_hc)
         self.assertFalse(transition.can_defer_decode_post(left, right, False))
+        right.attn_hc.set_previous(left.ffn_hc)
+        right.attn_hc = torch.nn.Identity()
+        self.assertFalse(transition.can_defer_decode_post(left, right, False))
 
     def test_backend_error_propagates_without_materializing_post(self):
         blocks = make_blocks()
-        pending = transition.forward_decode_layer(
+        post_state = transition.DecodePostState(native_blocks=blocks)
+        hidden = transition.forward_decode_layer(
             blocks[0],
             self.hidden,
             None,
             self.ids,
             next_layer=blocks[1],
             expert_load=None,
+            post_state=post_state,
         )
-        self.assertIsInstance(pending, transition.PendingDecodePost)
+        pending = post_state.pending
+        self.assertIsNotNone(pending)
         with patch.object(
             transition,
             "try_fused_post_pre",
@@ -461,7 +548,12 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         ), patch.object(pending.previous, "post", wraps=pending.previous.post) as post:
             with self.assertRaisesRegex(RuntimeError, "backend failure"):
                 transition.forward_decode_layer(
-                    blocks[1], pending, None, self.ids, expert_load=None
+                    blocks[1],
+                    hidden,
+                    None,
+                    self.ids,
+                    expert_load=None,
+                    post_state=post_state,
                 )
             post.assert_not_called()
 
@@ -482,6 +574,7 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         ):
             for step in range(2):
                 hidden = self.hidden
+                post_state = transition.DecodePostState(native_blocks=blocks)
                 for index, block in enumerate(blocks):
                     hidden = transition.forward_decode_layer(
                         block,
@@ -490,11 +583,30 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
                         self.ids,
                         next_layer=blocks[1] if index == 0 else None,
                         expert_load=contexts[step * 2 + index],
+                        post_state=post_state,
                     )
         self.assertEqual(received, contexts)
         for block in blocks:
             with self.assertRaises(AttributeError):
                 _ = block.ffn.expert_load_recorder
+
+    def test_replaced_layer_materializes_pending_post_before_ordinary_entry(self):
+        class CustomLayer:
+            def forward_decode(self, hidden, metadata, ids, *, expert_load, kv_cache):
+                return hidden
+
+        left, right = make_blocks(count=2)
+        state = transition.DecodePostState(native_blocks=(left, right))
+        hidden = transition.forward_decode_layer(
+            left, self.hidden, None, self.ids, None, next_layer=right, post_state=state
+        )
+        self.assertIsNotNone(state.pending)
+        expected = state.pending.materialize()
+        actual = transition.forward_decode_layer(
+            CustomLayer(), hidden, None, self.ids, None, post_state=state
+        )
+        self.assertIsNone(state.pending)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_custom_block_receives_disabled_monitor_context(self):
         class CustomBlock:

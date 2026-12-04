@@ -231,9 +231,9 @@ class MegaAttention(torch.nn.Module):
             and value.is_contiguous()
         )
 
-    def supports_pool(self, value, record_bytes):
+    def supports_pool(self, value: torch.Tensor | None, record_bytes: int) -> bool:
         return (
-            isinstance(value, torch.Tensor)
+            value is not None
             and value.device == self.query_weight.device
             and value.dtype == torch.uint8
             and value.ndim == 3
@@ -469,13 +469,12 @@ def prepare(attn, *, shared=None):
     table = attn.freqs_cis
     cache = {} if shared is None else shared.setdefault("mega_rope_tables", {})
     key = (table.data_ptr(), tuple(table.shape), table.device)
-    entry = cache.get(key)
-    if entry is None:
+    if key not in cache:
         cos_sin = torch.cat((table.real, table.imag), dim=-1).contiguous()
         # Retain the source tensor to prevent a recycled pointer hitting cache.
         cache[key] = (table, cos_sin)
     else:
-        _, cos_sin = entry
+        _, cos_sin = cache[key]
     return MegaAttention(
         backend,
         query_weight,

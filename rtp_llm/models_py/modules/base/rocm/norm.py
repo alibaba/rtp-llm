@@ -63,6 +63,9 @@ class RMSNorm(BaseNorm):
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
         super().__init__(weight, eps)
 
+    def forward_allow_inplace(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self(hidden_states)
+
     def forward(self, hidden_states: torch.Tensor):
         if _requires_opus_rmsnorm(hidden_states):
             return rmsnorm2d_fwd_opus(
