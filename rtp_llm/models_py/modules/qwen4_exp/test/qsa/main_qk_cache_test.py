@@ -354,6 +354,47 @@ class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
             torch.testing.assert_close(actual, expected[:, :1536], rtol=0, atol=0)
             torch.testing.assert_close(dut_backing, ref_backing, rtol=0, atol=0)
 
+    def test_sm90_pdl_waits_for_adjacent_lens_producer_when_meta_not_pre_ready(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 PDL test requires Hopper GPU")
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _delayed_lens_producer(DST, SRC, N: tl.constexpr, SPIN: tl.constexpr):
+            tl.extra.cuda.gdc_launch_dependents()
+            acc = tl.zeros((), dtype=tl.int32)
+            for i in range(SPIN):
+                acc = acc + (i & 1)
+            offs = tl.arange(0, N)
+            vals = tl.load(SRC + offs) + (acc - acc)
+            tl.store(DST + offs, vals)
+
+        cfg, norm, source, positions, params, original, table, target_lens, _ = (
+            self.case(12, 4, 4, [63, 127, 128, 255])
+        )
+        n = int(target_lens.numel())
+        live_lens = torch.zeros_like(target_lens)
+        pages = int(table.max().item()) + 2
+        dut_backing = (
+            torch.randn(pages, 2, 1, 128, 256, device="cuda", dtype=torch.bfloat16)
+            * 0.2
+        )
+        ref_backing = dut_backing.clone()
+        ref_cache = SimpleNamespace(kv_cache_base=ref_backing, kv_scale_base=None)
+        plan = SimpleNamespace(kv_lens=live_lens, block_table=table, page_size=128)
+        op = prepare_main_qk_cache(
+            source, positions, norm, cfg.rope_config, dut_backing, None, plan, params
+        )
+        self.assertIsNotNone(op)
+        self.assertFalse(op.pre_ready_meta)
+
+        _delayed_lens_producer[(1,)](live_lens, target_lens, N=n, SPIN=4096, launch_pdl=True)
+        actual = op.run()
+        expected = original.forward(norm(source.clone()), ref_cache, params)
+        torch.testing.assert_close(actual, expected[:, :3072], rtol=0, atol=0)
+        torch.testing.assert_close(dut_backing, ref_backing, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

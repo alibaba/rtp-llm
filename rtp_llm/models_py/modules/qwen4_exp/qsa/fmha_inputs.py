@@ -168,6 +168,13 @@ def _prepare_paged_inputs(
     page_size, cache_blocks = _validate_main_cache_layout(
         self, kv_cache.kv_cache_base, block_table, batch, qkv.device
     )
+    kv_lens_pre_ready = bool(
+        graph_paged
+        and (
+            use_cached_lengths
+            or (not self.is_target_verify and not self.attn_inputs.is_s_padded)
+        )
+    )
     if self.attn_inputs.is_s_padded and not use_cached_lengths:
         kv_lens = torch.where(block_table.ne(0).any(dim=1, keepdim=True), kv_lens, 0)
 
@@ -190,6 +197,7 @@ def _prepare_paged_inputs(
                 "kv_lens": kv_lens,
                 "block_table": block_table,
                 "page_size": page_size,
+                "kv_lens_pre_ready": kv_lens_pre_ready,
             }
         )
     if trusted_selected and not qsa_strict_validation_enabled():

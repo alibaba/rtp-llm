@@ -377,11 +377,13 @@ class Qwen4ExpTest(unittest.TestCase):
             moe_inter_size=640,
             eplb_config=SimpleNamespace(enable_eplb=lambda: False),
         )
-        pc = model.parallelism_config
-        pc.tp_size = pc.world_size = 2
-        pc.dp_size = pc.ep_size = pc.ffn_sp_size = 1
-        pc.get_ffn_tp_size = lambda: pc.tp_size
-        pc.ffn_disaggregate_config = SimpleNamespace(enable_ffn_disaggregate=False)
+        pc = ParallelismConfig()
+        pc.tp_size = 2
+        pc.world_size = 2
+        pc.dp_size = 1
+        pc.ep_size = 1
+        pc.pp_size = 1
+        pc.ffn_tp_size = 2
         from rtp_llm.config.qwen4_exp_config import validate_qwen4_runtime
 
         validate_qwen4_runtime(model.model_config, pc)
@@ -389,7 +391,8 @@ class Qwen4ExpTest(unittest.TestCase):
             ("tp_size", 4),
             ("ep_size", 2),
             ("dp_size", 2),
-            ("ffn_sp_size", 2),
+            ("pp_size", 2),
+            ("ffn_tp_size", 1),
         ):
             old = getattr(pc, name)
             setattr(pc, name, value)

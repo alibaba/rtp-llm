@@ -4905,7 +4905,7 @@ TEST_F(PPExecutorTest, LastPrefillOnlyRunsNormalDraftWorkOnRealKvWithoutTargetSa
                         EXPECT_FALSE(result.propose_all_probs.defined());
                         continue;
                     }
-                    EXPECT_EQ(result.propose_all_probs.defined(), type != SP_TYPE_DSPARK && role == RoleType::PREFILL);
+                    EXPECT_FALSE(result.propose_all_probs.defined());
                     const auto& first = drafts->front();
                     EXPECT_TRUE(torch::equal(first.kv_cache_block_id.cpu(), plan.model_input.kv_cache_block_id));
                     EXPECT_TRUE(torch::equal(first.last_hidden_states, target->hidden_buffer));
@@ -5023,11 +5023,7 @@ TEST_F(PPExecutorTest, LastPrefillProducesOnlyTheDraftWorkRequiredByItsRole) {
                             EXPECT_EQ(q.scalar_type(), torch::kFloat32);
                         }
                     } else if (role == RoleType::PREFILL) {
-                        ASSERT_EQ(result.propose_all_probs.sizes().vec(), (std::vector<int64_t>{2, 1, 64}));
-                        auto expected_q      = torch::zeros({2, 1, 64}, torch::kFloat32);
-                        expected_q[0][0][10] = 1;
-                        expected_q[1][0][11] = 1;
-                        EXPECT_TRUE(torch::equal(result.propose_all_probs, expected_q));
+                        EXPECT_FALSE(result.propose_all_probs.defined());
                         ASSERT_EQ(result.propose_hidden_states.sizes().vec(), (std::vector<int64_t>{2, 4}));
                         auto expected_hidden = torch::arange(20, torch::kFloat32)
                                                    .reshape({5, 4})
@@ -6618,7 +6614,7 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
             }
         }
         if (role == RoleType::PREFILL && type != SP_TYPE_DSPARK && finals > 0) {
-            EXPECT_EQ(result.propose_all_probs.size(0), finals);
+            EXPECT_FALSE(result.propose_all_probs.defined());
             EXPECT_EQ(result.propose_hidden_states.size(0), finals);
         }
     }

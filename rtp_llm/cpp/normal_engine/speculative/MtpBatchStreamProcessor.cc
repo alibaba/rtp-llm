@@ -1444,9 +1444,10 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     if (precomputed_argmax) {
         sampler_inputs.logits = model_output.logits;
     } else if (allow_point_mass_target_probs && !spec_logits_result.has_active_processor
+               && !stream_groups.needReturnLogProbs()
                && model_output.logits.size(1) == static_cast<int64_t>(vocab_size_)
                && model_output.logits.is_contiguous()) {
-        // MtpExecutor consumes model_output.logits exclusively via sampler_inputs.
+        // MtpExecutor consumes model_output.logits exclusively via sampler_inputs when logprobs are not captured.
         sampler_inputs.logits = model_output.logits;
     } else {
         sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();

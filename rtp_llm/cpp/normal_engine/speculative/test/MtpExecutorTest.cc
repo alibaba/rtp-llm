@@ -5418,6 +5418,20 @@ TEST_F(MtpExecutorTest, RankLocalContinuationPreservesAcceptedStateAndInputOwner
                                                       input.kv_cache_block_id,
                                                       input.kv_cache_kernel_block_id);
         EXPECT_TRUE(torch::equal(early->draft_inputs.combo_position_ids, next->draft_inputs.combo_position_ids));
+        // When RTP_LLM_STREAM_ASYNC is enabled without RTP_LLM_DEVICE_INPUT,
+        // expandTargetVerifyPositionIds builds CPU pinned verify_position_ids.
+        auto from_cpu_positions = components.executor->prepareDecodeBatchState(
+            previous,
+            accepted,
+            positions.reshape({-1}).cpu().pin_memory(),
+            input.kv_cache_block_id,
+            input.kv_cache_kernel_block_id,
+            draft,
+            &input,
+            /*cache_snapshot=*/false);
+        EXPECT_TRUE(from_cpu_positions->draft_inputs.combo_position_ids.is_cuda());
+        EXPECT_TRUE(
+            torch::equal(from_cpu_positions->draft_inputs.combo_position_ids, next->draft_inputs.combo_position_ids));
         EXPECT_TRUE(torch::equal(early->draft_inputs.sequence_lengths, next->draft_inputs.sequence_lengths));
         EXPECT_TRUE(torch::equal(early->draft_inputs.last_hidden_states, next->draft_inputs.last_hidden_states));
         EXPECT_TRUE(torch::equal(early->draft_inputs.kv_cache_block_id, next->draft_inputs.kv_cache_block_id));

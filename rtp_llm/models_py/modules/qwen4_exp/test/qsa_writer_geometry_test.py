@@ -1826,6 +1826,95 @@ class StepPlanWriterGeometryIntegrationTest(unittest.TestCase):
                 torch.testing.assert_close(kv, before_kv, atol=0, rtol=0)
                 torch.testing.assert_close(state, before_state, atol=0, rtol=0)
 
+    def test_multi_sequence_shared_blocks_fall_back_instead_of_asserting(self):
+        """num_return_sequences > 1 shares prompt blocks; geometry must fall back."""
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for span_kind, lengths, prefixes in (
+                ("short_unique", [4, 4], [0, 0]),
+                ("long_ring_wrap", [20, 20], [0, 0]),
+            ):
+                for pass_host_tables in (True, False):
+                    with self.subTest(
+                        device=device,
+                        span_kind=span_kind,
+                        pass_host_tables=pass_host_tables,
+                    ):
+                        # Two sequences sharing physical blocks 1 and 2 (common prompt prefix).
+                        kv_table_cpu = torch.tensor(
+                            [[1, 2, 3], [1, 2, 4]], dtype=torch.int32
+                        )
+                        state_table_cpu = torch.tensor(
+                            [[1, 2, 3], [1, 2, 4]], dtype=torch.int32
+                        )
+                        cu = torch.tensor(
+                            [0, lengths[0], sum(lengths)],
+                            dtype=torch.int32,
+                            device=device,
+                        )
+                        starts = torch.tensor(prefixes, dtype=torch.long, device=device)
+                        kv_table = kv_table_cpu.to(device)
+                        state_table = state_table_cpu.to(device)
+                        kwargs = dict(
+                            token_count=sum(lengths),
+                            ratio=4,
+                            kv_tokens_per_block=16,
+                            state_tokens_per_block=16,
+                            state_ring_entries=8,
+                            kv_pool_blocks=8,
+                            state_pool_blocks=8,
+                            invalid_block_policy="raise",
+                            host_lengths=lengths,
+                            host_prefixes=prefixes,
+                        )
+                        if pass_host_tables:
+                            kwargs["host_kv_table"] = kv_table_cpu
+                            kwargs["host_state_table"] = state_table_cpu
+                            with patch.object(
+                                torch.Tensor,
+                                "item",
+                                side_effect=AssertionError("unexpected GPU readback"),
+                            ):
+                                geom = build_indexer_writer_geometry(
+                                    cu, starts, kv_table, state_table, **kwargs
+                                )
+                        else:
+                            geom = build_indexer_writer_geometry(
+                                cu, starts, kv_table, state_table, **kwargs
+                            )
+                        self.assertFalse(geom.state_slots_unique)
+                        self.assertFalse(geom.state_ring_wrap)
+
+                        # End-to-end write with geometry must fall back to legacy dedup
+                        # and match geometry=None byte-for-byte without CUDA device assert.
+                        raw = torch.randn(
+                            sum(lengths), D, dtype=torch.bfloat16, device=device
+                        )
+                        rope_cos, rope_sin = _rotary_rows(
+                            torch.arange(32, dtype=torch.long, device=device), device
+                        )
+                        gamma = torch.rand(D, device=device)
+                        kv_base = torch.zeros(8, 4, D, dtype=torch.bfloat16, device=device)
+                        st_base = torch.zeros(8, 8, D, dtype=torch.float32, device=device)
+                        kv_ref, st_ref = kv_base.clone(), st_base.clone()
+                        kv_dut, st_dut = kv_base.clone(), st_base.clone()
+                        write_indexer_cache(
+                            raw, cu, starts, rope_cos, rope_sin, gamma,
+                            kv_ref, kv_table, st_ref, state_table,
+                            ratio=4, kv_tokens_per_block=16, state_tokens_per_block=16,
+                            norm_eps=EPS, geometry=None,
+                        )
+                        write_indexer_cache(
+                            raw, cu, starts, rope_cos, rope_sin, gamma,
+                            kv_dut, kv_table, st_dut, state_table,
+                            ratio=4, kv_tokens_per_block=16, state_tokens_per_block=16,
+                            norm_eps=EPS, geometry=geom,
+                        )
+                        if device.startswith("cuda"):
+                            torch.cuda.synchronize()
+                        self.assertTrue(torch.equal(kv_dut, kv_ref))
+                        self.assertTrue(torch.equal(st_dut, st_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

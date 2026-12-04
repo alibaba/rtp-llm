@@ -286,7 +286,6 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
             pc.tp_size = 2
             pc.tp_rank = rank
             pc.ep_size = 1
-            pc.ffn_sp_size = 1
             pc.world_size = 2
             pc.local_world_size = 2
             pc.world_rank = rank
@@ -616,7 +615,6 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         pc = ParallelismConfig()
         pc.tp_size = 2
         pc.ep_size = 1
-        pc.ffn_sp_size = 1
         pc.world_size = 2
         pc.local_world_size = 2
         set_parallelism_config(pc)

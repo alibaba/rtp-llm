@@ -300,6 +300,44 @@ TEST_F(MtpBatchStreamProcessorTest, testGatherSpecSamplerInputBuildsPositionSpec
               toVec<float>(sampler_inputs.temperature));
 }
 
+TEST_F(MtpBatchStreamProcessorTest, PointMassAliasClonesLogitsWhenReturnLogprobsRequested) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 2048;
+    model_config.vocab_size  = 8;
+    model_config.num_layers  = 1;
+    RuntimeConfig              runtime_config;
+    SpeculativeExecutionConfig sp_config;
+    sp_config.gen_num_per_cycle = 3;
+    ResourceContext resource_context;
+    auto            stream = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 1);
+    stream->setScoreLen(4);
+    stream->generateConfig()->do_sample       = true;
+    stream->generateConfig()->top_k           = 1;
+    stream->generateConfig()->temperature     = 0.7f;
+    stream->generateConfig()->return_logprobs = true;
+
+    StreamGroups            groups({stream});
+    MtpBatchStreamProcessor processor(model_config, {}, {}, makeProcessorCacheConfig(), sp_config, false);
+    GptModelOutputs         output;
+    output.logits =
+        torch::arange(32, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA)).reshape({4, 8}).div(10);
+    const auto original  = output.logits.clone();
+    auto       proposals = torch::tensor({1, 2, 3}, torch::kInt32).reshape({1, 3});
+
+    auto with_logprobs = processor.gatherSpecSamplerInput(groups, output, {}, proposals, /*allow_point_mass_target_probs=*/true);
+    ASSERT_TRUE(with_logprobs.ok());
+    EXPECT_NE(with_logprobs.value().logits.data_ptr(), output.logits.data_ptr());
+    with_logprobs.value().logits.fill_(-99.0f);
+    EXPECT_TRUE(torch::equal(output.logits, original));
+
+    stream->generateConfig()->return_logprobs = false;
+    StreamGroups no_logprobs_groups({stream});
+    auto         without_logprobs = processor.gatherSpecSamplerInput(
+        no_logprobs_groups, output, {}, proposals, /*allow_point_mass_target_probs=*/true);
+    ASSERT_TRUE(without_logprobs.ok());
+    EXPECT_EQ(without_logprobs.value().logits.data_ptr(), output.logits.data_ptr());
+}
+
 TEST_F(MtpBatchStreamProcessorTest, SpecSamplerOmitsUnusedHistoryWithoutChangingSamples) {
     ModelConfig model_config;
     model_config.max_seq_len = 2048;

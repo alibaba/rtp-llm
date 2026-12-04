@@ -196,6 +196,158 @@ class Tp2ArHcPolicyTest(unittest.TestCase):
                     votes, [("tp2_ar_hc_prereq", True), ("tp2_ar_hc_init", False)]
                 )
 
+    def test_cute_workspace_single_rank_failures_converge_without_unbounded_collectives(self):
+        """Single-rank failure at any init/probe phase must converge via store voting."""
+        import contextlib
+        import ctypes
+        import types
+
+        from rtp_llm.models_py.distributed import collective_utils
+        from rtp_llm.models_py.modules.qwen4_exp import tp_ar_hc_cute
+
+        class _FakeHandle(ctypes.Structure):
+            _fields_ = [("internal", ctypes.c_byte * 128)]
+
+        def _make_fake_cuda_ipc(fail_open=False):
+            freed = []
+            closed = []
+            next_ptr = [0x10000]
+
+            class _FakeCudart:
+                def cudaMalloc(self, nbytes):
+                    p = ctypes.c_void_p(next_ptr[0])
+                    next_ptr[0] += 0x1000
+                    return p
+
+                def cudaMemset(self, ptr, val, nbytes):
+                    return 0
+
+                def cudaIpcGetMemHandle(self, ptr):
+                    h = _FakeHandle()
+                    h.internal[0] = (ptr.value >> 12) & 0x7F
+                    return h
+
+                def cudaIpcOpenMemHandle(self, handle):
+                    if fail_open:
+                        raise RuntimeError("peer ipc open failed")
+                    return ctypes.c_void_p(0x90000 + int(handle.internal[0]))
+
+                def cudaIpcCloseMemHandle(self, ptr):
+                    closed.append(ptr.value)
+                    return 0
+
+                def cudaFree(self, ptr):
+                    freed.append(ptr.value)
+                    return 0
+
+            mod = types.SimpleNamespace(
+                cudart=_FakeCudart(), cudaIpcMemHandle_t=_FakeHandle
+            )
+            return mod, freed, closed
+
+        # Case 1: peer rank fails Phase 0 (low free memory / JIT fail).
+        # Healthy rank must raise CuteWorkspaceInitError without calling dist.all_reduce or dist.barrier.
+        with (
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.all_reduce", side_effect=AssertionError("unbounded all_reduce")),
+            patch("torch.distributed.barrier", side_effect=AssertionError("unbounded barrier")),
+            patch("torch.cuda.device", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(multi_processor_count=78, total_memory=96 * 1024**3),
+            ),
+            patch("torch.cuda.mem_get_info", return_value=(64 * 1024**3, 96 * 1024**3)),
+            patch.object(tp_ar_hc_cute, "_compile_lamport_init", return_value=lambda *a: None),
+            patch.object(
+                collective_utils,
+                "exchange_group_state",
+                return_value=[[None, 4096], ["insufficient free GPU memory", 0]],
+            ) as vote,
+        ):
+            with self.assertRaises(tp_ar_hc_cute.CuteWorkspaceInitError):
+                tp_ar_hc_cute.TpArHcCuteWorkspace(
+                    object(), torch.device("cpu"), prefer_multicast=False, enable_pdl=False
+                )
+            self.assertEqual(vote.call_args.args[2], "tp_ar_hc_rows")
+
+        # Case 2: peer rank fails Phase 3 (probe precompile).
+        # Healthy rank must NEVER launch cross-GPU inject_only (prevents timeout_trap),
+        # must close imported mappings before freeing local exports, and must not call dist.barrier.
+        fake_ipc, freed, closed = _make_fake_cuda_ipc(fail_open=False)
+        ws = tp_ar_hc_cute.TpArHcCuteWorkspace.__new__(tp_ar_hc_cute.TpArHcCuteWorkspace)
+        ws.group = object()
+        ws.device = torch.device("cpu")
+        ws.rank = 0
+        ws.world_size = 2
+        ws.hidden_size = 2560
+        ws.hc_mult = 4
+        ws.hc_hidden_size = 10240
+        ws.sm_count = 78
+        ws.enable_pdl = False
+        ws.closed = False
+        ws.max_lamport_rows = 512
+        ws.multicast_ptr = 0
+        ws.lamp_peers = torch.zeros(2, dtype=torch.int64)
+        ws.buf_peers = torch.zeros(2, dtype=torch.int64)
+        ws.ctrl_peers = torch.zeros(2, dtype=torch.int64)
+        ws._cuda_ipc = fake_ipc
+        ws._allocated_ipc = [ctypes.c_void_p(0x10000), ctypes.c_void_p(0x20000)]
+        ws._opened_ipc = [ctypes.c_void_p(0x90001), ctypes.c_void_p(0x90002)]
+        ws._ipc_lamps = ws._ipc_bufs = ws._ipc_ctrls = None
+        ws._symm_handles = []
+        ws._symm_buf = ws._symm_ctrl = None
+
+        tags = []
+
+        def _fake_exchange(group, state, tag):
+            tags.append(tag)
+            if tag == "tp_ar_hc_probe_prep":
+                return [None, "peer JIT compile failed"]
+            if tag == "tp_ar_hc_ipc_close":
+                return [True, True]
+            raise AssertionError(f"unexpected tag {tag}")
+
+        with (
+            patch("torch.distributed.barrier", side_effect=AssertionError("unbounded barrier")),
+            patch("torch.cuda.device", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+            patch("torch.cuda.synchronize"),
+            patch.object(ws, "_precompile_probe_kernels"),
+            patch.object(ws, "precompile_serving_kernels"),
+            patch.object(
+                ws, "inject_only", side_effect=AssertionError("must not launch cross-GPU probe")
+            ),
+            patch.object(collective_utils, "exchange_group_state", side_effect=_fake_exchange),
+        ):
+            with self.assertRaises(tp_ar_hc_cute.CuteWorkspaceInitError):
+                ws.probe()
+        self.assertEqual(tags, ["tp_ar_hc_probe_prep", "tp_ar_hc_ipc_close"])
+        self.assertTrue(ws.closed)
+        self.assertEqual(closed, [0x90001, 0x90002])
+        self.assertEqual(freed, [0x10000, 0x20000])
+
+        # Case 3: if a peer fails to confirm IPC close, local exports are retained (never cudaFree'd).
+        fake_ipc2, freed2, closed2 = _make_fake_cuda_ipc(fail_open=False)
+        ws2 = tp_ar_hc_cute.TpArHcCuteWorkspace.__new__(tp_ar_hc_cute.TpArHcCuteWorkspace)
+        ws2.group = object()
+        ws2.device = torch.device("cpu")
+        ws2._cuda_ipc = fake_ipc2
+        ws2._allocated_ipc = [ctypes.c_void_p(0x30000)]
+        ws2._opened_ipc = [ctypes.c_void_p(0x90003)]
+        ws2._ipc_lamps = ws2._ipc_bufs = ws2._ipc_ctrls = None
+        ws2._symm_handles = []
+        ws2._symm_buf = ws2._symm_ctrl = None
+        before_retained = len(tp_ar_hc_cute._PROCESS_LIFETIME_CUTE_IPC)
+        with (
+            patch("torch.cuda.synchronize"),
+            patch.object(collective_utils, "exchange_group_state", return_value=[True, False]),
+        ):
+            ws2._release_shared()
+        self.assertEqual(closed2, [0x90003])
+        self.assertEqual(freed2, [])
+        self.assertEqual(len(tp_ar_hc_cute._PROCESS_LIFETIME_CUTE_IPC), before_retained + 1)
+        tp_ar_hc_cute._PROCESS_LIFETIME_CUTE_IPC.pop()
+
 
 if __name__ == "__main__":
     unittest.main()

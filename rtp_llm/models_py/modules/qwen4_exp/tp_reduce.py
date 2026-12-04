@@ -33,6 +33,11 @@ def install_target_graph_all_reduce(
         if hopper_communicator is None
         else partial(all_reduce_target_graph, hopper_communicator=hopper_communicator)
     )
+    router_standalone = (
+        all_reduce_standalone
+        if hopper_communicator is None
+        else partial(all_reduce_standalone, hopper_communicator=hopper_communicator)
+    )
     dispatch = standalone_reduce if dispatch is None else dispatch
     attention.tp_all_reduce = dispatch
     if fp8_gdn_decode:
@@ -40,11 +45,14 @@ def install_target_graph_all_reduce(
     mlp.tp_all_reduce = dispatch
     router = getattr(getattr(mlp, "fused_moe", None), "router", None)
     if type(router) is PureTpRouterNvfp4Cutlass:
-        router.tp_all_reduce = dispatch
+        if dispatch is standalone_reduce:
+            router.tp_all_reduce = router_standalone
+        elif isinstance(dispatch, Qwen4TargetReduce):
+            router.tp_all_reduce = partial(dispatch, allow_defer=False)
+        else:
+            router.tp_all_reduce = dispatch
     elif hopper_communicator is not None and isinstance(router, PureTpRouterBase):
-        router.tp_all_reduce = partial(
-            all_reduce_standalone, hopper_communicator=hopper_communicator
-        )
+        router.tp_all_reduce = router_standalone
 
 
 class Qwen4TargetReduce:
@@ -66,7 +74,7 @@ class Qwen4TargetReduce:
         self.active = False
         self.closed = False
 
-    def __call__(self, tensor, group):
+    def __call__(self, tensor, group, *, allow_defer=True):
         if (
             self.active
             and not self.closed
@@ -80,7 +88,9 @@ class Qwen4TargetReduce:
             and tensor.data_ptr() % 16 == 0
         ):
             return self.workspace.all_reduce(tensor)
-        return all_reduce_target_graph(tensor, group)
+        if allow_defer:
+            return all_reduce_target_graph(tensor, group)
+        return all_reduce_standalone(tensor, group)
 
     def finish_graph_capture(self):
         if not self.closed:

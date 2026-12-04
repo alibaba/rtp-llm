@@ -4487,7 +4487,11 @@ MtpExecutor::prepareDecodeBatchState(const torch::Tensor&                       
     }
     const bool linear_replay_enabled = cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled();
     const auto positions             = (is_block_draft_ || draft_input_template || (cache_snapshot && !linear_replay_enabled)) ?
-                                           advanceVerifyPositionIds(verify_position_ids, batch->accept_lengths, batch_size, width) :
+                                           advanceVerifyPositionIds(
+                                               toCudaWithHostHold(verify_position_ids, buffer_holder_),
+                                               batch->accept_lengths,
+                                               batch_size,
+                                               width) :
                                            torch::Tensor();
     next.combo_position_ids = positions.defined() ? positions.reshape({-1}) : torch::Tensor();
     // A new allocator copy invalidates batch reuse at the scheduler boundary.

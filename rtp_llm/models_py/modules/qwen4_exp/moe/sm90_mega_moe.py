@@ -60,7 +60,6 @@ class QwenSm90Fp8MegaMoe:
         if not (
             pc.tp_size == pc.ep_size == 8
             and pc.dp_size == 1
-            and pc.ffn_sp_size == 1
             and layer.ffn_tp_size == 8
             and type(executor) is DeepGemmMaskedExecutor
             and type(router) is DeepEpLowLatencyRouter

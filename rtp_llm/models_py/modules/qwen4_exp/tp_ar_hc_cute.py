@@ -1422,6 +1422,15 @@ def _default_lamport_rows(world_size: int) -> int:
     return 512 if world_size <= 4 else 256
 
 
+class CuteWorkspaceInitError(RuntimeError):
+    """All ranks agreed that CuTe AR+HC initialization failed; fallback is safe."""
+
+
+# Retain exported IPC allocations until process exit when a peer could not confirm
+# closing its imported mapping, preventing use-after-free in a peer process.
+_PROCESS_LIFETIME_CUTE_IPC: list = []
+
+
 class TpArHcCuteWorkspace:
     """Unified Multi-TP (TP=2..8) Fused AllReduce + Hyper-Connection Workspace.
 
@@ -1439,6 +1448,7 @@ class TpArHcCuteWorkspace:
         max_rows: Optional[int] = None, max_lamport_rows: Optional[int] = None,
         prefer_multicast: bool = True, enable_pdl: Optional[bool] = None,
     ) -> None:
+        from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
         from rtp_llm.models_py.utils.device_capability import sm90_pdl_enabled
 
         self.group = group
@@ -1453,21 +1463,63 @@ class TpArHcCuteWorkspace:
         self.hc_mult = int(hc_mult)
         self.hc_hidden_size = self.hidden_size * self.hc_mult
         self.row_bytes = self.hidden_size * 2
-        self.sm_count = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
-        self.enable_pdl = sm90_pdl_enabled(self.device) if enable_pdl is None else bool(enable_pdl)
         self.closed = False
         self._hopper_communicator = None
+        self._symm_buf = self._symm_ctrl = None
+        self._symm_handles = []
+        self._ipc_bufs = self._ipc_ctrls = self._ipc_lamps = None
+        self._allocated_ipc: list = []
+        self._opened_ipc: list = []
+        self._cuda_ipc = None
+        self.buf_peers = self.ctrl_peers = self.lamp_peers = None
+        self.multicast_ptr = self._self_ctrl_int = self._self_buf_int = self._self_lamp_int = self._peer0_lamp_int = 0
 
-        local_max_rows = _default_max_rows(self.device, self.hidden_size) if max_rows is None else max(1, int(max_rows))
-        rows_t = torch.tensor([local_max_rows], device=self.device, dtype=torch.int64)
-        dist.all_reduce(rows_t, op=dist.ReduceOp.MIN, group=group)
-        self.max_rows = int(rows_t.item())
+        # Phase 0 (local-only): query device properties, check free GPU memory,
+        # and verify Lamport-init JIT readiness BEFORE any collective allocation.
+        pre_error: Optional[str] = None
+        local_max_rows = 0
+        req_lamp_cfg = _default_lamport_rows(self.world_size) if max_lamport_rows is None else int(max_lamport_rows)
+        try:
+            with torch.cuda.device(self.device):
+                self.sm_count = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+                self.enable_pdl = sm90_pdl_enabled(self.device) if enable_pdl is None else bool(enable_pdl)
+                local_max_rows = (
+                    _default_max_rows(self.device, self.hidden_size)
+                    if max_rows is None
+                    else max(1, int(max_rows))
+                )
+                est_lamp_rows = max(0, min(local_max_rows, req_lamp_cfg))
+                est_lamp_bytes = LAMPORT_SLOTS * (self.world_size - 1) * est_lamp_rows * self.row_bytes
+                required_bytes = (
+                    2 * local_max_rows * self.row_bytes
+                    + CTRL_WORDS * 8
+                    + est_lamp_bytes
+                    + 8 * 1024 * 1024
+                )
+                available_bytes, _ = torch.cuda.mem_get_info(self.device)
+                if available_bytes < required_bytes:
+                    pre_error = (
+                        f"insufficient free GPU memory for TpArHcCuteWorkspace "
+                        f"(need {required_bytes}, free {available_bytes})"
+                    )
+                elif est_lamp_rows > 0:
+                    _compile_lamport_init(self.world_size)
+        except Exception as exc:
+            pre_error = str(exc)
+
+        row_peers = exchange_group_state(group, [pre_error, local_max_rows], "tp_ar_hc_rows")
+        if any(peer[0] is not None for peer in row_peers):
+            self.closed = True
+            raise CuteWorkspaceInitError(
+                f"TpArHcCuteWorkspace pre-check failed on a TP rank: {[p[0] for p in row_peers]}"
+            )
+
+        self.max_rows = min(int(peer[1]) for peer in row_peers)
         self.max_packed_rows = self.max_rows
         self.slot_bytes = self.max_rows * self.row_bytes
         self.buffer_bytes = 2 * self.slot_bytes
 
-        req_lamp = _default_lamport_rows(self.world_size) if max_lamport_rows is None else int(max_lamport_rows)
-        self.max_lamport_rows = max(0, min(self.max_rows, req_lamp))
+        self.max_lamport_rows = max(0, min(self.max_rows, req_lamp_cfg))
         self.lamport_plane_bytes = self.max_lamport_rows * self.row_bytes
         self.lamport_buffer_bytes = LAMPORT_SLOTS * (self.world_size - 1) * self.lamport_plane_bytes
 
@@ -1483,73 +1535,138 @@ class TpArHcCuteWorkspace:
             else min(self.max_lamport_rows, max(64, 384 // (self.world_size - 1)))
         )
 
-        self._symm_buf = self._symm_ctrl = None
-        self._symm_handles = []
-        self._ipc_bufs = self._ipc_ctrls = self._ipc_lamps = None
-        self.buf_peers = self.ctrl_peers = self.lamp_peers = None
-        self.multicast_ptr = self._self_ctrl_int = self._self_buf_int = self._self_lamp_int = self._peer0_lamp_int = 0
-
-        # Dummy tensors for uniform TVM-FFI signatures (untouched when const_expr disabled).
-        self._dummy_gamma = torch.empty((self.hc_hidden_size,), device=self.device, dtype=torch.bfloat16)
-        self._dummy_scale = torch.empty((1,), device=self.device, dtype=torch.float32)
-        self._dummy_down = torch.empty((1, self.hidden_size), device=self.device, dtype=torch.bfloat16)
-        self._dummy_ids_i32 = torch.empty((1, 1), device=self.device, dtype=torch.int32)
-        self._dummy_ids_i64 = torch.empty((1, 1), device=self.device, dtype=torch.int64)
-        self._dummy_wts = torch.empty((1, 1), device=self.device, dtype=torch.float32)
-
-        try:
-            with torch.cuda.device(self.device):
-                self._init_buffers(prefer_multicast=prefer_multicast)
-                torch.cuda.synchronize(self.device)
-                dist.barrier(group=group)
-        except Exception:
-            self._cleanup_partial_init()
-            raise
+        # Phase 1 & 2: phased symmetric-memory / raw CUDA IPC setup with bounded
+        # CPU-store voting at every boundary (no unbounded NCCL all_reduce/barrier).
+        with torch.cuda.device(self.device):
+            self._init_buffers(prefer_multicast=prefer_multicast)
 
     def _init_buffers(self, *, prefer_multicast: bool) -> None:
-        from flashinfer.comm import cuda_ipc
+        from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
 
-        if not (prefer_multicast and self._try_init_symm_mem()):
-            self._ipc_ctrls = cuda_ipc.create_shared_buffer(CTRL_WORDS * 8, self.group)
-            cuda_ipc.cudart.cudaMemset(ctypes.c_void_p(self._ipc_ctrls[self.rank]), 0, CTRL_WORDS * 8)
-            self._ipc_bufs = cuda_ipc.create_shared_buffer(self.buffer_bytes, self.group)
-            self.ctrl_peers = torch.tensor(self._ipc_ctrls, dtype=torch.int64, device=self.device)
-            self.buf_peers = torch.tensor(self._ipc_bufs, dtype=torch.int64, device=self.device)
-            self._self_ctrl_int = int(self._ipc_ctrls[self.rank])
-            self._self_buf_int = int(self._ipc_bufs[self.rank])
+        use_symm = bool(prefer_multicast and self._try_init_symm_mem())
+
+        needed: list[tuple[str, int]] = []
+        if not use_symm:
+            needed.append(("ctrl", CTRL_WORDS * 8))
+            needed.append(("buf", self.buffer_bytes))
             self.multicast_ptr = 0
-
         if self.max_lamport_rows > 0:
-            self._ipc_lamps = cuda_ipc.create_shared_buffer(self.lamport_buffer_bytes, self.group)
-            self.lamp_peers = torch.tensor(self._ipc_lamps, dtype=torch.int64, device=self.device)
-            self._self_lamp_int = int(self._ipc_lamps[self.rank])
-            self._peer0_lamp_int = int(self._ipc_lamps[1 - self.rank]) if self.world_size == 2 else 0
-            num_u4 = self.lamport_buffer_bytes // 16
-            grid = min(256, max(1, (num_u4 + 255) // 256))
-            with tvm_ffi.use_torch_stream():
-                _compile_lamport_init(self.world_size)(self.lamp_peers, Int32(self.rank), Int64(num_u4), Int32(grid))
+            needed.append(("lamp", self.lamport_buffer_bytes))
+
+        # Phase 1 (local-only): allocate dummy tensors and raw IPC buffers, zero
+        # ctrl, initialize local Lamport buffer, and export IPC handles BEFORE
+        # any peer sees them.
+        alloc_error: Optional[str] = None
+        local_ptrs: dict[str, ctypes.c_void_p] = {}
+        handles_hex: dict[str, str] = {}
+        try:
+            from flashinfer.comm import cuda_ipc
+
+            self._cuda_ipc = cuda_ipc
+            self._dummy_gamma = torch.empty((self.hc_hidden_size,), device=self.device, dtype=torch.bfloat16)
+            self._dummy_scale = torch.empty((1,), device=self.device, dtype=torch.float32)
+            self._dummy_down = torch.empty((1, self.hidden_size), device=self.device, dtype=torch.bfloat16)
+            self._dummy_ids_i32 = torch.empty((1, 1), device=self.device, dtype=torch.int32)
+            self._dummy_ids_i64 = torch.empty((1, 1), device=self.device, dtype=torch.int64)
+            self._dummy_wts = torch.empty((1, 1), device=self.device, dtype=torch.float32)
+
+            for name, nbytes in needed:
+                ptr = cuda_ipc.cudart.cudaMalloc(nbytes)
+                self._allocated_ipc.append(ptr)
+                local_ptrs[name] = ptr
+            if "ctrl" in local_ptrs:
+                cuda_ipc.cudart.cudaMemset(local_ptrs["ctrl"], 0, CTRL_WORDS * 8)
+            if "lamp" in local_ptrs:
+                tmp_lamp = torch.zeros((self.world_size,), dtype=torch.int64, device=self.device)
+                tmp_lamp[self.rank] = int(local_ptrs["lamp"].value)
+                num_u4 = self.lamport_buffer_bytes // 16
+                grid = min(256, max(1, (num_u4 + 255) // 256))
+                with tvm_ffi.use_torch_stream():
+                    _compile_lamport_init(self.world_size)(tmp_lamp, Int32(self.rank), Int64(num_u4), Int32(grid))
+            for name, ptr in local_ptrs.items():
+                handles_hex[name] = bytes(cuda_ipc.cudart.cudaIpcGetMemHandle(ptr)).hex()
+            torch.cuda.synchronize(self.device)
+        except Exception as exc:
+            alloc_error = str(exc)
+            self._release_local()
+
+        alloc_peers = exchange_group_state(
+            self.group, [alloc_error, handles_hex], "tp_ar_hc_ipc_alloc"
+        )
+        if any(peer[0] is not None for peer in alloc_peers):
+            self.closed = True
+            self._release_local()
+            raise CuteWorkspaceInitError(
+                f"TpArHcCuteWorkspace IPC allocation failed on a TP rank: {[p[0] for p in alloc_peers]}"
+            )
+
+        # Phase 2: import peer IPC handles and construct peer pointer tables.
+        # Every rank participates in the open vote so failures tear down safely.
+        open_error: Optional[str] = None
+        try:
+            cuda_ipc = self._cuda_ipc
+            shared_by_name: dict[str, list[int]] = {}
+            for name, _ in needed:
+                ptrs: list[int] = []
+                for rank in range(self.world_size):
+                    if rank == self.rank:
+                        ptrs.append(int(local_ptrs[name].value))
+                    else:
+                        raw_handle = bytes.fromhex(alloc_peers[rank][1][name])
+                        handle = cuda_ipc.cudaIpcMemHandle_t.from_buffer_copy(raw_handle)
+                        opened = cuda_ipc.cudart.cudaIpcOpenMemHandle(handle)
+                        self._opened_ipc.append(opened)
+                        ptrs.append(int(opened.value))
+                shared_by_name[name] = ptrs
+            if "ctrl" in shared_by_name:
+                self._ipc_ctrls = shared_by_name["ctrl"]
+                self._ipc_bufs = shared_by_name["buf"]
+                self.ctrl_peers = torch.tensor(self._ipc_ctrls, dtype=torch.int64, device=self.device)
+                self.buf_peers = torch.tensor(self._ipc_bufs, dtype=torch.int64, device=self.device)
+                self._self_ctrl_int = int(self._ipc_ctrls[self.rank])
+                self._self_buf_int = int(self._ipc_bufs[self.rank])
+            if "lamp" in shared_by_name:
+                self._ipc_lamps = shared_by_name["lamp"]
+                self.lamp_peers = torch.tensor(self._ipc_lamps, dtype=torch.int64, device=self.device)
+                self._self_lamp_int = int(self._ipc_lamps[self.rank])
+                self._peer0_lamp_int = int(self._ipc_lamps[1 - self.rank]) if self.world_size == 2 else 0
+            torch.cuda.synchronize(self.device)
+        except Exception as exc:
+            open_error = str(exc)
+
+        open_peers = exchange_group_state(self.group, open_error, "tp_ar_hc_ipc_open")
+        if any(err is not None for err in open_peers):
+            self.closed = True
+            self._release_shared()
+            raise CuteWorkspaceInitError(
+                f"TpArHcCuteWorkspace IPC open failed on a TP rank: {open_peers}"
+            )
 
     def _try_init_symm_mem(self) -> bool:
-        try:
-            import torch.distributed._symmetric_memory as symm_mem
+        from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
 
-            from rtp_llm.models_py.distributed.symm_mem import _agree_across_group, _symm_mem_short_socket_dir
-        except Exception:
-            return False
-
+        symm_mem = None
+        short_socket_dir_fn = None
         buf = ctrl = None
         local_ok = True
         try:
+            import torch.distributed._symmetric_memory as _symm_mem
+
+            from rtp_llm.models_py.distributed.symm_mem import _symm_mem_short_socket_dir
+
+            symm_mem = _symm_mem
+            short_socket_dir_fn = _symm_mem_short_socket_dir
             buf = symm_mem.empty((self.buffer_bytes // 2,), dtype=torch.bfloat16, device=self.device)
             ctrl = symm_mem.empty((CTRL_WORDS,), dtype=torch.int64, device=self.device)
             ctrl.zero_()
+            torch.cuda.synchronize(self.device)
         except Exception as exc:
             logging.info("TpArHcCuteWorkspace symm_mem alloc failed (%s); using cuda_ipc", exc)
             local_ok = False
-        if not _agree_across_group(self.group, local_ok, "tp_ar_hc_symm_alloc"):
+        if not all(exchange_group_state(self.group, local_ok, "tp_ar_hc_symm_alloc")):
             return False
 
-        sock_dir = _symm_mem_short_socket_dir()
+        sock_dir = short_socket_dir_fn()
         sock_vars = ("TMPDIR", "TEMP", "TEMPDIR")
         saved = {v: os.environ.get(v) for v in sock_vars}
         h_buf = h_ctrl = None
@@ -1557,10 +1674,28 @@ class TpArHcCuteWorkspace:
             if sock_dir is not None:
                 for v in sock_vars:
                     os.environ[v] = sock_dir
-            h_buf = symm_mem.rendezvous(buf, group=self.group)
-            h_ctrl = symm_mem.rendezvous(ctrl, group=self.group)
-        except Exception as exc:
-            logging.info("TpArHcCuteWorkspace symm_mem rendezvous failed (%s)", exc)
+            try:
+                h_buf = symm_mem.rendezvous(buf, group=self.group)
+            except Exception as exc:
+                logging.info("TpArHcCuteWorkspace symm_mem buf rendezvous failed (%s)", exc)
+            buf_ok = (
+                h_buf is not None
+                and len(h_buf.buffer_ptrs) == self.world_size
+                and all(int(p) != 0 for p in h_buf.buffer_ptrs)
+            )
+            if not all(exchange_group_state(self.group, buf_ok, "tp_ar_hc_symm_rdv_buf")):
+                return False
+            try:
+                h_ctrl = symm_mem.rendezvous(ctrl, group=self.group)
+            except Exception as exc:
+                logging.info("TpArHcCuteWorkspace symm_mem ctrl rendezvous failed (%s)", exc)
+            ctrl_ok = (
+                h_ctrl is not None
+                and len(h_ctrl.buffer_ptrs) == self.world_size
+                and all(int(p) != 0 for p in h_ctrl.buffer_ptrs)
+            )
+            if not all(exchange_group_state(self.group, ctrl_ok, "tp_ar_hc_symm_rdv_ctrl")):
+                return False
         finally:
             for v, old in saved.items():
                 if old is None:
@@ -1568,66 +1703,108 @@ class TpArHcCuteWorkspace:
                 else:
                     os.environ[v] = old
 
-        rdv_ok = (
-            h_buf is not None
-            and h_ctrl is not None
-            and len(h_buf.buffer_ptrs) == self.world_size
-            and len(h_ctrl.buffer_ptrs) == self.world_size
-            and all(int(p) != 0 for p in h_buf.buffer_ptrs)
-            and all(int(p) != 0 for p in h_ctrl.buffer_ptrs)
+        mc_ok = all(
+            exchange_group_state(self.group, int(h_buf.multicast_ptr) != 0, "tp_ar_hc_symm_mc")
         )
-        if not _agree_across_group(self.group, rdv_ok, "tp_ar_hc_symm_rdv"):
+        ptrs_ok = True
+        try:
+            buf_peers = torch.tensor([int(p) for p in h_buf.buffer_ptrs], dtype=torch.int64, device=self.device)
+            ctrl_peers = torch.tensor([int(p) for p in h_ctrl.buffer_ptrs], dtype=torch.int64, device=self.device)
+        except Exception as exc:
+            logging.info("TpArHcCuteWorkspace symm_mem ptr table alloc failed (%s)", exc)
+            buf_peers = ctrl_peers = None
+            ptrs_ok = False
+        if not all(exchange_group_state(self.group, ptrs_ok, "tp_ar_hc_symm_ptrs")):
             return False
 
-        mc_ok = _agree_across_group(self.group, int(h_buf.multicast_ptr) != 0, "tp_ar_hc_symm_mc")
         self._symm_buf, self._symm_ctrl, self._symm_handles = buf, ctrl, [h_buf, h_ctrl]
-        self.buf_peers = torch.tensor([int(p) for p in h_buf.buffer_ptrs], dtype=torch.int64, device=self.device)
-        self.ctrl_peers = torch.tensor([int(p) for p in h_ctrl.buffer_ptrs], dtype=torch.int64, device=self.device)
+        self.buf_peers = buf_peers
+        self.ctrl_peers = ctrl_peers
         self._self_buf_int = int(h_buf.buffer_ptrs[self.rank])
         self._self_ctrl_int = int(h_ctrl.buffer_ptrs[self.rank])
         self.multicast_ptr = int(h_buf.multicast_ptr) if mc_ok else 0
         return True
 
-    def _release_resources(self, *, collective: bool) -> None:
+    def _close_local(self) -> bool:
         try:
             torch.cuda.synchronize(self.device)
         except Exception:
             pass
-        if collective and dist.is_initialized():
-            try:
-                dist.barrier(group=self.group)
-            except Exception:
-                pass
-        try:
-            from flashinfer.comm import cuda_ipc
-
-            for attr in ("_ipc_lamps", "_ipc_bufs", "_ipc_ctrls"):
-                ptrs = getattr(self, attr, None)
-                if ptrs is not None:
-                    try:
-                        if collective:
-                            cuda_ipc.free_shared_buffer(ptrs, self.group)
-                        elif len(ptrs) > self.rank and ptrs[self.rank]:
-                            cuda_ipc.cudart.cudaFree(ctypes.c_void_p(ptrs[self.rank]))
-                    except Exception:
-                        pass
-                    setattr(self, attr, None)
-        except Exception:
-            pass
+        closed = True
+        cuda_ipc = self._cuda_ipc
+        if self._opened_ipc:
+            pending = []
+            for pointer in self._opened_ipc:
+                try:
+                    if cuda_ipc is not None:
+                        cuda_ipc.cudart.cudaIpcCloseMemHandle(pointer)
+                except Exception:
+                    closed = False
+                    pending.append(pointer)
+                    logging.exception("Failed to close TpArHcCuteWorkspace IPC mapping")
+            self._opened_ipc = pending
+        self._ipc_lamps = self._ipc_bufs = self._ipc_ctrls = None
         self._symm_handles = []
         self._symm_buf = self._symm_ctrl = None
         self.buf_peers = self.ctrl_peers = self.lamp_peers = None
+        return closed
+
+    def _free_local(self) -> None:
+        cuda_ipc = self._cuda_ipc
+        if not self._allocated_ipc or cuda_ipc is None:
+            self._allocated_ipc = []
+            return
+        pending = []
+        for pointer in self._allocated_ipc:
+            try:
+                cuda_ipc.cudart.cudaFree(pointer)
+            except Exception:
+                pending.append(pointer)
+                logging.exception("Failed to free TpArHcCuteWorkspace IPC allocation")
+        self._allocated_ipc = pending
+
+    def _release_local(self) -> None:
+        # Before handles are exchanged, no peer can have imported this memory.
+        if self._close_local():
+            self._free_local()
+
+    def _release_shared(self) -> None:
+        from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
+
+        # CUDA requires every importer to close before the exporter frees.
+        closed = self._close_local()
+        try:
+            peers_closed = exchange_group_state(self.group, closed, "tp_ar_hc_ipc_close")
+        except Exception:
+            peers_closed = [False]
+        if all(peers_closed):
+            self._free_local()
+        else:
+            # Retain exported IPC allocations until process exit rather than freeing
+            # a segment another rank may still have mapped.
+            if self._allocated_ipc:
+                _PROCESS_LIFETIME_CUTE_IPC.extend(self._allocated_ipc)
+                self._allocated_ipc = []
+            logging.error(
+                "Retaining TpArHcCuteWorkspace IPC allocations: a TP rank could not close mappings"
+            )
 
     def _cleanup_partial_init(self) -> None:
-        """Non-collective local teardown safe when a subset of ranks fails during init."""
+        """Non-collective local teardown safe when a subset of ranks fails without group close."""
         self.closed = True
-        self._release_resources(collective=False)
+        self._close_local()
+        if self._allocated_ipc:
+            _PROCESS_LIFETIME_CUTE_IPC.extend(self._allocated_ipc)
+            self._allocated_ipc = []
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
-        self._release_resources(collective=True)
+        if dist.is_initialized():
+            self._release_shared()
+        else:
+            self._cleanup_partial_init()
 
     def precompile_serving_kernels(self) -> None:
         """Precompile all runtime serving variants ahead of CUDA Graph capture & first prefill."""
@@ -1653,21 +1830,69 @@ class TpArHcCuteWorkspace:
                         transport, packed_dual, False, collect_amax, self.enable_pdl,
                     )
 
+    def _precompile_probe_kernels(self, epoch_mode: str) -> None:
+        single_col = _threads_for_hidden(self.hidden_size) == (self.hidden_size // 8)
+        if self.lamp_peers is not None and self.max_lamport_rows >= 1:
+            max_branch_rows = (self.sm_count * 4) // self.hc_mult
+            _compile_lamport_kernel(
+                self.world_size, self.hidden_size, self.hc_mult,
+                single_col and (1 <= max_branch_rows),
+                "single", True, False, self.enable_pdl, False,
+            )
+        _compile_epoch2slot_kernel(
+            self.world_size, self.hidden_size, self.hc_mult,
+            epoch_mode, False, True, False, self.enable_pdl,
+        )
+
     def probe(self) -> None:
         """Verify live P2P/IPC/NVLS execution and precompile serving kernels at startup."""
-        with torch.cuda.device(self.device):
-            probe_x = torch.zeros((1, self.hc_hidden_size), device=self.device, dtype=torch.bfloat16)
-            probe_s = torch.zeros((1, self.hidden_size), device=self.device, dtype=torch.bfloat16)
-            probe_g = torch.zeros((1, self.hc_mult), device=self.device, dtype=torch.bfloat16)
-            if self.lamp_peers is not None and self.max_lamport_rows >= 1:
-                self.inject_only(probe_x, probe_s, probe_g, force_mode="lamport")
-            epoch_mode = (
-                "tma_pull" if self.world_size == 2 else ("nvls_twoshot" if self.multicast_ptr != 0 else "tma_twoshot")
+        from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
+
+        epoch_mode = (
+            "tma_pull"
+            if self.world_size == 2
+            else ("nvls_twoshot" if self.multicast_ptr != 0 else "tma_twoshot")
+        )
+        # Phase 3 (local-only): allocate probe inputs and JIT-compile both probe
+        # and serving kernels BEFORE any rank launches a cross-GPU kernel.
+        prep_error: Optional[str] = None
+        probe_x = probe_s = probe_g = None
+        try:
+            with torch.cuda.device(self.device):
+                probe_x = torch.zeros((1, self.hc_hidden_size), device=self.device, dtype=torch.bfloat16)
+                probe_s = torch.zeros((1, self.hidden_size), device=self.device, dtype=torch.bfloat16)
+                probe_g = torch.zeros((1, self.hc_mult), device=self.device, dtype=torch.bfloat16)
+                self._precompile_probe_kernels(epoch_mode)
+                self.precompile_serving_kernels()
+        except Exception as exc:
+            prep_error = str(exc)
+
+        prep_peers = exchange_group_state(self.group, prep_error, "tp_ar_hc_probe_prep")
+        if any(err is not None for err in prep_peers):
+            self.closed = True
+            self._release_shared()
+            raise CuteWorkspaceInitError(
+                f"TpArHcCuteWorkspace probe precompile failed on a TP rank: {prep_peers}"
             )
-            self.inject_only(probe_x, probe_s, probe_g, force_mode=epoch_mode)
-            self.precompile_serving_kernels()
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.group)
+
+        # Phase 4: live cross-GPU probe + bounded completion vote (no dist.barrier).
+        run_error: Optional[str] = None
+        try:
+            with torch.cuda.device(self.device):
+                if self.lamp_peers is not None and self.max_lamport_rows >= 1:
+                    self.inject_only(probe_x, probe_s, probe_g, force_mode="lamport")
+                self.inject_only(probe_x, probe_s, probe_g, force_mode=epoch_mode)
+                torch.cuda.synchronize(self.device)
+        except Exception as exc:
+            run_error = str(exc)
+
+        run_peers = exchange_group_state(self.group, run_error, "tp_ar_hc_probe_run")
+        if any(err is not None for err in run_peers):
+            self.closed = True
+            self._release_shared()
+            raise CuteWorkspaceInitError(
+                f"TpArHcCuteWorkspace live probe failed on a TP rank: {run_peers}"
+            )
 
     def _is_bf16(self, t, *, align: int = 16) -> bool:
         return (

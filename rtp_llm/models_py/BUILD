@@ -507,6 +507,7 @@ py_library(
         "kernels/cuda/qsa/sparse_prefill_bitmap.py",
         "kernels/cuda/qsa/sparse_prefill_sm90.py",
         "kernels/cuda/qsa/qsa_topk_triton.py",
+        "modules/qwen4_exp/qsa/prefill_filtered_topk.py",
     ],
     data = ["//rtp_llm:__init__.py"],
     visibility = ["//visibility:public"],

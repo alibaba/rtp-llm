@@ -187,6 +187,7 @@ def _create_cute_workspace(
     hc_mult: int,
 ):
     from rtp_llm.models_py.modules.qwen4_exp.tp_ar_hc_cute import (
+        CuteWorkspaceInitError,
         TpArHcCuteWorkspace,
     )
 
@@ -199,36 +200,50 @@ def _create_cute_workspace(
         prefer_multicast=(world_size > 2),
         enable_pdl=None,
     )
-    ws.probe()
+    try:
+        ws.probe()
+    except CuteWorkspaceInitError:
+        raise
+    except Exception:
+        ws._cleanup_partial_init()
+        raise
     return ws
 
 
 def _tp_peers_can_access(group, device: torch.device) -> bool:
+    from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
+
     world_size = dist.get_world_size(group)
     if not (2 <= world_size <= 8):
         return False
     boot_path = Path("/proc/sys/kernel/random/boot_id")
     boot_id = boot_path.read_text().strip() if boot_path.is_file() else ""
-    info = (socket.gethostname(), boot_id, os.getuid(), int(device.index))
-    peers = [None] * world_size
-    dist.all_gather_object(peers, info, group=group)
+    info = [socket.gethostname(), boot_id, os.getuid(), int(device.index)]
+    peers = exchange_group_state(group, info, "tp_ar_hc_peers")
     host0, boot0, uid0, _ = peers[0]
     dev_count = torch.cuda.device_count()
     devs = []
+    local_ok = True
     for h, b, u, d in peers:
         if (h, b, u) != (host0, boot0, uid0) or not (0 <= d < dev_count):
-            return False
+            local_ok = False
+            break
         devs.append(d)
-    if len(set(devs)) != world_size:
-        return False
-    my_dev = int(device.index)
-    for d in devs:
-        if d != my_dev and not (
-            torch.cuda.can_device_access_peer(my_dev, d)
-            and torch.cuda.can_device_access_peer(d, my_dev)
-        ):
-            return False
-    return True
+    if local_ok and len(set(devs)) != world_size:
+        local_ok = False
+    if local_ok:
+        my_dev = int(device.index)
+        try:
+            for d in devs:
+                if d != my_dev and not (
+                    torch.cuda.can_device_access_peer(my_dev, d)
+                    and torch.cuda.can_device_access_peer(d, my_dev)
+                ):
+                    local_ok = False
+                    break
+        except Exception:
+            local_ok = False
+    return all(exchange_group_state(group, local_ok, "tp_ar_hc_p2p"))
 
 
 def prepare_tp2_ar_hc_workspace(

@@ -591,6 +591,17 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         self.assertEqual(clone.layer_idx, 7)
         self.assertTrue(clone.use_ep_shared_allreduce)
         self.assertFalse(clone.use_unified_tp_allreduce)
+        clone.gate = Mock(return_value=torch.zeros(2, 256))
+        clone.group_topk = Mock(
+            return_value=(torch.ones(2, 8), torch.zeros(2, 8, dtype=torch.int32))
+        )
+        clone._route(torch.zeros(2, 4))
+        clone.group_topk.assert_called_once()
+        kwargs = clone.group_topk.call_args.kwargs
+        self.assertEqual(kwargs["renormalize"], layer.renormalize)
+        self.assertEqual(kwargs["n_group"], layer.num_expert_group)
+        self.assertEqual(kwargs["topk_group"], layer.topk_group)
+        self.assertEqual(kwargs["routed_scaling_factor"], layer.routed_scaling_factor)
 
     def test_specialized_models_delegate_main_fmha_with_valid_super_dispatch(self):
         sentinel = object()

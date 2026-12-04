@@ -82,9 +82,13 @@ class OpenaiComparer(BaseComparer):
             choices = []
             usage = None
             for response in responses:
-                response_json = json.loads(
-                    response.decode("utf-8")[6:]
-                )  # remove `data: `
+                line = response.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:") :].strip()
+                if payload == "[DONE]":
+                    break
+                response_json = json.loads(payload)
                 res_choices = response_json.get("choices")
                 if choices == []:
                     choices = res_choices

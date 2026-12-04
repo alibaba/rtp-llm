@@ -232,11 +232,54 @@ class TpRegisteredInputTest(unittest.TestCase):
         tp_reduce.install_target_graph_all_reduce(attention, mlp)
         self.assertIs(attention.tp_all_reduce, tp_reduce.all_reduce_target_graph)
         self.assertIs(mlp.tp_all_reduce, tp_reduce.all_reduce_target_graph)
-        self.assertIs(router.tp_all_reduce, tp_reduce.all_reduce_target_graph)
+        self.assertIs(router.tp_all_reduce, tp_reduce.all_reduce_standalone)
         other = SimpleNamespace()
         mlp.fused_moe.router = other
         tp_reduce.install_target_graph_all_reduce(attention, mlp)
         self.assertFalse(hasattr(other, "tp_all_reduce"))
+
+    def test_nvfp4_cutlass_router_reducer_never_defers_under_active_slot(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+            PureTpRouterNvfp4Cutlass,
+        )
+
+        router = PureTpRouterNvfp4Cutlass.__new__(PureTpRouterNvfp4Cutlass)
+        attention = SimpleNamespace()
+        mlp = SimpleNamespace(fused_moe=SimpleNamespace(router=router))
+        tp_reduce.install_target_graph_all_reduce(attention, mlp)
+        tensor = SimpleNamespace(is_cuda=False)
+        group = tp_reduce.collective_torch.Group.TP
+        with (
+            patch.object(
+                tp_reduce,
+                "try_defer_sublayer_tp2",
+                side_effect=AssertionError("router reduction must not defer"),
+            ),
+            patch.object(
+                tp_reduce.collective_torch, "all_reduce", return_value=tensor
+            ) as ar,
+        ):
+            out = router.tp_all_reduce(tensor, group)
+        self.assertIs(out, tensor)
+        ar.assert_called_once_with(tensor, group)
+
+        target_reduce = tp_reduce.Qwen4TargetReduce.__new__(tp_reduce.Qwen4TargetReduce)
+        target_reduce.active = False
+        target_reduce.closed = False
+        tp_reduce.install_target_graph_all_reduce(attention, mlp, dispatch=target_reduce)
+        with (
+            patch.object(
+                tp_reduce,
+                "try_defer_sublayer_tp2",
+                side_effect=AssertionError("router reduction must not defer"),
+            ),
+            patch.object(
+                tp_reduce.collective_torch, "all_reduce", return_value=tensor
+            ) as ar,
+        ):
+            out = router.tp_all_reduce(tensor, group)
+        self.assertIs(out, tensor)
+        ar.assert_called_once_with(tensor, group)
 
     def test_routed_finalizer_uses_scoped_dispatch_but_preserves_skip_and_tp1(self):
         from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (

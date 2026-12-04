@@ -656,7 +656,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         and (capturing or not qsa_strict_validation_enabled())
                     )
                     defer_decode_ok = (
-                        not bool(fmha_impl.is_prefill)
+                        type(fmha_impl) is SparseGqaFmhaImpl
+                        and not bool(fmha_impl.is_prefill)
                         and hidden_states.ndim == 2
                         and 1 <= hidden_states.shape[0] <= 512
                         and fmha_impl.head_num == 12
@@ -1272,7 +1273,10 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             mlp_defer_token = _moe_tp2_defer_slot.set(
                 _DeferSlot(
                     tp2_ws,
-                    allow_single=not getattr(self.mlp, "use_ep_shared_allreduce", False),
+                    allow_single=(
+                        getattr(self.mlp, "shared_expert", None) is None
+                        or bool(getattr(self.mlp, "use_unified_tp_allreduce", False))
+                    ),
                 )
             )
         mlp_prequant_token = (

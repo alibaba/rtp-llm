@@ -355,9 +355,10 @@ def validate_qwen4_runtime(config, parallelism):
             or pc.world_size != tp
             or pc.ep_size != 1
             or pc.dp_size != 1
+            or pc.pp_size != 1
             or pc.get_ffn_tp_size() != tp
-            or pc.ffn_sp_size != 1
-            or pc.ffn_disaggregate_config.enable_ffn_disaggregate
+            or pc.prefill_cp_config.is_enabled()
+            or pc.prefill_cp_config.is_prefill_enabled()
             or config.eplb_config.enable_eplb()
         ):
             raise RuntimeError(

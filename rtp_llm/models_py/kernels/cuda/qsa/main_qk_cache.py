@@ -34,11 +34,27 @@ def _main_qk_norm_rope_cache(
     HAS_SCALES: tl.constexpr = True,
     HAS_POS: tl.constexpr = True,
     PDL: tl.constexpr = False,
+    PRE_READY_META: tl.constexpr = False,
 ):
     row, head = tl.program_id(0), tl.program_id(1)
     lane = tl.arange(0, 32)
     column = lane * 4
     base = row * STRIDE + head * 256
+    frequency = lane
+    # Match the native CUDA --use_fast_math sequence, including
+    # approximate division and trig. libdevice pow/sin/cos use
+    # different rounding and fail BF16 KV byte parity.
+    log_base = tl.inline_asm_elementwise(
+        "lg2.approx.ftz.f32 $0, $1;",
+        constraints="=f,f",
+        args=[tl.full((), BASE, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    denominator = tl.exp2((frequency.to(tl.float32) / 32.0) * log_base)
+    if PDL and not PRE_READY_META:
+        tl.extra.cuda.gdc_wait()
     length = tl.load(LENS + row)
     logical_position = length - 1
     page = logical_position // PAGE_SIZE
@@ -54,7 +70,6 @@ def _main_qk_norm_rope_cache(
     valid_page = page_in_table & (physical >= 0) & (physical < PAGES)
     physical_i64 = physical.to(tl.int64)
     page_slot = logical_position % PAGE_SIZE
-    frequency = lane
     if HAS_POS:
         axis = tl.where(
             (frequency % 3 == 1) & (frequency < H_SECTION * 3),
@@ -67,18 +82,6 @@ def _main_qk_norm_rope_cache(
         position = tl.where(position > 0, position, logical_position.to(tl.float32))
     else:
         position = logical_position.to(tl.float32)
-    # Match the native CUDA --use_fast_math sequence, including
-    # approximate division and trig. libdevice pow/sin/cos use
-    # different rounding and fail BF16 KV byte parity.
-    log_base = tl.inline_asm_elementwise(
-        "lg2.approx.ftz.f32 $0, $1;",
-        constraints="=f,f",
-        args=[tl.full((), BASE, tl.float32)],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-    denominator = tl.exp2((frequency.to(tl.float32) / 32.0) * log_base)
     angle = tl.inline_asm_elementwise(
         "div.approx.ftz.f32 $0, $1, $2;",
         constraints="=f,f,f",
@@ -103,7 +106,7 @@ def _main_qk_norm_rope_cache(
         is_pure=True,
         pack=1,
     )
-    if PDL:
+    if PDL and PRE_READY_META:
         tl.extra.cuda.gdc_wait()
     a0 = tl.load(QKV + base + column).to(tl.float32)
     a1 = tl.load(QKV + base + column + 1).to(tl.float32)

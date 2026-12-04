@@ -27,3 +27,4 @@ class PagedInputs:
     block_table: torch.Tensor
     page_size: int
     validated_cache_blocks: Optional[int] = None
+    kv_lens_pre_ready: bool = False

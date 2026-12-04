@@ -972,6 +972,19 @@ def _build_step_writer_geometry(
         batch_size=len(host_lengths),
         device=cu_seqlens.device,
     )
+    host_kv_table = getattr(
+        context.indexer_kv_inputs, "kv_cache_kernel_block_id", None
+    )
+    if not isinstance(host_kv_table, torch.Tensor) or host_kv_table.device.type != "cpu":
+        host_kv_table = None
+    host_state_table = getattr(
+        context.indexer_state_inputs, "kv_cache_block_id", None
+    )
+    if (
+        not isinstance(host_state_table, torch.Tensor)
+        or host_state_table.device.type != "cpu"
+    ):
+        host_state_table = None
     geometry = build_indexer_writer_geometry(
         cu_seqlens,
         start_positions,
@@ -987,6 +1000,8 @@ def _build_step_writer_geometry(
         invalid_block_policy="raise",
         host_lengths=host_lengths,
         host_prefixes=host_prefixes,
+        host_kv_table=host_kv_table,
+        host_state_table=host_state_table,
         trusted_tables=trusted_tables,
     )
     if not (geometry.state_slots_unique or geometry.state_ring_wrap):

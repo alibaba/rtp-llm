@@ -37,6 +37,7 @@ class MainQkCacheWrite:
     table: torch.Tensor
     page_size: int = 128
     cache_page_stride: int = 65536
+    pre_ready_meta: bool = False
 
     def run(self):
         qkv, norm = self.qkv, self.norm
@@ -73,6 +74,7 @@ class MainQkCacheWrite:
             HAS_SCALES=has_scales,
             HAS_POS=has_pos,
             PDL=pdl,
+            PRE_READY_META=self.pre_ready_meta,
             num_warps=1,
             enable_fp_fusion=False,
             launch_pdl=pdl,
@@ -236,4 +238,5 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         table,
         page_size=page_size,
         cache_page_stride=cache_page_stride,
+        pre_ready_meta=bool(getattr(plan, "kv_lens_pre_ready", False)),
     )

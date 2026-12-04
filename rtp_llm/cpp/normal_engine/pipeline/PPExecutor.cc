@@ -1028,8 +1028,11 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                     draft_input, hidden_states, proposal_rows, cp_enabled);
 
                 if (role_type_ == RoleType::PREFILL) {
-                    output.proposals.all_probs = draft_sample.all_probs.unsqueeze(1);
-                    output.hidden_states       = std::move(draft_last_hidden_states);
+                    if (draft_sample.all_probs.defined()) {
+                        output.proposals.all_probs = draft_sample.all_probs.unsqueeze(1);
+                    }
+                    output.proposals.token_ids_are_point_mass = !draft_sample.all_probs.defined();
+                    output.hidden_states                      = std::move(draft_last_hidden_states);
                 } else {
                     batch_stream_processor_->prepareDraftDecodeAfterPrefill(
                         draft_input, draft_last_hidden_states, draft_tokens);

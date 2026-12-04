@@ -137,6 +137,7 @@ models_py_test(
 models_py_test(
     name = "sparse_paged_trust_test",
     src = "sparse_paged_trust_test.py",
+    deps = ["//rtp_llm/models_py/kernels/cuda/qsa/test/reference:sparse_paged_reference"],
     gpu = "H20_CU13",
 )
 

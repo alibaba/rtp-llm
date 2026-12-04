@@ -332,6 +332,53 @@ def writer_geometry_applies(
     return True
 
 
+def _host_tables_have_duplicate_blocks(
+    kv_table: torch.Tensor,
+    state_table: torch.Tensor,
+    lengths: Sequence[int],
+    prefixes: Sequence[int],
+    *,
+    ratio: int,
+    kv_tokens_per_block: int,
+    state_tokens_per_block: int,
+    kv_pool_blocks: int,
+    state_pool_blocks: int,
+) -> bool:
+    """Host-side alias check for written physical KV/state blocks (zero GPU sync)."""
+    state_rows = state_table.tolist()
+    kv_rows = kv_table.tolist()
+    state_width = int(state_table.shape[1])
+    kv_width = int(kv_table.shape[1])
+    seen_state: set[int] = set()
+    seen_kv: set[int] = set()
+    for req_idx, (prefix, length) in enumerate(zip(prefixes, lengths)):
+        if length <= 0:
+            continue
+        last_pos = prefix + length - 1
+        state_row = state_rows[req_idx]
+        first_state_blk = prefix // state_tokens_per_block
+        last_state_blk = last_pos // state_tokens_per_block
+        for blk in range(max(0, first_state_blk), min(state_width, last_state_blk + 1)):
+            pid = int(state_row[blk])
+            if 0 < pid < state_pool_blocks:
+                if pid in seen_state:
+                    return True
+                seen_state.add(pid)
+        rem = prefix % ratio
+        first_comp = prefix + ((ratio - 1 - rem) % ratio)
+        if first_comp <= last_pos:
+            kv_row = kv_rows[req_idx]
+            first_kv_blk = first_comp // kv_tokens_per_block
+            last_kv_blk = last_pos // kv_tokens_per_block
+            for blk in range(max(0, first_kv_blk), min(kv_width, last_kv_blk + 1)):
+                pid = int(kv_row[blk])
+                if 0 < pid < kv_pool_blocks:
+                    if pid in seen_kv:
+                        return True
+                    seen_kv.add(pid)
+    return False
+
+
 def build_indexer_writer_geometry(
     cu_seqlens: torch.Tensor,
     start_positions: torch.Tensor,
@@ -348,6 +395,8 @@ def build_indexer_writer_geometry(
     invalid_block_policy: InvalidBlockPolicy,
     host_lengths: Optional[Sequence[int]] = None,
     host_prefixes: Optional[Sequence[int]] = None,
+    host_kv_table: Optional[torch.Tensor] = None,
+    host_state_table: Optional[torch.Tensor] = None,
     device_positions: Optional[torch.Tensor] = None,
     device_block_starts: Optional[torch.Tensor] = None,
     trusted_tables: bool = False,
@@ -701,10 +750,12 @@ def build_indexer_writer_geometry(
 
     # Host facts only: with the step's length mirror the uniqueness verdict is
     # pure host arithmetic; without it the conservative False keeps the legacy
-    # write path (no device readback here, ever).
+    # write path (no device readback here when host block mirrors are supplied).
     host_length_values = lengths_values if host_lengths_known else []
     state_slots_unique = bool(
-        host_length_values and max(host_length_values) <= state_ring_entries
+        device_positions is None
+        and host_length_values
+        and max(host_length_values) <= state_ring_entries
     )
     # The monotone ring-wrap batch form needs the last write per slot to be
     # the maximum position mapping to it.  Positions are structurally
@@ -714,51 +765,67 @@ def build_indexer_writer_geometry(
     # came from the structural chain; re-deriving monotonicity of an override
     # would need a host sync.
     state_ring_wrap = device_positions is None
-    if state_slots_unique:
-        # The full-shape masked-scatter write is exact only when no two rows
-        # resolve to the same destination slot.  Within one request that holds
-        # whenever the request spans at most ``state_ring_entries`` new tokens
-        # (consecutive positions); across requests it is the allocator's
-        # per-request block disjointness.  Enforce both once per step with an
-        # async device assert instead of a host sync: a violation is a broken
-        # engine/allocator invariant and traps fail-stop, matching
-        # ``qsa_assert_valid``'s contract.
-        sorted_state = torch.sort(state_slots_safe).values
-        qsa_assert_valid(
-            ~torch.any(
+    if state_slots_unique or state_ring_wrap:
+        # Multi-sequence requests (e.g. num_return_sequences > 1) legally share
+        # physical prefix blocks across rows in the same prefill batch.  Detect
+        # shared/duplicate destinations and decline the fast paths (falling back
+        # to legacy ``_last_write_per_slot`` dedup) rather than trapping the
+        # process with a fatal device assert.
+        cpu_kv_table = (
+            host_kv_table
+            if (
+                isinstance(host_kv_table, torch.Tensor)
+                and host_kv_table.device.type == "cpu"
+                and host_kv_table.dim() == 2
+                and host_kv_table.shape[0] == batch_size
+            )
+            else (kv_block_table if kv_block_table.device.type == "cpu" else None)
+        )
+        cpu_state_table = (
+            host_state_table
+            if (
+                isinstance(host_state_table, torch.Tensor)
+                and host_state_table.device.type == "cpu"
+                and host_state_table.dim() == 2
+                and host_state_table.shape[0] == batch_size
+            )
+            else (
+                state_block_table if state_block_table.device.type == "cpu" else None
+            )
+        )
+        if (
+            host_lengths_known
+            and device_positions is None
+            and cpu_kv_table is not None
+            and cpu_state_table is not None
+        ):
+            has_duplicate = _host_tables_have_duplicate_blocks(
+                cpu_kv_table,
+                cpu_state_table,
+                lengths_values,
+                prefixes_values,
+                ratio=ratio,
+                kv_tokens_per_block=kv_tokens_per_block,
+                state_tokens_per_block=state_tokens_per_block,
+                kv_pool_blocks=kv_pool_blocks,
+                state_pool_blocks=state_pool_blocks,
+            )
+            if has_duplicate:
+                state_slots_unique = False
+                state_ring_wrap = False
+        elif device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            state_slots_unique = False
+            state_ring_wrap = False
+        else:
+            state_dest = state_slots_safe if state_slots_unique else state_tail_slots
+            sorted_state = torch.sort(state_dest).values
+            sorted_kv = torch.sort(kv_write_slots).values
+            has_dup = torch.any(
                 (sorted_state[1:] == sorted_state[:-1]) & (sorted_state[1:] > 0)
-            ),
-            "indexer writer state destinations must be unique; the state block "
-            "table shares a physical block across requests",
-        )
-        sorted_kv = torch.sort(kv_write_slots).values
-        qsa_assert_valid(
-            ~torch.any((sorted_kv[1:] == sorted_kv[:-1]) & (sorted_kv[1:] > 0)),
-            "indexer writer KV destinations must be unique; the KV block table "
-            "shares a physical block across requests",
-        )
-    elif state_ring_wrap:
-        # Same fail-stop contract for the batch form: within one request the
-        # tail rows of a block hit distinct ring offsets and distinct logical
-        # blocks mean distinct physical blocks, so a duplicate tail
-        # destination is a broken block table; across requests it is the
-        # allocator's per-request block disjointness.  The KV side needs no
-        # dedup for the same reason as the unique-slot form (one slot per
-        # completed group).
-        sorted_tail = torch.sort(state_tail_slots).values
-        qsa_assert_valid(
-            ~torch.any(
-                (sorted_tail[1:] == sorted_tail[:-1]) & (sorted_tail[1:] > 0)
-            ),
-            "indexer writer state ring-wrap destinations must be unique; "
-            "the state block table reuses a physical block",
-        )
-        sorted_kv = torch.sort(kv_write_slots).values
-        qsa_assert_valid(
-            ~torch.any((sorted_kv[1:] == sorted_kv[:-1]) & (sorted_kv[1:] > 0)),
-            "indexer writer KV destinations must be unique; the KV block table "
-            "shares a physical block across requests",
-        )
+            ) | torch.any((sorted_kv[1:] == sorted_kv[:-1]) & (sorted_kv[1:] > 0))
+            if bool(has_dup.item()):
+                state_slots_unique = False
+                state_ring_wrap = False
 
     if not host_arithmetic:
         batch_lengths = (cu[1:] - cu[:-1]).to(torch.long)

@@ -215,6 +215,42 @@ class OpenaiComparerMinimumAuxInfoTest(unittest.TestCase):
                 )
                 self.assertIn("minimum aux_info", raised.exception.message)
 
+    def test_streaming_curl_response_skips_done_sentinel(self):
+        qr_info = copy.deepcopy(self.qr_info)
+        qr_info["query"]["stream"] = True
+        comparer = OpenaiComparer(None, "", qr_info, Tracer(), False)
+        query = comparer.format_query(qr_info["query"])
+        chunk1 = {
+            "id": "chat-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": "O"}, "finish_reason": None}
+            ],
+        }
+        chunk2 = {
+            "id": "chat-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {"index": 0, "delta": {"content": "K"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+        stream_lines = [
+            f"data: {json.dumps(chunk1)}".encode("utf-8"),
+            b"",
+            f"data: {json.dumps(chunk2)}".encode("utf-8"),
+            b"",
+            b"data: [DONE]",
+        ]
+        parsed = comparer.curl_response_to_json(query, stream_lines)
+        self.assertEqual(parsed["choices"][0]["delta"]["content"], "OK")
+        self.assertEqual(parsed["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(parsed["usage"]["completion_tokens"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
