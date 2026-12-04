@@ -76,6 +76,43 @@ def aggregate_selected_scope(original):
 
 
 
+def bind_verified_container_roles(original, verified_targets):
+    """Bind the existing role selector only for targets with real tag evidence.
+
+    Callers verify single-App and native App-All equivalence plus concrete role
+    positive/negative queries. A tenant schema listing hippo_role is not enough:
+    the metric must return a real, nonempty role value.
+    """
+    dashboard = copy.deepcopy(original)
+    variables = {variable['name'] for variable in dashboard.get('templating', {}).get('list', [])}
+    if 'master_pod_role' not in variables:
+        raise ValueError('The existing container role selector is required')
+    remaining = set(verified_targets)
+    expected = dict(tagk='hippo_role', type='wildcard', filter='[[master_pod_role]]', groupBy=False)
+
+    def walk(panels):
+        for panel in panels:
+            yield panel
+            yield from walk(panel.get('panels', []))
+
+    for panel in walk(dashboard.get('panels', [])):
+        for index, target in enumerate(panel.get('targets', [])):
+            key = (panel.get('id'), index)
+            if key not in remaining:
+                continue
+            filters = target.get('filters', [])
+            existing = [entry for entry in filters if entry.get('tagk') == 'hippo_role']
+            if existing and existing != [expected]:
+                raise ValueError('Conflicting container role filter for ' + str(key))
+            if not existing:
+                target.setdefault('filters', []).append(copy.deepcopy(expected))
+            target.setdefault('tags', {})['hippo_role'] = '[[master_pod_role]]'
+            remaining.remove(key)
+    if remaining:
+        raise ValueError('Verified targets are missing from the dashboard: ' + str(sorted(remaining)))
+    return dashboard
+
+
 def configure_enumerated_app_scope(original):
     """Use Grafana's native All-options expansion, with an empty-set-safe filter."""
     dashboard = copy.deepcopy(original)

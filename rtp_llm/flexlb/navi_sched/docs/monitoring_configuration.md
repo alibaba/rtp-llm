@@ -8,6 +8,7 @@
 - Host 沿用已经实测的 All=None、wildcard 类型与 `[[host]]`。插件替换后删除 None，因此 All 不限制节点；原生 `*` 仍须作为通配符实测，不得在验收 helper 中将它偷偷改成 All。单值与多值限制节点集合，不能只因变量可筛选就设置 groupBy=true。
 - 业务 host_ip 与 container_ip 在缓存中都取容器地址，物理机地址另报 physical_host_ip。跨数据源映射前，必须验证应用 host_ip 与 ASI ip 的真实对应关系，不能把物理机地址当作容器地址。
 - 全页所有适用变量只筛选：App、Deployment、Host、Execution Bucket、Residual Bucket 和容器角色在 All、单选和多选时均汇总所选范围，不自动拆成多条曲线。对应 filter 的 groupBy=false，并删除能够覆盖它的 groupByVariable。移除与具体选择器重复的 wildcard 分组锚点；聚合后图例不引用这些标签。变量不适用的指标记录实际 schema 和原因，不添加不存在的 tag。
+- 业务指标也可能报告与 ASI 同值的 hippo_role，不能因业务 role 已固定就判定容器角色不适用。必须查询实际非空角色值，比较单 App 与 App All 的完整范围下新增 All 过滤前后数值，再验证真实角色单选、多选和不存在值；通过后用 `bind_verified_container_roles` 复用现有 master_pod_role。只有标签键、空角色值或单个 Host 子集不足以证明适用，原聚合函数和固定业务 role 保持不变。
 - 非空 filters 优先于 tags，二者不是叠加关系。修改 tags 不能证明 filters 已跟随变量；必须核对真实插件转换并发出的请求。可变的通配条件不得使用 literal_or 类型，App 保留下文已验证的有界枚举规则。
 - 同一个 tag 的重复 filters 在 KMon 中以后项覆盖前项，不表示逻辑求交。不得用它组合两个独立 IP 选择器。
 - 全页只保留一个 deployment 和一个 host，不增加 master_deployment、client_deployment、client_host 或隐式别名变量。suggest_tagv 候选查询的 App/Deployment 联动另行实测；数字查询支持多选不能证明建议接口也支持。具体面板保留指标所需的固定 role。
@@ -20,6 +21,7 @@
 - 图例不能包含未解析的模板、缺失标签或完全相同的多条序列名称。API 响应的标签、映射后的 target 和最终图例都要验收。
 - 心跳汇总表对 role.alive 求 sum，显示所选范围在绘图时间桶内的心跳实例数，不把 max=1 当作实例总数；数值列必须可见，汇总标签不再链接为 Host。它不表示进程或历史 Host 的全局去重数。
 - 批量验收复用公共 `scripts/monitoring_query_batch.py`：只合并相同 tenant、时间窗口和真实 limit 的请求，按响应 query id 归属到用例；同 metric 的不同筛选不能按 metric 名混配。遇到 507 或无法归属的响应自动拆批，不改筛选、采样窗口或 topN，不把 HTTP 错误或无样本算通过。
+- 改变 App 的验收用例必须保留其他变量的明确选择；需要证明完整 Host 范围时单独编译原生 All 请求，不能把有限 Host 的诊断查询标记为默认全选。发布前后用实际插件转换器核对目标模型与用例请求，比较对象语义并保留 filter 数组顺序，不因 JSON 对象键顺序不同误报差异。未查询到 Host/Deployment 标签时记录未知，不把缺失标签算成一个真实实例。
 
 ## 指标口径
 

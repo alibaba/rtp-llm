@@ -115,6 +115,36 @@ class MonitoringGroupingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.configure_enumerated_app_scope(value)
 
+    def test_role_binding_is_explicit_and_preserves_business_role_and_aggregation(self):
+        value = self.fixture()
+        value['templating']['list'].append({'name': 'master_pod_role', 'allValue': '*'})
+        target = value['panels'][0]['panels'][0]['targets'][0]
+        target['aggregator'] = 'global_avg'
+        target['filters'].append(dict(tagk='role', type='literal_or', filter='agent', groupBy=True))
+        before = copy.deepcopy(value)
+        self.assertEqual(value, module.bind_verified_container_roles(value, set()))
+        repaired = module.bind_verified_container_roles(value, {(2, 0)})
+        self.assertEqual(before, value)
+        actual = repaired['panels'][0]['panels'][0]['targets'][0]
+        self.assertEqual('global_avg', actual['aggregator'])
+        self.assertEqual(target['filters'], actual['filters'][:-1])
+        self.assertEqual('hippo_role', actual['filters'][-1]['tagk'])
+        self.assertFalse(actual['filters'][-1]['groupBy'])
+        self.assertEqual('[[master_pod_role]]', actual['tags']['hippo_role'])
+        self.assertEqual(repaired, module.bind_verified_container_roles(repaired, {(2, 0)}))
+
+    def test_role_binding_rejects_missing_selector_target_or_conflicting_filter(self):
+        value = self.fixture()
+        with self.assertRaises(ValueError):
+            module.bind_verified_container_roles(value, {(2, 0)})
+        value['templating']['list'].append({'name': 'master_pod_role'})
+        with self.assertRaises(ValueError):
+            module.bind_verified_container_roles(value, {(999, 0)})
+        value['panels'][0]['panels'][0]['targets'][0]['filters'].append(
+            dict(tagk='hippo_role', type='literal_or', filter='fixed-role', groupBy=True))
+        with self.assertRaises(ValueError):
+            module.bind_verified_container_roles(value, {(2, 0)})
+
 
 if __name__ == '__main__':
     unittest.main()
