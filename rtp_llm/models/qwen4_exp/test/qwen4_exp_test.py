@@ -479,12 +479,15 @@ class Qwen4ExpTest(unittest.TestCase):
 
     def test_registration(self):
         self.assertIs(_model_factory["qwen4_exp"], Qwen4Exp)
-        self.assertEqual(
-            ModelDict.get_ft_model_type_by_config(
-                {"architectures": ["Qwen4ExpForConditionalGeneration"]}
-            ),
-            "qwen4_exp",
-        )
+        for architecture in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+        ):
+            with self.subTest(architecture=architecture):
+                self.assertEqual(
+                    ModelDict.get_ft_model_type_by_config({"architectures": [architecture]}),
+                    "qwen4_exp",
+                )
         self.assertIs(Qwen4Exp.get_weight_cls(), Qwen4ExpWeight)
         self.assertIs(get_multimodal_mixin_cls("qwen4_exp"), Qwen4ExpMixin)
 

@@ -34,7 +34,9 @@ def validate_nvfp4_manifest(config, weight_map):
         or str(quant.get("quant_algo", "")).upper() != "NVFP4"
         or type(quant.get("group_size")) is not int
         or quant["group_size"] != 16
-        or quant.get("with_input_scale", config.get("model_type") in ("qwen4_exp", "qwen4_moe"))
+        or quant.get(
+            "with_input_scale", config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+        )
         is not True
     ):
         raise ValueError("Qwen4 NVFP4 requires ModelOpt group-16 quantization")
