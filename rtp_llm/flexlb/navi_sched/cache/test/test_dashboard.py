@@ -478,6 +478,28 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(panels), len({panel['id'] for panel in panels}))
         self.assertEqual(result, module.standardize_dashboard(result))
 
+    def test_shared_deployment_options_include_cache_roles_without_literal_role_union(self):
+        original = dashboard()
+        result = module.configure_shared_deployment_queries(original)
+        expected = 'suggest_tagv(navi_sched.role.alive,deployment_name,hippo_app=[[app]])(1h-ago)(default)'
+        for before, after in zip(original['templating']['list'], result['templating']['list']):
+            if before['name'] in ('master_deployment', 'client_deployment'):
+                self.assertEqual(expected, after['query'])
+                self.assertEqual(expected, after['definition'])
+                self.assertNotIn('role=', after['query'])
+                for field in ('current', 'options', 'multi', 'includeAll'):
+                    self.assertEqual(before[field], after[field])
+            else:
+                self.assertEqual(before, after)
+        self.assertEqual(original['panels'], result['panels'])
+        self.assertEqual(result, module.configure_shared_deployment_queries(result))
+        standardized = module.standardize_dashboard(original)
+        self.assertEqual(expected, next(v for v in standardized['templating']['list']
+                                        if v['name'] == 'client_deployment')['query'])
+        configured = module.configure_cache_filters(module.extend_dashboard(original))
+        self.assertEqual(expected, next(v for v in configured['templating']['list']
+                                        if v['name'] == 'master_deployment')['query'])
+
     def test_rejects_other_dashboard(self):
         with self.assertRaisesRegex(ValueError, 'NaviSched'):
             module.extend_dashboard({'uid': 'other', 'panels': []})

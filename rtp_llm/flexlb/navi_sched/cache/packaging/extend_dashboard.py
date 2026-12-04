@@ -307,9 +307,26 @@ def unify_host_selector(original):
     return dashboard
 
 
+def configure_shared_deployment_queries(original):
+    """Enumerate shared deployments within selected Apps, including cache roles.
+
+    The datasource suggest DSL treats a pipe-separated role as one literal.
+    An App-bounded query without role keeps original master/client identities
+    and cache_server/cache_client identities discoverable. Panel role filters
+    still select the correct component.
+    """
+    dashboard = copy.deepcopy(original)
+    for variable in dashboard.get("templating", {}).get("list", []):
+        if variable.get("name") in ("master_deployment", "client_deployment"):
+            query = "suggest_tagv(navi_sched.role.alive,deployment_name,hippo_app=[[app]])(1h-ago)(default)"
+            variable["query"] = query
+            variable["definition"] = query
+    return dashboard
+
+
 def configure_cache_filters(original):
     """Bind cache panels to existing NaviSched selectors without adding variables."""
-    dashboard = configure_cache_observability(unify_host_selector(original))
+    dashboard = configure_shared_deployment_queries(configure_cache_observability(unify_host_selector(original)))
     if dashboard.get("uid") != "navi-sched-online":
         raise ValueError("expected the NaviSched dashboard")
     variables = dashboard.setdefault("templating", {}).setdefault("list", [])
@@ -322,8 +339,6 @@ def configure_cache_filters(original):
     # All components report the same role.alive identity metric. Keep the
     # existing variable names and selections; include cache roles in the index.
     for name, tag, scopes in [
-            ("master_deployment", "deployment_name", "hippo_app=[[app]]"),
-            ("client_deployment", "deployment_name", "hippo_app=[[app]]"),
             ("host", "host_ip", "hippo_app=[[app]]")]:
         query = "suggest_tagv(navi_sched.role.alive," + tag + "," + scopes + ")(5m-ago)(default)"
         shared[name]["query"] = query
@@ -459,7 +474,7 @@ def main():
 
 def standardize_dashboard(original):
     """Bind one Host across business and container panels with supported KMon filters."""
-    dashboard = unify_host_selector(original)
+    dashboard = configure_shared_deployment_queries(unify_host_selector(original))
     for variable in dashboard.get("templating", {}).get("list", []):
         if variable["name"] == "host":
             variable["allValue"] = ".*"

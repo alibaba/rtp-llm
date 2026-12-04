@@ -9,7 +9,7 @@
 - 业务 host_ip 与 container_ip 在缓存中都取容器地址，物理机地址另报 physical_host_ip。跨数据源映射前，必须验证应用 host_ip 与 ASI ip 的真实对应关系，不能把物理机地址当作容器地址。
 - 其他选择器的单值、多值和通配通过数据源支持的 filters 替换。可变的通配条件不得使用 literal_or 类型。对于沿用 All=None 的变量，先保留一个分组 wildcard，再放具体选择条件，避免空条件移除后丢失图例维度。
 - 同一个 tag 的重复 filters 在 KMon 中以后项覆盖前项，不表示逻辑求交。不得用它组合两个独立 IP 选择器。
-- suggest_tagv 变量查询限定应用及适用的角色或 Deployment。该插件不能解析嵌套 regexp 括号，变量候选查询使用简单标签范围，面板请求负责 Host 的精确筛选。
+- suggest_tagv 变量查询限定应用及适用的角色或 Deployment。共享 master_deployment/client_deployment 使用 role.alive 的 App 有界、无 role 候选查询，覆盖原 master/client 及 cache_server/cache_client；具体面板仍保留自己的 role 筛选。该插件不能解析嵌套 regexp 括号，变量候选查询使用简单标签范围，面板请求负责 Host 的精确筛选。
 - 每个变量须测试 All、单选、多选和无匹配值。每次查看返回的 app、host、角色和其他相关标签，不能仅凭请求成功或序列非空判断联动正确。
 
 ## 分组和图例
@@ -88,3 +88,6 @@ native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 lat
 全页仍只用既有 Host，按 App 分组，对所选 Host 及 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
 
 客户端 events 跨进程验收须同时检查实际调用日志、逐 PID wire/原始序列及原 App 及所选 Host 范围内聚合。只看单进程 collector 或只有一个活跃 PID 的桶不能证明后端不会合并丢失。原始 QPS/字节严格按1秒积分闭合；单 Key GAUGE不从 Druid 行数或均值臆造更新次数。若不同 PID 的共享原标签事件确实缺失，保存原失败镜像/App/窗口证据后才增加受控身份，不通过新变量、改变真实事件数或调整采样来掩盖。
+
+
+共享 Deployment 候选的接口边界：不得把 `role=client|cache_client` 当成已支持的联合过滤；真实建议接口已将它作为无命中的值处理。单 App 下去掉 role 约束可正确枚举该 App 的 Deployment，保持一小时窗口和原变量、选择值及面板筛选。多 App / App All 的原生格式化与建议接口联动须另行验证；只证明数字面板支持 App 正则，不代表候选接口支持多值。已观察到多 App 候选为空时必须保留 OPEN 边界，不能用本地 helper 合并候选或全局扫描冒充界面修复。
