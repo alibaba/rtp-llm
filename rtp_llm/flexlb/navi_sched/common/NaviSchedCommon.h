@@ -9,6 +9,7 @@
 #define NAVI_SCHED_API
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -198,6 +199,16 @@ struct NaviSchedForwardedRequest {
 };
 
 struct NaviSchedWorkloadSnapshot {
+    int32_t getRunningPrefillProgressRequestCount() const
+    {
+        // Reserved capacity can include waiting requests. Progress uses a
+        // conservative count of scheduler-running requests without decode output.
+        const auto nonDecodeRunning =
+            int64_t(runningRequestCount) - runningDecodeRequestCount;
+        return static_cast<int32_t>(std::max<int64_t>(
+            0, std::min<int64_t>(runningCapacityPrefillRequestCount, nonDecodeRunning)));
+    }
+
     bool valid() const;
     bool sameWorkload(const NaviSchedWorkloadSnapshot &other) const;
     void serialize(autil::DataBuffer &dataBuffer) const;

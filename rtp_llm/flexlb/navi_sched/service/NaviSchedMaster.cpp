@@ -223,7 +223,8 @@ NaviSchedMasterNodeSummary NaviSchedMaster::makeNodeSummary(
         summary.workloadEffectiveRunningElapsedTimeMs +=
             std::max<int64_t>(
                 0, autil::TimeUtility::currentTime() - node.workloadReportReceiveTimeUs) /
-            1000.0 * node.workload.runningCapacityPrefillRequestCount * timeCompression;
+            1000.0 * node.workload.getRunningPrefillProgressRequestCount() *
+            timeCompression;
     }
     summary.workloadStaleUpdateCount = node.workloadStaleUpdateCount;
     summary.lastEventType = node.lastEventType;
@@ -1114,7 +1115,7 @@ void NaviSchedMaster::reportMetrics() const
                 workloadRunningElapsedTimeMs +=
                     std::max<int64_t>(0,
                                       reportTimeUs - info.workloadReportReceiveTimeUs) /
-                    1000.0 * info.workload.runningCapacityPrefillRequestCount *
+                    1000.0 * info.workload.getRunningPrefillProgressRequestCount() *
                     timeCompression;
             }
             workloadWaitingRequestCount += info.workload.waitingRequestCount;

@@ -71,7 +71,7 @@ NaviSchedScheduleNode::NaviSchedScheduleNode(NaviSchedNodeConstPtr node,
                                  _latencyModel->parameters);
         if (supportsRunningElapsed && _workload.runningCapacityPrefillRequestCount > 0) {
             const auto runningElapsedDeltaMs =
-                workloadReportAgeMs * _workload.runningCapacityPrefillRequestCount;
+                workloadReportAgeMs * _workload.getRunningPrefillProgressRequestCount();
             auto reportedFeatures = _reportedWorkloadFeatures;
             auto workloadFeatures = _workloadFeatures;
             if (reportedFeatures.appendRunningElapsedTimeMs(runningElapsedDeltaMs) &&
