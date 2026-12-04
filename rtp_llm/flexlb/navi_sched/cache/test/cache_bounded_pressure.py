@@ -44,16 +44,24 @@ def validate_contract(contract):
         raise ValueError("isolated_run_id")
     if contract["replicas"] != 2 or contract["expected_nodes"] != 10:
         raise ValueError("cluster_shape")
-    if contract["max_worker_rss_bytes"] > 2 * GIB:
+    profile = contract.get("profile", "bounded_stage1")
+    rss_limit = 512 * MIB if profile == "hot_50000" else 2 * GIB
+    if not 0 < contract["max_worker_rss_bytes"] <= rss_limit:
         raise ValueError("worker_memory_limit")
     if not 180 <= contract["max_seconds"] <= 900:
         raise ValueError("deadline_limit")
     stages = contract["hot_stages"]
-    if [(s["concurrency"], s["keys"], s["bytes"]) for s in stages] != [
+    expected = [
         (1, 256, 256 * 1024), (4, 1024, 256 * 1024),
         (8, 2048, 256 * 1024), (1, 16, 8 * MIB),
         (4, 64, 8 * MIB), (8, 128, 8 * MIB),
-    ]:
+    ]
+    if profile == "hot_50000":
+        expected = [(1,500,256*1024),(4,1500,256*1024),(8,8000,256*1024),
+                    (16,20000,256*1024),(32,20000,256*1024)]
+    elif profile != "bounded_stage1":
+        raise ValueError("unknown_profile")
+    if [(s["concurrency"],s["keys"],s["bytes"])for s in stages] != expected:
         raise ValueError("bounded_hot_stages")
     if contract["cold_keys"] != 8 or contract["cold_bytes"] != 42 * MIB:
         raise ValueError("bounded_cold_stage")
@@ -70,7 +78,7 @@ def planned_bytes(contract):
                 payload_write_bytes_with_replicas=2 * (hot + cold + continued),
                 logical_read_bytes=hot + cold + cold + continued,
                 maximum_live_payload_with_replicas=2 * (cold + continued),
-                maximum_client_processes=8)
+                maximum_client_processes=max(contract["cold_keys"],max(s["concurrency"]for s in contract["hot_stages"])))
 
 
 def load_sdk(contract):
@@ -254,22 +262,32 @@ def run_group(args,contract,folder,mode,stage,concurrency,keys=0,size=0,deadline
         log=os.fdopen(logfd,"w")
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT)
         processes.append((process,log,output))
-    results=[];failed=False;watchdog=[]
+    results=[];failed=False;watchdog=[];codes={}
     for process,log,output in processes:
-        try:
-            code=process.wait(timeout=max(0.01,deadline-time.monotonic()))
-        except subprocess.TimeoutExpired:
-            failed=True;watchdog.append(process.pid)
-            process.terminate()  # Only the Popen child created by this test driver.
-            try:code=process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill();code=process.wait(timeout=2)
+        try:codes[process.pid]=process.wait(timeout=max(0.01,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:break
+    pending=[p for p,_,_ in processes if p.pid not in codes]
+    if pending:
+        failed=True
+        for process in pending:
+            watchdog.append(process.pid)
+            process.terminate()  # Only Popen children created by this test driver.
+        grace=time.monotonic()+2
+        survivors=[]
+        for process in pending:
+            try:codes[process.pid]=process.wait(timeout=max(.01,grace-time.monotonic()))
+            except subprocess.TimeoutExpired:survivors.append(process)
+        for process in survivors:process.kill()
+        grace=time.monotonic()+2
+        for process in survivors:
+            codes[process.pid]=process.wait(timeout=max(.01,grace-time.monotonic()))
+    for process,log,output in processes:
         log.close()
         if not output.exists():
             failed=True
             continue
         value=json.loads(output.read_text());results.append(value)
-        failed=failed or bool(code or value["errors"])
+        failed=failed or bool(codes[process.pid] or value["errors"])
     group=dict(mode=mode,stage=stage,wall_seconds=time.monotonic()-start,workers=results,
                requested_processes=concurrency,failed=failed,payload_bytes_per_key=size,watchdog_test_child_pids=watchdog)
     group["latency_ms"]={op:{label:percentile([x for w in results for x in w["samples_ms"][op]],q)
@@ -303,6 +321,18 @@ def emit_report(report):
     print("NAVI_CACHE_BOUNDED_PRESSURE_RESULT="+json.dumps(summary),flush=True)
 
 
+def cgroup_highwater():
+    """Test-only standard kernel counters; never reset or infer missing values."""
+    result={"scope":"Container lifetime high-water; includes pre-test setup, not isolated test peak", "counters":{}}
+    for name in ("/sys/fs/cgroup/memory.peak","/sys/fs/cgroup/memory/memory.max_usage_in_bytes"):
+        try:
+            value=Path(name).read_text().strip()
+            if value.isdigit():result["counters"][name]=int(value)
+        except (OSError,ValueError):pass
+    result["available"]=bool(result["counters"])
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--contract",default=os.environ.get("NAVI_SCHED_CACHE_PRESSURE_CONTRACT_FILE",str(Path(__file__).with_suffix(".contract.json"))))
@@ -323,7 +353,7 @@ def main():
                 written_bytes=0,read_bytes=0,completed=0))
             return 1
     folder=Path("/tmp")/("navi-cache-pressure-"+contract["run_id"]);folder.mkdir(mode=0o700)
-    report=dict(status="RUNNING",run_id=contract["run_id"],planned=planned_bytes(contract),groups=[])
+    report=dict(status="RUNNING",run_id=contract["run_id"],planned=planned_bytes(contract),groups=[],cgroup_highwater_before=cgroup_highwater())
     started=time.monotonic()
     workload_deadline=started+contract["max_seconds"]-90
     cleanup_deadline=started+contract["max_seconds"]-35
@@ -343,7 +373,7 @@ def main():
     finally:
         if report["status"]!="PASS":
             try:
-                report["final_cleanup"]=run_group(args,contract,folder,"cleanup",0,contract["cold_keys"],deadline=cleanup_deadline)
+                report["final_cleanup"]=run_group(args,contract,folder,"cleanup",0,report["planned"]["maximum_client_processes"],deadline=cleanup_deadline)
                 if report["final_cleanup"]["failed"]:report["cleanup_failed"]=True
             except Exception as error:report.update(status="FAILED",cleanup_error=type(error).__name__)
     workers=[w for group in report["groups"]for w in group["workers"]]
@@ -354,6 +384,7 @@ def main():
     if report["status"]=="PASS" and (report["actual_logical_write_bytes"]!=report["planned"]["logical_write_bytes"] or report["actual_logical_read_bytes"]!=report["planned"]["logical_read_bytes"]):
         report.update(status="FAILED",error_type="payload_totals_mismatch")
     report["measurement_scope"]={"append":"One append_file call per sample, including each hot half/cold segment", "read":"One get_file call per sample; application SHA verification outside timer", "delete":"One delete_files call per sample; metadata/MISS checks outside timer", "memory":"Per-process Linux ru_maxrss; not allocator attribution or cluster-wide physical freed bytes"}
+    report["cgroup_highwater_after"]=cgroup_highwater()
     report["wall_seconds"]=time.monotonic()-started
     report["scope"]="Actual CPU byte/file SDK paths; not a GPU/H3 model,1500-client, full-memory or globalKMon-p99 acceptance. No faults or service/task changes."
     write_json(folder/"summary.json",report)

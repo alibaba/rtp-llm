@@ -3,6 +3,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import html
 import json
 from pathlib import Path
 
@@ -54,6 +55,27 @@ def reconstruct(text, selected_sha=None):
     raw=gzip.decompress(compressed)
     if len(raw)!=manifest["raw_bytes"]or hashlib.sha256(raw).hexdigest()!=selected_sha:raise ValueError("raw_sha256_mismatch")
     return json.loads(raw),manifest
+
+
+def reconstruct_pages(pages, selected_sha=None):
+    """Official descending file pages. Reject gaps before rebuilding raw frames."""
+    records={};total=None
+    for page in pages:
+        response=page.get("response",page)
+        if response.get("success") is False:raise ValueError("page_request_failed")
+        value=response["data"]
+        current=int(value["currentPage"]);count=int(value["total"])
+        if not 1<=count<=128 or not 1<=current<=count:raise ValueError("page_bounds")
+        if total is not None and total!=count:raise ValueError("file_changed_during_paging")
+        total=count
+        if not isinstance(value["lines"],str):raise ValueError("page_content_type")
+        if current in records and records[current]!=value["lines"]:raise ValueError("conflicting_page")
+        records[current]=value["lines"]
+    if total is None or set(records)!=set(range(1,total+1)):raise ValueError("missing_pages")
+    # Descending pages split file bytes, not JSONL records. Do not add separators.
+    text=html.unescape("".join(records[i]for i in range(total,0,-1)))
+    if len(text.encode())>32*1024*1024:raise ValueError("log_size_bound")
+    return reconstruct(text,selected_sha)
 
 
 def main():
