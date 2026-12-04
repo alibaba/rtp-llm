@@ -26,9 +26,9 @@ private:
     void workerLoop();
     void rethrowPendingExceptionIfAny(std::unique_lock<std::mutex>& lk);
 
-    const bool    propagate_thread_local_state_;
-    torch::Stream stream_;
-    torch::Event  event_;
+    const bool                  propagate_thread_local_state_;
+    torch::Stream               stream_;
+    std::optional<torch::Event> event_;
 
     std::thread             thread_;
     std::mutex              mutex_;

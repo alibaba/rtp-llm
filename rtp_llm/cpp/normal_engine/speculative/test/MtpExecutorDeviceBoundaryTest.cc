@@ -2,13 +2,19 @@
 
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
+#include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
@@ -16,6 +22,7 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/CacheStoreAsyncWriter.h"
 
@@ -487,6 +494,328 @@ class _MixedProposeDraftStub:
     EXPECT_TRUE(calls[0]["seed_hiddens_is_none"].cast<bool>());
     EXPECT_EQ(calls[0]["seq_lens"].cast<std::vector<int32_t>>(), (std::vector<int32_t>{16}));
     EXPECT_EQ(calls[0]["propose_steps"].cast<int32_t>(), 2);
+}
+
+TEST(MtpExecutorDeviceBoundaryTest, AsyncMtpDeviceStateUsesPreferredDeviceOnCpuAndCuda) {
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 128;
+    model_config.vocab_size                   = 32;
+    model_config.num_layers                   = 1;
+    model_config.hidden_size                  = 4;
+    model_config.has_positional_encoding      = true;
+    model_config.attn_config.tokens_per_block = 16;
+
+    auto make_pos_stream = [&](const std::vector<int32_t>& tokens, int32_t sentinel_draft) {
+        auto query             = std::make_shared<GenerateInput>();
+        query->input_ids       = torch::tensor(tokens, torch::kInt32);
+        auto cfg               = std::make_shared<GenerateConfig>();
+        cfg->top_k             = 1;
+        query->generate_config = cfg;
+        auto stream            = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+        stream->setIsContextStream(false);
+        stream->setScoreLen(3);
+        auto sp_buf          = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_buf->propose_step = 2;
+        sp_buf->tokens       = torch::tensor({tokens.back(), sentinel_draft}, torch::kInt32).reshape({1, 2});
+        stream->setSPOutputBuffer(sp_buf);
+        return stream;
+    };
+
+    const auto dev_i32 = preferredDeviceOptions(torch::kInt32);
+#if !USING_CUDA && !USING_ROCM
+    ASSERT_TRUE(dev_i32.device().is_cpu());
+#endif
+
+    auto s0      = make_pos_stream({1, 2, 3}, /*sentinel_draft=*/888);
+    auto s1      = make_pos_stream({4, 5, 6, 7}, /*sentinel_draft=*/999);
+    auto s_fresh = make_pos_stream({8, 9, 10}, /*sentinel_draft=*/77);
+
+    GenerateStream::MtpAsyncDeviceState state0;
+    state0.accept_tokens_gpu  = torch::tensor({{100, 101}}, dev_i32);
+    state0.accept_len_gpu     = torch::tensor({2}, dev_i32);
+    state0.propose_tokens_gpu = torch::tensor({{42}}, dev_i32);
+    state0.next_seq_len_gpu   = torch::tensor({7}, dev_i32);
+    s0->setMtpAsyncDeviceState(std::move(state0));
+
+    GenerateStream::MtpAsyncDeviceState state1;
+    state1.accept_tokens_gpu  = torch::tensor({{200, 201}}, dev_i32);
+    state1.accept_len_gpu     = torch::tensor({1}, dev_i32);
+    state1.propose_tokens_gpu = torch::tensor({{55}}, dev_i32);
+    state1.next_seq_len_gpu   = torch::tensor({11}, dev_i32);
+    s1->setMtpAsyncDeviceState(std::move(state1));
+
+    // Keeping async bookkeeping pending guarantees any fallback to host state throws.
+    s0->incPendingAsyncBookkeeping();
+    s1->incPendingAsyncBookkeeping();
+    auto pending_guard = std::shared_ptr<void>(nullptr, [s0, s1](void*) {
+        s0->decPendingAsyncBookkeepingAndMaybeRelease();
+        s1->decPendingAsyncBookkeepingAndMaybeRelease();
+    });
+
+    PDSepConfig                 pd_sep_config;
+    ProfilingDebugLoggingConfig prof_cfg;
+    auto                        cache_cfg = test::makeSimpleMhaCacheConfig(1, 4, 16, TYPE_BF16, 1, 4);
+    SpeculativeExecutionConfig  sp_cfg;
+    sp_cfg.type              = SP_TYPE_MTP;
+    sp_cfg.gen_num_per_cycle = 2;
+    MtpBatchStreamProcessor processor(model_config, pd_sep_config, prof_cfg, cache_cfg, sp_cfg, /*warm_up=*/false);
+
+    TensorHolder   holder;
+    GptModelInputs steady_input;
+    steady_input.input_lengths      = torch::tensor({1, 1}, torch::kInt32);
+    steady_input.sequence_lengths   = torch::tensor({99, 99}, torch::kInt32);
+    steady_input.combo_position_ids = torch::tensor({99, 99}, torch::kInt32);
+    processor.prepareDecodeDraftModelInput(StreamGroups({s0, s1}), steady_input, holder);
+    EXPECT_EQ(toInt32Vec(steady_input.combo_tokens), (std::vector<int32_t>{42, 55}));
+    EXPECT_EQ(toInt32Vec(steady_input.sequence_lengths), (std::vector<int32_t>{6, 10}));
+    EXPECT_EQ(toInt32Vec(steady_input.prefix_lengths), (std::vector<int32_t>{6, 10}));
+    EXPECT_EQ(toInt32Vec(steady_input.input_lengths), (std::vector<int32_t>{1, 1}));
+    EXPECT_EQ(toInt32Vec(steady_input.lm_output_indexes), (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(toInt32Vec(steady_input.combo_position_ids), (std::vector<int32_t>{6, 10}));
+
+    // Mixed batch: steady async stream + fresh stream without published device state.
+    GptModelInputs mixed_input;
+    mixed_input.input_lengths      = torch::tensor({1, 1}, torch::kInt32);
+    mixed_input.sequence_lengths   = torch::tensor({99, 4}, torch::kInt32);
+    mixed_input.combo_position_ids = torch::tensor({99, 4}, torch::kInt32);
+    processor.prepareDecodeDraftModelInput(StreamGroups({s0, s_fresh}), mixed_input, holder);
+    EXPECT_EQ(toInt32Vec(mixed_input.combo_tokens), (std::vector<int32_t>{42, 77}));
+    EXPECT_EQ(toInt32Vec(mixed_input.sequence_lengths), (std::vector<int32_t>{6, 4}));
+    EXPECT_EQ(toInt32Vec(mixed_input.prefix_lengths), (std::vector<int32_t>{6, 4}));
+    EXPECT_EQ(toInt32Vec(mixed_input.combo_position_ids), (std::vector<int32_t>{6, 4}));
+
+    // Also verify 1-step device-state path (propose_step == 1) with preferred-device tensors.
+    const char* prev_env = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+    struct EnvRestore {
+        std::optional<std::string> prev;
+        ~EnvRestore() {
+            if (prev.has_value()) {
+                setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", prev->c_str(), 1);
+            } else {
+                unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+            }
+        }
+    } env_restore{prev_env ? std::optional<std::string>(prev_env) : std::nullopt};
+    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
+
+    SpeculativeExecutionConfig one_step_sp_cfg = sp_cfg;
+    one_step_sp_cfg.gen_num_per_cycle          = 1;
+    MtpBatchStreamProcessor one_step_processor(
+        model_config, pd_sep_config, prof_cfg, cache_cfg, one_step_sp_cfg, /*warm_up=*/false);
+    GptModelInputs one_step_input;
+    one_step_input.input_lengths      = torch::tensor({1}, torch::kInt32);
+    one_step_input.sequence_lengths   = torch::tensor({99}, torch::kInt32);
+    one_step_input.combo_position_ids = torch::tensor({99}, torch::kInt32);
+    one_step_processor.prepareOneStepSpecDecodeModelInput(StreamGroups({s0}), one_step_input, holder);
+    EXPECT_EQ(toInt32Vec(one_step_input.combo_tokens), (std::vector<int32_t>{101, 42}));
+    EXPECT_EQ(toInt32Vec(one_step_input.prefix_lengths), (std::vector<int32_t>{6}));
+    EXPECT_EQ(toInt32Vec(one_step_input.combo_position_ids), (std::vector<int32_t>{6, 7}));
+}
+
+TEST_F(MtpExecutorMixedProposalBoundaryTest, StreamAsyncPreferredDevicePathsWorkOnCpuAndCuda) {
+    class BoundaryTestableMtpExecutor: public MtpExecutor {
+    public:
+        using MtpExecutor::MtpExecutor;
+        using MtpExecutor::dispatchDecodeAsync;
+        using MtpExecutor::gatherPreviousTargetTokens;
+
+        void drainBookkeeping() {
+            spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+        }
+    };
+
+    auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
+    auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
+    auto cache_cfg   = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+    cache_cfg.layer_num = 2;
+    cache_cfg.fromGroupedSpecs(
+        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto draft_cache_cfg = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
+    cache_cfg.mtp_sub_configs.push_back(cache_cfg.mergeMTPModule(draft_cache_cfg, 0, cache_cfg.layer_num));
+    cache_cfg.finalizeBlockNums(16, RuntimeConfig{});
+    const auto linear_group_id = static_cast<int>(cache_cfg.topology().groupIdForTag("linear"));
+    cache_cfg.linear_replay    = LinearReplayPlan::create({linear_group_id}, 2, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_cfg);
+    ASSERT_TRUE(cache_manager->init());
+
+    ModelConfig model_config;
+    model_config.max_seq_len                               = 128;
+    model_config.vocab_size                                = 32;
+    model_config.num_layers                                = 2;
+    model_config.hidden_size                               = 4;
+    model_config.attn_config.tokens_per_block              = 16;
+    model_config.hybrid_attention_config.enable_hybrid_attention = true;
+    model_config.hybrid_attention_config.hybrid_attention_types = {
+        HybridAttentionType::LINEAR, HybridAttentionType::NONE};
+
+    std::optional<BoundaryTestableMtpExecutor> executor_opt;
+    {
+        py::gil_scoped_acquire gil;
+        EngineInitParams       params;
+        params.model_config_                        = model_config;
+        params.sp_config.type                       = SP_TYPE_MTP;
+        params.sp_config.gen_num_per_cycle          = 2;
+        params.concurrency_config.concurrency_limit = 4;
+        params.py_model                             = py::none();
+        params.py_sp_model                          = py::none();
+        params.py_eplb                              = py::none();
+
+        auto mtp_model_params                = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+        auto mtp_params                      = std::make_unique<EngineInitParams>(params);
+        mtp_params->model_config_.num_layers = 1;
+        mtp_model_params->push_back(std::move(mtp_params));
+        auto propose_params =
+            std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(mtp_model_params));
+
+        executor_opt.emplace(params, propose_params, cache_manager, /*kv_cache_group_num=*/2, /*warm_up=*/true);
+    }
+    auto& executor = *executor_opt;
+
+    const auto dev_i32 = preferredDeviceOptions(torch::kInt32);
+    GenerateConfig cfg;
+    cfg.top_k = 1;
+
+    // 1. gatherPreviousTargetTokens must read preferred-device accept_tokens/accept_len
+    // without touching host buffers (enforced via incPendingAsyncBookkeeping).
+    auto s0      = makeStream({1, 2, 3}, cfg);
+    auto s1      = makeStream({4, 5, 6, 7}, cfg);
+    auto s_fresh = makeStream({8, 9, 10}, cfg);
+    s0->getSPOutputBuffer()->tokens = torch::tensor({999, 888}, torch::kInt32).reshape({1, 2});
+    s1->getSPOutputBuffer()->tokens = torch::tensor({998, 887}, torch::kInt32).reshape({1, 2});
+    s_fresh->getSPOutputBuffer()->tokens = torch::tensor({77, 10}, torch::kInt32).reshape({1, 2});
+
+    GenerateStream::MtpAsyncDeviceState st0;
+    st0.accept_tokens_gpu = torch::tensor({{100, 101, 102}}, dev_i32);
+    st0.accept_len_gpu    = torch::tensor({2}, dev_i32);
+    s0->setMtpAsyncDeviceState(std::move(st0));
+
+    GenerateStream::MtpAsyncDeviceState st1;
+    st1.accept_tokens_gpu = torch::tensor({{200, 201, 202}}, dev_i32);
+    st1.accept_len_gpu    = torch::tensor({3}, dev_i32);
+    s1->setMtpAsyncDeviceState(std::move(st1));
+
+    s0->incPendingAsyncBookkeeping();
+    s1->incPendingAsyncBookkeeping();
+    {
+        auto pending_guard = std::shared_ptr<void>(nullptr, [s0, s1](void*) {
+            s0->decPendingAsyncBookkeepingAndMaybeRelease();
+            s1->decPendingAsyncBookkeepingAndMaybeRelease();
+        });
+        bool from_device_state = false;
+        auto prev_all = executor.gatherPreviousTargetTokens(
+            StreamGroups({s0, s1}), 2, /*use_device_state=*/true, from_device_state);
+        EXPECT_TRUE(from_device_state);
+        EXPECT_EQ(toInt32Vec(prev_all), (std::vector<int32_t>{101, 202}));
+
+        from_device_state = false;
+        auto prev_mixed = executor.gatherPreviousTargetTokens(
+            StreamGroups({s0, s_fresh}), 2, /*use_device_state=*/true, from_device_state);
+        EXPECT_TRUE(from_device_state);
+        EXPECT_EQ(toInt32Vec(prev_mixed), (std::vector<int32_t>{101, 77}));
+    }
+
+    // 2. dispatchDecodeAsync must read preferred-device getNextSeqLenGpu() (10 vs stale host 3)
+    // and publish LINEAR cache snapshots when RTP_LLM_DEVICE_INPUT=1.
+    const char* prev_dev_in = std::getenv("RTP_LLM_DEVICE_INPUT");
+    struct DevInRestore {
+        std::optional<std::string> prev;
+        ~DevInRestore() {
+            if (prev.has_value()) {
+                setenv("RTP_LLM_DEVICE_INPUT", prev->c_str(), 1);
+            } else {
+                unsetenv("RTP_LLM_DEVICE_INPUT");
+            }
+        }
+    } dev_in_restore{prev_dev_in ? std::optional<std::string>(prev_dev_in) : std::nullopt};
+    setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
+
+    auto make_hybrid_decode_stream = [&](const std::vector<int32_t>& tokens) {
+        auto query             = std::make_shared<GenerateInput>();
+        query->input_ids       = torch::tensor(tokens, torch::kInt32);
+        query->generate_config = std::make_shared<GenerateConfig>(cfg);
+        ResourceContext res;
+        res.cache_manager = cache_manager;
+        auto stream       = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, res, nullptr);
+        stream->setIsContextStream(false);
+        stream->setScoreLen(3);
+        stream->setReserveStep(2);
+        auto sp_buf          = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_buf->propose_step = 2;
+        sp_buf->tokens       = torch::tensor({tokens.back(), 10}, torch::kInt32).reshape({1, 2});
+        stream->setSPOutputBuffer(sp_buf);
+        return stream;
+    };
+
+    auto d0 = make_hybrid_decode_stream({1, 2, 3});
+    auto d1 = make_hybrid_decode_stream({4, 5, 6, 7});
+    ASSERT_TRUE(d0->initKVBlock().ok());
+    ASSERT_TRUE(d1->initKVBlock().ok());
+    auto kv_guard = std::shared_ptr<void>(nullptr, [d0, d1](void*) {
+        d0->releaseResource();
+        d1->releaseResource();
+    });
+
+    GenerateStream::MtpAsyncDeviceState d0_prev_state;
+    d0_prev_state.next_seq_len_gpu         = torch::tensor({10}, dev_i32);
+    d0_prev_state.next_seq_len_upper_bound = 10;
+    d0->setMtpAsyncDeviceState(std::move(d0_prev_state));
+
+    const auto& lin0  = d0->kvCache().blocks(0, "linear");
+    const auto& full0 = d0->kvCache().blocks(0, "full");
+    const auto& lin1  = d1->kvCache().blocks(0, "linear");
+    const auto& full1 = d1->kvCache().blocks(0, "full");
+    ASSERT_GE(lin0.size(), 1u);
+    ASSERT_GE(full0.size(), 1u);
+    ASSERT_GE(lin1.size(), 1u);
+    ASSERT_GE(full1.size(), 1u);
+    auto build_table = [&](bool kernel) {
+        std::vector<int32_t> vals;
+        for (const auto& group : cache_cfg.groups()) {
+            const auto& b0 = kernel ? d0->kvCache().kernelBlocks(0, group.tag) : d0->kvCache().blocks(0, group.tag);
+            const auto& b1 = kernel ? d1->kvCache().kernelBlocks(0, group.tag) : d1->kvCache().blocks(0, group.tag);
+            vals.push_back(b0.at(0));
+            vals.push_back(b1.at(0));
+        }
+        return torch::tensor(vals, dev_i32).reshape({2, 2, 1});
+    };
+    auto phys_table   = build_table(/*kernel=*/false);
+    auto kernel_table = build_table(/*kernel=*/true);
+
+    speculative::SpeculativeSamplerOutput spec_out;
+    spec_out.accept_len_cpu    = torch::tensor({2, 1}, torch::kInt32);
+    spec_out.accept_tokens_cpu = torch::tensor({{100, 101, 0}, {200, 0, 0}}, torch::kInt32);
+    spec_out.accept_len        = spec_out.accept_len_cpu.to(dev_i32.device());
+    spec_out.accept_tokens     = spec_out.accept_tokens_cpu.to(dev_i32.device());
+
+    MergedOutput draft_out;
+    draft_out.sampler_output.token_ids = torch::tensor({{42}, {55}}, dev_i32);
+    draft_out.sampler_output.all_probs =
+        torch::zeros({2, 32}, torch::TensorOptions().dtype(torch::kFloat32).device(dev_i32.device()));
+    draft_out.model_output.all_hidden_states =
+        torch::zeros({6, 4}, torch::TensorOptions().dtype(torch::kBFloat16).device(dev_i32.device()));
+
+    auto status = executor.dispatchDecodeAsync(StreamGroups({d0, d1}),
+                                               spec_out,
+                                               torch::Tensor(),
+                                               phys_table,
+                                               kernel_table,
+                                               std::move(draft_out),
+                                               std::nullopt,
+                                               {},
+                                               nullptr,
+                                               nullptr,
+                                               MtpTargetLogprobs{});
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(toInt32Vec(d0->getNextSeqLenGpu()), (std::vector<int32_t>{12}));
+    EXPECT_EQ(toInt32Vec(d1->getNextSeqLenGpu()), (std::vector<int32_t>{5}));
+    EXPECT_TRUE(d0->hasMtpCacheSnapshot());
+    EXPECT_TRUE(d1->hasMtpCacheSnapshot());
+    EXPECT_TRUE(tensorOnPreferredDevice(d0->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu));
+    EXPECT_TRUE(tensorOnPreferredDevice(d0->getMtpAsyncDeviceState().next_kv_cache_kernel_block_id_gpu));
+    executor.drainBookkeeping();
 }
 
 }  // namespace

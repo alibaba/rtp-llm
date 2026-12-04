@@ -277,8 +277,12 @@ TEST_F(PPCpuSmokeTest, PPExecutorAsyncSendReceiveAndReapActivationsWithoutCuda) 
 
     const auto received = stage1.receiveTensors();
     ASSERT_EQ(received.tensors.size(), 2u);
-    EXPECT_TRUE(torch::equal(received.tensors.at("hidden_states"), sent.tensors.at("hidden_states")));
-    EXPECT_TRUE(torch::equal(received.tensors.at("residual"), sent.tensors.at("residual")));
+#if !USING_CUDA && !USING_ROCM
+    EXPECT_TRUE(received.tensors.at("hidden_states").device().is_cpu());
+    EXPECT_TRUE(received.tensors.at("residual").device().is_cpu());
+#endif
+    EXPECT_TRUE(torch::equal(received.tensors.at("hidden_states").cpu(), sent.tensors.at("hidden_states")));
+    EXPECT_TRUE(torch::equal(received.tensors.at("residual").cpu(), sent.tensors.at("residual")));
 
     stage0.reapCompletedActivationSends();
     EXPECT_TRUE(stage0.slots_[0].activation_sends.empty());

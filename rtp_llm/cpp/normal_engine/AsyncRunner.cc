@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/normal_engine/AsyncRunner.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include <ATen/record_function.h>
@@ -23,7 +24,10 @@ void logAsyncFailure(const char* context, const std::exception_ptr& exception) n
 }  // namespace
 
 AsyncRunner::AsyncRunner(torch::Stream stream, bool propagate_thread_local_state):
-    propagate_thread_local_state_(propagate_thread_local_state), stream_(stream), event_(stream.device_type()) {
+    propagate_thread_local_state_(propagate_thread_local_state), stream_(stream) {
+    if (kHasDeviceBackend && stream_.device_type() != c10::DeviceType::CPU) {
+        event_.emplace(stream_.device_type());
+    }
     thread_ = std::thread([this] {
         cuda_graph::setDevice(static_cast<int>(stream_.device_index()));
         workerLoop();
@@ -35,7 +39,9 @@ AsyncRunner::~AsyncRunner() {
     try {
         std::unique_lock<std::mutex> lk(mutex_);
         cv_done_.wait(lk, [this] { return task_done_; });
-        stream_.synchronize();
+        if (event_.has_value()) {
+            stream_.synchronize();
+        }
     } catch (...) {
         logAsyncFailure("shutdown", std::current_exception());
     }
@@ -69,7 +75,13 @@ void AsyncRunner::sync(const torch::Stream& wait_stream) {
     std::unique_lock<std::mutex> lk(mutex_);
     cv_done_.wait(lk, [this] { return task_done_; });
     rethrowPendingExceptionIfAny(lk);
-    event_.block(wait_stream);
+    if (event_.has_value()) {
+        if (wait_stream.device_type() != c10::DeviceType::CPU) {
+            event_->block(wait_stream);
+        } else {
+            synchronizeTorchEvent(*event_);
+        }
+    }
 }
 
 void AsyncRunner::rethrowPendingExceptionIfAny(std::unique_lock<std::mutex>& lk) {
@@ -106,7 +118,9 @@ void AsyncRunner::workerLoop() {
             cuda_graph::GraphStreamGuard   stream_guard(cuda_graph::toGraphStream(stream_));
             try {
                 task.fn();
-                event_.record(stream_);
+                if (event_.has_value()) {
+                    event_->record(stream_);
+                }
             } catch (...) {
                 exception = std::current_exception();
             }

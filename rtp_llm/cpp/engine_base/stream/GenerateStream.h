@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/engine_base/stream/FrontendMetricsStep.h"
 
 #include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 #include "absl/status/statusor.h"
 #include "autil/TimeUtility.h"
@@ -863,7 +864,7 @@ public:
     }
     static bool hasMtpCacheSnapshot(const MtpAsyncDeviceState& state) {
         const auto valid = [](const torch::Tensor& table) {
-            return table.defined() && table.is_cuda() && table.scalar_type() == torch::kInt32 && table.dim() == 3
+            return tensorOnPreferredDevice(table) && table.scalar_type() == torch::kInt32 && table.dim() == 3
                    && table.size(1) == 1;
         };
         const auto& physical = state.next_kv_cache_block_id_gpu;

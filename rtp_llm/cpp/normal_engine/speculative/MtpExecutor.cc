@@ -2264,8 +2264,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                     "spec logits verify tokens mismatch: got %ld, expected %ld",
                                     actual_verify_tokens,
                                     expected_verify_tokens);
-            auto draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-            draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
+            std::shared_ptr<torch::Event> draft_tokens_ready_event;
+            if (kHasDeviceBackend) {
+                draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+                draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
+            }
             launch_spec_logits_verify_async(draft_token_ids_t, std::move(draft_tokens_ready_event));
         }
     };
@@ -2572,7 +2575,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             }
 #endif
         }
-        if (useStreamAsync()) {
+        if (kHasDeviceBackend && useStreamAsync()) {
             rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
             rejection_event->record(cuda_graph::graphGetCurrentStream());
         }
@@ -2670,7 +2673,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
         // Record before broadcast/draft work so the worker waits only for
         // accept_len/accept_tokens, not the queue tail.
-        if (useStreamAsync()) {
+        if (kHasDeviceBackend && useStreamAsync()) {
             rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
             rejection_event->record(cuda_graph::graphGetCurrentStream());
         }
@@ -2739,7 +2742,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     }
 
     // Record after the draft forward and sampling, before output dispatch can finish the request.
-    if (useStreamAsync() || is_block_draft_ || writeback_step != 0) {
+    if (kHasDeviceBackend && (useStreamAsync() || is_block_draft_ || writeback_step != 0)) {
         draft_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         draft_event->record(cuda_graph::graphGetCurrentStream());
     }
@@ -2940,12 +2943,15 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
 
     // Device-first inputs are produced on the main stream; the async prepare
     // stream must wait before it materializes CPU mirrors.
-    auto input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-    input_ready_event->record(cuda_graph::graphGetCurrentStream());
+    std::shared_ptr<torch::Event> input_ready_event;
+    if (kHasDeviceBackend) {
+        input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        input_ready_event->record(cuda_graph::graphGetCurrentStream());
+    }
     target_verify_prepare_runner_.launch(
         [this, input_ready_event, model_input_copy = std::move(model_input_copy)]() mutable {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(target_verify_prepare_attention_inputs)");
-            {
+            if (input_ready_event) {
                 RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(target_verify_prepare_wait_input)");
                 input_ready_event->block(cuda_graph::graphGetCurrentStream());
             }
@@ -2987,12 +2993,17 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
     model_input_copy.is_draft_extend  = !is_block_draft_;
     mtp::applyCacheStrideToModelInput(model_input_copy, mtp_cache_cfg);
     ensureModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare");
-    auto input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-    input_ready_event->record(cuda_graph::graphGetCurrentStream());
+    std::shared_ptr<torch::Event> input_ready_event;
+    if (kHasDeviceBackend) {
+        input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        input_ready_event->record(cuda_graph::graphGetCurrentStream());
+    }
     draft_prefill_prepare_runner_.launch(
         [this, draft_prefill_model, input_ready_event, model_input_copy = std::move(model_input_copy)]() mutable {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_draft_prefill_input)");
-            input_ready_event->block(cuda_graph::graphGetCurrentStream());
+            if (input_ready_event) {
+                input_ready_event->block(cuda_graph::graphGetCurrentStream());
+            }
             checkModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare.forwarded");
             draft_prefill_model->prepareAttentionInputs(model_input_copy);
         });
@@ -3903,8 +3914,7 @@ torch::Tensor MtpExecutor::gatherPreviousTargetTokens(const StreamGroups& stream
     states.reserve(batch_size);
     for (const auto& stream : all_streams) {
         auto state = use_device_state ? stream->getMtpAsyncDeviceState() : GenerateStream::MtpAsyncDeviceState{};
-        if (state.accept_tokens_gpu.defined() && state.accept_tokens_gpu.is_cuda() && state.accept_len_gpu.defined()
-            && state.accept_len_gpu.is_cuda()) {
+        if (tensorOnPreferredDevice(state.accept_tokens_gpu) && tensorOnPreferredDevice(state.accept_len_gpu)) {
             accept_tokens.push_back(state.accept_tokens_gpu.reshape({1, -1}));
             accept_lengths.push_back(state.accept_len_gpu.reshape({1}));
         }
@@ -3923,8 +3933,7 @@ torch::Tensor MtpExecutor::gatherPreviousTargetTokens(const StreamGroups& stream
     int64_t                    row = 0;
     for (const auto& stream : all_streams) {
         const auto& state = states[row];
-        if (state.accept_tokens_gpu.defined() && state.accept_tokens_gpu.is_cuda() && state.accept_len_gpu.defined()
-            && state.accept_len_gpu.is_cuda()) {
+        if (tensorOnPreferredDevice(state.accept_tokens_gpu) && tensorOnPreferredDevice(state.accept_len_gpu)) {
             // A fresh/PD stream must not force other rows to read host buffers
             // still owned by bookkeeping. Their published GPU state is ready.
             auto index        = state.accept_len_gpu.to(torch::kInt64).reshape({1}) - 1;
@@ -4001,7 +4010,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
             seed_rows.reserve(batch_size);
             for (const auto& stream : all_streams) {
                 const auto& seed = stream->getMtpAsyncDeviceState().mtp_indexer_topk_gpu;
-                if (!seed.defined() || !seed.is_cuda() || seed.numel() != mtp_indexer_topk_) {
+                if (!tensorOnPreferredDevice(seed) || seed.numel() != mtp_indexer_topk_) {
                     all_seeded = false;
                     break;
                 }
@@ -4124,7 +4133,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         // prefix tensor still supplies the target position receiver's shape
         // and device. Keep that receiver on CUDA before the mixed-rank broadcast.
         const bool device_position_receiver =
-            stream_groups.empty() && model_input.prefix_lengths.defined() && model_input.prefix_lengths.is_cuda();
+            stream_groups.empty() && tensorOnPreferredDevice(model_input.prefix_lengths);
         batch_stream_processor_->expandTargetVerifyPositionIds(
             stream_groups,
             model_input,
@@ -4208,7 +4217,7 @@ torch::Tensor MtpExecutor::advanceDSparkPositionIds(const torch::Tensor& verify_
 }
 
 void MtpExecutor::recordLinearReplayLastUse(const std::vector<GenerateStream::LinearReplayRound>& rounds) {
-    if (rounds.empty()) {
+    if (rounds.empty() || !kHasDeviceBackend) {
         return;
     }
     auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
@@ -4232,10 +4241,13 @@ void MtpExecutor::publishLinearReplayWindows(const StreamGroups&                
                                              const torch::Tensor&                                  accept_lengths) {
     const auto streams = stream_groups.allStreams();
     RTP_LLM_CHECK_WITH_INFO(rounds.size() == streams.size(), "LINEAR replay round batch mismatch");
-    auto anchors           = replay.active_block_ids.clone();
-    auto processed_lengths = replay.anchor_processed_lengths.clone();
-    auto ready             = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-    ready->record(cuda_graph::graphGetCurrentStream());
+    auto                          anchors           = replay.active_block_ids.clone();
+    auto                          processed_lengths = replay.anchor_processed_lengths.clone();
+    std::shared_ptr<torch::Event> ready;
+    if (kHasDeviceBackend) {
+        ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        ready->record(cuda_graph::graphGetCurrentStream());
+    }
     int64_t row = 0;
     for (const auto& stream : streams) {
         const auto& round = rounds[static_cast<size_t>(row)];
@@ -4403,7 +4415,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         prev_slices.reserve(batch_size);
         for (const auto& stream : all_streams) {
             const auto& gpu_val = stream->getNextSeqLenGpu();
-            if (gpu_val.defined() && gpu_val.is_cuda()) {
+            if (tensorOnPreferredDevice(gpu_val)) {
                 prev_slices.push_back(gpu_val.reshape({1}));
             } else {
                 prev_slices.push_back(torch::tensor({static_cast<int32_t>(stream->seqLength())}, cuda_i32));
@@ -4451,8 +4463,8 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
     torch::Tensor next_kv_cache_block_id;
     torch::Tensor next_kv_cache_kernel_block_id;
-    if (is_linear_attention_model_ && useDeviceInput() && kv_cache_block_id.defined() && kv_cache_block_id.is_cuda()
-        && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda()) {
+    if (is_linear_attention_model_ && useDeviceInput() && tensorOnPreferredDevice(kv_cache_block_id)
+        && tensorOnPreferredDevice(kv_cache_kernel_block_id)) {
         RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.dim() == 3 && kv_cache_block_id.size(1) == batch_size,
                                 "MTP physical cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);

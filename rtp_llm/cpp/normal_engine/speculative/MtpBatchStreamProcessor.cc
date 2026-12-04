@@ -264,15 +264,15 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
                                                                     const std::vector<CacheGroupType>& group_types,
                                                                     const std::vector<int64_t>&        group_spans) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.advance_linear_cache_block_table");
-    RTP_LLM_CHECK_WITH_INFO(current_table.defined() && current_table.is_cuda()
-                                && current_table.scalar_type() == torch::kInt32 && current_table.dim() == 3,
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(current_table) && current_table.scalar_type() == torch::kInt32
+                                && current_table.dim() == 3,
                             "MTP cache snapshot source must be CUDA int32 [group,batch,blocks]");
-    RTP_LLM_CHECK_WITH_INFO(previous_seq_lengths.defined() && previous_seq_lengths.is_cuda()
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(previous_seq_lengths)
                                 && previous_seq_lengths.scalar_type() == torch::kInt32
                                 && previous_seq_lengths.dim() == 1,
                             "MTP cache snapshot previous_seq_lengths must be CUDA int32 [batch]");
-    RTP_LLM_CHECK_WITH_INFO(accept_lengths.defined() && accept_lengths.is_cuda()
-                                && accept_lengths.scalar_type() == torch::kInt32 && accept_lengths.dim() == 1,
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(accept_lengths) && accept_lengths.scalar_type() == torch::kInt32
+                                && accept_lengths.dim() == 1,
                             "MTP cache snapshot accept_lengths must be CUDA int32 [batch]");
     const int64_t group_count = current_table.size(0);
     const int64_t batch_size  = current_table.size(1);
@@ -380,7 +380,7 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     // the receiver on that same device: a CPU placeholder would make the Python
     // NCCL bridge upload it and synchronously copy the result back to the host.
     if (authoritative_prefix_lengths.defined()) {
-        RTP_LLM_CHECK_WITH_INFO(authoritative_prefix_lengths.is_cuda()
+        RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(authoritative_prefix_lengths)
                                     && authoritative_prefix_lengths.scalar_type() == torch::kInt32
                                     && authoritative_prefix_lengths.dim() == 1
                                     && authoritative_prefix_lengths.numel() == static_cast<int64_t>(batch_size)
@@ -462,9 +462,9 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     // steps entirely on the current CUDA stream.
     const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(authoritative_prefix_lengths.device());
     // The Torch pinned allocator records the asynchronous copy's lifetime.
-    auto base_gpu = target_combo_position_ids.to(cuda_i32, /*non_blocking=*/true)
+    auto base_gpu = target_combo_position_ids.to(cuda_i32, /*non_blocking=*/kHasDeviceBackend)
                         .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(position_id_len_factor)});
-    auto host_anchor_gpu = host_position_anchors.to(cuda_i32, /*non_blocking=*/true);
+    auto host_anchor_gpu = host_position_anchors.to(cuda_i32, /*non_blocking=*/kHasDeviceBackend);
     auto delta           = authoritative_prefix_lengths - host_anchor_gpu;
     auto steps = torch::arange(static_cast<int64_t>(target_width), cuda_i32)
                      .reshape({1, static_cast<int64_t>(target_width), 1});
@@ -573,7 +573,7 @@ torch::Tensor columnAsFlat(const torch::Tensor& tensor, int64_t col) {
 torch::Tensor dsparkNewestToken(const GenerateStreamPtr& stream, const GenerateStream::MtpAsyncDeviceState& state) {
     const auto& accept_tokens = state.accept_tokens_gpu;
     const auto& accept_len    = state.accept_len_gpu;
-    if (accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined() && accept_len.is_cuda()) {
+    if (tensorOnPreferredDevice(accept_tokens) && tensorOnPreferredDevice(accept_len)) {
         auto idx_t = (accept_len - 1).to(torch::kLong);
         return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
     }
@@ -608,7 +608,7 @@ dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& mo
         const auto state = stream->getMtpAsyncDeviceState();
         anchors.push_back(toCudaInt32(dsparkNewestToken(stream, state), host_holder).reshape({1}));
         const auto& next_seq_len = state.next_seq_len_gpu;
-        if (next_seq_len.defined() && next_seq_len.is_cuda()) {
+        if (tensorOnPreferredDevice(next_seq_len)) {
             committed_end_parts.push_back((next_seq_len.reshape({1}) - 1).to(torch::kInt32));
         } else {
             if (!host_seq_lens.defined()) {
@@ -627,8 +627,7 @@ torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
     const auto  state         = stream->getMtpAsyncDeviceState();
     const auto& accept_tokens = state.accept_tokens_gpu;
     const auto& accept_len    = state.accept_len_gpu;
-    if (useMtpDeviceState() && accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined()
-        && accept_len.is_cuda()) {
+    if (useMtpDeviceState() && tensorOnPreferredDevice(accept_tokens) && tensorOnPreferredDevice(accept_len)) {
         auto idx_t = (accept_len - 1).to(torch::kLong);
         return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
     }
@@ -706,16 +705,16 @@ void copyScoreSamplerTokenIds(torch::Tensor&       token_ids,
 }
 
 const char* missingMtpStateReason(const GenerateStream::MtpAsyncDeviceState& state) {
-    if (!state.accept_tokens_gpu.defined()) {
+    if (!tensorOnPreferredDevice(state.accept_tokens_gpu)) {
         return "accept_tokens_gpu_missing";
     }
-    if (!state.accept_len_gpu.defined()) {
+    if (!tensorOnPreferredDevice(state.accept_len_gpu)) {
         return "accept_len_gpu_missing";
     }
-    if (!state.propose_tokens_gpu.defined()) {
+    if (!tensorOnPreferredDevice(state.propose_tokens_gpu)) {
         return "propose_tokens_gpu_missing";
     }
-    if (!state.next_seq_len_gpu.defined()) {
+    if (!tensorOnPreferredDevice(state.next_seq_len_gpu)) {
         return "next_seq_len_gpu_missing";
     }
     return nullptr;
@@ -749,7 +748,7 @@ bool collectMtpStateProposeSlices(const std::list<GenerateStreamPtr>& streams,
     for (const auto& stream : streams) {
         const auto    state = stream->getMtpAsyncDeviceState();
         torch::Tensor gpu_t = state.propose_tokens_gpu;
-        if (!gpu_t.defined() || !gpu_t.is_cuda()) {
+        if (!tensorOnPreferredDevice(gpu_t)) {
             if (!stream->hasPendingAsyncBookkeeping()) {
                 logMtpStateFallback(stream, "propose_tokens_gpu_missing");
             }
@@ -758,7 +757,7 @@ bool collectMtpStateProposeSlices(const std::list<GenerateStreamPtr>& streams,
         propose_slices.push_back(lastColumnAsFlat(gpu_t));
         if (next_seq_lengths) {
             torch::Tensor next_seq_len = state.next_seq_len_gpu;
-            if (!next_seq_len.defined() || !next_seq_len.is_cuda()) {
+            if (!tensorOnPreferredDevice(next_seq_len)) {
                 return false;
             }
             next_seq_lengths->push_back(std::move(next_seq_len));
@@ -776,7 +775,7 @@ bool collectLegacyProposeSlices(const std::list<GenerateStreamPtr>& streams,
             return false;
         }
         const auto& gpu_t = sp_output_buffer->propose_tokens_gpu;
-        if (!gpu_t.defined() || !gpu_t.is_cuda()) {
+        if (!tensorOnPreferredDevice(gpu_t)) {
             return false;
         }
         propose_slices.push_back(lastColumnAsFlat(gpu_t));
@@ -809,7 +808,7 @@ torch::Tensor MtpBatchStreamProcessor::collectDSparkPositionBases(const StreamGr
     base_positions.reserve(batch_size);
     for (const auto& stream : stream_groups.allStreams()) {
         const auto& device_positions = stream->getNextPositionIdsGpu();
-        if (device_positions.defined() && device_positions.is_cuda() && device_positions.scalar_type() == torch::kInt32
+        if (tensorOnPreferredDevice(device_positions) && device_positions.scalar_type() == torch::kInt32
             && device_positions.numel() == position_factor) {
             base_positions.push_back(device_positions.reshape({1, position_factor}));
             continue;
@@ -1061,9 +1060,9 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
                                     stream->streamId());
             const auto& physical = state.next_kv_cache_block_id_gpu;
             const auto& kernel   = state.next_kv_cache_kernel_block_id_gpu;
-            RTP_LLM_CHECK_WITH_INFO(physical.defined() && physical.is_cuda() && physical.scalar_type() == torch::kInt32
-                                        && physical.dim() == 3 && physical.size(1) == 1 && kernel.defined()
-                                        && kernel.is_cuda() && kernel.scalar_type() == torch::kInt32
+            RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(physical) && physical.scalar_type() == torch::kInt32
+                                        && physical.dim() == 3 && physical.size(1) == 1
+                                        && tensorOnPreferredDevice(kernel) && kernel.scalar_type() == torch::kInt32
                                         && kernel.dim() == 3 && kernel.size(1) == 1,
                                     "MTP cache snapshots require CUDA int32 [group,1,blocks] physical/kernel tensors");
             auto& bucket = buckets[{physical.size(2), kernel.size(2)}];
@@ -1088,9 +1087,9 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     model_input.kv_cache_block_id        = toCudaInt32(model_input.kv_cache_block_id, host_holder);
     model_input.kv_cache_kernel_block_id = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
     RTP_LLM_CHECK_WITH_INFO(
-        model_input.kv_cache_block_id.defined() && model_input.kv_cache_block_id.is_cuda()
+        tensorOnPreferredDevice(model_input.kv_cache_block_id)
             && model_input.kv_cache_block_id.scalar_type() == torch::kInt32 && model_input.kv_cache_block_id.dim() == 3
-            && model_input.kv_cache_kernel_block_id.defined() && model_input.kv_cache_kernel_block_id.is_cuda()
+            && tensorOnPreferredDevice(model_input.kv_cache_kernel_block_id)
             && model_input.kv_cache_kernel_block_id.scalar_type() == torch::kInt32
             && model_input.kv_cache_kernel_block_id.dim() == 3,
         "MTP cache snapshot overlay requires physical and kernel CUDA int32 destinations "
@@ -1332,6 +1331,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         sequence_lengths_gpu.reserve(batch_size);
         if (!all_streams.empty()
             && collectMtpStateProposeSlices(all_streams, propose_slices_gpu, &sequence_lengths_gpu)) {
+            g_mtp_device_state_success_count.fetch_add(1, std::memory_order_relaxed);
             auto combo_tokens_gpu         = torch::cat(propose_slices_gpu, 0).to(torch::kInt32);
             model_input.combo_tokens      = std::move(combo_tokens_gpu);
             model_input.lm_output_indexes = makeCudaInt32Range(model_input.combo_tokens.numel());
@@ -1353,29 +1353,32 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     // may read the host token buffer and the generic gatherer's host length.
     const bool has_device_row = std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
         const auto state = stream->getMtpAsyncDeviceState();
-        return stream->hasMtpCacheSnapshot()
-               || (state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda());
+        return stream->hasMtpCacheSnapshot() || tensorOnPreferredDevice(state.propose_tokens_gpu);
     });
     if (has_device_row) {
         std::vector<torch::Tensor> proposals, prefixes;
-        int64_t                    row = 0;
+        int64_t                    row              = 0;
+        bool                       any_device_state = false;
         for (const auto& stream : streams) {
             const auto state = stream->getMtpAsyncDeviceState();
-            if (state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda()
-                && state.next_seq_len_gpu.defined() && state.next_seq_len_gpu.is_cuda()) {
+            if (tensorOnPreferredDevice(state.propose_tokens_gpu) && tensorOnPreferredDevice(state.next_seq_len_gpu)) {
                 proposals.push_back(lastColumnAsFlat(state.propose_tokens_gpu));
                 prefixes.push_back((state.next_seq_len_gpu.reshape({1}) - 1).to(torch::kInt32));
+                any_device_state = true;
             } else {
                 RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping() && !stream->hasMtpCacheSnapshot(),
                                         "pending MTP draft requires published proposals and lengths");
                 // Idle rows may publish only a proposal, even with device state disabled.
-                auto proposal = state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda() ?
+                auto proposal = tensorOnPreferredDevice(state.propose_tokens_gpu) ?
                                     lastColumnAsFlat(state.propose_tokens_gpu) :
                                     pickOneStepDraftToken(stream);
                 proposals.push_back(toCudaInt32(proposal, host_holder));
                 prefixes.push_back(toCudaInt32(model_input.sequence_lengths.narrow(0, row, 1), host_holder));
             }
             ++row;
+        }
+        if (any_device_state) {
+            g_mtp_device_state_success_count.fetch_add(1, std::memory_order_relaxed);
         }
         model_input.combo_tokens      = torch::cat(proposals).to(torch::kInt32);
         model_input.sequence_lengths  = torch::cat(prefixes).contiguous();
