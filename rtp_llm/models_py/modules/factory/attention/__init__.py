@@ -57,6 +57,9 @@ elif device_type == DeviceType.Cuda:
     from rtp_llm.models_py.modules.factory.attention.cuda_impl.flash_attn_3 import (
         FlashAttn3PagedShortGraphImpl,
     )
+    from rtp_llm.models_py.modules.factory.attention.cuda_impl.flash_attn_4 import (
+        FlashAttn4PagedShortGraphImpl,
+    )
     from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
         PyFlashinferDecodeImpl,
         PyFlashinferHybridPrefillImpl,
@@ -79,6 +82,7 @@ elif device_type == DeviceType.Cuda:
             HeadWiseFP8PrefillImpl,
             HeadWisePrefillImpl,
             FlashAttn3PagedShortGraphImpl,
+            FlashAttn4PagedShortGraphImpl,
             FlashInferTRTLLMSpecDecodeImpl,
             FlashInferTRTLLMPrefillImpl,
             FlashInferTRTLLMFMHAv2PrefillImpl,

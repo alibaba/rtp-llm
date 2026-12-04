@@ -224,6 +224,18 @@ py_test(
     target_compatible_with = CUDA13_X86_ONLY,
 )
 
+py_test(
+    name = "test_flash_attn_4_short_graph",
+    srcs = ["test_flash_attn_4.py"],
+    main = "test_flash_attn_4.py",
+    deps = py_test_deps,
+    tags = ["H20_CU13"],
+    exec_properties = {
+        "gpu": "H20_CU13",
+    },
+    target_compatible_with = CUDA13_X86_ONLY,
+)
+
 # FlashInfer TRT-LLM FMHA v2 tests
 py_test(
     name = "test_trtllm_fmha_v2_paged_prefill_sm90",
