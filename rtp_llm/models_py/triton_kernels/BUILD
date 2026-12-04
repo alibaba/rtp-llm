@@ -96,7 +96,11 @@ py_library(
 
 py_library(
     name = "triton_kernels",
-    srcs = ["legacy_fp8_indexer_score.py", "linear_replay.py"],
+    srcs = [
+        "batch_invariant_linear.py",
+        "legacy_fp8_indexer_score.py",
+        "linear_replay.py",
+    ],
     deps = [
         ":attention",
         ":autotune_cache",

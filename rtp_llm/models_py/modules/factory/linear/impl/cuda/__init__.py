@@ -18,14 +18,20 @@ if is_cuda():
     from .fp8_gemm_linear import CudaFp8GEMMLinear
     from .fp8_per_tensor_linear import CudaFp8PerTensorLinear
 
-    major, minor = get_sm()
+    major, _ = get_sm()
     if major >= 10:
+        fp4_strategy = None
         try:
-            from .fp4_linear import CudaFp4GEMMLinear
-        except ImportError as error:
+            from .fp4_linear import CudaFp4GEMMLinear, fp4_backend_available
+
+            if fp4_backend_available():
+                fp4_strategy = CudaFp4GEMMLinear
+            else:
+                logger.warning("FP4 backend APIs are unavailable")
+        except (ImportError, AttributeError, OSError, RuntimeError) as error:
             logger.warning("Optional FP4 Linear backend is unavailable: %s", error)
-        else:
-            LinearFactory.register(CudaFp4GEMMLinear)
+        if fp4_strategy is not None:
+            LinearFactory.register(fp4_strategy)
 
     LinearFactory.register(CudaFp8PerTensorLinear)
     LinearFactory.register(CudaFp8GEMMLinear)

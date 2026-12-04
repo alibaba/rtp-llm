@@ -247,6 +247,7 @@ class ModelDeployWeightInfo:
         "MOE_MEGA_SHARED_EXPERT",
         "RTP_LLM_FP4_GEMM_BACKEND",
     )
+    tail_stage_global_weight_names: Tuple[str, ...] = ()
 
     TRT_ENGINE_LAYER_WEIGHT_MAP = {
         W.pre_ln_beta: "transformer.layers.{i}.input_layernorm.bias",
