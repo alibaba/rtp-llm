@@ -360,6 +360,67 @@ TEST_F(CacheRuntimeMetricsTest, MissingPodEnvDoesNotUsePhysicalHostAsContainer) 
     ASSERT_EQ("192.0.2.1", tags.at("physical_host_ip"));
 }
 
+TEST_F(CacheRuntimeMetricsTest, ClientRootReporterAndPeriodicRefreshUseOnlyPIDEvents) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");
+    const std::string biz = "navi_sched.cache.client";
+    const std::string config = R"({"version":0,"config_path":".",
+        "engine_config":{"disable_perf":true,"disable_symbol_table":true},
+        "biz_config":{"navi_sched.cache.client":{"part_count":1,"part_ids":[0],
+            "kernel_list":["navi_sched.cache.channel_manager_k","navi_sched.cache.channel_dispatch_k",
+                           "navi_sched.cache.channel_source_k","navi_sched.cache.channel_sink_k"]}},
+        "resource_config":[{"name":"navi.buildin.gig_client","config":{
+            "init_config":{"subscribe_config":{"local":[]}}}}]})";
+    Runtime runtime;
+    runtime.start("client_metrics_root_scope_test", biz, config, 0);
+    navi::ResourceMap resources;
+    ASSERT_TRUE(runtime._navi->createResource(biz, 1, 0, {kmonitor::MetricsReporterR::RESOURCE_ID}, resources));
+    const auto found = resources.getMap().find(kmonitor::MetricsReporterR::RESOURCE_ID);
+    ASSERT_TRUE(found != resources.getMap().end());
+    const auto resource = std::dynamic_pointer_cast<kmonitor::MetricsReporterR>(found->second);
+    ASSERT_TRUE(resource);
+    ASSERT_EQ(runtime._metrics.events, resource->getReporter());
+    ASSERT_NE(runtime._metrics.live, resource->getReporter());
+    ASSERT_EQ(std::to_string(::getpid()), resource->getReporter()->getTags().GetTagsMap().at("process_id"));
+    ASSERT_EQ(0u, runtime._metrics.live->getTags().GetTagsMap().count("process_id"));
+    const std::string rateName = "navi_sched.cache.client_operation_qps";
+    auto liveHasRate = [&]() {
+        auto *manager = runtime._metrics.live->_monitor->manager_;
+        auto &map = manager->sharded_metrics_[manager->GetShardId(rateName)];
+        autil::ScopedLock lock(map.metric_mutex_);
+        return map.metric_data_map_.find(rateName) != map.metric_data_map_.end();
+    };
+    ASSERT_FALSE(liveHasRate());
+    kmonitor::MetricsData *rates = nullptr;
+    kmonitor::MetricsTestUtil::getMetricsData(runtime._metrics.events.get(), rateName, rates);
+    ASSERT_NE(nullptr, rates);
+    auto sampleWrite = [&]() -> double {
+        kmonitor::MetricsCollector collector;
+        rates->Snapshot(&collector, autil::TimeUtility::currentTimeInMilliSeconds());
+        for (const auto *record : collector.GetRecords().getRecords()) {
+            const auto &tags = record->Tags()->GetTagsMap();
+            if (tags.at("operation") == "0" && tags.at("status") == "0" && !record->Values().empty()) {
+                EXPECT_EQ(std::to_string(::getpid()), tags.at("process_id"));
+                return std::stod(record->Values().front()->Value());
+            }
+        }
+        return -1;
+    };
+    // Remove the real SDK's idle series, then require the actual Navi timer to
+    // restore it without test-side report/refresh calls or a replacement resource.
+    for (int i = 0; i < 30; ++i) { sampleWrite(); }
+    ASSERT_LT(sampleWrite(), 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    double restored = -1;
+    while (restored < 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        restored = sampleWrite();
+    }
+    ASSERT_EQ(0, restored);
+    ASSERT_FALSE(liveHasRate()) << "client timer created a second unscoped zero-rate source";
+    runtime.stop();
+}
+
 TEST_F(CacheRuntimeMetricsTest, InjectsReporterIntoServerStore) {
     autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
     autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");

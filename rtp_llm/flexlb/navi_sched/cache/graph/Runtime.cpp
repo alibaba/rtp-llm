@@ -53,7 +53,12 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
         if (!_navi->initWithGigRpcServer("", _server)) { throw std::runtime_error("Navi initialization failed"); }
         navi::NaviConfig naviConfig;
         navi::ResourceMap root;
-        if (_metrics.live) { root.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.live)); }
+        if (_metrics.live) {
+            // MetricsReporterR is RS_EXTERNAL: kernels resolve the root resource,
+            // not the per-run map. Client idle refresh must use the same PID-tagged
+            // factory source as real events; Navi builtin metrics still use live.
+            root.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.events ? _metrics.events : _metrics.live));
+        }
         if (biz == "navi_sched.cache.client") {
             _channels = std::make_shared<ChannelR>();
             root.addResource(_channels);

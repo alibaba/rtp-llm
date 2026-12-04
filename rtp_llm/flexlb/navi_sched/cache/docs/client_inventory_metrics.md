@@ -17,3 +17,9 @@ fork 后继承的 token 拒绝更新、跳过父贡献注销和 registry 锁；�
 030b 库存版本的首个正式 CPU canary 中，两个 PID 的库存和 Host SUM 在四个完整阶段均正确，但原 events 没有 PID，实际三次成功写入 458752B 在原始后端只见两次/196608B，缺少子进程的 262144B；fail 后30秒和显式 Host 复查仍一致。该任务因 checker 删除返回值断言失败，不冒充整体成功；也不从这份证据断言后端具体采用 last/avg 哪种内部机制。
 
 后续最小修复仅给客户端 events 增加真实 process_id，避免不同进程生成相同 metric/tags 身份。同 PID 内 source 共享、QPS累加及 Gauge真实采样不重放。必须以新的正常 CPU canary 核对跨 PID raw1s QPS/吞吐和原 Host 聚合；进程内 collector 通过不能代替后端闭合。Gauge均值/行数仍不代表 SDK 更新次数。旧83ad wheel、DADI镜像及首轮失败记录保留，不将它们改名为修复版本。
+
+## 周期种零与外部 Resource 绑定
+
+`MetricsReporterR` 是 Navi `RS_EXTERNAL`，业务 kernel 从已注入 root/biz resource 解析；仅给 runLocalGraphAsync 传另一个同名 reporter 不能替代已存 root 实例。客户端 root 必须注入与真实 events 相同的 PID-tagged factory reporter，周期 idle refresh 才不会在无 PID 的 live source 另建全零曲线。`Navi::initMetrics` 继续使用原 live reporter，server 的 events==live 保持原语义，不新增 Resource 或线程。
+
+9a CPU canary 已恢复 Host QPS3/448KiB 和全部库存阶段，但诊断仍看见空 PID 全零序列；该轮保留为未完成验收，不能在 verifier 丢弃它后称全部通过。后续 Runtime 绑定测试通过实际 createResource 校验 reporter 身份，并回收真实 KMonitor QPS tag 后等待 Navi timer 恢复 PID 零，同时断言 live 从未注册 cache rate。线上必须使用包含该绑定修复的新包另跑同任务验证。
