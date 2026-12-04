@@ -1,107 +1,11 @@
 """Qwen4-Exp one-layer MTP draft model."""
 
-from typing import Any, Collection, Dict, List
-
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.qwen4_mtp_vocab import MTPVocabPolicy, mtp_vocab_policy
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
-from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
 from rtp_llm.ops import HybridAttentionType, RopeStyle
-from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
-
-_MTP_PREFIX = "mtp."
-
-_MTP_INDEXER_WEIGHTS = (
-    (W.qwen4_indexer_qk_proj_w, "indexer.index_qk_proj.weight"),
-    (W.qwen4_indexer_q_ln_gamma, "indexer.q_layernorm.weight"),
-    (W.qwen4_indexer_k_ln_gamma, "indexer.k_layernorm.weight"),
-)
-
-
-class Qwen4ExpMTPWeight(Qwen4ExpWeight):
-    """Map the real ``mtp.*`` namespace without borrowing Qwen3.5's FC ABI."""
-
-    def __init__(self, *args: List[Any], **kwargs: Dict[str, Any]):
-        super().__init__(*args, **kwargs)
-        self.prefix = _MTP_PREFIX
-
-    def _process_meta(self, meta_dict: Any, weight_keys: Collection[str]):
-        anchor = _MTP_PREFIX + "layers.0.attn_hyper_connection.hc_norm.weight"
-        if anchor not in weight_keys:
-            raise ValueError(
-                "Qwen4ExpMTPWeight: checkpoint is missing the one-layer MTP "
-                f"anchor {anchor!r}"
-            )
-        self.prefix = _MTP_PREFIX
-        self._has_stacked_ckpt = self._contains(
-            weight_keys, _MTP_PREFIX + "layers.0.mlp.experts.gate_up_proj"
-        )
-
-    def _append_indexer_weights(self, layer_weights: List[List[WeightModule]]) -> None:
-        # The released draft layer always owns these tensors.  Declare them even
-        # while QSA is derived from checkpoint geometry so manifest validation cannot
-        # silently lose part of the checkpoint.
-        if len(layer_weights) != 1:
-            raise ValueError(
-                "qwen4_exp MTP weight mapping requires exactly one draft layer"
-            )
-        layer_weights[0].extend(
-            AtomicWeight(
-                name,
-                [CkptWeightInfo(_MTP_PREFIX + "layers.{i}.self_attn." + source)],
-            )
-            for name, source in _MTP_INDEXER_WEIGHTS
-        )
-
-    def _append_ple_weights(self, layer_weights: List[List[WeightModule]]) -> None:
-        # PLE belongs to the target backbone only.  There are no ``mtp.*.ple``
-        # tensors in the released manifest.
-        return
-
-    def _create_global_weights(self) -> List[WeightModule]:
-        mixer = _MTP_PREFIX + "hyper_connection_mixer."
-        return [
-            # Use the target checkpoint's vocabulary. Compatible weights owned
-            # by the local target stage can be aliased instead of loaded again.
-            AtomicWeight(
-                W.embedding,
-                [CkptWeightInfo("model.language_model.embed_tokens.weight", identity)],
-            ),
-            AtomicWeight(W.lm_head, [CkptWeightInfo("lm_head.weight", identity)]),
-            # All Qwen4 plain RMSNorm tensors stay raw.  Their consumers perform
-            # ``1 + gamma.float()``; folding here in BF16 changes real values.
-            AtomicWeight(
-                W.multi_tokens_predict_enorm,
-                [CkptWeightInfo(_MTP_PREFIX + "pre_fc_norm_embedding.weight")],
-            ),
-            AtomicWeight(
-                W.multi_tokens_predict_hnorm,
-                [CkptWeightInfo(_MTP_PREFIX + "pre_fc_norm_hidden.weight")],
-            ),
-            AtomicWeight(
-                W.qwen4_mtp_fc_embedding_w,
-                [CkptWeightInfo(_MTP_PREFIX + "fc_embedding.weight")],
-                transpose,
-            ),
-            AtomicWeight(
-                W.qwen4_mtp_fc_hidden_w,
-                [CkptWeightInfo(_MTP_PREFIX + "fc_hidden.weight")],
-                transpose,
-            ),
-            AtomicWeight(
-                W.qwen4_hc_mixer_norm,
-                [CkptWeightInfo(mixer + "hc_norm.weight")],
-            ),
-            AtomicWeight(
-                W.qwen4_hc_mixer_mix_down,
-                [CkptWeightInfo(mixer + "input_mix_weight_down.weight")],
-            ),
-            AtomicWeight(
-                W.qwen4_hc_mixer_mix_up,
-                [CkptWeightInfo(mixer + "input_mix_weight_up.weight")],
-            ),
-        ]
+from rtp_llm.utils.model_weight import W
 
 
 class Qwen4ExpMTP(Qwen4Exp):
@@ -122,24 +26,24 @@ class Qwen4ExpMTP(Qwen4Exp):
             )
         config._qwen4_mtp_dense_storage_mode = mode
         if mode == "inherit":
-            if hasattr(config, "_qwen4_vocab_storage"):
-                delattr(config, "_qwen4_vocab_storage")
+            config._qwen4_vocab_storage = None
             return
         target_storage = config._qwen4_dense_storage
+        if target_storage is None:
+            target_storage = (
+                config.quant_config.dense_storage
+                if config.quant_config is not None
+                else (
+                    "fp8"
+                    if config._qwen4_full_fp8_nvfp4 or config._qwen4_fp8_source
+                    else "source_bf16"
+                )
+            )
         config._qwen4_dense_storage = "source_bf16"
         config._qwen4_vocab_storage = (
             target_storage if mode == "source_bf16_shared_vocab" else "source_bf16"
         )
         config.dense_weight_dtype = "bf16"
-
-    @staticmethod
-    def get_weight_cls():
-        return Qwen4ExpMTPWeight
-
-    def _py_model_class(self):
-        from rtp_llm.models_py.model_desc.qwen4_exp_mtp import Qwen4ExpMTPModel
-
-        return Qwen4ExpMTPModel
 
     @classmethod
     def speculative_weight_alias_names(
@@ -149,75 +53,15 @@ class Qwen4ExpMTP(Qwen4Exp):
             target_model, Qwen4ExpMTP
         ):
             raise TypeError("qwen4_exp MTP requires a Qwen4Exp target owner")
-        if getattr(draft_model_config, "_qwen4_mtp_use_dedicated_embeddings", True):
-            raise ValueError(
-                "qwen4_exp MTP cannot alias a checkpoint that requests dedicated "
-                "draft embeddings"
-            )
-
-        target_config = target_model.model_config
-        if bool(getattr(target_config, "enable_output_vocab_pruning", False)) or bool(
-            getattr(draft_model_config, "enable_output_vocab_pruning", False)
-        ):
-            raise ValueError(
-                "qwen4_exp MTP cannot alias lm_head when output-vocab pruning is "
-                "enabled on the target or draft"
-            )
-        compatible_fields = (
-            "vocab_size",
-            "hidden_size",
-            "data_type",
-            "enable_fp32_lm_head",
-            "_qwen4_full_fp8_nvfp4",
-        )
-        mismatches = [
-            name
-            for name in compatible_fields
-            if getattr(target_config, name, False)
-            != getattr(draft_model_config, name, False)
-        ]
-        if mismatches:
-            details = ", ".join(
-                f"{name}={getattr(target_config, name)!r}/"
-                f"{getattr(draft_model_config, name)!r}"
-                for name in mismatches
-            )
-            raise ValueError(
-                "qwen4_exp MTP cannot alias semantically incompatible target "
-                f"weights: {details}"
-            )
-        target_storage = getattr(target_config, "_qwen4_dense_storage", "fp8")
-        draft_storage = getattr(draft_model_config, "_qwen4_dense_storage", "fp8")
-        mode = getattr(draft_model_config, "_qwen4_mtp_dense_storage_mode", "inherit")
-        preserve_source = mode in ("source_bf16", "source_bf16_shared_vocab")
-        if target_storage != draft_storage and not (
-            preserve_source
-            and target_storage == "fp8"
-            and draft_storage == "source_bf16"
-        ):
-            raise ValueError("qwen4_exp MTP requires matching dense storage modes")
-        target_vocab = getattr(target_config, "_qwen4_vocab_storage", target_storage)
-        draft_vocab = getattr(draft_model_config, "_qwen4_vocab_storage", draft_storage)
-        if target_vocab != draft_vocab:
-            if (
-                mode == "source_bf16"
-                and target_vocab == "fp8"
-                and draft_vocab == "source_bf16"
-            ):
-                # Returning no aliases keeps the target owner untouched. The
-                # existing loader reads the original BF16 vocabulary from the
-                # target checkpoint keys declared above, without FP8 scales.
-                return ()
-            raise ValueError("qwen4_exp MTP vocabulary storage is incompatible")
+        policy = mtp_vocab_policy(target_model.model_config, draft_model_config)
+        if policy is MTPVocabPolicy.LOAD_SOURCE:
+            return ()
         # PP loads the draft on the last stage. The target's embedding is only
         # local when that stage also owns the target input.
         share_embedding = target_model.parallelism_config.pp_rank == 0
         names = (W.embedding, W.lm_head) if share_embedding else (W.lm_head,)
-        if (
-            getattr(target_config, "_qwen4_full_fp8_nvfp4", False) is True
-            and target_vocab != "source_bf16"
-        ):
-            from rtp_llm.model_loader.fp8_weight import FP8_STORAGE_SCALE_SUFFIX
+        if policy is MTPVocabPolicy.BORROW_SCALED_FP8:
+            from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 
             if share_embedding:
                 names += (W.embedding + FP8_STORAGE_SCALE_SUFFIX,)

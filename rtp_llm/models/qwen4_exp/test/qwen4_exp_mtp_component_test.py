@@ -7,81 +7,22 @@ from unittest import mock
 
 import torch
 
-from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.qwen4_exp_config import Qwen4ModelConfig
-from rtp_llm.model_loader.weight_module import CompositeWeight
 from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Moe
 from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_STATE_TAG,
 )
-from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP, Qwen4ExpMTPWeight
+from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP
 from rtp_llm.models.qwen4_exp.test.config_fixture import qwen4_config
 from rtp_llm.ops import (
-    HWKernelConfig,
     HybridAttentionType,
     KVCacheSpecType,
     ParallelismConfig,
     RopeStyle,
 )
 from rtp_llm.utils.model_weight import W
-
-# Shapes were read from the released Qwen/Qwen3.8-Flash-Next safetensors
-# headers.  This is the complete mtp.* namespace: 7 globals, 8 residual-unit
-# tensors, 7 MoE tensors, and 9 attention/indexer tensors.
-_REAL_MTP_MANIFEST = {
-    "mtp.fc_embedding.weight": (2560, 2560),
-    "mtp.fc_hidden.weight": (2560, 2560),
-    "mtp.hyper_connection_mixer.hc_norm.weight": (10240,),
-    "mtp.hyper_connection_mixer.input_mix_weight_down.weight": (320, 10240),
-    "mtp.hyper_connection_mixer.input_mix_weight_up.weight": (10240, 320),
-    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": (4, 10240),
-    "mtp.layers.0.attn_hyper_connection.hc_norm.weight": (10240,),
-    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": (
-        320,
-        10240,
-    ),
-    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": (10240, 320),
-    "mtp.layers.0.mlp.experts.down_proj": (512, 2560, 640),
-    "mtp.layers.0.mlp.experts.gate_up_proj": (512, 1280, 2560),
-    "mtp.layers.0.mlp.gate.weight": (512, 2560),
-    "mtp.layers.0.mlp.shared_expert.down_proj.weight": (2560, 640),
-    "mtp.layers.0.mlp.shared_expert.gate_proj.weight": (640, 2560),
-    "mtp.layers.0.mlp.shared_expert.up_proj.weight": (640, 2560),
-    "mtp.layers.0.mlp.shared_expert_gate.weight": (1, 2560),
-    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": (4, 10240),
-    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": (10240,),
-    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": (320, 10240),
-    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": (10240, 320),
-    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": (640, 2560),
-    "mtp.layers.0.self_attn.indexer.k_layernorm.weight": (128,),
-    "mtp.layers.0.self_attn.indexer.q_layernorm.weight": (128,),
-    "mtp.layers.0.self_attn.k_norm.weight": (256,),
-    "mtp.layers.0.self_attn.k_proj.weight": (512, 2560),
-    "mtp.layers.0.self_attn.o_proj.weight": (2560, 6144),
-    "mtp.layers.0.self_attn.q_norm.weight": (256,),
-    "mtp.layers.0.self_attn.q_proj.weight": (12288, 2560),
-    "mtp.layers.0.self_attn.v_proj.weight": (512, 2560),
-    "mtp.pre_fc_norm_embedding.weight": (2560,),
-    "mtp.pre_fc_norm_hidden.weight": (10240,),
-}
-
-
-def _atomic_modules(modules):
-    for module in modules:
-        if isinstance(module, CompositeWeight):
-            yield from _atomic_modules(module.sub_weights.values())
-        else:
-            yield module
-
-
-def _source_keys(modules, layer_id=None):
-    return {
-        info.tensor_name(layer_id)
-        for module in _atomic_modules(modules)
-        for info in module.weights
-    }
 
 
 class Qwen4ExpMTPComponentTest(unittest.TestCase):
@@ -92,14 +33,6 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
 
     def tearDown(self):
         self._temp_dir.cleanup()
-
-    def _weight(self):
-        return Qwen4ExpMTPWeight(
-            model_config=self.config,
-            parallelism_config=ParallelismConfig(),
-            hw_kernel_config=HWKernelConfig(),
-            kv_cache_config=KVCacheConfig(),
-        )
 
     def test_target_and_draft_read_root_json_once_and_keep_configs_independent(self):
         configs = []
@@ -166,53 +99,6 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
         )
         self.assertFalse(Qwen4ExpMTP.__new__(Qwen4ExpMTP).support_cuda_graph())
 
-    def test_real_31_key_manifest_is_completely_and_only_mapped(self):
-        self.assertEqual(len(_REAL_MTP_MANIFEST), 31)
-        weight = self._weight()
-        weight._process_meta({}, set(_REAL_MTP_MANIFEST))
-        info = weight._get_weight_info()
-        requested = {
-            key for key in _source_keys(info.weights) if key.startswith("mtp.")
-        }
-        requested |= {
-            key
-            for key in _source_keys(info.layer_weights[0], layer_id=0)
-            if key.startswith("mtp.")
-        }
-        self.assertEqual(requested, set(_REAL_MTP_MANIFEST))
-        self.assertEqual(weight.prefix, "mtp.")
-        self.assertTrue(weight._has_stacked_ckpt)
-
-    def test_fc_weights_have_independent_runtime_tags_and_transpose(self):
-        weight = self._weight()
-        globals_by_name = {
-            module.name: module
-            for module in _atomic_modules(weight._create_global_weights())
-        }
-        embedding_fc = globals_by_name[W.qwen4_mtp_fc_embedding_w]
-        hidden_fc = globals_by_name[W.qwen4_mtp_fc_hidden_w]
-        self.assertNotEqual(embedding_fc.name, hidden_fc.name)
-        self.assertEqual(embedding_fc.weights[0].name, "mtp.fc_embedding.weight")
-        self.assertEqual(hidden_fc.weights[0].name, "mtp.fc_hidden.weight")
-        source = torch.arange(6).reshape(2, 3)
-        torch.testing.assert_close(
-            embedding_fc.process_fun([source]), source.transpose(0, 1).contiguous()
-        )
-        torch.testing.assert_close(
-            hidden_fc.process_fun([source]), source.transpose(0, 1).contiguous()
-        )
-
-    def test_pre_fc_norm_gamma_is_not_folded_in_bf16(self):
-        globals_by_name = {
-            module.name: module
-            for module in _atomic_modules(self._weight()._create_global_weights())
-        }
-        gamma = torch.tensor([0.003], dtype=torch.bfloat16)
-        for name in (W.multi_tokens_predict_enorm, W.multi_tokens_predict_hnorm):
-            mapped = globals_by_name[name].process_fun([gamma])
-            self.assertTrue(torch.equal(mapped, gamma))
-            self.assertFalse(torch.equal(mapped, gamma + 1))
-
     def test_target_vocabulary_aliases_require_semantic_compatibility(self):
         draft = self.config
         target = Qwen4Exp.__new__(Qwen4Exp)
@@ -225,6 +111,10 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
                     "hidden_size",
                     "data_type",
                     "enable_fp32_lm_head",
+                    "enable_output_vocab_pruning",
+                    "_qwen4_full_fp8_nvfp4",
+                    "_qwen4_dense_storage",
+                    "_qwen4_vocab_storage",
                 )
             }
         )
@@ -272,8 +162,10 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
                     "hidden_size",
                     "data_type",
                     "enable_fp32_lm_head",
+                    "enable_output_vocab_pruning",
                     "_qwen4_full_fp8_nvfp4",
                     "_qwen4_dense_storage",
+                    "_qwen4_vocab_storage",
                 )
             }
         )
@@ -308,7 +200,7 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
     def test_draft_original_vocab_loads_independently_and_shared_vocab_aliases_scales(
         self,
     ):
-        from rtp_llm.model_loader.fp8_weight import FP8_STORAGE_SCALE_SUFFIX
+        from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 
         for mode in ("source_bf16", "source_bf16_shared_vocab"):
             draft = self._precision_config(Qwen4ExpMTP, mode)
@@ -323,19 +215,16 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
                         "hidden_size",
                         "data_type",
                         "enable_fp32_lm_head",
+                        "enable_output_vocab_pruning",
                         "_qwen4_full_fp8_nvfp4",
                     )
                 },
                 _qwen4_dense_storage="fp8",
+                _qwen4_vocab_storage=None,
             )
             names = Qwen4ExpMTP.speculative_weight_alias_names(target, draft)
             if mode == "source_bf16":
                 self.assertEqual(names, ())
-                # An independent descriptor still loads the released target
-                # checkpoint matrices, never missing dedicated mtp.* tensors.
-                source = _source_keys(self._weight()._create_global_weights())
-                self.assertIn("model.language_model.embed_tokens.weight", source)
-                self.assertIn("lm_head.weight", source)
             else:
                 self.assertEqual(
                     names,

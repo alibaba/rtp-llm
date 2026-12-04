@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.base_model import BaseModel
-from rtp_llm.models.bert_weight import BertWeightInfo, RobertaWeightInfo
 from rtp_llm.models.downstream_modules import BertRerankerModule, RobertaRerankerModule
 from rtp_llm.models.downstream_modules.classifier.bert_classifier import (
     BertClassifierModule,
@@ -19,10 +18,6 @@ from rtp_llm.ops import TaskType
 
 
 class Bert(BaseModel):
-    @staticmethod
-    def get_weight_cls():
-        return BertWeightInfo
-
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:
         config = ModelConfig()
@@ -48,26 +43,6 @@ class Bert(BaseModel):
 
     def support_cuda_graph(self) -> bool:
         return True
-
-    def _create_python_model(self):
-        from rtp_llm.models_py.model_desc.bert import BertModel
-
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        quant_config = self.model_config.quant_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        max_generate_batch_size = self.max_generate_batch_size
-
-        self.py_model = BertModel(
-            model_config,
-            parallelism_config,
-            self.weight,
-            max_generate_batch_size=max_generate_batch_size,
-            quant_config=quant_config,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
-        )
 
     def _init_custom_module(self) -> Optional[CustomModule]:
         if self.model_config.task_type == TaskType.SEQ_CLASSIFICATION:
@@ -98,10 +73,6 @@ class Bert(BaseModel):
 
 
 class Roberta(Bert):
-    @staticmethod
-    def get_weight_cls():
-        return RobertaWeightInfo
-
     def _init_custom_module(self) -> Optional[CustomModule]:
         logging.info(f"task_type : {self.model_config.task_type}")
         if self.model_config.task_type == TaskType.SEQ_CLASSIFICATION:

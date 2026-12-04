@@ -1,3 +1,5 @@
+load("//rtp_llm/models_py:checkpoint_test_platforms.bzl", "checkpoint_reader_test_env")
+
 package(default_visibility = ["//visibility:public"])
 
 py_test(
@@ -60,30 +62,8 @@ py_test(
 py_test(
     name = "ple_weight_loading_test",
     srcs = ["ple_weight_loading_test.py"],
-    env = {"GPU_COUNT": "0"},
-    deps = ["//rtp_llm:testlib"],
-)
-
-py_test(
-    name = "moe_fp4_test",
-    srcs = ["moe_fp4_test.py"],
-    env = {"GPU_COUNT": "0"},
-    deps = ["//rtp_llm:testlib"],
-)
-
-py_test(
-    name = "moe_nvfp4_test",
-    srcs = ["moe_nvfp4_test.py"],
-    env = {"GPU_COUNT": "0"},
-    deps = [":config_fixture", "//rtp_llm:testlib"],
-)
-
-py_test(
-    name = "full_fp8_test",
-    srcs = ["full_fp8_test.py"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
-    tags = ["RTX_5000_PRO_CU13"],
-    deps = ["//rtp_llm:testlib"],
+    env = checkpoint_reader_test_env({"GPU_COUNT": "0"}),
+    deps = ["//rtp_llm/models_py:checkpoint_reader_test_support", "//rtp_llm:testlib", "//rtp_llm/models_py:ple_residency_test_cases"],
 )
 
 py_test(
@@ -97,8 +77,6 @@ test_suite(
     name = "qwen4_config",
     tests = [
         ":kv_cache_test",
-        ":moe_fp4_test",
-        ":moe_nvfp4_test",
         ":moe_fp8_test",
         ":ple_weight_loading_test",
         ":qwen4_exp_mtp_component_test",

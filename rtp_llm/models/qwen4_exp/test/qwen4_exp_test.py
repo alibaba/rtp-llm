@@ -25,7 +25,6 @@ from rtp_llm.model_factory_register import (
 )
 from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Moe
 from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
-from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
 from rtp_llm.models.qwen4_exp.test.config_fixture import qwen4_config
 from rtp_llm.multimodal.multimodal_mixin_register import get_multimodal_mixin_cls
 from rtp_llm.multimodal.multimodal_mixins.qwen4_exp_mixin import Qwen4ExpMixin
@@ -46,46 +45,6 @@ from rtp_llm.ops import (
 from rtp_llm.utils.model_weight import W
 
 _NUM_LAYERS = 48
-
-# Key patterns taken from the real Qwen/Qwen3.8-Flash-Next weight map; see
-# docs/design/qwen3.8_flash_next_support_design.md appendix C.
-_CKPT_KEYS = (
-    [
-        "lm_head.weight",
-        "model.language_model.embed_tokens.weight",
-        "model.language_model.hyper_connection_mixer.hc_norm.weight",
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
-        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
-    ]
-    + [
-        f"model.language_model.layers.{i}.{module}.{suffix}"
-        for i in range(_NUM_LAYERS)
-        for module in ("attn_hyper_connection", "mlp_hyper_connection")
-        for suffix in (
-            "hc_norm.weight",
-            "input_mix_weight_down.weight",
-            "input_mix_weight_up.weight",
-            "block_inject_weight.weight",
-        )
-    ]
-    + [
-        f"model.language_model.layers.{i}.mlp.experts.{proj}"
-        for i in range(_NUM_LAYERS)
-        for proj in ("gate_up_proj", "down_proj")
-    ]
-)
-
-
-def _ckpt_keys(modules):
-    """Collect ckpt tensor names, descending into composite weight modules."""
-    keys = set()
-    for module in modules:
-        sub_weights = getattr(module, "sub_weights", None)
-        if sub_weights:
-            keys |= _ckpt_keys(sub_weights.values())
-        else:
-            keys |= {info.name for info in module.weights}
-    return keys
 
 
 class Qwen4ExpTest(unittest.TestCase):
@@ -166,6 +125,8 @@ class Qwen4ExpTest(unittest.TestCase):
             is_mtp=False,
             data_type=DataType.TYPE_BF16,
             quant_config=None,
+            _qwen4_nvfp4_source=False,
+            _qwen4_fp8_source=False,
             gen_num_per_cycle=0,
             _qwen4_indexer_compress_ratio=4,
             _qwen4_split_ngram_parts=128,
@@ -227,9 +188,8 @@ class Qwen4ExpTest(unittest.TestCase):
         model.hw_kernel_config = SimpleNamespace(enable_cuda_graph=False)
         with (
             mock.patch.object(model, "_init_custom_module", return_value=None),
-            mock.patch.object(
-                model,
-                "create_model_loader",
+            mock.patch(
+                "rtp_llm.models.direct_checkpoint.load_owned_model",
                 side_effect=RuntimeError("reached weight loader"),
             ),
             self.assertRaisesRegex(RuntimeError, "reached weight loader"),
@@ -244,25 +204,6 @@ class Qwen4ExpTest(unittest.TestCase):
             self.assertEqual("indexer_state" in tags, (idx + 1) % 4 == 0)
             self.assertEqual("ple_conv_state" in tags, idx == 1)
             self.assertEqual("ple_ngram_ctx" in tags, idx == 1)
-
-    def test_cpu_ple_residency_and_gpu_vocab_are_fixed(self):
-        info = self._weight()._get_weight_info()
-        for weight in info.weights:
-            self.assertIsNone(getattr(weight, "resident_device", None))
-        ple = next(
-            w for w in info.layer_weights[1] if w.name == W.qwen4_ple_ngram_shards
-        )
-        self.assertEqual(ple.resident_device, "cpu")
-        self.assertGreater(self.config._replicated_extra_weight_bytes, 0)
-
-    def test_indexer_weights_only_belong_to_full_attention(self):
-        info = self._weight()._get_weight_info()
-        self.assertFalse(
-            [k for k in _ckpt_keys(info.layer_weights[0]) if ".indexer." in k]
-        )
-        self.assertEqual(
-            len([k for k in _ckpt_keys(info.layer_weights[3]) if ".indexer." in k]), 3
-        )
 
     def test_scaled_fp8_kv_is_a_common_format_choice(self):
         for kind in (KvCacheDataType.BASE, KvCacheDataType.FP8):
@@ -482,7 +423,6 @@ class Qwen4ExpTest(unittest.TestCase):
             ),
             "qwen4_exp",
         )
-        self.assertIs(Qwen4Exp.get_weight_cls(), Qwen4ExpWeight)
         self.assertIs(get_multimodal_mixin_cls("qwen4_exp"), Qwen4ExpMixin)
 
     def test_checkpoint_config_mapping(self):
@@ -568,115 +508,6 @@ class Qwen4ExpTest(unittest.TestCase):
                 else HybridAttentionType.LINEAR
             )
             self.assertEqual(layer_type, expected, f"layer {idx}")
-
-    def _weight(self, parallelism_config=None):
-        weight = Qwen4ExpWeight(
-            model_config=self.config,
-            parallelism_config=parallelism_config or ParallelismConfig(),
-            hw_kernel_config=HWKernelConfig(),
-            kv_cache_config=KVCacheConfig(),
-        )
-        weight._process_meta({}, _CKPT_KEYS)
-        return weight
-
-    def test_prefix_is_detected_from_gated_residual_anchor(self):
-        # The Qwen3.5 anchor (layers.0.input_layernorm.weight) does not exist here.
-        self.assertEqual(self._weight().prefix, "model.language_model.")
-        self.assertTrue(self._weight()._has_stacked_ckpt)
-
-    def test_prefix_detection_rejects_a_checkpoint_without_the_anchor(self):
-        weight = Qwen4ExpWeight(
-            model_config=self.config,
-            parallelism_config=ParallelismConfig(),
-            hw_kernel_config=HWKernelConfig(),
-            kv_cache_config=KVCacheConfig(),
-        )
-
-        with self.assertRaisesRegex(ValueError, "cannot determine prefix"):
-            weight._process_meta({}, ["model.language_model.embed_tokens.weight"])
-
-    def test_gated_residual_weights_cover_every_hc_tensor(self):
-        weight = self._weight()
-
-        info = weight._get_weight_info()
-
-        global_keys = _ckpt_keys(info.weights)
-        self.assertEqual(
-            global_keys,
-            {
-                "lm_head.weight",
-                "model.language_model.embed_tokens.weight",
-                "model.language_model.hyper_connection_mixer.hc_norm.weight",
-                "model.language_model.hyper_connection_mixer."
-                "input_mix_weight_down.weight",
-                "model.language_model.hyper_connection_mixer."
-                "input_mix_weight_up.weight",
-            },
-        )
-
-        self.assertEqual(len(info.layer_weights), _NUM_LAYERS)
-        for layer_id in (0, 3):
-            layer_keys = _ckpt_keys(info.layer_weights[layer_id])
-            for module_name in ("attn_hyper_connection", "mlp_hyper_connection"):
-                prefix = f"model.language_model.layers.{{i}}.{module_name}."
-                for suffix in (
-                    "hc_norm.weight",
-                    "input_mix_weight_down.weight",
-                    "input_mix_weight_up.weight",
-                    "block_inject_weight.weight",
-                ):
-                    self.assertIn(prefix + suffix, layer_keys)
-
-        parallelism = ParallelismConfig()
-        parallelism.pp_size = parallelism.world_size = 2
-        parallelism.pp_stage_layer_counts = [23, 25]
-        for pp_rank, expected_keys in (
-            (0, {"lm_head.weight", "model.language_model.embed_tokens.weight"}),
-            (1, global_keys),
-        ):
-            with self.subTest(pp_rank=pp_rank):
-                parallelism.pp_rank = parallelism.world_rank = pp_rank
-                stage_weights = self._weight(parallelism)._create_global_weights()
-                self.assertEqual(_ckpt_keys(stage_weights), expected_keys)
-
-    def test_no_layer_norm_keys_are_requested(self):
-        info = self._weight()._get_weight_info()
-
-        requested = _ckpt_keys(info.weights)
-        for layer in info.layer_weights:
-            requested |= _ckpt_keys(layer)
-
-        # These three exist in Qwen3.5 but not in this checkpoint; requesting any
-        # of them would fail the load.
-        for absent in (
-            "input_layernorm.weight",
-            "post_attention_layernorm.weight",
-            "model.language_model.norm.weight",
-        ):
-            self.assertFalse(
-                [key for key in requested if key.endswith(absent)],
-                f"mapping must not request {absent}",
-            )
-
-    def test_linear_and_full_attention_layers_use_the_right_branch(self):
-        info = self._weight()._get_weight_info()
-
-        linear_keys = _ckpt_keys(info.layer_weights[0])
-        full_keys = _ckpt_keys(info.layer_weights[3])
-
-        self.assertIn(
-            "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight",
-            linear_keys,
-        )
-        self.assertNotIn(
-            "model.language_model.layers.{i}.self_attn.q_proj.weight", linear_keys
-        )
-        self.assertIn(
-            "model.language_model.layers.{i}.self_attn.q_proj.weight", full_keys
-        )
-        self.assertNotIn(
-            "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight", full_keys
-        )
 
     @staticmethod
     def _config():

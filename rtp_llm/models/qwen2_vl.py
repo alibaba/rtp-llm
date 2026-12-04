@@ -1,208 +1,18 @@
-import functools
 import json
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.model_loader.attn_weight import AttnAtomicWeight, AttnConfig
-from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, FfnConfig, FfnWeight
-from rtp_llm.model_loader.model_weight_info import (
-    ModelDeployWeightInfo,
-    ModelWeightInfo,
-)
-from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.mrope_utils import apply_mrope_section
-from rtp_llm.models.qwen_vl import QWen_VL
-from rtp_llm.utils.model_weight import (
-    CkptWeightInfo,
-    W,
-    identity,
-    merge_qkv_b,
-    merge_qkv_hf,
-    merge_qkv_lora_A,
-    merge_qkv_lora_B,
-    sp_0,
-    sp_head_lora,
-    sp_id,
-    sp_neg1,
-    transpose,
-    transpose_pad,
-    zeros,
-)
+from rtp_llm.models.qwen import QWen
 
 
-class QWen2VLWeightInfo(ModelDeployWeightInfo):
-    @property
-    def support_lora(self) -> bool:
-        return True
-
-    def _get_weight_info(self):
-        weights = self._get_hf_weight_info()
-        return weights
-
-    def _get_hf_weight_info(self):
-        align_size = self._align_size
-        weights = [
-            AtomicWeight(
-                W.embedding,
-                [CkptWeightInfo("model.embed_tokens.weight", identity)],
-                identity,
-            ),
-            AtomicWeight(
-                W.lm_head, [CkptWeightInfo("lm_head.weight", identity)], identity
-            ),
-            AtomicWeight(
-                W.final_ln_gamma,
-                [CkptWeightInfo("model.norm.weight", identity)],
-                identity,
-            ),
-            AtomicWeight(
-                W.final_ln_beta, [], functools.partial(zeros, shape=[self._hidden_size])
-            ),
-        ]
-
-        layer_weights: List[List[WeightModule]] = []
-        for layer in range(self._num_layers):
-            w = self._get_hf_layer_weight_info(layer)
-            layer_weights.append(w)
-
-        return ModelWeightInfo(layer_weights=layer_weights, weights=weights)
-
-    def _get_hf_layer_weight_info(self, layer_id):
-        align_size = self._align_size
-        attn_config: AttnConfig = self.attn_config
-        ffn_config: FfnConfig = self.ffn_config
-        layer_weights = [
-            AtomicWeight(
-                W.pre_ln_gamma,
-                [CkptWeightInfo("model.layers.{i}.input_layernorm.weight", identity)],
-                identity,
-            ),
-            AttnAtomicWeight(
-                W.attn_qkv_w,
-                [
-                    CkptWeightInfo(
-                        "model.layers.{i}.self_attn.q_proj.weight", identity
-                    ),
-                    CkptWeightInfo(
-                        "model.layers.{i}.self_attn.k_proj.weight", identity
-                    ),
-                    CkptWeightInfo(
-                        "model.layers.{i}.self_attn.v_proj.weight", identity
-                    ),
-                ],
-                functools.partial(merge_qkv_hf),
-                config=attn_config,
-                lora_a_process_func=functools.partial(
-                    merge_qkv_lora_A,
-                    allow_empty=False,
-                    hidden_size=self._hidden_size,
-                    head_num=self._head_num,
-                    head_num_kv=self._head_num_kv,
-                    size_per_head=self._size_per_head,
-                ),
-                lora_b_process_func=functools.partial(
-                    merge_qkv_lora_B,
-                    allow_empty=False,
-                    hidden_size=self._hidden_size,
-                    head_num=self._head_num,
-                    head_num_kv=self._head_num_kv,
-                    size_per_head=self._size_per_head,
-                ),
-                lora_a_split_func=sp_id,
-                lora_b_split_func=sp_head_lora,
-            ),
-            AttnAtomicWeight(
-                W.attn_qkv_b,
-                [
-                    CkptWeightInfo("model.layers.{i}.self_attn.q_proj.bias", identity),
-                    CkptWeightInfo("model.layers.{i}.self_attn.k_proj.bias", identity),
-                    CkptWeightInfo("model.layers.{i}.self_attn.v_proj.bias", identity),
-                ],
-                functools.partial(merge_qkv_b),
-                config=attn_config,
-                lora_a_process_func=transpose,
-                lora_b_process_func=transpose,
-                lora_a_split_func=sp_0,
-                lora_b_split_func=sp_id,
-            ),
-            AttnAtomicWeight(
-                W.attn_o_w,
-                [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
-                transpose,
-                config=attn_config,
-            ),
-            FfnWeight(
-                sub_weights=[
-                    FfnAtomicWeight(
-                        W.ffn_w1,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.gate_proj.weight", identity
-                            )
-                        ],
-                        functools.partial(transpose_pad, align_size=align_size, dim=0),
-                        config=ffn_config,
-                        lora_a_process_func=transpose,
-                        lora_b_process_func=functools.partial(
-                            transpose_pad, align_size=align_size, dim=0
-                        ),
-                        lora_a_split_func=sp_id,
-                        lora_b_split_func=sp_neg1,
-                    ),
-                    FfnAtomicWeight(
-                        W.ffn_w3,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.up_proj.weight", identity
-                            )
-                        ],
-                        functools.partial(transpose_pad, align_size=align_size, dim=0),
-                        config=ffn_config,
-                        lora_a_process_func=transpose,
-                        lora_b_process_func=functools.partial(
-                            transpose_pad, align_size=align_size, dim=0
-                        ),
-                        lora_a_split_func=sp_id,
-                        lora_b_split_func=sp_neg1,
-                    ),
-                    FfnAtomicWeight(
-                        W.ffn_w2,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.down_proj.weight", identity
-                            )
-                        ],
-                        functools.partial(transpose_pad, align_size=align_size, dim=1),
-                        config=ffn_config,
-                        lora_a_process_func=functools.partial(
-                            transpose_pad, align_size=align_size, dim=1
-                        ),
-                        lora_b_process_func=transpose,
-                        lora_a_split_func=sp_0,
-                        lora_b_split_func=sp_id,
-                    ),
-                ],
-                config=ffn_config,
-            ),
-            AtomicWeight(
-                W.post_ln_gamma,
-                [
-                    CkptWeightInfo(
-                        "model.layers.{i}.post_attention_layernorm.weight", identity
-                    )
-                ],
-                identity,
-            ),
-        ]
-        return layer_weights
-
-
-class QWen2_VL(QWen_VL):
+class QWen2_VL(QWen):
     @classmethod
     def _create_config(cls, ckpt_path: str):
         config = ModelConfig()
+        config.ckpt_path = ckpt_path
 
         config_path = os.path.join(ckpt_path, "config.json")
         if not os.path.exists(config_path):
@@ -264,10 +74,6 @@ class QWen2_VL(QWen_VL):
             interleaved=rope_scaling.get("mrope_interleaved", False),
         )
         rope_config.dim = 128
-
-    @staticmethod
-    def get_weight_cls():
-        return QWen2VLWeightInfo
 
 
 register_model("qwen2_vl", QWen2_VL, ["Qwen2VLForConditionalGeneration"])

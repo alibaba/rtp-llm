@@ -5,13 +5,26 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
-from rtp_llm.lora.lora_file import LoraCkpt
+from tqdm.auto import tqdm
+
 from rtp_llm.utils import ckpt_file_info
 from rtp_llm.utils.ckpt_file_info import CkptFileInfo, CkptMetaCache, FinetuneType
-from tqdm.auto import tqdm
+
+if TYPE_CHECKING:
+    from rtp_llm.lora.lora_file import LoraCkpt
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.")
 
@@ -77,7 +90,7 @@ class CkptDatabase(BaseDatabase):
 
     pretrain_file_list: List[CkptFileInfo]
     finetune_file_list: List[CkptFileInfo]
-    lora_ckpt: LoraCkpt
+    lora_ckpt: "LoraCkpt"
 
     finetune_type: FinetuneType
 
@@ -91,6 +104,8 @@ class CkptDatabase(BaseDatabase):
 
         if path is None:
             return
+
+        from rtp_llm.lora.lora_file import LoraCkpt
 
         self.pretrain_file_list = []
         self.finetune_file_list = []
@@ -422,11 +437,10 @@ class CkptDatabase(BaseDatabase):
                     **loader_kwargs,
                 )
             elif stacked_key_config:
-                from rtp_llm.model_loader.per_expert_parallel_loader import (
-                    PerExpertParallelLoader,
+                raise RuntimeError(
+                    "stacked_key_config requires fastsafetensors with native "
+                    "split_large_tensors_before_broadcast support"
                 )
-
-                loader = PerExpertParallelLoader(stacked_key_config, **loader_kwargs)
             else:
                 loader = ParallelLoader(**loader_kwargs)
             try:

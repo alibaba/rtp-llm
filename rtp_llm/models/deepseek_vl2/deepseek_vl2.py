@@ -8,7 +8,6 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.base_model import BaseModel
-from rtp_llm.models.deepseek_vl2.deepseek_vl2_weight import DeepSeekVLV2Weight
 
 
 class DeepSeekVLV2(BaseModel):
@@ -28,28 +27,6 @@ class DeepSeekVLV2(BaseModel):
         DeepSeekVLV2._from_hf(config, top_config_json)
         DeepSeekVLV2._load_vit_param(config, top_config_json)
         return config
-
-    def _create_python_model(self):
-
-        from rtp_llm.models_py.model_desc.generic_moe import GenericMoeModel    
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        moe_config = self.moe_config
-        max_generate_batch_size = self.max_generate_batch_size
-
-        # Use GenericMoeModel with new config architecture
-        # attention_type is determined from model_config.attn_config.use_mla
-        self.py_model = GenericMoeModel(
-            model_config,
-            parallelism_config,
-            self.weight,
-            moe_config,
-            max_generate_batch_size=max_generate_batch_size,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
-        )
 
     @staticmethod
     def _from_hf(config: ModelConfig, top_config_json: Dict[str, Any]):
@@ -147,10 +124,6 @@ class DeepSeekVLV2(BaseModel):
         )
         config.mm_model_config.mm_sep_tokens = [[image_id]]
         config.mm_model_config.is_multimodal = True
-
-    @staticmethod
-    def get_weight_cls():
-        return DeepSeekVLV2Weight
 
 
 register_model("deepseek_vl_v2", DeepSeekVLV2, ["DeepseekVL2ForCausalLM"])

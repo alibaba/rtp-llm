@@ -1,13 +1,13 @@
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, main
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.models.deepseek_v2 import DeepSeekV2, DeepSeekV2Weight
-from rtp_llm.models.glm5 import Glm5, Glm5Mtp, Glm5MtpWeight, Glm5Weight
-from rtp_llm.ops import HWKernelConfig, KVCacheConfig, ParallelismConfig
+from rtp_llm.models.deepseek_v2 import DeepSeekV2
+from rtp_llm.models.glm5 import Glm5, Glm5Mtp
 from rtp_llm.utils.model_weight import W
 
 
@@ -29,15 +29,15 @@ class Glm5KVCacheTest(TestCase):
         model_cls._post_build_model_config(config)
         return [[desc.tag for desc in layer] for layer in config.kv_cache_spec_descs]
 
-    def test_glm_model_and_mtp_use_separate_weight_loaders(self):
-        self.assertIs(DeepSeekV2.get_weight_cls(), DeepSeekV2Weight)
-        self.assertIs(Glm5.get_weight_cls(), Glm5Weight)
-        self.assertIs(Glm5Mtp.get_weight_cls(), Glm5MtpWeight)
-
     def test_mtp_shares_only_compatible_full_checkpoint_weights(self):
         shared = (W.embedding, W.lm_head)
-        owner = Mock(merge_lora=True)
-        load_config = owner.model_weights_loader.get_load_config.return_value
+        # Use a real attribute object with a NewModelLoader-like placeholder
+        # that does not expose legacy get_load_config().
+        owner = SimpleNamespace(
+            model_config=None,
+            merge_lora=True,
+            model_weights_loader=object(),
+        )
         def config(
             *,
             draft=False,
@@ -45,6 +45,7 @@ class Glm5KVCacheTest(TestCase):
             ckpt_path="/tmp/glm5",
             mtp_layer_offset=78,
             output_vocab_ids=(),
+            lora_infos=None,
             vocab_size=256,
             hidden_size=128,
             data_type="bf16",
@@ -60,6 +61,7 @@ class Glm5KVCacheTest(TestCase):
             cfg.ckpt_path = ckpt_path
             cfg.mtp_layer_offset = mtp_layer_offset
             cfg.output_vocab_ids = list(output_vocab_ids)
+            cfg.lora_infos = {} if lora_infos is None else dict(lora_infos)
             cfg.vocab_size = vocab_size
             cfg.hidden_size = hidden_size
             cfg.data_type = data_type
@@ -70,50 +72,62 @@ class Glm5KVCacheTest(TestCase):
             cfg.logit_scale = logit_scale
             return cfg
 
-        for target_opts, draft_opts, merged_lora, expected in (
+        for target_opts, draft_opts, merge_lora, expected in (
             (
                 dict(output_vocab_ids=[1, 3, 5]),
                 dict(output_vocab_ids=[1, 3, 5]),
-                False,
+                True,
                 shared,
             ),
-            ({}, {}, True, ()),
+            (dict(lora_infos={"a": "/tmp/lora"}), {}, True, ()),
+            (dict(lora_infos={"a": "/tmp/lora"}), {}, False, shared),
+            (
+                dict(lora_infos={"a": "/tmp/lora1", "b": "/tmp/lora2"}),
+                {},
+                True,
+                shared,
+            ),
             (
                 dict(output_vocab_ids=[1, 3, 5]),
                 dict(output_vocab_ids=[1, 5, 3]),
-                False,
+                True,
                 (),
             ),
-            (dict(model_type="deepseek_v3"), {}, False, ()),
-            ({}, dict(mtp_layer_offset=0), False, ()),
-            ({}, dict(ckpt_path="/tmp/other"), False, ()),
-            ({}, dict(vocab_size=257), False, ()),
-            ({}, dict(hidden_size=129), False, ()),
-            ({}, dict(data_type="fp16"), False, ()),
-            ({}, dict(tie_word_embeddings=True), False, ()),
-            ({}, dict(enable_fp32_lm_head=False), False, ()),
-            (dict(enable_output_vocab_pruning=True), {}, False, ()),
-            ({}, dict(enable_output_vocab_pruning=True), False, ()),
-            (dict(normalize_lm_head_weight=True), {}, False, ()),
+            (dict(model_type="deepseek_v3"), {}, True, ()),
+            ({}, dict(mtp_layer_offset=0), True, ()),
+            ({}, dict(ckpt_path="/tmp/other"), True, ()),
+            ({}, dict(vocab_size=257), True, ()),
+            ({}, dict(hidden_size=129), True, ()),
+            ({}, dict(data_type="fp16"), True, ()),
+            ({}, dict(tie_word_embeddings=True), True, ()),
+            ({}, dict(enable_fp32_lm_head=False), True, ()),
+            (dict(enable_output_vocab_pruning=True), {}, True, ()),
+            ({}, dict(enable_output_vocab_pruning=True), True, ()),
+            (dict(normalize_lm_head_weight=True), {}, True, ()),
             (
                 dict(normalize_lm_head_weight=True),
                 dict(normalize_lm_head_weight=True),
-                False,
+                True,
                 (),
             ),
-            (dict(logit_scale=0.5), {}, False, ()),
-            (dict(logit_scale=0.5), dict(logit_scale=0.5), False, ()),
+            (dict(logit_scale=0.5), {}, True, ()),
+            (dict(logit_scale=0.5), dict(logit_scale=0.5), True, ()),
         ):
             with self.subTest(
-                target=target_opts, draft=draft_opts, merged_lora=merged_lora
+                target=target_opts, draft=draft_opts, merge_lora=merge_lora
             ):
                 target = config(**target_opts)
                 draft = config(draft=True, **draft_opts)
                 owner.model_config = target
-                load_config.merge_lora = merged_lora
+                owner.merge_lora = merge_lora
                 self.assertEqual(
                     Glm5Mtp.speculative_weight_alias_names(owner, draft), expected
                 )
+        from rtp_llm.models_py.module_base import BorrowedParameterOwnerMixin
+        from rtp_llm.models_py.new_models.glm5.language import Glm5MTPForCausalLM
+
+        self.assertTrue(issubclass(Glm5MTPForCausalLM, BorrowedParameterOwnerMixin))
+        self.assertTrue(set(shared).issubset(Glm5MTPForCausalLM.runtime_parameter_paths))
 
     def test_checkpoint_architecture_controls_layer_sharing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,41 +181,6 @@ class Glm5KVCacheTest(TestCase):
             self.tags(self.config(model_type="deepseek_v3")),
             [["default", "indexer_kv"]] * 6,
         )
-
-    def test_weight_descriptors_follow_attention_sparse_configuration(self):
-        indexer_weights = {
-            W.mla_indexer_qb_w,
-            W.mla_indexer_k_w,
-            W.mla_indexer_k_norm_w,
-            W.mla_indexer_k_norm_b,
-            W.mla_indexer_weights_proj_w,
-        }
-        for model_type, sparse, mtp, indexer_layers in (
-            ("deepseek_v3", False, False, set()),
-            ("deepseek_v3", True, False, set(range(6))),
-            ("glm_5", False, False, set()),
-            ("glm_5", True, False, {0, 1, 4}),
-            ("glm_5", True, True, set(range(6))),
-        ):
-            with self.subTest(model_type=model_type, sparse=sparse, mtp=mtp):
-                config = self.config(model_type, mtp)
-                config.hidden_size = 256
-                config.inter_size = 512
-                config.attn_config.head_num = 2
-                config.attn_config.is_sparse = sparse
-                weight_cls = Glm5Weight if model_type == "glm_5" else DeepSeekV2Weight
-                weights = weight_cls(
-                    config, ParallelismConfig(), HWKernelConfig(), KVCacheConfig()
-                )
-                for layer in range(config.num_layers):
-                    names = {
-                        weight.name
-                        for weight in weights._get_hf_layer_weight_info(layer)
-                    }
-                    self.assertEqual(
-                        names & indexer_weights,
-                        indexer_weights if layer in indexer_layers else set(),
-                    )
 
 
 if __name__ == "__main__":
