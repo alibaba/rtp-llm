@@ -61,8 +61,5 @@ class DeepSeekVLV2Tokenizer(BaseTokenizer):
             f"<|Assistant|>:{self.tokenizer.encode('<|Assistant|>', add_special_tokens=False)[0]}"
         )
 
-    def encode(self, prompt: str, **kwargs):
-        return self.tokenizer.encode(prompt, **kwargs)
-
 
 register_tokenizer("deepseek_vl_v2", DeepSeekVLV2Tokenizer)

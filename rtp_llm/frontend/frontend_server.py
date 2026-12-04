@@ -299,6 +299,15 @@ class FrontendServer(object):
             )
             self.is_embedding = True
 
+        # Renderers may add special tokens during construction. Freeze the final backend
+        # before start() returns, so even the first request uses the selected encoder.
+        render_config = self.py_env_configs.render_config
+        renderer = getattr(self._openai_endpoint, "chat_renderer", None)
+        legacy = getattr(renderer, "legacy_tokenizers_v1", None)
+        mode = render_config.tokenizers_v1 or ("off" if legacy is False else "auto")
+        prepare_encoder = getattr(self._frontend_worker.tokenizer, "prepare_compiled_encoder", None)
+        if prepare_encoder is not None:
+            prepare_encoder(mode)
         self._request_metrics.start()
 
     async def close(self):

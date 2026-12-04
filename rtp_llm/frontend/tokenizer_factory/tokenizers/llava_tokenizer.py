@@ -37,9 +37,8 @@ class LlavaTokenizer(BaseTokenizer):
             )
         s = s.replace(self.default_image_token, replace_token)
 
-        prompt_chunks: List[List[int]] = [
-            self.tokenizer.encode(chunk) for chunk in s.split(self.default_image_token)
-        ]
+        encode_text = super().encode
+        prompt_chunks = [encode_text(chunk) for chunk in s.split(self.default_image_token)]
 
         def insert_separator(X, sep):
             return [ele for sublist in zip(X, [sep] * len(X)) for ele in sublist][:-1]

@@ -1,4 +1,10 @@
 py_test(
+    name = "compiled_encoder_test",
+    srcs = ["compiled_encoder_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "native_batch_decode_test",
     srcs = ["native_batch_decode_test.py"],
     deps = ["//rtp_llm:testlib"],

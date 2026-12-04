@@ -1,8 +1,21 @@
+from rtp_llm.server.server_args.util import str2bool
+
+
 def init_render_group_args(parser, render_config):
     ##############################################################################################################
     # Render Configuration
     ##############################################################################################################
     render_group = parser.add_argument_group("Render Configuration")
+    render_group.add_argument(
+        "--tokenizers_v1", env_name="TOKENIZERS_V1", bind_to=(render_config, "tokenizers_v1"),
+        choices=("auto", "off"), default=None,
+        help="Automatically prepare the compiled text tokenizer at startup (default), or disable it.",
+    )
+    render_group.add_argument(
+        "--qwen_prompt_tokenizers_v1", env_name="QWEN_PROMPT_TOKENIZERS_V1",
+        bind_to=(render_config, "qwen_prompt_tokenizers_v1"), type=str2bool, default=None,
+        help="Deprecated Qwen-specific setting. Use TOKENIZERS_V1 instead.",
+    )
     render_group.add_argument(
         "--model_template_type",
         env_name="MODEL_TEMPLATE_TYPE",

@@ -99,6 +99,7 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
             misc_config,
             vit_config,
         )
+        self.legacy_tokenizers_v1 = getattr(render_config, "qwen_prompt_tokenizers_v1", None)
         self._prompt_backend = None
         self._split_long_pd_prompts = False
         if (
@@ -154,6 +155,7 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
         # when another caller configured padding, truncation or special tokens.
         if (
             backend is not None
+            and not self.tokenizer.uses_compiled_encoder
             and backend.padding is None
             and backend.truncation is None
             and backend.encode_special_tokens

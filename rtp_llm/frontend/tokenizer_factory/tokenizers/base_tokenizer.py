@@ -152,6 +152,9 @@ NATIVE_DECODE_IMPLEMENTATIONS = tuple(
 
 
 class BaseTokenizer:
+    # (original HF backend, compiled v1 snapshot), published together after validation.
+    _compiled_encoder = None
+
     def __init__(
         self, tokenizer_path: str, config_json: Optional[Dict[str, Any]] = None
     ):
@@ -303,7 +306,87 @@ class BaseTokenizer:
         ) and hasattr(self.tokenizer, "update_post_processor"):
             self.tokenizer.update_post_processor()
 
+    def prepare_compiled_encoder(self, mode: str = "auto") -> None:
+        """Finalize the optional text encoder once tokenizer and template setup is complete."""
+        self._compiled_encoder = None
+        if mode == "off":
+            return
+        hf = getattr(self, "tokenizer", None)
+        try:
+            from transformers import PreTrainedTokenizerFast as FastTokenizer
+
+            if not getattr(hf, "is_fast", False):
+                logging.info("Tokenizers v1 unavailable for %s: no fast backend", type(hf).__name__)
+                return
+            # A subclass can customize Python-side encoding even with a standard Rust backend.
+            for name in (
+                "encode",
+                "_get_padding_truncation_strategies",
+                "_encode_plus",
+                "_batch_encode_plus",
+                "set_truncation_and_padding",
+            ):
+                if getattr(type(hf), name, None) is not getattr(FastTokenizer, name, None):
+                    logging.info("Tokenizers v1 bypassed for custom %s.%s", type(hf).__name__, name)
+                    return
+
+            try:
+                from rtp_hf_tokenizers_v1 import tokenizers as v1
+            except ImportError:
+                import tokenizers as v1
+
+                if not hasattr(v1.Tokenizer, "compile"):
+                    logging.info("Tokenizers v1 is not installed")
+                    return
+
+            backend = hf.backend_tokenizer
+            if getattr(backend.model, "dropout", None):
+                return
+            encoder = v1.Tokenizer.from_str(backend.to_str()).compile()
+            special = next(iter(hf.all_special_tokens), "")
+            for text in ("", "A  中\n🙂" + special):
+                for add_special in (False, True):
+                    ids = encoder.encode(
+                        text,
+                        add_special_tokens=add_special,
+                        encode_special_tokens=hf.split_special_tokens,
+                        padding=None,
+                        truncation=None,
+                    ).ids
+                    if ids != hf.encode(text, add_special_tokens=add_special):
+                        logging.warning("Tokenizers v1 probe differs for %s", type(hf).__name__)
+                        return
+        except Exception as exc:
+            logging.info("Tokenizers v1 unavailable for %s: %s", type(hf).__name__, exc)
+            return
+        self._compiled_encoder = (backend, encoder)
+        logging.info("Using Tokenizers v1 for %s text encoding", type(hf).__name__)
+
+    @property
+    def uses_compiled_encoder(self) -> bool:
+        state = self._compiled_encoder
+        return state is not None and state[0] is getattr(self.tokenizer, "backend_tokenizer", None)
+
     def encode(self, prompt: str, **kwargs):
+        state = self._compiled_encoder
+        if (
+            state is not None
+            and isinstance(prompt, str)
+            and state[0] is getattr(self.tokenizer, "backend_tokenizer", None)
+            and kwargs.keys() <= {"add_special_tokens"}
+            and isinstance(kwargs.get("add_special_tokens", True), bool)
+        ):
+            try:
+                return state[1].encode(
+                    prompt,
+                    add_special_tokens=kwargs.get("add_special_tokens", True),
+                    encode_special_tokens=self.tokenizer.split_special_tokens,
+                    padding=None,
+                    truncation=None,
+                ).ids
+            except Exception:
+                # Some inputs are supported only by the original backend. Preserve its errors.
+                pass
         return self.tokenizer.encode(prompt, **kwargs)
 
     def decode(self, token_id: Union[int, List[int]], **kwargs):
@@ -455,9 +538,14 @@ class BaseTokenizer:
         special_tokens_dict: Dict[str, Any],
         replace_additional_special_tokens: bool = True,
     ):
-        return self.tokenizer.add_special_tokens(
+        rebuild = self._compiled_encoder is not None
+        self._compiled_encoder = None
+        added = self.tokenizer.add_special_tokens(
             special_tokens_dict, replace_additional_special_tokens
         )
+        if rebuild:
+            self.prepare_compiled_encoder()
+        return added
 
     def __str__(self) -> str:
         return self.tokenizer.__str__()

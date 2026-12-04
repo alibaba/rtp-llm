@@ -341,13 +341,17 @@ class RenderConfig:
         self.default_chat_template_key: str = "default"
         self.default_tool_use_template_key: str = "tool_use"
         self.llava_chat_template: str = ""
+        # None selects auto, respecting an explicitly configured legacy Qwen option.
+        self.tokenizers_v1: Optional[str] = None
+        self.qwen_prompt_tokenizers_v1: Optional[bool] = None
 
     def to_string(self):
         return (
             f"model_template_type: {self.model_template_type}\n"
             f"default_chat_template_key: {self.default_chat_template_key}\n"
             f"default_tool_use_template_key: {self.default_tool_use_template_key}\n"
-            f"llava_chat_template: {self.llava_chat_template}"
+            f"llava_chat_template: {self.llava_chat_template}\n"
+            f"tokenizers_v1: {self.tokenizers_v1 or 'auto'}"
         )
 
 
