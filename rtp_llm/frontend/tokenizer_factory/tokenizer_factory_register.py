@@ -135,6 +135,10 @@ def _register_builtin_lazy_tokenizers() -> None:
         "llava", "rtp_llm.frontend.tokenizer_factory.tokenizers.llava_tokenizer"
     )
     register_lazy_tokenizer(
+        ["longcat_2_5", "longcat_2_5_mtp"],
+        "rtp_llm.frontend.tokenizer_factory.tokenizers.longcat_tokenizer",
+    )
+    register_lazy_tokenizer(
         ["qwen", "qwen_7b", "qwen_13b", "qwen_1b8"],
         "rtp_llm.frontend.tokenizer_factory.tokenizers.qwen_tokenizer",
     )

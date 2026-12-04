@@ -165,5 +165,72 @@ class FastSafeTensorsMemoryTest(unittest.TestCase):
         )
 
 
+class FastSafeTensorsDirectIOTest(unittest.TestCase):
+    def test_pread_safetensors_dim0_slice_direct_large_and_fallback(self):
+        import errno
+        import os
+        import tempfile
+
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        from rtp_llm.utils import ckpt_file_info
+        from rtp_llm.utils.ckpt_file_info import pread_safetensors_dim0_slice
+
+        torch.manual_seed(17)
+        large = torch.randn((2560, 1024), dtype=torch.float16)
+        odd = torch.randn((19, 13), dtype=torch.float16)
+        with tempfile.TemporaryDirectory() as tmp:
+            large_path = os.path.join(tmp, "large.safetensors")
+            odd_path = os.path.join(tmp, "odd.safetensors")
+            save_file({"w": large}, large_path)
+            save_file({"s": odd}, odd_path)
+
+            got_large = pread_safetensors_dim0_slice(large_path, "w", 300, 2500)
+            self.assertIsNotNone(got_large)
+            with safe_open(large_path, framework="pt", device="cpu") as st:
+                ref_large = st.get_slice("w")[300:2500]
+            self.assertTrue(torch.equal(got_large, ref_large))
+
+            orig_open = os.open
+
+            def _open_einval(path, flags, *args, **kwargs):
+                if flags & ckpt_file_info._O_DIRECT:
+                    raise OSError(errno.EINVAL, "simulated O_DIRECT unsupported")
+                return orig_open(path, flags, *args, **kwargs)
+
+            with patch.object(ckpt_file_info.os, "open", side_effect=_open_einval):
+                got_fb = pread_safetensors_dim0_slice(large_path, "w", 111, 2400)
+            self.assertTrue(torch.equal(got_fb, large[111:2400]))
+
+            got_odd = pread_safetensors_dim0_slice(odd_path, "s", 3, 17)
+            self.assertTrue(torch.equal(got_odd, odd[3:17]))
+
+    def test_per_block_fp8_expert_scaled_row_chunk_parity(self):
+        from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+            per_block_cast_to_fp8_expert,
+        )
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(29)
+        x = (torch.randn((8192, 2048), device=device, dtype=torch.float32) * 0.5).to(
+            torch.bfloat16
+        )
+        q_full, s_full = per_block_cast_to_fp8_expert(x, group_size=128, use_ue8m0=False)
+
+        q_parts = []
+        s_parts = []
+        for r0 in range(0, x.shape[0], 1024):
+            q_p, s_p = per_block_cast_to_fp8_expert(
+                x[r0 : r0 + 1024], group_size=128, use_ue8m0=False
+            )
+            q_parts.append(q_p)
+            s_parts.append(s_p)
+        q_ref = torch.cat(q_parts, dim=0)
+        s_ref = torch.cat(s_parts, dim=0)
+        self.assertTrue(torch.equal(q_full.view(torch.uint8), q_ref.view(torch.uint8)))
+        self.assertTrue(torch.equal(s_full, s_ref))
+
+
 if __name__ == "__main__":
     unittest.main()

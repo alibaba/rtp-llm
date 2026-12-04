@@ -357,16 +357,24 @@ models_py_test(
     ],
 )
 
+# These tests resolve mock.patch targets on the real deep_gemm module, whose
+# import (_C.init -> cudaGetDevice) requires a working CUDA driver, so they
+# must be routed to a GPU pool: on CPU-only remote workers they fail with
+# cudaErrorInsufficientDriver before the first test runs.
 py_test(
     name = "mega_moe_backend_lifecycle_test",
     srcs = ["mega_moe_backend_lifecycle_test.py"],
     deps = ["//rtp_llm:testlib"],
+    tags = ["manual", "SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
 
 py_test(
     name = "mega_moe_common_execution_test",
     srcs = ["mega_moe_common_execution_test.py"],
     deps = ["//rtp_llm:testlib"],
+    tags = ["manual", "SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
 
 cuda13_sm100_py_test(

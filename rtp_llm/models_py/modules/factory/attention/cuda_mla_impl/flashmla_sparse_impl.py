@@ -16,6 +16,7 @@ import torch
 
 # flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay
 # undefined and any caller using sparse MLA will fail fast at use time.
+_FLASH_MLA_AVAILABLE = False
 try:
     if torch.version.cuda:
         major, minor = map(int, torch.version.cuda.split(".")[:2])
@@ -43,8 +44,16 @@ from rtp_llm.models_py.triton_kernels.common.strided_slice_copy import (
 from rtp_llm.models_py.triton_kernels.sparse_mla.block_index_to_global import (
     triton_convert_req_index_to_global_index,
 )
+from rtp_llm.models_py.triton_kernels.sparse_mla.bmm_reshape_triton import (
+    fused_bmm_reshape,
+)
 from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
     fused_qk_rope_cat_cache_mla,
+)
+from rtp_llm.models_py.triton_kernels.sparse_mla.triton_sparse_mla_fwd import (
+    is_flash_mla_gpu_supported,
+    triton_sparse_mla_bf16_fwd,
+    triton_sparse_mla_fp8_ds_fwd,
 )
 from rtp_llm.models_py.utils.arch import is_sm10x
 from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
@@ -171,6 +180,14 @@ class SparseMlaOp(object):
         Returns [T, H, kv_lora_rank].
         """
         global_indices = self._convert_topk_indices_to_global(topk_indices)
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_bf16_fwd(
+                q,
+                kv,
+                global_indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
         out, _, _ = flash_mla_sparse_fwd(
             q, kv, global_indices, self.scale, d_v=self.kv_lora_rank
         )
@@ -237,6 +254,10 @@ class SparseMlaFp8Op(SparseMlaOp):
             1,
             True,
         )
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            self._sched_meta = None
+            self._sched_meta_key = key
+            return
         if self._sched_meta is None or (
             not self.use_cuda_graph and self._sched_meta_key != key
         ):
@@ -364,6 +385,15 @@ class SparseMlaFp8Op(SparseMlaOp):
         raw_global = topk_2d + offsets.unsqueeze(1)
         global_indices = raw_global.masked_fill(padding_mask, -1).unsqueeze(1)
 
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_bf16_fwd(
+                q,
+                fused_kv.unsqueeze(1),
+                global_indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
+
         out, _, _ = flash_mla_sparse_fwd(
             q,
             fused_kv.unsqueeze(1),  # [total_kv_len, 1, dim]
@@ -381,6 +411,15 @@ class SparseMlaFp8Op(SparseMlaOp):
         layer_id: int = 0,
     ) -> torch.Tensor:
         """flash_mla_with_kvcache directly on FP8 paged cache."""
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            global_topk_indices = self._convert_topk_indices_to_global(topk_indices)
+            return triton_sparse_mla_fp8_ds_fwd(
+                q,
+                kv,
+                global_topk_indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
         assert self._sched_meta is not None
         if layer_id == 0:
             self._sched_meta.tile_scheduler_metadata = None
@@ -558,7 +597,11 @@ class SparseMlaImpl(MlaImplBase):
             import deep_gemm
         except Exception:
             return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
+        dg_dict = deep_gemm.__dict__
+        if (
+            "get_legacy_paged_mqa_logits_metadata" not in dg_dict
+            and "get_paged_mqa_logits_metadata" not in dg_dict
+        ):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -760,6 +803,11 @@ class SparseMlaImpl(MlaImplBase):
         [H, T, V] view via strideC, eliminating a post-bmm .contiguous() copy.
         """
         v_weight = self.weights[layer_id][W.mla_vc]
+        if attn_output.is_cuda and attn_output.dim() == 3:
+            flat_out = fused_bmm_reshape(attn_output, v_weight)
+            return flat_out.view(
+                attn_output.shape[0], attn_output.shape[1], v_weight.shape[-1]
+            )
         output = torch.empty(
             attn_output.shape[0],
             self.num_heads,

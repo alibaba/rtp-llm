@@ -42,6 +42,14 @@ from rtp_llm.models_py.modules.dsv41._cp_collectives import (
 )
 from rtp_llm.models_py.modules.dsv41._profiler import record_function_range
 
+try:
+    from rtp_llm.ops.compute_ops import rtp_llm_ops as _rtp_llm_ops  # noqa: F401
+    from librtp_compute_ops.rtp_llm_ops import (
+        ernie55_cp_row_gather as _CPP_CP_ROW_GATHER,
+    )
+except Exception:
+    _CPP_CP_ROW_GATHER = None
+
 if TYPE_CHECKING:
     # PrefillWorkspace lives in its own module; cp.py only CONSUMES the
     # interface (gather/restore getters), with no runtime dependency or import
@@ -680,6 +688,49 @@ def _cp_gather_2d(
     return local_2d.contiguous()
 
 
+def _fast_row_gather_2d(
+    gathered: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Gather rows via 128-bit AOT CUDA C++ kernel when eligible, else index_select."""
+    if (
+        _CPP_CP_ROW_GATHER is not None
+        and gathered.is_cuda
+        and gathered.dim() == 2
+        and gathered.is_contiguous()
+        and gathered.size(1) > 0
+        and (gathered.size(1) * gathered.element_size()) % 16 == 0
+        and (gathered.data_ptr() & 15) == 0
+        and indices.is_cuda
+        and indices.device == gathered.device
+        and indices.dim() == 1
+        and indices.dtype in (torch.int64, torch.int32)
+        and indices.stride(0) > 0
+        and (
+            out is None
+            or (
+                out.is_cuda
+                and out.device == gathered.device
+                and out.dim() == 2
+                and out.is_contiguous()
+                and out.dtype == gathered.dtype
+                and out.size(0) == indices.size(0)
+                and out.size(1) == gathered.size(1)
+                and (out.data_ptr() & 15) == 0
+                and not torch._C._overlaps(out, gathered)
+                and not torch._C._overlaps(out, indices)
+            )
+        )
+    ):
+        return _CPP_CP_ROW_GATHER(gathered, indices, out)
+    if out is not None:
+        torch.index_select(gathered, 0, indices, out=out)
+        return out
+    return gathered.index_select(0, indices)
+
+
 def _cp_restore_gathered_full_2d(
     gathered: torch.Tensor,
     cp_ctx: CPContext,
@@ -711,11 +762,7 @@ def _cp_restore_gathered_full_2d(
     elif cp_ctx.unpad_restore_is_prefix:
         full = gathered[: cp_ctx.seq_len_full]  # [seq_len_full, H], view
     else:
-        if out is not None:
-            torch.index_select(gathered, 0, cp_ctx.unpad_restore, out=out)
-            full = out
-        else:
-            full = gathered.index_select(0, cp_ctx.unpad_restore)
+        full = _fast_row_gather_2d(gathered, cp_ctx.unpad_restore, out=out)
     return full
 
 
@@ -840,11 +887,227 @@ def cp_all_gather_full_varlen(
                 gathered = _cp_all_gather_into_empty(local_2d, group=Group.TP)
         with record_function_range(f"{profile_name}.restore"):
             full = (
-                gathered.index_select(0, cp_ctx.unpad_restore)
+                _fast_row_gather_2d(gathered, cp_ctx.unpad_restore)
                 if replay_only
                 else _cp_restore_gathered_full_2d(gathered, cp_ctx)
             )
     return full.view((full.shape[0],) + trailing)
+
+
+_CP_VARLEN_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_cp_varlen_comm_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return per-device CUDA stream for overlapped CP varlen gather."""
+    dev_idx = 0 if device.index is None else int(device.index)
+    if dev_idx in _CP_VARLEN_COMM_STREAMS:
+        return _CP_VARLEN_COMM_STREAMS[dev_idx]
+    stream = torch.cuda.Stream(device=device, priority=0)
+    _CP_VARLEN_COMM_STREAMS[dev_idx] = stream
+    return stream
+
+
+@dataclass
+class CPVarlenAsyncWorkspace:
+    """Per-forward reusable CUDA scratch buffers for async CP varlen gather/restore."""
+
+    _gathered_u8: Optional[torch.Tensor] = field(default=None, init=False, repr=False)
+    _full_u8: Optional[torch.Tensor] = field(default=None, init=False, repr=False)
+    _done_event: Optional[torch.cuda.Event] = field(default=None, init=False, repr=False)
+
+    def acquire_event(self) -> torch.cuda.Event:
+        if self._done_event is None:
+            self._done_event = torch.cuda.Event()
+        return self._done_event
+
+    def _alloc_u8_view(
+        self,
+        existing: Optional[torch.Tensor],
+        rows: int,
+        cols: int,
+        dtype: torch.dtype,
+        elem_bytes: int,
+        device: torch.device,
+        comm_stream: torch.cuda.Stream,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        need_bytes = rows * cols * elem_bytes
+        buf = existing
+        if buf is None or buf.device != device or int(buf.numel()) < need_bytes:
+            if buf is not None and buf.is_cuda:
+                buf.record_stream(comm_stream)
+            cap_bytes = max(((need_bytes + 511) // 512) * 512, 512)
+            buf = torch.empty((cap_bytes,), dtype=torch.uint8, device=device)
+        view = buf[:need_bytes].view(dtype).view(rows, cols)
+        return buf, view
+
+    def gathered_view(
+        self,
+        rows: int,
+        cols: int,
+        dtype: torch.dtype,
+        elem_bytes: int,
+        device: torch.device,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        self._gathered_u8, view = self._alloc_u8_view(
+            self._gathered_u8, rows, cols, dtype, elem_bytes, device, comm_stream
+        )
+        return view
+
+    def full_view(
+        self,
+        rows: int,
+        cols: int,
+        dtype: torch.dtype,
+        elem_bytes: int,
+        device: torch.device,
+        comm_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        self._full_u8, view = self._alloc_u8_view(
+            self._full_u8, rows, cols, dtype, elem_bytes, device, comm_stream
+        )
+        return view
+
+
+_CP_VARLEN_ASYNC_MIN_LOCAL_ROWS = 4096
+_CP_VARLEN_ASYNC_MIN_GATHER_BYTES = 32 * 1024 * 1024
+
+
+def should_async_overlap_cp_varlen(
+    local_rows: int,
+    gather_rows: int,
+    cols: int,
+    elem_bytes: int,
+) -> bool:
+    """Return True when side-stream CP varlen overlap beats cross-stream overhead."""
+    if local_rows < _CP_VARLEN_ASYNC_MIN_LOCAL_ROWS or cols <= 0 or elem_bytes <= 0:
+        return False
+    return (gather_rows * cols * elem_bytes) >= _CP_VARLEN_ASYNC_MIN_GATHER_BYTES
+
+
+@dataclass
+class CPVarlenAsyncHandle:
+    """In-flight handle for :func:`cp_all_gather_full_varlen_async`."""
+
+    full_tensor: torch.Tensor
+    done_event: Optional[torch.cuda.Event] = None
+    work: Any = None
+    local_ref: Optional[torch.Tensor] = None
+    profile_name: str = f"{_DEFAULT_CP_PROFILE_NAME}.varlen.async"
+
+
+def cp_all_gather_full_varlen_async(
+    local_flat: torch.Tensor,
+    cp_ctx: CPContext,
+    *,
+    workspace: Optional[CPVarlenAsyncWorkspace] = None,
+    profile_name: Optional[str] = None,
+    replay_only: bool = False,
+) -> CPVarlenAsyncHandle:
+    """Launch CP varlen ``all_gather`` + ``row_gather`` restore on a side stream."""
+    profile_name = profile_name or f"{_DEFAULT_CP_PROFILE_NAME}.varlen.async"
+    if (
+        (not local_flat.is_cuda)
+        or (not torch.distributed.is_initialized())
+        or cp_ctx.cp_size <= 1
+        or cp_ctx.chunk_length <= 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        full = cp_all_gather_full_varlen(
+            local_flat, cp_ctx, profile_name=profile_name, replay_only=replay_only
+        )
+        return CPVarlenAsyncHandle(
+            full_tensor=full,
+            done_event=None,
+            work=None,
+            local_ref=None,
+            profile_name=profile_name,
+        )
+
+    process_group = collective_torch._get_group(Group.TP)
+    world_size = torch.distributed.get_world_size(process_group)
+    if world_size <= 1:
+        full = cp_all_gather_full_varlen(
+            local_flat, cp_ctx, profile_name=profile_name, replay_only=replay_only
+        )
+        return CPVarlenAsyncHandle(
+            full_tensor=full,
+            done_event=None,
+            work=None,
+            local_ref=None,
+            profile_name=profile_name,
+        )
+
+    trailing = local_flat.shape[1:]
+    local_2d = local_flat.reshape(cp_ctx.chunk_length, -1).contiguous()
+    H = int(local_2d.shape[1])
+    gather_rows = world_size * int(local_2d.shape[0])
+    dtype = local_2d.dtype
+    elem_bytes = local_2d.element_size()
+    device = local_2d.device
+
+    compute_stream = torch.cuda.current_stream(device)
+    comm_stream = _get_cp_varlen_comm_stream(device)
+    comm_stream.wait_stream(compute_stream)
+
+    ws = workspace if workspace is not None else CPVarlenAsyncWorkspace()
+    gathered = ws.gathered_view(
+        gather_rows, H, dtype, elem_bytes, device, comm_stream
+    )
+    use_prefix_view = (
+        (not replay_only)
+        and cp_ctx.unpad_restore_is_prefix
+        and cp_ctx.gather_restore_positions is None
+    )
+    out_rows = (
+        int(cp_ctx.unpad_restore.shape[0]) if replay_only else cp_ctx.seq_len_full
+    )
+    out_buf = (
+        None
+        if use_prefix_view
+        else ws.full_view(out_rows, H, dtype, elem_bytes, device, comm_stream)
+    )
+
+    with torch.cuda.stream(comm_stream):
+        with record_function_range(f"{profile_name}.launch"):
+            work = torch.distributed.all_gather_into_tensor(
+                gathered,
+                local_2d,
+                group=process_group,
+                async_op=True,
+            )
+            if work is not None:
+                work.wait()
+        with record_function_range(f"{profile_name}.restore"):
+            if replay_only:
+                full_2d = _fast_row_gather_2d(
+                    gathered, cp_ctx.unpad_restore, out=out_buf
+                )
+            else:
+                full_2d = _cp_restore_gathered_full_2d(
+                    gathered, cp_ctx, out=out_buf
+                )
+        done_event = ws.acquire_event()
+        done_event.record(comm_stream)
+
+    return CPVarlenAsyncHandle(
+        full_tensor=full_2d.view((full_2d.shape[0],) + trailing),
+        done_event=done_event,
+        work=work,
+        local_ref=local_2d,
+        profile_name=profile_name,
+    )
+
+
+def cp_wait_gather_full_varlen(handle: CPVarlenAsyncHandle) -> torch.Tensor:
+    """Join compute stream onto an async CP varlen gather+restore handle."""
+    if handle.done_event is not None:
+        compute_stream = torch.cuda.current_stream(handle.full_tensor.device)
+        with record_function_range(f"{handle.profile_name}.wait"):
+            compute_stream.wait_event(handle.done_event)
+    handle.local_ref = None
+    handle.work = None
+    return handle.full_tensor
 
 
 def cp_gather_last_by_request(

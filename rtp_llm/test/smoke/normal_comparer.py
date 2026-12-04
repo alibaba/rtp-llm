@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import torch
 from pydantic import BaseModel, ValidationError
 from smoke.base_comparer import BaseComparer
-from smoke.common_def import ABS_PATH, REL_PATH, QueryStatus, SmokeException
+from smoke.common_def import REL_PATH, QueryStatus, SmokeException
 from smoke.comparison_utils import integer_within_tolerance
 from smoke.utils import create_temporary_copy, save_hidden_states, save_logits
 
@@ -654,7 +654,17 @@ class NormalComparer(BaseComparer):
         # iter rewrite
         if isinstance(images, list):
             return [self._rewrite_images(x) for x in images]
-        return create_temporary_copy(images)
+        compare_cfg = (
+            self.qr_info["compare_config"]
+            if "compare_config" in self.qr_info
+            else {}
+        )
+        preserve_path = (
+            compare_cfg["preserve_media_path"]
+            if "preserve_media_path" in compare_cfg
+            else False
+        )
+        return create_temporary_copy(images, preserve_path=preserve_path)
 
     def _rewrite_query(self, query_info: QueryInfo) -> None:
         if isinstance(query_info.prompt, str) and os.path.isfile(query_info.prompt):

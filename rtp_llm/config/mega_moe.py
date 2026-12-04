@@ -10,6 +10,9 @@ class MegaMoeExecutionPolicy:
     w1_layout: str = "up_gate"
     activation_clamp: float | None = None
     fast_math: bool = False
+    activation: str = "swiglu"
+    activation_beta: float | None = None
+    activation_linear_beta: float | None = None
 
 
 FP4_MEGA_MOE_STRATEGIES = frozenset({"mega_moe", "mega_moe_se", "mega_moe_fused"})

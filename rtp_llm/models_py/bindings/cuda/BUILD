@@ -162,6 +162,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:fast_topk",
         "//rtp_llm/models_py/bindings/cuda/kernels:persistent_topk",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_persistent_topk",
+        "//rtp_llm/models_py/bindings/cuda/kernels:routing_flash",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_fp32",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",

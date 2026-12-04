@@ -20,6 +20,7 @@ from rtp_llm.config.quant_config import (
     init_quant_config,
 )
 from rtp_llm.config.server_config_setup import (
+    _configure_nccl_p2p_disable,
     configure_kv_cache_event_host_ip_port,
     set_parallelism_config,
     setup_and_configure_server,
@@ -1281,6 +1282,66 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(pc.ep_size, 8)
         self.assertEqual(pc.ep_rank, 5)
         self.assertEqual(pc.ffn_tp_rank, 1)
+
+
+class NcclP2pSetupTest(TestCase):
+    @staticmethod
+    def _config(local_world_size: int = 2) -> PyEnvConfigs:
+        config = PyEnvConfigs()
+        config.role_config.role_type = RoleType.DECODE
+        config.parallelism_config.local_world_size = local_world_size
+        return config
+
+    def _run_probe(
+        self,
+        *,
+        device_count: int,
+        device_name: str,
+        peer_access_effect,
+        local_world_size: int = 2,
+    ):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "rtp_llm.config.server_config_setup.os.path.exists",
+                return_value=False,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.is_available",
+                return_value=True,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.device_count",
+                return_value=device_count,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.get_device_name",
+                return_value=device_name,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.can_device_access_peer",
+                side_effect=peer_access_effect,
+            ) as can_access_peer,
+        ):
+            _configure_nccl_p2p_disable(self._config(local_world_size))
+            return os.environ.get("NCCL_P2P_DISABLE"), can_access_peer.call_args_list
+
+    def test_all_connected_devices_keep_p2p_enabled(self):
+        value, _ = self._run_probe(
+            device_count=2,
+            device_name="NVIDIA H20",
+            peer_access_effect=lambda _src, _dst: True,
+        )
+        self.assertIsNone(value)
+
+    @patch.dict(os.environ, {"NCCL_P2P_DISABLE": "0"}, clear=True)
+    def test_explicit_override_is_preserved(self):
+        with patch(
+            "rtp_llm.config.server_config_setup.torch.cuda.is_available"
+        ) as is_available:
+            _configure_nccl_p2p_disable(self._config())
+        self.assertEqual(os.environ["NCCL_P2P_DISABLE"], "0")
+        is_available.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -29,6 +29,8 @@ from rtp_llm.models_py.utils.arch import get_sm
 DEEPEP_QUANT_BLOCK_SIZE = 128
 # DeepEP Low-Latency supports hidden sizes
 SUPPORTED_HIDDEN_SIZES = [1536, 2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192]
+# DeepEP Low-Latency kernel hard limit on top-k per dispatch call.
+DEEPEP_LOW_LATENCY_MAX_TOPK = 11
 
 
 class DeepEpLowLatencyRouter(FusedMoeDataRouter):
@@ -37,6 +39,8 @@ class DeepEpLowLatencyRouter(FusedMoeDataRouter):
 
     This router dispatches tokens to experts and receives results from experts across all ep ranks.
     """
+
+    MAX_SUPPORTED_TOPK = DEEPEP_LOW_LATENCY_MAX_TOPK
 
     @classmethod
     def router_type(cls):
@@ -95,6 +99,10 @@ class DeepEpLowLatencyRouter(FusedMoeDataRouter):
     def handle(self) -> Optional[Tuple[Any, ...]]:
         return self._handle
 
+    @property
+    def max_dispatch_tokens_per_rank(self) -> int:
+        return self._num_max_dispatch_tokens_per_rank
+
     def _prepare_pre_tp_slice(
         self,
         a1: torch.Tensor,
@@ -132,16 +140,12 @@ class DeepEpLowLatencyRouter(FusedMoeDataRouter):
             dispatch_args (dict[str, Any]): Arguments for dispatching tokens to experts.
             tp_topk_weights (torch.Tensor): Topk weights tensor for this tp rank.
         """
-        # Calculate expected_m
+        # Calculate expected_m using slice topk count.
         tp_num_tokens = dispatch_args["x"].size(0)
+        cur_topk = int(dispatch_args["topk_idx"].size(1))
         expected_m = max(
             1,
-            int(
-                tp_num_tokens
-                * self.config.ep_size
-                * self._num_topk
-                // self._num_experts
-            ),
+            int(tp_num_tokens * self.config.ep_size * cur_topk // self._num_experts),
         )
 
         # Dispatch tokens
@@ -191,9 +195,13 @@ class DeepEpLowLatencyRouter(FusedMoeDataRouter):
             tp_num_tokens <= self._num_max_dispatch_tokens_per_rank
         ), f"tp_num_tokens {tp_num_tokens} > self._num_max_dispatch_tokens_per_rank {self._num_max_dispatch_tokens_per_rank}"
         assert topk_ids.size(0) == num_tokens and topk_weights.size(0) == num_tokens
+        cur_topk = topk_ids.size(1)
         assert (
-            topk_ids.size(1) == self._num_topk
-            and topk_weights.size(1) == self._num_topk
+            0 < cur_topk <= min(self._num_topk, DEEPEP_LOW_LATENCY_MAX_TOPK)
+            and topk_weights.size(1) == cur_topk
+        ), (
+            f"Invalid topk shape {topk_ids.shape} vs {topk_weights.shape} "
+            f"(configured {self._num_topk}, max {DEEPEP_LOW_LATENCY_MAX_TOPK})"
         )
         # Check quantization
         if self._use_fp8_dispatch:

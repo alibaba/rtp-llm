@@ -1,8 +1,17 @@
 import json
 import unittest
 
-from rtp_llm.config.model_config import ModelConfig, apply_layer_num_override
-from rtp_llm.ops import HiddenStateCaptureDtype
+from rtp_llm.config.model_config import (
+    ModelConfig,
+    apply_layer_num_override,
+    build_model_config,
+)
+from rtp_llm.config.py_config_modules import ModelArgs
+from rtp_llm.ops import (
+    HiddenStateCaptureDtype,
+    KVCacheConfig,
+    ProfilingDebugLoggingConfig,
+)
 
 
 class ModelConfigOverrideTest(unittest.TestCase):
@@ -158,6 +167,36 @@ class ModelConfigOverrideTest(unittest.TestCase):
                     f"hidden_state_capture_dtype: {enum_name.lower()}\n",
                     self.config.to_string(),
                 )
+
+
+    def test_build_model_config_skips_hack_layer_num_for_mtp_draft(self) -> None:
+        debug_cfg = ProfilingDebugLoggingConfig()
+        debug_cfg.hack_layer_num = 4
+
+        target_cfg = ModelConfig()
+        target_cfg.num_layers = 8
+        target_cfg.attn_config.head_num = 8
+        target_cfg.attn_config.size_per_head = 64
+        build_model_config(
+            model_config=target_cfg,
+            model_args=ModelArgs(),
+            kv_cache_config=KVCacheConfig(),
+            profiling_debug_logging_config=debug_cfg,
+        )
+        self.assertEqual(target_cfg.num_layers, 4)
+
+        draft_cfg = ModelConfig()
+        draft_cfg.num_layers = 1
+        draft_cfg.is_mtp = True
+        draft_cfg.attn_config.head_num = 8
+        draft_cfg.attn_config.size_per_head = 64
+        build_model_config(
+            model_config=draft_cfg,
+            model_args=ModelArgs(),
+            kv_cache_config=KVCacheConfig(),
+            profiling_debug_logging_config=debug_cfg,
+        )
+        self.assertEqual(draft_cfg.num_layers, 1)
 
 
 if __name__ == "__main__":

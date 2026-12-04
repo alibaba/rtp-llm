@@ -212,3 +212,83 @@ class PureDpRouterFp8PerBlock(PureDpRouterBase):
             from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
 
             return trt_fp8_quantize_128(a1, False)
+
+
+class PureDpRouterNoQuant(PureDpRouterBase):
+    """Pure DP router for unquantized (BF16/FP16) activations with TritonFusedMoeExecutor."""
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        resolver = MoeConfigResolver()
+        checker.check(not resolver.has_quantization(config))
+
+    def _do_quant(
+        self, a1: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        return a1, None
+
+    def prepare(
+        self,
+        a1: torch.Tensor,
+        a1_scale: Optional[torch.Tensor],
+        a2_scale: Optional[torch.Tensor],
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> ExpertForwardPayload:
+        assert (
+            a1_scale is None and a2_scale is None
+        ), "PureDpRouterNoQuant does not support quantized activations"
+        assert topk_ids.dtype in (torch.int32, torch.int64)
+
+        a1_pad, topk_weights_pad, topk_ids_pad, max_n = self._pad_to_max(
+            a1, topk_weights, topk_ids
+        )
+        if max_n == 0:
+            return ExpertForwardPayload(
+                expert_x=a1,
+                expert_x_scale=None,
+                expert_x_origin_dtype=a1.dtype,
+                expert_topk_ids=topk_ids,
+                expert_topk_weights=topk_weights,
+            )
+
+        gathered_a1 = all_gather(a1_pad.contiguous(), group=Group.STAGE).reshape(
+            -1, a1.shape[-1]
+        )
+        gathered_ids = all_gather(topk_ids_pad.contiguous(), group=Group.STAGE).reshape(
+            -1, topk_ids.shape[-1]
+        )
+        gathered_weights = all_gather(
+            topk_weights_pad.contiguous(), group=Group.STAGE
+        ).reshape(-1, topk_weights.shape[-1])
+
+        return ExpertForwardPayload(
+            expert_x=gathered_a1,
+            expert_x_scale=None,
+            expert_x_origin_dtype=a1.dtype,
+            expert_topk_ids=gathered_ids,
+            expert_topk_weights=gathered_weights,
+        )
+
+    def finalize(
+        self,
+        payload: CombineForwardPayload,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+        extra_finalize_args: Optional[FinalizeArgs],
+    ) -> torch.Tensor:
+        assert (
+            extra_finalize_args is not None
+            and "original_num_tokens" in extra_finalize_args
+        ), "PureDpRouter.finalize requires extra_finalize_args['original_num_tokens']"
+        local_batch_size: int = extra_finalize_args["original_num_tokens"]
+        if payload.fused_expert_output.shape[0] == 0:
+            return payload.fused_expert_output[:local_batch_size]
+        output = reduce_scatter(
+            payload.fused_expert_output.contiguous(), group=Group.STAGE
+        )
+        if output.shape[0] > local_batch_size:
+            output = output[:local_batch_size]
+        return output

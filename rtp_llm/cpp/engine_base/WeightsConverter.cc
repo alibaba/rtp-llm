@@ -265,7 +265,22 @@ std::unique_ptr<rtp_llm::Weights> WeightsConverter::createGptWeights(std::unique
     gpt_weights.t2d_map                = mayFindTensor(*global_weight, W::multi_tokens_predict_t2d_map);
     gpt_weights.dspark_markov_w1       = mayFindTensor(*global_weight, W::dspark_markov_w1);
     gpt_weights.dspark_markov_w2       = mayFindTensor(*global_weight, W::dspark_markov_w2);
-    gpt_weights.dspark_confidence_head = mayFindTensor(*global_weight, W::dspark_confidence_head);
+    gpt_weights.dspark_confidence_head    = mayFindTensor(*global_weight, W::dspark_confidence_head);
+    gpt_weights.dspark_rnn_proj_w         = mayFindTensor(*global_weight, W::dspark_rnn_proj_w);
+    gpt_weights.dspark_rnn_proj_b         = mayFindTensor(*global_weight, W::dspark_rnn_proj_b);
+    gpt_weights.dspark_hidden_out_w       = mayFindTensor(*global_weight, W::dspark_hidden_out_w);
+    gpt_weights.dspark_hidden_out_b       = mayFindTensor(*global_weight, W::dspark_hidden_out_b);
+    gpt_weights.dspark_logit_softcap      = mayFindTensor(*global_weight, W::dspark_logit_softcap);
+    gpt_weights.dspark_multimax_ranges    = mayFindTensor(*global_weight, W::dspark_multimax_ranges);
+    gpt_weights.dspark_multimax_ts        = mayFindTensor(*global_weight, W::dspark_multimax_ts);
+    gpt_weights.hy4_dfly_corr_gate        = mayFindTensor(*global_weight, W::hy4_dfly_corr_gate);
+    gpt_weights.hy4_dfly_corr_gate_s      = mayFindTensor(*global_weight, W::hy4_dfly_corr_gate_s);
+    gpt_weights.hy4_dfly_corr_up          = mayFindTensor(*global_weight, W::hy4_dfly_corr_up);
+    gpt_weights.hy4_dfly_corr_up_s        = mayFindTensor(*global_weight, W::hy4_dfly_corr_up_s);
+    gpt_weights.hy4_dfly_corr_down        = mayFindTensor(*global_weight, W::hy4_dfly_corr_down);
+    gpt_weights.hy4_dfly_corr_down_s      = mayFindTensor(*global_weight, W::hy4_dfly_corr_down_s);
+    gpt_weights.hy4_dfly_corr_hidden_norm = mayFindTensor(*global_weight, W::hy4_dfly_corr_hidden_norm);
+    gpt_weights.hy4_dfly_corr_embed_norm  = mayFindTensor(*global_weight, W::hy4_dfly_corr_embed_norm);
 
     for (auto& layer_weights : layers_weights) {
         rtp_llm::LayerWeights layer_ws;

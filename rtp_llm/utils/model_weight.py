@@ -215,7 +215,7 @@ def tolerate_failed(
 ) -> torch.Tensor:
     try:
         return origin_func(ts)
-    except Exception as _:
+    except Exception:
         return None
 
 
@@ -226,7 +226,7 @@ def choose_available(
     for t, func in zip(ts, origin_func_list):
         if t is not None and len(ts) > 0:
             return func([t])
-    raise ValueError(f"all tensor is empty, but not allow empty")
+    raise ValueError("all tensor is empty, but not allow empty")
 
 
 def shift_one(ts: List[torch.Tensor], allow_empty: bool = False) -> torch.Tensor:
@@ -630,10 +630,6 @@ def trans_qkv_b(
         .reshape(3 * hidden_size)
         .contiguous()
     )
-
-
-def qkv_transpose(ts, hidden_size):
-    return ts[0].reshape(hidden_size, -1)
 
 
 def qkv_gather(
@@ -1548,7 +1544,272 @@ class W:
     # V4.1 acceptance-rate predictor: [1, hidden + markov_rank]. Checkpoint BF16
     # is loaded as FP32; enabling confidence requires this checkpoint tensor.
     dspark_confidence_head = "dspark_confidence_head.weight"
+    dspark_rnn_proj_w = "dspark_rnn_proj.weight"
+    dspark_rnn_proj_b = "dspark_rnn_proj.bias"
+    dspark_hidden_out_w = "dspark_hidden_out.weight"
+    dspark_hidden_out_b = "dspark_hidden_out.bias"
+    dspark_logit_softcap = "dspark_logit_softcap"
+    dspark_multimax_ranges = "dspark_multimax_ranges"
+    dspark_multimax_ts = "dspark_multimax_ts"
 
+    # LongCat-2.5 dual-lane (self_attn.1 / mlps.1) and Over-Embedding globals
+    lc_pre_ln1_gamma = "lc.pre_layernorm_1.gamma"
+    lc_post_ln1_gamma = "lc.post_layernorm_1.gamma"
+    lc_attn1_o_w = "lc.attn1.o_proj.weight"
+    lc_attn1_o_s = "lc.attn1.o_proj.scale"
+    lc_attn1_fusedqkrope_w = "lc.attn1.fusedqkrope.weight"
+    lc_attn1_fusedqkrope_s = "lc.attn1.fusedqkrope.scale"
+    lc_attn1_q_a_ln_gamma = "lc.attn1.q_a_layernorm.weight"
+    lc_attn1_q_b_w = "lc.attn1.q_b_proj.weight"
+    lc_attn1_q_b_s = "lc.attn1.q_b_proj.scale"
+    lc_attn1_kv_a_ln_gamma = "lc.attn1.kv_a_layernorm.weight"
+    lc_attn1_kv_b_w = "lc.attn1.kv_b_proj.weight"
+    lc_attn1_kv_b_s = "lc.attn1.kv_b_proj.scale"
+    lc_attn1_kc = "lc.attn1.kc.weight"
+    lc_attn1_kc_s = "lc.attn1.kc.scale"
+    lc_attn1_vc = "lc.attn1.vc.weight"
+    lc_attn1_vc_s = "lc.attn1.vc.scale"
+    lc_ffn1_w1 = "lc.ffn1.w1.weight"
+    lc_ffn1_s1 = "lc.ffn1.w1.scale"
+    lc_ffn1_w2 = "lc.ffn1.w2.weight"
+    lc_ffn1_s2 = "lc.ffn1.w2.scale"
+    lc_ffn1_w3 = "lc.ffn1.w3.weight"
+    lc_ffn1_s3 = "lc.ffn1.w3.scale"
+    lc_ffn1_w13 = "lc.ffn1.w13.weight"
+    lc_ffn1_s13 = "lc.ffn1.w13.scale"
+    lc_oe_embed_merged = "lc.oe_embed_merged.weight"
+    lc_oe_proj_stacked = "lc.oe_proj_stacked.weight"
+
+    # ---- Hy4-flash (hy_v4_flash) ----
+    # The DeepSeek-V3 MLA core (q_a/q_b/kv_a/kv_b/o_proj, layernorms, router
+    # gate + e_score_correction_bias, stacked MoE experts) reuses the generic
+    # mla_*/attn_*/moe_* keys; these cover the Hy4-specific extras.
+    # Per-layer attention extras: learnable sinks (F32 [heads]), sandwich norm
+    # after o_proj, and the separate (un-fused) q_a / kv_a projections.
+    hy4_attn_sink = "hy4.self_attention.sink"
+    hy4_post_proj_norm = "hy4.self_attention.post_proj_norm"
+    hy4_q_a_w = "hy4.self_attention.q_a_weight"
+    hy4_kv_a_w = "hy4.self_attention.kv_a_weight"
+    # Compressed Lightning indexer (indexed layers only). key_value /
+    # key_gate / ape / key_norm carry an F32 contract in the checkpoint.
+    hy4_indexer_wq = "hy4.self_attention.indexer.query_weight"
+    hy4_indexer_head_w = "hy4.self_attention.indexer.head_weight"
+    hy4_indexer_wk = "hy4.self_attention.indexer.token_key_weight"
+    hy4_indexer_token_norm = "hy4.self_attention.indexer.token_key_norm"
+    hy4_indexer_kv_proj = "hy4.self_attention.indexer.key_value_weight"
+    hy4_indexer_kgate = "hy4.self_attention.indexer.key_gate_weight"
+    hy4_indexer_key_norm = "hy4.self_attention.indexer.key_norm"
+    hy4_indexer_key_norm_b = "hy4.self_attention.indexer.key_norm_bias"
+    hy4_indexer_ape = "hy4.self_attention.indexer.intra_group_ape"
+    # iHC hyper-connection stream params (F32 contract) + final head.
+    hy4_hc_attn_fn = "hy4.hc.attn.fn"
+    hy4_hc_attn_base = "hy4.hc.attn.base"
+    hy4_hc_attn_scale = "hy4.hc.attn.scale"
+    hy4_hc_ffn_fn = "hy4.hc.ffn.fn"
+    hy4_hc_ffn_base = "hy4.hc.ffn.base"
+    hy4_hc_ffn_scale = "hy4.hc.ffn.scale"
+    hy4_hc_head_fn = "hy4.hc_head.fn"
+    hy4_hc_head_base = "hy4.hc_head.base"
+    hy4_hc_head_scale = "hy4.hc_head.scale"
+    # l-MoE latent wrapper projections, shared expert, sandwich norms.
+    hy4_routed_expert_down_w = "hy4.moe.routed_expert_down_weight"
+    hy4_routed_expert_up_w = "hy4.moe.routed_expert_up_weight"
+    hy4_shared_w1 = "hy4.moe.shared_w1_weight"
+    hy4_shared_w2 = "hy4.moe.shared_w2_weight"
+    hy4_shared_w3 = "hy4.moe.shared_w3_weight"
+    hy4_moe_norm = "hy4.moe.combine_output_norm"
+    hy4_post_fc2_norm = "hy4.ffn.post_fc2_norm"
+    # BF16-in-checkpoint tensors that must NOT ride the generic per-block-FP8
+    # online-quant path: kv_b is stored BF16 on every layer (REF
+    # modules_to_not_convert), and layer 0 (the modules_to_not_convert
+    # exception layer) keeps its q_b / o_proj / linear_gate / dense-MLP in
+    # BF16 while layers >= 1 store them as e4m3 + weight_scale_inv. Layer 0
+    # rides the SAME hy4 fp8-trio keys (identical split strategies); its
+    # BF16 exception is expressed by the checkpoint carrying no scale
+    # companions for it (weight.py declares the scales conditionally).
+    hy4_kv_kc = "hy4.self_attention.mla.kc_weight"
+    hy4_kv_vc = "hy4.self_attention.mla.vc_weight"
+    # DFLY draft globals (model.dfly_layers.*): values match the module's
+    # DflyW constants (which reference these entries). All sp_id until the
+    # module-TP milestone revisits the draft split surface (same rationale
+    # as the target's hy4 attention entries — invalid above TP1, unused).
+    hy4_dfly_fusion_eh_proj = "hy4.dfly.mtp_fusion.eh_proj.weight"
+    hy4_dfly_fusion_enorm = "hy4.dfly.mtp_fusion.enorm.weight"
+    hy4_dfly_fusion_hnorm = "hy4.dfly.mtp_fusion.hnorm.weight"
+    hy4_dfly_fusion_gate = "hy4.dfly.mtp_fusion.gate"
+    hy4_dfly_corr_gate = "hy4.dfly.hidden_correction.gate_proj.weight"
+    hy4_dfly_corr_gate_s = "hy4.dfly.hidden_correction.gate_proj.scale"
+    hy4_dfly_corr_up = "hy4.dfly.hidden_correction.up_proj.weight"
+    hy4_dfly_corr_up_s = "hy4.dfly.hidden_correction.up_proj.scale"
+    hy4_dfly_corr_down = "hy4.dfly.hidden_correction.down_proj.weight"
+    hy4_dfly_corr_down_s = "hy4.dfly.hidden_correction.down_proj.scale"
+    hy4_dfly_corr_hidden_norm = "hy4.dfly.hidden_correction.hidden_norm.weight"
+    hy4_dfly_corr_embed_norm = "hy4.dfly.hidden_correction.embed_norm.weight"
+    hy4_dfly_conf_w = "hy4.dfly.confidence_head.proj.weight"
+    hy4_dfly_conf_b = "hy4.dfly.confidence_head.proj.bias"
+    # DFLY draft dense-MLP & attention block-scale companions: the draft MLP
+    # (and Hy4-FP8 draft q_a / kv_a / kv_b) are FP8+scale.
+    hy4_dfly_q_a_s = "hy4.dfly.self_attention.q_a_scale"
+    hy4_dfly_kv_a_s = "hy4.dfly.self_attention.kv_a_scale"
+    hy4_dfly_kv_b_s = "hy4.dfly.self_attention.kv_b_scale"
+    hy4_dfly_dense_s1 = "hy4.dfly.mlp.gate_scale"
+    hy4_dfly_dense_s2 = "hy4.dfly.mlp.down_scale"
+    hy4_dfly_dense_s3 = "hy4.dfly.mlp.up_scale"
+    hy4_dense_w1 = "hy4.ffn.layer0.gate_weight"
+    hy4_dense_w2 = "hy4.ffn.layer0.down_weight"
+    hy4_dense_w3 = "hy4.ffn.layer0.up_weight"
+    # Routed experts ride the RAW fp8 path (dsv41 v4_routed precedent): the
+    # generic W.moe_w1 namespace is claimed by PerBlockFp8Weight's
+    # qwen-layout quant path (permute + gate/up swap on [E, 2*inter, H] —
+    # scrambles the Hy4 layout and OOMs the 512-expert serial loop). The
+    # kernel + scale land in mw as separate raw tensors; the model layer
+    # dequantizes them into the module's W.moe_w1/W.moe_w2 entries.
+    # FP8 attention trio (q_b / linear_gate / o_proj) on the hy4 namespace
+    # for the same quant-dispatch escape as the experts: the generic
+    # mla_q_b_w / attn_o_w / attn_gate_w names are claimed by
+    # PerBlockFp8Weight, which stores its own kernel+scale artifacts under
+    # the generic scale names (observed (8192, 2) int32 at smoke r8).
+    # Layer 0 is the BF16 exception (no scale key in the checkpoint).
+    hy4_q_a_s = "hy4.self_attention.q_a_fp8_scale"
+    hy4_kv_a_s = "hy4.self_attention.kv_a_fp8_scale"
+    hy4_kv_kc_s = "hy4.self_attention.mla.kc_scale"
+    hy4_kv_vc_s = "hy4.self_attention.mla.vc_scale"
+    hy4_q_b_w = "hy4.self_attention.query_b_fp8_weight"
+    hy4_q_b_s = "hy4.self_attention.query_b_fp8_scale"
+    hy4_gate_w = "hy4.self_attention.gate_fp8_weight"
+    hy4_gate_s = "hy4.self_attention.gate_fp8_scale"
+    hy4_o_w = "hy4.self_attention.attention_output_fp8_weight"
+    hy4_o_s = "hy4.self_attention.attention_output_fp8_scale"
+    hy4_dense_s1 = "hy4.ffn.layer0.gate_scale"
+    hy4_dense_s2 = "hy4.ffn.layer0.down_scale"
+    hy4_dense_s3 = "hy4.ffn.layer0.up_scale"
+    hy4_routed_expert_down_s = "hy4.moe.routed_expert_down_scale"
+    hy4_routed_expert_up_s = "hy4.moe.routed_expert_up_scale"
+    hy4_shared_s1 = "hy4.moe.shared_w1_scale"
+    hy4_shared_s2 = "hy4.moe.shared_w2_scale"
+    hy4_shared_s3 = "hy4.moe.shared_w3_scale"
+    hy4_moe_gate_up_w = "hy4.moe.experts_gate_up_weight"
+    hy4_moe_gate_up_s = "hy4.moe.experts_gate_up_scale"
+    hy4_moe_gate_up_s2 = "hy4.moe.experts_gate_up_scale_2"
+    hy4_moe_gate_up_i_s = "hy4.moe.experts_gate_up_input_scale"
+    hy4_moe_down_w = "hy4.moe.experts_down_weight"
+    hy4_moe_down_s = "hy4.moe.experts_down_scale"
+    hy4_moe_down_s2 = "hy4.moe.experts_down_scale_2"
+    hy4_moe_down_i_s = "hy4.moe.experts_down_input_scale"
+
+
+    # ERNIE-5.5-Flash (ernie5_5) namespace.  FP8 tensors use the
+    # `.weight` / `.weight_scale_inv` ckpt suffix pair (DSv2/V3 convention,
+    # scale_fmt ue8m0 stored as F32); BF16/F32 tensors have no scale.
+    # H-layer (compress 128) attention:
+    ernie_attn_q_down_w = "ernie.attn.q_down.weight"
+    ernie_attn_q_down_s = "ernie.attn.q_down.weight_scale_inv"
+    ernie_attn_q_up_w = "ernie.attn.q_up.weight"
+    ernie_attn_q_up_s = "ernie.attn.q_up.weight_scale_inv"
+    ernie_attn_kv_w = "ernie.attn.kv.weight"
+    ernie_attn_kv_s = "ernie.attn.kv.weight_scale_inv"
+    ernie_attn_q_norm = "ernie.attn.q_norm.weight"
+    ernie_attn_kv_norm = "ernie.attn.kv_norm.weight"
+    ernie_attn_sink = "ernie.attn.attn_sink"
+    ernie_compressor_wkv = "ernie.compressor.wkv.weight"
+    ernie_compressor_wgate = "ernie.compressor.wgate.weight"
+    ernie_compressor_norm = "ernie.compressor.norm.weight"
+    ernie_compressor_ape = "ernie.compressor.ape"
+    ernie_attn_gate_w = "ernie.attn.gate.weight"
+    ernie_attn_gate_s = "ernie.attn.gate.weight_scale_inv"
+    ernie_vha_u = "ernie.attn.vha_postmix_U"
+    ernie_vha_v = "ernie.attn.vha_postmix_V"
+    ernie_attn_ogroup_w = "ernie.attn.o_group.weight"
+    ernie_attn_ogroup_s = "ernie.attn.o_group.weight_scale_inv"
+    ernie_attn_o_w = "ernie.attn.o.weight"
+    ernie_attn_o_s = "ernie.attn.o.weight_scale_inv"
+    # D-layer (latent MQA + DSA) attention:
+    ernie_attn_q_a_w = "ernie.attn.q_a.weight"
+    ernie_attn_q_a_s = "ernie.attn.q_a.weight_scale_inv"
+    ernie_attn_q_b_w = "ernie.attn.q_b.weight"
+    ernie_attn_q_b_s = "ernie.attn.q_b.weight_scale_inv"
+    ernie_attn_qa_norm = "ernie.attn.qa_norm.weight"
+    ernie_attn_kv_a_w = "ernie.attn.kv_a.weight"
+    ernie_attn_kv_a_s = "ernie.attn.kv_a.weight_scale_inv"
+    ernie_attn_kv_b_w = "ernie.attn.kv_b.weight"
+    ernie_attn_kv_b_s = "ernie.attn.kv_b.weight_scale_inv"
+    ernie_attn_kva_norm = "ernie.attn.kva_norm.weight"
+    ernie_attn_softmax_offset = "ernie.attn.softmax_offset"
+    ernie_indexer_wq_b_w = "ernie.indexer.wq_b.weight"
+    ernie_indexer_wq_b_s = "ernie.indexer.wq_b.weight_scale_inv"
+    ernie_indexer_wk = "ernie.indexer.wk.weight"
+    ernie_indexer_k_norm_w = "ernie.indexer.k_norm.weight"
+    ernie_indexer_k_norm_b = "ernie.indexer.k_norm.bias"
+    ernie_indexer_weights_proj_w = "ernie.indexer.weights_proj.weight"
+    # hyper-connections (per sublayer, ERNIE mHC form):
+    ernie_hc_attn_alpha_pre = "ernie.hc.attn.alpha_pre"
+    ernie_hc_attn_alpha_post = "ernie.hc.attn.alpha_post"
+    ernie_hc_attn_alpha_res = "ernie.hc.attn.alpha_res"
+    ernie_hc_attn_bias = "ernie.hc.attn.bias"
+    ernie_hc_attn_mapping = "ernie.hc.attn.mapping_proj.weight"
+    ernie_hc_ffn_alpha_pre = "ernie.hc.ffn.alpha_pre"
+    ernie_hc_ffn_alpha_post = "ernie.hc.ffn.alpha_post"
+    ernie_hc_ffn_alpha_res = "ernie.hc.ffn.alpha_res"
+    ernie_hc_ffn_bias = "ernie.hc.ffn.bias"
+    ernie_hc_ffn_mapping = "ernie.hc.ffn.mapping_proj.weight"
+    # latent MoE (split-feature router + latent projections + experts):
+    ernie_router_w = "ernie.moe.gate.weight"
+    ernie_router_w1 = "ernie.moe.gate.weight_1"
+    ernie_router_bias = "ernie.moe.e_score_correction_bias"
+    ernie_router_rho = "ernie.moe.routed_scaling_factor_param"
+    ernie_moe_fc1_latent_w = "ernie.moe.fc1_latent.weight"
+    ernie_moe_fc1_latent_s = "ernie.moe.fc1_latent.weight_scale_inv"
+    ernie_moe_fc2_latent_w = "ernie.moe.fc2_latent.weight"
+    ernie_moe_fc2_latent_s = "ernie.moe.fc2_latent.weight_scale_inv"
+    ernie_moe_latent_norm = "ernie.moe.latent_norm.weight"
+    ernie_routed_w1_w = "ernie.moe.routed.w1.weight"
+    ernie_routed_w1_s = "ernie.moe.routed.w1.weight_scale_inv"
+    ernie_routed_w1_s2 = "ernie.moe.routed.w1.weight_scale_2"
+    ernie_routed_w1_i_s = "ernie.moe.routed.w1.input_scale"
+    ernie_routed_w2_w = "ernie.moe.routed.w2.weight"
+    ernie_routed_w2_s = "ernie.moe.routed.w2.weight_scale_inv"
+    ernie_routed_w2_s2 = "ernie.moe.routed.w2.weight_scale_2"
+    ernie_routed_w2_i_s = "ernie.moe.routed.w2.input_scale"
+    ernie_routed_w3_w = "ernie.moe.routed.w3.weight"
+    ernie_routed_w3_s = "ernie.moe.routed.w3.weight_scale_inv"
+    ernie_routed_w3_s2 = "ernie.moe.routed.w3.weight_scale_2"
+    ernie_routed_w3_i_s = "ernie.moe.routed.w3.input_scale"
+    ernie_shared_w1_w = "ernie.moe.shared.w1.weight"
+    ernie_shared_w1_s = "ernie.moe.shared.w1.weight_scale_inv"
+    ernie_shared_w2_w = "ernie.moe.shared.w2.weight"
+    ernie_shared_w2_s = "ernie.moe.shared.w2.weight_scale_inv"
+    ernie_shared_w3_w = "ernie.moe.shared.w3.weight"
+    ernie_shared_w3_s = "ernie.moe.shared.w3.weight_scale_inv"
+    # globals:
+    ernie_hc_head_base = "ernie.hc_head_base"
+    ernie_hc_head_fn = "ernie.hc_head_fn"
+    ernie_hc_head_scale = "ernie.hc_head_scale"
+    ernie_multimax_ranges = "ernie.multimax_ranges"
+    ernie_multimax_ts = "ernie.multimax_ts"
+    # dense MLP (layer 0, SiTU-GLU) FP8 blocks:
+    ernie_ffn_w1_w = "ernie.ffn.w1.weight"
+    ernie_ffn_w1_s = "ernie.ffn.w1.weight_scale_inv"
+    ernie_ffn_w2_w = "ernie.ffn.w2.weight"
+    ernie_ffn_w2_s = "ernie.ffn.w2.weight_scale_inv"
+    ernie_ffn_w3_w = "ernie.ffn.w3.weight"
+    ernie_ffn_w3_s = "ernie.ffn.w3.weight_scale_inv"
+    # ECHO MTP-only tensors (materialized under model.layers.43):
+    ernie_mtp_enorm = "ernie.mtp.enorm.weight"
+    ernie_mtp_hnorm = "ernie.mtp.hnorm.weight"
+    ernie_mtp_shared_head_norm = "ernie.mtp.shared_head_norm.weight"
+    ernie_mtp_e_proj_w = "ernie.mtp.e_proj.weight"
+    ernie_mtp_e_proj_s = "ernie.mtp.e_proj.weight_scale_inv"
+    ernie_mtp_h_proj_w = "ernie.mtp.h_proj.weight"
+    ernie_mtp_h_proj_s = "ernie.mtp.h_proj.weight_scale_inv"
+    ernie_mtp_hc_head_base = "ernie.mtp.hc_head_base"
+    ernie_mtp_hc_head_fn = "ernie.mtp.hc_head_fn"
+    ernie_mtp_hc_head_scale = "ernie.mtp.hc_head_scale"
+    # FlashIndexer prefill head gate & ERNIE-5.5-Preview DSpARK extras:
+    ernie_indexer_gate_w = "ernie.indexer.gate.weight"
+    ernie_indexer_gate_bias = "ernie.indexer.gate.bias"
+    ernie_dspark_fc_w = "ernie.dspark.fc.weight"
+    ernie_dspark_fc_s = "ernie.dspark.fc.weight_scale_inv"
+    ernie_dspark_confidence_w = "ernie.dspark.confidence_proj.weight"
     gpt_style_tp_strategy: Dict[str, Any] = {
         embedding: sp_neg1,
         lm_head: sp_0_pad8,
@@ -1773,6 +2034,251 @@ class W:
         dspark_markov_w1: sp_id,
         dspark_markov_w2: sp_id,
         dspark_confidence_head: sp_id,
+        dspark_rnn_proj_w: sp_id,
+        dspark_rnn_proj_b: sp_id,
+        dspark_hidden_out_w: sp_id,
+        dspark_hidden_out_b: sp_id,
+        dspark_logit_softcap: sp_id,
+        dspark_multimax_ranges: sp_id,
+        dspark_multimax_ts: sp_id,
+        # ---- LongCat-2.5 ----
+        lc_pre_ln1_gamma: sp_id,
+        lc_post_ln1_gamma: sp_id,
+        lc_attn1_o_w: sp_0,
+        lc_attn1_o_s: sp_0,
+        lc_attn1_fusedqkrope_w: sp_id,
+        lc_attn1_fusedqkrope_s: sp_id,
+        lc_attn1_q_a_ln_gamma: sp_id,
+        lc_attn1_q_b_w: sp_neg1,
+        lc_attn1_q_b_s: sp_neg1,
+        lc_attn1_kv_a_ln_gamma: sp_id,
+        lc_attn1_kv_b_w: sp_neg1,
+        lc_attn1_kv_b_s: sp_neg1,
+        lc_attn1_kc: sp_0,
+        lc_attn1_kc_s: sp_0,
+        lc_attn1_vc: sp_0,
+        lc_attn1_vc_s: sp_0,
+        lc_ffn1_w1: ffn_sp_neg1,
+        lc_ffn1_s1: ffn_sp_neg1,
+        lc_ffn1_w2: ffn_sp_0,
+        lc_ffn1_s2: ffn_sp_0,
+        lc_ffn1_w3: ffn_sp_neg1,
+        lc_ffn1_s3: ffn_sp_neg1,
+        lc_ffn1_w13: ffn_sp_neg1_w13,
+        lc_ffn1_s13: ffn_sp_neg1_w13,
+        lc_oe_embed_merged: sp_id,
+        lc_oe_proj_stacked: sp_id,
+        # ---- Hy4-flash ----
+        # Attention extras: sinks are PER-HEAD [H] — head-split rows (module
+        # views them through the local head count); norms / separate q_a+kv_a
+        # replicate like the V3 fused-qkv gate they replace; the indexer runs
+        # rank-locally (same strategy as DSv4/qwen4_exp indexers).
+        hy4_attn_sink: sp_0,
+        hy4_post_proj_norm: sp_id,
+        hy4_q_a_w: sp_id,
+        hy4_kv_a_w: sp_id,
+        hy4_indexer_wq: sp_id,
+        hy4_indexer_head_w: sp_id,
+        hy4_indexer_wk: sp_id,
+        hy4_indexer_token_norm: sp_id,
+        hy4_indexer_kv_proj: sp_id,
+        hy4_indexer_kgate: sp_id,
+        hy4_indexer_key_norm: sp_id,
+        hy4_indexer_key_norm_b: sp_id,
+        hy4_indexer_ape: sp_id,
+        # iHC stream params and head: fp32 scalars, replicated.
+        hy4_hc_attn_fn: sp_id,
+        hy4_hc_attn_base: sp_id,
+        hy4_hc_attn_scale: sp_id,
+        hy4_hc_ffn_fn: sp_id,
+        hy4_hc_ffn_base: sp_id,
+        hy4_hc_ffn_scale: sp_id,
+        hy4_hc_head_fn: sp_id,
+        hy4_hc_head_base: sp_id,
+        hy4_hc_head_scale: sp_id,
+        # l-MoE latent wrapper + shared/dense experts: REPLICATED under
+        # module-TP (P3). The eager ℓ-MoE consumes the full latent for every
+        # token on each rank (expert memory shrinks via EP, not ffn-tp), and
+        # the shared/dense SiLU MLPs forbid input-side partial splits
+        # (SiLU(partial sums) != partial of SiLU) — the ffn_sp_* twins are
+        # engine-[in, out] conventions that split the WRONG axis on the hy4
+        # F.linear [out, in] layout. The routed partial is allreduced in
+        # latent space by the module.
+        hy4_routed_expert_down_w: sp_id,
+        hy4_routed_expert_up_w: sp_id,
+        hy4_shared_w1: sp_id,
+        hy4_shared_w2: sp_id,
+        hy4_shared_w3: sp_id,
+        hy4_moe_norm: sp_id,
+        hy4_post_fc2_norm: sp_id,
+        # BF16-only tensors: kv_b splits like the generic mla_kc/mla_vc
+        # (head-aligned dim0 after the transpose); the dense MLP mirrors its
+        # generic twins' split strategies.
+        hy4_kv_kc: sp_0,
+        hy4_kv_vc: sp_0,
+        # fp8 trio — module-TP head splits for the attention-output-allreduce
+        # pattern (P3). hy4 tensors are F.linear [out, in], the OPPOSITE
+        # storage of the engine's [in, out] generic twins — mirror the axis,
+        # do not copy the twin: q_b/gate row-split (dim0 = head-major blocks
+        # of qk / v), o col-splits its INPUT (dim -1 = head-major v blocks),
+        # and each block scale follows its kernel's split axis.
+        hy4_q_b_w: sp_0,
+        hy4_q_b_s: sp_0,
+        hy4_o_w: sp_neg1,
+        hy4_o_s: sp_neg1,
+        hy4_gate_w: sp_0,
+        hy4_gate_s: sp_0,
+        hy4_dfly_fusion_eh_proj: sp_id,
+        hy4_dfly_fusion_enorm: sp_id,
+        hy4_dfly_fusion_hnorm: sp_id,
+        hy4_dfly_fusion_gate: sp_id,
+        hy4_dfly_corr_gate: sp_id,
+        hy4_dfly_corr_gate_s: sp_id,
+        hy4_dfly_corr_up: sp_id,
+        hy4_dfly_corr_up_s: sp_id,
+        hy4_dfly_corr_down: sp_id,
+        hy4_dfly_corr_down_s: sp_id,
+        hy4_dfly_corr_hidden_norm: sp_id,
+        hy4_dfly_corr_embed_norm: sp_id,
+        hy4_dfly_conf_w: sp_id,
+        hy4_dfly_conf_b: sp_id,
+        hy4_dfly_q_a_s: sp_id,
+        hy4_dfly_kv_a_s: sp_id,
+        hy4_dfly_kv_b_s: sp_id,
+        hy4_dfly_dense_s1: sp_id,
+        hy4_dfly_dense_s2: sp_id,
+        hy4_dfly_dense_s3: sp_id,
+        hy4_q_a_s: sp_id,
+        hy4_kv_a_s: sp_id,
+        hy4_kv_kc_s: sp_0,
+        hy4_kv_vc_s: sp_0,
+        # Layer-0 dense MLP: replicated under module-TP (same SiLU partial-
+        # split argument as the shared expert above; layer 0 is a single
+        # [inter, C]/[C, inter] pair per side — no memory pressure).
+        hy4_dense_w1: sp_id,
+        hy4_dense_w2: sp_id,
+        hy4_dense_w3: sp_id,
+        hy4_dense_s1: sp_id,
+        hy4_dense_s2: sp_id,
+        hy4_dense_s3: sp_id,
+        hy4_routed_expert_down_s: sp_id,
+        hy4_routed_expert_up_s: sp_id,
+        hy4_shared_s1: sp_id,
+        hy4_shared_s2: sp_id,
+        hy4_shared_s3: sp_id,
+        # Raw expert tensors: TP1/EP1 replicates (the module layer owns the
+        # expert sharding; dsv41 v4_routed precedent is sp_id).
+        hy4_moe_gate_up_w: sp_id,
+        hy4_moe_gate_up_s: sp_id,
+        hy4_moe_gate_up_s2: sp_id,
+        hy4_moe_gate_up_i_s: sp_id,
+        hy4_moe_down_w: sp_id,
+        hy4_moe_down_s: sp_id,
+        hy4_moe_down_s2: sp_id,
+        hy4_moe_down_i_s: sp_id,
+        # ERNIE-5.5-Flash (ernie5_5): TP=1 + DP+EP topology (routed experts
+        # sliced across ep_size by MoeAtomicWeight; non-routed weights replicated).
+        ernie_attn_q_down_w: sp_id,
+        ernie_attn_q_down_s: sp_id,
+        ernie_attn_q_up_w: sp_id,
+        ernie_attn_q_up_s: sp_id,
+        ernie_attn_kv_w: sp_id,
+        ernie_attn_kv_s: sp_id,
+        ernie_attn_q_norm: sp_id,
+        ernie_attn_kv_norm: sp_id,
+        ernie_attn_sink: sp_id,
+        ernie_compressor_wkv: sp_id,
+        ernie_compressor_wgate: sp_id,
+        ernie_compressor_norm: sp_id,
+        ernie_compressor_ape: sp_id,
+        ernie_attn_gate_w: sp_id,
+        ernie_attn_gate_s: sp_id,
+        ernie_vha_u: sp_id,
+        ernie_vha_v: sp_id,
+        ernie_attn_ogroup_w: sp_id,
+        ernie_attn_ogroup_s: sp_id,
+        ernie_attn_o_w: sp_id,
+        ernie_attn_o_s: sp_id,
+        ernie_attn_q_a_w: sp_id,
+        ernie_attn_q_a_s: sp_id,
+        ernie_attn_q_b_w: sp_id,
+        ernie_attn_q_b_s: sp_id,
+        ernie_attn_qa_norm: sp_id,
+        ernie_attn_kv_a_w: sp_id,
+        ernie_attn_kv_a_s: sp_id,
+        ernie_attn_kv_b_w: sp_id,
+        ernie_attn_kv_b_s: sp_id,
+        ernie_attn_kva_norm: sp_id,
+        ernie_attn_softmax_offset: sp_id,
+        ernie_indexer_wq_b_w: sp_id,
+        ernie_indexer_wq_b_s: sp_id,
+        ernie_indexer_wk: sp_id,
+        ernie_indexer_k_norm_w: sp_id,
+        ernie_indexer_k_norm_b: sp_id,
+        ernie_indexer_weights_proj_w: sp_id,
+        ernie_hc_attn_alpha_pre: sp_id,
+        ernie_hc_attn_alpha_post: sp_id,
+        ernie_hc_attn_alpha_res: sp_id,
+        ernie_hc_attn_bias: sp_id,
+        ernie_hc_attn_mapping: sp_id,
+        ernie_hc_ffn_alpha_pre: sp_id,
+        ernie_hc_ffn_alpha_post: sp_id,
+        ernie_hc_ffn_alpha_res: sp_id,
+        ernie_hc_ffn_bias: sp_id,
+        ernie_hc_ffn_mapping: sp_id,
+        ernie_router_w: sp_id,
+        ernie_router_w1: sp_id,
+        ernie_router_bias: sp_id,
+        ernie_router_rho: sp_id,
+        ernie_moe_fc1_latent_w: sp_id,
+        ernie_moe_fc1_latent_s: sp_id,
+        ernie_moe_fc2_latent_w: sp_id,
+        ernie_moe_fc2_latent_s: sp_id,
+        ernie_moe_latent_norm: sp_id,
+        ernie_routed_w1_w: sp_id,
+        ernie_routed_w1_s: sp_id,
+        ernie_routed_w1_s2: sp_id,
+        ernie_routed_w1_i_s: sp_id,
+        ernie_routed_w2_w: sp_id,
+        ernie_routed_w2_s: sp_id,
+        ernie_routed_w2_s2: sp_id,
+        ernie_routed_w2_i_s: sp_id,
+        ernie_routed_w3_w: sp_id,
+        ernie_routed_w3_s: sp_id,
+        ernie_routed_w3_s2: sp_id,
+        ernie_routed_w3_i_s: sp_id,
+        ernie_shared_w1_w: sp_id,
+        ernie_shared_w1_s: sp_id,
+        ernie_shared_w2_w: sp_id,
+        ernie_shared_w2_s: sp_id,
+        ernie_shared_w3_w: sp_id,
+        ernie_shared_w3_s: sp_id,
+        ernie_hc_head_base: sp_id,
+        ernie_hc_head_fn: sp_id,
+        ernie_hc_head_scale: sp_id,
+        ernie_multimax_ranges: sp_id,
+        ernie_multimax_ts: sp_id,
+        ernie_ffn_w1_w: sp_id,
+        ernie_ffn_w1_s: sp_id,
+        ernie_ffn_w2_w: sp_id,
+        ernie_ffn_w2_s: sp_id,
+        ernie_ffn_w3_w: sp_id,
+        ernie_ffn_w3_s: sp_id,
+        ernie_mtp_enorm: sp_id,
+        ernie_mtp_hnorm: sp_id,
+        ernie_mtp_shared_head_norm: sp_id,
+        ernie_mtp_e_proj_w: sp_id,
+        ernie_mtp_e_proj_s: sp_id,
+        ernie_mtp_h_proj_w: sp_id,
+        ernie_mtp_h_proj_s: sp_id,
+        ernie_mtp_hc_head_base: sp_id,
+        ernie_mtp_hc_head_fn: sp_id,
+        ernie_mtp_hc_head_scale: sp_id,
+        ernie_indexer_gate_w: sp_id,
+        ernie_indexer_gate_bias: sp_id,
+        ernie_dspark_fc_w: sp_id,
+        ernie_dspark_fc_s: sp_id,
+        ernie_dspark_confidence_w: sp_id,
     }
 
     weights_list = [
@@ -1846,3 +2352,10 @@ def is_v4_weight(src_weight_info) -> bool:
     do not accidentally match DSv2/V3 weights with similar shapes."""
     name = getattr(src_weight_info, "name", None)
     return isinstance(name, str) and name.startswith("v4.")
+
+
+def is_ernie55_weight(src_weight_info) -> bool:
+    """Return True iff `src_weight_info.name` belongs to the ERNIE-5.5
+    namespace (`ernie.`). Used by ERNIE55-specific quant subclass `support()`
+    checks (mirrors :func:`is_v4_weight`)."""
+    return src_weight_info.name.startswith("ernie.")

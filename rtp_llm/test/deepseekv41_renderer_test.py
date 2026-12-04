@@ -53,18 +53,28 @@ class V41RequestTest(unittest.TestCase):
                 validate_reasoning_effort_for_model(
                     request.reasoning_effort, "deepseek_v41"
                 )
-            for value in (True, False, 1.0, {}, []):
+            for value in (True, False, {}, []):
                 with self.subTest(value=value), self.assertRaises(ValidationError):
                     ChatCompletionRequest.model_validate_json(
                         json.dumps({"messages": [], "reasoning_effort": value})
                     )
-            for value in ("1", "50", "HIGH", 0, 101):
+            request = ChatCompletionRequest.model_validate_json(
+                json.dumps({"messages": [], "reasoning_effort": 1.0, "stream": stream})
+            )
+            self.assertIs(type(request.reasoning_effort), float)
+            with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+                validate_reasoning_effort_for_model(
+                    request.reasoning_effort, "deepseek_v41"
+                )
+            for value in ("1", "50", "HIGH", 0, 1.0, 101):
                 with self.subTest(value=value), self.assertRaisesRegex(
                     ValueError, "reasoning_effort"
                 ):
                     normalize_v41_reasoning_effort(value)
         with self.assertRaises(ValueError):
             validate_reasoning_effort_for_model(50, "deepseek_v4")
+        with self.assertRaises(ValueError):
+            validate_reasoning_effort_for_model(1.0, "deepseek_v4")
         legacy = DeepseekV4Renderer.__new__(DeepseekV4Renderer)
         self.assertIsNone(legacy._normalize_reasoning_effort("low"))
         self.assertEqual(legacy._normalize_reasoning_effort("xhigh"), "max")

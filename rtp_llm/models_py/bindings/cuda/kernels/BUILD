@@ -232,6 +232,22 @@ cc_library(
 # See dsv4_persistent_topk.h for the contract. Distinct from the legacy
 # ``persistent_topk`` (rtp_llm:: namespace) above — the dsv4 variant lives
 # in ``torch_ext::`` and writes -1 padding past per-row lengths inline.
+# Fused LongCat-2.5 router kernel vendored from meituan-longcat/flashinfer
+# (feature/longcat_main routing_flash.cuh, single-warp variant) with the
+# zero_scale output for the identity zero-expert residual. E=896 only;
+# the Triton router remains the fallback for other expert counts.
+cc_library(
+    name = "routing_flash",
+    srcs = ["routing_flash.cu"],
+    hdrs = ["routing_flash.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "dsv4_persistent_topk",
     srcs = ["dsv4_persistent_topk.cu"],

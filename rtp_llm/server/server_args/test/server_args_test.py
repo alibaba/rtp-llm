@@ -3135,5 +3135,32 @@ class ResidentWeightsArgsTest(TestCase):
             bad_min_gb.store_host_reserve()
 
 
+class RepeatLayerWeightsArgsTest(TestCase):
+    def parse_load_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.load_group_args import init_load_group_args
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        cfgs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(cfgs)
+        init_load_group_args(parser, cfgs.load_config, cfgs.model_args)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return cfgs.load_config
+
+    def test_defaults_and_cli_env_binding(self):
+        self.assertFalse(self.parse_load_config([], {}).repeat_layer_weights)
+        env_cfg = self.parse_load_config([], {"REPEAT_LAYER_WEIGHTS": "1"})
+        self.assertTrue(env_cfg.repeat_layer_weights)
+        cli_on = self.parse_load_config(["--repeat_layer_weights", "1"], {})
+        self.assertTrue(cli_on.repeat_layer_weights)
+        self.assertIn("repeat_layer_weights: True", cli_on.to_string())
+        cli_off = self.parse_load_config(
+            ["--repeat_layer_weights", "0"], {"REPEAT_LAYER_WEIGHTS": "1"}
+        )
+        self.assertFalse(cli_off.repeat_layer_weights)
+
+
 if __name__ == "__main__":
     main()

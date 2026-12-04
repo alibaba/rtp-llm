@@ -11,22 +11,31 @@
 # own libctf (LIBCTF_1.1).
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wheel_lib_dirs=()
+wheel_bin_dirs=()
 torch_lib_dir=""
-
 find_wheel_paths() {
     local root="$1"
     local base
     local found
+    local found_bins
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
         for base in "$root" "$root/external"; do
-            found=("$base"/pip_*_torch_nvidia_*/site-packages/nvidia/*/lib)
-            if [ -e "${found[0]}" ]; then
-                wheel_lib_dirs=("${found[@]}")
+            if [ "${#wheel_lib_dirs[@]}" -eq 0 ]; then
+                found=("$base"/pip_*_torch_nvidia_*/site-packages/nvidia/*/lib)
+                if [ -e "${found[0]}" ]; then
+                    wheel_lib_dirs=("${found[@]}")
+                fi
+            fi
+            if [ "${#wheel_bin_dirs[@]}" -eq 0 ]; then
+                found_bins=("$base"/pip_*_ninja/bin)
+                if [ -d "${found_bins[0]}" ]; then
+                    wheel_bin_dirs=("${found_bins[@]}")
+                fi
             fi
             if [ -z "$torch_lib_dir" ]; then
                 torch_lib_dir=$(ls -d "$base"/pip_*_torch_torch/site-packages/torch/lib 2>/dev/null | head -1)
             fi
-            if [ "${#wheel_lib_dirs[@]}" -gt 0 ] && [ -n "$torch_lib_dir" ]; then
+            if [ "${#wheel_lib_dirs[@]}" -gt 0 ] && [ -n "$torch_lib_dir" ] && [ "${#wheel_bin_dirs[@]}" -gt 0 ]; then
                 return 0
             fi
         done
@@ -74,6 +83,19 @@ if [ -n "$torch_lib_dir" ]; then
     prefix="$torch_lib_dir:$prefix"
 fi
 export LD_LIBRARY_PATH="$prefix${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+path_prefix=()
+if [ "${#wheel_bin_dirs[@]}" -gt 0 ]; then
+    path_prefix+=("${wheel_bin_dirs[@]}")
+fi
+for d in /opt/rh/gcc-toolset-12/root/usr/bin /usr/local/cuda/bin; do
+    if [ -d "$d" ]; then
+        path_prefix+=("$d")
+    fi
+done
+if [ "${#path_prefix[@]}" -gt 0 ]; then
+    export PATH="$(IFS=:; echo "${path_prefix[*]}")${PATH:+:$PATH}"
+fi
 
 # CI lanes previously wrapped every test with --run_under=//rtp_llm/test/utils:gpu_lock;
 # this wrapper replaces that flag, so delegate to the gpu_lock device wrapper

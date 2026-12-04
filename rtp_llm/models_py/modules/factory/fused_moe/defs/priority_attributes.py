@@ -21,7 +21,7 @@ class StrategyAttributes:
     Strategies define their Router and Executor types, and the priority
     is calculated automatically based on their performance characteristics.
 
-    Formula: priority = router_type.value * 10 + executor_type.value
+    Formula: priority = router_type.value * 100 + executor_type.value
 
     This ensures:
     - Better router implementation gets higher priority
@@ -57,8 +57,11 @@ class StrategyAttributes:
         Returns:
             Calculated priority value
         """
+        # Multiplier 100 keeps every executor value on its own slot: with *10
+        # an executor value >= 10 (DEEPGEMM_MASKED) numerically ties with the
+        # next router level's executor 0 (e.g. DEEPEP_LL+MASKED == PURE_TP+TRITON).
         return (
-            self.router_class.router_type().value * 10
+            self.router_class.router_type().value * 100
             + self.executor_class.executor_type().value
         )
 

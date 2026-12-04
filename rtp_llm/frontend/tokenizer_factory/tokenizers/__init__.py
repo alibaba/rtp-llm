@@ -76,6 +76,7 @@ _CLASS_TO_MODULE: Dict[str, str] = {
     "DeepSeekVLV2Tokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.deepseek_vl2_tokenizer",
     "LlamaTokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.llama_tokenizer",
     "LlavaTokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.llava_tokenizer",
+    "LongCatTokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.longcat_tokenizer",
     "QWenTokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.qwen_tokenizer",
     "QWenV2Tokenizer": "rtp_llm.frontend.tokenizer_factory.tokenizers.qwen_tokenizer",
 }

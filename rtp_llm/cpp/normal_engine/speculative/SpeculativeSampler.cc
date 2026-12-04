@@ -1,13 +1,12 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include <algorithm>
-#include <cmath>
-#include <vector>
-#include <unordered_map>
-#include <map>
 #include <cerrno>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <unordered_map>
+#include <vector>
 #include "rtp_llm/cpp/normal_engine/speculative/DSparkSampleSeed.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
@@ -358,7 +357,8 @@ void SpeculativeSampler::prepareDSparkDraftGraphs(const torch::Tensor&    logits
 #if USING_CUDA
     if (!logits_buffer.defined() || !logits_buffer.is_cuda() || logits_buffer.dim() != 2
         || logits_buffer.scalar_type() != torch::kFloat32 || !logits_buffer.is_contiguous() || propose_step_ == 0
-        || draft_vocab_size >= (1u << 24))
+        || draft_vocab_size >= (1u << 24) || !markov_w1.defined() || !markov_w2.defined() || !markov_w1.is_cuda()
+        || !markov_w2.is_cuda())
         return;
     const c10::cuda::CUDAGuard device_guard(logits_buffer.device());
     auto                       graphs = std::make_shared<DSparkSamplingGraphs>();
@@ -403,6 +403,309 @@ void SpeculativeSampler::prepareDSparkDraftGraphs(const torch::Tensor&    logits
     }
 
 #endif
+}
+
+namespace {
+
+void validateReducedVocabD2TMap(const torch::Tensor& d2t_map, size_t vocab_size, size_t draft_vocab_size) {
+    if (draft_vocab_size == vocab_size) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(d2t_map.defined() && d2t_map.is_cuda() && d2t_map.dim() == 1
+                                && d2t_map.scalar_type() == torch::kInt64
+                                && d2t_map.numel() == static_cast<int64_t>(draft_vocab_size),
+                            "reduced-vocabulary DSpARK requires a CUDA int64 d2t map with one entry per draft token");
+    const auto d2t_min = d2t_map.min().item<int64_t>();
+    const auto d2t_max = d2t_map.max().item<int64_t>();
+    RTP_LLM_CHECK_WITH_INFO(d2t_min >= 0 && d2t_max < static_cast<int64_t>(vocab_size),
+                            "DSpARK d2t target ids must be in [0,%zu), got range [%ld,%ld]",
+                            vocab_size,
+                            d2t_min,
+                            d2t_max);
+}
+
+void parseLogitSoftcapMetadata(const torch::Tensor& meta, size_t draft_vocab_size, DSparkMarkovRuntimeWeights& out) {
+    if (!meta.defined() || meta.numel() == 0) {
+        return;
+    }
+    auto host = meta.reshape({-1}).to(torch::kFloat64).to(torch::kCPU);
+    if (host.numel() >= 1) {
+        const double softcap = host[0].item<double>();
+        if (std::isfinite(softcap) && softcap > 0.0) {
+            out.logit_softcap = static_cast<float>(softcap);
+        }
+    }
+    if (host.numel() >= 2) {
+        const double valid_vocab = host[1].item<double>();
+        if (std::isfinite(valid_vocab) && valid_vocab > 0.0) {
+            const int64_t limit = static_cast<int64_t>(std::llround(valid_vocab));
+            if (limit > 0 && limit < static_cast<int64_t>(draft_vocab_size)) {
+                out.valid_vocab_size = limit;
+            }
+        }
+    }
+}
+
+void parseMultiMaxMetadata(const Weights& draft_weights, DSparkMarkovRuntimeWeights& out) {
+    const auto& ranges = draft_weights.dspark_multimax_ranges;
+    const auto& ts     = draft_weights.dspark_multimax_ts;
+    if (!ranges.defined() && !ts.defined()) {
+        return;
+    }
+    const auto expected_device =
+        out.corr_gate_up_w_t.defined() ? out.corr_gate_up_w_t.device() : out.markov_w1.device();
+    RTP_LLM_CHECK_WITH_INFO(
+        ranges.defined() && ts.defined() && ranges.is_cuda() && ts.is_cuda() && ranges.is_floating_point()
+            && ts.is_floating_point() && ranges.numel() == 4 && ts.numel() == 4
+            && ranges.device() == expected_device && ts.device() == expected_device,
+        "DSpARK MultiMax ranges and ts must both be floating-point CUDA 4-element tensors on draft device");
+    auto ranges_f32 = ranges.reshape({4}).to(torch::kFloat32).contiguous();
+    auto ts_f32     = ts.reshape({4}).to(torch::kFloat32).contiguous();
+    RTP_LLM_CHECK_WITH_INFO(torch::isfinite(ranges_f32).all().item<bool>()
+                                && torch::isfinite(ts_f32).all().item<bool>(),
+                            "DSpARK MultiMax ranges and ts must contain only finite floating-point values");
+    out.multimax_ranges = std::move(ranges_f32);
+    out.multimax_ts     = std::move(ts_f32);
+}
+
+torch::Tensor maybeDequantBlockwise128(const torch::Tensor& kernel,
+                                       const torch::Tensor& scale,
+                                       torch::ScalarType    target_dtype,
+                                       const char*          name) {
+    if (scale.defined() && kernel.scalar_type() == torch::kFloat8_e4m3fn) {
+        const int64_t rows = kernel.size(0);
+        const int64_t cols = kernel.size(1);
+        RTP_LLM_CHECK_WITH_INFO(scale.dim() == 2 && scale.size(0) * 128 >= rows && scale.size(1) * 128 >= cols,
+                                "Hy4 DFLY %s FP8 scale [%ld,%ld] too small for weight [%ld,%ld]",
+                                name,
+                                scale.size(0),
+                                scale.size(1),
+                                rows,
+                                cols);
+        auto expanded = scale.to(torch::kFloat32)
+                            .repeat_interleave(128, /*dim=*/0)
+                            .narrow(0, 0, rows)
+                            .repeat_interleave(128, /*dim=*/1)
+                            .narrow(1, 0, cols);
+        return (kernel.to(torch::kFloat32) * expanded).to(target_dtype).contiguous();
+    }
+    return (kernel.scalar_type() == target_dtype && kernel.is_contiguous()) ?
+               kernel :
+               kernel.to(target_dtype).contiguous();
+}
+
+torch::Tensor ensureTypedContiguous(const torch::Tensor& tensor,
+                                    torch::ScalarType    target_dtype,
+                                    torch::Device        target_device) {
+    auto out = tensor;
+    if (out.device() != target_device || out.scalar_type() != target_dtype) {
+        out = out.to(target_device, target_dtype);
+    }
+    return out.is_contiguous() ? out : out.contiguous();
+}
+
+}  // namespace
+
+DSparkMarkovRuntimeWeights prepareDSparkMarkovWeights(const Weights&           draft_weights,
+                                                      const Weights&           target_weights,
+                                                      const torch::Tensor&     d2t_map,
+                                                      const ParallelismConfig& parallelism_config,
+                                                      size_t                   vocab_size,
+                                                      size_t                   draft_vocab_size,
+                                                      double                   draft_norm_eps) {
+    DSparkMarkovRuntimeWeights out;
+    out.markov_w1                         = draft_weights.dspark_markov_w1;
+    const int64_t padded_draft_vocab_size = (static_cast<int64_t>(draft_vocab_size) + 127) / 128 * 128;
+
+    if (draft_weights.hy4_dfly_corr_gate.defined()) {
+        const auto& corr_gate        = draft_weights.hy4_dfly_corr_gate;
+        const auto& corr_up          = draft_weights.hy4_dfly_corr_up;
+        const auto& corr_down        = draft_weights.hy4_dfly_corr_down;
+        const auto& corr_hidden_norm = draft_weights.hy4_dfly_corr_hidden_norm;
+        const auto& corr_embed_norm  = draft_weights.hy4_dfly_corr_embed_norm;
+        const auto& embed            = draft_weights.embedding ? draft_weights.embedding : target_weights.embedding;
+        const auto& lm_head          = draft_weights.lm_head ? draft_weights.lm_head : target_weights.lm_head;
+        RTP_LLM_CHECK_WITH_INFO(
+            corr_up.defined() && corr_down.defined() && corr_hidden_norm.defined() && corr_embed_norm.defined()
+                && embed != nullptr && embed->kernel.defined() && lm_head != nullptr && lm_head->kernel.defined(),
+            "Hy4 DFLY hidden correction requires gate/up/down/hidden_norm/embed_norm, embedding, and lm_head weights");
+        RTP_LLM_CHECK_WITH_INFO(corr_hidden_norm.dim() == 1 && corr_hidden_norm.size(0) > 0,
+                                "Hy4 DFLY hidden_norm must be 1D with positive hidden size");
+        const int64_t hidden_size = corr_hidden_norm.size(0);
+        const auto    corr_dtype  = corr_hidden_norm.scalar_type();
+        const auto    corr_dev    = corr_hidden_norm.device();
+        RTP_LLM_CHECK_WITH_INFO(
+            corr_dtype == torch::kBFloat16 || corr_dtype == torch::kHalf || corr_dtype == torch::kFloat32,
+            "Hy4 DFLY hidden_norm must be floating point");
+        RTP_LLM_CHECK_WITH_INFO(corr_embed_norm.dim() == 1 && corr_embed_norm.size(0) == hidden_size,
+                                "Hy4 DFLY embed_norm shape mismatch");
+        RTP_LLM_CHECK_WITH_INFO(corr_gate.dim() == 2 && corr_gate.size(1) == 2 * hidden_size && corr_gate.size(0) > 0,
+                                "Hy4 DFLY corr gate_proj must be [inter, 2*hidden_size]");
+        const int64_t inter_size = corr_gate.size(0);
+        RTP_LLM_CHECK_WITH_INFO(corr_up.dim() == 2 && corr_up.size(0) == inter_size && corr_up.size(1) == 2 * hidden_size,
+                                "Hy4 DFLY corr up_proj must match gate_proj [inter, 2*hidden_size]");
+        RTP_LLM_CHECK_WITH_INFO(corr_down.dim() == 2 && corr_down.size(0) == hidden_size && corr_down.size(1) == inter_size,
+                                "Hy4 DFLY corr down_proj must be [hidden_size, inter]");
+        RTP_LLM_CHECK_WITH_INFO(embed->kernel.dim() == 2 && embed->kernel.size(1) == hidden_size
+                                    && embed->kernel.size(0) > 0,
+                                "Hy4 DFLY embedding must be [vocab, hidden_size]");
+        RTP_LLM_CHECK_WITH_INFO(!lm_head->scales.defined() && lm_head->kernel.dim() == 2
+                                    && lm_head->kernel.size(1) == hidden_size && lm_head->kernel.size(0) > 0,
+                                "Hy4 DFLY hidden correction requires unquantized 2D lm_head matching hidden_size");
+        RTP_LLM_CHECK_WITH_INFO(std::isfinite(draft_norm_eps) && draft_norm_eps > 0.0,
+                                "Hy4 DFLY norm_eps must be positive and finite");
+
+        torch::NoGradGuard no_grad;
+        auto gate_w = maybeDequantBlockwise128(
+            corr_gate.to(corr_dev),
+            draft_weights.hy4_dfly_corr_gate_s.defined() ? draft_weights.hy4_dfly_corr_gate_s.to(corr_dev) :
+                                                           torch::Tensor(),
+            corr_dtype,
+            "gate_proj");
+        auto up_w = maybeDequantBlockwise128(
+            corr_up.to(corr_dev),
+            draft_weights.hy4_dfly_corr_up_s.defined() ? draft_weights.hy4_dfly_corr_up_s.to(corr_dev) :
+                                                         torch::Tensor(),
+            corr_dtype,
+            "up_proj");
+        auto down_w = maybeDequantBlockwise128(
+            corr_down.to(corr_dev),
+            draft_weights.hy4_dfly_corr_down_s.defined() ? draft_weights.hy4_dfly_corr_down_s.to(corr_dev) :
+                                                           torch::Tensor(),
+            corr_dtype,
+            "down_proj");
+
+        out.corr_gate_up_w_t = torch::cat({gate_w, up_w}, /*dim=*/0).transpose(0, 1).contiguous();
+        out.corr_down_w_t    = down_w.transpose(0, 1).contiguous();
+        out.corr_hidden_norm = ensureTypedContiguous(corr_hidden_norm, corr_dtype, corr_dev);
+        out.corr_embed_norm  = ensureTypedContiguous(corr_embed_norm, corr_dtype, corr_dev);
+        out.corr_embed       = ensureTypedContiguous(embed->kernel, corr_dtype, corr_dev);
+        out.corr_norm_eps    = draft_norm_eps;
+
+        auto lm_head_w = ensureTypedContiguous(lm_head->kernel, corr_dtype, corr_dev);
+        if (lm_head_w.size(0) < static_cast<int64_t>(draft_vocab_size) && parallelism_config.tp_size > 1
+            && isCommOpsRegistered()) {
+            const int64_t local_rows = lm_head_w.size(0);
+            const auto    tp_size    = static_cast<int64_t>(parallelism_config.tp_size);
+            const auto    tp_rank    = static_cast<int64_t>(parallelism_config.tp_rank);
+            auto          gathered   = torch::empty({local_rows * tp_size, hidden_size}, lm_head_w.options());
+            gathered.narrow(0, tp_rank * local_rows, local_rows).copy_(lm_head_w);
+            execAllGather({{gathered}});
+            lm_head_w = std::move(gathered);
+        }
+        RTP_LLM_CHECK_WITH_INFO(lm_head_w.size(0) >= static_cast<int64_t>(draft_vocab_size)
+                                    && lm_head_w.size(0) <= padded_draft_vocab_size,
+                                "Hy4 DFLY lm_head rows=%ld out of range [%zu, %ld]",
+                                lm_head_w.size(0),
+                                draft_vocab_size,
+                                padded_draft_vocab_size);
+        out.corr_lm_head = lm_head_w.narrow(0, 0, static_cast<int64_t>(draft_vocab_size)).contiguous();
+        validateReducedVocabD2TMap(d2t_map, vocab_size, draft_vocab_size);
+        parseLogitSoftcapMetadata(draft_weights.dspark_logit_softcap, draft_vocab_size, out);
+        parseMultiMaxMetadata(draft_weights, out);
+        RTP_LLM_LOG_INFO("[dspark] configured Hy4 DFLY hidden correction: hidden=%ld inter=%ld vocab=%zu",
+                         hidden_size,
+                         inter_size,
+                         draft_vocab_size);
+        return out;
+    }
+
+    if (!draft_weights.dspark_rnn_proj_w.defined()) {
+        out.markov_w2 = draft_weights.dspark_markov_w2;
+        RTP_LLM_CHECK_WITH_INFO(out.markov_w1.defined() && out.markov_w2.defined(),
+                                "DSpARK requires markov_w1 and markov_w2 weights");
+        RTP_LLM_CHECK_WITH_INFO(out.markov_w1.is_cuda() && out.markov_w2.is_cuda() && out.markov_w1.dim() == 2
+                                    && out.markov_w2.dim() == 2 && out.markov_w1.size(1) == out.markov_w2.size(1)
+                                    && out.markov_w1.size(0) >= static_cast<int64_t>(vocab_size)
+                                    && out.markov_w2.size(0) >= static_cast<int64_t>(draft_vocab_size)
+                                    && out.markov_w2.size(0) <= padded_draft_vocab_size
+                                    && out.markov_w1.scalar_type() == out.markov_w2.scalar_type(),
+                                "DSpARK Markov weights must be CUDA [target_vocab,rank] and "
+                                "[draft_vocab,rank] tensors with matching rank and dtype");
+        out.markov_w2 = out.markov_w2.narrow(0, 0, static_cast<int64_t>(draft_vocab_size));
+        validateReducedVocabD2TMap(d2t_map, vocab_size, draft_vocab_size);
+        parseLogitSoftcapMetadata(draft_weights.dspark_logit_softcap, draft_vocab_size, out);
+        parseMultiMaxMetadata(draft_weights, out);
+        return out;
+    }
+
+    out.rnn_proj_w     = draft_weights.dspark_rnn_proj_w;
+    out.rnn_proj_b     = draft_weights.dspark_rnn_proj_b;
+    const auto& h_w    = draft_weights.dspark_hidden_out_w;
+    const auto& h_b    = draft_weights.dspark_hidden_out_b;
+    const auto& lm_head = draft_weights.lm_head ? draft_weights.lm_head : target_weights.lm_head;
+    RTP_LLM_CHECK_WITH_INFO(out.markov_w1.defined() && out.rnn_proj_w.defined() && out.rnn_proj_b.defined()
+                                && h_w.defined() && h_b.defined() && lm_head != nullptr && lm_head->kernel.defined(),
+                            "DSpARK RNN-Markov requires markov_w1, rnn_proj, hidden_out, and target lm_head weights");
+    RTP_LLM_CHECK_WITH_INFO(out.markov_w1.is_cuda() && out.markov_w1.dim() == 2 && out.markov_w1.size(1) > 0
+                                && out.markov_w1.size(0) >= static_cast<int64_t>(vocab_size),
+                            "DSpARK RNN markov_w1 must be CUDA [>=vocab_size, rank]");
+    const int64_t rank        = out.markov_w1.size(1);
+    const auto    dtype       = out.markov_w1.scalar_type();
+    RTP_LLM_CHECK_WITH_INFO(h_w.is_cuda() && h_w.dim() == 2 && h_w.size(1) == rank && h_w.size(0) > 0
+                                && h_b.is_cuda() && h_b.dim() == 1 && h_b.size(0) == h_w.size(0)
+                                && h_w.scalar_type() == dtype && h_b.scalar_type() == dtype,
+                            "DSpARK RNN hidden_out weight/bias shape or dtype mismatch");
+    const int64_t hidden_size = h_w.size(0);
+    RTP_LLM_CHECK_WITH_INFO(out.rnn_proj_w.is_cuda() && out.rnn_proj_w.dim() == 2 && out.rnn_proj_w.size(0) == 3 * rank
+                                && out.rnn_proj_w.size(1) == 2 * rank + 2 * hidden_size
+                                && out.rnn_proj_b.is_cuda() && out.rnn_proj_b.dim() == 1
+                                && out.rnn_proj_b.size(0) == 3 * rank && out.rnn_proj_w.scalar_type() == dtype
+                                && out.rnn_proj_b.scalar_type() == dtype,
+                            "DSpARK RNN proj weight/bias must be [3R, 2R+2H] and [3R] matching markov_w1 dtype");
+    RTP_LLM_CHECK_WITH_INFO(!lm_head->scales.defined() && lm_head->kernel.is_cuda() && lm_head->kernel.dim() == 2
+                                && lm_head->kernel.size(1) == hidden_size
+                                && (lm_head->kernel.scalar_type() == torch::kBFloat16
+                                    || lm_head->kernel.scalar_type() == torch::kHalf
+                                    || lm_head->kernel.scalar_type() == torch::kFloat32
+                                    || lm_head->kernel.scalar_type() == torch::kFloat64),
+                            "DSpARK RNN-Markov requires an unquantized floating-point lm_head matching hidden_size");
+
+    const auto&   head_w           = lm_head->kernel;
+    const int64_t local_vocab_rows = head_w.size(0);
+    auto          opts             = torch::TensorOptions().dtype(dtype).device(out.markov_w1.device());
+    auto          local_w2         = torch::empty({local_vocab_rows, rank}, opts);
+    auto          local_b2         = torch::empty({local_vocab_rows}, opts);
+    {
+        torch::NoGradGuard no_grad;
+        auto               proj_f64 = h_w.to(torch::kFloat64);
+        auto               bias_f64 = h_b.to(torch::kFloat64);
+        constexpr int64_t  kChunk   = 4096;
+        for (int64_t start = 0; start < local_vocab_rows; start += kChunk) {
+            const int64_t len       = std::min<int64_t>(kChunk, local_vocab_rows - start);
+            auto          head_f64  = head_w.narrow(0, start, len).to(torch::kFloat64);
+            local_w2.narrow(0, start, len).copy_(torch::mm(head_f64, proj_f64).to(dtype));
+            local_b2.narrow(0, start, len).copy_(torch::matmul(head_f64, bias_f64).to(dtype));
+        }
+    }
+
+    auto full_w2 = local_w2;
+    auto full_b2 = local_b2;
+    if (parallelism_config.tp_size > 1 && isCommOpsRegistered()) {
+        const auto tp_size    = static_cast<int64_t>(parallelism_config.tp_size);
+        const auto tp_rank    = static_cast<int64_t>(parallelism_config.tp_rank);
+        auto       gathered_w = torch::empty({local_vocab_rows * tp_size, rank}, opts);
+        auto       gathered_b = torch::empty({local_vocab_rows * tp_size}, opts);
+        gathered_w.narrow(0, tp_rank * local_vocab_rows, local_vocab_rows).copy_(local_w2);
+        gathered_b.narrow(0, tp_rank * local_vocab_rows, local_vocab_rows).copy_(local_b2);
+        execAllGather({{gathered_w}});
+        execAllGather({{gathered_b}});
+        full_w2 = std::move(gathered_w);
+        full_b2 = std::move(gathered_b);
+    }
+
+    RTP_LLM_CHECK_WITH_INFO(full_w2.size(0) >= static_cast<int64_t>(draft_vocab_size)
+                                && full_w2.size(0) <= padded_draft_vocab_size,
+                            "DSpARK folded lm_head rows=%ld out of range [%zu, %ld]",
+                            full_w2.size(0),
+                            draft_vocab_size,
+                            padded_draft_vocab_size);
+    out.markov_w2 = full_w2.narrow(0, 0, static_cast<int64_t>(draft_vocab_size)).contiguous();
+    out.markov_b2 = full_b2.narrow(0, 0, static_cast<int64_t>(draft_vocab_size)).contiguous();
+    validateReducedVocabD2TMap(d2t_map, vocab_size, draft_vocab_size);
+    parseLogitSoftcapMetadata(draft_weights.dspark_logit_softcap, draft_vocab_size, out);
+    parseMultiMaxMetadata(draft_weights, out);
+    return out;
 }
 
 FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int top_k) {
@@ -539,13 +842,14 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                                                     const torch::Tensor& markov_w1,
                                                     const torch::Tensor& markov_w2,
                                                     size_t               draft_vocab_size,
-                                                    bool                 batch_all_greedy,
-                                                    int                  force_topk,
-                                                    int                  joint_max_top_k,
-                                                    bool                 copy_token_ids,
-                                                    const torch::Tensor& confidence_hidden_logits,
-                                                    const torch::Tensor& confidence_head_w,
-                                                    double               confidence_temperature) const {
+                                                    bool                    batch_all_greedy,
+                                                    int                     force_topk,
+                                                    int                     joint_max_top_k,
+                                                    bool                    copy_token_ids,
+                                                    const torch::Tensor&    confidence_hidden_logits,
+                                                    const torch::Tensor&    confidence_head_w,
+                                                    double                  confidence_temperature,
+                                                    const DSparkCustomArgs& custom_args) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft");
     const bool compute_confidence = confidence_head_w.defined() || confidence_hidden_logits.defined();
     const auto batch_size         = compute_confidence ? temperature.numel() : 0;
@@ -629,6 +933,10 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
         }
         return output;
     };
+    if (custom_args.active()) {
+        return finish(sampleDSparkDraftCustom(
+            base_logits, anchors, temperature, markov_w1, markov_w2, draft_vocab_size, custom_args));
+    }
 #if USING_CUDA
     const auto& graphs = dspark_graphs_;
     if (graphs && batch_all_greedy && draft_vocab_size == graphs->vocab && base_logits.defined()
@@ -996,6 +1304,268 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraftEager(const torch::Tensor& ba
         output.all_probs_indices = std::move(all_probability_indices);
     }
     output.token_ids_are_point_mass = point_mass_path;
+    return output;
+}
+
+SamplerOutput SpeculativeSampler::sampleDSparkDraftCustom(const torch::Tensor&    base_logits,
+                                                          const torch::Tensor&    anchors,
+                                                          const torch::Tensor&    temperature,
+                                                          const torch::Tensor&    markov_w1,
+                                                          const torch::Tensor&    markov_w2,
+                                                          size_t                  draft_vocab_size,
+                                                          const DSparkCustomArgs& custom_args) const {
+    RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft_custom");
+    const auto& propose_hidden_states = custom_args.propose_hidden_states;
+    const auto& rnn_proj_w            = custom_args.rnn_proj_w;
+    const auto& rnn_proj_b            = custom_args.rnn_proj_b;
+    const auto& f_rnn                 = custom_args.f_rnn;
+    const auto& markov_b2             = custom_args.markov_b2;
+    const float logit_softcap         = custom_args.logit_softcap;
+    const auto  valid_vocab_size      = custom_args.valid_vocab_size;
+    const bool  point_mass_greedy     = custom_args.point_mass_greedy;
+    const auto& multimax_ranges       = custom_args.multimax_ranges;
+    const auto& multimax_ts           = custom_args.multimax_ts;
+    const auto& corr_gate_up_w_t      = custom_args.corr_gate_up_w_t;
+    const auto& corr_down_w_t         = custom_args.corr_down_w_t;
+    const auto& corr_hidden_norm      = custom_args.corr_hidden_norm;
+    const auto& corr_embed_norm       = custom_args.corr_embed_norm;
+    const auto& corr_embed            = custom_args.corr_embed;
+    const auto& corr_lm_head          = custom_args.corr_lm_head;
+    const double corr_norm_eps        = custom_args.corr_norm_eps;
+    const bool use_corr = corr_gate_up_w_t.defined();
+    RTP_LLM_CHECK_WITH_INFO(
+        anchors.defined() && (!use_corr ? anchors.is_cuda() : anchors.device() == corr_gate_up_w_t.device()),
+        "DSpARK anchors must match draft execution device with one token per request");
+    RTP_LLM_CHECK_WITH_INFO(multimax_ranges.defined() == multimax_ts.defined(),
+                            "DSpARK MultiMax ranges and ts must either both be defined or both undefined");
+    const bool apply_multimax = multimax_ranges.defined() && multimax_ts.defined();
+    const bool use_point_mass = point_mass_greedy && !apply_multimax;
+    const auto dev            = use_corr ? corr_gate_up_w_t.device() : base_logits.device();
+    int64_t    batch_size     = 0;
+    if (use_point_mass) {
+        batch_size = anchors.numel();
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(temperature.defined() && temperature.device() == dev && temperature.is_contiguous()
+                                    && temperature.scalar_type() == torch::kFloat32 && temperature.dim() == 1,
+                                "DSpARK draft temperatures must be contiguous FP32 [B] on draft device");
+        batch_size = temperature.numel();
+        RTP_LLM_CHECK_WITH_INFO(anchors.numel() == batch_size, "DSpARK anchors must match temperature batch size");
+    }
+    const auto gamma = static_cast<int64_t>(propose_step_);
+    if (!use_corr) {
+        RTP_LLM_CHECK_WITH_INFO(base_logits.defined() && base_logits.is_cuda() && base_logits.is_contiguous()
+                                    && base_logits.scalar_type() == torch::kFloat32 && base_logits.dim() == 2
+                                    && base_logits.size(0) == batch_size * gamma
+                                    && base_logits.size(1) >= static_cast<int64_t>(draft_vocab_size),
+                                "DSpARK C++ lm_head must emit contiguous CUDA FP32 [B*gamma,vocab_padded] logits with "
+                                "vocab_padded >= draft vocab size");
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(corr_down_w_t.defined() && corr_hidden_norm.defined() && corr_embed_norm.defined()
+                                    && corr_embed.defined() && corr_lm_head.defined(),
+                                "Hy4 DFLY hidden correction requires all correlation and lm_head tensors");
+        RTP_LLM_CHECK_WITH_INFO(corr_lm_head.dim() == 2
+                                    && corr_lm_head.size(0) >= static_cast<int64_t>(draft_vocab_size)
+                                    && corr_lm_head.device() == dev,
+                                "Hy4 DFLY corr_lm_head shape/device mismatch");
+    }
+
+    torch::Tensor ranges_f32;
+    torch::Tensor ts_f32;
+    torch::Tensor multimax_r0, multimax_r1, multimax_r2, multimax_r3;
+    torch::Tensor multimax_t0, multimax_t1, multimax_t2, multimax_t3;
+    if (apply_multimax) {
+        RTP_LLM_CHECK_WITH_INFO(multimax_ranges.is_floating_point() && multimax_ts.is_floating_point()
+                                    && multimax_ranges.numel() == 4 && multimax_ts.numel() == 4,
+                                "DSpARK MultiMax ranges and ts must each be 4-element floating-point tensors, got %ld "
+                                "and %ld",
+                                multimax_ranges.numel(),
+                                multimax_ts.numel());
+        auto prepare_multimax = [&](const torch::Tensor& t) -> torch::Tensor {
+            if (t.device() == dev && t.scalar_type() == torch::kFloat32 && t.is_contiguous()) {
+                return t.reshape({4});
+            }
+            return t.reshape({4}).to(dev, torch::kFloat32).contiguous();
+        };
+        ranges_f32  = prepare_multimax(multimax_ranges);
+        ts_f32      = prepare_multimax(multimax_ts);
+        multimax_r0 = ranges_f32.select(0, 0);
+        multimax_r1 = ranges_f32.select(0, 1);
+        multimax_r2 = ranges_f32.select(0, 2);
+        multimax_r3 = ranges_f32.select(0, 3);
+        multimax_t0 = ts_f32.select(0, 0);
+        multimax_t1 = ts_f32.select(0, 1);
+        multimax_t2 = ts_f32.select(0, 2);
+        multimax_t3 = ts_f32.select(0, 3);
+    }
+
+    torch::Tensor all_probabilities;
+    if (!use_point_mass) {
+        all_probabilities = torch::empty({batch_size, gamma, static_cast<int64_t>(draft_vocab_size)},
+                                         torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    }
+    if (batch_size == 0) {
+        SamplerOutput empty_out;
+        empty_out.token_ids                = torch::empty({0, gamma}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        empty_out.all_probs                = std::move(all_probabilities);
+        empty_out.token_ids_are_point_mass = use_point_mass;
+        return empty_out;
+    }
+
+    const bool        use_rnn = !use_corr && rnn_proj_w.defined();
+    torch::Tensor     rnn_state;
+    torch::Tensor     step_hiddens;
+    torch::Tensor     f_rnn_row;
+    torch::Tensor     rnn_proj_w_t;
+    torch::ScalarType state_dtype = use_corr ? corr_gate_up_w_t.scalar_type() : markov_w1.scalar_type();
+    if (use_corr) {
+        const int64_t hidden_size = corr_hidden_norm.numel();
+        const int64_t inter_size  = corr_down_w_t.size(0);
+        RTP_LLM_CHECK_WITH_INFO(corr_gate_up_w_t.dim() == 2 && corr_gate_up_w_t.size(0) == 2 * hidden_size
+                                    && corr_gate_up_w_t.size(1) == 2 * inter_size
+                                    && corr_down_w_t.dim() == 2 && corr_down_w_t.size(1) == hidden_size
+                                    && corr_embed.dim() == 2 && corr_embed.size(1) == hidden_size
+                                    && corr_lm_head.size(1) == hidden_size,
+                                "Hy4 DFLY hidden correction parameter shape mismatch");
+        RTP_LLM_CHECK_WITH_INFO(propose_hidden_states.defined() && propose_hidden_states.device() == dev
+                                    && propose_hidden_states.dim() == 2
+                                    && propose_hidden_states.size(1) == hidden_size,
+                                "Hy4 DFLY hidden correction requires 2D propose_hidden_states [B*(gamma|gamma+1), H]");
+        if (propose_hidden_states.size(0) == batch_size * gamma) {
+            step_hiddens = propose_hidden_states.view({batch_size, gamma, hidden_size});
+        } else {
+            RTP_LLM_CHECK_WITH_INFO(propose_hidden_states.size(0) == batch_size * (gamma + 1),
+                                    "Hy4 DFLY propose hidden rows %ld != B*(gamma|gamma+1)",
+                                    propose_hidden_states.size(0));
+            step_hiddens = propose_hidden_states.view({batch_size, gamma + 1, hidden_size}).narrow(1, 1, gamma);
+        }
+        if (step_hiddens.scalar_type() != state_dtype) {
+            step_hiddens = step_hiddens.to(state_dtype);
+        }
+    } else if (use_rnn) {
+        const int64_t rank        = markov_w1.size(1);
+        const int64_t hidden_size = rnn_proj_w.size(1) / 2 - rank;
+        RTP_LLM_CHECK_WITH_INFO(rnn_proj_w.dim() == 2 && rnn_proj_w.size(0) == 3 * rank && hidden_size > 0
+                                    && rnn_proj_w.size(1) == 2 * rank + 2 * hidden_size,
+                                "DSpARK RNN proj weight must be [3R, 2R+2H]");
+        RTP_LLM_CHECK_WITH_INFO(rnn_proj_b.defined() && rnn_proj_b.dim() == 1 && rnn_proj_b.size(0) == 3 * rank,
+                                "DSpARK RNN proj bias must be [3R]");
+        RTP_LLM_CHECK_WITH_INFO(propose_hidden_states.defined() && propose_hidden_states.is_cuda()
+                                    && propose_hidden_states.dim() == 2
+                                    && propose_hidden_states.size(1) == hidden_size,
+                                "DSpARK RNN requires 2D CUDA propose_hidden_states matching hidden_size");
+        if (propose_hidden_states.size(0) == batch_size * gamma) {
+            step_hiddens = propose_hidden_states.view({batch_size, gamma, hidden_size}).to(state_dtype);
+        } else {
+            RTP_LLM_CHECK_WITH_INFO(propose_hidden_states.size(0) == batch_size * (gamma + 1),
+                                    "DSpARK RNN propose hidden rows %ld != B*(gamma|gamma+1)",
+                                    propose_hidden_states.size(0));
+            step_hiddens =
+                propose_hidden_states.view({batch_size, gamma + 1, hidden_size}).narrow(1, 1, gamma).to(state_dtype);
+        }
+        RTP_LLM_CHECK_WITH_INFO(f_rnn.defined() && f_rnn.is_cuda() && f_rnn.dim() == 2 && f_rnn.size(1) == hidden_size
+                                    && f_rnn.size(0) >= batch_size && (f_rnn.size(0) % batch_size == 0),
+                                "DSpARK RNN requires [B*(1|width),H] CUDA f_rnn tensor");
+        f_rnn_row    = f_rnn.reshape({batch_size, -1, hidden_size}).select(1, 0).to(state_dtype).contiguous();
+        rnn_state    = torch::zeros({batch_size, rank}, torch::TensorOptions().dtype(state_dtype).device(dev));
+        rnn_proj_w_t = rnn_proj_w.to(state_dtype).transpose(0, 1);
+    }
+
+    // lm_head shards are padded to a TP alignment before gather. Sampling
+    // must ignore those synthetic tail columns just like the regular target
+    // sampler ignores padded vocabulary rows.
+    const auto    vocab = static_cast<int64_t>(draft_vocab_size);
+    torch::Tensor proposal_logits;
+    torch::Tensor markov_w2_t;
+    if (!use_corr) {
+        proposal_logits = base_logits.narrow(1, 0, draft_vocab_size).view({batch_size, gamma, vocab});
+        markov_w2_t     = markov_w2.transpose(0, 1);
+    }
+
+    auto                       previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
+    std::vector<torch::Tensor> token_columns;
+    token_columns.reserve(propose_step_);
+    auto       temperature_column = use_point_mass ? torch::Tensor() : temperature.unsqueeze(1);
+    const bool apply_limit        = valid_vocab_size > 0 && valid_vocab_size < vocab;
+    auto       corr_lm_head_t     = use_corr ? corr_lm_head.narrow(0, 0, draft_vocab_size).transpose(0, 1) : torch::Tensor();
+    auto       rms_norm_ref       = [corr_norm_eps](const torch::Tensor& x, const torch::Tensor& w) {
+        auto x_f32 = x.to(torch::kFloat32);
+        auto inv   = torch::rsqrt(x_f32.pow(2).mean(-1, /*keepdim=*/true) + corr_norm_eps);
+        return (x_f32 * inv * w.to(torch::kFloat32)).to(x.scalar_type());
+    };
+
+    for (int64_t step = 0; step < gamma; ++step) {
+        torch::Tensor logits;
+        if (use_corr) {
+            auto h_step   = step_hiddens.select(1, step);
+            auto clamped  = previous_tokens.clamp(0, corr_embed.size(0) - 1);
+            auto prev_emb = corr_embed.index_select(0, clamped);
+            auto combined =
+                torch::cat({rms_norm_ref(h_step, corr_hidden_norm), rms_norm_ref(prev_emb, corr_embed_norm)}, -1);
+            auto gate_up = torch::mm(combined, corr_gate_up_w_t).chunk(2, -1);
+            auto act     = (torch::silu(gate_up[0].to(torch::kFloat32)) * gate_up[1].to(torch::kFloat32)).to(state_dtype);
+            auto h_corr  = torch::addmm(h_step, act, corr_down_w_t);
+            logits       = torch::mm(h_corr, corr_lm_head_t).to(torch::kFloat32);
+        } else {
+            torch::Tensor markov_bias;
+            if (use_rnn) {
+                auto markov_embedding = markov_w1.index_select(0, previous_tokens).to(state_dtype);
+                auto step_hidden      = step_hiddens.select(1, step);
+                auto rnn_input        = torch::cat({rnn_state, markov_embedding, step_hidden, f_rnn_row}, -1);
+                auto rnn_proj         = torch::addmm(rnn_proj_b.to(state_dtype), rnn_input, rnn_proj_w_t);
+                auto chunks           = rnn_proj.chunk(3, -1);
+                auto gate             = torch::sigmoid(chunks[0]);
+                auto one_minus_gate   = (1.0f - gate).to(state_dtype);
+                rnn_state             = (gate * rnn_state + one_minus_gate * torch::tanh(chunks[1])).to(state_dtype);
+                auto latent           = torch::tanh(chunks[2]).to(markov_w2.scalar_type());
+                markov_bias           = (markov_b2.defined() ? torch::addmm(markov_b2, latent, markov_w2_t) :
+                                                               torch::mm(latent, markov_w2_t))
+                                .to(torch::kFloat32);
+            } else {
+                auto markov_embedding = markov_w1.index_select(0, previous_tokens);
+                markov_bias           = torch::mm(markov_embedding, markov_w2_t).to(torch::kFloat32);
+            }
+            logits = proposal_logits.select(1, step) + markov_bias;
+        }
+        if (logit_softcap > 0.0f) {
+            logits = torch::tanh(logits / logit_softcap) * logit_softcap;
+        }
+        if (apply_multimax) {
+            auto neg_inf = torch::isneginf(logits);
+            logits       = logits + multimax_t0 * torch::relu(multimax_r0 - logits)
+                     + multimax_t1 * torch::relu(logits - multimax_r1)
+                     + multimax_t2 * torch::relu(multimax_r2 - logits).square()
+                     + multimax_t3 * torch::relu(logits - multimax_r3).square();
+            logits.masked_fill_(neg_inf, -std::numeric_limits<float>::infinity());
+        }
+        if (apply_limit) {
+            logits.narrow(1, valid_vocab_size, vocab - valid_vocab_size)
+                .fill_(-std::numeric_limits<float>::infinity());
+        }
+
+        torch::Tensor sampled_draft_tokens;
+        if (use_point_mass) {
+            sampled_draft_tokens = logits.argmax(-1).to(torch::kInt32);
+        } else {
+            // Draft q applies request temperature only. Materialize that exact
+            // dense distribution once, sample from it with FlashInfer, and pass
+            // the same q to rejection sampling. Request top-k/top-p stay target-side.
+            logits.div_(temperature_column);
+            auto sampling_probabilities = torch::softmax(logits, -1);
+            sampled_draft_tokens        = execSampleFromProbs(sampling_probabilities).to(torch::kInt32);
+            all_probabilities.select(1, step).copy_(sampling_probabilities);
+        }
+        auto sampled_target_tokens = sampled_draft_tokens;
+        if (d2t_map_.defined()) {
+            sampled_target_tokens = d2t_map_.index_select(0, sampled_draft_tokens.to(torch::kLong)).to(torch::kInt32);
+        }
+        token_columns.push_back(sampled_target_tokens);
+        previous_tokens = sampled_target_tokens.to(torch::kLong);
+    }
+
+    SamplerOutput output;
+    output.token_ids                = torch::stack(token_columns, 1).contiguous();
+    output.all_probs                = std::move(all_probabilities);
+    output.token_ids_are_point_mass = use_point_mass;
     return output;
 }
 

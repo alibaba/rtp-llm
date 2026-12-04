@@ -17,8 +17,11 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
     DEFAULT_MOE_CHUNK_TOKENS,
     ChunkedFp8Fp4MoeLayer,
     cp_padded_tokens_per_rank_bound,
+    planned_moe_tokens,
     resolve_moe_max_tokens_per_rank,
     run_moe_chunks,
+    synchronize_moe_chunk_tokens,
+    synchronize_moe_forward_plan,
     synchronized_moe_chunk_plan,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
@@ -519,6 +522,49 @@ class ChunkedMoeTest(unittest.TestCase):
                 self.assertEqual(
                     local._synchronized_chunk_tokens(3, torch.device("cpu")), 3
                 )
+
+
+def _ernie_gloo_worker(rank, rendezvous):
+    from rtp_llm.models_py.distributed import collective_torch
+
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    prev_stage_gloo = collective_torch._stage_gloo_group
+    collective_torch._stage_gloo_group = torch.distributed.group.WORLD
+    try:
+        dense_block = SimpleNamespace(moe=None)
+        moe_blocks = [
+            SimpleNamespace(moe=SimpleNamespace(_mega_moe_enabled=True))
+            for _ in range(41)
+        ]
+        layers = [dense_block, *moe_blocks]
+        local_tokens = 0 if rank == 0 else 9
+        fake_cuda = torch.device("cuda:0")
+        with synchronized_moe_chunk_plan(
+            layers, local_tokens, fake_cuda, is_decode_forward=False
+        ):
+            assert planned_moe_tokens() == 9
+            assert synchronize_moe_chunk_tokens(local_tokens, fake_cuda) == 9
+        assert planned_moe_tokens() is None
+    finally:
+        collective_torch._stage_gloo_group = prev_stage_gloo
+        torch.distributed.destroy_process_group()
+
+
+class ErnieChunkPlanZeroSyncTest(unittest.TestCase):
+    def test_ernie_moe_stack_plan_runs_over_real_gloo_process_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            torch.multiprocessing.spawn(
+                _ernie_gloo_worker,
+                args=("file://" + directory + "/ernie_gloo_rendezvous",),
+                nprocs=2,
+                join=True,
+            )
 
 
 if __name__ == "__main__":

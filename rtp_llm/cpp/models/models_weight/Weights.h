@@ -139,6 +139,25 @@ struct Weights {
     // Replicated V4.1 [1, hidden+markov_rank] confidence head. Required when
     // confidence is explicitly enabled; off mode leaves it undefined.
     torch::Tensor dspark_confidence_head;
+    // Optional RNN-Markov parameters (e.g. Inkling-2 MTP `rnn_hidden` head).
+    torch::Tensor dspark_rnn_proj_w;
+    torch::Tensor dspark_rnn_proj_b;
+    torch::Tensor dspark_hidden_out_w;
+    torch::Tensor dspark_hidden_out_b;
+    // Optional [softcap, valid_vocab_size] metadata tensor loaded at startup.
+    torch::Tensor dspark_logit_softcap;
+    // Optional MultiMax logit piece-wise calibration tensors (applied post-Markov).
+    torch::Tensor dspark_multimax_ranges;
+    torch::Tensor dspark_multimax_ts;
+    // Optional Hy4 DFLY hidden-correction weights (used by C++ DSpARK sampling).
+    torch::Tensor hy4_dfly_corr_gate;
+    torch::Tensor hy4_dfly_corr_gate_s;
+    torch::Tensor hy4_dfly_corr_up;
+    torch::Tensor hy4_dfly_corr_up_s;
+    torch::Tensor hy4_dfly_corr_down;
+    torch::Tensor hy4_dfly_corr_down_s;
+    torch::Tensor hy4_dfly_corr_hidden_norm;
+    torch::Tensor hy4_dfly_corr_embed_norm;
 };
 
 using WeightsPtr = std::shared_ptr<const Weights>;

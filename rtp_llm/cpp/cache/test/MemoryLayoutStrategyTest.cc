@@ -930,6 +930,57 @@ TEST_F(MemoryLayoutStrategyTest, SingleLayerSingleBlock) {
     EXPECT_NE(addr_info.kv_addr, nullptr);
 }
 
+TEST_F(MemoryLayoutStrategyTest, UseMlaKeepsOpaqueKvAndStateGroupsPhysical2D) {
+    // Regression: Hy4-Flash sets use_mla=true with OpaqueKV (SWA) groups; physical
+    // OpaqueKV/OpaqueState pools must stay flat 2-D [block, stride_elems] instead
+    // of 3-D [block, seq, entry] (which SWA KVCache::getLayerCache leaves unflattened).
+    struct Case {
+        const char*     tag;
+        KVCacheSpecType spec_type;
+        CacheGroupType  group_type;
+        size_t          seq_per_block;
+        size_t          stride_bytes;
+        int             expected_dim;
+    };
+    const std::vector<Case> cases = {
+        {"swa_kv", KVCacheSpecType::OpaqueKV, CacheGroupType::SWA, 128, 128u * 576u * 2u, 2},
+        {"dfly_anchor", KVCacheSpecType::OpaqueKV, CacheGroupType::SWA, 128, 128u * 640u * 2u, 2},
+        {"state_ring", KVCacheSpecType::OpaqueState, CacheGroupType::LINEAR, 128, 10u * 64u * 2u, 2},
+        {"mla_kv", KVCacheSpecType::MultiHeadLatentAttention, CacheGroupType::FULL, 128, 128u * 576u * 2u, 3},
+    };
+    for (const auto& tc : cases) {
+        auto spec = std::dynamic_pointer_cast<TestKVCacheSpec>(
+            createTestKvCacheSpec(1, DataType::TYPE_BF16, 1, tc.seq_per_block, tc.stride_bytes, 0));
+        spec->tag  = tc.tag;
+        spec->type = tc.spec_type;
+
+        rtp_llm::CacheConfig cache_config;
+        cache_config.layer_num          = 1;
+        cache_config.dtype              = DataType::TYPE_BF16;
+        cache_config.seq_size_per_block = tc.seq_per_block;
+        cache_config.use_mla            = true;
+        cache_config.is_sparse          = tc.spec_type == KVCacheSpecType::OpaqueKV;
+        cache_config.fromGroupedSpecs({spec}, {{0}}, {tc.group_type}, {tc.tag});
+        cache_config.finalizeBlockNums(/*candidate_block_num=*/4, rtp_llm::RuntimeConfig{});
+
+        auto pool_cfg =
+            DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        ASSERT_EQ(pool_cfg.memory_layouts.size(), 1u) << tc.tag;
+        const auto cfg = pool_cfg.memory_layouts[0];
+        EXPECT_EQ(cfg.cache_type, tc.spec_type) << tc.tag;
+
+        auto kv = torch::empty({static_cast<int64_t>(cfg.kv_block_pool_size_bytes)}, torch::kUInt8);
+        torch::Tensor        empty_scale;
+        MemoryLayoutStrategy strategy;
+        ASSERT_TRUE(strategy.init(cfg, kv, empty_scale, kv.data_ptr())) << tc.tag;
+        const auto views = strategy.getLayerCacheTensors();
+        ASSERT_EQ(views.size(), 1u) << tc.tag;
+        EXPECT_EQ(views[0].dim(), tc.expected_dim) << tc.tag;
+        EXPECT_EQ(views[0].size(0), 4) << tc.tag;
+        EXPECT_EQ(static_cast<size_t>(views[0].numel()) * views[0].element_size(), tc.stride_bytes * 4u) << tc.tag;
+    }
+}
+
 TEST_F(MemoryLayoutStrategyTest, LargeConfiguration) {
     auto ctx = createTestContext(createTestConfig(/*layer_num=*/32,
                                                   /*block_num=*/1024,

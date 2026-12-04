@@ -315,6 +315,45 @@ class CollectiveTorchCommOpsUnitTest(unittest.TestCase):
                     else:
                         module.init_all_reduce.assert_not_called()
 
+    def test_cpu_stage_allreduce_uses_stage_gloo_group_without_cuda_staging(self):
+        stage_group = MagicMock()
+        stage_group.size.return_value = 8
+        stage_gloo_group = MagicMock()
+        config = SimpleNamespace(
+            tp_size=1,
+            dp_size=8,
+            pp_size=1,
+            world_size=8,
+            local_world_size=8,
+            tp_rank=0,
+            dp_rank=0,
+        )
+        with patch.object(collective, "_stage_gloo_group", stage_gloo_group):
+            allreduce = self._registered_callbacks(config, stage_group, stage_group)[1]
+            flag = torch.tensor([0], dtype=torch.int32)
+            with (
+                patch.object(
+                    torch.cuda,
+                    "current_device",
+                    side_effect=AssertionError(
+                        "CPU stage allreduce must not touch CUDA"
+                    ),
+                ),
+                patch.object(
+                    torch.distributed,
+                    "all_reduce",
+                    side_effect=lambda t, **_kw: t.fill_(1),
+                ) as dist_all_reduce,
+            ):
+                out = allreduce(flag, 2, collective._CPP_PARALLEL_MODE_STAGE, None)
+                self.assertIs(out, flag)
+                self.assertEqual(int(out.item()), 1)
+                dist_all_reduce.assert_called_once_with(
+                    flag,
+                    op=torch.distributed.ReduceOp.MAX,
+                    group=stage_gloo_group,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

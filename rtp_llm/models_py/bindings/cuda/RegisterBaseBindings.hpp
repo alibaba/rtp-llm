@@ -22,6 +22,7 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/mla_quant_kernel.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/per_token_group_quant_8bit_v3.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv4_persistent_topk.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/routing_flash.h"
 #ifndef USE_PPU
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv41_grouped_score_bounds.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/topk_v3.h"
@@ -297,6 +298,22 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("workspace"),
                   py::arg("k"),
                   py::arg("max_seq_len"));
+
+    // Fused LongCat-2.5 router (vendored meituan flashinfer routing_flash.cuh,
+    // single-warp variant): softmax over all experts + correction-bias top-k +
+    // identity zero-expert semantics with zero_scale output. E=896 only;
+    // returns false for unsupported inputs so the caller falls back to Triton.
+    rtp_ops_m.def("longcat_routing_flash",
+                  &torch_ext::longcat_routing_flash,
+                  "Fused LongCat router (softmax+bias+topk+zero_scale); "
+                  "returns false if inputs are outside the E=896 specialization",
+                  py::arg("input"),
+                  py::arg("correction_bias"),
+                  py::arg("topk_indices"),
+                  py::arg("topk_weights"),
+                  py::arg("zero_scale"),
+                  py::arg("num_experts_real"),
+                  py::arg("routed_scaling_factor"));
 
 #ifndef USE_PPU
     rtp_ops_m.def("dsv41_grouped_score_bounds",

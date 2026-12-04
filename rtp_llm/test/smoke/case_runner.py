@@ -2,6 +2,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import threading
@@ -884,6 +885,34 @@ class CaseRunner(object):
 
         return task_states
 
+    @staticmethod
+    def _resolve_startup_timeout(
+        smoke_args_str: Optional[str], default: int = 3600
+    ) -> int:
+        raw_sources = [smoke_args_str or "", os.environ.get("SMOKE_ARGS", "")]
+        best = default
+        for raw in raw_sources:
+            if not raw.strip():
+                continue
+            try:
+                tokens = shlex.split(raw)
+            except ValueError:
+                continue
+            for idx, tok in enumerate(tokens):
+                val_str = None
+                if tok == "--startup_health_check_timeout" and idx + 1 < len(tokens):
+                    val_str = tokens[idx + 1]
+                elif tok.startswith("--startup_health_check_timeout="):
+                    val_str = tok.split("=", 1)[1]
+                if val_str is not None:
+                    try:
+                        parsed = int(val_str)
+                        if parsed > 0:
+                            best = max(best, parsed)
+                    except ValueError:
+                        pass
+        return best
+
     def start_server(
         self,
         env_dict: Dict[str, str],
@@ -926,6 +955,7 @@ class CaseRunner(object):
             else task_info.model_path
         )
 
+        startup_timeout = self._resolve_startup_timeout(smoke_args_str)
         ret = server_manager.start_server(
             task_info.model_path,
             task_info.model_type,
@@ -933,7 +963,7 @@ class CaseRunner(object):
             task_info.lora_infos,
             task_info.ptuning_path,
             True,
-            3600,
+            startup_timeout,
         )
         if task_info.update_lora_infos != None:
             for update_lora_info in task_info.update_lora_infos:

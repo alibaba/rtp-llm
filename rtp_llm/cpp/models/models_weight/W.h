@@ -30,6 +30,23 @@ static const std::string dspark_markov_w1                    = "dspark_markov_w1
 static const std::string dspark_markov_w2                    = "dspark_markov_w2.weight";
 // Optional DSpARK per-position acceptance-rate predictor [1, hidden + markov_rank].
 static const std::string dspark_confidence_head = "dspark_confidence_head.weight";
+static const std::string dspark_rnn_proj_w      = "dspark_rnn_proj.weight";
+static const std::string dspark_rnn_proj_b      = "dspark_rnn_proj.bias";
+static const std::string dspark_hidden_out_w    = "dspark_hidden_out.weight";
+static const std::string dspark_hidden_out_b    = "dspark_hidden_out.bias";
+static const std::string dspark_logit_softcap   = "dspark_logit_softcap";
+static const std::string dspark_multimax_ranges = "dspark_multimax_ranges";
+static const std::string dspark_multimax_ts     = "dspark_multimax_ts";
+
+// hy4 dfly hidden correction
+static const std::string hy4_dfly_corr_gate        = "hy4.dfly.hidden_correction.gate_proj.weight";
+static const std::string hy4_dfly_corr_gate_s      = "hy4.dfly.hidden_correction.gate_proj.scale";
+static const std::string hy4_dfly_corr_up          = "hy4.dfly.hidden_correction.up_proj.weight";
+static const std::string hy4_dfly_corr_up_s        = "hy4.dfly.hidden_correction.up_proj.scale";
+static const std::string hy4_dfly_corr_down        = "hy4.dfly.hidden_correction.down_proj.weight";
+static const std::string hy4_dfly_corr_down_s      = "hy4.dfly.hidden_correction.down_proj.scale";
+static const std::string hy4_dfly_corr_hidden_norm = "hy4.dfly.hidden_correction.hidden_norm.weight";
+static const std::string hy4_dfly_corr_embed_norm  = "hy4.dfly.hidden_correction.embed_norm.weight";
 
 // eagle3
 static const std::string eagle3_fc_proj          = "eagle3_fc.weight";

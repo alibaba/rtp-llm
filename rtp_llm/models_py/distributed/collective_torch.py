@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed
@@ -37,6 +37,7 @@ _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
 _canonical_p2p = None
+_stage_gloo_group: Optional[torch.distributed.ProcessGroup] = None
 
 
 def _get_rocm_rccl():
@@ -193,7 +194,7 @@ def init_distributed_environment(
     Raises:
         RuntimeError: If changing a live collective policy without destroying it
     """
-    global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
+    global _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
 
     if collective_config is None:
         collective_config = CollectiveConfig()
@@ -310,7 +311,7 @@ def _create_process_groups(
         backend: Distributed backend
         timeout: Timeout for process group creation
     """
-    global _group_map
+    global _stage_gloo_group
 
     world_rank = parallelism_config.world_rank
     world_size = parallelism_config.world_size
@@ -434,8 +435,29 @@ def _create_process_groups(
             )
             if world_rank in result_ranks:
                 _group_map[f"PP_RESULT{dp_rank}"] = result_group
+        if backend == "gloo":
+            _stage_gloo_group = (
+                _group_map[stage_key] if stage_key in _group_map else None
+            )
+        elif torch.distributed.is_initialized() and tp_size * dp_size > 1:
+            for stage_ranks in layout.groups(Group.STAGE):
+                stage_gloo = torch.distributed.new_group(
+                    ranks=stage_ranks,
+                    backend="gloo",
+                    timeout=timedelta(days=36500),
+                )
+                if world_rank in stage_ranks:
+                    _stage_gloo_group = stage_gloo
+                torch.distributed.barrier()
     else:
         _group_map[Group.STAGE] = torch.distributed.group.WORLD
+        if backend == "gloo":
+            _stage_gloo_group = torch.distributed.group.WORLD
+        elif torch.distributed.is_initialized() and world_size > 1:
+            _stage_gloo_group = torch.distributed.new_group(
+                backend="gloo",
+                timeout=timedelta(days=36500),
+            )
 
 
 def _init_glm5_cp_comm(parallelism_config: ParallelismConfig) -> None:
@@ -609,6 +631,25 @@ def _register_process_groups_to_cpp():
                 return tensor
             dest.copy_(tensor)
             return dest
+        if (
+            not tensor.is_cuda
+            and (dest is None or not dest.is_cuda)
+            and mode == _CPP_PARALLEL_MODE_STAGE
+            and _stage_gloo_group is not None
+        ):
+            target = dest if dest is not None else tensor
+            if dest is not None:
+                target.copy_(tensor)
+            torch.distributed.all_reduce(
+                target,
+                op=(
+                    _REDUCE_OPS[op]
+                    if op in _REDUCE_OPS
+                    else torch.distributed.ReduceOp.SUM
+                ),
+                group=_stage_gloo_group,
+            )
+            return target
         target = dest if dest is not None else tensor
         all_reduce_comm = _get_all_reduce_module().get_all_reduce()
         if (
@@ -816,8 +857,8 @@ def destroy_distributed_environment():
     After calling this function, init_distributed_environment() can be called again
     to reinitialize the distributed environment.
     """
-    global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
-    global _canonical_p2p
+    global _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
+    global _canonical_p2p, _stage_gloo_group
 
     rank = torch.distributed.get_rank()
     logging.info(f"[rank: {rank}] Destroying distributed environment")
@@ -855,7 +896,7 @@ def destroy_distributed_environment():
     from rtp_llm.models_py.distributed import pynccl_cp
 
     pynccl_cp.destroy()
-
+    _stage_gloo_group = None
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
     _group_map.clear()
@@ -887,7 +928,6 @@ def _get_group(
     """
     if cpu_backend and group != Group.PP:
         raise ValueError("cpu_backend is only supported for the PP group")
-    global _parallelism_config, _initialized
 
     if not torch.distributed.is_initialized() or not _initialized:
         raise RuntimeError(
@@ -1133,6 +1173,72 @@ def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
     return output_tensor
 
 
+def all_gather_packed(
+    tensors: Sequence[torch.Tensor],
+    group: Group,
+    outs: Optional[Sequence[torch.Tensor]] = None,
+) -> List[torch.Tensor]:
+    """All-gather a list of heterogeneous tensors via ``torch.distributed.all_gather_into_tensor``."""
+    if not tensors:
+        return []
+
+    process_group = _get_group(group)
+    world_size = torch.distributed.get_world_size(process_group)
+    results: List[torch.Tensor] = []
+    for idx, t in enumerate(tensors):
+        src = t if t.is_contiguous() else t.contiguous()
+        if outs is not None:
+            out = outs[idx]
+        elif src.ndim == 0:
+            out = torch.empty((world_size,), device=src.device, dtype=src.dtype)
+        else:
+            out = torch.empty(
+                (world_size * src.shape[0], *src.shape[1:]),
+                device=src.device,
+                dtype=src.dtype,
+            )
+        torch.distributed.all_gather_into_tensor(out, src, group=process_group)
+        results.append(out)
+    return results
+
+
+def all_reduce_residual_rmsnorm(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    eps: float,
+    group: Group,
+    *,
+    out: Optional[torch.Tensor] = None,
+    residual_out: Optional[torch.Tensor] = None,
+    weight_offset: float = 0.0,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """AllReduce [+ Residual Add] + RMSNorm via standard collective_torch ops."""
+    reduced = all_reduce(tensor, group, inplace=False)
+    if residual is not None:
+        summed = reduced + residual
+        if residual_out is not None:
+            residual_out.copy_(summed)
+            res_ret = residual_out
+        else:
+            res_ret = summed
+        x = summed
+    else:
+        res_ret = None
+        x = reduced
+    x_f32 = x.float()
+    inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w = weight.float() + weight_offset if weight_offset != 0.0 else weight.float()
+    normed = (x_f32 * inv_rms * w).to(tensor.dtype)
+    if out is not None:
+        out.copy_(normed)
+        normed = out
+    if residual is not None:
+        assert res_ret is not None
+        return normed, res_ret
+    return normed
+
+
 def barrier(group: Group) -> None:
     """Barrier all ranks in the group.
 
@@ -1153,7 +1259,9 @@ __all__ = [
     "recv",
     "broadcast",
     "all_reduce",
+    "all_reduce_residual_rmsnorm",
     "all_gather",
+    "all_gather_packed",
     "reduce_scatter",
     "barrier",
 ]

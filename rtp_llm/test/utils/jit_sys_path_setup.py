@@ -25,18 +25,101 @@ from filelock import FileLock, Timeout
 from rtp_llm.utils import jit_cache_env as cache_env
 
 
+def _meta_package_name(package_name):
+    if package_name == "tvm_ffi":
+        return "apache-tvm-ffi"
+    if package_name == "flashinfer":
+        # the wheel that provides the flashinfer module is flashinfer-python
+        return "flashinfer-python"
+    return package_name
+
+
+def _normalize_dist_name(name):
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def _extra_package_entries(source_path, package_name):
+    """Discover sibling packages/modules/libs belonging to the same wheel."""
+    source = Path(source_path)
+    source_parent = source.parent
+    primary_name = source.name
+    target_dist = _normalize_dist_name(_meta_package_name(package_name))
+
+    entries = []
+    seen = {primary_name}
+
+    if source_parent.is_dir():
+        for dist_info in sorted(source_parent.glob("*.dist-info")):
+            if not dist_info.is_dir():
+                continue
+            dist_prefix = dist_info.name.split("-", 1)[0]
+            if _normalize_dist_name(dist_prefix) != target_dist:
+                continue
+            top_level = dist_info / "top_level.txt"
+            if not top_level.is_file():
+                continue
+            for line in top_level.read_text(encoding="utf-8", errors="ignore").splitlines():
+                entry = line.strip()
+                if (
+                    not entry
+                    or entry == primary_name
+                    or "/" in entry
+                    or "\\" in entry
+                    or entry in (".", "..")
+                ):
+                    continue
+                pkg_dir = source_parent / entry
+                mod_file = source_parent / f"{entry}.py"
+                candidate = (
+                    pkg_dir
+                    if pkg_dir.is_dir()
+                    else (mod_file if mod_file.is_file() else None)
+                )
+                if candidate is not None and candidate.name not in seen:
+                    seen.add(candidate.name)
+                    entries.append(candidate)
+
+    for libs_dir_name in (f"{package_name}.libs", f"{package_name}_libs"):
+        libs_source = source_parent / libs_dir_name
+        if libs_source.is_dir() and libs_source.name not in seen:
+            seen.add(libs_source.name)
+            entries.append(libs_source)
+
+    return entries
+
+
+def _remove_path(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _copy_entry_atomically(src, dst):
+    """Copy a directory or file into dst via a unique staging sibling and os.replace."""
+    if dst.is_symlink() and not dst.exists():
+        dst.unlink(missing_ok=True)
+    if dst.exists():
+        return
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        if src.is_dir():
+            shutil.copytree(src, tmp, symlinks=True)
+        else:
+            shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        _remove_path(tmp)
+        raise
+
+
 def get_package_info(package_name):
     """Get the version, installation path, and RECORD fingerprint."""
     try:
         import importlib
 
         runfiles_dir = os.environ.get("RUNFILES_DIR") or os.environ.get("TEST_SRCDIR")
-        meta_package_name = package_name
-        if package_name == "tvm_ffi":
-            meta_package_name = "apache-tvm-ffi"
-        elif package_name == "flashinfer":
-            # the wheel that provides the flashinfer module is flashinfer-python
-            meta_package_name = "flashinfer-python"
+        meta_package_name = _meta_package_name(package_name)
 
         saved_path = list(sys.path)
         try:
@@ -148,13 +231,25 @@ def copy_package_with_lock(package_name, cache_dir):
     target_base = Path(cache_dir) / cache_key
     target_site_packages = target_base / "site-packages"
     target_package_path = target_site_packages / Path(source_path).name
+    extra_sources = _extra_package_entries(source_path, package_name)
+
+    def _missing_extras():
+        return [
+            src
+            for src in extra_sources
+            if not (target_site_packages / src.name).exists()
+        ]
 
     # Lock file for this specific package and version
     lock_file = Path(cache_dir) / f".{cache_key}.lock"
     completion_marker = target_base / ".copy_complete"
 
-    # Check if already copied and complete
-    if completion_marker.exists() and target_package_path.exists():
+    # Check if already copied and complete (primary package and all sibling entries)
+    if (
+        completion_marker.exists()
+        and target_package_path.exists()
+        and not _missing_extras()
+    ):
         logging.info(
             f"[Package Copy] {package_name} v{version} already cached at {target_base}"
         )
@@ -162,12 +257,42 @@ def copy_package_with_lock(package_name, cache_dir):
 
     # Use file lock to prevent concurrent copies
     with FileLock(str(lock_file), timeout=300):
+        missing_extras = _missing_extras()
         # Double check after acquiring lock
-        if completion_marker.exists() and target_package_path.exists():
+        if (
+            completion_marker.exists()
+            and target_package_path.exists()
+            and not missing_extras
+        ):
             logging.info(
                 f"[Package Copy] {package_name} v{version} already cached (confirmed after lock)"
             )
             return str(target_site_packages)
+
+        # Heal existing complete cache missing newly required sibling entries
+        # in-place without touching target_package_path so concurrent readers remain safe.
+        if completion_marker.exists() and target_package_path.exists():
+            try:
+                for extra_src in missing_extras:
+                    logging.info(
+                        f"[Package Copy] Staging missing sibling {extra_src.name} for {package_name} v{version}..."
+                    )
+                    _copy_entry_atomically(
+                        extra_src, target_site_packages / extra_src.name
+                    )
+                if _missing_extras():
+                    raise RuntimeError(
+                        f"Sibling verification failed for {package_name}"
+                    )
+                logging.info(
+                    f"[Package Copy] Healed cached {package_name} v{version}"
+                )
+                return str(target_site_packages)
+            except Exception as e:
+                logging.info(
+                    f"[Package Copy] Failed to heal sibling entries for {package_name}: {e}"
+                )
+                return None
 
         logging.info(
             f"[Package Copy] Copying {package_name} to {target_package_path}..."
@@ -176,32 +301,28 @@ def copy_package_with_lock(package_name, cache_dir):
         # Create target directories
         target_site_packages.mkdir(parents=True, exist_ok=True)
 
-        # Remove incomplete copy if exists
-        if target_package_path.exists():
-            shutil.rmtree(target_package_path)
+        # Remove incomplete copy if exists (primary + stale siblings)
+        _remove_path(target_package_path)
+        for extra_src in extra_sources:
+            _remove_path(target_site_packages / extra_src.name)
 
-        # Copy the package
+        # Copy the package and any sibling entries belonging to this wheel
         try:
             if Path(source_path).is_dir():
                 shutil.copytree(source_path, target_package_path, symlinks=True)
             else:
                 shutil.copy2(source_path, target_package_path)
 
-            # Also copy .libs directory if it exists (for torch, flashinfer, etc.)
-            source_parent = Path(source_path).parent
-            libs_dirs = [f"{package_name}.libs", f"{package_name}_libs"]
-            for libs_dir_name in libs_dirs:
-                libs_source = source_parent / libs_dir_name
-                if libs_source.exists() and libs_source.is_dir():
-                    libs_target = target_site_packages / libs_dir_name
-                    if not libs_target.exists():
-                        logging.info(
-                            f"[Package Copy] Copying {libs_dir_name} directory..."
-                        )
-                        shutil.copytree(libs_source, libs_target, symlinks=True)
+            for extra_src in extra_sources:
+                logging.info(
+                    f"[Package Copy] Copying sibling {extra_src.name}..."
+                )
+                _copy_entry_atomically(
+                    extra_src, target_site_packages / extra_src.name
+                )
 
             # Verify copy
-            if not target_package_path.exists():
+            if not target_package_path.exists() or _missing_extras():
                 raise RuntimeError(f"Copy verification failed for {package_name}")
 
             # Create completion marker
@@ -215,8 +336,9 @@ def copy_package_with_lock(package_name, cache_dir):
         except Exception as e:
             logging.info(f"[Package Copy] Failed to copy {package_name}: {e}")
             # Clean up incomplete copy
-            if target_package_path.exists():
-                shutil.rmtree(target_package_path, ignore_errors=True)
+            _remove_path(target_package_path)
+            for extra_src in extra_sources:
+                _remove_path(target_site_packages / extra_src.name)
             return None
 
 
@@ -391,6 +513,24 @@ def _evict_dangling_flashinfer_ops(workspace: Path) -> None:
     )
 
 
+def _prepend_wheel_ninja_to_path(runfiles_dir):
+    """Prepend Bazel-packaged pip_*_ninja/bin directories to PATH if missing."""
+    if not runfiles_dir or not os.path.isdir(runfiles_dir):
+        return
+    path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    ninja_bins = []
+    for search_root in (runfiles_dir, os.path.join(runfiles_dir, "external")):
+        if not os.path.isdir(search_root):
+            continue
+        for item in sorted(os.listdir(search_root)):
+            if item.startswith("pip_") and item.endswith("_ninja"):
+                candidate = os.path.join(search_root, item, "bin")
+                if os.path.isdir(candidate) and candidate not in path_parts:
+                    ninja_bins.append(candidate)
+    if ninja_bins:
+        os.environ["PATH"] = os.pathsep.join(ninja_bins + path_parts)
+
+
 def setup_jit_cache(cache_dir=None, packages=None):
     logging.info("[Package Setup] setup_jit_cache starting")
     # 缓存基根前置唯一确定：传入 cache_dir 直接用，未传回落 HOME。路径解析
@@ -414,9 +554,7 @@ def setup_jit_cache(cache_dir=None, packages=None):
     # scope 的 flashinfer 工作区。树是跨 UID 共享的：邻居 scope 可能不可读或
     # 整树在扫描中被删，glob 有守卫。
     try:
-        v2_scopes = sorted(
-            Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer")
-        )
+        v2_scopes = sorted(Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer"))
     except OSError:
         v2_scopes = []
     for scope_workspace in v2_scopes:
@@ -471,7 +609,8 @@ def setup_jit_cache(cache_dir=None, packages=None):
     logging.info(
         f"[Package Setup] Set _JIT_CACHE_PATHS: {os.environ['_JIT_CACHE_PATHS']}"
     )
-    runfiles_dir = os.environ.get("RUNFILES_DIR")
+    runfiles_dir = os.environ.get("RUNFILES_DIR") or os.environ.get("TEST_SRCDIR")
+    _prepend_wheel_ninja_to_path(runfiles_dir)
     test_binary = sys.argv[1] if len(sys.argv) > 1 else ""
     if not runfiles_dir or not test_binary:
         logging.warning(
