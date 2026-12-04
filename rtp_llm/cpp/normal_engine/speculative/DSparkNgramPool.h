@@ -19,15 +19,17 @@ struct DSparkNgramPool;
 // One owner per request, including while its first seed or a delayed append is in flight.
 struct DSparkNgramLease {
     std::shared_ptr<DSparkNgramPool> pool;
-    int                              id         = -1;
-    uint64_t                         epoch      = 0;
-    int                              seeded_end = 0;
-    bool                             attached   = false;
+    int                              id             = -1;
+    uint64_t                         epoch          = 0;
+    int                              seeded_end     = 0;
+    bool                             attached       = false;
+    int64_t                          pending_rounds = 0;
     std::shared_ptr<torch::Event>    ready;
     ~DSparkNgramLease();
 };
 
 struct DSparkNgramRound {
+    int64_t                                        max_pending_rounds = 0;
     std::vector<std::shared_ptr<DSparkNgramLease>> ready;
     std::vector<std::shared_ptr<DSparkNgramLease>> pending;
     std::vector<int32_t>                           pending_ids;

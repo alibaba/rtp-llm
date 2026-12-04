@@ -6,6 +6,7 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/dspark_ngram.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <algorithm>
 #include <map>
 #endif
 
@@ -179,6 +180,7 @@ void DSparkNgramPool::extend(DSparkNgramRound&    round,
             ids_for_lookup[row] = lease->id;
             round.ready.push_back(lease);
         } else {
+            round.max_pending_rounds = std::max(round.max_pending_rounds, ++lease->pending_rounds);
             if (round.pending_ids.empty())
                 round.pending_ids.resize(batch, -1);
             round.pending_ids[row] = lease->id;

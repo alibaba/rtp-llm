@@ -3350,6 +3350,7 @@ TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramPendingSeedAndSlotRetiremen
         pool->extend(pending, {stream->dsparkNgramState()}, pending_neural[i], rates, 0, ids, scores, lengths);
         ASSERT_TRUE(pending.ready.empty());
         ASSERT_EQ(pending.pending.size(), 1u);
+        EXPECT_EQ(pending.max_pending_rounds, static_cast<int64_t>(i + 1));
         pool->append(pending, packets[i], accepted_lengths[i]);
         // The side stream has not consumed the sampled packet. Its allocator record must outlive these views.
         packets[i]          = torch::Tensor();
@@ -3363,6 +3364,7 @@ TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramPendingSeedAndSlotRetiremen
         // The key spans both accepted packets, including the first packet's correction/bonus (9).
         DSparkNgramRound ready;
         pool->extend(ready, {stream->dsparkNgramState()}, next_neural, rates, 0, ids, scores, lengths);
+        EXPECT_EQ(ready.max_pending_rounds, 0);
         ASSERT_EQ(ready.ready.size(), 1u);
         EXPECT_TRUE(ready.pending.empty());
         checkTensorEqual(lengths, torch::tensor({width}, i32));
@@ -3389,6 +3391,7 @@ TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramPendingSeedAndSlotRetiremen
     ASSERT_TRUE(replacement);
     EXPECT_EQ(replacement->id, 0);
     EXPECT_EQ(replacement->epoch, 1u);
+    EXPECT_EQ(replacement->pending_rounds, 0);
     EXPECT_NE(replacement->epoch, old_epoch);
     EXPECT_FALSE(pool->acquire());
 }
@@ -4568,6 +4571,53 @@ TEST_F(MtpExecutorTest, testDecodeMetricsDroppedSampleDoesNotReplaceQueuedConfid
     EXPECT_EQ(recovered.sp_engine_collector.acceptance_metrics_dropped, 0);
     EXPECT_EQ(recovered.sp_engine_collector.total_accepted_token_num, 0);
     EXPECT_EQ(recovered.sp_engine_collector.verify_budget, 0);
+}
+
+TEST_F(MtpExecutorTest, testDSparkNgramTailMetricsUseCompletedEligibleRows) {
+    MtpExecutorTestConfig config;
+    config.sp_type                          = SP_TYPE_DSPARK;
+    config.role_type                        = RoleType::DECODE;
+    config.gen_num_per_cycle                = 5;
+    config.dspark_mask_token_id             = 0;
+    config.dspark_ngram_width               = 8;
+    config.packed_dspark_budget             = 5;
+    config.dspark_draft_rows_by_batch       = {0, 5, 10, 15, 20};
+    config.max_seq_len                      = 64;
+    auto                         components = createMtpExecutorComponents(config);
+    auto&                        executor   = *components.executor;
+    std::list<GenerateStreamPtr> streams;
+    for (int i = 0; i < 4; ++i) {
+        streams.push_back(createContextStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1}));
+    }
+    streams.back()->generateConfig()->force_sp_accept = true;
+    StreamGroups        groups(streams);
+    MtpMetricsCollector totals;
+    const auto          i32     = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    const auto          rates   = torch::ones({4, 8}, i32.dtype(torch::kFloat32));
+    auto                collect = [&](const torch::Tensor& lengths, const torch::Tensor& accepted) {
+        spec::SpeculativeSamplerOutput sampled;
+        sampled.accept_len = accepted;
+        auto ready         = cuda_graph::makeGraphEvent();
+        ready.record(cuda_graph::graphGetCurrentStream());
+        executor.collectDecodeMetrics(groups, ready, sampled, totals, 0, rates, lengths, 20);
+        ASSERT_FALSE(executor.pending_accept_len_metrics_.empty());
+        executor.pending_accept_len_metrics_.back().ready_event->synchronize();
+        executor.collectPendingDecodeMetrics(totals);
+    };
+    // Row 0 accepts the first tail and rejects the next. Row 1 accepts its only tail.
+    // The forced row would contribute another accepted tail if it leaked into calibration.
+    collect(torch::tensor({8, 6, 0, 6}, i32), torch::tensor({7, 7, 1, 7}, i32));
+    ASSERT_TRUE(totals.sp_engine_collector.ngram_tail_tokens);
+    const auto& counts = *totals.sp_engine_collector.ngram_tail_tokens;
+    EXPECT_EQ(counts.selected, 4);
+    EXPECT_EQ(counts.attempted, 3);
+    EXPECT_EQ(counts.accepted, 2);
+    // Row 0 rejects before the tail. Row 1 reaches its first tail and rejects it.
+    collect(torch::tensor({7, 7, 0, 6}, i32), torch::tensor({1, 6, 1, 7}, i32));
+    EXPECT_EQ(counts.selected, 8);
+    EXPECT_EQ(counts.attempted, 4);
+    EXPECT_EQ(counts.accepted, 2);
 }
 #endif
 

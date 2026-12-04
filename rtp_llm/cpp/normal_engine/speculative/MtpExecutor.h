@@ -111,6 +111,7 @@ protected:
     static bool dsparkPrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
     static bool dsparkDraftGraphAllowed(bool is_dspark, RoleType role_type);
     struct AcceptLenMetricsSnapshot {
+        std::optional<DSparkNgramTailTokenCounts> ngram_tail_tokens;
         int64_t total_accept_len             = 0;
         int64_t total_stream_num             = 0;
         int64_t total_propose_token_num      = 0;
@@ -388,7 +389,8 @@ private:
         torch::Tensor                 confidence_gpu;
         torch::Tensor                 confidence_cpu;
         torch::Tensor                 confidence_lengths_cpu;
-        std::vector<torch::Tensor>    host_inputs;
+        torch::Tensor                 confidence_eligible_cpu;
+        torch::Tensor                 confidence_lengths_input_cpu;
         std::vector<int32_t>          row_priorities;
         std::shared_ptr<torch::Event> ready_event;
         int64_t                       total_stream_num             = 0;

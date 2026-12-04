@@ -686,6 +686,26 @@ MtpExecutor::AcceptLenMetricsSnapshot MtpExecutor::consumePendingAcceptLenMetric
         snapshot.total_stream_num += pending.total_stream_num;
         snapshot.total_propose_token_num += pending.total_propose_token_num;
         snapshot.total_verify_draft_token_num += pending.total_verify_draft_token_num;
+        if (dspark_ngram_tail_ && pending.confidence_lengths_cpu.defined()) {
+            // These host buffers already share the completion event checked above.
+            // accept_len includes the bonus/replacement. The first rejected draft is still attempted.
+            const auto* lengths  = pending.confidence_lengths_cpu.data_ptr<int32_t>();
+            const auto* accepted = pending.accept_len_rows_cpu.data_ptr<int64_t>();
+            const auto* eligible = pending.confidence_eligible_cpu.data_ptr<bool>();
+            if (!snapshot.ngram_tail_tokens) {
+                snapshot.ngram_tail_tokens.emplace();
+            }
+            auto&      counts = *snapshot.ngram_tail_tokens;
+            const auto neural = static_cast<int64_t>(propose_step_);
+            for (int64_t row = 0; row < pending.confidence_lengths_cpu.numel(); ++row) {
+                if (eligible[row] && lengths[row] > neural) {
+                    const int64_t selected = lengths[row] - neural;
+                    counts.selected += selected;
+                    counts.attempted += std::clamp<int64_t>(accepted[row] - neural, 0, selected);
+                    counts.accepted += std::clamp<int64_t>(accepted[row] - 1 - neural, 0, selected);
+                }
+            }
+        }
         if (pending.confidence_cpu.defined() && Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
             const auto stats     = pending.confidence_cpu.accessor<float, 2>();
             double     attempted = 0.0;
@@ -760,6 +780,14 @@ void MtpExecutor::collectPendingDecodeMetrics(MtpMetricsCollector& metrics_colle
     sp.total_verify_draft_token_num =
         std::max<int64_t>(sp.total_verify_draft_token_num, 0) + snapshot.total_verify_draft_token_num;
     sp.spec_steps = verify_width_;
+    if (snapshot.ngram_tail_tokens) {
+        if (!sp.ngram_tail_tokens) {
+            sp.ngram_tail_tokens.emplace();
+        }
+        sp.ngram_tail_tokens->selected += snapshot.ngram_tail_tokens->selected;
+        sp.ngram_tail_tokens->attempted += snapshot.ngram_tail_tokens->attempted;
+        sp.ngram_tail_tokens->accepted += snapshot.ngram_tail_tokens->accepted;
+    }
     metrics_collector.executor_collector.execute_token_size += snapshot.total_accept_len;
     for (const auto& [priority, count] : snapshot.accept_len_by_priority) {
         metrics_collector.accepted_token_num_by_priority[priority] += count;
@@ -2011,6 +2039,16 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         }
         dspark_verify_plan = runDSparkProposal(
             proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
+
+        if (dspark_ngram_tail_ && dspark_verify_budget_ > 0 && !dspark_verify_plan.request_ids.empty()) {
+            // prepareStreams removes fake rows from a real batch. A pure alignment round has no request IDs.
+            auto&         collector            = metrics_collector.sp_engine_collector;
+            const int64_t real_rows            = dspark_verify_plan.request_ids.size();
+            collector.ngram_ready_rows         = dspark_verify_plan.ngram.ready.size();
+            collector.ngram_pending_rows       = dspark_verify_plan.ngram.pending.size();
+            collector.ngram_max_pending_rounds = dspark_verify_plan.ngram.max_pending_rounds;
+            collector.ngram_missing_lease_rows = real_rows - collector.ngram_ready_rows - collector.ngram_pending_rows;
+        }
 
         {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_dspark_target_and_tp_sync)");
@@ -3378,14 +3416,14 @@ void MtpExecutor::collectDecodeMetrics(const StreamGroups&                      
                                && speculative_sampler_output.processor_errors[row].has_value();
             eligible_cpu.data_ptr<bool>()[row++] = !stream->forceSpAccept() && !error;
         }
-        pending.host_inputs.push_back(eligible_cpu);
+        pending.confidence_eligible_cpu = eligible_cpu;
         auto eligible      = eligible_cpu.to(confidence_rates.device(), /*non_blocking=*/true);
         auto valid_lengths = confidence_valid_lengths;
         if (valid_lengths.defined() && !valid_lengths.is_cuda()) {
             auto lengths_cpu =
                 torch::empty(valid_lengths.sizes(), valid_lengths.options().dtype(torch::kInt32).pinned_memory(true));
             lengths_cpu.copy_(valid_lengths);
-            pending.host_inputs.push_back(lengths_cpu);
+            pending.confidence_lengths_input_cpu = lengths_cpu;
             valid_lengths = lengths_cpu.to(confidence_rates.device(), /*non_blocking=*/true);
         }
         if (!valid_lengths.defined()) {
