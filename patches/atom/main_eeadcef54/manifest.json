@@ -4,7 +4,7 @@
   "components": {
     "atom": {
       "patch": "rtp_qwen4.patch",
-      "patch_sha256": "7d82d2329afd4e22864124f9c5647003422f5567171e7ffc2a3a144dd00d75b8",
+      "patch_sha256": "02bbc1cdc35df90ab5ef2eabf75f615c4573df06f7a94435646305f54c4945e0",
       "source_files_sha256": {
         "atom/model_ops/attention_gdn.py": "60974b4e127e90de9daa74fd6112052d633a6c6408b7f61eb10f247ad49e36af",
         "atom/model_ops/attentions/qwen4_exp_attn.py": "51d1672b417c91c5324f87e0beaf7299db1a7b89349115e677d889e46f91a0d3",
@@ -85,7 +85,7 @@
         "atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py": "6017aa94da9508eecec13d0748ed8ae75cfbe6d30beb8dd3946075fae8eee1fc",
         "atom/plugin/rtpllm/utils/forward_context.py": "d039ef92a40bf58fc612885f679982f1d5985639411f135c73305d0a93b098d3",
         "atom/plugin/rtpllm/utils/linear_double_buffer.py": "691011611834cf6c2aa6717b08e5a3a39f0f07fc135d50f848529fc836d46122",
-        "atom/plugin/rtpllm/utils/qwen4_exp_context.py": "ec18daea129767565a7c47ea270e53a9bf600efd5286c85e35b4a8cc8edb83ee",
+        "atom/plugin/rtpllm/utils/qwen4_exp_context.py": "0c7b07ae633185d111fb97e330992b77480d84eb93243e9f8b37495fa64104e9",
         "atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py": "cf9e8be40c102c2c851bdd6cc214497195efca6fbdbef65876699a9600f34624",
         "atom/plugin/rtpllm/utils/qwen4_verify_route.hip": "f0c1803cb52ce598dde090faf7ad78116f575598804579ddaf79249ef8f7779f",
         "atom/plugin/rtpllm/utils/replay_hybrid.py": "8864542e137735d8b8a13f694bc00b2aa2d7cb9dc63a4cde0f689cd20d42a19c",

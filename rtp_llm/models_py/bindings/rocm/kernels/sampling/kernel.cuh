@@ -1259,7 +1259,7 @@ TopKRenormProbKernel(DType* probs, DType* renormed_prob, IdType* top_k_arr, uint
 namespace detail {
 
 constexpr uint32_t kRadixTopPBins     = 1024;
-constexpr uint32_t kRadixTopPMaxBatch = 32;
+constexpr uint32_t kRadixTopPMaxBatch = 64;
 constexpr uint32_t kRadixTopPSplit    = 16;
 
 struct RadixTopPWorkspace {
@@ -1664,7 +1664,7 @@ hipError_t TopKRenormProb(DType*      probs,
 
 namespace detail {
 
-constexpr uint32_t kMultiCtaMaxBatch = 32;
+constexpr uint32_t kMultiCtaMaxBatch = 64;
 constexpr uint32_t kMultiCtaSplit    = 16;
 
 struct MultiCtaSamplingWorkspace {

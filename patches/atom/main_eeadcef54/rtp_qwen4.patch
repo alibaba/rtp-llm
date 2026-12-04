@@ -3697,7 +3697,7 @@ index 0000000..ee312f8
 +        metadata.rtp_ssm_non_spec_indices = reads
 +        runtime._linear_db_transaction.clear()
 diff --git a/atom/plugin/rtpllm/utils/qwen4_exp_context.py b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
-index 27056ec..a905f75 100644
+index 27056ec..2c1d8e5 100644
 --- a/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 +++ b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 @@ -6,6 +6,8 @@ from collections.abc import Iterator
@@ -4293,7 +4293,7 @@ index 27056ec..a905f75 100644
              metadata.qsa_metadata = Qwen4ExpQSAMetadata(
                  block_tables=full_blocks,
                  slot_mapping=slots,
-@@ -793,12 +1034,111 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -793,12 +1034,106 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                  logical_positions=logical,
                  seq_lens=metadata.context_lens,
                  max_seq_len=int(metadata.max_seqlen_k),
@@ -4318,21 +4318,16 @@ index 27056ec..a905f75 100644
 +            role = str(runtime.parallelism_config.role_type).rsplit(".", 1)[-1]
 +            single_verify = (
 +                gdn_metadata is not None
-+                and (gdn_metadata.num_spec_decodes in (1, 2)
-+                     or (role == "PDFUSION" and gdn_metadata.num_spec_decodes in (4, 8, 16)))
-+                and (
-+                    gdn_metadata.num_spec_decode_tokens == 4 * gdn_metadata.num_spec_decodes
-+                    or (role == "PDFUSION" and gdn_metadata.num_spec_decodes in (1, 2, 4, 8, 16)
-+                        and gdn_metadata.num_spec_decode_tokens in (
-+                            2 * gdn_metadata.num_spec_decodes, 3 * gdn_metadata.num_spec_decodes
-+                        ))
++                and gdn_metadata.num_spec_decodes in (1, 2, 3, 4, 6, 8, 12, 16)
++                and gdn_metadata.num_spec_decode_tokens in (
++                    2 * gdn_metadata.num_spec_decodes,
++                    3 * gdn_metadata.num_spec_decodes,
++                    4 * gdn_metadata.num_spec_decodes,
 +                )
 +                and not runtime._rtp_model_config.is_mtp
-+                and (
-+                    role == "DECODE"
-+                    or (role == "PDFUSION" and FUSION_VERIFY_MOE
-+                        and gdn_metadata.num_prefills == 0 and gdn_metadata.num_decodes == 0)
-+                )
++                and gdn_metadata.num_prefills == 0
++                and gdn_metadata.num_decodes == 0
++                and (role == "DECODE" or (role == "PDFUSION" and FUSION_VERIFY_MOE))
 +            )
 +            # The MTP draft is a single QSA layer with no PLE cache groups.
 +            # Keep its QSA metadata live through forward without binding PLE.

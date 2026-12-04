@@ -152,21 +152,46 @@ def rocm_per_token_quant_fp8(
     return x_q, x_s
 
 
+_DRAFT_LM_HEAD_BUCKETS = (1, 2, 4, 8, 16, 32, 64)
+
+
+def _draft_lm_head_bucket(rows: int) -> int:
+    for b in _DRAFT_LM_HEAD_BUCKETS:
+        if rows <= b:
+            return b
+    return rows
+
+
 def prepare_draft_lm_head(weight):
     """Pack one FP8 row per output channel before ATOM draft graph capture."""
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle
     from aiter.ops.quant import per_token_quant_hip
     from aiter.ops.shuffle import shuffle_weight
 
     if "MI308X" not in torch.cuda.get_device_properties(weight.device).name:
         return None
     q, scale = per_token_quant_hip(weight.contiguous(), quant_dtype=torch.float8_e4m3fnuz)
-    return shuffle_weight(q), scale
+    shuffled = shuffle_weight(q)
+    # Warm up power-of-2 bucket shapes once so dynamic uncaptured batch sizes
+    # (e.g. M=3,5,6,7,9..15 in Draft Step 0) never trigger aiter first-hit stalls.
+    dummy_k = weight.shape[1]
+    dummy_x = torch.zeros((_DRAFT_LM_HEAD_BUCKETS[-1], dummy_k), dtype=torch.bfloat16, device=weight.device)
+    for b in _DRAFT_LM_HEAD_BUCKETS:
+        dq, dsc = per_token_quant_hip(dummy_x[:b], quant_dtype=torch.float8_e4m3fnuz)
+        gemm_a8w8_bpreshuffle(dq, shuffled, dsc, scale)
+    return shuffled, scale
 
 
 def project_draft_lm_head(hidden, weight, scales):
     """Quantize the current activation per token and return local BF16 logits."""
-    from aiter.ops.quant import per_token_quant_hip
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle
+    from aiter.ops.quant import per_token_quant_hip
 
+    rows = hidden.shape[0]
+    bucket = _draft_lm_head_bucket(rows)
+    if bucket != rows:
+        padded = torch.nn.functional.pad(hidden.contiguous(), (0, 0, 0, bucket - rows))
+        q, scale = per_token_quant_hip(padded, quant_dtype=torch.float8_e4m3fnuz)
+        return gemm_a8w8_bpreshuffle(q, weight, scale, scales)[:rows]
     q, scale = per_token_quant_hip(hidden.contiguous(), quant_dtype=torch.float8_e4m3fnuz)
     return gemm_a8w8_bpreshuffle(q, weight, scale, scales)
