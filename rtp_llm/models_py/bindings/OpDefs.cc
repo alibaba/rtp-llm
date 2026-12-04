@@ -248,6 +248,32 @@ void registerPyOpDefs(pybind11::module& m) {
             "mm_extra_input", &PyMultimodalInputs::mm_extra_input, "Multimodal model-specific extra input tensor")
         .def("__repr__", [](const PyMultimodalInputs& self) { return "PyMultimodalInputs"; });
 
+    using rtp_llm::DecodeExecution;
+    using rtp_llm::DecodeExecutionMode;
+    using rtp_llm::DecodeExecutionPhase;
+    pybind11::enum_<DecodeExecutionMode>(m, "DecodeExecutionMode")
+        .value("EAGER", DecodeExecutionMode::EAGER)
+        .value("GRAPH", DecodeExecutionMode::GRAPH);
+    pybind11::enum_<DecodeExecutionPhase>(m, "DecodeExecutionPhase")
+        .value("TARGET", DecodeExecutionPhase::TARGET)
+        .value("TARGET_VERIFY", DecodeExecutionPhase::TARGET_VERIFY)
+        .value("MTP_DRAFT", DecodeExecutionPhase::MTP_DRAFT)
+        .value("MTP_COMMIT", DecodeExecutionPhase::MTP_COMMIT)
+        .value("DSPARK_PROPOSAL", DecodeExecutionPhase::DSPARK_PROPOSAL)
+        .value("DSPARK_COMMIT", DecodeExecutionPhase::DSPARK_COMMIT);
+    pybind11::class_<DecodeExecution>(m, "DecodeExecution")
+        .def(pybind11::init([](DecodeExecutionMode mode, DecodeExecutionPhase phase, int bucket, int token_width) {
+                 return DecodeExecution{mode, phase, bucket, token_width};
+             }),
+             pybind11::arg("mode"),
+             pybind11::arg("phase"),
+             pybind11::arg("bucket"),
+             pybind11::arg("token_width"))
+        .def_readonly("mode", &DecodeExecution::mode)
+        .def_readonly("phase", &DecodeExecution::phase)
+        .def_readonly("bucket", &DecodeExecution::bucket)
+        .def_readonly("token_width", &DecodeExecution::token_width);
+
     pybind11::class_<PyModelInputs>(m, "PyModelInputs")
         .def(pybind11::init<>())
         .def(pybind11::init([](torch::Tensor       input_ids,
@@ -288,6 +314,8 @@ void registerPyOpDefs(pybind11::module& m) {
                        &PyModelInputs::engram_token_windows_host,
                        "CP-local host history retained only for normal prefill")
         .def_readwrite("expert_token_counts", &PyModelInputs::expert_token_counts)
+        .def_readwrite("decode_execution", &PyModelInputs::decode_execution)
+        .def_readwrite("decode_row_validity", &PyModelInputs::decode_row_validity)
         .def_readwrite("input_ids", &PyModelInputs::input_ids, "Input token IDs tensor")
         .def_readwrite("input_ids_host", &PyModelInputs::input_ids_host, "Optional host input token IDs")
         .def_readwrite("text_tokens_mask_host", &PyModelInputs::text_tokens_mask_host, "Optional host text token mask")

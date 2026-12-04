@@ -32,7 +32,8 @@ public:
                             const CacheConfig&                 cache_config,
                             const SpeculativeExecutionConfig&  sp_config,
                             bool                               warm_up,
-                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr):
+                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr,
+                            bool                               agreed_decode            = false):
         NormalBatchStreamProcessor(model_config,
                                    pd_sep_config,
                                    profiling_debug_logging_config,
@@ -45,7 +46,8 @@ public:
         is_dspark_(sp_config.type == SP_TYPE_DSPARK),
         is_block_draft_(isBlockDraftType(sp_config.type)),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
-        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
+        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor),
+        agreed_decode_(agreed_decode) {}
 
     mtp::DraftInputLayout draftInputLayout() const;
 
@@ -238,5 +240,6 @@ protected:
     // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
     // introduced on the scheduling thread.
     mtp::DSparkProposeInputBuffers dspark_propose_input_buffers_;
+    bool                           agreed_decode_ = false;
 };
 }  // namespace rtp_llm

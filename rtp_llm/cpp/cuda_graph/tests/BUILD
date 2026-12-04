@@ -52,6 +52,16 @@ cc_test(
 ]
 
 cc_test(
+    name = "decode_execution_test",
+    srcs = ["decode_execution_test.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cuda_graph:decode_execution",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "combo_position_ids_validation_test",
     srcs = ["combo_position_ids_validation_test.cc"],
     copts = copts(),
@@ -345,4 +355,18 @@ py_test(
     env = {"TEST_USING_DEVICE": "CUDA", "LOAD_METHOD": "scratch"},
     tags = ["RTX_5000_PRO_CU13"],
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+)
+
+py_test(
+    name = "cuda_graph_agreed_decode_test",
+    srcs = ["cuda_graph_agreed_decode_test.py", "cuda_graph_tagged_cache_test.py"],
+    data = [":test_cuda_graph_runner", "//:th_transformer"],
+    deps = [":cuda_graph_test_utils", "//rtp_llm/models_py:modules", "//rtp_llm/test/model_test/test_util:test_util"],
+    env = {"TEST_USING_DEVICE": "CUDA", "LOAD_METHOD": "scratch"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

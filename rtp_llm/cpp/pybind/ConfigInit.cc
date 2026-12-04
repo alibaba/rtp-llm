@@ -1127,6 +1127,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       [](py::object) { return HWKernelConfig::kGenerationPrefillCudaGraphMaxRequests; })
         .def_readwrite("use_swizzleA", &HWKernelConfig::use_swizzleA)
         .def_readwrite("enable_cuda_graph", &HWKernelConfig::enable_cuda_graph)
+        .def_readwrite("enable_agreed_dp_decode", &HWKernelConfig::enable_agreed_dp_decode)
         .def_readwrite("enable_dynamic_decode_backend", &HWKernelConfig::enable_dynamic_decode_backend)
         .def_readwrite("dyn_decode_gate_thresholds", &HWKernelConfig::dyn_decode_gate_thresholds)
         .def_readwrite("enable_cuda_graph_debug_mode", &HWKernelConfig::enable_cuda_graph_debug_mode)
@@ -1169,12 +1170,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.glm5_eh_fusion,
                                       self.glm5_cmp_moe_dual_stream,
                                       self.fused_router_pad,
-                                      self.glm5_cp_defer_padded_scatter);
+                                      self.glm5_cp_defer_padded_scatter,
+                                      self.enable_agreed_dp_decode);
             },
             [](py::tuple t) {
                 if (t.size() != 5 && t.size() != 7 && t.size() != 8 && t.size() != 9 && t.size() != 10 && t.size() != 11
                     && t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
-                    && t.size() != 20)
+                    && t.size() != 20 && t.size() != 21)
                     throw std::runtime_error("Invalid state!");
                 HWKernelConfig c;
                 try {
@@ -1212,13 +1214,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                             c.glm5_cp_opt         = t[13].cast<bool>();
                             c.enable_glm5_cmp     = t[14].cast<bool>();
                         }
-                        if (t.size() == 20) {
+                        if (t.size() == 21) {
+                            c.enable_agreed_dp_decode = t[20].cast<bool>();
+                        }
+                        if (t.size() >= 20) {
                             c.glm5_cp_defer_padded_scatter = t[19].cast<bool>();
                         }
                         if (t.size() >= 19) {
-                            c.glm5_eh_fusion = t[16].cast<bool>();
+                            c.glm5_eh_fusion           = t[16].cast<bool>();
                             c.glm5_cmp_moe_dual_stream = t[17].cast<bool>();
-                            c.fused_router_pad = t[18].cast<bool>();
+                            c.fused_router_pad         = t[18].cast<bool>();
                         }
                         if (t.size() >= 16) {
                             c.indexer_fused_topk = t[15].cast<bool>();

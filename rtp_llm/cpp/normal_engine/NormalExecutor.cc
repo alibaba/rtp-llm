@@ -81,7 +81,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                std::function<void()>                  profile_step_finish,
                                bool                                   allow_cuda_graph,
                                bool                                   accuracy_check_mode,
-                               bool                                   dynamic_decode_enabled):
+                               bool                                   dynamic_decode_enabled,
+                               AgreedDecodeExecution*                 agreed_decode_execution):
     Executor(),
     cache_manager_(cache_manager),
     warm_up_(warm_up),
@@ -166,10 +167,11 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          cache_manager,
          is_propose_ ? std::make_optional(propose_model_index_) : std::nullopt,
          params.model_config_.hc_mult});
-    model_init_params.owns_py_model = !warm_up_ && !accuracy_check_mode_;
-    model_init_params.metrics_reporter = metrics_reporter_;
-    model_init_params.quant_algo       = params.model_config_.quant_algo;
-    model_init_params.eplb_config      = params.eplb_config;
+    model_init_params.agreed_decode_execution = agreed_decode_execution;
+    model_init_params.owns_py_model           = !warm_up_ && !accuracy_check_mode_;
+    model_init_params.metrics_reporter        = metrics_reporter_;
+    model_init_params.quant_algo              = params.model_config_.quant_algo;
+    model_init_params.eplb_config             = params.eplb_config;
     if (accuracy_check_mode_) {
         model_init_params.eplb_config = EPLBConfig{};
     } else if (warm_up_) {
@@ -626,6 +628,11 @@ void NormalExecutor::reportMetrics(const StreamGroups&                        st
     }
 }
 
+void NormalExecutor::syncMutableStreamState() {
+    if (useStreamAsync()) {
+        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+    }
+}
 bool NormalExecutor::useStreamAsync() const {
     if (accuracy_check_mode_) {
         return false;

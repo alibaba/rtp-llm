@@ -174,14 +174,22 @@ cc_library(
 )
 
 cc_library(
+    name = "agreed_decode_execution",
+    hdrs = ["AgreedDecodeExecution.h"],
+    deps = ["//rtp_llm/cpp/cuda_graph:decode_execution"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "models",
     hdrs = glob([
         "*.h",
-    ], exclude = ["ModelInputsLogger.h", "ModelTypes.h"]),
+    ], exclude = ["AgreedDecodeExecution.h", "ModelInputsLogger.h", "ModelTypes.h"]),
     srcs = glob([
         "*.cc",
     ], exclude = ["ModelInputsLogger.cc"]),
     deps = [
+        ":agreed_decode_execution",
         "//rtp_llm/models_py/bindings/core:sampling_params_hdr",
         ":model_inputs_logger",
         "//rtp_llm/cpp/models/prefill_progress",

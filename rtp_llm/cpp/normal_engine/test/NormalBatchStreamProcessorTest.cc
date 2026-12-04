@@ -4345,7 +4345,7 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testPackedSwaMiddleChunkMasksPadd
 }
 
 TEST_F(ChunkedPrefillBatchStreamProcessorTest, testUnborrowedCpSlicedSwaMiddleChunkDefersPublication) {
-    auto runCase = [&](CpBlockSliceMode slice_mode, bool cp_sharded) {
+    auto runCase = [&](CpBlockSliceMode slice_mode, bool cp_sharded) -> std::pair<BlockIndicesType, BlockIndicesType> {
         CacheConfig cache_config;
         cache_config.layer_num              = 1;
         cache_config.seq_size_per_block     = 128;
@@ -4391,12 +4391,18 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testUnborrowedCpSlicedSwaMiddleCh
         TensorHolder holder;
         auto         mid = processor.gatherModelInput(StreamGroups({stream}), holder);
         EXPECT_TRUE(mid.ok()) << mid.status().ToString();
+        if (!mid.ok()) {
+            return {};
+        }
         auto mid_ids = toVec<int32_t>(mid.value().kv_cache_block_id[0][0]);
 
         stream->advanceChunk();
         stream->setChunkSize(72);  // final chunk
         auto fin = processor.gatherModelInput(StreamGroups({stream}), holder);
         EXPECT_TRUE(fin.ok()) << fin.status().ToString();
+        if (!fin.ok()) {
+            return {};
+        }
         auto fin_ids = toVec<int32_t>(fin.value().kv_cache_block_id[0][0]);
         return std::pair{mid_ids, fin_ids};
     };

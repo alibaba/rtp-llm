@@ -49,6 +49,9 @@ enum class DraftInputLayout {
 /** Fixed-width inputs avoid host synchronization on accept_len in device-state mode. */
 DraftInputLayout selectDraftInputLayout(bool device_state_enabled);
 
+// Dense commit layout holds all verification lanes but writes only the accepted prefix.
+torch::Tensor acceptedDecodeLanes(const torch::Tensor& accept_len, int64_t batch_size, int64_t width);
+
 /** Target work may still read prefill inputs while sampling is pending; build shift-and-append tokens on CUDA
  * in separate storage and replace positions without modifying their source aliases.
  * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned. */

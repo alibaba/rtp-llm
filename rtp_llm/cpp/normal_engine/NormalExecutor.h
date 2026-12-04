@@ -18,25 +18,28 @@ namespace rtp_llm {
 
 class KVCacheManager;
 class ModelInputsLogger;
+class AgreedDecodeExecution;
 struct GptModelInitParams;
 
 class NormalExecutor: public Executor {
 public:
     explicit NormalExecutor(const EngineInitParams&                params,
                             const std::shared_ptr<KVCacheManager>& cache_manager,
-                            bool                                   warm_up                = false,
-                            bool                                   is_propose             = false,
-                            int                                    propose_model_index    = 0,
-                            std::function<void()>                  profile_step_start     = nullptr,
-                            std::function<void()>                  profile_step_finish    = nullptr,
-                            bool                                   allow_cuda_graph       = true,
-                            bool                                   accuracy_check_mode    = false,
-                            bool                                   dynamic_decode_enabled = false);
+                            bool                                   warm_up                 = false,
+                            bool                                   is_propose              = false,
+                            int                                    propose_model_index     = 0,
+                            std::function<void()>                  profile_step_start      = nullptr,
+                            std::function<void()>                  profile_step_finish     = nullptr,
+                            bool                                   allow_cuda_graph        = true,
+                            bool                                   accuracy_check_mode     = false,
+                            bool                                   dynamic_decode_enabled  = false,
+                            AgreedDecodeExecution*                 agreed_decode_execution = nullptr);
     ~NormalExecutor();
     ModelBase* getModel() {
         return model_.get();
     }
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
+    void         syncMutableStreamState() override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
     void         reportMetrics(const StreamGroups&                        stream_groups,

@@ -1,7 +1,8 @@
 #pragma once
 
-#include <functional>
+#include <cstdint>
 #include <deque>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -26,6 +27,7 @@ namespace rtp_llm {
 enum class ModelInputsModelRole;
 
 class ModelInputsLogger;
+class AgreedDecodeExecution;
 
 struct MtpMetricsCollector {
     std::unique_ptr<FrontendMetricsStep<GenerateStreamPtr>> frontend_prefill_step;
@@ -43,13 +45,18 @@ struct MtpMetricsCollector {
 
 class MtpExecutor: public Executor {
 public:
+    static bool isPrefillPhaseStream(const GenerateStreamPtr& stream);
+    static void validateAndFilterStreams(std::list<GenerateStreamPtr>& streams, RoleType role_type);
+
     explicit MtpExecutor(const EngineInitParams&                        params,
                          std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
-                         int32_t                                        kv_cache_group_num = 1,
-                         bool                                           warm_up            = false);
+                         int32_t                                        kv_cache_group_num      = 1,
+                         bool                                           warm_up                 = false,
+                         AgreedDecodeExecution*                         agreed_decode_execution = nullptr);
 
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
+    void         syncMutableStreamState() override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
 
@@ -449,6 +456,7 @@ private:
 
     std::function<void()>     before_model_forward_;
     std::function<void()>     after_model_forward_;
-    bool                      profile_work_started_ = false;
+    AgreedDecodeExecution*    agreed_decode_execution_ = nullptr;
+    bool                      profile_work_started_  = false;
 };
 }  // namespace rtp_llm

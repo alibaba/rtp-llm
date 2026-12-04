@@ -81,6 +81,7 @@ cc_library(
         "//rtp_llm/cpp/metrics:metrics",
         "//rtp_llm/cpp/engine_base:weights_converter",
         "//rtp_llm/cpp/models",
+        "//rtp_llm/cpp/models:agreed_decode_execution",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/models_py/bindings/common",
