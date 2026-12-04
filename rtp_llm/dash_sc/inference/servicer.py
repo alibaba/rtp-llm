@@ -66,6 +66,7 @@ from rtp_llm.dash_sc.codec import (
     DASH_ERROR_AUTO_TPM_PREEMPTED,
     DASH_ERROR_BAD_REQUEST,
     DASH_ERROR_CAPACITY,
+    DASH_ERROR_DATA_INSPECTION,
     DASH_ERROR_INTERNAL,
     DASH_ERROR_INVALID_OUTPUT,
     DASH_ERROR_RESOURCE_EXHAUSTED,
@@ -334,13 +335,13 @@ def _dash_error_mapping_for_ft_exception(
     """
 
     exception_type = exc.exception_type
+    if exception_type == ExceptionType.MM_DOWNLOAD_FAILED:
+        return _DashFtErrorMapping(DASH_ERROR_BAD_REQUEST, exc.message)
     if exception_type in (
         ExceptionType.UNSAFE_INPUT_CONTENT,
         ExceptionType.UNSAFE_OUTPUT_CONTENT,
     ):
-        return _DashFtErrorMapping(
-            DASH_ERROR_BAD_REQUEST, f"DataInspectionFailed: {exc.message}"
-        )
+        return _DashFtErrorMapping(DASH_ERROR_DATA_INSPECTION, exc.message)
     raw_reason = getattr(
         exc,
         "admission_reject_reason",
@@ -772,7 +773,7 @@ def _prepare_v41_image_request(request, input_ids, processor_config, images=None
                 remaining = download_deadline - time.monotonic()
                 if remaining <= 0:
                     raise FtRuntimeException(
-                        ExceptionType.CONNECT_TIMEOUT,
+                        ExceptionType.MM_DOWNLOAD_FAILED,
                         "Multimodal download deadline exceeded",
                     )
                 started = time.monotonic()
@@ -838,13 +839,9 @@ def _prepare_v41_image_request(request, input_ids, processor_config, images=None
                         ) from error
                     remaining = download_deadline - time.monotonic()
                     if attempt == 2 or remaining <= 0:
-                        code = (
-                            ExceptionType.CONNECT_TIMEOUT
-                            if isinstance(error, (requests.Timeout, ReadTimeoutError))
-                            else ExceptionType.MM_DOWNLOAD_TEMPORARY
-                        )
                         raise FtRuntimeException(
-                            code, "Temporary multimodal download failure"
+                            ExceptionType.MM_DOWNLOAD_FAILED,
+                            "Temporary multimodal download failure",
                         ) from error
                     time.sleep(min(0.2 * 2**attempt, remaining))
         return downloaded[url]
@@ -1306,10 +1303,10 @@ async def iter_real_model_stream_infer(
             max_token_id=max_id,
             prompt_token_fallback=prompt_length,
             image_tokens=image_tokens,
-            image_tokens_from_backend=v41_image_token_id is not None,
         )
         chunk_idx = 0
         phase2_needed = False
+        phase1_image_tokens = None
         # One-shot guard: ``phase2_triggered`` flips True the instant we
         # commit to phase-2 (before the ``await backend_visitor.enqueue``
         # below). It pins the invariant "at most ONE phase-2 enqueue per
@@ -1492,6 +1489,8 @@ async def iter_real_model_stream_infer(
                     yield (
                         (eos_response, stats) if yield_access_stats else eos_response
                     )
+                # A terminate-only handoff may carry usage without emitting a frame.
+                phase1_image_tokens = response_builder.resolve_image_tokens(aux_info)
                 phase2_needed = will_do_phase2
                 break
             cumulative_sent_ids.extend(ids_for_accounting)
@@ -1685,7 +1684,7 @@ async def iter_real_model_stream_infer(
                 eos_token_id=eos_id,
                 max_token_id=max_id,
                 image_tokens=image_tokens,
-                image_tokens_from_backend=v41_image_token_id is not None,
+                previous_image_tokens=phase1_image_tokens,
             )
             phase2_cumulative_sent_ids: list[int] = []
 
@@ -1758,6 +1757,7 @@ async def iter_real_model_stream_infer(
                 out_py = go.generate_outputs[0]
                 generated_ids = _token_ids_list_from_generate_output(out_py)
                 if not generated_ids and not out_py.finished:
+                    phase2_response_builder.resolve_image_tokens(out_py.aux_info)
                     continue
                 resp, stats = _build_phase2_response(go)
                 yield (resp, stats) if yield_access_stats else resp
@@ -1846,6 +1846,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         rank_id: Optional[int] = None,
         repetition_monitor_config: Optional[RequestRepetitionMonitorConfig] = None,
         grammar_validator: Optional[GrammarValidator] = None,
+        model_type: str | None = None,
         v41_processor_config=None,
         v41_image_token_id: Optional[int] = None,
         max_seq_len: Optional[int] = None,
@@ -1892,6 +1893,11 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # Optional admission-time grammar check. ``None`` keeps the legacy behaviour
         # (invalid grammars surface as an engine-side error mid-stream).
         self._grammar_validator = grammar_validator
+        self._model_type = (
+            "deepseek_v41"
+            if v41_processor_config is not None or v41_image_token_id is not None
+            else model_type
+        )
         self._v41_processor_config = v41_processor_config
         self._v41_image_token_id = v41_image_token_id
         self._enable_fake_first_packet = os.environ.get(
@@ -2170,12 +2176,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         parse_dash_sc_grpc_request(
                             request,
                             invocation_metadata=invocation_metadata or (),
-                            model_type=(
-                                "deepseek_v41"
-                                if self._v41_processor_config is not None
-                                or self._v41_image_token_id is not None
-                                else None
-                            ),
+                            model_type=self._model_type,
                         )
                     )
                     record.frontend_metric_state.set_priority(
@@ -2187,14 +2188,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     mm_inputs = (
                         []
                         if self._v41_processor_config is not None
-                        else _build_mm_inputs_from_request(
-                            request,
-                            (
-                                "deepseek_v41"
-                                if self._v41_image_token_id is not None
-                                else None
-                            ),
-                        )
+                        else _build_mm_inputs_from_request(request, self._model_type)
                     )
                     traceparent_new = _lookup_ds_request_control(
                         parse_ds_header_attributes(request), "traceparent_new"

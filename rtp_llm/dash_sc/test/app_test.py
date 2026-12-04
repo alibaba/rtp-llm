@@ -250,7 +250,9 @@ class TraceTelemetryLifecycleTest(TestCase):
         with patch.object(
             bg_app, "_is_proxy_mode_enabled", return_value=False
         ), patch.object(
-            bg_app.ModelFactory, "create_model_config", return_value=MagicMock()
+            bg_app.ModelFactory,
+            "create_model_config",
+            return_value=MagicMock(model_type="glm_5"),
         ), patch.object(
             bg_app, "create_backend_rpc_server_visitor", return_value=MagicMock()
         ), patch.object(
@@ -265,7 +267,7 @@ class TraceTelemetryLifecycleTest(TestCase):
             bg_app, "build_think_runtime", return_value=MagicMock()
         ), patch.object(
             bg_app, "DashScInferenceServicer", return_value=MagicMock()
-        ), patch.object(
+        ) as make_servicer, patch.object(
             bg_app.kmonitor, "init"
         ), patch.object(
             bg_app.kmonitor, "start_serving_when_ready"
@@ -278,6 +280,7 @@ class TraceTelemetryLifecycleTest(TestCase):
         ) as shutdown_trace:
             app.start()
 
+        self.assertEqual(make_servicer.call_args.kwargs["model_type"], "glm_5")
         init_trace.assert_called_once_with()
         shutdown_trace.assert_called_once_with()
         app.stop.assert_called_once_with()

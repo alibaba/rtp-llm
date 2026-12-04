@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.glm54_image import image_detail_max_pixels
 from rtp_llm.openai.api_datatype import ContentPart, ContentPartTypeEnum
 from rtp_llm.openai.renderer_factory_register import register_renderer
@@ -55,25 +56,34 @@ class Glm54NativeRenderer(ChatGlm54TextRenderer):
                     ContentPartTypeEnum.image_url,
                     ContentPartTypeEnum.video_url,
                 ):
-                    raise ValueError(
-                        f"GLM Loop does not support {part.type.value} content"
+                    raise FtRuntimeException(
+                        ExceptionType.INVALID_PARAMS,
+                        f"GLM Loop does not support {part.type.value} content",
                     )
                 kind = (
                     "image" if part.type == ContentPartTypeEnum.image_url else "video"
                 )
                 media = getattr(part, kind + "_url")
                 if media is None or not media.url:
-                    raise ValueError(f"GLM {kind} input requires a nonempty URL")
+                    raise FtRuntimeException(
+                        ExceptionType.INVALID_PARAMS,
+                        f"GLM {kind} input requires a nonempty URL",
+                    )
                 marker = marker_prefix + str(len(pending)) + "__"
-                config = (
-                    get_preprocess_config(part.preprocess_config)
-                    if part.preprocess_config is not None
-                    else MMPreprocessConfig()
-                )
-                if kind == "image":
-                    limit = image_detail_max_pixels(media.detail)
-                    if limit > 0 and config.max_pixels <= 0:
-                        config.max_pixels = limit
+                try:
+                    config = (
+                        get_preprocess_config(part.preprocess_config)
+                        if part.preprocess_config is not None
+                        else MMPreprocessConfig()
+                    )
+                    if kind == "image":
+                        limit = image_detail_max_pixels(media.detail)
+                        if limit > 0 and config.max_pixels <= 0:
+                            config.max_pixels = limit
+                except ValueError as error:
+                    raise FtRuntimeException(
+                        ExceptionType.INVALID_PARAMS, str(error)
+                    ) from error
                 pending[marker] = (kind, media.url, config)
                 rewritten.append(
                     ContentPart(type=ContentPartTypeEnum.text, text=marker)

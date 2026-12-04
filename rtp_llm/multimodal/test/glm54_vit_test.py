@@ -76,6 +76,61 @@ class Glm54VitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output width"):
             self.configure(output_width=10)
 
+    def test_image_decode_errors_preserve_their_public_cause(self):
+        from unittest.mock import patch
+
+        from PIL import Image, ImageFile
+
+        from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+        from rtp_llm.config.py_config_modules import VitConfig
+        from rtp_llm.multimodal.mm_error_messages import MMErr
+        from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
+        from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+        encoder = Glm54ImageEmbedding(self.configure().mm_related_params)
+        params = encoder.get_preprocess_params()
+
+        def preprocess(path):
+            media = MultimodalInput(
+                str(path), MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig()
+            )
+            return encoder.preprocess_input([media], VitConfig(), **params)
+
+        with tempfile.TemporaryDirectory() as directory:
+            invalid = Path(directory) / "private-name.png"
+            invalid.write_bytes(b"invalid")
+            with self.assertRaises(FtRuntimeException) as raised:
+                preprocess(invalid)
+            self.assertEqual(
+                raised.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+            )
+            self.assertEqual(
+                raised.exception.message, f"{MMErr.IMG_OPEN}: UnidentifiedImageError"
+            )
+
+            valid = Path(directory) / "small.bmp"
+            Image.new("RGB", (8, 8)).save(valid)
+            truncated = Path(directory) / "truncated.bmp"
+            truncated.write_bytes(valid.read_bytes()[:-30])
+            with patch.object(ImageFile, "LOAD_TRUNCATED_IMAGES", False):
+                with self.assertRaises(FtRuntimeException) as raised:
+                    preprocess(truncated)
+            self.assertEqual(
+                raised.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+            )
+            self.assertEqual(
+                raised.exception.message, f"{MMErr.IMG_OPEN}: truncated image data"
+            )
+
+            with patch.object(Image, "MAX_IMAGE_PIXELS", 16):
+                with self.assertRaises(FtRuntimeException) as raised:
+                    preprocess(valid)
+            self.assertEqual(
+                raised.exception.exception_type,
+                ExceptionType.MM_IMAGE_PIXEL_LIMIT_EXCEEDED,
+            )
+            self.assertIn("64 pixels", raised.exception.message)
+
     def test_still_image_inspection_keeps_original_bytes_and_model_tensors(self):
         import base64
         import io

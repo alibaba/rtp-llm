@@ -1106,6 +1106,24 @@ TEST(RpcErrorCodeTest, InvalidParamsUsesDeclaredRpcEnum) {
     EXPECT_EQ(static_cast<int>(ErrorCode::EXECUTION_EXCEPTION), 606);
 }
 
+TEST(RpcErrorCodeTest, BatchResultsPreserveMultimodalErrors) {
+    for (const auto code : {ErrorCode::MM_LONG_PROMPT_ERROR,
+                            ErrorCode::MM_WRONG_FORMAT_ERROR,
+                            ErrorCode::MM_PROCESS_ERROR,
+                            ErrorCode::MM_EMPTY_ENGINE_ERROR,
+                            ErrorCode::MM_NOT_SUPPORTED_ERROR,
+                            ErrorCode::MM_DOWNLOAD_FAILED,
+                            ErrorCode::MM_REMOTE_RPC_FAILED,
+                            ErrorCode::UNSAFE_INPUT_CONTENT,
+                            ErrorCode::UNSAFE_OUTPUT_CONTENT,
+                            ErrorCode::MM_IMAGE_PIXEL_LIMIT_EXCEEDED}) {
+        SCOPED_TRACE(static_cast<int>(code));
+        const auto wire_code = transErrorCodeToRPC(code);
+        EXPECT_EQ(static_cast<int>(wire_code), static_cast<int>(code));
+        EXPECT_EQ(transRPCErrorCode(wire_code), code);
+    }
+}
+
 TEST(LocalRpcServerTest, UninitializedServerRejectsValidBatchRequests) {
     TestLocalRpcServer  server;
     grpc::ServerContext context;

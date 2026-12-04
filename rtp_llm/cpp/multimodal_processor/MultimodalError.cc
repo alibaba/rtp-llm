@@ -9,7 +9,8 @@ namespace {
 // ExceptionType.CANCELLED_ERROR in rtp_llm/config/exceptions.py.
 constexpr int kPythonCancelledErrorCode = 499;
 
-constexpr std::array<ErrorCode, 13> kMultimodalErrorCodes = {{
+constexpr std::array<ErrorCode, 14> kMultimodalErrorCodes = {{
+    ErrorCode::INVALID_PARAMS,
     ErrorCode::MM_LONG_PROMPT_ERROR,
     ErrorCode::MM_WRONG_FORMAT_ERROR,
     ErrorCode::MM_PROCESS_ERROR,

@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.multimodal.media_network import read_media_source, uses_url_loader
-from rtp_llm.multimodal.mm_error_messages import MMErr, raise_mm
+from rtp_llm.multimodal.mm_error_messages import MMErr, media_error_detail, raise_mm
 from rtp_llm.multimodal.mm_preprocess_result import MMPreprocessResult
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
 from rtp_llm.multimodal.multimodal_mixins.base_multimodal_mixin import (
@@ -694,15 +694,17 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             )
 
         try:
-            image = Image.open(data).convert("RGB")
+            with Image.open(data) as source:
+                image = source.convert("RGB")
         except Image.DecompressionBombError as error:
             raise FtRuntimeException(
                 ExceptionType.MM_IMAGE_PIXEL_LIMIT_EXCEEDED, str(error)
             ) from error
-        except (OSError, ValueError):
-            # Malformed tool-generated images are request errors. Reporting a
-            # Pillow decode failure as 903 makes clients retry the same bytes.
-            raise_mm(MMErr.IMG_OPEN)
+        except (OSError, ValueError) as error:
+            raise FtRuntimeException(
+                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                f"{MMErr.IMG_OPEN}: {media_error_detail(error)}",
+            ) from error
         canvas = glm5_smart_resize(
             image.height,
             image.width,

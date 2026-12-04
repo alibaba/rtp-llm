@@ -16,7 +16,7 @@ import requests
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.mm_download_domains import blocked_download_domains
-from rtp_llm.multimodal.mm_error_messages import MMErr
+from rtp_llm.multimodal.mm_error_messages import MMErr, media_http_error_type
 from rtp_llm.multimodal.multimodal_util import get_bytes_io_from_url
 from rtp_llm.multimodal.url_cache import download_cache_key
 
@@ -236,7 +236,15 @@ class MediaNetwork:
         network_url = url
         if not url.isascii() or " " in url:
             prepared = requests.PreparedRequest()
-            prepared.prepare_url(url, None)
+            try:
+                prepared.prepare_url(url, None)
+            except (
+                requests.exceptions.InvalidURL,
+                requests.exceptions.MissingSchema,
+            ) as error:
+                raise FtRuntimeException(
+                    ExceptionType.MM_WRONG_FORMAT_ERROR, MMErr.URL_INVALID
+                ) from error
             network_url = prepared.url
         req.url = network_url
         req.headers = _get_http_heads(headers_text)
@@ -304,24 +312,23 @@ class MediaNetwork:
         return status, data
 
 
-def image_result(result, *, v41=True):
+def image_result(result):
     status, error, data = result[:3]
     if error == "cancelled":
         raise CancelledError()
     if error == "too_large":
         raise FtRuntimeException(ExceptionType.INVALID_PARAMS, MMErr.FILE_TOO_LARGE)
-    if error in ("blocked", "dns", "invalid_url", "invalid_header"):
+    if error in ("blocked", "dns", "invalid_url", "invalid_header", "redirect_limit"):
         raise FtRuntimeException(ExceptionType.MM_WRONG_FORMAT_ERROR, MMErr.URL_INVALID)
-    if error or status in (408, 429, 500, 502, 503, 504):
-        raise FtRuntimeException(
-            ExceptionType.MM_DOWNLOAD_FAILED,
-            f"Temporary multimodal download failure: {error or status}",
+    if error or status != 200:
+        code = (
+            ExceptionType.MM_DOWNLOAD_FAILED if error else media_http_error_type(status)
         )
-    if status != 200:
-        raise FtRuntimeException(
-            ExceptionType.INVALID_PARAMS if v41 else ExceptionType.MM_DOWNLOAD_FAILED,
-            f"{MMErr.DL_FAILED}: HTTP {status}",
-        )
+        if code == ExceptionType.MM_DOWNLOAD_FAILED:
+            raise FtRuntimeException(
+                code, f"Temporary multimodal download failure: {error or status}"
+            )
+        raise FtRuntimeException(code, f"{MMErr.DL_FAILED}: HTTP {status}")
     return data
 
 
@@ -348,7 +355,7 @@ def read_native_source(
                 continue
         if result[3]:
             vit_media.download_cache_hit()
-        return BytesIO(image_result(result, v41=v41))
+        return BytesIO(image_result(result))
     finally:
         future.cancel()
 
@@ -357,7 +364,6 @@ class SourceBatch:
     def __init__(self, net, item, *, v41=True):
         from rtp_llm.utils.base_model_datatypes import MMUrlType
 
-        self.v41 = v41
         self.started = time.monotonic()
         self.finished = self.started
         self.network_ms = 0.0
@@ -390,7 +396,7 @@ class SourceBatch:
                             trace.begin("download")
                             future.add_done_callback(
                                 lambda done, media_trace=trace: SourceBatch._finish_trace(
-                                    done, media_trace, v41
+                                    done, media_trace
                                 )
                             )
                     ready = item.preprocess_ready_event
@@ -402,10 +408,10 @@ class SourceBatch:
             raise
 
     @staticmethod
-    def _finish_trace(done, trace, v41):
+    def _finish_trace(done, trace):
         try:
             result = done.result()
-            image_result(result, v41=v41)
+            image_result(result)
 
         except BaseException as error:
             trace.finish_download(error)
@@ -415,7 +421,7 @@ class SourceBatch:
     def ready(self):
         for job in self.jobs:
             if job is not None and job.done():
-                image_result(job.result(), v41=self.v41)
+                image_result(job.result())
         return all(job is None or job.done() for job in self.jobs)
 
     def result(self):
@@ -425,7 +431,7 @@ class SourceBatch:
             result[-1] * 1000 if result is not None else 0 for result in completed
         )
         self.network_ms = max((r[-1] for r in completed if r and not r[3]), default=0.0)
-        return tuple(image_result(r, v41=self.v41) if r else None for r in completed)
+        return tuple(image_result(r) if r else None for r in completed)
 
     @property
     def elapsed_ms(self):

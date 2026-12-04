@@ -758,6 +758,7 @@ class DashScApp:
                     rank_id=self.server_config.rank_id,
                     repetition_monitor_config=repetition_monitor_config,
                     grammar_validator=grammar_validator,
+                    model_type=model_config.model_type,
                     v41_image_token_id=v41_image_token_id,
                     max_seq_len=model_config.max_seq_len,
                     monitor_interval_s=max(

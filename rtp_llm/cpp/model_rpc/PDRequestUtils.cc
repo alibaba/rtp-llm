@@ -164,7 +164,7 @@ ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>&                       
     }
     if (input->multimodal_inputs) {
         if (!processor) {
-            return {ErrorCode::MM_NOT_SUPPORTED_ERROR, "PD multimodal request requires a multimodal processor"};
+            return {ErrorCode::MM_EMPTY_ENGINE_ERROR, "PD multimodal request requires a multimodal processor"};
         }
         return updateMultimodalFeaturesWithTrace(*processor, input, span, server_context);
     }

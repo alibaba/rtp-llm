@@ -19,6 +19,7 @@ from rtp_llm.multimodal.media_network import (
     MediaNetwork,
     UnsupportedMediaNetworkPolicy,
     read_media_source,
+    read_native_source,
 )
 from rtp_llm.multimodal.mm_error_messages import MMErr
 from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm5_3_flash_mixin import (
@@ -159,6 +160,51 @@ class Glm54MockVitTest(unittest.TestCase):
             self.assertEqual(read_media_source(url, red, 8).read(), b"proxied")
         legacy.assert_called_once()
         self.assertEqual(requests, ["red", "blue"])
+
+    def test_native_image_sources_share_download_error_codes(self):
+        network = Mock(proxy_for=None)
+        for status, error, expected in (
+            (403, "", ExceptionType.INVALID_PARAMS),
+            (404, "", ExceptionType.INVALID_PARAMS),
+            (410, "", ExceptionType.INVALID_PARAMS),
+            (408, "", ExceptionType.MM_DOWNLOAD_FAILED),
+            (429, "", ExceptionType.MM_DOWNLOAD_FAILED),
+            (501, "", ExceptionType.INVALID_PARAMS),
+            (503, "", ExceptionType.MM_DOWNLOAD_FAILED),
+            (0, "timeout", ExceptionType.MM_DOWNLOAD_FAILED),
+            (0, "blocked", ExceptionType.MM_WRONG_FORMAT_ERROR),
+            (302, "redirect_limit", ExceptionType.MM_WRONG_FORMAT_ERROR),
+        ):
+            network.image.return_value.result.return_value = (status, error, b"", False)
+            for v41 in (False, True):
+                with self.subTest(status=status, error=error, v41=v41):
+                    with self.assertRaises(FtRuntimeException) as raised:
+                        read_native_source(
+                            network,
+                            "https://example.test/image",
+                            "",
+                            1024,
+                            None,
+                            None,
+                            v41=v41,
+                        )
+                    self.assertEqual(raised.exception.exception_type, expected)
+
+    def test_native_invalid_url_normalization_keeps_format_error(self):
+        network = Mock()
+        with self.assertRaises(FtRuntimeException) as raised:
+            MediaNetwork.image(
+                network,
+                "https://.媒体.example.test/image",
+                "",
+                1024,
+                time.monotonic() + 5,
+                None,
+            )
+        self.assertEqual(
+            raised.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+        )
+        network.submit.assert_not_called()
 
     def test_native_http_loader_blocks_private_urls_without_internal_policy(self):
         with patch(

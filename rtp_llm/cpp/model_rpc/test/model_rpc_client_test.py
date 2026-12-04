@@ -4913,6 +4913,9 @@ class FirstCauseRpcErrorTest(TestCase):
     def test_batch_pb_preserves_new_and_existing_application_codes(self):
         for code, expected in (
             (ErrorCodePB.MM_PROCESS_ERROR, ExceptionType.MM_PROCESS_ERROR),
+            (ErrorCodePB.MM_REMOTE_RPC_FAILED, ExceptionType.MM_REMOTE_RPC_FAILED),
+            (ErrorCodePB.UNSAFE_INPUT_CONTENT, ExceptionType.UNSAFE_INPUT_CONTENT),
+            (ErrorCodePB.UNSAFE_OUTPUT_CONTENT, ExceptionType.UNSAFE_OUTPUT_CONTENT),
             (ErrorCodePB.MALLOC_FAILED, ExceptionType.MALLOC_ERROR),
             (ErrorCodePB.CANCELLED, ExceptionType.CANCELLED),
             (

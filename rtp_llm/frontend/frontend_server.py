@@ -14,6 +14,11 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from rtp_llm.access_logger.access_logger import AccessLogger
+from rtp_llm.config.exceptions import (
+    ExceptionCategory,
+    ExceptionType,
+    FtRuntimeException,
+)
 from rtp_llm.config.log_config import get_log_path
 from rtp_llm.config.model_config import (
     update_stop_words_from_env,
@@ -973,9 +978,17 @@ class FrontendServer(object):
         metric_tags = dict(metric_tags or self._request_metric_tags(request))
         exception_json = format_exception(e)
         error_code_str = exception_json.get("error_code_str", "")
+        status_code = 500
+        if (
+            isinstance(e, FtRuntimeException)
+            and ExceptionType(e.exception_type).category
+            == ExceptionCategory.BAD_REQUEST
+        ):
+            status_code = 400
         logging.warning(
-            "Frontend failure: request_id=%s http_status=500 error_code=%s error_name=%s message=%s",
+            "Frontend failure: request_id=%s http_status=%s error_code=%s error_name=%s message=%s",
             request.get(request_id_field_name),
+            status_code,
             exception_json.get("error_code"),
             error_code_str,
             exception_json.get("message"),
@@ -997,8 +1010,7 @@ class FrontendServer(object):
             )
             self._access_logger.log_exception_access(request, e, exception_json)
 
-        rep = ORJSONResponse(format_client_exception(e), status_code=500)
-        return rep
+        return ORJSONResponse(format_client_exception(e), status_code=status_code)
 
     async def _call_generate_with_report(
         self,

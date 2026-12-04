@@ -53,8 +53,11 @@ public:
     MultimodalOutput response;
 
 private:
-    ErrorResult<MultimodalOutput>
-    MultimodalEmbedding(const std::vector<MultimodalInput>&, std::string, int64_t, grpc::ServerContext*) override {
+    ErrorResult<MultimodalOutput> MultimodalEmbedding(const std::vector<MultimodalInput>&,
+                                                      const std::string&,
+                                                      int64_t,
+                                                      grpc::ServerContext*,
+                                                      std::optional<bool>) override {
         return MultimodalOutput(response);
     }
 };
@@ -319,8 +322,11 @@ TEST_F(MultimodalProcessorTest, CudaFeaturesAndExtraInputsBecomeReadyPinnedCpuTe
             extra_(std::move(extra)) {}
 
     private:
-        ErrorResult<MultimodalOutput>
-        MultimodalEmbedding(const std::vector<MultimodalInput>&, std::string, int64_t, grpc::ServerContext*) override {
+        ErrorResult<MultimodalOutput> MultimodalEmbedding(const std::vector<MultimodalInput>&,
+                                                          const std::string&,
+                                                          int64_t,
+                                                          grpc::ServerContext*,
+                                                          std::optional<bool>) override {
             MultimodalOutput output;
             output.mm_features       = {features_};
             output.mm_extra_input    = std::vector<torch::Tensor>{extra_};
@@ -478,6 +484,7 @@ TEST_F(MultimodalProcessorTest, testGetMMFeatures) {
 }
 
 TEST(MultimodalErrorTest, validatesMultimodalErrorCodes) {
+    EXPECT_EQ(parseMultimodalErrorCode(605), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(parseMultimodalErrorCode(static_cast<int>(ErrorCode::MM_WRONG_FORMAT_ERROR)),
               ErrorCode::MM_WRONG_FORMAT_ERROR);
     EXPECT_EQ(parseMultimodalErrorCode(static_cast<int>(ErrorCode::MM_DOWNLOAD_FAILED)), ErrorCode::MM_DOWNLOAD_FAILED);
@@ -488,7 +495,8 @@ TEST(MultimodalErrorTest, validatesMultimodalErrorCodes) {
 }
 
 TEST(MultimodalErrorTest, parsesKnownErrorCodes) {
-    constexpr std::array<ErrorCode, 7> cases = {{
+    constexpr std::array<ErrorCode, 8> cases = {{
+        ErrorCode::INVALID_PARAMS,
         ErrorCode::MM_LONG_PROMPT_ERROR,
         ErrorCode::MM_WRONG_FORMAT_ERROR,
         ErrorCode::MM_PROCESS_ERROR,

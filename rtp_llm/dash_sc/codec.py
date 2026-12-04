@@ -46,6 +46,7 @@ from rtp_llm.utils.base_model_datatypes import (
 
 if TYPE_CHECKING:
     from rtp_llm.config.generate_config import GenerateConfig
+    from rtp_llm.utils.base_model_datatypes import AuxInfo
 
 _INT32_MIN = -2_147_483_648
 _DEFAULT_MAX_NEW_TOKENS = 32000
@@ -107,6 +108,12 @@ DASH_ERROR_BAD_REQUEST = DashErrorSpec(
     finish_reason=LLMFinishReason.USE_PARAMETER_STATUS,
     status_code=400,
     status_name="InvalidParameter",
+)
+DASH_ERROR_DATA_INSPECTION = DashErrorSpec(
+    error_no=LLMFinishReason.STOP_ENGINE_PARAM,
+    finish_reason=LLMFinishReason.USE_PARAMETER_STATUS,
+    status_code=400,
+    status_name="DataInspectionFailed",
 )
 DASH_ERROR_TOO_LONG = DashErrorSpec(
     error_no=LLMFinishReason.STOP_ENGINE_PARAM,
@@ -1430,26 +1437,22 @@ def _extract_openai_url(part: dict[str, Any], inner_field: str) -> str | None:
 def _extract_per_part_config(
     part: dict[str, Any], mm_type: MMUrlType, model_type: str | None
 ) -> dict[str, int]:
-    """Read nested preprocess_config first, then apply inline overrides."""
+    """Prefer positive inline values and fall back to the nested preprocess_config."""
     out: dict[str, int] = {}
     nested = part.get("preprocess_config")
-    if isinstance(nested, dict):
-        for key in _PER_PART_CONFIG_INT_KEYS:
-            value = nested.get(key)
+    sources = (part, nested) if isinstance(nested, dict) else (part,)
+    for key in _PER_PART_CONFIG_INT_KEYS:
+        for source in sources:
+            value = source.get(key)
             if (
                 not isinstance(value, bool)
                 and isinstance(value, (int, float))
                 and value > 0
             ):
+                if value >= INT32_MAX + 1:
+                    raise DashScParameterError(f"{key} exceeds the int32 limit")
                 out[key] = int(value)
-    for key in _PER_PART_CONFIG_INT_KEYS:
-        value = part.get(key)
-        if (
-            not isinstance(value, bool)
-            and isinstance(value, (int, float))
-            and value > 0
-        ):
-            out[key] = int(value)
+                break
     if model_type == "deepseek_v41" and mm_type == MMUrlType.IMAGE:
         source = part.get("image_url")
         detail = part.get("detail")
@@ -2084,8 +2087,8 @@ class StreamResponseBuilder:
     __slots__ = (
         "_dash_sc_request_id",
         "_model_name",
-        "_image_tokens",
-        "_image_tokens_from_backend",
+        "_explicit_image_tokens",
+        "_last_backend_image_tokens",
         "_prompt_token_fallback",
         "_request_log_tag",
         "_request_input_ids",
@@ -2122,17 +2125,13 @@ class StreamResponseBuilder:
         max_token_id: int | None = None,
         log_input_output: bool = True,
         image_tokens: int | None = None,
-        image_tokens_from_backend: bool = False,
+        previous_image_tokens: int | None = None,
         prompt_token_fallback: int | None = None,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id
         self._model_name = model_name
-        self._image_tokens = image_tokens
-        # Generic multimodal requests obtain the actual media lengths from the
-        # backend after ViT expansion; text-only requests provide an explicit 0.
-        self._image_tokens_from_backend = (
-            image_tokens_from_backend and image_tokens is None
-        )
+        self._explicit_image_tokens = image_tokens
+        self._last_backend_image_tokens = previous_image_tokens
         self._prompt_token_fallback = (
             len(request_input_ids or [])
             if prompt_token_fallback is None
@@ -2157,6 +2156,16 @@ class StreamResponseBuilder:
         self._template_prompt_tokens: int | None = None
         self._template_cached_tokens: int | None = None
         self._template_think_token_num: int | None = None
+
+    def resolve_image_tokens(self, aux_info: AuxInfo | None) -> int | None:
+        if self._explicit_image_tokens is not None:
+            return self._explicit_image_tokens
+        lengths = getattr(aux_info, "multimodal_lengths", None)
+        if isinstance(lengths, dict):
+            count = lengths.get(int(MMUrlType.IMAGE))
+            if type(count) is int and count >= 0:
+                self._last_backend_image_tokens = count
+        return self._last_backend_image_tokens
 
     def build_fake_first_packet(
         self,
@@ -2232,14 +2241,7 @@ class StreamResponseBuilder:
             else LLMFinishReason.STOP if finished else LLMFinishReason.STREAMING
         )
         aux_info = getattr(out_py, "aux_info", None)
-        if self._image_tokens_from_backend:
-            lengths = getattr(aux_info, "multimodal_lengths", None)
-            if isinstance(lengths, dict):
-                count = lengths.get(int(MMUrlType.IMAGE))
-                if type(count) is int and count >= 0:
-                    self._image_tokens = count
-            # No metadata means unknown, not zero. A later sparse frame can
-            # retain the last value actually reported for this request.
+        image_tokens = self.resolve_image_tokens(aux_info)
         prompt_tokens = (
             int(aux_info.input_len)
             if aux_info is not None
@@ -2262,8 +2264,8 @@ class StreamResponseBuilder:
                 out_py,
                 prompt_token_fallback=self._prompt_token_fallback,
             )
-            if self._image_tokens is not None:
-                infer.parameters["image_tokens"].int64_param = self._image_tokens
+            if image_tokens is not None:
+                infer.parameters["image_tokens"].int64_param = image_tokens
             infer.parameters["incremental_output"].int64_param = (
                 1 if self._is_streaming else 0
             )
@@ -2316,10 +2318,10 @@ class StreamResponseBuilder:
         response = predict_v2_pb2.ModelStreamInferResponse()
         response.CopyFrom(self._template)
         infer = response.infer_response
-        if self._image_tokens is not None:
+        if image_tokens is not None:
             # A first frame may precede media accounting. Patch the cloned
             # response too, without mutating previously emitted frames.
-            infer.parameters["image_tokens"].int64_param = self._image_tokens
+            infer.parameters["image_tokens"].int64_param = image_tokens
 
         generated_raw = (
             struct.pack("<%di" % len(generated_ids), *generated_ids)

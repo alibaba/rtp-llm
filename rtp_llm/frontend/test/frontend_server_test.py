@@ -1318,6 +1318,37 @@ class FrontendServerTest(TestCase):
         FrontendServer._hide_aux_info(response)
         self.assertEqual(response.aux_info, {})
 
+    def test_nonstream_chat_returns_http_status_for_media_errors(self):
+        request = ChatCompletionRequest(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "invalid-image"}}
+                    ],
+                }
+            ],
+            stream=False,
+        )
+        for error_type, expected_status in (
+            (ExceptionType.MM_WRONG_FORMAT_ERROR, 400),
+            (ExceptionType.INVALID_PARAMS, 400),
+            (ExceptionType.MM_DOWNLOAD_FAILED, 500),
+        ):
+            with self.subTest(error_type=error_type):
+                error = FtRuntimeException(error_type, "private download details")
+                self.frontend_server._openai_endpoint = SimpleNamespace(
+                    model_name="test-model",
+                    chat_completion_async=AsyncMock(side_effect=error),
+                )
+                response = asyncio.run(
+                    self.frontend_server.chat_completion(request, FakeRawRequest())
+                )
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(
+                    json.loads(response.body), format_client_exception(error)
+                )
+
     def test_error_response_preserves_existing_aux_info_contract(self):
         error = RuntimeError("backend failed")
         error.aux_info = {"input_len": 10}

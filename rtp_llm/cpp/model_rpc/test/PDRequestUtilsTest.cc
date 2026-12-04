@@ -408,7 +408,7 @@ TEST(PDRequestUtilsTest, MissingProcessorOrProcessingFailureAreRejected) {
     auto request = makeMMRequest();
     auto input   = QueryConverter::transQuery(&request);
     EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::PREFILL, nullptr, {}).code(),
-              ErrorCode::MM_NOT_SUPPORTED_ERROR);
+              ErrorCode::MM_EMPTY_ENGINE_ERROR);
     TestMultimodalProcessor processor;
     processor.fail    = true;
     const auto result = preprocessForPD(input, &processor, false, RoleType::PREFILL, nullptr, {});

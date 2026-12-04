@@ -26,6 +26,13 @@ class MMErr:
     VIDEO_REQ = "The video modality input does not meet the requirements because: {}"
 
 
+def media_http_error_type(status_code: int) -> ExceptionType:
+    """Classify a non-success source response before crossing the ViT RPC boundary."""
+    if status_code <= 0 or status_code in (408, 429, 500, 502, 503, 504):
+        return ExceptionType.MM_DOWNLOAD_FAILED
+    return ExceptionType.INVALID_PARAMS
+
+
 def format_mm_rpc_error(error: FtRuntimeException) -> str:
     """Encode an application error for the C++ multimodal RPC client."""
     return f"[{error.exception_type.name}] {error.message}"

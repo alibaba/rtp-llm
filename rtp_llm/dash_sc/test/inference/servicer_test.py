@@ -17,6 +17,7 @@ import struct
 import unittest
 from unittest.mock import MagicMock, patch
 
+import requests
 import torch
 
 from rtp_llm.config.exceptions import (
@@ -214,6 +215,10 @@ class DashErrorSpecForFtExceptionTest(unittest.TestCase):
     def test_non_default_exception_groups(self) -> None:
         cases = (
             (ExceptionType.INVALID_PARAMS, DASH_ERROR_BAD_REQUEST),
+            (ExceptionType.MM_DOWNLOAD_FAILED, DASH_ERROR_BAD_REQUEST),
+            (ExceptionType.MM_PROCESS_ERROR, DASH_ERROR_INTERNAL),
+            (ExceptionType.MM_EMPTY_ENGINE_ERROR, DASH_ERROR_INTERNAL),
+            (ExceptionType.MM_REMOTE_RPC_FAILED, DASH_ERROR_INTERNAL),
             (ExceptionType.LONG_PROMPT_ERROR, DASH_ERROR_TOO_LONG),
             (ExceptionType.UNSUPPORTED_OPERATION, DASH_ERROR_UNSUPPORTED),
             (ExceptionType.MASTER_NO_AVAILABLE_WORKER, DASH_ERROR_CAPACITY),
@@ -479,7 +484,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         out = GenerateOutput(
             output_ids=torch.tensor([3], dtype=torch.int32),
             finished=True,
-            aux_info=AuxInfo(input_len=1200, reuse_len=0),
+            aux_info=AuxInfo(input_len=1200, multimodal_lengths={1: 900}),
         )
         visitor = _RoutingFakeVisitor(
             _FakeAsyncStream([GenerateOutputs(generate_outputs=[out])]),
@@ -517,6 +522,9 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["item_id"] for item in metadata["items"]], ["m0", "m1"])
         real, _ = chunks[1]
         self.assertEqual(_gen_ids(real), [3])
+        self.assertEqual(
+            real.infer_response.parameters["image_tokens"].int64_param, 900
+        )
 
     async def test_fake_first_packet_disabled_by_default(self) -> None:
         req = self._minimal_request()
@@ -545,6 +553,52 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(chunks), 1)
         self.assertFalse(hasattr(visitor.last_generate_input, "on_mm_routed"))
+
+    async def test_v41_legacy_media_download_failure(self) -> None:
+        req = self._minimal_request()
+        req.parameters["payload"].string_param = json.dumps(
+            {
+                "input": {
+                    "messages": [
+                        {"content": [{"image": "https://example.invalid/img"}]}
+                    ]
+                }
+            }
+        )
+        temporary = "Temporary multimodal download failure"
+        cases = (
+            (requests.ConnectionError, 60, 3, temporary),
+            (requests.Timeout, 60, 3, temporary),
+            (requests.Timeout, 0, 0, "Multimodal download deadline exceeded"),
+        )
+        for failure, budget, attempts, expected_message in cases:
+            with self.subTest(failure=failure, budget=budget), patch(
+                "rtp_llm.dash_sc.inference.servicer._V41_DOWNLOAD_TIMEOUT_SECONDS",
+                budget,
+            ), patch(
+                "rtp_llm.multimodal.multimodal_util.request_get", side_effect=failure
+            ) as download:
+                visitor = _FakeVisitor(_FakeAsyncStream([]))
+                (frame,) = await _drain(
+                    iter_real_model_stream_infer(
+                        req,
+                        [129264],
+                        SamplingParams(),
+                        DashScRequestControls(),
+                        visitor,
+                        rtp_llm_request_id=1,
+                        v41_processor_config=MagicMock(image_token_id=129264),
+                    )
+                )
+                self.assertEqual(download.call_count, attempts)
+                self.assertEqual(visitor.enqueue_called, 0)
+                _, error = _dash_error_payload(frame)
+                self.assertEqual(error["status_code"], 400)
+                self.assertEqual(error["status_name"], "InvalidParameter")
+                self.assertEqual(error["status_message"], expected_message)
+                self.assertEqual(
+                    _finish_reason(frame), LLMFinishReason.USE_PARAMETER_STATUS
+                )
 
     async def test_v41_standard_input_failure_returns_protocol_error_before_enqueue(
         self,
@@ -651,6 +705,60 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FtRuntimeException) as raised:
             _validate_v41_standard_input_ids([7], media, 129264)
         self.assertEqual(raised.exception.exception_type, ExceptionType.INVALID_PARAMS)
+
+    async def test_phase2_preserves_and_updates_backend_image_tokens(self):
+        def frame(token_ids, lengths, *, finished=False):
+            return GenerateOutputs(
+                generate_outputs=[
+                    GenerateOutput(
+                        output_ids=torch.tensor(token_ids, dtype=torch.int32),
+                        finished=finished,
+                        aux_info=AuxInfo(input_len=20, multimodal_lengths=lengths),
+                    )
+                ]
+            )
+
+        # Phase 1 only yields the internal terminate token. With no closing
+        # tag to emit, the first externally visible frame is from phase 2.
+        env = _GenerateEnvCfg()
+        env.think_end_tag = ""
+        env.think_end_token_id = 8
+        tokenizer = _FakeTokenizer({"<think>\n": [7], "<think>\n\n": [7, 8], "": []})
+        visitor = _MultiStreamVisitor(
+            [
+                _FakeAsyncStream([frame([1], {1: 4})]),
+                _FakeAsyncStream(
+                    [
+                        frame([10], {}),
+                        frame([], {1: 6}),
+                        frame([11], {}),
+                        frame([12], {}, finished=True),
+                    ]
+                ),
+            ]
+        )
+        chunks = await _drain(
+            iter_real_model_stream_infer(
+                self._minimal_request(),
+                [2, 7],
+                SamplingParams(),
+                DashScRequestControls(),
+                visitor,
+                rtp_llm_request_id=100,
+                tokenizer=tokenizer,
+                generate_env_config=env,
+                think_runtime=build_think_runtime(tokenizer, env, "deepseek_v4"),
+                mm_inputs=[object()],
+            )
+        )
+        self.assertEqual([_gen_ids(chunk) for chunk in chunks], [[10], [11], [12]])
+        self.assertEqual(
+            [
+                chunk.infer_response.parameters["image_tokens"].int64_param
+                for chunk in chunks
+            ],
+            [4, 6, 6],
+        )
 
     async def test_v41_phase2_keeps_standard_media_and_single_raw_placeholder(self):
         request = self._minimal_request()
@@ -1060,6 +1168,121 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status_code"], 500)
         self.assertIn("backend down", payload["status_message"])
         self.assertEqual(_finish_reason(chunks[0]), LLMFinishReason.INNER_ENGINE_ERROR)
+
+    async def test_multimodal_error_keeps_public_contract(self) -> None:
+        cases = (
+            (
+                ExceptionType.MM_LONG_PROMPT_ERROR,
+                "input after multimodal process is 1048576 >= max_seq_len(1048576)",
+                413,
+                "InvalidParameter",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_NOT_SUPPORTED_ERROR,
+                "cannot calculate loss in multimodal query",
+                422,
+                "InvalidParameter",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_IMAGE_PIXEL_LIMIT_EXCEEDED,
+                "Image exceeds the pixel limit",
+                400,
+                "InvalidParameter",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                "url ssrf check failed",
+                400,
+                "InvalidParameter",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_DOWNLOAD_FAILED,
+                "Temporary multimodal download failure: timeout",
+                400,
+                "InvalidParameter",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_EMPTY_ENGINE_ERROR,
+                "ViT connection unavailable",
+                500,
+                "InternalError",
+                19,
+                LLMFinishReason.INNER_ENGINE_ERROR,
+            ),
+            (
+                ExceptionType.MM_REMOTE_RPC_FAILED,
+                "ViT RPC failed",
+                500,
+                "InternalError",
+                19,
+                LLMFinishReason.INNER_ENGINE_ERROR,
+            ),
+            (
+                ExceptionType.UNSAFE_INPUT_CONTENT,
+                "Input image [1] data may contain inappropriate content.",
+                400,
+                "DataInspectionFailed",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.UNSAFE_OUTPUT_CONTENT,
+                "Output data may contain inappropriate content.",
+                400,
+                "DataInspectionFailed",
+                LLMFinishReason.STOP_ENGINE_PARAM,
+                LLMFinishReason.USE_PARAMETER_STATUS,
+            ),
+            (
+                ExceptionType.MM_PROCESS_ERROR,
+                "DataInspectionFailed service unavailable",
+                500,
+                "InternalError",
+                19,
+                LLMFinishReason.INNER_ENGINE_ERROR,
+            ),
+        )
+        for exception_type, message, status, name, error_no, finish_reason in cases:
+            with self.subTest(exception_type=exception_type):
+
+                class _RejectedVisitor:
+                    async def enqueue(self, _generate_input):
+                        raise FtRuntimeException(exception_type, message)
+
+                chunks = await _drain(
+                    iter_real_model_stream_infer(
+                        self._minimal_request(),
+                        [1, 2],
+                        SamplingParams(),
+                        DashScRequestControls(),
+                        _RejectedVisitor(),
+                        rtp_llm_request_id=1,
+                    )
+                )
+                self.assertEqual(len(chunks), 1)
+                self.assertEqual(_gen_ids(chunks[0]), [])
+                actual_error_no, payload = _dash_error_payload(chunks[0])
+                self.assertEqual(actual_error_no, error_no)
+                self.assertEqual(payload["status_code"], status)
+                self.assertEqual(payload["status_name"], name)
+                self.assertEqual(payload["status_message"], message)
+                infer = chunks[0].infer_response
+                self.assertEqual(infer.parameters["status_code"].int64_param, status)
+                self.assertEqual(infer.parameters["status_name"].string_param, name)
+                self.assertEqual(
+                    infer.parameters["status_message"].string_param, message
+                )
+                self.assertEqual(_finish_reason(chunks[0]), finish_reason)
 
     async def test_ft_exception_sets_access_backend_error_code(self) -> None:
         req = self._minimal_request()
@@ -3210,6 +3433,63 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mm_inputs[0].url, "http://example/image.png")
         self.assertEqual(mm_inputs[0].mm_preprocess_config.min_pixels, 128)
         self.assertEqual(mm_inputs[0].mm_preprocess_config.max_pixels, 4096)
+
+    async def test_oversized_preprocess_value_returns_bad_request(self) -> None:
+        for config in (
+            {"max_pixels": 2**60},
+            {"preprocess_config": {"max_pixels": 2**60}},
+        ):
+            with self.subTest(config=config):
+                request = self._valid_infer_request()
+                request.parameters["payload"].string_param = json.dumps(
+                    [{"content": [{"image": "https://example.com/img", **config}]}]
+                )
+                visitor = self._terminal_visitor()
+                servicer = DashScInferenceServicer(backend_visitor=visitor)
+                (frame,) = await _drain(
+                    servicer.ModelStreamInfer(_areq_iter([request]), _FakeGrpcContext())
+                )
+                _, error = _dash_error_payload(frame)
+                self.assertEqual(error["status_code"], 400)
+                self.assertEqual(error["status_name"], "InvalidParameter")
+                self.assertIn("max_pixels", error["status_message"])
+                self.assertEqual(
+                    _finish_reason(frame), LLMFinishReason.USE_PARAMETER_STATUS
+                )
+                self.assertEqual(visitor.enqueue_called, 0)
+
+    async def test_glm54_image_detail_applies_before_enqueue(self) -> None:
+        for detail in ("low", "invalid"):
+            with self.subTest(detail=detail):
+                request = self._valid_infer_request()
+                request.parameters["payload"].string_param = json.dumps(
+                    [
+                        {
+                            "content": [
+                                {"image": "https://example.com/img", "detail": detail}
+                            ]
+                        }
+                    ]
+                )
+                visitor = self._terminal_visitor()
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor, model_type="glm_5"
+                )
+                (frame,) = await _drain(
+                    servicer.ModelStreamInfer(_areq_iter([request]), _FakeGrpcContext())
+                )
+                if detail == "low":
+                    self.assertEqual(visitor.enqueue_called, 1)
+                    (mm_input,) = visitor.last_generate_input.mm_inputs
+                    self.assertEqual(
+                        mm_input.mm_preprocess_config.max_pixels, 512 * 512
+                    )
+                else:
+                    self.assertEqual(visitor.enqueue_called, 0)
+                    _, error = _dash_error_payload(frame)
+                    self.assertEqual(error["status_code"], 400)
+                    self.assertEqual(error["status_name"], "InvalidParameter")
+                    self.assertIn("image detail", error["status_message"])
 
     async def test_access_log_records_input_and_generated_ids(self) -> None:
         # Frontend struct path: the emitted access line carries the real token

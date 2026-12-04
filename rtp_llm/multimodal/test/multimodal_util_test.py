@@ -1,4 +1,5 @@
 import base64
+import errno
 import io
 import logging
 import multiprocessing
@@ -6,6 +7,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
@@ -14,6 +16,7 @@ from urllib3.exceptions import ReadTimeoutError
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import MMPreprocessConfigPB
+from rtp_llm.multimodal.media_network import bind_url_sources
 from rtp_llm.multimodal.mm_error_messages import MMErr, format_mm_rpc_error
 from rtp_llm.multimodal.multimodal_util import (
     collect_download_timing,
@@ -68,7 +71,7 @@ class TestMultiModalUtil(unittest.TestCase):
                 failed.result(timeout=60)
         self.assertEqual(
             format_mm_rpc_error(raised.exception),
-            "[MM_DOWNLOAD_FAILED] Invalid Base64 data: Incorrect padding",
+            "[MM_WRONG_FORMAT_ERROR] Invalid Base64 data: Incorrect padding",
         )
 
     def test_get_bytes(self):
@@ -108,7 +111,7 @@ class TestMultiModalUtil(unittest.TestCase):
             "rtp_llm.multimodal.multimodal_util.request_get", return_value=response
         ):
             self.assert_mm_error(
-                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                ExceptionType.INVALID_PARAMS,
                 MMErr.FILE_TOO_LARGE,
                 lambda: get_bytes_io_from_url(
                     "https://example.com/too-large", max_file_size_kb=1
@@ -116,6 +119,35 @@ class TestMultiModalUtil(unittest.TestCase):
             )
         self.assertFalse(response.content_accessed)
         self.assertTrue(response.closed)
+
+    def test_cached_source_size_limit_matches_download(self):
+        for url, expected in (
+            ("https://example.com/large", ExceptionType.INVALID_PARAMS),
+            ("data:image/png;base64,YQ==", ExceptionType.MM_WRONG_FORMAT_ERROR),
+        ):
+            with self.subTest(url=url), patch.object(
+                url_data_cache_,
+                "get_or_load",
+                return_value=(io.BytesIO(b"x" * 2048), True),
+            ):
+                self.assert_mm_error(
+                    expected,
+                    MMErr.FILE_TOO_LARGE,
+                    lambda: get_bytes_io_from_url(url, max_file_size_kb=1),
+                )
+
+    def test_prepared_http_source_obeys_size_limit(self):
+        url = "https://example.com/prefetched"
+        data = b"x" * 2048
+        with bind_url_sources([Mock(url=url)], [data]):
+            self.assertEqual(
+                get_bytes_io_from_url(url, max_file_size_kb=2).read(), data
+            )
+            self.assert_mm_error(
+                ExceptionType.INVALID_PARAMS,
+                MMErr.FILE_TOO_LARGE,
+                lambda: get_bytes_io_from_url(url, max_file_size_kb=1),
+            )
 
     def test_http_checks_streamed_body_size(self):
         response = _FakeResponse(
@@ -126,7 +158,7 @@ class TestMultiModalUtil(unittest.TestCase):
             "rtp_llm.multimodal.multimodal_util.request_get", return_value=response
         ):
             self.assert_mm_error(
-                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                ExceptionType.INVALID_PARAMS,
                 MMErr.FILE_TOO_LARGE,
                 lambda: get_bytes_io_from_url(
                     "https://example.com/incorrect-content-length",
@@ -154,7 +186,7 @@ class TestMultiModalUtil(unittest.TestCase):
             "rtp_llm.multimodal.multimodal_util.request_get", return_value=response
         ):
             self.assert_mm_error(
-                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                ExceptionType.INVALID_PARAMS,
                 MMErr.FILE_TOO_LARGE,
                 lambda: get_bytes_io_from_url(
                     "https://example.com/chunked-too-large", max_file_size_kb=1
@@ -333,29 +365,62 @@ class TestMultiModalUtil(unittest.TestCase):
         request_impl.assert_called_once()
         response.raw.close.assert_called_once()
 
-    def test_http_invalid_url_exception(self):
+    def test_http_redirect_limit_is_a_url_error(self):
         with patch(
             "rtp_llm.multimodal.multimodal_util.request_get",
-            side_effect=requests.exceptions.InvalidURL(),
+            side_effect=requests.exceptions.TooManyRedirects(),
         ):
             self.assert_mm_error(
                 ExceptionType.MM_WRONG_FORMAT_ERROR,
-                f"{MMErr.URL_INVALID} (InvalidURL)",
-                lambda: get_bytes_io_from_url("https://example.invalid/malformed"),
+                f"{MMErr.URL_INVALID} (TooManyRedirects)",
+                lambda: get_bytes_io_from_url("https://example.invalid/redirect-loop"),
             )
 
     def test_http_failure_status(self):
-        response = _FakeResponse(status_code=404)
-        with patch(
-            "rtp_llm.multimodal.multimodal_util.request_get", return_value=response
-        ):
-            self.assert_mm_error(
-                ExceptionType.MM_DOWNLOAD_FAILED,
-                f"{MMErr.DL_FAILED}: HTTP 404",
-                lambda: get_bytes_io_from_url("https://example.com/not-found"),
+        for status in (400, 403, 404, 410, 408, 429, 500, 501, 502, 503, 504, 507):
+            with self.subTest(status=status):
+                response = _FakeResponse(status_code=status)
+                with patch(
+                    "rtp_llm.multimodal.multimodal_util.request_get",
+                    return_value=response,
+                ):
+                    expected = (
+                        ExceptionType.INVALID_PARAMS
+                        if status in (400, 403, 404, 410, 501, 507)
+                        else ExceptionType.MM_DOWNLOAD_FAILED
+                    )
+                    self.assert_mm_error(
+                        expected,
+                        f"{MMErr.DL_FAILED}: HTTP {status}",
+                        lambda: get_bytes_io_from_url(
+                            f"https://example.com/error-{status}"
+                        ),
+                    )
+                self.assertFalse(response.content_accessed)
+                self.assertTrue(response.closed)
+
+    def test_missing_or_unreadable_local_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "missing.jpg")
+            with self.assertRaises(FtRuntimeException) as raised:
+                get_bytes_io_from_url(missing)
+            self.assertEqual(
+                raised.exception.exception_type, ExceptionType.INVALID_PARAMS
             )
-        self.assertFalse(response.content_accessed)
-        self.assertTrue(response.closed)
+            self.assertNotIn(directory, raised.exception.message)
+            with patch("builtins.open", side_effect=OSError(errno.EIO, "disk failure")):
+                with self.assertRaises(FtRuntimeException) as failed:
+                    get_bytes_io_from_url(missing)
+            self.assertEqual(
+                failed.exception.exception_type, ExceptionType.MM_DOWNLOAD_FAILED
+            )
+
+    def test_invalid_data_uri(self):
+        self.assert_mm_error(
+            ExceptionType.MM_WRONG_FORMAT_ERROR,
+            MMErr.URL_INVALID,
+            lambda: get_bytes_io_from_url("data:image/png,plain-text"),
+        )
 
     def test_download_timing_excludes_cache_hits(self):
         """The preprocess timing context records misses and leaves hits at zero."""

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextvars
+import errno
 import json
 import logging
 import re
@@ -32,7 +33,12 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     MultimodalOutputPB,
 )
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
-from rtp_llm.multimodal.mm_error_messages import MMErr, media_error_detail, raise_mm
+from rtp_llm.multimodal.mm_error_messages import (
+    MMErr,
+    media_error_detail,
+    media_http_error_type,
+    raise_mm,
+)
 from rtp_llm.multimodal.url_cache import URLDataCache
 from rtp_llm.multimodal.vit_metrics import (
     VIT_PHASE_METRICS,
@@ -236,7 +242,8 @@ def _decode_base64_url(url: str) -> bytes:
         return base64.b64decode(url[get_base64_prefix(url) :])
     except ValueError as error:
         raise FtRuntimeException(
-            ExceptionType.MM_DOWNLOAD_FAILED, f"Invalid Base64 data: {error}"
+            ExceptionType.MM_WRONG_FORMAT_ERROR,
+            f"Invalid Base64 data: {media_error_detail(error)}",
         ) from error
 
 
@@ -393,11 +400,18 @@ def get_json_result_from_url(url: str, download_headers: str = ""):
     return res
 
 
-def _validate_file_size(size_bytes: int, max_file_size_kb: Optional[int]) -> None:
+def _validate_file_size(
+    url: str, size_bytes: int, max_file_size_kb: Optional[int]
+) -> None:
     if max_file_size_kb is None or max_file_size_kb <= 0:
         return
     if size_bytes > max_file_size_kb * 1024:
-        raise_mm(MMErr.FILE_TOO_LARGE)
+        code = (
+            ExceptionType.INVALID_PARAMS
+            if url.startswith(("http://", "https://"))
+            else ExceptionType.MM_WRONG_FORMAT_ERROR
+        )
+        raise_mm(MMErr.FILE_TOO_LARGE, code)
 
 
 def _download_http_content(
@@ -426,7 +440,7 @@ def _download_http_content(
         if response.status_code != 200:
             raise_mm(
                 f"{MMErr.DL_FAILED}: HTTP {response.status_code}",
-                ExceptionType.MM_DOWNLOAD_FAILED,
+                media_http_error_type(response.status_code),
             )
 
         if max_file_size_kb is not None and max_file_size_kb > 0:
@@ -437,7 +451,7 @@ def _download_http_content(
                 except (TypeError, ValueError):
                     content_length_bytes = None
                 if content_length_bytes is not None and content_length_bytes >= 0:
-                    _validate_file_size(content_length_bytes, max_file_size_kb)
+                    _validate_file_size(url, content_length_bytes, max_file_size_kb)
 
         content = BytesIO()
         downloaded_bytes = 0
@@ -447,7 +461,7 @@ def _download_http_content(
                 if not chunk:
                     continue
                 downloaded_bytes += len(chunk)
-                _validate_file_size(downloaded_bytes, max_file_size_kb)
+                _validate_file_size(url, downloaded_bytes, max_file_size_kb)
                 content.write(chunk)
             _check_download(deadline, cancellation_event)
         if VIT_PHASE_METRICS:
@@ -481,6 +495,7 @@ def _download_http_content(
         requests.exceptions.MissingSchema,
         requests.exceptions.InvalidSchema,
         requests.exceptions.URLRequired,
+        requests.exceptions.TooManyRedirects,
     ) as error:
         raise_mm(
             f"{MMErr.URL_INVALID} ({media_error_detail(error)})",
@@ -522,7 +537,7 @@ def get_bytes_io_from_url(
         _check_download(deadline, cancellation_event)
         check_download_urls((url,))
         data = supplied[url]
-        _validate_file_size(len(data), max_file_size_kb)
+        _validate_file_size(url, len(data), max_file_size_kb)
         return BytesIO(data)
     return _load_url_source(
         url, download_headers, max_file_size_kb, deadline, cancellation_event, media
@@ -579,13 +594,30 @@ def _load_url_source(
                 res = get_bytes_io_from_oss_path(url)
             elif get_base64_prefix(url) > 0:
                 res = BytesIO(_decode_base64_url(url))
+            elif url.startswith("data:"):
+                raise_mm(MMErr.URL_INVALID)
             else:
-                # treat url as local path
-                with open(url, "rb") as fh:
-                    buf = BytesIO(fh.read())
-                res = buf
+                # Local paths are valid inputs. Missing or invalid paths are
+                # request errors; unrelated filesystem failures remain internal.
+                try:
+                    with open(url, "rb") as fh:
+                        res = BytesIO(fh.read())
+                except ValueError:
+                    raise_mm(MMErr.URL_INVALID)
+                except OSError as error:
+                    if error.errno not in (
+                        errno.ENOENT,
+                        errno.ENOTDIR,
+                        errno.EISDIR,
+                        errno.ENAMETOOLONG,
+                    ):
+                        raise
+                    raise_mm(
+                        f"{MMErr.DL_FAILED}: {media_error_detail(error)}",
+                        ExceptionType.INVALID_PARAMS,
+                    )
             _check_download(deadline, cancellation_event)
-            _validate_file_size(res.getbuffer().nbytes, max_file_size_kb)
+            _validate_file_size(url, res.getbuffer().nbytes, max_file_size_kb)
         except (FtRuntimeException, concurrent.futures.CancelledError, TimeoutError):
             raise
         except Exception as error:
@@ -607,7 +639,7 @@ def _load_url_source(
     )
     if hit:
         _check_download(deadline, cancellation_event)
-        _validate_file_size(source.getbuffer().nbytes, max_file_size_kb)
+        _validate_file_size(url, source.getbuffer().nbytes, max_file_size_kb)
         vit_media.download_cache_hit()
     if VIT_PHASE_METRICS:
         record_vit_preprocess_value(

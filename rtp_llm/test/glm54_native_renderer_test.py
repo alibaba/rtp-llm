@@ -179,6 +179,37 @@ class Glm54NativeRendererTest(unittest.TestCase):
         with self.assertRaises(DashScParameterError):
             _extract_per_part_config({"detail": "unknown"}, MMUrlType.IMAGE, "glm_5")
 
+    def test_endpoint_reports_invalid_media_as_request_errors(self):
+        from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+        from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
+
+        endpoint = object.__new__(OpenaiEndpoint)
+        endpoint.model_type = "glm5_4_loop_vit"
+        endpoint._glm_loop_checkpoint = True
+        endpoint._glm_loop_native_vit = True
+        endpoint.chat_renderer = self.renderer()
+        image = {"type": "image_url", "image_url": {"url": "https://example.test/i"}}
+        parts = [
+            {"type": "image_url"},
+            {"type": "image_url", "image_url": {"url": ""}},
+            {**image, "image_url": {**image["image_url"], "detail": "unknown"}},
+            {"type": "audio_url", "audio_url": {"url": "https://example.test/a"}},
+            {**image, "preprocess_config": {"max_pixels": 2**31}},
+            {**image, "preprocess_config": {"mm_timeout_ms": -(2**31) - 1}},
+        ]
+        for crop in ("a:0:1:1", "0:0:1", "0:0:1:1:1:0"):
+            parts.append({**image, "preprocess_config": {"crop_positions": crop}})
+        for part in parts:
+            with self.subTest(part=part):
+                request = ChatCompletionRequest.model_validate(
+                    {"messages": [{"role": "user", "content": [part]}]}
+                )
+                with self.assertRaises(FtRuntimeException) as raised:
+                    endpoint.render_chat(request)
+                self.assertEqual(
+                    raised.exception.exception_type, ExceptionType.INVALID_PARAMS
+                )
+
     def test_mixed_media_rendering_keeps_order_and_request(self):
         request = self.request()
         before = request.model_dump()

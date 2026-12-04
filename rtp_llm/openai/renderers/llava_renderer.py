@@ -26,6 +26,8 @@ def get_preprocess_config(config):
         crop_positions = [float(x) for x in config.crop_positions.split(":")]
         if len(crop_positions) == 6:
             # input format: "w1:h1:w2:h2:h:w"
+            if crop_positions[4] == 0 or crop_positions[5] == 0:
+                raise ValueError("crop_positions width and height must be nonzero")
             crop_positions = [
                 crop_positions[0] / crop_positions[5],
                 crop_positions[1] / crop_positions[4],
@@ -33,13 +35,13 @@ def get_preprocess_config(config):
                 crop_positions[3] / crop_positions[4],
             ]
         elif len(crop_positions) != 4:
-            raise Exception(
+            raise ValueError(
                 f"crop_positions length must be 4 or 6, but get: {crop_positions}"
             )
     else:
         crop_positions = []
 
-    return MMPreprocessConfig(
+    int_fields = dict(
         width=config.resized_width or -1,
         height=config.resized_height or -1,
         fps=config.fps or -1,
@@ -47,10 +49,13 @@ def get_preprocess_config(config):
         max_pixels=config.max_pixels or -1,
         min_frames=config.min_frames or -1,
         max_frames=config.max_frames or -1,
-        crop_positions=crop_positions,
         mm_timeout_ms=config.mm_timeout_ms or -1,
         max_long_side_pixel=getattr(config, "max_long_side_pixel", None) or -1,
     )
+    for field, value in int_fields.items():
+        if not -(2**31) <= value < 2**31:
+            raise ValueError(f"{field} must fit in a signed 32-bit integer")
+    return MMPreprocessConfig(crop_positions=crop_positions, **int_fields)
 
 
 class SeparatorStyle(Enum):
