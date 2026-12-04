@@ -419,7 +419,7 @@ T await(std::future<T>& future) {
 }
 
 void initializeEnvironmentPools(BackendEnvironment& environment, const std::string& name, size_t count) {
-    for (const auto& group : environment.cache_config.topology().groups()) {
+    for (const GroupBase& group : environment.cache_config.groups()) {
         std::vector<block_tree_cache_test::DeviceLayerBufferSpec> layers(
             environment.cache_config.layerIdsForGroup(group.tag).size(),
             {group.kvBlockStrideBytes(), group.kvScaleStrideBytes()});
@@ -470,12 +470,13 @@ environmentBuffers(const BackendEnvironment& environment, int layer, const std::
 }
 
 [[maybe_unused]] BackendEnvironment
-makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group_count, size_t linear_group_count) {
+makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group_count, size_t linear_group_count,
+                                 bool varying_layer_counts = false) {
     RTP_LLM_CHECK(full_group_count > 0 && linear_group_count > 0);
     BackendEnvironment result;
     const size_t       group_count         = full_group_count + linear_group_count;
     result.cache_config.dtype              = DataType::TYPE_FP16;
-    result.cache_config.layer_num          = static_cast<uint32_t>(group_count);
+    result.cache_config.layer_num          = 0;
     result.cache_config.seq_size_per_block = 8;
 
     std::vector<KVCacheSpecPtr>   specs;
@@ -492,7 +493,11 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
             (is_full ? "full" : "linear") + std::to_string(is_full ? group_id : group_id - full_group_count);
         specs.push_back(is_full ? test::makeMhaSpec(tag, 8, DataType::TYPE_FP16, 1, 2) :
                                   test::makeLinearSpec(tag, 8, DataType::TYPE_FP16, 1, 2));
-        layers_by_group.push_back({static_cast<int>(group_id)});
+        auto& layers = layers_by_group.emplace_back();
+        const size_t count = varying_layer_counts ? group_id + 1 : 1;
+        for (size_t j = 0; j < count; ++j) {
+            layers.push_back(static_cast<int>(result.cache_config.layer_num++));
+        }
         types.push_back(is_full ? CacheGroupType::FULL : CacheGroupType::LINEAR);
         tags.push_back(tag);
     }
@@ -503,8 +508,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     return result;
 }
 
-[[maybe_unused]] BackendHandle makeBackend(const BackendEnvironment&                  environment,
-                                           const ParallelismConfig&                   parallelism_config,
+[[maybe_unused]] BackendHandle makeBackend(const ParallelismConfig&                   parallelism_config,
                                            const std::shared_ptr<MockClientWrapper>&  client_wrapper,
                                            std::shared_ptr<BroadcastManager>          broadcast_manager = nullptr,
                                            std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr,
@@ -513,8 +517,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     kv_cache_config.kvcm_server_address = "unused-test-address";
     RuntimeConfig runtime_config;
     runtime_config.model_name = "kvcm_test_model";
-    return BackendHandle(std::make_unique<KVCMStorageBackend>(environment.cache_config,
-                                                              kv_cache_config,
+    return BackendHandle(std::make_unique<KVCMStorageBackend>(kv_cache_config,
                                                               runtime_config,
                                                               parallelism_config,
                                                               SpeculativeExecutionConfig{},
@@ -524,8 +527,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
                                                               client_wrapper));
 }
 
-[[maybe_unused]] BackendHandle makeBackend(const BackendEnvironment&                 environment,
-                                           const ParallelismConfig&                  parallelism_config,
+[[maybe_unused]] BackendHandle makeBackend(const ParallelismConfig&                  parallelism_config,
                                            const std::shared_ptr<MockClientWrapper>& client_wrapper,
                                            std::shared_ptr<BroadcastManager>         broadcast_manager,
                                            int                                       transfer_timeout_ms) {
@@ -533,8 +535,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     config.kvcm_get_broadcast_timeout = transfer_timeout_ms;
     config.kvcm_put_broadcast_timeout = transfer_timeout_ms;
     config.kvcm_task_timeout_ms       = transfer_timeout_ms;
-    return makeBackend(
-        environment, parallelism_config, client_wrapper, std::move(broadcast_manager), nullptr, false, config);
+    return makeBackend(parallelism_config, client_wrapper, std::move(broadcast_manager), nullptr, false, config);
 }
 
 [[maybe_unused]] StorageRequest makeStorageRequest(const BackendEnvironment& environment,
@@ -627,11 +628,7 @@ read(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<Storag
 }
 
 [[maybe_unused]] bool initSingleRank(KVCMStorageBackend& backend, const BackendEnvironment& environment) {
-    return backend.init(environment.cache_config.topologyPtr(),
-                        environment.pools_by_tag,
-                        [&](int layer_id, const std::string& tag, int block_id) {
-                            return environmentBuffers(environment, layer_id, tag, block_id);
-                        });
+    return backend.init(environment.cache_config, environment.pools_by_tag);
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 
 #include "gtest/gtest.h"
+#include <pybind11/embed.h>
 
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
@@ -23,6 +24,8 @@ extern char** environ;
 using namespace std;
 
 namespace rtp_llm {
+
+void registerExecCtxOps(pybind11::module& m);
 
 class SamplerDataBuilder {
 public:
@@ -336,6 +339,8 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         torch::arange(group_count * 2 * physical_slots, torch::kInt32).reshape({group_count, 2, physical_slots});
     auto kernel = torch::arange(group_count * 2 * kernel_slots, torch::kInt32).reshape({group_count, 2, kernel_slots});
     auto types  = torch::arange(group_count, torch::kInt32);
+    const auto replay_read  = torch::arange(group_count * 2, torch::kInt32).reshape({group_count, 2}) + 10;
+    const auto replay_write = replay_read + 20;
     auto copies =
         empty_tables ?
             torch::empty({0, 3}, torch::kInt32) :
@@ -362,6 +367,12 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         inputs.is_middle_chunk_only              = !empty_tables;
         inputs.p2p_final_prefill = torch::tensor({false, true}, torch::kBool);
         inputs.request_deadline_ms = torch::tensor({123456, 123457}, torch::kInt64);
+        if (!empty_tables) {
+            inputs.linear_replay            = LinearReplayInputs::allocateInactive(2, group_count);
+            inputs.linear_replay->pool_tags = root_tags;
+            inputs.linear_replay->state_read_block_ids.copy_(replay_read);
+            inputs.linear_replay->active_block_ids.copy_(replay_write);
+        }
     }
     const auto        original_physical = inputs.kv_cache_block_id;
     const auto        original_kernel   = inputs.kv_cache_kernel_block_id;
@@ -384,6 +395,12 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     } else {
         expectIntTensor(inputs.kv_cache_block_id, physical.index_select(0, order));
         expectIntTensor(inputs.kv_cache_kernel_block_id, kernel.index_select(0, order));
+    }
+    if (!empty_tables) {
+        ASSERT_TRUE(inputs.linear_replay);
+        EXPECT_EQ(inputs.linear_replay->pool_tags, local_tags);
+        expectIntTensor(inputs.linear_replay->state_read_block_ids.cpu(), replay_read.index_select(0, order));
+        expectIntTensor(inputs.linear_replay->active_block_ids.cpu(), replay_write.index_select(0, order));
     }
     expectIntTensor(inputs.kv_cache_group_types, types.index_select(0, order));
     auto expected_copies = copies.clone();
@@ -451,6 +468,38 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     const int rank        = std::atoi(rank_env);
     auto&     broadcaster = CpuTpBroadcaster::instance();
     broadcaster.initialize(rank, 2, base_env);
+    pybind11::scoped_interpreter interpreter;
+    // Load Python's OpenSSL modules before Torch, with their own SSL symbols.
+    pybind11::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+    pybind11::module_::import("torch");
+    auto ops = pybind11::module_::import("types").attr("ModuleType")("model_data_tp_test").cast<pybind11::module_>();
+    registerExecCtxOps(ops);
+    const auto unused = pybind11::cpp_function([](pybind11::args) { ADD_FAILURE() << "unexpected collective"; });
+    // Both child ranks share one test GPU. Carry the packed CUDA buffers over the existing UDS transport.
+    ops.attr("register_comm_ops")(
+        pybind11::cpp_function([&broadcaster](const std::vector<torch::Tensor>& tensors, int64_t root, int mode) {
+            EXPECT_EQ(root, 0);
+            EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
+            for (const auto& tensor : tensors) {
+                auto host = tensor.cpu();
+                broadcaster.broadcast(host.data_ptr(), host.nbytes(), root);
+                tensor.copy_(host);
+            }
+        }),
+        unused,
+        unused,
+        unused,
+        unused);
     GptModelInputs inputs;
     checkGroupedTpRound(inputs, rank, {"z_group", "a_group", std::string("\x80") + "_group"}, false);
     checkGroupedTpRound(inputs, rank, {"single_group"}, false);
@@ -502,6 +551,7 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     invalid.kv_cache_block_id       = torch::zeros({2, 1, 1}, torch::kInt32);
     invalid.kv_cache_update_mapping = torch::tensor({2, 1, 2}, torch::kInt32).reshape({1, 3});
     EXPECT_THROW(tpSyncModelInputs(invalid, config), RTPException);
+    ops.attr("clear_comm_ops")();
     broadcaster.reset();
     ::alarm(0);
 }

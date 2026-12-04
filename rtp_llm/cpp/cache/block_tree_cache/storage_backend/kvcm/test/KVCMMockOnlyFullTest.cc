@@ -29,12 +29,8 @@ TEST(KVCMMockOnlyFullTest, MetadataRpcPreservesFiltersMasksAndHitResponses) {
             return true;
         }));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    auto backend = makeBackend(environment, ParallelismConfig{}, client);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer, const std::string&, int block) {
-                                  return environment.device_pool->convertIndexToBuffer(layer, block);
-                              }));
+    auto backend = makeBackend(ParallelismConfig{}, client);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     const std::vector<int64_t>        keys{101, 102};
     const std::vector<int64_t>        tokens{7, 8};
@@ -146,8 +142,7 @@ TEST(KVCMMockOnlyFullTest, RejectsLegacyDsv41CustomLocationSpecNames) {
     auto client        = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client, initForPools(_, _, _, _)).Times(0);
     EXPECT_CALL(*client, shutdown()).Times(1);
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
-                                                               config,
+    BackendHandle backend(std::make_unique<KVCMStorageBackend>(config,
                                                                runtime,
                                                                singleRankConfig(),
                                                                SpeculativeExecutionConfig{},
@@ -210,8 +205,7 @@ TEST(KVCMMockOnlyFullTest, CustomConfigExcludesDisabledStateAndKeepsActiveAliase
     config.kvcm_client_config = autil::legacy::ToJsonString(kvcm::ClientWrapper::ConfigMap{{"custom", custom}});
     RuntimeConfig runtime;
     runtime.model_name = "kvcm_test_model";
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
-                                                               config,
+    BackendHandle backend(std::make_unique<KVCMStorageBackend>(config,
                                                                runtime,
                                                                singleRankConfig(),
                                                                SpeculativeExecutionConfig{},
@@ -251,8 +245,7 @@ TEST(KVCMMockOnlyFullTest, SwaPayloadMatchUsesBatchLocationsForFullPrefix) {
     runtime.model_name = "kvcm_test_model";
     EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
-                                                               config,
+    BackendHandle backend(std::make_unique<KVCMStorageBackend>(config,
                                                                runtime,
                                                                ParallelismConfig{},
                                                                SpeculativeExecutionConfig{},
@@ -260,11 +253,7 @@ TEST(KVCMMockOnlyFullTest, SwaPayloadMatchUsesBatchLocationsForFullPrefix) {
                                                                false,
                                                                nullptr,
                                                                client));
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer, const std::string& tag, int block) {
-                                  return environmentBuffers(environment, layer, tag, block);
-                              }));
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
     // Batch mode returns the FULL prefix, including blocks outside the SWA
     // window. A reverse-window query would leave the first location empty.
     const kv_cache_manager::Locations locations{{{"tp0_Ffull0", "full_101"}},
@@ -283,12 +272,8 @@ TEST(KVCMMockOnlyFullTest, PrefixMatchReadsOnlyTheRemoteSuffix) {
     auto client      = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    auto backend = makeBackend(environment, ParallelismConfig{}, client);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer, const std::string&, int block) {
-                                  return environment.device_pool->convertIndexToBuffer(layer, block);
-                              }));
+    auto backend = makeBackend(ParallelismConfig{}, client);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
     ScopedReferencedBlocks            source_blocks(environment.device_pool, 5);
     const auto&                       block_ids = source_blocks.get();
     const kv_cache_manager::Locations locations{{{"tp0_Fdefault", "uri_102"}}, {{"tp0_Fdefault", "uri_103"}}};
@@ -362,13 +347,8 @@ TEST(KVCMMockOnlyFullTest, TP2WorkerRegistersItsRankAndExecutesLocalPayload) {
     KVCacheConfig config;
     config.kvcm_storage_thread_num      = 1;
     config.kvcm_asyncwrapper_thread_num = 1;
-    auto backend = makeBackend(environment, parallelism_config, client_wrapper, nullptr, nullptr, false, config);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string& tag, int block_id) {
-                                  EXPECT_EQ(tag, "default");
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    auto backend = makeBackend(parallelism_config, client_wrapper, nullptr, nullptr, false, config);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     const kv_cache_manager::UriStrVec expected_read_uris{"read_uri"};
     std::promise<void>                read_entered, write_entered;
@@ -435,12 +415,8 @@ TEST(KVCMMockOnlyFullTest, TP2CoordinatorRejectsMissingBroadcastManager) {
     parallelism_config.local_rank = 0;
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).Times(0);
-    auto backend = makeBackend(environment, parallelism_config, client_wrapper);
-    EXPECT_FALSE(backend->init(environment.cache_config.topologyPtr(),
-                               environment.pools_by_tag,
-                               [&](int layer_id, const std::string&, int block_id) {
-                                   return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                               }));
+    auto backend = makeBackend(parallelism_config, client_wrapper);
+    EXPECT_FALSE(backend->init(environment.cache_config, environment.pools_by_tag));
 }
 
 TEST(KVCMMockOnlyFullTest, TP2CoordinatorBroadcastsRankOrderedReadAndWritePayloads) {
@@ -471,13 +447,8 @@ TEST(KVCMMockOnlyFullTest, TP2CoordinatorBroadcastsRankOrderedReadAndWritePayloa
     kv_cache_config.kvcm_task_timeout_ms       = 18000;
     kv_cache_config.kvcm_get_broadcast_timeout = 1;
     kv_cache_config.kvcm_put_broadcast_timeout = 1;
-    auto backend                               = makeBackend(
-        environment, parallelism_config, client_wrapper, broadcast_manager, nullptr, false, kv_cache_config);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string&, int block_id) {
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    auto backend                               = makeBackend(parallelism_config, client_wrapper, broadcast_manager, nullptr, false, kv_cache_config);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     const kv_cache_manager::Locations read_locations{kv_cache_manager::Location{
         kv_cache_manager::LocationSpecUnit{"tp1_Fdefault", "read_rank_1"},
@@ -571,12 +542,8 @@ TEST(KVCMMockOnlyFullTest, TP2BroadcastFailureLeavesWriteSessionOpen) {
     parallelism_config.local_rank = 0;
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, parallelism_config, client_wrapper, broadcast_manager);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string&, int block_id) {
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    auto backend = makeBackend(parallelism_config, client_wrapper, broadcast_manager);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     kv_cache_manager::WriteLocation write_location;
     write_location.write_session_id = "tp2_failed_broadcast_write";
@@ -630,12 +597,8 @@ TEST(KVCMMockOnlyFullTest, TP2ReadRpcFailureFreezesDestinationAndPreservesDeadli
         parallelism_config.local_rank = 0;
         EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, parallelism_config, client_wrapper, broadcast_manager);
-        ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                                  environment.pools_by_tag,
-                                  [&](int layer_id, const std::string&, int block_id) {
-                                      return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                                  }));
+        auto backend = makeBackend(parallelism_config, client_wrapper, broadcast_manager);
+        ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
         kv_cache_manager::Locations locations{kv_cache_manager::Location{
             kv_cache_manager::LocationSpecUnit{"tp0_Fdefault", "read_rank_0"},
             kv_cache_manager::LocationSpecUnit{"tp1_Fdefault", "read_rank_1"},
@@ -671,12 +634,8 @@ TEST(KVCMMockOnlyFullTest, RejectsMismatchedTransferVectorsBeforeClientIO) {
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("default", _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, saveKvCachesForTag("default", _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, parallelism_config, client_wrapper);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string&, int block_id) {
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    auto backend = makeBackend(parallelism_config, client_wrapper);
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     RemoteOperationRequestPB request;
     request.set_op(REMOTE_OPERATION_READ);
@@ -695,7 +654,7 @@ TEST(KVCMMockOnlyFullTest, RemoteTransfersOmitRtpSdkTrace) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     EXPECT_CALL(*client_wrapper,
@@ -729,7 +688,7 @@ TEST(KVCMMockOnlyFullTest, WritePublishesActualUri) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -765,7 +724,7 @@ TEST(KVCMMockOnlyFullTest, WriteHonorsOffsetBlockMask) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     ScopedReferencedBlocks source_blocks(environment.device_pool, 3);
     const auto&            block_ids         = source_blocks.get();
@@ -873,7 +832,7 @@ TEST(KVCMMockOnlyFullTest, WriteHonorsSparseBlockMask) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     ScopedReferencedBlocks source_blocks(environment.device_pool, 4);
     const auto&            block_ids         = source_blocks.get();
@@ -938,7 +897,7 @@ TEST(KVCMMockOnlyFullTest, EmptyWriteSessionCloseFailureIsAdvisory) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -963,7 +922,7 @@ TEST(KVCMMockOnlyFullTest, UnchangedActualUrisAreNotRepublished) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -995,7 +954,7 @@ TEST(KVCMMockOnlyFullTest, MismatchedActualUriCountAbortsWriteSession) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -1035,7 +994,7 @@ TEST(KVCMMockOnlyFullTest, StartWriteFailureDoesNotFinishSession) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     EXPECT_CALL(*client_wrapper, getWriteLocation(_, _, _, _, _, _, 0))
@@ -1053,7 +1012,7 @@ TEST(KVCMMockOnlyFullTest, UnsubmittedWriteFailureAbortsSession) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -1079,7 +1038,7 @@ TEST(KVCMMockOnlyFullTest, FinishWriteFailureIsNotRetried) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::WriteLocation write_location;
@@ -1112,7 +1071,7 @@ TEST(KVCMMockOnlyFullTest, LatePayloadCompletionReturnsDeadlineWithoutFreezingCo
     KVCacheConfig kv_cache_config;
     kv_cache_config.kvcm_asyncwrapper_thread_num = 2;
     auto backend =
-        makeBackend(environment, singleRankConfig(), client_wrapper, nullptr, nullptr, false, kv_cache_config);
+        makeBackend(singleRankConfig(), client_wrapper, nullptr, nullptr, false, kv_cache_config);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     const kv_cache_manager::Locations locations{{kv_cache_manager::LocationSpecUnit{"tp0_Fdefault", "payload_uri"}}};

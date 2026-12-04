@@ -164,12 +164,14 @@ GroupSetPtr BenchmarkFixture::createFullGroupSet(std::vector<DeviceBlockPoolPtr>
                                                  bool                                 enable_crc) {
     auto   group_set = std::make_shared<FullGroupSet>(device_pools, host_pool, disk_pool);
     size_t payload   = 0;
-    for (const auto& tag : group_tags)
+    GroupSet::Members members;
+    for (const auto& tag : group_tags) {
+        members.emplace_back(topology->group(tag), topology->layerIdsForGroup(tag));
         payload += topology->blockSizeBytesForGroup(tag);
+    }
     const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
     group_set->initialize(group_set_id,
-                          std::move(topology),
-                          group_tags,
+                          std::move(members),
                           {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
                           alignUp(storage, kPoolAlignment));
     return group_set;
@@ -187,12 +189,14 @@ GroupSetPtr BenchmarkFixture::createSWAGroupSet(std::vector<DeviceBlockPoolPtr> 
     auto group_set =
         std::make_shared<SWAGroupSet>(sliding_window_size, tokens_per_block, device_pools, host_pool, disk_pool);
     size_t payload = 0;
-    for (const auto& tag : group_tags)
+    GroupSet::Members members;
+    for (const auto& tag : group_tags) {
+        members.emplace_back(topology->group(tag), topology->layerIdsForGroup(tag));
         payload += topology->blockSizeBytesForGroup(tag);
+    }
     const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
     group_set->initialize(group_set_id,
-                          std::move(topology),
-                          group_tags,
+                          std::move(members),
                           {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
                           alignUp(storage, kPoolAlignment));
     return group_set;

@@ -1984,7 +1984,7 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
         stream->generateConfig()->max_new_tokens = max_new_tokens;
         stream->generate_status_->status.store(StreamState::RUNNING);
         stream->fakeInitKVBlock(8);
-        for (const auto& group : cache_config.topology().groups()) {
+        for (const GroupBase& group : cache_config.groups()) {
             stream->kvCacheMutable().mutableBlockIds(0, group.tag).assign({1, 2, 3, 4, 5, 6, 7, 8});
         }
         auto processor                            = std::make_shared<StreamCommitRecordingProcessor>();
@@ -2014,7 +2014,7 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
                   max_new_tokens == 2 ? (std::vector<int>{3, 6, 7, 8}) : (std::vector<int>{5, 6, 7, 8}));
         EXPECT_EQ(stream->speculativeAcceptedTokensPerPos(), (std::vector<int32_t>{1, 1, 1}));
         /** Linear KV swaps must follow the committed prefix after request truncation. */
-        for (const auto& group : cache_config.topology().groups()) {
+        for (const GroupBase& group : cache_config.groups()) {
             EXPECT_EQ(stream->kvCache().blocks(0, group.tag),
                       group.policy.group_type == CacheGroupType::LINEAR && max_new_tokens == 32 ?
                           (BlockIndicesType{1, 2, 3, 4, 6, 5, 7, 8}) :
@@ -2230,9 +2230,9 @@ TEST_F(GenerateStreamTest, MtpCacheReservationExtendsFullAndPageRRTablesWithoutJ
         spec->kernel_seq_size_per_block = 2;
         auto config                     = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 1, 32);
         if (cp_size > 1) {
-            auto groups                      = config.groups();
+            auto groups                      = config.moduleTopology(0).groups();
             groups.front().policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(std::move(groups), config.moduleTopology(0).layers());
             config.local_kv_cache_sharded = true;
         }
         auto       stream            = createMtpCacheStream(config, 5, 2, cp_size);
@@ -2305,7 +2305,8 @@ TEST_F(GenerateStreamTest, MtpCacheReservationPreservesLegacyLinearDevicePermuta
 
 TEST_F(GenerateStreamTest, MtpCacheReservationExtendsLinearReplayWithoutInvalidatingItsAnchor) {
     auto config          = test::makeSimpleLinearCacheConfig(1, 32, 4, DataType::TYPE_BF16, 1, 2);
-    config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+    config.linear_replay =
+        LinearReplayPlan::create({config.groupTags().front()}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
     auto stream          = createMtpCacheStream(config, 4, 4);
     ASSERT_TRUE(stream->stream_cache_resource_->prepareLinearReplayResources().ok());
     const auto round = stream->prepareLinearReplayRound();
@@ -2336,7 +2337,8 @@ TEST_F(GenerateStreamTest, ReplayPdTailPreparationMatchesCapacityCheck) {
     for (const int reserve_step : {0, 4}) {
         SCOPED_TRACE(reserve_step);
         auto config          = test::makeSimpleLinearCacheConfig(1, 32, block_tokens, DataType::TYPE_BF16, 1, 2);
-        config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+        config.linear_replay =
+            LinearReplayPlan::create({config.groupTags().front()}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
         auto       stream    = createMtpCacheStream(config, host_length, reserve_step, 1, /*prepare_decode=*/false);
         auto&      resource  = stream->streamCacheResource();
         auto&      blocks    = stream->kvCacheMutable();

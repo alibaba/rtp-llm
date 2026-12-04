@@ -97,14 +97,13 @@ class MockLayerBlockConverter: public LayerBlockConverter {
 public:
     explicit MockLayerBlockConverter(size_t block_bytes = 1024): block_bytes_(block_bytes) {}
 
-    std::vector<BlockInfo>
-    convertIndexToBuffer(int                /*layer_id*/,
-                         const std::string& /*cache_tag*/,
-                         int                /*block_id*/,
-                         int                /*partition_count*/ = 1,
-                         int                /*partition_id*/    = 0) const override {
+    std::vector<BlockInfo> convertIndexToBuffer(int /*layer_id*/,
+                                                const std::string& /*cache_tag*/,
+                                                int /*block_id*/,
+                                                int /*partition_count*/ = 1,
+                                                int /*partition_id*/    = 0) const override {
         static char mock_block[1024];
-        BlockInfo info;
+        BlockInfo   info;
         info.is_cuda    = true;
         info.addr       = mock_block;
         info.size_bytes = block_bytes_;
@@ -123,12 +122,12 @@ private:
 class MockIKVCacheSender: public transfer::IKVCacheSender {
 public:
     struct SendCallInfo {
-        std::string ip;
-        uint32_t    port;
-        std::string layer_key;
-        int         layer_id;  // parsed from layer_key
-        int64_t     deadline_ms = 0;
-        int64_t     timeout_ms = 0;
+        std::string               ip;
+        uint32_t                  port;
+        std::string               layer_key;
+        int                       layer_id;  // parsed from layer_key
+        int64_t                   deadline_ms = 0;
+        int64_t                   timeout_ms  = 0;
         transfer::KeyBlockInfoMap block_info;
     };
 
@@ -144,7 +143,7 @@ public:
         info.layer_key   = request.unique_key;
         info.layer_id    = parseLayerId(request.unique_key);
         info.deadline_ms = request.deadline_ms;
-        info.timeout_ms = request.timeout_ms;
+        info.timeout_ms  = request.timeout_ms;
         info.block_info  = request.block_info;
 
         {
@@ -249,9 +248,8 @@ public:
     }
     bool waitForTransferCallCount(int count, std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
-        return send_call_cv_.wait_for(lock, timeout, [this, count]() {
-            return static_cast<int>(send_calls_.size()) >= count;
-        });
+        return send_call_cv_.wait_for(
+            lock, timeout, [this, count]() { return static_cast<int>(send_calls_.size()) >= count; });
     }
 
 private:
@@ -276,22 +274,22 @@ private:
         }
     }
 
-    bool                      should_succeed_ = true;
-    std::map<int, bool>       layer_success_map_;
-    bool                      async_callback_    = true;
-    bool                      throw_on_send_     = false;
-    int                       callback_delay_ms_ = 1;
-    bool                      use_staggered_callback_delay_{false};
-    int                       stagger_callback_base_ms_{15};
-    std::atomic<int>          stagger_callback_counter_{0};
-    mutable std::mutex        mutex_;
-    std::condition_variable   send_call_cv_;
-    std::vector<SendCallInfo> send_calls_;
-    bool                      hold_callbacks_{false};
+    bool                               should_succeed_ = true;
+    std::map<int, bool>                layer_success_map_;
+    bool                               async_callback_    = true;
+    bool                               throw_on_send_     = false;
+    int                                callback_delay_ms_ = 1;
+    bool                               use_staggered_callback_delay_{false};
+    int                                stagger_callback_base_ms_{15};
+    std::atomic<int>                   stagger_callback_counter_{0};
+    mutable std::mutex                 mutex_;
+    std::condition_variable            send_call_cv_;
+    std::vector<SendCallInfo>          send_calls_;
+    bool                               hold_callbacks_{false};
     std::vector<std::function<void()>> held_callbacks_;
-    std::mutex                block_send_mutex_;
-    std::condition_variable   block_send_cv_;
-    bool                      block_send_{false};
+    std::mutex                         block_send_mutex_;
+    std::condition_variable            block_send_cv_;
+    bool                               block_send_{false};
 };
 
 // Mock IKVCacheRecvTask for testing
@@ -357,8 +355,8 @@ private:
     std::atomic<bool>           done_{false};
     std::atomic<bool>           success_{true};
     transfer::TransferErrorCode error_code_{transfer::TransferErrorCode::OK};
-    std::mutex                   callback_mutex_;
-    std::function<void()>        done_callback_;
+    std::mutex                  callback_mutex_;
+    std::function<void()>       done_callback_;
 };
 
 // Mock IKVCacheReceiver for testing
@@ -386,7 +384,7 @@ public:
         }
         auto                        task = std::make_shared<MockIKVCacheRecvTask>();
         std::lock_guard<std::mutex> lock(mutex_);
-        tasks_[request.unique_key] = task;
+        tasks_[request.unique_key]                  = task;
         batch_copied_callbacks_[request.unique_key] = request.on_batch_copied;
         return task;
     }
@@ -416,7 +414,7 @@ public:
 
     transfer::BatchCopiedCallback batchCopiedCallback(const std::string& key) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto found = batch_copied_callbacks_.find(key);
+        const auto                  found = batch_copied_callbacks_.find(key);
         return found == batch_copied_callbacks_.end() ? transfer::BatchCopiedCallback{} : found->second;
     }
 
@@ -473,7 +471,7 @@ public:
 private:
     mutable std::mutex                                                     mutex_;
     std::unordered_map<std::string, std::shared_ptr<MockIKVCacheRecvTask>> tasks_;
-    std::unordered_map<std::string, transfer::BatchCopiedCallback> batch_copied_callbacks_;
+    std::unordered_map<std::string, transfer::BatchCopiedCallback>         batch_copied_callbacks_;
     std::vector<std::string>                                               stolen_keys_;
     std::atomic<int>                                                       steal_task_count_{0};
     std::atomic<int>                                                       recv_call_count_{0};
@@ -507,19 +505,19 @@ protected:
         worker_config_.transfer_backend_config.cache_store_listen_port      = 0;
         worker_config_.layer_all_num                                        = 2;
 
-        worker_config_.topology = makeOneGroupPerLayerTopology(/*layer_num=*/2);
+        worker_config_.cache_config = test::cacheConfigForModule(*makeOneGroupPerLayerTopology(/*layer_num=*/2));
 
         mock_layer_block_converter_ = std::make_shared<MockLayerBlockConverter>();
 
         mock_sender_   = std::make_shared<MockIKVCacheSender>();
         mock_receiver_ = std::make_shared<MockIKVCacheReceiver>();
 
-        prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-            worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+        prefill_ =
+            std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
         prefill_->init();
 
-        decode_ = std::make_unique<P2PWorkerDecodeRead>(
-            worker_config_, mock_layer_block_converter_, nullptr, mock_receiver_);
+        decode_ =
+            std::make_unique<P2PWorkerDecodeRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_receiver_);
 
         computed_buffers_ = prefill_->getComputedBuffersStore();
     }
@@ -534,18 +532,18 @@ protected:
 
     P2PWorkerRoutePlan makeRoutePlan(const std::vector<std::pair<std::string, uint32_t>>& servers) const {
         P2PWorkerRoutePlan plan;
-        if (servers.empty() || !worker_config_.topology) {
+        if (servers.empty() || !worker_config_.cache_config) {
             return plan;
         }
 
-        const size_t src_tp_size = static_cast<size_t>(std::max<int64_t>(1, worker_config_.tp_size));
-        const size_t src_tp_rank = static_cast<size_t>(std::max<int64_t>(0, worker_config_.tp_rank));
+        const size_t src_tp_size          = static_cast<size_t>(std::max<int64_t>(1, worker_config_.tp_size));
+        const size_t src_tp_rank          = static_cast<size_t>(std::max<int64_t>(0, worker_config_.tp_rank));
         const size_t destinations_per_src = (servers.size() + src_tp_size - 1) / src_tp_size;
         const size_t destination_begin    = std::min(src_tp_rank * destinations_per_src, servers.size());
         const size_t destination_end      = std::min(destination_begin + destinations_per_src, servers.size());
 
         size_t tag_id = 0;
-        for (const auto& group : worker_config_.topology->groups()) {
+        for (const GroupBase& group : worker_config_.cache_config->groups()) {
             for (size_t dst = destination_begin; dst < destination_end; ++dst) {
                 P2PWorkerRoute route;
                 route.route_id        = static_cast<int>(tag_id * servers.size() + dst);
@@ -562,9 +560,9 @@ protected:
     }
 
     KVCacheResourcePtr createKVCacheResource(int layer_id, int num_blocks = 2) {
-        auto             resource  = std::make_shared<KVCacheResource>();
-        int              layer_num = static_cast<int>(worker_config_.layer_all_num);
-        resource->initGroups(worker_config_.topology);
+        auto resource  = std::make_shared<KVCacheResource>();
+        int  layer_num = static_cast<int>(worker_config_.layer_all_num);
+        resource->initGroups(*worker_config_.cache_config);
 
         for (int i = 0; i < layer_num; ++i) {
             if (i == layer_id) {
@@ -582,8 +580,8 @@ protected:
     }
 
     std::pair<KVCacheResourcePtr, std::future<void>> createTrackedKVCacheResource(int layer_id) {
-        auto released = std::make_shared<std::promise<void>>();
-        auto signal   = released->get_future();
+        auto               released = std::make_shared<std::promise<void>>();
+        auto               signal   = released->get_future();
         KVCacheResourcePtr resource(new KVCacheResource(*createKVCacheResource(layer_id)),
                                     [released](KVCacheResource* value) {
                                         delete value;
@@ -615,7 +613,7 @@ protected:
 
     void simulateTaskDone(const std::string& base_key, const std::vector<int>& layer_ids, bool all_success = true) {
         for (size_t route_id = 0; route_id < layer_ids.size(); ++route_id) {
-            const int   layer_id = layer_ids[route_id];
+            const int   layer_id  = layer_ids[route_id];
             std::string layer_key = P2PKeyUtil::makeRouteLayerKey(
                 base_key, layer_id, "group" + std::to_string(layer_id), static_cast<int>(route_id), 0);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -623,13 +621,11 @@ protected:
         }
     }
 
-
-
 protected:
     P2PConnectorWorkerConfig                       worker_config_;
     std::shared_ptr<LayerBlockConverter>           mock_layer_block_converter_;
-    std::unique_ptr<P2PWorkerPrefillRead>     prefill_;
-    std::unique_ptr<P2PWorkerDecodeRead>      decode_;
+    std::unique_ptr<P2PWorkerPrefillRead>          prefill_;
+    std::unique_ptr<P2PWorkerDecodeRead>           decode_;
     std::shared_ptr<ComputedLayerCacheBufferStore> computed_buffers_;
     std::shared_ptr<MockIKVCacheSender>            mock_sender_;
     std::shared_ptr<MockIKVCacheReceiver>          mock_receiver_;
@@ -639,9 +635,9 @@ protected:
 
 TEST_F(P2PConnectorWorkerTest, WriteByLayerTagAllNullBlocksReturnsRequestErrorWithoutThrowing) {
     const int64_t request_id = 1003;
-    const int64_t deadline = currentTimeMs() + 10000;
-    auto resource = createKVCacheResource(0, 2);
-    resource->mutableBlockIdsForLayer(0, "group0").assign({NULL_BLOCK_IDX, NULL_BLOCK_IDX});
+    const int64_t deadline   = currentTimeMs() + 10000;
+    auto          resource   = createKVCacheResource(0, 2);
+    resource->mutableBlockIds("group0").assign({NULL_BLOCK_IDX, NULL_BLOCK_IDX});
     bool accepted = true;
     ASSERT_NO_THROW(accepted = prefill_->writeByLayerTag(0, "group0", resource, request_id, nullptr, deadline));
     EXPECT_FALSE(accepted);
@@ -661,7 +657,7 @@ TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_ReturnTrue_WithReadyEvent) {
     // A null event means the buffer is immediately ready.
     // A published layer carries the original request deadline.
     const auto deadline_ms = currentTimeMs() + 5000;
-    bool success = prefill_->writeByLayerTag(layer_id, "group0", resource, request_id, nullptr, deadline_ms);
+    bool       success     = prefill_->writeByLayerTag(layer_id, "group0", resource, request_id, nullptr, deadline_ms);
     EXPECT_TRUE(success);
 
     // Wait for cleanup thread to check once — event is immediately ready so buffer should appear
@@ -670,18 +666,18 @@ TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_ReturnTrue_WithReadyEvent) {
 }
 
 TEST_F(P2PConnectorWorkerTest, WriteByLayerTagPublishesOnlySpecifiedGroup) {
-    worker_config_.topology = makeTestCacheTopology(2, 2, {{0, 1}, {1}});
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    worker_config_.cache_config = test::cacheConfigForModule(*makeTestCacheTopology(2, 2, {{0, 1}, {1}}));
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
-    auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(worker_config_.topology);
+    auto resource     = std::make_shared<KVCacheResource>();
+    resource->initGroups(*worker_config_.cache_config);
     resource->cacheKeys() = {10, 11};
     resource->mutableBlockIds("group0").assign({NULL_BLOCK_IDX, NULL_BLOCK_IDX});
     resource->mutableBlockIds("group1").assign({3, 4});
     const int64_t request_id = 1004;
-    const int64_t deadline = currentTimeMs() + 10000;
+    const int64_t deadline   = currentTimeMs() + 10000;
     ASSERT_TRUE(prefill_->writeByLayerTag(0, "group1", resource, request_id, nullptr, deadline));
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     auto computed = computed_buffers_->getBuffer(request_id, deadline);
@@ -724,8 +720,8 @@ TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_RankZeroReleasesSourceAfterSucces
 
 TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_NonZeroRankDoesNotHoldSourceResource) {
     worker_config_.tp_rank = 1;
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
 
@@ -743,8 +739,8 @@ TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_NonZeroRankDoesNotHoldSourceResou
 
 TEST_F(P2PConnectorWorkerTest, CancelHandleRead_HoldsStartedSourceAndReleasesQueuedSource) {
     worker_config_.p2p_prefill_sender_thread_count = 1;
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
 
@@ -769,9 +765,8 @@ TEST_F(P2PConnectorWorkerTest, CancelHandleRead_HoldsStartedSourceAndReleasesQue
             request_id, unique_key, deadline_ms, makeRoutePlan({{"127.0.0.1", 12345}}), deadline_ms);
     });
     // Unblock send before the async future is destroyed, including on fatal assertions.
-    auto unblock_sender = std::shared_ptr<void>(nullptr, [sender = mock_sender_](void*) {
-        sender->setBlockSend(false);
-    });
+    auto unblock_sender =
+        std::shared_ptr<void>(nullptr, [sender = mock_sender_](void*) { sender->setBlockSend(false); });
     ASSERT_TRUE(mock_sender_->waitForTransferCallCount(1, std::chrono::seconds(2)));
     const int started_layer = mock_sender_->getTransferCalls().front().layer_id;
     ASSERT_GE(started_layer, 0);
@@ -779,11 +774,11 @@ TEST_F(P2PConnectorWorkerTest, CancelHandleRead_HoldsStartedSourceAndReleasesQue
 
     // Wait for both task registrations, so cancellation exercises the pending-task path.
     bool       both_registered = false;
-    const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto wait_until      = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < wait_until) {
         {
             std::lock_guard<std::mutex> lock(prefill_->handle_cancel_mutex_);
-            const auto it = prefill_->handle_cancel_flags_.find(unique_key);
+            const auto                  it = prefill_->handle_cancel_flags_.find(unique_key);
             both_registered = it != prefill_->handle_cancel_flags_.end() && it->second.async_send_tasks.size() == 2;
         }
         if (both_registered) {
@@ -809,10 +804,10 @@ TEST_F(P2PConnectorWorkerTest, CancelHandleRead_HoldsStartedSourceAndReleasesQue
 
 TEST_F(P2PConnectorWorkerTest, SendKVCache_SendRequestDeadline_AlignedWithTransferDeadline) {
     worker_config_.load_cache_timeout_ms = 0;  // Deliberately asymmetric with Decode's budget.
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
-    computed_buffers_ = prefill_->getComputedBuffersStore();
+    computed_buffers_       = prefill_->getComputedBuffersStore();
     int64_t     request_id  = 2000;
     std::string unique_key  = "test_send_deadline_align";
     int64_t     deadline_ms = currentTimeMs() + 5000;
@@ -828,7 +823,8 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_SendRequestDeadline_AlignedWithTransf
 
     prefill_->finishPublication(request_id, deadline_ms);
     const int64_t expected_transfer_deadline = deadline_ms;
-    ErrorInfo     result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+    ErrorInfo     result =
+        prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
     EXPECT_TRUE(result.ok());
 
     ASSERT_FALSE(mock_sender_->getTransferCalls().empty());
@@ -854,7 +850,7 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_EmptyBatchDoesNotCompleteWindow) {
 }
 
 TEST_F(P2PConnectorWorkerTest, SendKVCache_DrainsOnlyAfterLocalPublicationEnds) {
-    const int64_t request_id = 2100;
+    const int64_t request_id  = 2100;
     const int64_t deadline_ms = currentTimeMs() + 5000;
     ASSERT_TRUE(prefill_->writeByLayerTag(0, "group0", createKVCacheResource(0), request_id, nullptr, deadline_ms, 0));
     addComputedBuffer(request_id, 1, deadline_ms);
@@ -868,7 +864,7 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_DrainsOnlyAfterLocalPublicationEnds) 
 
     auto final_batch = createKVCacheResource(0, 1);
     final_batch->setCacheKeys({2});
-    final_batch->mutableBlockIdsForLayer(0, "group0").assign({2});
+    final_batch->mutableBlockIds("group0").assign({2});
     ASSERT_TRUE(prefill_->writeByLayerTag(0, "group0", final_batch, request_id, nullptr, deadline_ms, 128));
     ASSERT_TRUE(mock_sender_->waitForTransferCallCount(3, std::chrono::seconds(2)));
     EXPECT_EQ(result.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
@@ -947,13 +943,36 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_UsesDraftLinearSpecForSharedTag) {
     };
 
     GroupBase main_group;
-    main_group.spec                = make_spec(2);
-    main_group.policy              = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
-    main_group.block_num           = 8;
-    const auto draft_spec          = make_spec(1);
-    auto       config              = worker_config_;
-    config.topology                = test::makeIndexedTestTopology({main_group}, {{0, 1}});
-    config.linear_specs_by_layer   = {{{"group0", main_group.spec}}, {{"group0", draft_spec}}};
+    main_group.spec        = make_spec(2);
+    main_group.policy      = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    main_group.block_num   = 8;
+    main_group.tag         = "group0";
+    const auto draft_spec  = make_spec(1);
+    auto       draft_group = main_group;
+    draft_group.spec       = draft_spec;
+
+    auto cache_config       = std::make_shared<CacheConfig>();
+    cache_config->layer_num = 1;
+    cache_config->setTopology({main_group}, {{0, {"group0"}}});
+    cache_config->addDraftTopology({draft_group}, {{0, {"group0"}}});
+    auto config             = worker_config_;
+    config.cache_config     = cache_config;
+    config.layer_all_num    = 2;
+    const std::string draft = "mtp.1.group0";
+    // Wire ids are global: main layer 0 and draft layer 1; the stage owns the
+    // whole single-stage window [0, 2).
+    cache_config->global_layer_begin = 0;
+    cache_config->stage_layer_count  = 2;
+    EXPECT_FALSE(config.stageLayerForGlobal(2));
+    EXPECT_EQ(config.stageLayerForGlobal(0), 0);
+    EXPECT_EQ(config.stageLayerForGlobal(1), 1);
+    EXPECT_FALSE(config.stageLayerForGlobal(3));
+    EXPECT_EQ(p2pLayerIdsForGroup(*cache_config, cache_config->group(draft), 4), (std::vector<int>{1}));
+    EXPECT_TRUE(p2pLayerIdsForGroup(*cache_config, cache_config->group(draft), 1).empty());
+    EXPECT_TRUE(config.ownsGroupOnLayer(1, draft));
+    EXPECT_FALSE(config.ownsGroupOnLayer(0, draft));
+    EXPECT_FALSE(config.ownsGroupOnLayer(1, "group0"));
+    config.global_layer_begin      = 0;
     auto                 converter = std::make_shared<MockLayerBlockConverter>(draft_spec->block_size_bytes());
     P2PWorkerPrefillRead prefill(config, converter, nullptr, mock_sender_);
     ASSERT_TRUE(prefill.init());
@@ -962,14 +981,14 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_UsesDraftLinearSpecForSharedTag) {
     const auto    deadline   = currentTimeMs() + 5000;
     auto          buffers    = prefill.getComputedBuffersStore();
     buffers->registerRequestHorizon(request_id, deadline, deadline);
-    auto buffer = std::make_shared<LayerCacheBuffer>(1, "group0");
+    auto buffer = std::make_shared<LayerCacheBuffer>(1, draft);
     buffer->addBlockId(101, 0);
     buffers->addBuffer(request_id, buffer, deadline);
     prefill.finishPublication(request_id, deadline);
 
     P2PWorkerRoutePlan plan;
     auto&              route  = plan.routes.emplace_back();
-    route.cache_tag           = "group0";
+    route.cache_tag           = draft;
     route.prefill_layer_ids   = {1};
     route.dst_ip              = "127.0.0.1";
     route.dst_port            = 12345;
@@ -989,7 +1008,7 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_UsesDraftLinearSpecForSharedTag) {
 TEST_F(P2PConnectorWorkerTest, SendKVCache_RejectsDuplicateChunkAfterDispatch) {
     const int64_t request_id  = 2101;
     const int64_t deadline_ms = currentTimeMs() + 5000;
-    const auto resource = createKVCacheResource(0);
+    const auto    resource    = createKVCacheResource(0);
     ASSERT_TRUE(prefill_->writeByLayerTag(0, "group0", resource, request_id, nullptr, deadline_ms, 128));
 
     auto result = std::async(std::launch::async, [&] {
@@ -1005,11 +1024,11 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_RejectsDuplicateChunkAfterDispatch) {
 }
 
 TEST_F(P2PConnectorWorkerTest, SendKVCache_InvalidLayerPublicationWakesWaitAndPreservesError) {
-    const int64_t     request_id  = 2013;
-    const std::string unique_key  = "invalid-layer-during-send";
+    const int64_t     request_id       = 2013;
+    const std::string unique_key       = "invalid-layer-during-send";
     const int64_t     deadline_ms      = currentTimeMs() + 10000;
-    auto invalid_resource = createKVCacheResource(1, 2);
-    invalid_resource->mutableBlockIdsForLayer(1, "group1").assign({0, -1});
+    auto              invalid_resource = createKVCacheResource(1, 2);
+    invalid_resource->mutableBlockIds("group1").assign({0, -1});
 
     mock_sender_->setAsyncCallback(false);
     mock_sender_->setCallbackDelayMs(0);
@@ -1068,8 +1087,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnTrue_AllLayersTransferSuccess) {
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -1112,8 +1132,9 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_SenderThrowsFailsWithoutCallbackTimeo
     addComputedBuffer(request_id, 1, deadline_ms);
 
     const int64_t start_ms = currentTimeMs();
-    ErrorInfo     result   = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-    const int64_t cost_ms  = currentTimeMs() - start_ms;
+    ErrorInfo     result =
+        prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+    const int64_t cost_ms = currentTimeMs() - start_ms;
 
     EXPECT_TRUE(result.hasError());
     EXPECT_EQ(result.code(), ErrorCode::P2P_CONNECTOR_WORKER_READ_FAILED);
@@ -1124,10 +1145,11 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_SenderThrowsFailsWithoutCallbackTimeo
 TEST_F(P2PConnectorWorkerTest, SendKVCache_FullQueueFailsBeforeBlockedSenderFinishes) {
     worker_config_.p2p_prefill_sender_thread_count = 1;
     worker_config_.p2p_prefill_sender_queue_size   = 1;
-    worker_config_.layer_all_num                  = 5;
-    worker_config_.topology = makeOneGroupPerLayerTopology(worker_config_.layer_all_num);
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    worker_config_.layer_all_num                   = 5;
+    worker_config_.cache_config =
+        test::cacheConfigForModule(*makeOneGroupPerLayerTopology(worker_config_.layer_all_num));
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
 
@@ -1157,7 +1179,7 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_FullQueueFailsBeforeBlockedSenderFini
     std::shared_ptr<P2PWorkerPrefillRead::SendTransferResult> transfer_result;
     {
         std::lock_guard<std::mutex> lock(prefill_->handle_cancel_mutex_);
-        const auto it = prefill_->handle_cancel_flags_.find(unique_key);
+        const auto                  it = prefill_->handle_cancel_flags_.find(unique_key);
         ASSERT_NE(it, prefill_->handle_cancel_flags_.end());
         transfer_result = it->second.transfer_result.lock();
     }
@@ -1204,28 +1226,28 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_FullQueueFailsBeforeBlockedSenderFini
 
 TEST_F(P2PConnectorWorkerTest, SharedSenderQueueIsolatesRejectedCancelledAndSuccessfulRequests) {
     worker_config_.p2p_prefill_sender_thread_count = 1;
-    worker_config_.p2p_prefill_sender_queue_size = 1;
-    worker_config_.layer_all_num = 1;
-    worker_config_.topology = makeOneGroupPerLayerTopology(1);
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    worker_config_.p2p_prefill_sender_queue_size   = 1;
+    worker_config_.layer_all_num                   = 1;
+    worker_config_.cache_config                    = test::cacheConfigForModule(*makeOneGroupPerLayerTopology(1));
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
     mock_sender_->setAsyncCallback(false);
     mock_sender_->setCallbackDelayMs(0);
     mock_sender_->setBlockSend(true);
-    const auto deadline = currentTimeMs() + 10000;
+    const auto             deadline = currentTimeMs() + 10000;
     std::future<ErrorInfo> a, b, c;
-    auto cleanup = std::shared_ptr<void>(nullptr, [this, deadline](void*) {
+    auto                   cleanup = std::shared_ptr<void>(nullptr, [this, deadline](void*) {
         mock_sender_->setBlockSend(false);
         for (int id = 4100; id < 4103; ++id) {
             prefill_->cancelRequest(id, "queue-" + std::to_string(id), deadline, deadline);
         }
     });
-    auto submit = [&](int id) {
+    auto                   submit  = [&](int id) {
         return std::async(std::launch::async, [&, id] {
-            return prefill_->sendKVCache(id, "queue-" + std::to_string(id), deadline,
-                makeRoutePlan({{"127.0.0.1", 12345}}), deadline);
+            return prefill_->sendKVCache(
+                id, "queue-" + std::to_string(id), deadline, makeRoutePlan({{"127.0.0.1", 12345}}), deadline);
         });
     };
     auto wait_for = [](auto predicate) {
@@ -1247,8 +1269,8 @@ TEST_F(P2PConnectorWorkerTest, SharedSenderQueueIsolatesRejectedCancelledAndSucc
     // explicitly rather than assuming its configured size is an exact bound.
     bool full = false;
     for (int i = 0; i < 8 && !full; ++i) {
-        full = prefill_->async_sender_pool_->pushTask([] {}, false, false)
-               == autil::ThreadPoolBase::ERROR_POOL_QUEUE_FULL;
+        full =
+            prefill_->async_sender_pool_->pushTask([] {}, false, false) == autil::ThreadPoolBase::ERROR_POOL_QUEUE_FULL;
     }
     ASSERT_TRUE(full);
     c = submit(4102);
@@ -1265,13 +1287,13 @@ TEST_F(P2PConnectorWorkerTest, SharedSenderQueueIsolatesRejectedCancelledAndSucc
     ASSERT_EQ(a.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     EXPECT_TRUE(a.get().ok());
     ASSERT_TRUE(wait_for([&] { return prefill_->async_sender_pool_->getItemCount() == 0; }));
-    EXPECT_EQ(mock_sender_->getTransferCallCount(), 1); // B and C never reached send().
+    EXPECT_EQ(mock_sender_->getTransferCallCount(), 1);  // B and C never reached send().
     for (int id = 4100; id < 4103; ++id)
         EXPECT_EQ(computed_buffers_->getBuffer(id, deadline), nullptr);
     addComputedBuffer(4103, 0, deadline);
     prefill_->finishPublication(4103, deadline);
-    EXPECT_TRUE(prefill_->sendKVCache(4103, "queue-4103", deadline,
-        makeRoutePlan({{"127.0.0.1", 12345}}), deadline).ok());
+    EXPECT_TRUE(
+        prefill_->sendKVCache(4103, "queue-4103", deadline, makeRoutePlan({{"127.0.0.1", 12345}}), deadline).ok());
     EXPECT_EQ(mock_sender_->getTransferCallCount(), 2);
 }
 
@@ -1283,9 +1305,9 @@ TEST_F(P2PConnectorWorkerTest, SendLayer_UnavailablePoolCompletesRejectedTaskWit
         if (absent) {
             prefill_->async_sender_pool_.reset();
         }
-        auto result    = std::make_shared<P2PWorkerPrefillRead::SendTransferResult>();
-        auto cancelled = std::make_shared<std::atomic<bool>>(false);
-        const auto count = prefill_->sendLayerToPartitions(
+        auto       result    = std::make_shared<P2PWorkerPrefillRead::SendTransferResult>();
+        auto       cancelled = std::make_shared<std::atomic<bool>>(false);
+        const auto count     = prefill_->sendLayerToPartitions(
             createLayerCacheBuffer(0), plan, "unavailable-pool", currentTimeMs() + 5000, cancelled, result);
         EXPECT_EQ(count, 1);
         EXPECT_EQ(result->done_count.load(), 1);
@@ -1316,8 +1338,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_PartialLayersTransferFaile
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -1366,8 +1389,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_SomeLayersNotTransferred) 
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -1418,8 +1442,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnTrue_AsymmetricTP_2P4D_Success) 
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -1473,8 +1498,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_TransferTimeout) {
     auto              start_time_ms = currentTimeMs();
 
     std::thread write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -1504,18 +1530,16 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_TransferTimeout) {
 // ==================== read 测试 (Decode 端) ====================
 
 TEST_F(P2PConnectorWorkerTest, Read_TracksCopiedKeysUntilWindowIsComplete) {
-    const std::string unique_key = "read-batch-targets";
-    const auto deadline_ms = currentTimeMs() + 5000;
-    const auto plan = makeReadPlan({createLayerCacheBuffer(0, 2)});
+    const std::string unique_key  = "read-batch-targets";
+    const auto        deadline_ms = currentTimeMs() + 5000;
+    const auto        plan        = makeReadPlan({createLayerCacheBuffer(0, 2)});
     ASSERT_EQ(plan.routes.size(), 1u);
-    const auto route_key = P2PKeyUtil::makeRouteLayerKey(
-        unique_key, 0, "group0", plan.routes.front().route_id, plan.plan_digest);
-    auto result = std::async(std::launch::async, [&] {
-        return decode_->read(3000, unique_key, deadline_ms, plan);
-    });
+    const auto route_key =
+        P2PKeyUtil::makeRouteLayerKey(unique_key, 0, "group0", plan.routes.front().route_id, plan.plan_digest);
+    auto result = std::async(std::launch::async, [&] { return decode_->read(3000, unique_key, deadline_ms, plan); });
 
     transfer::BatchCopiedCallback on_batch_copied;
-    const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto                    wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < wait_until) {
         on_batch_copied = mock_receiver_->batchCopiedCallback(route_key);
         if (on_batch_copied) {
@@ -1536,7 +1560,12 @@ TEST_F(P2PConnectorWorkerTest, Read_TracksCopiedKeysUntilWindowIsComplete) {
 TEST_F(P2PConnectorWorkerTest, PipelineWorkersRendezvousUsingGlobalLayer) {
     auto prefill_config               = worker_config_;
     prefill_config.global_layer_begin = 3;
-    prefill_config.topology           = makeTestCacheTopology(1, 2, {{0}, {0}});
+    auto stage_topology               = test::makeTestCacheTopology(1, 5, {{0}, {0}, {0}, {0}, {0}});
+    auto stage_config                 = std::make_shared<CacheConfig>(*test::cacheConfigForModule(*stage_topology));
+    stage_config->global_layer_begin  = 3;
+    stage_config->stage_layer_count   = 2;
+    prefill_config.cache_config       = stage_config;
+    prefill_config.layer_all_num      = 5;
     auto decode_config                = prefill_config;
     decode_config.global_layer_begin  = 4;
     P2PWorkerPrefillRead prefill(prefill_config, mock_layer_block_converter_, nullptr, mock_sender_);
@@ -1548,7 +1577,8 @@ TEST_F(P2PConnectorWorkerTest, PipelineWorkersRendezvousUsingGlobalLayer) {
     const std::string key        = "pp-layer-rendezvous";
     auto              computed   = prefill.getComputedBuffersStore();
     computed->registerRequestHorizon(request_id, deadline, deadline);
-    for (int layer = 0; layer < 2; ++layer) {
+    // Published buffers carry global layer ids: this stage owns [3, 5).
+    for (int layer = 3; layer < 5; ++layer) {
         auto buffer = std::make_shared<LayerCacheBuffer>(layer, "group0");
         buffer->addBlockId(123, 1);
         computed->addBuffer(request_id, buffer, deadline);
@@ -1562,11 +1592,12 @@ TEST_F(P2PConnectorWorkerTest, PipelineWorkersRendezvousUsingGlobalLayer) {
     route.cache_tag         = "group0";
     route.dst_ip            = "127.0.0.1";
     route.dst_port          = 12345;
-    route.prefill_layer_ids = {1};
+    route.prefill_layer_ids = {4};
     const auto send         = prefill.sendKVCache(request_id, key, deadline, send_plan, deadline);
     ASSERT_TRUE(send.ok()) << send.ToString();
     const auto sends = mock_sender_->getTransferCalls();
     ASSERT_EQ(sends.size(), 1u);
+    // The transfer key uses the global layer id directly.
     EXPECT_EQ(sends.front().layer_key, P2PKeyUtil::makeRouteLayerKey(key, 4, "group0", 7, 19));
 
     P2PWorkerRoutePlan read_plan;
@@ -1574,7 +1605,7 @@ TEST_F(P2PConnectorWorkerTest, PipelineWorkersRendezvousUsingGlobalLayer) {
     auto& receive         = read_plan.routes.emplace_back();
     receive.route_id      = route.route_id;
     receive.cache_tag     = route.cache_tag;
-    auto dst_buffer       = std::make_shared<LayerCacheBuffer>(0, "group0");
+    auto dst_buffer       = std::make_shared<LayerCacheBuffer>(4, "group0");
     dst_buffer->addBlockId(123, 2);
     receive.layer_buffers.push_back(dst_buffer);
     auto result = std::async(std::launch::async, [&] { return decode.read(request_id, key, deadline, read_plan); });
@@ -1672,24 +1703,27 @@ TEST_F(P2PConnectorWorkerTest, Read_ReturnTrue_EmptyBuffers) {
 // ==================== load deadline 超时测试 ====================
 
 TEST_F(P2PConnectorWorkerTest, SendCallbacksUseLoadDeadlineWithoutIndependentCap) {
-    const int64_t request_id = 4001;
+    const int64_t request_id          = 4001;
     const int64_t request_deadline_ms = currentTimeMs() + 5000;
-    const int64_t load_deadline_ms = currentTimeMs() + 2000;
+    const int64_t load_deadline_ms    = currentTimeMs() + 2000;
     mock_sender_->setShouldSucceed(true);
     mock_sender_->setAsyncCallback(true);
     mock_sender_->setCallbackDelayMs(100);
     addComputedBuffer(request_id, 0, request_deadline_ms);
     addComputedBuffer(request_id, 1, request_deadline_ms);
     prefill_->finishPublication(request_id, request_deadline_ms);
-    auto result = prefill_->sendKVCache(request_id, "callback_load_deadline", load_deadline_ms,
-        makeRoutePlan({{"127.0.0.1", 12345}}), request_deadline_ms);
+    auto result = prefill_->sendKVCache(request_id,
+                                        "callback_load_deadline",
+                                        load_deadline_ms,
+                                        makeRoutePlan({{"127.0.0.1", 12345}}),
+                                        request_deadline_ms);
     EXPECT_TRUE(result.ok());
 }
 
 TEST_F(P2PConnectorWorkerTest, Read_ReturnsTransferNotDoneAtDeadline) {
-    std::string unique_key = "test_read_transfer_not_done_at_deadline";
-    int64_t     request_id = 4002;
-    int64_t deadline_ms = currentTimeMs() + 200;
+    std::string unique_key  = "test_read_transfer_not_done_at_deadline";
+    int64_t     request_id  = 4002;
+    int64_t     deadline_ms = currentTimeMs() + 200;
 
     std::vector<std::shared_ptr<LayerCacheBuffer>> layer_cache_buffers;
     layer_cache_buffers.push_back(createLayerCacheBuffer(0, 2));
@@ -1872,8 +1906,8 @@ TEST_F(P2PConnectorWorkerTest, RecvConcurrentCompletionsCountEveryTaskOnce) {
     decode_->lease_map_["concurrent-count"] = P2PWorkerDecodeRead::LeaseMapEntry{group};
     group->lease->seal();
 
-    std::promise<void> start;
-    auto ready = start.get_future().share();
+    std::promise<void>       start;
+    auto                     ready = start.get_future().share();
     std::vector<std::thread> finishers;
     for (const auto& task : tasks) {
         finishers.emplace_back([task, ready]() {
@@ -2063,8 +2097,8 @@ TEST_F(P2PConnectorWorkerTest, Read_RegistrationExceptionRollsBackLeaseAndTasks)
     const auto plan = makeReadPlan({createLayerCacheBuffer(0, 2), createLayerCacheBuffer(1, 2)});
     for (const int failing_call : {1, 2}) {
         SCOPED_TRACE(failing_call);
-        const auto unique_key = "registration-exception-" + std::to_string(failing_call);
-        const int previous_steals = mock_receiver_->stealTaskCount();
+        const auto unique_key      = "registration-exception-" + std::to_string(failing_call);
+        const int  previous_steals = mock_receiver_->stealTaskCount();
         mock_receiver_->setThrowRecvCallIndex(mock_receiver_->recvCallCount() + failing_call);
         const auto result = decode_->read(3010 + failing_call, unique_key, currentTimeMs() + 5000, plan);
         EXPECT_EQ(result.code(), ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED);
@@ -2072,7 +2106,7 @@ TEST_F(P2PConnectorWorkerTest, Read_RegistrationExceptionRollsBackLeaseAndTasks)
         EXPECT_EQ(mock_receiver_->stealTaskCount() - previous_steals, failing_call - 1);
         EXPECT_EQ(mock_receiver_->taskCount(), 0);
         bool sealed = false, stopped = false;
-        int started_ops = 0, finished_ops = 0;
+        int  started_ops = 0, finished_ops = 0;
         EXPECT_FALSE(decode_->queryLeaseStatus(unique_key, sealed, started_ops, finished_ops, stopped));
         EXPECT_TRUE(stopped);
     }
@@ -2126,8 +2160,7 @@ TEST_F(P2PConnectorWorkerTest, CancelRequest_ReturnTrue_ContextNotFound) {
 
     // 不创建 context，直接调用 cancelRequest
     // 由于 cancel 是尽力而为，即使 context 不存在也返回 true
-    bool cancel_result =
-        prefill_->cancelRequest(request_id, unique_key, request_deadline_ms, request_deadline_ms);
+    bool cancel_result = prefill_->cancelRequest(request_id, unique_key, request_deadline_ms, request_deadline_ms);
 
     // 验证返回 true（因为 cancel 是 best-effort）
     EXPECT_TRUE(cancel_result);
@@ -2150,12 +2183,12 @@ TEST_F(P2PConnectorWorkerTest, CancelRequest_RemovesBufferAndRejectsLateLayer) {
 }
 
 TEST_F(P2PConnectorWorkerTest, SameRequestIdCancellationOnlyRemovesItsHandoff) {
-    const int64_t     request_id = 3013;
+    const int64_t     request_id        = 3013;
     const int64_t     deadline_a        = currentTimeMs() + 10000;
     const int64_t     deadline_b        = deadline_a + 1000;
     const int64_t     transfer_deadline = deadline_a - 1000;
-    const std::string key_a      = "handoff-cancel-a";
-    const std::string key_b      = "handoff-cancel-b";
+    const std::string key_a             = "handoff-cancel-a";
+    const std::string key_b             = "handoff-cancel-b";
     mock_sender_->setAsyncCallback(false);
     mock_sender_->setCallbackDelayMs(0);
 
@@ -2211,15 +2244,16 @@ TEST_F(P2PConnectorWorkerTest, SameRequestIdRetryAfterTimeoutUsesNewHandoff) {
 }
 
 TEST_F(P2PConnectorWorkerTest, CancelRequest_PreventsLateStartLoadFromWaiting) {
-    const int64_t     request_id          = 3011;
-    const std::string unique_key          = "test_cancel_request_before_start_load";
+    const int64_t     request_id           = 3011;
+    const std::string unique_key           = "test_cancel_request_before_start_load";
     const int64_t     transfer_deadline_ms = currentTimeMs() + 5000;
     const int64_t     request_deadline_ms  = currentTimeMs() + 10000;
 
     prefill_->cancelRequest(request_id, unique_key, transfer_deadline_ms, request_deadline_ms);
 
     std::vector<std::pair<std::string, uint32_t>> decode_transfer_servers{{"127.0.0.1", 12345}};
-    ErrorInfo result = prefill_->sendKVCache(request_id, unique_key, transfer_deadline_ms, makeRoutePlan(decode_transfer_servers), request_deadline_ms);
+    ErrorInfo                                     result = prefill_->sendKVCache(
+        request_id, unique_key, transfer_deadline_ms, makeRoutePlan(decode_transfer_servers), request_deadline_ms);
 
     EXPECT_TRUE(result.hasError());
     EXPECT_EQ(result.code(), ErrorCode::GENERATE_TIMEOUT);
@@ -2227,8 +2261,8 @@ TEST_F(P2PConnectorWorkerTest, CancelRequest_PreventsLateStartLoadFromWaiting) {
 }
 
 TEST_F(P2PConnectorWorkerTest, TimedOutRequest_LateStartLoadReturnsImmediately) {
-    const int64_t     request_id          = 3012;
-    const std::string unique_key          = "test_timed_out_request_late_start_load";
+    const int64_t     request_id           = 3012;
+    const std::string unique_key           = "test_timed_out_request_late_start_load";
     const int64_t     request_deadline_ms  = currentTimeMs() - 1;
     const int64_t     transfer_deadline_ms = currentTimeMs() + 5000;
 
@@ -2236,7 +2270,8 @@ TEST_F(P2PConnectorWorkerTest, TimedOutRequest_LateStartLoadReturnsImmediately) 
     computed_buffers_->checkTimeout();
 
     std::vector<std::pair<std::string, uint32_t>> decode_transfer_servers{{"127.0.0.1", 12345}};
-    ErrorInfo result = prefill_->sendKVCache(request_id, unique_key, transfer_deadline_ms, makeRoutePlan(decode_transfer_servers), request_deadline_ms);
+    ErrorInfo                                     result = prefill_->sendKVCache(
+        request_id, unique_key, transfer_deadline_ms, makeRoutePlan(decode_transfer_servers), request_deadline_ms);
 
     EXPECT_TRUE(result.hasError());
     EXPECT_EQ(result.code(), ErrorCode::GENERATE_TIMEOUT);
@@ -2273,8 +2308,9 @@ TEST_F(P2PConnectorWorkerTest, CancelRequest_ReturnTrue_ContextFound) {
 
     // 启动 sendKVCache 线程（未添加 computed buffer，sendKVCache 会阻塞等待）
     std::thread handle_read_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     // placeholder 在 cancel flag 注册后创建；等到它可见，确保测试真正覆盖 context-found 取消。
@@ -2326,8 +2362,9 @@ TEST_F(P2PConnectorWorkerTest, CancelHandleRead_SkipsQueuedAsyncSendTasks) {
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       handle_read_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -2361,10 +2398,11 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_CallbackTimeoutSkipsQueued
     worker_config_.tp_size       = 1;
     worker_config_.tp_rank       = 0;
     worker_config_.layer_all_num = 12;
-    worker_config_.topology      = makeOneGroupPerLayerTopology(worker_config_.layer_all_num);
+    worker_config_.cache_config =
+        test::cacheConfigForModule(*makeOneGroupPerLayerTopology(worker_config_.layer_all_num));
     prefill_.reset();
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
 
@@ -2387,8 +2425,9 @@ TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_CallbackTimeoutSkipsQueued
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       handle_read_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     const bool observed_four_sends = mock_sender_->waitForTransferCallCount(4, std::chrono::milliseconds(2000));
@@ -2437,8 +2476,9 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Succeeds_StaggeredAsyncCallbacks) {
     std::atomic<bool> done{false};
     ErrorInfo         result;
     std::thread       write_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
-        done   = true;
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        done = true;
     });
 
     int wait_count = 0;
@@ -2460,7 +2500,7 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Succeeds_StaggeredAsyncCallbacks) {
 
 // 测试：send callback 超时未回调 -> sendKVCache 应报告失败而非成功
 TEST_F(P2PConnectorWorkerTest, HandleRead_ReturnFalse_CallbackWaitTimeout) {
-    const int64_t request_id = 4001;
+    const int64_t request_id          = 4001;
     const int64_t request_deadline_ms = currentTimeMs() + 5000;
     mock_sender_->holdCallbacks();
     addComputedBuffer(request_id, 0, request_deadline_ms);
@@ -2499,7 +2539,8 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Success_ComputedBufferRemovedImmediat
     ASSERT_NE(computed_buffers_->getBuffer(request_id, deadline_ms), nullptr);
 
     prefill_->finishPublication(request_id, deadline_ms);
-    ErrorInfo result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+    ErrorInfo result =
+        prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
     EXPECT_TRUE(result.ok());
 
     // sendKVCache 完成后应立即移除逐层描述，不等待 checkTimeout。
@@ -2524,7 +2565,8 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_TransferFailure_ComputedBufferRemoved
 
     ASSERT_NE(computed_buffers_->getBuffer(request_id, deadline_ms), nullptr);
 
-    ErrorInfo result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+    ErrorInfo result =
+        prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
     EXPECT_TRUE(result.hasError());
 
     // 即使 transfer 失败，buffer 也应立即释放，不能等到 checkTimeout
@@ -2537,10 +2579,11 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Timeout_ReleasesQueuedLayerDescriptio
     worker_config_.tp_size       = 1;
     worker_config_.tp_rank       = 0;
     worker_config_.layer_all_num = 6;
-    worker_config_.topology      = makeOneGroupPerLayerTopology(worker_config_.layer_all_num);
+    worker_config_.cache_config =
+        test::cacheConfigForModule(*makeOneGroupPerLayerTopology(worker_config_.layer_all_num));
     prefill_.reset();
-    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
-        worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
     ASSERT_TRUE(prefill_->init());
     computed_buffers_ = prefill_->getComputedBuffersStore();
 
@@ -2567,9 +2610,10 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Timeout_ReleasesQueuedLayerDescriptio
     mock_sender_->setCallbackDelayMs(1);
     mock_sender_->setBlockSend(true);
 
-    ErrorInfo result;
+    ErrorInfo   result;
     std::thread send_thread([&]() {
-        result = prefill_->sendKVCache(request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
+        result = prefill_->sendKVCache(
+            request_id, unique_key, deadline_ms, makeRoutePlan(decode_transfer_servers), deadline_ms);
     });
 
     const bool observed_four_sends = mock_sender_->waitForTransferCallCount(4, std::chrono::milliseconds(2000));
@@ -2624,8 +2668,8 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Timeout_LayersExpiredBeforeTransfer) 
     // Register safely in the future, then advance only the store expiry check.
     const int64_t expired_deadline_ms = currentTimeMs() + 60 * 60 * 1000;
     const int64_t request_deadline_ms = expired_deadline_ms + 5000;
-    ASSERT_TRUE(computed_buffers_->registerRequestHorizon(
-        request_id, expired_deadline_ms, request_deadline_ms).has_value());
+    ASSERT_TRUE(
+        computed_buffers_->registerRequestHorizon(request_id, expired_deadline_ms, request_deadline_ms).has_value());
     // 模拟 prefill 计算完成后 layers 被存入 computed_buffers_（带短 deadline）
     addComputedBuffer(request_id, 0, request_deadline_ms);
     addComputedBuffer(request_id, 1, request_deadline_ms);
@@ -2651,8 +2695,8 @@ TEST_F(P2PConnectorWorkerTest, SendKVCache_Timeout_LayersExpiredBeforeTransfer) 
 
     // The terminal fence must reject reactivation even though the real request
     // deadline is still far ahead. This is the cause of the immediate error.
-    EXPECT_FALSE(computed_buffers_->activateRequestHorizon(
-        request_id, request_deadline_ms, request_deadline_ms).has_value());
+    EXPECT_FALSE(
+        computed_buffers_->activateRequestHorizon(request_id, request_deadline_ms, request_deadline_ms).has_value());
     ErrorInfo result = prefill_->sendKVCache(
         request_id, unique_key, send_deadline_ms, makeRoutePlan(decode_transfer_servers), request_deadline_ms);
 
@@ -2792,7 +2836,7 @@ protected:
             layer_group_ids.push_back({group_id});
         }
         topology_ = makeTestCacheTopology(num_layers, num_layers, layer_group_ids);
-        resource->initGroups(topology_);
+        resource->initGroups(*test::cacheConfigForModule(*topology_));
         for (int layer = 0; layer < num_layers; ++layer) {
             for (int i = 0; i < blocks_per_layer; ++i) {
                 resource->mutableBlockIds("group" + std::to_string(layer)).add({i});
@@ -2810,7 +2854,7 @@ protected:
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnNull_StartIdxEqualActualCount) {
     auto resource = createResource(2, 3);
     // start_block_idx == actual_block_count (3) -> out of range
-    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 3, -1);
+    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 3, -1);
     ASSERT_TRUE(converted.ok()) << converted.status().ToString();
     const auto& buffers = converted.value();
     EXPECT_TRUE(buffers.empty());
@@ -2819,7 +2863,7 @@ TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnNull_StartIdxEqualActualCoun
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnError_StartIdxGreaterThanActualCount) {
     auto resource = createResource(2, 3);
     // start_block_idx > actual_block_count
-    auto buffers = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 10, -1);
+    auto buffers = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 10, -1);
     EXPECT_FALSE(buffers.ok());
     EXPECT_TRUE(buffers.value().empty());
 }
@@ -2827,14 +2871,14 @@ TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnError_StartIdxGreaterThanAct
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnError_BlockCountLessThanNegativeOne) {
     auto resource = createResource(2, 3);
     // block_count < -1 is undefined/illegal
-    auto buffers = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 0, -2);
+    auto buffers = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 0, -2);
     EXPECT_FALSE(buffers.ok());
     EXPECT_TRUE(buffers.value().empty());
 }
 
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnNull_BlockCountZero) {
-    auto resource = createResource(2, 3);
-    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 0, 0);
+    auto resource  = createResource(2, 3);
+    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 0, 0);
     ASSERT_TRUE(converted.ok()) << converted.status().ToString();
     const auto& buffers = converted.value();
     EXPECT_TRUE(buffers.empty());
@@ -2843,7 +2887,7 @@ TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnNull_BlockCountZero) {
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnPartial_BlockCountLimitsResult) {
     auto resource = createResource(2, 4);
     // start=1, count=2 -> should return 2 blocks
-    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 1, 2);
+    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 1, 2);
     ASSERT_TRUE(converted.ok()) << converted.status().ToString();
     const auto& buffers = converted.value();
     ASSERT_EQ(buffers.size(), 1u);
@@ -2854,7 +2898,7 @@ TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnPartial_BlockCountLimitsResu
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnAll_BlockCountNegativeOne) {
     auto resource = createResource(2, 3);
     // block_count=-1 means "all remaining"
-    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, 0, -1);
+    auto converted = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, 0, -1);
     ASSERT_TRUE(converted.ok()) << converted.status().ToString();
     const auto& buffers = converted.value();
     ASSERT_EQ(buffers.size(), 1u);
@@ -2864,7 +2908,7 @@ TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnAll_BlockCountNegativeOne) {
 
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnError_StartIdxNegative) {
     auto resource = createResource(2, 3);
-    auto buffers = LayerCacheBufferUtil::convertLayer(*resource, *topology_, 0, -1, -1);
+    auto buffers  = LayerCacheBufferUtil::convertLayer(*resource, *test::cacheConfigForModule(*topology_), 0, -1, -1);
     EXPECT_FALSE(buffers.ok());
     EXPECT_TRUE(buffers.value().empty());
 }
@@ -2932,7 +2976,7 @@ TEST_F(P2PConnectorWorkerTest, InvalidLayerPublishesErrorUsingInstalledLocalHori
         const auto local_horizon   = currentTimeMs() + 60000;
         ASSERT_TRUE(computed_buffers_->activateRequestHorizon(request_id, local_horizon, source_identity));
         auto invalid_resource = createKVCacheResource(1, 2);
-        invalid_resource->mutableBlockIdsForLayer(1, "group1").assign({0, -1});
+        invalid_resource->mutableBlockIds("group1").assign({0, -1});
         EXPECT_FALSE(prefill_->writeByLayerTag(1, "group1", invalid_resource, request_id, nullptr, source_identity));
         auto buffer = computed_buffers_->getBuffer(request_id, source_identity);
         ASSERT_NE(buffer, nullptr);

@@ -51,8 +51,8 @@ struct TaggedBlockIdPair {
     int32_t valid_tokens = 0;
 };
 
-// Process-local tensor representation. group_id is resolved from a stable tag
-// immediately before execution and is never used as an external identity.
+// In the tensor, group_id indexes the accompanying payload tags. The coordinator
+// translates it to a request row before copying blocks.
 struct GroupBlockIdPair {
     GroupIdType  group_id;
     BlockIdxType src;

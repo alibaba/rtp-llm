@@ -1845,7 +1845,11 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
             model.engram_windows.cpu(),
             torch.arange(rows * 2, dtype=torch.int32).reshape(rows, 2),
         )
-        self.assertTrue(result["records"])
+        # Stage 1 starts after two target layers. Its local layer 0 publishes global layer 2.
+        blocks = _blocks_by_key(result)
+        self.assertTrue(blocks)
+        for key in blocks:
+            self.assertIn("_layer_id_2_tag_", key)
 
     def test_capture_layout_failure_preserves_mtp_features(self) -> None:
         class MtpFeatureModel(MalformedCaptureLayoutModel):
@@ -1912,7 +1916,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
     def test_missing_mtp_placeholder_is_rejected_before_forward(self):
         model = CacheStoreForwardModel()
         with self.assertRaisesRegex(
-            RuntimeError, "missing model cache group tag=unused"
+            RuntimeError, r"missing pool tag=mtp\.1\.unused"
         ):
             run_scenario(model, "mtp_missing_placeholder")
         self.assertEqual(model.forward_calls, 0)
@@ -2148,6 +2152,25 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     block_id * stride,
                 )
 
+    def test_equal_count_reordered_payload_projects_linear_replay_by_pool(self) -> None:
+        class ReplayModel(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                replay = inputs.attention_inputs["linear"].linear_replay
+                self.replay_blocks = {
+                    tag: (read, write)
+                    for tag, [read], [write] in zip(
+                        replay.pool_tags,
+                        replay.state_read_block_ids.cpu().tolist(),
+                        replay.active_block_ids.cpu().tolist(),
+                    )
+                }
+                return super()._forward_one(inputs)
+
+        model = ReplayModel()
+        run_scenario(model, "reordered_linear_replay")
+        self.assertEqual(model.seen_kernel_tables["linear"], [[3, 4, 5, 6]])
+        self.assertEqual(model.replay_blocks, {"full": (11, 12), "linear": (31, 32)})
+
     def test_invalid_payload_identity_is_rejected_before_forward(self) -> None:
         for scenario in (
             "duplicate_tags",
@@ -2244,7 +2267,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         )
         self.assertEqual({block["length"] for block in record["blocks"]}, {32})
         self.assertTrue(
-            all("model_id_7_" in block["key"] for block in record["blocks"])
+            all("model_id_1_" in block["key"] for block in record["blocks"])
         )
         self.assertTrue(all("_tag_draft" in block["key"] for block in record["blocks"]))
 

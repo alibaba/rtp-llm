@@ -33,16 +33,16 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         // Multi-group consumers read their tagged specs and block tables.
         model_input_gatherer_config_.kernel_seq_size_per_block = 0;
         if (cache_config.groupNums() == 1) {
-            const auto& group                                      = cache_config.topology().groups().front();
+            const GroupBase& group                                 = cache_config.groups().front();
             model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
             model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
             model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
         }
-        model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.topology().maxKernelBlocksPerKvBlock();
-        const auto& topology_groups                             = cache_config.topology().groups();
+        model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.maxKernelBlocksPerKvBlock();
+        const auto& topology_groups                             = cache_config.groups();
         model_input_gatherer_config_.kv_cache_group_types.reserve(topology_groups.size());
         model_input_gatherer_config_.kv_cache_group_tags = cache_config.groupTags();
-        for (const auto& group : topology_groups) {
+        for (const GroupBase& group : topology_groups) {
             model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
         }
     }

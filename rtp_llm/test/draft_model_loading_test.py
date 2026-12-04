@@ -219,11 +219,14 @@ class DraftModelLoadingTest(unittest.TestCase):
                     self.assertEqual(engine_config.sp_config.gen_num_per_cycle, 2)
                     self.assertEqual(engine_config.load_config.load_method, load_method)
                     if expected_method is None:
-                        self.assertIsNone(propose)
+                        self.assertIsNotNone(propose)
+                        self.assertIsNone(propose.model)
+                        self.assertIs(propose.model_config, draft_config)
                         model_cls.from_config.assert_not_called()
                         continue
                     model_cls.from_config.assert_called_once()
                     self.assertIs(propose.model, model_cls.from_config.return_value)
+                    self.assertIs(propose.model_config, propose.model.model_config)
                     self.assertEqual(propose.sp_type, sp_type)
                     self.assertEqual(propose.gen_num_per_circle, 2)
                     args = model_cls.from_config.call_args.kwargs
@@ -260,11 +263,13 @@ class DraftModelLoadingTest(unittest.TestCase):
                     "rtp_llm.model_factory.configure_warmup"
                 ):
                     propose = ModelFactory.get_sp_model(
-                        SimpleNamespace(),
+                        SimpleNamespace(max_seq_len=128, gen_num_per_cycle=2),
                         SimpleNamespace(model_type=model_type),
                         engine_config,
                     )
-                self.assertIsNone(propose)
+                self.assertIsNone(propose.model)
+                self.assertEqual(propose.sp_type, expected)
+                self.assertEqual(propose.model_config.model_type, model_type)
                 factory.assert_not_called()
                 self.assertEqual(engine_config.sp_config.type, expected)
 

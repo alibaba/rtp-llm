@@ -17,11 +17,9 @@ size_t checkedProduct(size_t a, size_t b) {
     return a * b;
 }
 
-bool compatible(const CacheConfig& config, const std::string& lhs_tag, const std::string& rhs_tag) {
-    const auto& lhs = config.topology().group(lhs_tag);
-    const auto& rhs = config.topology().group(rhs_tag);
+bool compatible(const GroupBase& lhs, const GroupBase& rhs) {
     return lhs.policy.group_type == rhs.policy.group_type && lhs.seqSizePerBlock() == rhs.seqSizePerBlock()
-           && lhs.policy.cp_mapping == rhs.policy.cp_mapping
+           && lhs.cacheKeyTokenStride() == rhs.cacheKeyTokenStride() && lhs.policy.cp_mapping == rhs.policy.cp_mapping
            && (lhs.policy.group_type != CacheGroupType::SWA
                || lhs.policy.sliding_window_size == rhs.policy.sliding_window_size)
            && ((lhs.policy.group_type != CacheGroupType::SWA && lhs.policy.group_type != CacheGroupType::LINEAR)
@@ -39,21 +37,21 @@ size_t positive(int64_t value, const char* name) {
 
 bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vector<std::string>>& members) {
     members.clear();
-    for (const auto& group : config.topology().groups()) {
-        if (!group.policy.enable_prefix_reuse)
+    for (const GroupBase& group : config.groups()) {
+        if (!group.policy.enable_prefix_reuse || (group.module_id > 0 && !config.ownsLocalDraft()))
             continue;
         const auto type = group.policy.group_type;
         if (type != CacheGroupType::FULL && type != CacheGroupType::SWA && type != CacheGroupType::LINEAR) {
             RTP_LLM_LOG_ERROR("unsupported reusable cache group type for tag=%s", group.tag.c_str());
             return false;
         }
-        auto it = std::find_if(members.begin(), members.end(), [&](const auto& tags) {
-            return config.topology().group(tags.front()).policy.group_type == type;
+        auto it = std::find_if(members.begin(), members.end(), [&](const auto& group_tags) {
+            return config.group(group_tags.front()).policy.group_type == type;
         });
         if (it == members.end()) {
             members.push_back({group.tag});
         } else {
-            if (!compatible(config, it->front(), group.tag)) {
+            if (!compatible(config.group(it->front()), group)) {
                 RTP_LLM_LOG_ERROR("incompatible BlockTree reuse coordinates for tags=%s and %s",
                                   it->front().c_str(),
                                   group.tag.c_str());
@@ -78,7 +76,7 @@ BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              conf
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
         layout.payload_bytes += bytes;
-        if (enable_crc && config.topology().group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
+        if (enable_crc && config.group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
             throw std::invalid_argument("CRC transfer requires GPU-resident device pool: " + tag);
     }
     if (layout.payload_bytes == 0)
@@ -106,12 +104,12 @@ planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& optio
     std::vector<std::vector<std::string>> members;
     RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, members), "invalid BlockTree group aggregation");
     size_t max_payload = 0, max_tiles = 0;
-    for (const auto& tags : members) {
-        const auto layout = computeBlockTreeBackingLayout(config, tags, true, 16);
-        size_t tiles = 0;
-        for (const auto& tag : tags)
+    for (const auto& group_tags : members) {
+        const auto layout = computeBlockTreeBackingLayout(config, group_tags, true, 16);
+        size_t     tiles  = 0;
+        for (const auto& tag : group_tags)
             for (const auto layer : config.layerIdsForGroup(tag)) {
-                const auto& physical = config.physicalGroupForLayer(layer, tag);
+                const auto& physical = config.groupForLayer(layer, tag);
                 tiles += (physical.kvBlockStrideBytes() > 0) + (physical.kvScaleStrideBytes() > 0);
             }
         max_payload = std::max(max_payload, layout.payload_bytes);

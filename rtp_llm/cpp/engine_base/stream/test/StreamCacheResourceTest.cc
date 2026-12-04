@@ -376,7 +376,7 @@ protected:
         // placeholder worker. Registration tests install their connector below.
         cache_manager_->p2p_connector_.reset();
         size_t expected_free_blocks = 0;
-        for (const auto& group : cache_manager_->cacheConfig().topology().groups()) {
+        for (const GroupBase& group : cache_manager_->cacheConfig().groups()) {
             expected_free_blocks += group.block_num - 1;
         }
         ASSERT_EQ(cache_manager_->freeBlocksNum(), expected_free_blocks);
@@ -982,8 +982,8 @@ TEST_F(StreamCacheResourceTest, LinearHistoryReclaimRequiresLegacyGroupWhenRepla
         auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
         config.enable_linear_cache_reclaim = true;
         if (has_legacy_group) {
-            auto groups = config.groups();
-            auto layers = config.topology().layers();
+            auto groups = config.moduleTopology(0).groups();
+            auto layers = config.moduleTopology(0).layers();
             auto legacy = config.group("linear");
             legacy.tag  = "legacy_linear";
             legacy.spec = test::makeLinearSpec(
@@ -994,9 +994,8 @@ TEST_F(StreamCacheResourceTest, LinearHistoryReclaimRequiresLegacyGroupWhenRepla
             groups.push_back(std::move(legacy));
             config.setTopology(std::move(groups), std::move(layers));
         }
-        const auto replay_group = static_cast<int>(config.topology().groupIdForTag("linear"));
         config.linear_replay =
-            LinearReplayPlan::create({replay_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+            LinearReplayPlan::create({"linear"}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
         prepareResourceWithCacheConfig(config, {1, 2, 3, 4}, false, RoleType::PDFUSION, {}, 1);
 
         EXPECT_EQ(stream_->streamCacheResource().canReclaimLinearHistory(1), has_legacy_group);
@@ -1034,7 +1033,7 @@ TEST_F(StreamCacheResourceTest, testWarmUpFakeInitUsesTaggedTopology) {
 
     auto& resource = stream_->streamCacheResource();
     ASSERT_EQ(resource.kvCache().groupNums(), 1);
-    EXPECT_EQ(resource.kvCache().cacheResource().soleGroupTagForLayer(0), "__warmup__");
+    EXPECT_EQ(resource.kvCache().cacheResource().groupTags(), (std::vector<std::string>{"__warmup__"}));
     EXPECT_EQ(resource.curBlocksNum(), 0);
 
     stream_->fakeInitKVBlock(2);
@@ -1043,9 +1042,8 @@ TEST_F(StreamCacheResourceTest, testWarmUpFakeInitUsesTaggedTopology) {
 
 TEST_F(StreamCacheResourceTest, LinearReplayLeaseFollowsExecutorConfigAcrossRequestFlags) {
     auto config = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
     config.linear_replay =
-        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+        LinearReplayPlan::create({"linear"}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
 
     auto& resource = stream_->streamCacheResource();
@@ -1061,9 +1059,7 @@ TEST_F(StreamCacheResourceTest, LinearReplayLeaseFollowsExecutorConfigAcrossRequ
 
 TEST_F(StreamCacheResourceTest, CancelledReplayRoundRetainsLeaseUntilBookkeepingFinishes) {
     auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay =
-        LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    config.linear_replay    = LinearReplayPlan::create({"linear"}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
 
     auto& resource = stream_->streamCacheResource();
@@ -1110,9 +1106,7 @@ TEST_F(StreamCacheResourceTest, CancelledReplayRoundRetainsLeaseUntilBookkeeping
 
 TEST_F(StreamCacheResourceTest, ReplayWindowRequiresTheCurrentRequestLease) {
     auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay =
-        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    config.linear_replay    = LinearReplayPlan::create({"linear"}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
     auto& resource = stream_->streamCacheResource();
     ASSERT_TRUE(resource.initKVBlock().ok());
@@ -1137,8 +1131,7 @@ TEST_F(StreamCacheResourceTest, ReplayWindowRequiresTheCurrentRequestLease) {
 
 TEST_F(StreamCacheResourceTest, ReplayBankAdvancesOnlyWithPublishedWindows) {
     auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay = LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, true, DataType::TYPE_FP16, 1);
+    config.linear_replay    = LinearReplayPlan::create({"linear"}, 1, 4, {1, 1}, {1, 1}, true, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
     auto& resource = stream_->streamCacheResource();
     ASSERT_TRUE(resource.initKVBlock().ok());
@@ -1174,9 +1167,8 @@ TEST_F(StreamCacheResourceTest, ReplayBankAdvancesOnlyWithPublishedWindows) {
 
 TEST_F(StreamCacheResourceTest, PendingReplayBookkeepingRetainsFutureDestinationPages) {
     auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay =
-        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    const auto linear_group = static_cast<int>(config.requestRow("linear"));
+    config.linear_replay    = LinearReplayPlan::create({"linear"}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
 
     auto& resource = stream_->streamCacheResource();
@@ -1206,9 +1198,8 @@ TEST_F(StreamCacheResourceTest, PendingReplayBookkeepingRetainsFutureDestination
 TEST_F(StreamCacheResourceTest, InflightReplayReservationPrunesAtCommittedSnapshot) {
     auto              config   = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
     const std::string tag      = "linear";
-    const int         group_id = static_cast<int>(config.topology().groupIdForTag(tag));
-    ASSERT_EQ(config.topology().group(tag).policy.group_type, CacheGroupType::LINEAR);
-    config.linear_replay = LinearReplayPlan::create({group_id}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    ASSERT_EQ(config.group(tag).policy.group_type, CacheGroupType::LINEAR);
+    config.linear_replay = LinearReplayPlan::create({tag}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
 
     auto& resource = stream_->streamCacheResource();
@@ -1273,18 +1264,18 @@ TEST_F(StreamCacheResourceTest, SwapLinearBlocksUsesPolicyAndTagAfterGroupReorde
         StreamCacheResource resource(nullptr, context, /*need_release_resource=*/false);
         resource.init(1);
         if (reversed) {
-            auto groups = config.topology().groups();
+            auto groups = config.moduleTopology(0).groups();
             std::reverse(groups.begin(), groups.end());
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(std::move(groups), config.moduleTopology(0).layers());
         }
         auto& batch = resource.kvCacheMutable();
         // Only the resource order changes; the manager keeps its original topology.
-        batch.initGroups(config.topologyPtr());
-        for (const auto& group : config.topology().groups()) {
+        batch.initGroups(config);
+        for (const GroupBase& group : config.groups()) {
             batch.mutableBlockIds(0, group.tag).assign({2, 5});
         }
         resource.swapLinearBlocks(0, 0, 1);
-        for (const auto& group : config.topology().groups()) {
+        for (const GroupBase& group : config.groups()) {
             EXPECT_EQ(batch.blocks(0, group.tag),
                       group.policy.group_type == CacheGroupType::LINEAR ? (BlockIndicesType{5, 2}) :
                                                                           (BlockIndicesType{2, 5}));
@@ -1424,31 +1415,31 @@ TEST_F(StreamCacheResourceTest, BeamForkCapturesWrittenKvLengthBeforeNextDecode)
 
 TEST_F(StreamCacheResourceTest, SpeculativeLinearSwapSkipsReplayGroupsAcrossCheckpointBoundary) {
     auto config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16, 2);
-    auto groups = config.topology().groups();
-    const auto layers = config.topology().layers();
+    auto       groups = config.moduleTopology(0).groups();
+    const auto layers = config.moduleTopology(0).layers();
     for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
         auto& group = groups[group_id];
         if (group.policy.group_type == CacheGroupType::LINEAR) {
             auto spec = group.spec->clone();
             spec->seq_size_per_block = 32768;
             group.spec = std::move(spec);
-            config.linear_replay.group_ids.push_back(static_cast<int>(group_id));
+            config.linear_replay.group_tags.push_back(group.tag);
         }
     }
-    ASSERT_EQ(config.linear_replay.group_ids.size(), 1);
+    ASSERT_EQ(config.linear_replay.group_tags.size(), 1);
     config.setTopology(std::move(groups), layers);
     ResourceContext context;
     context.cache_manager = std::make_shared<KVCacheManager>(config);
     StreamCacheResource resource(nullptr, context, /*need_release_resource=*/false);
     resource.init(1);
     auto& batch = resource.kvCacheMutable();
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         batch.mutableBlockIds(0, group.tag).assign({0, 1, 2, 3, 4});
     }
 
     // Replay groups publish accepted state separately and skip legacy swaps.
     resource.swapLinearBlocks(0, 2, 3);
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         EXPECT_EQ(batch.blocks(0, group.tag), (BlockIndicesType{0, 1, 2, 3, 4}));
     }
 }
@@ -1694,9 +1685,8 @@ TEST_F(StreamCacheResourceTest, ReviewRegressionPrefillPublishesBeforeReplayPrun
     for (const bool speculative : {false, true}) {
         for (const int length : {5, 6}) {
             auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
-            const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
             config.linear_replay =
-                LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+                LinearReplayPlan::create({"linear"}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
             prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, true, RoleType::PDFUSION);
             ModelConfig model;
             model.max_seq_len                  = 128;
@@ -2050,11 +2040,11 @@ TEST_F(StreamCacheResourceTest, P2PRegistrationWaitsForAllocatorMaterialization)
     ASSERT_GT(resource.curBlocksNum(), 0u);
     const int batch_size = resource.batch_kv_cache_resource_->batchSize();
     ASSERT_GT(batch_size, 0);
-    const auto                                 tags = resource.batch_kv_cache_resource_->cacheResource(0).groupTags();
+    const auto&                                groups = cache_manager_->cacheConfig().groups();
     std::vector<std::vector<BlockIndicesType>> allocated_blocks(batch_size);
     for (int batch = 0; batch < batch_size; ++batch) {
-        for (const auto& tag : tags) {
-            allocated_blocks[batch].push_back(resource.batch_kv_cache_resource_->blocks(batch, tag));
+        for (const GroupBase& group : groups) {
+            allocated_blocks[batch].push_back(resource.batch_kv_cache_resource_->blocks(batch, group.tag));
         }
     }
     resource.batch_kv_cache_resource_->clearBlocks();
@@ -2070,9 +2060,9 @@ TEST_F(StreamCacheResourceTest, P2PRegistrationWaitsForAllocatorMaterialization)
     // Model the allocator callback publishing its physical targets before completion.
     // KVCacheResource copies share BlockIds; preserve the physical IDs by value.
     for (int batch = 0; batch < batch_size; ++batch) {
-        for (size_t i = 0; i < tags.size(); ++i) {
-            resource.batch_kv_cache_resource_->setBatchBlocks(batch, tags[i], allocated_blocks[batch][i]);
-            EXPECT_EQ(resource.batch_kv_cache_resource_->blocks(batch, tags[i]), allocated_blocks[batch][i]);
+        for (size_t i = 0; i < groups.size(); ++i) {
+            resource.batch_kv_cache_resource_->setBatchBlocks(batch, groups[i].get().tag, allocated_blocks[batch][i]);
+            EXPECT_EQ(resource.batch_kv_cache_resource_->blocks(batch, groups[i].get().tag), allocated_blocks[batch][i]);
         }
     }
     ASSERT_GT(resource.curBlocksNum(), 0u);
@@ -3052,7 +3042,7 @@ TEST_F(StreamCacheResourceTest, testInitRejectsSuccessfulNonLoadAllocatorContext
 TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUnit) {
     auto                          cache_config = init_config();
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : cache_config.topology().groups()) {
+    for (const GroupBase& group : cache_config.groups()) {
         policies.push_back(group.policy);
     }
     ASSERT_EQ(policies.size(), 1u);
@@ -3083,7 +3073,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
 TEST_F(StreamCacheResourceTest, PrefillPublicationKeepsAllCompletedLogicalKeysUnderCp) {
     auto                          config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16);
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         auto policy = group.policy;
         if (policy.group_type == CacheGroupType::FULL) {
             policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
@@ -3092,9 +3082,8 @@ TEST_F(StreamCacheResourceTest, PrefillPublicationKeepsAllCompletedLogicalKeysUn
     }
     test::setTestGroupPolicies(config, policies);
     prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, true, RoleType::PREFILL);
-    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
     cache_manager_->config_.linear_replay =
-        LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+        LinearReplayPlan::create({"linear"}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
     const auto mapper               = std::make_shared<CPSlotMapper>(0, 2, 2);
     cache_manager_->cp_slot_mapper_ = mapper;
     auto&               resource    = stream_->streamCacheResource();
@@ -3170,7 +3159,7 @@ TEST_F(StreamCacheResourceTest, ChunkedPrefillLoadFailureRejectsOnlyForLinearSuf
         ASSERT_TRUE(resource.initKVBlock().ok());
         auto&       batch = resource.kvCacheMutable();
         const auto& pool =
-            cache_manager_->coordinator_manager_->groupBlockPools()[config.topology().groupIdForTag("linear")];
+            cache_manager_->coordinator_manager_->groupBlockPools()[config.requestRow("linear")];
         for (int row = 0; row < batch.batchSize(); ++row) {
             auto& ids = batch.mutableBlockIds(row, "linear");
             ASSERT_EQ(ids.blocks().size(), 6u);

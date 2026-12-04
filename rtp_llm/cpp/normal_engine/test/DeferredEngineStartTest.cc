@@ -121,7 +121,7 @@ TEST_F(DeferredEngineStartTest, PdMtpCacheIsPreparedBeforeTransportAndConnectedA
     EXPECT_EQ(server.propose_maga_init_params_, proposal_identity);
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine->executor_.get()), nullptr);
     const auto manager = engine->resourceContext().cache_manager;
-    ASSERT_EQ(manager->cacheConfig().mtp_sub_configs.size(), 2u);
+    ASSERT_EQ((manager->cacheConfig().moduleCount() - 1), 2u);
     const auto checkpoint_tensors = manager->gpuCacheTensors();
     ASSERT_FALSE(checkpoint_tensors.empty());
     // Before release the template holds only device allocations: no loop,

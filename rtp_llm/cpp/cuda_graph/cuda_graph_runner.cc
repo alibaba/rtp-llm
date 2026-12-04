@@ -2123,6 +2123,7 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
         // Capture against the real pools without touching a request's state.
         inputs.attention_inputs.linear_replay =
             LinearReplayInputs::allocateInactive(max_bs_, linear_replay_group_count_);
+        inputs.attention_inputs.linear_replay->pool_tags = kv_cache_group_tags_;
     }
     inputs.attention_inputs.is_packed_target_verify = is_packed_target_verify_;
 

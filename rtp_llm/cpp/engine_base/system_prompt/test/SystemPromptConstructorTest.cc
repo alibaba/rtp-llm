@@ -152,7 +152,7 @@ TEST_F(SystemPromptConstructorTest, testMultiGroupPromptPreservesEveryTaggedRow)
     const auto& prompt = result->at("both");
     EXPECT_EQ(prompt.prompt_tokens, (std::vector<int>{1, 2, 3}));
     ASSERT_EQ(prompt.group_block_ids.size(), 2u);
-    for (const auto& group : manager->cacheConfig().topology().groups()) {
+    for (const GroupBase& group : manager->cacheConfig().groups()) {
         const auto& blocks = prompt.group_block_ids.at(group.tag);
         ASSERT_FALSE(blocks.empty()) << group.tag;
         const auto& pools = manager->coordinator_manager_->cacheGroups();
@@ -233,7 +233,7 @@ TEST_F(SystemPromptConstructorTest, testNormalEnginePreservesSchedulerReserveWit
 
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(manager->cacheConfig().topologyPtr());
+    resource->initGroups(manager->cacheConfig());
     auto input       = makeSystemPromptInput();
     input->input_ids = torch::arange(190, torch::kInt32);
     auto tokens      = std::make_shared<CompleteTokenIds>(1, 1, 198, manager->cacheConfig().seq_size_per_block);

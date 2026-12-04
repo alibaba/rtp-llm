@@ -324,11 +324,10 @@ protected:
     size_t                                initial_free_blocks_ = 0;
 };
 
-TEST_F(PdSepKVCacheReleaseTest, RejectsMissingOrMalformedGroupIdentityBeforeConnecting) {
+TEST_F(PdSepKVCacheReleaseTest, RejectsMalformedGroupRowsBeforeConnecting) {
     const auto                  config = makeConfig();
     P2PConnectorSchedulerConfig scheduler_config;
-    scheduler_config.topology                   = config.topologyPtr();
-    scheduler_config.cache_key_tokens_per_block = config.seq_size_per_block;
+    scheduler_config.cache_config               = std::make_shared<const CacheConfig>(config);
     scheduler_config.parallelism_config.tp_size = 1;
     // No RPC client or worker pool: route validation must finish before either is needed.
     P2PSchedulerDecodeRead scheduler(scheduler_config, nullptr, nullptr);
@@ -344,7 +343,7 @@ TEST_F(PdSepKVCacheReleaseTest, RejectsMissingOrMalformedGroupIdentityBeforeConn
     };
     expect_invalid_route();
 
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     auto holder = std::make_shared<BlockIds>();
     holder->assign({1});
     const auto                       tag = config.groupTags().front();
@@ -457,10 +456,11 @@ void PdSepKVCacheReleaseTest::verifyDsv4TcpRegionTransfer(uint32_t logical_token
     ASSERT_NE(receiver, nullptr);
     std::set<std::string> covered_groups;
     size_t                region_count = 0;
-    for (const auto& layer : config.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
-            auto source = manager->convertIndexToBuffer(layer.layer_id, tag, 1);
-            auto target = manager->convertIndexToBuffer(layer.layer_id, tag, 2);
+    for (int layer = 0; layer < static_cast<int>(config.moduleTopology(0).layers().size()); ++layer) {
+        for (const GroupBase& group : config.groupsForLayer(0, layer)) {
+            const auto tag    = group.tag;
+            auto       source = manager->convertIndexToBuffer(layer, group.tag, 1);
+            auto       target = manager->convertIndexToBuffer(layer, group.tag, 2);
             ASSERT_FALSE(source.empty()) << tag;
             ASSERT_EQ(source.size(), target.size()) << tag;
             std::vector<std::vector<uint8_t>> expected;
@@ -489,7 +489,7 @@ void PdSepKVCacheReleaseTest::verifyDsv4TcpRegionTransfer(uint32_t logical_token
             auto dst_info                  = std::make_shared<transfer::KeyBlockInfo>();
             src_info->blocks               = source;
             dst_info->blocks               = target;
-            const auto            key      = "dsv4-seven-groups-" + std::to_string(layer.layer_id) + "-" + tag;
+            const auto            key      = "dsv4-seven-groups-" + std::to_string(layer) + "-" + tag;
             const auto            deadline = currentTimeMs() + 10000;
             transfer::RecvRequest receive;
             receive.unique_key  = key;
@@ -518,7 +518,7 @@ void PdSepKVCacheReleaseTest::verifyDsv4TcpRegionTransfer(uint32_t logical_token
                     torch::TensorOptions(torch::kUInt8).device(target[region].is_cuda ? torch::kCUDA : torch::kCPU));
                 auto actual = dst.cpu().contiguous();
                 EXPECT_EQ(std::memcmp(actual.data_ptr<uint8_t>(), expected[region].data(), expected[region].size()), 0)
-                    << "layer=" << layer.layer_id << " tag=" << tag << " region=" << region;
+                    << "layer=" << layer << " tag=" << tag << " region=" << region;
             }
             covered_groups.insert(tag);
         }
@@ -543,11 +543,9 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
                                            test::makeSimpleMhaCacheConfig(1, 16, tokens_per_block, DataType::TYPE_BF16);
     const auto     decode_config  = dsv4 ? makeDsv4Config(8, tokens_per_block, kernel_tokens, decode_pc) :
                                            test::makeSimpleMhaCacheConfig(1, 16, tokens_per_block, DataType::TYPE_BF16);
-    const auto     source =
-        ShardLayoutFactory::fromTopology(prefill_config.topology(), prefill_pc, RoleType::PREFILL, tokens_per_block);
-    const auto target =
-        ShardLayoutFactory::fromTopology(decode_config.topology(), decode_pc, RoleType::DECODE, tokens_per_block);
-    const auto   tags                 = ShardLayoutFactory::tagsOf(decode_config.topology());
+    const auto     source               = ShardLayoutFactory::fromConfig(prefill_config, prefill_pc, RoleType::PREFILL);
+    const auto     target               = ShardLayoutFactory::fromConfig(decode_config, decode_pc, RoleType::DECODE);
+    const auto   tags                 = decode_config.groupTags();
     const size_t expected_group_count = dsv4 ? kDsv4PoolNum : 1;
     ASSERT_EQ(tags.size(), expected_group_count);
     const auto planned = KVCacheTransferPlanner::plan(source, target, tags);
@@ -595,20 +593,20 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
         ASSERT_TRUE(manager->init());
         source_converters.push_back(std::make_shared<LayerBlockConverterImpl>(manager->coordinator_manager_));
         source_managers.push_back(std::move(manager));
-        source_resources[rank].initGroups(prefill_config.topologyPtr());
+        source_resources[rank].initGroups(prefill_config);
         source_resources[rank].setCacheKeys(keys);
-        for (const auto& tag : tags) {
-            source_resources[rank].mutableBlockIds(tag).assign(physical_ids);
+        for (const GroupBase& group : prefill_config.groups()) {
+            source_resources[rank].mutableBlockIds(group.tag).assign(physical_ids);
         }
     }
     auto target_manager = std::make_shared<KVCacheManager>(decode_config, false, nullptr);
     ASSERT_TRUE(target_manager->init());
     auto            target_converter = std::make_shared<LayerBlockConverterImpl>(target_manager->coordinator_manager_);
     KVCacheResource target_resource;
-    target_resource.initGroups(decode_config.topologyPtr());
+    target_resource.initGroups(decode_config);
     target_resource.setCacheKeys(keys);
-    for (const auto& tag : tags) {
-        target_resource.mutableBlockIds(tag).assign(physical_ids);
+    for (const GroupBase& group : decode_config.groups()) {
+        target_resource.mutableBlockIds(group.tag).assign(physical_ids);
     }
     transfer::TransferBackendConfig backend_config;
     backend_config.cache_store_listen_port      = autil::NetUtil::randomPort();
@@ -630,12 +628,13 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
     size_t                transferred_regions = 0;
     size_t                skipped_prefix_keys = 0;
     std::set<std::string> transferred_tags;
-    for (const auto& layer : decode_config.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
+    for (int layer = 0; layer < static_cast<int>(decode_config.moduleTopology(0).layers().size()); ++layer) {
+        for (const GroupBase& group : decode_config.groupsForLayer(0, layer)) {
+            const auto                        tag = group.tag;
             std::vector<BlockInfo>            target_regions;
             std::vector<std::vector<uint8_t>> expected;
             for (const auto block_id : physical_ids) {
-                for (const auto& part : target_manager->convertIndexToBuffer(layer.layer_id, tag, block_id)) {
+                for (const auto& part : target_manager->convertIndexToBuffer(layer, group.tag, block_id)) {
                     tensor(part).fill_(255);
                     target_regions.push_back(part);
                     expected.emplace_back(part.size_bytes, 255);
@@ -652,15 +651,15 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
                     continue;
                 }
                 auto src_buffers = LayerCacheBufferUtil::convertTagForRoute(source_resources.at(route->src_rank),
-                                                                            prefill_config.topology(),
-                                                                            tag,
+                                                                            prefill_config,
+                                                                            group.tag,
                                                                             all_positions,
                                                                             source.cpRank(route->src_rank),
                                                                             source.physicalCpSize(tag),
                                                                             tokens_per_block);
                 auto dst_buffers = LayerCacheBufferUtil::convertTagForRoute(target_resource,
-                                                                            decode_config.topology(),
-                                                                            tag,
+                                                                            decode_config,
+                                                                            group.tag,
                                                                             suffix,
                                                                             0,
                                                                             target.physicalCpSize(tag),
@@ -669,7 +668,7 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
                 ASSERT_TRUE(dst_buffers.ok()) << dst_buffers.status().ToString();
                 auto find_layer = [&](const auto& buffers) {
                     return std::find_if(buffers.begin(), buffers.end(), [&](const auto& buffer) {
-                        return buffer->getLayerId() == layer.layer_id;
+                        return buffer->getLayerId() == layer;
                     });
                 };
                 auto src_layer = find_layer(src_buffers.value());
@@ -737,8 +736,8 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
                         ++transferred_regions;
                     }
                 }
-                const auto unique_key = "dsv4-planned-" + std::to_string(layer.layer_id) + "-" + tag + "-"
-                                        + std::to_string(route->route_id);
+                const auto unique_key =
+                    "dsv4-planned-" + std::to_string(layer) + "-" + tag + "-" + std::to_string(route->route_id);
                 const auto            deadline = currentTimeMs() + 10000;
                 transfer::RecvRequest receive;
                 receive.unique_key  = unique_key;
@@ -764,7 +763,7 @@ void PdSepKVCacheReleaseTest::verifyCpTcpRegionTransfer(bool dsv4, uint32_t kern
             for (size_t region = 0; region < target_regions.size(); ++region) {
                 auto actual = tensor(target_regions[region]).cpu().contiguous();
                 EXPECT_EQ(std::memcmp(actual.data_ptr<uint8_t>(), expected[region].data(), expected[region].size()), 0)
-                    << "layer=" << layer.layer_id << " tag=" << tag << " region=" << region;
+                    << "layer=" << layer << " tag=" << tag << " region=" << region;
             }
         }
     }
@@ -800,10 +799,11 @@ TEST_F(PdSepKVCacheReleaseTest, testDsv4PDSepPrefillReleaseInsertsSevenGroupDevi
     auto& resource = stream_->streamCacheResource();
     ASSERT_EQ(resource.kvCache().groupNums(), kDsv4PoolNum);
     ASSERT_GT(resource.curBlocksNum(), 0);
-    for (const auto& tag : config.groupTags()) {
-        ASSERT_EQ(resource.kvCache().blocksNum(0, tag), 4) << "group " << tag;
-        const auto&  blocks = resource.kvCache().blocks(0, tag);
-        const auto&  policy = config.group(tag).policy;
+    for (const GroupBase& group : config.groups()) {
+        const auto tag = group.tag;
+        ASSERT_EQ(resource.kvCache().blocksNum(0, group.tag), 4) << "group " << tag;
+        const auto&  blocks = resource.kvCache().blocks(0, group.tag);
+        const auto&  policy = group.policy;
         const size_t tail   = policy.enable_prefix_reuse ?
                                   std::min(blocks.size(), static_cast<size_t>(config.reuse_cache_tail_blocks)) :
                                   std::min(blocks.size(), static_cast<size_t>(policy.active_tail_blocks));
@@ -887,8 +887,8 @@ TEST_F(PdSepKVCacheReleaseTest, testDsv4DecodeFirstMallocBypassesLocalDeviceReus
     EXPECT_EQ(decode_stream->reuseLength(), 0)
         << "Hybrid DSV4 decode first malloc must not consume local device-cache reuse; PD load owns reuse.";
     EXPECT_EQ(decode_resource.kvCache().groupNums(), kDsv4PoolNum);
-    for (const auto& tag : cache_manager_->cacheConfig().groupTags()) {
-        EXPECT_EQ(decode_resource.kvCache().blocksNum(0, tag), 4) << "group " << tag;
+    for (const GroupBase& group : cache_manager_->cacheConfig().groups()) {
+        EXPECT_EQ(decode_resource.kvCache().blocksNum(0, group.tag), 4) << "group " << group.tag;
     }
 
     decode_stream->releaseResource();
@@ -911,8 +911,6 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     constexpr int     main_layers   = 4;
     constexpr int     mtp_layers    = 2;
     constexpr int64_t request_id    = 9101;
-    constexpr size_t  main_model_id = 101;
-    constexpr size_t  mtp_model_id  = 102;
     const auto        makeConfig    = [](uint32_t base_blocks, uint32_t full_weight, uint32_t linear_weight) {
         CacheConfig config;
         config.dtype                       = DataType::TYPE_FP8_E4M3;
@@ -925,8 +923,8 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
                                           {CacheGroupType::LINEAR, CacheGroupType::FULL},
                                           {"linear", "full"});
         auto draft = test::makeSimpleMhaCacheConfig(mtp_layers, 1, spb, DataType::TYPE_FP8_E4M3, 1, 4);
-        config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, main_layers));
-        config.pool_block_weights = {{"full", full_weight}, {"linear", linear_weight}};
+        config.addDraftTopology(draft.moduleTopology(0).groups(), draft.moduleTopology(0).layers());
+        config.pool_block_weights = {{"full", full_weight}, {"linear", linear_weight}, {"mtp.1.default", full_weight}};
         config.finalizeBlockNums(base_blocks, RuntimeConfig{});
         return config;
     };
@@ -937,9 +935,9 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     ASSERT_TRUE(prefill_manager->init());
     ASSERT_TRUE(decode_manager->init());
     // The public sizing interface must affect actual backing, including the
-    // shared Full pool's MTP layers; block IDs are local to each endpoint.
-    ASSERT_EQ(prefill_manager->totalBlocksNum(), 62u);
-    ASSERT_EQ(decode_manager->totalBlocksNum(), 138u);
+    // independent draft pool; block IDs are local to each endpoint.
+    ASSERT_EQ(prefill_manager->totalBlocksNum(), 93u);
+    ASSERT_EQ(decode_manager->totalBlocksNum(), 249u);
     const auto makeTokens = [spb](int seq_len, int reserve) {
         auto input             = std::make_shared<GenerateInput>();
         input->input_ids       = torch::arange(seq_len, torch::kInt32);
@@ -953,7 +951,7 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     const auto makeResource = [](const std::shared_ptr<KVCacheManager>& manager) {
         auto resource = std::make_shared<BatchKVCacheResource>();
         resource->resetBatchSize(1);
-        resource->initGroups(manager->cacheConfig().topologyPtr());
+        resource->initGroups(manager->cacheConfig());
         return resource;
     };
     auto       prefill_tokens   = makeTokens(prompt_blocks * spb, 0);
@@ -969,9 +967,10 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     MallocInfo decode_info{decode_resource, decode_tokens, request_id, true, true, false};
     decode_info.pd_decode_linear_tail_only = true;
     ASSERT_TRUE(decode_manager->malloc(decode_info).success);
-    for (const auto& tag : decode_config.groupTags()) {
-        const auto& src = prefill_resource->blocks(0, tag);
-        const auto& dst = decode_resource->blocks(0, tag);
+    for (const GroupBase& group : decode_config.groups()) {
+        const auto  tag = group.tag;
+        const auto& src = prefill_resource->blocks(0, group.tag);
+        const auto& dst = decode_resource->blocks(0, group.tag);
         // Since #1574 the prefill-shaped LINEAR malloc appends no speculative
         // scratch (the row stays at prompt blocks), while the Full pool also
         // materializes the MTP reserve window beyond the prompt.
@@ -1006,14 +1005,16 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     };
     const auto pattern = [](int layer, int pos) { return static_cast<uint8_t>(17 + layer * 23 + pos * 2); };
     for (int layer = 0; layer < main_layers + mtp_layers; ++layer) {
-        const auto& tag = prefill_config.soleGroupForLayer(layer).tag;
+        const int   local_layer = layer >= main_layers ? layer - main_layers : layer;
+        const auto& group       = prefill_config.soleGroupForLayer(layer >= main_layers, local_layer);
         for (int pos = 0; pos < prompt_blocks; ++pos) {
-            fill(prefill_manager->convertIndexToBuffer(layer, tag, prefill_resource->blocks(0, tag)[pos]),
+            fill(prefill_manager->convertIndexToBuffer(
+                     local_layer, group.tag, prefill_resource->blocks(0, group.tag)[pos]),
                  pattern(layer, pos));
         }
-        for (const auto block : decode_resource->blocks(0, tag)) {
+        for (const auto block : decode_resource->blocks(0, group.tag)) {
             if (!isNullBlockIdx(block)) {
-                fill(decode_manager->convertIndexToBuffer(layer, tag, block), 0xED);
+                fill(decode_manager->convertIndexToBuffer(local_layer, group.tag, block), 0xED);
             }
         }
     }
@@ -1023,25 +1024,24 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     }
     auto store = std::make_shared<MemoryBackedCacheStore>();
     for (int layer = 0; layer < main_layers + mtp_layers; ++layer) {
-        const bool  draft       = layer >= main_layers;
-        const int   local_layer = draft ? layer - main_layers : layer;
-        const auto& cfg         = draft ? prefill_manager->getMTPModuleCacheConfig(0) : prefill_config;
-        const auto  layout      = draft ? prefill_manager->getMTPModuleGroupedCacheLayerLayout(0) :
-                                          prefill_manager->getMainModelGroupedCacheLayerLayout();
-        const auto& tag         = prefill_config.soleGroupForLayer(layer).tag;
-        const auto& buffers     = layout.at(tag, local_layer);
-        auto        inputs =
+        const int    local_layer = layer >= main_layers ? layer - main_layers : layer;
+        const size_t model_id    = layer >= main_layers ? 1 : 0;
+        const auto&  cfg         = prefill_config;
+        const auto   layout      = prefill_manager->getGroupedCacheLayerLayout(model_id);
+        const auto&  tag         = layout.topology().layer(local_layer).group_tags.front();
+        const auto&  buffers     = layout.at(tag, local_layer);
+        auto         inputs =
             makeDsv4WriteInputs(request_id, prompt_blocks * spb, 0, blockIdsTensor(prefill_resource, tag), keys);
         torch_ext::LayerKVCache layer_cache;
         layer_cache.kv_cache_base      = buffers.kv_addr;
         layer_cache.kv_scale_base      = buffers.kv_scale_addr;
         layer_cache.seq_size_per_block = spb;
         layer_cache.layer_id           = local_layer;
-        layer_cache.tag                = tag;
-        if (tag == "full") {
+        layer_cache.tag                = cfg.group(tag).spec->tag;
+        if (tag != "linear") {
             ASSERT_TRUE(layer_cache.kv_scale_base.defined());
         }
-        runtimeWriteCacheStore(inputs, layer_cache, cfg, store, draft ? mtp_model_id : main_model_id, 0, 1, nullptr);
+        runtimeWriteCacheStore(inputs, layer_cache, cfg, store, model_id, 0, 1, nullptr);
     }
     // Current PD uses P2P transport rather than the retired Decode loadCache RPC.
     // Keep unequal pool capacities, physical IDs, sparse linear tails, MTP and scales.
@@ -1058,8 +1058,8 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     ASSERT_NE(sender, nullptr);
     ASSERT_NE(receiver, nullptr);
     for (int layer = 0; layer < main_layers + mtp_layers; ++layer) {
-        const auto&           group     = prefill_config.soleGroupForLayer(layer);
-        const auto&           tag       = group.tag;
+        const int             local_layer = layer >= main_layers ? layer - main_layers : layer;
+        const auto&           group       = prefill_config.soleGroupForLayer(layer >= main_layers, local_layer);
         const auto            positions = blockPositionsForCacheTransfer(prompt_blocks,
                                                               0,
                                                               true,
@@ -1077,14 +1077,14 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
         send.port           = backend_config.cache_store_listen_port;
         for (const auto pos : positions) {
             ASSERT_LT(pos, static_cast<size_t>(prompt_blocks));
-            const auto src = prefill_resource->blocks(0, tag)[pos];
-            const auto dst = decode_resource->blocks(0, tag)[pos];
+            const auto src = prefill_resource->blocks(0, group.tag)[pos];
+            const auto dst = decode_resource->blocks(0, group.tag)[pos];
             ASSERT_FALSE(isNullBlockIdx(src));
             ASSERT_FALSE(isNullBlockIdx(dst));
             auto src_info    = std::make_shared<transfer::KeyBlockInfo>();
             auto dst_info    = std::make_shared<transfer::KeyBlockInfo>();
-            src_info->blocks = prefill_manager->convertIndexToBuffer(layer, tag, src);
-            dst_info->blocks = decode_manager->convertIndexToBuffer(layer, tag, dst);
+            src_info->blocks = prefill_manager->convertIndexToBuffer(local_layer, group.tag, src);
+            dst_info->blocks = decode_manager->convertIndexToBuffer(local_layer, group.tag, dst);
             ASSERT_EQ(src_info->blocks.size(), dst_info->blocks.size());
             send.block_info.emplace(keys[pos], src_info);
             receive.block_info.emplace(keys[pos], dst_info);
@@ -1101,15 +1101,17 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     }
     runtimeSyncAndCheck();
     for (int layer = 0; layer < main_layers + mtp_layers; ++layer) {
-        const auto& tag    = decode_config.soleGroupForLayer(layer).tag;
-        const auto& blocks = decode_resource->blocks(0, tag);
+        const int   local_layer = layer >= main_layers ? layer - main_layers : layer;
+        const auto& group       = decode_config.soleGroupForLayer(layer >= main_layers, local_layer);
+        const auto  tag         = group.tag;
+        const auto& blocks      = decode_resource->blocks(0, group.tag);
         for (int pos = 0; pos < static_cast<int>(blocks.size()); ++pos) {
             if (isNullBlockIdx(blocks[pos])) {
                 continue;
             }
             SCOPED_TRACE(testing::Message() << "layer=" << layer << " tag=" << tag << " pos=" << pos);
-            auto parts = decode_manager->convertIndexToBuffer(layer, tag, blocks[pos]);
-            if (tag == "full") {
+            auto parts = decode_manager->convertIndexToBuffer(local_layer, group.tag, blocks[pos]);
+            if (tag != "linear") {
                 ASSERT_EQ(parts.size(), 2u);  // KV payload and FP8 scales must both transfer.
             }
             expectBytes(parts, pos < prompt_blocks ? pattern(layer, pos) : 0xED);
@@ -1119,7 +1121,7 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     // blocks that were never transferred, so a new handoff can be admitted.
     decode_manager->free({decode_resource, decode_tokens, request_id});
     decode_manager->free({held_resource, held_tokens, request_id - 1});
-    EXPECT_EQ(decode_manager->availableBlocksNum(), 138u);
+    EXPECT_EQ(decode_manager->availableBlocksNum(), 249u);
     auto replacement                    = makeResource(decode_manager);
     decode_info.batch_kv_cache_resource = replacement;
     ASSERT_TRUE(decode_manager->malloc(decode_info).success);
@@ -1157,7 +1159,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreWithPinnedHostMetadataAndEven
     // Allocate KV blocks.
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(manager->cacheConfig().topologyPtr());
+    resource->initGroups(manager->cacheConfig());
 
     auto input              = std::make_shared<GenerateInput>();
     input->input_ids        = torch::arange(input_length, torch::kInt32);
@@ -1171,13 +1173,13 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreWithPinnedHostMetadataAndEven
 
     // Fill KV cache blocks with a known pattern so MemoryBackedCacheStore can
     // verify the transfer.
-    auto layout = manager->getMainModelGroupedCacheLayerLayout();
+    auto layout = manager->getGroupedCacheLayerLayout(0);
     for (int layer_id = 0; layer_id < 3; ++layer_id) {
         auto buf = layout.at(static_cast<size_t>(layer_id)).kv_addr;
         ASSERT_TRUE(buf.defined());
         for (int b = 0; b < block_num; ++b) {
             auto bid       = resource->blocks(0, "default")[b];
-            auto kv_stride = config.topology().groups()[0].kvBlockStrideBytes();
+            auto kv_stride = config.groups()[0].get().kvBlockStrideBytes();
             ASSERT_FALSE(isNullBlockIdx(bid));
             auto device_slice = torch::from_blob((uint8_t*)buf.data_ptr() + bid * kv_stride,
                                                  {(int64_t)kv_stride},
@@ -1335,8 +1337,10 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStorePreservesCpSwaOpaqueByteSlice
         parallelism.role_type                          = RoleType::PREFILL;
         parallelism.tp_size                            = test_case.cp_size;
         parallelism.prefill_cp_config.kv_cache_sharded = true;
-        const auto prefill_config =
+        auto prefill_config =
             CacheConfigCreator::createWarmupConfig(model_config, parallelism, kv_config, test_case.gen_num_per_cycle);
+        const auto& target = prefill_config.moduleTopology(0);
+        prefill_config.addDraftTopology(target.groups(), target.layers());
         parallelism.role_type                         = RoleType::DECODE;
         parallelism.tp_size                           = 1;
         parallelism.prefill_cp_config.method          = CPRotateMethod::PREFILL_CP;

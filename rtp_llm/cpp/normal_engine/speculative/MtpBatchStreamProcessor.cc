@@ -1235,9 +1235,38 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     if (streams.empty()) {
         return absl::OkStatus();
     }
-    const int64_t        batch  = static_cast<int64_t>(streams.size());
-    const int64_t        groups = cache_config.groupNums();
-    auto                 host   = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
+    const int64_t batch        = static_cast<int64_t>(streams.size());
+    const auto&   payload_tags = model_input.kv_cache_group_tags;
+    const int64_t groups       = static_cast<int64_t>(payload_tags.size());
+    std::vector<int64_t> request_rows;
+    std::vector<int64_t> payload_rows;
+    if (payload_tags != cache_config.groupTags()) {
+        payload_rows.assign(cache_config.groupNums(), -1);
+        request_rows.reserve(groups);
+        for (int64_t row = 0; row < groups; ++row) {
+            const auto& tag = payload_tags[row];
+            if (!cache_config.hasGroup(tag)) {
+                return absl::InvalidArgumentError("LINEAR replay payload has unknown pool " + tag);
+            }
+            const auto request_row = cache_config.requestRow(tag);
+            if (payload_rows[request_row] != -1) {
+                return absl::InvalidArgumentError("LINEAR replay payload has duplicate pool " + tag);
+            }
+            payload_rows[request_row] = row;
+            request_rows.push_back(request_row);
+        }
+    }
+    std::vector<std::pair<size_t, int64_t>> replay_rows;
+    for (const auto& tag : cache_config.linear_replay.group_tags) {
+        const auto request_row = cache_config.requestRow(tag);
+        const auto payload_row = payload_rows.empty() ? static_cast<int64_t>(request_row) : payload_rows[request_row];
+        if (payload_row < 0) {
+            return absl::InvalidArgumentError("LINEAR replay payload is missing pool " + tag);
+        }
+        replay_rows.emplace_back(request_row, payload_row);
+    }
+    auto host      = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
+    host.pool_tags = payload_tags;
     std::vector<int64_t> history_rows;
     std::vector<torch::Tensor> accepts;
     std::vector<torch::Tensor> anchors;
@@ -1276,9 +1305,9 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
             host.anchor_processed_lengths.data_ptr<int32_t>()[row] = processed;
             host.init_kinds.data_ptr<int32_t>()[row]               = processed == 0 ? 2 : 1;
             if (processed > 0) {
-                for (const int group_id : cache_config.linear_replay.group_ids) {
-                    host.state_read_block_ids.data_ptr<int32_t>()[group_id * batch + row] =
-                        round.initial_block_ids.at(static_cast<size_t>(group_id));
+                for (const auto& [request_row, payload_row] : replay_rows) {
+                    host.state_read_block_ids.data_ptr<int32_t>()[payload_row * batch + row] =
+                        round.initial_block_ids.at(request_row);
                 }
             }
         }
@@ -1299,7 +1328,11 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
         auto accepted = torch::cat(accepts).to(torch::kInt32);
         replay.prev_accept_lengths.index_copy_(0, rows, accepted);
         replay.anchor_processed_lengths.index_copy_(0, rows, torch::cat(processed_lengths) + accepted);
-        replay.state_read_block_ids.index_copy_(1, rows, torch::cat(anchors, 1));
+        auto blocks = torch::cat(anchors, 1);
+        if (!request_rows.empty()) {
+            blocks = blocks.index_select(0, torch::tensor(request_rows, rows.options()));
+        }
+        replay.state_read_block_ids.index_copy_(1, rows, blocks);
     }
     auto block_ids = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
     if (block_ids.dim() == 2) {
@@ -1308,16 +1341,16 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     RTP_LLM_CHECK_WITH_INFO(block_ids.dim() == 3 && block_ids.size(0) == groups && block_ids.size(1) == batch,
                             "LINEAR replay requires a grouped [group,batch,block] table");
     const auto active_rows = replay.slot_ids >= 0;
-    for (const int group_id : cache_config.linear_replay.group_ids) {
-        const auto& group = cache_config.groups().at(static_cast<size_t>(group_id));
+    for (const auto& [request_row, payload_row] : replay_rows) {
+        const GroupBase& group = cache_config.groups()[request_row];
         RTP_LLM_CHECK_WITH_INFO(group.policy.group_type == CacheGroupType::LINEAR && group.seqSizePerBlock() > 0,
                                 "LINEAR replay tag=%s has invalid geometry",
                                 group.tag.c_str());
         const auto tail =
             torch::floor_divide(replay.anchor_processed_lengths, static_cast<int64_t>(group.seqSizePerBlock()))
                 .to(torch::kInt64);
-        const auto destination = block_ids.select(0, group_id).gather(1, tail.reshape({batch, 1})).squeeze(1);
-        replay.active_block_ids.select(0, group_id)
+        const auto destination = block_ids.select(0, payload_row).gather(1, tail.reshape({batch, 1})).squeeze(1);
+        replay.active_block_ids.select(0, payload_row)
             .copy_(torch::where(active_rows, destination, torch::full_like(destination, -1)));
     }
     model_input.linear_replay = std::move(replay);

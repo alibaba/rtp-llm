@@ -61,16 +61,14 @@ public:
     using SpecNames          = std::vector<std::string>;
     using LocationSpecGroups = std::map<std::string, std::vector<std::string>>;
 
-    GroupPolicy(const CacheTopology&                    topology,
-                StorageBackend::BufferResolver          buffer_resolver,
-                const std::vector<std::string>&         full_group_tags,
-                const std::vector<std::string>&         other_group_tags,
-                std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        topology_(topology),
+    GroupPolicy(const CacheConfig&              cache_config,
+                StorageBackend::BufferResolver  buffer_resolver,
+                const std::vector<std::string>& full_group_tags,
+                const std::vector<std::string>& other_group_tags):
+        cache_config_(cache_config),
         buffer_resolver_(std::move(buffer_resolver)),
         full_group_tags_(full_group_tags.begin(), full_group_tags.end()),
-        other_group_tags_(other_group_tags.begin(), other_group_tags.end()),
-        group_block_size_bytes_(std::move(group_block_size_bytes)) {}
+        other_group_tags_(other_group_tags.begin(), other_group_tags.end()) {}
     virtual ~GroupPolicy() = default;
 
     virtual bool init() = 0;
@@ -87,6 +85,10 @@ public:
     virtual bool genBlockBuffers(const std::vector<std::string>& group_tags,
                                  const std::vector<int32_t>&     block_ids,
                                  kv_cache_manager::BlockBuffers& block_buffers) const = 0;
+
+    bool isFullGroup(const std::string& tag) const {
+        return groups_.at(tag_to_group_id_.at(tag)).is_full;
+    }
 
     const GroupIdMap& groups() const {
         return groups_;
@@ -121,11 +123,10 @@ protected:
                                  const char*                       kind,
                                  LocationView&                     location_view) const;
 
-    const CacheTopology&                    topology_;
-    StorageBackend::BufferResolver          buffer_resolver_;
-    std::set<std::string>                   full_group_tags_;
-    std::set<std::string>                   other_group_tags_;
-    std::unordered_map<std::string, size_t> group_block_size_bytes_;
+    const CacheConfig&              cache_config_;
+    StorageBackend::BufferResolver  buffer_resolver_;
+    std::set<std::string>           full_group_tags_;
+    std::set<std::string>           other_group_tags_;
 
     // group_id -> group
     GroupIdMap groups_;
@@ -141,16 +142,14 @@ protected:
 
 class DefaultLayerGroupPolicy: public GroupPolicy {
 public:
-    DefaultLayerGroupPolicy(const CacheTopology&                    topology,
-                            StorageBackend::BufferResolver          buffer_resolver,
-                            const std::vector<std::string>&         full_group_tags,
-                            const std::vector<std::string>&         other_group_tags,
-                            std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        GroupPolicy(topology,
+    DefaultLayerGroupPolicy(const CacheConfig&              cache_config,
+                            StorageBackend::BufferResolver  buffer_resolver,
+                            const std::vector<std::string>& full_group_tags,
+                            const std::vector<std::string>& other_group_tags):
+        GroupPolicy(cache_config,
                     std::move(buffer_resolver),
                     full_group_tags,
-                    other_group_tags,
-                    std::move(group_block_size_bytes)) {}
+                    other_group_tags) {}
 
     virtual bool init() override;
 
@@ -179,16 +178,14 @@ protected:
 
 class FullLayerGroupPolicy: public DefaultLayerGroupPolicy {
 public:
-    FullLayerGroupPolicy(const CacheTopology&                    topology,
-                         StorageBackend::BufferResolver          buffer_resolver,
-                         const std::vector<std::string>&         full_group_tags,
-                         const std::vector<std::string>&         other_group_tags,
-                         std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        DefaultLayerGroupPolicy(topology,
+    FullLayerGroupPolicy(const CacheConfig&              cache_config,
+                         StorageBackend::BufferResolver  buffer_resolver,
+                         const std::vector<std::string>& full_group_tags,
+                         const std::vector<std::string>& other_group_tags):
+        DefaultLayerGroupPolicy(cache_config,
                                 std::move(buffer_resolver),
                                 full_group_tags,
-                                other_group_tags,
-                                std::move(group_block_size_bytes)) {}
+                                other_group_tags) {}
     bool init() override;
 
     bool getNeedWriteGroups(const StorageRequest&     request,
@@ -213,16 +210,14 @@ public:
 protected:
     void rebuildDerivedSpecInfo() override;
 
-    FullOtherGroupPolicy(const CacheTopology&                    topology,
-                         StorageBackend::BufferResolver          buffer_resolver,
-                         const std::vector<std::string>&         full_group_tags,
-                         const std::vector<std::string>&         other_group_tags,
-                         std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        DefaultLayerGroupPolicy(topology,
+    FullOtherGroupPolicy(const CacheConfig&              cache_config,
+                         StorageBackend::BufferResolver  buffer_resolver,
+                         const std::vector<std::string>& full_group_tags,
+                         const std::vector<std::string>& other_group_tags):
+        DefaultLayerGroupPolicy(cache_config,
                                 std::move(buffer_resolver),
                                 full_group_tags,
-                                other_group_tags,
-                                std::move(group_block_size_bytes)) {}
+                                other_group_tags) {}
     uint64_t  valid_full_bithash_       = 0;
     uint64_t  valid_full_other_bithash_ = 0;
     SpecNames full_spec_names_;
@@ -231,16 +226,14 @@ protected:
 
 class FullLinearLayerGroupPolicy: public FullOtherGroupPolicy {
 public:
-    FullLinearLayerGroupPolicy(const CacheTopology&                    topology,
-                               StorageBackend::BufferResolver          buffer_resolver,
-                               const std::vector<std::string>&         full_group_tags,
-                               const std::vector<std::string>&         other_group_tags,
-                               std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        FullOtherGroupPolicy(topology,
+    FullLinearLayerGroupPolicy(const CacheConfig&              cache_config,
+                               StorageBackend::BufferResolver  buffer_resolver,
+                               const std::vector<std::string>& full_group_tags,
+                               const std::vector<std::string>& other_group_tags):
+        FullOtherGroupPolicy(cache_config,
                              std::move(buffer_resolver),
                              full_group_tags,
-                             other_group_tags,
-                             std::move(group_block_size_bytes)) {}
+                             other_group_tags) {}
 
     bool filterNeedLoadLocations(const kv_cache_manager::Locations& locations,
                                  LocationsView&                     locations_view,

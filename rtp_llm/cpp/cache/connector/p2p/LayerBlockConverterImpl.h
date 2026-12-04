@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorConfig.h"
 #include <cstdint>
 #include <set>
 #include <tuple>
@@ -19,6 +20,8 @@ public:
 
     std::vector<BlockInfo> convertIndexToBuffer(
         int layer_id, const std::string& tag, int block_id, int partition_count, int partition_id) const override {
+        const auto& config = coordinator_manager_->cacheConfig();
+        layer_id -= p2pLayerOffset(config, config.group(tag).module_id);
         return filterValid(
             coordinator_manager_->convertIndexToBuffer(layer_id, tag, block_id, partition_count, partition_id));
     }
@@ -51,7 +54,7 @@ public:
             }
             result.push_back({info, aligned});
         };
-        for (const auto& [tag, group_layout] : layout.groups()) {
+        for (const auto& [tag, group_layout] : layout) {
             (void)tag;
             if (group_layout.empty()) {
                 continue;

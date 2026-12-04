@@ -86,7 +86,8 @@ private:
     absl::Status                    trySaveStepError() const;
     void                            loop();
     void                            normalizeSystemPromptCacheConfig();
-    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
+    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result,
+                                                     const ModelConfig*          draft_model_config);
     static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
                                                                      int&                                        kv_cache_group_num,
                                                                      RoleType                                    role_type,

@@ -35,8 +35,10 @@ TEST(GroupSetTest, StoresOrderedTagMembershipAndLogicalPayload) {
 
     EXPECT_EQ(group_set->groupSetId(), 3u);
     EXPECT_EQ(group_set->groupTags(), (std::vector<std::string>{"group1", "group0"}));
-    EXPECT_EQ(&group_set->group("group1"), &topology->group("group1"));
-    EXPECT_EQ(&group_set->group("group0"), &topology->group("group0"));
+    for (const auto& [group, layers] : group_set->members()) {
+        EXPECT_EQ(group.spec, topology->group(group.tag).spec);
+        EXPECT_EQ(layers, topology->layerIdsForGroup(group.tag));
+    }
     EXPECT_EQ(group_set->devicePools(), (std::vector<DeviceBlockPoolPtr>{pool_b, pool_a}));
     EXPECT_EQ(group_set->payloadBytes(), 3u * (64u + 16u));
     EXPECT_EQ(group_set->groupType(), CacheGroupType::FULL);
@@ -45,27 +47,34 @@ TEST(GroupSetTest, StoresOrderedTagMembershipAndLogicalPayload) {
 TEST(GroupSetTest, UsesPlannedBackingLayoutWithoutRecomputingStorage) {
     const auto topology = makeTestTopology({makeGroupBase({0, 1})});
     auto       group    = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, nullptr);
-    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4112, 8192, true}, 0);
+    group->initialize(0,
+                      block_transfer_engine_test::makeTestMembers(*topology, {"group0"}),
+                      BackingLayout{4096, 4112, 8192, true},
+                      0);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 4096u);
     EXPECT_EQ(group->storageBytes(), 4112u);
     EXPECT_EQ(group->evictionBlockBytes(), 0u);
 
-    group->initialize(0, topology, {"group0"}, BackingLayout{0, 176, 4096, true}, 8192);
+    group->initialize(
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), BackingLayout{0, 176, 4096, true}, 8192);
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
     EXPECT_EQ(group->storageBytes(), 176u);
     EXPECT_EQ(group->evictionBlockBytes(), 8192u);
 
-    group->initialize(0, topology, {"group0"}, {}, 0);
+    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), {}, 0);
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
     EXPECT_EQ(group->storageBytes(), 160u);
 
-    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4096, 4096, false}, 0);
+    group->initialize(0,
+                      block_transfer_engine_test::makeTestMembers(*topology, {"group0"}),
+                      BackingLayout{4096, 4096, 4096, false},
+                      0);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->storageBytes(), 4096u);
@@ -122,17 +131,18 @@ TEST(GroupSetTest, CopyGeometryPreservesFullLogicalBlocksAndPhysicalLayers) {
     }
 }
 
-TEST(GroupSetTest, KeepsTopologyAliveAfterCallerReleasesOwnership) {
+TEST(GroupSetTest, OwnsMemberGeometryAfterTopologyIsReleased) {
     auto                               topology      = makeTestTopology({makeGroupBase({0})});
     std::weak_ptr<const CacheTopology> weak_topology = topology;
     const auto                         pool          = makeTestDevicePool({{64, 16}}, 4, "group_set_topology_lifetime");
     auto                               group         = makeTestGroupSet(0, topology, {"group0"}, {pool});
-    const GroupBase*                   expected_group = &topology->group("group0");
+    const auto                         spec          = topology->group("group0").spec;
 
     topology.reset();
 
-    EXPECT_FALSE(weak_topology.expired());
-    EXPECT_EQ(&group->group(expected_group->tag), expected_group);
+    EXPECT_TRUE(weak_topology.expired());
+    EXPECT_EQ(group->members().front().first.spec, spec);
+    EXPECT_EQ(group->members().front().second, (std::vector<int>{0}));
 }
 
 TEST(GroupSetTest, ForwardsTreeReferencesToDevicePools) {
@@ -236,17 +246,19 @@ TEST(GroupSetTest, BatchReferencesPreserveRepeatedBlocksInEachPool) {
     }
 }
 
-TEST(GroupSetTest, RejectsUnknownDuplicateAndMisalignedTagsBeforeInitialization) {
+TEST(GroupSetTest, RejectsEmptyDuplicateAndMisalignedMembership) {
     const auto topology = makeTestTopology({makeGroupBase({0}), makeGroupBase({1})});
     const auto pool_a   = makeTestDevicePool({{64, 16}}, 4, "group_set_validate_a");
     const auto pool_b   = makeTestDevicePool({{64, 16}}, 4, "group_set_validate_b");
 
     EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-                         ->initialize(0, topology, {"missing"}, {}, 0));
-    EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a, pool_b}, nullptr, nullptr)
-                         ->initialize(0, topology, {"group0", "group0"}, {}, 0));
-    EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-                         ->initialize(0, topology, topology->groupTags(), {}, 0));
+                         ->initialize(0, {}, {}, 0));
+    EXPECT_ANY_THROW(
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a, pool_b}, nullptr, nullptr)
+            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0", "group0"}), {}, 0));
+    EXPECT_ANY_THROW(
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
+            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, 0));
 }
 
 TEST(GroupSetTest, ReleasesLowerTierTreeReferencesInBatch) {

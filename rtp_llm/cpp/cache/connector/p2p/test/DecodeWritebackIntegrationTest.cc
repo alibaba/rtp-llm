@@ -227,9 +227,18 @@ protected:
         if (counts.empty()) {
             return cacheConfig(role);
         }
-        auto config               = test::makeSimpleMhaCacheConfig(counts.at(stage), 16, 4, DataType::TYPE_FP16, 1, 2);
-        config.global_layer_begin = std::accumulate(counts.begin(), counts.begin() + stage, 0);
+        // Every stage carries the full global topology; the window marks the
+        // local slice in global layer ids.
+        const auto total          = std::accumulate(counts.begin(), counts.end(), 0);
+        auto       config         = test::makeSimpleMhaCacheConfig(total, 16, 4, DataType::TYPE_FP16, 1, 2);
+        config.global_layer_begin = stageGlobalBegin(role, stage);
+        config.stage_layer_count  = counts.at(stage);
         return config;
+    }
+
+    uint32_t stageGlobalBegin(RoleType role, size_t stage) const {
+        const auto counts = stageLayers(role);
+        return counts.empty() ? 0 : std::accumulate(counts.begin(), counts.begin() + stage, 0);
     }
 
     std::string pipelineLayout(RoleType role) const {
@@ -243,7 +252,7 @@ protected:
         for (size_t stage = 0; stage < counts.size(); ++stage) {
             auto  config = stageConfig(role, stage);
             auto* part   = layout.add_stages();
-            part->set_main_layer_begin(config.global_layer_begin);
+            part->set_main_layer_begin(stageGlobalBegin(role, stage));
             part->set_main_layer_count(counts[stage]);
             for (int tp = 0; tp < pc.tp_size; ++tp) {
                 part->add_worker_indices(stage * pc.tp_size + tp);
@@ -252,7 +261,7 @@ protected:
                 part->add_layers()->add_tags("default");
             }
             encodeP2PShardLayout(
-                ShardLayoutFactory::fromTopology(config.topology(), pc, role, config.seq_size_per_block),
+                ShardLayoutFactory::fromTopology(config.moduleTopology(0), pc, role, config.seq_size_per_block),
                 part->mutable_main_shards());
         }
         return layout.SerializeAsString();
@@ -280,36 +289,34 @@ protected:
         return model;
     }
 
-    void attachConnector(RoleType                                                   role,
-                         int                                                        tp_rank,
-                         int                                                        pp_rank,
-                         const CacheConfig&                                         local_config,
-                         const std::shared_ptr<Allocator>&                          allocator,
-                         const std::shared_ptr<KVCacheManager>&                     manager,
-                         const std::vector<std::string>&                            grpc_addrs,
-                         const std::vector<std::string>&                            prefill_worker_addrs,
-                         const std::shared_ptr<transfer::tcp::TcpKVCacheReceiver>&  receiver,
-                         const std::string&                                         registration_addr) {
+    void attachConnector(RoleType                                                  role,
+                         int                                                       tp_rank,
+                         int                                                       pp_rank,
+                         const CacheConfig&                                        local_config,
+                         const std::shared_ptr<Allocator>&                         allocator,
+                         const std::shared_ptr<KVCacheManager>&                    manager,
+                         const std::vector<std::string>&                           grpc_addrs,
+                         const std::vector<std::string>&                           prefill_worker_addrs,
+                         const std::shared_ptr<transfer::tcp::TcpKVCacheReceiver>& receiver,
+                         const std::string&                                        registration_addr) {
         P2PConnectorConfig connector_config;
-        connector_config.role_type                                   = role;
-        connector_config.tp_rank                                     = tp_rank;
-        connector_config.p2p_writeback_enable                        = true;
-        auto& worker                                                 = connector_config.worker_config;
-        worker.topology                                              = local_config.topologyPtr();
-        worker.cache_key_tokens_per_block                            = config_.seq_size_per_block;
-        worker.layer_all_num                                         = local_config.layer_num;
-        worker.global_layer_begin                                    = local_config.global_layer_begin;
-        worker.tp_rank                                               = tp_rank;
-        worker.tp_size                                               = role == RoleType::PREFILL ? prefillCpSize() : decodeTpSize();
-        worker.cp_size                                               = role == RoleType::PREFILL ? prefillCpSize() : 1;
-        auto& scheduler                                              = connector_config.scheduler_config;
-        scheduler.parallelism_config                                 = parallelismFor(role);
-        scheduler.parallelism_config.pp_rank                         = pp_rank;
-        const bool is_root                                           = tp_rank == 0 && pp_rank == 0;
+        connector_config.role_type                  = role;
+        connector_config.tp_rank                    = tp_rank;
+        connector_config.p2p_writeback_enable       = true;
+        auto& worker                                = connector_config.worker_config;
+        worker.cache_config                         = std::make_shared<const CacheConfig>(local_config);
+        worker.layer_all_num                        = local_config.layer_num;
+        worker.global_layer_begin                   = stageGlobalBegin(role, pp_rank);
+        worker.tp_rank                              = tp_rank;
+        worker.tp_size                              = role == RoleType::PREFILL ? prefillCpSize() : decodeTpSize();
+        worker.cp_size                              = role == RoleType::PREFILL ? prefillCpSize() : 1;
+        auto& scheduler                             = connector_config.scheduler_config;
+        scheduler.parallelism_config                = parallelismFor(role);
+        scheduler.parallelism_config.pp_rank        = pp_rank;
+        const bool                          is_root = tp_rank == 0 && pp_rank == 0;
         std::shared_ptr<P2PBroadcastClient> client;
         if (is_root) {
-            scheduler.topology                        = local_config.topologyPtr();
-            scheduler.cache_key_tokens_per_block      = config_.seq_size_per_block;
+            scheduler.cache_config                    = std::make_shared<const CacheConfig>(local_config);
             scheduler.cache_key_hash_seed             = config_.cache_key_hash_seed;
             scheduler.role_type                       = role;
             scheduler.p2p_writeback_max_kv_ratio      = role == RoleType::PREFILL ? 1.0 : 0.3;
@@ -334,7 +341,7 @@ protected:
             }
             connector->decode_ = std::move(entry);
         } else {
-            auto entry           = std::make_unique<P2PConnectorPrefill>(connector_config, converter, nullptr, allocator);
+            auto entry = std::make_unique<P2PConnectorPrefill>(connector_config, converter, nullptr, allocator);
             entry->write_worker_ = std::make_unique<P2PWorkerPrefillWrite>(worker, converter, receiver);
             ASSERT_TRUE(entry->write_worker_->init());
             if (is_root) {
@@ -397,26 +404,43 @@ protected:
                         std::make_shared<CPSlotMapper>(tp_rank, prefillCpSize(), config_.seq_size_per_block));
                 }
                 auto manager =
-                    makeManager(role, allocator, true, role == RoleType::PREFILL ? 1.0 : CacheStoreConfig{}.p2p_writeback_max_kv_ratio);
+                    makeManager(role,
+                                allocator,
+                                true,
+                                role == RoleType::PREFILL ? 1.0 : CacheStoreConfig{}.p2p_writeback_max_kv_ratio);
                 auto service           = std::make_unique<WritebackService>();
                 service->local.engine_ = std::make_shared<WritebackEngine>(manager);
                 int rpc_port           = 0;
-                (role == RoleType::PREFILL ? prefill_grpc_addrs : decode_grpc_addrs).push_back(launch(*service, rpc_port));
+                (role == RoleType::PREFILL ? prefill_grpc_addrs : decode_grpc_addrs)
+                    .push_back(launch(*service, rpc_port));
                 std::shared_ptr<transfer::tcp::TcpKVCacheReceiver> peer_receiver;
                 if (role == RoleType::PREFILL) {
                     const int tcp_port = autil::NetUtil::randomPort();
                     peer_receiver      = std::make_shared<transfer::tcp::TcpKVCacheReceiver>();
                     ASSERT_TRUE(peer_receiver->init(tcp_port, 1, 1));
-                    prefill_worker_addrs.push_back("127.0.0.1:" + std::to_string(tcp_port) + ":" + std::to_string(rpc_port));
+                    prefill_worker_addrs.push_back("127.0.0.1:" + std::to_string(tcp_port) + ":"
+                                                   + std::to_string(rpc_port));
                 }
-                attachConnector(role, tp_rank, pp_rank, local_config, allocator, manager, {}, {}, peer_receiver, prefill_addr);
-                (role == RoleType::PREFILL ? peer_allocators_ : decode_peer_allocators_).push_back(std::move(allocator));
+                attachConnector(
+                    role, tp_rank, pp_rank, local_config, allocator, manager, {}, {}, peer_receiver, prefill_addr);
+                (role == RoleType::PREFILL ? peer_allocators_ : decode_peer_allocators_)
+                    .push_back(std::move(allocator));
                 peer_managers_.push_back(std::move(manager));
                 peer_services_.push_back(std::move(service));
             }
         }
-        attachConnector(RoleType::DECODE, 0, 0, config_, source_, decode_, decode_grpc_addrs, prefill_worker_addrs, nullptr, {});
-        attachConnector(RoleType::PREFILL, 0, 0, prefill_config_, target_, prefill_, prefill_grpc_addrs, prefill_worker_addrs, receiver_, {});
+        attachConnector(
+            RoleType::DECODE, 0, 0, config_, source_, decode_, decode_grpc_addrs, prefill_worker_addrs, nullptr, {});
+        attachConnector(RoleType::PREFILL,
+                        0,
+                        0,
+                        prefill_config_,
+                        target_,
+                        prefill_,
+                        prefill_grpc_addrs,
+                        prefill_worker_addrs,
+                        receiver_,
+                        {});
         keys_ = calculateCacheKeys(tokens_.data(), 12, 4, config_.cache_key_hash_seed);
         if (prefillCpSize() == 1) {
             ASSERT_TRUE(test::seedCompleteBlockTreePath(target_, {keys_.front()}).success);
@@ -479,16 +503,16 @@ protected:
         stream_->update(update);
         ASSERT_FALSE(stream_->hasError());
         ASSERT_TRUE(stream_->incrKVBlock().ok());
-        source_blocks_ = stream_->streamCacheResource().kvCache().blocks(0, config_.topology().groups().front().tag);
+        source_blocks_ = stream_->streamCacheResource().kvCache().blocks(0, config_.groups().front().get().tag);
         fillStreamBlocks();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         stream_->generate_status_->status = StreamState::FINISHED;
     }
 
     void fillStreamBlocks() {
-        for (const auto& group : config_.topology().groups()) {
+        for (const GroupBase& group : config_.groups()) {
             const auto& blocks = stream_->streamCacheResource().kvCache().blocks(0, group.tag);
-            for (int layer : config_.topology().layerIdsForGroup(group.tag)) {
+            for (int layer : config_.layerIdsForGroup(group.tag)) {
                 for (size_t i = 0; i < blocks.size(); ++i) {
                     if (isNullBlockIdx(blocks[i])) {
                         continue;
@@ -538,10 +562,10 @@ protected:
         MallocResult                          result;
     };
 
-    PrefillMallocResult mallocPrefill(const std::shared_ptr<const CacheTopology>& topology = nullptr) {
+    PrefillMallocResult mallocPrefill(const std::shared_ptr<const CacheConfig>& topology = nullptr) {
         auto resource = std::make_shared<BatchKVCacheResource>();
         resource->resetBatchSize(1);
-        resource->initGroups(topology ? topology : config_.topologyPtr());
+        resource->initGroups(topology ? *topology : config_);
         auto ids               = std::make_shared<CompleteTokenIds>(1, 1, 64, 4);
         auto input             = std::make_shared<GenerateInput>();
         input->input_ids       = torch::tensor(tokens_, torch::kInt32);
@@ -678,10 +702,11 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
     // prepare() fills the root. Give every other worker the same pattern for each global layer.
     for (size_t i = 0; i < decode_peer_allocators_.size(); ++i) {
         const auto config = stageConfig(RoleType::DECODE, (i + 1) / decodeTpSize());
-        for (int layer = 0; layer < config.layer_num; ++layer) {
+        for (int layer = 0; layer < config.stage_layer_count; ++layer) {
+            const int global_layer = static_cast<int>(config.global_layer_begin) + layer;
             for (size_t pos = 0; pos < complete_blocks; ++pos) {
-                for (const auto& block :
-                     decode_peer_allocators_[i]->convertIndexToBuffer(layer, "default", source_blocks_[pos], 1, 0)) {
+                for (const auto& block : decode_peer_allocators_[i]->convertIndexToBuffer(
+                         global_layer, "default", source_blocks_[pos], 1, 0)) {
                     ASSERT_EQ(
                         cudaMemset(block.addr, 10 * (config.global_layer_begin + layer) + pos + 1, block.size_bytes),
                         cudaSuccess);
@@ -694,7 +719,7 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
     auto write = awaitWriteStart();
     ASSERT_NE(write, nullptr);
     releaseAndExpectSuccess(write);
-    auto [reused, ids, result] = mallocPrefill(prefill_config_.topologyPtr());
+    auto [reused, ids, result] = mallocPrefill(std::make_shared<const CacheConfig>(prefill_config_));
     ASSERT_TRUE(result.success);
     ASSERT_EQ(result.reuse_len, complete_blocks * config_.seq_size_per_block);
     auto targets = peer_allocators_;
@@ -703,10 +728,11 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
         const auto config = stageConfig(RoleType::PREFILL, rank / cp);
         // With CP1 the fixture seeds block zero. With sharded KV every rank receives its own positions.
         const size_t first = cp == 1 ? 1 : rank % cp;
-        for (int layer = 0; layer < config.layer_num; ++layer) {
+        for (int layer = 0; layer < config.stage_layer_count; ++layer) {
+            const int global_layer = static_cast<int>(config.global_layer_begin) + layer;
             for (size_t pos = first; pos < complete_blocks; pos += cp) {
                 expectBlockFilled(targets[rank],
-                                  layer,
+                                  global_layer,
                                   "default",
                                   reused->blocks(0, "default")[pos / cp],
                                   10 * (config.global_layer_begin + layer) + pos + 1);
@@ -743,8 +769,8 @@ protected:
                                 {CacheGroupType::FULL, CacheGroupType::SWA},
                                 {"full", "swa"},
                                 {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
-        config.setGroupBlockLayout(
-            {"full", "swa"}, {8, 32}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
+        test::applyGroupBlockLayout(
+            config, {"full", "swa"}, {8, 32}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
         return config;
     }
 };
@@ -768,7 +794,7 @@ TEST_F(DecodeWritebackCpIntegrationTest, PartialCpSuffixDoesNotRegisterWriteback
     // The 8-token prompt and 12 ready tokens cover the same number of CP units.
     prepare(13, 12, 8);
     finishStream();
-    auto& worker = *decode_->p2p_connector_->decode_->write_worker_;
+    auto&                       worker = *decode_->p2p_connector_->decode_->write_worker_;
     std::lock_guard<std::mutex> lock(worker.mutex_);
     EXPECT_EQ(worker.groups_.count("finished-writeback"), 0u);
     EXPECT_EQ(sender_->started, 0);
@@ -792,16 +818,20 @@ TEST_F(DecodeWritebackCpIntegrationTest, TcpScatterPublishesCanonicalPrefixAndRe
     ASSERT_EQ(peer_allocators_.size(), 1u);
     EXPECT_EQ(peer_allocators_.front()->devicePrefixBlocksForTest({keys_[1]}), 0u);
     const std::array<std::shared_ptr<Allocator>, 2> ranks{target_, peer_allocators_.front()};
-    const auto&                                     tag = config_.topology().groups().front().tag;
+    const auto&                                     tag = config_.groups().front().get().tag;
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
         SCOPED_TRACE(rank);
         for (int layer = 0; layer < 2; ++layer) {
-            expectBlockFilled(ranks[rank], layer, tag, reused->blocks(0, tag).front(), 10 * layer + rank + 1);
+            expectBlockFilled(ranks[rank],
+                              layer,
+                              tag,
+                              reused->blocks(0, config_.groups().front().get().tag).front(),
+                              10 * layer + rank + 1);
         }
     }
     InsertInfo insert_info{reused, ids, false, Tier::DEVICE};
-    insert_info.reuse_accounting = result.reuse_accounting;
-    size_t     resident_prefix_length = 0;
+    insert_info.reuse_accounting  = result.reuse_accounting;
+    size_t resident_prefix_length = 0;
     prefill_->insertIntoCache(insert_info, resident_prefix_length);
     const auto cache        = target_->blockTreeCacheOwner();
     auto       after_commit = cache->match({keys_[1]});
@@ -836,7 +866,7 @@ protected:
         build.parallelism_config = &parallelism;
         auto spec                = MHAKVCacheSpec::build(desc, build);
         config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::FULL}, {desc.tag});
-        config.setGroupBlockLayout({desc.tag}, {16}, {spec->block_size_bytes()}, {0});
+        test::applyGroupBlockLayout(config, {desc.tag}, {16}, {spec->block_size_bytes()}, {0});
         return config;
     }
 };
@@ -872,7 +902,7 @@ TEST_P(DecodeWritebackCpTpIntegrationTest, TcpScatterMergesHeadsAndReusesBothPre
     releaseAndExpectSuccess(write);
     EXPECT_EQ(target_->devicePrefixBlocksForTest({keys_[1]}), 1u);
 
-    auto [reused, ids, result] = mallocPrefill(prefill_config_.topologyPtr());
+    auto [reused, ids, result] = mallocPrefill(std::make_shared<const CacheConfig>(prefill_config_));
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.reuse_len, 8);
     ASSERT_EQ(peer_allocators_.size(), 1u);
@@ -905,7 +935,7 @@ protected:
         auto       config = DecodeWritebackCpIntegrationTest::cacheConfig(role);
         const auto spec   = test::makeLinearSpec("default", 4, DataType::TYPE_FP16, 1, 2);
         config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::LINEAR}, {"default"});
-        config.setGroupBlockLayout({"default"}, {16}, {spec->block_size_bytes()}, {0});
+        test::applyGroupBlockLayout(config, {"default"}, {16}, {spec->block_size_bytes()}, {0});
         return config;
     }
 };
@@ -919,20 +949,20 @@ TEST_F(DecodeWritebackLinearCpIntegrationTest, FinalStepReplicatesStateAndPublis
 class DecodeWritebackLinearBoundaryIntegrationTest: public DecodeWritebackCpIntegrationTest {
 protected:
     CacheConfig cacheConfig(RoleType) const override {
-        auto config = test::makeSimpleMhaCacheConfig(2, 32, 4, DataType::TYPE_FP16, 1, 2);
-        const auto full = test::makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
+        auto       config = test::makeSimpleMhaCacheConfig(2, 32, 4, DataType::TYPE_FP16, 1, 2);
+        const auto full   = test::makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
         const auto linear = test::makeLinearSpec("linear", 4, DataType::TYPE_FP16, 1, 2);
         config.fromGroupedSpecs(
             {full, linear}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::LINEAR}, {"full", "linear"});
-        config.setGroupBlockLayout(
-            {"full", "linear"}, {32, 32}, {full->block_size_bytes(), linear->block_size_bytes()}, {0, 0});
+        test::applyGroupBlockLayout(
+            config, {"full", "linear"}, {32, 32}, {full->block_size_bytes(), linear->block_size_bytes()}, {0, 0});
         return config;
     }
 };
 
 TEST_F(DecodeWritebackLinearBoundaryIntegrationTest, RoundsEndpointDownWithoutRecyclingItsState) {
-    constexpr int kv_ready = 15;
-    constexpr int endpoint = 8;
+    constexpr int kv_ready      = 15;
+    constexpr int endpoint      = 8;
     constexpr int endpoint_slot = endpoint / 4 - 1;
     tokens_.resize(kv_ready + 1);
     std::iota(tokens_.begin(), tokens_.end(), 41);
@@ -982,8 +1012,8 @@ protected:
                                 {CacheGroupType::FULL, CacheGroupType::SWA},
                                 {"full", "swa"},
                                 {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
-        config.setGroupBlockLayout(
-            {"full", "swa"}, {128, 128}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
+        test::applyGroupBlockLayout(
+            config, {"full", "swa"}, {128, 128}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
         return config;
     }
 };
@@ -1058,11 +1088,11 @@ protected:
     CacheConfig cacheConfig(RoleType) const override {
         auto config = test::makeFullSwaLinearCacheConfig(GetParam() != 1);
         if (GetParam() == 2) {
-            auto  groups = config.topology().groups();
-            auto& swa    = groups.at(config.topology().groupIdForTag("swa")).policy;
+            auto  groups            = config.moduleTopology(0).groups();
+            auto& swa               = groups.at(config.requestRow("swa")).policy;
             swa.sliding_window_size = 16;
             swa.active_tail_blocks  = 4;
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(std::move(groups), config.moduleTopology(0).layers());
         } else if (GetParam() == 3 || GetParam() == 4) {
             const bool     linear = GetParam() == 3;
             const auto     group  = config.group(linear ? "linear" : "swa");
@@ -1076,11 +1106,11 @@ protected:
         }
         std::vector<uint32_t> blocks(config.groupNums(), 128);
         std::vector<size_t>   strides, scales;
-        for (const auto& group : config.topology().groups()) {
+        for (const GroupBase& group : config.groups()) {
             strides.push_back(group.kvBlockStrideBytes());
             scales.push_back(group.kvScaleStrideBytes());
         }
-        config.setGroupBlockLayout(config.groupTags(), blocks, strides, scales);
+        test::applyGroupBlockLayout(config, config.groupTags(), blocks, strides, scales);
         return config;
     }
 };
@@ -1103,7 +1133,7 @@ TEST_P(DecodeWritebackHybridIntegrationTest, TransfersReusableGroupsAndPreserves
             continue;
         }
         const size_t keep = group->activeTailBlocks() == 0 ? keys_.size() : group->activeTailBlocks();
-        auto&        ids  = stream_->streamCacheResource().kvCache().cacheResource(0).mutableBlockIds(group->tag());
+        auto& ids = stream_->streamCacheResource().kvCache().cacheResource(0).mutableBlockIds(group->config().tag);
         for (size_t i = 0; i + keep < keys_.size(); ++i) {
             const auto block = ids.blocks()[i];
             if (!isNullBlockIdx(block)) {
@@ -1123,7 +1153,7 @@ TEST_P(DecodeWritebackHybridIntegrationTest, TransfersReusableGroupsAndPreserves
     const auto path  = cache->tree()->findNode(keys_);
     ASSERT_EQ(path.size(), keys_.size());
     for (const auto& group_set : cache->groupSets()) {
-        const auto&  base  = config_.group(group_set->groupTags().front());
+        const auto&  base  = group_set->members().front().first;
         const size_t count = base.policy.active_tail_blocks == 0 ? keys_.size() : base.policy.active_tail_blocks;
         const size_t first = std::max<size_t>(1, keys_.size() - std::min(count, keys_.size()));
         const auto   gid   = group_set->groupSetId();
@@ -1134,8 +1164,8 @@ TEST_P(DecodeWritebackHybridIntegrationTest, TransfersReusableGroupsAndPreserves
             const auto& blocks = path[i]->group_set_resources[gid].device_blocks;
             ASSERT_EQ(blocks.size(), group_set->groupTags().size());
             for (size_t member = 0; member < blocks.size(); ++member) {
-                const auto& group = config_.group(group_set->groupTags()[member]);
-                for (int layer : config_.topology().layerIdsForGroup(group.tag)) {
+                const auto& group = group_set->members()[member].first;
+                for (int layer : config_.layerIdsForGroup(group.tag)) {
                     expectBlockFilled(target_, layer, group.tag, blocks[member], 10 * layer + i + 1);
                 }
             }
@@ -1337,7 +1367,7 @@ TEST_F(DecodeWritebackIntegrationTest, FinishedStreamReleasesBeforeTcpCopyAndNex
     EXPECT_EQ(result.reuse_len, 12);
     const auto first_use_tokens = result.reuse_accounting.unaccountedBlocks(result.reuse_len / 4) * 4;
     EXPECT_EQ(first_use_tokens, 8u);
-    const auto& tag = config_.topology().groups().front().tag;
+    const auto& tag = config_.groups().front().get().tag;
     for (int layer = 0; layer < 2; ++layer) {
         for (size_t i = 1; i < 3; ++i) {
             expectBlockFilled(target_, layer, tag, reused->blocks(0, "default")[i], 10 * layer + i + 1);
@@ -1379,7 +1409,8 @@ TEST_P(DecodeWritebackCachePolicyIntegrationTest, LocalCachePolicyDoesNotGateWri
     const auto& reused = reused_stream->streamCacheResource().kvCache();
     for (int layer = 0; layer < 2; ++layer) {
         for (size_t position = 1; position < keys_.size(); ++position) {
-            expectBlockFilled(target_, layer, "default", reused.blocks(0, "default")[position], 10 * layer + position + 1);
+            expectBlockFilled(
+                target_, layer, "default", reused.blocks(0, "default")[position], 10 * layer + position + 1);
         }
     }
     reused_stream->generate_status_->status = StreamState::FINISHED;
@@ -1451,9 +1482,10 @@ TEST_F(DecodeWritebackIntegrationTest, ReceiverPullsOnlyMissingSuffixFromCandida
     auto [resource, ids, result] = mallocPrefill();
     ASSERT_TRUE(result.success);
     ASSERT_EQ(result.reuse_len, 12);
-    const auto& tag = config_.topology().groups().front().tag;
+    const auto& tag = config_.groups().front().get().tag;
     for (int layer = 0; layer < 2; ++layer) {
-        expectBlockFilled(target_, layer, tag, resource->blocks(0, tag)[2], 10 * layer + 3);
+        expectBlockFilled(
+            target_, layer, tag, resource->blocks(0, config_.groups().front().get().tag)[2], 10 * layer + 3);
     }
     prefill_->free(FreeInfo{resource, ids});
 }
@@ -1556,15 +1588,15 @@ TEST_F(DecodeWritebackIntegrationTest, SourceBudgetSkipsWritebackUntilPhysicalRe
     ASSERT_EQ(groups.front()->blockPool()->totalBlocksNum(), 15u);
     ASSERT_GE(source_blocks_.size(), 4u);
     KVCacheResource selection;
-    selection.initGroups(config_.topologyPtr());
-    selection.mutableBlockIds(groups.front()->tag()).assign(
-        {source_blocks_[0], NULL_BLOCK_IDX, source_blocks_[2], source_blocks_[3]});
+    selection.initGroups(config_);
+    selection.mutableBlockIds(groups.front()->config().tag)
+        .assign({source_blocks_[0], NULL_BLOCK_IDX, source_blocks_[2], source_blocks_[3]});
 
     // Only one of these three-block requests fits in the four-block budget.
-    auto reserve = [&] { return decode_->writeback_source_budget_->tryReserve(groups, selection); };
+    auto reserve   = [&] { return decode_->writeback_source_budget_->tryReserve(groups, selection); };
     auto competing = std::async(std::launch::async, reserve);
-    auto first = reserve();
-    auto second = competing.get();
+    auto first     = reserve();
+    auto second    = competing.get();
     ASSERT_NE(static_cast<bool>(first), static_cast<bool>(second));
     stream_->releaseResource();
     EXPECT_EQ(context(), nullptr);

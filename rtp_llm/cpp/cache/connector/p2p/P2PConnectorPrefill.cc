@@ -61,10 +61,10 @@ void P2PConnectorPrefill::stop() {
 
 bool P2PConnectorPrefill::init() {
     if (config_.tp_rank == 0) {
-        tp_broadcast_client_ = std::make_shared<P2PBroadcastClient>(
-            config_.scheduler_config.worker_grpc_addrs,
-            config_.scheduler_config.p2p_cancel_broadcast_timeout_ms,
-            makeConnectFailureReporter(metrics_reporter_));
+        tp_broadcast_client_ =
+            std::make_shared<P2PBroadcastClient>(config_.scheduler_config.worker_grpc_addrs,
+                                                 config_.scheduler_config.p2p_cancel_broadcast_timeout_ms,
+                                                 makeConnectFailureReporter(metrics_reporter_));
         if (!tp_broadcast_client_->init()) {
             RTP_LLM_LOG_ERROR("prefill connector init failed: tp_broadcast_client init failed");
             return false;
@@ -73,8 +73,10 @@ bool P2PConnectorPrefill::init() {
             config_.scheduler_config, metrics_reporter_, tp_broadcast_client_);
     }
 
-    auto sender = p2p_internal::createAndRegisterTransferBackend(
-        config_.worker_config, layer_block_converter_, transfer::TransferBackendRole::kSender, metrics_reporter_).sender;
+    auto sender =
+        p2p_internal::createAndRegisterTransferBackend(
+            config_.worker_config, layer_block_converter_, transfer::TransferBackendRole::kSender, metrics_reporter_)
+            .sender;
     if (!sender) {
         RTP_LLM_LOG_ERROR("prefill connector init failed: transfer backend init failed");
         return false;
@@ -188,7 +190,7 @@ bool P2PConnectorPrefill::writeByLayerTag(int                                lay
                                           const std::shared_ptr<c10::Event>& event,
                                           int64_t                            deadline_ms,
                                           int64_t                            deadline_clock_offset_ms,
-                                          int                                  chunk_id) {
+                                          int                                chunk_id) {
     if (!read_worker_ || !resource) {
         RTP_LLM_LOG_WARNING("writeByLayerTag failed, worker or resource is null, request_id=%ld layer_id=%d tag=%s",
                             request_id,
@@ -259,11 +261,11 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
         }
     } active_load{active_loads_mutex_, active_loads_, unique_key};
 
-    const auto handoff_timeout_ms = request.handoff_timeout_ms();
+    const auto handoff_timeout_ms       = request.handoff_timeout_ms();
     const auto communication_timeout_ms = handoff_timeout_ms > 0 ? request.timeout_ms() : 0;
     // Older clients send a single timeout for the whole operation.
-    const auto wait_timeout_ms = handoff_timeout_ms > 0 ? handoff_timeout_ms : request.timeout_ms();
-    int64_t transfer_deadline_ms = now_ms + std::min(wait_timeout_ms, std::numeric_limits<int64_t>::max() - now_ms);
+    const auto wait_timeout_ms      = handoff_timeout_ms > 0 ? handoff_timeout_ms : request.timeout_ms();
+    int64_t    transfer_deadline_ms = now_ms + std::min(wait_timeout_ms, std::numeric_limits<int64_t>::max() - now_ms);
     const auto handle_read_start_us = currentTimeUs();
 
     std::vector<std::pair<std::string, uint32_t>> decode_transfer_servers;
@@ -274,12 +276,12 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     const int decode_tp_size = request.decode_tp_size() == 0 ? request.workers_size() : request.decode_tp_size();
     std::optional<P2PSchedulerPrefillRead::PreparedPlan> prepared_plan;
     if (!request.no_transfer()) {
-        const auto check_plan_start_us = currentTimeUs();
-        auto plan = read_scheduler_->preparePlan(decode_tp_size,
+        const auto check_plan_start_us                 = currentTimeUs();
+        auto       plan                                = read_scheduler_->preparePlan(decode_tp_size,
                                                  request.plan_digest(),
                                                  unique_key,
                                                  decode_transfer_servers.size(),
-                                                 {request.active_route_ids().begin(), request.active_route_ids().end()},
+                                                                                      {request.active_route_ids().begin(), request.active_route_ids().end()},
                                                  request.decode_pipeline_layout(),
                                                  request.prefill_route_keys());
         collector.prefill_scheduler_check_plan_time_us = currentTimeUs() - check_plan_start_us;
@@ -317,14 +319,14 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     }
 
     RTP_LLM_LOG_DEBUG("[PD-DIAG] handleRead start, unique_key=%s, deadline_ms=%ld, timestamp_us=%ld",
-                     unique_key.c_str(),
-                     transfer_deadline_ms,
-                     handle_read_start_us);
+                      unique_key.c_str(),
+                      transfer_deadline_ms,
+                      handle_read_start_us);
 
-    std::shared_ptr<P2PConnectorResourceEntry> resource_entry = nullptr;
+    std::shared_ptr<P2PConnectorResourceEntry> resource_entry         = nullptr;
     const int64_t                              resource_wait_start_us = currentTimeUs();
-    grpc::Status wait_status = waitForResourceEntry(
-        unique_key, request_deadline_ms, transfer_deadline_ms, is_cancelled, resource_entry);
+    grpc::Status                               wait_status =
+        waitForResourceEntry(unique_key, request_deadline_ms, transfer_deadline_ms, is_cancelled, resource_entry);
     auto wait_resource_cost_us                        = currentTimeUs() - resource_wait_start_us;
     collector.prefill_scheduler_resource_wait_time_us = wait_resource_cost_us;
     if (!wait_status.ok()) {
@@ -345,7 +347,7 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     }
 
     transfer_deadline_ms = resource_entry->deadline_ms;
-    int64_t request_id = resource_entry->request_id;
+    int64_t request_id   = resource_entry->request_id;
     // Downgrade noisy entry log: total_cost_us in the "handleRead complete" log
     // below already accounts for wait_resource_cost_us; keep this as DEBUG for
     // ad-hoc tracing without dominating the log file (~1150 entries per 4h).
@@ -371,14 +373,14 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     };
     auto      send_start_us = currentTimeUs();
     ErrorInfo error_info    = read_scheduler_->sendKVCache(unique_key,
-                                                     request_id,
-                                                     decode_transfer_servers,
-                                                     transfer_deadline_ms,
-                                                     prepared_plan ? &*prepared_plan : nullptr,
-                                                     direct_cancel,
-                                                     request_deadline_ms,
-                                                     communication_timeout_ms);
-    auto send_cost_us = currentTimeUs() - send_start_us;
+                                                        request_id,
+                                                        decode_transfer_servers,
+                                                        transfer_deadline_ms,
+                                                        prepared_plan ? &*prepared_plan : nullptr,
+                                                        direct_cancel,
+                                                        request_deadline_ms,
+                                                        communication_timeout_ms);
+    auto      send_cost_us  = currentTimeUs() - send_start_us;
     if (error_info.hasError()) {
         RTP_LLM_LOG_ERROR("[PD-DIAG] handleRead sendKVCache failed, unique_key=%s, send_cost_us=%ld, error=%s",
                           unique_key.c_str(),
@@ -406,12 +408,12 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     stream_store_->markTerminal(unique_key, request_deadline_ms, P2PConnectorResourceStore::TerminalReason::COMPLETED);
     stream_store_->clearPrefillPayload(unique_key);
     RTP_LLM_LOG_DEBUG("[PD-DIAG] handleRead complete, unique_key=%s, request_id=%ld, "
-                     "total_cost_us=%ld, wait_resource_us=%ld, send_us=%ld",
-                     unique_key.c_str(),
-                     request_id,
-                     currentTimeUs() - handle_read_start_us,
-                     wait_resource_cost_us,
-                     send_cost_us);
+                      "total_cost_us=%ld, wait_resource_us=%ld, send_us=%ld",
+                      unique_key.c_str(),
+                      request_id,
+                      currentTimeUs() - handle_read_start_us,
+                      wait_resource_cost_us,
+                      send_cost_us);
     report_process_metrics();
 }
 
@@ -420,20 +422,20 @@ void P2PConnectorPrefill::waitPrefillPayloadAndFillResponse(
     P2PConnectorStartLoadResponsePB&                  response,
     std::function<bool()>                             is_cancelled,
     P2PConnectorMetricsCollector&                     collector) {
-    const auto& unique_key = resource_entry->unique_key;
+    const auto& unique_key    = resource_entry->unique_key;
     const auto  wait_start_us = currentTimeUs();
-    const bool ready = stream_store_->waitPrefillPayloadReady(unique_key, resource_entry->deadline_ms, is_cancelled);
+    const bool  ready = stream_store_->waitPrefillPayloadReady(unique_key, resource_entry->deadline_ms, is_cancelled);
     collector.prefill_scheduler_side_channel_wait_time_us = currentTimeUs() - wait_start_us;
     PrefillResultStore::SideChannelData data;
     if (!ready || !stream_store_->takePrefillPayload(unique_key, data)) {
         stream_store_->clearPrefillPayload(unique_key);
-        response.set_error_code(transErrorCodeToRPC(
-            is_cancelled && is_cancelled() ? ErrorCode::CANCELLED : ErrorCode::GENERATE_TIMEOUT));
+        response.set_error_code(
+            transErrorCodeToRPC(is_cancelled && is_cancelled() ? ErrorCode::CANCELLED : ErrorCode::GENERATE_TIMEOUT));
         response.set_error_message("side-channel wait cancelled or expired");
         return;
     }
-    const auto   fill_start_us                            = currentTimeUs();
-    grpc::Status fill_status = PrefillResultStore::fillStartLoadResponsePayload(data, response);
+    const auto   fill_start_us = currentTimeUs();
+    grpc::Status fill_status   = PrefillResultStore::fillStartLoadResponsePayload(data, response);
     collector.prefill_scheduler_side_channel_fill_time_us = currentTimeUs() - fill_start_us;
     if (!fill_status.ok()) {
         RTP_LLM_LOG_WARNING("waitPrefillPayloadAndFillResponse failed, unique_key: %s, error: %s",
@@ -485,16 +487,29 @@ bool P2PConnectorPrefill::processReadPerRank(int64_t                            
     for (const auto& route_pb : p2p_request.routes()) {
         const auto     local = RouteCodec::decode(route_pb);
         P2PWorkerRoute worker_route;
-        worker_route.route_id  = local.route_id;
-        worker_route.cache_tag = local.cache_tag;
-        worker_route.partition = local.partition;
-        worker_route.slice     = local.slice;
+        worker_route.route_id = local.route_id;
+        if (!config_.worker_config.cache_config || !config_.worker_config.cache_config->hasGroup(local.cache_tag)) {
+            read_worker_->cancelRequest(request_id, unique_key, deadline_ms, p2p_request.request_deadline_ms());
+            setP2PResponse(
+                response,
+                ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "unknown read route cache tag"));
+            return false;
+        }
+        worker_route.cache_tag           = local.cache_tag;
+        worker_route.partition           = local.partition;
+        worker_route.slice               = local.slice;
         worker_route.slice_payload_bytes = route_pb.slice_payload_bytes();
         worker_route.linear_qkv_segments = local.linear_qkv_segments;
         worker_route.prefill_cache_keys.insert(route_pb.prefill_cache_keys().begin(),
                                                route_pb.prefill_cache_keys().end());
-        for (auto layer_id : route_pb.prefill_layer_ids()) {
-            if (!config_.worker_config.topology || layer_id >= config_.worker_config.topology->layers().size()
+        for (auto relative_layer_id : route_pb.prefill_layer_ids()) {
+            // The planner encodes stage-relative layer ids (global - src
+            // main_layer_begin); restore the global id so the worker-side
+            // buffers and ownership checks keep the global convention.
+            const auto layer_id =
+                static_cast<int>(static_cast<uint32_t>(relative_layer_id) + config_.worker_config.global_layer_begin);
+            if (!config_.worker_config.cache_config
+                || !config_.worker_config.cache_config->ownsLayer(static_cast<uint32_t>(layer_id))
                 || !worker_route.prefill_layer_ids.insert(layer_id).second) {
                 const ErrorInfo error(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                       "HANDLE_READ route contains an invalid or duplicate Prefill layer");
@@ -502,8 +517,7 @@ bool P2PConnectorPrefill::processReadPerRank(int64_t                            
                 setP2PResponse(response, error);
                 return false;
             }
-            const auto& tags = config_.worker_config.topology->layer(layer_id).group_tags;
-            if (std::find(tags.begin(), tags.end(), local.cache_tag) == tags.end()) {
+            if (!config_.worker_config.ownsGroupOnLayer(layer_id, worker_route.cache_tag)) {
                 const ErrorInfo error(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                       "HANDLE_READ route cache tag is not owned by its Prefill layer");
                 read_worker_->cancelRequest(request_id, unique_key, deadline_ms, p2p_request.request_deadline_ms());
@@ -551,7 +565,7 @@ bool P2PConnectorPrefill::processNoTransferPerRank(int64_t request_id,
 }
 
 bool P2PConnectorPrefill::cancelProcessReadPerRank(int64_t             request_id,
-                                                   const std::string& unique_key,
+                                                   const std::string&  unique_key,
                                                    int64_t             deadline_ms,
                                                    int64_t             request_deadline_ms,
                                                    FunctionResponsePB& response) {
@@ -560,17 +574,17 @@ bool P2PConnectorPrefill::cancelProcessReadPerRank(int64_t             request_i
     return ret;
 }
 
-grpc::Status P2PConnectorPrefill::waitForResourceEntry(
-    const std::string&                          unique_key,
-    int64_t                                     request_deadline_ms,
-    int64_t                                     transfer_deadline_ms,
-    std::function<bool()>                       is_cancelled,
-    std::shared_ptr<P2PConnectorResourceEntry>& resource_entry) {
+grpc::Status P2PConnectorPrefill::waitForResourceEntry(const std::string&                          unique_key,
+                                                       int64_t                                     request_deadline_ms,
+                                                       int64_t                                     transfer_deadline_ms,
+                                                       std::function<bool()>                       is_cancelled,
+                                                       std::shared_ptr<P2PConnectorResourceEntry>& resource_entry) {
     if (currentTimeMs() >= request_deadline_ms) {
         RTP_LLM_LOG_WARNING("waiting for resource deadline exceeded, unique_key: %s", unique_key.c_str());
         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "resource wait deadline exceeded");
     }
-    resource_entry = stream_store_->waitAndStealResource(unique_key, transfer_deadline_ms, request_deadline_ms, is_cancelled);
+    resource_entry =
+        stream_store_->waitAndStealResource(unique_key, transfer_deadline_ms, request_deadline_ms, is_cancelled);
     if (resource_entry) {
         return grpc::Status::OK;
     }
@@ -635,19 +649,20 @@ bool P2PConnectorPrefill::processWritePerRank(const P2PConnectorBroadcastTpReque
     for (const auto& pb : request.routes()) {
         const auto     local = RouteCodec::decode(pb);
         P2PWorkerRoute route;
-        route.route_id  = local.route_id;
-        route.cache_tag = local.cache_tag;
-        route.partition = local.partition;
-        route.slice     = local.slice;
+        route.route_id = local.route_id;
+        if (!config_.worker_config.cache_config || !config_.worker_config.cache_config->hasGroup(local.cache_tag)) {
+            return reject("unknown write route cache tag");
+        }
+        route.cache_tag           = local.cache_tag;
+        route.partition           = local.partition;
+        route.slice               = local.slice;
         route.slice_payload_bytes = pb.slice_payload_bytes();
         for (const auto& layer : pb.layer_blocks()) {
-            if (layer.layer_id() < config_.worker_config.global_layer_begin
-                || layer.layer_id() > static_cast<uint32_t>(std::numeric_limits<int>::max())
-                || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
+            const auto stage_layer = config_.worker_config.stageLayerForGlobal(layer.layer_id());
+            if (!stage_layer || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
                 return reject("write route has invalid layer or key/block pairs");
             }
-            auto buffer = std::make_shared<LayerCacheBuffer>(
-                layer.layer_id() - config_.worker_config.global_layer_begin, layer.cache_tag());
+            auto              buffer = std::make_shared<LayerCacheBuffer>(*stage_layer, layer.cache_tag());
             std::set<int64_t> keys;
             for (int i = 0; i < layer.cache_keys_size(); ++i) {
                 if (layer.block_ids(i) == 0
@@ -661,8 +676,8 @@ bool P2PConnectorPrefill::processWritePerRank(const P2PConnectorBroadcastTpReque
         }
         plan.routes.push_back(std::move(route));
     }
-    const auto error = write_worker_->handleWrite(
-        request.unique_key(), deadline_ms, plan, [this, &request, stop_at_ms]() {
+    const auto error =
+        write_worker_->handleWrite(request.unique_key(), deadline_ms, plan, [this, &request, stop_at_ms]() {
             P2PConnectorBroadcastTpRequestPB ready;
             ready.set_unique_key(request.unique_key());
             ready.set_plan_digest(request.plan_digest());
@@ -690,9 +705,8 @@ bool P2PConnectorPrefill::processWritePerRank(const P2PConnectorBroadcastTpReque
             }
             const auto remaining_ms = stop_at_ms - P2PNotification::nowMs();
             if (remaining_ms <= 0
-                || !result->waitDone(
-                    static_cast<int>(std::min<int64_t>(remaining_ms, std::numeric_limits<int>::max())),
-                    /*fatal_on_error=*/false)) {
+                || !result->waitDone(static_cast<int>(std::min<int64_t>(remaining_ms, std::numeric_limits<int>::max())),
+                                     /*fatal_on_error=*/false)) {
                 return ErrorInfo(ErrorCode::GENERATE_TIMEOUT, "write registration RPC timed out");
             }
             return result->success() ? ErrorInfo::OkStatus() :
@@ -720,7 +734,8 @@ bool P2PConnectorPrefill::cancelProcessWritePerRank(const std::string& unique_ke
     }
     if (!write_worker_->cancelWrite(unique_key, currentTimeMs() + config_.worker_config.load_cache_timeout_ms)) {
         P2PConnector::setP2PResponse(
-            response, ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "could not record write cancellation"));
+            response,
+            ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "could not record write cancellation"));
         return false;
     }
     return queryLeaseStatusPerRank(unique_key, response);

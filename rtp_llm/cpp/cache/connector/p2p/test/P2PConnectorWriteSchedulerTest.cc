@@ -42,7 +42,8 @@ namespace {
 
 P2PConnectorSchedulerConfig writeCheckerConfig() {
     P2PConnectorSchedulerConfig config;
-    config.topology = test::makeSimpleMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16, 1, 2).topologyPtr();
+    config.cache_config =
+        std::make_shared<const CacheConfig>(test::makeSimpleMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16, 1, 2));
     return config;
 }
 
@@ -540,8 +541,7 @@ protected:
 
     P2PConnectorSchedulerConfig schedulerConfig(RoleType role, const std::vector<std::string>& addresses) {
         P2PConnectorSchedulerConfig config;
-        config.topology                        = config_.topologyPtr();
-        config.cache_key_tokens_per_block      = config_.seq_size_per_block;
+        config.cache_config                    = std::make_shared<const CacheConfig>(config_);
         config.parallelism_config.tp_size      = 2;
         config.parallelism_config.role_type    = role;
         config.role_type                       = role;
@@ -553,7 +553,7 @@ protected:
 
     void createDecode() {
         P2PConnectorWorkerConfig worker_config;
-        worker_config.topology = decode_config_.topology;
+        worker_config.cache_config = decode_config_.cache_config;
         decode_source_worker_  = std::make_unique<P2PWorkerDecodeWrite>(worker_config, nullptr, nullptr);
         decode_ = std::make_unique<P2PSchedulerDecodeWrite>(decode_config_, decode_client_, *decode_source_worker_);
         ASSERT_TRUE(decode_->init());
@@ -577,7 +577,7 @@ protected:
 
     KVCacheResourcePtr source() {
         auto resource = std::make_shared<KVCacheResource>();
-        resource->initGroups(config_.topologyPtr());
+        resource->initGroups(config_);
         resource->setCacheKeys(calculateCacheKeys(token_ids_.data(), token_ids_.size(), 4));
         for (const auto& tag : resource->groupTags()) {
             resource->mutableBlockIds(tag).assign({7, 8, 9, 10});
@@ -757,12 +757,11 @@ protected:
     }
 
     PlanResult mirroredWritePlan(const std::string& unique_key = {}) const {
-        const auto src = ShardLayoutFactory::fromTopology(
-            *config_.topologyPtr(), decode_config_.parallelism_config, RoleType::DECODE, config_.seq_size_per_block);
+        const auto src = ShardLayoutFactory::fromConfig(config_, decode_config_.parallelism_config, RoleType::DECODE);
         const auto dst = ShardLayoutFactory::peerOf(src, 2, false, RoleType::PREFILL);
         const auto offset =
             KVCacheTransferPlanner::sourceReplicaOffset(unique_key, decode_config_.parallelism_config.tp_size);
-        return KVCacheTransferPlanner::plan(src, dst, ShardLayoutFactory::tagsOf(*config_.topologyPtr()), offset);
+        return KVCacheTransferPlanner::plan(src, dst, config_.groupTags(), offset);
     }
 
     bool awaitDecodeStarts(int count = 1) {
@@ -923,7 +922,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, ReceiverSelectsSuffixWithoutReturningRang
     ASSERT_TRUE(await([&] { return !context->resourceHoldPending(); }));
     EXPECT_TRUE(context->success()) << context->errorInfo().ToString();
     EXPECT_EQ(allocator_->devicePrefixBlocksForTest(keys_), 3u);
-    const auto bytes = static_cast<double>(2 * config_.topology().blockSizeBytesForGroup("default"));
+    const auto bytes = static_cast<double>(2 * config_.blockSizeBytesForGroup("default"));
     EXPECT_GT(context->metrics_.planned_bytes, bytes);
     expectPrefillMetrics(monitor,
                          {{"rtp_llm_p2p_writeback_planned_bytes", {bytes}},
@@ -946,7 +945,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, ConcurrentBusySuffixFailsPublicationAndRe
     EXPECT_FALSE(context->success());
     EXPECT_EQ(context->errorInfo().code(), ErrorCode::CACHE_STORE_STORE_FAILED);
     EXPECT_NE(context->errorInfo().ToString().find("publication incomplete"), std::string::npos);
-    const auto bytes = static_cast<double>(4 * config_.topology().blockSizeBytesForGroup("default"));
+    const auto bytes = static_cast<double>(4 * config_.blockSizeBytesForGroup("default"));
     expectPrefillMetrics(monitor,
                          {{"rtp_llm_p2p_writeback_transferred_bytes", {bytes}}},
                          {"rtp_llm_p2p_writeback_committed_token_count"});
@@ -969,14 +968,14 @@ TEST_F(P2PConnectorWriteSchedulerTest, SourceSelectionKeepsOnlyCandidateBlocksAt
 TEST_F(P2PConnectorWriteSchedulerTest, SourceSelectionUsesGroupTailPoliciesAndSkipsNonReusableGroups) {
     for (const bool reuse_linear : {true, false}) {
         auto config = test::makeFullSwaLinearCacheConfig();
-        auto groups = config.topology().groups();
-        groups.at(config.topology().groupIdForTag("linear")).policy.enable_prefix_reuse = reuse_linear;
-        config.setTopology(std::move(groups), config.topology().layers());
+        auto groups                                                       = config.moduleTopology(0).groups();
+        groups.at(config.requestRow("linear")).policy.enable_prefix_reuse = reuse_linear;
+        config.setTopology(std::move(groups), config.moduleTopology(0).layers());
         decode_.reset();
-        decode_config_.topology = config.topologyPtr();
+        decode_config_.cache_config = std::make_shared<const CacheConfig>(config);
         createDecode();
         KVCacheResource resource;
-        resource.initGroups(config.topologyPtr());
+        resource.initGroups(config);
         resource.setCacheKeys({11, 22, 33, 44, 55, 66});
         for (const auto& tag : resource.groupTags()) {
             resource.mutableBlockIds(tag).assign({7, 8, 9, 10, 11, 12});
@@ -1205,14 +1204,14 @@ TEST(P2PWritebackConfigTest, PipelineParallelHonorsWritebackSetting) {
 TEST(P2PWritebackRetainedKvTest, RetainedKvDeduplicatesSharedBlocksAndTracksRelease) {
     const auto config = test::makeSimpleMhaCacheConfig(2, 10, 4, DataType::TYPE_FP16, 1, 2);
     auto       first  = std::make_shared<KVCacheResource>();
-    first->initGroups(config.topologyPtr());
+    first->initGroups(config);
     first->mutableBlockIds("default").assign({1, 2});
     auto second = std::make_shared<KVCacheResource>();
-    second->initGroups(config.topologyPtr());
+    second->initGroups(config);
     second->mutableBlockIds("default").assign({2, 3});
     P2PConnectorSchedulerConfig scheduler;
-    scheduler.topology     = config.topologyPtr();
-    const auto block_bytes = config.topologyPtr()->blockSizeBytesForGroup("default");
+    scheduler.cache_config = std::make_shared<const CacheConfig>(config);
+    const auto block_bytes = std::make_shared<const CacheConfig>(config)->blockSizeBytesForGroup("default");
     for (const bool prefill : {false, true}) {
         WritebackRetainedKv retained;
         ASSERT_TRUE(retained.init(scheduler, prefill));
@@ -1231,7 +1230,7 @@ TEST(P2PWritebackRetainedKvTest, RetainedKvDeduplicatesSharedBlocksAndTracksRele
 TEST(P2PWritebackRetainedKvTest, WeightsNonuniformStagesByPhysicalBlockBytes) {
     const auto                  cache = test::makeFullSwaLinearCacheConfig();
     P2PConnectorSchedulerConfig config;
-    config.topology = cache.topologyPtr();
+    config.cache_config = std::make_shared<const CacheConfig>(cache);
 
     P2PStageStartupPB first, second;
     (*first.mutable_decode_block_bytes())["full"]   = 32;
@@ -1241,11 +1240,12 @@ TEST(P2PWritebackRetainedKvTest, WeightsNonuniformStagesByPhysicalBlockBytes) {
     ASSERT_TRUE(accumulateStageBlockBytes(second, 2, config.physical_block_bytes_by_group));
 
     const auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(config.topology);
+    resource->initGroups(*config.cache_config);
     resource->mutableBlockIds("full").assign({1, 2});
     resource->mutableBlockIds("linear").assign({1});
-    const size_t total = 256 * (config.topology->group("full").block_num + config.topology->group("linear").block_num)
-                         + config.topology->blockSizeBytesForGroup("swa") * config.topology->group("swa").block_num;
+    const size_t total =
+        256 * (config.cache_config->group("full").block_num + config.cache_config->group("linear").block_num)
+        + config.cache_config->blockSizeBytesForGroup("swa") * config.cache_config->group("swa").block_num;
     for (const bool prefill : {false, true}) {
         WritebackRetainedKv retained;
         ASSERT_TRUE(retained.init(config, prefill));
@@ -1269,16 +1269,16 @@ TEST_F(P2PConnectorWriteSchedulerTest, ReceiverChecksEachIndependentPoolAndRelea
                              {CacheGroupType::FULL, CacheGroupType::SWA},
                              {"full", "swa"},
                              {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
-    config_.setGroupBlockLayout({"full", "swa"}, {8, 32}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
+    test::applyGroupBlockLayout(config_, {"full", "swa"}, {8, 32}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
     using MultiAllocator = test::BlockTreeCacheTestAllocator<CoordinatorCacheManager>;
     auto allocator = std::make_shared<MultiAllocator>(config_, AllocationType::DEVICE, nullptr, 0, RoleType::PREFILL);
     ASSERT_TRUE(allocator->init());
     ASSERT_TRUE(test::seedCompleteBlockTreePath(allocator, {keys_.front()}).success);
-    prefill_config_.topology                   = config_.topologyPtr();
+    prefill_config_.cache_config               = std::make_shared<const CacheConfig>(config_);
     prefill_config_.p2p_writeback_max_kv_ratio = 0.3;
     prefill_ = std::make_unique<P2PSchedulerPrefillWrite>(prefill_config_, allocator, nullptr, prefill_client_);
     ASSERT_TRUE(prefill_->init());
-    decode_config_.topology = config_.topologyPtr();
+    decode_config_.cache_config = std::make_shared<const CacheConfig>(config_);
     createDecode();
     const auto& pools = allocator->groupBlockPools();
     ASSERT_EQ(pools.size(), 2u);
@@ -1678,15 +1678,15 @@ TEST_F(P2PConnectorWriteSchedulerTest, WritebackPlanPreservesConfiguredActiveTai
          std::vector<std::pair<int, uint32_t>>{{0, 2}, {4, 2}, {8, 2}, {16, 2}, {16, 4}, {16, 0}}) {
         SCOPED_TRACE("window=" + std::to_string(window) + " tail=" + std::to_string(tail));
         auto  config = test::makeFullSwaLinearCacheConfig();
-        auto  groups = config.topology().groups();
-        auto& swa    = groups.at(config.topology().groupIdForTag("swa")).policy;
+        auto  groups                = config.moduleTopology(0).groups();
+        auto& swa                   = groups.at(config.requestRow("swa")).policy;
         swa.sliding_window_size = window;
         swa.active_tail_blocks  = tail;
-        const auto topology      = CacheTopology::create(groups, config.topology().layers());
+        const auto topology         = CacheTopology::create(groups, config.moduleTopology(0).layers());
         auto       decode_config = decode_config_;
-        decode_config.topology   = topology;
+        decode_config.cache_config  = test::cacheConfigForModule(*topology);
         auto prefill_config      = prefill_config_;
-        prefill_config.topology  = topology;
+        prefill_config.cache_config = test::cacheConfigForModule(*topology);
         P2PSchedulerDecodeWrite  decode_scheduler(decode_config, decode_client_, *decode_source_worker_);
         P2PSchedulerPrefillWrite prefill_scheduler(prefill_config, allocator_, nullptr, prefill_client_);
         const auto               decode  = decode_scheduler.planFor(2, 1);
@@ -1710,7 +1710,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, WritebackPlanPreservesConfiguredActiveTai
     }
     const auto config        = test::makeFullSwaLinearCacheConfig(false);
     auto       decode_config = decode_config_;
-    decode_config.topology   = config.topologyPtr();
+    decode_config.cache_config = std::make_shared<const CacheConfig>(config);
     P2PSchedulerDecodeWrite scheduler(decode_config, decode_client_, *decode_source_worker_);
     const auto              plan = scheduler.planFor(2, 1);
     ASSERT_TRUE(plan->ok());
@@ -1729,17 +1729,18 @@ static std::string writebackTestLayout(const P2PConnectorSchedulerConfig& config
     for (int rank = 0; rank < pc.tp_size; ++rank) {
         stage->add_worker_indices(rank);
     }
-    encodeP2PShardLayout(
-        ShardLayoutFactory::fromTopology(*config.topology, pc, role, config.cache_key_tokens_per_block),
-        stage->mutable_main_shards());
+    encodeP2PShardLayout(ShardLayoutFactory::fromTopology(
+                             config.cache_config->moduleTopology(0), pc, role, config.cache_config->seq_size_per_block),
+                         stage->mutable_main_shards());
     return layout.SerializeAsString();
 }
 
 TEST_F(P2PConnectorWriteSchedulerTest, RejectsWritebackWithoutReusableCacheGroups) {
     auto config                               = decode_config_;
-    auto groups                               = config.topology->groups();
+    auto groups                               = config.cache_config->moduleTopology(0).groups();
     groups.front().policy.enable_prefix_reuse = false;
-    config.topology                           = CacheTopology::create(std::move(groups), config.topology->layers());
+    config.cache_config                       = test::cacheConfigForModule(
+        *CacheTopology::create(std::move(groups), config.cache_config->moduleTopology(0).layers()));
     config.pipeline_layout                    = writebackTestLayout(config, RoleType::DECODE);
     P2PWritebackPlanner planner(config, RoleType::DECODE);
     for (const auto& peer : {std::string{}, config.pipeline_layout}) {
@@ -1749,14 +1750,34 @@ TEST_F(P2PConnectorWriteSchedulerTest, RejectsWritebackWithoutReusableCacheGroup
     }
 }
 
+TEST(ShardLayoutFactoryTest, RequestIncludesDraftWhileModuleLayoutStaysLocal) {
+    auto config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+    config.addDraftTopology(config.moduleTopology(0).groups(), config.moduleTopology(0).layers());
+    ParallelismConfig pc;
+    pc.tp_size         = 1;
+    const auto request = ShardLayoutFactory::fromConfig(config, pc, RoleType::DECODE);
+    EXPECT_TRUE(request.hasGroup("default"));
+    EXPECT_TRUE(request.hasGroup("mtp.1.default"));
+    EXPECT_TRUE(request.use_group_cache_transfer_policy);
+    EXPECT_EQ(request.cache_key_tokens_per_block, 4u);
+
+    const auto draft =
+        ShardLayoutFactory::fromTopology(config.moduleTopology(1), pc, RoleType::DECODE, config.seq_size_per_block);
+    EXPECT_FALSE(draft.hasGroup("default"));
+    EXPECT_TRUE(draft.hasGroup("mtp.1.default"));
+}
+
 TEST_F(P2PConnectorWriteSchedulerTest, LegacyWritebackPlanChecksMlaHeadSharding) {
-    auto config     = decode_config_;
-    config.topology = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16, 4, 2).topologyPtr();
+    auto config = decode_config_;
+    config.cache_config =
+        std::make_shared<const CacheConfig>(test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16, 4, 2));
     config.parallelism_config.tp_size = 1;
     P2PWritebackPlanner supported(config, RoleType::DECODE);
     ASSERT_TRUE(supported.planFor(2, 1, {})->ok());
 
-    config.use_mla = true;
+    auto mla_config     = std::make_shared<CacheConfig>(*config.cache_config);
+    mla_config->use_mla = true;
+    config.cache_config = mla_config;
     P2PWritebackPlanner mla(config, RoleType::DECODE);
     const auto          plan = mla.planFor(2, 1, {});
     ASSERT_FALSE(plan->ok());
@@ -1832,11 +1853,12 @@ TEST_F(P2PConnectorWriteSchedulerTest, WritebackMatchesForwardTpCpSupportFromRea
                             build.attn_config                = &attention;
                             build.linear_attention_config    = &linear;
                             build.parallelism_config         = &config->parallelism_config;
-                            auto group                       = config_.topology().groups().front();
+                            auto group                       = config_.groups().front().get();
                             group.spec                       = SpecBuilder::build(desc, build);
                             group.policy                     = defaultCacheGroupPolicy(group_type);
                             group.policy.enable_prefix_reuse = true;
-                            config->topology = CacheTopology::create({group}, config_.topology().layers());
+                            config->cache_config             = test::cacheConfigForModule(
+                                *CacheTopology::create({group}, config_.moduleTopology(0).layers()));
                         }
                         prefill_config.pipeline_layout = writebackTestLayout(prefill_config, RoleType::PREFILL);
                         decode_config.pipeline_layout = writebackTestLayout(decode_config, RoleType::DECODE);
@@ -1979,11 +2001,11 @@ TEST_F(P2PConnectorWriteSchedulerTest, CpWritebackIncludesPromptBoundaryAndPubli
 }
 
 TEST_F(P2PConnectorWriteSchedulerTest, CompactStateProjectsGlobalKeysToGroupLocalBlocks) {
-    auto group   = config_.topology().groups().front();
+    auto group   = config_.groups().front().get();
     group.policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
     group.spec   = test::makeMhaSpec(group.tag, 8, DataType::TYPE_FP16, 1, 2);
     KVCacheResource resource;
-    resource.initGroups(config_.topologyPtr());
+    resource.initGroups(config_);
     resource.setCacheKeys({11, 22, 33, 44, 55, 66});
     resource.mutableBlockIds(group.tag).assign({7, 8, 9});
     const std::vector<size_t> positions{3, 5};
@@ -2052,7 +2074,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, MultipleFullGroupsRollBackEarlierAllocati
     second->tag = "second";
     config.fromGroupedSpecs(
         {first, second}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"first", "second"});
-    config.setGroupBlockLayout(
+    test::applyGroupBlockLayout(config,
         {"first", "second"}, {8, 2}, {first->block_size_bytes(), second->block_size_bytes()}, {0, 0});
     using MultiAllocator = test::BlockTreeCacheTestAllocator<CoordinatorCacheManager>;
     auto allocator = std::make_shared<MultiAllocator>(config, AllocationType::DEVICE, nullptr, 0, RoleType::PREFILL);
@@ -2887,7 +2909,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, RealReceiversRecreateCleanedLeaseAndWaitF
         P2PConnectorConfig config;
         config.role_type                               = RoleType::PREFILL;
         config.p2p_writeback_enable                    = true;
-        config.worker_config.topology                  = config_.topologyPtr();
+        config.worker_config.cache_config              = std::make_shared<const CacheConfig>(config_);
         config.worker_config.p2p_cancelled_keys_ttl_ms = 1;
         auto receiver                                  = std::make_shared<SchedulerWriteReceiver>();
         auto converter                                 = std::make_shared<LayerBlockConverterImpl>(allocator_);
@@ -3598,11 +3620,12 @@ TEST_F(P2PConnectorWriteSchedulerTest, WritebackPlannerSpreadsReplicatedSourceRa
         build.seq_size_per_block         = 4;
         build.attn_config                = &attention;
         build.parallelism_config         = &cfg->parallelism_config;
-        auto group                       = config_.topology().groups().front();
+        auto group                       = config_.groups().front().get();
         group.spec                       = SpecBuilder::build(desc, build);
         group.policy                     = defaultCacheGroupPolicy(CacheGroupType::FULL);
         group.policy.enable_prefix_reuse = true;
-        cfg->topology                    = CacheTopology::create({group}, config_.topology().layers());
+        cfg->cache_config =
+            test::cacheConfigForModule(*CacheTopology::create({group}, config_.moduleTopology(0).layers()));
     }
     decode_cfg.pipeline_layout  = writebackTestLayout(decode_cfg, RoleType::DECODE);
     prefill_cfg.pipeline_layout = writebackTestLayout(prefill_cfg, RoleType::PREFILL);

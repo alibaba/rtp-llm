@@ -185,9 +185,7 @@ protected:
             for (const auto& handle : key_handles) {
                 group_tags_.push_back(handle.tag);
                 blocks_.push_back(handle.block);
-                const auto& layer_ids = topology().layerIdsForGroup(handle.tag);
-                RTP_LLM_CHECK(!layer_ids.empty());
-                const auto buffers = convertIndexToBuffer(layer_ids.front(), handle.tag, handle.block);
+                const auto buffers = convertIndexToBuffer(/*pool_layer_id=*/0, handle.tag, handle.block);
                 addresses_.push_back(buffers.front().addr);
             }
         }
@@ -889,7 +887,7 @@ TEST(BlockTreeStorerTest, StorageHandlesUseTopologyGroupsAndResolveGpuBuffers) {
     auto pool_z    = makeDevicePool({{16, 0}}, kStoreDeviceBlocks, "storage_tag_z");
     auto pool_a    = makeDevicePool({{16, 0}}, kStoreDeviceBlocks, "storage_tag_a");
     auto group_set = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_z, pool_a}, nullptr, nullptr);
-    group_set->initialize(0, topology, {"z_group", "a_group"}, {}, 0);
+    group_set->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"z_group", "a_group"}), {}, 0);
 
     auto                 backend = std::make_shared<PendingWriteBackend>();
     BlockTreeCacheConfig config;

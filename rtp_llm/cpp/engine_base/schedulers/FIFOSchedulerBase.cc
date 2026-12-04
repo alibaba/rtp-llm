@@ -147,7 +147,7 @@ absl::Status FIFOSchedulerBase::checkChunkedPrefillRequest(const GenerateStreamP
     const int64_t rows       = stream->currentBatchSize();
     const int64_t block_size = stream->seqSizePerBlock();
     if (seq_length > 0 && rows > 0 && block_size > 0) {
-        for (const auto& group : cache_config.groups()) {
+        for (const GroupBase& group : cache_config.groups()) {
             const bool linear_reuse = reuse_cache && group.policy.enable_prefix_reuse
                                       && group.policy.group_type == CacheGroupType::LINEAR;
             std::string error_msg;

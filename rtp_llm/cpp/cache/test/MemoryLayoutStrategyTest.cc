@@ -144,7 +144,7 @@ protected:
         initializeSingleGroup(cache_config, spec, block_num);
 
         auto pool_cfg =
-            DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+            DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
         auto layout_cfg = pool_cfg.memory_layouts[0];
 
         layout_cfg.enable_kv_scale          = false;
@@ -262,7 +262,7 @@ TEST_F(MemoryLayoutStrategyTest, InitializationWithScaleTensor) {
     initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
     auto config = pool_cfg.memory_layouts[0];  // keep enable_kv_scale=true
 
     auto  kv_cache_tensor = torch::zeros({static_cast<int64_t>(config.kv_block_pool_size_bytes)}, torch::kInt8);
@@ -314,7 +314,7 @@ TEST_F(MemoryLayoutStrategyTest, MhaStorageAndHeadPartitionsIgnoreModelAttention
             cache_config.use_mla            = use_mla;
             initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
             auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config,
-                                                                              cache_config.topology().groups().front());
+                                                                              cache_config.groups().front());
             auto cfg      = pool_cfg.memory_layouts[0];
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::MultiHeadAttention);
             EXPECT_TRUE(cfg.hasScale());
@@ -366,7 +366,7 @@ TEST_F(MemoryLayoutStrategyTest, MlaAndOpaqueByteScalesIgnoreModelAttentionFlags
                 cache_config.is_sparse          = sparse;
                 initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
                 auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                    cache_config, cache_config.topology().groups().front());
+                    cache_config, cache_config.groups().front());
                 auto cfg = pool_cfg.memory_layouts[0];
                 EXPECT_EQ(cfg.cache_type, type);
                 auto                 kv    = torch::empty({static_cast<int64_t>(cfg.kv_block_pool_size_bytes)}, torch::kUInt8);
@@ -418,7 +418,7 @@ TEST_F(MemoryLayoutStrategyTest, LinearStateUsesFlatWholeBlocksWithoutTokenDivis
             cache_config.is_sparse          = sparse;
             initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3, CacheGroupType::LINEAR);
             const auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                cache_config, cache_config.topology().groups().front());
+                cache_config, cache_config.groups().front());
             const auto& cfg = pool_cfg.memory_layouts.front();
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::LinearAttention);
             EXPECT_FALSE(cfg.hasScale());
@@ -465,7 +465,7 @@ TEST_F(MemoryLayoutStrategyTest, MlaSpecKeepsTokenMajorWholeBlocksWithoutModelMl
             cache_config.is_sparse          = sparse;
             initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
             const auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                cache_config, cache_config.topology().groups().front());
+                cache_config, cache_config.groups().front());
             const auto&          cfg = pool_cfg.memory_layouts.front();
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::MultiHeadLatentAttention);
             auto                 kv  = createKVCacheBuffer(cfg);
@@ -627,7 +627,7 @@ TEST_F(MemoryLayoutStrategyTest, ConvertIndexToBufferPartitionedByHeadFp16UsesBy
     initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
     auto config = pool_cfg.memory_layouts[0];
 
     auto options = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
@@ -699,7 +699,7 @@ TEST_F(MemoryLayoutStrategyTest, ConvertIndexToBufferPartitionedByHeadWithScale)
     initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
     auto config = pool_cfg.memory_layouts[0];  // keep enable_kv_scale=true
 
     auto options = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
@@ -865,7 +865,7 @@ TEST_F(MemoryLayoutStrategyTest, DeviceBlockPoolConfigPropagatesKernelBlockSplit
     initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/4);
 
     auto pool_config =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
     ASSERT_EQ(pool_config.memory_layouts.size(), 1u);
     auto layout_config = pool_config.memory_layouts[0];
     EXPECT_EQ(layout_config.kernel_blocks_per_kv_block, 2u);

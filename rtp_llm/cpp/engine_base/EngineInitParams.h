@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <optional>
 #include <tuple>
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
@@ -88,7 +89,7 @@ struct EngineInitParams {
         showDebugInfo();
     }
 
-    size_t                       model_id;
+    size_t                       model_id = 0;
     ModelConfig                  model_config_;
     ParallelismConfig            parallelism_config;
     NcclCommConfig               nccl_comm_config;  // NCCL ip/ports
@@ -112,6 +113,7 @@ struct EngineInitParams {
     rtp_llm::Weights             gpt_weights;
     py::object                   py_model;
     py::object                   py_sp_model;
+    std::optional<ModelConfig>   draft_model_config;
     py::object                   weight_manager;
     kmonitor::MetricsReporterPtr metrics_reporter = nullptr;
 

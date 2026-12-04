@@ -40,8 +40,8 @@ void P2PWorkerDecodeWrite::stopCleanupThread() {
 }
 
 bool P2PWorkerDecodeWrite::init(size_t sender_thread_count, size_t sender_queue_size) {
-    if (!sender_ || !converter_ || !config_.topology
-        || sender_thread_count == 0 || sender_queue_size == 0 || sender_pool_) {
+    if (!sender_ || !converter_ || !config_.cache_config || sender_thread_count == 0 || sender_queue_size == 0
+        || sender_pool_) {
         return false;
     }
     auto pool =

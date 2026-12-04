@@ -85,12 +85,30 @@ inline void setGroupLayout(GroupBase& group, size_t kv_stride, size_t scale_stri
     group.spec = std::make_shared<TestLayoutSpec>(*group.spec, kv_stride, scale_stride);
 }
 
+inline void applyGroupBlockLayout(CacheConfig&                    config,
+                                  const std::vector<std::string>& group_tags,
+                                  const std::vector<uint32_t>&    block_nums,
+                                  const std::vector<size_t>&      kv_strides,
+                                  const std::vector<size_t>&      scale_strides) {
+    const auto count = config.groups().size();
+    RTP_LLM_CHECK(group_tags.size() == count && block_nums.size() == count && kv_strides.size() == count
+                  && scale_strides.size() == count);
+    PPBlockNumOverrides overrides;
+    for (size_t row = 0; row < count; ++row) {
+        const auto& group = config.group(group_tags[row]);
+        RTP_LLM_CHECK(group.kvBlockStrideBytes() == kv_strides[row]);
+        RTP_LLM_CHECK(group.kvScaleStrideBytes() == scale_strides[row]);
+        RTP_LLM_CHECK(overrides.emplace(group_tags[row], block_nums[row]).second);
+    }
+    config.finalizeBlockNums(1, RuntimeConfig{}, &overrides);
+}
+
 inline void setGroupBlockLayout(CacheConfig&                    config,
                                 const std::vector<std::string>& group_tags,
                                 const std::vector<uint32_t>&    block_nums,
                                 const std::vector<size_t>&      kv_strides,
                                 const std::vector<size_t>&      scale_strides) {
-    auto groups = config.topology().groups();
+    auto groups = config.moduleTopology(0).groups();
     RTP_LLM_CHECK(groups.size() == group_tags.size());
     RTP_LLM_CHECK(groups.size() == block_nums.size());
     RTP_LLM_CHECK(groups.size() == kv_strides.size());
@@ -101,12 +119,11 @@ inline void setGroupBlockLayout(CacheConfig&                    config,
         auto group = std::find_if(
             groups.begin(), groups.end(), [&](const GroupBase& candidate) { return candidate.tag == group_tags[row]; });
         RTP_LLM_CHECK(group != groups.end());
-        group->block_num = block_nums[row];
         setGroupLayout(*group, kv_strides[row], scale_strides[row]);
     }
     auto candidate = config;
-    candidate.setTopology(std::move(groups), config.topology().layers());
-    candidate.setGroupBlockLayout(group_tags, block_nums, kv_strides, scale_strides);
+    candidate.setTopology(std::move(groups), config.moduleTopology(0).layers());
+    test::applyGroupBlockLayout(candidate, group_tags, block_nums, kv_strides, scale_strides);
     config = std::move(candidate);
 }
 

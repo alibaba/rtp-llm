@@ -26,6 +26,7 @@ cc_library(
     ],
     deps = [
         ":layer_block_converter",
+        ":p2p_connector_config",
         "//rtp_llm/cpp/cache:cache_config",
         "//rtp_llm/cpp/cache:cp_slot_mapper",
         "//rtp_llm/cpp/utils:core_utils",
@@ -47,6 +48,7 @@ cc_library(
         "LayerBlockConverterImpl.h",
     ],
     deps = [
+        ":p2p_connector_config",
         "//rtp_llm/cpp/cache:cache_core",
         "//rtp_llm/cpp/cache/connector/p2p/transfer:basic_types",
     ] + torch_deps(),

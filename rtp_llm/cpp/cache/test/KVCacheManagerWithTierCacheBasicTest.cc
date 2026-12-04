@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/test/KVCacheManagerWithTierCacheTestBase.h"
 
 namespace rtp_llm::test {
@@ -122,13 +123,13 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4AllocatorPressureUsesDirectDropWitho
     ASSERT_EQ(device_after_pressure.size(), device_before_pressure.size());
     for (int group_id = 0; group_id < kDsv4GroupCount; ++group_id) {
         size_t allocated_for_request = 0;
-        for (const auto block : resource->blocks(0, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
+        for (const auto block : resource->blocks(0, cache_config_.groups()[static_cast<size_t>(group_id)].get().tag)) {
             allocated_for_request += !isNullBlockIdx(block);
         }
         EXPECT_EQ(device_after_pressure[static_cast<size_t>(group_id)].request_refs, allocated_for_request)
             << "group=" << group_id;
         if (isReusableGroup(cache_config_, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
-            const auto& group = cache_config_.groups()[static_cast<size_t>(group_id)];
+            const auto& group = cache_config_.groups()[static_cast<size_t>(group_id)].get();
             EXPECT_EQ(allocated_for_request,
                       isFullGroup(cache_config_, group.tag) ?
                           3u :
@@ -248,10 +249,10 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalsePressureDoesNotDistur
         EXPECT_GT(pool.used_blocks, 0u) << pool.pool->poolName();
     }
     ASSERT_EQ(cache_config_.group("swa_kv").policy.group_type, CacheGroupType::SWA);
-    const auto swa_id = cache_config_.topology().groupIdForTag("swa_kv");
+    const auto swa_id = cache_config_.requestRow("swa_kv");
     ASSERT_GE(device_before_second[swa_id].free_blocks, 1u);
     ASSERT_EQ(cache_config_.group("csa_kv").policy.group_type, CacheGroupType::FULL);
-    const auto full_id = cache_config_.topology().groupIdForTag("csa_kv");
+    const auto full_id = cache_config_.requestRow("csa_kv");
     ASSERT_EQ(device_before_second[full_id].free_blocks, 0u);
     const size_t submits_before_second = pausable_engine->submittedDescriptorCount();
 
@@ -305,7 +306,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalsePressureDoesNotDistur
 
     ASSERT_NO_FATAL_FAILURE(expectHostLoadSettledAtDevice(cache, seed, *maybe_host, first_resource));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, first_resource, /*logical_reuse_blocks=*/3));
+        requestReusesExpectedPath(*cache, seed.cache_keys, first_resource, /*logical_reuse_blocks=*/3));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, first_resource, /*logical_reuse_blocks=*/3));
 
@@ -338,7 +339,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalseStillMatchesResidentP
 
     EXPECT_EQ(result.async_context, nullptr);
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     manager_->free(FreeInfo{resource, tokens});
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
 }
@@ -439,7 +440,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LowerTierMatchPublishesAsyncContext)
     EXPECT_EQ(transfer_engine_->submittedBatchCount(), batches_before_load + cache->groupSets().size());
     EXPECT_EQ(transfer_engine_->submittedDescriptorCount(), descriptors_before_load + cache->groupSets().size());
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     manager_->free(FreeInfo{resource, tokens});
@@ -575,7 +576,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4BatchCommonLowerHitSharesOneLoadedTa
     ASSERT_NO_FATAL_FAILURE(expectPathIdleAtDevice(*cache, seed.cache_keys));
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
 

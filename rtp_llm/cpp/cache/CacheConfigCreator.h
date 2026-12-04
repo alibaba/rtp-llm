@@ -16,7 +16,6 @@
 namespace rtp_llm {
 
 struct BlockTreeCrcWorkspacePlan;
-struct StageLayerRange;
 
 struct KVCacheBlockBudget {
     size_t explicit_pool_reserve_bytes = 0;
@@ -83,12 +82,6 @@ private:
                                                   const ParallelismConfig& parallelism_config,
                                                   const KVCacheConfig&     kv_cache_config,
                                                   int                      gen_num_per_cycle);
-
-    static CacheConfig createBasicConfig(const ModelConfig&       model_config,
-                                         const ParallelismConfig& parallelism_config,
-                                         const KVCacheConfig&     kv_cache_config,
-                                         int                      gen_num_per_cycle,
-                                         const StageLayerRange&   range);
 };
 
 }  // namespace rtp_llm

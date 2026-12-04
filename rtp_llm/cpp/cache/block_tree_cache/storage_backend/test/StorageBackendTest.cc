@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 
 #include <atomic>
 #include <chrono>
@@ -13,7 +14,6 @@
 
 #include <gtest/gtest.h>
 
-#include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BoundedThreadTestUtils.h"
 
@@ -152,11 +152,7 @@ TEST(StorageBackendExecutorTest, BackgroundExceptionKeepsSharedPoolUsable) {
 class TestBlockPool: public DeviceBlockPool {
 public:
     TestBlockPool(): DeviceBlockPool(makeConfig()) {
-        markInitialized();
-    }
-
-    size_t blockSizeBytes() const override {
-        return 16;
+        RTP_LLM_CHECK(init());
     }
 
 private:
@@ -166,6 +162,17 @@ private:
         config->pool_name            = "storage_backend_test";
         config->physical_block_count = 8;
         MemoryLayoutConfig layout;
+        layout.dtype                    = TYPE_INT8;
+        layout.seq_size_per_block       = 1;
+        layout.local_head_num_kv        = 1;
+        layout.kernel_blocks_per_kv_block = 1;
+        layout.block_stride_bytes       = 32;
+        layout.enable_kv_scale          = true;
+        layout.kv_scale_stride_bytes    = 16;
+        layout.kv_scale_offset_bytes    = 128;
+        layout.kv_scale_pool_size_bytes = 128;
+        layout.total_size_bytes         = 256;
+        config->total_size_bytes        = layout.total_size_bytes;
         layout.block_num                = 8;
         layout.layer_num                = 1;
         layout.kv_block_stride_bytes    = 16;
@@ -366,7 +373,7 @@ public:
     }
 
     const std::vector<std::string>& poolTags() const {
-        return topology().groupTags();
+        return cacheConfig().groupTags();
     }
 
     size_t initCalls() const {
@@ -384,7 +391,7 @@ public:
 protected:
     bool initImpl() override {
         ++init_calls_;
-        init_resolved_address_ = convertIndexToBuffer(0, topology().groupTags().front(), 0).front().addr;
+        init_resolved_address_ = convertIndexToBuffer(0, cacheConfig().groupTags().front(), 0).front().addr;
         return init_result_;
     }
 
@@ -474,7 +481,7 @@ protected:
 };
 
 std::shared_ptr<const CacheTopology> makeTopology() {
-    auto      spec = std::make_shared<MHAKVCacheSpec>("default", 1, 1, 1);
+    auto      spec = test::makeMhaSpec("default", 1, TYPE_FP16, 1, 2);
     GroupBase group;
     group.tag    = spec->tag;
     group.spec   = std::move(spec);
@@ -485,7 +492,7 @@ std::shared_ptr<const CacheTopology> makeTopology() {
 std::shared_ptr<const CacheTopology> makeSharedPoolTopology() {
     std::vector<GroupBase> groups;
     for (size_t group_id = 0; group_id < 2; ++group_id) {
-        auto      spec = std::make_shared<MHAKVCacheSpec>("group_" + std::to_string(group_id), 1, 1, 1);
+        auto      spec = test::makeMhaSpec("group_" + std::to_string(group_id), 1, TYPE_FP16, 1, 2);
         GroupBase group;
         group.tag    = spec->tag;
         group.spec   = std::move(spec);
@@ -496,11 +503,7 @@ std::shared_ptr<const CacheTopology> makeSharedPoolTopology() {
 }
 
 bool initBackend(TestBackend& backend, const DeviceBlockPoolPtr& pool) {
-    return backend.init(makeTopology(), {{"default", pool}}, [](int layer_id, const std::string& tag, int block_id) {
-        RTP_LLM_CHECK(tag == "default");
-        auto address = reinterpret_cast<void*>(static_cast<uintptr_t>(block_id + 1));
-        return std::vector<BlockInfo>{{false, layer_id, 0, address, 16}};
-    });
+    return backend.init(*test::cacheConfigForModule(*makeTopology()), {{"default", pool}});
 }
 
 StorageRequest makeRequest(BlockIdxType block, size_t key_count = 1) {
@@ -770,9 +773,8 @@ TEST(StorageBackendTest, WriteMaskDistinguishesEqualBlockIdsInDifferentPools) {
     auto            executor = std::make_shared<HoldingExecutor>();
     CallbackBackend backend(true, executor);
     ASSERT_TRUE(backend.init(
-        makeSharedPoolTopology(),
-        {{"group_0", first_pool}, {"group_1", second_pool}},
-        [](int layer, const std::string&, int) { return std::vector<BlockInfo>{{false, layer, 0, nullptr, 16}}; }));
+        *test::cacheConfigForModule(*makeSharedPoolTopology()),
+        {{"group_0", first_pool}, {"group_1", second_pool}}));
     backend.start_write_action = [&](const StorageRequest&, auto, auto retain_pins) {
         retain_pins({1});
         EXPECT_EQ(first_pool->refCount(first), 1u);
@@ -885,7 +887,7 @@ TEST(StorageBackendTest, InvalidHandlesFailBeforePinOrIoSubmission) {
     backend.shutdown();
 }
 
-TEST(StorageBackendTest, ReorderedPoolInputsPreserveTagIdentityAndTopologyLifetime) {
+TEST(StorageBackendTest, ReorderedPoolInputsPreserveTagIdentityAfterTopologyRelease) {
     auto first_pool   = std::make_shared<TestBlockPool>();
     auto second_pool  = std::make_shared<TestBlockPool>();
     auto first_block  = first_pool->malloc().value();
@@ -895,13 +897,9 @@ TEST(StorageBackendTest, ReorderedPoolInputsPreserveTagIdentityAndTopologyLifeti
     auto        executor = std::make_shared<HoldingExecutor>();
     TestBackend backend(true, executor);
     auto        topology   = makeSharedPoolTopology();
-    const auto* bound_tags = &topology->groupTags();
-    ASSERT_TRUE(
-        backend.init(topology, {{"group_1", second_pool}, {"group_0", first_pool}}, [](int, const std::string&, int) {
-            return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
-        }));
+    ASSERT_TRUE(backend.init(
+        *test::cacheConfigForModule(*topology), {{"group_1", second_pool}, {"group_0", first_pool}}));
     topology.reset();
-    EXPECT_EQ(&backend.poolTags(), bound_tags);
     EXPECT_EQ(backend.poolTags(), (std::vector<std::string>{"group_0", "group_1"}));
     StorageRequest first{std::make_shared<CacheKeysType>(CacheKeysType{1}), {{{"group_0", first_block}}}};
     auto           task = backend.prepareWrite(std::move(first));
@@ -931,22 +929,17 @@ TEST(StorageBackendTest, InvalidPoolBindingsFailBeforeDerivedInitOrIo) {
     pool->incRef(block);
     auto        executor = std::make_shared<HoldingExecutor>();
     TestBackend backend(true, executor);
-    auto        topology    = makeSharedPoolTopology();
-    size_t      resolutions = 0;
-    const auto  resolver    = [&](int, const std::string&, int) {
-        ++resolutions;
-        return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
-    };
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}}, resolver));
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"group_1", pool}}, resolver));
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"missing", pool}}, resolver));
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"", pool}}, resolver));
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"group_1", nullptr}}, resolver));
+    const auto config = test::cacheConfigForModule(*makeSharedPoolTopology());
+    EXPECT_ANY_THROW(backend.init(*config, {{"group_0", pool}}));
+    EXPECT_ANY_THROW(backend.init(*config, {{"group_0", pool}, {"group_1", pool}}));
+    EXPECT_ANY_THROW(backend.init(*config, {{"group_0", pool}, {"missing", pool}}));
+    EXPECT_ANY_THROW(backend.init(*config, {{"group_0", pool}, {"", pool}}));
+    EXPECT_ANY_THROW(backend.init(*config, {{"group_0", pool}, {"group_1", nullptr}}));
     EXPECT_EQ(backend.initCalls(), 0u);
-    EXPECT_EQ(resolutions, 0u);
     EXPECT_EQ(executor->pendingCount(), 0u);
     EXPECT_EQ(pool->refCount(block), 1u);
-    ASSERT_TRUE(backend.init(topology, {{"group_1", std::make_shared<TestBlockPool>()}, {"group_0", pool}}, resolver));
+    ASSERT_TRUE(backend.init(
+        *config, {{"group_1", std::make_shared<TestBlockPool>()}, {"group_0", pool}}));
     EXPECT_EQ(backend.initCalls(), 1u);
     backend.shutdown();
     pool->decRef(block);
@@ -1600,9 +1593,7 @@ TEST(StorageBackendTest, ReadAfterShutdownReleasesPin) {
     auto block = pool->malloc().value();
     pool->incRef(block);
     TestBackend backend;
-    ASSERT_TRUE(backend.init(makeTopology(), {{"default", pool}}, [](int, const std::string&, int) {
-        return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
-    }));
+    ASSERT_TRUE(backend.init(*test::cacheConfigForModule(*makeTopology()), {{"default", pool}}));
     backend.shutdown();
 
     bool success = true;
@@ -1617,9 +1608,7 @@ TEST(StorageBackendTest, UnsubmittedWriteTasksReleasePinsAcrossShutdown) {
     auto block = pool->malloc().value();
     pool->incRef(block);
     TestBackend backend;
-    ASSERT_TRUE(backend.init(makeTopology(), {{"default", pool}}, [](int, const std::string&, int) {
-        return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
-    }));
+    ASSERT_TRUE(backend.init(*test::cacheConfigForModule(*makeTopology()), {{"default", pool}}));
 
     auto prepared_before_shutdown = backend.prepareWrite(makeRequest(block));
     EXPECT_EQ(pool->refCount(block), 2u);
@@ -1650,7 +1639,7 @@ TEST(StorageBackendTest, InitPopulatesBaseResourcesBeforeCallingDerivedImplement
     EXPECT_TRUE(initBackend(backend, pool));
     EXPECT_EQ(backend.initCalls(), 1u);
     EXPECT_EQ(backend.poolTags().front(), "default");
-    EXPECT_EQ(backend.initResolvedAddress(), reinterpret_cast<void*>(1));
+    EXPECT_EQ(backend.initResolvedAddress(), pool->convertIndexToBuffer(0, 0).front().addr);
     backend.shutdown();
 }
 
@@ -1667,10 +1656,8 @@ TEST(StorageBackendTest, InitPropagatesDerivedFailure) {
 TEST(StorageBackendTest, InvalidArgumentsDoNotConsumeInitializationAttempt) {
     auto        pool = std::make_shared<TestBlockPool>();
     TestBackend backend;
-    const auto  resolver = [](int, const std::string&, int) { return std::vector<BlockInfo>{}; };
-    EXPECT_ANY_THROW(backend.init(nullptr, {}, resolver));
-    EXPECT_ANY_THROW(backend.init(makeTopology(), {}, resolver));
-    EXPECT_ANY_THROW(backend.init(makeTopology(), {{"default", nullptr}}, resolver));
+    EXPECT_ANY_THROW(backend.init(*test::cacheConfigForModule(*makeTopology()), {}));
+    EXPECT_ANY_THROW(backend.init(*test::cacheConfigForModule(*makeTopology()), {{"default", nullptr}}));
     EXPECT_EQ(backend.initCalls(), 0u);
     ASSERT_TRUE(initBackend(backend, pool));
     backend.shutdown();
@@ -1714,9 +1701,7 @@ TEST(StorageBackendTest, IndependentPoolsPinSameBlockIdSeparately) {
     second->incRef(block);
     TestBackend backend;
     ASSERT_TRUE(backend.init(
-        makeSharedPoolTopology(), {{"group_1", second}, {"group_0", first}}, [](int, const std::string&, int) {
-            return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
-        }));
+        *test::cacheConfigForModule(*makeSharedPoolTopology()), {{"group_1", second}, {"group_0", first}}));
     StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{1, 2}),
                            {{{"group_0", block}, {"group_1", block}}, {{"group_0", block}}}};
     auto           task = backend.prepareWrite(request);
@@ -1869,9 +1854,7 @@ TEST(StorageBackendTest, UnknownReadFreezesAllPoolsBeforeReleasingAnyPinWithoutC
     executor->setDuplicate(true);
     CallbackBackend backend(/*init_result=*/true, executor);
     ASSERT_TRUE(backend.init(
-        makeSharedPoolTopology(), {{"group_0", first}, {"group_1", second}}, [](int layer, const auto&, int) {
-            return std::vector<BlockInfo>{{false, layer, 0, reinterpret_cast<void*>(1), 16}};
-        }));
+        *test::cacheConfigForModule(*makeSharedPoolTopology()), {{"group_0", first}, {"group_1", second}}));
     size_t freeze_calls      = 0;
     first->on_first_tree_ref = [&] {
         ++freeze_calls;
@@ -1955,7 +1938,24 @@ TEST(StorageBackendTest, ResolvesGpuBufferAndGroupMetadataFromBoundResources) {
     EXPECT_EQ(backend.poolTags().front(), "default");
     const auto buffers = backend.resolve(0, "default", 3);
     ASSERT_EQ(buffers.size(), 1u);
-    EXPECT_EQ(buffers.front().addr, reinterpret_cast<void*>(4));
+    EXPECT_EQ(buffers.front().addr, pool->convertIndexToBuffer(0, 3).front().addr);
+    EXPECT_EQ(buffers.front().size_bytes, 8u);
+    backend.shutdown();
+}
+
+TEST(StorageBackendTest, ClipsPaddedKvAndScaleWithoutMovingTheirAddresses) {
+    auto pool = std::make_shared<TestBlockPool>();
+    auto config = test::makeSimpleMhaCacheConfig(1, 8, 1, TYPE_INT8, 1, 2);
+    TestBackend backend;
+    ASSERT_TRUE(backend.init(config, {{"default", pool}}));
+    const auto physical = pool->convertIndexToBuffer(0, 3);
+    const auto logical  = backend.resolve(0, "default", 3);
+    ASSERT_EQ(physical.size(), 2u);
+    ASSERT_EQ(logical.size(), 2u);
+    EXPECT_EQ(logical[0].addr, physical[0].addr);
+    EXPECT_EQ(logical[1].addr, physical[1].addr);
+    EXPECT_EQ(logical[0].size_bytes, 4u);
+    EXPECT_EQ(logical[1].size_bytes, 8u);
     backend.shutdown();
 }
 

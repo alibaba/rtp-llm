@@ -125,7 +125,9 @@ TEST(KVCMInternalTest, FullAggregateUsesCanonicalNameOrderIndependentOfNumericGr
     auto topology = CacheTopology::create(
         {makeGroup("z_group", 0, CacheGroupType::FULL), makeGroup("a_group", 1, CacheGroupType::FULL)},
         {{0, {"z_group"}}, {1, {"a_group"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"z_group", "a_group"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"z_group", "a_group"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     GroupPolicy::LocationSpecGroups groups;
@@ -150,12 +152,13 @@ TEST(KVCMInternalTest, FullAggregateUsesCanonicalNameOrderIndependentOfNumericGr
 }
 
 TEST(KVCMInternalTest, FullLinearPolicyPreservesTheSameCanonicalFullIdentityAndSortsCombinedSpecs) {
-    auto                       topology = CacheTopology::create({makeGroup("z_group", 0, CacheGroupType::FULL),
-                                           makeGroup("a_group", 1, CacheGroupType::FULL),
-                                           makeGroup("z_linear", 2, CacheGroupType::LINEAR),
-                                           makeGroup("a_linear", 3, CacheGroupType::LINEAR)},
-                                          {{0, {"z_group"}}, {1, {"a_group"}}, {2, {"z_linear"}}, {3, {"a_linear"}}});
-    FullLinearLayerGroupPolicy policy(*topology,
+    auto                       topology     = CacheTopology::create({makeGroup("z_group", 0, CacheGroupType::FULL),
+                                                                     makeGroup("a_group", 1, CacheGroupType::FULL),
+                                                                     makeGroup("z_linear", 2, CacheGroupType::LINEAR),
+                                                                     makeGroup("a_linear", 3, CacheGroupType::LINEAR)},
+                                                                    {{0, {"z_group"}}, {1, {"a_group"}}, {2, {"z_linear"}}, {3, {"a_linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
+    FullLinearLayerGroupPolicy policy(*cache_config,
                                       unusedResolver(),
                                       /*full_group_tags=*/{"z_group", "a_group"},
                                       /*other_group_tags=*/{"z_linear", "a_linear"});
@@ -178,18 +181,18 @@ TEST(KVCMInternalTest, FullLinearPolicyPreservesTheSameCanonicalFullIdentityAndS
 
 TEST(KVCMInternalTest, Dsv41CompactGroupsPreserveSpecsAndWriteSelection) {
     const std::vector<std::string> tags{"hca_kv", "csa_kv", "indexer_kv", "csa_state", "swa_kv"};
-    std::vector<GroupBase> groups;
+    std::vector<GroupBase>         groups;
     for (size_t i = 0; i < tags.size(); ++i) {
-        auto group = makeGroup(tags[i], 0, i < 3 ? CacheGroupType::FULL : CacheGroupType::SWA);
+        auto group                       = makeGroup(tags[i], 0, i < 3 ? CacheGroupType::FULL : CacheGroupType::SWA);
         group.policy.enable_prefix_reuse = true;
         groups.push_back(std::move(group));
     }
-    auto topology = CacheTopology::create(std::move(groups), {{0, tags}});
-    FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), {tags[0], tags[1], tags[2]}, {tags[3], tags[4]});
+    auto                       topology     = CacheTopology::create(std::move(groups), {{0, tags}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
+    FullLinearLayerGroupPolicy policy(*cache_config, unusedResolver(), {tags[0], tags[1], tags[2]}, {tags[3], tags[4]});
     ASSERT_TRUE(policy.init());
     const std::vector<StorageBlockHandle> full_handles{{tags[0], 1}, {tags[1], 1}, {tags[2], 1}};
-    auto all_handles = full_handles;
+    auto                                  all_handles = full_handles;
     all_handles.insert(all_handles.end(), {{tags[3], 1}, {tags[4], 1}});
     GroupPolicy::LocationSpecGroups location_groups;
     for (const std::string model_name : {"DeepSeekV41", "DeepSeekV41DSpark"}) {
@@ -215,8 +218,10 @@ TEST(KVCMInternalTest, Dsv41CompactGroupsPreserveSpecsAndWriteSelection) {
 }
 
 TEST(KVCMInternalTest, InvalidAggregateBuildDoesNotPublishPartialState) {
-    auto topology = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
-    InvalidAggregatePolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
+    auto       topology     = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
+    const auto cache_config = test::cacheConfigForModule(*topology);
+    InvalidAggregatePolicy policy(
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     GroupPolicy::LocationSpecGroups groups{{"existing", {"existing_spec"}}};
@@ -229,8 +234,9 @@ TEST(KVCMInternalTest, FullAndLinearTP2LoadsOnlyTheNewestLinearLocation) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -256,8 +262,9 @@ TEST(KVCMInternalTest, FullAndLinearTP2ReturnsNoRemotePrefixWithoutLinearState) 
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -275,8 +282,9 @@ TEST(KVCMInternalTest, FullAndLinearTP2RejectsIncompleteRankSet) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -287,8 +295,9 @@ TEST(KVCMInternalTest, FullAndLinearTP2RejectsIncompleteRankSet) {
 }
 
 TEST(KVCMInternalTest, FullOnlyTP2RejectsMissingAndDuplicateRanks) {
-    auto topology = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
+    auto       topology     = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
+    const auto cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -312,8 +321,9 @@ TEST(KVCMInternalTest, FullAndLinearTP2RejectsDuplicateFullOrLinearSpecs) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -348,7 +358,8 @@ TEST(KVCMInternalTest, FullLinearMultiGroupLoadMatrixCoversTP1TP2AndTwoFullGroup
         for (size_t linear_id = 0; linear_id < test_case.linear_group_count; ++linear_id) {
             linear_group_tags.push_back("linear" + std::to_string(linear_id));
         }
-        FullLinearLayerGroupPolicy policy(*topology, unusedResolver(), full_group_tags, linear_group_tags);
+        const auto                 cache_config = test::cacheConfigForModule(*topology);
+        FullLinearLayerGroupPolicy policy(*cache_config, unusedResolver(), full_group_tags, linear_group_tags);
         ASSERT_TRUE(policy.init());
         GroupPolicy::LocationSpecGroups groups;
         ASSERT_TRUE(policy.buildLocationSpecGroups(test_case.tp_size, groups));
@@ -430,8 +441,9 @@ TEST(KVCMInternalTest, FullLinearMultiGroupWriteMatrixPreservesAvailableStatesAn
     for (const int tp_size : {1, 2}) {
         for (const auto& test_case : cases) {
             SCOPED_TRACE(::testing::Message() << "tp=" << tp_size << " keys=" << test_case.include_linear.size());
-            auto topology = makeMultiGroupTopology(/*full_group_count=*/1, /*linear_group_count=*/2);
-            FullLinearLayerGroupPolicy policy(*topology,
+            auto       topology     = makeMultiGroupTopology(/*full_group_count=*/1, /*linear_group_count=*/2);
+            const auto cache_config = test::cacheConfigForModule(*topology);
+            FullLinearLayerGroupPolicy policy(*cache_config,
                                               unusedResolver(),
                                               /*full_group_tags=*/{"full0"},
                                               /*other_group_tags=*/{"linear0", "linear1"});
@@ -449,9 +461,10 @@ TEST(KVCMInternalTest, FullLinearMultiGroupWriteMatrixPreservesAvailableStatesAn
         }
     }
 
-    auto                       topology = makeMultiGroupTopology(/*full_group_count=*/1, /*linear_group_count=*/2);
+    auto                       topology     = makeMultiGroupTopology(/*full_group_count=*/1, /*linear_group_count=*/2);
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full0"}, /*other_group_tags=*/{"linear0", "linear1"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full0"}, /*other_group_tags=*/{"linear0", "linear1"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -461,8 +474,9 @@ TEST(KVCMInternalTest, FullLinearMultiGroupWriteMatrixPreservesAvailableStatesAn
 }
 
 TEST(KVCMInternalTest, FullLinearTwoFullGroupsRejectPartialFullState) {
-    auto                       topology = makeMultiGroupTopology(/*full_group_count=*/2, /*linear_group_count=*/2);
-    FullLinearLayerGroupPolicy policy(*topology,
+    auto                       topology     = makeMultiGroupTopology(/*full_group_count=*/2, /*linear_group_count=*/2);
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
+    FullLinearLayerGroupPolicy policy(*cache_config,
                                       unusedResolver(),
                                       /*full_group_tags=*/{"full0", "full1"},
                                       /*other_group_tags=*/{"linear0", "linear1"});
@@ -489,7 +503,8 @@ TEST(KVCMInternalTest, FullAndLinearWriteSelectionKeepsEveryAvailableState) {
         {{0, {"full"}}, {1, {"linear"}}});
     const auto handles = std::vector<std::vector<StorageBlockHandle>>{
         {{"full", 10}, {"linear", 20}}, {{"full", 11}}, {{"full", 12}, {"linear", 22}}, {{"full", 13}, {"linear", 23}}};
-    FullLinearLayerGroupPolicy policy(*topology, unusedResolver(), {"full"}, {"linear"});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
+    FullLinearLayerGroupPolicy policy(*cache_config, unusedResolver(), {"full"}, {"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -502,17 +517,18 @@ TEST(KVCMInternalTest, FullAndLinearWritesNameAllGroupsToUpgradeExistingFullOnly
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
 
     std::vector<std::string> selected;
     const auto               all_groups = std::vector<std::vector<StorageBlockHandle>>{{{"full", 10}, {"linear", 20}},
-                                                                         {{"full", 11}, {"linear", 21}},
-                                                                         {{"full", 12}, {"linear", 22}},
-                                                                         {{"full", 13}, {"linear", 23}}};
+                                                                                       {{"full", 11}, {"linear", 21}},
+                                                                                       {{"full", 12}, {"linear", 22}},
+                                                                                       {{"full", 13}, {"linear", 23}}};
     ASSERT_TRUE(policy.getNeedWriteGroups(makeStorageRequest(all_groups), all_groups.size(), selected));
     EXPECT_EQ(selected, (std::vector<std::string>{"FfullLlinear", "FfullLlinear", "FfullLlinear", "FfullLlinear"}));
 
@@ -526,7 +542,9 @@ TEST(KVCMInternalTest, FullOnlyTP2PreservesOffsetAndCanonicalMultiGroupWrites) {
     auto topology = CacheTopology::create(
         {makeGroup("z_full", 0, CacheGroupType::FULL), makeGroup("a_full", 1, CacheGroupType::FULL)},
         {{0, {"z_full"}}, {1, {"a_full"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"z_full", "a_full"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"z_full", "a_full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -554,7 +572,9 @@ TEST(KVCMInternalTest, FullOnlySelectsAggregateOrSingletonFromAvailableGroups) {
     auto topology = CacheTopology::create(
         {makeGroup("z_full", 0, CacheGroupType::FULL), makeGroup("a_full", 1, CacheGroupType::FULL)},
         {{0, {"z_full"}}, {1, {"a_full"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"z_full", "a_full"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"z_full", "a_full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -566,8 +586,9 @@ TEST(KVCMInternalTest, FullOnlySelectsAggregateOrSingletonFromAvailableGroups) {
 }
 
 TEST(KVCMInternalTest, SingleFullGroupUsesEmptyWriteGroupShortcut) {
-    auto topology = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
+    auto       topology     = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
+    const auto cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -582,8 +603,9 @@ TEST(KVCMInternalTest, RejectsUnsupportedWriteMasksAndUnknownGroups) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
     FullLinearLayerGroupPolicy policy(
-        *topology, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
+        *cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, /*other_group_tags=*/{"linear"});
     ASSERT_TRUE(policy.init());
     GroupPolicy::LocationSpecGroups groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, groups));
@@ -603,7 +625,8 @@ TEST(KVCMInternalTest, DefaultPolicyRejectsUnusedTopologyGroupWithoutPublishingR
         ++resolver_calls;
         return std::vector<BlockInfo>{};
     };
-    DefaultLayerGroupPolicy policy(*topology, resolver, {"unused", "full"}, {});
+    const auto              cache_config = test::cacheConfigForModule(*topology);
+    DefaultLayerGroupPolicy policy(*cache_config, resolver, {"unused", "full"}, {});
     EXPECT_FALSE(policy.init());
     EXPECT_TRUE(policy.groups().empty());
     GroupPolicy::LocationSpecGroups groups{{"sentinel", {"existing"}}};
@@ -615,7 +638,8 @@ TEST(KVCMInternalTest, DefaultPolicyRejectsUnusedTopologyGroupWithoutPublishingR
 TEST(KVCMInternalTest, FullPolicyRejectsUnusedGroupWithoutPublishingRegistration) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("unused", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), {"full", "unused"}, {});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, unusedResolver(), {"full", "unused"}, {});
     EXPECT_FALSE(policy.init());
     EXPECT_TRUE(policy.groups().empty());
     GroupPolicy::LocationSpecGroups groups{{"sentinel", {"existing"}}};
@@ -637,7 +661,8 @@ TEST(KVCMInternalTest, FullOtherInitRejectsUnusedTopologyGroupWithoutResolvingBu
             ++resolver_calls;
             return std::vector<BlockInfo>{};
         };
-        FullLinearLayerGroupPolicy policy(*topology, resolver, {"full"}, {"linear"});
+        const auto                 cache_config = test::cacheConfigForModule(*topology);
+        FullLinearLayerGroupPolicy policy(*cache_config, resolver, {"full"}, {"linear"});
         EXPECT_FALSE(policy.init()) << "used tag=" << used_tag;
         EXPECT_TRUE(policy.groups().empty());
         EXPECT_EQ(resolver_calls, 0u);
@@ -645,9 +670,9 @@ TEST(KVCMInternalTest, FullOtherInitRejectsUnusedTopologyGroupWithoutResolvingBu
 }
 
 TEST(KVCMInternalTest, PreservesHeterogeneousBlockSizesAndScalesLocationSpecsLinearly) {
-    constexpr int          group_count = 19;
-    std::vector<GroupBase> groups;
-    std::vector<LayerBase> layers;
+    constexpr int            group_count = 19;
+    std::vector<GroupBase>   groups;
+    std::vector<LayerBase>   layers;
     std::vector<std::string> full_group_tags;
     groups.reserve(group_count);
     layers.reserve(group_count);
@@ -658,8 +683,9 @@ TEST(KVCMInternalTest, PreservesHeterogeneousBlockSizesAndScalesLocationSpecsLin
         layers.push_back(LayerBase{group_id, {tag}});
         full_group_tags.push_back(tag);
     }
-    auto                 topology = CacheTopology::create(std::move(groups), std::move(layers));
-    FullLayerGroupPolicy policy(*topology, unusedResolver(), full_group_tags, /*other_group_tags=*/{});
+    auto                 topology     = CacheTopology::create(std::move(groups), std::move(layers));
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, unusedResolver(), full_group_tags, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     ASSERT_EQ(policy.groups().size(), group_count);
     for (int group_id = 0; group_id < group_count; ++group_id) {
@@ -678,43 +704,63 @@ TEST(KVCMInternalTest, PreservesHeterogeneousBlockSizesAndScalesLocationSpecsLin
     EXPECT_EQ(location_groups.size(), static_cast<size_t>(group_count + 1));
 }
 
-TEST(KVCMInternalTest, UsesExactMtpPhysicalSizeForRemoteBufferValidation) {
-    auto topology = CacheTopology::create({makeGroup("default", 0, CacheGroupType::FULL, /*stride=*/32)},
-                                          {{0, {"default"}}, {1, {"default"}}, {2, {"default"}}});
-    const std::array<size_t, 3>    layer_bytes{32, 64, 64};
-    std::array<uint8_t, 3>         storage{};
-    StorageBackend::BufferResolver resolver = [&layer_bytes,
-                                               &storage](int layer_id, const std::string& tag, int block_id) {
+TEST(KVCMInternalTest, RoutesSparseTargetAndDraftLayersByPoolLocalIndexAndTag) {
+    CacheConfig config;
+    config.layer_num = 3;
+    config.setTopology(
+        {makeGroup("default", 0, CacheGroupType::FULL, 32), makeGroup("other", 1, CacheGroupType::FULL, 16)},
+        {{0, {"default"}}, {1, {"other"}}, {2, {"default"}}});
+    config.addDraftTopology({makeGroup("default", 0, CacheGroupType::FULL, 64)}, {{0, {"default"}}});
+    std::array<std::array<char, 32>, 2> target{};
+    std::array<char, 64>                draft{};
+    auto                                resolver = [&](int pool_layer, const std::string& tag, int block) {
+        EXPECT_EQ(block, 7);
+        if (tag == "mtp.1.default") {
+            EXPECT_EQ(pool_layer, 0);
+            return std::vector<BlockInfo>{{true, 0, 0, draft.data(), draft.size()}};
+        }
         EXPECT_EQ(tag, "default");
-        EXPECT_EQ(block_id, 7);
-        BlockInfo info;
-        info.is_cuda    = true;
-        info.addr       = &storage.at(static_cast<size_t>(layer_id));
-        info.size_bytes = layer_bytes.at(static_cast<size_t>(layer_id));
-        return std::vector<BlockInfo>{info};
+        auto& bytes = target.at(pool_layer);
+        return std::vector<BlockInfo>{{true, 0, 0, bytes.data(), bytes.size()}};
     };
-    FullLayerGroupPolicy policy(*topology,
-                                std::move(resolver),
-                                /*full_group_tags=*/{"default"},
-                                /*other_group_tags=*/{},
-                                /*exact physical group sizes=*/{{"default", 160}});
+    FullLayerGroupPolicy policy(config, resolver, config.groupTags(), {});
     ASSERT_TRUE(policy.init());
-    EXPECT_EQ(policy.groups().at(0).block_size_bytes, 160u);
 
     kv_cache_manager::BlockBuffers buffers;
-    ASSERT_TRUE(policy.genBlockBuffers(/*group_tags=*/{"default"}, /*block_ids=*/{7}, buffers));
-    ASSERT_EQ(buffers.size(), 1u);
-    ASSERT_EQ(buffers.front().iovs.size(), 3u);
-    EXPECT_EQ(buffers.front().iovs[0].size, 32u);
-    EXPECT_EQ(buffers.front().iovs[1].size, 64u);
-    EXPECT_EQ(buffers.front().iovs[2].size, 64u);
+    ASSERT_TRUE(policy.genBlockBuffers({"mtp.1.default", "default"}, {7, 7}, buffers));
+    ASSERT_EQ(buffers.size(), 2u);
+    ASSERT_EQ(buffers[0].iovs.size(), 1u);
+    EXPECT_EQ(buffers[0].iovs[0].base, draft.data());
+    EXPECT_EQ(buffers[0].iovs[0].size, draft.size());
+    ASSERT_EQ(buffers[1].iovs.size(), 2u);
+    for (size_t j = 0; j < target.size(); ++j) {
+        EXPECT_EQ(buffers[1].iovs[j].base, target[j].data());
+        EXPECT_EQ(buffers[1].iovs[j].size, target[j].size());
+    }
+}
+
+TEST(KVCMInternalTest, NonLastPipelineStageBuildsLocationSpecsForLocalPools) {
+    CacheConfig config;
+    config.layer_num = 1;
+    config.setTopology({makeGroup("default", 0, CacheGroupType::FULL, 32)}, {{0, {"default"}}});
+    config.addDraftTopology({makeGroup("default", 0, CacheGroupType::FULL, 64)}, {{0, {"default"}}});
+    // Non-owner stage: the window covers only the main layer.
+    config.global_layer_begin = 0;
+    config.stage_layer_count  = config.mainLayerNum();
+    FullLayerGroupPolicy policy(config, unusedResolver(), {"default"}, {});
+    ASSERT_TRUE(policy.init());
+
+    GroupPolicy::LocationSpecGroups location_groups;
+    ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/1, location_groups));
+    ASSERT_EQ(policy.groups().size(), 1u);
+    EXPECT_EQ(policy.groups().begin()->second.tag, "default");
 }
 
 TEST(KVCMInternalTest, FullLinearLocationSpecsScaleLinearlyWithManyLinearGroups) {
-    constexpr int          linear_group_count = 19;
-    constexpr int          group_count        = linear_group_count + 1;
-    std::vector<GroupBase> groups;
-    std::vector<LayerBase> layers;
+    constexpr int            linear_group_count = 19;
+    constexpr int            group_count        = linear_group_count + 1;
+    std::vector<GroupBase>   groups;
+    std::vector<LayerBase>   layers;
     std::vector<std::string> linear_group_tags;
     groups.reserve(group_count);
     layers.reserve(group_count);
@@ -729,8 +775,9 @@ TEST(KVCMInternalTest, FullLinearLocationSpecsScaleLinearlyWithManyLinearGroups)
         linear_group_tags.push_back(tag);
     }
 
-    auto                       topology = CacheTopology::create(std::move(groups), std::move(layers));
-    FullLinearLayerGroupPolicy policy(*topology, unusedResolver(), /*full_group_tags=*/{"full"}, linear_group_tags);
+    auto                       topology     = CacheTopology::create(std::move(groups), std::move(layers));
+    const auto                 cache_config = test::cacheConfigForModule(*topology);
+    FullLinearLayerGroupPolicy policy(*cache_config, unusedResolver(), /*full_group_tags=*/{"full"}, linear_group_tags);
     ASSERT_TRUE(policy.init());
 
     GroupPolicy::LocationSpecGroups location_groups;
@@ -748,7 +795,8 @@ TEST(KVCMInternalTest, FullLinearLocationSpecsScaleLinearlyWithManyLinearGroups)
 
 TEST(KVCMInternalTest, RejectsOverlappingMembershipAndMoreThanSixtyFourGroups) {
     auto one_group = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
-    EXPECT_FALSE(DefaultLayerGroupPolicy(*one_group, unusedResolver(), {"full"}, {"full"}).init());
+    EXPECT_FALSE(
+        DefaultLayerGroupPolicy(*test::cacheConfigForModule(*one_group), unusedResolver(), {"full"}, {"full"}).init());
 
     std::vector<GroupBase>   groups;
     std::vector<LayerBase>   layers;
@@ -760,7 +808,8 @@ TEST(KVCMInternalTest, RejectsOverlappingMembershipAndMoreThanSixtyFourGroups) {
         full_group_tags.push_back(tag);
     }
     auto too_many = CacheTopology::create(std::move(groups), std::move(layers));
-    EXPECT_FALSE(FullLayerGroupPolicy(*too_many, unusedResolver(), full_group_tags, {}).init());
+    EXPECT_FALSE(
+        FullLayerGroupPolicy(*test::cacheConfigForModule(*too_many), unusedResolver(), full_group_tags, {}).init());
 }
 
 TEST(KVCMInternalTest, BufferRoutingUsesStableTagsAndValidatesAggregateSize) {
@@ -777,7 +826,8 @@ TEST(KVCMInternalTest, BufferRoutingUsesStableTagsAndValidatesAggregateSize) {
         info.size_bytes = storage.size();
         return std::vector<BlockInfo>{info};
     };
-    FullLayerGroupPolicy policy(*topology, resolver, /*full_group_tags=*/{"semantic_tag"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, resolver, /*full_group_tags=*/{"semantic_tag"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     kv_cache_manager::BlockBuffers buffers;
@@ -803,7 +853,9 @@ TEST(KVCMInternalTest, SameLayerGroupsRouteBySemanticTagNotNumericOrder) {
         info.size_bytes = z_storage.size();
         return std::vector<BlockInfo>{info};
     };
-    FullLayerGroupPolicy policy(*topology, resolver, /*full_group_tags=*/{"z_group", "a_group"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(
+        *cache_config, resolver, /*full_group_tags=*/{"z_group", "a_group"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     kv_cache_manager::BlockBuffers buffers;
@@ -836,7 +888,9 @@ TEST(KVCMInternalTest, BufferSizeMismatchDoesNotPublishPartialBuffers) {
         info.size_bytes = tag == "full" ? valid_storage.size() : invalid_storage.size();
         return std::vector<BlockInfo>{info};
     };
-    FullLayerGroupPolicy policy(*topology, resolver, /*full_group_tags=*/{"full", "other"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(
+        *cache_config, resolver, /*full_group_tags=*/{"full", "other"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     kv_cache_manager::BlockBuffers buffers(1);
@@ -863,7 +917,8 @@ TEST(KVCMInternalTest, BufferMemoryTypeFollowsBackingStorage) {
         info.size_bytes = storage.size();
         return std::vector<BlockInfo>{info};
     };
-    FullLayerGroupPolicy policy(*topology, resolver, /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
+    const auto           cache_config = test::cacheConfigForModule(*topology);
+    FullLayerGroupPolicy policy(*cache_config, resolver, /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
 
     kv_cache_manager::BlockBuffers buffers;
@@ -878,10 +933,11 @@ TEST(KVCMInternalTest, RejectsInvalidGroupModeInputs) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},
         {{0, {"full"}}, {1, {"linear"}}});
-    EXPECT_FALSE(FullLayerGroupPolicy(*topology, unusedResolver(), {}, {}).init());
-    EXPECT_FALSE(FullLayerGroupPolicy(*topology, unusedResolver(), {"full"}, {"linear"}).init());
-    EXPECT_FALSE(FullLinearLayerGroupPolicy(*topology, unusedResolver(), {}, {"linear"}).init());
-    EXPECT_FALSE(FullLinearLayerGroupPolicy(*topology, unusedResolver(), {"full"}, {}).init());
+    const auto config = test::cacheConfigForModule(*topology);
+    EXPECT_FALSE(FullLayerGroupPolicy(*config, unusedResolver(), {}, {}).init());
+    EXPECT_FALSE(FullLayerGroupPolicy(*config, unusedResolver(), {"full"}, {"linear"}).init());
+    EXPECT_FALSE(FullLinearLayerGroupPolicy(*config, unusedResolver(), {}, {"linear"}).init());
+    EXPECT_FALSE(FullLinearLayerGroupPolicy(*config, unusedResolver(), {"full"}, {}).init());
 }
 
 }  // namespace

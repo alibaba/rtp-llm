@@ -37,6 +37,7 @@ TestGroupConfig makeTestGroupBase(CacheGroupPolicy policy    = defaultCacheGroup
                                   size_t           seq_size_per_block    = 1);
 
 std::shared_ptr<const CacheTopology> makeTestTopology(std::vector<TestGroupConfig> groups);
+GroupSet::Members makeTestMembers(const CacheTopology& topology, const std::vector<std::string>& tags);
 
 void encodeTestRecord(void* data, size_t payload_bytes);
 
@@ -50,6 +51,15 @@ GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
                              DiskBlockPoolPtr                     disk_pool              = nullptr,
                              bool                                 enable_crc             = false,
                              size_t                               physical_payload_bytes = 0);
+
+GroupSetPtr makeTestGroupSet(size_t                          group_set_id,
+                             const GroupSet::Members&        members,
+                             std::vector<std::string>        group_tags,
+                             std::vector<DeviceBlockPoolPtr> device_pools,
+                             std::shared_ptr<HostBlockPool>  host_pool              = nullptr,
+                             DiskBlockPoolPtr                disk_pool              = nullptr,
+                             bool                            enable_crc             = false,
+                             size_t                          physical_payload_bytes = 0);
 
 DeviceBlockPoolPtr makeTestDevicePool(const std::vector<std::pair<size_t, size_t>>& layer_bytes,
                                       size_t                                        usable_count,

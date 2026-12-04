@@ -2,6 +2,7 @@
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/LinearTpCacheLayout.h"
+#include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorConfig.h"
 #include <algorithm>
 #include <exception>
 #include <map>
@@ -37,23 +38,20 @@ std::map<size_t, size_t> stateProjection(const GroupBase& group, size_t key_coun
 }  // namespace
 
 ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
-LayerCacheBufferUtil::convert(KVCacheResource&     resource,
-                              const CacheTopology& topology,
-                              int                  start_block_idx,
-                              int                  block_count,
-                              int                  cp_rank,
-                              int                  cp_size,
-                              size_t               cache_key_tokens_per_block) {
+LayerCacheBufferUtil::convert(KVCacheResource&   resource,
+                              const CacheConfig& topology,
+                              int                start_block_idx,
+                              int                block_count,
+                              int                cp_rank,
+                              int                cp_size,
+                              size_t             cache_key_tokens_per_block) {
     std::vector<std::shared_ptr<LayerCacheBuffer>> result;
-    for (const auto& layer : topology.layers()) {
-        auto buffers = convertLayer(resource,
-                                    topology,
-                                    layer.layer_id,
-                                    start_block_idx,
-                                    block_count,
-                                    cp_rank,
-                                    cp_size,
-                                    cache_key_tokens_per_block);
+    for (int layer = 0; layer < static_cast<int>(topology.layer_all_num()); ++layer) {
+        if (!topology.ownsLayer(static_cast<uint32_t>(layer))) {
+            continue;
+        }
+        auto buffers = convertLayer(
+            resource, topology, layer, start_block_idx, block_count, cp_rank, cp_size, cache_key_tokens_per_block);
         if (!buffers.ok()) {
             return buffers.status();
         }
@@ -65,19 +63,32 @@ LayerCacheBufferUtil::convert(KVCacheResource&     resource,
 }
 
 ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
-LayerCacheBufferUtil::convertLayer(KVCacheResource&     resource,
-                                   const CacheTopology& topology,
-                                   int                  layer_id,
-                                   int                  start_block_idx,
-                                   int                  block_count,
-                                   int                  cp_rank,
-                                   int                  cp_size,
-                                   size_t               cache_key_tokens_per_block) {
+LayerCacheBufferUtil::convertLayer(KVCacheResource&   resource,
+                                   const CacheConfig& topology,
+                                   int                layer_id,
+                                   int                start_block_idx,
+                                   int                block_count,
+                                   int                cp_rank,
+                                   int                cp_size,
+                                   size_t             cache_key_tokens_per_block) {
     std::vector<std::shared_ptr<LayerCacheBuffer>> result;
-    if (layer_id < 0 || static_cast<size_t>(layer_id) >= topology.layers().size()) {
+    size_t                                         module = 0;
+    if (layer_id < 0 || static_cast<uint32_t>(layer_id) >= topology.layer_all_num()) {
         return conversionError("layer=" + std::to_string(layer_id) + ": invalid layer");
     }
-    for (const auto& group : topology.groupsForLayer(layer_id)) {
+    if (layer_id >= static_cast<int>(topology.mainLayerNum())) {
+        module = 1
+                 + static_cast<size_t>((layer_id - static_cast<int>(topology.mainLayerNum()))
+                                       / static_cast<int>(topology.moduleTopology(1).layers().size()));
+    }
+    if (module > 0 && !topology.ownsLocalDraft()) {
+        return conversionError("layer=" + std::to_string(layer_id) + ": draft layer without local backing");
+    }
+    const int offset = module == 0 ? 0 : p2pLayerOffset(topology, module);
+    if (!topology.ownsLayer(static_cast<uint32_t>(layer_id))) {
+        return conversionError("layer=" + std::to_string(layer_id) + ": layer outside the stage window");
+    }
+    for (const auto& group : topology.groupsForLayer(module, layer_id - offset)) {
         auto buffer = convertLayerTag(resource,
                                       group.get(),
                                       layer_id,
@@ -115,7 +126,7 @@ LayerCacheBufferUtil::convertLayerTag(KVCacheResource& resource,
     if (block_count > 0 && static_cast<size_t>(block_count) > count - begin) {
         return conversionError(context + ": requested block range exceeds cache keys");
     }
-    const size_t end = block_count >= 0 ? begin + static_cast<size_t>(block_count) : count;
+    const size_t        end = block_count >= 0 ? begin + static_cast<size_t>(block_count) : count;
     std::vector<size_t> positions;
     if (group.policy.group_type != CacheGroupType::FULL) {
         try {
@@ -140,10 +151,10 @@ LayerCacheBufferUtil::convertLayerTag(KVCacheResource& resource,
         }
     }
     try {
-        const auto& blocks = resource.blocksForLayer(layer_id, group.tag);
-        const bool state_group = group.policy.group_type != CacheGroupType::FULL;
-        const auto state_slots = state_group ? stateProjection(group, count, cache_key_tokens_per_block) :
-                                               std::map<size_t, size_t>{};
+        const auto& blocks      = resource.blocks(group.tag);
+        const bool  state_group = group.policy.group_type != CacheGroupType::FULL;
+        const auto  state_slots =
+            state_group ? stateProjection(group, count, cache_key_tokens_per_block) : std::map<size_t, size_t>{};
         std::vector<size_t> available;
         for (size_t pos : positions) {
             std::optional<size_t> physical;
@@ -177,8 +188,7 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
                                               const std::vector<size_t>& logical_positions,
                                               int                        cp_rank,
                                               int                        cp_size,
-                                              size_t                     cache_key_tokens_per_block,
-                                              bool                       shared_pp_block_table) {
+                                              size_t                     cache_key_tokens_per_block) {
     const std::string context = "layer=" + std::to_string(layer_id) + " tag=" + group.tag;
     if (cp_size <= 0 || cp_rank < 0 || cp_rank >= cp_size) {
         return conversionError(context + ": invalid CP rank/size");
@@ -187,12 +197,9 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
         return std::shared_ptr<LayerCacheBuffer>{};
     }
     try {
-        const auto& keys   = resource.cacheKeys();
-        // The PP scheduler has already checked target-layer ownership. The
-        // shared allocation is keyed by tag in the Stage 0 resource.
-        const auto& blocks =
-            shared_pp_block_table ? resource.blocks(group.tag) : resource.blocksForLayer(layer_id, group.tag);
-        auto        buffer = std::make_shared<LayerCacheBuffer>(layer_id, group.tag);
+        const auto& keys        = resource.cacheKeys();
+        const auto& blocks      = resource.blocks(group.tag);
+        auto        buffer      = std::make_shared<LayerCacheBuffer>(layer_id, group.tag);
         const bool  state_group = group.policy.group_type != CacheGroupType::FULL;
         const auto  state_slots =
             state_group ? stateProjection(group, keys.size(), cache_key_tokens_per_block) : std::map<size_t, size_t>{};
@@ -242,7 +249,7 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
 
 ErrorResult<std::vector<std::shared_ptr<LayerCacheBuffer>>>
 LayerCacheBufferUtil::convertTagForRoute(KVCacheResource&           resource,
-                                         const CacheTopology&       topology,
+                                         const CacheConfig&         topology,
                                          const std::string&         cache_tag,
                                          const std::vector<size_t>& positions,
                                          int                        cp_rank,
@@ -253,17 +260,20 @@ LayerCacheBufferUtil::convertTagForRoute(KVCacheResource&           resource,
     if (positions.empty()) {
         return std::move(result);
     }
-    const auto group = std::find_if(
-        topology.groups().begin(), topology.groups().end(), [&](const auto& entry) { return entry.tag == cache_tag; });
-    if (group == topology.groups().end() || topology.layerIdsForGroup(cache_tag).empty()) {
+    const auto& group = topology.group(cache_tag);
+    if (group.module_id > 0 && !topology.ownsLocalDraft()) {
+        return std::move(result);
+    }
+    const auto layers = p2pLayerIdsForGroup(topology, group);
+    if (layers.empty()) {
         return conversionError("tag=" + cache_tag + ": non-empty route has no topology layers");
     }
-    for (int layer_id : topology.layerIdsForGroup(cache_tag)) {
+    for (int layer_id : layers) {
         if (layer_id >= layer_end) {
-            continue;
+            break;
         }
-        auto buffer = convertLayerTagForRoute(
-            resource, *group, layer_id, positions, cp_rank, cp_size, cache_key_tokens_per_block);
+        auto buffer =
+            convertLayerTagForRoute(resource, group, layer_id, positions, cp_rank, cp_size, cache_key_tokens_per_block);
         if (!buffer.ok()) {
             return buffer.status();
         }

@@ -18,6 +18,8 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -773,7 +775,13 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                         && !inputs.kv_cache_group_tags.front().empty()
                                         && kv_cache_layer_layout_.has_value(),
                                     "tagged 2-D KV block tables require one known cache group");
-            kv_cache_layer_layout_->topology().group(inputs.kv_cache_group_tags.front());
+            const auto& group    = kv_cache_layer_layout_->topology().groups().front();
+            const auto& pool_tag = group.tag;
+            RTP_LLM_CHECK_WITH_INFO(
+                inputs.kv_cache_group_tags.front() == pool_tag, "KV payload is missing pool tag=%s", pool_tag.c_str());
+        }
+        if (py_attn_inputs.linear_replay && kv_cache_layer_layout_.has_value()) {
+            py_attn_inputs.linear_replay->pool_tags = {kv_cache_layer_layout_->topology().groups().front().spec->tag};
         }
         py_attn_inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id;
         py_attn_inputs.kv_cache_kernel_block_id_device =
@@ -815,26 +823,53 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                             "physical KV block table must match kernel table group and batch dimensions");
 
     if (cached_kv_cache_payload_rows_.size() != model_groups.size() || cached_kv_cache_group_tags_ != group_tags) {
-        std::unordered_set<std::string> seen_tags;
-        for (const auto& tag : group_tags) {
-            RTP_LLM_CHECK_WITH_INFO(
-                !tag.empty() && seen_tags.insert(tag).second, "empty or duplicate KV payload group tag=%s", tag.c_str());
-        }
-        for (const auto& group : model_groups) {
-            RTP_LLM_CHECK_WITH_INFO(
-                seen_tags.count(group.tag) != 0, "KV payload is missing model cache group tag=%s", group.tag.c_str());
+        std::unordered_map<std::string_view, int64_t> payload_rows;
+        for (size_t row = 0; row < group_tags.size(); ++row) {
+            const auto& tag = group_tags[row];
+            RTP_LLM_CHECK_WITH_INFO(!tag.empty() && payload_rows.emplace(tag, row).second,
+                                    "empty or duplicate KV payload group tag=%s",
+                                    tag.c_str());
         }
         std::vector<int64_t> rows;
         rows.reserve(model_groups.size());
         for (const auto& group : model_groups) {
-            rows.push_back(
-                static_cast<int64_t>(std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin()));
+            const auto row = payload_rows.find(group.tag);
+            RTP_LLM_CHECK_WITH_INFO(row != payload_rows.end(), "KV payload is missing pool tag=%s", group.tag.c_str());
+            rows.push_back(row->second);
         }
         cached_kv_cache_group_tags_   = group_tags;
         cached_kv_cache_payload_rows_ = std::move(rows);
     }
 
-    /** Match payload rows by tag: a PP stage's local group order can differ from the incoming plan. */
+    if (py_attn_inputs.linear_replay) {
+        auto& replay = *py_attn_inputs.linear_replay;
+        replay.pool_tags.clear();
+        for (const auto& group : model_groups) {
+            replay.pool_tags.push_back(group.spec->tag);
+        }
+        const auto& rows = cached_kv_cache_payload_rows_;
+        const bool  contiguous =
+            std::adjacent_find(rows.begin(), rows.end(), [](int64_t a, int64_t b) { return b != a + 1; }) == rows.end();
+        if (contiguous) {
+            if (rows.size() != group_count) {
+                replay.state_read_block_ids = replay.state_read_block_ids.narrow(0, rows.front(), rows.size());
+                replay.active_block_ids     = replay.active_block_ids.narrow(0, rows.front(), rows.size());
+            }
+        } else {
+            std::vector<torch::Tensor> read_rows;
+            std::vector<torch::Tensor> write_rows;
+            read_rows.reserve(model_groups.size());
+            write_rows.reserve(model_groups.size());
+            for (const auto row : rows) {
+                read_rows.push_back(replay.state_read_block_ids.select(0, row));
+                write_rows.push_back(replay.active_block_ids.select(0, row));
+            }
+            replay.state_read_block_ids = torch::stack(read_rows);
+            replay.active_block_ids     = torch::stack(write_rows);
+        }
+    }
+
+    // Model inputs expose local tags, even when the tables hold the entire request.
     torch_ext::AttentionInputsByTag by_tag;
     for (size_t group_idx = 0; group_idx < model_groups.size(); ++group_idx) {
         const auto& group        = model_groups[group_idx];
@@ -859,12 +894,12 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                 group_inputs.kv_cache_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_block_id);
             }
         }
-        by_tag.emplace(group.tag, std::move(group_inputs));
+        by_tag.emplace(group.spec->tag, std::move(group_inputs));
     }
 
     // The model topology, including placeholders, determines the input shape;
     // extra rows in a shared target payload do not make a single-group model tagged.
-    py_attn_inputs = by_tag.at(model_groups.front().tag);
+    py_attn_inputs = by_tag.at(model_groups.front().spec->tag);
     if (model_groups.size() == 1) {
         return {};
     }
@@ -1015,7 +1050,7 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
         cache_store_inputs.p2p_layer_write = [manager         = cache_manager_,
                                               clock_offset_ms = inputs.p2p_deadline_clock_offset_ms,
                                               chunk_ids       = std::make_shared<const ChunkIds>(std::move(chunk_ids))](
-                                                 size_t                               model_id,
+                                                 size_t                               module_id,
                                                  int                                  layer_id,
                                                  const std::string&                   tag,
                                                  const std::vector<int64_t>&          keys,
@@ -1026,7 +1061,7 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
             const auto chunk    = chunk_ids->find({request_id, deadline_ms});
             const int  chunk_id = chunk == chunk_ids->end() ? -1 : chunk->second;
             return manager->writeP2PLayer(
-                model_id, layer_id, tag, keys, blocks, request_id, event, deadline_ms, clock_offset_ms, chunk_id);
+                module_id, layer_id, tag, keys, blocks, request_id, event, deadline_ms, clock_offset_ms, chunk_id);
         };
     }
     cache_store_inputs.cache_keys = inputs.cache_keys;

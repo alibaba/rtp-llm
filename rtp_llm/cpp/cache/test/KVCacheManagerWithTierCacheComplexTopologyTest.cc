@@ -47,19 +47,19 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     bool saw_swa  = false;
     for (const auto& group_set : cache->groupSets()) {
         ASSERT_NE(group_set, nullptr);
-        for (const auto& tag : group_set->groupTags()) {
-            const auto type = cache_config_.topology().group(tag).policy.group_type;
+        for (const auto& member : group_set->members()) {
+            const auto& group = member.first;
+            const auto  tag   = group.tag;
+            const auto  type  = group.policy.group_type;
             if (type == CacheGroupType::FULL) {
                 saw_full = true;
-                EXPECT_TRUE(cp_mapper->blockRoundRobinGroup(cache_config_, tag));
-                EXPECT_FALSE(cp_mapper->compactLastRankGroup(cache_config_, tag));
+                EXPECT_EQ(cp_mapper->layoutForGroup(group).mapping, CpBlockMappingMode::BLOCK_ROUND_ROBIN);
             } else {
                 ASSERT_EQ(type, CacheGroupType::SWA);
                 saw_swa = true;
-                EXPECT_FALSE(cp_mapper->blockRoundRobinGroup(cache_config_, tag));
-                EXPECT_TRUE(cp_mapper->compactLastRankGroup(cache_config_, tag));
+                EXPECT_EQ(cp_mapper->layoutForGroup(group).mapping, CpBlockMappingMode::COMPACT_LAST_RANK);
             }
-            const auto position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+            const auto position = cpCanonicalBlockPosition(*cp_mapper, group, 0);
             ASSERT_TRUE(position.has_value());
             ASSERT_LT(*position, seed.blocks_by_group.at(tag).size());
             EXPECT_FALSE(isNullBlockIdx(seed.blocks_by_group.at(tag)[*position]));
@@ -110,8 +110,10 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
         EXPECT_EQ(descriptor.target_tier, Tier::HOST);
         const GroupSetPtr& group_set = cache->groupSets()[descriptor.group_set_id];
         BlockIndicesType   expected_blocks;
-        for (const auto& tag : group_set->groupTags()) {
-            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+        for (const auto& member : group_set->members()) {
+            const auto&                 group    = member.first;
+            const auto                  tag      = group.tag;
+            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, group, 0);
             ASSERT_TRUE(position.has_value());
             expected_blocks.push_back(seed.blocks_by_group.at(tag)[*position]);
         }
@@ -203,10 +205,11 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
         EXPECT_EQ(group_set->diskPool()->treeRefCount(resource.disk_block), 2u);
         ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
-            const auto&                 tag      = group_set->groupTags()[member_index];
-            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+            const auto&                 group    = group_set->members()[member_index].first;
+            const auto&                 tag      = group.tag;
+            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, group, 0);
             ASSERT_TRUE(position.has_value());
-            const BlockIndicesType& blocks = load_resource->blocks(0, tag);
+            const BlockIndicesType& blocks = load_resource->blocks(0, group.tag);
             ASSERT_LT(*position, blocks.size());
             ASSERT_FALSE(isNullBlockIdx(blocks[*position]));
             load_targets[group_set_id].push_back(blocks[*position]);
@@ -255,7 +258,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     }
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(requestReusesExpectedCpCanonicalPath(
-        *cache, cache_config_, *cp_mapper, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+        *cache, *cp_mapper, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{load_resource, load_token_ids});
     const size_t submits_before_second_hit = pausable_engine->submittedDescriptorCount();
@@ -274,7 +277,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     EXPECT_EQ(pausable_engine->submittedDescriptorCount(), submits_before_second_hit);
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(requestReusesExpectedCpCanonicalPath(
-        *cache, cache_config_, *cp_mapper, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
+        *cache, *cp_mapper, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{hit_resource, hit_token_ids});
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
@@ -362,7 +365,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4MixedDeviceHostDiskSegmentsLoadBack)
         ASSERT_TRUE(touch_result.async_context->success()) << touch_result.async_context->errorInfo().ToString();
         block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
         ASSERT_TRUE(requestReusesExpectedPath(
-            *cache, cache_config_, seed.cache_keys, touch_resource, /*logical_reuse_blocks=*/2));
+            *cache, seed.cache_keys, touch_resource, /*logical_reuse_blocks=*/2));
         ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
             manager_, *cache, cache_config_, seed.cache_keys, touch_resource, /*logical_reuse_blocks=*/2));
         manager_->free(FreeInfo{touch_resource, touch_tokens});
@@ -383,7 +386,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4MixedDeviceHostDiskSegmentsLoadBack)
 
         EXPECT_EQ(heat_result.async_context, nullptr);
         ASSERT_TRUE(requestReusesExpectedPath(
-            *cache, cache_config_, seed.cache_keys, heat_resource, /*logical_reuse_blocks=*/2));
+            *cache, seed.cache_keys, heat_resource, /*logical_reuse_blocks=*/2));
         manager_->free(FreeInfo{heat_resource, heat_tokens});
 
         // Keep the first logical block hotter than the loaded block in every group
@@ -569,8 +572,8 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4MixedDeviceHostDiskSegmentsLoadBack)
                     }
                 }
                 for (size_t member = 0; member < group_set->groupTags().size(); ++member) {
-                    const auto& blocks =
-                        prefill_stream->streamCacheResource().kvCache().blocks(0, group_set->groupTags()[member]);
+                    const auto& blocks = prefill_stream->streamCacheResource().kvCache().blocks(
+                        0, group_set->members()[member].first.tag);
                     ASSERT_FALSE(blocks.empty());
                     EXPECT_EQ(blocks.front(), (*mixed)[0][group_set_id].device_blocks[member]);
                 }
@@ -640,9 +643,10 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4MixedDeviceHostDiskSegmentsLoadBack)
                         EXPECT_EQ(group_set->hostPool()->treeRefCount(state.host_block), 1u);
                         continue;
                     }
-                    for (const auto& tag : group_set->groupTags()) {
-
-                        const BlockIndicesType& blocks = load_resource->blocks(0, tag);
+                    for (const auto& member : group_set->members()) {
+                        const auto&             group  = member.first;
+                        const auto&             tag    = group.tag;
+                        const BlockIndicesType& blocks = load_resource->blocks(0, group.tag);
                         ASSERT_GE(blocks.size(), 3u);
                         ASSERT_FALSE(isNullBlockIdx(blocks[path]));
                         ASSERT_TRUE(
@@ -700,7 +704,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4MixedDeviceHostDiskSegmentsLoadBack)
                 }
             }
             ASSERT_TRUE(requestReusesExpectedPath(
-                *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/3));
+                *cache, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/3));
             ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
                 manager_, *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/3));
             manager_->free(FreeInfo{load_resource, load_tokens});
@@ -847,8 +851,10 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LongDiskRoundTripExceedsStagingCapac
         }
         exceeds_staging_capacity = exceeds_staging_capacity || exceeds_all_owner_capacities;
         const size_t reuse_begin = static_cast<size_t>(logical_blocks) - reuse_count;
-        for (const auto& tag : group_set->groupTags()) {
-            const BlockIndicesType& blocks = resource->blocks(0, tag);
+        for (const auto& member : group_set->members()) {
+            const auto&             group  = member.first;
+            const auto&             tag    = group.tag;
+            const BlockIndicesType& blocks = resource->blocks(0, group.tag);
             ASSERT_EQ(blocks.size(), static_cast<size_t>(logical_blocks + 1));
             for (size_t path_index = reuse_begin; path_index < static_cast<size_t>(logical_blocks); ++path_index) {
                 ASSERT_FALSE(isNullBlockIdx(blocks[path_index]));
@@ -875,7 +881,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LongDiskRoundTripExceedsStagingCapac
         EXPECT_EQ(descriptor.source_tier, Tier::DISK);
         EXPECT_EQ(descriptor.target_tier, Tier::DEVICE);
     }
-    ASSERT_TRUE(requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, resource, logical_blocks));
+    ASSERT_TRUE(requestReusesExpectedPath(*cache, seed.cache_keys, resource, logical_blocks));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, resource, logical_blocks));
 

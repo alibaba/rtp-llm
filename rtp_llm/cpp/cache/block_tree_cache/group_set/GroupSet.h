@@ -3,11 +3,10 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/CacheTopology.h"
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSetResource.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
@@ -39,11 +38,12 @@ public:
 
     virtual ~GroupSet() = default;
 
-    void initialize(size_t                               group_set_id,
-                    std::shared_ptr<const CacheTopology> topology,
-                    std::vector<std::string>             group_tags,
-                    BackingLayout                        backing_layout,
-                    size_t                               eviction_block_bytes);
+    using Members = std::vector<std::pair<GroupBase, std::vector<int>>>;
+
+    void initialize(size_t        group_set_id,
+                    Members       members,
+                    BackingLayout backing_layout,
+                    size_t        eviction_block_bytes);
 
     size_t groupSetId() const {
         return group_set_id_;
@@ -51,11 +51,8 @@ public:
     const std::vector<std::string>& groupTags() const {
         return group_tags_;
     }
-    std::shared_ptr<const CacheTopology> topologyPtr() const {
-        return topology_;
-    }
-    const GroupBase& group(std::string_view tag) const {
-        return topology_->group(tag);
+    const Members& members() const {
+        return members_;
     }
     size_t payloadBytes() const {
         return payload_bytes_;
@@ -74,7 +71,7 @@ public:
         return enable_crc_;
     }
     CacheGroupType groupType() const {
-        return group(groupTags().front()).policy.group_type;
+        return members_.front().first.policy.group_type;
     }
     virtual std::unique_ptr<MatchValidator> createMatchValidator() = 0;
 
@@ -103,7 +100,7 @@ private:
     std::shared_ptr<HostBlockPool>       host_pool_;
     std::shared_ptr<DiskBlockPool>       disk_pool_;
     size_t                               group_set_id_{0};
-    std::shared_ptr<const CacheTopology> topology_;
+    Members                              members_;
     std::vector<std::string>             group_tags_;
     size_t                               payload_bytes_{0};
     size_t                               eviction_block_bytes_{0};

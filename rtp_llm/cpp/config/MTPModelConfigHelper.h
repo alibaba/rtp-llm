@@ -66,7 +66,7 @@ inline void validateActiveMTPCacheLayout(const ModelConfig& active_module_config
                             "MTP module 0 must have at least one cache descriptor");
 }
 
-inline MTPModuleConfigPlan buildMTPModuleConfigPlan(const ModelConfig& model_config,
+inline MTPModuleConfigPlan buildMTPModuleConfigPlan(const ModelConfig& active_module_config,
                                                     size_t             weight_count,
                                                     size_t             gen_num_per_cycle,
                                                     SpeculativeType    sp_type) {
@@ -93,7 +93,6 @@ inline MTPModuleConfigPlan buildMTPModuleConfigPlan(const ModelConfig& model_con
     // physical slot and its own weight for every configured module, but make
     // inactive slots share module 0's cache layout so heterogeneous checkpoint
     // metadata cannot change allocation or trigger an unused-module fail-fast.
-    const auto active_module_config = makeSingleLayerMTPModelConfig(model_config, /*source_layer=*/0);
     validateActiveMTPCacheLayout(active_module_config);
     for (size_t module_index = 0; module_index < model_num; ++module_index) {
         const size_t source_layer = weight_count == 1 ? 0 : module_index;

@@ -49,6 +49,8 @@
 #include <memory>
 #include <thread>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace rtp_llm {
@@ -102,7 +104,7 @@ bool MtpExecutor::hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamP
                                                  int64_t                             physical_width,
                                                  int64_t                             kernel_width,
                                                  int64_t                             max_accept_length) {
-    const auto& groups = cache_config.topology().groups();
+    const auto& groups = cache_config.groups();
     if (physical_width <= 0 || kernel_width <= 0 || max_accept_length <= 0) {
         return false;
     }
@@ -114,11 +116,10 @@ bool MtpExecutor::hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamP
         if (previous_length <= 0 || stream->kvCache().batchSize() == 0) {
             return false;
         }
-        for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-            if (!cache_config.isLegacyLinearGroup(static_cast<int>(group_id))) {
+        for (const GroupBase& group : groups) {
+            if (!cache_config.isLegacyLinearGroup(group)) {
                 continue;
             }
-            const auto& group = groups[group_id];
             // The rectangle includes padding from other groups/requests. Only
             // this request's logical row is usable. Sparse checkpoint slots
             // still count: the worker only swaps existing elements and the
@@ -744,11 +745,12 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     RTP_LLM_CHECK_WITH_INFO(
         propose_step_ > 0, "speculative proposal width/gen_num_per_cycle must be positive, got %zu", propose_step_);
     vocab_size_                = params.model_config_.vocab_size;
-    draft_vocab_size_          = propose_params->getEngineInitParams().model_config_.vocab_size;
+    const auto* mtp_params     = &propose_params->getEngineInitParams();
+    draft_vocab_size_          = mtp_params->model_config_.vocab_size;
     is_block_draft_            = isBlockDraftType(propose_params->sp_type);
     is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
-    const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
-    const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
+    const auto& draft_config   = mtp_params->model_config_;
+    const auto& draft_parallel = mtp_params->parallelism_config;
     // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
     // not share the target MTP indexer.
     mtp_indexer_share_enabled_ =
@@ -895,24 +897,18 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     // variable beams may still increase sampler rows. Keep the safe dynamic growth path enabled.
     sampler_.reset(new Sampler(SamplerInitParams{initial_sampler_batch_size, false}));
 
-    // Optional per-layer cache buffers from KVCacheManager::allLayerCacheBase().
-    std::optional<GroupedCacheLayerLayout> kv_cache_layer_layout = std::nullopt;
-    if (cache_manager && cache_manager->cacheConfig().groupNums() > 1) {
-        kv_cache_layer_layout = cache_manager->allLayerCacheBase();
-    }
-
-    // Cache-backed target and draft geometry comes from their own resolved configs.
-    GroupedCacheLayerLayout target_cache_layer_layout;
-    GroupedCacheLayerLayout draft_cache_layer_layout;
+    // Target and draft resolve cache buffers through their module-local topologies.
+    std::optional<GroupedCacheLayerLayout> target_cache_layer_layout;
+    std::optional<GroupedCacheLayerLayout> draft_cache_layer_layout;
     if (cache_manager) {
-        target_cache_layer_layout = cache_manager->getMainModelGroupedCacheLayerLayout();
-        draft_cache_layer_layout  = cache_manager->getMTPModuleGroupedCacheLayerLayout(0);
+        target_cache_layer_layout = cache_manager->getGroupedCacheLayerLayout(params.model_id);
+        draft_cache_layer_layout  = cache_manager->getGroupedCacheLayerLayout(mtp_params->model_id);
     }
 
     GptModelInitParams model_init_params(
         {params.gpt_weights,
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
-         cache_manager ? std::make_optional(target_cache_layer_layout) : std::nullopt,
+         target_cache_layer_layout,
          params.model_id,
          params.parallelism_config,
          params.hw_kernel_config,
@@ -923,7 +919,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
          params.model_config_.max_seq_len,
          params.model_config_.hidden_size,
          cache_manager,
-         std::nullopt,
          params.model_config_.hc_mult});
     model_init_params.metrics_reporter               = metrics_reporter_;
     model_init_params.quant_algo                     = params.model_config_.quant_algo;
@@ -968,11 +963,13 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     }
 
     const auto& cache_config = cache_manager ? cache_manager->cacheConfig() : CacheConfig();
-    is_linear_attention_model_ =
-        cache_config.groupNums() > 0
-        && std::any_of(cache_config.topology().groups().begin(),
-                       cache_config.topology().groups().end(),
-                       [](const GroupBase& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
+    if (cache_manager) {
+        const auto& target_groups = target_cache_layer_layout->topology().groups();
+        is_linear_attention_model_ =
+            std::any_of(target_groups.begin(),
+                        target_groups.end(),
+                        [](const auto& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
+    }
     v41_async_cache_reservation_ = v41AsyncCacheReservationAllowed(
         params.model_config_.model_type, role_type_, params.parallelism_config.tp_size, is_linear_attention_model_);
     batch_stream_processor_.reset(new MtpBatchStreamProcessor(params.model_config_,
@@ -989,14 +986,14 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                  params.parallelism_config.tp_rank == 0 ? metrics_reporter_ : nullptr);
     cudaProfilerBegin();
 
-    for (auto& mtp_params : *propose_params->mtp_model_params_) {
+    {
         auto model_params =
             GptModelInitParams({mtp_params->gpt_weights,
                                 Executor::genModelDescription(mtp_params->model_config_,
                                                               mtp_params->parallelism_config,
                                                               mtp_params->eplb_config,
                                                               mtp_params->moe_config),
-                                cache_manager ? std::make_optional(draft_cache_layer_layout) : std::nullopt,
+                                draft_cache_layer_layout,
                                 mtp_params->model_id,
                                 mtp_params->parallelism_config,
                                 params.hw_kernel_config,
@@ -1007,7 +1004,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                 mtp_params->model_config_.max_seq_len,
                                 mtp_params->model_config_.hidden_size,
                                 cache_manager,
-                                std::make_optional(0),
                                 mtp_params->model_config_.hc_mult});
         model_params.metrics_reporter = metrics_reporter_;
         model_params.quant_algo       = mtp_params->model_config_.quant_algo;
@@ -1104,9 +1100,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               true,
                                                               MtpIndexerRole::SEED));
         }
-        break;  // NOTE: only support one mtp model now
     }
-    const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
+    const auto& draft_weights = mtp_params->gpt_weights;
     d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
     RTP_LLM_CHECK_WITH_INFO(!is_dflash_ || !d2t_map_.defined(), "DFlash does not use a draft-to-target vocabulary map");
     if (is_block_draft_ && !is_dflash_ && !dspark_prefill_commit_only_) {
@@ -1488,8 +1483,6 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         tpSyncModelInputs(model_input, parallelism_config_);
         maybePrintModelInput(model_input, "prefill post draft model");
         int64_t     start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
-        mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
         if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = model_output.all_hidden_states;
         }
@@ -1502,9 +1495,12 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
             // are not persisted in stream or PD state.
             RTP_LLM_CHECK_WITH_INFO(sp_prefill_draft_model_ != nullptr,
                                     "DSpARK prefill requires a draft prefill model");
+            mtp::applyCacheStrideToModelInput(
+                model_input, cache_manager_->cacheConfig(), sp_prefill_draft_model_->model_id_);
             (void)forwardModel(sp_prefill_draft_model_.get(), model_input, ModelInputsModelRole::DRAFT_PREFILL);
             draft_model_output = GptModelOutputs();
         } else {
+            mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig(), draft_model_->model_id_);
             draft_model_output = std::move(forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT));
         }
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
@@ -1885,7 +1881,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                                           static_cast<int64_t>(propose_step_ + 1)});
                 ensureModelInputsOnCuda(model_input, "decode.prepare_dspark_target_verify");
             }
-            mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig());
+            mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig(), model_->model_id_);
             tpSyncModelInputs(model_input, parallelism_config_);
             ensureModelInputsOnCuda(model_input, "decode.dspark_target_verify_after_tp_sync");
         }
@@ -2334,11 +2330,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                              std::move(target_logprobs),
                              packed_target_layout.packed_to_dense.defined() ? packed_target_layout.dense_position_ids :
                                                                               model_input.combo_position_ids,
-                             model_input.kv_cache_block_id,
-                             model_input.kv_cache_kernel_block_id,
+                             model_input,
                              std::move(draft_prefill_model_output),
                              std::move(draft_prefill_sampler_output),
-                             model_input.linear_replay,
                              replay_rounds,
                              std::move(rejection_event),
                              std::move(draft_event),
@@ -2425,7 +2419,7 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
     const auto& cache_cfg = cache_manager_->cacheConfig();
     // NOTE: combo_tokens never used in prepare stage, so it is safe to use shallow copy
     auto model_input_copy = model_input;
-    mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg);
+    mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg, model_->model_id_);
     if (is_block_draft_ && !geometry_ready) {
         batch_stream_processor_->expandDSparkTargetVerifyPositionIdsFromProposal(model_input_copy);
     }
@@ -2533,14 +2527,13 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
     } else if (!useAsyncPrepare()) {
         return;
     }
-    const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     // AsyncRunner value-captures model_input on its own stream/thread, so later
     // main-stream mutations cannot affect draft prefill prepare.
     auto* draft_prefill_model         = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
     auto  model_input_copy            = model_input;
     model_input_copy.is_target_verify = is_block_draft_;
     model_input_copy.is_draft_extend  = !is_block_draft_;
-    mtp::applyCacheStrideToModelInput(model_input_copy, mtp_cache_cfg);
+    mtp::applyCacheStrideToModelInput(model_input_copy, cache_manager_->cacheConfig(), draft_prefill_model->model_id_);
     ensureModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare");
     auto input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
     input_ready_event->record(cuda_graph::graphGetCurrentStream());
@@ -2726,13 +2719,13 @@ void MtpExecutor::debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& mod
 
 void MtpExecutor::broadcastPostRejectionInputs(GptModelInputs& model_input) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(tp_sync_post_rejection)");
-    const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     /** DSpARK COMMIT reuses verify inputs and rank-local features. */
     if (!is_block_draft_) {
         const auto layout = batch_stream_processor_->draftInputLayout();
         mtp::syncDraftPrefillAfterVerify(model_input, layout, parallelism_config_);
     }
-    mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
+    const auto& draft_prefill_model = sp_prefill_draft_model_ ? sp_prefill_draft_model_ : draft_model_;
+    mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig(), draft_prefill_model->model_id_);
 }
 
 GptModelOutputs MtpExecutor::runDSparkProposeForward(GptModelInputs& model_input) {
@@ -2943,8 +2936,7 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
                    -1;
     }();
 
-    const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
-    mtp::applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
+    mtp::applyCacheStrideToModelInput(proposal_input, cache_manager_->cacheConfig(), draft_model_->model_id_);
     // Only real, unseeded adaptive rounds produce observations. Bound pending
     // pinned buffers and use query() later instead of synchronizing this path.
     if (dspark_adaptive_budget_ && verify_plan.budget_per_request >= 0 && dspark_budget_observations_.size() < 8) {
@@ -3232,11 +3224,9 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
                                                const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
                                                MtpTargetLogprobs                            target_logprobs,
                                                const torch::Tensor&                         verify_position_ids,
-                                               const torch::Tensor&                         kv_cache_block_id,
-                                               const torch::Tensor&                         kv_cache_kernel_block_id,
+                                               const GptModelInputs&                        model_input,
                                                GptModelOutputs                              draft_prefill_model_output,
-                                               SamplerOutput                            draft_prefill_sampler_output,
-                                               const std::optional<LinearReplayInputs>& linear_replay,
+                                               SamplerOutput                                draft_prefill_sampler_output,
                                                const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
                                                std::shared_ptr<torch::Event>                         rejection_event,
                                                std::shared_ptr<torch::Event>                         draft_event,
@@ -3253,10 +3243,8 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
             speculative_sampler_output,
             std::move(target_logprobs),
             verify_position_ids,
-            kv_cache_block_id,
-            kv_cache_kernel_block_id,
+            model_input,
             {std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)},
-            linear_replay,
             replay_rounds,
             std::move(rejection_event),
             std::move(draft_event),
@@ -3267,9 +3255,9 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
             std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)};
         result = batch_stream_processor_->dispatchDecode(
             stream_groups, speculative_sampler_output, draft_prefill_output, std::move(target_logprobs));
-        if (result.ok() && linear_replay) {
+        if (result.ok() && model_input.linear_replay) {
             publishLinearReplayWindows(
-                stream_groups, *linear_replay, replay_rounds, speculative_sampler_output.accept_len.clone());
+                stream_groups, *model_input.linear_replay, replay_rounds, speculative_sampler_output.accept_len.clone());
         }
         if (result.ok() && useAsyncDeviceState()) {
             publishSyncMtpDeviceState(
@@ -3601,8 +3589,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
                                    int64_t&                    model_forward_us) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.draft_model_decode(batch_size=%zu)", model_input.combo_tokens.size(0));
 
-    const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
-    mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
+    mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig(), draft_model_->model_id_);
 
     std::vector<torch::Tensor> draft_token_columns;
     torch::Tensor              spec_prefix_lengths;
@@ -3789,7 +3776,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
             execBroadcast({broadcast_tensors, 0});
         }
 
-        mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig());
+        mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig(), model_->model_id_);
     }
 }
 
@@ -3877,7 +3864,24 @@ void MtpExecutor::publishLinearReplayWindows(const StreamGroups&                
                                              const torch::Tensor&                                  accept_lengths) {
     const auto streams = stream_groups.allStreams();
     RTP_LLM_CHECK_WITH_INFO(rounds.size() == streams.size(), "LINEAR replay round batch mismatch");
-    auto anchors           = replay.active_block_ids.clone();
+    const auto&   config = cache_manager_->cacheConfig();
+    torch::Tensor anchors;
+    if (replay.pool_tags == config.groupTags()) {
+        anchors = replay.active_block_ids.clone();
+    } else {
+        const auto request_rows = config.requestRowsForPayload(replay.pool_tags);
+        if (request_rows.size() < config.groups().size()) {
+            for (const auto& tag : config.linear_replay.group_tags) {
+                RTP_LLM_CHECK_WITH_INFO(std::find(replay.pool_tags.begin(), replay.pool_tags.end(), tag)
+                                            != replay.pool_tags.end(),
+                                        "LINEAR replay history is missing pool %s",
+                                        tag.c_str());
+            }
+        }
+        const std::vector<int64_t> rows(request_rows.begin(), request_rows.end());
+        anchors = torch::full({config.groupNums(), replay.active_block_ids.size(1)}, -1, replay.active_block_ids.options());
+        anchors.index_copy_(0, torch::tensor(rows, torch::kInt64).to(anchors.device()), replay.active_block_ids);
+    }
     auto processed_lengths = replay.anchor_processed_lengths.clone();
     auto ready             = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
     ready->record(cuda_graph::graphGetCurrentStream());
@@ -4009,10 +4013,8 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                                               const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                               MtpTargetLogprobs                            target_logprobs,
                                               const torch::Tensor&                         verify_position_ids,
-                                              const torch::Tensor&                         kv_cache_block_id,
-                                              const torch::Tensor&                         kv_cache_kernel_block_id,
+                                              const GptModelInputs&                        model_input,
                                               MergedOutput                                 draft_prefill_output,
-                                              const std::optional<LinearReplayInputs>&     linear_replay,
                                               const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
                                               std::shared_ptr<torch::Event>                         rejection_event,
                                               std::shared_ptr<torch::Event>                         draft_event,
@@ -4022,6 +4024,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
     // The next verify may reuse the sampler's output storage. Replay windows
     // must own this round's accepted length until their log is rebuilt.
+    const auto& linear_replay = model_input.linear_replay;
     auto accept_len_gpu_all = linear_replay ? spec_decode_output.accept_len.clone() : spec_decode_output.accept_len;
     const auto& accept_tokens_gpu_all  = spec_decode_output.accept_tokens;
     const auto& propose_tokens_gpu_all = draft_prefill_output.sampler_output.token_ids;
@@ -4149,6 +4152,8 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                 verify_position_ids, accept_len_gpu_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
             torch::Tensor();
 
+    auto          kv_cache_block_id        = model_input.kv_cache_block_id;
+    auto          kv_cache_kernel_block_id = model_input.kv_cache_kernel_block_id;
     torch::Tensor next_kv_cache_block_id;
     torch::Tensor next_kv_cache_kernel_block_id;
     if ((is_linear_attention_model_ || v41_async_cache_reservation_ || useDropBroadSync()) && cache_manager_ && useDeviceInput()
@@ -4160,8 +4165,14 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         RTP_LLM_CHECK_WITH_INFO(kv_cache_kernel_block_id.dim() == 3 && kv_cache_kernel_block_id.size(1) == batch_size,
                                 "MTP kernel cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);
-        const auto&          cache_config = cache_manager_->cacheConfig();
-        const auto&          groups       = cache_config.groups();
+        const auto& cache_config = cache_manager_->cacheConfig();
+        const auto& groups       = cache_config.groups();
+        const auto& payload_tags = model_input.kv_cache_group_tags;
+        RTP_LLM_CHECK_WITH_INFO(payload_tags.size() == groups.size()
+                                    && kv_cache_block_id.size(0) == static_cast<int64_t>(groups.size())
+                                    && kv_cache_kernel_block_id.size(0) == kv_cache_block_id.size(0),
+                                "MTP cache snapshot tables and pool tags must cover all request groups");
+
         std::vector<bool>    state_block_groups;
         std::vector<int64_t> physical_spans;
         std::vector<int64_t> kernel_spans;
@@ -4169,17 +4180,24 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         state_block_groups.reserve(groups.size());
         physical_spans.reserve(groups.size());
         kernel_spans.reserve(groups.size());
-        for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-            const auto& group = groups[group_id];
-            const bool state_blocks = cache_config.isLegacyLinearGroup(static_cast<int>(group_id));
+        for (const GroupBase& group : groups) {
+            const bool state_blocks = cache_config.isLegacyLinearGroup(group);
             state_block_groups.push_back(state_blocks);
             has_state_blocks |= state_blocks;
             physical_spans.push_back(static_cast<int64_t>(group.seqSizePerBlock()));
             kernel_spans.push_back(static_cast<int64_t>(group.kernelSeqSizePerBlock()));
         }
-        RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.size(0) == static_cast<int64_t>(groups.size())
-                                    && kv_cache_kernel_block_id.size(0) == static_cast<int64_t>(groups.size()),
-                                "MTP cache snapshot group count must match cache topology");
+        // The next gather consumes both snapshots in request order.
+        if (payload_tags != cache_config.groupTags()) {
+            const auto           request_rows = cache_config.requestRowsForPayload(payload_tags);
+            std::vector<int64_t> payload_rows(groups.size());
+            for (size_t row = 0; row < request_rows.size(); ++row) {
+                payload_rows[request_rows[row]] = static_cast<int64_t>(row);
+            }
+            const auto order = torch::tensor(payload_rows, torch::kInt64).to(kv_cache_block_id.device());
+            kv_cache_block_id        = kv_cache_block_id.index_select(0, order);
+            kv_cache_kernel_block_id = kv_cache_kernel_block_id.index_select(0, order);
+        }
         if (!is_linear_attention_model_ && !v41_async_cache_reservation_) {
             // The scheduler invalidates these snapshots when blocks grow or are remapped.
             if (!groups.empty() && !has_state_blocks
@@ -4190,11 +4208,11 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                 next_kv_cache_kernel_block_id = kv_cache_kernel_block_id.clone();
             }
         } else if (!has_state_blocks
-            || hasLinearCacheSnapshotCapacity(all_streams,
-                                              cache_config,
-                                              kv_cache_block_id.size(2),
-                                              kv_cache_kernel_block_id.size(2),
-                                              static_cast<int64_t>(propose_step_) + 1)) {
+                   || hasLinearCacheSnapshotCapacity(all_streams,
+                                                     cache_config,
+                                                     kv_cache_block_id.size(2),
+                                                     kv_cache_kernel_block_id.size(2),
+                                                     static_cast<int64_t>(propose_step_) + 1)) {
             auto accept_i32        = accept_len_gpu_all.to(torch::kInt32);
             next_kv_cache_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
                 kv_cache_block_id, prev_seq_len_all, accept_i32, state_block_groups, physical_spans);

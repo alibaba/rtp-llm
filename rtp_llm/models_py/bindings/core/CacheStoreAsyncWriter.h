@@ -36,7 +36,7 @@ public:
         int                                      device_id              = -1,
         std::shared_ptr<KVCacheManager>          cache_manager          = nullptr,
         size_t                                   cache_model_id         = 0,
-        std::optional<int>                       mtp_cache_config_index = std::nullopt,
+        uint32_t                                 layer_offset           = 0,
         std::optional<std::chrono::milliseconds> store_completion_timeout = std::nullopt);
     ~CacheStoreAsyncWriter() override;
 
@@ -118,6 +118,7 @@ private:
     std::shared_ptr<KVCacheManager>    cache_manager_;
     std::shared_ptr<const CacheConfig> cache_config_;
     size_t                             cache_model_id_{0};
+    uint32_t                           layer_offset_{0};
     int                                cp_rank_{0};
     int                                cp_size_{1};
 

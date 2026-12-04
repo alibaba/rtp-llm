@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 
@@ -28,8 +27,7 @@ class ClientWrapper;
 // process transfers its own GPU blocks through its locally registered client.
 class KVCMStorageBackend final: public StorageBackend {
 public:
-    KVCMStorageBackend(const CacheConfig&                         cache_config,
-                       const KVCacheConfig&                       kv_cache_config,
+    KVCMStorageBackend(const KVCacheConfig&                       kv_cache_config,
                        const RuntimeConfig&                       runtime_config,
                        const ParallelismConfig&                   parallelism_config,
                        const SpeculativeExecutionConfig&          sp_config,
@@ -37,8 +35,7 @@ public:
                        bool                                       gdr_enabled,
                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter = nullptr,
                        std::shared_ptr<kvcm::ClientWrapper>       client_wrapper   = nullptr);
-    KVCMStorageBackend(const CacheConfig&                         cache_config,
-                       const KVCacheConfig&                       kv_cache_config,
+    KVCMStorageBackend(const KVCacheConfig&                       kv_cache_config,
                        const RuntimeConfig&                       runtime_config,
                        const ParallelismConfig&                   parallelism_config,
                        const SpeculativeExecutionConfig&          sp_config,

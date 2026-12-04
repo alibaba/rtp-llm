@@ -48,7 +48,6 @@ struct LayerKVCache {
     std::optional<LinearReplayLayerCache> linear_replay;
     int           seq_size_per_block = 0;
     int           layer_id           = -1;
-    int           group_id           = -1;
     std::string   tag                = "default";
 
     LayerKVCache() = default;
@@ -56,13 +55,13 @@ struct LayerKVCache {
     LayerKVCache(torch::Tensor kv_cache_base,
                  int           seq_size_per_block,
                  int           layer_id      = -1,
-                 std::string   tag           = "default",
+                 std::string   spec_tag      = "default",
                  torch::Tensor kv_scale_base = {}):
         kv_cache_base(std::move(kv_cache_base)),
         kv_scale_base(std::move(kv_scale_base)),
         seq_size_per_block(seq_size_per_block),
         layer_id(layer_id),
-        tag(std::move(tag)) {}
+        tag(std::move(spec_tag)) {}
 };
 
 /* Layer ids are model-local (0..layerCount()-1): under PP each rank's layout
@@ -74,24 +73,20 @@ public:
     LayerKVCache getLayerCache(int layer_id) const {
         validateLayer(layer_id);
         const auto& group = grouped_layout_.topology().soleGroupForLayer(layer_id);
-        return getLayerCache(layer_id, group.tag);
+        return getLayerCache(layer_id, group.spec->tag);
     }
 
-    LayerKVCache getLayerCache(int layer_id, const std::string& tag) const {
+    LayerKVCache getLayerCache(int layer_id, const std::string& spec_tag) const {
         validateLayer(layer_id);
-        const auto& group        = grouped_layout_.topology().groupForLayer(layer_id, tag);
-        const auto& group_layout = grouped_layout_.group(tag);
+        const auto& topology     = grouped_layout_.topology();
+        const auto& group        = topology.groupForLayer(layer_id, topology.groupForSpec(spec_tag).tag);
+        const auto& group_layout = grouped_layout_.group(group.tag);
         const auto  layer        = static_cast<size_t>(layer_id);
         if (group_layout.empty() || !group_layout.hasLayer(layer)) {
-            throw std::runtime_error("Layer " + std::to_string(layer_id) + " has no KV cache tensor for tag " + tag);
+            throw std::runtime_error("Layer " + std::to_string(layer_id) + " has no KV cache tensor for tag "
+                                     + spec_tag);
         }
-        auto result = makeLayerCache(layer_id, group, group_layout.at(layer));
-        result.group_id = static_cast<int>(grouped_layout_.topology().groupIdForTag(tag));
-        const auto replay_group = linear_replay_by_tag_.find(tag);
-        if (replay_group != linear_replay_by_tag_.end() && layer < replay_group->second.size()) {
-            result.linear_replay = replay_group->second[layer];
-        }
-        return result;
+        return makeLayerCache(layer_id, group, group_layout.at(layer));
     }
 
     void setLinearReplayByTag(std::map<std::string, std::vector<std::optional<LinearReplayLayerCache>>> replay) {
@@ -110,29 +105,34 @@ public:
             if (group_layout.empty() || !group_layout.hasLayer(layer)) {
                 continue;
             }
-            layer_caches.push_back(getLayerCache(layer_id, tag));
+            const auto& group = grouped_layout_.topology().group(tag);
+            layer_caches.push_back(makeLayerCache(layer_id, group, group_layout.at(layer)));
         }
         return layer_caches;
     }
 
     std::vector<std::string> groupTags() const {
-        return grouped_layout_.topology().groupTags();
+        std::vector<std::string> tags;
+        for (const auto& group : grouped_layout_.topology().groups()) {
+            tags.push_back(group.spec->tag);
+        }
+        return tags;
     }
 
     size_t layerCount() const {
         return grouped_layout_.topology().layers().size();
     }
 
-    int getSeqSizePerBlock(const std::string& tag) const {
-        return static_cast<int>(grouped_layout_.topology().group(tag).seqSizePerBlock());
+    int getSeqSizePerBlock(const std::string& spec_tag) const {
+        return static_cast<int>(grouped_layout_.topology().groupForSpec(spec_tag).seqSizePerBlock());
     }
 
-    int getKernelSeqSizePerBlock(const std::string& tag) const {
-        return static_cast<int>(grouped_layout_.topology().group(tag).kernelSeqSizePerBlock());
+    int getKernelSeqSizePerBlock(const std::string& spec_tag) const {
+        return static_cast<int>(grouped_layout_.topology().groupForSpec(spec_tag).kernelSeqSizePerBlock());
     }
 
     // Entry count of the exposed layer-cache view; zero for non-opaque specs.
-    size_t getEntriesPerBlock(const std::string& tag) const;
+    size_t getEntriesPerBlock(const std::string& spec_tag) const;
 
 private:
     std::map<std::string, std::vector<std::optional<LinearReplayLayerCache>>> linear_replay_by_tag_;
@@ -179,8 +179,16 @@ private:
                                 layer_id,
                                 group.tag.c_str());
 
-        LayerKVCache result(
-            buffers.kv_addr, static_cast<int>(group.seqSizePerBlock()), layer_id, group.tag, buffers.kv_scale_addr);
+        LayerKVCache result(buffers.kv_addr,
+                            static_cast<int>(group.seqSizePerBlock()),
+                            layer_id,
+                            group.spec->tag,
+                            buffers.kv_scale_addr);
+        const auto layer        = static_cast<size_t>(layer_id);
+        const auto replay_group = linear_replay_by_tag_.find(group.spec->tag);
+        if (replay_group != linear_replay_by_tag_.end() && layer < replay_group->second.size()) {
+            result.linear_replay = replay_group->second[layer];
+        }
 
         const auto spec_type = group.spec->type;
         if (group.policy.group_type != rtp_llm::CacheGroupType::FULL

@@ -14,7 +14,7 @@
 
 namespace rtp_llm {
 
-class CacheTopology;
+struct CacheConfig;
 
 using CacheKeyType = int64_t;
 using BlockIdxType = int32_t;
@@ -113,42 +113,29 @@ struct GroupBlockIds {
     std::unordered_map<std::string, size_t> tag_to_index_;
     std::vector<std::shared_ptr<BlockIds>>  rows_;
 };
-// Legacy per-layer view. Valid only when each layer maps to exactly one group.
-using LayerBlockIds     = std::vector<std::shared_ptr<BlockIds>>;
-using LayerAttnBlockIds = std::vector<std::vector<std::shared_ptr<BlockIds>>>;
 
 class KVCacheResource {
 public:
-    void initGroups(std::shared_ptr<const CacheTopology> topology, bool materialize_layer_views = true);
+    void initGroups(const CacheConfig& config);
     void resizeBlocks(int reserver_blocks, int value = 0);
 
     int                     blocksNum(std::string_view tag) const;
     const BlockIndicesType& blocks(std::string_view tag) const;
-    const BlockIndicesType& blocksForLayer(int layer_id, std::string_view tag) const;
     const BlockIndicesType& kernelBlocks(std::string_view tag) const;
-    const BlockIndicesType& kernelBlocksForLayer(int layer_id, std::string_view tag) const;
     BlockIds&               mutableBlockIds(std::string_view tag) const;
-    BlockIds&               mutableBlockIdsForLayer(int layer_id, std::string_view tag) const;
 
     const BlockIds& blockIds(std::string_view tag) const;
-    const BlockIds& blockIdsForLayer(int layer_id, std::string_view tag) const;
 
     // Shared-row view resolved through this resource's own tag map; keeps async
     // holders aliasing the resource rows without re-deriving a group index.
     std::shared_ptr<BlockIds> groupBlockIds(std::string_view tag) const;
     const GroupBlockIds&      groupBlockIds() const;
 
-    const std::vector<std::string>& groupTagsForLayer(int layer_id) const;
-    const std::string&              soleGroupTagForLayer(int layer_id) const;
-
-    int layerNum() const;
     int groupNums() const;
 
     std::vector<std::string> groupTags() const;
     int                      maxBlocksNum() const;
     size_t                   firstNonEmptyBlocksNum() const;
-
-    LayerBlockIds            layerBlocks() const;
 
     CacheKeysType&       cacheKeys();
     const CacheKeysType& cacheKeys() const;
@@ -224,12 +211,6 @@ public:
     std::string debugString() const;
 
 private:
-    void checkLayerTag(int layer_id, std::string_view tag) const;
-    bool hasOneGroupPerLayer() const;
-
-    // Beam forks share immutable layer membership; default resources keep owning views.
-    std::shared_ptr<const CacheTopology>  topology_;
-    std::vector<std::vector<std::string>> layer_group_tags_;
     GroupBlockIds         group_block_ids;
     CacheKeysType         cache_keys;
     BlockDependenciesType block_dependencies;

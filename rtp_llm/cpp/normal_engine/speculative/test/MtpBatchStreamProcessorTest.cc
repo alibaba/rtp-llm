@@ -166,7 +166,7 @@ public:
         BatchKVCacheResource addr;
         // New (refactored) BatchKVCacheResource: [batch_id][group_id] -> block_indices
         addr.resetBatchSize(1);
-        addr.initGroups(makeProcessorCacheConfig().topologyPtr());
+        addr.initGroups(makeProcessorCacheConfig());
         addr.setBatchBlocks(0, "default", {block_id});
         stream->setKVCache(addr);
 
@@ -1448,7 +1448,7 @@ TEST_F(MtpBatchStreamProcessorTest, testGatherDecodeModelInput) {
     TensorHolder holder;
     auto         model_input = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input.ok());
-    const std::vector<std::string> expected_tags = {cache_config.topology().groups().front().tag};
+    const std::vector<std::string> expected_tags = {cache_config.groups().front().get().tag};
     EXPECT_EQ(model_input->kv_cache_group_tags, expected_tags);
     auto async_input = model_input.value();
     model_input->kv_cache_group_tags.clear();
@@ -3645,7 +3645,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayRestoresReplayPagesI
         {{0}, {1}},
         {CacheGroupType::LINEAR, CacheGroupType::FULL},
         {"linear", "full"});
-    cache_config.linear_replay.group_ids = {0};
+    cache_config.linear_replay.group_tags = {"linear"};
     TestableMtpBatchStreamProcessor processor(model_config, {}, {}, cache_config, sp_config, false);
 
     auto steady = createContextStream(model_config, runtime_config, {}, {1}, 1);

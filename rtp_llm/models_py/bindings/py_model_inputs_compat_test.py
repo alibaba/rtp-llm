@@ -281,10 +281,9 @@ class PyModelInputsCompatTest(unittest.TestCase):
         self.assertEqual(scale.data_ptr(), layer.kv_scale_base.data_ptr())
         self.assertEqual(16, layer.seq_size_per_block)
         self.assertEqual(3, layer.layer_id)
-        self.assertEqual(-1, layer.group_id)
         self.assertIsNone(layer.linear_replay)
         with self.assertRaises(AttributeError):
-            layer.group_id = 2
+            layer.tag = "linear"
         self.assertEqual("full", layer.tag)
 
         positional = LayerKVCache(base, 16, 3, "full", scale)
@@ -292,7 +291,7 @@ class PyModelInputsCompatTest(unittest.TestCase):
         self.assertEqual(3, positional.layer_id)
         self.assertEqual(scale.data_ptr(), positional.kv_scale_base.data_ptr())
         default_layer = LayerKVCache()
-        self.assertEqual(-1, default_layer.group_id)
+        self.assertEqual("default", default_layer.tag)
         self.assertIsNone(default_layer.linear_replay)
 
         with self.assertRaises(TypeError):

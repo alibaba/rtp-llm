@@ -287,8 +287,7 @@ public:
         s.parallelism_config.world_size = kRanks;
         s.parallelism_config.world_rank = rank;
         s.parallelism_config.role_type = role;
-        s.topology = config.topologyPtr();
-        s.cache_key_tokens_per_block = config.seq_size_per_block;
+        s.cache_config                  = std::make_shared<const CacheConfig>(config);
         s.load_cache_timeout_ms = load_ms;
         s.p2p_lease_query_timeout_ms = 60000;
         for (const auto& r : ranks) {
@@ -298,8 +297,7 @@ public:
         auto& w = c.worker_config;
         w.tp_size = kRanks;
         w.tp_rank = rank;
-        w.topology = s.topology;
-        w.cache_key_tokens_per_block = s.cache_key_tokens_per_block;
+        w.cache_config                                         = s.cache_config;
         w.layer_all_num = kLayers;
         w.load_cache_timeout_ms = load_ms;
         w.transfer_backend_config.cache_store_listen_port = transfer_port;
@@ -315,7 +313,7 @@ public:
         check(blocks.has_value(), "GPU pool allocation failed");
         pool->incRef(*blocks);
         KVCacheResource source;
-        source.initGroups(config.topologyPtr());
+        source.initGroups(config);
         source.mutableBlockIds(source.groupTags().at(0)).assign(*blocks);
         for (size_t i = 0; i < count; ++i) source.cacheKeys().push_back(1000 + i);
         auto ref = allocator->incrKVCacheRef(source, source.cacheKeys(), true);
@@ -535,7 +533,7 @@ TEST_F(P2PMultiRankPeer, DISABLED_Serve) {
                 for (int r = 0; r < kRanks; ++r) {
                     for (int l = 0; l < (command.op == '1' ? 1 : kLayers); ++l) {
                         check(ranks[r]->connector->writeByLayerTag(l,
-                                                                   ranks[r]->config.topologyPtr()->groups()[0].tag,
+                                                                   ranks[r]->config.groups()[0].get().tag,
                                                                    source.resources[r],
                                                                    command.id,
                                                                    nullptr,
@@ -578,7 +576,7 @@ TEST_F(P2PMultiRankPeer, DISABLED_Serve) {
                 for (const auto& rank : ranks) {
                     for (int l = 0; l < kLayers; ++l) {
                         check(rank->connector->writeByLayerTag(l,
-                                                               rank->config.topologyPtr()->groups()[0].tag,
+                                                               rank->config.groups()[0].get().tag,
                                                                rank->resource,
                                                                id,
                                                                nullptr,

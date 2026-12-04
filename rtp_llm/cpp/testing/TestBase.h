@@ -201,7 +201,7 @@ protected:
 
         auto batch_kv_cache = std::make_shared<rtp_llm::BatchKVCacheResource>();
         batch_kv_cache->resetBatchSize(batch_size);
-        batch_kv_cache->initGroups(cache_config.topologyPtr());
+        batch_kv_cache->initGroups(cache_config);
 
         auto complete_token_ids =
             std::make_shared<rtp_llm::CompleteTokenIds>(static_cast<int>(batch_size),
@@ -223,10 +223,10 @@ protected:
         RTP_LLM_CHECK_WITH_INFO(cache_config.groupNums() == 1,
                                 "DeviceTestBase::allocateKVBlocks requires exactly one cache group, got %d",
                                 cache_config.groupNums());
-        const auto& cache_tag = cache_config.topology().soleGroupForLayer(0).tag;
+        const auto& cache_group = cache_config.soleGroupForLayer(0, 0);
 
         for (size_t i = 0; i < batch_size; i++) {
-            const auto& indices = batch_kv_cache->blocks(static_cast<int>(i), cache_tag);
+            const auto& indices = batch_kv_cache->blocks(static_cast<int>(i), cache_group.tag);
             auto        row_ptr = kv_cache_block_id.data_ptr<int32_t>() + i * batch_layer_kv_block_num;
             std::memcpy(row_ptr, indices.data(), indices.size() * sizeof(int));
             if (kvCache.dim() == 5) {
@@ -235,8 +235,8 @@ protected:
                 auto       k_indexs       = indices;
                 const auto max_k_blocks   = max_pad_seq / cache_config.seq_size_per_block;
                 const auto blocks_to_fill = std::min<size_t>(max_k_blocks, k_indexs.size());
-                const auto spec           = cache_config.group(cache_tag).spec;
-                const auto local_kv_heads = cache_config.group(cache_tag).localKvHeadNum();
+                const auto spec           = cache_group.spec;
+                const auto local_kv_heads = cache_group.localKvHeadNum();
                 RTP_LLM_CHECK_WITH_INFO(local_kv_heads > 0, "local_head_num_kv must be positive");
                 const auto elems_per_kv_block   = spec->k_block_size();
                 const auto elems_per_head_block = static_cast<size_t>(local_kv_heads) * cache_config.seq_size_per_block;

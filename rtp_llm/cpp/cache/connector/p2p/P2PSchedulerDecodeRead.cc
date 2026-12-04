@@ -114,14 +114,12 @@ std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int           
         result = std::make_shared<const PlanResult>(
             planP2PPipelineTransfer(prefill_pipeline_layout, config_.pipeline_layout, unique_key));
     } else {
-        auto dst_layout = ShardLayoutFactory::fromTopology(
-            *config_.topology, config_.parallelism_config, RoleType::DECODE, config_.cache_key_tokens_per_block);
-        dst_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
-        dst_layout.use_mla                         = config_.use_mla;
+        const auto dst_layout =
+            ShardLayoutFactory::fromConfig(*config_.cache_config, config_.parallelism_config, RoleType::DECODE);
         const auto src_layout =
             ShardLayoutFactory::peerOf(dst_layout, prefill_tp_size, prefill_cp_size > 1, RoleType::PREFILL);
         result = std::make_shared<const PlanResult>(KVCacheTransferPlanner::plan(
-            src_layout, dst_layout, ShardLayoutFactory::tagsOf(*config_.topology), offset));
+            src_layout, dst_layout, config_.cache_config->groupTags(), offset));
     }
 
     if (!result->ok()) {
@@ -153,12 +151,12 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
     try {
         const auto& groups = resource.groupBlockIds();
         groups.validate();
-        if (!config_.topology || groups.size() != config_.topology->groupTags().size()) {
+        if (!config_.cache_config || groups.size() != config_.cache_config->groups().size()) {
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                              "decode route projection: resource group identity does not match topology");
         }
-        for (const auto& tag : config_.topology->groupTags()) {
-            (void)groups.blockIds(tag);
+        for (const GroupBase& group : config_.cache_config->groups()) {
+            (void)groups.blockIds(group.tag);
         }
     } catch (const std::exception& e) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
@@ -180,11 +178,10 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                                      std::min(logical_count, window_begin + static_cast<size_t>(block_range.second)) :
                                      logical_count;
 
-    const auto layout = ShardLayoutFactory::fromTopology(*config_.topology,
-                                                         config_.parallelism_config,
-                                                         RoleType::DECODE,
-                                                         config_.cache_key_tokens_per_block,
-                                                         config_.local_full_page_rr);
+    const auto layout = ShardLayoutFactory::fromConfig(*config_.cache_config,
+                                                       config_.parallelism_config,
+                                                       RoleType::DECODE,
+                                                       config_.local_full_page_rr);
     for (const auto& route : plan.routes) {
         if (route.dst_rank < 0 || static_cast<size_t>(route.dst_rank) >= worker_num
             || !layout.hasGroup(route.cache_tag)) {
@@ -222,14 +219,18 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                     layer_block->add_block_ids(block_id);
                 }
             };
+            if (!config_.cache_config || !config_.cache_config->hasGroup(route->cache_tag)) {
+                return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                                 "unknown read route cache tag");
+            }
             if (route->layers.empty()) {
                 auto layer_buffers = LayerCacheBufferUtil::convertTagForRoute(resource,
-                                                                              *config_.topology,
+                                                                              *config_.cache_config,
                                                                               route->cache_tag,
                                                                               positions,
                                                                               worker_cp_rank,
                                                                               cp_size,
-                                                                              config_.cache_key_tokens_per_block,
+                                                                              config_.cache_config->seq_size_per_block,
                                                                               config_.decode_transfer_layer_end);
                 if (!layer_buffers.ok()) {
                     return layer_buffers.status();
@@ -238,7 +239,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                     append_buffer(buffer);
                 }
             } else {
-                const auto& group = config_.topology->group(route->cache_tag);
+                const auto& group = config_.cache_config->group(route->cache_tag);
                 for (const auto& layer : route->layers) {
                     auto buffer = LayerCacheBufferUtil::convertLayerTagForRoute(resource,
                                                                                 group,
@@ -246,8 +247,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                                                                                 positions,
                                                                                 worker_cp_rank,
                                                                                 cp_size,
-                                                                                config_.cache_key_tokens_per_block,
-                                                                                /*shared_pp_block_table=*/true);
+                                                                                config_.cache_config->seq_size_per_block);
                     if (!buffer.ok()) {
                         return buffer.status();
                     }
@@ -351,7 +351,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
         }
         return {nullptr, error};
     };
-    if (!no_transfer && !config_.topology) {
+    if (!no_transfer && !config_.cache_config) {
         return report_early_failure(
             ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "cache topology is null"));
     }

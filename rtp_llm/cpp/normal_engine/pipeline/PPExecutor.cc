@@ -162,10 +162,18 @@ void PPExecutor::asyncSendPlan(const torch::Tensor& plan_payload, PPTickets& tic
     asyncSendObject(plan_payload, tickets);
 }
 
+void PPExecutor::validateCachePayloadOrder(const GptModelInputs& model_input) const {
+    if (cache_manager_ && !model_input.skip_run) {
+        RTP_LLM_CHECK_WITH_INFO(model_input.kv_cache_group_tags == cache_manager_->cacheConfig().groupTags(),
+                                "PP cache payload group order differs from the request cache configuration");
+    }
+}
+
 PPExecutionPlan PPExecutor::receivePlan(torch::Tensor& plan_payload) {
     RTP_LLM_PROFILE_SCOPE("executor.pp.recv_plan");
     plan_payload = receiveObject();
     auto plan    = pp_serialization::deserializePlan(plan_payload);
+    validateCachePayloadOrder(plan.model_input);
     if (plan.model_input.shutdown) {
         RTP_LLM_LOG_INFO("received pipeline shutdown sentinel from previous stage");
     }
@@ -342,7 +350,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
     GptModelInitParams model_init_params(
         {params.gpt_weights,
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
-         cache_manager_ ? std::make_optional(cache_manager_->getMainModelGroupedCacheLayerLayout()) : std::nullopt,
+         cache_manager_ ? std::make_optional(cache_manager_->getGroupedCacheLayerLayout(params.model_id)) : std::nullopt,
          params.model_id,
          params.parallelism_config,
          params.hw_kernel_config,
@@ -353,8 +361,9 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
          params.model_config_.max_seq_len,
          params.model_config_.hidden_size,
          cache_manager_,
-         std::nullopt,
          params.model_config_.hc_mult});
+    model_init_params.layer_offset =
+        stageLayerRange(parallelism_config_, parallelism_config_.pp_rank, params.model_config_.num_layers).begin;
     model_init_params.owns_py_model    = !warm_up_;
     model_init_params.metrics_reporter = metrics_reporter_;
 
@@ -380,7 +389,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             draft_vocab_size_ = draft_params->model_config_.vocab_size;
             std::optional<GroupedCacheLayerLayout> draft_cache_layer_layout;
             if (cache_manager_) {
-                draft_cache_layer_layout = cache_manager_->getMTPModuleGroupedCacheLayerLayout(0);
+                draft_cache_layer_layout = cache_manager_->getGroupedCacheLayerLayout(draft_params->model_id);
             }
 
             GptModelInitParams draft_init_params({draft_params->gpt_weights,
@@ -399,7 +408,6 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
                                                   draft_params->model_config_.max_seq_len,
                                                   draft_params->model_config_.hidden_size,
                                                   cache_manager_,
-                                                  std::make_optional(0),
                                                   draft_params->model_config_.hc_mult});
             draft_init_params.metrics_reporter = metrics_reporter_;
 
@@ -435,8 +443,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             } else {
                 RTP_LLM_LOG_WARNING("py_sp_model is None — draft model will not be initialized (test mode)");
             }
-            /** Runtime uses active module 0. */
-            break;
+            break;  // Only the first draft module is active.
         }
         const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
         d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
@@ -834,7 +841,7 @@ void PPExecutor::broadcastPostRejectionInputs(GptModelInputs& draft_input) {
 
 GptModelOutputs PPExecutor::forwardDraftModel(ModelBase& draft_model, GptModelInputs& draft_input) {
     if (cache_manager_) {
-        mtp::applyCacheStrideToModelInput(draft_input, cache_manager_->getMTPModuleCacheConfig(0));
+        mtp::applyCacheStrideToModelInput(draft_input, cache_manager_->cacheConfig(), draft_model.model_id_);
     }
     if (model_inputs_logger_) {
         model_inputs_logger_->log(draft_input, ModelInputsModelRole::DRAFT, draft_model.model_id_);
@@ -1160,6 +1167,7 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
             tpSyncModelInputs(plan.model_input, parallelism_config_);
             executor_collector.tp_sync_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
         }
+        validateCachePayloadOrder(plan.model_input);
         plan_payload = pp_serialization::serializePlan(plan);
         if (isStageRoot()) {
             execution_snapshot = PPBatchStreamProcessor::captureExecution(stream_groups);

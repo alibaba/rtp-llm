@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadOperation.h"
 
@@ -223,7 +224,7 @@ std::shared_ptr<const CacheTopology> makeTopology(std::vector<CacheGroupType> ty
 
 void initBackend(ManualBackend& backend, const DeviceBlockPoolPtr& pool) {
     RTP_LLM_CHECK(backend.init(
-        makeTopology(), {{"group_0", pool}}, [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
+        *test::cacheConfigForModule(*makeTopology()), {{"group_0", pool}}));
 }
 
 void initBackend(ManualBackend&                         backend,
@@ -235,7 +236,7 @@ void initBackend(ManualBackend&                         backend,
         RTP_LLM_CHECK(pools_by_tag.emplace(topology->groupTags()[i], pools[i]).second);
     }
     RTP_LLM_CHECK(backend.init(
-        topology, std::move(pools_by_tag), [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
+        *test::cacheConfigForModule(*topology), std::move(pools_by_tag)));
 }
 
 StorageRequest makeRequest(size_t key_count) {

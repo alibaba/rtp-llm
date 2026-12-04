@@ -20,13 +20,14 @@ protected:
                                  const std::vector<CacheGroupType>& group_types,
                                  const std::vector<int32_t>&        block_ids_g0,
                                  const std::vector<int64_t>&        cache_keys_input) {
-        KVCacheResource resource;
+        KVCacheResource               resource;
         std::vector<std::vector<int>> layer_group_ids;
         for (int group_id : layer_to_group) {
             layer_group_ids.push_back({group_id});
         }
-        topology_ = test::makeTestCacheTopology(group_num, layer_num, layer_group_ids, 1, group_types);
-        resource.initGroups(topology_);
+        topology_     = test::makeTestCacheTopology(group_num, layer_num, layer_group_ids, 1, group_types);
+        cache_config_ = test::cacheConfigForModule(*topology_);
+        resource.initGroups(*cache_config_);
         auto& blocks = resource.mutableBlockIds(resource.groupTags().at(0));
         blocks.assign(block_ids_g0);
         resource.cacheKeys() = cache_keys_input;
@@ -42,7 +43,8 @@ protected:
         std::vector<int>            layer_to_group = {0, 1};
         std::vector<CacheGroupType> group_types    = {CacheGroupType::FULL, CacheGroupType::LINEAR};
         topology_                                  = test::makeTestCacheTopology(2, 2, {{0}, {1}}, 1, group_types);
-        resource.initGroups(topology_);
+        cache_config_                              = test::cacheConfigForModule(*topology_);
+        resource.initGroups(*cache_config_);
         resource.mutableBlockIds(resource.groupTags().at(0)).assign(full_block_ids);
         resource.mutableBlockIds(resource.groupTags().at(1)).assign(linear_block_ids);
         resource.cacheKeys() = cache_keys_input;
@@ -50,12 +52,40 @@ protected:
     }
 
     std::shared_ptr<const CacheTopology> topology_;
+    std::shared_ptr<const CacheConfig>   cache_config_;
 };
+
+TEST_F(LayerCacheBufferUtilFilterTest, DraftRouteUsesItsOwnBlocksAndStageLayer) {
+    auto topology = test::makeTestCacheTopology(1, 1, {{0}});
+    auto config   = *test::cacheConfigForModule(*topology);
+    config.addDraftTopology(topology->groups(), topology->layers());
+    KVCacheResource resource;
+    resource.initGroups(config);
+    resource.cacheKeys() = {101};
+    resource.mutableBlockIds("group0").assign({5});
+    resource.mutableBlockIds("mtp.1.group0").assign({9});
+
+    auto buffers = LayerCacheBufferUtil::convertTagForRoute(resource, config, "mtp.1.group0", {0}, 0, 1);
+    ASSERT_TRUE(buffers.ok()) << buffers.status().ToString();
+    ASSERT_EQ(buffers.value().size(), 1u);
+    EXPECT_EQ(buffers.value().front()->getLayerId(), 1);
+    EXPECT_EQ(buffers.value().front()->cacheTag(), "mtp.1.group0");
+    EXPECT_EQ(buffers.value().front()->getBlockId(101), 9);
+
+    auto remote_config = *test::cacheConfigForModule(*topology);
+    remote_config.addDraftTopology(topology->groups(), topology->layers());
+    // Non-owner stage: the window does not cover the draft module.
+    remote_config.global_layer_begin = 0;
+    remote_config.stage_layer_count  = remote_config.mainLayerNum();
+    auto remote = LayerCacheBufferUtil::convertTagForRoute(resource, remote_config, "mtp.1.group0", {0}, 0, 1);
+    ASSERT_TRUE(remote.ok()) << remote.status().ToString();
+    EXPECT_TRUE(remote.value().empty());
+}
 
 TEST_F(LayerCacheBufferUtilFilterTest, FullGroupAllValidBlocks) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10, 11, 12}, {100, 101, 102});
 
-    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *topology_, 0, 0, -1);
+    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *cache_config_, 0, 0, -1);
     ASSERT_TRUE(conversion.ok()) << conversion.status().ToString();
     auto results = std::move(conversion.value());
     ASSERT_EQ(results.size(), 1u);
@@ -69,7 +99,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, FullGroupAllValidBlocks) {
 TEST_F(LayerCacheBufferUtilFilterTest, FullGroupSkipsNullBlocks) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10, -1, 12}, {100, 101, 102});
 
-    auto results = LayerCacheBufferUtil::convertLayer(resource, *topology_, 0, 0, -1);
+    auto results = LayerCacheBufferUtil::convertLayer(resource, *cache_config_, 0, 0, -1);
     ASSERT_TRUE(results.ok()) << results.status().ToString();
     ASSERT_EQ(results.value().size(), 1u);
     EXPECT_EQ(results.value().front()->blockIdMap().size(), 2u);
@@ -81,7 +111,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, FullGroupSkipsNullBlocks) {
 TEST_F(LayerCacheBufferUtilFilterTest, LinearGroupOnlyLastValidBlock) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::LINEAR}, {-1, -1, 25}, {100, 101, 102});
 
-    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *topology_, 0, 0, -1);
+    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *cache_config_, 0, 0, -1);
     ASSERT_TRUE(conversion.ok()) << conversion.status().ToString();
     auto results = std::move(conversion.value());
     ASSERT_EQ(results.size(), 1u);
@@ -93,7 +123,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, LinearGroupOnlyLastValidBlock) {
 TEST_F(LayerCacheBufferUtilFilterTest, LinearGroupMixedValidOnlyTakesLast) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::LINEAR}, {18, -1, 25}, {100, 101, 102});
 
-    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *topology_, 0, 0, -1);
+    auto conversion = LayerCacheBufferUtil::convertLayer(resource, *cache_config_, 0, 0, -1);
     ASSERT_TRUE(conversion.ok()) << conversion.status().ToString();
     auto results = std::move(conversion.value());
     ASSERT_EQ(results.size(), 1u);
@@ -106,7 +136,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, LinearGroupMixedValidOnlyTakesLast) {
 TEST_F(LayerCacheBufferUtilFilterTest, AllNullBlocksReturnsEmpty) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::LINEAR}, {-1, -1, -1}, {100, 101, 102});
 
-    auto results = LayerCacheBufferUtil::convertLayer(resource, *topology_, 0, 0, -1);
+    auto results = LayerCacheBufferUtil::convertLayer(resource, *cache_config_, 0, 0, -1);
     ASSERT_TRUE(results.ok()) << results.status().ToString();
     EXPECT_TRUE(results.value().empty());
 }
@@ -114,7 +144,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, AllNullBlocksReturnsEmpty) {
 TEST_F(LayerCacheBufferUtilFilterTest, RouteProjectionRejectsNullBlock) {
     auto resource = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10, -1}, {100, 101});
 
-    auto results = LayerCacheBufferUtil::convertTagForRoute(resource, *topology_, "group0", {0, 1}, 0, 1);
+    auto results = LayerCacheBufferUtil::convertTagForRoute(resource, *cache_config_, "group0", {0, 1}, 0, 1);
 
     EXPECT_TRUE(results.value().empty());
     ASSERT_FALSE(results.ok());
@@ -133,7 +163,8 @@ TEST_F(LayerCacheBufferUtilFilterTest, SwaPhysicalTailMatchesPublicationForCpFou
         std::iota(keys.begin(), keys.end(), 1000);
         topology_ = test::makeTestCacheTopology(1, 1, {{0}}, 64, {CacheGroupType::SWA});
         KVCacheResource resource;
-        resource.initGroups(topology_);
+        cache_config_ = test::cacheConfigForModule(*topology_);
+        resource.initGroups(*cache_config_);
         resource.mutableBlockIds(resource.groupTags().at(0)).assign(blocks);
         resource.cacheKeys()            = keys;
         const auto&               group = topology_->group("group0");
@@ -204,7 +235,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, ConvertWithLayerAttnTypes) {
                                          {-1, -1, 25},  // LINEAR group blocks
                                          {100, 101, 102});
 
-    auto conversion = LayerCacheBufferUtil::convert(resource, *topology_);
+    auto conversion = LayerCacheBufferUtil::convert(resource, *cache_config_);
     ASSERT_TRUE(conversion.ok()) << conversion.status().ToString();
     auto results = std::move(conversion.value());
 
@@ -225,7 +256,7 @@ TEST_F(LayerCacheBufferUtilFilterTest, ConvertSkipsAllNullLinearGroup) {
                                          {-1, -1, -1},  // all null
                                          {100, 101, 102});
 
-    auto results = LayerCacheBufferUtil::convert(resource, *topology_);
+    auto results = LayerCacheBufferUtil::convert(resource, *cache_config_);
     ASSERT_TRUE(results.ok()) << results.status().ToString();
     ASSERT_EQ(results.value().size(), 1u);
     EXPECT_EQ(results.value().front()->getLayerId(), 0);
@@ -234,12 +265,12 @@ TEST_F(LayerCacheBufferUtilFilterTest, ConvertSkipsAllNullLinearGroup) {
 
 TEST_F(LayerCacheBufferUtilFilterTest, NonEmptyRouteRejectsEmptyResourceAndDuplicateKeys) {
     auto empty = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {}, {});
-    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(empty, *topology_, "group0", {0}, 0, 1).ok());
+    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(empty, *cache_config_, "group0", {0}, 0, 1).ok());
     auto duplicate = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10, 11}, {100, 100});
-    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(duplicate, *topology_, "group0", {0, 1}, 0, 1).ok());
+    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(duplicate, *cache_config_, "group0", {0, 1}, 0, 1).ok());
     auto missing = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10}, {100, 101});
-    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(missing, *topology_, "group0", {0, 1}, 0, 1).ok());
-    auto no_work = LayerCacheBufferUtil::convertTagForRoute(missing, *topology_, "group0", {}, 0, 1);
+    EXPECT_FALSE(LayerCacheBufferUtil::convertTagForRoute(missing, *cache_config_, "group0", {0, 1}, 0, 1).ok());
+    auto no_work = LayerCacheBufferUtil::convertTagForRoute(missing, *cache_config_, "group0", {}, 0, 1);
     ASSERT_TRUE(no_work.ok());
     EXPECT_TRUE(no_work.value().empty());
 }
@@ -257,10 +288,10 @@ TEST_F(LayerCacheBufferUtilFilterTest, CpOwnershipFilteringDoesNotHideRequiredMi
 }
 
 TEST_F(LayerCacheBufferUtilFilterTest, CpInventorySkipsOwnedNullButRouteRejectsIt) {
-    auto resource = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {-1, 12}, {100, 101, 102, 103});
-    auto group = topology_->group("group0");
+    auto resource           = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {-1, 12}, {100, 101, 102, 103});
+    auto group              = topology_->group("group0");
     group.policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
-    auto inventory = LayerCacheBufferUtil::convertLayerTag(resource, group, 0, 0, -1, 1, 2);
+    auto inventory          = LayerCacheBufferUtil::convertLayerTag(resource, group, 0, 0, -1, 1, 2);
     ASSERT_TRUE(inventory.ok()) << inventory.status().ToString();
     ASSERT_NE(inventory.value(), nullptr);
     ASSERT_EQ(inventory.value()->blockIdMap().size(), 1u);
@@ -274,9 +305,9 @@ TEST_F(LayerCacheBufferUtilFilterTest, CpInventorySkipsOwnedNullButRouteRejectsI
 
 TEST_F(LayerCacheBufferUtilFilterTest, InventoryStillRejectsMalformedBlockTables) {
     auto missing = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {10}, {100, 101});
-    EXPECT_FALSE(LayerCacheBufferUtil::convertLayer(missing, *topology_, 0, 0, -1).ok());
+    EXPECT_FALSE(LayerCacheBufferUtil::convertLayer(missing, *cache_config_, 0, 0, -1).ok());
     auto invalid = makeResource(1, 1, {0}, {CacheGroupType::FULL}, {-2}, {100});
-    EXPECT_FALSE(LayerCacheBufferUtil::convertLayer(invalid, *topology_, 0, 0, -1).ok());
+    EXPECT_FALSE(LayerCacheBufferUtil::convertLayer(invalid, *cache_config_, 0, 0, -1).ok());
 }
 
 class CheckedBlockConverter: public LayerBlockConverter {

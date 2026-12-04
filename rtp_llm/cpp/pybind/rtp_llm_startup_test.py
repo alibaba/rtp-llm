@@ -9,8 +9,12 @@ from types import SimpleNamespace
 
 
 class _FailingProposal:
+    # Startup preparation reads the proposal before constructing the engine;
+    # sp_type is the first attribute the C++ init path touches. The startup
+    # funnel wraps attribute failures as RuntimeError with the original
+    # Python message embedded (same contract as initModel).
     @property
-    def model(self):
+    def sp_type(self):
         raise NotImplementedError("startup Python exception sentinel")
 
 
@@ -48,10 +52,12 @@ def _run_failure_case(case):
     )
     proposal = None
     if case == "python":
-        # Preparation reads the proposal before constructing the engine.
+        # Preparation reads the proposal before constructing the engine; the
+        # startup funnel wraps the raised Python exception as RuntimeError
+        # with the original message embedded.
         # The RPC port is read later, after SCR releases the service.
         proposal = _FailingProposal()
-        error_type = NotImplementedError
+        error_type = RuntimeError
         error_text = "startup Python exception sentinel"
     else:
         # LocalRpcServer rejects the invalid cooldown before allocating a GPU.

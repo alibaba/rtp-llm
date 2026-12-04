@@ -56,7 +56,7 @@ Layout deriveLayout(const CacheConfig& config, bool full) {
     result.name            = full ? "full" : "prefill_cp4_no_spec_swa";
     const auto type        = full ? CacheGroupType::FULL : CacheGroupType::SWA;
     size_t     pool_offset = 0, member = 0;
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         if (!group.policy.enable_prefix_reuse || group.policy.group_type != type)
             continue;
         const auto  pool        = DeviceBlockPoolConfigHelper::createConfigForGroup(config, group);

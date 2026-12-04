@@ -80,6 +80,10 @@ TEST(CacheConfigLocalShardingTest, PageRrShardsWithoutQueryCpAndPreservesLegacyD
         par.prefill_cp_config.prefill_cp_size  = 8;
         const auto config = CacheConfigCreator::createWarmupConfig(model, par, 0);
         EXPECT_EQ(config.local_kv_cache_sharded, c.expected);
+        const auto& group = config.group("full");
+        EXPECT_EQ(group.seqSizePerBlock(), 4096u);
+        EXPECT_EQ(group.kernelSeqSizePerBlock(), 128u);
+        EXPECT_EQ(group.cacheKeyTokenStride(), c.expected ? 4096u * c.tp_size : 4096u);
     }
 }
 
@@ -105,9 +109,14 @@ TEST(CacheConfigLocalShardingTest, TargetAndDraftShareOneLocalLayout) {
     SpeculativeExecutionConfig sp;
     sp.gen_num_per_cycle = 3;
     const auto config = CacheConfigCreator::createConfig(target, par, {}, sp, &draft);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
+    ASSERT_EQ((config.moduleCount() - 1), 1u);
     EXPECT_TRUE(config.local_kv_cache_sharded);
-    EXPECT_TRUE(config.mtp_sub_configs[0]->local_kv_cache_sharded);
+    sp.type = SP_TYPE_MTP;
+    const auto mtp = CacheConfigCreator::createConfig(target, par, {}, sp, &draft, /*is_mtp=*/true);
+    ASSERT_EQ(mtp.moduleCount(), 4u);
+    for (size_t module = 0; module < mtp.moduleCount(); ++module) {
+        EXPECT_EQ(mtp.moduleTopology(module).groupForSpec("full").cacheKeyTokenStride(), 4096u * 4);
+    }
 
     draft.use_page_rr_kv_cache = false;
     EXPECT_ANY_THROW(CacheConfigCreator::createConfig(target, par, {}, sp, &draft));
@@ -129,7 +138,7 @@ static CompleteTokenIdsPtr makeTokenIds(int batch_size, int seq_len, int block_s
 static BatchKVCacheResourcePtr makeResource(int batch_size, const CacheConfig& config) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(batch_size);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     return res;
 }
 
@@ -222,8 +231,12 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
             pd.role_type = role;
             pd.cache_store_rdma_mode = false;
             auto config  = finalizeCacheConfig(CacheConfigCreator::createConfig(model, par, {}), 20);
-            EXPECT_EQ(config.group(full.tag).seqSizePerBlock(), 256u);
-            EXPECT_EQ(config.group(swa.tag).seqSizePerBlock(), 512u);
+            const auto& full_group   = config.group(full.tag);
+            const auto& swa_group    = config.group(swa.tag);
+            EXPECT_EQ(full_group.seqSizePerBlock(), 256u);
+            EXPECT_EQ(swa_group.seqSizePerBlock(), 512u);
+            EXPECT_EQ(full_group.cacheKeyTokenStride(), role == RoleType::PREFILL ? 512u : 256u);
+            EXPECT_EQ(swa_group.cacheKeyTokenStride(), 512u);
             RuntimeConfig runtime;
             runtime.worker_grpc_addrs = {"127.0.0.1:12345", "127.0.0.1:12346"};
             auto manager              = std::make_shared<KVCacheManager>(
@@ -235,13 +248,13 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
             const auto result   = manager->malloc(MallocInfo{resource, tokens});
             ASSERT_TRUE(result.success);
             const size_t full_blocks = role == RoleType::PREFILL ? 2 : 4;
-            EXPECT_EQ(resource->blocksNum(0, full.tag), full_blocks);
-            EXPECT_EQ(resource->kernelBlocks(0, full.tag).size(), full_blocks * 2);
-            EXPECT_TRUE(std::all_of(resource->kernelBlocks(0, full.tag).begin(),
-                                    resource->kernelBlocks(0, full.tag).end(),
+            EXPECT_EQ(resource->blocksNum(0, full_group.tag), full_blocks);
+            EXPECT_EQ(resource->kernelBlocks(0, full_group.tag).size(), full_blocks * 2);
+            EXPECT_TRUE(std::all_of(resource->kernelBlocks(0, full_group.tag).begin(),
+                                    resource->kernelBlocks(0, full_group.tag).end(),
                                     [](int id) { return id > 0; }));
-            EXPECT_EQ(resource->blocksNum(0, swa.tag), 2u);
-            EXPECT_EQ(resource->kernelBlocks(0, swa.tag).size(), 2u);
+            EXPECT_EQ(resource->blocksNum(0, swa_group.tag), 2u);
+            EXPECT_EQ(resource->kernelBlocks(0, swa_group.tag).size(), 2u);
             manager->free(FreeInfo{resource, tokens});
         }
     }
@@ -415,7 +428,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopi
                                                                   /*enable_reuse_cache=*/false,
                                                                   /*target_batch_size=*/2,
                                                                   LinearCachePolicy::KEEP_HISTORY,
-                                                                  "default");
+                                                                  config.groups().front().get().tag);
             const bool copy_last_block = seq_len % block_size != 0;
             EXPECT_EQ(predicted, copy_last_block ? 1 : 0);
             const auto                     available_before = manager->poolCapacities().front().available_blocks;

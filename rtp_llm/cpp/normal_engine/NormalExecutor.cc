@@ -76,7 +76,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                const std::shared_ptr<KVCacheManager>& cache_manager,
                                bool                                   warm_up,
                                bool                                   is_propose,
-                               int                                    propose_model_index,
                                std::function<void()>                  profile_step_start,
                                std::function<void()>                  profile_step_finish,
                                bool                                   allow_cuda_graph,
@@ -93,7 +92,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     wall_tps_reporter_(WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector>(
         params.parallelism_config.tp_rank == 0 && !warm_up && !accuracy_check_mode ? metrics_reporter_ : nullptr)),
     is_propose_(is_propose),
-    propose_model_index_(propose_model_index),
     profile_step_start_(std::move(profile_step_start)),
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
@@ -150,10 +148,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     GptModelInitParams model_init_params(
         {params.gpt_weights,
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
-         cache_manager ?
-             std::make_optional(is_propose_ ? cache_manager->getMTPModuleGroupedCacheLayerLayout(propose_model_index_) :
-                                              cache_manager->getMainModelGroupedCacheLayerLayout()) :
-             std::nullopt,
+         cache_manager ? std::make_optional(cache_manager->getGroupedCacheLayerLayout(params.model_id)) : std::nullopt,
          params.model_id,
          params.parallelism_config,
          params.hw_kernel_config,
@@ -164,7 +159,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          params.model_config_.max_seq_len,
          params.model_config_.hidden_size,
          cache_manager,
-         is_propose_ ? std::make_optional(propose_model_index_) : std::nullopt,
          params.model_config_.hc_mult});
     model_init_params.owns_py_model = !warm_up_ && !accuracy_check_mode_;
     model_init_params.metrics_reporter = metrics_reporter_;
@@ -198,9 +192,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
-        const auto& model_cache_config =
-            is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) : cache_manager->cacheConfig();
-        const size_t runtime_tokens_per_block = model_cache_config.seq_size_per_block;
+        const size_t runtime_tokens_per_block = cache_manager->cacheConfig().seq_size_per_block;
         const size_t max_reserved_step        = params.sp_config.speculativeReserveStep();
         const auto&  topology                 = model_init_params.kv_cache_layer_layout->topology();
         RTP_LLM_CHECK_WITH_INFO(params.model_config_.max_seq_len > 0,
@@ -252,10 +244,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     }
 
     // when warmup, cache manager maybe nullptr
-    const auto& cache_config = cache_manager ?
-                                   (is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) :
-                                                  cache_manager->cacheConfig()) :
-                                   CacheConfig();
+    const auto& cache_config = cache_manager ? cache_manager->cacheConfig() : CacheConfig();
 
     const int async_worker_count = tp_rank_ > 0 || warm_up_ || is_propose_ || accuracy_check_mode ?
                                        0 :

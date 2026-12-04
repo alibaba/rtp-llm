@@ -12,7 +12,7 @@ inline bool writeKVBlockForTest(KVCacheManager&      manager,
                                 const torch::Tensor& k_buffer,
                                 const torch::Tensor& v_buffer) {
     // Basic size/type validation to prevent out-of-bounds copy
-    const auto& group = manager.cacheConfig().topology().soleGroupForLayer(layer_id);
+    const auto& group = manager.cacheConfig().soleGroupForLayer(0, layer_id);
     if (block_index < 0 || static_cast<uint32_t>(block_index) >= group.block_num) {
         RTP_LLM_LOG_WARNING(
             "Invalid block_index: %d, group=%s valid range: [0, %u)", block_index, group.tag.c_str(), group.block_num);

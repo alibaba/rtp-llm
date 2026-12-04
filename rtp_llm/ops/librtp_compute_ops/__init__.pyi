@@ -123,6 +123,8 @@ class CacheGroupType:
 
 class LinearReplayInputs:
     def __init__(self) -> None: ...
+    @property
+    def pool_tags(self) -> list[str]: ...
     slot_ids: torch.Tensor
     active_block_ids: torch.Tensor
     prev_accept_lengths: torch.Tensor
@@ -170,10 +172,6 @@ class LayerKVCache:
     @kv_scale_base.setter
     def kv_scale_base(self, arg0: torch.Tensor) -> None: ...
     linear_replay: LinearReplayLayerCache | None
-    @property
-    def group_id(self) -> int:
-        """Physical cache group index, or -1 for a standalone view."""
-
     @property
     def layer_id(self) -> int:
         """

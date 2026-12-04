@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadOperation.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 
@@ -90,12 +91,14 @@ TEST(BlockTreeLoaderTest, LocalHostLoadSettlesDespiteBackendFailure) {
     auto                       backend = std::make_shared<ReadFailureBackend>();
     StorageBackend::PoolsByTag pools;
     for (const auto& group : environment->groups) {
+        RTP_LLM_LOG_INFO("DBG env group tags=%zu pools=%zu", group->groupTags().size(), group->devicePools().size());
         for (size_t member = 0; member < group->groupTags().size(); ++member) {
             pools.emplace(group->groupTags()[member], group->devicePools()[member]);
         }
     }
-    ASSERT_TRUE(backend->init(
-        environment->topology, pools, [](int, const std::string&, int) { return std::vector<BlockInfo>{}; }));
+    // Copy the pools into the backend: the handle loop below still reads
+    // this map after init (the pre-move upstream behavior).
+    ASSERT_TRUE(backend->init(*test::cacheConfigForModule(*environment->topology), pools));
     environment->cache->loader_.storage_backend_ = backend;
     CacheKeysType keys                           = environment->keys;
     keys.push_back(keys.back() + 1);
@@ -445,11 +448,12 @@ TEST(BlockTreeLoaderTest, PrefixValidatorClipsHybridHostMatchWithoutReferencingL
         linear_access_before.push_back(node->group_set_resources[2].candidate_meta.last_access_seq);
     }
 
-    auto result = cache->match(keys,
-                                  [](size_t blocks) { return blocks <= 2; },
-                                  /*enable_storage_backend=*/true,
-                                  /*request_id=*/std::nullopt,
-                                  /*skip_linear=*/true);
+    auto result = cache->match(
+        keys,
+        [](size_t blocks) { return blocks <= 2; },
+        /*enable_storage_backend=*/true,
+        /*request_id=*/std::nullopt,
+        /*skip_linear=*/true);
     ASSERT_NE(result.async_context, nullptr);
     EXPECT_EQ(result.matched_device_blocks, 0u);
     EXPECT_EQ(result.async_context->localMatchedBlocks(), 2u);
@@ -509,21 +513,23 @@ TEST(BlockTreeLoaderTest, TailOnlyMatchStillRequiresValidPrefixAndSwaWindow) {
     auto ordinary = cache->match(keys);
     EXPECT_EQ(ordinary.matched_device_blocks, 0u);
     EXPECT_EQ(ordinary.async_context, nullptr);
-    auto rejected = cache->match(keys,
-                                      [](size_t blocks) { return blocks > 2; },
-                                      /*enable_storage_backend=*/true,
-                                      /*request_id=*/std::nullopt,
-                                      /*skip_linear=*/true);
+    auto rejected = cache->match(
+        keys,
+        [](size_t blocks) { return blocks > 2; },
+        /*enable_storage_backend=*/true,
+        /*request_id=*/std::nullopt,
+        /*skip_linear=*/true);
     EXPECT_EQ(rejected.matched_device_blocks, 0u);
     EXPECT_EQ(rejected.async_context, nullptr);
     EXPECT_EQ(full->hostPool()->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
     EXPECT_EQ(swa->hostPool()->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
 
-    auto accepted = cache->match(keys,
-                                      [](size_t blocks) { return blocks <= 2; },
-                                      /*enable_storage_backend=*/true,
-                                      /*request_id=*/std::nullopt,
-                                      /*skip_linear=*/true);
+    auto accepted = cache->match(
+        keys,
+        [](size_t blocks) { return blocks <= 2; },
+        /*enable_storage_backend=*/true,
+        /*request_id=*/std::nullopt,
+        /*skip_linear=*/true);
     ASSERT_NE(accepted.async_context, nullptr);
     EXPECT_EQ(accepted.async_context->localMatchedBlocks(), 2u);
     for (const auto& desc : accepted.async_context->loadDescs()) {
@@ -567,12 +573,13 @@ TEST(BlockTreeLoaderTest, TailOnlyBackendMatchKeepsPrefixValidatorAndSkipsLinear
     config.enable_remote_cache = true;
     auto cache                 = block_tree_cache_test::makeBlockTreeCacheForTest(groups, config, backend);
     ASSERT_NE(cache, nullptr);
-    const CacheKeysType keys = {100, 200, 300, 400};
-    auto result  = cache->match(keys,
-                               [](size_t blocks) { return blocks <= 1 || blocks >= 4; },
-                               /*enable_storage_backend=*/true,
-                               /*request_id=*/std::nullopt,
-                               /*skip_linear=*/true);
+    const CacheKeysType keys   = {100, 200, 300, 400};
+    auto                result = cache->match(
+        keys,
+        [](size_t blocks) { return blocks <= 1 || blocks >= 4; },
+        /*enable_storage_backend=*/true,
+        /*request_id=*/std::nullopt,
+        /*skip_linear=*/true);
     auto context = result.async_context;
     ASSERT_NE(context, nullptr);
     ASSERT_TRUE(context->needBackendMatch());
@@ -1402,11 +1409,11 @@ TEST(BlockTreeLoaderTest, FailedLoadPreparationRollsBackBeforeFailureIsPublished
     env->evictAll(Tier::DEVICE);
     auto context = env->cache->match(env->keys).async_context;
     ASSERT_NE(context, nullptr);
-    const auto refs          = bindTargets(*env, context);
+    const auto refs = bindTargets(*env, context);
     ASSERT_GT(context->newLoadIndices().size(), 1u);
     const auto& desc = context->loadDescs()[context->newLoadIndices().back()];
     desc.node->group_set_resources[desc.group_set_id].transfer_state = GroupSetTransferState::LOADING;
-    size_t     notifications = 0;
+    size_t notifications                                             = 0;
     context->onDone([&](ErrorInfo error) {
         EXPECT_FALSE(error.ok());
         for (const auto& group : env->groups) {
@@ -2864,7 +2871,7 @@ TEST(BlockTreeLoaderTest, NonOwnerLoadKeepsRemovedNodesPendingUntilLastUserFinis
                 ASSERT_TRUE(engine->waitForBatches(2));
             }
             {
-                std::lock_guard<std::mutex> lock(env->cache->mutex_);
+                std::lock_guard<std::mutex>        lock(env->cache->mutex_);
                 BlockTreeEvictor::DropBatchContext context;
                 while (auto task = env->cache->evictor_.chooseDropTask(0, source, context)) {
                     env->cache->evictor_.runDropTask(std::move(*task));

@@ -86,7 +86,7 @@ static CacheConfig makeTinyMultiPoolHybridConfig(uint32_t       linear_block_num
 
     const auto linear_stride = linear_spec->block_size_bytes();
     const auto full_stride   = full_spec->block_size_bytes();
-    config.setGroupBlockLayout({linear_tag, resolved_second_tag},
+    test::applyGroupBlockLayout(config, {linear_tag, resolved_second_tag},
                                {linear_block_num, full_block_num},
                                {linear_stride, full_stride},
                                {0, 0});
@@ -118,7 +118,7 @@ static CacheConfig makeTinyFullSwaMultiPoolHybridConfig(uint32_t full_block_num 
 
     const size_t full_stride = full_spec->block_size_bytes();
     const size_t swa_stride  = swa_spec->block_size_bytes();
-    config.setGroupBlockLayout({"full", "swa"}, {full_block_num, swa_block_num}, {full_stride, swa_stride}, {0, 0});
+    test::applyGroupBlockLayout(config, {"full", "swa"}, {full_block_num, swa_block_num}, {full_stride, swa_stride}, {0, 0});
     return config;
 }
 
@@ -345,20 +345,16 @@ static CacheConfig makeTinyDSV4HybridPoolConfig(uint32_t block_num = 8) {
 }
 
 static void setExplicitBlocksForGroup(CacheConfig& config, const std::string& tag, uint32_t block_num) {
-    ASSERT_NO_THROW(config.group(tag));
-    auto groups = config.groups();
-    for (auto& group : groups) {
-        if (group.tag == tag) {
-            group.policy.explicit_block_num     = block_num;
-            group.policy.charge_to_paged_budget = block_num > 0;
-        }
-    }
-    config.setTopology(std::move(groups), config.topology().layers());
+    auto  groups                  = config.moduleTopology(0).groups();
+    auto& policy                  = groups.at(config.requestRow(tag)).policy;
+    policy.explicit_block_num     = block_num;
+    policy.charge_to_paged_budget = block_num > 0;
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
 }
 
 // Only explicitly sized pools opt into pinned host memory.
 static std::vector<std::string> setPinnedHostPlacementForExplicitIndependentGroups(CacheConfig& config) {
-    auto                     groups = config.groups();
+    auto                     groups = config.moduleTopology(0).groups();
     std::vector<std::string> pinned_tags;
     for (auto& group : groups) {
         if (group.policy.explicit_block_num > 0) {
@@ -367,23 +363,18 @@ static std::vector<std::string> setPinnedHostPlacementForExplicitIndependentGrou
             pinned_tags.push_back(group.tag);
         }
     }
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
     return pinned_tags;
 }
 
 static void setGroupReservable(CacheConfig& config, const std::string& tag, bool reservable) {
-    ASSERT_NO_THROW(config.group(tag));
-    auto groups = config.groups();
-    for (auto& group : groups) {
-        if (group.tag == tag) {
-            group.policy.reservable = reservable;
-        }
-    }
-    config.setTopology(std::move(groups), config.topology().layers());
+    auto groups = config.moduleTopology(0).groups();
+    groups.at(config.requestRow(tag)).policy.reservable = reservable;
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
 }
 
 static std::string firstExplicitGroup(const CacheConfig& config) {
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         if (group.policy.explicit_block_num > 0) {
             return group.tag;
         }
@@ -418,7 +409,7 @@ static CompleteTokenIdsPtr makeCompleteTokenIds(int batch_size, int seq_length, 
 static BatchKVCacheResourcePtr makeBatchResource(int batch_size, const CacheConfig& config) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(batch_size);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     return res;
 }
 
@@ -574,7 +565,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputeDetachesPerPoolAndRollsBa
         pools[group]->incTreeRef(*block, BlockTreeRefType::CACHE);
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
             pools[group]->incRef(*block);
-            resource->mutableBlockIds(batch, config.groupTags()[group]).assign({*block});
+            resource->mutableBlockIds(batch, config.groups()[group].get().tag).assign({*block});
         }
     }
     // Identical IDs in independent pools must be tracked separately.
@@ -588,16 +579,16 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputeDetachesPerPoolAndRollsBa
     for (int group = 0; group < 2; ++group) {
         EXPECT_EQ(pools[group]->refCount(old_blocks[group]), 3u);
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
-            EXPECT_EQ(resource->blocks(batch, config.groupTags()[group])[0], old_blocks[group]);
+            EXPECT_EQ(resource->blocks(batch, config.groups()[group].get().tag)[0], old_blocks[group]);
         }
     }
     pools[1]->decRef(*held_blocks);
 
     ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(resource, 0));
     for (int group = 0; group < 2; ++group) {
-        const auto replacement = resource->blocks(0, config.groupTags()[group])[0];
+        const auto replacement = resource->blocks(0, config.groups()[group].get().tag)[0];
         EXPECT_NE(replacement, old_blocks[group]);
-        EXPECT_EQ(resource->blocks(1, config.groupTags()[group])[0], replacement);
+        EXPECT_EQ(resource->blocks(1, config.groups()[group].get().tag)[0], replacement);
         EXPECT_EQ(pools[group]->refCount(replacement), 2u);
         EXPECT_EQ(pools[group]->refCount(old_blocks[group]), 1u);
     }
@@ -620,14 +611,14 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputeReplacesFrozenLoadTargets
         ASSERT_TRUE(block.has_value());
         old_blocks.push_back(*block);
         pools[group]->incRef(*block);
-        resource->mutableBlockIds(0, config.groupTags()[group]).assign({*block});
+        resource->mutableBlockIds(0, config.groups()[group].get().tag).assign({*block});
         pools[group]->incTreeRef(*block, BlockTreeRefType::LOAD);
         pools[group]->freezeBlock(*block);
         pools[group]->decTreeRef(*block, BlockTreeRefType::LOAD);
     }
     ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(resource, 0));
     for (size_t group = 0; group < pools.size(); ++group) {
-        EXPECT_NE(resource->blocks(0, config.groupTags()[group])[0], old_blocks[group]);
+        EXPECT_NE(resource->blocks(0, config.groups()[group].get().tag)[0], old_blocks[group]);
         EXPECT_EQ(pools[group]->refCount(old_blocks[group]), 1u);
         EXPECT_EQ(pools[group]->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
         EXPECT_EQ(pools[group]->referencedBlocksNum(BlockTreeRefType::FROZEN), 1u);
@@ -671,10 +662,10 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputePreservesCompactCpReadyPr
             config.layer_num = 1;
             config.seq_size_per_block               = context.seq_size_per_block;
             config.fromGroupedSpecs({spec}, {{0}}, {CacheGroupType::SWA}, {tag}, {SpecBuilder::groupPolicy(desc)});
-            config.setGroupBlockLayout({tag}, {8}, {spec->block_size_bytes()}, {0});
+            test::applyGroupBlockLayout(config, {tag}, {8}, {spec->block_size_bytes()}, {0});
             ASSERT_EQ(config.group(tag).seqSizePerBlock(), device_ready_reuse_length);
             auto mapper = std::make_shared<CPSlotMapper>(0, cp_size, context.seq_size_per_block);
-            ASSERT_TRUE(mapper->compactLastRankGroup(config, tag));
+            ASSERT_EQ(mapper->layoutForGroup(config.group(tag)).mapping, CpBlockMappingMode::COMPACT_LAST_RANK);
             auto allocator = makeAllocator(config, RoleType::PREFILL);
             ASSERT_TRUE(allocator->init());
             allocator->setCPSlotMapper(mapper);
@@ -717,7 +708,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, LinearReplayReservesOnlyTheCurrent
     // MTP Verify reconstructs the accepted LINEAR state in its replay log;
     // proposal slots are needed by FULL attention, not by the LINEAR pool.
     auto config = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/4, /*full_block_num=*/8);
-    config.linear_replay.group_ids = {static_cast<int>(config.topology().groupIdForTag("linear"))};
+    config.linear_replay.group_tags = {"linear"};
     auto allocator = makeAllocator(config, RoleType::DECODE);
     ASSERT_TRUE(allocator->init());
 
@@ -1224,17 +1215,17 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, ConvertIndexToAddrAndBufferByGroup
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
-    const auto& group_tag      = config.soleGroupForLayer(0).tag;
-    auto        addr_default   = allocator->convertIndexToAddr(/*layer_id=*/0, group_tag, /*block_id=*/1);
+    const auto& tag       = config.soleGroupForLayer(0, 0).tag;
+    auto        addr_default   = allocator->convertIndexToAddr(/*layer_id=*/0, tag, /*block_id=*/1);
     auto        addr_via_layer = allocator->convertIndexToAddr(/*layer_id=*/0, /*block_id=*/1);
     EXPECT_EQ(addr_default.kv_addr, addr_via_layer.kv_addr);
 
-    auto bufs_default = allocator->convertIndexToBuffer(/*layer_id=*/0, group_tag, /*block_id=*/1);
+    auto bufs_default = allocator->convertIndexToBuffer(/*layer_id=*/0, tag, /*block_id=*/1);
     ASSERT_FALSE(bufs_default.empty());
     EXPECT_NE(bufs_default[0].addr, nullptr);
 
     auto bufs_partitioned = allocator->convertIndexToBuffer(
-        /*layer_id=*/0, group_tag, /*block_id=*/1, /*partition_count=*/1, /*partition_id=*/0);
+        /*layer_id=*/0, tag, /*block_id=*/1, /*partition_count=*/1, /*partition_id=*/0);
     ASSERT_FALSE(bufs_partitioned.empty());
     EXPECT_NE(bufs_partitioned[0].addr, nullptr);
 }
@@ -1245,19 +1236,14 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, AllLayerCacheBaseExposesPerLayerAn
     ASSERT_TRUE(allocator->init());
 
     auto layout = allocator->allLayerCacheBase();
-    ASSERT_EQ(layout.topology().layers().size(), config.topology().layers().size());
-    for (const auto& layer : config.topology().layers()) {
-        EXPECT_EQ(layout.topology().layer(layer.layer_id).group_tags, layer.group_tags);
+    EXPECT_EQ(layout.size(), config.groups().size());
+    for (const GroupBase& group : config.groups()) {
+        EXPECT_EQ(layout.at(group.tag).size(), static_cast<size_t>(config.moduleTopology(0).layers().size()));
     }
-    for (const auto& group : config.topology().groups()) {
-        EXPECT_EQ(layout.topology().group(group.tag).policy.group_type, group.policy.group_type);
-    }
-    EXPECT_EQ(layout.groups().size(), static_cast<size_t>(config.groupNums()));
-    for (size_t i = 0; i < static_cast<size_t>(config.layer_all_num()); ++i) {
-        const auto& layer = layout.topology().layer(static_cast<int>(i));
+    for (const auto& layer : config.moduleTopology(0).layers()) {
         ASSERT_FALSE(layer.group_tags.empty());
         for (const auto& tag : layer.group_tags) {
-            EXPECT_TRUE(layout.group(tag).hasLayer(i)) << "layer " << i << " tag=" << tag;
+            EXPECT_TRUE(layout.at(tag).hasLayer(layer.layer_id)) << "layer " << layer.layer_id << " tag=" << tag;
         }
     }
 }
@@ -1286,7 +1272,7 @@ static CacheConfig makeTwoFullPoolConfig() {
     auto a                    = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "a");
     auto b                    = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "b");
     config.fromGroupedSpecs({a, b}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"a", "b"});
-    config.setGroupBlockLayout({"a", "b"}, {12, 12}, {a->block_size_bytes(), b->block_size_bytes()}, {0, 0});
+    test::applyGroupBlockLayout(config, {"a", "b"}, {12, 12}, {a->block_size_bytes(), b->block_size_bytes()}, {0, 0});
     return config;
 }
 
@@ -1299,8 +1285,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, MissingEvictCallbackWarnsOnlyForRe
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
     const auto  groups = allocator->cacheGroups();
-    const auto& a      = groups.at(config.topology().groupIdForTag("a"));
-    const auto& b      = groups.at(config.topology().groupIdForTag("b"));
+    const auto& a      = groups.at(config.requestRow("a"));
+    const auto& b      = groups.at(config.requestRow("b"));
     b->setEvictCallback({});
 
     TestLogCapture logs("missing_evict_callback");
@@ -1324,8 +1310,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, SecondMemberEvictionUsesItsOwnFree
     ASSERT_TRUE(seedCompleteBlockTreePath(allocator, {10}).success);
 
     const auto  groups      = allocator->cacheGroups();
-    const auto& first       = groups.at(config.topology().groupIdForTag(tags[0]))->blockPool();
-    const auto& second      = groups.at(config.topology().groupIdForTag(tags[1]));
+    const auto& first       = groups.at(config.requestRow(tags[0]))->blockPool();
+    const auto& second      = groups.at(config.requestRow(tags[1]));
     const auto  first_free  = first->freeBlocksNum();
     const auto  second_free = second->freeBlocksNum();
     // A competing allocation consumes member 0's released block during the joint drop.
@@ -1428,8 +1414,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, PoolMetricsReportReserveBlocks) {
 
     const auto metrics_list = allocator->poolMetrics();
     ASSERT_EQ(metrics_list.size(), 2u);
-    const auto linear_gid = config.topology().groupIdForTag("linear");
-    const auto full_gid   = config.topology().groupIdForTag("full");
+    const auto linear_gid = config.requestRow("linear");
+    const auto full_gid   = config.requestRow("full");
     EXPECT_EQ("linear", metrics_list[linear_gid].pool_name);
     EXPECT_EQ("full", metrics_list[full_gid].pool_name);
     EXPECT_EQ(metrics_list[0].used_blocks, metrics_list[0].total_blocks - metrics_list[0].free_blocks);
@@ -1493,7 +1479,7 @@ expectSameFinalPoolMetrics(const CachePoolMetrics& expected, const CachePoolMetr
 TEST_F(HybridPoolCoordinatorCacheManagerTest, AllPrefixReuseDisabledPoolMetricsFollowAllocatorLifecycle) {
     auto                          config = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/6, /*full_block_num=*/4);
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         policies.push_back(group.policy);
     }
     ASSERT_EQ(policies.size(), 2u);
@@ -1574,7 +1560,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, AllPrefixReuseDisabledPoolMetricsF
         ASSERT_NE(init_metrics, nullptr) << source.pool_name;
 
         const size_t expected_request_blocks =
-            distinctValidBlockCount(batch_res->blocks(0, config.groupTags()[source.pool_index]));
+            distinctValidBlockCount(batch_res->blocks(0, config.groups()[source.pool_index].get().tag));
         ASSERT_EQ(expected_request_blocks, 1u) << source.pool_name;
 
         EXPECT_EQ(metrics_data->block_size_bytes, init_metrics->block_size_bytes) << source.pool_name;
@@ -1826,8 +1812,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, ReserveRatioAndSnapshotsExcludeNon
 
     const auto metrics_list = allocator->poolMetrics();
     ASSERT_EQ(metrics_list.size(), 2u);
-    EXPECT_EQ(metrics_list[config.topology().groupIdForTag("linear")].reserve_blocks, 0u);
-    EXPECT_EQ(metrics_list[config.topology().groupIdForTag("full")].reserve_blocks, allocator->reserveBlocksNum());
+    EXPECT_EQ(metrics_list[config.requestRow("linear")].reserve_blocks, 0u);
+    EXPECT_EQ(metrics_list[config.requestRow("full")].reserve_blocks, allocator->reserveBlocksNum());
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, NonReservableOnlyPoolsHaveDivisionSafeZeroReserveShares) {
@@ -1875,14 +1861,14 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, SharedReuseTailConfigControlsOnlyR
                 SCOPED_TRACE(::testing::Message() << group_reuse << "/" << request_reuse << " tail=" << tail);
                 auto config                    = makeTinySwaMultiPoolHybridConfig(12, 12);
                 config.reuse_cache_tail_blocks = tail;
-                auto groups                    = config.groups();
+                auto groups                    = config.moduleTopology(0).groups();
                 for (auto& group : groups) {
                     group.policy.enable_prefix_reuse = group_reuse;
                     if (group.tag == "swa") {
                         group.policy.sliding_window_size = 8;
                     }
                 }
-                config.setTopology(std::move(groups), config.topology().layers());
+                config.setTopology(std::move(groups), config.moduleTopology(0).layers());
                 auto allocator = makeAllocator(config);
                 ASSERT_TRUE(allocator->init());
                 auto       resource = makeBatchResource(1, config);
@@ -2180,7 +2166,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, InitMallocRollbackFreesPartiallyAl
     const std::string full_tag = "z_full";
     auto              config   = makeTinyMultiPoolHybridConfig(
         /*linear_block_num=*/3, /*full_block_num=*/3, CacheGroupType::FULL, "linear", full_tag);
-    ASSERT_LT(config.topology().groupIdForTag("linear"), config.topology().groupIdForTag(full_tag));
+    ASSERT_LT(config.requestRow("linear"), config.requestRow(full_tag));
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
@@ -2305,7 +2291,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, IncrMallocRollbackFreesPartiallyAl
     const std::string full_tag = "z_full";
     auto              config   = makeTinyMultiPoolHybridConfig(
         /*linear_block_num=*/4, /*full_block_num=*/2, CacheGroupType::FULL, "linear", full_tag);
-    ASSERT_LT(config.topology().groupIdForTag("linear"), config.topology().groupIdForTag(full_tag));
+    ASSERT_LT(config.requestRow("linear"), config.requestRow(full_tag));
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
@@ -2348,7 +2334,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, IncrMallocRollbackRestoresLinearBa
     const std::string full_tag   = "z_full";
     auto config    = makeTinyMultiPoolHybridConfig(
         /*linear_block_num=*/4, /*full_block_num=*/3, CacheGroupType::FULL, linear_tag, full_tag);
-    ASSERT_LT(config.topology().groupIdForTag(linear_tag), config.topology().groupIdForTag(full_tag));
+    ASSERT_LT(config.requestRow(linear_tag), config.requestRow(full_tag));
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
@@ -2502,13 +2488,13 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4HCAStateReuseEnabledAllocatesT
 TEST_F(HybridPoolCoordinatorCacheManagerTest, TokenAggregatorsIgnoreSmallHCAStatePool) {
     auto config = makeDSV4HybridPoolConfig(/*block_num=*/50);
 
-    auto groups = config.groups();
+    auto groups = config.moduleTopology(0).groups();
     for (auto& group : groups) {
         if (group.tag == "hca_state") {
             group.block_num = 2;
         }
     }
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
 
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
@@ -2529,7 +2515,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4ConfigUsesGroupOwnedBytesForPa
 
     size_t expected_non_paged_bytes = 0;
     size_t expected_paged_bytes     = 0;
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const auto type = group.policy.group_type;
         const auto expected_group_bytes =
             config.layerIdsForGroup(group.tag).size() * (group.kvBlockStrideBytes() + group.kvScaleStrideBytes());
@@ -2560,7 +2546,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, ReserveRatioExcludesExplicitIndepe
     for (size_t group_id = 0; group_id < allocator->groupBlockPools().size(); ++group_id) {
         const size_t available = allocator->groupBlockPools()[group_id]->freeBlocksNum();
         all_available += available;
-        if (config.topology().groups()[group_id].policy.explicit_block_num == 0) {
+        if (config.groups()[group_id].get().policy.explicit_block_num == 0) {
             reservable_available += available;
         }
     }
@@ -2580,7 +2566,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4FinalizeBlockNumsUsesHcaStateP
     RuntimeConfig rt;  // unused inside finalizeBlockNums today
     config.finalizeBlockNums(/*global_block_num=*/200, rt);
 
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const uint32_t expected = group.policy.explicit_block_num > 0 ? 50u : 200u;
         EXPECT_EQ(group.block_num, expected) << "group_id=" << group.tag;
     }
@@ -2596,7 +2582,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4FinalizeBlockNumsUsesGlobalBlo
     RuntimeConfig rt;
     config.finalizeBlockNums(/*global_block_num=*/123, rt);
 
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         EXPECT_EQ(group.block_num, 123u);
     }
     EXPECT_EQ(explicitPoolReserveBytes(config), 0u);
@@ -2610,7 +2596,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4GpuHcaStatePoolIncludesFixedRe
     RuntimeConfig rt;
     config.finalizeBlockNums(/*global_block_num=*/200, rt);
 
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const uint32_t expected = group.policy.explicit_block_num > 0 ? 50u : 200u;
         EXPECT_EQ(group.block_num, expected) << "group_id=" << group.tag;
     }
@@ -2633,7 +2619,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4PinnedHcaStatePoolExcludesFixe
     config.finalizeBlockNums(/*global_block_num=*/200, rt);
 
     // Block counts are unaffected by residency: the explicit pool still gets its 50 blocks.
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const uint32_t expected = group.policy.explicit_block_num > 0 ? 50u : 200u;
         EXPECT_EQ(group.block_num, expected) << "gid=" << group.tag;
     }
@@ -2652,7 +2638,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4StateSwaPoolsWithoutExplicitBl
     RuntimeConfig rt;
     config.finalizeBlockNums(/*global_block_num=*/128, rt);
 
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const uint32_t expected = 128u;
         EXPECT_EQ(group.block_num, expected) << "group_id=" << group.tag;
     }
@@ -2689,8 +2675,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4ConvertIndexToAddrByTagRoutesT
 
     // CSA layer (compress_ratio=4) -- pick the first one.
     int csa_layer = -1;
-    for (size_t l = 0; l < config.layer_all_num(); ++l) {
-        const auto& tags = config.topology().layer(static_cast<int>(l)).group_tags;
+    for (size_t l = 0; l < config.moduleTopology(0).layers().size(); ++l) {
+        const auto tags = config.moduleTopology(0).layers().at(static_cast<int>(l)).group_tags;
         if (std::find(tags.begin(), tags.end(), "csa_kv") != tags.end()) {
             csa_layer = static_cast<int>(l);
             break;
@@ -2722,8 +2708,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4ConvertIndexToBufferByTagAndPa
     ASSERT_TRUE(allocator->init());
 
     int csa_layer = -1;
-    for (size_t l = 0; l < config.layer_all_num(); ++l) {
-        const auto& tags = config.topology().layer(static_cast<int>(l)).group_tags;
+    for (size_t l = 0; l < config.moduleTopology(0).layers().size(); ++l) {
+        const auto tags = config.moduleTopology(0).layers().at(static_cast<int>(l)).group_tags;
         if (std::find(tags.begin(), tags.end(), "csa_kv") != tags.end()) {
             csa_layer = static_cast<int>(l);
             break;
@@ -2747,11 +2733,10 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4AllLayerCacheBaseHasPerGroupTe
     ASSERT_TRUE(allocator->init());
 
     auto layout = allocator->allLayerCacheBase();
-    for (size_t l = 0; l < static_cast<size_t>(config.layer_all_num()); ++l) {
-        EXPECT_TRUE(layout.group("swa_kv").hasLayer(l)) << "layer " << l << " missing SWA_KV tensor";
+    for (size_t l = 0; l < static_cast<size_t>(config.moduleTopology(0).layers().size()); ++l) {
+        EXPECT_TRUE(layout.at("swa_kv").hasLayer(l)) << "layer " << l << " missing SWA_KV tensor";
     }
-    EXPECT_EQ(layout.groups().size(), 7u);
-    EXPECT_EQ(layout.topology().groups().size(), 7u);
+    EXPECT_EQ(layout.size(), 7u);
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePrefix) {
@@ -2901,7 +2886,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedEvictionCascadesFromF
         const auto& pool = allocator->groupBlockPools()[group_id];
         if (reclaimed_group_tags.find(config.groupTags()[group_id]) != reclaimed_group_tags.end()) {
             // Sparse groups retain fewer blocks than the full canonical path.
-            EXPECT_EQ(pool->freeBlocksNum(), config.groups()[group_id].block_num - 1) << "group_id=" << group_id;
+            EXPECT_EQ(pool->freeBlocksNum(), config.groups()[group_id].get().block_num - 1) << "group_id=" << group_id;
         } else {
             // Other group types can still own resources below the dropped FULL
             // prefix. Those unreachable descendants are pruned as well.

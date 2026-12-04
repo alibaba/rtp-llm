@@ -370,7 +370,11 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
         dynamic_decode_gate_enabled_ = gate_result.value();
     }
-    initCacheManager(warm_up_result);
+    const ModelConfig* draft_model_config = params.draft_model_config ? &*params.draft_model_config : nullptr;
+    if (!draft_model_config && propose_params_ && propose_params_->draftModel()) {
+        draft_model_config = &propose_params_->getEngineInitParams().model_config_;
+    }
+    initCacheManager(warm_up_result, draft_model_config);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -406,7 +410,6 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             resource_context_.cache_manager,
             false,
             false,
-            0,
             [this]() { step_profiler_.startStep(); },
             [this]() { step_profiler_.finishStep(); },
             true,
@@ -708,7 +711,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
-                executor_.reset(new NormalExecutor(params, nullptr, true, false, 0));
+                executor_.reset(new NormalExecutor(params, nullptr, true, false));
             }
             THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::prefill_warm_up));
             const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
@@ -731,7 +734,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         const auto baseline_allocated = cuda_graph::graphAllocatedBytes();
         const auto baseline_reserved  = cuda_graph::graphReservedBytes();
 
-        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false));
         {
             // NormalGenerateStream snapshots ResourceContext at construction. Bind
             // the same temporary manager used by NormalExecutor so fakeInitKVBlock
@@ -780,7 +783,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         if (parallelism_config.pp_size > 1) {
             executor_.reset(new PPExecutor(params, warmup_cache_manager, true));
         } else {
-            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false));
         }
         auto token_heavy_result = runPrefillWarmupShape(fake_input, warmup_resource_context, 0, token_budget);
         THROW_IF_STATUSOR_ERROR(token_heavy_result);
@@ -841,7 +844,7 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     if (parallelism_config.pp_size > 1) {
         executor_.reset(new PPExecutor(params, cache_manager, true));
     } else {
-        executor_.reset(new NormalExecutor(params, cache_manager, true, false, 0));
+        executor_.reset(new NormalExecutor(params, cache_manager, true, false));
     }
     // preRun creates its stream through resource_context_; expose the same
     // finalized warmup topology that the temporary executor owns.
@@ -999,7 +1002,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     check_config.enable_remote_cache = false;
     auto cache_config = CacheConfigCreator::createConfig(model_config_, parallelism_config, check_config);
     if (cache_config.groupNums() != 1
-        || cache_config.topology().groups().front().policy.group_type != CacheGroupType::FULL) {
+        || cache_config.groups().front().get().policy.group_type != CacheGroupType::FULL) {
         RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
                             "attention accuracy check requires one FULL KV cache group");
         return false;
@@ -1011,7 +1014,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
         runtime_config);
     accuracy_scenarios = accuracyScenariosForStartup(
         model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
-        cache_config.topology().groups().front().block_num);
+        cache_config.groups().front().get().block_num);
     ResourceContext check_context;
     check_context.initCacheConfig(check_config);
     check_context.role_type  = pd_sep_config.role_type;
@@ -1039,7 +1042,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     bool                            executor_ready = true;
     try {
         check_executor = std::make_unique<NormalExecutor>(
-            params, check_context.cache_manager, false, false, 0, nullptr, nullptr, false, true);
+            params, check_context.cache_manager, false, false, nullptr, nullptr, false, true);
     } catch (const std::exception& e) {
         executor_ready = false;
         RTP_LLM_LOG_ERROR("accuracy check executor construction failed: %s", e.what());
@@ -1099,14 +1102,11 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
+void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, const ModelConfig* draft_model_config) {
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
-    const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
-                                                  &propose_params_->getEngineInitParams().model_config_ :
-                                                  nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
+    auto config = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());

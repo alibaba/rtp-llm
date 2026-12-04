@@ -47,6 +47,10 @@ struct KVCachePoolCapacity {
 
 class CoordinatorCacheManager: public std::enable_shared_from_this<CoordinatorCacheManager> {
 public:
+    const CacheConfig& cacheConfig() const {
+        return config_;
+    }
+
     CoordinatorCacheManager(const CacheConfig&                 config,
                             AllocationType                     allocation_type     = AllocationType::DEVICE,
                             const kmonitor::MetricsReporterPtr metrics_reporter    = nullptr,
@@ -74,7 +78,8 @@ public:
         int layer_id, const std::string& group_tag, int block_id, int partition_count, int partition_id) const;
     virtual std::shared_ptr<KVCacheResource>
     incrKVCacheRef(const KVCacheResource& kvcache_resource, const CacheKeysType& cache_keys, bool is_connector = false);
-    virtual GroupedCacheLayerLayout allLayerCacheBase() const;
+    virtual GroupedCacheLayerLayout::GroupLayouts allLayerCacheBase() const;
+    GroupedCacheLayerLayout         moduleCacheBase(size_t module_id) const;
     virtual bool                    updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,
                                                   const std::vector<int>&         block_src_batch,
                                                   bool                            copy_last_block,
@@ -121,6 +126,10 @@ public:
 
     virtual const std::vector<DeviceBlockPoolPtr>& groupBlockPools() const {
         return group_block_pools_;
+    }
+
+    const DeviceBlockPoolPtr& groupBlockPool(const std::string& tag) const {
+        return groupBlockPools().at(config_.requestRow(tag));
     }
 
     virtual std::vector<SingleTypeCacheManagerPtr> cacheGroups() const {
@@ -170,8 +179,6 @@ public:
     virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;
     virtual std::vector<CachePoolMetrics>          poolMetrics() const;
     std::vector<KVCachePoolCapacity>                poolCapacities() const;
-    /// Returns global layer id; std::numeric_limits<uint32_t>::max() indicates invalid (caller must check).
-    uint32_t convertToGlobalLayerId(size_t model_id, int local_layer_id) const;
 
 protected:
     ErrorInfo populateMatchedBlocks(const BlockTreeMatchResult& match_result, KVCacheResource& resource) const;
@@ -209,11 +216,11 @@ protected:
         size_t additional_blocks{0};
     };
     // Count unique valid physical blocks held by this request in one independent pool.
-    static size_t heldRequestBlocks(const MallocInfo& malloc_info, std::string_view tag);
+    static size_t heldRequestBlocks(const MallocInfo& malloc_info, const std::string& tag);
     // Reuse-aware interpretation of planner output: reuse planners report
     // additional demand; no-reuse planners report the full footprint.
     static InitBlockDemand
-    initBlockDemand(const MallocInfo& malloc_info, size_t planned_blocks, std::string_view tag, bool reuse_enabled);
+    initBlockDemand(const MallocInfo& malloc_info, size_t planned_blocks, const std::string& tag, bool reuse_enabled);
     // Shared runtime/forecast guard. Request-specific ownership and execution checks remain in the stream.
     bool canReclaimLinearHistory(int batch_size, bool reuse_cache) const;
     // Estimate peak additional blocks for one sequence resource.
@@ -235,7 +242,7 @@ protected:
                                                      int               writeback_alignment_tokens = 0) const;
     virtual void  checkCPShardedMallocResult(const MallocInfo&) const;
     void          decrKVCacheRef(const KVCacheResource& kvcache_resource, DeviceBlockRefType ref_type);
-    size_t        logicalSeqSizePerBlockForCapacity(const std::string& tag) const;
+    size_t        logicalSeqSizePerBlockForCapacity(const GroupBase& group) const;
     int           deviceCacheMetricTokensPerBlock() const;
     static size_t maxReusableMatchKeys(int seq_len, int reuse_unit_tokens) {
         if (seq_len <= 1 || reuse_unit_tokens <= 0) {
@@ -301,10 +308,9 @@ protected:
                                           bool              incremental,
                                           int               failed_need_blocks) const;
     size_t               loadTargetPosition(size_t                               path_index,
-                                            const std::string&                   tag,
+                                            const GroupBase&                     group,
                                             const std::shared_ptr<CPSlotMapper>& mapper,
                                             int                                  cp_scale) const;
-    bool                 cpCompactSwaGroup(const std::string& tag, const std::shared_ptr<CPSlotMapper>& mapper) const;
     void                 rollbackBlockIdsToSize(int group_id, BlockIds& block_ids, size_t original_size);
     void                 rollbackInitMalloc(BatchKVCacheResource&                kv_resource,
                                             const std::vector<BlockIndicesType>& referenced_blocks,
@@ -319,8 +325,8 @@ protected:
                                                                     size_t                                reserve_blocks,
                                                                     InitCapacityMode                      mode,
                                                                     const std::vector<RequiredPositions>* required_positions) const;
-    int                                    validateGroupIdForLayer(int layer_id, int group_id) const;
-    int                                    defaultGroupIdForLayer(int layer_id) const;
+    const SingleTypeCacheManager&          managerForLayer(int layer_id, const std::string& tag) const;
+    CacheLayerLayout                       groupCacheBase(const GroupBase& group) const;
     size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only) const;
     size_t                                 totalReservableFreeBlocks() const;
     size_t                                 reserveBlocksForPool(size_t group_id) const;
@@ -348,7 +354,7 @@ private:
         void        releaseLocked(const OwnedBlocks& owned) noexcept;
     };
 
-    size_t                              groupIdForTag(std::string_view tag) const;
+    void                                copyBlocksByRequestRow(const std::vector<GroupBlockIdPair>& copy_mapping);
     std::shared_ptr<WritebackHeldState> writeback_held_state_ = std::make_shared<WritebackHeldState>();
 };
 

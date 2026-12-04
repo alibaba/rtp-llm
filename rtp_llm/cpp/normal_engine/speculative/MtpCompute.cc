@@ -280,11 +280,11 @@ bool reduceDSparkCacheStoreStatus(bool local_ok, int tp_size, const torch::Strea
 
 }  // namespace
 
-void applyCacheStrideToModelInput(GptModelInputs& model_input, const CacheConfig& cache_config) {
+void applyCacheStrideToModelInput(GptModelInputs& model_input, const CacheConfig& cache_config, size_t module_id) {
     model_input.kv_block_stride_bytes = 0;
     model_input.kv_scale_stride_bytes = 0;
-    if (cache_config.groupNums() == 1) {
-        const auto& group                 = cache_config.topology().groups().front();
+    if (cache_config.groupNums() != 0 && cache_config.moduleTopology(module_id).groups().size() == 1) {
+        const auto& group                 = cache_config.moduleTopology(module_id).groups().front();
         model_input.kv_block_stride_bytes = group.kvBlockStrideBytes();
         model_input.kv_scale_stride_bytes = group.kvScaleStrideBytes();
     }

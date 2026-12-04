@@ -135,46 +135,49 @@ GroupSet::GroupSet(std::vector<DeviceBlockPoolPtr> device_pools,
                    DiskBlockPoolPtr                disk_pool):
     device_pools_(std::move(device_pools)), host_pool_(std::move(host_pool)), disk_pool_(std::move(disk_pool)) {}
 
-void GroupSet::initialize(size_t                               group_set_id,
-                          std::shared_ptr<const CacheTopology> topology,
-                          std::vector<std::string>             group_tags,
-                          BackingLayout                        backing_layout,
-                          size_t                               eviction_block_bytes) {
-    RTP_LLM_CHECK_WITH_INFO(topology != nullptr, "GroupSet requires a topology");
-    RTP_LLM_CHECK_WITH_INFO(!group_tags.empty(), "GroupSet requires at least one member tag");
-    RTP_LLM_CHECK_WITH_INFO(device_pools_.empty() || device_pools_.size() == group_tags.size(),
+void GroupSet::initialize(size_t        group_set_id,
+                          Members       members,
+                          BackingLayout backing_layout,
+                          size_t        eviction_block_bytes) {
+    RTP_LLM_CHECK_WITH_INFO(!members.empty(), "GroupSet requires at least one member tag");
+    RTP_LLM_CHECK_WITH_INFO(device_pools_.empty() || device_pools_.size() == members.size(),
                             "GroupSet tag/pool count mismatch: tags=%zu pools=%zu",
-                            group_tags.size(),
+                            members.size(),
                             device_pools_.size());
-    std::unordered_set<std::string> seen_tags;
-    for (size_t member_index = 0; member_index < group_tags.size(); ++member_index) {
-        const auto& tag = group_tags[member_index];
-        RTP_LLM_CHECK_WITH_INFO(seen_tags.emplace(tag).second, "GroupSet has duplicate member tag=%s", tag.c_str());
-        (void)topology->group(tag);
-        if (!device_pools_.empty()) {
+    std::vector<std::string> tags;
+    tags.reserve(members.size());
+    size_t physical_payload_bytes = backing_layout.payload_bytes;
+    for (size_t index = 0; index < members.size(); ++index) {
+        const auto& [group, layers] = members[index];
+        const auto tag              = group.tag;
+        RTP_LLM_CHECK_WITH_INFO(std::find(tags.begin(), tags.end(), tag) == tags.end(),
+                                "GroupSet has duplicate member tag=%s",
+                                tag.c_str());
+        RTP_LLM_CHECK_WITH_INFO(device_pools_.empty() || device_pools_[index] != nullptr,
+                                "GroupSet has null device pool for tag=%s",
+                                tag.c_str());
+        if (backing_layout.payload_bytes == 0) {
+            const size_t kv    = group.kvBlockStrideBytes();
+            const size_t scale = group.kvScaleStrideBytes();
+            const size_t limit = std::numeric_limits<size_t>::max();
             RTP_LLM_CHECK_WITH_INFO(
-                device_pools_[member_index] != nullptr, "GroupSet has null device pool for tag=%s", tag.c_str());
-        }
-    }
-    size_t physical_payload_bytes   = backing_layout.payload_bytes;
-    uses_physical_payload_geometry_ = physical_payload_bytes > 0;
-    if (physical_payload_bytes == 0) {
-        for (const auto& tag : group_tags) {
-            const size_t group_bytes = topology->blockSizeBytesForGroup(tag);
-            RTP_LLM_CHECK_WITH_INFO(group_bytes <= std::numeric_limits<size_t>::max() - physical_payload_bytes,
-                                    "GroupSet payload size overflow at tag=%s",
+                scale <= limit - kv, "GroupSet stride overflow for tag=%s", tag.c_str());
+            const size_t stride = kv + scale;
+            RTP_LLM_CHECK_WITH_INFO(layers.empty() || stride <= (limit - physical_payload_bytes) / layers.size(),
+                                    "GroupSet payload size overflow for tag=%s",
                                     tag.c_str());
-            physical_payload_bytes += group_bytes;
+            physical_payload_bytes += stride * layers.size();
         }
+        tags.push_back(tag);
     }
-
-    group_set_id_         = group_set_id;
-    topology_             = std::move(topology);
-    group_tags_           = std::move(group_tags);
-    payload_bytes_        = physical_payload_bytes;
-    eviction_block_bytes_ = eviction_block_bytes;
-    enable_crc_           = backing_layout.crc_enabled;
-    storage_bytes_        = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
+    group_set_id_                   = group_set_id;
+    members_                        = std::move(members);
+    group_tags_                     = std::move(tags);
+    uses_physical_payload_geometry_ = backing_layout.payload_bytes > 0;
+    payload_bytes_                  = physical_payload_bytes;
+    eviction_block_bytes_           = eviction_block_bytes;
+    enable_crc_                     = backing_layout.crc_enabled;
+    storage_bytes_ = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
 }
 
 void GroupSet::referenceBlocks(const MultiNodeResource& resource) const {

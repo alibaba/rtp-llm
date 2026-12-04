@@ -50,7 +50,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr auto kMaxReadSafetyQueryDuration = std::chrono::seconds(1);
+constexpr auto                       kMaxReadSafetyQueryDuration = std::chrono::seconds(1);
 constexpr std::array<const char*, 5> kCompletionUnknownReasons{
     "sdk_timeout", "rpc_timeout", "rpc_error", "invalid_response", "sdk_error"};
 
@@ -97,8 +97,8 @@ public:
     using ActualUriGather = std::vector<std::vector<kv_cache_manager::LocationSpecUnit*>>;
     using PayloadResult   = BroadcastResult<FunctionRequestPB, FunctionResponsePB>;
 
-    static std::exception_ptr withTargetProtection(const std::exception_ptr&    failure,
-                                                   StorageTargetProtection protection) noexcept {
+    static std::exception_ptr withTargetProtection(const std::exception_ptr& failure,
+                                                   StorageTargetProtection   protection) noexcept {
         // Throw/catch the requested subtype directly: allocation failure must
         // not be substituted for the UNKNOWN whose targets still need custody.
         try {
@@ -134,8 +134,7 @@ public:
         TIMEOUT
     };
 
-    Impl(const KVCMStorageBackend&                      backend,
-         const CacheConfig&                         cache_config,
+    Impl(const KVCMStorageBackend&                  backend,
          const KVCacheConfig&                       kv_cache_config,
          const RuntimeConfig&                       runtime_config,
          const ParallelismConfig&                   parallelism_config,
@@ -145,7 +144,6 @@ public:
          std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter,
          bool                                       gdr_enabled):
         backend_(backend),
-        cache_config_(cache_config),
         kv_cache_config_(kv_cache_config),
         runtime_config_(runtime_config),
         parallelism_config_(parallelism_config),
@@ -168,8 +166,7 @@ public:
         return control_config_;
     }
 
-    bool init(const CacheTopology&                                                topology,
-              StorageBackend::BufferResolver                                      buffer_resolver,
+    bool init(StorageBackend::BufferResolver                                      buffer_resolver,
               const std::function<const DeviceBlockPoolPtr&(const std::string&)>& pool_resolver) {
         if (!reclaimer_) {
             RTP_LLM_LOG_ERROR("BlockTree KVCM storage backend requires a reclaimer");
@@ -183,14 +180,9 @@ public:
         }
         std::vector<std::string> full_group_tags;
         std::vector<std::string> other_group_tags;
-        // CacheConfig::blockSizeBytesForGroup resolves MTP child-owned physical
-        // strides; do not replace this with topology-derived geometry.
-        std::unordered_map<std::string, size_t> group_block_size_bytes;
-        const std::vector<GroupBase>&           groups = topology.groups();
-        topology_                                      = &topology;
-        group_block_size_bytes.reserve(groups.size());
-        for (const auto& group : groups) {
-            if (!group.policy.enable_prefix_reuse) {
+        const auto&              cache_config = backend_.cacheConfig();
+        for (const GroupBase& group : cache_config.groups()) {
+            if (!group.policy.enable_prefix_reuse || (group.module_id > 0 && !cache_config.ownsLocalDraft())) {
                 continue;
             }
             has_swa_ = has_swa_ || group.policy.group_type == CacheGroupType::SWA;
@@ -199,14 +191,13 @@ public:
             } else {
                 other_group_tags.push_back(group.tag);
             }
-            group_block_size_bytes.emplace(group.tag, cache_config_.blockSizeBytesForGroup(group.tag));
         }
         if (other_group_tags.empty()) {
             group_policy_ = std::make_unique<kvcm::FullLayerGroupPolicy>(
-                topology, buffer_resolver, full_group_tags, other_group_tags, std::move(group_block_size_bytes));
+                cache_config, buffer_resolver, full_group_tags, other_group_tags);
         } else {
             group_policy_ = std::make_unique<kvcm::FullLinearLayerGroupPolicy>(
-                topology, buffer_resolver, full_group_tags, other_group_tags, std::move(group_block_size_bytes));
+                cache_config, buffer_resolver, full_group_tags, other_group_tags);
         }
         if (!group_policy_->init()) {
             RTP_LLM_LOG_ERROR("BlockTree KVCM group policy init failed");
@@ -222,7 +213,7 @@ public:
                     client_config_map.clear();
                     client_config_map.emplace("", std::move(config));
                 }
-                if (group_policy_->groups().size() != topology.groups().size()) {
+                if (group_policy_->groups().size() != cache_config.groups().size()) {
                     // Keep custom settings and aliases, but only advertise
                     // payloads that the runtime can actually reuse and transfer.
                     auto config = client_config_map.at("");
@@ -328,7 +319,7 @@ public:
                                      config->vipserver_domain(),
                                      config->addresses(),
                                      merge_full_specs_};
-        const auto registrations = makePoolRegistrations(pool_resolver);
+        const auto    registrations = makePoolRegistrations(pool_resolver);
         if (registrations.empty()) {
             return false;
         }
@@ -382,7 +373,7 @@ public:
         bool has_full_group = false;
         for (const auto& handles : request.handles) {
             for (const auto& handle : handles) {
-                if (cache_config_.group(handle.tag).policy.group_type != CacheGroupType::FULL) {
+                if (!group_policy_->isFullGroup(handle.tag)) {
                     return false;
                 }
                 has_full_group = true;
@@ -481,7 +472,7 @@ public:
     void read(const StorageRequest&                           request,
               const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
               ReadCompletion                                  done = {}) {
-        bool               source_may_be_touched = false;
+        bool        source_may_be_touched = false;
         std::string read_trace;
         try {
             readTransaction(request, match_meta, source_may_be_touched, std::move(done), read_trace);
@@ -494,7 +485,7 @@ public:
                          const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
                          bool&                                           source_may_be_touched,
                          ReadCompletion                                  done,
-                         std::string&                                     read_trace) {
+                         std::string&                                    read_trace) {
         RTP_LLM_CHECK_WITH_INFO(parallelism_config_.tp_rank == 0,
                                 "KVCM metadata read must run on tp rank 0, got %ld",
                                 parallelism_config_.tp_rank);
@@ -510,7 +501,7 @@ public:
         const auto                             meta = std::dynamic_pointer_cast<KVCMMatchMeta>(match_meta);
         RTP_LLM_CHECK_WITH_INFO(meta != nullptr, "KVCM read received invalid match metadata");
         kvcm::LocationsView locations_view;
-        const bool only_full_groups = requestsOnlyFullGroups(request);
+        const bool          only_full_groups = requestsOnlyFullGroups(request);
         if (meta->filtered) {
             locations_view.resize(meta->locations.size());
             for (size_t i = 0; i < meta->locations.size(); ++i) {
@@ -520,10 +511,10 @@ public:
             }
         } else {
             RTP_LLM_CHECK_WITH_INFO(group_policy_->filterNeedLoadLocations(meta->locations,
-                                                                          locations_view,
-                                                                          /*block_mask=*/0,
-                                                                          only_full_groups),
-                                   "KVCM read location filtering failed");
+                                                                           locations_view,
+                                                                           /*block_mask=*/0,
+                                                                           only_full_groups),
+                                    "KVCM read location filtering failed");
         }
         const size_t remote_blocks = request.handles.size() - request.local_matched_blocks_num;
         if (only_full_groups && locations_view.size() > remote_blocks) {
@@ -578,10 +569,14 @@ public:
         // Capture the exact selected request targets, before any rank can
         // start. Ordinary StorageRequest pins remain held through settlement.
         const TransferCompletionKey key{trace_id, TransferCompletionKey::LegacyWireField::KVCM_TRACE_ID};
-        const auto ranks = broadcast_manager_ ? broadcast_manager_->workerNum() : 1;
-        auto targets = readTargets(requests);
-        RTP_LLM_CHECK(reclaimer_->registerTask(key, {broadcast_manager_ != nullptr, ranks}, std::move(targets), "kvcm"));
+        const auto                  ranks   = broadcast_manager_ ? broadcast_manager_->workerNum() : 1;
+        auto                        targets = readTargets(requests);
+        RTP_LLM_CHECK(
+            reclaimer_->registerTask(key, {broadcast_manager_ != nullptr, ranks}, std::move(targets), "kvcm"));
         read_trace.swap(trace_id);
+        // A canonical CP key already covers every shard. Do not multiply this
+        // logical token count by the number of TP ranks or payload groups.
+        const auto tokens = remote_blocks * backend_.cacheConfig().groups().front().get().cacheKeyTokenStride();
         if (done) {
             auto prepare_completion = [&](auto collect) {
                 Task finish = [this,
@@ -590,7 +585,7 @@ public:
                                deadline = request.transfer_task->deadline(),
                                collector,
                                start,
-                               tokens = remote_blocks * topology_->groups().front().cacheKeyTokenStride()]() mutable {
+                               tokens]() mutable {
                     bool                                   sdk_failed = false;
                     block_tree_cache_detail::ScopeRollback report([&] {
                         collector.remote_read_task_cost_time_us = elapsedTimeUs(start);
@@ -620,11 +615,8 @@ public:
         (void)dispatchRequests(requests, request, source_may_be_touched, sdk_failed, nullptr, read_trace);
         source_may_be_touched = false;
         (void)remainingTimeout(request, "after read");
-        // A canonical CP key already covers every shard. Do not multiply this
-        // logical token count by the number of TP ranks or payload groups.
-        collector.remote_read_token_num =
-            static_cast<int64_t>(remote_blocks * topology_->groups().front().cacheKeyTokenStride());
-        collector.remote_read_fail_qps = false;
+        collector.remote_read_token_num = static_cast<int64_t>(tokens);
+        collector.remote_read_fail_qps  = false;
         reclaimer_->unregisterTask(read_trace);
     }
 
@@ -659,15 +651,14 @@ public:
         }
     }
 
-    [[noreturn]] void rethrowReadPayloadFailure(bool source_may_be_touched,
-                                               const std::string& read_trace) const {
+    [[noreturn]] void rethrowReadPayloadFailure(bool source_may_be_touched, const std::string& read_trace) const {
         try {
             rethrowPayloadFailure(source_may_be_touched);
         } catch (const StorageOperationCompletionUnknown&) {
             if (!read_trace.empty()) {
                 reclaimer_->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(read_trace, {});
-                std::rethrow_exception(withTargetProtection(std::current_exception(),
-                                                                      StorageTargetProtection::PROTECTED_BY_BACKEND));
+                std::rethrow_exception(
+                    withTargetProtection(std::current_exception(), StorageTargetProtection::PROTECTED_BY_BACKEND));
             }
             reclaimer_->unregisterTask(read_trace);
             throw;
@@ -1026,7 +1017,7 @@ public:
     struct ReadExecution {
         std::string                           trace_id;
         std::shared_ptr<TransferBufferSafety> proof;
-        std::shared_ptr<std::atomic<bool>> recovery_cancelled;
+        std::shared_ptr<std::atomic<bool>>    recovery_cancelled;
     };
     using ReadExecutionPtr = std::shared_ptr<ReadExecution>;
 
@@ -1075,21 +1066,24 @@ public:
         // independently of business callbacks and never infers proof on destruction.
         auto execution      = std::make_shared<ReadExecution>();
         execution->trace_id = request.trace_id();
-        execution->proof = std::make_shared<TransferBufferSafety>(
-            [registry = reclaimer_, trace_id = execution->trace_id] { registry->ioFinishedOnWorkerWithTraceID(trace_id); });
-        if (kvcm::kSupportsReadRecoveryDiscard &&
-            parallelism_config_.role_type != RoleType::DECODE &&
-            std::all_of(request.uris().begin(), request.uris().end(),
-                        [](const auto& uri) { return uri.compare(0, 7, "pace://") == 0; })) {
+        execution->proof =
+            std::make_shared<TransferBufferSafety>([registry = reclaimer_, trace_id = execution->trace_id] {
+                registry->ioFinishedOnWorkerWithTraceID(trace_id);
+            });
+        if (kvcm::kSupportsReadRecoveryDiscard && parallelism_config_.role_type != RoleType::DECODE
+            && std::all_of(request.uris().begin(), request.uris().end(), [](const auto& uri) {
+                   return uri.compare(0, 7, "pace://") == 0;
+               })) {
             execution->recovery_cancelled = std::make_shared<std::atomic<bool>>(false);
         }
         BlockTreeReclaimer::QueryCallback query;
-        const auto id = request.trace_id();
+        const auto                        id = request.trace_id();
         if (client_wrapper_ && parallelism_config_.role_type != RoleType::DECODE) {
             query = [client = client_wrapper_, id](Clock::time_point deadline) {
                 const auto now = Clock::now();
-                deadline = std::min(deadline, now + kMaxReadSafetyQueryDuration);
-                const auto deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline.time_since_epoch()).count();
+                deadline       = std::min(deadline, now + kMaxReadSafetyQueryDuration);
+                const auto deadline_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline.time_since_epoch()).count();
                 return now < deadline && client->queryReadBufferSafety(id, deadline_ms);
             };
         }
@@ -1228,7 +1222,8 @@ public:
             if (source_may_be_touched)
                 *source_may_be_touched = unknown;
         });
-        const auto result = executeTagTransfers(request.op(), tags, uris, buffers, response, unknown, nullptr, task, execution.get());
+        const auto                             result =
+            executeTagTransfers(request.op(), tags, uris, buffers, response, unknown, nullptr, task, execution.get());
         response.set_transfer_status(result == TransferResult::SUCCESS ? REMOTE_TRANSFER_STATUS_SUCCESS :
                                      result == TransferResult::TIMEOUT ? REMOTE_TRANSFER_STATUS_TIMEOUT :
                                                                          REMOTE_TRANSFER_STATUS_FAILED);
@@ -1276,7 +1271,8 @@ private:
         const size_t local     = request.local_matched_blocks_num;
         const size_t key_count = request.keys->size();
         RTP_LLM_CHECK_WITH_INFO(locations.size() == key_count, "KVCM positional query shape mismatch");
-        const auto&                             infos = group_policy_->spec_info_map();
+        const auto&                             cache_config = backend_.cacheConfig();
+        const auto&                             infos        = group_policy_->spec_info_map();
         std::unordered_map<std::string, size_t> runs;
         size_t                                  matched = local;
         for (size_t i = local; i < locations.size(); ++i) {
@@ -1298,7 +1294,7 @@ private:
                 }
                 auto& run             = runs[group.tag];
                 run                   = available ? run + 1 : 0;
-                const size_t required = std::min(i + 1 - local, topology_->group(group.tag).reuseBlockCount(i + 1));
+                const size_t required = std::min(i + 1 - local, cache_config.group(group.tag).reuseBlockCount(i + 1));
                 complete              = complete && run >= required;
             }
             if (complete) {
@@ -1311,7 +1307,9 @@ private:
             location.erase(std::remove_if(location.begin(),
                                           location.end(),
                                           [&](const auto& spec) {
-                                              const auto& group = topology_->group(infos.at(spec.spec_name).tag);
+                                              const auto  id = infos.at(spec.spec_name).group_id;
+                                              const auto& group =
+                                                  cache_config.group(group_policy_->groups().at(id).tag);
                                               return matched - i > group.reuseBlockCount(matched) || spec.uri.empty();
                                           }),
                            location.end());
@@ -1432,6 +1430,7 @@ private:
     }
 
     kvcm::ClientWrapper::ConfigMap genClientConfig(const std::vector<std::string>& full_group_tags) {
+        const auto&              cache_config = backend_.cacheConfig();
         std::vector<std::string> addresses;
         if (!kv_cache_config_.kvcm_server_address.empty()) {
             addresses.push_back(kv_cache_config_.kvcm_server_address);
@@ -1449,7 +1448,10 @@ private:
             runtime_config_.model_name == "DeepSeekV41" || runtime_config_.model_name == "DeepSeekV41DSpark";
         if (legacy_dsv41_specs && full_group_tags.size() == 3 && backends.size() == 1
             && std::dynamic_pointer_cast<kvcm::TairMempoolSdkConfig>(backends.front())) {
-            const auto&           first = topology_->group(full_group_tags.front());
+            const auto            first_full = std::find_if(group_policy_->groups().begin(),
+                                                 group_policy_->groups().end(),
+                                                 [](const auto& entry) { return entry.second.is_full; });
+            const auto&           first      = cache_config.group(first_full->second.tag);
             std::set<std::string> names;
             bool                  compatible = true;
             for (const auto& [id, group] : group_policy_->groups()) {
@@ -1457,7 +1459,7 @@ private:
                 if (!group.is_full)
                     continue;
                 names.insert(kvcm::genLocationSpecName(0, group.group_name, runtime_config_.model_name));
-                const auto& member = topology_->group(group.tag);
+                const auto& member = cache_config.group(group.tag);
                 compatible         = compatible && member.seqSizePerBlock() == first.seqSizePerBlock()
                              && member.cacheKeyTokenStride() == first.cacheKeyTokenStride()
                              && member.policy.cp_mapping == first.policy.cp_mapping
@@ -1468,18 +1470,18 @@ private:
         auto [location_infos, location_groups] = genLocationSpecs();
 
         const std::string model_name = runtime_config_.model_name;
-        const std::string dtype      = getDataTypeStr(cache_config_.dtype);
+        const std::string dtype      = getDataTypeStr(cache_config.dtype);
         std::string       extra      = kv_cache_config_.kvcm_model_extra_info;
         extra += '/' + autil::EnvUtil::getEnv("BIZ_NAME", std::string("")) + '/'
                  + std::to_string(hashString(autil::EnvUtil::getEnv("CHECKPOINT_PATH", std::string(""))));
         std::string draft_info;
-        if (!cache_config_.mtp_sub_configs.empty()) {
+        if (cache_config.ownsLocalDraft()) {
             draft_info = '{' + sp_config_.to_string() + '}';
         }
         std::stringstream identity;
         identity << "instance_group: " << kv_cache_config_.kvcm_instance_group
-                 << ";block_size:" << cache_config_.seq_size_per_block << ";model_name:" << model_name
-                 << ";dtype_str:" << dtype << ";use_mla:" << cache_config_.use_mla
+                 << ";block_size:" << cache_config.seq_size_per_block << ";model_name:" << model_name
+                 << ";dtype_str:" << dtype << ";use_mla:" << cache_config.use_mla
                  << ";fp8_kv_cache:" << kv_cache_config_.fp8_kv_cache << ";tp_size:" << parallelism_config_.tp_size
                  << ";dp_size:" << parallelism_config_.dp_size << ";extra_info:" << extra
                  << ";location_spec_info:" << autil::legacy::ToJsonString(location_infos, true)
@@ -1494,7 +1496,7 @@ private:
         auto config =
             std::make_shared<kvcm::KVCMConfig>(kv_cache_config_.kvcm_enable_vipserver,
                                                kv_cache_config_.kvcm_vipserver_domain,
-                                               static_cast<int32_t>(cache_config_.seq_size_per_block),
+                                               static_cast<int32_t>(cache_config.seq_size_per_block),
                                                kv_cache_config_.kvcm_instance_group,
                                                instance_id,
                                                addresses,
@@ -1504,7 +1506,7 @@ private:
                                                location_groups,
                                                kvcm::ModelDeployment(model_name,
                                                                      dtype,
-                                                                     cache_config_.use_mla,
+                                                                     cache_config.use_mla,
                                                                      static_cast<int32_t>(parallelism_config_.tp_size),
                                                                      static_cast<int32_t>(parallelism_config_.dp_size),
                                                                      1,
@@ -1616,8 +1618,8 @@ private:
                                          bool&                              source_may_be_touched,
                                          bool*                              transfer_attempted,
                                          const TransferTask&                task,
-                                         const ReadExecution* execution = nullptr) {
-        auto completion = kvcm::ClientWrapper::TransferCompletion::NOT_SUBMITTED;
+                                         const ReadExecution*               execution = nullptr) {
+        auto                                 completion = kvcm::ClientWrapper::TransferCompletion::NOT_SUBMITTED;
         RtpLLMRemoteCacheSDKMetricsCollector collector;
         collector.remote_sdk_block_num               = static_cast<int64_t>(uris.size());
         const auto                             start = Clock::now();
@@ -1679,7 +1681,7 @@ private:
                                        bool&                              source_may_be_touched,
                                        bool*                              transfer_attempted,
                                        const TransferTask&                task,
-                                         const ReadExecution* execution = nullptr) {
+                                       const ReadExecution*               execution = nullptr) {
         if (operation != REMOTE_OPERATION_READ && operation != REMOTE_OPERATION_WRITE) {
             RTP_LLM_LOG_WARNING("KVCM transfer has invalid operation [%d]", operation);
             return TransferResult::FAILED;
@@ -1696,7 +1698,8 @@ private:
                                                       response,
                                                       source_may_be_touched,
                                                       transfer_attempted,
-                                                      task, execution);
+                                                      task,
+                                                      execution);
             if (result != TransferResult::SUCCESS) {
                 return result;
             }
@@ -1922,7 +1925,7 @@ private:
             return stub->AsyncExecuteFunction(context.get(), request, queue);
         };
         source_may_be_touched = true;
-        auto result = broadcast_manager_->broadcast<FunctionRequestPB, FunctionResponsePB>(
+        auto result           = broadcast_manager_->broadcast<FunctionRequestPB, FunctionResponsePB>(
             requests, timeout_ms, rpc_call, storage_request.request_id, direction, /*fatal_on_error=*/false);
         if (result == nullptr) {
             // BroadcastManager returns no result only during validation or
@@ -1934,23 +1937,26 @@ private:
         return result;
     }
 
-    std::vector<FunctionResponsePB>
-    collectResponses(const std::shared_ptr<PayloadResult>& result, bool& source_may_be_touched, bool& sdk_failed, const std::string& read_trace) {
-        auto       responses = result->responses();
-        const bool success   = result->success();
-        const bool track_workers = !read_trace.empty() && responses.size() == broadcast_manager_->workerNum();
+    std::vector<FunctionResponsePB> collectResponses(const std::shared_ptr<PayloadResult>& result,
+                                                     bool&                                 source_may_be_touched,
+                                                     bool&                                 sdk_failed,
+                                                     const std::string&                    read_trace) {
+        auto                responses     = result->responses();
+        const bool          success       = result->success();
+        const bool          track_workers = !read_trace.empty() && responses.size() == broadcast_manager_->workerNum();
         std::vector<size_t> pending;
         for (size_t rank = 0; rank < responses.size(); ++rank) {
-            const auto& response = responses[rank];
-            const bool acknowledged = (success || result->rpcSucceeded(rank)) && response.has_remote_response();
+            const auto& response     = responses[rank];
+            const bool  acknowledged = (success || result->rpcSucceeded(rank)) && response.has_remote_response();
             if (acknowledged) {
                 const auto& payload = response.remote_response();
-                sdk_failed = sdk_failed || payload.sdk_failed();
+                sdk_failed          = sdk_failed || payload.sdk_failed();
             }
             if (track_workers) {
                 const auto& payload = response.remote_response();
                 if (!acknowledged || !RemoteTransferStatusPB_IsValid(payload.transfer_status())
-                    || payload.transfer_status() == REMOTE_TRANSFER_STATUS_UNSPECIFIED || !payload.payload_buffer_safe())
+                    || payload.transfer_status() == REMOTE_TRANSFER_STATUS_UNSPECIFIED
+                    || !payload.payload_buffer_safe())
                     pending.push_back(rank);
             }
         }
@@ -2005,7 +2011,7 @@ private:
                                                      const StorageRequest&           storage_request,
                                                      bool&                           source_may_be_touched,
                                                      bool&                           sdk_failed,
-                                                     ReadExecutionPtr                execution   = nullptr,
+                                                     ReadExecutionPtr                execution  = nullptr,
                                                      const std::string&              read_trace = {}) {
         if (broadcast_manager_) {
             auto result = dispatchRemoteRequests(requests, storage_request, source_may_be_touched);
@@ -2029,9 +2035,8 @@ private:
             }
             const int timeout_ms = remainingTimeout(storage_request, "before payload dispatch");
             requests.front().mutable_remote_request()->set_timeout_ms(timeout_ms);
-            block_tree_cache_detail::ScopeRollback collect_sdk_failure([&] {
-                sdk_failed = sdk_failed || local_response.sdk_failed();
-            });
+            block_tree_cache_detail::ScopeRollback collect_sdk_failure(
+                [&] { sdk_failed = sdk_failed || local_response.sdk_failed(); });
             unsubmitted.dismiss();
             executePayload(requests.front().remote_request(),
                            local_response,
@@ -2054,20 +2059,19 @@ private:
     }
 
 private:
-    const KVCMStorageBackend&                      backend_;
-    std::shared_ptr<BlockTreeReclaimer>            reclaimer_;
-    CacheConfig                                    cache_config_;
-    KVCacheConfig                                  kv_cache_config_;
-    RuntimeConfig                                  runtime_config_;
-    ParallelismConfig                              parallelism_config_;
-    SpeculativeExecutionConfig                     sp_config_;
-    std::shared_ptr<BroadcastManager>              broadcast_manager_;
-    std::atomic<bool>                              payload_stopped_{false};
-    std::mutex                                           recovery_discard_mutex_;
-    std::unordered_set<std::string>                      pending_recovery_discards_;
-    std::unique_ptr<BlockTreeTaskPool>             local_payload_pool_;
-    std::unique_ptr<BlockTreeTaskPool>             rank_write_pool_;
-    const std::exception_ptr                       buffer_safe_failure_ = std::make_exception_ptr(
+    const KVCMStorageBackend&           backend_;
+    std::shared_ptr<BlockTreeReclaimer> reclaimer_;
+    KVCacheConfig                       kv_cache_config_;
+    RuntimeConfig                       runtime_config_;
+    ParallelismConfig                   parallelism_config_;
+    SpeculativeExecutionConfig          sp_config_;
+    std::shared_ptr<BroadcastManager>   broadcast_manager_;
+    std::atomic<bool>                   payload_stopped_{false};
+    std::mutex                          recovery_discard_mutex_;
+    std::unordered_set<std::string>     pending_recovery_discards_;
+    std::unique_ptr<BlockTreeTaskPool>  local_payload_pool_;
+    std::unique_ptr<BlockTreeTaskPool>  rank_write_pool_;
+    const std::exception_ptr            buffer_safe_failure_ = std::make_exception_ptr(
         StorageOperationBufferSafeFailure("KVCM payload was not submitted or completed unsuccessfully"));
     const std::exception_ptr completion_unknown_failure_ = std::make_exception_ptr(
         StorageOperationCompletionUnknown("KVCM payload completion is unknown", StorageQuarantineReason::SDK_ERROR));
@@ -2086,14 +2090,12 @@ private:
     std::atomic<uint64_t> read_trace_sequence_{1};
     std::atomic<uint64_t> write_trace_sequence_{1};
     std::atomic<uint64_t> finish_write_trace_sequence_{1};
-    const CacheTopology*  topology_           = nullptr;
     bool                  has_swa_            = false;
     bool                  merge_full_specs_   = false;
     const int32_t         default_query_type_ = static_cast<int32_t>(kv_cache_manager::QueryType::QT_PREFIX_MATCH);
 };
 
-KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                         cache_config,
-                                       const KVCacheConfig&                       kv_cache_config,
+KVCMStorageBackend::KVCMStorageBackend(const KVCacheConfig&                       kv_cache_config,
                                        const RuntimeConfig&                       runtime_config,
                                        const ParallelismConfig&                   parallelism_config,
                                        const SpeculativeExecutionConfig&          sp_config,
@@ -2107,7 +2109,6 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                    parallelism_config.world_rank,
                    std::chrono::milliseconds(kv_cache_config.kvcm_task_timeout_ms)),
     impl_(std::make_shared<Impl>(*this,
-                                 cache_config,
                                  kv_cache_config,
                                  runtime_config,
                                  parallelism_config,
@@ -2117,16 +2118,14 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                                  std::move(metrics_reporter),
                                  gdr_enabled)) {}
 
-KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                         cache_config,
-                                       const KVCacheConfig&                       kv_cache_config,
+KVCMStorageBackend::KVCMStorageBackend(const KVCacheConfig&                       kv_cache_config,
                                        const RuntimeConfig&                       runtime_config,
                                        const ParallelismConfig&                   parallelism_config,
                                        const SpeculativeExecutionConfig&          sp_config,
                                        std::shared_ptr<BroadcastManager>          broadcast_manager,
                                        std::shared_ptr<kvcm::ClientWrapper>       client_wrapper,
                                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter):
-    KVCMStorageBackend(cache_config,
-                       kv_cache_config,
+    KVCMStorageBackend(kv_cache_config,
                        runtime_config,
                        parallelism_config,
                        sp_config,
@@ -2150,12 +2149,10 @@ std::optional<KVCMStorageBackend::ControlConfig> KVCMStorageBackend::controlConf
 }
 
 bool KVCMStorageBackend::initImpl() {
-    return impl_->init(
-        topology(),
-        [this](int layer_id, const std::string& tag, int block_id) {
-            return convertIndexToBuffer(layer_id, tag, block_id);
-        },
-        [this](const std::string& tag) -> const DeviceBlockPoolPtr& { return devicePool(tag); });
+    return impl_->init([this](int                pool_layer_id,
+                              const std::string& tag,
+                              int block_id) { return convertIndexToBuffer(pool_layer_id, tag, block_id); },
+                       [this](const std::string& tag) -> const DeviceBlockPoolPtr& { return devicePool(tag); });
 }
 
 StorageMatchResult KVCMStorageBackend::matchImpl(const StorageRequest& request) {

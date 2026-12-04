@@ -35,7 +35,7 @@ std::shared_ptr<DeviceBlockPoolConfig> makeConfig() {
                                                                                 /*size_per_head=*/64);
     cache_config.finalizeBlockNums(kBlockNum, rtp_llm::RuntimeConfig{});
     auto config = std::make_shared<DeviceBlockPoolConfig>(
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front()));
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front()));
     config->pool_name                 = "device";
     config->use_device_malloc_backing = true;
     return config;
@@ -53,9 +53,9 @@ std::shared_ptr<DeviceBlockPoolConfig> makeMixedScaleConfig() {
     plain_cfg.finalizeBlockNums(kBlockNum, rtp_llm::RuntimeConfig{});
 
     DeviceBlockPoolConfig scaled_pool =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(scaled_cfg, scaled_cfg.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(scaled_cfg, scaled_cfg.groups().front());
     DeviceBlockPoolConfig plain_pool =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(plain_cfg, plain_cfg.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(plain_cfg, plain_cfg.groups().front());
 
     MemoryLayoutConfig l0    = scaled_pool.memory_layouts[0];
     MemoryLayoutConfig l1    = plain_pool.memory_layouts[0];
@@ -76,9 +76,9 @@ CacheConfig makeMtpCacheConfig() {
     CacheConfig main = rtp_llm::test::makeSimpleMhaCacheConfig(
         /*layer_num=*/2, /*block_num=*/3, /*seq_size_per_block=*/1, TYPE_FP16, /*local_head_num_kv=*/1, 64);
     for (int module = 0; module < 2; ++module) {
-        const auto draft = std::make_shared<CacheConfig>(rtp_llm::test::makeSimpleMhaCacheConfig(
-            /*layer_num=*/1, /*block_num=*/4 + module, /*seq_size_per_block=*/1, TYPE_FP16, 1, 64));
-        main.mtp_sub_configs.push_back(main.mergeMTPModule(*draft, module, main.layer_num));
+        const auto draft = rtp_llm::test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/4 + module, /*seq_size_per_block=*/1, TYPE_FP16, 1, 64);
+        main.addDraftTopology(draft.moduleTopology(0).groups(), draft.moduleTopology(0).layers());
     }
     main.finalizeBlockNums(/*baseline_block_num=*/3, rtp_llm::RuntimeConfig{});
     return main;
@@ -147,43 +147,34 @@ TEST(DeviceBlockPoolTest, ConstructorRejectsInvalidConfigMatrix) {
     }
 }
 
-TEST(DeviceBlockPoolTest, MultiLayoutMtpConfigUsesMainBlockCountAndGlobalLayerMapping) {
-    CacheConfig cache_config = makeMtpCacheConfig();
-    ASSERT_EQ(cache_config.group("default").block_num, 3u);
-    ASSERT_EQ(cache_config.mtp_sub_configs.size(), 2u);
-    ASSERT_EQ(cache_config.mtp_sub_configs[0]->group("default").block_num, 3u);
-    ASSERT_EQ(cache_config.mtp_sub_configs[1]->group("default").block_num, 3u);
+TEST(DeviceBlockPoolTest, MtpModulesHaveIndependentPoolsAndLocalLayers) {
+    const auto config = makeMtpCacheConfig();
+    ASSERT_EQ(config.moduleCount(), 3u);
+    std::vector<std::unique_ptr<DeviceBlockPool>> pools;
+    std::vector<void*>                            addresses;
+    for (size_t module_id = 0; module_id < config.moduleCount(); ++module_id) {
+        auto pool_config = std::make_shared<DeviceBlockPoolConfig>(
+            DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.groups().at(module_id)));
+        pool_config->use_device_malloc_backing = true;
+        ASSERT_EQ(pool_config->physical_block_count, 3u);
+        ASSERT_EQ(pool_config->memory_layouts.size(), 1u);
+        EXPECT_EQ(pool_config->memory_layouts.front().layer_num, module_id == 0 ? 2u : 1u);
 
-    auto config = std::make_shared<DeviceBlockPoolConfig>(
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front()));
-    config->use_device_malloc_backing = true;
-    ASSERT_EQ(config->physical_block_count, 3u);
-    ASSERT_EQ(config->memory_layouts.size(), 3u);
-    EXPECT_EQ(config->memory_layouts[0].layer_num, 2u);
-    EXPECT_EQ(config->memory_layouts[1].layer_num, 1u);
-    EXPECT_EQ(config->memory_layouts[2].layer_num, 1u);
-    for (const auto& layout : config->memory_layouts) {
-        EXPECT_EQ(layout.block_num, 3u);
+        auto pool = std::make_unique<DeviceBlockPool>(pool_config);
+        ASSERT_TRUE(pool->init());
+        EXPECT_TRUE(pool->usesDedicatedDeviceAllocation());
+        EXPECT_GE(pool->getAllocationSizeBytes(), pool->getTotalSizeBytes());
+        const auto block = pool->malloc();
+        ASSERT_TRUE(block.has_value());
+        // DeviceBlockPool sees the pool-local layout; allocator maps module layers.
+        const auto address = pool->convertIndexToAddr(0, *block).kv_addr;
+        ASSERT_NE(address, nullptr);
+        for (const auto earlier : addresses) {
+            EXPECT_NE(address, earlier);
+        }
+        addresses.push_back(address);
+        pools.push_back(std::move(pool));
     }
-
-    DeviceBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
-    EXPECT_TRUE(pool.usesDedicatedDeviceAllocation());
-    EXPECT_GE(pool.getAllocationSizeBytes(), pool.getTotalSizeBytes());
-    const long page_size = sysconf(_SC_PAGESIZE);
-    ASSERT_GT(page_size, 0);
-    EXPECT_EQ(pool.getAllocationSizeBytes() % static_cast<size_t>(page_size), 0u);
-    auto block = pool.malloc();
-    ASSERT_TRUE(block.has_value());
-
-    const auto main_addr = pool.convertIndexToAddr(/*global_layer_id=*/0, *block);
-    const auto mtp1_addr = pool.convertIndexToAddr(/*global_layer_id=*/2, *block);
-    const auto mtp2_addr = pool.convertIndexToAddr(/*global_layer_id=*/3, *block);
-    ASSERT_NE(main_addr.kv_addr, nullptr);
-    ASSERT_NE(mtp1_addr.kv_addr, nullptr);
-    ASSERT_NE(mtp2_addr.kv_addr, nullptr);
-    EXPECT_NE(main_addr.kv_addr, mtp1_addr.kv_addr);
-    EXPECT_NE(mtp1_addr.kv_addr, mtp2_addr.kv_addr);
 }
 
 TEST(DeviceBlockPoolTest, ConvertIndexToBufferReturnsBlockInfo) {

@@ -30,6 +30,22 @@ GroupBase makeResourceGroup(std::string tag, CacheGroupType type) {
 
 }  // namespace
 
+TEST(BatchKVCacheResourceTest, GroupTagsSeparateTargetAndDraftWithSameLocalTag) {
+    CacheConfig config;
+    config.layer_num = 1;
+    config.setTopology({makeResourceGroup("default", CacheGroupType::FULL)}, {{0, {"default"}}});
+    config.addDraftTopology(config.moduleTopology(0).groups(), config.moduleTopology(0).layers());
+
+    BatchKVCacheResource resource;
+    resource.resetBatchSize(1);
+    resource.initGroups(config);
+    resource.setBatchBlocks(0, "default", {17});
+    resource.mutableBlockIds(0, "mtp.1.default").assign({29});
+    EXPECT_EQ(resource.blocks(0, "default"), (BlockIndicesType{17}));
+    EXPECT_EQ(resource.blocks(0, "mtp.1.default"), (BlockIndicesType{29}));
+    EXPECT_NE(resource.groupBlockIds(0, "default"), resource.groupBlockIds(0, "mtp.1.default"));
+}
+
 TEST(GroupBlockIdsTest, CopyOwnsIdentityAndSharesHolders) {
     GroupBlockIds copy;
     {
@@ -84,51 +100,50 @@ TEST(GroupBlockIdsTest, ValidationRejectsIncompleteOrAmbiguousIdentity) {
     EXPECT_ANY_THROW(invalid.kernelBlocks("second"));
 }
 
-TEST(KVCacheResourceTest, CompleteObjectCopyAndLayerViewsShareHoldersAfterResourceDestruction) {
-    GroupBlockIds copy;
-    LayerBlockIds layers;
+TEST(KVCacheResourceTest, GroupCopySharesHolderAfterResourceDestruction) {
+    GroupBlockIds             copy;
+    std::shared_ptr<BlockIds> holder;
     {
         KVCacheResource resource;
-        resource.initGroups(CacheTopology::create(
+        CacheConfig     config;
+        config.setTopology(
             {makeResourceGroup("zeta", CacheGroupType::FULL), makeResourceGroup("alpha", CacheGroupType::SWA)},
-            {{0, {"alpha"}}, {1, {"zeta"}}, {2, {"alpha"}}}));
+            {{0, {"alpha"}}, {1, {"zeta"}}, {2, {"alpha"}}});
+        resource.initGroups(config);
         const KVCacheResource& view = resource;
         view.mutableBlockIds("alpha").assign({7});
         copy   = view.groupBlockIds();
-        layers = resource.layerBlocks();
-        EXPECT_EQ(layers[0], layers[2]);
-        EXPECT_EQ(layers[0].get(), &copy.blockIds("alpha"));
+        holder = view.groupBlockIds("alpha");
+        EXPECT_EQ(holder.get(), &copy.blockIds("alpha"));
         copy.mutableBlockIds("alpha").setAt(0, 9);
-        EXPECT_EQ(resource.blocksForLayer(2, "alpha"), (BlockIndicesType{9}));
-        EXPECT_ANY_THROW(resource.blocksForLayer(0, "zeta"));
+        EXPECT_EQ(resource.blocks("alpha"), (BlockIndicesType{9}));
     }
     EXPECT_EQ(copy.orderedTags(), (std::vector<std::string>{"alpha", "zeta"}));
-    EXPECT_EQ(layers[0]->blocks(), (BlockIndicesType{9}));
+    EXPECT_EQ(holder->blocks(), (BlockIndicesType{9}));
     copy.mutableBlockIds("alpha").setAt(0, 11);
-    EXPECT_EQ(layers[2]->blocks(), (BlockIndicesType{11}));
+    EXPECT_EQ(holder->blocks(), (BlockIndicesType{11}));
 }
 
-TEST(KVCacheResourceTest, FailedReinitializationDoesNotPublishPartialRowsOrLayers) {
+TEST(KVCacheResourceTest, FailedReinitializationDoesNotPublishPartialRows) {
     KVCacheResource resource;
-    resource.initGroups(CacheTopology::create({makeResourceGroup("original", CacheGroupType::FULL)},
-                                              {{0, {"original"}}, {1, {"original"}}}));
+    CacheConfig     config;
+    config.setTopology({makeResourceGroup("original", CacheGroupType::FULL)}, {{0, {"original"}}, {1, {"original"}}});
+    resource.initGroups(config);
     resource.mutableBlockIds("original").assign({5});
     resource.setCacheKeys({10, 11});
     resource.setDeviceReuseBlockNum(3);
-    const auto old_holder = resource.groupBlockIds("original");
-    const auto old_layers = resource.layerBlocks();
-    const auto good       = makeResourceGroup("first", CacheGroupType::FULL);
-    auto       bad        = makeResourceGroup("second", CacheGroupType::FULL);
-    auto       bad_spec = std::make_shared<MHAKVCacheSpec>(*std::dynamic_pointer_cast<const MHAKVCacheSpec>(bad.spec));
-    bad.spec            = bad_spec;
-    const auto replacement = CacheTopology::create({good, bad}, {{0, {"first", "second"}}});
-    // Inject a failure in the second row after the first temporary holder was built.
-    bad_spec->kernel_seq_size_per_block = 0;
+    const auto  old_holder  = resource.groupBlockIds("original");
+    CacheConfig replacement = config;
+    auto        draft       = makeResourceGroup("second", CacheGroupType::FULL);
+    auto        spec = std::make_shared<MHAKVCacheSpec>(*std::dynamic_pointer_cast<const MHAKVCacheSpec>(draft.spec));
+    draft.spec       = spec;
+    replacement.addDraftTopology({draft}, {{0, {"second"}}});
+    // Inject a failure in the draft row after the target holder was built.
+    spec->kernel_seq_size_per_block = 0;
     EXPECT_ANY_THROW(resource.initGroups(replacement));
-    EXPECT_ANY_THROW(resource.initGroups(nullptr));
+    EXPECT_ANY_THROW(resource.initGroups(CacheConfig{}));
     EXPECT_EQ(resource.groupTags(), (std::vector<std::string>{"original"}));
     EXPECT_EQ(resource.groupBlockIds("original"), old_holder);
-    EXPECT_EQ(resource.layerBlocks(), old_layers);
     EXPECT_EQ(resource.blocks("original"), (BlockIndicesType{5}));
     EXPECT_EQ(resource.cacheKeys(), (CacheKeysType{10, 11}));
     ASSERT_EQ(resource.blockDependencies().size(), 2u);
@@ -237,30 +252,30 @@ TEST(BlockIdsTest, ChunkCacheCapacityPreservesCheckpointsAndBoundsSparseBanks) {
     EXPECT_EQ(full.chunkCacheBlockCount(80, 8, false), 0u);
 }
 
-TEST(KVCacheResourceTest, SwapBlocksUsesTagAcrossDifferentGroupOrders) {
+TEST(KVCacheResourceTest, SwapBlocksUsesGroupTagsAcrossInputOrders) {
     for (const bool reversed : {false, true}) {
         std::vector<GroupBase> groups{makeResourceGroup("full", CacheGroupType::FULL),
                                       makeResourceGroup("linear", CacheGroupType::LINEAR)};
         if (reversed) {
             std::reverse(groups.begin(), groups.end());
         }
-        const auto           topology = CacheTopology::create(std::move(groups), {{0, {"full"}}, {1, {"linear"}}});
+        CacheConfig config;
+        config.setTopology(std::move(groups), {{0, {"full"}}, {1, {"linear"}}});
         BatchKVCacheResource resource;
         resource.resetBatchSize(2);
-        resource.initGroups(topology);
+        resource.initGroups(config);
         for (int batch = 0; batch < 2; ++batch) {
             resource.mutableBlockIds(batch, "full").assign({2, 5});
             resource.mutableBlockIds(batch, "linear").assign({3, 7});
         }
         resource.swapBlocks(1, "linear", 0, 1);
-        EXPECT_EQ(resource.blocksForLayer(1, 1, "linear"), (BlockIndicesType{7, 3}));
-        EXPECT_EQ(resource.blocksForLayer(0, 1, "linear"), (BlockIndicesType{3, 7}));
-        EXPECT_EQ(resource.blocksForLayer(1, 0, "full"), (BlockIndicesType{2, 5}));
+        EXPECT_EQ(resource.blocks(1, "linear"), (BlockIndicesType{7, 3}));
+        EXPECT_EQ(resource.blocks(0, "linear"), (BlockIndicesType{3, 7}));
+        EXPECT_EQ(resource.blocks(1, "full"), (BlockIndicesType{2, 5}));
         resource.swapBlocks(1, "full", 0, 1);
-        EXPECT_EQ(resource.kernelBlocksForLayer(1, 0, "full"), (BlockIndicesType{20, 21, 22, 23, 8, 9, 10, 11}));
+        EXPECT_EQ(resource.kernelBlocks(1, "full"), (BlockIndicesType{20, 21, 22, 23, 8, 9, 10, 11}));
         EXPECT_ANY_THROW(resource.swapBlocks(1, "missing", 0, 1));
         EXPECT_ANY_THROW(resource.swapBlocks(2, "linear", 0, 1));
-        EXPECT_ANY_THROW(resource.blocksForLayer(1, 0, "linear"));
     }
 }
 
@@ -269,22 +284,21 @@ TEST(KVCacheResourceTest, OrderedTagsAndAggregateCountsUseOwnedRows) {
     EXPECT_TRUE(resource.groupTags().empty());
     EXPECT_EQ(resource.maxBlocksNum(), 0);
     EXPECT_EQ(resource.firstNonEmptyBlocksNum(), 0u);
-    resource.initGroups(CacheTopology::create(
+    CacheConfig config;
+    config.setTopology(
         {makeResourceGroup("linear", CacheGroupType::LINEAR), makeResourceGroup("full", CacheGroupType::FULL)},
-        {{0, {"full"}}, {1, {"linear"}}}));
+        {{0, {"full"}}, {1, {"linear"}}});
+    resource.initGroups(config);
     EXPECT_EQ(resource.groupTags(), (std::vector<std::string>{"full", "linear"}));
     resource.mutableBlockIds("linear").assign({7});
     EXPECT_EQ(resource.firstNonEmptyBlocksNum(), 1u);
     resource.mutableBlockIds("full").assign({2, NULL_BLOCK_IDX, 4});
     EXPECT_EQ(resource.firstNonEmptyBlocksNum(), 3u);
     EXPECT_EQ(resource.maxBlocksNum(), 3);
-    EXPECT_EQ(resource.groupBlockIds("full"), resource.layerBlocks()[0]);
     EXPECT_ANY_THROW(resource.blocks("missing"));
-    EXPECT_ANY_THROW(resource.mutableBlockIdsForLayer(1, "full"));
-    EXPECT_ANY_THROW(resource.kernelBlocksForLayer(-1, "full"));
 }
 
-TEST(BatchKVCacheResourceTest, CheckMatchesTagsAcrossMixedResourceOrders) {
+TEST(BatchKVCacheResourceTest, CheckMatchesGroupIdentitiesAcrossMixedResources) {
     BatchKVCacheResource batches;
     batches.resetBatchSize(2);
     for (int batch = 0; batch < 2; ++batch) {
@@ -293,7 +307,9 @@ TEST(BatchKVCacheResourceTest, CheckMatchesTagsAcrossMixedResourceOrders) {
         if (batch == 1) {
             std::reverse(groups.begin(), groups.end());
         }
-        batches.cacheResource(batch).initGroups(CacheTopology::create(std::move(groups), {{0, {"full", "linear"}}}));
+        CacheConfig config;
+        config.setTopology(std::move(groups), {{0, {"full", "linear"}}});
+        batches.cacheResource(batch).initGroups(config);
         batches.setBatchBlocks(batch, "full", {2, 3});
         batches.setBatchBlocks(batch, "linear", {7});
     }
@@ -304,50 +320,45 @@ TEST(BatchKVCacheResourceTest, CheckMatchesTagsAcrossMixedResourceOrders) {
     EXPECT_ANY_THROW(batches.check());
     EXPECT_EQ(batches.curBlocksNum(), 2);
 
-    batches.cacheResource(1).initGroups(CacheTopology::create(
+    CacheConfig config;
+    config.setTopology(
         {makeResourceGroup("other", CacheGroupType::FULL), makeResourceGroup("linear", CacheGroupType::LINEAR)},
-        {{0, {"other", "linear"}}}));
+        {{0, {"other", "linear"}}});
+    batches.cacheResource(1).initGroups(config);
     batches.setBatchBlocks(1, "other", {2, 3});
     batches.setBatchBlocks(1, "linear", {7});
     EXPECT_ANY_THROW(batches.check());
-    batches.cacheResource(1).initGroups(makeTestCacheTopology(1, 1, {{0}}));
+    batches.cacheResource(1).initGroups(*cacheConfigForModule(*makeTestCacheTopology(1, 1, {{0}})));
     EXPECT_ANY_THROW(batches.check());
 }
 
-TEST(KVCacheResourceTest, CompactBeamTablesPreserveLayerViewsAndKernelMapping) {
-    auto topology = CacheTopology::create(
-        {makeResourceGroup("linear", CacheGroupType::LINEAR), makeResourceGroup("full", CacheGroupType::FULL)},
-        {{0, {"full"}}, {1, {"full", "linear"}}, {2, {"linear"}}});
+TEST(KVCacheResourceTest, CompactBeamTablesPreserveGroupBlocksAndKernelMapping) {
     KVCacheResource resource;
-    resource.initGroups(topology, false);
-    topology.reset();  // The compact resource owns the immutable membership.
+    {
+        CacheConfig config;
+        config.setTopology(
+            {makeResourceGroup("linear", CacheGroupType::LINEAR), makeResourceGroup("full", CacheGroupType::FULL)},
+            {{0, {"full"}}, {1, {"full", "linear"}}, {2, {"linear"}}});
+        resource.initGroups(config);
+        KVCacheResource sibling;
+        sibling.initGroups(config);
+        EXPECT_NE(resource.groupBlockIds("full"), sibling.groupBlockIds("full"));
+    }
     resource.mutableBlockIds("full").assign({2, 3});
     resource.mutableBlockIds("linear").assign({4});
-    EXPECT_ANY_THROW(resource.blocksForLayer(0, "linear"));
-    EXPECT_EQ(resource.blocksForLayer(1, "full"), (BlockIndicesType{2, 3}));
-    EXPECT_EQ(resource.kernelBlocksForLayer(1, "full"), (BlockIndicesType{8, 9, 10, 11, 12, 13, 14, 15}));
-    EXPECT_EQ(resource.kernelBlocksForLayer(1, "linear"), (BlockIndicesType{4}));
+    EXPECT_EQ(resource.blocks("full"), (BlockIndicesType{2, 3}));
+    EXPECT_EQ(resource.kernelBlocks("full"), (BlockIndicesType{8, 9, 10, 11, 12, 13, 14, 15}));
+    EXPECT_EQ(resource.kernelBlocks("linear"), (BlockIndicesType{4}));
     EXPECT_EQ(resource.groupTags(), (std::vector<std::string>{"full", "linear"}));
-    EXPECT_ANY_THROW(resource.layerBlocks());
     auto holder = resource.groupBlockIds("full");
     auto moved  = std::move(resource);
-    moved.mutableBlockIdsForLayer(1, "full").setAt(1, 5);
+    moved.mutableBlockIds("full").setAt(1, 5);
     EXPECT_EQ(holder->blocks(), (BlockIndicesType{2, 5}));
-    EXPECT_EQ(moved.groupTagsForLayer(1), (std::vector<std::string>{"full", "linear"}));
-    EXPECT_EQ(moved.layerNum(), 3);
-    EXPECT_ANY_THROW(moved.groupTagsForLayer(-1));
-    EXPECT_ANY_THROW(moved.groupTagsForLayer(3));
-    for (const bool materialize : {false, true}) {
-        moved.initGroups(
-            CacheTopology::create({makeResourceGroup("full", CacheGroupType::FULL)}, {{0, {"full"}}, {1, {"full"}}}),
-            materialize);
-        EXPECT_EQ(moved.layerNum(), 2);
-        auto layers = moved.layerBlocks();
-        ASSERT_EQ(layers.size(), 2u);
-        EXPECT_EQ(layers[0], moved.groupBlockIds("full"));
-        EXPECT_EQ(layers[0], layers[1]);
-        EXPECT_ANY_THROW(moved.blocks("linear"));
-    }
+    CacheConfig replacement;
+    replacement.setTopology({makeResourceGroup("full", CacheGroupType::FULL)}, {{0, {"full"}}, {1, {"full"}}});
+    moved.initGroups(replacement);
+    EXPECT_NE(moved.groupBlockIds("full"), holder);
+    EXPECT_ANY_THROW(moved.blocks("linear"));
 }
 
 TEST(BlockIdsTest, Full_ExpandsKernelBlocks) {
@@ -381,33 +392,14 @@ TEST(BlockIdsTest, Full_ExpandsKernelBlocks) {
 
 TEST(KVCacheResourceTest, InitGroups_RespectsGroupTypesAndBlocksPerKvBlock) {
     KVCacheResource resource;
-    resource.initGroups(makeTestCacheTopology(
+    resource.initGroups(*cacheConfigForModule(*makeTestCacheTopology(
         /*group_num=*/2,
         /*layer_num=*/3,
         /*layer_group_ids=*/{{0}, {1}, {0}},
         /*kernel_blocks_per_kv_block=*/4,
-        /*group_types=*/{CacheGroupType::FULL, CacheGroupType::LINEAR}));
+        /*group_types=*/{CacheGroupType::FULL, CacheGroupType::LINEAR})));
 
     ASSERT_EQ(resource.groupNums(), 2);
-    auto multi_group_layer_blocks = resource.layerBlocks();
-    ASSERT_EQ(multi_group_layer_blocks.size(), 3u);
-    EXPECT_EQ(multi_group_layer_blocks[0], resource.groupBlockIds("group0"));
-    EXPECT_EQ(multi_group_layer_blocks[1], resource.groupBlockIds("group1"));
-    EXPECT_EQ(multi_group_layer_blocks[2], resource.groupBlockIds("group0"));
-    ASSERT_EQ(resource.layerNum(), 3);
-
-    KVCacheResource single_group_resource;
-    single_group_resource.initGroups(makeTestCacheTopology(/*group_num=*/1,
-                                                           /*layer_num=*/3,
-                                                           /*layer_group_ids=*/{{0}, {0}, {0}},
-                                                           /*kernel_blocks_per_kv_block=*/4,
-                                                           /*group_types=*/{CacheGroupType::FULL}));
-    auto layer_blocks = single_group_resource.layerBlocks();
-    ASSERT_EQ(layer_blocks.size(), 3u);
-    ASSERT_EQ(layer_blocks[0], single_group_resource.groupBlockIds("group0"));
-    ASSERT_EQ(layer_blocks[1], single_group_resource.groupBlockIds("group0"));
-    ASSERT_EQ(layer_blocks[2], single_group_resource.groupBlockIds("group0"));
-
     auto& g0 = resource.mutableBlockIds("group0");
     auto& g1 = resource.mutableBlockIds("group1");
 
@@ -424,47 +416,37 @@ TEST(KVCacheResourceTest, InitGroups_RespectsGroupTypesAndBlocksPerKvBlock) {
     ASSERT_EQ(resource.kernelBlocks("group1"), (BlockIndicesType{1}));
 }
 
-TEST(KVCacheResourceTest, LayerBlocksRejectsMultipleGroupsForOneLayer) {
-    KVCacheResource resource;
-    resource.initGroups(makeTestCacheTopology(/*group_num=*/2,
-                                              /*layer_num=*/1,
-                                              /*layer_group_ids=*/{{0, 1}},
-                                              /*kernel_blocks_per_kv_block=*/1,
-                                              /*group_types=*/{CacheGroupType::FULL, CacheGroupType::LINEAR}));
-
-    EXPECT_THROW(resource.layerBlocks(), std::exception);
-}
-
-TEST(KVCacheResourceTest, TagAccessKeepsSameLayerGroupsIndependent) {
-    auto topology = CacheTopology::create(
+TEST(KVCacheResourceTest, SameLayerGroupsHaveIndependentBlocks) {
+    CacheConfig config;
+    config.setTopology(
         {makeResourceGroup("full", CacheGroupType::FULL), makeResourceGroup("linear", CacheGroupType::LINEAR)},
         {{0, {"full", "linear"}}});
     KVCacheResource resource;
-    resource.initGroups(topology);
+    resource.initGroups(config);
 
-    resource.mutableBlockIdsForLayer(0, "full").add(BlockIndicesType{1, 2});
-    resource.mutableBlockIdsForLayer(0, "linear").add(BlockIndicesType{7});
+    resource.mutableBlockIds("full").add(BlockIndicesType{1, 2});
+    resource.mutableBlockIds("linear").add(BlockIndicesType{7});
 
-    EXPECT_EQ(resource.blocksForLayer(0, "full"), (BlockIndicesType{1, 2}));
-    EXPECT_EQ(resource.kernelBlocksForLayer(0, "full"), (BlockIndicesType{4, 5, 6, 7, 8, 9, 10, 11}));
-    EXPECT_EQ(resource.blocksForLayer(0, "linear"), (BlockIndicesType{7}));
-    EXPECT_EQ(resource.kernelBlocksForLayer(0, "linear"), (BlockIndicesType{7}));
+    EXPECT_EQ(resource.blocks("full"), (BlockIndicesType{1, 2}));
+    EXPECT_EQ(resource.kernelBlocks("full"), (BlockIndicesType{4, 5, 6, 7, 8, 9, 10, 11}));
+    EXPECT_EQ(resource.blocks("linear"), (BlockIndicesType{7}));
+    EXPECT_EQ(resource.kernelBlocks("linear"), (BlockIndicesType{7}));
     EXPECT_NE(&resource.blockIds("full"), &resource.blockIds("linear"));
-    EXPECT_ANY_THROW(resource.layerBlocks());
 }
 
 TEST(KVCacheResourceTest, InitializationDoesNotRetainTopology) {
-    auto                               topology      = makeTestCacheTopology(/*group_num=*/1, /*layer_num=*/1, {{0}});
-    std::weak_ptr<const CacheTopology> weak_topology = topology;
-
-    KVCacheResource resource;
-    resource.initGroups(topology);
-    topology.reset();
+    KVCacheResource                    resource;
+    std::weak_ptr<const CacheTopology> weak_topology;
+    {
+        CacheConfig config;
+        config.setTopology({makeResourceGroup("group0", CacheGroupType::FULL)}, {{0, {"group0"}}});
+        weak_topology = config.moduleTopologyPtr(0);
+        resource.initGroups(config);
+    }
 
     EXPECT_TRUE(weak_topology.expired());
-    EXPECT_EQ(resource.soleGroupTagForLayer(0), "group0");
-    resource.mutableBlockIdsForLayer(0, "group0").add(BlockIndicesType{3});
-    EXPECT_EQ(resource.blocksForLayer(0, "group0"), (BlockIndicesType{3}));
+    resource.mutableBlockIds("group0").add(BlockIndicesType{3});
+    EXPECT_EQ(resource.blocks("group0"), (BlockIndicesType{3}));
 }
 
 TEST(PrefillCPConfigTest, ToStringIncludesShardingFields) {
@@ -527,11 +509,12 @@ TEST(CacheTopologyTest, GroupDerivesKernelBlocksFromSpec) {
 TEST(BatchKVCacheResourceTest, BasicBatchOperations_WorkAsExpected) {
     BatchKVCacheResource batch;
     batch.resetBatchSize(2);
-    batch.initGroups(makeTestCacheTopology(/*group_num=*/2,
-                                           /*layer_num=*/3,
-                                           /*layer_group_ids=*/{{0}, {1}, {0}},
-                                           /*kernel_blocks_per_kv_block=*/4,
-                                           /*group_types=*/{CacheGroupType::FULL, CacheGroupType::LINEAR}));
+    const auto topology = makeTestCacheTopology(/*group_num=*/2,
+                                                /*layer_num=*/3,
+                                                /*layer_group_ids=*/{{0}, {1}, {0}},
+                                                /*kernel_blocks_per_kv_block=*/4,
+                                                /*group_types=*/{CacheGroupType::FULL, CacheGroupType::LINEAR});
+    batch.initGroups(*cacheConfigForModule(*topology));
 
     ASSERT_EQ(batch.batchSize(), 2);
     ASSERT_EQ(batch.groupNums(), 2);
@@ -568,11 +551,11 @@ TEST(BatchKVCacheResourceTest, BasicBatchOperations_WorkAsExpected) {
     ASSERT_EQ(batch.batchSize(), 1);
 
     KVCacheResource moved;
-    moved.initGroups(makeTestCacheTopology(/*group_num=*/1,
-                                           /*layer_num=*/1,
-                                           /*layer_group_ids=*/{{0}},
-                                           /*kernel_blocks_per_kv_block=*/2,
-                                           /*group_types=*/{CacheGroupType::FULL}));
+    moved.initGroups(*cacheConfigForModule(*makeTestCacheTopology(/*group_num=*/1,
+                                                                  /*layer_num=*/1,
+                                                                  /*layer_group_ids=*/{{0}},
+                                                                  /*kernel_blocks_per_kv_block=*/2,
+                                                                  /*group_types=*/{CacheGroupType::FULL})));
     moved.mutableBlockIds("group0").add(BlockIndicesType{3});
     batch.moveBatchResource(0, std::move(moved));
     ASSERT_EQ(batch.cacheResource(0).groupNums(), 1);

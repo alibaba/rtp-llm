@@ -14,7 +14,7 @@ TEST(KVCMFrozenTaskTest, TargetsExcludeLocalPrefixFilteredLinearStateAndUnsentTa
     auto client = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client);
+    auto backend = makeBackend(singleRankConfig(), client);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     ScopedReferencedBlocks allocation(environment, 4);
     const auto& blocks = allocation.get();

@@ -713,17 +713,17 @@ bool P2PConnectorAsyncReadContextChecker::init(const kmonitor::MetricsReporterPt
                                                const std::shared_ptr<P2PBroadcastClient>&        tp_broadcast_client,
                                                const std::shared_ptr<autil::LockFreeThreadPool>& control_pool,
                                                const P2PConnectorSchedulerConfig&                config) {
-    if (!control_pool || !config.topology) {
+    if (!control_pool || !config.cache_config) {
         RTP_LLM_LOG_ERROR("P2P lease checker requires a control pool and topology");
         return false;
     }
     group_block_bytes_.clear();
     total_kv_bytes_ = 0;
-    for (const auto& group : config.topology->groups()) {
+    for (const GroupBase& group : config.cache_config->groups()) {
         const auto   physical    = config.physical_block_bytes_by_group.find(group.tag);
         const size_t block_bytes = physical != config.physical_block_bytes_by_group.end() ?
                                        physical->second :
-                                       config.topology->blockSizeBytesForGroup(group.tag);
+                                       config.transferBlockBytesForGroup(group);
         group_block_bytes_.emplace(group.tag, block_bytes);
         total_kv_bytes_ += block_bytes * group.block_num;
     }

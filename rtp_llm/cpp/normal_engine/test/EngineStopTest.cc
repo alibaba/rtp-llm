@@ -437,7 +437,7 @@ TEST(AccuracyCheckExecutorTest, UsesSynchronousDispatch) {
         }
     } factory_reset_guard;
 
-    NormalExecutor executor(params, nullptr, false, false, 0, nullptr, nullptr, false, true);
+    NormalExecutor executor(params, nullptr, false, false, nullptr, nullptr, false, true);
     EXPECT_FALSE(executor.useStreamAsync());
     // The dispatcher thread pool is configured but must stay unused in check mode.
     EXPECT_EQ(executor.batch_stream_processor_->output_dispatcher_->thread_pool_, nullptr);
@@ -463,7 +463,7 @@ TEST(AccuracyCheckExecutorTest, OnlyServingExecutorOwnsSharedPythonModel) {
     for (bool warm_up : {false, true}) {
         for (bool accuracy_check : {false, true}) {
             SCOPED_TRACE(::testing::Message() << "warm_up=" << warm_up << ", accuracy_check=" << accuracy_check);
-            NormalExecutor executor(params, nullptr, warm_up, false, 0, nullptr, nullptr, false, accuracy_check);
+            NormalExecutor executor(params, nullptr, warm_up, false, nullptr, nullptr, false, accuracy_check);
             EXPECT_EQ(owns_py_model, !warm_up && !accuracy_check);
             EXPECT_EQ(model_accuracy_check, accuracy_check);
         }

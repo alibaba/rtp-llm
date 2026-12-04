@@ -26,7 +26,6 @@ public:
                             const std::shared_ptr<KVCacheManager>& cache_manager,
                             bool                                   warm_up                = false,
                             bool                                   is_propose             = false,
-                            int                                    propose_model_index    = 0,
                             std::function<void()>                  profile_step_start     = nullptr,
                             std::function<void()>                  profile_step_finish    = nullptr,
                             bool                                   allow_cuda_graph       = true,
@@ -106,7 +105,6 @@ private:
     bool enable_detail_log_       = false;
 
     bool                  is_propose_          = false;
-    int                   propose_model_index_ = 0;
     int                   tp_rank_             = 0;
     ParallelismConfig     parallelism_config_;
     RoleType              role_type_ = RoleType::PDFUSION;

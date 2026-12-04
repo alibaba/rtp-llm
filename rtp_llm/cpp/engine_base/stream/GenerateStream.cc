@@ -1387,7 +1387,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
     std::vector<BlockIndicesType> previous_linear_blocks(tags.size());
     std::vector<size_t>           previous_kernel_sizes(tags.size(), 0);
     for (size_t row = 0; row < tags.size(); ++row) {
-        if (config.isLegacyLinearGroup(static_cast<int>(row))) {
+        if (config.isLegacyLinearGroup(config.groups()[row])) {
             previous_linear_blocks[row] = resource.blocks(0, tags[row]);
             previous_kernel_sizes[row]  = resource.kernelBlocks(0, tags[row]).size();
         }
@@ -1472,7 +1472,7 @@ bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDevi
     if (!manager || (manager->cpSlotMapper() && manager->cpSlotMapper()->isSharded())) {
         return false;
     }
-    for (const auto& group : manager->cacheConfig().topology().groups()) {
+    for (const GroupBase& group : manager->cacheConfig().groups()) {
         if (group.policy.group_type == CacheGroupType::LINEAR) {
             return false;
         }
@@ -1945,11 +1945,9 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     // for spec-decode linear attention, we need to adjust cache blocks
     if (accept_token_num > 1 && stream_cache_resource_) {
         const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
-        const auto& topology = config.topology();
-        for (const auto& group : topology.groups()) {
-            const int group_id = static_cast<int>(topology.groupIdForTag(group.tag));
+        for (const GroupBase& group : config.groups()) {
             // Replay commits accepted state through its log, without proposal-slot swaps.
-            if (!config.isLegacyLinearGroup(group_id)) {
+            if (!config.isLegacyLinearGroup(group)) {
                 continue;
             }
             // Calculate the two swaps in this LINEAR group's block-table coordinates.

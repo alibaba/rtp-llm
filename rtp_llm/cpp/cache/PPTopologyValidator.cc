@@ -129,8 +129,7 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
             return group.tag == group_set.first_tag;
         });
         if (member == stage.groups.end() || !member->block_tree_group_member || !member->has_local_backing
-            || group_set.pool_stride == 0
-            || remaining_types.erase(member->type) != 1) {
+            || group_set.pool_stride == 0 || remaining_types.erase(member->type) != 1) {
             return "invalid or duplicate BlockTreeCache group-set sizing";
         }
     }
@@ -152,39 +151,47 @@ StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&     
                                                          uint32_t                    local_block_num,
                                                          const BlockTreeCacheSizing& block_tree_sizing) {
     /** Tier weights use the first reusable tag of each type in local layer order. */
-    std::unordered_set<std::string>                 local_tags;
     std::unordered_map<CacheGroupType, std::string> first_local_tag;
-    for (const auto& layer : config.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
-            if (!local_tags.insert(tag).second) {
+    for (size_t module = 0; module < config.moduleCount(); ++module) {
+        if (module > 0 && !config.ownsLocalDraft()) {
+            continue;
+        }
+        const auto& topology = config.moduleTopology(module);
+        for (const auto& layer : topology.layers()) {
+            if (module == 0 && !config.ownsLayer(static_cast<uint32_t>(layer.layer_id))) {
                 continue;
             }
-            const auto& policy = config.group(tag).policy;
-            if (cacheGroupParticipatesInBlockTree(policy)) {
-                first_local_tag.try_emplace(policy.group_type, tag);
+            for (const GroupBase& group : topology.groupsForLayer(layer.layer_id)) {
+                if (cacheGroupParticipatesInBlockTree(group.policy)) {
+                    first_local_tag.try_emplace(group.policy.group_type, group.tag);
+                }
             }
         }
     }
 
     StageCacheSnapshot snapshot;
-    snapshot.groups.reserve(config.topology().groups().size());
-    for (const auto& group : config.topology().groups()) {
+    snapshot.groups.reserve(config.groups().size());
+    for (const GroupBase& group : config.groups()) {
         StageCacheGroupSnapshot captured;
         captured.tag                       = group.tag;
         captured.type                      = group.policy.group_type;
-        captured.has_local_backing         = local_tags.count(group.tag) != 0;
+        captured.has_local_backing         = !config.layerIdsForGroup(group.tag).empty();
         captured.block_tree_group_member   = cacheGroupParticipatesInBlockTree(group.policy);
         captured.seq_size_per_block        = group.seqSizePerBlock();
         captured.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
         captured.cache_key_token_stride    = group.cacheKeyTokenStride();
-        captured.block_num                 = captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
-        captured.explicit_block_num        = group.policy.explicit_block_num;
-        captured.policy_fingerprint        = group.policy.policyFingerprint();
+        captured.block_num          = captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
+        captured.explicit_block_num = group.policy.explicit_block_num;
+        captured.policy_fingerprint = group.policy.policyFingerprint();
         snapshot.groups.push_back(std::move(captured));
     }
     snapshot.block_tree = block_tree_sizing;
     for (auto& group_set : snapshot.block_tree.group_sets) {
-        group_set.first_tag = first_local_tag.at(config.group(group_set.first_tag).policy.group_type);
+        const auto member = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& group) {
+            return group.tag == group_set.first_tag;
+        });
+        RTP_LLM_CHECK_WITH_INFO(member != snapshot.groups.end(), "Unknown PP group %s", group_set.first_tag.c_str());
+        group_set.first_tag = first_local_tag.at(member->type);
     }
     return snapshot;
 }
@@ -334,8 +341,8 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     for (size_t i = 0; i < first_tags.size(); ++i) {
         snapshot.block_tree.group_sets.push_back({std::move(first_tags[i]), strides[i]});
     }
-    snapshot.block_tree.host_budget_bytes = std::stoull(fields[12]);
-    snapshot.block_tree.disk_budget_bytes = std::stoull(fields[13]);
+    snapshot.block_tree.host_budget_bytes    = std::stoull(fields[12]);
+    snapshot.block_tree.disk_budget_bytes    = std::stoull(fields[13]);
     size_t ratio_chars                       = 0;
     snapshot.block_tree.host_swa_block_ratio = std::stod(fields[14], &ratio_chars);
     RTP_LLM_CHECK_WITH_INFO(ratio_chars == fields[14].size() && std::isfinite(snapshot.block_tree.host_swa_block_ratio)
@@ -427,7 +434,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         }
     }
     for (const auto& [type, strides] : pool_strides) {
-        const auto& [stride_sum, owner_count] = strides;
+        const auto& [stride_sum, owner_count]    = strides;
         result.agreed.eviction_block_bytes[type] = static_cast<size_t>((stride_sum + owner_count - 1) / owner_count);
     }
     result.ok = true;
@@ -473,8 +480,8 @@ std::vector<StageCacheSnapshot> PPSnapshotCollector::collect() {
 NegotiatedCapacity PPCacheCapacityNegotiator::negotiate(const CacheConfig&          topology,
                                                         uint32_t                    local_block_num,
                                                         const BlockTreeCacheSizing& block_tree_sizing,
-                                                        const RuntimeConfig&        /*runtime_config*/) {
-    auto snapshot = StageCacheSnapshot::captureLocalStage(topology, local_block_num, block_tree_sizing);
+                                                        const RuntimeConfig& /*runtime_config*/) {
+    auto                snapshot = StageCacheSnapshot::captureLocalStage(topology, local_block_num, block_tree_sizing);
     PPSnapshotCollector collector(std::move(snapshot), pp_size_);
     auto                validation = validatePPTopology(collector.collect());
     if (!validation.ok) {

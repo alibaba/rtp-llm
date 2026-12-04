@@ -103,8 +103,7 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
                 kvcm::ModelDeployment(runtime.model_name, "fp16", false, 1, 1, 1, "extra", "user-data"));
             config.kvcm_client_config = autil::legacy::ToJsonString(kvcm::ClientWrapper::ConfigMap{{"alias", custom}});
         }
-        auto backend = std::make_shared<KVCMStorageBackend>(environment.cache_config,
-                                                            config,
+        auto backend = std::make_shared<KVCMStorageBackend>(config,
                                                             runtime,
                                                             singleRankConfig(),
                                                             SpeculativeExecutionConfig{},
@@ -114,15 +113,15 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
                                                             client);
         auto manager_config = environment.cache_config;
         if (mode == 5) {
-            auto groups                               = manager_config.topology().groups();
+            auto groups                               = manager_config.moduleTopology(0).groups();
             groups.front().policy.enable_prefix_reuse = false;
-            auto layers                               = manager_config.topology().layers();
+            auto layers                               = manager_config.moduleTopology(0).layers();
             manager_config.setTopology(std::move(groups), std::move(layers));
         }
         KVCacheManager manager(manager_config, false, nullptr, config, singleRankConfig(), runtime);
         auto           full =
             std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
-        full->initialize(0, manager_config.topologyPtr(), {"default"}, {}, 0);
+        full->initialize(0, {{manager_config.group("default"), manager_config.layerIdsForGroup("default")}}, {}, 0);
         manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
         manager.block_tree_cache_->storage_backend_ = backend;
         backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -231,8 +230,7 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
             config.kv_cache_event_snapshot_interval_ms = 600000;
             RuntimeConfig runtime;
             runtime.model_name = model_name;
-            auto backend       = std::make_shared<KVCMStorageBackend>(environment.cache_config,
-                                                                config,
+            auto backend       = std::make_shared<KVCMStorageBackend>(config,
                                                                 runtime,
                                                                 singleRankConfig(),
                                                                 SpeculativeExecutionConfig{},
@@ -242,11 +240,14 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
                                                                 client);
             KVCacheManager manager(environment.cache_config, false, nullptr, config, singleRankConfig(), runtime);
             std::vector<DeviceBlockPoolPtr> pools;
+            GroupSet::Members               members;
             for (const auto& tag : tags) {
+                members.emplace_back(environment.cache_config.group(tag),
+                                     environment.cache_config.layerIdsForGroup(tag));
                 pools.push_back(environment.pools_by_tag.at(tag));
             }
             auto full = std::make_shared<FullGroupSet>(std::move(pools), nullptr, nullptr);
-            full->initialize(0, environment.cache_config.topologyPtr(), tags, {}, 0);
+            full->initialize(0, std::move(members), {}, 0);
             manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
             manager.block_tree_cache_->storage_backend_ = backend;
             backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -389,19 +390,14 @@ TEST(KVCMLocalTest, DirectClientRoutesMetadataAndPayload) {
     EXPECT_EQ(*destruction_count, 1);
 }
 
-TEST(KVCMLocalTest, InitRejectsMissingTopologyAndInvalidPoolShape) {
+TEST(KVCMLocalTest, InitRejectsInvalidPoolShape) {
     auto environment    = makeBackendEnvironment("kvcm_storage_backend_invalid_init_shape");
     auto client_wrapper = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, shutdown()).Times(0);
-    auto backend  = makeBackend(environment, singleRankConfig(), client_wrapper);
-    auto resolver = [&](int layer_id, const std::string&, int block_id) {
-        return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-    };
-
-    EXPECT_ANY_THROW(backend->init(nullptr, {}, resolver));
-    EXPECT_ANY_THROW(backend->init(environment.cache_config.topologyPtr(), {}, resolver));
-    EXPECT_ANY_THROW(backend->init(environment.cache_config.topologyPtr(), {{"default", nullptr}}, resolver));
+    auto backend  = makeBackend(singleRankConfig(), client_wrapper);
+    EXPECT_ANY_THROW(backend->init(environment.cache_config, {}));
+    EXPECT_ANY_THROW(backend->init(environment.cache_config, {{"default", nullptr}}));
 }
 
 TEST(KVCMLocalTest, GdrRegistrationUsesActualAllocationSpan) {
@@ -440,8 +436,7 @@ TEST(KVCMLocalTest, GdrRegistrationUsesActualAllocationSpan) {
             return true;
         }));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment,
-                               singleRankConfig(),
+    auto backend = makeBackend(singleRankConfig(),
                                client_wrapper,
                                /*broadcast_manager=*/nullptr,
                                /*metrics_reporter=*/nullptr,
@@ -459,7 +454,7 @@ TEST(KVCMLocalTest, GdrFallsBackToStandardRegistrationForHostPinnedPool) {
     old_pool->decRef(environment.block_id);
 
     auto host_config       = std::make_shared<DeviceBlockPoolConfig>(DeviceBlockPoolConfigHelper::createConfigForGroup(
-        environment.cache_config, environment.cache_config.topology().group(host_tag)));
+        environment.cache_config, environment.cache_config.group(host_tag)));
     host_config->pool_name = "mixed_gdr_host_pinned";
     host_config->use_pinned_cpu_backing    = true;
     host_config->use_device_malloc_backing = false;
@@ -508,8 +503,7 @@ TEST(KVCMLocalTest, GdrFallsBackToStandardRegistrationForHostPinnedPool) {
             return true;
         }));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment,
-                               singleRankConfig(),
+    auto backend = makeBackend(singleRankConfig(),
                                client_wrapper,
                                /*broadcast_manager=*/nullptr,
                                /*metrics_reporter=*/nullptr,
@@ -536,7 +530,7 @@ TEST(KVCMLocalTest, ExecuteFunctionPropagatesMetadataErrorsAndPreservesTransferS
     auto client_wrapper = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     KVCacheManager manager(environment.cache_config);
@@ -586,8 +580,7 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
         kv_config.kvcm_server_address = "unused-test-address";
         RuntimeConfig runtime;
         runtime.model_name = "kvcm_test_model";
-        auto backend       = std::make_shared<KVCMStorageBackend>(env.cache_config,
-                                                            kv_config,
+        auto backend       = std::make_shared<KVCMStorageBackend>(kv_config,
                                                             runtime,
                                                             singleRankConfig(),
                                                             SpeculativeExecutionConfig{},
@@ -603,8 +596,9 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
         location.write_session_id = "external";
         location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
         location.locations.resize(2);
-        for (const auto& tag : env.cache_config.groupTags()) {
-            const bool linear = env.cache_config.topology().group(tag).policy.group_type == CacheGroupType::LINEAR;
+        for (const GroupBase& desc : env.cache_config.groups()) {
+            const auto                      tag    = desc.tag;
+            const bool                      linear = desc.policy.group_type == CacheGroupType::LINEAR;
             std::vector<DeviceBlockPoolPtr> pools{env.pools_by_tag.at(tag)};
             GroupSetPtr                     group;
             if (linear) {
@@ -612,7 +606,10 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
             } else {
                 group = std::make_shared<FullGroupSet>(pools, nullptr, nullptr);
             }
-            group->initialize(groups.size(), env.cache_config.topologyPtr(), {tag}, {}, 0);
+            group->initialize(groups.size(),
+                              {{env.cache_config.group(desc.tag), env.cache_config.layerIdsForGroup(desc.tag)}},
+                              {},
+                              0);
             groups.push_back(group);
             prefix.emplace_back().device_blocks = {blocks.get()[0]};
             suffix.emplace_back().device_blocks = {blocks.get()[1]};
@@ -654,7 +651,8 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
         BlockTreeCacheConfig config;
         config.enable_device_cache = true;
         config.enable_remote_cache = true;
-        auto cache                 = block_tree_cache_test::makeBlockTreeCacheForTest(groups, config, backend);
+        auto cache = block_tree_cache_test::makeBlockTreeCacheForTest(
+            groups, config, backend, nullptr, nullptr, {}, &env.cache_config);
         ASSERT_NE(cache, nullptr);
         ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {101}, {prefix}));
         std::vector<GroupSetResource> empty_prefix(groups.size());
@@ -669,7 +667,7 @@ TEST(KVCMLocalTest, MatchAndReadUseReturnedLocation) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::Locations locations{
@@ -699,7 +697,7 @@ TEST(KVCMLocalTest, SuccessfulMatchPreservesLocalPrefixAndReadsOnlyRemoteSuffix)
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     ScopedReferencedBlocks source_blocks(environment.device_pool, 3);
     const auto&            block_ids         = source_blocks.get();
@@ -758,7 +756,7 @@ TEST(KVCMLocalTest, MatchFailurePreservesLocalPrefix) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     EXPECT_CALL(*client_wrapper,
@@ -777,7 +775,7 @@ TEST(KVCMLocalTest, InvalidMatchLocationReportsNoHitAndDoesNotDispatchPayload) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::Locations locations{
@@ -825,7 +823,7 @@ TEST(KVCMLocalTest, TP2PayloadWaitReleasesCoordinatorAndShutdownDrainsSettlement
         config.kvcm_asyncwrapper_thread_num = 1;
         config.kvcm_asyncwrapper_queue_size = 0;
         auto backend                        = std::make_shared<BackendHandle>(
-            makeBackend(*environment, parallel, client, broadcast, nullptr, false, config));
+            makeBackend(parallel, client, broadcast, nullptr, false, config));
         block_tree_cache_detail::ScopeRollback unblock([release] { release->set_value(); });
         ASSERT_TRUE(initSingleRank(*backend->backend, *environment));
         auto profile = AsyncProfileSession::start(128);
@@ -969,12 +967,8 @@ TEST(KVCMLocalTest, TP2DuplicateRankMatchReportsNoHitAndDoesNotDispatchPayload) 
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("default", _, _, _)).Times(0);
     auto broadcast_manager =
         std::make_shared<BroadcastManager>(std::vector<std::string>{"unused-rank-0", "unused-rank-1"});
-    auto backend = makeBackend(environment, parallelism_config, client_wrapper, std::move(broadcast_manager));
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string&, int block_id) {
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    auto backend = makeBackend(parallelism_config, client_wrapper, std::move(broadcast_manager));
+    ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
 
     kv_cache_manager::Locations locations{kv_cache_manager::Location{
         kv_cache_manager::LocationSpecUnit{"tp0_Fdefault", "rank0_uri"},
@@ -993,7 +987,7 @@ TEST(KVCMLocalTest, PayloadReadFailurePropagatesToCompletion) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::Locations locations{
@@ -1019,7 +1013,7 @@ TEST(KVCMLocalTest, PayloadReadTimeoutFreezesOnlyDestinationBlock) {
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
     auto backend =
-        makeBackend(environment, singleRankConfig(), client_wrapper, nullptr, nullptr, /*gdr_enabled=*/false);
+        makeBackend(singleRankConfig(), client_wrapper, nullptr, nullptr, /*gdr_enabled=*/false);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::Locations locations{

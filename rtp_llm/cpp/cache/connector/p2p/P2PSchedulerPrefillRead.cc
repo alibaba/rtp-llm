@@ -34,14 +34,12 @@ std::shared_ptr<const PlanResult> P2PSchedulerPrefillRead::planFor(int          
         result = std::make_shared<const PlanResult>(
             planP2PPipelineTransfer(config_.pipeline_layout, decode_pipeline_layout, unique_key));
     } else {
-        auto src_layout = ShardLayoutFactory::fromTopology(
-            *config_.topology, config_.parallelism_config, RoleType::PREFILL, config_.cache_key_tokens_per_block);
-        src_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
-        src_layout.use_mla                         = config_.use_mla;
+        const auto src_layout =
+            ShardLayoutFactory::fromConfig(*config_.cache_config, config_.parallelism_config, RoleType::PREFILL);
         const auto dst_layout =
             ShardLayoutFactory::peerOf(src_layout, decode_tp_size, src_layout.cpSize() > 1, RoleType::DECODE);
         result = std::make_shared<const PlanResult>(KVCacheTransferPlanner::plan(
-            src_layout, dst_layout, ShardLayoutFactory::tagsOf(*config_.topology), offset));
+            src_layout, dst_layout, config_.cache_config->groupTags(), offset));
     }
 
     if (!result->ok()) {
@@ -80,7 +78,7 @@ P2PSchedulerPrefillRead::preparePlan(int                decode_tp_size,
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                          "invalid StartLoad Decode worker list or PP layout");
     }
-    if (!config_.topology) {
+    if (!config_.cache_config) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                          "StartLoad plan digest check: cache topology is null");
     }

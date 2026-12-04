@@ -63,7 +63,7 @@ TEST(CacheLayerLayoutTest, SupportsOneGroupPerLayerAndOneToManyTopology) {
     EXPECT_ANY_THROW(layout.at(2));
 }
 
-TEST(CacheLayerLayoutTest, GroupIdentitySelectsSameBuffersAcrossTopologyOrders) {
+TEST(CacheLayerLayoutTest, GroupTagSelectsSameBuffersAcrossTopologyOrders) {
     GroupedCacheLayerLayout::GroupLayouts groups;
     groups.emplace("a", makeLayerLayout(3, {0, 2}, 11));
     groups.emplace("b", makeLayerLayout(3, {1, 2}, 22));

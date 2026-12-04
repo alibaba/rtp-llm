@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/benchmark/TreeBenchmarkRunner.h"
 
+#include <set>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -63,7 +64,13 @@ OnlineTreeWorkloadConfig resolvedConfig() {
 // Adapts BlockTreeCache to the scheduler's single-threaded cache surface.
 class BlockTreeCacheAdapter: public OnlineCacheApi {
 public:
-    explicit BlockTreeCacheAdapter(BlockTreeCache& cache): cache_(cache) {}
+    explicit BlockTreeCacheAdapter(BlockTreeCache& cache): cache_(cache) {
+        std::set<std::string> tags;
+        for (const auto& group_set : cache_.groupSets()) {
+            tags.insert(group_set->groupTags().begin(), group_set->groupTags().end());
+        }
+        request_pool_order_.assign(tags.begin(), tags.end());
+    }
 
     MatchOutcome match(const PathKeys& path) override {
         auto         result = cache_.match(path);
@@ -265,13 +272,12 @@ private:
             DeviceBlockPoolPtr pool;
             bool               known_tag = false;
             for (const auto& group_set : cache_.groupSets()) {
-                const auto& topology_tags = group_set->topologyPtr()->groupTags();
-                known_tag |= std::find(topology_tags.begin(), topology_tags.end(), tag) != topology_tags.end();
                 const auto& members      = group_set->groupTags();
                 const auto& member_pools = group_set->devicePools();
                 RTP_LLM_CHECK(members.size() == member_pools.size());
                 const auto found = std::find(members.begin(), members.end(), tag);
                 if (found != members.end()) {
+                    known_tag = true;
                     RTP_LLM_CHECK(pool == nullptr);
                     pool = member_pools[std::distance(members.begin(), found)];
                 }
@@ -283,10 +289,10 @@ private:
         return pools;
     }
 
-    static void appendRequestBlocks(const GroupSetPtr&             group_set,
-                                    const BlockIndicesType&        blocks,
-                                    std::vector<BlockIndicesType>& request_blocks,
-                                    std::vector<std::string>&      request_group_tags) {
+    void appendRequestBlocks(const GroupSetPtr&             group_set,
+                             const BlockIndicesType&        blocks,
+                             std::vector<BlockIndicesType>& request_blocks,
+                             std::vector<std::string>&      request_group_tags) const {
         const auto& group_tags = group_set->groupTags();
         RTP_LLM_CHECK(group_tags.size() == blocks.size());
         RTP_LLM_CHECK(request_group_tags.size() == request_blocks.size());
@@ -294,15 +300,13 @@ private:
             const auto& tag   = group_tags[member];
             auto        found = std::find(request_group_tags.begin(), request_group_tags.end(), tag);
             if (found == request_group_tags.end()) {
-                // Preserve leading empty rows from the topology order, without
-                // interpreting another group's private index as ledger identity.
-                for (const auto& topology_tag : group_set->topologyPtr()->groupTags()) {
-                    if (std::find(request_group_tags.begin(), request_group_tags.end(), topology_tag)
+                for (const auto& pool_tag : request_pool_order_) {
+                    if (std::find(request_group_tags.begin(), request_group_tags.end(), pool_tag)
                         == request_group_tags.end()) {
-                        request_group_tags.push_back(topology_tag);
+                        request_group_tags.push_back(pool_tag);
                         request_blocks.emplace_back();
                     }
-                    if (topology_tag == tag) {
+                    if (pool_tag == tag) {
                         break;
                     }
                 }
@@ -339,6 +343,7 @@ private:
     }
 
     BlockTreeCache& cache_;
+    std::vector<std::string> request_pool_order_;
 };
 
 // Insert one complete path while allocating resources only for the suffix

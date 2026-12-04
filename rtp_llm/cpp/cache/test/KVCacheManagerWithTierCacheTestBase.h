@@ -362,11 +362,11 @@ inline void setGroupBlockNums(CacheConfig& config, uint32_t block_num) {
     std::vector<size_t>   scale_strides;
     kv_strides.reserve(block_nums.size());
     scale_strides.reserve(block_nums.size());
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         kv_strides.push_back(group.kvBlockStrideBytes());
         scale_strides.push_back(group.kvScaleStrideBytes());
     }
-    config.setGroupBlockLayout(
+    test::applyGroupBlockLayout(config,
         config.groupTags(), std::move(block_nums), std::move(kv_strides), std::move(scale_strides));
 }
 
@@ -406,7 +406,7 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
 inline BatchKVCacheResourcePtr makeResource(const CacheConfig& config, size_t batch_size = 1) {
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(batch_size);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     return resource;
 }
 
@@ -629,8 +629,8 @@ expectDsv4TierTopology(const std::shared_ptr<KVCacheManager>& manager, const Cac
     const auto cache = manager->blockTreeCache();
     ASSERT_NE(cache, nullptr);
     ASSERT_EQ(config.groupNums(), kDsv4GroupCount);
-    ASSERT_EQ(publishedGroupTags(config.topology()), kDsv4Tags);
-    ASSERT_EQ(publishedGroupTypes(config.topology()), kDsv4Types);
+    ASSERT_EQ(config.groupTags(), kDsv4Tags);
+    ASSERT_EQ(publishedGroupTypes(config.groups()), kDsv4Types);
     ASSERT_EQ(config.reuse_cache_tail_blocks, std::numeric_limits<int>::max());
 
     const auto coordinator_groups = manager->coordinator_manager_->cacheGroups();
@@ -723,8 +723,8 @@ inline BlockIndicesType groupSetRequestBlocksAt(const GroupSetPtr&             g
                                                 size_t                         path_index) {
     BlockIndicesType blocks;
     blocks.reserve(group_set->groupTags().size());
-    for (const auto& tag : group_set->groupTags()) {
-        blocks.push_back(resource->blocks(batch_id, tag)[path_index]);
+    for (const auto& member : group_set->members()) {
+        blocks.push_back(resource->blocks(batch_id, member.first.tag)[path_index]);
     }
     return blocks;
 }
@@ -961,10 +961,10 @@ fillSeedPayload(const std::shared_ptr<KVCacheManager>& manager, const CacheConfi
 }
 
 inline std::optional<size_t> cpCanonicalBlockPosition(const CPSlotMapper& mapper,
-                                                      const CacheConfig&  config,
-                                                      std::string_view    tag,
+                                                      const GroupBase&    group,
                                                       size_t              path_index) {
-    if (mapper.blockRoundRobinGroup(config, tag) || mapper.compactLastRankGroup(config, tag)) {
+    const auto mapping = mapper.layoutForGroup(group).mapping;
+    if (mapping == CpBlockMappingMode::BLOCK_ROUND_ROBIN || mapping == CpBlockMappingMode::COMPACT_LAST_RANK) {
         return path_index;
     }
     return (path_index + 1) * static_cast<size_t>(mapper.cpSize()) - 1;
@@ -984,7 +984,7 @@ inline bool fillCpCanonicalSeedPayload(const std::shared_ptr<KVCacheManager>& ma
 
         const auto& blocks = seed.blocks_by_group.at(tag);
         for (size_t path_index = 0; path_index < seed.cache_keys.size(); ++path_index) {
-            const auto position = cpCanonicalBlockPosition(mapper, config, tag, path_index);
+            const auto position = cpCanonicalBlockPosition(mapper, config.group(tag), path_index);
             if (!position.has_value() || *position >= blocks.size() || isNullBlockIdx(blocks[*position])
                 || !fillGroupBlockPayload(manager, config, tag, blocks[*position], path_index, /*poison=*/false)) {
                 return false;
@@ -1021,7 +1021,6 @@ inline bool pathDevicePayloadMatches(const std::shared_ptr<KVCacheManager>& mana
 }
 
 inline bool requestReusesExpectedPath(const BlockTreeCache&          cache,
-                                      const CacheConfig&             config,
                                       const CacheKeysType&           keys,
                                       const BatchKVCacheResourcePtr& request_resource,
                                       size_t                         logical_reuse_blocks) {
@@ -1043,9 +1042,8 @@ inline bool requestReusesExpectedPath(const BlockTreeCache&          cache,
         }
         const size_t reuse_begin = logical_reuse_blocks - reuse_count;
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
-            const auto& tag = group_set->groupTags()[member_index];
-            (void)config.group(tag);
-            const auto& request_blocks = request_resource->blocks(0, tag);
+            const auto& identity       = group_set->members()[member_index].first.tag;
+            const auto& request_blocks = request_resource->blocks(0, identity);
             if (request_blocks.size() < logical_reuse_blocks) {
                 return false;
             }
@@ -1067,7 +1065,6 @@ inline bool requestReusesExpectedPath(const BlockTreeCache&          cache,
 }
 
 inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&          cache,
-                                                 const CacheConfig&             config,
                                                  const CPSlotMapper&            mapper,
                                                  const CacheKeysType&           canonical_keys,
                                                  const BatchKVCacheResourcePtr& request_resource,
@@ -1090,15 +1087,16 @@ inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&          
         }
         const size_t reuse_begin = logical_reuse_blocks - reuse_count;
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
-            const auto& tag        = group_set->groupTags()[member_index];
-            const auto  group_type = config.topology().group(tag).policy.group_type;
-            if ((group_type == CacheGroupType::FULL && !mapper.blockRoundRobinGroup(config, tag))
-                || (group_type == CacheGroupType::SWA && !mapper.compactLastRankGroup(config, tag))) {
+            const auto& group      = group_set->members()[member_index].first;
+            const auto  group_type = group.policy.group_type;
+            const auto  mapping    = mapper.layoutForGroup(group).mapping;
+            if ((group_type == CacheGroupType::FULL && mapping != CpBlockMappingMode::BLOCK_ROUND_ROBIN)
+                || (group_type == CacheGroupType::SWA && mapping != CpBlockMappingMode::COMPACT_LAST_RANK)) {
                 return false;
             }
-            const auto& request_blocks = request_resource->blocks(0, tag);
+            const auto& request_blocks = request_resource->blocks(0, group.tag);
             for (size_t path_index = reuse_begin; path_index < logical_reuse_blocks; ++path_index) {
-                const auto  position = cpCanonicalBlockPosition(mapper, config, tag, path_index);
+                const auto  position = cpCanonicalBlockPosition(mapper, group, path_index);
                 const auto* node     = found[path_index];
                 if (!position.has_value() || *position >= request_blocks.size() || node == nullptr
                     || group_set_id >= node->group_set_resources.size()) {
@@ -1139,9 +1137,10 @@ inline bool requestReusedPayloadMatchesExpectedPath(const std::shared_ptr<KVCach
             return false;
         }
         const size_t reuse_begin = logical_reuse_blocks - reuse_count;
-        for (const auto& tag : group_set->groupTags()) {
-            (void)config.group(tag);
-            const auto& blocks = request_resource->blocks(0, tag);
+        for (const auto& member : group_set->members()) {
+            const auto& identity = member.first.tag;
+            const auto& tag      = identity;
+            const auto& blocks   = request_resource->blocks(0, identity);
             if (blocks.size() < logical_reuse_blocks) {
                 return false;
             }
@@ -1246,7 +1245,7 @@ inline std::optional<SeededPrefix> seedDevicePrefix(const std::shared_ptr<KVCach
         if (!group->prefixReuseEnabled()) {
             continue;
         }
-        auto&             blocks = seed.resource->mutableBlockIds(0, group->tag());
+        auto&             blocks = seed.resource->mutableBlockIds(0, group->config().tag);
         RequiredPositions required;
         for (size_t position = 0; position < blocks.blocksNum(); ++position) {
             required.insert(position);
@@ -1260,8 +1259,8 @@ inline std::optional<SeededPrefix> seedDevicePrefix(const std::shared_ptr<KVCach
     seed.full_cache_keys = seed.resource->cacheKeys();
     seed.cache_keys      = seed.full_cache_keys;
     seed.blocks_by_group.reserve(static_cast<size_t>(config.groupNums()));
-    for (const auto& tag : config.groupTags()) {
-        seed.blocks_by_group.emplace(tag, seed.resource->blocks(0, tag));
+    for (const GroupBase& group : config.groups()) {
+        seed.blocks_by_group.emplace(group.tag, seed.resource->blocks(0, group.tag));
     }
 
     // The next token makes the last allocated block a cacheable full prefix block,
@@ -1302,8 +1301,8 @@ inline std::optional<SeededPrefix> seedCpCanonicalDevicePrefix(const std::shared
     seed.full_cache_keys = seed.resource->cacheKeys();
     seed.cache_keys      = mapper->canonicalCacheKeys(seed.full_cache_keys);
     seed.blocks_by_group.reserve(static_cast<size_t>(config.groupNums()));
-    for (const auto& tag : config.groupTags()) {
-        seed.blocks_by_group.emplace(tag, seed.resource->blocks(0, tag));
+    for (const GroupBase& group : config.groups()) {
+        seed.blocks_by_group.emplace(group.tag, seed.resource->blocks(0, group.tag));
     }
 
     // The sequence is exactly CP-virtual-block aligned, so manager insertion
@@ -1588,11 +1587,11 @@ protected:
                 if (path_index < reuse_begin) {
                     for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size();
                          ++member_group_id) {
-                        const auto&             tag    = group_set->groupTags()[member_group_id];
-                        const BlockIndicesType& blocks = request->blocks(0, tag);
+                        const auto&             identity = group_set->members()[member_group_id].first.tag;
+                        const BlockIndicesType& blocks   = request->blocks(0, identity);
                         ASSERT_EQ(blocks.size(), seed.cache_keys.size() + 1);
                         EXPECT_TRUE(isNullBlockIdx(blocks[path_index]))
-                            << "non-active SWA prefix must remain sparse, group=" << tag << " path=" << path_index;
+                            << "non-active SWA prefix must remain sparse, group=" << identity << " path=" << path_index;
                     }
                     EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
                     EXPECT_EQ(group_set->hostPool()->treeRefCount(resource.host_block), 1u);
@@ -1602,8 +1601,8 @@ protected:
                 EXPECT_EQ(group_set->hostPool()->treeRefCount(resource.host_block), 2u);
                 ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
                 for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                    const auto&             tag    = group_set->groupTags()[member_group_id];
-                    const BlockIndicesType& blocks = request->blocks(0, tag);
+                    const auto&             identity = group_set->members()[member_group_id].first.tag;
+                    const BlockIndicesType& blocks   = request->blocks(0, identity);
                     ASSERT_EQ(blocks.size(), seed.cache_keys.size() + 1);
                     ASSERT_FALSE(isNullBlockIdx(blocks[path_index]));
                     EXPECT_EQ(group_set->devicePools()[member_group_id]->refCount(blocks[path_index]), 2u);
@@ -1640,8 +1639,8 @@ protected:
                 if (path_index < reuse_begin) {
                     for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size();
                          ++member_group_id) {
-                        const auto&             tag    = group_set->groupTags()[member_group_id];
-                        const BlockIndicesType& blocks = request->blocks(0, tag);
+                        const auto&             identity = group_set->members()[member_group_id].first.tag;
+                        const BlockIndicesType& blocks   = request->blocks(0, identity);
                         ASSERT_EQ(blocks.size(), seed.cache_keys.size() + 1);
                         EXPECT_TRUE(isNullBlockIdx(blocks[path_index]));
                     }
@@ -1656,8 +1655,8 @@ protected:
                 BlockIndicesType expected_device_blocks;
                 expected_device_blocks.reserve(group_set->groupTags().size());
                 for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                    const auto&             tag    = group_set->groupTags()[member_group_id];
-                    const BlockIndicesType& blocks = request->blocks(0, tag);
+                    const auto&             identity = group_set->members()[member_group_id].first.tag;
+                    const BlockIndicesType& blocks   = request->blocks(0, identity);
                     ASSERT_EQ(blocks.size(), seed.cache_keys.size() + 1);
                     ASSERT_FALSE(isNullBlockIdx(blocks[path_index]));
                     expected_device_blocks.push_back(blocks[path_index]);
@@ -1867,8 +1866,9 @@ protected:
         EXPECT_EQ(retry.reuse_len, 0);
         EXPECT_EQ(retry.async_context, nullptr);
         for (const auto& current_group : cache->groupSets()) {
-            for (const auto& tag : current_group->groupTags()) {
-                const auto& blocks = retry_resource->blocks(0, tag);
+            for (const auto& member : current_group->members()) {
+                const auto& tag    = member.first.tag;
+                const auto& blocks = retry_resource->blocks(0, member.first.tag);
                 for (size_t path = 0; path < blocks.size(); ++path) {
                     if (isNullBlockIdx(blocks[path])) {
                         continue;
@@ -1888,8 +1888,9 @@ protected:
         EXPECT_EQ(reused.reuse_len, block_size);
         EXPECT_EQ(reused.async_context, nullptr);
         for (const auto& current_group : cache->groupSets()) {
-            for (const auto& tag : current_group->groupTags()) {
-                const auto& blocks = reused_resource->blocks(0, tag);
+            for (const auto& member : current_group->members()) {
+                const auto& tag    = member.first.tag;
+                const auto& blocks = reused_resource->blocks(0, member.first.tag);
                 ASSERT_FALSE(blocks.empty());
                 EXPECT_TRUE(groupBlockPayloadMatches(manager_, cache_config_, tag, blocks.front(), 0));
             }
@@ -2031,14 +2032,14 @@ protected:
             }
             ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
             for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                const auto&             tag    = group_set->groupTags()[member_group_id];
-                const BlockIndicesType& blocks = failed_resource->blocks(0, tag);
+                const auto&             identity = group_set->members()[member_group_id].first.tag;
+                const BlockIndicesType& blocks   = failed_resource->blocks(0, identity);
                 ASSERT_FALSE(blocks.empty());
                 ASSERT_FALSE(isNullBlockIdx(blocks.front()));
                 failed_targets[group_set_id].push_back(blocks.front());
                 EXPECT_EQ(group_set->devicePools()[member_group_id]->refCount(blocks.front()), 2u);
                 ASSERT_TRUE(fillGroupBlockPayload(
-                    manager_, cache_config_, tag, blocks.front(), /*path_index=*/0, /*poison=*/true));
+                    manager_, cache_config_, identity, blocks.front(), /*path_index=*/0, /*poison=*/true));
             }
         }
 
@@ -2131,12 +2132,12 @@ protected:
             EXPECT_EQ(resource.transfer_state, GroupSetTransferState::LOADING);
             EXPECT_EQ(resource.getTopTier(), source_tiers[group_set_id]);
             for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                const auto&             tag    = group_set->groupTags()[member_group_id];
-                const BlockIndicesType& blocks = retry_resource->blocks(0, tag);
+                const auto&             identity = group_set->members()[member_group_id].first.tag;
+                const BlockIndicesType& blocks   = retry_resource->blocks(0, identity);
                 ASSERT_FALSE(blocks.empty());
                 ASSERT_FALSE(isNullBlockIdx(blocks.front()));
                 ASSERT_TRUE(fillGroupBlockPayload(
-                    manager_, cache_config_, tag, blocks.front(), /*path_index=*/0, /*poison=*/true));
+                    manager_, cache_config_, identity, blocks.front(), /*path_index=*/0, /*poison=*/true));
             }
         }
 
@@ -2150,7 +2151,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(expectPathIdleAtDevice(*cache, seed.cache_keys));
         ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
         ASSERT_TRUE(requestReusesExpectedPath(
-            *cache, cache_config_, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
+            *cache, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
         ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
             manager_, *cache, cache_config_, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
 
@@ -2276,8 +2277,8 @@ protected:
             EXPECT_EQ(source_pool->referencedBlocksNum(BlockTreeRefType::LOAD), 1u);
             ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
             for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                const auto&             tag    = group_set->groupTags()[member_group_id];
-                const BlockIndicesType& blocks = first_resource->blocks(0, tag);
+                const auto&             identity = group_set->members()[member_group_id].first.tag;
+                const BlockIndicesType& blocks   = first_resource->blocks(0, identity);
                 ASSERT_FALSE(blocks.empty());
                 ASSERT_FALSE(isNullBlockIdx(blocks.front()));
                 load_targets[group_set_id].push_back(blocks.front());
@@ -2313,9 +2314,9 @@ protected:
                 << "a joiner references the in-flight target, not the source";
             ASSERT_EQ(group_set->groupTags().size(), load_targets[group_set_id].size());
             for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
-                const auto&             tag           = group_set->groupTags()[member_group_id];
-                const BlockIndicesType& first_blocks  = first_resource->blocks(0, tag);
-                const BlockIndicesType& second_blocks = second_resource->blocks(0, tag);
+                const auto&             identity      = group_set->members()[member_group_id].first.tag;
+                const BlockIndicesType& first_blocks  = first_resource->blocks(0, identity);
+                const BlockIndicesType& second_blocks = second_resource->blocks(0, identity);
                 ASSERT_FALSE(first_blocks.empty());
                 ASSERT_FALSE(second_blocks.empty());
                 EXPECT_EQ(first_blocks.front(), load_targets[group_set_id][member_group_id]);
@@ -2355,9 +2356,9 @@ protected:
             ASSERT_NO_FATAL_FAILURE(expectPathIdleAtDevice(*cache, seed.cache_keys));
             ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
             ASSERT_TRUE(requestReusesExpectedPath(
-                *cache, cache_config_, seed.cache_keys, first_resource, /*logical_reuse_blocks=*/1));
-            ASSERT_TRUE(requestReusesExpectedPath(
-                *cache, cache_config_, seed.cache_keys, second_resource, /*logical_reuse_blocks=*/1));
+                *cache, seed.cache_keys, first_resource, /*logical_reuse_blocks=*/1));
+            ASSERT_TRUE(
+                requestReusesExpectedPath(*cache, seed.cache_keys, second_resource, /*logical_reuse_blocks=*/1));
             for (size_t group_set_id = 0; group_set_id < cache->groupSets().size(); ++group_set_id) {
                 const auto& group_set   = cache->groupSets()[group_set_id];
                 const auto  source_pool = lowerPoolForTier(group_set, source_tier);
@@ -2450,7 +2451,7 @@ protected:
             retry_result.async_context->waitDone();
             ASSERT_TRUE(retry_result.async_context->success()) << retry_result.async_context->errorInfo().ToString();
             ASSERT_TRUE(requestReusesExpectedPath(
-                *cache, cache_config_, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
+                *cache, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
             ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
                 manager_, *cache, cache_config_, seed.cache_keys, retry_resource, /*logical_reuse_blocks=*/1));
             manager_->free(FreeInfo{retry_resource, retry_tokens});

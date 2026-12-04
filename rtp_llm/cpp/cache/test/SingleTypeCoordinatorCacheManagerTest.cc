@@ -246,7 +246,7 @@ BatchKVCacheResourcePtr
 createBatchKVCacheResource(int batch_size, const CacheConfig& config, int block_num_per_batch = 0) {
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(batch_size);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     for (int i = 0; i < batch_size; ++i) {
         resource->setBatchBlocks(i, "default", std::vector<int>(block_num_per_batch));
         resource->setBatchCacheKeys(i, CacheKeysType(block_num_per_batch, static_cast<CacheKeyType>(i * 100)));
@@ -425,7 +425,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, PopulateMatchedBlocksRejectsConfli
     ASSERT_NE(conflict->front(), matched);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.mutableBlockIds("default").assign(*conflict);
 
     const auto error = allocator_->populateMatchedBlocksForTest(match, resource);
@@ -468,7 +468,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertRejectsInvalidTailWi
     auto owner = allocateExternal({11, 22, 33}, 1);
     ASSERT_NE(owner, nullptr);
     KVCacheResource invalid;
-    invalid.initGroups(allocator_->config_.topologyPtr());
+    invalid.initGroups(allocator_->config_);
     invalid.setCacheKeys(owner->cacheKeys());
     invalid.mutableBlockIds("default").assign({NULL_BLOCK_IDX, owner->blocks("default")[1], NULL_BLOCK_IDX});
     EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(invalid, 1, currentTimeMs() + 5000).hasError());
@@ -1630,7 +1630,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, DeferredBackendMatchRetriesZeroRes
 TEST_F(SingleTypeCoordinatorCacheManagerTest, PrefixReuseDisabledSkipsMatchAndInsert) {
     auto config = createSingleTypeTestConfig(/*layer_num=*/4, /*block_num=*/12, /*seq_size_per_block=*/4);
     std::vector<CacheGroupPolicy> policies;
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         policies.push_back(group.policy);
     }
     ASSERT_EQ(policies.size(), 1u);
@@ -1679,58 +1679,6 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ConvertIndexToAddr) {
             EXPECT_NE(addr_info.kv_addr, nullptr);
         }
     }
-}
-
-TEST_F(SingleTypeCoordinatorCacheManagerTest, ConvertToGlobalLayerIdSingleNoMtp) {
-    auto config = createSingleTypeTestConfig(/*layer_num=*/4, /*block_num=*/10, /*seq_size_per_block=*/8);
-    allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
-
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/0), 0u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/3), 3u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/-1),
-              std::numeric_limits<uint32_t>::max());
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/4),
-              std::numeric_limits<uint32_t>::max());
-
-    // no mtp sub-model
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/0),
-              std::numeric_limits<uint32_t>::max());
-}
-
-TEST_F(SingleTypeCoordinatorCacheManagerTest, ConvertToGlobalLayerIdSingleWithMtp) {
-    auto config = makeMtpCacheConfigByCreateSpConfig(
-        /*main_layers=*/2, /*mtp_module_num=*/2, /*block_num=*/8, /*mtp_module_layers=*/3);
-    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
-
-    // main model: global == local
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/0), 0u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/1), 1u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/2),
-              std::numeric_limits<uint32_t>::max());
-
-    // Global ids follow main_layers + module_index * module_layers + local_layer.
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/0), 2u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/1), 3u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/2), 4u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/2, /*local_layer_id=*/0), 5u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/2, /*local_layer_id=*/1), 6u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/2, /*local_layer_id=*/2), 7u);
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/3),
-              std::numeric_limits<uint32_t>::max());
-    EXPECT_EQ(allocator_->convertToGlobalLayerId(/*model_id=*/3, /*local_layer_id=*/0),
-              std::numeric_limits<uint32_t>::max());
-}
-
-TEST_F(SingleTypeCoordinatorCacheManagerTest, MtpGlobalLayerIdRejectsInvalidModuleAndLocalIds) {
-    constexpr auto invalid = std::numeric_limits<uint32_t>::max();
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/0, /*module_layers=*/3, /*local=*/0), 2u);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/0, /*module_layers=*/3, /*local=*/2), 4u);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/1, /*module_layers=*/3, /*local=*/0), 5u);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/1, /*module_layers=*/3, /*local=*/2), 7u);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/-1, /*module_layers=*/3, /*local=*/0), invalid);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/0, /*module_layers=*/3, /*local=*/-1), invalid);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/0, /*module_layers=*/3, /*local=*/3), invalid);
-    EXPECT_EQ(CacheConfig::mtpGlobalLayerId(/*main=*/2, /*module=*/0, /*module_layers=*/0, /*local=*/0), invalid);
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, SingleLayerMtpConfigSlicesDescriptorAndAttentionType) {
@@ -1813,7 +1761,8 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ActiveMtpCacheLayoutValidationOnly
 
     config.kv_cache_spec_descs.resize(1);
     config.hybrid_attention_config.hybrid_attention_types.resize(1);
-    EXPECT_NO_THROW(buildMTPModuleConfigPlan(config, /*weight_count=*/2, /*gen_num_per_cycle=*/2, SP_TYPE_MTP));
+    module0 = makeSingleLayerMTPModelConfig(config, 0);
+    EXPECT_NO_THROW(buildMTPModuleConfigPlan(module0, /*weight_count=*/2, /*gen_num_per_cycle=*/2, SP_TYPE_MTP));
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, MtpModuleConfigPlanKeepsWeightsAndCopiesActiveCacheLayout) {
@@ -1822,8 +1771,9 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, MtpModuleConfigPlanKeepsWeightsAnd
     config.kv_cache_spec_descs[1][0].tag        = "inactive-heterogeneous";
     config.kv_cache_spec_descs[1][0].cache_type = KVCacheSpecType::MultiHeadLatentAttention;
 
+    const auto module0 = makeSingleLayerMTPModelConfig(config, 0);
     const auto multi_weight_plan =
-        buildMTPModuleConfigPlan(config, /*weight_count=*/2, /*gen_num_per_cycle=*/2, SP_TYPE_MTP);
+        buildMTPModuleConfigPlan(module0, /*weight_count=*/2, /*gen_num_per_cycle=*/2, SP_TYPE_MTP);
     ASSERT_EQ(multi_weight_plan.source_layer_indices, (std::vector<size_t>{0, 1}));
     ASSERT_EQ(multi_weight_plan.module_configs.size(), 2u);
     for (const auto& module_config : multi_weight_plan.module_configs) {
@@ -1835,7 +1785,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, MtpModuleConfigPlanKeepsWeightsAnd
     }
 
     const auto reused_weight_plan =
-        buildMTPModuleConfigPlan(config, /*weight_count=*/1, /*gen_num_per_cycle=*/3, SP_TYPE_MTP);
+        buildMTPModuleConfigPlan(module0, /*weight_count=*/1, /*gen_num_per_cycle=*/3, SP_TYPE_MTP);
     EXPECT_EQ(reused_weight_plan.source_layer_indices, (std::vector<size_t>{0, 0, 0}));
     ASSERT_EQ(reused_weight_plan.module_configs.size(), 3u);
     for (const auto& module_config : reused_weight_plan.module_configs) {
@@ -1865,20 +1815,13 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, LayerCacheBase) {
     allocator_->init();
 
     auto layout = allocator_->allLayerCacheBase();
-    ASSERT_EQ(layout.groups().size(), 1u);
-    ASSERT_EQ(layout.topology().layers().size(), 4u);
-    for (const auto& layer : layout.topology().layers()) {
-        EXPECT_EQ(layer.group_tags, std::vector<std::string>{"default"});
-    }
-    EXPECT_EQ(layout.topology().group("default").policy.group_type, CacheGroupType::FULL);
-    EXPECT_EQ(publishedGroupTags(layout.topology()), std::vector<std::string>{"default"});
-    const auto& default_layout = layout.group("default");
+    ASSERT_EQ(layout.size(), 1u);
+    const auto& default_layout = layout.at("default");
     EXPECT_EQ(default_layout.size(), config.layer_num);
     EXPECT_EQ(default_layout.activeLayerCount(), config.layer_num);
     for (size_t i = 0; i < default_layout.size(); ++i) {
         ASSERT_TRUE(default_layout.hasLayer(i));
         EXPECT_GT(default_layout.at(i).kv_addr.nbytes(), 0u);
-        EXPECT_EQ(layout.at(i).kv_addr.data_ptr(), default_layout.at(i).kv_addr.data_ptr());
     }
 }
 
@@ -1888,21 +1831,19 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ManagerLayoutsPreserveSingleTypeGr
     auto manager = std::make_shared<KVCacheManager>(config);
     ASSERT_TRUE(manager->init());
 
-    const auto all_layout  = manager->allLayerCacheBase();
-    const auto main_layout = manager->getMainModelGroupedCacheLayerLayout();
-    ASSERT_EQ(all_layout.group("default").size(), 8u);
+    const auto main_layout = manager->getGroupedCacheLayerLayout(0);
+    ASSERT_EQ(main_layout.group("default").size(), 2u);
 
-    auto verify_layout = [](const GroupedCacheLayerLayout& local_layout,
-                            const GroupedCacheLayerLayout& all,
-                            size_t                         global_begin) {
-        ASSERT_EQ(local_layout.topology().group("default").policy.group_type, CacheGroupType::FULL);
-        ASSERT_EQ(publishedGroupTags(local_layout.topology()), std::vector<std::string>{"default"});
-        const auto& local_group = local_layout.group("default");
-        const auto& all_group   = all.group("default");
+    auto verify_layout = [&](const GroupedCacheLayerLayout& local_layout, const std::string& tag) {
+        EXPECT_EQ(local_layout.topology().group(tag).spec->tag, "default");
+        ASSERT_EQ(local_layout.topology().group(tag).policy.group_type, CacheGroupType::FULL);
+        ASSERT_EQ(local_layout.topology().groupTags(), std::vector<std::string>{tag});
+        const auto& local_group = local_layout.group(tag);
+        ASSERT_EQ(local_group.size(), config.layerIdsForGroup(tag).size());
         for (size_t local_layer = 0; local_layer < local_group.size(); ++local_layer) {
-            const size_t global_layer = global_begin + local_layer;
             ASSERT_TRUE(local_group.hasLayer(local_layer));
-            EXPECT_EQ(local_group.at(local_layer).kv_addr.data_ptr(), all_group.at(global_layer).kv_addr.data_ptr());
+            const auto addr = manager->convertIndexToAddr(local_layer, tag, /*block_id=*/0);
+            EXPECT_EQ(local_group.at(local_layer).kv_addr.data_ptr(), addr.kv_addr);
             ASSERT_TRUE(local_group.at(local_layer).kv_scale_addr.defined());
         }
 
@@ -1916,11 +1857,10 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ManagerLayoutsPreserveSingleTypeGr
         EXPECT_EQ(by_sole_group.kv_cache_base.data_ptr(), local_group.at(0).kv_addr.data_ptr());
     };
 
-    verify_layout(main_layout, all_layout, /*global_begin=*/0);
-    verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(0), all_layout, /*global_begin=*/2);
-    verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(1), all_layout, /*global_begin=*/5);
-    EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(-1), std::runtime_error);
-    EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(2), std::runtime_error);
+    verify_layout(main_layout, "default");
+    verify_layout(manager->getGroupedCacheLayerLayout(1), "mtp.1.default");
+    verify_layout(manager->getGroupedCacheLayerLayout(2), "mtp.2.default");
+    EXPECT_THROW(manager->getGroupedCacheLayerLayout(3), std::out_of_range);
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, ForwardBlockIdCopyMatchesRawKVAndScaleBytes) {
@@ -1989,22 +1929,24 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ForwardBlockCopyPreservesUnusedTai
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, ForwardBlockCopyFallsBackForHostStorage) {
-    auto config = createSingleTypeTestConfig();
+    auto config = makeMtpCacheConfigByCreateSpConfig(1, 1, 8);
     allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
     ASSERT_EQ(allocator_->gpu_block_copy_, nullptr);
-    const auto src = allocator_->convertIndexToBuffer(0, 0).front();
-    const auto dst = allocator_->convertIndexToBuffer(0, 1).front();
+    const auto src   = allocator_->convertIndexToBuffer(0, "default", 0).front();
+    const auto dst   = allocator_->convertIndexToBuffer(0, "default", 1).front();
+    const auto draft = allocator_->convertIndexToBuffer(0, "mtp.1.default", 1).front();
     std::memset(src.addr, 0x5a, src.size_bytes);
     std::memset(dst.addr, 0, dst.size_bytes);
-    // Payload row 1 deliberately differs from the coordinator's only group index 0.
+    std::memset(draft.addr, 0x31, draft.size_bytes);
+    // Payload row 1 names the target, which occupies request row 0.
     const auto ids = torch::tensor({1, 0, 1}, torch::kInt32).reshape({1, 3});
-    allocator_->blockBatchCopyForForward(ids, {"unused", config.groupTags().front()});
-    EXPECT_ANY_THROW(allocator_->blockBatchCopyForForward(ids, config.groupTags()));
-    EXPECT_ANY_THROW(allocator_->blockBatchCopyForForward(ids, {"unused", "unknown"}));
-    EXPECT_ANY_THROW(
-        allocator_->blockBatchCopyForForward(ids, {config.groupTags().front(), config.groupTags().front()}));
+    allocator_->blockBatchCopyForForward(ids, {"mtp.1.default", "default"});
+    EXPECT_ANY_THROW(allocator_->blockBatchCopyForForward(ids, {"default"}));
+    EXPECT_ANY_THROW(allocator_->blockBatchCopyForForward(ids, {"default", "unknown"}));
+    EXPECT_ANY_THROW(allocator_->blockBatchCopyForForward(ids, {"default", "default"}));
     EXPECT_EQ(std::memcmp(src.addr, dst.addr, src.size_bytes), 0);
+    EXPECT_EQ(*static_cast<const unsigned char*>(draft.addr), 0x31);
 }
 
 // Test block copy
@@ -2128,7 +2070,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, BlockBatchCopyCopiesCompleteQuanti
     config.finalizeBlockNums(/*global_block_num=*/5, RuntimeConfig{});
 
     ASSERT_FALSE(config.is_sparse);
-    ASSERT_GT(config.topology().groups()[0].kvScaleStrideBytes(), 0u);
+    ASSERT_GT(config.groups()[0].get().kvScaleStrideBytes(), 0u);
 
     allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
     ASSERT_TRUE(allocator_->init());
@@ -2141,7 +2083,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, BlockBatchCopyCopiesCompleteQuanti
     ASSERT_EQ(allocated->size(), 4u);
     pool->incRef(*allocated);
 
-    const auto stride   = config.topology().groups()[0].kvScaleStrideBytes();
+    const auto stride   = config.groups()[0].get().kvScaleStrideBytes();
     auto       snapshot = [&]() {
         std::vector<std::vector<uint8_t>> blocks(allocated->size());
         for (size_t index = 0; index < allocated->size(); ++index) {
@@ -2312,7 +2254,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefReferencesMatchedBlo
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before - 4);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
 
     resource.cacheKeys() = CacheKeysType{100, 101, 102, 103};
     resource.mutableBlockIds("default").assign(BlockIndicesType{blocks[0], blocks[1], NULL_BLOCK_IDX, blocks[2]});
@@ -2347,7 +2289,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefPreservesConnectorDu
     block_pool->incRef(blocks);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.cacheKeys() = CacheKeysType{101, 103, 999};
     resource.rebuildLinearBlockDependencies();
     resource.setLastBlockAligned(false);
@@ -2390,7 +2332,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ConnectorRefPreservesCpKeysAndLoca
             block_pool->incRef(blocks);
 
             KVCacheResource resource;
-            resource.initGroups(config.topologyPtr());
+            resource.initGroups(config);
             for (size_t i = 0; i < key_count; ++i) {
                 resource.cacheKeys().push_back(100 + i);
             }
@@ -2440,7 +2382,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefEmptyInputNoEffect) 
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before - 2);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.cacheKeys() = CacheKeysType{100, 101};
     resource.mutableBlockIds("default").assign(BlockIndicesType{blocks[0], blocks[1]});
 

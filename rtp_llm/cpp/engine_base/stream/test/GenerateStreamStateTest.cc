@@ -355,11 +355,11 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
 
 TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthPrunesOnlyBeyondRetainedTail) {
     auto config                          = test::makeSimpleMhaCacheConfig(1, 16, 32, DataType::TYPE_INT8);
-    auto groups                          = config.topology().groups();
+    auto groups                          = config.moduleTopology(0).groups();
     groups[0].policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
     groups[0].policy.sliding_window_size = 4;
     groups[0].policy.active_tail_blocks  = 2;
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
     auto stream = createStream(std::vector<int>(31, 1), false, RoleType::PDFUSION, &config);
     stream->setReserveStep(1);
     stream->reportEvent(StreamEvents::CanRun);

@@ -1,23 +1,24 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayout.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 
 #include <memory>
-#include <string>
 #include <vector>
 
 namespace rtp_llm {
 
-/// @brief 从真实的 CacheTopology + ParallelismConfig 构造 ShardLayout。
+/// @brief 从缓存组和 ParallelismConfig 构造 ShardLayout。
 ///
-/// 这是 planner 与线上配置之间唯一的接缝：把 CacheTopology 里每个 GroupBase 的 policy /
+/// 这是 planner 与线上配置之间唯一的接缝：把每个 GroupBase 的 policy /
 /// spec 类型 / 字节尺寸抄进 ShardLayout::GroupLayout，并按 spec 类型和角色补出
 /// head_shard_count 与 pre_sliced。纯函数、无 IO。
 class ShardLayoutFactory {
 public:
+    /// 构造单个模块的布局，传输策略和 MLA 标志由调用方补齐。
     /// @brief 构造本端布局。
     /// @param role 决定 pre_sliced —— OpaqueKVCacheSpec::isPrefillCpSliced 只对 PREFILL 为真，
     ///        即只有 prefill 的 spec 本身被切成 1/cp_size，decode 持整块。
@@ -26,13 +27,35 @@ public:
                                     RoleType                 role,
                                     size_t                   cache_key_tokens_per_block,
                                     bool                     local_full_page_rr = false) {
+        return fromGroups(topology.groups(), pc, role, cache_key_tokens_per_block, local_full_page_rr);
+    }
+
+    /// 构造完整请求的布局，包含所有 draft group。
+    static ShardLayout
+    fromConfig(const CacheConfig& config, const ParallelismConfig& pc, RoleType role, bool local_full_page_rr = false) {
+        auto layout = fromGroups(config.groups(), pc, role, config.seq_size_per_block, local_full_page_rr);
+        layout.use_group_cache_transfer_policy = config.usesGroupCacheTransferPolicy();
+        layout.use_mla                         = config.use_mla;
+        return layout;
+    }
+
+private:
+    /// @brief 构造本端布局。
+    /// @param role 决定 pre_sliced —— OpaqueKVCacheSpec::isPrefillCpSliced 只对 PREFILL 为真，
+    ///        即只有 prefill 的 spec 本身被切成 1/cp_size，decode 持整块。
+    template<typename Groups>
+    static ShardLayout fromGroups(const Groups&            groups,
+                                  const ParallelismConfig& pc,
+                                  RoleType                 role,
+                                  size_t                   cache_key_tokens_per_block,
+                                  bool                     local_full_page_rr) {
         ShardLayout layout;
         layout.pc = pc;
         layout.pc.role_type = role;
         layout.cache_key_tokens_per_block = cache_key_tokens_per_block;
         layout.local_full_page_rr         = local_full_page_rr;
 
-        for (const auto& group : topology.groups()) {
+        for (const GroupBase& group : groups) {
             ShardLayout::GroupLayout g;
             g.policy                = group.policy;
             g.kv_block_stride_bytes = group.kvBlockStrideBytes();
@@ -67,6 +90,7 @@ public:
         return layout;
     }
 
+public:
     /// @brief 由本端布局推导对端布局（跨端协议零改动的落点，见设计文档 §3.2）。
     /// @param peer_tp_size 对端 tp_size。decode 侧取自 Meta::P2PRoutingContext::prefill_tp_size，
     ///        prefill 侧取自 decode_transfer_servers.size()。
@@ -95,16 +119,6 @@ public:
             (peer_role == RoleType::PREFILL ? peer_tp_size : static_cast<int>(self.pc.tp_size)) : 0;
         peer_pc.role_type                             = peer_role;
         return ShardLayout::forPeer(self, peer_pc, peer_role == RoleType::PREFILL);
-    }
-
-    /// @brief 该拓扑下需要编排的 tag 列表（顺序稳定，保证两侧 route_id 一致）。
-    static std::vector<std::string> tagsOf(const CacheTopology& topology) {
-        std::vector<std::string> tags;
-        tags.reserve(topology.groups().size());
-        for (const auto& group : topology.groups()) {
-            tags.push_back(group.tag);
-        }
-        return tags;
     }
 };
 

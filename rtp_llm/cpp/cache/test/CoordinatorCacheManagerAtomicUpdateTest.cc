@@ -32,7 +32,7 @@ CacheConfig createSingleTypeTestConfig(int layer_num, int block_num, int seq_siz
 BatchKVCacheResourcePtr createBatchKVCacheResource(int batch_size, const CacheConfig& config) {
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(batch_size);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     return resource;
 }
 
@@ -49,10 +49,10 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, BatchFreePreservesOtherRequestAn
     const auto blocks = allocateRequestBlocks(pool, 3);
     ASSERT_EQ(blocks.size(), 3u);
     auto resource = createBatchKVCacheResource(2000, config);
-    resource->setBatchBlocks(0, config.groupTags().front(), blocks);
+    resource->setBatchBlocks(0, config.groups().front().get().tag, blocks);
     for (int beam = 1; beam < 2000; ++beam) {
         pool->incRef({blocks[0], blocks[1]});
-        resource->setBatchBlocks(beam, config.groupTags().front(), {blocks[0], blocks[1], NULL_BLOCK_IDX});
+        resource->setBatchBlocks(beam, config.groups().front().get().tag, {blocks[0], blocks[1], NULL_BLOCK_IDX});
     }
     pool->incRef(blocks[0]);  // another request
     pool->incTreeRef(blocks[1], BlockTreeRefType::EVICT);
@@ -185,7 +185,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockReusesDroppedTailAt
     std::vector<TaggedBlockIdPair> mapping;
     ASSERT_TRUE(allocator_->updateKVBlock(resource, {1, 1}, /*copy_last_block=*/true, mapping));
     ASSERT_EQ(mapping.size(), 1u);
-    EXPECT_EQ(mapping[0].tag, config.topology().soleGroupForLayer(0).tag);
+    EXPECT_EQ(mapping[0].tag, config.soleGroupForLayer(0, 0).tag);
     EXPECT_EQ(mapping[0].src, blocks[2]);
     EXPECT_EQ(mapping[0].dst, blocks[1]);
     EXPECT_EQ(resource->blocks(0, "default"), (BlockIndicesType{blocks[0], blocks[1]}));
@@ -408,7 +408,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, EvictsCachedBlocksBeforeRetrying
     ASSERT_TRUE(seeded.success);
     auto blocks = allocateRequestBlocks(pool, 1);
     ASSERT_EQ(blocks.size(), 1u);
-    const auto& cached = seeded.blocks_by_tag.at(config.topology().soleGroupForLayer(0).tag);
+    const auto& cached = seeded.blocks_by_tag.at(config.soleGroupForLayer(0, 0).tag);
     blocks.insert(blocks.end(), cached.begin(), cached.end());
     auto resource = createBatchKVCacheResource(1, config);
     resource->setBatchBlocks(0, "default", {blocks[0]});
@@ -542,8 +542,6 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, RetainedBeamsMoveBlockViewsAndMe
     for (int i = 0; i < 2; ++i) {
         EXPECT_EQ(&resource->mutableBlockIds(i, "default"), before[1 - i]);
         EXPECT_EQ(resource->cacheResource(i).deviceReuseBlockNum(), static_cast<size_t>(2 - i));
-        EXPECT_EQ(resource->cacheResource(i).layerBlocks()[0].get(), before[1 - i]);
-        EXPECT_EQ(resource->cacheResource(i).layerBlocks()[1].get(), before[1 - i]);
     }
     EXPECT_EQ(resource->cacheKeys(0), (CacheKeysType{102, 103}));
     EXPECT_EQ(resource->cacheKeys(1), (CacheKeysType{100, 101}));

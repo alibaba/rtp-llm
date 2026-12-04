@@ -52,9 +52,8 @@ public:
                                                          bool               buffered_io,
                                                          bool               enable_crc = true);
 
-    // GroupSet builders (share one global CacheTopology across GroupSets so
-    // group ids are unique in the BlockTree). Payload is derived by
-    // GroupSet::initialize from the topology's layer layout.
+    // The module topology supplies fixture geometry. Each group set keeps
+    // only its own member pools and layer IDs.
     static std::shared_ptr<GroupSet> createFullGroupSet(std::vector<std::shared_ptr<DeviceBlockPool>> device_pools,
                                                         std::shared_ptr<HostBlockPool>                host_pool,
                                                         std::shared_ptr<DiskBlockPool>                disk_pool,

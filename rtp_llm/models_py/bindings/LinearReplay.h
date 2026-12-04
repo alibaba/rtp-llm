@@ -1,12 +1,15 @@
 #pragma once
 
 #include <array>
+#include <string>
+#include <vector>
 #include <torch/extension.h>
 
 namespace rtp_llm {
 
-// Request rows stay on device; group-indexed fields use physical cache group IDs.
+// Group rows follow the accompanying block table until projected for a model.
 struct LinearReplayInputs {
+    std::vector<std::string> pool_tags;
     torch::Tensor slot_ids;
     torch::Tensor active_block_ids;
     torch::Tensor prev_accept_lengths;

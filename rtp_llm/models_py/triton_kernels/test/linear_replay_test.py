@@ -96,8 +96,9 @@ class LinearReplayInputContractTest(unittest.TestCase):
                 _get_conv_states=lambda _: args[9],
             )
             layer = SimpleNamespace(
-                kv_cache_base=empty((16, 1)), linear_replay=cache, group_id=2
+                kv_cache_base=empty((16, 1)), linear_replay=cache, tag="linear"
             )
+            inputs.pool_tags = ["full", "swa", "linear"]
             bound = LinearReplay.bind(None, attention, layer, vector_gate=False)
             with patch.object(
                 replay_module,
@@ -276,7 +277,7 @@ class LinearReplayTest(unittest.TestCase):
             ssm,
             conv,
             cache,
-            group_id=1,
+            group=1,
             vector_gate=vector_gate,
             state_v_first=not vector_gate,
             lower_bound=lower_bound,
@@ -422,6 +423,7 @@ class LinearReplayTest(unittest.TestCase):
                     a.flatten(0, 1),
                     b.flatten(0, 1),
                     replay_inputs=inputs,
+                    group_id=1,
                 )
                 return output
 

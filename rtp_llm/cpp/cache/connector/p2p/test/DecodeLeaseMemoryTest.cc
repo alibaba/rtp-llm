@@ -206,7 +206,7 @@ protected:
         ASSERT_TRUE(control_pool_->start());
         checker_ = std::make_shared<P2PConnectorAsyncReadContextChecker>();
         P2PConnectorSchedulerConfig scheduler_config;
-        scheduler_config.topology = config_.topologyPtr();
+        scheduler_config.cache_config = std::make_shared<const CacheConfig>(config_);
         ASSERT_TRUE(checker_->init(nullptr, client_, control_pool_, scheduler_config));
     }
 
@@ -246,7 +246,7 @@ protected:
         }
         pool_->incRef(*blocks);
         KVCacheResource source;
-        source.initGroups(config_.topologyPtr());
+        source.initGroups(config_);
         source.mutableBlockIds(source.groupTags().at(0)).assign(*blocks);
         for (const auto block : *blocks) {
             source.cacheKeys().push_back(1000 + block);
@@ -310,7 +310,7 @@ TEST_P(DecodeLeaseMemoryTest, CancelRetainsBlockUntilLastWriteAndProtectsReusedB
 
     P2PWorkerRoute route;
     route.route_id  = 0;
-    route.cache_tag = config_.topologyPtr()->groups()[0].tag;
+    route.cache_tag = config_.groups()[0].get().tag;
     route.partition = {1, 0};
     for (int layer = 0; layer < 2; ++layer) {
         auto buffer = std::make_shared<LayerCacheBuffer>(layer, route.cache_tag);

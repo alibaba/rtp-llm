@@ -1251,7 +1251,7 @@ grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
         response->set_max_warmup_input_tokens(maxStartupWarmupInputTokens(maga_init_params_, cache_manager));
     }
     if (cache_manager && cache_manager->cacheConfig().groupNums() > 0) {
-        for (const auto& group : cache_manager->cacheConfig().topology().groups()) {
+        for (const GroupBase& group : cache_manager->cacheConfig().groups()) {
             // Match the HBM publisher's eligibility, including its exact tag exclusions.
             if (!cacheGroupPublishesEvents(group.policy)
                 || group.policy.memory_placement != CacheMemoryPlacement::DEVICE || group.tag == "csa_state"

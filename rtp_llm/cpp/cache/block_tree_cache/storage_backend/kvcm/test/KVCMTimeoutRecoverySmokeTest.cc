@@ -114,11 +114,15 @@ struct NativeWorker {
         parallel.world_rank = rank;
         RuntimeConfig runtime;
         runtime.model_name = "native_timeout_smoke";
-        backend = std::make_shared<KVCMStorageBackend>(environment.cache_config, config, runtime, parallel,
+        backend = std::make_shared<KVCMStorageBackend>(config, runtime, parallel,
             SpeculativeExecutionConfig{}, broadcast, false, nullptr, client);
         manager = std::make_shared<KVCacheManager>(environment.cache_config, false, nullptr, config, parallel);
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
-        full->initialize(0, environment.cache_config.topologyPtr(), {"default"}, {}, 0);
+        full->initialize(
+            0,
+            {{environment.cache_config.group("default"), environment.cache_config.layerIdsForGroup("default")}},
+            {},
+            0);
         BlockTreeCacheConfig cache_config;
         cache_config.enable_remote_cache = true;
         block_tree_cache_test::RecoveryTestOptions recovery;
@@ -126,7 +130,7 @@ struct NativeWorker {
         recovery.interval_ms = 10;
         recovery.force_release_timeout_ms = config.block_tree_frozen_force_release_timeout_ms;
         manager->block_tree_cache_ = block_tree_cache_test::makeBlockTreeCacheForTest(
-            {full}, cache_config, backend, std::move(broadcast), nullptr, recovery);
+            {full}, cache_config, backend, std::move(broadcast), nullptr, recovery, &environment.cache_config);
         return manager->block_tree_cache_ != nullptr;
     }
 

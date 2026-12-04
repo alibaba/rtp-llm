@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -79,7 +80,7 @@ ParallelismConfig makePpConfig(int64_t num_layers, int64_t pp_size, int64_t pp_r
 
 size_t countLayersOfType(const CacheConfig& config, CacheGroupType type) {
     size_t count = 0;
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         if (group.policy.group_type == type) {
             count += config.layerIdsForGroup(group.tag).size();
         }
@@ -103,7 +104,6 @@ TEST(PPStageCacheConfigTest, PpOneKeepsWholeModel) {
     const auto model  = makeHybridModelConfig(8);
     const auto config = CacheConfigCreator::createConfig(model, ParallelismConfig{}, KVCacheConfig{});
     EXPECT_EQ(config.layer_num, 8u);
-    EXPECT_EQ(config.global_layer_begin, 0u);
     EXPECT_EQ(config.layerIdsForGroup("linear"), (std::vector<int>{0, 1, 2, 4, 5, 6}));
     EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{3, 7}));
 }
@@ -114,12 +114,17 @@ TEST(PPStageCacheConfigTest, StageScopeUsesConfiguredPartition) {
     for (int64_t rank = 0; rank < 4; ++rank) {
         const auto config       = CacheConfigCreator::createConfig(model, makePpConfig(65, 4, rank), KVCacheConfig{});
         const auto [begin, end] = expected[static_cast<size_t>(rank)];
+        // Every stage carries the full topology with global layer ids.
+        EXPECT_EQ(config.layer_num, 65u);
+        ASSERT_EQ(config.moduleTopology(0).layers().size(), 65u);
         EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(begin));
-        EXPECT_EQ(config.layer_num, static_cast<uint32_t>(end - begin));
-        ASSERT_EQ(config.topology().layers().size(), static_cast<size_t>(end - begin));
-        for (int64_t local = 0; local < end - begin; ++local) {
-            const auto& tag = model.kv_cache_spec_descs[static_cast<size_t>(begin + local)][0].tag;
-            EXPECT_EQ(config.topology().layer(static_cast<int>(local)).group_tags, (std::vector<std::string>{tag}));
+        EXPECT_EQ(config.stage_layer_count, static_cast<uint32_t>(end - begin));
+        for (int64_t global = 0; global < 65; ++global) {
+            const auto& tag   = model.kv_cache_spec_descs[static_cast<size_t>(global)][0].tag;
+            const bool  owned = global >= begin && global < end;
+            EXPECT_EQ(config.moduleTopology(0).layers().at(static_cast<int>(global)).group_tags,
+                      (std::vector<std::string>{tag}));
+            EXPECT_EQ(owned, config.ownsLayer(static_cast<uint32_t>(global)));
         }
     }
 }
@@ -128,10 +133,13 @@ TEST(PPStageCacheConfigTest, IndependentPoolsUseStageLocalGeometry) {
     const auto model = makeHybridModelConfig(8);
     for (int64_t rank = 0; rank < 2; ++rank) {
         const auto config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, rank), KVCacheConfig{});
-        EXPECT_EQ(config.layer_num, 4u);
-        EXPECT_EQ(config.layer_all_num(), 4u);
-        EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(rank) * 4u);
-        EXPECT_EQ(config.topology().layers().size(), 4u);
+        // Full topology is identical across stages; only the window differs.
+        EXPECT_EQ(config.layer_num, 8u);
+        EXPECT_EQ(config.layer_all_num(), 8u);
+        EXPECT_EQ(config.moduleTopology(0).layers().size(), 8u);
+        EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(4 * rank));
+        EXPECT_EQ(config.stage_layer_count, 4u);
+        // Counted over the stage window.
         EXPECT_EQ(countLayersOfType(config, CacheGroupType::LINEAR), 3u);
         EXPECT_EQ(countLayersOfType(config, CacheGroupType::FULL), 1u);
     }
@@ -141,10 +149,9 @@ TEST(PPStageCacheConfigTest, CreateConfigScopesBeforeBuildingTopology) {
     const auto    model = makeSingleModelConfig(8);
     KVCacheConfig options;
     const auto    config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 1), options);
-    EXPECT_EQ(config.layer_num, 4u);
-    EXPECT_EQ(config.global_layer_begin, 4u);
+    EXPECT_EQ(config.layer_num, 8u);
     ASSERT_EQ(config.groupNums(), 1);
-    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{4, 5, 6, 7}));
 }
 
 TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
@@ -156,8 +163,8 @@ TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
         const auto layout = makePpConfig(8, 2, rank);
         for (const auto& config : {CacheConfigCreator::createConfig(model, layout, KVCacheConfig{}),
                                    CacheConfigCreator::createWarmupConfig(model, layout, KVCacheConfig{}, 0)}) {
-            EXPECT_EQ(config.layer_num, 4u);
-            EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(rank) * 4u);
+            EXPECT_EQ(config.layer_num, 8u);
+            EXPECT_EQ(config.stage_layer_count, 4u);
             EXPECT_EQ(config.cache_min_replay_tokens, 4);
             EXPECT_EQ(config.cache_key_hash_seed, 123);
             EXPECT_EQ(config.maxPrefixReuseTokens(16), 12);
@@ -169,12 +176,12 @@ TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools)
     const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.reuse_cache_tail_blocks = 4;
-    kv_cache_config.linear_pool_blocks     = 16;
+    kv_cache_config.linear_pool_blocks      = 16;
     const auto config = CacheConfigCreator::createWarmupConfig(model, makePpConfig(8, 2, 1), kv_cache_config, 0);
-    EXPECT_EQ(config.layer_num, 4u);
-    EXPECT_EQ(config.global_layer_begin, 4u);
+    EXPECT_EQ(config.layer_num, 8u);
+    EXPECT_EQ(config.stage_layer_count, 4u);
     EXPECT_EQ(config.reuse_cache_tail_blocks, 4);
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         EXPECT_EQ(group.block_num, 2u);
     }
 }
@@ -230,7 +237,7 @@ TEST(PPStageCacheConfigTest, TransferPolicySurvivesSingletonStagesAndWarmup) {
 }
 
 TEST(PPStageCacheConfigTest, PoolBlockWeightsAcceptTagsOwnedByOtherStages) {
-    const auto model = makeHybridModelConfig(8);
+    const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.kv_cache_pool_block_weights = R"({"full":8,"linear":1})";
     // {4,3,1}: stage 1 owns only LINEAR layers, stage 2 only a FULL layer.
@@ -251,7 +258,7 @@ TEST(PPStageCacheConfigTest, PoolBlockWeightsAcceptTagsOwnedByOtherStages) {
 }
 
 TEST(PPStageCacheConfigTest, PoolBlockWeightsRejectUnknownTagOnSingleStage) {
-    const auto  model = makeHybridModelConfig(8);
+    const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.kv_cache_pool_block_weights = R"({"full":8,"swa":1})";
     // Without PP slicing the local topology is the whole model, so a tag no
@@ -259,7 +266,7 @@ TEST(PPStageCacheConfigTest, PoolBlockWeightsRejectUnknownTagOnSingleStage) {
     EXPECT_THROW(CacheConfigCreator::createConfig(model, ParallelismConfig{}, kv_cache_config), std::exception);
 }
 
-TEST(PPStageCacheConfigTest, DraftInheritsWholeModelTransferPolicyOnLastStage) {
+TEST(PPStageCacheConfigTest, LastStageKeepsDraftTagsLocal) {
     auto layout                      = makePpConfig(8, 2, 1);
     layout.pp_stage_layer_counts     = {7, 1};
     const auto                 draft = makeSingleModelConfig(1);
@@ -270,22 +277,21 @@ TEST(PPStageCacheConfigTest, DraftInheritsWholeModelTransferPolicyOnLastStage) {
         const auto target = hybrid ? makeHybridModelConfig(8) : makeSingleModelConfig(8);
         const auto config =
             CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft, true, false);
-        ASSERT_EQ(config.groupNums(), hybrid ? 2 : 1);
-        EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1, 2}));
-        ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-        for (const auto& sub : config.mtp_sub_configs) {
-            ASSERT_EQ(sub->groupTags(), config.groupTags());
-            EXPECT_EQ(sub->layerIdsForGroup("full"), (std::vector<int>{0}));
-            EXPECT_EQ(sub->usesGroupCacheTransferPolicy(), hybrid);
+        ASSERT_EQ(config.groupNums(), hybrid ? 4 : 3);
+        // Last stage window: global main layer 7 plus the draft modules.
+        EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{7}));
+        EXPECT_EQ(config.global_layer_begin, 7u);
+        EXPECT_EQ(config.stage_layer_count, 3u);
+        EXPECT_EQ(config.layer_all_num(), 10u);
+        ASSERT_EQ((config.moduleCount() - 1), 2u);
+        for (size_t module_id = 1; module_id < config.moduleCount(); ++module_id) {
+            const auto& sub = config.moduleTopologyPtr(module_id);
+            const auto  tag = "mtp." + std::to_string(module_id) + ".full";
+            EXPECT_EQ(sub->groupTags(), (std::vector<std::string>{tag}));
+            EXPECT_EQ(sub->layerIdsForGroup(tag), (std::vector<int>{0}));
         }
+        EXPECT_TRUE(config.usesGroupCacheTransferPolicy());
     }
-
-    auto target = CacheConfigCreator::createConfig(makeHybridModelConfig(8), ParallelismConfig{}, KVCacheConfig{});
-    target.model_has_multiple_cache_groups = false;
-    ASSERT_EQ(target.groupNums(), 2);
-    const auto draft_config = CacheConfigCreator::createConfig(draft, ParallelismConfig{}, KVCacheConfig{});
-    const auto sub          = target.mergeMTPModule(draft_config, 0, target.layer_num);
-    EXPECT_TRUE(sub->model_has_multiple_cache_groups);
 }
 
 TEST(PPStageCacheConfigTest, PerTagOverridesReplaceDerivedCounts) {
@@ -298,28 +304,42 @@ TEST(PPStageCacheConfigTest, PerTagOverridesReplaceDerivedCounts) {
     EXPECT_EQ(config.group("linear").block_num, 70u);
 }
 
-TEST(PPStageCacheConfigTest, DraftCacheExistsOnlyOnLastStageAndIsNotSliced) {
+TEST(PPStageCacheConfigTest, AllStagesDeclareDraftPoolsWithBackingOnLastStage) {
     const auto                 target = makeSingleModelConfig(7);
     const auto                 draft  = makeSingleModelConfig(2);
     SpeculativeExecutionConfig speculative;
-    speculative.type              = SP_TYPE_MTP;
+    speculative.type              = SP_TYPE_DSPARK;
     speculative.gen_num_per_cycle = 2;
 
-    EXPECT_THROW(CacheConfigCreator::createConfig(
-                     target, makePpConfig(7, 3, 1), KVCacheConfig{}, speculative, &draft, true, false),
-                 std::exception);
-
-    auto last_layout                  = makePpConfig(7, 3, 2);
-    last_layout.pp_stage_layer_counts = {2, 3, 2};
-    auto config =
-        CacheConfigCreator::createConfig(target, last_layout, KVCacheConfig{}, speculative, &draft, true, false);
-    EXPECT_EQ(config.layer_num, 2u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    for (const auto& sub_config : config.mtp_sub_configs) {
-        ASSERT_TRUE(sub_config);
-        EXPECT_EQ(sub_config->layer_num, 2u);
-        EXPECT_EQ(sub_config->global_layer_begin, 0u);
+    std::vector<CacheConfig>        configs;
+    std::vector<StageCacheSnapshot> stages;
+    for (int rank = 0; rank < 3; ++rank) {
+        auto layout                  = makePpConfig(7, 3, rank);
+        layout.pp_stage_layer_counts = {2, 3, 2};
+        auto config =
+            CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft, true, false);
+        configs.push_back(std::move(config));
+        stages.push_back(StageCacheSnapshot::captureLocalStage(configs.back(), 32, {}));
     }
+    const auto capacity = validatePPTopology(stages);
+    ASSERT_TRUE(capacity.ok) << capacity.error;
+    const std::string draft_pool = "mtp.1.full";
+    EXPECT_EQ(capacity.agreed.block_num_overrides.at(draft_pool), 32u);
+    for (auto& config : configs) {
+        EXPECT_EQ(config.groupTags(), configs.back().groupTags());
+        config.finalizeBlockNums(32, RuntimeConfig{}, &capacity.agreed.block_num_overrides);
+        EXPECT_EQ(config.group(draft_pool).block_num, 32u);
+        ASSERT_EQ((config.moduleCount() - 1), 1u);
+        EXPECT_EQ(config.moduleTopology(1).layers().size(), 2u);
+    }
+
+    EXPECT_TRUE(configs[0].layerIdsForGroup(draft_pool).empty());
+    EXPECT_TRUE(configs[1].layerIdsForGroup(draft_pool).empty());
+    // Global layer space: main 7 layers + one 2-layer draft module.
+    EXPECT_EQ(configs[0].layer_all_num(), 9u);
+    EXPECT_FALSE(configs[0].ownsLocalDraft());
+    EXPECT_EQ(configs[2].layerIdsForGroup(draft_pool), (std::vector<int>{0, 1}));
+    EXPECT_TRUE(configs[2].ownsLocalDraft());
 }
 
 TEST(PPStageCacheConfigTest, PerTagOverridesReachEveryDraftModule) {
@@ -331,15 +351,13 @@ TEST(PPStageCacheConfigTest, PerTagOverridesReachEveryDraftModule) {
 
     auto config = CacheConfigCreator::createConfig(
         target, makePpConfig(target.num_layers, 2, 1), KVCacheConfig{}, speculative, &draft, true, false);
-    PPBlockNumOverrides overrides{{"full", 32u}};
+    PPBlockNumOverrides overrides{{"full", 32u}, {"mtp.1.full", 48u}, {"mtp.2.full", 64u}};
     config.finalizeBlockNums(/*global_block_num=*/24, RuntimeConfig{}, &overrides);
 
     EXPECT_EQ(config.group("full").block_num, 32u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    for (const auto& sub_config : config.mtp_sub_configs) {
-        ASSERT_NE(sub_config, nullptr);
-        EXPECT_EQ(sub_config->group("full").block_num, 32u);
-    }
+    ASSERT_EQ((config.moduleCount() - 1), 2u);
+    EXPECT_EQ(config.moduleTopology(1).group("mtp.1.full").block_num, 48u);
+    EXPECT_EQ(config.moduleTopology(2).group("mtp.2.full").block_num, 64u);
 }
 
 TEST(PPStageCacheConfigTest, MissingPerTagOverrideFails) {

@@ -17,7 +17,6 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
@@ -39,7 +38,7 @@ namespace {
 void validateTransferGroups(const std::vector<GroupSetPtr>& groups, bool enable_disk_cache) {
     for (size_t index = 0; index < groups.size(); ++index) {
         const auto& group = groups[index];
-        if (!group || group->groupSetId() != index || !group->topologyPtr() || group->groupTags().empty()
+        if (!group || group->groupSetId() != index || group->groupTags().empty()
             || group->storageBytes() < group->payloadBytes())
             throw std::invalid_argument("invalid transfer GroupSet mapping or backing layout");
         if (group->crcEnabled()
@@ -132,7 +131,7 @@ GroupSetPtr createGroupSet(const GroupBase&                group,
         case CacheGroupType::SWA: {
             const auto seq_size = group.cacheKeyTokenStride();
             RTP_LLM_CHECK_WITH_INFO(seq_size > 0 && seq_size <= static_cast<size_t>(std::numeric_limits<int>::max()),
-                                    "SWA tag=%s has invalid seq_size_per_block=%zu",
+                                    "SWA tag=%s has invalid cache-key token stride=%zu",
                                     group.tag.c_str(),
                                     seq_size);
             result = std::make_shared<SWAGroupSet>(slidingWindowSize(group),
@@ -163,22 +162,18 @@ std::vector<SingleTypeCacheManagerPtr> alignCoordinatorGroups(const CacheConfig&
     }
 
     std::vector<SingleTypeCacheManagerPtr> aligned(group_count);
-    const auto&                            topology_groups = cache_config.topology().groups();
+    const auto&                            topology_groups = cache_config.groups();
     for (const auto& group : coordinator_groups) {
         if (!group || !group->blockPool()) {
             RTP_LLM_LOG_ERROR("coordinator group/direct pool must be non-null");
             return {};
         }
-        const auto& tag   = group->tag();
-        const auto  found = std::find_if(topology_groups.begin(),
-                                        topology_groups.end(),
-                                        [&tag](const GroupBase& declared) { return declared.tag == tag; });
-        if (found == topology_groups.end()) {
+        const auto& tag = group->config().tag;
+        if (!cache_config.hasGroup(tag)) {
             RTP_LLM_LOG_ERROR("coordinator has unknown group tag=%s", tag.c_str());
             return {};
         }
-        const size_t group_id      = static_cast<size_t>(std::distance(topology_groups.begin(), found));
-        auto&        aligned_group = aligned[group_id];
+        auto& aligned_group = aligned[cache_config.requestRow(tag)];
         if (aligned_group != nullptr) {
             RTP_LLM_LOG_ERROR("duplicate coordinator group tag=%s", tag.c_str());
             return {};
@@ -189,11 +184,11 @@ std::vector<SingleTypeCacheManagerPtr> alignCoordinatorGroups(const CacheConfig&
     for (size_t group_id = 0; group_id < group_count; ++group_id) {
         const auto& group = aligned[group_id];
         if (group == nullptr) {
-            RTP_LLM_LOG_ERROR("coordinator is missing tag=%s", topology_groups[group_id].tag.c_str());
+            RTP_LLM_LOG_ERROR("coordinator is missing tag=%s", topology_groups[group_id].get().tag.c_str());
             return {};
         }
-        const auto& actual   = group->config();
-        const auto& declared = topology_groups[group_id];
+        const auto&      actual   = group->config();
+        const GroupBase& declared = topology_groups[group_id];
         if (actual.spec != declared.spec || !CacheConfig::samePolicy(actual.policy, declared.policy)
             || actual.block_num != declared.block_num) {
             RTP_LLM_LOG_ERROR("coordinator tag=%s does not exactly match topology", declared.tag.c_str());
@@ -258,50 +253,6 @@ DiskBlockPoolPtr createDiskPool(const KVCacheConfig&                            
     config->mount_guard          = guard;
     auto pool                              = std::make_shared<DiskBlockPool>(config);
     return pool->init() ? pool : nullptr;
-}
-
-// group_pools is a complete dense table bound to this topology's immutable tag order.
-const DeviceBlockPoolPtr&
-poolForTag(const CacheTopology& topology, const std::vector<DeviceBlockPoolPtr>& group_pools, const std::string& tag) {
-    const auto& tags  = topology.groupTags();
-    const auto  found = std::find(tags.begin(), tags.end(), tag);
-    RTP_LLM_CHECK_WITH_INFO(found != tags.end() && group_pools.size() == tags.size(),
-                            "invalid storage pool binding for tag=%s",
-                            tag.c_str());
-    return group_pools[static_cast<size_t>(std::distance(tags.begin(), found))];
-}
-
-std::vector<BlockInfo> resolveStorageBuffers(const CacheConfig&                cache_config,
-                                             const StorageBackend::PoolsByTag& pools_by_tag,
-                                             int                               layer_id,
-                                             const std::string&                tag,
-                                             int                               block_id) {
-    const auto& topology  = cache_config.topology();
-    const auto& pool      = pools_by_tag.at(tag);
-    const auto  layer_ids = topology.layerIdsForGroup(tag);
-    const auto  layer     = std::find(layer_ids.begin(), layer_ids.end(), layer_id);
-    RTP_LLM_CHECK_WITH_INFO(
-        layer != layer_ids.end(), "layer_id=%d does not belong to storage tag=%s", layer_id, tag.c_str());
-    // Pools are laid out in group-local layer order. This is the same model-global -> pool-layer mapping used by
-    // SingleTypeCacheManager::convertIndexToBuffer; model layer IDs cannot be passed
-    // directly to these physical pools.
-    auto buffers = pool->convertIndexToBuffer(static_cast<int>(std::distance(layer_ids.begin(), layer)), block_id);
-    const auto& physical_group = cache_config.physicalGroupForLayer(layer_id, tag);
-    RTP_LLM_CHECK_WITH_INFO(!buffers.empty(), "storage tag=%s returned no block buffers", tag.c_str());
-    RTP_LLM_CHECK_WITH_INFO(buffers[0].size_bytes >= physical_group.kvBlockStrideBytes(),
-                            "storage tag=%s physical kv block is smaller than logical block",
-                            tag.c_str());
-    buffers[0].size_bytes = physical_group.kvBlockStrideBytes();
-    if (physical_group.kvScaleStrideBytes() == 0) {
-        buffers.resize(1);
-        return buffers;
-    }
-    RTP_LLM_CHECK_WITH_INFO(buffers.size() >= 2 && buffers[1].size_bytes >= physical_group.kvScaleStrideBytes(),
-                            "storage tag=%s has an invalid scale block buffer",
-                            tag.c_str());
-    buffers[1].size_bytes = physical_group.kvScaleStrideBytes();
-    buffers.resize(2);
-    return buffers;
 }
 
 }  // namespace
@@ -411,7 +362,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     }
     for (int group_id = 0; group_id < group_count; ++group_id) {
         auto        pool = groups[static_cast<size_t>(group_id)]->blockPool();
-        const auto& tag  = cache_config.topology().groupTags()[static_cast<size_t>(group_id)];
+        const auto& tag  = cache_config.groupTags()[static_cast<size_t>(group_id)];
         if (!pool || pool->poolName() != tag || unique_pools.erase(pool.get()) != 1) {
             RTP_LLM_LOG_ERROR("coordinator/group direct pool mismatch for tag=%s", tag.c_str());
             return nullptr;
@@ -467,7 +418,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     const auto&              backing_layouts = layout->backing_layouts;
     std::vector<GroupSetPtr> group_sets;
     if (disk_enabled) {
-        for (const std::vector<std::string>& members : group_members) {
+        for (const auto& members : group_members) {
             RTP_LLM_CHECK_WITH_INFO(!members.empty(), "BlockTreeCache aggregation plan contains an empty group set");
         }
     }
@@ -476,9 +427,12 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     auto        counts = layout->block_nums;
     if (!counts && (host_enabled || disk_enabled)) {
         std::vector<GroupSetPoolSizing> pools;
-        for (const auto& group_set : sizing.group_sets) {
-            const auto& group = cache_config.group(group_set.first_tag);
-            pools.push_back({group.policy.group_type, group.block_num, group_set.pool_stride});
+        for (size_t i = 0; i < group_members.size(); ++i) {
+            if (backing_layouts[i].payload_bytes == 0) {
+                continue;
+            }
+            const auto& group = cache_config.group(group_members[i].front());
+            pools.push_back({group.policy.group_type, group.block_num, backing_layouts[i].pool_stride});
         }
         counts = computeHostDiskBlockCounts(pools, sizing);
         if (!counts) {
@@ -498,32 +452,21 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         }
     }
 
-    // Canonical CP keys cover a virtual token block. Keep the physical layout
-    // unchanged and publish the key stride only to cache matching/remote storage.
-    auto cache_topology = cache_config.topologyPtr();
-    if (const auto mapper = coordinator_manager->cpSlotMapper(); mapper && mapper->isSharded()) {
-        auto         groups  = cache_topology->groups();
-        const size_t cp_size = static_cast<size_t>(mapper->cpSize());
-        RTP_LLM_CHECK_WITH_INFO(cache_config.seq_size_per_block <= std::numeric_limits<size_t>::max() / cp_size,
-                                "canonical CP cache key stride overflow");
-        for (auto& group : groups) {
-            auto spec                    = group.spec->clone();
-            spec->cache_key_token_stride = cache_config.seq_size_per_block * cp_size;
-            group.spec                   = std::move(spec);
-        }
-        cache_topology = CacheTopology::create(std::move(groups), cache_topology->layers());
-    }
     size_t host_bytes = host_enabled ? static_cast<size_t>(kv_cache_config.memory_cache_size_mb) * bytes_per_mb : 0;
     size_t disk_bytes = disk_enabled ? static_cast<size_t>(kv_cache_config.disk_cache_size_mb) * bytes_per_mb : 0;
     group_sets.reserve(group_members.size());
     for (size_t group_set_id = 0; group_set_id < group_members.size(); ++group_set_id) {
-        const std::vector<std::string>& members = group_members[group_set_id];
+        const auto&                     members = group_members[group_set_id];
         std::vector<DeviceBlockPoolPtr> device_pools;
+        GroupSet::Members               group_members_with_layers;
+        group_members_with_layers.reserve(members.size());
         device_pools.reserve(members.size());
         for (const auto& tag : members) {
-            device_pools.push_back(poolForTag(cache_config.topology(), group_pools, tag));
+            const auto row = cache_config.requestRow(tag);
+            device_pools.push_back(group_pools.at(row));
+            group_members_with_layers.emplace_back(cache_config.groups()[row], cache_config.layerIdsForGroup(tag));
         }
-        const auto& first   = cache_topology->group(members.front());
+        const auto& first         = group_members_with_layers.front().first;
         const auto& backing = backing_layouts[group_set_id];
         const auto usable_blocks = [&](const TierBlockNumOverrides& tier_counts, size_t& remaining_bytes) {
             const size_t blocks = tier_counts.at(first.policy.group_type);
@@ -576,8 +519,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         auto group_set    = createGroupSet(first, std::move(device_pools), std::move(host_pool), std::move(disk_pool));
         const auto charge = layout->eviction_block_bytes.find(first.policy.group_type);
         group_set->initialize(group_set_id,
-                              cache_topology,
-                              members,
+                              std::move(group_members_with_layers),
                               backing,
                               charge == layout->eviction_block_bytes.end() ? 0 : charge->second);
         RTP_LLM_LOG_INFO(
@@ -740,25 +682,13 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                    std::move(cache_metrics_reporter),
                                                    reclaimer);
     if (result->isRemoteCacheEnabled()) {
-        const std::shared_ptr<const CacheTopology> storage_topology = cache_topology;
-        const CacheConfig                          storage_config   = cache_config;
-        StorageBackend::PoolsByTag                 resolver_pools;
-        const auto&                                tags = storage_topology->groupTags();
-        RTP_LLM_CHECK(tags.size() == group_pools.size());
-        for (size_t i = 0; i < tags.size(); ++i) {
-            RTP_LLM_CHECK_WITH_INFO(resolver_pools.emplace(tags[i], group_pools[i]).second,
-                                    "duplicate storage pool tag=%s",
-                                    tags[i].c_str());
+        StorageBackend::PoolsByTag pools_by_tag;
+        for (const auto& pool : group_pools) {
+            RTP_LLM_CHECK(pools_by_tag.emplace(pool->poolName(), pool).second);
         }
         result->storageBackend()->setReclaimer(reclaimer);
-        RTP_LLM_CHECK_WITH_INFO(
-            result->storageBackend()->init(
-                storage_topology,
-                resolver_pools,
-                [storage_config, resolver_pools](int layer_id, const std::string& tag, int block_id) {
-                    return resolveStorageBuffers(storage_config, resolver_pools, layer_id, tag, block_id);
-                }),
-            "StorageBackend init failed");
+        RTP_LLM_CHECK_WITH_INFO(result->storageBackend()->init(cache_config, std::move(pools_by_tag)),
+                                "StorageBackend init failed");
     }
     if (!result->init()) {
         RTP_LLM_LOG_ERROR("BlockTreeCache init failed");

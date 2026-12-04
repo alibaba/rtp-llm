@@ -325,7 +325,7 @@ private:
             if (prefill && fault == Fault::OmitLastLayer && layer == kLayers - 1) {
                 continue;
             }
-            const auto& ids = resource.blocksForLayer(layer, "default");
+            const auto& ids = resource.blocks("default");
             require(ids.size() >= prompt_blocks && (!prefill || resource.cacheKeys().size() >= prompt_blocks),
                     "missing allocated prompt blocks/cache keys");
             for (size_t block = 0; block < prompt_blocks; ++block) {
@@ -1189,10 +1189,8 @@ protected:
         const auto& cache_config   = decode_engine_->getCacheManager()->cacheConfig();
         if (dtype == DataType::TYPE_INT8) {
             size_t scale_bytes = 0;
-            for (const auto& group : cache_config.topology().groups()) {
-                for (int layer : cache_config.layerIdsForGroup(group.tag)) {
-                    scale_bytes += cache_config.physicalGroupForLayer(layer, group.tag).kvScaleStrideBytes();
-                }
+            for (const GroupBase& group : cache_config.groups()) {
+                scale_bytes += cache_config.layerIdsForGroup(group.tag).size() * group.kvScaleStrideBytes();
             }
             ASSERT_GT(scale_bytes, 0u);
         }

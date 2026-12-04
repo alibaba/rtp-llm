@@ -65,13 +65,10 @@ private:
     size_t                          active_layer_count_ = 0;
 };
 
-// Canonical KV-cache buffer layout: semantic group tag -> dense all-layer
-// layout. CacheTopology is the sole owner of group metadata and numeric group ids.
+// A module layout binds its pool-tagged buffers to one topology.
 class GroupedCacheLayerLayout {
 public:
     using GroupLayouts = std::map<std::string, CacheLayerLayout>;
-
-    GroupedCacheLayerLayout() = default;
 
     GroupedCacheLayerLayout(std::shared_ptr<const CacheTopology> topology, GroupLayouts groups):
         topology_(std::move(topology)), groups_(std::move(groups)) {
@@ -80,15 +77,18 @@ public:
                                 "GroupedCacheLayerLayout group count=%zu topology count=%zu",
                                 groups_.size(),
                                 topology_->groups().size());
+        // Both containers are ordered by group tag.
+        auto it = groups_.begin();
         for (const auto& group_config : topology_->groups()) {
-            const auto it = groups_.find(group_config.tag);
+            const auto& tag = group_config.tag;
             RTP_LLM_CHECK_WITH_INFO(
-                it != groups_.end(), "GroupedCacheLayerLayout missing topology tag=%s", group_config.tag.c_str());
+                it->first == tag, "GroupedCacheLayerLayout missing topology tag=%s", tag.c_str());
             RTP_LLM_CHECK_WITH_INFO(it->second.size() == topology_->layers().size(),
                                     "GroupedCacheLayerLayout tag=%s layer count=%zu topology count=%zu",
                                     group_config.tag.c_str(),
                                     it->second.size(),
                                     topology_->layers().size());
+            ++it;
         }
     }
 

@@ -20,10 +20,8 @@ std::string getBitHashStr(uint64_t bithash, size_t width = 64) {
 
 }  // namespace
 
-std::string genLocationSpecName(int                tp_rank,
-                                const std::string& group_name,
-                                const std::string& model_name,
-                                bool               merge_full) {
+std::string
+genLocationSpecName(int tp_rank, const std::string& group_name, const std::string& model_name, bool merge_full) {
     const bool legacy_dsv41_specs = model_name == "DeepSeekV41" || model_name == "DeepSeekV41DSpark";
     if (merge_full && legacy_dsv41_specs
         && (group_name == "Fglobal_kv_1" || group_name == "Fhca_kv" || group_name == "Fglobal_kv_2"
@@ -263,10 +261,6 @@ std::string GroupPolicy::debugString() const {
 }
 
 bool DefaultLayerGroupPolicy::init() {
-    RTP_LLM_CHECK_WITH_INFO(group_block_size_bytes_.size() <= topology_.groups().size(),
-                            "remote cache group byte-size table has %zu entries but topology has %zu groups",
-                            group_block_size_bytes_.size(),
-                            topology_.groups().size());
     std::vector<std::string> intersection;
     std::set_intersection(full_group_tags_.begin(),
                           full_group_tags_.end(),
@@ -285,11 +279,11 @@ bool DefaultLayerGroupPolicy::init() {
     // Protocol IDs retain reusable topology order; mask assignment below remains layer-first.
     std::unordered_map<std::string, int32_t> topology_group_ids;
     int32_t                                  protocol_group_id = 0;
-    for (const auto& tag : topology_.groupTags()) {
-        if (!topology_.group(tag).policy.enable_prefix_reuse) {
+    for (const GroupBase& group : cache_config_.groups()) {
+        if (!group.policy.enable_prefix_reuse || (group.module_id > 0 && !cache_config_.ownsLocalDraft())) {
             continue;
         }
-        topology_group_ids.emplace(tag, protocol_group_id++);
+        topology_group_ids.emplace(group.tag, protocol_group_id++);
     }
     if (full_group_tags_.size() + other_group_tags_.size() != topology_group_ids.size()) {
         RTP_LLM_LOG_ERROR("remote cache group classification count mismatch: classified=%zu topology=%zu",
@@ -314,53 +308,63 @@ bool DefaultLayerGroupPolicy::init() {
     std::unordered_map<std::string, int32_t> pending_tag_to_group_id;
     std::map<int32_t, std::vector<int>>      pending_group_to_layer_ids;
     uint64_t                                 group_name_bithash = 1;
-    for (const auto& topology_layer : topology_.layers()) {
-        const int layer = topology_layer.layer_id;
-        if (topology_layer.group_tags.empty()) {
-            RTP_LLM_LOG_ERROR("layer [%d] has no cache group id", layer);
-            return false;
+    for (size_t module = 0; module < cache_config_.moduleCount(); ++module) {
+        if (module > 0 && !cache_config_.ownsLocalDraft()) {
+            continue;
         }
-        for (const auto& cache_tag : topology_layer.group_tags) {
-            if (!topology_.group(cache_tag).policy.enable_prefix_reuse) {
+        for (const auto& layer_desc : cache_config_.moduleTopology(module).layers()) {
+            const int  layer = layer_desc.layer_id;
+            const bool owned = module == 0 ? cache_config_.ownsLayer(static_cast<uint32_t>(layer)) : true;
+            if (!owned) {
                 continue;
             }
-            const auto group_idx     = topology_group_ids.at(cache_tag);
-            bool       is_full_group = false;
-            if (full_group_tags_.find(cache_tag) != full_group_tags_.end()) {
-                is_full_group = true;
+            const auto groups = cache_config_.groupsForLayer(module, layer);
+            if (groups.empty()) {
+                RTP_LLM_LOG_ERROR("layer [%d] has no cache group id", layer);
+                return false;
             }
-            if (!is_full_group) {
-                if (other_group_tags_.find(cache_tag) == other_group_tags_.end()) {
-                    RTP_LLM_LOG_ERROR("not find valid group tag, [%s]", cache_tag.c_str());
-                    return false;
+            for (const auto& group : groups) {
+                const auto& desc = group.get();
+                if (!desc.policy.enable_prefix_reuse) {
+                    continue;
                 }
+                const auto cache_tag     = desc.tag;
+                const auto group_idx     = topology_group_ids.at(cache_tag);
+                bool       is_full_group = false;
+                if (full_group_tags_.find(cache_tag) != full_group_tags_.end()) {
+                    is_full_group = true;
+                }
+                if (!is_full_group) {
+                    if (other_group_tags_.find(cache_tag) == other_group_tags_.end()) {
+                        RTP_LLM_LOG_ERROR("not find valid group tag, [%s]", cache_tag.c_str());
+                        return false;
+                    }
+                }
+                if (pending_groups.count(group_idx) == 0) {
+                    if (pending_groups.size() >= 64) {
+                        RTP_LLM_LOG_ERROR("not support bigger than 64 groups");
+                        return false;
+                    }
+                    RTP_LLM_CHECK_WITH_INFO(group_idx >= 0, "invalid remote cache group id=%d", group_idx);
+                    pending_tag_to_group_id.emplace(cache_tag, group_idx);
+                    const std::string prefix           = is_full_group ? "F" : GetOtherGroupPrefixName();
+                    std::string       group_name       = prefix + cache_tag;
+                    const size_t      block_size_bytes = cache_config_.blockSizeBytesForGroup(cache_tag);
+                    pending_groups[group_idx] =
+                        Group{is_full_group, group_name_bithash, group_name, cache_tag, block_size_bytes};
+                    pending_group_to_layer_ids[group_idx] = {};
+                    if (pending_groups.size() < 64) {
+                        group_name_bithash <<= 1;
+                    }
+                }
+                pending_group_to_layer_ids.at(group_idx).push_back(layer);
             }
-            if (pending_groups.count(group_idx) == 0) {
-                if (pending_groups.size() >= 64) {
-                    RTP_LLM_LOG_ERROR("not support bigger than 64 groups");
-                    return false;
-                }
-                RTP_LLM_CHECK_WITH_INFO(group_idx >= 0, "invalid remote cache group id=%d", group_idx);
-                pending_tag_to_group_id.emplace(cache_tag, group_idx);
-                const std::string prefix           = is_full_group ? "F" : GetOtherGroupPrefixName();
-                std::string       group_name       = prefix + cache_tag;
-                const auto        exact_bytes      = group_block_size_bytes_.find(cache_tag);
-                const size_t      block_size_bytes = exact_bytes == group_block_size_bytes_.end() ?
-                                                         topology_.blockSizeBytesForGroup(cache_tag) :
-                                                         exact_bytes->second;
-                pending_groups[group_idx] =
-                    Group{is_full_group, group_name_bithash, group_name, cache_tag, block_size_bytes};
-                pending_group_to_layer_ids[group_idx] = {};
-                if (pending_groups.size() < 64) {
-                    group_name_bithash <<= 1;
-                }
-            }
-            pending_group_to_layer_ids.at(group_idx).push_back(layer);
         }
     }
     if (pending_tag_to_group_id.size() != topology_group_ids.size()) {
-        for (const auto& tag : topology_.groupTags()) {
-            if (topology_.group(tag).policy.enable_prefix_reuse && pending_tag_to_group_id.count(tag) == 0) {
+        for (const GroupBase& group : cache_config_.groups()) {
+            const auto tag = group.tag;
+            if (topology_group_ids.count(tag) != 0 && pending_tag_to_group_id.count(tag) == 0) {
                 RTP_LLM_LOG_ERROR("remote cache topology tag [%s] has no layer membership", tag.c_str());
             }
         }
@@ -370,9 +374,6 @@ bool DefaultLayerGroupPolicy::init() {
     groups_             = std::move(pending_groups);
     tag_to_group_id_    = std::move(pending_tag_to_group_id);
     group_to_layer_ids_ = std::move(pending_group_to_layer_ids);
-    // The exact CacheConfig sizes are initialization input only. Group already
-    // owns the protocol field that KVCM needs; do not retain a second cache.
-    group_block_size_bytes_.clear();
     return true;
 }
 
@@ -465,7 +466,7 @@ bool DefaultLayerGroupPolicy::genBlockBuffers(const std::vector<std::string>& gr
         iovs.reserve(layer_ids.size() * 2);
         for (size_t j = 0; j < layer_ids.size(); ++j) {
             // if support scale, block_infos: {kv_info, scale_info}
-            const auto block_infos = buffer_resolver_(layer_ids[j], tag, block_ids[i]);
+            const auto block_infos = buffer_resolver_(static_cast<int>(j), tag, block_ids[i]);
             if (block_infos.empty()) {
                 RTP_LLM_LOG_WARNING("convertIndexToBuffer returned empty for layer_id [%d] group_id [%d] block_id[%d]",
                                     layer_ids[j],
@@ -586,8 +587,8 @@ bool FullOtherGroupPolicy::init() {
 bool FullOtherGroupPolicy::getNeedWriteGroups(const StorageRequest&     request,
                                               size_t                    valid_keys_size,
                                               std::vector<std::string>& location_spec_group_names) const {
-    if (std::any_of(other_group_tags_.begin(), other_group_tags_.end(), [&](const auto& tag) {
-            return topology_.group(tag).policy.group_type == CacheGroupType::SWA;
+    if (std::any_of(groups_.begin(), groups_.end(), [&](const auto& entry) {
+            return cache_config_.group(entry.second.tag).policy.group_type == CacheGroupType::SWA;
         })) {
         // A sliding window needs each available tail block, rather than one
         // LINEAR checkpoint. Preserve the actual per-key group mask.
@@ -641,24 +642,27 @@ void FullOtherGroupPolicy::rebuildDerivedSpecInfo() {
 std::vector<uint64_t> FullOtherGroupPolicy::reachableAggregateMasks() const {
     RTP_LLM_CHECK_WITH_INFO(valid_full_bithash_ != 0 && valid_full_other_bithash_ != 0,
                             "FullOtherGroupPolicy must be initialized before reading masks");
-    const bool has_swa = std::any_of(other_group_tags_.begin(), other_group_tags_.end(), [&](const auto& tag) {
-        return topology_.group(tag).policy.group_type == CacheGroupType::SWA;
+    const bool has_swa = std::any_of(groups_.begin(), groups_.end(), [&](const auto& entry) {
+        return cache_config_.group(entry.second.tag).policy.group_type == CacheGroupType::SWA;
     });
     if (!has_swa) {
         return {valid_full_bithash_, valid_full_other_bithash_};
     }
     std::set<size_t> distances{1};
-    for (const auto& tag : other_group_tags_) {
-        const auto count = topology_.group(tag).reuseBlockCount(std::numeric_limits<size_t>::max());
+    for (const auto& [id, group] : groups_) {
+        if (group.is_full) {
+            continue;
+        }
+        const auto count = cache_config_.group(group.tag).reuseBlockCount(std::numeric_limits<size_t>::max());
         if (count < std::numeric_limits<size_t>::max()) {
             distances.insert(count + 1);
         }
     }
     std::set<uint64_t> masks;
-    uint64_t full_linear_mask = valid_full_bithash_;
+    uint64_t           full_linear_mask = valid_full_bithash_;
     for (const auto& [id, group] : groups_) {
         (void)id;
-        if (topology_.group(group.tag).policy.group_type == CacheGroupType::LINEAR) {
+        if (cache_config_.group(group.tag).policy.group_type == CacheGroupType::LINEAR) {
             full_linear_mask |= group.group_name_bithash;
         }
     }
@@ -670,7 +674,7 @@ std::vector<uint64_t> FullOtherGroupPolicy::reachableAggregateMasks() const {
         for (const auto& [id, group] : groups_) {
             (void)id;
             if (!group.is_full
-                && topology_.group(group.tag).reuseBlockCount(std::numeric_limits<size_t>::max()) >= distance) {
+                && cache_config_.group(group.tag).reuseBlockCount(std::numeric_limits<size_t>::max()) >= distance) {
                 mask |= group.group_name_bithash;
             }
         }

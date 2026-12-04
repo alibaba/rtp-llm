@@ -76,8 +76,6 @@ struct GptModelInitParams {
     int64_t                                      max_seq_len = 0;
     int64_t                                      hidden_size = 0;
     std::shared_ptr<KVCacheManager>              cache_manager;
-    // nullopt selects the main-model cache config; otherwise selects this MTP module config.
-    std::optional<int> mtp_cache_config_index;
     // Hyper-connection residual multiplier for the MTP input hidden width.
     int64_t                                    hc_mult = 1;
     std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter;
@@ -99,6 +97,8 @@ struct GptModelInitParams {
     bool accuracy_check_mode = false;
     EPLBConfig              eplb_config;
     QuantAlgo               quant_algo;
+    // PP target layer offset for external cache keys.
+    uint32_t layer_offset = 0;
 };
 
 enum GptModelInputIndex : size_t {

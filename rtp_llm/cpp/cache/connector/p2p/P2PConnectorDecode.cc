@@ -191,7 +191,6 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
         const auto     local = RouteCodec::decode(route_pb);
         P2PWorkerRoute worker_route;
         worker_route.route_id  = local.route_id;
-        worker_route.cache_tag = local.cache_tag;
         worker_route.partition = local.partition;
         worker_route.slice     = local.slice;
         worker_route.slice_payload_bytes = route_pb.slice_payload_bytes();
@@ -215,19 +214,15 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
                                     block_ids.size());
                 return reject_read(error_message);
             }
-            if (cache_keys.empty() || !config_.worker_config.topology
-                || static_cast<size_t>(layer_id) >= config_.worker_config.topology->layers().size()) {
+            if (cache_keys.empty() || !config_.worker_config.cache_config
+                || static_cast<size_t>(layer_id) >= config_.worker_config.transferLayerCount()) {
                 return reject_read("READ request has empty blocks or invalid layer");
             }
-            const auto& layer = config_.worker_config.topology->layer(layer_id);
-            if (std::find(layer.group_tags.begin(), layer.group_tags.end(), layer_block_pb.cache_tag())
-                == layer.group_tags.end()) {
-                return reject_read("READ request cache tag is not owned by layer");
-            }
-            // A validated layer tag also establishes route topology membership.
-            // Reject the mismatch before worker code performs a group lookup.
-            if (worker_route.cache_tag != layer_block_pb.cache_tag()) {
+            if (local.cache_tag != layer_block_pb.cache_tag()) {
                 return reject_read("READ route cache tag does not match layer block cache tag");
+            }
+            if (!config_.worker_config.ownsGroupOnLayer(layer_id, local.cache_tag)) {
+                return reject_read("READ request cache tag is not owned by layer");
             }
             // route 内的 (layer, tag) 唯一；跨 route 允许重复（同一层不同 route 写不同字节区间）。
             const std::string layer_tag_key = std::to_string(local.route_id) + "@" + std::to_string(layer_id) + ":"
@@ -248,6 +243,7 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
         if (worker_route.layer_buffers.empty()) {
             return reject_read("READ route has no layer blocks");
         }
+        worker_route.cache_tag = local.cache_tag;
         worker_plan.routes.push_back(std::move(worker_route));
     }
     int64_t physical_completion_time_us = 0;
@@ -376,6 +372,9 @@ bool P2PConnectorDecode::writePerRank(const P2PConnectorBroadcastTpRequestPB& re
         const auto     local = RouteCodec::decode(pb);
         P2PWorkerRoute route;
         route.route_id  = local.route_id;
+        if (!config_.worker_config.cache_config || !config_.worker_config.cache_config->hasGroup(local.cache_tag)) {
+            return reject("unknown write route cache tag");
+        }
         route.cache_tag = local.cache_tag;
         route.partition = local.partition;
         route.slice     = local.slice;
@@ -390,13 +389,11 @@ bool P2PConnectorDecode::writePerRank(const P2PConnectorBroadcastTpRequestPB& re
         route.dst_ip   = peer.ip();
         route.dst_port = peer.cache_store_port();
         for (const auto& layer : pb.layer_blocks()) {
-            if (layer.layer_id() < config_.worker_config.global_layer_begin
-                || layer.layer_id() > static_cast<uint32_t>(std::numeric_limits<int>::max())
-                || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
+            const auto stage_layer = config_.worker_config.stageLayerForGlobal(layer.layer_id());
+            if (!stage_layer || layer.cache_keys().empty() || layer.cache_keys_size() != layer.block_ids_size()) {
                 return reject("write route has invalid layer or key/block pairs");
             }
-            auto buffer = std::make_shared<LayerCacheBuffer>(
-                layer.layer_id() - config_.worker_config.global_layer_begin, layer.cache_tag());
+            auto              buffer = std::make_shared<LayerCacheBuffer>(*stage_layer, layer.cache_tag());
             std::set<int64_t> keys;
             for (int i = 0; i < layer.cache_keys_size(); ++i) {
                 if (layer.block_ids(i) == 0

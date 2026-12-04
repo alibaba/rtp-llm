@@ -284,7 +284,7 @@ bool executeWrite(P2PConnector&                           connector,
 class P2PConnectorWriteWorkerTest: public ::testing::Test {
 protected:
     void SetUp() override {
-        config_.topology  = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+        config_.cache_config = test::cacheConfigForModule(*test::makeTestCacheTopology(2, 2, {{0}, {1}}));
         decode_connector_ = makeWriteDecodeConnector(config_, source_, sender_);
         decode_           = decode_connector_->decode_->write_worker_.get();
         ASSERT_TRUE(decode_->init());
@@ -1013,10 +1013,11 @@ TEST_F(P2PConnectorWriteWorkerTest, LinearPartitionsAreRejectedBeforeTransfer) {
     context.seq_size_per_block      = 4;
     context.linear_attention_config = &linear;
     context.parallelism_config      = &parallelism;
-    auto groups                     = config_.topology->groups();
+    auto groups                     = config_.cache_config->moduleTopology(0).groups();
     groups[0].spec                  = LinearKVCacheSpec::build(desc, context);
     groups[0].policy                = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
-    config_.topology                = CacheTopology::create(std::move(groups), config_.topology->layers());
+    config_.cache_config            = test::cacheConfigForModule(
+        *CacheTopology::create(std::move(groups), config_.cache_config->moduleTopology(0).layers()));
     auto source                     = makeWriteDecodeConnector(config_, source_, sender_);
     auto target                     = makeWritePrefillConnector(config_, target_, receiver_);
     ASSERT_TRUE(source->decode_->write_worker_->init());
@@ -1529,7 +1530,7 @@ TEST_F(P2PConnectorWriteRpcTest, RepeatedCancelTimeoutsDoNotBlockHandlersOrRelea
     startSourceServer();
     const auto req      = request();
     auto       resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(config_.topology);
+    resource->initGroups(*config_.cache_config);
     for (const auto& tag : resource->groupTags())
         resource->mutableBlockIds(tag).assign({1, 2});
     std::weak_ptr<KVCacheResource> owner = resource;
@@ -1543,7 +1544,7 @@ TEST_F(P2PConnectorWriteRpcTest, RepeatedCancelTimeoutsDoNotBlockHandlersOrRelea
     context->setPeerCallResult(peer_result);
     P2PConnectorAsyncWriteContextChecker checker;
     P2PConnectorSchedulerConfig          checker_config;
-    checker_config.topology                           = config_.topology;
+    checker_config.cache_config = config_.cache_config;
     ASSERT_TRUE(checker.init(checker_config));
     FunctionResponsePB receive_response, send_response;
     auto          receiving = std::async(std::launch::async, [&] { return startRpc(req, receive_response, 5000); });

@@ -95,7 +95,8 @@ TEST_F(P2PWritebackMetricsTest, DecodeCompletionDoesNotReportDuplicateHoldTime) 
 
 TEST_F(P2PWritebackMetricsTest, RepeatedCheckerInitDoesNotReplaceTheRunningReporter) {
     P2PConnectorSchedulerConfig config;
-    config.topology = test::makeSimpleMhaCacheConfig(2, 100, 4, DataType::TYPE_FP16, 1, 2).topologyPtr();
+    config.cache_config =
+        std::make_shared<const CacheConfig>(test::makeSimpleMhaCacheConfig(2, 100, 4, DataType::TYPE_FP16, 1, 2));
     P2PConnectorAsyncWriteContextChecker checker;
     ASSERT_TRUE(checker.init(config, reporter_));
     EXPECT_FALSE(checker.init(config, nullptr));
@@ -314,13 +315,13 @@ TEST_F(P2PWritebackMetricsTest, ResourceReleaseFailureDoesNotPrematurelyComplete
 TEST_F(P2PWritebackMetricsTest, CheckerReportsCancelledHoldsAndClearsAfterPhysicalStop) {
     const auto config   = test::makeSimpleMhaCacheConfig(2, 100, 4, DataType::TYPE_FP16, 1, 2);
     auto       resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     resource->mutableBlockIds("default").assign({1, 2});
     P2PConnectorAsyncWriteContextChecker checker;
     checker.accepting_        = true;
     checker.metrics_reporter_ = reporter_;
     P2PConnectorSchedulerConfig scheduler_config;
-    scheduler_config.topology = config.topologyPtr();
+    scheduler_config.cache_config = std::make_shared<const CacheConfig>(config);
     ASSERT_TRUE(checker.retained_kv_.init(scheduler_config, false, reporter_));
     std::vector<std::shared_ptr<P2PConnectorAsyncWriteContext>> contexts;
     for (const auto& key : {"metrics-hold-1", "metrics-hold-2"}) {
@@ -337,7 +338,7 @@ TEST_F(P2PWritebackMetricsTest, CheckerReportsCancelledHoldsAndClearsAfterPhysic
     expectGauge("rtp_llm_p2p_writeback_inflight_context_count", {2});
     expectGauge("rtp_llm_p2p_writeback_retained_context_count", {2});
     expectGauge("rtp_llm_p2p_writeback_retained_kv_bytes",
-                {static_cast<double>(2 * config.topology().blockSizeBytesForGroup("default"))});
+                {static_cast<double>(2 * config.blockSizeBytesForGroup("default"))});
     for (const auto& context : contexts) {
         context->peer_stopped_     = true;
         context->transfer_stopped_ = true;
@@ -352,10 +353,10 @@ TEST_F(P2PWritebackMetricsTest, CheckerReportsCancelledHoldsAndClearsAfterPhysic
 TEST_F(P2PWritebackMetricsTest, PrefillStatusReportsTargetHoldsAndClearsAfterPhysicalStop) {
     const auto config   = test::makeSimpleMhaCacheConfig(2, 100, 4, DataType::TYPE_FP16, 1, 2);
     auto       resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     resource->mutableBlockIds("default").assign({1, 2});
     P2PConnectorSchedulerConfig scheduler_config;
-    scheduler_config.topology = config.topologyPtr();
+    scheduler_config.cache_config = std::make_shared<const CacheConfig>(config);
     P2PSchedulerPrefillWrite scheduler(scheduler_config, nullptr, reporter_, nullptr);
     ASSERT_TRUE(scheduler.retained_kv_.init(scheduler_config, true, reporter_));
     auto state = std::make_shared<P2PSchedulerPrefillWrite::PrefillWriteRequest>(P2PNotification::nowMs() + 10000);
@@ -367,7 +368,7 @@ TEST_F(P2PWritebackMetricsTest, PrefillStatusReportsTargetHoldsAndClearsAfterPhy
     snapshot();
     expectGauge("rtp_llm_p2p_writeback_inflight_context_count", {1});
     expectGauge("rtp_llm_p2p_writeback_retained_kv_bytes",
-                {static_cast<double>(2 * config.topology().blockSizeBytesForGroup("default"))});
+                {static_cast<double>(2 * config.blockSizeBytesForGroup("default"))});
     EXPECT_EQ(samples_.at("rtp_llm_p2p_writeback_retained_kv_bytes").front().side, "prefill");
     state->stopped = true;
     scheduler.retained_resources_.clear();

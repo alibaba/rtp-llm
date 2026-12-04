@@ -59,7 +59,7 @@ protected:
         }
         prefill_ = std::make_unique<TestRpcServer>(std::make_unique<TestRpcService>());
         ASSERT_TRUE(prefill_->start());
-        config_.topology = test::makeTestCacheTopology(1, 1, {{0}});
+        config_.cache_config          = test::cacheConfigForModule(*test::makeTestCacheTopology(1, 1, {{0}}));
         config_.load_cache_timeout_ms = 10000;
         for (const auto& worker : workers_) {
             config_.worker_grpc_addrs.push_back("127.0.0.1:" + std::to_string(worker->listenPort()));
@@ -101,7 +101,7 @@ protected:
     }
     KVCacheResourcePtr resource() {
         auto result = std::make_shared<KVCacheResource>();
-        result->initGroups(config_.topology);
+        result->initGroups(*config_.cache_config);
         result->mutableBlockIds(result->groupTags().at(0)).assign({1, 2});
         result->cacheKeys() = {101, 102};
         return result;

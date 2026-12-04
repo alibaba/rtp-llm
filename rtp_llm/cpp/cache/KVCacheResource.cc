@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "rtp_llm/cpp/cache/CacheTopology.h"
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 
 namespace rtp_llm {
 
@@ -57,13 +57,13 @@ std::vector<std::string> GroupBlockIds::orderedTags() const {
     return tags;
 }
 
-void KVCacheResource::initGroups(std::shared_ptr<const CacheTopology> topology, bool materialize_layer_views) {
-    RTP_LLM_CHECK_WITH_INFO(topology != nullptr, "KVCacheResource::initGroups requires a topology");
+void KVCacheResource::initGroups(const CacheConfig& config) {
     GroupBlockIds candidate;
-    const auto& groups = topology->groups();
+    const auto&   groups = config.groups();
+    RTP_LLM_CHECK(!groups.empty());
     candidate.rows_.reserve(groups.size());
     candidate.tag_to_index_.reserve(groups.size());
-    for (const auto& group : groups) {
+    for (const GroupBase& group : groups) {
         RTP_LLM_CHECK_WITH_INFO(candidate.tag_to_index_.emplace(group.tag, candidate.rows_.size()).second,
                                 "KVCacheResource duplicate tag=%s",
                                 group.tag.c_str());
@@ -74,25 +74,7 @@ void KVCacheResource::initGroups(std::shared_ptr<const CacheTopology> topology, 
     }
     candidate.validate();
 
-    std::vector<std::vector<std::string>> layer_tags;
-    if (materialize_layer_views) {
-        layer_tags.reserve(topology->layers().size());
-        for (const auto& layer : topology->layers()) {
-            RTP_LLM_CHECK_WITH_INFO(layer.layer_id >= 0 && static_cast<size_t>(layer.layer_id) == layer_tags.size(),
-                                    "KVCacheResource invalid layer_id=%d",
-                                    layer.layer_id);
-            for (const auto& tag : layer.group_tags) {
-                (void)candidate.blockIds(tag);
-            }
-            layer_tags.push_back(layer.group_tags);
-        }
-    }
-
-    // All throwing construction/validation finished; publish both views together.
-    group_block_ids.tag_to_index_.swap(candidate.tag_to_index_);
-    group_block_ids.rows_.swap(candidate.rows_);
-    layer_group_tags_.swap(layer_tags);
-    topology_ = materialize_layer_views ? nullptr : std::move(topology);
+    group_block_ids = std::move(candidate);
     linear_replay_prefix_limits_.clear();
     linear_replay_active_begins_.clear();
 }
@@ -279,17 +261,7 @@ const BlockIndicesType& KVCacheResource::blocks(std::string_view tag) const {
     return group_block_ids.blocks(tag);
 }
 
-const BlockIndicesType& KVCacheResource::blocksForLayer(int layer_id, std::string_view tag) const {
-    checkLayerTag(layer_id, tag);
-    return group_block_ids.blocks(tag);
-}
-
 const BlockIndicesType& KVCacheResource::kernelBlocks(std::string_view tag) const {
-    return group_block_ids.kernelBlocks(tag);
-}
-
-const BlockIndicesType& KVCacheResource::kernelBlocksForLayer(int layer_id, std::string_view tag) const {
-    checkLayerTag(layer_id, tag);
     return group_block_ids.kernelBlocks(tag);
 }
 
@@ -298,17 +270,7 @@ BlockIds& KVCacheResource::mutableBlockIds(std::string_view tag) const {
     return const_cast<BlockIds&>(group_block_ids.blockIds(tag));
 }
 
-BlockIds& KVCacheResource::mutableBlockIdsForLayer(int layer_id, std::string_view tag) const {
-    checkLayerTag(layer_id, tag);
-    return mutableBlockIds(tag);
-}
-
 const BlockIds& KVCacheResource::blockIds(std::string_view tag) const {
-    return group_block_ids.blockIds(tag);
-}
-
-const BlockIds& KVCacheResource::blockIdsForLayer(int layer_id, std::string_view tag) const {
-    checkLayerTag(layer_id, tag);
     return group_block_ids.blockIds(tag);
 }
 
@@ -319,45 +281,6 @@ std::shared_ptr<BlockIds> KVCacheResource::groupBlockIds(std::string_view tag) c
 
 const GroupBlockIds& KVCacheResource::groupBlockIds() const {
     return group_block_ids;
-}
-
-void KVCacheResource::checkLayerTag(int layer_id, std::string_view tag) const {
-    const auto& tags  = groupTagsForLayer(layer_id);
-    const auto  value = std::string(tag);
-    RTP_LLM_CHECK_WITH_INFO(std::find(tags.begin(), tags.end(), value) != tags.end(),
-                            "KVCacheResource layer=%d does not own tag=%s",
-                            layer_id,
-                            value.c_str());
-}
-
-const std::vector<std::string>& KVCacheResource::groupTagsForLayer(int layer_id) const {
-    if (topology_) {
-        return topology_->layer(layer_id).group_tags;
-    }
-    RTP_LLM_CHECK_WITH_INFO(layer_id >= 0 && static_cast<size_t>(layer_id) < layer_group_tags_.size(),
-                            "KVCacheResource invalid layer_id=%d size=%zu",
-                            layer_id,
-                            layer_group_tags_.size());
-    return layer_group_tags_[static_cast<size_t>(layer_id)];
-}
-
-const std::string& KVCacheResource::soleGroupTagForLayer(int layer_id) const {
-    const auto& tags = groupTagsForLayer(layer_id);
-    RTP_LLM_CHECK_WITH_INFO(
-        tags.size() == 1, "KVCacheResource layer=%d requires exactly one group, got %zu", layer_id, tags.size());
-    return tags.front();
-}
-
-bool KVCacheResource::hasOneGroupPerLayer() const {
-    if (topology_) {
-        return topology_->hasOneGroupPerLayer();
-    }
-    return std::all_of(
-        layer_group_tags_.begin(), layer_group_tags_.end(), [](const auto& tags) { return tags.size() == 1; });
-}
-
-int KVCacheResource::layerNum() const {
-    return topology_ ? static_cast<int>(topology_->layers().size()) : static_cast<int>(layer_group_tags_.size());
 }
 
 int KVCacheResource::groupNums() const {
@@ -383,18 +306,6 @@ size_t KVCacheResource::firstNonEmptyBlocksNum() const {
         }
     }
     return 0;
-}
-
-LayerBlockIds KVCacheResource::layerBlocks() const {
-    RTP_LLM_CHECK_WITH_INFO(hasOneGroupPerLayer(),
-                            "KVCacheResource::layerBlocks is a deprecated single-group-per-layer projection; "
-                            "use blockIdsForLayer(layer, tag) for multi-group layers");
-    LayerBlockIds layer_blocks;
-    layer_blocks.reserve(layerNum());
-    for (int layer = 0; layer < layerNum(); ++layer) {
-        layer_blocks.push_back(groupBlockIds(soleGroupTagForLayer(layer)));
-    }
-    return layer_blocks;
 }
 
 CacheKeysType& KVCacheResource::cacheKeys() {

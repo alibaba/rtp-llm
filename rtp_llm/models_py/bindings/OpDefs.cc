@@ -3,8 +3,8 @@
 
 namespace torch_ext {
 
-size_t KVCache::getEntriesPerBlock(const std::string& tag) const {
-    const auto& group = grouped_layout_.topology().group(tag);
+size_t KVCache::getEntriesPerBlock(const std::string& spec_tag) const {
+    const auto& group = grouped_layout_.topology().groupForSpec(spec_tag);
     const auto* spec  = dynamic_cast<const rtp_llm::OpaqueKVCacheSpec*>(group.spec.get());
     if (!spec) {
         return 0;
@@ -13,7 +13,7 @@ size_t KVCache::getEntriesPerBlock(const std::string& tag) const {
     if (group.policy.group_type == rtp_llm::CacheGroupType::FULL && spec->type == rtp_llm::KVCacheSpecType::OpaqueKV) {
         const auto pages = group.kernelBlocksPerKvBlock();
         RTP_LLM_CHECK_WITH_INFO(
-            pages > 0 && entries % pages == 0, "opaque entries must divide kernel pages for tag=%s", tag.c_str());
+            pages > 0 && entries % pages == 0, "opaque entries must divide kernel pages for tag=%s", spec_tag.c_str());
         entries /= pages;
     }
     return entries;
@@ -44,6 +44,7 @@ void registerPyOpDefs(pybind11::module& m) {
 
     pybind11::class_<rtp_llm::LinearReplayInputs>(m, "LinearReplayInputs")
         .def(pybind11::init<>())
+        .def_readonly("pool_tags", &rtp_llm::LinearReplayInputs::pool_tags)
         .def_readwrite("slot_ids", &rtp_llm::LinearReplayInputs::slot_ids)
         .def_readwrite("active_block_ids", &rtp_llm::LinearReplayInputs::active_block_ids)
         .def_readwrite("prev_accept_lengths", &rtp_llm::LinearReplayInputs::prev_accept_lengths)
@@ -65,14 +66,14 @@ void registerPyOpDefs(pybind11::module& m) {
         .def(pybind11::init([](torch::Tensor    kv_cache_base,
                                int              seq_size_per_block,
                                int              layer_id,
-                               std::string      tag,
+                               std::string      spec_tag,
                                pybind11::object kv_scale_base) {
                  torch::Tensor scale;
                  if (!kv_scale_base.is_none()) {
                      scale = kv_scale_base.cast<torch::Tensor>();
                  }
                  return LayerKVCache(
-                     std::move(kv_cache_base), seq_size_per_block, layer_id, std::move(tag), std::move(scale));
+                     std::move(kv_cache_base), seq_size_per_block, layer_id, std::move(spec_tag), std::move(scale));
              }),
              pybind11::arg("kv_cache_base"),
              pybind11::arg("seq_size_per_block"),
@@ -84,8 +85,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("linear_replay", &LayerKVCache::linear_replay)
         .def_readonly("seq_size_per_block", &LayerKVCache::seq_size_per_block, "Sequence size per block")
         .def_readonly("layer_id", &LayerKVCache::layer_id, "Model-local (stage-local) layer id")
-        .def_readonly("group_id", &LayerKVCache::group_id, "Physical cache group index")
-        .def_readonly("tag", &LayerKVCache::tag, "Cache group tag");
+        .def_readonly("tag", &LayerKVCache::tag, "Module-local cache spec tag");
 
     pybind11::class_<KVCache>(m, "KVCache")
         .def_property_readonly("group_tags", &KVCache::groupTags, "Cache group tags in topology publication order")

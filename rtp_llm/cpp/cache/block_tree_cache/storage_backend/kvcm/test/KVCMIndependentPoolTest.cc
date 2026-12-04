@@ -165,7 +165,7 @@ protected:
                 std::map<std::string, size_t> sizes;
                 autil::legacy::FromJson(sizes, object.at("location_spec_infos"));
                 for (size_t group = 0; group < pools_.size(); ++group) {
-                    const auto& topology_group = config_.group(config_.groupTags().at(group));
+                    const auto& topology_group = config_.groups().at(group).get();
                     const auto  prefix         = group < 2 ? "F" : "L";
                     for (int tp = 0; tp < (rank == 0 ? 1 : 2); ++tp) {
                         EXPECT_EQ(sizes.at("tp" + std::to_string(tp) + "_" + prefix + topology_group.tag),
@@ -211,8 +211,7 @@ protected:
             parallel.tp_size = 2;
             parallel.tp_rank = rank;
         }
-        backend_ = std::make_shared<KVCMStorageBackend>(config_,
-                                                        options,
+        backend_ = std::make_shared<KVCMStorageBackend>(options,
                                                         RuntimeConfig{},
                                                         parallel,
                                                         SpeculativeExecutionConfig{},
@@ -222,15 +221,10 @@ protected:
                                                         wrapper_);
         if (fail_second || rank != 0) {
             backend_->setReclaimer(std::make_shared<BlockTreeReclaimer>());
-            auto topology = config_.topologyPtr();
             auto tags     = config_.groupTags();
             auto pools    = pools_;
             if (reorder_binding) {
-                // Constructor config, bound topology, and input pool rows have
-                // three different orders. Registration must still join by tag.
-                auto groups = topology->groups();
-                std::reverse(groups.begin(), groups.end());
-                topology = CacheTopology::create(std::move(groups), topology->layers());
+                // Bind pools in a different order from the topology.
                 std::rotate(tags.begin(), tags.begin() + 1, tags.end());
                 std::rotate(pools.begin(), pools.begin() + 1, pools.end());
             }
@@ -238,9 +232,7 @@ protected:
             for (size_t i = 0; i < tags.size(); ++i) {
                 EXPECT_TRUE(pools_by_tag.emplace(tags[i], pools[i]).second);
             }
-            return backend_->init(topology, std::move(pools_by_tag), [&](int layer, const std::string& tag, int block) {
-                return allocator_->convertIndexToBuffer(layer, tag, block);
-            });
+            return backend_->init(config_, std::move(pools_by_tag));
         }
         cache_ = createBlockTreeCache(config_, options, allocator_, parallel, backend_);
         return cache_ != nullptr;
@@ -257,9 +249,9 @@ protected:
 
     void fill(uint8_t value) {
         for (size_t group = 0; group < pools_.size(); ++group) {
-            for (int layer : config_.layerIdsForGroup(config_.groupTags().at(group))) {
+            for (int layer : config_.layerIdsForGroup(config_.groups().at(group).get().tag)) {
                 for (const auto& buffer :
-                     allocator_->convertIndexToBuffer(layer, config_.groupTags().at(group), blocks_[group])) {
+                     allocator_->convertIndexToBuffer(layer, config_.groups().at(group).get().tag, blocks_[group])) {
                     ASSERT_EQ(cudaMemset(buffer.addr, value == 0 ? 0 : value + group, buffer.size_bytes), cudaSuccess);
                 }
             }
@@ -267,8 +259,7 @@ protected:
     }
 
     void seedStoredPayload(size_t group, const std::string& uri) {
-        const auto& tag       = config_.groupTags().at(group);
-        const auto  byte_size = config_.blockSizeBytesForGroup(tag);
+        const auto byte_size  = config_.blockSizeBytesForGroup(config_.groups().at(group).get().tag);
         state_->stored[uri]   = std::vector<uint8_t>(byte_size, 0);
     }
 
@@ -320,9 +311,9 @@ TEST_F(KVCMIndependentPoolTest, FactoryPublishesHeterogeneousSpecsAndRoundTripsE
     ASSERT_TRUE(read(*backend_, request(), matched.match_meta));
     EXPECT_EQ(state_->reads, (std::vector<size_t>{1, 1, 1}));
     for (size_t group = 0; group < pools_.size(); ++group) {
-        for (int layer : config_.layerIdsForGroup(config_.groupTags().at(group))) {
+        for (int layer : config_.layerIdsForGroup(config_.groups().at(group).get().tag)) {
             for (const auto& buffer :
-                 allocator_->convertIndexToBuffer(layer, config_.groupTags().at(group), blocks_[group])) {
+                 allocator_->convertIndexToBuffer(layer, config_.groups().at(group).get().tag, blocks_[group])) {
                 std::vector<uint8_t> bytes(buffer.size_bytes);
                 ASSERT_EQ(cudaMemcpy(bytes.data(), buffer.addr, bytes.size(), cudaMemcpyDeviceToHost), cudaSuccess);
                 EXPECT_EQ(bytes, std::vector<uint8_t>(bytes.size(), 17 + group));
@@ -396,9 +387,9 @@ TEST_P(KVCMIndependentPoolFailureTest, SdkFailureFreezesOnlyReadDestinations) {
         const std::vector<std::string> uris{"full0", "full1", "linear"};
         for (size_t group = 0; group < pools_.size(); ++group) {
             size_t bytes = 0;
-            for (const auto layer : config_.layerIdsForGroup(config_.groupTags().at(group))) {
+            for (const auto layer : config_.layerIdsForGroup(config_.groups().at(group).get().tag)) {
                 for (const auto& buffer :
-                     allocator_->convertIndexToBuffer(layer, config_.groupTags().at(group), blocks_[group])) {
+                     allocator_->convertIndexToBuffer(layer, config_.groups().at(group).get().tag, blocks_[group])) {
                     bytes += buffer.size_bytes;
                 }
             }

@@ -129,8 +129,8 @@ static CacheConfig makeTinyHybridConfig(const std::string& full_tag = "full1") {
                                                  /*group_layer_num=*/2,
                                                  /*local_head_num_kv=*/1,
                                                  /*size_per_head=*/1);
-    auto groups = config.topology().groups();
-    auto layers = config.topology().layers();
+    auto groups = config.moduleTopology(0).groups();
+    auto layers = config.moduleTopology(0).layers();
     for (auto& group : groups) {
         if (group.policy.group_type == CacheGroupType::FULL) {
             auto spec                       = group.spec->clone();
@@ -180,8 +180,8 @@ static BlockIndicesType allocateReferencedBlocks(const DeviceBlockPoolPtr& pool,
 }
 
 static void setGroupBlockCounts(CacheConfig& config, size_t linear_count, size_t full_count) {
-    auto groups = config.topology().groups();
-    auto layers = config.topology().layers();
+    auto groups = config.moduleTopology(0).groups();
+    auto layers = config.moduleTopology(0).layers();
     for (auto& group : groups) {
         switch (group.policy.group_type) {
             case CacheGroupType::LINEAR:
@@ -327,7 +327,7 @@ static BatchKVCacheResourcePtr
 makeBatchResource(int batch_size, const CacheConfig& config, CacheKeysType keys, bool reorder_resource = false) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(batch_size);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     if (reorder_resource) {
         // Reordering topology is normalized back to canonical tag order. Install
         // an actual received row permutation in this test-owned resource instead;
@@ -336,11 +336,11 @@ makeBatchResource(int batch_size, const CacheConfig& config, CacheKeysType keys,
             auto& rows = const_cast<GroupBlockIds&>(res->cacheResource(b).groupBlockIds());
             const auto tags = rows.orderedTags();
             std::reverse(rows.rows_.begin(), rows.rows_.end());
-            for (size_t index = 0; index < tags.size(); ++index) {
-                rows.tag_to_index_.at(tags[index]) = tags.size() - 1 - index;
+            for (auto& [tag, index] : rows.tag_to_index_) {
+                index = tags.size() - 1 - index;
             }
             rows.validate();
-            EXPECT_NE(rows.orderedTags(), config.groupTags());
+            EXPECT_NE(rows.orderedTags(), tags);
         }
     }
     for (int b = 0; b < batch_size; ++b) {
@@ -546,16 +546,16 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InitSupportsOnlyLinearGroupsWithIn
 TEST_F(HybridTypeCoordinatorCacheManagerTest, TopologyRejectsSpecPolicyTypeMismatch) {
     auto config = makeSimpleLinearCacheConfig(
         /*layer_num=*/1, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
-    auto groups      = config.topology().groups();
-    auto layers      = config.topology().layers();
+    auto groups      = config.moduleTopology(0).groups();
+    auto layers      = config.moduleTopology(0).layers();
     groups[0].policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
     EXPECT_THROW(config.setTopology(std::move(groups), std::move(layers)), std::runtime_error);
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, TopologyRejectsUnknownLayerTag) {
     auto config = makeTinyHybridConfig();
-    auto groups = config.topology().groups();
-    auto layers = config.topology().layers();
+    auto groups = config.moduleTopology(0).groups();
+    auto layers = config.moduleTopology(0).layers();
     layers[0].group_tags.push_back("missing");
 
     EXPECT_THROW(config.setTopology(std::move(groups), std::move(layers)), std::runtime_error);
@@ -563,8 +563,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TopologyRejectsUnknownLayerTag) {
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, TopologyRejectsMissingLayerTagMapping) {
     auto config = makeTinyHybridConfig();
-    auto groups = config.topology().groups();
-    auto layers = config.topology().layers();
+    auto groups = config.moduleTopology(0).groups();
+    auto layers = config.moduleTopology(0).layers();
     layers[0].group_tags.clear();
 
     EXPECT_THROW(config.setTopology(std::move(groups), std::move(layers)), std::runtime_error);
@@ -601,8 +601,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, CreateHybridConfigUsesCanonicalTag
     std::vector<int> expected_linear2{5, 6};
 
     ASSERT_EQ(cache_config.groupNums(), 4);
-    EXPECT_EQ(publishedGroupTags(cache_config.topology()), expected_tags);
-    EXPECT_EQ(publishedGroupTypes(cache_config.topology()), expected_types);
+    EXPECT_EQ(cache_config.groupTags(), expected_tags);
+    EXPECT_EQ(publishedGroupTypes(cache_config.groups()), expected_types);
     EXPECT_EQ(cache_config.layerIdsForGroup("linear0"), expected_linear0);
     EXPECT_EQ(cache_config.layerIdsForGroup("linear1"), expected_linear1);
     EXPECT_EQ(cache_config.layerIdsForGroup("full"), expected_full);
@@ -629,7 +629,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, CreateHybridConfigKeepsExplicitPhy
     auto              config = CacheConfigCreator::createWarmupConfig(cfg, parallelism_cfg, /*gen_num_per_cycle=*/0);
 
     ASSERT_EQ(config.groupNums(), 3);
-    EXPECT_EQ(publishedGroupTags(config.topology()),
+    EXPECT_EQ(config.groupTags(),
               (std::vector<std::string>{"convolution_state", "full", "recurrent_state"}));
     EXPECT_TRUE(config.group("recurrent_state").policy.enable_prefix_reuse);
     EXPECT_TRUE(config.group("convolution_state").policy.enable_prefix_reuse);
@@ -686,79 +686,35 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InitAndAddressLookupSmoke) {
     EXPECT_NE(addr3.kv_addr, nullptr);
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, ConvertToGlobalLayerIdHybridNoMtp) {
-    auto config    = makeTinyHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
-
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/0), 0u);
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/3), 3u);
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/4),
-              std::numeric_limits<uint32_t>::max());
-
-    // no mtp sub-model
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/0),
-              std::numeric_limits<uint32_t>::max());
-}
-
-TEST_F(HybridTypeCoordinatorCacheManagerTest, ConvertToGlobalLayerIdHybridWithMtpSubConfigs) {
-    auto config    = makeTinyHybridMtpConfigByCreateSpConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
-
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    for (size_t mtp_id = 0; mtp_id < config.mtp_sub_configs.size(); ++mtp_id) {
-        const auto& sub = config.mtp_sub_configs[mtp_id];
-        ASSERT_NE(sub, nullptr);
-        ASSERT_EQ(sub->groupNums(), 2);
-        std::vector<std::string> expected_tags{"full", "linear"};
-        EXPECT_EQ(publishedGroupTags(sub->topology()), expected_tags);
-        ASSERT_EQ(sub->layerIdsForGroup("full").size(), 1u);
-        EXPECT_EQ(sub->layerIdsForGroup("full")[0], 0);
-        EXPECT_TRUE(sub->layerIdsForGroup("linear").empty());
-    }
-
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/0, /*local_layer_id=*/2), 2u);
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/1, /*local_layer_id=*/0), 4u);
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/2, /*local_layer_id=*/0), 5u);
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/2, /*local_layer_id=*/1),
-              std::numeric_limits<uint32_t>::max());
-    EXPECT_EQ(allocator->convertToGlobalLayerId(/*model_id=*/3, /*local_layer_id=*/0),
-              std::numeric_limits<uint32_t>::max());
-}
-
-TEST_F(HybridTypeCoordinatorCacheManagerTest, EagleMapsSoleDefaultFullDraftGroupToUniqueFullTargetGroup) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, EagleKeepsSoleDefaultDraftGroup) {
     auto config = makeTinyHybridMtpConfigByCreateSpConfig(SP_TYPE_EAGLE, "default");
 
-    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
-    const auto& sub_config = config.mtp_sub_configs[0];
+    ASSERT_EQ((config.moduleCount() - 1), 1u);
+    const auto& sub_config = config.moduleTopologyPtr(1);
     ASSERT_NE(sub_config, nullptr);
-    EXPECT_EQ(publishedGroupTags(sub_config->topology()), publishedGroupTags(config.topology()));
-
-    EXPECT_EQ(sub_config->groupForLayer(0, "full").tag, "full");
-    EXPECT_EQ(sub_config->layerIdsForGroup(sub_config->topology().group("full").tag), std::vector<int>({0}));
-    EXPECT_EQ(sub_config->group("full").spec->tag, "full");
-    EXPECT_EQ(sub_config->group("full").spec->type, KVCacheSpecType::MultiHeadAttention);
-
-    EXPECT_TRUE(sub_config->layerIdsForGroup(sub_config->topology().group("linear").tag).empty());
+    EXPECT_EQ(sub_config->groupTags(), (std::vector<std::string>{"mtp.1.default"}));
+    EXPECT_EQ(sub_config->groupForLayer(0, "mtp.1.default").spec->type, KVCacheSpecType::MultiHeadAttention);
+    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{2, 3}));
+    EXPECT_EQ(config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
 
     auto manager = std::make_shared<KVCacheManager>(config);
     ASSERT_TRUE(manager->init());
-    const auto layout = manager->getMTPModuleGroupedCacheLayerLayout(0);
-    EXPECT_TRUE(layout.at("full", 0).kv_addr.defined());
-    EXPECT_TRUE(layout.group("linear").empty());
+    const auto layout = manager->getGroupedCacheLayerLayout(1);
+    EXPECT_TRUE(layout.at("mtp.1.default", 0).kv_addr.defined());
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpMapsDefaultFullDraftGroupForEveryModule) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpUsesOneDefaultPoolPerModule) {
     auto config = makeTinyHybridMtpConfigByCreateSpConfig(SP_TYPE_MTP, "default", /*gen_num=*/2);
 
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    EXPECT_EQ(config.layerIdsForGroup(config.topology().group("full").tag), std::vector<int>({2, 3, 4, 5}));
-    for (size_t module_index = 0; module_index < config.mtp_sub_configs.size(); ++module_index) {
-        const auto& sub_config = config.mtp_sub_configs[module_index];
+    ASSERT_EQ((config.moduleCount() - 1), 2u);
+    EXPECT_EQ(config.layerIdsForGroup(config.group("full").tag), std::vector<int>({2, 3}));
+    for (size_t module_index = 0; module_index < (config.moduleCount() - 1); ++module_index) {
+        const auto& sub_config = config.moduleTopologyPtr(module_index + 1);
         ASSERT_NE(sub_config, nullptr);
-        EXPECT_EQ(publishedGroupTags(sub_config->topology()), publishedGroupTags(config.topology()));
-        EXPECT_EQ(sub_config->layerIdsForGroup(sub_config->topology().group("full").tag), std::vector<int>({0}));
-        EXPECT_TRUE(sub_config->layerIdsForGroup(sub_config->topology().group("linear").tag).empty());
-        EXPECT_EQ(config.groupForLayer(static_cast<int>(4 + module_index), "full").tag, "full");
+        const auto tag = "mtp." + std::to_string(module_index + 1) + ".default";
+        EXPECT_EQ(sub_config->groupTags(), (std::vector<std::string>{tag}));
+        EXPECT_EQ(sub_config->layerIdsForGroup(tag), (std::vector<int>{0}));
+        EXPECT_EQ(config.layerIdsForGroup(tag), (std::vector<int>{0}));
     }
 }
 
@@ -806,45 +762,39 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, CreateSpConfigPreservesQwenPacking
         config = rtp_llm::test::finalizeCacheConfig(std::move(config), candidate_block_num);
     });
 
-    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"full", "linear"}));
-    EXPECT_EQ(config.layerIdsForGroup("full").size(), 4u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{3, 7}));
+    ASSERT_EQ((config.moduleCount() - 1), 2u);
 
-    EXPECT_EQ(config.layerIdsForGroup(config.topology().group("full").tag), std::vector<int>({3, 7, 8, 9}));
-    EXPECT_EQ(config.groupForLayer(8, "full").tag, "full");
-    EXPECT_EQ(config.groupForLayer(9, "full").tag, "full");
-
-    for (const auto& sub_config : config.mtp_sub_configs) {
-        ASSERT_NE(sub_config, nullptr);
-        EXPECT_EQ(publishedGroupTags(sub_config->topology()), std::vector<std::string>({"full", "linear"}));
-        EXPECT_EQ(sub_config->layerIdsForGroup(sub_config->topology().group("full").tag), std::vector<int>({0}));
-        EXPECT_TRUE(sub_config->layerIdsForGroup(sub_config->topology().group("linear").tag).empty());
+    for (size_t module_id = 1; module_id <= 2; ++module_id) {
+        const auto& sub = config.moduleTopologyPtr(module_id);
+        ASSERT_NE(sub, nullptr);
+        const auto& tag = sub->groupTags().front();
+        EXPECT_EQ(sub->layerIdsForGroup(tag), (std::vector<int>{0}));
+        EXPECT_EQ(config.layerIdsForGroup(tag), (std::vector<int>{0}));
     }
 
     auto manager = std::make_shared<KVCacheManager>(config);
     ASSERT_TRUE(manager->init());
     auto allocator = std::dynamic_pointer_cast<CoordinatorCacheManager>(manager->coordinator_manager_);
     ASSERT_NE(allocator, nullptr);
-    ASSERT_EQ(allocator->groupBlockPools().size(), 2u);
+    ASSERT_EQ(allocator->groupBlockPools().size(), 4u);
     const auto full_pool_config =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.topology().group("full"));
+        DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("full"));
     const auto& full_layouts = full_pool_config.memory_layouts;
-    ASSERT_EQ(full_layouts.size(), 3u);
+    ASSERT_EQ(full_layouts.size(), 1u);
     EXPECT_EQ(full_layouts[0].layer_num, 2u);
-    EXPECT_EQ(full_layouts[1].layer_num, 1u);
-    EXPECT_EQ(full_layouts[2].layer_num, 1u);
     const auto linear_pool_config =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.topology().group("linear"));
+        DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("linear"));
     const auto& linear_layouts = linear_pool_config.memory_layouts;
     ASSERT_EQ(linear_layouts.size(), 1u);
     EXPECT_EQ(linear_layouts[0].layer_num, 6u);
     EXPECT_EQ(poolForTag(*allocator, "full")->getTotalSizeBytes(), full_pool_config.total_size_bytes);
     EXPECT_EQ(poolForTag(*allocator, "linear")->getTotalSizeBytes(), linear_pool_config.total_size_bytes);
-    EXPECT_EQ(poolForTag(*allocator, "full")->allLayerCacheBase().size(), 4u);
+    EXPECT_EQ(poolForTag(*allocator, "full")->allLayerCacheBase().size(), 2u);
     EXPECT_EQ(poolForTag(*allocator, "linear")->allLayerCacheBase().size(), 6u);
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpAliasesCompatibleDefaultMlaGroup) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyPreservesDefaultMlaGroup) {
     auto main_config    = makeSingleLayerCacheConfig(makeResolvedMlaSpec(DataType::TYPE_FP16,
                                                                       /*kv_lora_rank=*/1,
                                                                       /*rope_head_dim=*/1,
@@ -858,16 +808,15 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpAliasesCompatibleDefaultMl
                                                                          "default"),
                                                      CacheGroupType::FULL);
 
-    const auto sub_config = main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/1);
-    ASSERT_NE(sub_config, nullptr);
-    EXPECT_EQ(publishedGroupTags(sub_config->topology()), std::vector<std::string>({"full"}));
-    EXPECT_EQ(sub_config->group("full").spec->type, KVCacheSpecType::MultiHeadLatentAttention);
-    EXPECT_EQ(sub_config->group("full").spec->tag, "full");
-    EXPECT_EQ(sub_config->layerIdsForGroup("full"), std::vector<int>({0}));
-    EXPECT_EQ(main_config.layerIdsForGroup("full"), std::vector<int>({0, 1}));
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub_config = main_config.moduleTopology(1);
+    EXPECT_EQ(sub_config.groupTags(), (std::vector<std::string>{"mtp.1.default"}));
+    EXPECT_EQ(sub_config.group("mtp.1.default").spec->type, KVCacheSpecType::MultiHeadLatentAttention);
+    EXPECT_EQ(sub_config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
+    EXPECT_EQ(main_config.layerIdsForGroup("full"), (std::vector<int>{0}));
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpRejectsAmbiguousDefaultFullGroupAlias) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyDefaultGroupDoesNotSearchForTargetAliases) {
     CacheConfig main_config;
     main_config.layer_num = 2;
     main_config.fromGroupedSpecs(
@@ -879,92 +828,22 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpRejectsAmbiguousDefaultFul
     auto propose_config = makeSimpleMhaCacheConfig(
         /*layer_num=*/1, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
 
-    try {
-        main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/2);
-        FAIL() << "expected an ambiguous default FULL group mapping to be rejected";
-    } catch (const std::runtime_error& e) {
-        EXPECT_NE(std::string(e.what()).find("ambiguous default FULL group mapping"), std::string::npos);
-    }
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpDoesNotAliasDefaultFullGroupToLinearTarget) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyAllowsFullDraftWithLinearTarget) {
     auto main_config = makeSimpleLinearCacheConfig(
         /*layer_num=*/1, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
     auto propose_config = makeSimpleMhaCacheConfig(
         /*layer_num=*/1, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
 
-    try {
-        main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/1);
-        FAIL() << "expected a default FULL group without a compatible target to be rejected";
-    } catch (const std::runtime_error& e) {
-        const std::string message = e.what();
-        EXPECT_NE(message.find("no compatible target group for sole propose tag=default"), std::string::npos);
-        EXPECT_NE(message.find("tag=linear"), std::string::npos);
-    }
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub = main_config.moduleTopology(1);
+    EXPECT_EQ(sub.group("mtp.1.default").policy.group_type, CacheGroupType::FULL);
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpRejectsIncompatibleDefaultFullGroupAlias) {
-    const auto expect_no_compatible_alias = [](CacheConfig target_config, const CacheConfig& propose_config) {
-        try {
-            target_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/1);
-            FAIL() << "expected an incompatible default FULL group alias to be rejected";
-        } catch (const std::runtime_error& e) {
-            const std::string message = e.what();
-            EXPECT_NE(message.find("no compatible target group for sole propose tag=default"), std::string::npos);
-            EXPECT_NE(message.find("target_groups=[{tag=full"), std::string::npos);
-        }
-    };
-
-    auto target = makeSingleLayerCacheConfig(
-        makeMhaSpec("full", /*tokens_per_block=*/4, DataType::TYPE_FP16, /*local_head_num_kv=*/1, /*size_per_head=*/1),
-        CacheGroupType::FULL);
-    auto compatible_propose = makeSingleLayerCacheConfig(makeMhaSpec("default",
-                                                                     /*tokens_per_block=*/4,
-                                                                     DataType::TYPE_FP16,
-                                                                     /*local_head_num_kv=*/1,
-                                                                     /*size_per_head=*/1),
-                                                         CacheGroupType::FULL);
-    auto different_tokens   = makeSingleLayerCacheConfig(makeMhaSpec("default",
-                                                                   /*tokens_per_block=*/8,
-                                                                   DataType::TYPE_FP16,
-                                                                   /*local_head_num_kv=*/1,
-                                                                   /*size_per_head=*/1),
-                                                       CacheGroupType::FULL);
-    expect_no_compatible_alias(target, different_tokens);
-
-    auto different_geometry = makeSingleLayerCacheConfig(makeMhaSpec("default",
-                                                                     /*tokens_per_block=*/4,
-                                                                     DataType::TYPE_FP16,
-                                                                     /*local_head_num_kv=*/2,
-                                                                     /*size_per_head=*/1),
-                                                         CacheGroupType::FULL);
-    expect_no_compatible_alias(target, different_geometry);
-
-    auto mla_target = makeSingleLayerCacheConfig(makeResolvedMlaSpec(DataType::TYPE_FP16,
-                                                                     /*kv_lora_rank=*/1,
-                                                                     /*rope_head_dim=*/1,
-                                                                     /*seq_size_per_block=*/4,
-                                                                     "full"),
-                                                 CacheGroupType::FULL);
-    expect_no_compatible_alias(mla_target, compatible_propose);
-
-    auto different_group_stride = compatible_propose;
-    setGroupBlockLayout(different_group_stride,
-                        {different_group_stride.group("default").tag},
-                        {different_group_stride.group("default").block_num},
-                        {different_group_stride.group("default").kvBlockStrideBytes() + 1},
-                        {different_group_stride.group("default").kvScaleStrideBytes()});
-    expect_no_compatible_alias(target, different_group_stride);
-
-    auto target_with_different_policy    = target;
-    auto target_policy                   = target_with_different_policy.group("full").policy;
-    target_policy.explicit_block_num     = 2;
-    target_policy.charge_to_paged_budget = true;
-    setTestGroupPolicies(target_with_different_policy, {target_policy});
-    expect_no_compatible_alias(target_with_different_policy, compatible_propose);
-}
-
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpPrefersExactDefaultGroupMatch) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologySameTagGetsSeparateBacking) {
     CacheConfig main_config;
     main_config.layer_num = 2;
     main_config.fromGroupedSpecs(
@@ -980,16 +859,16 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpPrefersExactDefaultGroupMa
                                                                  /*size_per_head=*/1),
                                                      CacheGroupType::FULL);
 
-    const auto sub_config = main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/2);
-    ASSERT_NE(sub_config, nullptr);
-    EXPECT_EQ(publishedGroupTags(sub_config->topology()), std::vector<std::string>({"aux", "default"}));
-    EXPECT_EQ(sub_config->layerIdsForGroup(sub_config->topology().group("default").tag), std::vector<int>({0}));
-    EXPECT_TRUE(sub_config->layerIdsForGroup(sub_config->topology().group("aux").tag).empty());
-    EXPECT_EQ(main_config.layerIdsForGroup(main_config.topology().group("default").tag), std::vector<int>({0, 2}));
-    EXPECT_EQ(main_config.layerIdsForGroup(main_config.topology().group("aux").tag), std::vector<int>({1}));
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub_config = main_config.moduleTopology(1);
+    EXPECT_EQ(sub_config.groupTags(), (std::vector<std::string>{"mtp.1.default"}));
+    EXPECT_EQ(sub_config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
+    EXPECT_EQ(main_config.layerIdsForGroup("default"), (std::vector<int>{0}));
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
+    EXPECT_EQ(main_config.layerIdsForGroup(main_config.group("aux").tag), std::vector<int>({1}));
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpDoesNotAliasDefaultLinearProposeGroup) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyAllowsLinearDraftWithFullTarget) {
     auto main_config = makeSingleLayerCacheConfig(
         makeMhaSpec("full", /*tokens_per_block=*/4, DataType::TYPE_FP16, /*local_head_num_kv=*/1, /*size_per_head=*/1),
         CacheGroupType::FULL);
@@ -998,37 +877,12 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpDoesNotAliasDefaultLinearP
             "default", /*tokens_per_block=*/4, DataType::TYPE_FP16, /*local_head_num_kv=*/1, /*size_per_head=*/1),
         CacheGroupType::LINEAR);
 
-    try {
-        main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/1);
-        FAIL() << "expected a default Linear propose group not to use the FULL alias";
-    } catch (const std::runtime_error& e) {
-        EXPECT_NE(std::string(e.what()).find("unmapped draft cache group tag=default"), std::string::npos);
-    }
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub = main_config.moduleTopology(1);
+    EXPECT_EQ(sub.group("mtp.1.default").policy.group_type, CacheGroupType::LINEAR);
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpAliasErrorIdentifiesSourceAndTargetTags) {
-    auto main_config = makeSingleGroupCacheConfig(
-        makeMhaSpec("full", /*tokens_per_block=*/4, DataType::TYPE_FP16, /*local_head_num_kv=*/1, /*size_per_head=*/1),
-        CacheGroupType::FULL,
-        /*layer_num=*/2,
-        /*block_num=*/4);
-    auto propose_config = makeSimpleMhaCacheConfig(
-        /*layer_num=*/2, /*block_num=*/4, /*tokens_per_block=*/4, DataType::TYPE_FP16);
-    propose_config.layer_num = 3;
-
-    try {
-        main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/2);
-        FAIL() << "expected incomplete aliased source layers to be rejected";
-    } catch (const std::runtime_error& e) {
-        const std::string message = e.what();
-        EXPECT_NE(message.find("source_tag=default"), std::string::npos);
-        EXPECT_NE(message.find("target_tag=full"), std::string::npos);
-    }
-}
-
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpDoesNotAliasMultiGroupProposeConfig) {
-    // Resolve the exact aux tag first so the rejection specifically proves
-    // that a multi-group draft's default tag cannot alias the target full tag.
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyPreservesMultipleDraftGroups) {
     CacheConfig main_config;
     main_config.layer_num = 1;
     main_config.fromGroupedSpecs(
@@ -1045,15 +899,13 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpDoesNotAliasMultiGroupProp
         {CacheGroupType::FULL, CacheGroupType::FULL},
         {"default", "aux"});
 
-    try {
-        main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/1);
-        FAIL() << "expected a multi-group propose config not to use the default alias";
-    } catch (const std::runtime_error& e) {
-        EXPECT_NE(std::string(e.what()).find("unmapped draft cache group tag=default"), std::string::npos);
-    }
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub = main_config.moduleTopology(1);
+    EXPECT_EQ(sub.groupTags(), (std::vector<std::string>{"mtp.1.aux", "mtp.1.default"}));
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.aux"), (std::vector<int>{0}));
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpAllowsUnequalIndependentGroupLayerCounts) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyAllowsUnequalIndependentGroupLayerCounts) {
     CacheConfig main_config;
     main_config.layer_num = 5;
     main_config.fromGroupedSpecs(
@@ -1064,13 +916,14 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpAllowsUnequalIndependentGr
 
     auto propose_config = makeSimpleLinearCacheConfig(
         /*layer_num=*/1, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
-    auto sub_config = main_config.mergeMTPModule(propose_config, /*module_index=*/0, /*main_layer_num=*/5);
-    ASSERT_NE(sub_config, nullptr);
-    EXPECT_EQ(main_config.layerIdsForGroup("linear"), (std::vector<int>{3, 4, 5}));
-    EXPECT_EQ(sub_config->layerIdsForGroup("linear"), (std::vector<int>{0}));
+    main_config.addDraftTopology(propose_config.moduleTopology(0).groups(), propose_config.moduleTopology(0).layers());
+    const auto& sub_config = main_config.moduleTopology(1);
+    EXPECT_EQ(main_config.layerIdsForGroup("linear"), (std::vector<int>{3, 4}));
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.linear"), (std::vector<int>{0}));
+    EXPECT_EQ(sub_config.layerIdsForGroup("mtp.1.linear"), (std::vector<int>{0}));
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpRejectsPartialSourceAndDerivesOrderedLayers) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpTopologyPreservesGroupsBackedByDifferentDraftLayers) {
     auto main_config = makeSimpleMhaCacheConfig(
         /*layer_num=*/2, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
 
@@ -1081,13 +934,12 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MergeMtpRejectsPartialSourceAndDer
         {{0}, {1}},
         {CacheGroupType::FULL, CacheGroupType::FULL},
         {"default", "aux"});
-    EXPECT_THROW(main_config.mergeMTPModule(partial_source, /*module_index=*/0, /*main_layer_num=*/2),
-                 std::runtime_error);
-
-    auto reordered_source = makeSimpleMhaCacheConfig(
-        /*layer_num=*/2, /*block_num=*/4, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
-    EXPECT_EQ(reordered_source.layerIdsForGroup("default"), (std::vector<int>{0, 1}));
-    EXPECT_NO_THROW(main_config.mergeMTPModule(reordered_source, /*module_index=*/0, /*main_layer_num=*/2));
+    main_config.addDraftTopology(partial_source.moduleTopology(0).groups(), partial_source.moduleTopology(0).layers());
+    const auto& sub = main_config.moduleTopology(1);
+    EXPECT_EQ(sub.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
+    EXPECT_EQ(sub.layerIdsForGroup("mtp.1.aux"), (std::vector<int>{1}));
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.default"), (std::vector<int>{0}));
+    EXPECT_EQ(main_config.layerIdsForGroup("mtp.1.aux"), (std::vector<int>{1}));
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpPhysicalSlotsDoNotAliasMainSlots) {
@@ -1097,8 +949,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpPhysicalSlotsDoNotAliasMainSlot
 
     const auto main0 = allocator->convertIndexToAddr(/*layer_id=*/2, /*block_id=*/1);
     const auto main1 = allocator->convertIndexToAddr(/*layer_id=*/3, /*block_id=*/1);
-    const auto mtp0  = allocator->convertIndexToAddr(/*layer_id=*/4, /*block_id=*/1);
-    const auto mtp1  = allocator->convertIndexToAddr(/*layer_id=*/5, /*block_id=*/1);
+    const auto mtp0  = allocator->convertIndexToAddr(0, "mtp.1.full", /*block_id=*/1);
+    const auto mtp1  = allocator->convertIndexToAddr(0, "mtp.2.full", /*block_id=*/1);
     ASSERT_NE(main0.kv_addr, nullptr);
     ASSERT_NE(main1.kv_addr, nullptr);
     ASSERT_NE(mtp0.kv_addr, nullptr);
@@ -1110,18 +962,17 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpPhysicalSlotsDoNotAliasMainSlot
     EXPECT_NE(mtp0.kv_addr, mtp1.kv_addr);
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpLayoutProjectionRecountsActiveLayersAndKeepsEmptyPlaceholder) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpLayoutProjectsOnlyDraftGroups) {
     auto config  = makeTinyHybridMtpConfigByCreateSpConfig();
     auto manager = std::make_shared<KVCacheManager>(config);
     ASSERT_TRUE(manager->init());
 
-    const auto layout = manager->getMTPModuleGroupedCacheLayerLayout(0);
+    const auto layout = manager->getGroupedCacheLayerLayout(1);
     ASSERT_EQ(layout.topology().layers().size(), 1u);
-    EXPECT_EQ(layout.group("full").activeLayerCount(), 1u);
-    EXPECT_FALSE(layout.group("full").empty());
-    EXPECT_EQ(layout.group("linear").activeLayerCount(), 0u);
-    EXPECT_TRUE(layout.group("linear").empty());
-    EXPECT_TRUE(layout.at("full", 0).kv_addr.defined());
+    EXPECT_EQ(layout.group("mtp.1.full").activeLayerCount(), 1u);
+    EXPECT_FALSE(layout.group("mtp.1.full").empty());
+    EXPECT_EQ(layout.topology().groupTags(), (std::vector<std::string>{"mtp.1.full"}));
+    EXPECT_TRUE(layout.at("mtp.1.full", 0).kv_addr.defined());
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, GetNeedBlocksUsesGroupGetNeedBlocksAndReuseFlag) {
@@ -1413,11 +1264,11 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
             ASSERT_EQ(malloc_result.reuse_len, 0);
             ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(request_resource, malloc_result.reuse_len));
             ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(joined_resource, joined_result.reuse_len));
-            for (const auto& group : config.groupTags()) {
-                const auto& blocks = request_resource->blocks(0, group);
+            for (const GroupBase& group : config.groups()) {
+                const auto& blocks = request_resource->blocks(0, group.tag);
                 for (size_t pos = 0; pos < blocks.size(); ++pos) {
                     if (!isNullBlockIdx(blocks[pos])) {
-                        EXPECT_NE(blocks[pos], joined_resource->blocks(0, group)[pos]);
+                        EXPECT_NE(blocks[pos], joined_resource->blocks(0, group.tag)[pos]);
                     }
                 }
             }
@@ -1450,8 +1301,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearTailOnly) {
     auto config = makeTinyHybridConfig();
-    auto groups = config.topology().groups();
-    auto layers = config.topology().layers();
+    auto groups = config.moduleTopology(0).groups();
+    auto layers = config.moduleTopology(0).layers();
     for (const std::string tag : {"ple_conv_state", "ple_ngram_ctx"}) {
         auto spec = makeTestFixedStateSpec(config.seq_size_per_block);
         spec->tag = tag;
@@ -1487,7 +1338,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
         ASSERT_EQ(allocated->size(), seed_keys.size());
         seeded_blocks[group_id] = *allocated;
         cache_groups[group_id]->blockPool()->incRef(seeded_blocks[group_id]);
-        seed_resource->setBatchBlocks(0, config.groupTags()[group_id], seeded_blocks[group_id]);
+        seed_resource->setBatchBlocks(0, config.groups()[group_id].get().tag, seeded_blocks[group_id]);
     }
     seed_resource->cacheResource(0).setBlockDependencies(
         {BlockDependency{true, 9999, 41}, BlockDependency{false, 0, 7}});
@@ -1515,7 +1366,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     block_tree_cache_test::releaseRequestRefsForTest(*allocator->blockTreeCacheOwner(),
                                                      seeded_match.matched_device_resources);
 
-    const auto& full_blocks = seeded_blocks[config.topology().groupIdForTag("full1")];
+    const auto& full_blocks = seeded_blocks[config.requestRow("full1")];
 
     // Request has 4 keys, but allocator drops the last for matching.
     auto batch_res = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{100, 101, 102, 103});
@@ -1539,7 +1390,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     // Each state group restores only the checkpoint at the end of the prefix.
     for (const std::string tag : {"linear", "ple_conv_state", "ple_ngram_ctx"}) {
         SCOPED_TRACE(tag);
-        const auto& state_blocks = seeded_blocks[config.topology().groupIdForTag(tag)];
+        const auto& state_blocks = seeded_blocks[config.requestRow(tag)];
         const auto& state_out    = batch_res->blocks(0, tag);
         ASSERT_EQ(state_out.size(), 3u);
         EXPECT_TRUE(isNullBlockIdx(state_out[0]));
@@ -1910,7 +1761,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, IncrDecrKVCacheRefReferencesOnlyMa
     EXPECT_EQ(allocator->freeBlocksNum(), free_before - 4);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.cacheKeys() = CacheKeysType{100, 101, 102};
     resource.mutableBlockIds("linear").assign(BlockIndicesType{blocks[0], NULL_BLOCK_IDX, blocks[1]});
     resource.mutableBlockIds("full1").assign(BlockIndicesType{blocks[2], blocks[3], NULL_BLOCK_IDX});
@@ -1937,12 +1788,12 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, IncrDecrKVCacheRefReferencesOnlyMa
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, DenseManagersFollowBoundTopologyOrder) {
     auto       config         = makeTinyHybridConfig();
-    const auto bound_topology = config.topologyPtr();
+    const auto bound_topology = std::make_shared<const CacheConfig>(config);
     auto       allocator      = std::make_shared<CoordinatorCacheManager>(config, AllocationType::HOST);
 
     // Replace the caller's topology with a distinct tag set before initialization.
     const auto replacement = makeTinyHybridConfig("replacement_full");
-    config.setTopology(replacement.groups(), replacement.topology().layers());
+    config.setTopology(replacement.moduleTopology(0).groups(), replacement.moduleTopology(0).layers());
     ASSERT_NE(config.groupTags(), bound_topology->groupTags());
     ASSERT_TRUE(allocator->init());
     const auto  managers     = allocator->cacheGroups();
@@ -1957,9 +1808,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DenseManagersFollowBoundTopologyOr
         EXPECT_EQ(managers[row]->blockPool(), pools[row]);
         EXPECT_EQ(metrics_list[row].pool_index, row);
         EXPECT_EQ(metrics_list[row].pool_name, pools[row]->poolName());
-        for (const int layer_id : bound_topology->layerIdsForGroup(tag)) {
+        for (const int layer_id : bound_topology->layerIdsForGroup(managers[row]->config().tag)) {
             const auto expected = managers[row]->convertIndexToAddr(layer_id, 1);
-            const auto actual   = allocator->convertIndexToAddr(layer_id, tag, 1);
+            const auto actual   = allocator->convertIndexToAddr(layer_id, managers[row]->config().tag, 1);
             EXPECT_EQ(actual.kv_addr, expected.kv_addr);
             EXPECT_EQ(actual.kv_scale_addr, expected.kv_scale_addr);
         }
@@ -1979,7 +1830,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReferenceAndReleaseReorderedResour
 
     auto  batch_resource = makeBatchResource(1, config, {100, 101}, /*reorder_resource=*/true);
     auto& resource       = batch_resource->cacheResource(0);
-    ASSERT_NE(resource.groupBlockIds().orderedTags(), config.groupTags());
+    ASSERT_FALSE(resource.groupTags().front() == config.groups().front().get().tag);
     resource.mutableBlockIds("linear").assign(linear_blocks);
     resource.mutableBlockIds("full1").assign(full_blocks);
 
@@ -2007,19 +1858,20 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReferenceIdentityMismatchDoesNotMu
     const size_t linear_ref    = linear_pool->refCount(linear_blocks.front());
     const size_t full_ref      = full_pool->refCount(full_blocks.front());
 
-    auto       groups     = config.topology().groups();
-    auto& mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
+    auto       groups     = config.moduleTopology(0).groups();
+    auto& mismatched_group = groups.at(config.requestRow("full1"));
     const auto old_tag    = mismatched_group.tag;
     mismatched_group.tag = "unexpected";
     auto replacement_spec = mismatched_group.spec->clone();
     replacement_spec->tag = mismatched_group.tag;
     mismatched_group.spec = std::move(replacement_spec);
-    auto layers           = config.topology().layers();
+    auto layers           = config.moduleTopology(0).layers();
     for (auto& layer : layers) {
         std::replace(layer.group_tags.begin(), layer.group_tags.end(), old_tag, std::string("unexpected"));
     }
     KVCacheResource resource;
-    resource.initGroups(CacheTopology::create(std::move(groups), std::move(layers)));
+    config.setTopology(std::move(groups), std::move(layers));
+    resource.initGroups(config);
     resource.setCacheKeys({100});
     resource.mutableBlockIds("linear").assign(linear_blocks);
     resource.mutableBlockIds("unexpected").assign(full_blocks);
@@ -2045,21 +1897,22 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, FreeIdentityMismatchDoesNotPartial
     const size_t linear_ref    = linear_pool->refCount(linear_blocks.front());
     const size_t full_ref      = full_pool->refCount(full_blocks.front());
 
-    auto       groups     = config.topology().groups();
-    auto& mismatched_group = groups.at(config.topology().groupIdForTag("full1"));
+    auto       groups     = config.moduleTopology(0).groups();
+    auto& mismatched_group = groups.at(config.requestRow("full1"));
     const auto old_tag    = mismatched_group.tag;
     mismatched_group.tag = "unexpected";
     auto replacement_spec = mismatched_group.spec->clone();
     replacement_spec->tag = mismatched_group.tag;
     mismatched_group.spec = std::move(replacement_spec);
-    auto layers           = config.topology().layers();
+    auto layers           = config.moduleTopology(0).layers();
     for (auto& layer : layers) {
         std::replace(layer.group_tags.begin(), layer.group_tags.end(), old_tag, std::string("unexpected"));
     }
 
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(CacheTopology::create(std::move(groups), std::move(layers)));
+    config.setTopology(std::move(groups), std::move(layers));
+    resource->initGroups(config);
     resource->mutableBlockIds(0, "linear").assign(linear_blocks);
     resource->mutableBlockIds(0, "unexpected").assign(full_blocks);
     const auto linear_row     = resource->blocks(0, "linear");
@@ -2088,7 +1941,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ConnectorRefPreservesDummyTailAcro
     const BlockIndicesType blocks{linear_blocks[0], full_blocks[0]};
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.cacheKeys() = CacheKeysType{100, 101, 102, 103};
     resource.setLastBlockAligned(false);
     const BlockIndicesType linear_slots{NULL_BLOCK_IDX, blocks[0], NULL_BLOCK_IDX, NULL_BLOCK_IDX};
@@ -2164,7 +2017,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryBecomesReusableAndEvi
         EXPECT_EQ(resource->blocks(0, "linear")[i], NULL_BLOCK_IDX);
     }
     for (const auto& group : allocator->cacheGroups()) {
-        group->unreference(resource->blocks(0, group->tag()));
+        group->unreference(resource->blocks(0, group->config().tag));
     }
 }
 
@@ -2208,7 +2061,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryPrefixHitDoesNotRemat
     EXPECT_FALSE(path.back()->group_set_resources[linear_set].hasTier(Tier::DEVICE));
     allocator->free(FreeInfo{incoming, tokens});
     for (const auto& group : allocator->cacheGroups()) {
-        group->unreference(running->blocks(0, group->tag()));
+        group->unreference(running->blocks(0, group->config().tag));
     }
 }
 
@@ -2412,7 +2265,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, PdDecodeLinearTailKeepsEntireActiv
         auto config                        = makeTinyHybridConfig();
         config.enable_linear_cache_reclaim = enable_reclaim;
         std::vector<CacheGroupPolicy> policies;
-        for (const auto& group : config.topology().groups()) {
+        for (const GroupBase& group : config.groups()) {
             auto policy = group.policy;
             if (policy.group_type == CacheGroupType::LINEAR) {
                 policy.active_tail_blocks = 2;
@@ -2744,18 +2597,19 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ConvertIndexToBufferAndAllLayerCac
     ASSERT_FALSE(full_buf.empty());
     EXPECT_NE(linear_buf[0].addr, nullptr);
     EXPECT_NE(full_buf[0].addr, nullptr);
-    EXPECT_EQ(linear_buf[0].size_bytes, config.topology().group("linear").kvBlockStrideBytes());
-    EXPECT_EQ(full_buf[0].size_bytes, config.topology().group("full1").kvBlockStrideBytes());
+    EXPECT_EQ(linear_buf[0].size_bytes, config.group("linear").kvBlockStrideBytes());
+    EXPECT_EQ(full_buf[0].size_bytes, config.group("full1").kvBlockStrideBytes());
     EXPECT_LT(linear_buf[0].size_bytes,
-              std::max(config.topology().group("linear").kvBlockStrideBytes(),
-                       config.topology().group("full1").kvBlockStrideBytes()));
+              std::max(config.group("linear").kvBlockStrideBytes(),
+                       config.group("full1").kvBlockStrideBytes()));
 
     auto layout = allocator->allLayerCacheBase();
-    EXPECT_EQ(layout.groups().size(), static_cast<size_t>(config.groupNums()));
-    ASSERT_EQ(layout.topology().layers().size(), static_cast<size_t>(config.layer_num));
-    for (size_t i = 0; i < layout.topology().layers().size(); ++i) {
-        for (const auto& tag : layout.topology().layer(static_cast<int>(i)).group_tags) {
-            EXPECT_TRUE(layout.group(tag).hasLayer(i));
+    EXPECT_EQ(layout.size(), static_cast<size_t>(config.groupNums()));
+    ASSERT_EQ(config.moduleTopology(0).layers().size(), static_cast<size_t>(config.layer_num));
+    for (const auto& layer : config.moduleTopology(0).layers()) {
+        const auto i = static_cast<size_t>(layer.layer_id);
+        for (const auto& tag : layer.group_tags) {
+            EXPECT_TRUE(layout.at(tag).hasLayer(i));
         }
     }
 }
@@ -2763,7 +2617,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ConvertIndexToBufferAndAllLayerCac
 TEST_F(HybridTypeCoordinatorCacheManagerTest, IncrMallocRollbackFreesPartiallyAllocatedBlocks) {
     const std::string full_tag = "z_full";
     auto              config   = makeTinyHybridConfig(full_tag);
-    ASSERT_LT(config.topology().groupIdForTag("linear"), config.topology().groupIdForTag(full_tag));
+    ASSERT_LT(config.requestRow("linear"), config.requestRow(full_tag));
     setGroupBlockCounts(config, 6, 6);  // Five usable blocks per pool.
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
@@ -3099,7 +2953,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReviewRegressionPublishedPrefillSu
                                                   << " prefill_published=" << publish_before_decode);
                 auto config                    = makeTinyHybridConfig();
                 config.reuse_cache_tail_blocks = tail;
-                config.linear_replay.group_ids = {static_cast<int>(config.topology().groupIdForTag("linear"))};
+                config.linear_replay.group_tags = {"linear"};
                 setGroupBlockCounts(config, 12, 24);
                 auto allocator =
                     std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -3221,7 +3075,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightGrowthReclaimsOnlyBeforeCo
 TEST_F(HybridTypeCoordinatorCacheManagerTest, FailedInflightGrowthDoesNotPruneExistingPages) {
     const std::string full_tag = "z_full";
     auto              config   = makeTinyHybridConfig(full_tag);
-    ASSERT_LT(config.topology().groupIdForTag("linear"), config.topology().groupIdForTag(full_tag));
+    ASSERT_LT(config.requestRow("linear"), config.requestRow(full_tag));
     setGroupBlockCounts(config, 12, 6);
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
@@ -3251,7 +3105,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, FailedInflightGrowthDoesNotPruneEx
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightReplayGcAdvancesWithoutRefillingRetiredSlots) {
     auto config                    = makeTinyHybridConfig();
-    config.linear_replay.group_ids = {static_cast<int>(config.topology().groupIdForTag("linear"))};
+    config.linear_replay.group_tags = {"linear"};
     setGroupBlockCounts(config, 24, 24);
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
@@ -3291,7 +3145,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, OrdinaryDecodeGcKeepsCommittedStat
             SCOPED_TRACE(::testing::Message() << "replay=" << replay << " reserve=" << reserve_step);
             auto config = makeTinyHybridConfig();
             if (replay) {
-                config.linear_replay.group_ids = {static_cast<int>(config.topology().groupIdForTag("linear"))};
+                config.linear_replay.group_tags = {"linear"};
             }
             setGroupBlockCounts(config, 32, 32);
             auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -3347,11 +3201,11 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
         SCOPED_TRACE(reuse_cache);
         auto config = makeSingleGroupCacheConfig(
             makeMhaSpec("swa", block_tokens, DataType::TYPE_FP16, 1, 1), CacheGroupType::SWA, 1, 64);
-        auto groups                               = config.groups();
+        auto groups                               = config.moduleTopology(0).groups();
         groups.front().policy.sliding_window_size = 8;
         groups.front().policy.active_tail_blocks  = 2;
         groups.front().policy.enable_prefix_reuse = true;
-        config.setTopology(std::move(groups), config.topology().layers());
+        config.setTopology(std::move(groups), config.moduleTopology(0).layers());
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
         ASSERT_TRUE(allocator->init());
         auto       pool      = poolForTag(*allocator, "swa");

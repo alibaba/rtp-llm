@@ -51,7 +51,7 @@ protected:
         ASSERT_TRUE(allocated.has_value());
         pool->incRef(*allocated);
         KVCacheResource source;
-        source.initGroups(config.topologyPtr());
+        source.initGroups(config);
         // Neither key values nor physical IDs encode logical prefix positions.
         source.cacheKeys() = {901, 103, 705, 207, 509};
         source.mutableBlockIds(source.groupTags().at(0)).assign(
@@ -66,7 +66,7 @@ protected:
         auto& scheduler_config = connector_config.scheduler_config;
         scheduler_config.role_type = RoleType::DECODE;
         scheduler_config.parallelism_config.role_type = RoleType::DECODE;
-        scheduler_config.topology = config.topologyPtr();
+        scheduler_config.cache_config                 = std::make_shared<const CacheConfig>(config);
         scheduler_config.load_cache_timeout_ms = 10000;
         scheduler_config.worker_grpc_addrs = {"127.0.0.1:" + std::to_string(worker_->listenPort())};
         scheduler_config.worker_addrs = {"127.0.0.1:12345:" + std::to_string(worker_->listenPort())};

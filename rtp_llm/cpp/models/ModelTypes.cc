@@ -71,16 +71,15 @@ std::vector<int64_t> sortedCacheGroupRows(const std::vector<std::string>& tags) 
     return rows;
 }
 
-torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, bool block_table) {
+torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, int64_t rank) {
     if (!tensor.defined()) {
         return tensor;
     }
-    if (block_table && tensor.dim() == 2) {
+    if (rank == 3 && tensor.dim() == 2) {
         RTP_LLM_CHECK_WITH_INFO(rows.size() == 1, "2-D cache table requires exactly one group");
         return tensor;
     }
-    RTP_LLM_CHECK_WITH_INFO(tensor.dim() == (block_table ? 3 : 1)
-                                && tensor.size(0) == static_cast<int64_t>(rows.size()),
+    RTP_LLM_CHECK_WITH_INFO(tensor.dim() == rank && tensor.size(0) == static_cast<int64_t>(rows.size()),
                             "cache payload row count must match its group tags (groups)");
     if (rows.size() <= 1) {
         return tensor;
@@ -358,6 +357,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         local_rows[sorted_rows[i]] = static_cast<int64_t>(i);
     }
     torch::Tensor wire_blocks, wire_kernel_blocks, wire_group_types, wire_copy_mapping;
+    torch::Tensor wire_replay_read_blocks, wire_replay_active_blocks;
     if (parallelism_config.tp_rank == 0 && !inputs.skip_run) {
         if (legacy_untagged_cache) {
             RTP_LLM_CHECK_WITH_INFO(
@@ -368,13 +368,17 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
                                         || inputs.kv_cache_update_mapping.numel() == 0,
                                     "cache update mapping requires cache group tags");
         }
-        wire_blocks        = reorderCacheRows(inputs.kv_cache_block_id, sorted_rows, true);
-        wire_kernel_blocks = reorderCacheRows(inputs.kv_cache_kernel_block_id, sorted_rows, true);
-        wire_group_types   = reorderCacheRows(inputs.kv_cache_group_types, sorted_rows, false);
+        wire_blocks        = reorderCacheRows(inputs.kv_cache_block_id, sorted_rows, 3);
+        wire_kernel_blocks = reorderCacheRows(inputs.kv_cache_kernel_block_id, sorted_rows, 3);
+        wire_group_types   = reorderCacheRows(inputs.kv_cache_group_types, sorted_rows, 1);
         wire_copy_mapping  = legacy_untagged_cache && inputs.kv_cache_update_mapping.defined()
                                     && inputs.kv_cache_update_mapping.numel() == 0 ?
                                  inputs.kv_cache_update_mapping :
                                  reorderCacheCopyRows(inputs.kv_cache_update_mapping, local_rows);
+        if (inputs.linear_replay) {
+            wire_replay_read_blocks   = reorderCacheRows(inputs.linear_replay->state_read_block_ids, sorted_rows, 2);
+            wire_replay_active_blocks = reorderCacheRows(inputs.linear_replay->active_block_ids, sorted_rows, 2);
+        }
     }
 
     // The UDS-backed CPU broadcaster (used by execBroadcastCpu below) is
@@ -703,6 +707,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         wire_kernel_blocks = inputs.kv_cache_kernel_block_id;
         wire_group_types   = inputs.kv_cache_group_types;
         wire_copy_mapping  = inputs.kv_cache_update_mapping;
+        if (inputs.linear_replay) {
+            wire_replay_read_blocks   = inputs.linear_replay->state_read_block_ids;
+            wire_replay_active_blocks = inputs.linear_replay->active_block_ids;
+        }
     }
 
     // Collect all tensors that participate in broadcast.
@@ -724,8 +732,15 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     collect(inputs.input_lengths);
     collect(inputs.sequence_lengths);
     if (inputs.linear_replay) {
-        for (auto* tensor : inputs.linear_replay->tensors()) {
-            collect(*tensor);
+        auto& replay = *inputs.linear_replay;
+        for (auto* tensor : replay.tensors()) {
+            if (tensor == &replay.state_read_block_ids) {
+                collect(wire_replay_read_blocks);
+            } else if (tensor == &replay.active_block_ids) {
+                collect(wire_replay_active_blocks);
+            } else {
+                collect(*tensor);
+            }
         }
     }
     collect(inputs.prefix_lengths);
@@ -919,11 +934,16 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         RTP_LLM_CHECK_WITH_INFO(legacy_untagged_cache || kv_cache_group_num == static_cast<int64_t>(sorted_rows.size()),
                                 "TP cache payload group count differs from configured identities (groups)");
         if (is_non_root) {
-            inputs.kv_cache_block_id        = reorderCacheRows(wire_blocks, local_rows, true);
-            inputs.kv_cache_kernel_block_id = reorderCacheRows(wire_kernel_blocks, local_rows, true);
-            inputs.kv_cache_group_types     = reorderCacheRows(wire_group_types, local_rows, false);
+            inputs.kv_cache_block_id        = reorderCacheRows(wire_blocks, local_rows, 3);
+            inputs.kv_cache_kernel_block_id = reorderCacheRows(wire_kernel_blocks, local_rows, 3);
+            inputs.kv_cache_group_types     = reorderCacheRows(wire_group_types, local_rows, 1);
             inputs.kv_cache_update_mapping  = reorderCacheCopyRows(wire_copy_mapping, sorted_rows);
         }
+    }
+    if (is_non_root && inputs.linear_replay) {
+        inputs.linear_replay->state_read_block_ids = reorderCacheRows(wire_replay_read_blocks, local_rows, 2);
+        inputs.linear_replay->active_block_ids     = reorderCacheRows(wire_replay_active_blocks, local_rows, 2);
+        inputs.linear_replay->pool_tags            = inputs.kv_cache_group_tags;
     }
 }
 

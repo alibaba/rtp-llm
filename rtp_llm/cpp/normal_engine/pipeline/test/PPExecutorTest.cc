@@ -804,8 +804,10 @@ protected:
     static std::shared_ptr<RecordingDSparkCalls> installDSparkModels(PPExecutor& executor, int64_t width) {
         auto calls                   = std::make_shared<RecordingDSparkCalls>();
         executor.draft_commit_model_ = std::make_unique<RecordingDSparkModel>(DSparkModelRole::COMMIT, width, calls);
+        executor.draft_commit_model_->model_id_ = 1;
         if (executor.role_type_ != RoleType::PREFILL) {
             executor.draft_model_ = std::make_unique<RecordingDSparkModel>(DSparkModelRole::PROPOSE, width, calls);
+            executor.draft_model_->model_id_ = 1;
         }
         return calls;
     }
@@ -1099,6 +1101,7 @@ protected:
             return nullptr;
         }
         auto  draft           = std::make_unique<RecordingDraftModel>();
+        draft->model_id_      = 1;
         draft->on_forward     = std::move(on_forward);
         auto* inputs          = &draft->inputs;
         executor.draft_model_ = std::move(draft);
@@ -1391,6 +1394,7 @@ TEST_F(PPExecutorTest, CommonBuildsOnlyTheFirstConfiguredDraftModule) {
     std::vector<size_t> constructed_models = {};
     PPExecutor::test_model_factory         = [&constructed_models](const GptModelInitParams& init_params) {
         constructed_models.push_back(init_params.model_id);
+        EXPECT_EQ(init_params.layer_offset, init_params.model_id == 0 ? 1u : 0u);
         return std::make_unique<RecordingDraftModel>();
     };
 
@@ -3177,7 +3181,8 @@ TEST_F(PPExecutorTest, MiddleStageDecodesCacheUpdateMappingByGroup) {
     auto       params       = makeStageParams(/*pp_rank=*/1);
     auto       cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
     const auto peer         = test::makeSimpleLinearCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-    cache_config.setTopology({cache_config.group("default"), peer.group("linear")}, cache_config.topology().layers());
+    cache_config.setTopology({cache_config.group("default"), peer.group("linear")},
+                             cache_config.moduleTopology(0).layers());
     ResourceContext resources;
     resources.cache_manager = std::make_shared<KVCacheManager>(cache_config);
     ASSERT_TRUE(resources.cache_manager->init());
@@ -5934,7 +5939,7 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         SCOPED_TRACE(multiple_groups);
         auto       params       = makeStageParams(2, SP_TYPE_MTP, 1);
         auto       cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-        const auto draft_config = cache_config;
+        const auto draft_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
         if (multiple_groups) {
             cache_config.layer_num = 2;
             cache_config.fromGroupedSpecs(
@@ -5942,13 +5947,14 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
                 {{0}, {1}},
                 {CacheGroupType::FULL, CacheGroupType::FULL});
         }
-        cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+        cache_config.addDraftTopology(draft_config.moduleTopology(0).groups(), draft_config.moduleTopology(0).layers());
         cache_config.finalizeBlockNums(16, RuntimeConfig{});
         auto cache = std::make_shared<KVCacheManager>(cache_config);
         ASSERT_TRUE(cache->init());
         PPExecutor executor(params, cache, false);
         auto       draft                       = std::make_unique<RecordingDraftModel>();
         auto*      recorded                    = draft.get();
+        draft->model_id_                       = 1;
         executor.draft_model_                  = std::move(draft);
         executor.fast_topk_sampler_            = std::make_unique<speculative::FastTopKSampler>();
         auto plan                              = makePlan(params);
@@ -5961,17 +5967,10 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         target_output.all_hidden_states = hidden;
         executor.runDraftStep(plan, target_output, sampling);
         ASSERT_EQ(recorded->inputs.size(), 1u);
-        const auto& expected = cache->getMTPModuleCacheConfig(0);
-        ASSERT_EQ(expected.groupNums(), multiple_groups ? 2 : 1);
-        if (multiple_groups) {
-            /** Multiple cache groups require group-specific strides, including groups without local draft layers. */
-            EXPECT_TRUE(expected.layerIdsForGroup("extra").empty());
-            EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, 0u);
-            EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, 0u);
-        } else {
-            EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, expected.group("default").kvBlockStrideBytes());
-            EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, expected.group("default").kvScaleStrideBytes());
-        }
+        const auto& expected = cache->cacheConfig().moduleTopology(1);
+        ASSERT_EQ(expected.groupTags(), (std::vector<std::string>{"mtp.1.default"}));
+        EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, expected.group("mtp.1.default").kvBlockStrideBytes());
+        EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, expected.group("mtp.1.default").kvScaleStrideBytes());
         EXPECT_EQ(plan.model_input.kv_block_stride_bytes, 17);
         EXPECT_EQ(plan.model_input.kv_scale_stride_bytes, 19);
     }
@@ -6994,11 +6993,11 @@ TEST_F(PPExecutorTest, DSparkP2PPublicationDrainsBothWritersBeforeReturning) {
     auto       propose             = makeMtpProposeParams(params);
     auto       cache_config        = test::makeSimpleMhaCacheConfig(3, 16, 4, DataType::TYPE_FP16);
     const auto draft_config        = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
-    cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+    cache_config.addDraftTopology(draft_config.moduleTopology(0).groups(), draft_config.moduleTopology(0).layers());
     cache_config.finalizeBlockNums(16, RuntimeConfig{});
     auto cache = std::make_shared<KVCacheManager>(cache_config);
     ASSERT_TRUE(cache->init());
-    ASSERT_EQ(cache->getMTPModuleCacheConfig(0).layer_num, 1u);
+    ASSERT_EQ(cache->cacheConfig().moduleTopology(1).layers().size(), 1u);
     PPExecutor executor(params, cache, false, nullptr, nullptr, propose.get());
     auto*      wire           = attachTransport(executor);
     auto*      target         = installModel<RecordingDraftModel>(executor);
@@ -7013,7 +7012,10 @@ TEST_F(PPExecutorTest, DSparkP2PPublicationDrainsBothWritersBeforeReturning) {
         draft_drained = !draft->inputs.empty();
         return std::string();
     };
-    auto plan = makePlan(params);
+    auto plan                                 = makePlan(params);
+    plan.model_input.kv_cache_group_tags      = cache_config.groupTags();
+    plan.model_input.kv_cache_block_id        = intTensor({1, 2, 3, 4}).reshape({2, 2, 1});
+    plan.model_input.kv_cache_kernel_block_id = plan.model_input.kv_cache_block_id.clone();
     ASSERT_TRUE(plan.model_input.pd_separation);
     ASSERT_FALSE(plan.model_input.skip_lm_head);
     enqueuePlan(*wire, plan);

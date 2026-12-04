@@ -93,7 +93,7 @@ void P2PSchedulerPrefillWrite::stop(int64_t steady_deadline_ms) {
 }
 
 bool P2PSchedulerPrefillWrite::init() {
-    if (initialized_ || !coordinator_manager_ || !client_ || !config_.topology
+    if (initialized_ || !coordinator_manager_ || !client_ || !config_.cache_config
         || config_.p2p_cancel_broadcast_timeout_ms <= 0
         || config_.load_cache_timeout_ms <= 0 || config_.p2p_lease_query_timeout_ms <= 0
         || !validWritebackMaxKvRatio(config_.p2p_writeback_max_kv_ratio)
@@ -630,7 +630,7 @@ void P2PSchedulerPrefillWrite::handleWrite(const P2PConnectorStartWriteBackReque
     }
 
     // step 1: validate canonical key alignment and token hash against declared complete KV range
-    const size_t block_size = config_.cache_key_tokens_per_block;
+    const size_t block_size = config_.cache_config->seq_size_per_block;
     const size_t blocks     = request.cache_keys_size();
     const auto&  pc        = config_.parallelism_config;
     const auto&  cp_config = pc.prefill_cp_config;

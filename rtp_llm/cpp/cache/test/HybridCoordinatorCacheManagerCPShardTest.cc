@@ -95,7 +95,7 @@ CompleteTokenIdsPtr makeTokens(int batch_size, int seq_length, int seq_size_per_
 BatchKVCacheResourcePtr makeBatchRes(int batch_size, const CacheConfig& config, CacheKeysType keys) {
     auto res = std::make_shared<BatchKVCacheResource>();
     res->resetBatchSize(batch_size);
-    res->initGroups(config.topologyPtr());
+    res->initGroups(config);
     for (int b = 0; b < batch_size; ++b) {
         res->setBatchCacheKeys(b, keys);
     }
@@ -120,9 +120,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroups
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto       resource    = makeBatchRes(1, config, {});
     const auto& pools       = allocator->groupBlockPools();
-    const auto& topology    = config.topology();
-    const auto& linear_pool = pools[topology.groupIdForTag("linear")];
-    const auto& full_pool   = pools[topology.groupIdForTag("full")];
+    const auto& linear_pool = pools[config.requestRow("linear")];
+    const auto& full_pool   = pools[config.requestRow("full")];
     const auto linear      = linear_pool->malloc(1).value();
     const auto full        = full_pool->malloc(2).value();
     linear_pool->incRef(linear);
@@ -141,9 +140,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     const auto& pools        = allocator->groupBlockPools();
-    const auto& topology     = config.topology();
-    const auto& linear_pool  = pools[topology.groupIdForTag("linear")];
-    const auto& pool         = pools[topology.groupIdForTag("full")];
+    const auto& linear_pool   = pools[config.requestRow("linear")];
+    const auto& pool          = pools[config.requestRow("full")];
     auto       resource      = makeBatchRes(1, config, {100, 101, 102, 103});
     auto       linear_blocks = linear_pool->malloc(2);
     ASSERT_TRUE(linear_blocks.has_value());
@@ -246,7 +244,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, WritebackRejectsIncompleteCanon
 }
 
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, WritebackCompactSwaAllocatesOnlyTransferredLocalTail) {
-    auto config    = makeFullSwaLinearCacheConfig();
+    auto config    = makeFullSwaLinearCacheConfig(/*reuse_swa=*/true, /*cp_size=*/2);
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     auto mapper = std::make_shared<CPSlotMapper>(0, 2, config.seq_size_per_block);
@@ -291,7 +289,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ConnectorRefPreservesKeysAndDif
         full_pool->incRef(full_ids);
 
         KVCacheResource resource;
-        resource.initGroups(config.topologyPtr());
+        resource.initGroups(config);
         resource.cacheKeys() = {100, 101, 102, 103};
         resource.rebuildLinearBlockDependencies();
         resource.setLastBlockAligned(aligned);

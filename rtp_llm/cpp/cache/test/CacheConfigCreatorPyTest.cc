@@ -29,7 +29,7 @@ py::dict describeBasicConfig(const ModelConfig& model_config, int cp_size, bool 
     options.kernel_seq_size_per_block = 0;
     const auto config                 = CacheConfigCreator::createConfig(model_config, parallelism_config, options);
     py::dict   groups;
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         py::dict result;
         result["seq_size_per_block"]         = group.seqSizePerBlock();
         result["kernel_seq_size_per_block"]  = group.kernelSeqSizePerBlock();

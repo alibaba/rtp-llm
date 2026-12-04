@@ -194,6 +194,7 @@ private:
     void asyncSendPlan(const torch::Tensor& plan_payload, PPTickets& tickets);
 
     PPExecutionPlan receivePlan(torch::Tensor& plan_payload);
+    void            validateCachePayloadOrder(const GptModelInputs& model_input) const;
 
     void asyncSendTensors(const PPIntermediateTensors& tensors, PPTickets& tickets);
 

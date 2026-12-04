@@ -43,18 +43,15 @@ CacheStoreAsyncWriter::PendingTaskGuard::~PendingTaskGuard() {
 CacheStoreAsyncWriter::CacheStoreAsyncWriter(int                                      device_id,
                                              std::shared_ptr<KVCacheManager>          cache_manager,
                                              size_t                                   cache_model_id,
-                                             std::optional<int>                       mtp_cache_config_index,
+                                             uint32_t                                 layer_offset,
                                              std::optional<std::chrono::milliseconds> store_completion_timeout):
     device_id_(device_id),
     store_completion_timeout_(resolveStoreCompletionTimeout(store_completion_timeout)),
     cache_manager_(std::move(cache_manager)),
-    cache_model_id_(cache_model_id) {
+    cache_model_id_(cache_model_id),
+    layer_offset_(layer_offset) {
     if (cache_manager_) {
-        const CacheConfig* selected_config = &cache_manager_->cacheConfig();
-        if (mtp_cache_config_index.has_value()) {
-            selected_config = &cache_manager_->getMTPModuleCacheConfig(*mtp_cache_config_index);
-        }
-        cache_config_ = std::shared_ptr<const CacheConfig>(cache_manager_, selected_config);
+        cache_config_ = std::shared_ptr<const CacheConfig>(cache_manager_, &cache_manager_->cacheConfig());
 
         // Cache-store key/offset projection follows physical KV ownership, not
         // forward-only CP execution. An unsharded allocator deliberately leaves
@@ -442,14 +439,14 @@ void CacheStoreAsyncWriter::write(const torch_ext::PyCacheStoreInputs& cache_sto
                                 "CacheStoreAsyncWriter::write() called when not RUNNING. Call init() first.");
         auto completion_state = active_store_completion_state_;
         if (cache_store)
-            register_store_completion = [completion_state, cache_manager = cache_manager_, cache_config](
-                                            const std::vector<int64_t>& cache_keys,
-                                            const std::vector<int32_t>& block_ids,
-                                            const std::string&          tag) {
+            register_store_completion = [completion_state,
+                                         cache_manager = cache_manager_](const std::vector<int64_t>& cache_keys,
+                                                                         const std::vector<int32_t>& block_ids,
+                                                                         const std::string&          tag) {
                 std::shared_ptr<KVCacheResource> publication_lease;
                 if (cache_manager->initialized() && cache_manager->isAllocatorOwner()) {
                     KVCacheResource lease_resource;
-                    lease_resource.initGroups(cache_config->topologyPtr());
+                    lease_resource.initGroups(cache_manager->cacheConfig());
                     lease_resource.setCacheKeys(cache_keys);
                     lease_resource.mutableBlockIds(tag).assign(block_ids);
                     publication_lease =
@@ -469,6 +466,7 @@ void CacheStoreAsyncWriter::write(const torch_ext::PyCacheStoreInputs& cache_sto
                 cache_store,
                 register_store_completion,
                 cache_model_id = cache_model_id_,
+                layer_offset   = layer_offset_,
                 cp_rank        = cp_rank_,
                 cp_size        = cp_size_,
                 event          = std::move(event)]() mutable {
@@ -480,7 +478,8 @@ void CacheStoreAsyncWriter::write(const torch_ext::PyCacheStoreInputs& cache_sto
                                cp_rank,
                                cp_size,
                                std::move(event),
-                               register_store_completion);
+                               register_store_completion,
+                               layer_offset);
     };
     submit(std::move(run));
 }

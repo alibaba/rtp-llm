@@ -115,6 +115,14 @@ BackingLayout makeTestBackingLayout(size_t payload_bytes, bool enable_crc, bool 
     return {physical_geometry ? payload_bytes : 0, storage_bytes, ((storage_bytes + 4095) / 4096) * 4096, enable_crc};
 }
 
+GroupSet::Members makeTestMembers(const CacheTopology& topology, const std::vector<std::string>& tags) {
+    GroupSet::Members members;
+    for (const auto& tag : tags) {
+        members.emplace_back(topology.group(tag), topology.layerIdsForGroup(tag));
+    }
+    return members;
+}
+
 GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
                              std::shared_ptr<const CacheTopology> topology,
                              std::vector<std::string>             group_tags,
@@ -124,8 +132,35 @@ GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
                              bool                                 enable_crc,
                              size_t                               physical_payload_bytes) {
     RTP_LLM_CHECK(topology != nullptr);
+    const auto members = makeTestMembers(*topology, group_tags);
+    return makeTestGroupSet(group_set_id,
+                            members,
+                            std::move(group_tags),
+                            std::move(device_pools),
+                            std::move(host_pool),
+                            std::move(disk_pool),
+                            enable_crc,
+                            physical_payload_bytes);
+}
+
+GroupSetPtr makeTestGroupSet(size_t                          group_set_id,
+                             const GroupSet::Members&        available_members,
+                             std::vector<std::string>        group_tags,
+                             std::vector<DeviceBlockPoolPtr> device_pools,
+                             std::shared_ptr<HostBlockPool>  host_pool,
+                             DiskBlockPoolPtr                disk_pool,
+                             bool                            enable_crc,
+                             size_t                          physical_payload_bytes) {
     RTP_LLM_CHECK(!group_tags.empty());
-    const auto& first = topology->group(group_tags.front());
+    GroupSet::Members members;
+    for (const auto& tag : group_tags) {
+        const auto match = std::find_if(available_members.begin(), available_members.end(), [&](const auto& member) {
+            return member.first.tag == tag;
+        });
+        RTP_LLM_CHECK(match != available_members.end());
+        members.push_back(*match);
+    }
+    const auto& first = members.front().first;
 
     GroupSetPtr group_set;
     switch (first.policy.group_type) {
@@ -146,13 +181,12 @@ GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
     RTP_LLM_CHECK(group_set != nullptr);
     size_t payload_bytes = physical_payload_bytes;
     if (payload_bytes == 0) {
-        for (const auto& tag : group_tags) {
-            payload_bytes += topology->blockSizeBytesForGroup(tag);
+        for (const auto& [group, layers] : members) {
+            payload_bytes += (group.kvBlockStrideBytes() + group.kvScaleStrideBytes()) * layers.size();
         }
     }
     group_set->initialize(group_set_id,
-                          std::move(topology),
-                          std::move(group_tags),
+                          std::move(members),
                           makeTestBackingLayout(payload_bytes, enable_crc, physical_payload_bytes > 0),
                           0);
     return group_set;

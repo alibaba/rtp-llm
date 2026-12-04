@@ -326,22 +326,6 @@ TEST_F(CacheStoreAsyncWriterTest, AsyncExecutionWithDeviceId) {
 #endif
 }
 
-TEST_F(CacheStoreAsyncWriterTest, SelectsRequestedMtpCacheConfig) {
-    auto main_config = makeWriterTestCacheConfig("main", /*kv_stride=*/16);
-    main_config.mtp_sub_configs.push_back(
-        std::make_shared<CacheConfig>(makeWriterTestCacheConfig("draft", /*kv_stride=*/32)));
-    auto cache_manager = std::make_shared<KVCacheManager>(main_config, /*warmup=*/true);
-
-    CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, cache_manager, /*cache_model_id=*/7, /*mtp_cache_config_index=*/0);
-
-    EXPECT_EQ(writer.cache_manager_, cache_manager);
-    EXPECT_EQ(writer.cache_config_->groupTags(), std::vector<std::string>{"draft"});
-    EXPECT_EQ(writer.cache_model_id_, 7);
-    EXPECT_EQ(writer.cp_rank_, 0);
-    EXPECT_EQ(writer.cp_size_, 1);
-}
-
 TEST_F(CacheStoreAsyncWriterTest, UsesPhysicalCpTopologyFromAllocatorMapper) {
     auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
     // Physical KV ownership is resolved by the model/cache config, independently
@@ -448,7 +432,7 @@ TEST_F(CacheStoreAsyncWriterTest, FinishSubmissionsDoesNotFinishPublication) {
 
 TEST_F(CacheStoreAsyncWriterTest, DelayedPublicationCompletesBeforeTerminalTimeout) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(500));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(500));
     writer.init(/*track_store_completions=*/true);
     auto complete = writer.registerStoreCompletion();
     writer.finishSubmissions();
@@ -463,7 +447,7 @@ TEST_F(CacheStoreAsyncWriterTest, DelayedPublicationCompletesBeforeTerminalTimeo
 
 TEST_F(CacheStoreAsyncWriterTest, MissingPublicationCallbackTimesOutAndReleasesCycle) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(20));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(20));
     writer.init(/*track_store_completions=*/true);
     auto missing_completion = writer.registerStoreCompletion();
     (void)missing_completion;
@@ -479,7 +463,7 @@ TEST_F(CacheStoreAsyncWriterTest, MissingPublicationCallbackTimesOutAndReleasesC
 
 TEST_F(CacheStoreAsyncWriterTest, LatePublicationCallbackAfterTimeoutIsIgnored) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(20));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(20));
     writer.init(/*track_store_completions=*/true);
     auto complete = writer.registerStoreCompletion();
     writer.finishSubmissions();
@@ -504,7 +488,7 @@ TEST_F(CacheStoreAsyncWriterTest, TimeoutRetainsAllocatorBlockUntilLatePublicati
     pool->incRef(request_blocks);
 
     KVCacheResource resource;
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.setCacheKeys({42});
     resource.mutableBlockIds("default").assign(request_blocks);
     auto publication_lease = allocator->incrKVCacheRef(resource, {42}, /*is_connector=*/true);
@@ -513,7 +497,7 @@ TEST_F(CacheStoreAsyncWriterTest, TimeoutRetainsAllocatorBlockUntilLatePublicati
     ASSERT_EQ(allocator->freeBlocksNum() + 1, initial_free_blocks);
 
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(20));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(20));
     writer.init(/*track_store_completions=*/true);
     auto complete = writer.registerStoreCompletion(std::move(publication_lease));
     writer.finishSubmissions();
@@ -530,7 +514,7 @@ TEST_F(CacheStoreAsyncWriterTest, RejectedP2PPublicationFailsTrackedCycleBeforeD
     auto config  = makeWriterTestCacheConfig("stored", /*kv_stride=*/16, /*block_num=*/3);
     auto manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false);
     ASSERT_TRUE(manager->init());
-    const auto                    layout = manager->getMainModelGroupedCacheLayerLayout();
+    const auto                    layout = manager->getGroupedCacheLayerLayout(0);
     torch_ext::PyCacheStoreInputs inputs;
     inputs.input_lengths_host    = torch::tensor({1}, torch::kInt32);
     inputs.prefix_lengths_host   = torch::tensor({0}, torch::kInt32);
@@ -563,15 +547,15 @@ TEST_F(CacheStoreAsyncWriterTest, RejectedP2PPublicationFailsTrackedCycleBeforeD
 TEST_F(CacheStoreAsyncWriterTest, OrdinaryWriteRetainsAllocatorBlockUntilStoreCallback) {
     auto       config    = makeWriterTestCacheConfig("stored", /*kv_stride=*/16, /*block_num=*/3);
     const auto unrelated = makeWriterTestCacheConfig("unrelated", /*kv_stride=*/16, /*block_num=*/3);
-    config.setTopology({unrelated.topology().groups().front(), config.topology().groups().front()},
+    config.setTopology({unrelated.groups().front(), config.groups().front()},
                        {{0, {"unrelated", "stored"}}});
     auto cache_manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false);
     ASSERT_TRUE(cache_manager->init());
     const auto initial_free_blocks = cache_manager->freeBlocksNum();
     ASSERT_EQ(cache_manager->coordinator_manager_->groupBlockPools().size(), 2u);
     const auto& pools = cache_manager->coordinator_manager_->groupBlockPools();
-    auto       other_pool        = pools.at(config.topology().groupIdForTag("unrelated"));
-    auto       pool              = pools.at(config.topology().groupIdForTag("stored"));
+    auto        other_pool = pools.at(config.requestRow("unrelated"));
+    auto        pool       = pools.at(config.requestRow("stored"));
     ASSERT_NE(pool, other_pool);
     const auto other_free_before = other_pool->freeBlocksNum();
     auto       allocated         = pool->malloc(1);
@@ -590,7 +574,7 @@ TEST_F(CacheStoreAsyncWriterTest, OrdinaryWriteRetainsAllocatorBlockUntilStoreCa
     inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
     inputs.cache_keys            = torch::tensor({int64_t{7001}}, torch::kInt64).reshape({1, 1});
 
-    auto                    layout = cache_manager->getMainModelGroupedCacheLayerLayout();
+    auto                    layout = cache_manager->getGroupedCacheLayerLayout(0);
     torch_ext::LayerKVCache layer_cache;
     layer_cache.kv_cache_base      = layout.at("stored", 0).kv_addr;
     layer_cache.seq_size_per_block = 1;
@@ -621,6 +605,7 @@ TEST_P(CacheStoreAsyncWriterTpTest, PublicationPinsOnlyAllocatorOwner) {
     ParallelismConfig parallelism;
     parallelism.pp_size        = 2;
     parallelism.pp_rank        = pp_rank;
+    parallelism.pp_stage_layer_counts = {1, 1};
     parallelism.tp_size        = 4;
     parallelism.tp_rank        = tp_rank;
     parallelism.dp_size        = 2;
@@ -655,7 +640,7 @@ TEST_P(CacheStoreAsyncWriterTpTest, PublicationPinsOnlyAllocatorOwner) {
     inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
     inputs.cache_keys            = torch::tensor({int64_t{7001}}, torch::kInt64).reshape({1, 1});
 
-    const auto              layout = cache_manager->getMainModelGroupedCacheLayerLayout();
+    const auto              layout = cache_manager->getGroupedCacheLayerLayout(0);
     torch_ext::LayerKVCache layer_cache;
     layer_cache.kv_cache_base      = layout.at("default", 0).kv_addr;
     layer_cache.seq_size_per_block = 1;
@@ -700,7 +685,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(CacheStoreAsyncWriterTest, PublicationCancellationFailsWaitAndReleasesCycle) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::seconds(1));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::seconds(1));
     writer.init(/*track_store_completions=*/true);
     auto complete = writer.registerStoreCompletion();
     writer.finishSubmissions();
@@ -811,7 +796,7 @@ TEST_F(CacheStoreAsyncWriterTest, UntrackedWriteWithoutCacheStoreIsSilentNoOp) {
 
 TEST_F(CacheStoreAsyncWriterTest, WorkerThreadPublicationRegistrationCompletesCycle) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(5000));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(5000));
     writer.init(/*track_store_completions=*/true);
     auto completion_state = writer.active_store_completion_state_;
     ASSERT_NE(completion_state, nullptr);
@@ -832,7 +817,7 @@ TEST_F(CacheStoreAsyncWriterTest, WorkerThreadPublicationRegistrationCompletesCy
 
 TEST_F(CacheStoreAsyncWriterTest, WorkerExceptionTerminatesPublicationWithoutWaitingForTimeout) {
     CacheStoreAsyncWriter writer(
-        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, std::nullopt, std::chrono::milliseconds(30000));
+        /*device_id=*/-1, nullptr, /*cache_model_id=*/0, /*layer_offset=*/0, std::chrono::milliseconds(30000));
     writer.init(/*track_store_completions=*/true);
     // Registered but never completed: the failing task is what would have published it.
     auto complete = writer.registerStoreCompletion();

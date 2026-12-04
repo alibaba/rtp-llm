@@ -246,7 +246,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DeviceWatermarkEvictsToHostAndLoadsB
     }
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/3));
+        requestReusesExpectedPath(*cache, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/3));
 
     manager_->free(FreeInfo{load_resource, load_token_ids});
     const size_t submits_before_second_hit = pausable_engine->submittedDescriptorCount();
@@ -263,7 +263,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DeviceWatermarkEvictsToHostAndLoadsB
     EXPECT_EQ(pausable_engine->submittedDescriptorCount(), submits_before_second_hit);
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/3));
+        requestReusesExpectedPath(*cache, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/3));
 
     manager_->free(FreeInfo{hit_resource, hit_token_ids});
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
@@ -539,7 +539,7 @@ void KVCacheManagerWithTierCacheTest::verifyDiskPrefixReuseAfterWatermarkEvictio
     }
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
 
@@ -558,7 +558,7 @@ void KVCacheManagerWithTierCacheTest::verifyDiskPrefixReuseAfterWatermarkEvictio
     EXPECT_EQ(pausable_engine->submittedDescriptorCount(), submits_before_second_hit);
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{hit_resource, hit_token_ids});
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
@@ -646,7 +646,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4HostToDiskWatermarkFailurePreservesO
     EXPECT_EQ(hit_result.async_context, nullptr);
     EXPECT_EQ(recording_engine->submittedDescriptorCount(), submits_before_hit);
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
     manager_->free(FreeInfo{hit_resource, hit_tokens});
@@ -757,7 +757,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4HostToDiskWatermarkFailurePreservesO
         ASSERT_NO_FATAL_FAILURE(expectPathIdleAtDevice(*cache, seed.cache_keys));
         ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
         ASSERT_TRUE(requestReusesExpectedPath(
-            *cache, cache_config_, seed.cache_keys, host_hit_resource, /*logical_reuse_blocks=*/1));
+            *cache, seed.cache_keys, host_hit_resource, /*logical_reuse_blocks=*/1));
         ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
             manager_, *cache, cache_config_, seed.cache_keys, host_hit_resource, /*logical_reuse_blocks=*/1));
         for (size_t group_set_id = 0; group_set_id < cache->groupSets().size(); ++group_set_id) {
@@ -819,7 +819,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4HostToDiskWatermarkFailurePreservesO
     ASSERT_TRUE(load_result.async_context->success()) << load_result.async_context->errorInfo().ToString();
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
 
@@ -956,7 +956,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4EvictingDeviceHitIsNotReselected) {
     expectPoolSnapshotsEq(initial_lower, snapshotLowerPools(*cache, GetParam()));
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, resource, /*logical_reuse_blocks=*/1));
     manager_->free(FreeInfo{resource, tokens});
@@ -1004,7 +1004,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4EvictingDeviceHitIsNotReselected) {
     ASSERT_TRUE(load_result.async_context->success()) << load_result.async_context->errorInfo().ToString();
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     ASSERT_TRUE(
-        requestReusesExpectedPath(*cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+        requestReusesExpectedPath(*cache, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
     ASSERT_TRUE(requestReusedPayloadMatchesExpectedPath(
         manager_, *cache, cache_config_, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
     manager_->free(FreeInfo{load_resource, load_tokens});

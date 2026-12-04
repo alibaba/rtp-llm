@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,7 @@
 namespace rtp_llm {
 
 struct CacheConfig;
+struct GroupBase;
 
 struct CpGroupLayout {
     CpBlockMappingMode mapping            = CpBlockMappingMode::NONE;
@@ -28,7 +30,7 @@ struct CpGroupLayout {
 /// The class keeps the historical CPSlotMapper name, but now owns all CP cache
 /// projection decisions: local allocation length, canonical key namespace,
 /// cache-store key/offset plans, and optional intra-block slicing.
-/// Group-scoped queries are keyed by cache tag; group indices never cross
+/// Group-scoped queries use global tags; group indices never cross
 /// this boundary.
 class CPSlotMapper {
 public:
@@ -48,13 +50,12 @@ public:
     int blockSize() const {
         return block_size_;
     }
+    static int virtualBlockSize(int64_t cp_size, int64_t block_size);
     int virtualBlockSize() const {
         return virtual_block_size_;
     }
 
-    CpGroupLayout layoutForGroup(const CacheConfig& config, std::string_view tag) const;
-    bool          blockRoundRobinGroup(const CacheConfig& config, std::string_view tag) const;
-    bool          compactLastRankGroup(const CacheConfig& config, std::string_view tag) const;
+    CpGroupLayout layoutForGroup(const GroupBase& group) const;
 
     int localBlockCount(int seq_len) const;
 
@@ -68,9 +69,9 @@ public:
 
     // Legacy FULL-page-RR helper. Prefer the group-aware overload for new code.
     int effectiveSeqLenForAlloc(int actual_seq_len) const;
-    int effectiveSeqLenForAlloc(const CacheConfig& config, std::string_view tag, int seq_len) const;
+    int effectiveSeqLenForAlloc(const GroupBase& group, int seq_len) const;
 
-    size_t        logicalSeqSizePerBlock(const CacheConfig& config, std::string_view tag) const;
+    size_t        logicalSeqSizePerBlock(const GroupBase& group) const;
     int           reuseBlockTokens(const CacheConfig& config) const;
     CacheKeysType canonicalCacheKeys(const CacheKeysType& full_keys) const;
 

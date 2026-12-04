@@ -206,7 +206,8 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                             int                                  cp_rank,
                             int                                  cp_size,
                             std::shared_ptr<torch::Event>        pre_created_event,
-                            CacheStoreCompletionRegistrar        register_store_completion = nullptr);
+                            CacheStoreCompletionRegistrar        register_store_completion = nullptr,
+                            uint32_t                             layer_offset              = 0);
 
 // ===================================================================
 // Static ops (weight preprocessing)

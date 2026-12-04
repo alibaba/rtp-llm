@@ -125,11 +125,13 @@ public:
     void                                  updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
     std::string                           waitCacheStorePublication() override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
-    py::object& getPyModel() { return py_model_; }
-    void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
-    torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
+    py::object&           getPyModel() {
+        return py_model_;
+    }
+    void                              loadMtpIndexerTopk(const torch::Tensor& topk) override;
+    torch::Tensor                     snapshotMtpIndexerTopk(int64_t batch_size) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
-    ServingDeviceHealthPtr servingDeviceHealth() const override;
+    ServingDeviceHealthPtr            servingDeviceHealth() const override;
 
 private:
     friend struct test::PyWrappedModelTestPeer;
@@ -176,10 +178,10 @@ private:
     // lm_head directly (no index_select, no final layernorm — matching the existing
     // CP path's skip_final_layernorm=true) and returns the small [num_lm, hidden]
     // both as hidden_states and all_hidden_states.
-    GptModelOutputs forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
-    void            holdInputsHostBuffers(const GptModelInputs& inputs);
-    GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
-    CudaGraphState& selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
+    GptModelOutputs       forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
+    void                  holdInputsHostBuffers(const GptModelInputs& inputs);
+    GraphBase*            selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
+    CudaGraphState&       selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
     std::optional<size_t> selectDSparkGraphIndex(const torch_ext::PyAttentionInputs& attention_inputs) const;
     void                  cleanupAfterConstructionFailure() noexcept;
 
@@ -220,12 +222,12 @@ private:
     int                                dspark_capacity_query_width_{0};
     std::vector<DSparkCudaGraphBudget> dspark_graph_budgets_;
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
-    py::object                 py_model_;
-    py::object                 py_forward_method_;
-    bool                       pooled_host_attention_lengths_ = false;
-    bool                       prepare_attention_in_forward_  = false;
-    bool                       use_host_multimodal_locs_      = false;
-    py::object                 held_attn_pyobj_;
+    py::object                         py_model_;
+    py::object                         py_forward_method_;
+    bool                               pooled_host_attention_lengths_ = false;
+    bool                               prepare_attention_in_forward_  = false;
+    bool                               use_host_multimodal_locs_      = false;
+    py::object                         held_attn_pyobj_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};
@@ -241,11 +243,12 @@ private:
     bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
 
-    kmonitor::MetricsReporterPtr hidden_state_capture_metrics_reporter_;
+    kmonitor::MetricsReporterPtr                 hidden_state_capture_metrics_reporter_;
     std::unique_ptr<HiddenStateCapturePublisher> hidden_state_capture_publisher_;
-    std::string hidden_state_capture_initialization_error_;
+    std::string                                  hidden_state_capture_initialization_error_;
     torch::Tensor capture_layout_status_;  // Reused by both MINs; no status allocation after a failed clone.
-    std::vector<torch::Tensor> capture_submit_status_;  // Preallocate the CPU frame before an owner allocation can fail.
+    std::vector<torch::Tensor>
+        capture_submit_status_;  // Preallocate the CPU frame before an owner allocation can fail.
 
     std::unique_ptr<IContextParallelProcessor> context_parallel_processor_{nullptr};
     std::shared_ptr<CacheStoreAsyncWriter>     cache_store_async_writer_;
@@ -413,7 +416,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     if (params.kv_cache_layer_layout.has_value()) {
         // The layout carries the published per-group specs, including page geometry.
         init_resources.kv_cache.emplace(params.kv_cache_layer_layout.value());
-        if (cache_manager_ && !params.mtp_cache_config_index.has_value()) {
+        if (cache_manager_ && params.model_id == 0) {
             init_resources.kv_cache->setLinearReplayByTag(cache_manager_->linearReplayByTag());
         }
     }
@@ -423,7 +426,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
-    py_model_ = py_instance;
+    py_model_             = py_instance;
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
@@ -517,14 +520,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         // per-rank capacity from the (smaller) override, so capturing buckets
         // at the raw concurrency limit makes the eager probe forward exceed
         // max_tokens_per_rank and abort engine startup.
-        graph_params.max_context_batch_size     = std::min<size_t>(
-            static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
-            static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
+        graph_params.max_context_batch_size =
+            std::min<size_t>(static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
+                             static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
-            graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
+            graph_params.kv_cache_group_tags = init_resources.kv_cache->groupTags();
         }
         if (cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled()) {
             graph_params.linear_replay_group_count = static_cast<int>(graph_params.kv_cache_group_tags.size());
@@ -725,7 +728,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE;
                 RTP_LLM_LOG_WARNING("generation prefill CUDA graph disabled reason=kv_cache_unavailable");
             } else if (!supportsGenerationPrefillCudaGraphCacheTopology(
-                           params.cache_manager->cacheConfig().topology().groups())) {
+                           params.kv_cache_layer_layout->topology().groups())) {
                 generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::MODEL_NOT_SUPPORTED;
                 RTP_LLM_LOG_WARNING("generation prefill CUDA graph disabled reason=unsupported_cache_topology; "
                                     "the first version requires "
@@ -745,7 +748,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 // Real request and decode tables retain their original width.
                 generation_prefill_cuda_graph_params.kernel_block_table_width = std::max<int64_t>(
                     params.kernel_block_table_width,
-                    CudaGraphRunner::captureKernelBlockTableWidth(params.cache_manager->cacheConfig().topology(),
+                    CudaGraphRunner::captureKernelBlockTableWidth(params.kv_cache_layer_layout->topology(),
                                                                   generation_prefill_cuda_graph_params.max_seq_len,
                                                                   /*max_reserved_step=*/0));
                 generation_prefill_cuda_graph_params.prefill_capture_seq_lens = generation_prefill_cuda_graph_buckets;
@@ -811,11 +814,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         && py_model_.attr("supports_device_only_attention_metadata").cast<bool>();
 
     if (enable_cache_store) {
-        cache_store_async_writer_ =
-            std::make_shared<CacheStoreAsyncWriter>(static_cast<int>(params.parallelism_config.local_rank),
-                                                    cache_manager_,
-                                                    model_id_,
-                                                    params.mtp_cache_config_index);
+        // The stage window comes from the cache config: main layers are numbered
+        // globally, so the cache-store keys use global layer ids directly.
+        cache_store_async_writer_ = std::make_shared<CacheStoreAsyncWriter>(
+            static_cast<int>(params.parallelism_config.local_rank), cache_manager_, model_id_, params.layer_offset);
     }
 
     if (py::hasattr(py_model_, "has_mtp_hidden_buffer")) {
@@ -860,8 +862,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         if (device_props_.tp_size > 1) {
             // Forward and its collective callbacks may update these persistent frames outside InferenceMode.
             c10::InferenceMode normal_status_buffers(false);
-            capture_layout_status_ = torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-            capture_submit_status_.push_back(torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU)));
+            capture_layout_status_ =
+                torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+            capture_submit_status_.push_back(
+                torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU)));
         }
         hidden_state_capture_publisher_ = std::make_unique<HiddenStateCapturePublisher>(
             static_cast<int64_t>(params.hidden_state_capture_layer_ids.size()),

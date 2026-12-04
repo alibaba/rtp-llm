@@ -175,21 +175,6 @@ class ModelFactory:
                 engine_config.sp_config.type = SpeculativeType.EAGLE3
                 sp_type = SpeculativeType.EAGLE3
 
-            parallelism_config = engine_config.parallelism_config
-            if not is_last_stage(
-                parallelism_config.pp_rank, parallelism_config.pp_size
-            ):
-                return None
-
-            load_method = engine_config.load_config.load_method
-            if parallelism_config.pp_size > 1:
-                # Only the last PP stage loads draft weights, but fastsafetensors
-                # requires all WORLD ranks to participate in its collectives.
-                # Force SCRATCH here because AUTO may select fastsafetensors.
-                load_method = "scratch"
-
-            # Need to create GPT model for propose model
-            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
             if propose_model_config.model_type in ("deepseek_v4", "deepseek_v4_mtp"):
@@ -201,6 +186,25 @@ class ModelFactory:
                 )
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
+            parallelism_config = engine_config.parallelism_config
+            if not is_last_stage(
+                parallelism_config.pp_rank, parallelism_config.pp_size
+            ):
+                if sp_type == SpeculativeType.VANILLA:
+                    return None
+                return ProposeModel(
+                    sp_type, gen_num_per_circle, model_config=propose_model_config
+                )
+
+            load_method = engine_config.load_config.load_method
+            if parallelism_config.pp_size > 1:
+                # Only the last PP stage loads draft weights, but fastsafetensors
+                # requires all WORLD ranks to participate in its collectives.
+                # Force SCRATCH here because AUTO may select fastsafetensors.
+                load_method = "scratch"
+
+            # Need to create GPT model for propose model
+            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             alias_names = ()
             if target_model is not None:
                 alias_names = tuple(
@@ -826,20 +830,11 @@ class ModelFactory:
             raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
         if not bool(getattr(propose_model_config, "qk_norm", False)):
             raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
-        # The draft reuses the target's full-attention cache pool through
-        # CacheConfig::mergeMTPModule's default-group alias, which requires a
-        # byte-identical target group (dtype, KV geometry, block token span).
-        # DFlash writer/attention kernels are BF16-only, so an FP8 target
-        # cache can never back the draft, and a geometry/span mismatch would
-        # likewise leave mergeMTPModule without a compatible target group.
-        # Both cases otherwise only fail deep inside engine construction
-        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
-        # with an actionable message.
+        # Keep the existing DFlash V1 compatibility checks for the model pair.
         if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
             raise ValueError(
                 "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
-                f"got {model_config.attn_config.kv_cache_dtype}. FP8_KV_CACHE on "
-                "the target cannot back a BF16-only DFlash draft"
+                f"got {model_config.attn_config.kv_cache_dtype}. DFlash V1 uses BF16 cache"
             )
         for geometry_field in ("kv_head_num", "size_per_head"):
             draft_value = int(

@@ -40,9 +40,9 @@ void P2PSchedulerDecodeWrite::stop(int64_t steady_deadline_ms) {
 }
 
 bool P2PSchedulerDecodeWrite::init() {
-    if (async_write_pool_ || !client_ || !config_.topology
-        || config_.load_cache_timeout_ms <= 0 || config_.p2p_lease_query_timeout_ms <= 0
-        || config_.p2p_cancel_broadcast_timeout_ms <= 0 || config_.parallelism_config.tp_size <= 0
+    if (async_write_pool_ || !client_ || !config_.cache_config || config_.load_cache_timeout_ms <= 0
+        || config_.p2p_lease_query_timeout_ms <= 0 || config_.p2p_cancel_broadcast_timeout_ms <= 0
+        || config_.parallelism_config.tp_size <= 0
         || config_.worker_grpc_addrs.size()
                != static_cast<size_t>(config_.parallelism_config.tp_size * config_.parallelism_config.pp_size)) {
         return false;
@@ -81,11 +81,11 @@ std::optional<P2PSchedulerDecodeWrite::WriteRange> P2PSchedulerDecodeWrite::writ
     const int peer_cp = routing.prefill_cp_size;
     if (input_length < 0 || static_cast<size_t>(input_length) > kv_ready_token_count
         || routing.prefill_tp_size <= 0 || (peer_cp != 1 && peer_cp != routing.prefill_tp_size)
-        || config_.cache_key_tokens_per_block == 0) {
+        || !config_.cache_config || config_.cache_config->seq_size_per_block == 0) {
         return std::nullopt;
     }
     // P reuses whole CP units, so both ends round down to one; the unit straddling the prompt is resent whole.
-    const size_t block_size = config_.cache_key_tokens_per_block;
+    const size_t block_size = config_.cache_config->seq_size_per_block;
     const size_t cp_size    = peer_cp;
     return WriteRange{static_cast<size_t>(input_length) / block_size / cp_size * cp_size,
                       kv_ready_token_count / block_size / cp_size * cp_size};
@@ -96,8 +96,8 @@ ErrorInfo P2PSchedulerDecodeWrite::selectSourceBlocks(KVCacheResource&          
                                                       size_t                         kv_ready_token_count,
                                                       const Meta::P2PRoutingContext& routing) {
     const auto range = writeRange(input_length, kv_ready_token_count, routing);
-    if (!range || !config_.topology || resource.cacheKeysAreCpCanonical()
-        || resource.groupNums() != config_.topology->groups().size()) {
+    if (!range || resource.cacheKeysAreCpCanonical()
+        || resource.groupNums() != config_.cache_config->groups().size()) {
         return ErrorInfo(ErrorCode::INVALID_PARAMS, "invalid writeback source snapshot");
     }
     const bool use_positions = resource.cacheKeys().empty();
@@ -124,7 +124,7 @@ ErrorInfo P2PSchedulerDecodeWrite::selectSourceBlocks(KVCacheResource&          
             }
         }
     }
-    for (const auto& group : config_.topology->groups()) {
+    for (const GroupBase& group : config_.cache_config->groups()) {
         std::set<BlockIdxType> retained;
         const auto             sent = sent_positions.find(group.tag);
         if (sent != sent_positions.end() && !sent->second.empty()) {
@@ -135,8 +135,7 @@ ErrorInfo P2PSchedulerDecodeWrite::selectSourceBlocks(KVCacheResource&          
                                                                               positions,
                                                                               0,
                                                                               1,
-                                                                              config_.cache_key_tokens_per_block,
-                                                                              /*shared_pp_block_table=*/true);
+                                                                              config_.cache_config->seq_size_per_block);
             if (!buffer.ok()) {
                 return buffer.status();
             }
@@ -263,7 +262,7 @@ void P2PSchedulerDecodeWrite::startAsyncWriteCalls(const std::shared_ptr<P2PConn
         if (!planned->ok()) {
             return context->finishWithoutTransfer(planned->error);
         }
-        const auto block_size      = config_.cache_key_tokens_per_block;
+        const auto block_size      = config_.cache_config->seq_size_per_block;
         const auto blocks          = range->end_block;
         const auto candidate_start = range->start_block;
         if (blocks <= candidate_start) {

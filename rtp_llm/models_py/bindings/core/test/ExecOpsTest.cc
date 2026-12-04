@@ -1790,30 +1790,34 @@ TEST_F(ExecOpsTest, testWriteCacheStoreUsesDecoderOffsetForContextBlockRow) {
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreUsesCacheModelIdInKeyNamespace) {
-    constexpr size_t        cache_model_id = 23;
-    auto                    cache_store    = std::make_shared<MockCacheStore>();
-    auto                    inputs         = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/1);
-    auto                    config         = makeCacheConfig(/*tokens_per_block=*/2,
-                                  /*physical_kv_stride=*/64,
-                                  0,
-                                  1,
-                                  "default",
-                                  0,
-                                  defaultCacheGroupPolicy(CacheGroupType::FULL),
-                                  false,
-                                  true);
+    auto inputs = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/1);
+    auto config = makeCacheConfig(2, 64, 0, 1, "default", 0, defaultCacheGroupPolicy(CacheGroupType::FULL), false, true);
+    const auto& target = config.moduleTopology(0);
+    config.addDraftTopology(target.groups(), target.layers());
     torch_ext::LayerKVCache layer_cache;
     layer_cache.kv_cache_base      = torch::zeros({1, 64}, torch::kUInt8);
     layer_cache.seq_size_per_block = 2;
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
-        inputs, layer_cache, config, cache_store, cache_model_id, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
+    for (size_t model_id : {0u, 1u}) {
+        const uint32_t layer_offset = model_id == 0 ? 24 : 0;
+        auto           cache_store  = std::make_shared<MockCacheStore>();
+        bool           published    = false;
+        inputs.p2p_layer_write = [&](size_t module_id, int local_layer, const std::string& tag, auto&&...) {
+            EXPECT_EQ(module_id, model_id);
+            EXPECT_EQ(local_layer, 0);
+            EXPECT_EQ(tag, model_id == 0 ? "default" : "mtp.1.default");
+            published = true;
+            return true;
+        };
+        runtimeWriteCacheStore(inputs, layer_cache, config, cache_store, model_id, 0, 1, nullptr, nullptr, layer_offset);
 
-    ASSERT_EQ(cache_store->records.size(), 1u);
-    EXPECT_NE(cache_store->records[0].blocks.find("kv_" + cacheKeyAt(inputs, 0, 0, "default", cache_model_id)),
-              cache_store->records[0].blocks.end());
+        EXPECT_TRUE(published);
+        ASSERT_EQ(cache_store->records.size(), 1u);
+        const auto key = "kv_" + cacheKeyAt(inputs, 0, layer_offset, "default", model_id);
+        EXPECT_EQ(cache_store->records[0].blocks.count(key), 1u);
+    }
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreReadsNonContiguousHostMetadata) {

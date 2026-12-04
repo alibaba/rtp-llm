@@ -46,10 +46,15 @@ PlanResult P2PWritebackPlanner::buildPlan(int                peer_tp,
     }
     std::vector<std::string> reusable_tags;
     std::vector<std::string> excluded_tags;
-    for (const auto& group : config_.topology->groups()) {
-        (cacheGroupParticipatesInBlockTree(group.policy) ? reusable_tags : excluded_tags).push_back(group.tag);
+    for (const GroupBase& group : config_.cache_config->groups()) {
+        if (!cacheGroupParticipatesInBlockTree(group.policy)) {
+            excluded_tags.push_back(group.tag);
+        } else if (!peer_layout.empty()
+                   || !p2pLayerIdsForGroup(*config_.cache_config, group, config_.transfer_layer_count).empty()) {
+            reusable_tags.push_back(group.tag);
+        }
     }
-    if (reusable_tags.empty()) {
+    if (excluded_tags.size() == config_.cache_config->groups().size()) {
         return {{}, ErrorInfo(ErrorCode::INVALID_PARAMS, "no reusable cache groups for writeback")};
     }
     if (!peer_layout.empty()) {
@@ -84,10 +89,8 @@ PlanResult P2PWritebackPlanner::buildPlan(int                peer_tp,
         return {{}, ErrorInfo(ErrorCode::INVALID_PARAMS, "writeback requires peer stage metadata for PP")};
     }
     // TP-only peers from before the pipeline handshake advertise just their physical CP width.
-    auto local = ShardLayoutFactory::fromTopology(*config_.topology, pc, role_, config_.cache_key_tokens_per_block);
-    local.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
-    local.use_mla                         = config_.use_mla;
-    auto peer                             = ShardLayoutFactory::peerOf(
+    const auto local = ShardLayoutFactory::fromConfig(*config_.cache_config, pc, role_);
+    auto       peer  = ShardLayoutFactory::peerOf(
         local, peer_tp, role_ == RoleType::DECODE ? peer_cp > 1 : local.cpSize() > 1, peer_role);
     if (peer_role == RoleType::PREFILL && peer_cp == 1 && pc.prefill_cp_config.is_prefill_enabled()) {
         auto peer_pc                     = peer.pc;
@@ -127,11 +130,14 @@ ErrorInfo P2PWritebackPlanner::buildRankRoutes(const TransferPlan&             p
         if (positions.empty()) {
             continue;
         }
-        const auto&                              group  = config_.topology->group(route.cache_tag);
+        if (!config_.cache_config || !config_.cache_config->hasGroup(route.cache_tag)) {
+            return ErrorInfo(ErrorCode::INVALID_PARAMS, "unknown writeback route cache tag");
+        }
+        const auto&                              group  = config_.cache_config->group(route.cache_tag);
         const bool                               staged = !route.layers.empty();
         std::vector<TransferRoute::LayerMapping> tp_layers;
         if (!staged) {
-            for (int id : config_.topology->layerIdsForGroup(group.tag)) {
+            for (int id : p2pLayerIdsForGroup(*config_.cache_config, group, config_.transfer_layer_count)) {
                 tp_layers.push_back({id, id, id});
             }
         }
@@ -150,8 +156,7 @@ ErrorInfo P2PWritebackPlanner::buildRankRoutes(const TransferPlan&             p
                                                               positions,
                                                               rank % cp_size,
                                                               cp_size,
-                                                              config_.cache_key_tokens_per_block,
-                                                              staged);
+                                                              config_.cache_config->seq_size_per_block);
             if (!buffer.ok()) {
                 return buffer.status();
             }

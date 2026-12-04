@@ -8,31 +8,12 @@ TEST(KVCMMockFullLinearTest, PaceReadAndWriteForwardAllGroupsAndIovsInOneCall) {
     for (bool split_iovs : {false, true}) {
         for (auto operation : {REMOTE_OPERATION_READ, REMOTE_OPERATION_WRITE}) {
             SCOPED_TRACE(::testing::Message() << "split_iovs=" << split_iovs << " operation=" << operation);
-            auto environment = makeMultiGroupBackendEnvironment("kvcm_pace_direct", 2, 1);
-            auto resolver    = [&](int layer, const std::string& tag, int block) {
-                const auto original = environmentBuffers(environment, layer, tag, block);
-                if (!split_iovs) {
-                    return original;
-                }
-                std::vector<BlockInfo> pieces;
-                const size_t           count = tag == "full0" ? 1 : tag == "full1" ? 2 : 3;
-                for (const auto& info : original) {
-                    size_t offset = 0;
-                    for (size_t part = 0; part < count; ++part) {
-                        auto piece       = info;
-                        piece.addr       = static_cast<char*>(info.addr) + offset;
-                        piece.size_bytes = (info.size_bytes - offset) / (count - part);
-                        pieces.push_back(piece);
-                        offset += piece.size_bytes;
-                    }
-                }
-                return pieces;
-            };
+            auto environment = makeMultiGroupBackendEnvironment("kvcm_pace_direct", 2, 1, split_iovs);
             auto client = std::make_shared<MockClientWrapper>();
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
-            auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(), environment.pools_by_tag, resolver));
+            auto backend = makeBackend(ParallelismConfig{}, client);
+            ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
             // Interleave tags and repeat groups. The split case also leaves the
             // aggregate client's own pool absent from the request.
             const std::vector<std::string> tags =
@@ -53,8 +34,11 @@ TEST(KVCMMockFullLinearTest, PaceReadAndWriteForwardAllGroupsAndIovsInOneCall) {
                 ASSERT_EQ(buffers.size(), tags.size());
                 for (size_t i = 0; i < buffers.size(); ++i) {
                     const auto& tag = tags[i];
-                    const auto  expected =
-                        resolver(environment.cache_config.layerIdsForGroup(tag).front(), tag, environment.block_id);
+                    std::vector<BlockInfo> expected;
+                    for (int layer : environment.cache_config.layerIdsForGroup(tag)) {
+                        const auto parts = environmentBuffers(environment, layer, tag, environment.block_id);
+                        expected.insert(expected.end(), parts.begin(), parts.end());
+                    }
                     ASSERT_EQ(buffers[i].iovs.size(), expected.size());
                     for (size_t j = 0; j < expected.size(); ++j) {
                         EXPECT_EQ(buffers[i].iovs[j].base, expected[j].addr);
@@ -99,12 +83,8 @@ TEST(KVCMMockFullLinearTest, PaceTransferPreservesFailureTimeoutAndWriteResponse
             auto client      = std::make_shared<MockClientWrapper>();
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
-            auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                                      environment.pools_by_tag,
-                                      [&](int layer, const std::string& tag, int block) {
-                                          return environmentBuffers(environment, layer, tag, block);
-                                      }));
+            auto backend = makeBackend(ParallelismConfig{}, client);
+            ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
             RemoteOperationRequestPB request;
             request.set_op(operation);
             identifyReadRequest(request);
@@ -148,12 +128,8 @@ TEST(KVCMMockFullLinearTest, MooncakeKeepsTagRoutingAndPublishesUrisOnlyAfterAll
             auto client      = std::make_shared<MockClientWrapper>();
             EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
             EXPECT_CALL(*client, shutdown()).Times(1);
-            auto backend = makeBackend(environment, ParallelismConfig{}, client);
-            ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                                      environment.pools_by_tag,
-                                      [&](int layer, const std::string& tag, int block) {
-                                          return environmentBuffers(environment, layer, tag, block);
-                                      }));
+            auto backend = makeBackend(ParallelismConfig{}, client);
+            ASSERT_TRUE(backend->init(environment.cache_config, environment.pools_by_tag));
             RemoteOperationRequestPB request;
             request.set_op(operation);
             identifyReadRequest(request);
@@ -216,15 +192,17 @@ TEST(KVCMMockFullLinearTest, MooncakeKeepsTagRoutingAndPublishesUrisOnlyAfterAll
 
 TEST(KVCMMockFullLinearTest, RegistersFullLinearWriteShapeBeforeSwaBecomesComplete) {
     auto environment = makeMultiGroupBackendEnvironment("kvcm_hybrid_write_mask", 1, 2);
-    auto groups      = environment.cache_config.topology().groups();
+    auto groups      = environment.cache_config.moduleTopology(0).groups();
     for (auto& group : groups) {
         if (group.tag == "linear1") {
-            group.policy.group_type          = CacheGroupType::SWA;
+            group.spec                       = test::makeMhaSpec(group.tag, 8, DataType::TYPE_FP16, 1, 2);
+            group.policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
+            group.policy.enable_prefix_reuse = true;
             group.policy.sliding_window_size = 16;
         }
     }
-    auto topology = CacheTopology::create(std::move(groups), environment.cache_config.topology().layers());
-    kvcm::FullLinearLayerGroupPolicy policy(*topology,
+    environment.cache_config.setTopology(std::move(groups), environment.cache_config.moduleTopology(0).layers());
+    kvcm::FullLinearLayerGroupPolicy policy(environment.cache_config,
                                             [](int, const std::string&, int) { return std::vector<BlockInfo>{}; },
                                             {"full0"},
                                             {"linear0", "linear1"});
@@ -365,7 +343,7 @@ TEST(KVCMMockFullLinearTest, ReuseDisabledGroupsAreExcludedFromRemoteProtocolAnd
             return true;
         }));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client);
+    auto backend = makeBackend(singleRankConfig(), client);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     ScopedReferencedBlocks            source_blocks(environment, 3);
     const auto&                       block_ids = source_blocks.get();
@@ -415,7 +393,7 @@ TEST(KVCMMockFullLinearTest, ReadsCompleteMultiGroupLocationWithoutLocalReuse) {
             return true;
         }));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks      source_blocks(environment, 1);
@@ -454,7 +432,7 @@ TEST(KVCMMockFullLinearTest, ReadsOnlyThroughNewestCompleteLinearStateAfterLocal
     auto client_wrapper = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks source_blocks(environment, 4);
@@ -510,7 +488,7 @@ TEST(KVCMMockFullLinearTest, FullOnlyRequestReadsPastLinearCheckpointAndReadsFul
         EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
         EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear0", _, _, _)).Times(0);
         EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear1", _, _, _)).Times(0);
-        auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+        auto backend = makeBackend(singleRankConfig(), client_wrapper);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
         ScopedReferencedBlocks                      source_blocks(environment, 4);
@@ -565,7 +543,7 @@ TEST(KVCMMockFullLinearTest, FullOnlyReadTruncatesViewToCappedHandleRange) {
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear0", _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear1", _, _, _)).Times(0);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks source_blocks(environment, 4);
@@ -620,7 +598,7 @@ TEST(KVCMMockFullLinearTest, FailedFullOnlyReadReleasesDestinationPins) {
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear0", _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, loadKvCachesForTag("linear1", _, _, _)).Times(0);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks            source_blocks(environment, 1);
@@ -648,7 +626,7 @@ TEST(KVCMMockFullLinearTest, FullLinearWriteRoutesEachGroupToItsOwnLayerBuffers)
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     std::vector<void*> expected_full_bases;
@@ -719,7 +697,7 @@ TEST(KVCMMockFullLinearTest, TwoFullTwoLinearWritePreservesMaskOrderAndActualUri
     auto client_wrapper = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks                      source_blocks(environment, 3);
@@ -780,7 +758,7 @@ TEST(KVCMMockFullLinearTest, AllMissingLinearGroupsWriteOnlyFullPayloads) {
     auto client_wrapper = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks                      source_blocks(environment, 3);
@@ -829,7 +807,7 @@ TEST(KVCMMockFullLinearTest, IncompleteLinearGroupSetFailsBeforeClientIO) {
     EXPECT_CALL(*client_wrapper, getWriteLocation(_, _, _, _, _, _, 0)).Times(0);
     EXPECT_CALL(*client_wrapper, saveKvCachesForTag(_, _, _, _)).Times(0);
     EXPECT_CALL(*client_wrapper, finishWrite(_, _, _, _, _)).Times(0);
-    auto backend = makeBackend(environment, singleRankConfig(), client_wrapper);
+    auto backend = makeBackend(singleRankConfig(), client_wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     ScopedReferencedBlocks source_blocks(environment, 1);

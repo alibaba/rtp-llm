@@ -27,7 +27,7 @@ WritebackSourceBudget::tryReserve(const std::vector<SingleTypeCacheManagerPtr>& 
                                   const KVCacheResource&                       selected) {
     auto reservation = std::make_shared<Reservation>();
     for (const auto& group : groups) {
-        const auto& blocks = selected.blocks(group->tag());
+        const auto& blocks = selected.blocks(group->config().tag);
         const auto count = std::count_if(blocks.begin(), blocks.end(), [](auto block) { return !isNullBlockIdx(block); });
         if (count > 0) {
             reservation->blocks_[group->blockPool().get()] += count;
@@ -54,19 +54,19 @@ WritebackSourceBudget::tryReserve(const std::vector<SingleTypeCacheManagerPtr>& 
 bool WritebackRetainedKv::init(const P2PConnectorSchedulerConfig& config,
                                bool                               prefill,
                                kmonitor::MetricsReporterPtr       metrics_reporter) {
-    const auto& topology = config.topology;
+    const auto& topology = config.cache_config;
     if (!topology) {
         return false;
     }
     group_block_bytes_.clear();
     total_bytes_ = 0;
-    for (const auto& group : topology->groups()) {
+    for (const GroupBase& group : topology->groups()) {
         if (group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
             continue;
         }
         const auto   physical = config.physical_block_bytes_by_group.find(group.tag);
         const size_t bytes    = physical == config.physical_block_bytes_by_group.end() ?
-                                    topology->blockSizeBytesForGroup(group.tag) :
+                                    config.transferBlockBytesForGroup(group) :
                                     physical->second;
         group_block_bytes_.emplace(group.tag, bytes);
         total_bytes_ += bytes * group.block_num;

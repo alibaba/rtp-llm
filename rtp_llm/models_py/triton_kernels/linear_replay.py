@@ -589,7 +589,7 @@ class LinearReplay:
         conv_pool: torch.Tensor,
         layer_cache: Any,
         *,
-        group_id: int,
+        group: int | str,
         vector_gate: bool,
         state_v_first: bool = True,
         lower_bound: float | None = None,
@@ -646,7 +646,7 @@ class LinearReplay:
             raise ValueError("LINEAR replay dt_bias shape does not match its gate")
         self.layer_cache = layer_cache
         self.base: torch.Tensor | None = None
-        self.group_id = group_id
+        self.group = group
         self.qkv_sizes = (h * k, h * k, hv * v)
         self.projected = partial(
             _linear_serial_replay,
@@ -656,7 +656,6 @@ class LinearReplay:
             ssm_pool=ssm_pool,
             conv_pool=conv_pool,
             layer_cache=layer_cache,
-            group_id=group_id,
             vector_gate=vector_gate,
             state_v_first=state_v_first,
             lower_bound=lower_bound,
@@ -673,7 +672,7 @@ class LinearReplay:
         if (
             previous is not None
             and previous.base is kv_cache.kv_cache_base
-            and previous.group_id == kv_cache.group_id
+            and previous.group == kv_cache.tag
             and kv_cache.linear_replay is not None
             and previous.layer_cache.k is kv_cache.linear_replay.k
         ):
@@ -687,7 +686,7 @@ class LinearReplay:
             attention._get_ssm_states(cache),
             attention._get_conv_states(cache),
             kv_cache.linear_replay,
-            group_id=kv_cache.group_id,
+            group=kv_cache.tag,
             **options,
         )
         replay.base = base
@@ -701,7 +700,14 @@ class LinearReplay:
         replay_inputs: Any,
     ) -> torch.Tensor:
         q, k, v = torch.split(mixed_qkv, self.qkv_sizes, dim=-1)
-        return self.projected(q, k, v, raw_gate, raw_beta, replay_inputs=replay_inputs)
+        match self.group:
+            case str(pool_tag):
+                group_row = replay_inputs.pool_tags.index(pool_tag)
+            case int(row):
+                group_row = row
+        return self.projected(
+            q, k, v, raw_gate, raw_beta, replay_inputs=replay_inputs, group_id=group_row
+        )
 
 
 def _linear_serial_replay(
@@ -914,7 +920,7 @@ def linear_serial_replay(
         ssm_pool,
         conv_pool,
         layer_cache,
-        group_id=group_id,
+        group=group_id,
         vector_gate=vector_gate,
         state_v_first=state_v_first,
         lower_bound=lower_bound,
@@ -926,6 +932,7 @@ def linear_serial_replay(
         raw_gate,
         raw_beta,
         replay_inputs=replay_inputs,
+        group_id=group_id,
     )
 
 

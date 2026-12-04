@@ -218,6 +218,7 @@ TEST(PPTopologyValidatorTest, CaptureLocalStageBuildsSnapshot) {
     auto        spec                = std::make_shared<MHAKVCacheSpec>("default", 4, 2, 1);
     cache_config.layer_num          = 2;
     cache_config.seq_size_per_block = 4;
+    spec->cache_key_token_stride    = 8;
     cache_config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::FULL}, {"default"});
 
     auto snapshot = StageCacheSnapshot::captureLocalStage(cache_config, 42, {{{"default", 4096}}, 1024 * 1024, 0});
@@ -225,7 +226,8 @@ TEST(PPTopologyValidatorTest, CaptureLocalStageBuildsSnapshot) {
     EXPECT_EQ(snapshot.groups[0].tag, "default");
     EXPECT_EQ(snapshot.groups[0].type, CacheGroupType::FULL);
     EXPECT_TRUE(snapshot.groups[0].block_tree_group_member);
-    EXPECT_EQ(snapshot.groups[0].cache_key_token_stride, 4u);
+    EXPECT_EQ(snapshot.groups[0].seq_size_per_block, 4u);
+    EXPECT_EQ(snapshot.groups[0].cache_key_token_stride, 8u);
     EXPECT_EQ(snapshot.groups[0].block_num, 42u);
     ASSERT_EQ(snapshot.block_tree.group_sets.size(), 1u);
     EXPECT_EQ(snapshot.block_tree.group_sets[0].first_tag, "default");
