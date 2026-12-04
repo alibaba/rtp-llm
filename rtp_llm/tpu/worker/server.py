@@ -51,6 +51,7 @@ class RunnerBase:
     supports_device_sampling: bool = False
     accepts_kv_tag: bool = False
     forwards_wait_for_completion: bool = False
+    handles_wait_for_completion: bool = False
     precompile_workers: int = 0
     hidden_size: int = 0
     async_chain: Any = None
@@ -666,7 +667,8 @@ class WorkerServer:
                 written = self._invoke_runner_kv_write(runner, blocks, layers, payload, tag, wait_for_completion)
         result: Dict[str, Any] = {"written": int(written), "bytes": int(written)}
         if wait_for_completion:
-            _sync_kv_write_completion(runner, layers, tag)
+            if not bool(runner.handles_wait_for_completion):
+                _sync_kv_write_completion(runner, layers, tag)
             result["completed"] = True
         return result
 

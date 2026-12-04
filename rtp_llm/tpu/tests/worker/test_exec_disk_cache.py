@@ -253,6 +253,197 @@ def test_aot_register_compiled_and_layer_compile_parallel_disk_cache(monkeypatch
     assert kept_fb is not None and len(kept_fb) == 2
 
 
+def test_exec_disk_cache_invalidates_on_output_pytree_and_shard_map_out_specs(monkeypatch, tmp_path: Path) -> None:
+    """Same input signature + changed output pytree (e.g. 6-array vs 11-tuple scan_taps) must miss stale .pjrt."""
+    jax, jnp, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    compile_cache.reset_active_scope()
+    exec_disk_cache.reset_default_cache()
+    monkeypatch.setenv(exec_disk_cache.EXEC_DISK_CACHE_ENV, "1")
+    prev_cc = jax.config.jax_enable_compilation_cache
+    jax.config.update("jax_enable_compilation_cache", False)
+    try:
+        scope_dir = tmp_path / "out_tree_scope"
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        cache = exec_disk_cache.ExecDiskCache(scope_dir=str(scope_dir), scope_key="out_tree_s1")
+        mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("cp", "tp"))
+        sh = NamedSharding(mesh, P("cp", None))
+        x0 = jax.device_put(np.ones((4, 2), np.float32), sh)
+
+        def _make_sm_jit(n_out: int, traces: list[int]):
+            def _body(x):
+                traces[0] += 1
+                return tuple(x + float(i + 1) for i in range(n_out))
+
+            sm = spmd_mesh.shard_map_compat(jax, _body, mesh=mesh, in_specs=(P("cp", None),), out_specs=tuple(P("cp", None) for _ in range(n_out)))
+            return aot_compile.step_jit(jax)(sm)
+
+        tr6_a, tr6_b, tr11 = [0], [0], [0]
+        fn6_a = _make_sm_jit(6, tr6_a)
+        fn6_b = _make_sm_jit(6, tr6_b)
+        fn11 = _make_sm_jit(11, tr11)
+
+        k6_a = exec_disk_cache.build_exec_cache_key(scope_key="out_tree_s1", logical_key=("scan", 1), fn=fn6_a, sample_args=(x0,))
+        k6_b = exec_disk_cache.build_exec_cache_key(scope_key="out_tree_s1", logical_key=("scan", 1), fn=fn6_b, sample_args=(x0,))
+        k11 = exec_disk_cache.build_exec_cache_key(scope_key="out_tree_s1", logical_key=("scan", 1), fn=fn11, sample_args=(x0,))
+        assert k6_a == k6_b and k6_a != k11
+
+        comp6 = fn6_a.lower(x0).compile()
+        assert cache.save(("scan", 1), fn6_a, (x0,), comp6) is True
+        assert cache.load(("scan", 1), fn6_b, (x0,)) is not None and tr6_b[0] == 0
+        assert cache.load(("scan", 1), fn11, (x0,)) is None
+
+        kept11 = aot_compile.precompile_bucket_ladder([(("scan", 1), fn11, (x0,))], workers=1, label="ut_out11", exec_cache=cache)
+        assert kept11 is not None and len(kept11[0][1](x0)) == 11 and tr11[0] == 1
+        assert len(cache.load(("scan", 1), fn6_b, (x0,))(x0)) == 6
+        assert len(cache.load(("scan", 1), _make_sm_jit(11, [0]), (x0,))(x0)) == 11
+
+        # Explicit out_tree / out_avals overrides also invalidate stale keys and load().
+        k_ot2 = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), out_tree=(x0, x0))
+        k_ot3 = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), out_tree=(x0, x0, x0))
+        k_oa2 = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), out_avals=(jax.ShapeDtypeStruct((4, 2), jnp.float32),))
+        k_oa3 = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), out_avals=(jax.ShapeDtypeStruct((4, 3), jnp.float32),))
+        assert k_ot2 != k_ot3 and k_oa2 != k_oa3
+        assert cache.load(("scan", 1), fn6_b, (x0,), out_tree=(x0,) * 11) is None
+    finally:
+        jax.config.update("jax_enable_compilation_cache", prev_cc)
+
+
+def test_exec_disk_cache_invalidates_on_shard_map_partition_spec_layouts(monkeypatch, tmp_path: Path) -> None:
+    """jax.P / PartitionSpec layouts (P('tp'), P(None,'tp'), P(None,('tp','ep'))) must produce distinct keys and miss stale .pjrt."""
+    jax, _, devs = require_jax(8)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    jax_p = jax.P if "P" in dir(jax) else PartitionSpec
+    compile_cache.reset_active_scope()
+    exec_disk_cache.reset_default_cache()
+    monkeypatch.setenv(exec_disk_cache.EXEC_DISK_CACHE_ENV, "1")
+    prev_cc = jax.config.jax_enable_compilation_cache
+    jax.config.update("jax_enable_compilation_cache", False)
+    try:
+        cache = exec_disk_cache.ExecDiskCache(scope_dir=str(tmp_path / "pspec_scope"), scope_key="pspec_s1")
+        mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("cp", "tp", "ep"))
+        x_repl = jax.device_put(np.ones((4, 4), np.float32), NamedSharding(mesh, jax_p(None, None)))
+        specs = (
+            jax_p("tp"),
+            jax_p("tp", None),
+            jax_p(None, "tp"),
+            jax_p(None, ("tp", "ep")),
+        )
+        assert len({repr(exec_disk_cache._canon_sig(s)) for s in specs}) == 4
+        assert exec_disk_cache._canon_sig(jax_p(None, ("tp", "ep"))) == exec_disk_cache._canon_sig(PartitionSpec(None, ("tp", "ep")))
+        assert exec_disk_cache._sharding_sig(NamedSharding(mesh, jax_p("tp"))) != exec_disk_cache._sharding_sig(NamedSharding(mesh, jax_p(None, "tp")))
+        if "unreduced" in dir(jax_p()):
+            ur_a = jax_p("tp", unreduced={"cp"})
+            ur_b = jax_p("tp", unreduced={"ep"})
+            assert exec_disk_cache._canon_sig(ur_a) != exec_disk_cache._canon_sig(jax_p("tp"))
+            assert exec_disk_cache._canon_sig(ur_a) != exec_disk_cache._canon_sig(ur_b)
+
+        def _make_sm(in_sp, out_sp):
+            sm = spmd_mesh.shard_map_compat(jax, lambda x: x + 1.0, mesh=mesh, in_specs=(in_sp,), out_specs=out_sp)
+            return aot_compile.step_jit(jax)(sm)
+
+        fns_out = [_make_sm(jax_p(None, None), sp) for sp in specs]
+        keys_out = [exec_disk_cache.build_exec_cache_key(scope_key="pspec_s1", logical_key=("sm", 1), fn=f, sample_args=(x_repl,)) for f in fns_out]
+        assert len(set(keys_out)) == 4
+        assert keys_out[3] == exec_disk_cache.build_exec_cache_key(
+            scope_key="pspec_s1", logical_key=("sm", 1), fn=_make_sm(PartitionSpec(None, None), PartitionSpec(None, ("tp", "ep"))), sample_args=(x_repl,),
+        )
+
+        # in_specs layout changes with matching sample_args also produce distinct digests.
+        x_in_specs = [jax.device_put(np.ones((4, 4), np.float32), NamedSharding(mesh, sp)) for sp in specs]
+        keys_in = [
+            exec_disk_cache.build_exec_cache_key(
+                scope_key="pspec_s1", logical_key=("sm_in", 1), fn=_make_sm(sp, jax_p(None, None)), sample_args=(xi,),
+            )
+            for sp, xi in zip(specs, x_in_specs)
+        ]
+        assert len(set(keys_in)) == 4
+
+        # Disk cache miss/hit isolation across P('tp'), P(None, 'tp'), and P(None, ('tp', 'ep')).
+        comp0 = fns_out[0].lower(x_repl).compile()
+        assert cache.save(("sm", 1), fns_out[0], (x_repl,), comp0) is True
+        assert cache.load(("sm", 1), _make_sm(PartitionSpec(None, None), PartitionSpec("tp")), (x_repl,)) is not None
+        for alt_fn in fns_out[1:]:
+            assert cache.load(("sm", 1), alt_fn, (x_repl,)) is None
+        kept = aot_compile.precompile_bucket_ladder([(("sm", 1), fns_out[3], (x_repl,))], workers=1, label="ut_pspec", exec_cache=cache)
+        assert kept is not None and kept[0][1](x_repl).shape == (4, 16)
+        assert cache.load(("sm", 1), fns_out[0], (x_repl,))(x_repl).shape == (8, 4)
+        assert cache.load(("sm", 1), fns_out[3], (x_repl,))(x_repl).shape == (4, 16)
+    finally:
+        jax.config.update("jax_enable_compilation_cache", prev_cc)
+
+
+@pytest.mark.parametrize("variant", ["body_op", "const_val", "helper_fn", "lowered_hlo"])
+def test_exec_disk_cache_invalidates_on_code_helper_and_hlo_changes(monkeypatch, tmp_path: Path, variant: str) -> None:
+    """Same input/output signature + changed body/const/helper/HLO must produce distinct keys and miss stale .pjrt."""
+    jax, _, devs = require_jax(4)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    compile_cache.reset_active_scope()
+    exec_disk_cache.reset_default_cache()
+    monkeypatch.setenv(exec_disk_cache.EXEC_DISK_CACHE_ENV, "1")
+    prev_cc = jax.config.jax_enable_compilation_cache
+    jax.config.update("jax_enable_compilation_cache", False)
+    try:
+        scope_dir = tmp_path / f"code_{variant}"
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        cache = exec_disk_cache.ExecDiskCache(scope_dir=str(scope_dir), scope_key=f"code_{variant}_s1")
+        mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("cp", "tp"))
+        sh = NamedSharding(mesh, P("cp", None))
+        x0 = jax.device_put(np.full((4, 2), 2.0, np.float32), sh)
+
+        if variant == "body_op":
+            fn_a = jax.jit(lambda x: x + 1.5, in_shardings=(sh,), out_shardings=sh)
+            fn_b = jax.jit(lambda x: x * 2.0 + 5.0, in_shardings=(sh,), out_shardings=sh)
+            exp_a, exp_b = 3.5, 9.0
+        elif variant == "const_val":
+            fn_a = jax.jit(lambda x: x + 2.5, in_shardings=(sh,), out_shardings=sh)
+            fn_b = jax.jit(lambda x: x + 5.5, in_shardings=(sh,), out_shardings=sh)
+            exp_a, exp_b = 4.5, 7.5
+        elif variant == "helper_fn":
+            def _h1(z):
+                return z + 3.5
+
+            def _h2(z):
+                return z + 9.5
+
+            def _wrap(h):
+                return jax.jit(lambda x: h(x), in_shardings=(sh,), out_shardings=sh)
+
+            fn_a, fn_b = _wrap(_h1), _wrap(_h2)
+            exp_a, exp_b = 5.5, 11.5
+        else:
+            fn_a = jax.jit(lambda x: x + 4.5, in_shardings=(sh,), out_shardings=sh)
+            fn_b = jax.jit(lambda x: x + 7.5, in_shardings=(sh,), out_shardings=sh)
+            lo_a, lo_b = fn_a.lower(x0), fn_b.lower(x0)
+            k_lo_a = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=lo_a, sample_args=(x0,))
+            k_lo_b = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=lo_b, sample_args=(x0,))
+            k_kw_a = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), lowered=lo_a)
+            k_kw_b = exec_disk_cache.build_exec_cache_key(scope_key="s", logical_key="k", fn=None, sample_args=(x0,), lowered=lo_b)
+            assert k_lo_a != k_lo_b and k_kw_a != k_kw_b
+            exp_a, exp_b = 6.5, 9.5
+
+        ka = exec_disk_cache.build_exec_cache_key(scope_key=cache.scope_key(), logical_key=("body", 1), fn=fn_a, sample_args=(x0,))
+        kb = exec_disk_cache.build_exec_cache_key(scope_key=cache.scope_key(), logical_key=("body", 1), fn=fn_b, sample_args=(x0,))
+        assert ka != kb
+
+        kept_a = aot_compile.precompile_bucket_ladder([(("body", 1), fn_a, (x0,))], workers=1, label=f"ut_{variant}_a", exec_cache=cache)
+        assert kept_a is not None
+        np.testing.assert_allclose(np.asarray(kept_a[0][1](x0)), np.full((4, 2), exp_a, np.float32))
+        assert cache.load(("body", 1), fn_b, (x0,)) is None
+
+        kept_b = aot_compile.precompile_bucket_ladder([(("body", 1), fn_b, (x0,))], workers=1, label=f"ut_{variant}_b", exec_cache=cache)
+        assert kept_b is not None
+        np.testing.assert_allclose(np.asarray(kept_b[0][1](x0)), np.full((4, 2), exp_b, np.float32))
+        assert cache.stats().misses == 3 and cache.stats().saves == 2
+        np.testing.assert_allclose(np.asarray(cache.load(("body", 1), fn_a, (x0,))(x0)), np.full((4, 2), exp_a, np.float32))
+        np.testing.assert_allclose(np.asarray(cache.load(("body", 1), fn_b, (x0,))(x0)), np.full((4, 2), exp_b, np.float32))
+    finally:
+        jax.config.update("jax_enable_compilation_cache", prev_cc)
+
+
 def test_ple_device_depth2_async_dus_parity_and_allow_lru(monkeypatch, tmp_path: Path) -> None:
     jax, jnp, devs = require_jax(4)
 

@@ -404,12 +404,17 @@ def mtp_commit_and_propose_batch(
         MTP_INPUT_DRAFT_KV_LENS: seq_lens_list,
         MTP_INPUT_NUM_TOKENS: steps if full_span_ok else 1,
     }
+    verify_width = len(acc_rows[0]) if acc_rows else 0
     if paired_handle is not None:
         payload[MTP_INPUT_PAIRED_HIDDENS_HANDLE] = paired_handle
+        if verify_width > 0:
+            payload[MTP_INPUT_PAIRED_HIDDEN_ROWS] = [
+                b * verify_width + j for b in range(batch_size) for j in range(acc_lens[b])
+            ]
     else:
         if target_hiddens is None or int(target_hiddens.numel()) == 0:
             raise ValueError("mtp_commit_and_propose_batch requires paired_hiddens_handle or non-empty target_hiddens")
-        compact_h = _compact_verify_hiddens(target_hiddens, acc_lens, len(acc_rows[0]) if acc_rows else 0)
+        compact_h = _compact_verify_hiddens(target_hiddens, acc_lens, verify_width)
         payload[MTP_INPUT_PAIRED_HIDDENS] = _encode_bf16_wire(compact_h)
 
     res = proxy.mtp_commit_and_propose(payload, skip_wire_hiddens=full_span_ok, paired_hiddens_handle=paired_handle)

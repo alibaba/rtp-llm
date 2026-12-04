@@ -22,7 +22,7 @@ def _q38_pd_core(gen_num_per_cycle = 2, reuse_cache = False):
         '"segment_jit":true,"segment_rs":4,"segment_rs_ep":true,"prefill_parallel_mode":"cp_ep"',
         '"decode_parallel_mode":"dp_ep","cp_size":4,"dp_size":4,"ep_size":4,"kv_pool_layout":"page_sharded"',
         '"qsa_selected":false,"verify_weights":false,"prefill_chunk":16,"decode_buckets":[1,2]',
-        '"prefill_token_buckets":[64],"gen_num_per_cycle":%d,"enable_cuda_graph":true,"aot_dispatch":true' % gen_num_per_cycle,
+        '"prefill_token_buckets":[128],"gen_num_per_cycle":%d,"enable_cuda_graph":true,"aot_dispatch":true' % gen_num_per_cycle,
         '"mtp_num_blocks":64,"mtp_jit":true,"mtp_dp_ep":true,"pools":{"gdn_state":{"slots":8},"qsa_kv":{"num_blocks":64,"page_size":128},"indexer_k":{"num_blocks":64},"ple_conv":{"slots":8},"draft_kv":{"num_blocks":64}}',
     ]
     if reuse_cache:

@@ -288,9 +288,13 @@ def _extract_commit_mm_kwargs(inputs: Mapping[str, Any]) -> Dict[str, Any]:
     return {"mm_features": mm_feats, "mm_feature_locs": mm_locs}
 
 
-def _fn_accepts_mm_features(fn: Any) -> bool:
+def _fn_accepts_kw(fn: Any, name: str) -> bool:
     params = inspect.signature(fn).parameters
-    return "mm_features" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _fn_accepts_mm_features(fn: Any) -> bool:
+    return _fn_accepts_kw(fn, "mm_features")
 
 
 def _supports_mm_commit(proposer: Any, method_name: str) -> bool:
@@ -335,9 +339,20 @@ def mtp_commit_from_payload(
     validate_mtp_wire_keys(inputs, _COMMIT_KEYS, "mtp_commit")
     acc, paired, tables, kv_lens = _unpack_commit_inputs(inputs, hidden_from_wire)
     mm_kw = _resolve_commit_mm_kwargs(proposer, inputs, "commit")
-    res, skip = proposer.commit(acc, paired, tables, kv_lens, **mm_kw), _proposer_bool(proposer, SKIP_WIRE_HIDDENS_ATTR)
+    want_last = bool(inputs["last_only_rows"]) if "last_only_rows" in inputs else False
+    use_last = want_last and ("commit" in dir(proposer)) and _fn_accepts_kw(proposer.commit, "last_only_rows")
+    c_kw = {**mm_kw, "last_only_rows": True} if use_last else mm_kw
+    res, skip = proposer.commit(acc, paired, tables, kv_lens, **c_kw), _proposer_bool(proposer, SKIP_WIRE_HIDDENS_ATTR)
+    if use_last:
+        out: Dict[str, Any] = {
+            "hidden_lens": [len(r) for r in acc], "first_proposal": [int(v) for v in res.first_proposal],
+            "wire_hiddens_skipped": True, "last_only_rows_used": True, "last_hidden": hidden_to_wire(res.last_hidden),
+        }
+        if res.multi_hiddens is not None:
+            out["last_multi_hidden"] = hidden_to_wire(concat_rows([m[-1:] for m in res.multi_hiddens]))
+        return out
     hw = _zero_wire([sum(len(r) for r in acc), _tensor_shape(res.last_hidden)[-1]]) if skip else _encode_rows(res.hiddens, concat_rows, hidden_to_wire)
-    out: Dict[str, Any] = {"hiddens": hw, "hidden_lens": [len(r) for r in acc], "first_proposal": [int(v) for v in res.first_proposal], "last_hidden": hidden_to_wire(res.last_hidden)}
+    out = {"hiddens": hw, "hidden_lens": [len(r) for r in acc], "first_proposal": [int(v) for v in res.first_proposal], "last_hidden": hidden_to_wire(res.last_hidden)}
     multi = res.multi_hiddens
     if multi is not None and not skip:
         out["multi_hiddens"] = _encode_rows(multi, concat_rows, hidden_to_wire)

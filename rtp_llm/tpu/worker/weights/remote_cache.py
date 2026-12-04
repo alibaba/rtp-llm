@@ -131,6 +131,10 @@ def _is_mapping(obj: Any) -> bool:
     return type(obj) is dict or Mapping in type(obj).__mro__
 
 
+def _mv(m: Any, k: Any, default: Any = None) -> Any:
+    return m[k] if (m is not None and k in m) else default
+
+
 def _sha_hex(obj: Any, n: int = 16, *, sort_keys: bool = False) -> str:
     return _oss_io.sha256_str(json.dumps(obj, separators=(",", ":"), sort_keys=sort_keys))[:n]
 
@@ -172,7 +176,7 @@ def _is_shm(p: str | Path) -> bool:
 
 
 def _shm_cache_allowed(min_avail_bytes: int = _SHM_MIN_AVAIL_BYTES) -> bool:
-    if os.environ.get("RTP_TPU_ALLOW_SHM_SHARD_CACHE", "").strip().lower() not in _TRUE_TOKENS:
+    if str(_mv(os.environ, "RTP_TPU_ALLOW_SHM_SHARD_CACHE", "")).strip().lower() not in _TRUE_TOKENS:
         return False
     avail = _proc_mem_available_bytes()
     return avail is not None and avail >= int(min_avail_bytes)
@@ -229,7 +233,7 @@ def resolve_max_cache_bytes(max_cache_bytes: int | None = None) -> int:
 def resolve_min_free_headroom(path: str | Path | None = None) -> int:
     if _CACHE_CFG["min_free_bytes"] is not None:
         return int(_CACHE_CFG["min_free_bytes"])
-    if raw_env := os.environ.get("RTP_TPU_SHARD_CACHE_MIN_FREE_BYTES", "").strip():
+    if raw_env := str(_mv(os.environ, "RTP_TPU_SHARD_CACHE_MIN_FREE_BYTES", "")).strip():
         return max(0, int(raw_env))
     if path is not None:
         p = Path(os.path.abspath(os.fspath(path)))
@@ -242,7 +246,7 @@ def resolve_min_free_headroom(path: str | Path | None = None) -> int:
 def resolve_peer_base_urls(peer_base_urls: Sequence[str] | str | None = None) -> tuple[str, ...]:
     if peer_base_urls is not None:
         return _norm_peer_urls(peer_base_urls)
-    return tuple(_CACHE_CFG["peer_base_urls"]) if _CACHE_CFG["peer_base_urls"] else _norm_peer_urls(os.environ.get("RTP_TPU_PEER_SHARD_BASE_URLS", ""))
+    return tuple(_CACHE_CFG["peer_base_urls"]) if _CACHE_CFG["peer_base_urls"] else _norm_peer_urls(_mv(os.environ, "RTP_TPU_PEER_SHARD_BASE_URLS", ""))
 
 
 def compute_shard_namespace(
@@ -459,12 +463,12 @@ def _read_resp(url: str, resp: Any, br: tuple[int, int] | None, copy_b: bool, ou
     if (br is not None and int(resp.status) != 206) or (br is None and int(resp.status) not in (200, 206)):
         _qclose(resp)
         raise urllib.error.HTTPError(redact_url(url), int(resp.status), str(resp.reason or ""), resp.headers, None)
-    if br is not None and (cr := resp.headers.get("Content-Range")):
+    if br is not None and (cr := _mv(resp.headers, "Content-Range")):
         m = _CR_RE.match(cr.strip())
         if m is None or (int(m.group(1)), int(m.group(2))) != (int(br[0]), int(br[1])):
             _qclose(resp)
             raise OSError(f"Content-Range mismatch: {cr!r}")
-    exp: int | None = (int(br[1]) - int(br[0]) + 1) if br is not None else (int(cl) if (cl := resp.headers.get("Content-Length")) and str(cl).isdigit() else None)
+    exp: int | None = (int(br[1]) - int(br[0]) + 1) if br is not None else (int(cl) if (cl := _mv(resp.headers, "Content-Length")) and str(cl).isdigit() else None)
     if out_mv is not None:
         if exp is not None and len(out_mv) != exp:
             raise OSError(f"output buffer size mismatch {len(out_mv)} != {exp}")
@@ -492,7 +496,7 @@ def _ka_stream(
     if p.scheme not in ("http", "https") or not p.netloc:
         return None
     conns, key, now = _TLS.conns, (p.scheme, p.netloc), time.monotonic()
-    ent = conns.get(key)
+    ent = _mv(conns, key)
     if ent and (now - ent[1]) > _IDLE_MAX_S:
         _qclose(conns.pop(key)[0])
         ent = None
@@ -514,7 +518,7 @@ def _ka_stream(
         _qclose(resp)
         _qclose(conns.pop(key, (None,))[0])
         raise
-    if resp.version == 10 or (resp.headers.get("Connection") or "").lower() == "close":
+    if resp.version == 10 or (_mv(resp.headers, "Connection") or "").lower() == "close":
         _qclose(conns.pop(key)[0])
     else:
         conns[key] = (conn, time.monotonic())
@@ -526,7 +530,7 @@ _PEER_DOWN_LOCK, _PEER_DOWN_UNTIL = threading.Lock(), {}
 
 def _peer_is_up(base: str) -> bool:
     with _PEER_DOWN_LOCK:
-        return time.monotonic() >= _PEER_DOWN_UNTIL.get(base, 0.0)
+        return time.monotonic() >= _mv(_PEER_DOWN_UNTIL, base, 0.0)
 
 
 def _mark_peer_down(base: str) -> None:
@@ -626,23 +630,54 @@ def _read_json(src: str) -> dict[str, Any]:
     return json.loads(Path(src[7:] if src.startswith("file://") else src).read_text(encoding="utf-8"))
 
 def _manifest_urls(data: Mapping[str, Any]) -> dict[str, str]:
-    raw = data.get("shard_urls") or data.get("shards") or data.get("files") or {}
+    raw = _mv(data, "shard_urls") or _mv(data, "shards") or _mv(data, "files") or {}
     return {str(k): str(v["url"] if type(v) is dict else v) for k, v in raw.items()} if type(raw) is dict else {}
 
 def manifest_env_url(model_id: str | None = None) -> str | None:
-    if model_id and (val := os.environ.get(_oss_io.manifest_env_name(model_id), "").strip()):
+    if model_id and (val := str(_mv(os.environ, _oss_io.manifest_env_name(model_id), "")).strip()):
         return val
-    return os.environ.get("TPU_MODEL_MANIFEST_URL", "").strip() or None
+    return str(_mv(os.environ, "TPU_MODEL_MANIFEST_URL", "")).strip() or None
 
 def manifest_configured(cfg: Mapping[str, Any], *, model_id: str | None = None) -> bool:
-    return bool(cfg.get("shard_manifest_path") or cfg.get("worker_layout_path") or cfg.get("range_fetch") is not None or manifest_env_url(model_id))
+    return bool(_mv(cfg, "shard_manifest_path") or _mv(cfg, "worker_layout_path") or _mv(cfg, "range_fetch") is not None or manifest_env_url(model_id))
+
+def _local_checkpoint_complete(base: Path) -> bool:
+    if not base.is_dir() or (base / "tpu_engine_minimal.json").is_file():
+        return False
+    idx_p = base / stio.INDEX_FILE
+    if idx_p.is_file():
+        try:
+            raw = json.loads(idx_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        wmap = _mv(raw, "weight_map") if _is_mapping(raw) else None
+        if not _is_mapping(wmap) or not wmap:
+            return False
+        shards = {str(v).strip() for v in wmap.values() if str(v).strip()}
+        return bool(shards) and all((sp := base / sh).is_file() and sp.stat().st_size > 0 for sh in shards)
+    lay_p = base / "worker_layout.json"
+    if lay_p.is_file():
+        try:
+            lay = json.loads(lay_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        files = _mv(lay, "files") if _is_mapping(lay) else None
+        if type(files) is list and files:
+            return all(
+                (fn := str(_mv(f, "filename") or "").strip()) and (sp := base / fn).is_file() and sp.stat().st_size > 0
+                and (int(_mv(f, "size_bytes", 0) or 0) <= 0 or sp.stat().st_size == int(_mv(f, "size_bytes", 0)))
+                for f in files if _is_mapping(f)
+            )
+    return stio.has_local_safetensors(base)
 
 def find_manifest_source(model_dir: str, *, model_id: str | None = None) -> str | None:
     base = Path(model_dir)
     for cand in (base.parent / "manifest.json", base / "manifest.json"):
         if cand.is_file():
             return str(cand)
-    return None if stio.has_local_safetensors(base) else manifest_env_url(model_id)
+    if (env_url := manifest_env_url(model_id)) is None:
+        return None
+    return None if _local_checkpoint_complete(base) else env_url
 
 def has_remote_manifest(model_dir: str) -> bool: return find_manifest_source(model_dir) is not None
 
@@ -650,10 +685,13 @@ def _resolve_layout(data: Mapping[str, Any], base: Path | None, *, manifest_src:
     if "files" in data and type(data["files"]) is list:
         return data
     if base is not None:
-        for cand in (base.parent / "worker_layout.json", base / "worker_layout.json"):
+        for cand in (base / "worker_layout.json", base.parent / "worker_layout.json"):
             if cand.is_file():
                 return json.loads(cand.read_text(encoding="utf-8"))
-    if lsrc := str(data.get("worker_layout_url") or data.get("worker_layout_path") or "").strip():
+    lpath = str(_mv(data, "worker_layout_path") or "").strip()
+    if lpath and Path(lpath).is_file():
+        return json.loads(Path(lpath).read_text(encoding="utf-8"))
+    if lsrc := str(_mv(data, "worker_layout_url") or lpath).strip():
         layout = _read_json(lsrc)
         if cache_local and base is not None and base.parent.is_dir():
             tmp = base.parent / f".worker_layout.{os.getpid()}.json"
@@ -669,10 +707,10 @@ def _context(model_dir: str, error: Callable[[str], Exception] = ValueError) -> 
         raise error(f"{model_dir!r} has neither local shards nor remote manifest.json")
     key = (str(Path(model_dir).resolve()), msrc, str(resolve_shard_cache_dir()), resolve_max_cache_bytes())
     with _CTX_LOCK:
-        if (src := _CTX_CACHE.get(key)) is None:
+        if (src := _mv(_CTX_CACHE, key)) is None:
             data = _read_json(msrc)
             layout = _resolve_layout(data, Path(model_dir), manifest_src=msrc, cache_local=True)
-            src = _CTX_CACHE[key] = TensorSource.from_layout_dict(layout, _manifest_urls(data), model_dir=model_dir, model_id=data.get("model_id"), manifest_src=msrc)
+            src = _CTX_CACHE[key] = TensorSource.from_layout_dict(layout, _manifest_urls(data), model_dir=model_dir, model_id=_mv(data, "model_id"), manifest_src=msrc)
         return src
 
 def scan_from_manifest(model_dir: str, *, error: Callable[[str], Exception] = ValueError) -> tuple[dict[str, RemoteTensorEntry], tuple[str, ...], int, int]:
@@ -747,7 +785,7 @@ def start_shard_lru_server(cache_dir: str | Path, *, host: str = "0.0.0.0", port
     return stio._serve_shard_lru_dir(cache_dir, host=host, port=port, meta_suf=_META_SUF)
 
 def maybe_start_shard_lru_server(cache_dir: str | Path | None = None) -> str | None:
-    if not (raw := os.environ.get("RTP_TPU_SERVE_SHARD_LRU_PORT", "").strip()):
+    if not (raw := str(_mv(os.environ, "RTP_TPU_SERVE_SHARD_LRU_PORT", "")).strip()):
         return None
     with _LRU_SRV_LOCK:
         if _LRU_SRV_ST.srv is None:
@@ -772,7 +810,7 @@ def read_remote_ranges(model_dir: str, shard: str, spans: Sequence[tuple[int, in
     return [] if not spans else read_remote_batch(model_dir, {shard: spans}, allow_lru=allow_lru, copy_bytes=copy_bytes, max_workers=max_workers, error=error)[shard]
 
 def _decode_arr(raw: Any, dt_s: str, shape: tuple[int, ...], *, copy: bool = True) -> Any:
-    if (np_dt := stio.SAFETENSORS_NP_DTYPE.get(dt_s)) is None:
+    if (np_dt := _mv(stio.SAFETENSORS_NP_DTYPE, dt_s)) is None:
         raise ValueError(f"unsupported safetensors dtype {dt_s!r}")
     arr = importlib.import_module("numpy").frombuffer(raw, dtype=np_dt, count=math.prod(shape)).reshape(shape)
     return arr.copy() if (copy or not arr.flags.writeable) else arr
@@ -826,9 +864,9 @@ class TensorSource:
     ) -> TensorSource:
         urls = shard_urls if _is_mapping(shard_urls) else {}
         shards, metas, local_refs, fspec = {}, {}, {}, []
-        for fobj in layout.get("files", ()):
-            fn, fsz, db, tmap = str(fobj["filename"]), int(fobj.get("size_bytes", 0)), int(fobj["data_base"]), fobj.get("tensors", {})
-            shards[fn] = (fsz, db, urls.get(fn, ""))
+        for fobj in (_mv(layout, "files", ()) or ()):
+            fn, fsz, db, tmap = str(fobj["filename"]), int(_mv(fobj, "size_bytes", 0) or 0), int(fobj["data_base"]), (_mv(fobj, "tensors", {}) or {})
+            shards[fn] = (fsz, db, _mv(urls, fn, ""))
             fp = os.path.join(model_dir, fn) if model_dir else ""
             has_loc = bool(fp and os.path.isfile(fp) and (fsz <= 0 or os.path.getsize(fp) == fsz))
             fspec.append((fn, fsz, db, _sha_hex(sorted((k, v[0], v[1], v[2]) for k, v in tmap.items()))))
@@ -837,7 +875,7 @@ class TensorSource:
                 metas[name_s] = TensorMeta(name_s, dt, shp, s1 - s0, fn, db + s0, db + s1, fsz)
                 if has_loc:
                     local_refs[name_s] = stio.TensorRef(name_s, fn, shp, dt, s0, s1, db)
-        mkey = str(layout.get("model_id") or model_id or (Path(model_dir).name if model_dir else "") or "model")
+        mkey = str(_mv(layout, "model_id") or model_id or (Path(model_dir).name if model_dir else "") or "model")
         return cls(
             metas, model_dir=model_dir, local_refs=local_refs, shard_urls=shard_urls, range_fetch=range_fetch,
             cache_dir=cache_dir, max_cache_bytes=max_cache_bytes,
@@ -847,21 +885,21 @@ class TensorSource:
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], *, model_id: str | None = None) -> TensorSource:
-        mp, rf = cfg.get("model_path"), cfg.get("range_fetch")
-        msrc = cfg.get("shard_manifest_path") or cfg.get("worker_layout_path") or (find_manifest_source(str(mp), model_id=model_id) if mp else manifest_env_url(model_id))
+        mp, rf = _mv(cfg, "model_path"), _mv(cfg, "range_fetch")
+        msrc = _mv(cfg, "shard_manifest_path") or _mv(cfg, "worker_layout_path") or (find_manifest_source(str(mp), model_id=model_id) if mp else manifest_env_url(model_id))
         if not msrc and rf is None:
             if mp:
                 return cls.from_local_dir(str(mp))
             raise ValueError("TensorSource requires model_path or shard_manifest_path")
         data = _read_json(str(msrc)) if msrc else {}
-        eid, rmax = cfg.get("model_id") or data.get("model_id") or model_id, cfg.get("shard_cache_bytes")
+        eid, rmax = _mv(cfg, "model_id") or _mv(data, "model_id") or model_id, _mv(cfg, "shard_cache_bytes")
         return cls.from_layout_dict(
-            _resolve_layout(data, None, fallback=cfg.get("worker_layout", {"files": []})),
-            cfg.get("shard_urls") or _manifest_urls(data),
-            model_dir=str(mp) if mp else None, range_fetch=rf, cache_dir=cfg.get("shard_cache_dir"),
+            _resolve_layout(data, Path(str(mp)) if mp else None, fallback=_mv(cfg, "worker_layout", {"files": []})),
+            _mv(cfg, "shard_urls") or _manifest_urls(data),
+            model_dir=str(mp) if mp else None, range_fetch=rf, cache_dir=_mv(cfg, "shard_cache_dir"),
             max_cache_bytes=(None if rmax is None else int(rmax)),
             model_id=str(eid) if eid else None, manifest_src=str(msrc) if msrc else None,
-            peer_base_urls=cfg.get("peer_shard_base_urls"),
+            peer_base_urls=_mv(cfg, "peer_shard_base_urls"),
         )
 
     def keys(self) -> list[str]: return list(self._metas.keys())
@@ -911,7 +949,7 @@ class TensorSource:
                 by_f.setdefault(m.shard, []).append(m)
         reqs = [(sh, int(its[0].file_size), self._resolve_url(sh), [(it.abs_start, it.nbytes) for it in its]) for sh, its in sorted(by_f.items())]
         raw_by = _fetch_batch(self._lru, reqs, allow_lru=allow_lru, max_gap=_STREAM_GAP, copy_bytes=False, max_workers=max(1, int(max_workers)), peer_base_urls=self._peer_base_urls) if by_f else {}
-        dec = {it.name: _decode_arr(raw, it.dtype, it.shape, copy=False) for sh, its in by_f.items() for it, raw in zip(its, raw_by.get(sh, ())) if raw}
+        dec = {it.name: _decode_arr(raw, it.dtype, it.shape, copy=False) for sh, its in by_f.items() for it, raw in zip(its, _mv(raw_by, sh, ())) if raw}
         for n in ordered:
             yield n, (dec.pop(n) if n in dec else self.read_tensor(n, allow_lru=allow_lru))
 

@@ -35,6 +35,7 @@ _CANON_DTYPE: Dict[str, str] = {
     "u8": "uint8", "uint8": "uint8", "fp8": "float8_e4m3fn", "float8_e4m3fn": "float8_e4m3fn",
     "float8_e5m2": "float8_e5m2", "bool": "bool",
 }
+_BLOCK_GATHER_CACHE: Dict[Tuple[int, Any, str], Any] = {}
 _BLOCK_SCATTER_CACHE: Dict[Tuple[int, Any], Any] = {}
 _SPMD_SCATTER_CACHE: Dict[Tuple[int, Any, bool, int, int], Any] = {}
 _SCATTER_CACHE_LOCK = threading.Lock()
@@ -52,12 +53,48 @@ def get_layer_io_lock(tag: Any, layer: int) -> threading.Lock:
         return lk
 
 
+_WIRE_BUCKETS: Tuple[int, ...] = (1, 4, 16, 64, 128, 256, 512)
+
+
+def _wire_bucket_cap(n: int) -> int:
+    cnt = max(1, int(n))
+    for b in _WIRE_BUCKETS:
+        if cnt <= b:
+            return b
+    return 1 << (cnt - 1).bit_length()
+
+
+def _get_block_gather_jit(jax_mod: Any, sharding: Any, dtype: Any) -> Any:
+    key = (id(jax_mod), sharding, str(dtype))
+    with _SCATTER_CACHE_LOCK:
+        fn = _BLOCK_GATHER_CACHE[key] if key in _BLOCK_GATHER_CACHE else None
+        if fn is None:
+            import jax.numpy as jnp
+
+            def _gather(a: Any, ix: Any) -> Any:
+                sub = a[ix]
+                if a.dtype == jnp.bfloat16:
+                    return jax_mod.lax.bitcast_convert_type(sub, jnp.uint16)
+                if a.dtype == jnp.float8_e4m3fn:
+                    return jax_mod.lax.bitcast_convert_type(sub, jnp.uint8)
+                return sub
+
+            fn = jax_mod.jit(_gather, out_shardings=sharding) if sharding is not None else jax_mod.jit(_gather)
+            if len(_BLOCK_GATHER_CACHE) < 128:
+                _BLOCK_GATHER_CACHE[key] = fn
+        return fn
+
+
 def _get_block_scatter_jit(jax_mod: Any, sharding: Any) -> Any:
     key = (id(jax_mod), sharding)
     with _SCATTER_CACHE_LOCK:
         fn = _BLOCK_SCATTER_CACHE[key] if key in _BLOCK_SCATTER_CACHE else None
         if fn is None:
-            fn = jax_mod.jit(lambda a, ix, v: a.at[ix].set(v), donate_argnums=(0,), out_shardings=sharding)
+            def _scatter(a: Any, ix: Any, v: Any) -> Any:
+                val = jax_mod.lax.bitcast_convert_type(v, a.dtype) if v.dtype != a.dtype else v
+                return a.at[ix].set(val, mode="drop")
+
+            fn = jax_mod.jit(_scatter, donate_argnums=(0,)) if sharding is None else jax_mod.jit(_scatter, donate_argnums=(0,), out_shardings=sharding)
             if len(_BLOCK_SCATTER_CACHE) < 128:
                 _BLOCK_SCATTER_CACHE[key] = fn
         return fn
@@ -74,7 +111,7 @@ def _get_spmd_scatter_jit(jax_mod: Any, sharding: Any, slice_heads: bool, h0: in
             else:
                 def _scatter(a: Any, r_i: Any, l_i: Any, v: Any) -> Any:
                     return a.at[r_i, l_i].set(v)
-            fn = jax_mod.jit(_scatter, donate_argnums=(0,), out_shardings=sharding)
+            fn = jax_mod.jit(_scatter, donate_argnums=(0,)) if sharding is None else jax_mod.jit(_scatter, donate_argnums=(0,), out_shardings=sharding)
             if len(_SPMD_SCATTER_CACHE) < 128:
                 _SPMD_SCATTER_CACHE[key] = fn
         return fn
@@ -430,17 +467,24 @@ def read_device_blocks(
     if tag is not None and layer is not None:
         with get_layer_io_lock(tag, layer):
             return read_device_blocks(arr, idx_np)
-    idx = np.asarray(idx_np, dtype=np.int32)
+    idx = np.asarray(idx_np, dtype=np.int32).reshape(-1)
+    n_idx = int(idx.size)
     if type(arr) is np.ndarray:
         return np.ascontiguousarray(arr[idx]).tobytes()
+    if n_idx == 0:
+        return b""
     import jax
-    import jax.numpy as jnp
-    sub = arr[spmd_mesh.put_replicated_for_array(jax, arr, idx)]
-    if sub.dtype == jnp.bfloat16:
-        return np.ascontiguousarray(spmd_mesh.to_host_np(jax, jax.lax.bitcast_convert_type(sub, jnp.uint16))).tobytes()
-    if sub.dtype == jnp.float8_e4m3fn:
-        return np.ascontiguousarray(spmd_mesh.to_host_np(jax, jax.lax.bitcast_convert_type(sub, jnp.uint8))).tobytes()
-    return np.ascontiguousarray(spmd_mesh.to_host_np(jax, sub)).tobytes()
+
+    cap = _wire_bucket_cap(n_idx)
+    pad_idx = np.zeros((cap,), dtype=np.int32)
+    pad_idx[:n_idx] = idx
+    sh = arr_sharding(arr)
+    mesh = sharding_mesh(sh)
+    rep_sh = spmd_mesh.make_sharding(mesh, ()) if mesh is not None else sh
+    idx_dev = spmd_mesh.put_replicated_for_array(jax, arr, pad_idx)
+    out_dev = _get_block_gather_jit(jax, rep_sh, arr.dtype)(arr, idx_dev)
+    host_np = np.asarray(spmd_mesh.to_host_np(jax, out_dev))[:n_idx]
+    return np.ascontiguousarray(host_np).tobytes()
 
 
 def write_device_blocks(
@@ -451,7 +495,8 @@ def write_device_blocks(
         with get_layer_io_lock(tag, layer):
             return write_device_blocks(arr, idx_np, raw, block_shape, count=count)
     idx = np.asarray(idx_np, dtype=np.int32)
-    tshp = (int(idx.size) if count is None else int(count),) + tuple(int(d) for d in (arr.shape[1:] if block_shape is None else block_shape))
+    n_idx = int(idx.size)
+    tshp = (n_idx if count is None else int(count),) + tuple(int(d) for d in (arr.shape[1:] if block_shape is None else block_shape))
     if type(arr) is np.ndarray:
         out = np.array(arr, copy=True)
         out[idx] = np.frombuffer(raw, dtype=arr.dtype).reshape(tshp)
@@ -459,16 +504,53 @@ def write_device_blocks(
     import jax
     import jax.numpy as jnp
     sh = arr_sharding(arr)
-    mesh = sharding_mesh(sh)
-    idx_dev = spmd_mesh.put_replicated_for_array(jax, arr, idx)
     dt = arr.dtype
-    if dt == jnp.bfloat16:
-        upd = jax.lax.bitcast_convert_type(spmd_mesh.put_replicated_for_array(jax, arr, np.frombuffer(raw, dtype=np.uint16).reshape(tshp)), jnp.bfloat16)
-    elif dt == jnp.float8_e4m3fn:
-        upd = jax.lax.bitcast_convert_type(spmd_mesh.put_replicated_for_array(jax, arr, np.frombuffer(raw, dtype=np.uint8).reshape(tshp)), jnp.float8_e4m3fn)
-    else:
-        upd = spmd_mesh.put_replicated_for_array(jax, arr, np.frombuffer(raw, dtype=np.dtype(str(dt))).reshape(tshp))
-    return _get_block_scatter_jit(jax, sh)(arr, idx_dev, upd) if mesh is not None else arr.at[idx_dev].set(upd)
+    raw_dt = np.uint16 if dt == jnp.bfloat16 else (np.uint8 if dt == jnp.float8_e4m3fn else np.dtype(str(dt)))
+    val_np = np.frombuffer(raw, dtype=raw_dt).reshape(tshp)
+    can_bucket = (count is None or int(count) == n_idx) and n_idx > 0
+    if can_bucket:
+        cap = _wire_bucket_cap(n_idx)
+        pad_idx = np.full((cap,), int(arr.shape[0]), dtype=np.int32)
+        pad_idx[:n_idx] = idx
+        if cap != n_idx:
+            pad_val = np.zeros((cap, *tshp[1:]), dtype=raw_dt)
+            pad_val[:n_idx] = val_np
+            val_np, idx = pad_val, pad_idx
+        else:
+            idx = pad_idx
+    idx_dev = spmd_mesh.put_replicated_for_array(jax, arr, idx)
+    upd_raw = spmd_mesh.put_replicated_for_array(jax, arr, np.ascontiguousarray(val_np))
+    if sh is not None:
+        return _get_block_scatter_jit(jax, sh)(arr, idx_dev, upd_raw)
+    upd = jax.lax.bitcast_convert_type(upd_raw, dt) if upd_raw.dtype != dt else upd_raw
+    return arr.at[idx_dev].set(upd, mode="drop")
+
+
+def prewarm_device_blocks_write(arr: Any, buckets: Sequence[int] = (1, 4, 16, 64), *, warm_read: bool = True) -> Any:
+    if arr is None or type(arr) is np.ndarray or not is_jax_array(arr):
+        return arr
+    import jax
+    import jax.numpy as jnp
+    sh = arr_sharding(arr)
+    if sh is None:
+        return arr
+    mesh = sharding_mesh(sh)
+    dt, blk_shp = arr.dtype, tuple(int(d) for d in arr.shape[1:])
+    raw_dt = np.uint16 if dt == jnp.bfloat16 else (np.uint8 if dt == jnp.float8_e4m3fn else np.dtype(str(dt)))
+    rep_sh = spmd_mesh.make_sharding(mesh, ()) if mesh is not None else sh
+    scatter = _get_block_scatter_jit(jax, sh)
+    gather = _get_block_gather_jit(jax, rep_sh, dt) if warm_read else None
+    cur, ready = arr, []
+    for cap in sorted({max(1, int(b)) for b in buckets}):
+        w_ix = spmd_mesh.put_replicated_for_array(jax, cur, np.full((cap,), int(cur.shape[0]), dtype=np.int32))
+        upd = spmd_mesh.put_replicated_for_array(jax, cur, np.zeros((cap, *blk_shp), dtype=raw_dt))
+        cur = scatter(cur, w_ix, upd)
+        if gather is not None:
+            r_ix = spmd_mesh.put_replicated_for_array(jax, cur, np.zeros((cap,), dtype=np.int32))
+            ready.append(gather(cur, r_ix))
+    ready.append(cur)
+    jax.block_until_ready(ready)
+    return cur
 
 
 def read_slice_bf16_u16(arr: Any, idx_np: np.ndarray) -> np.ndarray:
@@ -493,14 +575,13 @@ def write_slice_bf16_u16(arr: Any, idx_np: np.ndarray, host_u16: np.ndarray) -> 
     import jax
     import jax.numpy as jnp
     sh, idx_dev = arr_sharding(arr), spmd_mesh.put_replicated_for_array(jax, arr, idx)
-    mesh = sharding_mesh(sh)
     if arr.dtype == jnp.bfloat16:
         upd = jax.lax.bitcast_convert_type(spmd_mesh.put_replicated_for_array(jax, arr, np.ascontiguousarray(host_u16, dtype=np.uint16)), jnp.bfloat16)
     else:
         upd = spmd_mesh.put_replicated_for_array(jax, arr, bf16_u16_to_f32(host_u16))
         if upd.dtype != arr.dtype:
             upd = upd.astype(arr.dtype)
-    return _get_block_scatter_jit(jax, sh)(arr, idx_dev, upd) if mesh is not None else arr.at[idx_dev].set(upd)
+    return _get_block_scatter_jit(jax, sh)(arr, idx_dev, upd) if sh is not None else arr.at[idx_dev].set(upd)
 
 
 def pack_mha_rpa_bf16(k_u16: np.ndarray, v_u16: np.ndarray, tp_rank: int = 0, tp_size: int = 1) -> bytes:

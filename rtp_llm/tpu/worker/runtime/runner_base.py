@@ -496,12 +496,16 @@ class SampledOutputFuture(MultiTensorFuture):
         sampled_tokens: Any = None,
         sampled_probs: Any = None,
         skip_aux_wire: bool = False,
+        logits_rows: Optional[int] = None,
+        sampled_rows: Optional[int] = None,
     ) -> None:
         super().__init__(hidden, aux)
         self._logits_fut = None if logits is None else ensure_future(logits)
         self._sampled_tokens_fut = None if sampled_tokens is None else ensure_future(sampled_tokens)
         self._sampled_probs_fut = None if sampled_probs is None else ensure_future(sampled_probs)
         self._skip_aux_wire = bool(skip_aux_wire)
+        self._logits_rows = None if logits_rows is None else max(0, int(logits_rows))
+        self._sampled_rows = None if sampled_rows is None else max(0, int(sampled_rows))
         self._cached_extra: Optional[Dict[str, Any]] = None
 
     def is_ready(self) -> bool:
@@ -524,12 +528,14 @@ class SampledOutputFuture(MultiTensorFuture):
         return super().aux_wire(total_tokens)
 
     @staticmethod
-    def _encode_output_wire(fut: Any) -> Tuple[bytes, str, List[int]]:
+    def _encode_output_wire(fut: Any, max_rows: Optional[int] = None) -> Tuple[bytes, str, List[int]]:
         import numpy as np
         from . import bf16_wire
 
         fut.block_until_ready()
         arr = fut.device_get()
+        if max_rows is not None and int(arr.shape[0]) > int(max_rows):
+            arr = arr[: int(max_rows)]
         dt_name = str(arr.dtype).lower()
         if "bfloat16" in dt_name:
             u16 = bf16_wire.as_bf16_u16(arr)
@@ -549,11 +555,11 @@ class SampledOutputFuture(MultiTensorFuture):
                 return dict(self._cached_extra)
             out: Dict[str, Any] = {}
             if self._logits_fut is not None:
-                out[OUTPUT_LOGITS] = self._encode_output_wire(self._logits_fut)
+                out[OUTPUT_LOGITS] = self._encode_output_wire(self._logits_fut, self._logits_rows)
             if self._sampled_tokens_fut is not None:
-                out[OUTPUT_SAMPLED_TOKENS] = self._encode_output_wire(self._sampled_tokens_fut)
+                out[OUTPUT_SAMPLED_TOKENS] = self._encode_output_wire(self._sampled_tokens_fut, self._sampled_rows)
             if self._sampled_probs_fut is not None:
-                out[OUTPUT_SAMPLED_PROBS] = self._encode_output_wire(self._sampled_probs_fut)
+                out[OUTPUT_SAMPLED_PROBS] = self._encode_output_wire(self._sampled_probs_fut, self._sampled_rows)
             self._cached_extra = dict(out)
             return out
 

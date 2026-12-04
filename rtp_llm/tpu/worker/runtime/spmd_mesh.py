@@ -507,7 +507,8 @@ def zero_copy_mesh_alias(arr: Any, mesh: Any, spec_tuple: Tuple[Any, ...]) -> An
     if arr.sharding == target:
         return arr
     shards = arr.addressable_shards
-    if [s.device for s in shards] == list(target.addressable_devices):
+    by_dev = {s.device: s for s in shards}
+    if len(by_dev) == len(shards) and set(by_dev) == set(target.addressable_devices):
         tidx = target.addressable_devices_indices_map(arr.shape)
         if all(s.index == tidx[s.device] for s in shards):
             return jax.make_array_from_single_device_arrays(arr.shape, target, [s.data for s in shards])

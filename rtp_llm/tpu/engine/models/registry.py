@@ -437,10 +437,13 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
         from rtp_llm.tpu.engine.config.tpu_config import _CONFIG_STATE, TPU_WORKER_INIT_CONFIG_ENV
         import json as _json
         sdt, cdt = self._qwen35_linear_dtypes()
+        mc = self.model_config
+        mcb = int(mc._tpu_max_context_batch_size) if ("_tpu_max_context_batch_size" in dir(mc) and int(mc._tpu_max_context_batch_size or 0) > 0) else (int(mc.max_context_batch_size) if ("max_context_batch_size" in dir(mc) and int(mc.max_context_batch_size or 0) > 0) else 0)
+        env_s = str(_mv(os.environ, "RTP_LLM_TPU_PREFILL_S_MAX") or "").strip()
+        extra_init = {"ssm_state_dtype": sdt, "conv_state_dtype": cdt, **({"max_context_batch_size": mcb} if mcb > 0 else {}), **({"prefill_s_max": int(env_s)} if env_s else {})}
         if (act := _CONFIG_STATE.active) is not None:
             prev = dict(act.worker_init_config)
-            act.worker_init_config.setdefault("ssm_state_dtype", sdt)
-            act.worker_init_config.setdefault("conv_state_dtype", cdt)
+            for k, v in extra_init.items(): act.worker_init_config.setdefault(k, v)
             try: super()._ensure_worker_ready()
             finally:
                 act.worker_init_config.clear()
@@ -448,8 +451,7 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
             return
         prev_env = _mv(os.environ, TPU_WORKER_INIT_CONFIG_ENV)
         frag = _json.loads(prev_env) if prev_env else {}
-        frag.setdefault("ssm_state_dtype", sdt)
-        frag.setdefault("conv_state_dtype", cdt)
+        for k, v in extra_init.items(): frag.setdefault(k, v)
         os.environ[TPU_WORKER_INIT_CONFIG_ENV] = _json.dumps(frag, sort_keys=True)
         try: super()._ensure_worker_ready()
         finally:
@@ -458,6 +460,10 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
     @classmethod
     def configure_engine_config(cls, engine_config, model_config) -> None:
         from rtp_llm.tpu.engine.config.tpu_config import apply_qwen35_mixed_scheduler_default
+        rc = engine_config.runtime_config if (engine_config is not None and "runtime_config" in dir(engine_config)) else None
+        fifo = rc.fifo_scheduler_config if (rc is not None and "fifo_scheduler_config" in dir(rc)) else None
+        mcb = int(fifo.max_context_batch_size or 0) if (fifo is not None and "max_context_batch_size" in dir(fifo)) else 0
+        if mcb > 0 and model_config is not None: model_config._tpu_max_context_batch_size = mcb
         apply_qwen35_mixed_scheduler_default(model_type=model_config.model_type, role_type=engine_config.pd_sep_config.role_type, parallelism_config=engine_config.parallelism_config, sp_config=engine_config.sp_config, runtime_config=engine_config.runtime_config, model_config=model_config)
         super().configure_engine_config(engine_config, model_config)
     @classmethod
@@ -516,8 +522,9 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
                 if [int(v) for v in shape] != [int(v) for v in exp]: raise RuntimeError(f"kv_pool shape drift: worker={list(shape)} vs expected={list(exp)}")
         _check_parallel_state(self, runner_state, "qwen35")
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
+        st = self._last_runner_state or {}
         cap = self._last_runner_mtp_enabled() or (self.model_config is not None and (int(self.model_config.num_nextn_predict_layers or 0) > 0 or int(self.model_config.gen_num_per_cycle or 0) > 1)) or is_sp_config_active(self.sp_config)
-        return TpuProxyExtraArgs(kv_cache_tag="full", kv_cache_head_dim=int(self.model_config.attn_config.size_per_head or 256), capture_aux_hidden=cap, supports_pd_prefix_cache=True, max_prefill_tokens=self._resolved_max_prefill_tokens(), native_pd=self._native_pd_extra_options(expected_block_bytes=self._qwen35_expected_block_bytes()))
+        return TpuProxyExtraArgs(kv_cache_tag="full", kv_cache_head_dim=int(self.model_config.attn_config.size_per_head or 256), capture_aux_hidden=cap, supports_pd_prefix_cache=True, max_prefill_tokens=self._resolved_max_prefill_tokens(), native_pd=self._native_pd_extra_options(expected_block_bytes=self._qwen35_expected_block_bytes()), supports_device_lm_head=bool(_mv(st, "supports_device_lm_head", False)), supports_device_sampling=bool(_mv(st, "supports_device_sampling", False)))
 
 class TpuQwen35MoeModel(_TpuQwen35EngineMixin, Qwen35Moe): _qwen35_family_moe = True
 class TpuQwen35DenseModel(_TpuQwen35EngineMixin, Qwen35Dense): _qwen35_family_moe = False
@@ -648,15 +655,7 @@ class TpuQwen38Model(TpuEngineFaceBase, Qwen4Exp):
         _check_parallel_state(self, runner_state, "qwen38")
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         st = self._last_runner_state or {}
-        return TpuProxyExtraArgs(
-            kv_cache_tag="full",
-            kv_cache_head_dim=_head_dim_value(self.model_config),
-            capture_aux_hidden=self._last_runner_mtp_enabled(),
-            supports_pd_prefix_cache=True,
-            native_pd=self._native_pd_extra_options(),
-            supports_device_lm_head=bool(_mv(st, "supports_device_lm_head", False)),
-            supports_device_sampling=bool(_mv(st, "supports_device_sampling", False)),
-        )
+        return TpuProxyExtraArgs(kv_cache_tag="full", kv_cache_head_dim=_head_dim_value(self.model_config), capture_aux_hidden=self._last_runner_mtp_enabled(), supports_pd_prefix_cache=True, native_pd=self._native_pd_extra_options(), supports_device_lm_head=bool(_mv(st, "supports_device_lm_head", False)), supports_device_sampling=bool(_mv(st, "supports_device_sampling", False)))
 
 class TpuMtpDraftQwen38ProxyModel(TpuMtpDraftProxyBase):
     _spec_error_cls, hidden_geometry, supports_draft_kv_sync = TpuQwen38SpecConfigError, None, True

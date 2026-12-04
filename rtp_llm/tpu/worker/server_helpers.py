@@ -189,6 +189,14 @@ def _is_transient_accept_error(exc: OSError) -> bool:
 
 
 def _sync_kv_write_completion(runner: Any, layers: Optional[List[int]], tag: Any) -> None:
+    from .server import RunnerBase
+
+    if type(runner).kv_wait_ready is not RunnerBase.kv_wait_ready:
+        if tag is not None and runner.accepts_kv_tag:
+            runner.kv_wait_ready(layers, tag=tag)
+        else:
+            runner.kv_wait_ready(layers)
+        return
     cache_layers = runner.kv_layers(tag=tag) if (tag is not None and runner.accepts_kv_tag) else None
     if cache_layers is None and runner.kv is not None:
         cache_layers = runner.kv.layers

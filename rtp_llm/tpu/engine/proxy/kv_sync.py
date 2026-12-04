@@ -227,7 +227,7 @@ def _chunk_mib(cfg: Any = None) -> int:
 
 
 def _stream_count(cfg: Any = None) -> int:
-    return _bounded_int_cfg(cfg, CFG_STREAMS, 1, 16)
+    return _bounded_int_cfg(cfg, CFG_STREAMS, 4, 16)
 
 
 @dataclass(frozen=True)
@@ -266,6 +266,17 @@ class _PrefillExportTracker:
             for key in [k for k in self._entries if k[0] == rid]:
                 self._entries.pop(key, None)
 
+    def exported_blocks_for_request(self, request_id: int) -> Dict[str, Set[int]]:
+        rid = int(request_id)
+        out: Dict[str, Set[int]] = {}
+        with self._lock:
+            for (r, tag, _occ), prog in self._entries.items():
+                if r == rid and prog.complete_blocks:
+                    if tag not in out:
+                        out[tag] = set()
+                    out[tag].update(int(b) for b in prog.complete_blocks)
+        return out
+
     def invalidate_blocks(self, block_ids: Sequence[int]) -> None:
         bset = {int(b) for b in block_ids if int(b) != -1}
         if not bset:
@@ -287,6 +298,8 @@ class NativePdBridge:
         self._io_cv = threading.Condition()
         self._active_io_blocks: Set[Tuple[str, int]] = set()
         self._active_io_conns = 0
+        self._stream_pool: List[Any] = []
+        self._batch_kv_layers: Optional[bool] = None
         self._prefill_export_tracker = _PrefillExportTracker()
         self.enabled, self.role, self.tp_rank = False, None, 0
         self.tp_size = self.cp_size = self.dp_size = self.ep_size = self.pp_size = self.world_size = 1
@@ -295,6 +308,22 @@ class NativePdBridge:
     def configure(self, model, role):
         from .parallel import configure_bridge
         configure_bridge(self, model, role)
+        pm = model.py_model if (model is not None and "py_model" in dir(model)) else None
+        if pm is not None and "supports_pd_prefix_cache" in dir(pm):
+            self._batch_kv_layers = bool(pm.supports_pd_prefix_cache)
+        else:
+            self._batch_kv_layers = None
+
+    def close(self) -> None:
+        conns: List[Any] = []
+        with self._lock:
+            if self._client is not None and not self._client_injected:
+                conns.append(self._client)
+                self._client = None
+            conns.extend(self._stream_pool)
+            self._stream_pool.clear()
+        for c in conns:
+            c.close()
 
     def _check_healthy(self):
         _req(self._poisoned is None, f"native TPU PD import failed; restart the worker and engine before reuse: {self._poisoned}")
@@ -339,6 +368,33 @@ class NativePdBridge:
 
     def _new_stream_client(self):
         return WorkerClient(*self._worker_addr)
+
+    def _acquire_stream_client(self):
+        with self._lock:
+            if self._stream_pool:
+                return self._stream_pool.pop()
+        return self._new_stream_client()
+
+    def _release_stream_clients(self, leased: Sequence[Any], *, ok: bool) -> None:
+        if ok:
+            excess: List[Any] = []
+            with self._lock:
+                for c in leased:
+                    if len(self._stream_pool) < _MAX_IO_CONNS:
+                        self._stream_pool.append(c)
+                    else:
+                        excess.append(c)
+            for c in excess:
+                c.close()
+            return
+        with self._lock:
+            pooled = list(self._stream_pool)
+            self._stream_pool.clear()
+        seen: Set[int] = set()
+        for c in (*leased, *pooled):
+            if id(c) not in seen:
+                seen.add(id(c))
+                c.close()
 
     def _locked(self, fn):
         return fn(self._prepare_conn())
@@ -423,7 +479,23 @@ class NativePdBridge:
                 for e in plan.entries:
                     _req(e.total_wire_block_bytes == int(exp), f"native TPU PD block byte mismatch for tag {plan.tag!r} (worker={wt!r}, layer={e.layer_id}): host={e.total_wire_block_bytes} vs worker={int(exp)}")
 
-    def _run_io(self, *, allowed_roles: Tuple[str, ...], timeout_ms: float, plans_fn, blocks_for, chunk_fn, tag_map, on_staged, poison_on_err: bool, log_prefix: str, expected_by_tag: Optional[Mapping[str, int]] = None):
+    def _group_plan_entries(self, plan: GroupLayerPlan, *, tag_map: Optional[Mapping[str, str]], expected_by_tag: Optional[Mapping[str, int]]) -> List[Tuple[Optional[str], Tuple[LayerViewEntry, ...]]]:
+        wt = tag_map[plan.tag] if (tag_map and plan.tag in tag_map) else plan.tag
+        exp_b = expected_by_tag[wt] if (expected_by_tag and wt in expected_by_tag) else None
+        entries = [e._replace(expected_block_bytes=int(exp_b)) if exp_b is not None else e for e in plan.entries]
+        batch_ok = (self._batch_kv_layers is True) or (self._batch_kv_layers is None and len(entries) > 8)
+        if not batch_ok or len(entries) <= 1:
+            return [(self._wire_tag_for(plan, e, tag_map=tag_map), (e,)) for e in entries]
+        grouped: Dict[Tuple[Optional[str], int, Optional[int]], List[LayerViewEntry]] = OrderedDict()
+        for e in entries:
+            wtag = self._wire_tag_for(plan, e, tag_map=tag_map)
+            sig = (wtag, e.total_wire_block_bytes, e.expected_block_bytes)
+            if sig not in grouped:
+                grouped[sig] = []
+            grouped[sig].append(e)
+        return [(sig[0], tuple(es)) for sig, es in grouped.items()]
+
+    def _run_io(self, *, allowed_roles: Tuple[str, ...], timeout_ms: float, plans_fn, blocks_for, chunk_fn, tag_map, on_staged, poison_on_err: bool, log_prefix: str, expected_by_tag: Optional[Mapping[str, int]] = None, defer_final_sync: bool = False):
         role_ok = self.role in allowed_roles and (self.enabled or self.role == "PDFUSION")
         _req(role_ok, f"native TPU PD requires a configured {'/'.join(allowed_roles)} bridge")
         with self._lock:
@@ -432,23 +504,37 @@ class NativePdBridge:
         started, deadline = time.monotonic(), time.monotonic() + timeout_ms / 1000.0
         reserved_keys: Set[Tuple[str, int]] = set()
         reserved_conns = writes_started = writes_acked = 0
+        leased: List[Any] = []
+        io_ok = False
         try:
-            plans, cmib, streams, units, tb, tl, fresh, flock = plans_fn(), _chunk_mib(), _stream_count(), [], 0, 0, [], threading.Lock()
+            plans, cmib, streams, units, tb, tl, flock = plans_fn(), _chunk_mib(), _stream_count(), [], 0, 0, threading.Lock()
             io_keys: Set[Tuple[str, int]] = set()
             for p in plans:
                 nb = normalize_blocks(blocks_for(p), p.capacity)
+                if not nb:
+                    continue
                 tb, tl = tb + len(nb), tl + len(p.entries)
                 for b in nb:
                     io_keys.add((p.tag, b))
-                wt = tag_map[p.tag] if (tag_map and p.tag in tag_map) else p.tag
-                exp_b = expected_by_tag[wt] if (expected_by_tag and wt in expected_by_tag) else None
-                for e in p.entries:
-                    ee = e._replace(expected_block_bytes=int(exp_b)) if exp_b is not None else e
-                    units.append((p, ee, chunk_blocks(nb, cmib, ee.total_wire_block_bytes)))
+                for wtag, grp in self._group_plan_entries(p, tag_map=tag_map, expected_by_tag=expected_by_tag):
+                    chunks = chunk_blocks(nb, cmib, max(1, len(grp) * grp[0].total_wire_block_bytes))
+                    if chunks:
+                        units.append((p, grp, wtag, chunks))
 
-            eff_streams = 1 if streams <= 1 else min(streams, _MAX_IO_CONNS)
+            final_op: Any = None
+            total_chunks = sum(len(u[3]) for u in units)
+            if defer_final_sync and total_chunks > 1:
+                pick = next((idx for idx in range(len(units) - 1, -1, -1) if units[idx][0].layout == LAYOUT_MHA), len(units) - 1)
+                pf, gf, wtf, chs = units[pick]
+                last_ch = chs.pop()
+                final_op = (pf, gf, wtf, last_ch, not chs)
+                if not chs:
+                    units.pop(pick)
+
+            raw_st = cfg_value(None, CFG_STREAMS)
+            eff_streams = 1 if (streams <= 1 or (self._client_injected and (raw_st is None or not str(raw_st).strip()))) else min(streams, _MAX_IO_CONNS)
             stream_limit = 0 if not units else min(eff_streams, len(units))
-            need_conns = max(0, stream_limit - (1 if self._client_injected else 0))
+            need_conns = max(0, max(stream_limit, 1 if final_op is not None else 0) - (1 if self._client_injected else 0))
             self._acquire_io_reservation(io_keys, need_conns, deadline)
             reserved_keys, reserved_conns = io_keys, need_conns
             with self._lock:
@@ -457,33 +543,41 @@ class NativePdBridge:
             def _cfor(i: int):
                 if i == 0 and primary_client is not None:
                     return primary_client
-                c = self._new_stream_client()
+                c = self._acquire_stream_client()
                 with flock:
-                    fresh.append(c)
+                    leased.append(c)
                 return c
 
-            def _handle(client, unit):
+            def _exec_chunk(client: Any, grp: Tuple[LayerViewEntry, ...], ch: List[int], wtag: Optional[str], wait_sync: bool) -> int:
                 nonlocal writes_started, writes_acked
-                plan, entry, chunks = unit
-                wtag = self._wire_tag_for(plan, entry, tag_map=tag_map)
-                ub = 0
-                for ch in chunks:
-                    if poison_on_err:
-                        with flock:
-                            writes_started += 1
-                    ub += chunk_fn(client, entry, ch, wtag, deadline)
-                    if poison_on_err:
-                        with flock:
-                            writes_acked += 1
-                if on_staged is not None:
-                    on_staged(entry.layer_id)
+                if poison_on_err:
+                    with flock:
+                        writes_started += 1
+                nbytes = chunk_fn(client, grp, ch, wtag, deadline, wait_sync)
+                if poison_on_err:
+                    with flock:
+                        writes_acked += 1
+                return nbytes
+
+            def _handle(client, unit):
+                plan, grp, wtag, chunks = unit
+                wait_sync = (not defer_final_sync) or (total_chunks == 1)
+                ub = sum(_exec_chunk(client, grp, ch, wtag, wait_sync) for ch in chunks)
+                if on_staged is not None and not (final_op is not None and final_op[1] is grp):
+                    for entry in grp:
+                        on_staged(entry.layer_id)
                 return ub, len(chunks)
 
-            try:
-                res = run_units(units, stream_count=stream_limit or 1, client_for=_cfor, handle=_handle)
-            finally:
-                for c in fresh:
-                    c.close()
+            res = run_units(units, stream_count=stream_limit or 1, client_for=_cfor, handle=_handle) if units else []
+            if final_op is not None:
+                _pf, gf, wtf, last_ch, _fire_staged = final_op
+                c_last = primary_client if primary_client is not None else _cfor(0)
+                ub_f = _exec_chunk(c_last, gf, last_ch, wtf, True)
+                if on_staged is not None:
+                    for entry in gf:
+                        on_staged(entry.layer_id)
+                res.append((ub_f, 1))
+            io_ok = True
             moved, rpcs, el = sum(r[0] for r in res), sum(r[1] for r in res), time.monotonic() - started
             print(f"[native-pd] {log_prefix}={tb} layers={tl} bytes={moved} rpcs={rpcs} wall_s={el:.3f} rate_MiB_s={moved / el / 1048576.0 if moved and el > 0 else 0.0:.1f}", flush=True)
         except Exception as exc:
@@ -491,14 +585,22 @@ class NativePdBridge:
                 self.poison(str(exc))
             raise
         finally:
+            self._release_stream_clients(leased, ok=io_ok)
             self._release_io_reservation(reserved_keys, reserved_conns)
 
-    def _read_chunk(self, c: Any, e: LayerViewEntry, ch: List[int], wtag: Optional[str], dl: float) -> int:
-        params: Dict[str, Any] = {"blocks": ch, "layers": [e.layer_id]}
+    def _read_chunk(self, c: Any, grp: Any, ch: List[int], wtag: Optional[str], dl: float, _wait_sync: bool = False) -> int:
+        entries = grp if type(grp) is tuple else (grp,)
+        params: Dict[str, Any] = {"blocks": ch, "layers": [e.layer_id for e in entries]}
         if wtag is not None:
             params["tag"] = wtag
         raw = c.send_request(METHOD_KV_READ, params, timeout=self._remaining(dl))
-        unpack_wire_chunk(e, ch, raw)
+        if len(entries) == 1:
+            unpack_wire_chunk(entries[0], ch, raw)
+            return len(raw)
+        _req(type(raw) is bytes and len(raw) % len(entries) == 0, "native TPU PD batched export returned an invalid byte count")
+        step = len(raw) // len(entries)
+        for idx, e in enumerate(entries):
+            unpack_wire_chunk(e, ch, raw[idx * step : (idx + 1) * step])
         return len(raw)
 
     def export_prefill(self, kv_cache, blocks, timeout_ms, on_layer_staged=None, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None, expected_by_tag=None):
@@ -515,13 +617,25 @@ class NativePdBridge:
             if request_id is not None:
                 self._prefill_export_tracker.clear_request(int(request_id))
             return 0
+        done_by_tag = self._prefill_export_tracker.exported_blocks_for_request(int(request_id)) if request_id is not None else {}
         def _plans():
             ps = resolve_transfer_plans(kv_cache, tag=tag, head_dim=head_dim, tags=list(blocks_by_tag.keys()) if (tags is None and tag is None) else tags, layout=layout)
             allowed = {p.tag for p in ps}
             _req(not ((tag is None or tags is not None) and (set(blocks_by_tag) - allowed)), "native TPU PD local-cache export contains an unknown cache group")
             _req(not (tag is not None and tags is None and (allowed - set(blocks_by_tag))), "native TPU PD local-cache export missing requested cache group")
             return ps
-        self._run_io(allowed_roles=("PREFILL", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []), chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks", expected_by_tag=expected_by_tag)
+        ps_chk = _plans()
+        def _filtered_blocks(p: GroupLayerPlan) -> List[int]:
+            raw_b = blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []
+            if not done_by_tag:
+                return raw_b
+            done = done_by_tag[p.tag] if p.tag in done_by_tag else (done_by_tag["default"] if (len(ps_chk) == 1 and "default" in done_by_tag) else None)
+            return [b for b in raw_b if int(b) not in done] if done else raw_b
+        if done_by_tag and all(not normalize_blocks(_filtered_blocks(p), p.capacity) for p in ps_chk):
+            if request_id is not None:
+                self._prefill_export_tracker.clear_request(int(request_id))
+            return 0
+        self._run_io(allowed_roles=("PREFILL", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=_filtered_blocks, chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks", expected_by_tag=expected_by_tag)
         if request_id is not None:
             self._prefill_export_tracker.clear_request(int(request_id))
 
@@ -532,15 +646,16 @@ class NativePdBridge:
             _req(not ((tag is None or tags is not None) and (set(blocks_by_tag) - allowed)), "native TPU PD import contains an unknown cache group")
             _req(not (tag is not None and tags is None and (allowed - set(blocks_by_tag))), "native TPU PD import missing requested cache group")
             return ps
-        def _write(c, e, ch, wtag, dl):
-            raw = pack_wire_chunk(e, ch)
-            params: Dict[str, Any] = {"blocks": ch, "layers": [e.layer_id], "payload": raw, "wait_for_completion": True}
+        def _write(c, grp, ch, wtag, dl, wait_sync: bool):
+            entries = grp if type(grp) is tuple else (grp,)
+            raw = b"".join(pack_wire_chunk(e, ch) for e in entries)
+            params: Dict[str, Any] = {"blocks": ch, "layers": [e.layer_id for e in entries], "payload": raw, "wait_for_completion": bool(wait_sync)}
             if wtag is not None:
                 params["tag"] = wtag
             res = c.send_request(METHOD_KV_WRITE, params, timeout=self._remaining(dl))
-            _req(type(res) is dict and ("written" in res and res["written"] == len(raw)) and ("completed" in res and res["completed"] is True), "native TPU PD worker did not acknowledge completed KV import")
+            _req(type(res) is dict and ("written" in res and res["written"] == len(raw)) and ((not wait_sync) or ("completed" in res and res["completed"] is True)), "native TPU PD worker did not acknowledge completed KV import")
             return len(raw)
-        self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []), chunk_fn=_write, tag_map=tag_map, on_staged=None, poison_on_err=True, log_prefix=f"request={request_id} imported_blocks")
+        self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []), chunk_fn=_write, tag_map=tag_map, on_staged=None, poison_on_err=True, log_prefix=f"request={request_id} imported_blocks", defer_final_sync=True)
         self._prefill_export_tracker.invalidate_blocks([b for blks in blocks_by_tag.values() for b in blks])
 
 

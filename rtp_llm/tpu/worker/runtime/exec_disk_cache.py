@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import hashlib
+import inspect
 import json
 import os
 import pickle
 import shutil
 import threading
+import types
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from . import compile_cache
@@ -111,18 +114,43 @@ def _jaxlib_version() -> str:
         return "unknown"
 
 
+def _is_partition_spec(tobj: type) -> bool:
+    return tobj.__name__ in ("PartitionSpec", "P") and (tobj.__module__ == "jax" or tobj.__module__.startswith("jax."))
+
+
+def _pspec_sig(obj: Any, depth: int = 0) -> list[Any]:
+    d_spec = dir(obj)
+    parts = obj.partitions if "partitions" in d_spec else obj
+    sig: list[Any] = ["PartitionSpec", [_canon_sig(x, depth + 1) for x in parts]]
+    if "unreduced" in d_spec and obj.unreduced:
+        uk = str(obj.unreduced_kind) if ("unreduced_kind" in d_spec and obj.unreduced_kind is not None) else ""
+        sig.append(["unreduced", sorted(str(a) for a in obj.unreduced), uk])
+    if "reduced" in d_spec and obj.reduced:
+        sig.append(["reduced", sorted(str(a) for a in obj.reduced)])
+    return sig
+
+
 def _sharding_sig(sh: Any) -> Any:
     if sh is None:
         return "none"
     dset = dir(sh)
     if "mesh" in dset and "spec" in dset:
         mesh = sh.mesh
-        m_devs = tuple(int(d.id) for d in mesh.devices.flat) if "devices" in dir(mesh) else ()
-        m_axes = tuple(str(a) for a in mesh.axis_names) if "axis_names" in dir(mesh) else ()
-        m_shp = tuple(int(x) for x in mesh.devices.shape) if "devices" in dir(mesh) else ()
-        return ("named", repr(sh.spec), m_axes, m_shp, m_devs, str(sh.memory_kind) if "memory_kind" in dset else "")
+        m_dir = dir(mesh)
+        m_devs = tuple(int(d.id) for d in mesh.devices.flat) if "devices" in m_dir else ()
+        m_axes = tuple(str(a) for a in mesh.axis_names) if "axis_names" in m_dir else ()
+        m_shp = (
+            tuple(int(x) for x in mesh.devices.shape)
+            if "devices" in m_dir
+            else (tuple(int(x) for x in mesh.shape_tuple) if "shape_tuple" in m_dir else ())
+        )
+        m_at = tuple(str(t) for t in mesh.axis_types) if "axis_types" in m_dir else ()
+        spec_sig = _pspec_sig(sh.spec) if _is_partition_spec(type(sh.spec)) else repr(sh.spec)
+        return ("named", spec_sig, m_axes, m_shp, m_devs, m_at, str(sh.memory_kind) if "memory_kind" in dset else "")
     if "device_set" in dset:
         return ("devset", tuple(sorted(int(d.id) for d in sh.device_set)), str(sh.memory_kind) if "memory_kind" in dset else "")
+    if _is_partition_spec(type(sh)):
+        return _pspec_sig(sh)
     return repr(sh)
 
 
@@ -131,6 +159,8 @@ def _canon_obj(obj: Any) -> Any:
         return obj
     if type(obj) is bytes:
         return ("bytes", obj.hex())
+    if _is_partition_spec(type(obj)):
+        return _pspec_sig(obj)
     if type(obj) in (tuple, list):
         return [type(obj).__name__, [_canon_obj(x) for x in obj]]
     if type(obj) in (set, frozenset):
@@ -140,6 +170,171 @@ def _canon_obj(obj: Any) -> Any:
     if "_asdict" in dir(obj):
         return [type(obj).__name__, _canon_obj(obj._asdict())]
     return repr(obj)
+
+
+def _canon_sig(obj: Any, depth: int = 0) -> Any:
+    if depth > 12:
+        return ("depth_cap", type(obj).__qualname__)
+    tobj = type(obj)
+    if obj is None or tobj in (bool, int, str):
+        return obj
+    if tobj is float:
+        return repr(obj) if (obj != obj or obj in (float("inf"), float("-inf"))) else obj
+    if tobj is bytes:
+        return ("bytes", obj.hex())
+    if tobj is complex:
+        return ("complex", repr(obj.real), repr(obj.imag))
+    if tobj is slice:
+        return ("slice", _canon_sig(obj.start, depth + 1), _canon_sig(obj.stop, depth + 1), _canon_sig(obj.step, depth + 1))
+    if tobj is range:
+        return ("range", obj.start, obj.stop, obj.step)
+    if tobj is type:
+        return ("type", obj.__module__, obj.__qualname__)
+    if tobj is types.ModuleType:
+        return ("module", obj.__name__)
+    if _is_partition_spec(tobj):
+        return _pspec_sig(obj, depth)
+    if tobj in (tuple, list):
+        return [tobj.__name__, [_canon_sig(x, depth + 1) for x in obj]]
+    if tobj in (set, frozenset):
+        return [tobj.__name__, sorted(json.dumps(_canon_sig(x, depth + 1), sort_keys=True) for x in obj)]
+    if tobj is dict:
+        return [
+            [_canon_sig(k, depth + 1), _canon_sig(v, depth + 1)]
+            for k, v in sorted(obj.items(), key=lambda kv: json.dumps(_canon_sig(kv[0], depth + 1), sort_keys=True))
+        ]
+    if "_asdict" in dir(tobj) and "_fields" in dir(tobj):
+        return [tobj.__qualname__, _canon_sig(obj._asdict(), depth + 1)]
+    if "__dataclass_params__" in dir(tobj) and "__dataclass_fields__" in dir(tobj) and tobj.__dataclass_params__.frozen:
+        return [tobj.__qualname__, [[f, _canon_sig(tobj.__getattribute__(obj, f), depth + 1)] for f in tobj.__dataclass_fields__]]
+    if "_value_" in dir(obj) and "_name_" in dir(obj) and "__members__" in dir(tobj):
+        return [tobj.__qualname__, obj._name_, _canon_sig(obj._value_, depth + 1)]
+    if "shape" in dir(obj) and "dtype" in dir(obj):
+        return ("arr_shape", tuple(int(d) for d in obj.shape), str(obj.dtype))
+    if tobj.__name__.endswith("Sharding") and (tobj.__module__ == "jax" or tobj.__module__.startswith("jax.")):
+        return _sharding_sig(obj)
+    return ("obj", tobj.__module__, tobj.__qualname__)
+
+
+def _code_sig(code: types.CodeType, seen_codes: set[int]) -> Any:
+    cid = id(code)
+    if cid in seen_codes:
+        return ("code_ref", code.co_name)
+    seen_codes.add(cid)
+    consts = [_code_sig(c, seen_codes) if type(c) is types.CodeType else _canon_sig(c) for c in code.co_consts]
+    return [
+        code.co_name, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
+        code.co_flags, code.co_code.hex(), list(code.co_names), list(code.co_freevars), consts,
+    ]
+
+
+def _is_fn_like(obj: Any) -> bool:
+    d = dir(obj)
+    return "__code__" in d or "_fun" in d or type(obj) is functools.partial or ("__func__" in d and "__self__" in d)
+
+
+def _fn_code_sig(fn: Any, depth: int = 0, seen: Optional[set[int]] = None, seen_codes: Optional[set[int]] = None) -> Any:
+    if fn is None:
+        return "none"
+    seen = set() if seen is None else seen
+    seen_codes = set() if seen_codes is None else seen_codes
+    if depth > 6:
+        return ("depth_cap", type(fn).__qualname__)
+    fid = id(fn)
+    if fid in seen:
+        return ("fn_ref", type(fn).__qualname__)
+    seen.add(fid)
+    d = dir(fn)
+    if "_fun" in d and fn._fun is not fn:
+        ji = fn._jit_info if "_jit_info" in d else None
+        sa = tuple(int(i) for i in ji.static_argnums) if (ji is not None and "static_argnums" in dir(ji) and ji.static_argnums) else ()
+        sn = tuple(str(k) for k in ji.static_argnames) if (ji is not None and "static_argnames" in dir(ji) and ji.static_argnames) else ()
+        return ["jit", sa, sn, _fn_code_sig(fn._fun, depth + 1, seen, seen_codes)]
+    if type(fn) is functools.partial:
+        return ["partial", _fn_code_sig(fn.func, depth + 1, seen, seen_codes), _canon_sig(fn.args), _canon_sig(fn.keywords)]
+    if "__func__" in d and "__self__" in d:
+        return ["bound", _canon_sig(fn.__self__), _fn_code_sig(fn.__func__, depth + 1, seen, seen_codes)]
+    if "__code__" in d:
+        code = fn.__code__
+        cls_items = []
+        if "__closure__" in d and fn.__closure__:
+            for nm, cell in zip(code.co_freevars, fn.__closure__):
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    cls_items.append([nm, "empty_cell"])
+                    continue
+                vd = dir(val)
+                if nm == "axis_names" and "in_specs" in code.co_freevars and "out_specs" in code.co_freevars:
+                    continue
+                elif _is_fn_like(val):
+                    cls_items.append([nm, _fn_code_sig(val, depth + 1, seen, seen_codes)])
+                elif nm in ("in_specs", "out_specs", "check_vma", "check_rep"):
+                    cls_items.append([nm, _canon_sig(val)])
+                elif nm == "mesh" and "devices" in vd and "axis_names" in vd:
+                    m_at = tuple(str(t) for t in val.axis_types) if "axis_types" in vd else ()
+                    cls_items.append([nm, tuple(str(a) for a in val.axis_names), tuple(int(x) for x in val.devices.shape), tuple(int(x.id) for x in val.devices.flat), m_at])
+                elif type(val) in (list, dict, set):
+                    cls_items.append([nm, type(val).__name__])
+                else:
+                    cls_items.append([nm, _canon_sig(val)])
+        glob_fns = []
+        if depth < 3 and "__globals__" in d and type(fn.__globals__) is dict:
+            gl = fn.__globals__
+            fn_mod = str(gl["__name__"]) if "__name__" in gl else ""
+            names_set = set(code.co_names)
+            for nm in sorted(names_set):
+                if nm not in gl:
+                    continue
+                gv = gl[nm]
+                if type(gv) is types.ModuleType:
+                    mname = str(gv.__name__) if "__name__" in dir(gv) else ""
+                    if mname.startswith("rtp_llm."):
+                        for attr_nm in sorted(names_set):
+                            if attr_nm not in dir(gv):
+                                continue
+                            try:
+                                av = object.__getattribute__(gv, attr_nm)
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if _is_fn_like(av):
+                                glob_fns.append([f"{nm}.{attr_nm}", _fn_code_sig(av, depth + 2, seen, seen_codes)])
+                elif _is_fn_like(gv):
+                    gmod = str(gv.__module__) if "__module__" in dir(gv) else ""
+                    if gmod.startswith("rtp_llm.") or (fn_mod and gmod == fn_mod):
+                        glob_fns.append([nm, _fn_code_sig(gv, depth + 1, seen, seen_codes)])
+        defs = _canon_sig(fn.__defaults__) if "__defaults__" in d else None
+        kwdefs = _canon_sig(fn.__kwdefaults__) if "__kwdefaults__" in d else None
+        return ["fn", _code_sig(code, seen_codes), defs, kwdefs, cls_items, glob_fns]
+    if "__wrapped__" in d and fn.__wrapped__ is not fn:
+        return ["wrapped", _fn_code_sig(fn.__wrapped__, depth + 1, seen, seen_codes)]
+    tf = type(fn)
+    if "__call__" in dir(tf) and "__code__" in dir(tf.__call__):
+        return ["callable_cls", tf.__module__, tf.__qualname__, _fn_code_sig(tf.__call__, depth + 1, seen, seen_codes)]
+    return ("callable", tf.__module__, tf.__qualname__)
+
+
+def _extract_lowered_and_out_sig(
+    jm: Any, fn: Any, lowered: Any, out_tree: Any, out_avals: Any,
+) -> Tuple[str, Any, str]:
+    eff_lo = lowered if lowered is not None else (fn if (fn is not None and "out_tree" in dir(fn) and "as_text" in dir(fn)) else None)
+    if out_tree is not None:
+        ot_sig = str(out_tree) if type(out_tree).__name__ == "PyTreeDef" else str(jm.tree_util.tree_structure(out_tree))
+    elif eff_lo is not None and "out_tree" in dir(eff_lo) and eff_lo.out_tree is not None:
+        ot_sig = str(eff_lo.out_tree)
+    else:
+        ot_sig = "unspecified"
+    raw_avals = out_avals if out_avals is not None else (eff_lo.out_info if (eff_lo is not None and "out_info" in dir(eff_lo)) else None)
+    if raw_avals is not None:
+        av_leaves, av_tree = jm.tree_util.tree_flatten(raw_avals)
+        oa_sig: Any = [str(av_tree), [_canon_obj(_arg_leaf_sig(leaf)) for leaf in av_leaves]]
+    else:
+        oa_sig = "unspecified"
+    if eff_lo is not None and "as_text" in dir(eff_lo):
+        hlo_sig = hashlib.sha256(str(eff_lo.as_text()).encode("utf-8")).hexdigest()
+    else:
+        hlo_sig = "none"
+    return ot_sig, oa_sig, hlo_sig
 
 
 def _arg_leaf_sig(leaf: Any) -> Any:
@@ -223,6 +418,7 @@ def build_exec_cache_key(
     *, scope_key: str, logical_key: Any, fn: Any, sample_args: Sequence[Any], jax_mod: Any = None,
     platform: Optional[str] = None, devices: Optional[Sequence[Any]] = None, out_shardings: Any = None,
     donate_argnums: Any = None, compiler_options: Optional[Mapping[str, Any]] = None,
+    lowered: Any = None, out_tree: Any = None, out_avals: Any = None,
 ) -> str:
     jm = jax_mod if jax_mod is not None else _import_jax()
     eff_devs = _resolve_devices(jm, fn, sample_args, out_shardings, devices)
@@ -232,6 +428,10 @@ def build_exec_cache_key(
         eff_out if (type(eff_out) is tuple and len(eff_out) == 2 and type(eff_out[0]) is str)
         else (tuple(_sharding_sig(s) for s in jm.tree_util.tree_flatten(eff_out)[0]) if eff_out is not None else "unspecified")
     )
+    ot_sig, oa_sig, hlo_sig = _extract_lowered_and_out_sig(jm, fn, lowered, out_tree, out_avals)
+    fn_code_digest = hashlib.sha256(
+        json.dumps(_fn_code_sig(fn), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     payload = {
         "fmt": EXEC_DISK_SUBDIR, "v": _FORMAT_VERSION, "scope_key": str(scope_key),
         "logical_key": _canon_obj(logical_key),
@@ -242,6 +442,10 @@ def build_exec_cache_key(
         "in_tree": repr(in_tree),
         "in_avals": [_canon_obj(_arg_leaf_sig(leaf)) for leaf in arg_leaves],
         "out_sharding": _canon_obj(out_sig),
+        "out_tree": ot_sig,
+        "out_avals": oa_sig,
+        "hlo": hlo_sig,
+        "fn_code": fn_code_digest,
         "donate_argnums": list(eff_donate),
         "compiler_options": [[k, v] for k, v in eff_opts],
     }
@@ -319,6 +523,7 @@ class ExecDiskCache:
     def _compute_digest(
         self, logical_key: Any, fn: Any, sample_args: Sequence[Any], *, devices: Optional[Sequence[Any]] = None,
         out_shardings: Any = None, donate_argnums: Any = None, compiler_options: Optional[Mapping[str, Any]] = None,
+        lowered: Any = None, out_tree: Any = None, out_avals: Any = None,
     ) -> Tuple[Any, Tuple[Any, ...], str]:
         jm = self._jax_mod if self._jax_mod is not None else _import_jax()
         eff_devs = _resolve_devices(jm, fn, sample_args, out_shardings, devices)
@@ -326,12 +531,14 @@ class ExecDiskCache:
             scope_key=self.scope_key(), logical_key=logical_key, fn=fn, sample_args=sample_args, jax_mod=jm,
             platform=self._platform, devices=eff_devs, out_shardings=out_shardings,
             donate_argnums=donate_argnums, compiler_options=compiler_options,
+            lowered=lowered, out_tree=out_tree, out_avals=out_avals,
         )
         return jm, eff_devs, digest
 
     def load(
         self, logical_key: Any, fn: Any, sample_args: Sequence[Any], *, devices: Optional[Sequence[Any]] = None,
         out_shardings: Any = None, donate_argnums: Any = None, compiler_options: Optional[Mapping[str, Any]] = None,
+        lowered: Any = None, out_tree: Any = None, out_avals: Any = None,
     ) -> Optional[Any]:
         if not self.enabled:
             return None
@@ -340,6 +547,7 @@ class ExecDiskCache:
             jm, eff_devs, digest = self._compute_digest(
                 logical_key, fn, sample_args, devices=devices, out_shardings=out_shardings,
                 donate_argnums=donate_argnums, compiler_options=compiler_options,
+                lowered=lowered, out_tree=out_tree, out_avals=out_avals,
             )
             if not exec_disk_cache_enabled(self._explicit_enabled, platform=self._platform, jax_mod=jm, devices=eff_devs):
                 return None
@@ -353,13 +561,21 @@ class ExecDiskCache:
                 blob = fh.read()
             if not blob.startswith(_MAGIC):
                 raise ValueError("corrupt exec disk cache magic")
-            fmt_ver, dev_ids, raw_exec, in_tree, out_tree = pickle.loads(blob[len(_MAGIC) :])
+            fmt_ver, dev_ids, raw_exec, in_tree, loaded_out_tree = pickle.loads(blob[len(_MAGIC) :])
             if int(fmt_ver) != _FORMAT_VERSION:
                 raise ValueError(f"exec cache format mismatch: {fmt_ver!r}")
+            exp_ot, _, _ = _extract_lowered_and_out_sig(jm, fn, lowered, out_tree, out_avals)
+            if exp_ot != "unspecified" and str(loaded_out_tree) != exp_ot:
+                raise ValueError("exec cache out_tree mismatch")
             by_id = {int(d.id): d for d in jm.devices()}
             from jax.experimental import serialize_executable as _se
 
-            compiled = _se.deserialize_and_load(raw_exec, in_tree, out_tree, execution_devices=tuple(by_id[int(did)] for did in dev_ids))
+            if "execution_devices" in inspect.signature(_se.deserialize_and_load).parameters:
+                compiled = _se.deserialize_and_load(
+                    raw_exec, in_tree, loaded_out_tree, execution_devices=tuple(by_id[int(did)] for did in dev_ids)
+                )
+            else:
+                compiled = _se.deserialize_and_load(raw_exec, in_tree, loaded_out_tree)
             with self._lock:
                 self._stats.hits += 1
             return compiled
@@ -378,6 +594,7 @@ class ExecDiskCache:
         self, logical_key: Any, fn: Any, sample_args: Sequence[Any], compiled: Any, *,
         devices: Optional[Sequence[Any]] = None, out_shardings: Any = None, donate_argnums: Any = None,
         compiler_options: Optional[Mapping[str, Any]] = None,
+        lowered: Any = None, out_tree: Any = None, out_avals: Any = None,
     ) -> bool:
         if not self.enabled or compiled is None:
             return False
@@ -385,6 +602,7 @@ class ExecDiskCache:
             jm, eff_devs, digest = self._compute_digest(
                 logical_key, fn, sample_args, devices=devices, out_shardings=out_shardings,
                 donate_argnums=donate_argnums, compiler_options=compiler_options,
+                lowered=lowered, out_tree=out_tree, out_avals=out_avals,
             )
             if not exec_disk_cache_enabled(self._explicit_enabled, platform=self._platform, jax_mod=jm, devices=eff_devs):
                 return False

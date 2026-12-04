@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.protocol import (
-    AUX_HIDDEN_STATES_KEY, INPUT_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_MODE,
+    AUX_HIDDEN_STATES_KEY, INPUT_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_IS_TARGET_VERIFY, INPUT_MODE,
     INPUT_POSITIONS, INPUT_Q_LENS, INPUT_SEQ_LENS, MODE_DECODE, MODE_PREFILL, MTP_INPUT_REQUEST_SLOTS,
 )
 
@@ -572,7 +572,7 @@ class TpuSpmdRunner(pd_wire.GenericPdKvWireMixin, TpuModelRunnerBase):
                 cu_eff.append(cu_eff[-1] + q)
         mode = str(
             (inputs[INPUT_MODE] if INPUT_MODE in inputs else None)
-            or (MODE_DECODE if all(q == 1 for q in q_lens) else MODE_PREFILL)
+            or (MODE_DECODE if (all(q == 1 for q in q_lens) or bool(INPUT_IS_TARGET_VERIFY in inputs and inputs[INPUT_IS_TARGET_VERIFY])) else MODE_PREFILL)
         ).lower()
         return (
             batch_meta.ForwardFront(dict(inputs), mode, tok_ids, pos, cu_eff, seq_lens, bt, q_lens, len(seq_lens), len(tok_ids)),

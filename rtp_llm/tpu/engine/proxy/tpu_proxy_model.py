@@ -734,7 +734,7 @@ class TpuProxyModel(GptModelBase):
                 raise RuntimeError(f"hybrid attention_inputs (tags={sorted(attn)}) requires a kv_cache_tag binding")
             attn = attn[self._kv_cache_tag]
         token_ids = inputs.input_ids.tolist()
-        total, mode = len(token_ids), MODE_PREFILL if attn.is_prefill else MODE_DECODE
+        total, mode = len(token_ids), MODE_DECODE if bool(attn.is_target_verify) else (MODE_PREFILL if attn.is_prefill else MODE_DECODE)
         prefs = attn.prefix_lengths.tolist() if attn.prefix_lengths is not None else []
         seqs = attn.sequence_lengths.tolist() if attn.sequence_lengths is not None else []
         inps = attn.input_lengths.tolist() if attn.input_lengths is not None else []
@@ -743,11 +743,12 @@ class TpuProxyModel(GptModelBase):
                 return self._forward_mixed_budget_split(inputs, attn, raw_attn, token_ids, prefs, seqs, inps), None, None, "", [], []
             from rtp_llm.tpu.engine.proxy.mixed_pd import forward_mixed_pd
             return forward_mixed_pd(self, inputs, attn, raw_attn, token_ids, prefs, seqs, inps, PyModelOutputs), None, None, "", [], []
-        if mode == MODE_DECODE:
+        if mode == MODE_DECODE and not bool(attn.is_target_verify):
             n, seq_lens, q_lens = len(seqs) or len(prefs), seqs, [1] * (len(seqs) or len(prefs))
         else:
             n, q_lens = len(inps), inps
-            seq_lens = prefs[:n] + [0] * max(0, n - len(prefs))
+            src_seq = prefs if (prefs or mode == MODE_PREFILL) else seqs
+            seq_lens = src_seq[:n] + [0] * max(0, n - len(src_seq))
         assert sum(q_lens) == total, f"q_lens sum {sum(q_lens)} != token count {total} (mode={mode})"
         blocks = attn.kv_cache_kernel_block_id.tolist() if attn.kv_cache_kernel_block_id is not None else [[] for _ in range(n)]
         if mode == MODE_PREFILL and self._max_prefill_tokens is not None and (total > self._max_prefill_tokens or any(int(q) > self._max_prefill_tokens for q in q_lens)):
@@ -792,6 +793,8 @@ class TpuProxyModel(GptModelBase):
         else:
             if skip_hidden_d2h:
                 pl[INPUT_SKIP_WIRE_HIDDEN] = True
+                if mode == MODE_PREFILL and not bool(attn.is_target_verify):
+                    pl[INPUT_LAST_TOKEN_ONLY] = True
             if cache_dev_hidden:
                 pl[INPUT_CACHE_DEVICE_HIDDEN] = True
         from rtp_llm.tpu.engine.proxy.mixed_pd import dispatch_forward_payload, log_prefix_reuse_if_hit

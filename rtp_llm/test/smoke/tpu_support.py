@@ -7,13 +7,14 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 _TRUTHY, _SP_PLACEHOLDER = ("1", "true", "yes", "on"), "__TPU_MODEL_DIR__"
 _MODEL_ID_ALIASES = {"qwen3.5-35b-a3b-fp8": "qwen35-35b-fp8", "qwen3.8-flash-next": "qwen38-flash-fp8"}
@@ -22,6 +23,21 @@ _MODEL_TYPE_TO_RUNNER = {
     "kimi_linear_tpu": "kimi", "dsv_41_tpu": "dsv41", "dsv_32_tpu": "dsv32", "glm_5_tpu": "glm5", "glm_53_tpu": "glm53",
 }
 _OSS_SECRET_ENVS = ("TPU_OSS_ACCESS_KEY_ID", "TPU_OSS_ACCESS_KEY_SECRET", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET")
+_HOST_WEIGHT_KEYS = frozenset({
+    "model.language_model.embed_tokens.weight", "model.embed_tokens.weight", "embed.weight",
+    "lm_head.weight", "head.weight",
+    "dspark_markov_w1.weight", "dspark_markov_w2.weight",
+    "model.dspark_markov_w1.weight", "model.dspark_markov_w2.weight",
+    "dspark_markov_w1", "dspark_markov_w2", "markov_w1.weight", "markov_w2.weight",
+    "markov_head.embed.weight", "markov_head.head.weight",
+    "markov_head.markov_w1.weight", "markov_head.markov_w2.weight",
+    "d2t", "model.d2t", "multi_tokens_predict_d2t_map",
+})
+_VISION_WEIGHT_PREFIXES = (
+    "model.visual.", "visual.", "vision.", "aligner.", "image_start",
+    "image_newline", "image_end", "vision_tower.", "vision_model.",
+    "vision_proj.", "multi_modal_projector.",
+)
 
 
 def is_tpu_card(gpu_card: str) -> bool:
@@ -61,29 +77,225 @@ def build_vit_server_cmd(
     ]
 
 
+def _is_host_or_vision_weight_key(key: str) -> bool:
+    k = str(key)
+    if k in _HOST_WEIGHT_KEYS:
+        return True
+    if not k.startswith("mtp.") and k.endswith((".embed_tokens.weight", ".lm_head.weight")):
+        return True
+    if k.startswith("mtp.") and (".markov_head." in k or k.endswith(".d2t")):
+        return True
+    return any(k.startswith(p) for p in _VISION_WEIGHT_PREFIXES)
+
+
+def _atomic_write_text(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{os.getppid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _entry_url_and_size(entry: Any, rel: str, layout_sizes: Dict[str, int]) -> Tuple[str, Optional[int]]:
+    url = str(entry["url"] if type(entry) is dict else entry)
+    exp: Optional[int] = None
+    if type(entry) is dict and "size_bytes" in entry and entry["size_bytes"] is not None:
+        val = int(entry["size_bytes"])
+        if val > 0:
+            exp = val
+    if exp is None and rel in layout_sizes and layout_sizes[rel] > 0:
+        exp = layout_sizes[rel]
+    return url, exp
+
+
+def _stage_verified_file(
+    _oss_io: Any, url: str, dst: Path, *, expected_size: Optional[int] = None, allow_range: bool = False
+) -> None:
+    exp = expected_size if (expected_size is not None and expected_size > 0) else None
+    if exp is None and allow_range and url.startswith(("http://", "https://")):
+        _, probed = _oss_io.probe_range_support(_oss_io.maybe_use_oss_internal(url), try_head=True)
+        if probed is not None and probed > 0:
+            exp = int(probed)
+    if dst.is_file() and dst.stat().st_size > 0 and (exp is None or dst.stat().st_size == exp):
+        return
+    _oss_io.download_single_file(url, dst, allow_range=allow_range)
+    if not dst.is_file():
+        raise RuntimeError(f"staged file missing after download: {dst}")
+    actual = dst.stat().st_size
+    if actual <= 0 or (exp is not None and actual != exp):
+        raise RuntimeError(f"staged file incomplete/size mismatch for {dst}: actual={actual} expected={exp}")
+
+
+def _copy_non_safetensors_missing(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.is_dir():
+        return
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_dir.iterdir()):
+        if item.name.startswith(".") or item.name == "__pycache__" or item.name.endswith(".safetensors"):
+            continue
+        if item.is_file():
+            dst = dst_dir / item.name
+            if not dst.is_file() or dst.stat().st_size <= 0:
+                shutil.copy2(item, dst)
+
+
+def _has_complete_local_weights(model_dir: Path) -> bool:
+    if not model_dir.is_dir():
+        return False
+    if (model_dir / "tpu_engine_minimal.json").is_file():
+        ms = model_dir / "model.safetensors"
+        return ms.is_file() and ms.stat().st_size > 0
+    idx = model_dir / "model.safetensors.index.json"
+    if idx.is_file():
+        try:
+            data = json.loads(idx.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        wmap = data["weight_map"] if type(data) is dict and "weight_map" in data else None
+        if type(wmap) is not dict or not wmap:
+            return False
+        shards = {str(v).strip() for v in wmap.values() if str(v).strip()}
+        return bool(shards) and all((sp := model_dir / sh).is_file() and sp.stat().st_size > 0 for sh in shards)
+    return any(p.is_file() and p.stat().st_size > 0 for p in model_dir.glob("*.safetensors"))
+
+
+def _read_manifest_source(_oss_io: Any, src: str) -> Dict[str, Any]:
+    if "://" in src and not src.startswith("file://"):
+        return json.loads(_oss_io.fetch_bytes(src).decode("utf-8"))
+    lp = Path(src[7:] if src.startswith("file://") else src)
+    return json.loads(lp.read_text(encoding="utf-8"))
+
+
 def _stage_from_oss(model_id: str) -> Optional[Path]:
     from rtp_llm.tpu import _oss_io
     url = _env_str(_oss_io.manifest_env_name(model_id)).strip() or _env_str("TPU_MODEL_MANIFEST_URL").strip()
-    root, manifest = _oss_io.cache_root(None), None
-    if url:
-        manifest = json.loads(_oss_io.fetch_bytes(url).decode("utf-8"))
-    elif (oss_cfg := _oss_io.oss_direct_config()) is not None:
-        ak_id, ak_sec, bucket, endpoint, int_ep = oss_cfg
-        wp, now = f"{_env_str('TPU_OSS_MODEL_PREFIX', 'models').strip('/') or 'models'}/{model_id}/worker/", int(time.time())
-        keys = _oss_io.list_oss_objects(ak_id, ak_sec, bucket, endpoint, wp, internal_endpoint=int_ep)
-        manifest = {"model_id": model_id, "files": {k[len(wp) :]: _oss_io.sign_oss_v1_url(ak_id, ak_sec, bucket, endpoint, k, now=now) for k in sorted(keys) if k.startswith(wp)}}
-    if manifest is None:
+    oss_cfg = None if url else _oss_io.oss_direct_config()
+    if not url and oss_cfg is None:
         return None
-    mpath, wdir = root / f"{model_id}_manifest.json", root / f"{model_id}_worker"
-    wdir.mkdir(parents=True, exist_ok=True)
-    mpath.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
-    os.environ["TPU_MODEL_MANIFEST_URL"] = str(mpath)
-    files_map = (manifest["files"] if "files" in manifest else None) or {}
-    for rel, entry in sorted(files_map.items()):
-        clean = str(rel).lstrip("/")
-        if clean and ".." not in Path(clean).parts and not clean.endswith(".safetensors") and (not (dst := wdir / clean).is_file() or dst.stat().st_size <= 0):
-            _oss_io.download_single_file(str(entry["url"] if type(entry) is dict else entry), dst, allow_range=False)
-    return wdir
+    root = _oss_io.cache_root(None)
+
+    def _do_stage() -> Path:
+        if url:
+            manifest = _read_manifest_source(_oss_io, url)
+        else:
+            assert oss_cfg is not None
+            ak_id, ak_sec, bucket, endpoint, int_ep = oss_cfg
+            prefix_root = _env_str("TPU_OSS_MODEL_PREFIX", "models").strip("/") or "models"
+            mp, wp, now = f"{prefix_root}/{model_id}/", f"{prefix_root}/{model_id}/worker/", int(time.time())
+            keys = _oss_io.list_oss_objects(ak_id, ak_sec, bucket, endpoint, mp, internal_endpoint=int_ep)
+            key_set = set(keys)
+            manifest = {
+                "model_id": model_id,
+                "files": {
+                    k[len(wp) :]: _oss_io.sign_oss_v1_url(ak_id, ak_sec, bucket, endpoint, k, now=now)
+                    for k in sorted(keys)
+                    if k.startswith(wp) and k[len(wp) :]
+                },
+            }
+            if f"{mp}worker_layout.json" in key_set:
+                manifest["worker_layout_url"] = _oss_io.sign_oss_v1_url(
+                    ak_id, ak_sec, bucket, endpoint, f"{mp}worker_layout.json", now=now
+                )
+            if f"{mp}engine_minimal.tar" in key_set:
+                manifest["engine_minimal_url"] = _oss_io.sign_oss_v1_url(
+                    ak_id, ak_sec, bucket, endpoint, f"{mp}engine_minimal.tar", now=now
+                )
+
+        mpath, wdir = root / f"{model_id}_manifest.json", root / f"{model_id}_worker"
+        wdir.mkdir(parents=True, exist_ok=True)
+        layout_path = root / f"{model_id}_worker_layout.json"
+        layout_data: Optional[Dict[str, Any]] = None
+        layout_sizes: Dict[str, int] = {}
+        lurl = str((manifest["worker_layout_url"] if "worker_layout_url" in manifest else "") or "").strip()
+        lpath_in = str((manifest["worker_layout_path"] if "worker_layout_path" in manifest else "") or "").strip()
+        if lurl:
+            if not layout_path.is_file() or layout_path.stat().st_size <= 0:
+                _stage_verified_file(_oss_io, lurl, layout_path, allow_range=False)
+            layout_data = json.loads(layout_path.read_text(encoding="utf-8"))
+            manifest["worker_layout_path"] = str(layout_path)
+            _atomic_write_text(wdir / "worker_layout.json", layout_path.read_text(encoding="utf-8"))
+        elif lpath_in and Path(lpath_in).is_file():
+            layout_data = json.loads(Path(lpath_in).read_text(encoding="utf-8"))
+            _atomic_write_text(wdir / "worker_layout.json", Path(lpath_in).read_text(encoding="utf-8"))
+        if type(layout_data) is dict and "files" in layout_data and type(layout_data["files"]) is list:
+            for fobj in layout_data["files"]:
+                if type(fobj) is dict and "filename" in fobj and "size_bytes" in fobj:
+                    sz = int(fobj["size_bytes"] or 0)
+                    if sz > 0:
+                        layout_sizes[str(fobj["filename"])] = sz
+
+        _atomic_write_text(mpath, json.dumps(manifest, separators=(",", ":")))
+        os.environ["TPU_MODEL_MANIFEST_URL"] = str(mpath)
+
+        files_map = (manifest["files"] if "files" in manifest else None) or {}
+        for rel, entry in sorted(files_map.items()):
+            clean = str(rel).lstrip("/")
+            if clean and ".." not in Path(clean).parts and not clean.endswith(".safetensors"):
+                furl, fsz = _entry_url_and_size(entry, clean, layout_sizes)
+                _stage_verified_file(_oss_io, furl, wdir / clean, expected_size=fsz, allow_range=False)
+
+        idx_path = wdir / "model.safetensors.index.json"
+        if idx_path.is_file():
+            idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+            wmap = idx_obj["weight_map"] if type(idx_obj) is dict and "weight_map" in idx_obj else None
+            if type(wmap) is not dict or not wmap:
+                raise RuntimeError(f"invalid model.safetensors.index.json weight_map: {idx_path}")
+            wanted_shards = sorted({str(sh) for k, sh in wmap.items() if _is_host_or_vision_weight_key(str(k))})
+            for sh in wanted_shards:
+                if sh not in files_map:
+                    raise RuntimeError(f"required host/vision shard {sh!r} missing from manifest['files']")
+                surl, ssz = _entry_url_and_size(files_map[sh], sh, layout_sizes)
+                _stage_verified_file(_oss_io, surl, wdir / sh, expected_size=ssz, allow_range=True)
+            return wdir
+
+        eurl = str((manifest["engine_minimal_url"] if "engine_minimal_url" in manifest else "") or "").strip()
+        if eurl:
+            edir = root / f"{model_id}_engine"
+            url_dig = _oss_io.sha256_str(_oss_io.strip_oss_auth(eurl))
+            mark = edir / ".url_marker"
+            eng_ms = edir / "model.safetensors"
+            ready = (
+                (edir / "config.json").is_file()
+                and eng_ms.is_file()
+                and eng_ms.stat().st_size > 0
+                and mark.is_file()
+                and mark.read_text(encoding="utf-8").strip() == url_dig
+            )
+            if not ready:
+                part_tar = root / f".{model_id}_engine.{os.getpid()}.tar"
+                try:
+                    raw_eb = manifest["engine_minimal_bytes"] if "engine_minimal_bytes" in manifest else (
+                        manifest["tar_bytes"] if "tar_bytes" in manifest else None
+                    )
+                    eb = int(raw_eb) if raw_eb is not None and int(raw_eb) > 0 else None
+                    _stage_verified_file(_oss_io, eurl, part_tar, expected_size=eb, allow_range=True)
+                    _oss_io.extract_and_commit_tar(part_tar, edir, ".url_marker", url_dig)
+                finally:
+                    part_tar.unlink(missing_ok=True)
+            _copy_non_safetensors_missing(wdir, edir)
+            if not eng_ms.is_file() or eng_ms.stat().st_size <= 0:
+                raise RuntimeError(f"staged engine_minimal missing model.safetensors: {edir}")
+            return edir
+
+        if type(layout_data) is dict and "files" in layout_data and type(layout_data["files"]) is list:
+            wanted_from_layout = sorted({
+                str(fobj["filename"])
+                for fobj in layout_data["files"]
+                if type(fobj) is dict and "filename" in fobj and "tensors" in fobj and type(fobj["tensors"]) is dict
+                and any(_is_host_or_vision_weight_key(str(k)) for k in fobj["tensors"])
+            })
+            for sh in wanted_from_layout:
+                if sh in files_map:
+                    surl, ssz = _entry_url_and_size(files_map[sh], sh, layout_sizes)
+                    _stage_verified_file(_oss_io, surl, wdir / sh, expected_size=ssz, allow_range=True)
+        if "model.safetensors" in files_map:
+            surl, ssz = _entry_url_and_size(files_map["model.safetensors"], "model.safetensors", layout_sizes)
+            _stage_verified_file(_oss_io, surl, wdir / "model.safetensors", expected_size=ssz, allow_range=True)
+        return wdir
+
+    return _oss_io.with_model_flock(f"stage_{model_id}", root, _do_stage)
 
 
 def _rewrite_sp(args_str: str, old_path: str, new_path: str) -> str:
@@ -103,14 +315,33 @@ def stage_tpu_task_model(task_info: Any, smoke_args: Any) -> Any:
     model_id = _env_str("TPU_SMOKE_MODEL_ID").strip() or (
         _MODEL_ID_ALIASES[base_key] if base_key in _MODEL_ID_ALIASES else base_name
     )
-    roots = [r for r in (_env_str("TPU_SMOKE_MODEL_ROOT").strip(), "/dev/shm/models", "/tmp/tpu_smoke_models") if r]
-    resolved: Optional[Path] = (
-        (Path(ov) if ((ov := _env_str("TPU_CI_MODEL_DIR").strip()) and Path(ov).is_dir()) else None)
-        or next((Path(r) / n for r in roots for n in dict.fromkeys(x for x in (base_name, model_id) if x) if (Path(r) / n).is_dir()), None)
-        or ((fuse / "worker") if (model_id and (fuse := _oss_io.resolve_fuse_model_root(model_id)) is not None) else None)
-        or (_stage_from_oss(model_id) if model_id else None)
-        or (Path(old_path) if (old_path and Path(old_path).is_dir()) else None)
-    )
+    ov = _env_str("TPU_CI_MODEL_DIR").strip()
+    resolved: Optional[Path] = Path(ov) if (ov and Path(ov).is_dir()) else None
+    if resolved is None:
+        oss_avail = bool(
+            model_id and (
+                _env_str(_oss_io.manifest_env_name(model_id)).strip()
+                or _env_str("TPU_MODEL_MANIFEST_URL").strip()
+                or _oss_io.oss_direct_config() is not None
+            )
+        )
+        roots = [r for r in (_env_str("TPU_SMOKE_MODEL_ROOT").strip(), "/dev/shm/models", "/tmp/tpu_smoke_models") if r]
+        root_match = next(
+            (
+                cand for r in roots for n in dict.fromkeys(x for x in (base_name, model_id) if x)
+                if (cand := Path(r) / n).is_dir() and (not oss_avail or _has_complete_local_weights(cand))
+            ),
+            None,
+        )
+        fuse_root = _oss_io.resolve_fuse_model_root(model_id) if model_id else None
+        fuse_worker = (fuse_root / "worker") if fuse_root is not None else None
+        fuse_match = fuse_worker if (fuse_worker is not None and (not oss_avail or _has_complete_local_weights(fuse_worker))) else None
+        resolved = (
+            root_match
+            or fuse_match
+            or (_stage_from_oss(model_id) if model_id else None)
+            or (Path(old_path) if (old_path and Path(old_path).is_dir()) else None)
+        )
     if resolved is None:
         return smoke_args
     task_info.model_path = task_info.tokenizer_path = (new_path := str(resolved))

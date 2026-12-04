@@ -7,9 +7,10 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from rtp_llm.tpu.worker.runtime import aot_compile
 
 __all__ = [
-    "DEFAULT_SAMPLE_BUCKETS", "compiled_greedy_sample_chunked", "compiled_lm_head_logits",
-    "compiled_sample_tokens", "compiled_spec_verify_accept", "greedy_sample_chunked_jax",
-    "reset_sampling_compile_cache", "sample_tokens_jax", "spec_verify_accept_jax",
+    "DEFAULT_SAMPLE_BUCKETS", "compiled_gather_rows_bucketed", "compiled_greedy_sample_chunked",
+    "compiled_lm_head_logits", "compiled_sample_tokens", "compiled_spec_verify_accept",
+    "greedy_sample_chunked_jax", "reset_sampling_compile_cache", "sample_tokens_jax",
+    "spec_verify_accept_jax",
 ]
 DEFAULT_SAMPLE_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 _COMPILED_CACHE: Dict[Any, Any] = {}
@@ -34,6 +35,20 @@ def _pick_bucket(n: int, buckets: Sequence[int]) -> int:
     while p < n:
         p <<= 1
     return p
+
+
+def _sharding_key(sh: Any) -> Any:
+    if sh is None:
+        return None
+    d = dir(sh)
+    if "mesh" in d and "spec" in d:
+        m = sh.mesh
+        return ("ns", tuple(m.axis_names), tuple(int(m.shape[a]) for a in m.axis_names), tuple(int(x.id) for x in m.devices.flat), tuple(sh.spec))
+    if "id" in d and "platform" in d:
+        return ("dev", int(sh.id), str(sh.platform))
+    if "device_set" in d:
+        return ("ds", tuple(sorted(int(x.id) for x in sh.device_set)))
+    return repr(sh)
 
 
 def _sampling_step_jit(jax: Any, *, out_sharding: Any = None) -> Any:
@@ -68,6 +83,51 @@ def _slice_rows(jax: Any, x: Any, n_rows: int) -> Any:
     if ck not in _AUX_JIT_CACHE:
         _AUX_JIT_CACHE[ck] = jax.jit(lambda a, _n=n_rows: a[:_n])
     return _AUX_JIT_CACHE[ck](x)
+
+
+def _replicated_sharding_for(jax: Any, arr: Any, out_sharding: Any) -> Any:
+    sh = arr.sharding if "sharding" in dir(arr) else out_sharding
+    if sh is not None and "mesh" in dir(sh):
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        return NamedSharding(sh.mesh, P())
+    return out_sharding if out_sharding is not None else sh
+
+
+def compiled_gather_rows_bucketed(
+    hiddens: Any,
+    indices: Any,
+    *,
+    buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS,
+    out_sharding: Any = None,
+) -> Any:
+    """Gather rows ``hiddens[indices]`` padded to a static bucket with zero runtime recompiles."""
+    import numpy as np
+
+    idx_np = np.asarray(indices, dtype=np.int32).reshape(-1)
+    n_rows = int(idx_np.shape[0])
+    b_samp = _pick_bucket(max(1, n_rows), buckets)
+    if not _is_jax_array(hiddens):
+        arr = np.asarray(hiddens)
+        out = np.zeros((b_samp, int(arr.shape[1])), dtype=arr.dtype)
+        if n_rows > 0:
+            out[:n_rows] = arr[idx_np]
+        return out
+    import jax
+    import jax.numpy as jnp
+
+    h_arr = jnp.asarray(hiddens)
+    in_shp = tuple(int(d) for d in h_arr.shape)
+    pad_idx = np.zeros((b_samp,), dtype=np.int32)
+    if n_rows > 0:
+        pad_idx[:n_rows] = np.clip(idx_np, 0, max(0, in_shp[0] - 1))
+    in_sh = h_arr.sharding if "sharding" in dir(h_arr) else None
+    tgt_sh = out_sharding if out_sharding is not None else in_sh
+    idx_sh = _replicated_sharding_for(jax, h_arr, out_sharding)
+    idx_dev = jax.device_put(pad_idx, idx_sh) if idx_sh is not None else jnp.asarray(pad_idx, dtype=jnp.int32)
+    ck = ("gather_rows", in_shp, h_arr.dtype, _sharding_key(in_sh), int(b_samp), _sharding_key(tgt_sh))
+    if ck not in _AUX_JIT_CACHE:
+        _AUX_JIT_CACHE[ck] = _sampling_step_jit(jax, out_sharding=tgt_sh)(lambda a, ix: a[ix])
+    return _AUX_JIT_CACHE[ck](h_arr, idx_dev)
 
 
 def _decode_lm_chunk(blk: Any, is_u16: bool, jnp: Any, lax: Any) -> Any:
@@ -129,7 +189,8 @@ def _host_greedy_chunked_np(hiddens: Any, lm_head: Any, chunk_rows: int) -> Any:
 
 
 def compiled_greedy_sample_chunked(
-    hiddens: Any, lm_head: Any, *, chunk_rows: int = 4096, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS, out_sharding: Any = None,
+    hiddens: Any, lm_head: Any, *, chunk_rows: int = 4096, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS,
+    out_sharding: Any = None, return_bucketed: bool = False,
 ) -> Any:
     """Static-graph compiled chunked greedy sampler (pure-NumPy fallback ONLY for host ndarrays)."""
     step = int(chunk_rows)
@@ -144,12 +205,13 @@ def compiled_greedy_sample_chunked(
     vocab, hidden = int(lm.shape[0]), int(lm.shape[1])
     n_rows = 1 if h_arr.ndim == 1 else int(h_arr.size // hidden)
     bucket = _pick_bucket(n_rows, buckets)
-    ck = ("greedy_chunked", bucket, vocab, hidden, lm.dtype, h_arr.dtype, step, None if out_sharding is None else id(out_sharding))
+    ck = ("greedy_chunked", bucket, vocab, hidden, lm.dtype, h_arr.dtype, step, _sharding_key(out_sharding))
     if ck not in _COMPILED_CACHE:
         _COMPILED_CACHE[ck] = _sampling_step_jit(jax, out_sharding=out_sharding)(
             lambda x, w, _s=step: greedy_sample_chunked_jax(x, w, chunk_rows=_s)
         )
-    return _slice_rows(jax, _COMPILED_CACHE[ck](_prep_2d_padded(jax, h_arr, hidden, bucket), lm), n_rows)
+    res_b = _COMPILED_CACHE[ck](_prep_2d_padded(jax, h_arr, hidden, bucket), lm)
+    return res_b if return_bucketed else _slice_rows(jax, res_b, n_rows)
 
 
 def _apply_top_p_cat(vals: Any, idxs: Optional[Any], top_p: float, subkey: Any, jax: Any, jnp: Any) -> Any:
@@ -225,7 +287,8 @@ def sample_tokens_jax(
 
 def compiled_sample_tokens(
     hiddens_or_logits: Any, lm_head: Any = None, *, temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
-    rng_key: Any = None, chunk_rows: int = 4096, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS, out_sharding: Any = None,
+    rng_key: Any = None, chunk_rows: int = 4096, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS,
+    out_sharding: Any = None, return_bucketed: bool = False,
 ) -> Tuple[Any, Any]:
     """Static-graph compiled temperature + top-k + top-p + categorical sampler with threaded PRNG key."""
     if not _is_jax_array(hiddens_or_logits) and (lm_head is None or not _is_jax_array(lm_head)):
@@ -252,7 +315,7 @@ def compiled_sample_tokens(
     ck = (
         "sample", bucket, feat, x.dtype, (None if lm is None else (int(lm.shape[0]), lm.dtype)),
         round(float(temperature), 6), int(top_k), round(float(top_p), 6), int(chunk_rows), has_rk,
-        None if out_sharding is None else id(out_sharding),
+        _sharding_key(out_sharding),
     )
     if ck not in _COMPILED_CACHE:
         sjit = _sampling_step_jit(jax, out_sharding=(out_sharding, None) if out_sharding is not None else None)
@@ -265,7 +328,7 @@ def compiled_sample_tokens(
     fn = _COMPILED_CACHE[ck]
     xp = _prep_2d_padded(jax, x, feat, bucket)
     ids_p, nk = (fn(xp, rng_key) if has_rk else fn(xp)) if lm is None else (fn(xp, lm, rng_key) if has_rk else fn(xp, lm))
-    return _slice_rows(jax, ids_p, n_rows), nk
+    return (ids_p if return_bucketed else _slice_rows(jax, ids_p, n_rows)), nk
 
 
 def spec_verify_accept_jax(
@@ -360,7 +423,8 @@ def compiled_spec_verify_accept(
 
 
 def compiled_lm_head_logits(
-    hiddens: Any, lm_head: Any, *, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS, out_sharding: Any = None,
+    hiddens: Any, lm_head: Any, *, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS,
+    out_sharding: Any = None, return_bucketed: bool = False,
 ) -> Any:
     """Compute float32 ``[N, V]`` logits via static-graph compiled ``lm_head`` dot (NumPy fallback for host arrays)."""
     if not (_is_jax_array(lm_head) or _is_jax_array(hiddens)):
@@ -381,11 +445,12 @@ def compiled_lm_head_logits(
     vocab, hidden = int(lm.shape[0]), int(lm.shape[1])
     n_rows = 1 if x.ndim == 1 else int(x.size // hidden)
     bucket = _pick_bucket(n_rows, buckets)
-    ck = ("lm_head_logits", bucket, vocab, hidden, x.dtype, lm.dtype, None if out_sharding is None else id(out_sharding))
+    ck = ("lm_head_logits", bucket, vocab, hidden, x.dtype, lm.dtype, _sharding_key(out_sharding))
     if ck not in _COMPILED_CACHE:
         is_u16 = lm.dtype == jnp.uint16
         _COMPILED_CACHE[ck] = _sampling_step_jit(jax, out_sharding=out_sharding)(
             lambda a, w: _lm_logits(a, w, is_u16, jnp, lax)
         )
     xp = _prep_2d_padded(jax, x, hidden, bucket)
-    return _slice_rows(jax, _COMPILED_CACHE[ck](xp, lm), n_rows)
+    res_b = _COMPILED_CACHE[ck](xp, lm)
+    return res_b if return_bucketed else _slice_rows(jax, res_b, n_rows)
