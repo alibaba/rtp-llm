@@ -126,10 +126,12 @@ struct PPExecutionPlan {
     PPOutputConfig         output_config;
     std::vector<RequestId> finished_request_ids;
 
-    bool          is_decode = false;        // Request phase; verify may use a prefill input shape
+    bool          is_decode        = false;  // Request phase; verify may use a prefill input shape
+    bool          has_middle_chunk = false;
     torch::Tensor draft_next_position_ids;  // [stream_count * position_id_len_factor], MTP prefill
     /** CPU int32 [middle_chunk_rows, 1]; prompt boundary tokens for the middle-chunk suffix. */
     torch::Tensor middle_chunk_boundary_tokens;
+    std::optional<mtp::ShiftedMultimodalInputs> draft_shifted_multimodal;
 };
 
 /** CPU outputs for one request; unrequested fields remain undefined. */

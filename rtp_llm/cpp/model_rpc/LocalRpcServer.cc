@@ -597,9 +597,8 @@ ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                   
                                        grpc::ServerContext* server_context) {
     output.reset();
     try {
-        output                 = QueryConverter::transQuery(&input_pb);
-        const auto& model_type = maga_init_params_.model_config_.model_type;
-        if ((model_type == "qwen4_exp" || model_type == "qwen4_exp_mtp") && output->v41_inputs) {
+        output = QueryConverter::transQuery(&input_pb);
+        if (maga_init_params_.model_config_.mm_model_config.reject_v41_inputs && output->v41_inputs) {
             return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR,
                              "Qwen3.8-Flash-Next requires ordinary image/video media inputs");
         }

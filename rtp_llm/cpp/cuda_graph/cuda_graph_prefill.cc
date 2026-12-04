@@ -130,7 +130,8 @@ void CudaGraphRunner::capturePrefill() {
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.
-        if (!usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+        if (!usesFixedCapacityMtpDraftPrefillCudaGraph()
+            && graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_.defined()) {
             graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_ =
                 graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_.slice(0, 0, seq_len);
         }

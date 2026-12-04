@@ -1,11 +1,15 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <sstream>
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #include <ATen/cuda/CUDAContext.h>
@@ -57,7 +61,9 @@ shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_leng
     return field.is_cuda() ? output.to(field.device(), /*non_blocking=*/true) : output;
 }
 
-void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tensor& input_lengths_cpu) {
+void shiftMtpMultimodalLocations(GptModelInputs&      model_input,
+                                 const torch::Tensor& input_lengths_cpu,
+                                 TensorHolder&        host_holder) {
     const bool has_features = model_input.multimodal_features.has_value() && !model_input.multimodal_features->empty();
     const bool has_locs     = model_input.mm_features_locs.defined() && model_input.mm_features_locs.numel() > 0;
     if (!has_features && !has_locs) {
@@ -85,6 +91,19 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
                             "MTP mm_extra_input count mismatch: extra_input=%zu features=%zu",
                             extra_input ? extra_input->size() : 0,
                             features.size());
+    const bool    has_spans = model_input.mm_features_spans.defined();
+    torch::Tensor spans_cpu;
+    if (has_spans) {
+        RTP_LLM_CHECK_WITH_INFO(model_input.mm_features_spans.dim() == 2
+                                    && model_input.mm_features_spans.size(1) == 3
+                                    && model_input.mm_features_spans.scalar_type() == torch::kInt64
+                                    && model_input.mm_features_spans.size(0) == static_cast<int64_t>(features.size()),
+                                "MTP mm_features_spans must be [features=%zu, 3] int64",
+                                features.size());
+        spans_cpu = (model_input.mm_features_spans.is_cuda() ? model_input.mm_features_spans.cpu() :
+                                                               model_input.mm_features_spans)
+                        .contiguous();
+    }
 
     std::vector<int64_t> request_starts(input_lengths_cpu.numel() + 1, 0);
     const auto*          lengths = input_lengths_cpu.data_ptr<int32_t>();
@@ -99,13 +118,18 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
     std::vector<torch::Tensor> shifted_features;
     std::vector<torch::Tensor> shifted_extra_input;
     std::vector<int32_t>       shifted_locs;
+    std::vector<int64_t>       shifted_spans;
     shifted_features.reserve(features.size());
     shifted_locs.reserve(features.size());
     if (has_extra_input) {
         shifted_extra_input.reserve(extra_input->size());
     }
+    if (has_spans) {
+        shifted_spans.reserve(features.size() * 3);
+    }
 
-    const auto* src_locs = locs.data_ptr<int32_t>();
+    const auto* src_locs  = locs.data_ptr<int32_t>();
+    const auto* src_spans = has_spans ? spans_cpu.data_ptr<int64_t>() : nullptr;
     for (int64_t feature_idx = 0; feature_idx < locs.numel(); ++feature_idx) {
         const auto& feature = features[feature_idx];
         RTP_LLM_CHECK_WITH_INFO(feature.defined() && feature.dim() == 2,
@@ -151,6 +175,12 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
 
         shifted_features.emplace_back(feature.slice(0, feature_offset, feature_len).contiguous());
         shifted_locs.emplace_back(static_cast<int32_t>(starts_at_request ? feature_start : feature_start - 1));
+        if (has_spans) {
+            const int64_t* row = src_spans + feature_idx * 3;
+            shifted_spans.push_back(row[0]);
+            shifted_spans.push_back(row[1]);
+            shifted_spans.push_back(row[2]);
+        }
         if (has_extra_input) {
             shifted_extra_input.emplace_back(
                 sliceMultimodalExtraInput((*extra_input)[feature_idx], feature, feature_offset, feature_len));
@@ -162,14 +192,40 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
     if (!shifted_locs.empty()) {
         std::memcpy(shifted_locs_cpu.data_ptr<int32_t>(), shifted_locs.data(), shifted_locs.size() * sizeof(int32_t));
     }
-    model_input.multimodal_features = std::move(shifted_features);
-    if (has_extra_input) {
-        model_input.mm_extra_input = std::move(shifted_extra_input);
+    if (!shifted_features.empty()) {
+        model_input.multimodal_features = std::move(shifted_features);
+    } else {
+        model_input.multimodal_features.reset();
     }
-    model_input.mm_features_locs =
-        model_input.mm_features_locs.is_cuda() ?
-            shifted_locs_cpu.to(model_input.mm_features_locs.device(), /*non_blocking=*/true) :
-            shifted_locs_cpu;
+    if (!shifted_extra_input.empty()) {
+        model_input.mm_extra_input = std::move(shifted_extra_input);
+    } else {
+        model_input.mm_extra_input.reset();
+    }
+    if (model_input.mm_features_locs.is_cuda()) {
+        host_holder.hold_host(shifted_locs_cpu);
+        model_input.mm_features_locs =
+            shifted_locs_cpu.to(model_input.mm_features_locs.device(), /*non_blocking=*/true);
+    } else {
+        host_holder.hold_host(shifted_locs_cpu);
+        model_input.mm_features_locs = std::move(shifted_locs_cpu);
+    }
+    if (has_spans) {
+        const int64_t span_rows = static_cast<int64_t>(shifted_locs.size());
+        auto          shifted_spans_cpu =
+            torch::empty({span_rows, 3}, torch::TensorOptions(torch::kInt64).device(torch::kCPU).pinned_memory(true));
+        if (span_rows > 0) {
+            std::memcpy(
+                shifted_spans_cpu.data_ptr<int64_t>(), shifted_spans.data(), shifted_spans.size() * sizeof(int64_t));
+        }
+        host_holder.hold_host(shifted_spans_cpu);
+        if (model_input.mm_features_spans.is_cuda()) {
+            model_input.mm_features_spans =
+                shifted_spans_cpu.to(model_input.mm_features_spans.device(), /*non_blocking=*/true);
+        } else {
+            model_input.mm_features_spans = std::move(shifted_spans_cpu);
+        }
+    }
 }
 
 torch::Tensor toCudaInt32(const torch::Tensor& tensor, TensorHolder& host_holder) {
@@ -348,12 +404,301 @@ DraftInputLayout selectDraftInputLayout(bool device_state_enabled) {
     return device_state_enabled ? DraftInputLayout::FIXED_WIDTH : DraftInputLayout::COMPACT;
 }
 
+ShiftedMultimodalInputs buildShiftedMultimodalInputsForDraftPrefill(const StreamGroups& stream_groups,
+                                                                    int64_t             expected_combo_tokens,
+                                                                    bool                mask_was_defined,
+                                                                    bool                spans_was_defined,
+                                                                    TensorHolder&       host_holder,
+                                                                    bool                prefer_cuda_features) {
+    const auto all_streams  = stream_groups.allStreams();
+    int64_t    total_tokens = 0;
+    for (const auto& stream : all_streams) {
+        const int64_t chunk_len = stream->isContextStream() ?
+                                      static_cast<int64_t>(stream->contextLength()) :
+                                      static_cast<int64_t>(stream->currentExecuteTokens(0).size());
+        total_tokens += static_cast<int64_t>(stream->nextBatchSize()) * chunk_len;
+    }
+    if (expected_combo_tokens >= 0) {
+        RTP_LLM_CHECK_WITH_INFO(expected_combo_tokens == total_tokens,
+                                "MTP draft shifted multimodal token count mismatch: combo=%ld streams=%ld",
+                                expected_combo_tokens,
+                                total_tokens);
+    }
+
+    const auto    pinned_i32 = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    const auto    pinned_i64 = torch::TensorOptions(torch::kInt64).pinned_memory(true);
+    torch::Tensor shifted_mask_cpu;
+    int32_t*      shifted_mask_ptr = nullptr;
+    if (mask_was_defined && total_tokens > 0) {
+        shifted_mask_cpu = torch::ones({total_tokens}, pinned_i32);
+        shifted_mask_ptr = shifted_mask_cpu.data_ptr<int32_t>();
+    }
+
+    std::vector<torch::Tensor> shifted_features;
+    std::vector<torch::Tensor> shifted_extra_input;
+    std::vector<int32_t>       shifted_locs;
+    std::vector<int64_t>       shifted_spans;
+
+    int64_t token_offset    = 0;
+    int64_t prefill_req_idx = 0;
+    for (const auto& stream : all_streams) {
+        const bool    is_context  = stream->isContextStream();
+        const int64_t chunk_start = stream->prefixLength();
+        const int64_t chunk_len   = is_context ? static_cast<int64_t>(stream->contextLength()) :
+                                                 static_cast<int64_t>(stream->currentExecuteTokens(0).size());
+        const int64_t chunk_end   = chunk_start + chunk_len;
+        const bool    middle      = is_context && stream->isMiddleChunk();
+
+        for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row) {
+            if (is_context) {
+                const int64_t win_start = chunk_start + 1;
+                const int64_t win_end   = middle ? (chunk_end + 1) : chunk_end;
+                if (shifted_mask_ptr != nullptr && win_end > win_start) {
+                    const auto mask_slice = stream->textTokensMaskRange(win_start, win_end);
+                    RTP_LLM_CHECK_WITH_INFO(mask_slice.size() <= static_cast<size_t>(win_end - win_start),
+                                            "MTP draft text_tokens_mask slice size %zu exceeds window %ld for stream %ld",
+                                            mask_slice.size(),
+                                            win_end - win_start,
+                                            stream->streamId());
+                    if (!mask_slice.empty()) {
+                        std::memcpy(
+                            shifted_mask_ptr + token_offset, mask_slice.data(), mask_slice.size() * sizeof(int32_t));
+                    }
+                }
+
+                const auto mm_features    = stream->multimodalFeatures();
+                const auto mm_locs        = stream->multimodalLocations();
+                const auto mm_extra_input = stream->multimodalExtraInput();
+                if (!mm_features.empty() && mm_locs.defined() && win_end > win_start) {
+                    RTP_LLM_CHECK_WITH_INFO(mm_locs.numel() == static_cast<int64_t>(mm_features.size()),
+                                            "mm_locs count %ld != mm_features count %zu for stream %ld",
+                                            mm_locs.numel(),
+                                            mm_features.size(),
+                                            stream->streamId());
+                    RTP_LLM_CHECK_WITH_INFO(mm_extra_input.empty() || mm_extra_input.size() == mm_features.size(),
+                                            "mm_extra_input count %zu != mm_features count %zu for stream %ld",
+                                            mm_extra_input.size(),
+                                            mm_features.size(),
+                                            stream->streamId());
+                    const auto* mm_locs_data = mm_locs.data_ptr<int32_t>();
+                    if (mm_locs.numel() > 1) {
+                        RTP_LLM_CHECK_WITH_INFO(std::is_sorted(mm_locs_data, mm_locs_data + mm_locs.numel()),
+                                                "mm_locs must be sorted in ascending order for draft chunk shift");
+                    }
+                    for (int i = 0; i < static_cast<int>(mm_features.size()); ++i) {
+                        const auto&   mm_feature    = mm_features[i];
+                        const int64_t feature_len   = mm_feature.size(0);
+                        const int64_t feature_loc   = mm_locs_data[i];
+                        const int64_t feature_end   = feature_loc + feature_len;
+                        const int64_t overlap_start = std::max<int64_t>(feature_loc, win_start);
+                        const int64_t overlap_end   = std::min<int64_t>(feature_end, win_end);
+                        if (overlap_start >= overlap_end) {
+                            continue;
+                        }
+                        const int64_t slice_start     = overlap_start - feature_loc;
+                        const int64_t slice_end       = overlap_end - feature_loc;
+                        auto          current_feature = mm_feature.slice(0, slice_start, slice_end).contiguous();
+                        if (!current_feature.is_cuda() && prefer_cuda_features) {
+                            host_holder.hold_host(current_feature);
+                            shifted_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
+                        } else {
+                            if (!current_feature.is_cuda()) {
+                                host_holder.hold_host(current_feature);
+                            }
+                            shifted_features.emplace_back(std::move(current_feature));
+                        }
+                        shifted_locs.push_back(static_cast<int32_t>(token_offset + (overlap_start - win_start)));
+                        shifted_spans.push_back(prefill_req_idx);
+                        shifted_spans.push_back(feature_loc);
+                        shifted_spans.push_back(feature_end);
+
+                        if (!mm_extra_input.empty()) {
+                            auto current_extra_input =
+                                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, slice_start, slice_end);
+                            if (!current_extra_input.is_cuda() && prefer_cuda_features) {
+                                host_holder.hold_host(current_extra_input);
+                                shifted_extra_input.emplace_back(
+                                    current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
+                            } else {
+                                if (!current_extra_input.is_cuda()) {
+                                    host_holder.hold_host(current_extra_input);
+                                }
+                                shifted_extra_input.emplace_back(std::move(current_extra_input));
+                            }
+                        }
+                    }
+                }
+                ++prefill_req_idx;
+            }
+            token_offset += chunk_len;
+        }
+    }
+
+    ShiftedMultimodalInputs result;
+    if (shifted_mask_cpu.defined()) {
+        host_holder.hold_host(shifted_mask_cpu);
+        result.text_tokens_mask = std::move(shifted_mask_cpu);
+    }
+    result.multimodal_features = std::move(shifted_features);
+    result.mm_extra_input      = std::move(shifted_extra_input);
+
+    auto shifted_locs_cpu = torch::empty({static_cast<int64_t>(shifted_locs.size())}, pinned_i32);
+    if (!shifted_locs.empty()) {
+        std::memcpy(shifted_locs_cpu.data_ptr<int32_t>(), shifted_locs.data(), shifted_locs.size() * sizeof(int32_t));
+    }
+    host_holder.hold_host(shifted_locs_cpu);
+    result.mm_features_locs = std::move(shifted_locs_cpu);
+
+    if (spans_was_defined) {
+        const int64_t span_rows         = static_cast<int64_t>(shifted_locs.size());
+        auto          shifted_spans_cpu = torch::empty({span_rows, 3}, pinned_i64);
+        if (span_rows > 0) {
+            std::memcpy(
+                shifted_spans_cpu.data_ptr<int64_t>(), shifted_spans.data(), shifted_spans.size() * sizeof(int64_t));
+        }
+        host_holder.hold_host(shifted_spans_cpu);
+        result.mm_features_spans = std::move(shifted_spans_cpu);
+    }
+    return result;
+}
+
+void applyShiftedMultimodalInputsForDraftPrefill(GptModelInputs&                model_input,
+                                                 const ShiftedMultimodalInputs& shifted,
+                                                 TensorHolder&                  host_holder,
+                                                 bool                           prefer_cuda_features) {
+    const bool        mask_was_cuda     = model_input.text_tokens_mask.defined() && model_input.text_tokens_mask.is_cuda();
+    const bool        locs_was_cuda     = model_input.mm_features_locs.defined() && model_input.mm_features_locs.is_cuda();
+    const bool        spans_was_defined = model_input.mm_features_spans.defined();
+    const bool        spans_was_cuda    = spans_was_defined && model_input.mm_features_spans.is_cuda();
+    const c10::Device mask_device  = mask_was_cuda ? model_input.text_tokens_mask.device() : torch::Device(torch::kCPU);
+    const c10::Device locs_device  = locs_was_cuda ? model_input.mm_features_locs.device() : torch::Device(torch::kCPU);
+    const c10::Device spans_device = spans_was_cuda ? model_input.mm_features_spans.device() : torch::Device(torch::kCPU);
+
+    if (shifted.text_tokens_mask.defined()) {
+        if (mask_was_cuda && !shifted.text_tokens_mask.is_cuda()) {
+            host_holder.hold_host(shifted.text_tokens_mask);
+            model_input.text_tokens_mask = shifted.text_tokens_mask.to(mask_device, /*non_blocking=*/true);
+        } else {
+            if (!shifted.text_tokens_mask.is_cuda()) {
+                host_holder.hold_host(shifted.text_tokens_mask);
+            }
+            model_input.text_tokens_mask = shifted.text_tokens_mask;
+        }
+    }
+
+    if (!shifted.multimodal_features.empty()) {
+        std::vector<torch::Tensor> features;
+        features.reserve(shifted.multimodal_features.size());
+        for (const auto& f : shifted.multimodal_features) {
+            if (!f.is_cuda() && prefer_cuda_features) {
+                host_holder.hold_host(f);
+                features.emplace_back(f.to(torch::kCUDA, /*non_blocking=*/true));
+            } else {
+                if (!f.is_cuda()) {
+                    host_holder.hold_host(f);
+                }
+                features.emplace_back(f);
+            }
+        }
+        model_input.multimodal_features = std::move(features);
+    } else {
+        model_input.multimodal_features.reset();
+    }
+
+    if (!shifted.mm_extra_input.empty()) {
+        std::vector<torch::Tensor> extra_input;
+        extra_input.reserve(shifted.mm_extra_input.size());
+        for (const auto& e : shifted.mm_extra_input) {
+            if (!e.is_cuda() && prefer_cuda_features) {
+                host_holder.hold_host(e);
+                extra_input.emplace_back(e.to(torch::kCUDA, /*non_blocking=*/true));
+            } else {
+                if (!e.is_cuda()) {
+                    host_holder.hold_host(e);
+                }
+                extra_input.emplace_back(e);
+            }
+        }
+        model_input.mm_extra_input = std::move(extra_input);
+    } else {
+        model_input.mm_extra_input.reset();
+    }
+
+    if (shifted.mm_features_locs.defined()) {
+        if (locs_was_cuda && !shifted.mm_features_locs.is_cuda()) {
+            host_holder.hold_host(shifted.mm_features_locs);
+            model_input.mm_features_locs = shifted.mm_features_locs.to(locs_device, /*non_blocking=*/true);
+        } else {
+            if (!shifted.mm_features_locs.is_cuda()) {
+                host_holder.hold_host(shifted.mm_features_locs);
+            }
+            model_input.mm_features_locs = shifted.mm_features_locs;
+        }
+    } else {
+        model_input.mm_features_locs = torch::empty(
+            {0}, torch::TensorOptions(torch::kInt32).device(locs_device).pinned_memory(!locs_was_cuda));
+    }
+
+    if (spans_was_defined && shifted.mm_features_spans.defined()) {
+        if (spans_was_cuda && !shifted.mm_features_spans.is_cuda()) {
+            host_holder.hold_host(shifted.mm_features_spans);
+            model_input.mm_features_spans = shifted.mm_features_spans.to(spans_device, /*non_blocking=*/true);
+        } else {
+            if (!shifted.mm_features_spans.is_cuda()) {
+                host_holder.hold_host(shifted.mm_features_spans);
+            }
+            model_input.mm_features_spans = shifted.mm_features_spans;
+        }
+    }
+}
+
+void rebuildShiftedMultimodalInputsForDraftPrefill(const StreamGroups& stream_groups,
+                                                   GptModelInputs&     model_input,
+                                                   TensorHolder&       host_holder,
+                                                   bool                prefer_cuda_features) {
+    const int64_t expected_tokens   = model_input.combo_tokens.defined() ? model_input.combo_tokens.numel() : -1;
+    const bool    mask_was_defined  = model_input.text_tokens_mask.defined() && model_input.text_tokens_mask.numel() > 0;
+    const bool    spans_was_defined = model_input.mm_features_spans.defined();
+    const auto    shifted           = buildShiftedMultimodalInputsForDraftPrefill(
+        stream_groups, expected_tokens, mask_was_defined, spans_was_defined, host_holder, prefer_cuda_features);
+    applyShiftedMultimodalInputsForDraftPrefill(model_input, shifted, host_holder, prefer_cuda_features);
+}
+
 void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& target_hidden_states,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder) {
+                                           TensorHolder&        host_holder,
+                                           bool                 skip_multimodal_shift) {
+    DraftInputPolicy policy;
+    if (skip_multimodal_shift) {
+        policy.multimodal_shift_mode = MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT;
+    }
+    prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                          target_hidden_states,
+                                          sampled_token_ids,
+                                          next_position_ids,
+                                          position_id_len_factor,
+                                          host_holder,
+                                          policy,
+                                          /*has_middle_chunk=*/skip_multimodal_shift);
+}
+
+void prepareDraftPrefillAfterTargetPrefill(
+    GptModelInputs&                               draft_input,
+    const torch::Tensor&                          target_hidden_states,
+    const torch::Tensor&                          sampled_token_ids,
+    const torch::Tensor&                          next_position_ids,
+    size_t                                        position_id_len_factor,
+    TensorHolder&                                 host_holder,
+    const DraftInputPolicy&                       input_policy,
+    bool                                          has_middle_chunk,
+    const std::optional<ShiftedMultimodalInputs>& prebuilt_shifted_mm,
+    const DraftPrefillInputHook&                  prefill_hook,
+    const torch::Tensor&                          middle_chunk_boundary_tokens,
+    bool                                          prefer_cuda_features,
+    bool                                          is_multimodal) {
     auto to_cuda = [&host_holder](torch::Tensor tensor) {
         if (tensor.is_cuda()) {
             return tensor;
@@ -366,28 +711,70 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
     draft_input.last_hidden_states = target_hidden_states;
     const bool has_multimodal =
         draft_input.multimodal_features.has_value() && !draft_input.multimodal_features->empty();
-    if (has_multimodal) {
+
+    auto shift_type_ids_only = [&]() {
+        if (draft_input.combo_tokens_type_ids.defined() && draft_input.combo_tokens_type_ids.numel() > 0) {
+            const auto input_lengths_cpu =
+                draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
+            draft_input.combo_tokens_type_ids =
+                shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
+        }
+    };
+    auto shift_all_mm_fields = [&]() {
         const auto input_lengths_cpu =
             draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
-        draft_input.text_tokens_mask = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
-        draft_input.combo_tokens_type_ids =
-            shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
-        shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
+        draft_input.text_tokens_mask      = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
+        draft_input.combo_tokens_type_ids = shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
+        shiftMtpMultimodalLocations(draft_input, input_lengths_cpu, host_holder);
+    };
+
+    switch (input_policy.multimodal_shift_mode) {
+        case MultimodalShiftMode::SHIFT_AFTER_TARGET:
+            if (prebuilt_shifted_mm.has_value()) {
+                applyShiftedMultimodalInputsForDraftPrefill(
+                    draft_input, *prebuilt_shifted_mm, host_holder, prefer_cuda_features);
+                shift_type_ids_only();
+            } else if (has_multimodal) {
+                shift_all_mm_fields();
+            }
+            break;
+        case MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT: {
+            const bool has_mm_locs =
+                draft_input.mm_features_locs.defined() && draft_input.mm_features_locs.numel() > 0;
+            RTP_LLM_CHECK_WITH_INFO(
+                !is_multimodal && !has_multimodal && !has_mm_locs,
+                "MultimodalShiftMode::skip_middle_chunk_shift cannot be used with multimodal inputs; "
+                "use shift_after_target, python_hook, or none");
+            if (has_middle_chunk) {
+                shift_type_ids_only();
+            }
+            break;
+        }
+        case MultimodalShiftMode::PYTHON_HOOK:
+        case MultimodalShiftMode::NONE:
+            break;
     }
 
-    const auto last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
+    torch::Tensor last_token_indices;
+    torch::Tensor last_token_indices_device;
+    if (input_policy.shift_prefill_tokens
+        || (input_policy.shift_prefill_positions && draft_input.combo_position_ids.defined())) {
+        last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
+    }
 
-    /** Token assembly needs device indices, while host lengths remain available for attention preparation. */
-    draft_input.combo_tokens             = to_cuda(draft_input.combo_tokens);
-    const auto last_token_indices_device = to_cuda(last_token_indices);
-    const auto sampled_tokens =
-        to_cuda(sampled_token_ids.select(1, sampled_token_ids.size(1) - 1)).to(torch::kInt32);
+    if (input_policy.shift_prefill_tokens) {
+        /** Token assembly needs device indices, while host lengths remain available for attention preparation. */
+        draft_input.combo_tokens  = to_cuda(draft_input.combo_tokens);
+        last_token_indices_device = to_cuda(last_token_indices);
+        const auto sampled_tokens =
+            to_cuda(sampled_token_ids.select(1, sampled_token_ids.size(1) - 1)).to(torch::kInt32);
 
-    /** Roll creates separate storage; replacing each row's tail removes the cross-request boundary values. */
-    draft_input.combo_tokens = torch::roll(draft_input.combo_tokens, {-1}, {0});
-    draft_input.combo_tokens.index_copy_(0, last_token_indices_device, sampled_tokens);
+        /** Roll creates separate storage; replacing each row's tail removes the cross-request boundary values. */
+        draft_input.combo_tokens = torch::roll(draft_input.combo_tokens, {-1}, {0});
+        draft_input.combo_tokens.index_copy_(0, last_token_indices_device, sampled_tokens);
+    }
 
-    if (draft_input.combo_position_ids.defined()) {
+    if (input_policy.shift_prefill_positions && draft_input.combo_position_ids.defined()) {
         /** Positions do not depend on sampled token values; keep host inputs on CPU for CP remapping. */
         const auto width            = static_cast<int64_t>(position_id_len_factor);
         auto       positions        = draft_input.combo_position_ids.reshape({-1, width});
@@ -396,7 +783,7 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
         if (positions.is_cuda() || next_positions.is_cuda() || position_indices.is_cuda()) {
             positions        = to_cuda(positions);
             next_positions   = to_cuda(next_positions);
-            position_indices = last_token_indices_device;
+            position_indices = last_token_indices_device.defined() ? last_token_indices_device : to_cuda(last_token_indices);
         }
         positions = torch::roll(positions, {-1}, {0});
         positions.index_copy_(0, position_indices, next_positions);
@@ -405,6 +792,19 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
             positions = positions.pin_memory();
         }
         draft_input.combo_position_ids = positions.reshape(draft_input.combo_position_ids.sizes());
+    }
+
+    if (input_policy.has_prepare_draft_prefill_hook && prefill_hook) {
+        DraftPrefillHookContext hook_ctx;
+        hook_ctx.sampled_token_ids            = sampled_token_ids;
+        hook_ctx.next_position_ids            = next_position_ids;
+        hook_ctx.position_id_len_factor       = position_id_len_factor;
+        hook_ctx.has_middle_chunk             = has_middle_chunk;
+        hook_ctx.is_multimodal                = is_multimodal || has_multimodal;
+        hook_ctx.lm_output_indexes            = draft_input.lm_output_indexes;
+        hook_ctx.middle_chunk_boundary_tokens = middle_chunk_boundary_tokens;
+        hook_ctx.policy                       = input_policy;
+        prefill_hook(draft_input, hook_ctx, host_holder);
     }
 }
 
@@ -765,6 +1165,247 @@ std::string finishDSparkCachePublication(ModelBase*                       target
         error += "; draft: " + draft_error;
     }
     return error;
+}
+
+bool aliasSharedTargetKvLayout(const GroupedCacheLayerLayout&                      target_layout,
+                               GroupedCacheLayerLayout&                            draft_layout,
+                               const std::map<std::string, std::vector<int64_t>>& shared_tag_layers,
+                               std::string*                                        reason) {
+    auto set_reason = [reason](const std::string& msg) {
+        if (reason != nullptr) {
+            *reason = msg;
+        }
+    };
+    if (shared_tag_layers.empty()) {
+        set_reason("shared_tag_layers is empty");
+        return false;
+    }
+
+    auto updated_groups = draft_layout.groups();
+    for (const auto& [tag, target_layer_ids] : shared_tag_layers) {
+        if (target_layout.groups().count(tag) == 0) {
+            set_reason("target layout missing group tag=" + tag);
+            return false;
+        }
+        if (draft_layout.groups().count(tag) == 0) {
+            set_reason("draft layout missing group tag=" + tag);
+            return false;
+        }
+        const auto& target_group = target_layout.group(tag);
+        const auto& draft_group  = draft_layout.group(tag);
+        if (target_layer_ids.size() != draft_group.size()) {
+            std::ostringstream oss;
+            oss << "tag=" << tag << " target layer list size=" << target_layer_ids.size()
+                << " != draft layer count=" << draft_group.size();
+            set_reason(oss.str());
+            return false;
+        }
+        std::vector<BlockBufferPtrInfo> aliased_layers;
+        aliased_layers.reserve(draft_group.size());
+        for (size_t i = 0; i < draft_group.size(); ++i) {
+            const int64_t target_tid = target_layer_ids[i];
+            if (target_tid < 0 || static_cast<size_t>(target_tid) >= target_group.size()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " target layer id=" << target_tid
+                    << " out of range [0, " << target_group.size() << ")";
+                set_reason(oss.str());
+                return false;
+            }
+            const auto& t_buf = target_group.at(static_cast<size_t>(target_tid));
+            const auto& d_buf = draft_group.at(i);
+            if (!t_buf.kv_addr.defined() || !d_buf.kv_addr.defined()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " undefined kv buffer at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_addr.sizes() != d_buf.kv_addr.sizes()
+                || t_buf.kv_addr.scalar_type() != d_buf.kv_addr.scalar_type()
+                || t_buf.kv_addr.device() != d_buf.kv_addr.device()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv geometry mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_scale_addr.defined() != d_buf.kv_scale_addr.defined()) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv scale presence mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            if (t_buf.kv_scale_addr.defined()
+                && (t_buf.kv_scale_addr.sizes() != d_buf.kv_scale_addr.sizes()
+                    || t_buf.kv_scale_addr.scalar_type() != d_buf.kv_scale_addr.scalar_type()
+                    || t_buf.kv_scale_addr.device() != d_buf.kv_scale_addr.device())) {
+                std::ostringstream oss;
+                oss << "tag=" << tag << " kv scale geometry mismatch at draft=" << i << " target=" << target_tid;
+                set_reason(oss.str());
+                return false;
+            }
+            aliased_layers.push_back(t_buf);
+        }
+        updated_groups[tag] = CacheLayerLayout(std::move(aliased_layers));
+    }
+
+    draft_layout = GroupedCacheLayerLayout(draft_layout.topologyPtr(), std::move(updated_groups));
+    return true;
+}
+
+bool maybeAliasSharedTargetKvLayout(const GroupedCacheLayerLayout&   target_layout,
+                                    GroupedCacheLayerLayout&         draft_layout,
+                                    const PySpeculativeCapabilities& draft_caps) {
+    if (!draft_caps.supports_shared_target_kv || draft_caps.shared_target_kv_layers.empty()) {
+        return false;
+    }
+    const auto& shared_tag_layers = draft_caps.shared_target_kv_layers;
+    std::string reason;
+    if (!aliasSharedTargetKvLayout(target_layout, draft_layout, shared_tag_layers, &reason)) {
+        RTP_LLM_LOG_WARNING("[dspark] skipped shared target KV aliasing: %s", reason.c_str());
+        return false;
+    }
+    std::ostringstream oss;
+    bool               first_tag = true;
+    for (const auto& [tag, layer_ids] : shared_tag_layers) {
+        if (!first_tag) {
+            oss << "; ";
+        }
+        first_tag = false;
+        oss << tag << "->[";
+        for (size_t i = 0; i < layer_ids.size(); ++i) {
+            if (i > 0) {
+                oss << ",";
+            }
+            oss << layer_ids[i];
+        }
+        oss << "]";
+    }
+    RTP_LLM_LOG_INFO("[dspark] aliased draft KV layout to target layers: %s", oss.str().c_str());
+    return true;
+}
+
+SamplerOutput buildSamplerOutputFromPythonDraft(const GptModelOutputs& propose_output,
+                                                int64_t                batch_size,
+                                                int64_t                propose_step) {
+    RTP_LLM_CHECK_WITH_INFO(propose_output.draft_tokens.defined(),
+                            "buildSamplerOutputFromPythonDraft requires defined draft_tokens");
+    RTP_LLM_CHECK_WITH_INFO(batch_size >= 0 && propose_step > 0,
+                            "buildSamplerOutputFromPythonDraft invalid geometry batch_size=%ld propose_step=%ld",
+                            batch_size,
+                            propose_step);
+    RTP_LLM_CHECK_WITH_INFO(propose_output.draft_tokens.numel() == batch_size * propose_step,
+                            "Python draft_tokens numel (%ld) != batch_size * propose_step (%ld * %ld)",
+                            propose_output.draft_tokens.numel(),
+                            batch_size,
+                            propose_step);
+
+    SamplerOutput output;
+    auto          tokens = propose_output.draft_tokens.reshape({batch_size, propose_step});
+    if (tokens.scalar_type() != torch::kInt32) {
+        tokens = tokens.to(torch::kInt32);
+    }
+    if (!tokens.is_cuda()) {
+        tokens = tokens.to(torch::kCUDA, /*non_blocking=*/true);
+    }
+    output.token_ids = tokens.contiguous();
+
+    const bool has_probs = propose_output.draft_probs.defined() && propose_output.draft_probs.numel() > 0
+                           && !propose_output.draft_token_ids_are_point_mass;
+    if (has_probs) {
+        RTP_LLM_CHECK_WITH_INFO(propose_output.draft_probs.dim() >= 2,
+                                "Python draft_probs must have rank >= 2, got %ld",
+                                propose_output.draft_probs.dim());
+        const int64_t vocab = propose_output.draft_probs.size(-1);
+        RTP_LLM_CHECK_WITH_INFO(vocab > 0 && propose_output.draft_probs.numel() == batch_size * propose_step * vocab,
+                                "Python draft_probs numel (%ld) != %ld * %ld * %ld",
+                                propose_output.draft_probs.numel(),
+                                batch_size,
+                                propose_step,
+                                vocab);
+        auto probs = propose_output.draft_probs.reshape({batch_size, propose_step, vocab});
+        if (probs.scalar_type() != torch::kFloat32) {
+            probs = probs.to(torch::kFloat32);
+        }
+        if (!probs.is_cuda()) {
+            probs = probs.to(torch::kCUDA, /*non_blocking=*/true);
+        }
+        output.all_probs                = probs.contiguous();
+        output.token_ids_are_point_mass = false;
+    } else {
+        output.token_ids_are_point_mass = true;
+    }
+    return output;
+}
+
+DraftSamplingInputs populateDraftSamplingInputs(const std::vector<float>&   temperatures,
+                                                const std::vector<int32_t>& top_k,
+                                                const std::vector<float>&   top_p,
+                                                const std::vector<bool>&    stochastic,
+                                                const torch::Tensor&        anchors,
+                                                c10::Device                 device,
+                                                TensorHolder&               holder) {
+    const int64_t batch_size = static_cast<int64_t>(temperatures.size());
+    RTP_LLM_CHECK_WITH_INFO(top_k.size() == temperatures.size() && top_p.size() == temperatures.size()
+                                && stochastic.size() == temperatures.size(),
+                            "populateDraftSamplingInputs vector length mismatch");
+
+    DraftSamplingInputs out;
+    bool                any_stochastic = false;
+    for (bool s : stochastic) {
+        if (s) {
+            any_stochastic = true;
+            break;
+        }
+    }
+    out.do_sample = any_stochastic;
+
+    constexpr float kMinDraftTemperature = 1.0e-6f;
+    auto            alloc_pinned         = [](int64_t n, c10::ScalarType dtype) -> torch::Tensor {
+        return torch::empty({n}, torch::TensorOptions().dtype(dtype).pinned_memory(true));
+    };
+    auto stage_to_device = [&device, &holder](const torch::Tensor& cpu_t) -> torch::Tensor {
+        if (!device.is_cuda()) {
+            return cpu_t;
+        }
+        holder.hold_host(cpu_t);
+        return cpu_t.to(device, /*non_blocking=*/true);
+    };
+
+    auto temp_cpu = alloc_pinned(batch_size, torch::kFloat32);
+    auto topk_cpu = alloc_pinned(batch_size, torch::kInt32);
+    auto topp_cpu = alloc_pinned(batch_size, torch::kFloat32);
+
+    auto* temp_ptr = temp_cpu.data_ptr<float>();
+    auto* topk_ptr = topk_cpu.data_ptr<int32_t>();
+    auto* topp_ptr = topp_cpu.data_ptr<float>();
+    for (int64_t i = 0; i < batch_size; ++i) {
+        const bool is_stoch = stochastic[static_cast<size_t>(i)];
+        float      t        = temperatures[static_cast<size_t>(i)];
+        if (!std::isfinite(t) || t < 0.0f) {
+            t = 1.0f;
+        }
+        temp_ptr[i] = is_stoch ? std::max(t, kMinDraftTemperature) : kMinDraftTemperature;
+        topk_ptr[i] = is_stoch && top_k[static_cast<size_t>(i)] > 0 ? top_k[static_cast<size_t>(i)] : 0;
+        float p     = top_p[static_cast<size_t>(i)];
+        topp_ptr[i] = (is_stoch && std::isfinite(p) && p > 0.0f && p <= 1.0f) ? p : 1.0f;
+    }
+
+    out.temperatures = stage_to_device(temp_cpu);
+    out.top_k        = stage_to_device(topk_cpu);
+    out.top_p        = stage_to_device(topp_cpu);
+    if (anchors.defined()) {
+        auto a = anchors.reshape({batch_size});
+        if (a.scalar_type() != torch::kInt32) {
+            a = a.to(torch::kInt32);
+        }
+        if (a.device() != device) {
+            if (a.device().is_cpu()) {
+                holder.hold_host(a);
+            }
+            a = a.to(device, /*non_blocking=*/true);
+        }
+        out.anchors = a.contiguous();
+    }
+    return out;
 }
 
 }  // namespace mtp

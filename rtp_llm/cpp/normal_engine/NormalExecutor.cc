@@ -239,7 +239,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                         params.py_model,
                                         false,
                                         false,
-                                        DSparkModelRole::NONE,
+                                        PyModelRole::STANDARD,
                                         allow_cuda_graph,
                                         false,
                                         !accuracy_check_mode));

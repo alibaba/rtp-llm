@@ -348,7 +348,8 @@ std::string SpeculativeExecutionConfig::to_string() const {
         << "sp_dspark_confidence_temperature: " << sp_dspark_confidence_temperature << "\n"
         << "sp_dspark_verify_budget: " << sp_dspark_verify_budget << "\n"
         << "sp_dspark_verify_mode: " << sp_dspark_verify_mode << "\n"
-        << "sp_dspark_verify_budget_mode: " << sp_dspark_verify_budget_mode;
+        << "sp_dspark_verify_budget_mode: " << sp_dspark_verify_budget_mode << "\n"
+        << "sp_multimodal_shift_mode: " << sp_multimodal_shift_mode;
     return oss.str();
 }
 

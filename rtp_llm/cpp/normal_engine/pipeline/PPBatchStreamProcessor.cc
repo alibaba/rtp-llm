@@ -101,12 +101,19 @@ PPBatchStreamProcessor::PPBatchStreamProcessor(const ModelConfig&               
                                                bool                               warm_up):
     NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
     sp_enabled_(sp_config.type != SP_TYPE_NONE),
-    is_dspark_(sp_config.type == SP_TYPE_DSPARK),
+    is_block_draft_(isBlockDraftType(sp_config.type)),
     propose_step_(sp_config.gen_num_per_cycle),
     dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
     dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor),
     output_vocab_ids_(model_config.output_vocab_ids),
-    processor_eos_token_id_(getProcessorEosTokenId(model_config)) {}
+    processor_eos_token_id_(getProcessorEosTokenId(model_config)) {
+    if (!sp_config.sp_multimodal_shift_mode.empty()) {
+        draft_input_policy_.multimodal_shift_mode = mtp::parseMultimodalShiftMode(sp_config.sp_multimodal_shift_mode);
+    }
+    if (sp_enabled_) {
+        validateDraftInputPolicy(draft_input_policy_);
+    }
+}
 
 absl::StatusOr<PPExecutionPlan>
 PPBatchStreamProcessor::gatherExecutionPlan(const StreamGroups&                     stream_groups,
@@ -159,9 +166,20 @@ PPBatchStreamProcessor::gatherExecutionPlan(const StreamGroups&                 
         sample_row_count += stream->currentBatchSize();
     }
     model_input.is_middle_chunk_only = sample_request_count == 0;
+    plan.has_middle_chunk            = std::any_of(
+        streams.begin(), streams.end(), [](const auto& stream) { return stream->isMiddleChunk(); });
     const auto middle_chunk_row_count = total_batch_size - sample_row_count;
-    if (sp_enabled_ && !is_dspark_ && middle_chunk_row_count > 0) {
+    if (sp_enabled_ && !is_block_draft_ && middle_chunk_row_count > 0) {
         plan.middle_chunk_boundary_tokens = torch::empty({middle_chunk_row_count, 1}, pinned_i32);
+    }
+    if (sp_enabled_ && !is_block_draft_ && !need_verify && plan.has_middle_chunk
+        && draft_input_policy_.multimodal_shift_mode == mtp::MultimodalShiftMode::SHIFT_AFTER_TARGET
+        && model_input_gatherer_config_.is_multimodal && stream_groups.has_multimodal_input()) {
+        const int64_t expected_tokens   = model_input.combo_tokens.defined() ? model_input.combo_tokens.numel() : -1;
+        const bool    mask_was_defined  = model_input.text_tokens_mask.defined() && model_input.text_tokens_mask.numel() > 0;
+        const bool    spans_was_defined = model_input.mm_features_spans.defined();
+        plan.draft_shifted_multimodal   = mtp::buildShiftedMultimodalInputsForDraftPrefill(
+            stream_groups, expected_tokens, mask_was_defined, spans_was_defined, host_holder, /*prefer_cuda_features=*/false);
     }
 
     plan.request_ids = torch::empty({stream_count}, pinned_i64);
@@ -278,7 +296,7 @@ PPBatchStreamProcessor::gatherExecutionPlan(const StreamGroups&                 
 
             float sampling_temperature = config.do_sample ? config.temperature : 1.0f;
             /** Invalid temperatures distort target probabilities; normalize the shared base before verification. */
-            if (is_dspark_ && need_verify && (!std::isfinite(sampling_temperature) || sampling_temperature < 0.0f)) {
+            if (is_block_draft_ && need_verify && (!std::isfinite(sampling_temperature) || sampling_temperature < 0.0f)) {
                 sampling_temperature = 1.0f;
             }
 
@@ -440,25 +458,21 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
         /** Exclude the committed anchor from proposal verification. */
         draft_sampler_output.token_ids =
             plan.model_input.combo_tokens.reshape({stream_count, propose_step_ + 1}).slice(1, 1).contiguous();
-        draft_sampler_output.token_ids_are_point_mass = !is_dspark_;
+        draft_sampler_output.token_ids_are_point_mass = !is_block_draft_;
         draft_sampler_output.all_probs                = torch::Tensor();
 
         verify_params.do_sample    = sampling_plan.spec_do_sample;
         verify_params.force_accept = sampling_plan.force_sp_accept;
         verify_params.generators.clear();
         verify_params.generators.reserve(stream_count);
-
-        if (is_dspark_) {
-            const int64_t target_vocab_size = model_input_gatherer_config_.vocab_size;
-            if (!dspark_verify_q_buffer_.defined() || dspark_verify_q_buffer_.size(0) < stream_count) {
-                dspark_verify_q_buffer_ =
-                    torch::empty({stream_count, propose_step_, target_vocab_size},
-                                 torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
-            }
-            draft_sampler_output.all_probs = dspark_verify_q_buffer_.narrow(0, 0, stream_count);
-            draft_sampler_output.all_probs.zero_();
-        }
     }
+
+    std::vector<torch::Tensor> q_rows(is_verify && is_block_draft_ ? static_cast<size_t>(stream_count) : 0);
+    std::vector<bool>          is_new_flags(is_verify && is_block_draft_ ? static_cast<size_t>(stream_count) : 0, false);
+    bool                       has_new_request      = false;
+    bool                       has_point_mass_entry = false;
+    bool                       has_dense_entry      = false;
+    bool                       has_missing_q_error  = false;
 
     int64_t sequence_offset = 0;
     for (int64_t stream_idx = 0; stream_idx < stream_count; ++stream_idx) {
@@ -513,13 +527,12 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
         }
         verify_params.generators.push_back(state.generator);
 
-        if (!is_dspark_) {
+        if (!is_block_draft_) {
             continue;
         }
-        auto q_row = draft_sampler_output.all_probs[stream_idx];
         if (new_request) {
-            /** PPScheduler's zero-padded handoff candidates require Q = delta(0). */
-            q_row.select(1, 0).fill_(1.0f);
+            is_new_flags[static_cast<size_t>(stream_idx)] = true;
+            has_new_request                               = true;
             continue;
         }
 
@@ -529,15 +542,63 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
             request_errors[stream_idx] =
                 ErrorInfo(ErrorCode::UNKNOWN_ERROR,
                           "missing PP DSpARK proposal probabilities, request_id=" + std::to_string(req_id));
+            has_missing_q_error = true;
             continue;
         }
-        if (d2t_map.defined()) {
-            q_row.index_copy_(1, d2t_map, q_it->second);
+        if (q_it->second.defined()) {
+            q_rows[static_cast<size_t>(stream_idx)] = q_it->second;
+            has_dense_entry                         = true;
         } else {
-            q_row.copy_(q_it->second);
+            has_point_mass_entry = true;
         }
         /** The copy uses Q's allocation stream, so releasing the consumed reference needs no host wait. */
         dspark_q.erase(q_it);
+    }
+
+    if (is_verify && is_block_draft_ && stream_count > 0) {
+        const bool all_point_mass =
+            has_point_mass_entry && !has_dense_entry && !has_new_request && !has_missing_q_error;
+        if (all_point_mass) {
+            draft_sampler_output.token_ids_are_point_mass = true;
+            draft_sampler_output.all_probs                = torch::Tensor();
+        } else {
+            const int64_t target_vocab_size = model_input_gatherer_config_.vocab_size;
+            if (!dspark_verify_q_buffer_.defined() || dspark_verify_q_buffer_.size(0) < stream_count) {
+                dspark_verify_q_buffer_ =
+                    torch::empty({stream_count, propose_step_, target_vocab_size},
+                                 torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+            }
+            draft_sampler_output.all_probs                = dspark_verify_q_buffer_.narrow(0, 0, stream_count);
+            draft_sampler_output.token_ids_are_point_mass = false;
+            draft_sampler_output.all_probs.zero_();
+
+            torch::Tensor draft_tokens_cuda;
+            if (has_point_mass_entry) {
+                draft_tokens_cuda = draft_sampler_output.token_ids.is_cuda() ?
+                                        draft_sampler_output.token_ids :
+                                        draft_sampler_output.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            for (int64_t stream_idx = 0; stream_idx < stream_count; ++stream_idx) {
+                auto q_row = draft_sampler_output.all_probs[stream_idx];
+                if (is_new_flags[static_cast<size_t>(stream_idx)]) {
+                    /** PPScheduler's zero-padded handoff candidates require Q = delta(0). */
+                    q_row.select(1, 0).fill_(1.0f);
+                    continue;
+                }
+                const auto& cached_q = q_rows[static_cast<size_t>(stream_idx)];
+                if (!cached_q.defined()) {
+                    if (request_errors[stream_idx].ok() && draft_tokens_cuda.defined()) {
+                        q_row.scatter_(1, draft_tokens_cuda[stream_idx].to(torch::kLong).unsqueeze(-1), 1.0f);
+                    }
+                    continue;
+                }
+                if (d2t_map.defined() && cached_q.size(-1) == d2t_map.numel()) {
+                    q_row.index_copy_(1, d2t_map, cached_q);
+                } else {
+                    q_row.copy_(cached_q);
+                }
+            }
+        }
     }
 }
 
@@ -866,7 +927,7 @@ PPPendingResult PPBatchStreamProcessor::submitExecutionResult(const PPExecutionP
     /** Stage 0 needs draft tokens and PD handoff data; DSpARK Q stays on the last stage. */
     if (draft_output.proposals.token_ids.defined()) {
         result.propose_token_ids = copyToPinnedCpuAsync(draft_output.proposals.token_ids);
-        if (model_input_gatherer_config_.role_type == RoleType::PREFILL && !is_dspark_) {
+        if (model_input_gatherer_config_.role_type == RoleType::PREFILL && !is_block_draft_) {
             result.propose_all_probs     = copyToPinnedCpuAsync(draft_output.proposals.all_probs);
             result.propose_hidden_states = copyToPinnedCpuAsync(draft_output.hidden_states);
         }
@@ -1029,12 +1090,15 @@ void PPBatchStreamProcessor::fillOptionalOutputs(const PPExecutionPlan& plan,
     }
 }
 
-void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_prefill_input,
-                                                                   const torch::Tensor& target_hidden_states,
-                                                                   const torch::Tensor& sampled_token_ids,
-                                                                   const torch::Tensor& next_position_ids,
-                                                                   TensorHolder&        host_holder,
-                                                                   const torch::Tensor& middle_chunk_boundary_tokens) const {
+void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(
+    GptModelInputs&                                    draft_prefill_input,
+    const torch::Tensor&                               target_hidden_states,
+    const torch::Tensor&                               sampled_token_ids,
+    const torch::Tensor&                               next_position_ids,
+    TensorHolder&                                      host_holder,
+    const torch::Tensor&                               middle_chunk_boundary_tokens,
+    bool                                               has_middle_chunk,
+    const std::optional<mtp::ShiftedMultimodalInputs>& shifted_multimodal_inputs) const {
     auto tail_tokens = sampled_token_ids.defined() ?
                            sampled_token_ids.narrow(1, sampled_token_ids.size(1) - 1, 1) : sampled_token_ids;
     if (middle_chunk_boundary_tokens.defined()) {
@@ -1047,12 +1111,26 @@ void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(GptModelInput
         }
         tail_tokens = tail_tokens.defined() ? torch::cat({tail_tokens, boundary_tokens}, 0) : boundary_tokens;
     }
+    const bool orig_features_cuda = draft_prefill_input.multimodal_features.has_value()
+                                    && !draft_prefill_input.multimodal_features->empty()
+                                    && draft_prefill_input.multimodal_features->front().is_cuda();
+    const bool prefer_cuda_features =
+        orig_features_cuda || (target_hidden_states.defined() && target_hidden_states.is_cuda())
+        || (draft_prefill_input.combo_tokens.defined() && draft_prefill_input.combo_tokens.is_cuda());
+    const bool effective_has_middle_chunk = has_middle_chunk || middle_chunk_boundary_tokens.defined();
     mtp::prepareDraftPrefillAfterTargetPrefill(draft_prefill_input,
                                                target_hidden_states,
                                                tail_tokens,
                                                next_position_ids,
                                                model_input_gatherer_config_.position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               draft_input_policy_,
+                                               effective_has_middle_chunk,
+                                               shifted_multimodal_inputs,
+                                               draft_prefill_input_hook_,
+                                               middle_chunk_boundary_tokens,
+                                               prefer_cuda_features,
+                                               model_input_gatherer_config_.is_multimodal);
 }
 
 void PPBatchStreamProcessor::prepareDraftPrefillAfterVerify(

@@ -219,6 +219,14 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
         inputs.engram_token_windows.defined() ? inputs.engram_token_windows.size(0) : 0;
     shape_hints[GptModelInputIndex::engramTokenWindowWidth] =
         inputs.engram_token_windows.defined() ? inputs.engram_token_windows.size(1) : 0;
+    shape_hints[GptModelInputIndex::draftSamplingTemperatures] =
+        inputs.draft_sampling_inputs.temperatures.defined() ? inputs.draft_sampling_inputs.temperatures.numel() : 0;
+    shape_hints[GptModelInputIndex::draftSamplingTopK] =
+        inputs.draft_sampling_inputs.top_k.defined() ? inputs.draft_sampling_inputs.top_k.numel() : 0;
+    shape_hints[GptModelInputIndex::draftSamplingTopP] =
+        inputs.draft_sampling_inputs.top_p.defined() ? inputs.draft_sampling_inputs.top_p.numel() : 0;
+    shape_hints[GptModelInputIndex::draftSamplingAnchors] =
+        inputs.draft_sampling_inputs.anchors.defined() ? inputs.draft_sampling_inputs.anchors.numel() : 0;
 
     uint32_t control_flags = 0;
     auto     encode_flag   = [&](bool enabled, GptModelInputControlFlag flag) {
@@ -238,6 +246,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
+    encode_flag(inputs.draft_sampling_inputs.do_sample, GptModelInputControlFlag::kControlDraftSamplingDoSample);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
     shape_hints[GptModelInputIndex::kvBlockStrideBytes]    = static_cast<int64_t>(inputs.kv_block_stride_bytes);
     shape_hints[GptModelInputIndex::kvScaleStrideBytes]    = static_cast<int64_t>(inputs.kv_scale_stride_bytes);
@@ -272,6 +281,11 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_device(inputs.combo_position_ids, GptModelInputDeviceBit::kDeviceBitComboPositionIds);
     encode_device(inputs.text_tokens_mask, GptModelInputDeviceBit::kDeviceBitTextTokensMask);
     encode_device(inputs.mm_features_locs, GptModelInputDeviceBit::kDeviceBitMmFeaturesLocs);
+    encode_device(inputs.draft_sampling_inputs.temperatures,
+                  GptModelInputDeviceBit::kDeviceBitDraftSamplingTemperatures);
+    encode_device(inputs.draft_sampling_inputs.top_k, GptModelInputDeviceBit::kDeviceBitDraftSamplingTopK);
+    encode_device(inputs.draft_sampling_inputs.top_p, GptModelInputDeviceBit::kDeviceBitDraftSamplingTopP);
+    encode_device(inputs.draft_sampling_inputs.anchors, GptModelInputDeviceBit::kDeviceBitDraftSamplingAnchors);
     shape_hints[GptModelInputIndex::tensorDeviceMap]          = static_cast<int64_t>(device_bits);
     shape_hints[GptModelInputIndex::kvCacheKernelBlockIdRank] = kernel_block_table.rank;
     shape_hints[GptModelInputIndex::kvCacheBlockIdRank]       = block_table.rank;
@@ -403,6 +417,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
     inputs.use_opaque_kv_cache_store = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
+    inputs.draft_sampling_inputs.do_sample =
+        has_flag(GptModelInputControlFlag::kControlDraftSamplingDoSample);
     inputs.kv_block_stride_bytes =
         static_cast<size_t>(checkedHint(GptModelInputIndex::kvBlockStrideBytes, "kvBlockStrideBytes"));
     inputs.kv_scale_stride_bytes =
@@ -420,6 +436,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.kv_cache_group_types        = torch::Tensor();
         inputs.kv_cache_update_mapping     = torch::Tensor();
         inputs.kv_cache_copy_token_lengths = torch::Tensor();
+        inputs.draft_sampling_inputs       = DraftSamplingInputs{};
         return;
     }
 
@@ -468,6 +485,11 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     const auto mm_features_locs_size   = checkedHint(GptModelInputIndex::mmFeaturesLocs, "mmFeaturesLocs");
     const auto hidden_states_size      = checkedHint(GptModelInputIndex::mtpHiddenStates, "mtpHiddenStates");
     const auto request_length = checkedHint(GptModelInputIndex::gptModelRequestLength, "gptModelRequestLength");
+    const auto draft_temps_size =
+        checkedHint(GptModelInputIndex::draftSamplingTemperatures, "draftSamplingTemperatures");
+    const auto draft_top_k_size = checkedHint(GptModelInputIndex::draftSamplingTopK, "draftSamplingTopK");
+    const auto draft_top_p_size = checkedHint(GptModelInputIndex::draftSamplingTopP, "draftSamplingTopP");
+    const auto draft_anchors_size = checkedHint(GptModelInputIndex::draftSamplingAnchors, "draftSamplingAnchors");
 
     auto allocBuf = [&](rtp_llm::DataType       dtype,
                         std::vector<int64_t>    dims,
@@ -642,6 +664,38 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         } else {
             inputs.last_hidden_states = torch::Tensor();
         }
+        if (draft_temps_size) {
+            inputs.draft_sampling_inputs.temperatures =
+                allocBuf(rtp_llm::DataType::TYPE_FP32,
+                         {draft_temps_size},
+                         pickAlloc(GptModelInputDeviceBit::kDeviceBitDraftSamplingTemperatures));
+        } else {
+            inputs.draft_sampling_inputs.temperatures = torch::Tensor();
+        }
+        if (draft_top_k_size) {
+            inputs.draft_sampling_inputs.top_k =
+                allocBuf(rtp_llm::DataType::TYPE_INT32,
+                         {draft_top_k_size},
+                         pickAlloc(GptModelInputDeviceBit::kDeviceBitDraftSamplingTopK));
+        } else {
+            inputs.draft_sampling_inputs.top_k = torch::Tensor();
+        }
+        if (draft_top_p_size) {
+            inputs.draft_sampling_inputs.top_p =
+                allocBuf(rtp_llm::DataType::TYPE_FP32,
+                         {draft_top_p_size},
+                         pickAlloc(GptModelInputDeviceBit::kDeviceBitDraftSamplingTopP));
+        } else {
+            inputs.draft_sampling_inputs.top_p = torch::Tensor();
+        }
+        if (draft_anchors_size) {
+            inputs.draft_sampling_inputs.anchors =
+                allocBuf(rtp_llm::DataType::TYPE_INT32,
+                         {draft_anchors_size},
+                         pickAlloc(GptModelInputDeviceBit::kDeviceBitDraftSamplingAnchors));
+        } else {
+            inputs.draft_sampling_inputs.anchors = torch::Tensor();
+        }
         if (text_tokens_mask_size) {
             inputs.text_tokens_mask = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                {text_tokens_mask_size},
@@ -745,6 +799,18 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     }
     if (hidden_states_size) {
         collect(inputs.last_hidden_states);
+    }
+    if (draft_temps_size) {
+        collect(inputs.draft_sampling_inputs.temperatures);
+    }
+    if (draft_top_k_size) {
+        collect(inputs.draft_sampling_inputs.top_k);
+    }
+    if (draft_top_p_size) {
+        collect(inputs.draft_sampling_inputs.top_p);
+    }
+    if (draft_anchors_size) {
+        collect(inputs.draft_sampling_inputs.anchors);
     }
 
     // Classify tensors by device type (runtime check) and calculate packed sizes.

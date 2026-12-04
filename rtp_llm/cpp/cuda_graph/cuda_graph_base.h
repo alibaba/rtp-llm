@@ -84,6 +84,7 @@ struct GraphParams {
 
     // Shared by eager forwards and every graph bucket; owned by the monitor.
     torch::Tensor expert_token_counts;
+    bool          needs_draft_sampling_inputs = false;
 };
 
 class GraphBase {

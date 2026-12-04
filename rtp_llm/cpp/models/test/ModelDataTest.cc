@@ -781,4 +781,27 @@ TEST_F(ModelDataTest, testGenerationPrefillCudaGraphRejectsDistributedOrEplbMoe)
                                                        kMaskedMoeBackendSupported));
 }
 
+TEST_F(ModelDataTest, testShapeHintsCarryDraftSamplingInputsAndDoSampleFlag) {
+    GptModelInputs inputs;
+    inputs.draft_sampling_inputs.temperatures = torch::tensor({0.5f, 1.0f}, torch::kFloat32).cuda();
+    inputs.draft_sampling_inputs.top_k        = torch::tensor({10, 20}, torch::kInt32).cuda();
+    inputs.draft_sampling_inputs.top_p        = torch::tensor({0.9f, 1.0f}, torch::kFloat32).cuda();
+    inputs.draft_sampling_inputs.anchors      = torch::tensor({7, 8}, torch::kInt32).cuda();
+    inputs.draft_sampling_inputs.do_sample    = true;
+
+    const auto hints = getModelInputShapeHints(inputs);
+    const auto map   = static_cast<uint32_t>(hints[GptModelInputIndex::tensorDeviceMap]);
+    EXPECT_NE(map & GptModelInputDeviceBit::kDeviceBitDraftSamplingTemperatures, 0u);
+    EXPECT_NE(map & GptModelInputDeviceBit::kDeviceBitDraftSamplingTopK, 0u);
+    EXPECT_NE(map & GptModelInputDeviceBit::kDeviceBitDraftSamplingTopP, 0u);
+    EXPECT_NE(map & GptModelInputDeviceBit::kDeviceBitDraftSamplingAnchors, 0u);
+    EXPECT_EQ(hints[GptModelInputIndex::draftSamplingTemperatures], 2);
+    EXPECT_EQ(hints[GptModelInputIndex::draftSamplingTopK], 2);
+    EXPECT_EQ(hints[GptModelInputIndex::draftSamplingTopP], 2);
+    EXPECT_EQ(hints[GptModelInputIndex::draftSamplingAnchors], 2);
+    EXPECT_NE(static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags])
+                  & GptModelInputControlFlag::kControlDraftSamplingDoSample,
+              0u);
+}
+
 }  // namespace rtp_llm

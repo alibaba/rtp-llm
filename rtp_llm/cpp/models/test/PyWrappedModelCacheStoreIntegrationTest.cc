@@ -93,6 +93,10 @@ struct PyWrappedModelTestPeer {
         return model.generation_prefill_graph_runner_ != nullptr;
     }
 
+    static bool lastForwardUsedCudaGraph(const PyWrappedModel& model) {
+        return model.last_forward_used_cuda_graph_;
+    }
+
     static kmonitor::MetricsReporterPtr captureMetricsReporter(HiddenStateCapturePublisher& publisher) {
         return publisher.metrics_reporter_;
     }
@@ -1540,7 +1544,7 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
                              py_model,
                              /*is_prefill_cuda_graph_mode=*/false,
                              /*use_spec_decoding=*/false,
-                             DSparkModelRole::NONE,
+                             PyModelRole::STANDARD,
                              /*allow_cuda_graph=*/true,
                              /*track_cache_store_completion=*/false,
                              enable_cache_store);
@@ -2129,6 +2133,282 @@ py::object makeNativeLmHead(py::object                   py_model,
         py::arg("need_all_logits") = false);
 }
 
+py::dict runGenericSpecHooksScenario(py::object py_model, int role_int, bool enable_graph) {
+    ensureRuntimeInitialized();
+    constexpr int     width             = 4;
+    constexpr int64_t block_table_width = 2;
+
+    Weights weights;
+    weights.layers.resize(1);
+    auto lm_head            = std::make_shared<DenseWeights>();
+    lm_head->kernel         = torch::eye(width, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16));
+    weights.lm_head         = lm_head;
+    auto norm               = std::make_shared<LayerNormWeights>();
+    norm->gamma             = torch::ones({width}, lm_head->kernel.options());
+    weights.final_layernorm = norm;
+
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_BF16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = width;
+
+    auto               layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}})).layout);
+    GptModelInitParams params{weights, description, layout};
+    params.runtime_config.max_generate_batch_size = 32;
+    params.max_seq_len                            = 8;
+    params.hidden_size                            = width;
+    params.kernel_block_table_width               = block_table_width;
+    if (enable_graph) {
+        params.cache_manager = std::make_shared<KVCacheManager>(makeCacheConfig({{"full", 4, 64}}),
+                                                                /*warmup=*/true,
+                                                                /*metrics_reporter=*/nullptr,
+                                                                KVCacheConfig{},
+                                                                ParallelismConfig{});
+        TORCH_CHECK(params.cache_manager->init(), "generic hooks test cache manager init failed");
+        params.hw_kernel_config.enable_cuda_graph          = true;
+        params.hw_kernel_config.decode_capture_batch_sizes = {1, 2};
+    }
+
+    const auto     role = static_cast<PyModelRole>(role_int);
+    PyWrappedModel model(params,
+                         std::move(py_model),
+                         /*is_prefill_cuda_graph_mode=*/false,
+                         /*use_spec_decoding=*/role != PyModelRole::STANDARD,
+                         role,
+                         /*allow_cuda_graph=*/enable_graph);
+
+    auto inputs = makeInputs({1, 1}, {1, 2}, {1, 2, 3, 4}, 2, {1, 2, 3, 4}, {"full"}, block_table_width, 4, 64);
+    inputs.combo_tokens             = torch::tensor({0, 1}, torch::kInt32).pin_memory();
+    inputs.sequence_lengths         = torch::tensor({2, 2}, torch::kInt32).pin_memory();
+    inputs.prefix_lengths           = torch::empty({0}, torch::kInt32).pin_memory();
+    inputs.lm_output_indexes        = torch::tensor({0, 1}, torch::kInt32).pin_memory();
+    inputs.pd_separation            = false;
+    inputs.need_all_logits          = false;
+    inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);
+    inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.squeeze(0);
+    if (role == PyModelRole::DRAFT_COMMIT) {
+        inputs.last_hidden_states = torch::ones({2, width}, lm_head->kernel.options());
+    }
+    model.prepareAttentionInputs(inputs);
+    model.updateKVCacheKernelBlockId(inputs);
+
+    const auto    outputs       = model.forward(inputs);
+    torch::Tensor target_hidden = model.getMtpTargetHiddenStates(0);
+
+    py::dict result;
+    result["logits"]                   = outputs.logits;
+    result["mtp_target_hidden_states"] = target_hidden;
+    result["used_cuda_graph"]          = PyWrappedModelTestPeer::lastForwardUsedCudaGraph(model);
+    return result;
+}
+
+py::dict runGenericDraftOutputsScenario(py::object py_model, int role_int, bool enable_graph) {
+    ensureRuntimeInitialized();
+    constexpr int     width             = 4;
+    constexpr int64_t block_table_width = 2;
+
+    Weights weights;
+    weights.layers.resize(1);
+    // Deliberately leave weights.lm_head == nullptr to verify Tier A/B/C skip forwardPostLayers.
+
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_BF16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = width;
+
+    auto               layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}})).layout);
+    GptModelInitParams params{weights, description, layout};
+    params.runtime_config.max_generate_batch_size = 32;
+    params.max_seq_len                            = 8;
+    params.hidden_size                            = width;
+    params.kernel_block_table_width               = block_table_width;
+    if (enable_graph) {
+        params.cache_manager = std::make_shared<KVCacheManager>(makeCacheConfig({{"full", 4, 64}}),
+                                                                /*warmup=*/true,
+                                                                /*metrics_reporter=*/nullptr,
+                                                                KVCacheConfig{},
+                                                                ParallelismConfig{});
+        TORCH_CHECK(params.cache_manager->init(), "draft outputs test cache manager init failed");
+        params.hw_kernel_config.enable_cuda_graph          = true;
+        params.hw_kernel_config.decode_capture_batch_sizes = {1, 2};
+    }
+
+    const auto     role = static_cast<PyModelRole>(role_int);
+    PyWrappedModel model(params,
+                         py_model,
+                         /*is_prefill_cuda_graph_mode=*/false,
+                         /*use_spec_decoding=*/role != PyModelRole::STANDARD,
+                         role,
+                         /*allow_cuda_graph=*/enable_graph);
+
+    auto inputs = makeInputs({1, 1}, {1, 2}, {1, 2, 3, 4}, 2, {1, 2, 3, 4}, {"full"}, block_table_width, 4, 64);
+    inputs.combo_tokens             = torch::tensor({0, 1}, torch::kInt32).pin_memory();
+    inputs.sequence_lengths         = torch::empty({0}, torch::kInt32).pin_memory();
+    inputs.prefix_lengths           = torch::tensor({2, 2}, torch::kInt32).pin_memory();
+    inputs.is_target_verify         = true;
+    inputs.lm_output_indexes        = torch::tensor({0, 1}, torch::kInt32).pin_memory();
+    inputs.pd_separation            = false;
+    inputs.need_all_logits          = false;
+    inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);
+    inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.squeeze(0);
+    model.prepareAttentionInputs(inputs);
+    model.updateKVCacheKernelBlockId(inputs);
+
+    const auto outputs = model.forward(inputs);
+    py::dict   result;
+    result["logits"]                         = outputs.logits;
+    result["all_hidden_states"]              = outputs.all_hidden_states;
+    result["draft_tokens"]                   = outputs.draft_tokens;
+    result["draft_probs"]                    = outputs.draft_probs;
+    result["draft_token_ids_are_point_mass"] = outputs.draft_token_ids_are_point_mass;
+    result["used_cuda_graph"]                = PyWrappedModelTestPeer::lastForwardUsedCudaGraph(model);
+
+    if (enable_graph) {
+        inputs.combo_tokens = torch::tensor({3, 4}, torch::kInt32).pin_memory();
+        model.prepareAttentionInputs(inputs);
+        model.updateKVCacheKernelBlockId(inputs);
+        const auto next_outputs     = model.forward(inputs);
+        result["next_logits"]       = next_outputs.logits;
+        result["next_draft_tokens"] = next_outputs.draft_tokens;
+        result["next_draft_probs"]  = next_outputs.draft_probs;
+    }
+
+    if (py::hasattr(py_model, "sample_draft")) {
+        DraftSamplingInputs ds;
+        ds.temperatures = torch::tensor({0.5f, 0.5f}, torch::kFloat32).cuda();
+        ds.anchors      = torch::tensor({10, 20}, torch::kInt32).cuda();
+        ds.do_sample    = true;
+        const auto sampled = model.samplePythonDraft("sample_draft",
+                                                     outputs,
+                                                     ds,
+                                                     /*draft_vocab_size=*/6,
+                                                     /*valid_vocab_size=*/6,
+                                                     /*point_mass_greedy=*/false,
+                                                     torch::Tensor(),
+                                                     1);
+        result["sampled_draft_tokens"] = sampled.draft_tokens;
+        result["sampled_draft_probs"]  = sampled.draft_probs;
+        result["sampled_point_mass"]   = sampled.draft_token_ids_are_point_mass;
+    }
+    return result;
+}
+
+py::dict runDraftSamplingCudaGraphGuardScenario(py::object py_model) {
+    ensureRuntimeInitialized();
+    constexpr int     width             = 4;
+    constexpr int64_t block_table_width = 2;
+
+    Weights weights;
+    weights.layers.resize(1);
+
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_BF16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = width;
+
+    auto               layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}})).layout);
+    GptModelInitParams params{weights, description, layout};
+    params.runtime_config.max_generate_batch_size = 32;
+    params.max_seq_len                            = 8;
+    params.hidden_size                            = width;
+    params.kernel_block_table_width               = block_table_width;
+    params.cache_manager = std::make_shared<KVCacheManager>(makeCacheConfig({{"full", 4, 64}}),
+                                                            /*warmup=*/true,
+                                                            /*metrics_reporter=*/nullptr,
+                                                            KVCacheConfig{},
+                                                            ParallelismConfig{});
+    TORCH_CHECK(params.cache_manager->init(), "draft sampling guard test cache manager init failed");
+    params.hw_kernel_config.enable_cuda_graph          = true;
+    params.hw_kernel_config.decode_capture_batch_sizes = {1, 2};
+
+    PyWrappedModel model(params,
+                         std::move(py_model),
+                         /*is_prefill_cuda_graph_mode=*/false,
+                         /*use_spec_decoding=*/true,
+                         PyModelRole::DRAFT_PROPOSE,
+                         /*allow_cuda_graph=*/true);
+
+    auto run_step = [&](int batch_size, const std::optional<DraftSamplingInputs>& ds_opt) -> py::dict {
+        std::vector<int32_t> ones(static_cast<size_t>(batch_size), 1);
+        std::vector<int64_t> req_ids;
+        std::vector<int64_t> cache_keys;
+        std::vector<int32_t> block_ids;
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> lm_idx;
+        for (int i = 0; i < batch_size; ++i) {
+            req_ids.push_back(i + 1);
+            cache_keys.push_back(2 * i + 1);
+            cache_keys.push_back(2 * i + 2);
+            block_ids.push_back(2 * i + 1);
+            block_ids.push_back(2 * i + 2);
+            tokens.push_back(i);
+            lm_idx.push_back(i);
+        }
+        auto inputs = makeInputs(ones, req_ids, cache_keys, 2, block_ids, {"full"}, block_table_width, 4, 64);
+        inputs.combo_tokens     = pinnedTensor(tokens, {batch_size});
+        inputs.sequence_lengths = torch::empty({0}, torch::kInt32).pin_memory();
+        inputs.prefix_lengths   = pinnedTensor(std::vector<int32_t>(static_cast<size_t>(batch_size), 2), {batch_size});
+        inputs.is_target_verify = true;
+        inputs.lm_output_indexes        = pinnedTensor(lm_idx, {batch_size});
+        inputs.pd_separation            = false;
+        inputs.need_all_logits          = false;
+        inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);
+        inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.squeeze(0);
+        if (ds_opt.has_value()) {
+            inputs.draft_sampling_inputs = *ds_opt;
+        }
+        model.prepareAttentionInputs(inputs);
+        model.updateKVCacheKernelBlockId(inputs);
+        const auto outputs = model.forward(inputs);
+        py::dict   step_res;
+        step_res["used_cuda_graph"] = PyWrappedModelTestPeer::lastForwardUsedCudaGraph(model);
+        step_res["draft_tokens"]    = outputs.draft_tokens;
+        step_res["draft_probs"]     = outputs.draft_probs;
+        return step_res;
+    };
+
+    DraftSamplingInputs ds1;
+    ds1.temperatures = torch::tensor({0.5f, 0.7f}, torch::kFloat32).cuda();
+    ds1.top_k        = torch::tensor({3, 4}, torch::kInt32).cuda();
+    ds1.top_p        = torch::tensor({0.9f, 0.8f}, torch::kFloat32).cuda();
+    ds1.anchors      = torch::tensor({10, 20}, torch::kInt32).cuda();
+    ds1.do_sample    = false;
+
+    DraftSamplingInputs ds3;
+    ds3.temperatures = torch::tensor({0.25f, 0.5f}, torch::kFloat32).cuda();
+    ds3.top_k        = torch::tensor({5, 6}, torch::kInt32).cuda();
+    ds3.top_p        = torch::tensor({0.85f, 0.95f}, torch::kFloat32).cuda();
+    ds3.anchors      = torch::tensor({30, 40}, torch::kInt32).cuda();
+    ds3.do_sample    = true;
+
+    DraftSamplingInputs ds4;
+    ds4.temperatures = torch::tensor({0.4f, 0.6f}, torch::kFloat32).cuda();
+    ds4.top_k        = torch::tensor({2, 3}, torch::kInt32).cuda();
+    ds4.top_p        = torch::tensor({0.7f, 0.8f}, torch::kFloat32).cuda();
+    ds4.anchors      = torch::tensor({50, 60}, torch::kInt32).cuda();
+    ds4.do_sample    = false;
+
+    DraftSamplingInputs ds5;
+    ds5.temperatures = torch::tensor({0.3f}, torch::kFloat32).cuda();
+    ds5.top_k        = torch::tensor({7}, torch::kInt32).cuda();
+    ds5.top_p        = torch::tensor({0.95f}, torch::kFloat32).cuda();
+    ds5.anchors      = torch::tensor({77}, torch::kInt32).cuda();
+    ds5.do_sample    = false;
+
+    py::dict result;
+    result["step1_do_sample_false"]  = run_step(2, ds1);
+    result["step2_unset_reset"]      = run_step(2, std::nullopt);
+    result["step3_do_sample_true"]   = run_step(2, ds3);
+    result["step4_resume_false"]     = run_step(2, ds4);
+    result["step5_bs1_partial_fill"] = run_step(1, ds5);
+    return result;
+}
 }  // namespace
 }  // namespace rtp_llm::test
 
@@ -2284,4 +2564,17 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("forward_flags")                   = std::vector<std::pair<bool, bool>>{},
           py::arg("release_gil_during_construction") = false,
           py::arg("enable_eplb")                     = false);
+    m.def("run_generic_spec_hooks_scenario",
+          &rtp_llm::test::runGenericSpecHooksScenario,
+          py::arg("py_model"),
+          py::arg("role")         = 0,
+          py::arg("enable_graph") = false);
+    m.def("run_generic_draft_outputs_scenario",
+          &rtp_llm::test::runGenericDraftOutputsScenario,
+          py::arg("py_model"),
+          py::arg("role")         = 1,
+          py::arg("enable_graph") = false);
+    m.def("run_draft_sampling_cuda_graph_guard_scenario",
+          &rtp_llm::test::runDraftSamplingCudaGraphGuardScenario,
+          py::arg("py_model"));
 }

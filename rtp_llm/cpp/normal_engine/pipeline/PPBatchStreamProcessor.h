@@ -81,12 +81,24 @@ public:
     /** Finalize CPU outputs and request errors after the caller waits for the submitted GPU work and copies. */
     void finishExecutionResult(const PPExecutionPlan& plan, PPPendingResult& pending) const;
 
-    void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_prefill_input,
-                                               const torch::Tensor& target_hidden_states,
-                                               const torch::Tensor& sampled_token_ids,
-                                               const torch::Tensor& next_position_ids,
-                                               TensorHolder&        host_holder,
-                                               const torch::Tensor& middle_chunk_boundary_tokens = {}) const;
+    void setDraftInputPolicy(mtp::DraftInputPolicy policy) {
+        validateDraftInputPolicy(policy);
+        draft_input_policy_ = std::move(policy);
+    }
+
+    void setDraftPrefillInputHook(mtp::DraftPrefillInputHook hook) {
+        draft_prefill_input_hook_ = std::move(hook);
+    }
+
+    void prepareDraftPrefillAfterTargetPrefill(
+        GptModelInputs&                                    draft_prefill_input,
+        const torch::Tensor&                               target_hidden_states,
+        const torch::Tensor&                               sampled_token_ids,
+        const torch::Tensor&                               next_position_ids,
+        TensorHolder&                                      host_holder,
+        const torch::Tensor&                               middle_chunk_boundary_tokens = {},
+        bool                                               has_middle_chunk             = false,
+        const std::optional<mtp::ShiftedMultimodalInputs>& shifted_multimodal_inputs    = std::nullopt) const;
 
     void prepareDraftPrefillAfterVerify(GptModelInputs&                              draft_prefill_input,
                                         const torch::Tensor&                         target_hidden_states,
@@ -181,8 +193,15 @@ private:
                                     int64_t                  stream_batch_size) const;
 
 private:
+    void validateDraftInputPolicy(const mtp::DraftInputPolicy& policy) const {
+        RTP_LLM_CHECK_WITH_INFO(
+            !model_input_gatherer_config_.is_multimodal
+                || policy.multimodal_shift_mode != mtp::MultimodalShiftMode::SKIP_MIDDLE_CHUNK_SHIFT,
+            "MultimodalShiftMode::skip_middle_chunk_shift cannot be combined with is_multimodal");
+    }
+
     const bool                     sp_enabled_;
-    const bool                     is_dspark_;
+    const bool                     is_block_draft_;
     const int64_t                  propose_step_;
     const int32_t                  dspark_mask_token_id_;
     const bool                     dspark_sample_from_anchor_;
@@ -190,6 +209,8 @@ private:
     torch::Tensor                  dspark_verify_q_buffer_;
     const std::vector<int64_t>     output_vocab_ids_;
     const int64_t                  processor_eos_token_id_;
+    mtp::DraftInputPolicy          draft_input_policy_;
+    mtp::DraftPrefillInputHook     draft_prefill_input_hook_;
 };
 
 }  // namespace rtp_llm

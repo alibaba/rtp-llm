@@ -886,6 +886,18 @@ vector<int> GenerateStream::textTokensMask() const {
     return vector<int>(data + start, data + mask.numel());
 }
 
+vector<int> GenerateStream::textTokensMaskRange(int64_t start, int64_t end) const {
+    if (!generate_input_->text_tokens_mask) {
+        return {};
+    }
+    const auto&   mask          = generate_input_->text_tokens_mask.value();
+    const int64_t total         = mask.numel();
+    const int64_t clamped_start = std::clamp<int64_t>(start, 0, total);
+    const int64_t clamped_end   = std::clamp<int64_t>(end, clamped_start, total);
+    const auto*   data          = mask.data_ptr<int>();
+    return vector<int>(data + clamped_start, data + clamped_end);
+}
+
 torch::Tensor GenerateStream::generateContextPositionIds() {
     // Cache prompt-derived position ids; chunked prefill reuses them across chunks.
     if (!context_position_ids_) {

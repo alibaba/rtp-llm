@@ -1305,6 +1305,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
+        .def_readwrite("sp_multimodal_shift_mode", &SpeculativeExecutionConfig::sp_multimodal_shift_mode)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
@@ -1320,10 +1321,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.sp_dspark_confidence_temperature,
                                       self.sp_dspark_verify_budget,
                                       self.sp_dspark_verify_mode,
-                                      self.sp_dspark_verify_budget_mode);
+                                      self.sp_dspark_verify_budget_mode,
+                                      self.sp_multimodal_shift_mode);
             },
             [](py::tuple t) {
-                if (t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 13)
+                if (t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 13 && t.size() != 14)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
@@ -1340,12 +1342,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         c.sp_dspark_mask_token_id      = t[6].cast<int64_t>();
                         c.sp_dspark_sample_from_anchor = t[7].cast<bool>();
                     }
-                    if (t.size() == 13) {
+                    if (t.size() >= 13) {
                         c.sp_dspark_confidence_mode = t[8].cast<std::string>();
                         c.sp_dspark_confidence_temperature = t[9].cast<double>();
                         c.sp_dspark_verify_budget = t[10].cast<int64_t>();
                         c.sp_dspark_verify_mode = t[11].cast<std::string>();
                         c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
+                    }
+                    if (t.size() == 14) {
+                        c.sp_multimodal_shift_mode = t[13].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());
@@ -2191,7 +2196,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("mm_sep_tokens", &MMModelConfig::mm_sep_tokens)
         .def_readwrite("include_sep_tokens", &MMModelConfig::include_sep_tokens)
         .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style)
-        .def_readwrite("hash_embedding_features", &MMModelConfig::hash_embedding_features);
+        .def_readwrite("hash_embedding_features", &MMModelConfig::hash_embedding_features)
+        .def_readwrite("reject_v41_inputs", &MMModelConfig::reject_v41_inputs);
 
     py::class_<CacheReusePolicyDesc>(m, "CacheReusePolicyDesc")
         .def(py::init<>())

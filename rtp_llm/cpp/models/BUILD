@@ -155,12 +155,15 @@ cc_library(
         "@havenask//aios/autil:env_util",
         "@havenask//aios/kmonitor:kmonitor_client_cpp",
     ] + torch_deps(),
-    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+    visibility = ["//rtp_llm:__subpackages__"],
 )
 
 cc_library(
     name = "model_types",
-    hdrs = ["ModelTypes.h"],
+    hdrs = [
+        "ModelTypes.h",
+        "SpeculativeHooks.h",
+    ],
     deps = [
         "//:rtp_compute_ops",
         "//rtp_llm/cpp/cache:cache_types",
@@ -177,7 +180,7 @@ cc_library(
     name = "models",
     hdrs = glob([
         "*.h",
-    ], exclude = ["ModelInputsLogger.h", "ModelTypes.h"]),
+    ], exclude = ["ModelInputsLogger.h", "ModelTypes.h", "SpeculativeHooks.h"]),
     srcs = glob([
         "*.cc",
     ], exclude = ["ModelInputsLogger.cc"]),

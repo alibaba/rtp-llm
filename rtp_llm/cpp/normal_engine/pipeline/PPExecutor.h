@@ -260,10 +260,12 @@ private:
     /** The local execution loop has processed the terminal plan. */
     bool stopped_ = false;
 
-    bool    sp_enabled_             = false;
-    bool    is_dspark_              = false;
-    int64_t propose_step_           = 0;
-    size_t  position_id_len_factor_ = 1;
+    bool                      sp_enabled_             = false;
+    bool                      is_block_draft_         = false;
+    bool                      is_dflash_              = false;
+    PySpeculativeCapabilities draft_caps_;
+    int64_t                   propose_step_           = 0;
+    size_t                    position_id_len_factor_ = 1;
 
     const bool track_dspark_cache_store_;
 

@@ -827,4 +827,38 @@ TEST_F(PPSerializationTest, ChunkPlanRoundTripPreservesFinalRequestBoundaryAndTo
     }
 }
 
+TEST_F(PPSerializationTest, RoundTripDraftShiftedMultimodalPlan) {
+    {
+        PPExecutionPlan plan;
+        plan.has_middle_chunk = false;
+        const auto decoded    = pp_serialization::deserializePlan(pp_serialization::serializePlan(plan));
+        EXPECT_FALSE(decoded.has_middle_chunk);
+        EXPECT_FALSE(decoded.draft_shifted_multimodal.has_value());
+    }
+
+    {
+        PPExecutionPlan plan;
+        plan.has_middle_chunk = true;
+        mtp::ShiftedMultimodalInputs shifted;
+        shifted.text_tokens_mask  = torch::tensor({1, 0, 0, 1}, torch::kInt32);
+        shifted.mm_features_locs  = torch::tensor({1}, torch::kInt32);
+        shifted.mm_features_spans = torch::tensor({{0, 2, 5}}, torch::kInt64);
+        shifted.multimodal_features.push_back(torch::arange(8, torch::kFloat32).reshape({2, 4}));
+        shifted.mm_extra_input.push_back(torch::arange(16, torch::kFloat32).reshape({16}));
+        plan.draft_shifted_multimodal = shifted;
+
+        const auto decoded = pp_serialization::deserializePlan(pp_serialization::serializePlan(plan));
+        EXPECT_TRUE(decoded.has_middle_chunk);
+        ASSERT_TRUE(decoded.draft_shifted_multimodal.has_value());
+        const auto& out = *decoded.draft_shifted_multimodal;
+        EXPECT_TRUE(torch::equal(out.text_tokens_mask, shifted.text_tokens_mask));
+        EXPECT_TRUE(torch::equal(out.mm_features_locs, shifted.mm_features_locs));
+        EXPECT_TRUE(torch::equal(out.mm_features_spans, shifted.mm_features_spans));
+        ASSERT_EQ(out.multimodal_features.size(), 1u);
+        EXPECT_TRUE(torch::equal(out.multimodal_features[0], shifted.multimodal_features[0]));
+        ASSERT_EQ(out.mm_extra_input.size(), 1u);
+        EXPECT_TRUE(torch::equal(out.mm_extra_input[0], shifted.mm_extra_input[0]));
+    }
+}
+
 }  // namespace rtp_llm

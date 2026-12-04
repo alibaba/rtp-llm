@@ -111,6 +111,15 @@ public:
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
+    static bool requiresPrefillRoleForSpeculativeCP(bool                             is_block_draft,
+                                                    const PySpeculativeCapabilities& target_caps);
+    static bool resolveMtpIndexerShareEnabled(bool                             is_block_draft,
+                                              const PySpeculativeCapabilities& draft_caps,
+                                              const HWKernelConfig&            hw_kernel_config,
+                                              const ParallelismConfig&         parallelism_config,
+                                              const ParallelismConfig&         draft_parallel,
+                                              const ModelConfig&               draft_config,
+                                              size_t                           propose_step);
     static bool v41AsyncCacheReservationAllowed(const std::string& model_type,
                                                 RoleType           role_type,
                                                 int                tp_size,
@@ -336,6 +345,10 @@ private:
 
     GptModelOutputs forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role);
 
+    DraftSamplingInputs buildDraftSamplingInputsFromStreams(const StreamGroups&  stream_groups,
+                                                            const torch::Tensor& anchors,
+                                                            c10::Device          device);
+
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
     std::unique_ptr<MtpBatchStreamProcessor>                                 batch_stream_processor_;
@@ -355,9 +368,10 @@ private:
     size_t   propose_step_;
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
-    bool is_dspark_      = false;
-    bool is_block_draft_ = false;
-    bool is_dflash_      = false;
+    bool                      is_dspark_      = false;
+    bool                      is_block_draft_ = false;
+    bool                      is_dflash_      = false;
+    PySpeculativeCapabilities draft_caps_;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;

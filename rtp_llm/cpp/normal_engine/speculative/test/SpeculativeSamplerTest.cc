@@ -357,6 +357,100 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
     EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
 }
 
+TEST(SpeculativeSamplerTest, GreedyRejectionSamplingSkipsAllProbsAndHandlesForceAccept) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+
+    // Greedy rejection sampling works when BOTH draft.all_probs and target.all_probs are undefined.
+    constexpr int64_t  batch = 3;
+    constexpr int64_t  steps = 4;
+    SpeculativeSampler sampler({}, steps);
+    SamplerOutput      draft;
+    draft.token_ids                = torch::tensor({{10, 20, 30, 40}, {1, 2, 3, 4}, {7, 8, 9, 10}}, i32);
+    draft.token_ids_are_point_mass = true;
+    SamplerOutput target;
+    // Row 0 accepts all 4 + bonus 50; row 1 mismatches at pos 2 (target=99); row 2 mismatches at pos 0 (target=77).
+    target.token_ids =
+        torch::tensor({10, 20, 30, 40, 50, 1, 2, 99, 4, 5, 77, 8, 9, 10, 11}, i32).reshape({batch * (steps + 1), 1});
+    // Leave both draft.all_probs and target.all_probs undefined!
+    SpeculativeSamplingParams params;
+    params.do_sample    = torch::zeros({batch}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+    params.force_accept = torch::zeros({batch}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+
+    const auto result = sampler.forward(params, draft, target);
+    EXPECT_TRUE(torch::equal(result.accept_len.cpu(), torch::tensor({5, 3, 1}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(result.accept_tokens.cpu(),
+                             torch::tensor({{10, 20, 30, 40, 50}, {1, 2, 99, 0, 0}, {77, 0, 0, 0, 0}}, torch::kInt32)));
+
+    // Uniform all-true force_accept reuses persistent GPU bool buffer without H2D.
+    params.do_sample    = torch::zeros({batch}, torch::kBool);
+    params.force_accept = torch::ones({batch}, torch::kBool);
+    const auto forced   = sampler.forward(params, draft, target);
+    EXPECT_TRUE(torch::equal(forced.accept_len.cpu(), torch::tensor({5, 5, 5}, torch::kInt32)));
+    EXPECT_TRUE(
+        torch::equal(forced.accept_tokens.cpu(),
+                     torch::tensor({{10, 20, 30, 40, 50}, {1, 2, 3, 4, 5}, {7, 8, 9, 10, 11}}, torch::kInt32)));
+
+    // Mixed force_accept still overrides only the forced row.
+    params.force_accept = torch::tensor({false, true, false}, torch::kBool);
+    const auto mixed    = sampler.forward(params, draft, target);
+    EXPECT_TRUE(torch::equal(mixed.accept_len.cpu(), torch::tensor({5, 5, 1}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(mixed.accept_tokens.cpu(),
+                             torch::tensor({{10, 20, 30, 40, 50}, {1, 2, 3, 4, 5}, {77, 0, 0, 0, 0}}, torch::kInt32)));
+}
+
+TEST(SpeculativeSamplerTest, SampleBlockDraftFromLogitsGreedyPointMassAndStochasticWithD2T) {
+    const auto         d2t_map = torch::tensor({10, 11, 12, 13}, torch::kInt32).cuda();
+    SpeculativeSampler sampler(d2t_map, /*propose_step=*/2);
+
+    auto base_logits = torch::tensor({
+                                         // req 0 step 0 -> draft 2 (d2t=12), step 1 -> draft 0 (d2t=10)
+                                         0.1f,
+                                         0.2f,
+                                         5.0f,
+                                         0.0f,
+                                         4.0f,
+                                         0.0f,
+                                         0.1f,
+                                         0.2f,
+                                         // req 1 step 0 -> draft 1 (d2t=11), step 1 -> draft 3 (d2t=13)
+                                         0.0f,
+                                         6.0f,
+                                         0.1f,
+                                         0.2f,
+                                         0.1f,
+                                         0.2f,
+                                         0.3f,
+                                         7.0f,
+                                     })
+                           .reshape({4, 4})
+                           .cuda();
+
+    // Case 1: Greedy requests -> point_mass_greedy=true, all_probs undefined, mapped through d2t.
+    std::vector<BlockDraftSamplingRequest> greedy_reqs(2);
+    greedy_reqs[0].stochastic = false;
+    greedy_reqs[1].stochastic = false;
+    const auto greedy_out     = sampler.sampleBlockDraftFromLogits(base_logits, greedy_reqs, /*draft_vocab_size=*/4);
+    EXPECT_TRUE(greedy_out.token_ids_are_point_mass);
+    EXPECT_FALSE(greedy_out.all_probs.defined());
+    EXPECT_TRUE(torch::equal(greedy_out.token_ids.cpu(), torch::tensor({{12, 10}, {11, 13}}, torch::kInt32)));
+
+    // Case 2: Stochastic request -> dense all_probs [B, gamma, V] matching dflashDraftProbabilities.
+    std::vector<BlockDraftSamplingRequest> stoch_reqs(2);
+    stoch_reqs[0].stochastic  = true;
+    stoch_reqs[0].temperature = 0.8f;
+    stoch_reqs[0].top_k       = 2;
+    stoch_reqs[0].top_p       = 0.9f;
+    stoch_reqs[1].stochastic  = false;
+    const auto stoch_out      = sampler.sampleBlockDraftFromLogits(base_logits, stoch_reqs, /*draft_vocab_size=*/4);
+    EXPECT_FALSE(stoch_out.token_ids_are_point_mass);
+    ASSERT_TRUE(stoch_out.all_probs.defined());
+    EXPECT_EQ(stoch_out.all_probs.sizes().vec(), (std::vector<int64_t>{2, 2, 4}));
+    EXPECT_EQ(stoch_out.token_ids.sizes().vec(), (std::vector<int64_t>{2, 2}));
+}
+
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm

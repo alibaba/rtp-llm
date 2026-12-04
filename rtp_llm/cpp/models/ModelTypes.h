@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/models/SpeculativeHooks.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
 #include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
@@ -163,6 +164,10 @@ enum GptModelInputIndex : size_t {
     kvCacheCopyTokenLengths,
     recordExecutionId,
     p2pDeadlineSourceTimeMs,
+    draftSamplingTemperatures,
+    draftSamplingTopK,
+    draftSamplingTopP,
+    draftSamplingAnchors,
     gptModelInputLength,
 };
 
@@ -190,23 +195,28 @@ enum GptModelInputDeviceBit : uint32_t {
     kDeviceBitTextTokensMask      = 1u << 13,
     kDeviceBitMmFeaturesLocs      = 1u << 14,
     kDeviceBitRequestDeadlineMs   = 1u << 17,
-    kDeviceBitEngramWindows       = 1u << 15,
-    kDeviceBitMmFeaturesSpans     = 1u << 16,
+    kDeviceBitEngramWindows             = 1u << 15,
+    kDeviceBitMmFeaturesSpans           = 1u << 16,
+    kDeviceBitDraftSamplingTemperatures = 1u << 18,
+    kDeviceBitDraftSamplingTopK         = 1u << 19,
+    kDeviceBitDraftSamplingTopP         = 1u << 20,
+    kDeviceBitDraftSamplingAnchors      = 1u << 21,
 };
 
 enum GptModelInputControlFlag : uint32_t {
-    kControlNeedAllLogits       = 1u << 0,
-    kControlNeedAllHiddenStates = 1u << 1,
-    kControlNeedMoeGating       = 1u << 2,
-    kControlWarmup              = 1u << 3,
-    kControlSkipRun             = 1u << 4,
-    kControlFakeStream          = 1u << 5,
-    kControlTargetVerify        = 1u << 6,
-    kControlPdSeparation        = 1u << 7,
-    kControlOpaqueKvCacheStore  = 1u << 9,
-    kControlShutdown            = 1u << 10,
-    kControlMiddleChunkOnly     = 1u << 11,
-    kControlDraftExtend         = 1u << 12,
+    kControlNeedAllLogits         = 1u << 0,
+    kControlNeedAllHiddenStates   = 1u << 1,
+    kControlNeedMoeGating         = 1u << 2,
+    kControlWarmup                = 1u << 3,
+    kControlSkipRun               = 1u << 4,
+    kControlFakeStream            = 1u << 5,
+    kControlTargetVerify          = 1u << 6,
+    kControlPdSeparation          = 1u << 7,
+    kControlOpaqueKvCacheStore    = 1u << 9,
+    kControlShutdown              = 1u << 10,
+    kControlMiddleChunkOnly       = 1u << 11,
+    kControlDraftExtend           = 1u << 12,
+    kControlDraftSamplingDoSample = 1u << 13,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -323,6 +333,25 @@ public:
     // written row count.
     virtual torch::Tensor getMtpLastHiddenStates(int64_t /*num_tokens*/) {
         return torch::Tensor();
+    }
+
+    virtual mtp::DraftInputPolicy draftInputPolicy() const {
+        return {};
+    }
+
+    virtual void prepareDraftPrefillInputs(GptModelInputs&                     /*draft_input*/,
+                                           const mtp::DraftPrefillHookContext& /*ctx*/,
+                                           TensorHolder&                       /*host_holder*/) {}
+
+    virtual GptModelOutputs samplePythonDraft(const std::string&         /*sample_method*/,
+                                              const GptModelOutputs&     /*propose_output*/,
+                                              const DraftSamplingInputs& /*sampling_inputs*/,
+                                              size_t                     /*draft_vocab_size*/,
+                                              int64_t                    /*valid_vocab_size*/,
+                                              bool                       /*point_mass_greedy*/,
+                                              const torch::Tensor&       /*d2t_map*/,
+                                              int64_t                    /*propose_step*/) {
+        RTP_LLM_FAIL("samplePythonDraft is not implemented by this model");
     }
 
     rtp_llm::Weights weights_;

@@ -238,3 +238,13 @@ cc_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+cc_test(
+    name = "mtp_executor_policy_cpu_test",
+    srcs = ["MtpExecutorPolicyCpuTest.cc"],
+    copts = test_copts,
+    deps = mtp_executor_test_deps,
+    env = {"GPU_COUNT": "0"},
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

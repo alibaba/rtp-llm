@@ -421,6 +421,15 @@ void modelInputFields(IO& io, Input& in) {
     io.strings(in.trace_ids);
 }
 
+template<typename IO, typename Shifted>
+void shiftedMultimodalInputsFields(IO& io, Shifted& s) {
+    io.tensor(s.text_tokens_mask);
+    io.tensor(s.mm_features_locs);
+    io.tensor(s.mm_features_spans);
+    io.sequence(s.multimodal_features, [](auto& io, auto& tensor) { io.tensor(tensor); });
+    io.sequence(s.mm_extra_input, [](auto& io, auto& tensor) { io.tensor(tensor); });
+}
+
 template<typename IO, typename Config>
 void logitsProcessorConfigFields(IO& io, Config& cfg) {
     io.str(cfg.grammar_type);
@@ -537,8 +546,11 @@ torch::Tensor serializePlan(const PPExecutionPlan& plan) {
         samplingPlanFields(w, plan.sampling_plan);
         outputConfigFields(w, plan.output_config);
         w.flag(plan.is_decode);
+        w.flag(plan.has_middle_chunk);
         w.tensor(plan.draft_next_position_ids);
         w.tensor(plan.middle_chunk_boundary_tokens);
+        w.optional(plan.draft_shifted_multimodal,
+                   [](auto& io, auto& shifted) { shiftedMultimodalInputsFields(io, shifted); });
         w.val<uint64_t>(plan.finished_request_ids.size());
         for (const auto request_id : plan.finished_request_ids) {
             w.val<RequestId>(request_id);
@@ -553,9 +565,12 @@ PPExecutionPlan deserializePlan(const torch::Tensor& buffer) {
     r.tensor(plan.request_ids);
     samplingPlanFields(r, plan.sampling_plan);
     outputConfigFields(r, plan.output_config);
-    plan.is_decode = r.flag();
+    plan.is_decode        = r.flag();
+    plan.has_middle_chunk = r.flag();
     r.tensor(plan.draft_next_position_ids);
     r.tensor(plan.middle_chunk_boundary_tokens);
+    r.optional(plan.draft_shifted_multimodal,
+               [](auto& io, auto& shifted) { shiftedMultimodalInputsFields(io, shifted); });
     plan.finished_request_ids.resize(r.count());
     for (auto& request_id : plan.finished_request_ids) {
         request_id = r.val<RequestId>();

@@ -74,6 +74,16 @@ struct SpeculativeSamplingParams {
 // The exact draft q used both to draw DFlash proposals and in rejection sampling.
 // Works on CPU as well as CUDA/ROCm so filtering semantics have a small oracle test.
 torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const GenerateConfig& config);
+torch::Tensor dflashDraftProbabilities(
+    const torch::Tensor& logits, float temperature, int32_t top_k, float top_p, bool stochastic);
+
+struct BlockDraftSamplingRequest {
+    float                        temperature{1.0f};
+    int32_t                      top_k{0};
+    float                        top_p{1.0f};
+    bool                         stochastic{false};
+    std::optional<at::Generator> generator;
+};
 
 class SpeculativeSampler {
 public:
@@ -152,6 +162,14 @@ public:
                                   size_t                  draft_vocab_size,
                                   const std::vector<int>& batch_sizes);
     void prepareRejectionGraphs(const torch::Device& device, int vocab_size, const std::vector<int>& batch_sizes);
+
+    SamplerOutput sampleBlockDraftFromLogits(const torch::Tensor&                          base_logits,
+                                             const std::vector<BlockDraftSamplingRequest>& requests,
+                                             size_t                                        draft_vocab_size) const;
+
+    SamplerOutput sampleBlockDraftFromLogits(const torch::Tensor&                base_logits,
+                                             const std::list<GenerateStreamPtr>& streams,
+                                             size_t                              draft_vocab_size) const;
 
     SamplerOutput sampleDFlashDraft(const torch::Tensor&                base_logits,
                                     const std::list<GenerateStreamPtr>& streams,

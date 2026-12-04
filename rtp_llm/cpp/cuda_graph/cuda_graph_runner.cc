@@ -512,6 +512,37 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
                            py_model_inputs.input_hiddens,
                            inputs.input_hiddens.numel() * inputs.input_hiddens.element_size());
     }
+
+    if (py_model_inputs.draft_sampling_inputs.defined()) {
+        const bool    has_inputs = inputs.draft_sampling_inputs.defined();
+        const int64_t batch_rows = has_inputs ? static_cast<int64_t>(state.current_batch_size) : int64_t{0};
+        auto          sync_1d    = [&](const torch::Tensor& src, torch::Tensor& dst, int32_t pad_fill_bits) {
+            if (!dst.defined()) {
+                return;
+            }
+            const int64_t copy_rows =
+                (has_inputs && src.defined() && src.numel() >= batch_rows && batch_rows > 0) ? batch_rows : int64_t{0};
+            if (copy_rows < dst.size(0)) {
+                if (dst.scalar_type() == torch::kFloat32) {
+                    float val = 0.0f;
+                    std::memcpy(&val, &pad_fill_bits, sizeof(float));
+                    dst.slice(0, copy_rows, dst.size(0)).fill_(val);
+                } else {
+                    dst.slice(0, copy_rows, dst.size(0)).fill_(pad_fill_bits);
+                }
+            }
+            if (copy_rows > 0) {
+                copy(src, dst, static_cast<size_t>(copy_rows) * dst.element_size());
+            }
+        };
+        constexpr int32_t kFloatOneBits = 0x3f800000;
+        sync_1d(inputs.draft_sampling_inputs.temperatures, py_model_inputs.draft_sampling_inputs.temperatures, kFloatOneBits);
+        sync_1d(inputs.draft_sampling_inputs.top_k, py_model_inputs.draft_sampling_inputs.top_k, 0);
+        sync_1d(inputs.draft_sampling_inputs.top_p, py_model_inputs.draft_sampling_inputs.top_p, kFloatOneBits);
+        sync_1d(inputs.draft_sampling_inputs.anchors, py_model_inputs.draft_sampling_inputs.anchors, 0);
+        py_model_inputs.draft_sampling_inputs.do_sample =
+            has_inputs ? inputs.draft_sampling_inputs.do_sample : false;
+    }
 }
 
 bool CudaGraphRunner::skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const {
@@ -1521,8 +1552,10 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
                                  static_cast<unsigned long long>(replay_count));
             }
         }
-        auto& mem_hold        = graph_instances_[state.current_real_graph_seq_len].mem_hold_;
-        outputs.hidden_states = mem_hold.decoder_layer_hidden_states_.slice(0, 0, state.current_seq_len);
+        auto& mem_hold = graph_instances_[state.current_real_graph_seq_len].mem_hold_;
+        if (mem_hold.decoder_layer_hidden_states_.defined()) {
+            outputs.hidden_states = mem_hold.decoder_layer_hidden_states_.slice(0, 0, state.current_seq_len);
+        }
         if (mem_hold.mtp_target_hidden_states_.defined()) {
             outputs.mtp_target_hidden_states = mem_hold.mtp_target_hidden_states_.slice(0, 0, state.current_seq_len);
         }
@@ -1530,6 +1563,20 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
             outputs.dspark_confidence_hidden_logits =
                 mem_hold.dspark_confidence_hidden_logits_.slice(0, 0, state.current_seq_len);
         }
+        if (mem_hold.draft_tokens_.defined()) {
+            outputs.draft_tokens = mem_hold.draft_tokens_.slice(0, 0, state.current_batch_size);
+        }
+        if (mem_hold.draft_probs_.defined()) {
+            outputs.draft_probs = mem_hold.draft_probs_.slice(0, 0, state.current_batch_size);
+        }
+        if (mem_hold.logits_.defined()) {
+            const int64_t logits_rows =
+                mem_hold.logits_rows_per_batch_ > 0 ?
+                    static_cast<int64_t>(state.current_batch_size) * mem_hold.logits_rows_per_batch_ :
+                    static_cast<int64_t>(state.current_seq_len);
+            outputs.logits = mem_hold.logits_.slice(0, 0, logits_rows);
+        }
+        outputs.draft_token_ids_are_point_mass = mem_hold.draft_token_ids_are_point_mass_;
     } else {
         {
             RTP_LLM_PROFILE_SCOPE("cuda_graph.forward(replayDecode)");
@@ -1541,19 +1588,31 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
                 state.seq_len_sum);
             replayDecode(state.current_real_graph_bs);
         }
-        outputs.hidden_states =
-            graph_instances_[state.current_real_graph_bs].mem_hold_.decoder_layer_hidden_states_.slice(
-                0, 0, state.seq_len_sum);
-        const auto& mtp_target_hidden_states =
-            graph_instances_[state.current_real_graph_bs].mem_hold_.mtp_target_hidden_states_;
-        if (mtp_target_hidden_states.defined()) {
-            outputs.mtp_target_hidden_states = mtp_target_hidden_states.slice(0, 0, state.seq_len_sum);
+        auto& mem_hold = graph_instances_[state.current_real_graph_bs].mem_hold_;
+        if (mem_hold.decoder_layer_hidden_states_.defined()) {
+            outputs.hidden_states = mem_hold.decoder_layer_hidden_states_.slice(0, 0, state.seq_len_sum);
         }
-        const auto& dspark_confidence_hidden_logits =
-            graph_instances_[state.current_real_graph_bs].mem_hold_.dspark_confidence_hidden_logits_;
-        if (dspark_confidence_hidden_logits.defined()) {
-            outputs.dspark_confidence_hidden_logits = dspark_confidence_hidden_logits.slice(0, 0, state.seq_len_sum);
+        if (mem_hold.mtp_target_hidden_states_.defined()) {
+            outputs.mtp_target_hidden_states = mem_hold.mtp_target_hidden_states_.slice(0, 0, state.seq_len_sum);
         }
+        if (mem_hold.dspark_confidence_hidden_logits_.defined()) {
+            outputs.dspark_confidence_hidden_logits =
+                mem_hold.dspark_confidence_hidden_logits_.slice(0, 0, state.seq_len_sum);
+        }
+        if (mem_hold.draft_tokens_.defined()) {
+            outputs.draft_tokens = mem_hold.draft_tokens_.slice(0, 0, state.current_batch_size);
+        }
+        if (mem_hold.draft_probs_.defined()) {
+            outputs.draft_probs = mem_hold.draft_probs_.slice(0, 0, state.current_batch_size);
+        }
+        if (mem_hold.logits_.defined()) {
+            const int64_t logits_rows =
+                mem_hold.logits_rows_per_batch_ > 0 ?
+                    static_cast<int64_t>(state.current_batch_size) * mem_hold.logits_rows_per_batch_ :
+                    static_cast<int64_t>(state.seq_len_sum);
+            outputs.logits = mem_hold.logits_.slice(0, 0, logits_rows);
+        }
+        outputs.draft_token_ids_are_point_mass = mem_hold.draft_token_ids_are_point_mass_;
     }
     // Protect replay storage even if a model bookkeeping callback fails.
     forward_event_.record(cuda_graph::graphGetCurrentStream());
@@ -1805,6 +1864,19 @@ bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
         return false;
     }
     const auto& captured_inputs = graph_it->second.mem_hold_.py_model_inputs_;
+    if (needs_draft_sampling_inputs_ || inputs.draft_sampling_inputs.defined()) {
+        const bool captured_do_sample = graph_it->second.mem_hold_.captured_draft_sampling_do_sample_;
+        if (inputs.draft_sampling_inputs.do_sample != captured_do_sample) {
+            if (observe_fallback) {
+                RTP_LLM_LOG_DEBUG(
+                    "draft_sampling_inputs.do_sample (%d) != captured (%d) for CUDA graph key %d, fallback to normal run",
+                    static_cast<int>(inputs.draft_sampling_inputs.do_sample),
+                    static_cast<int>(captured_do_sample),
+                    graph_key);
+            }
+            return false;
+        }
+    }
     if (inputs.attention_inputs.linear_replay.has_value()
         != captured_inputs.attention_inputs.linear_replay.has_value()) {
         return false;
@@ -2363,6 +2435,16 @@ void CudaGraphRunner::initCapture() {
         // Setup BertEmbedding inputs using the extracted function
         initCaptureBertEmbeddingInputs(inputs, max_bs_, max_num_token_);
 
+        if (needs_draft_sampling_inputs_) {
+            auto options_cuda_float32 =
+                torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA).requires_grad(false);
+            inputs.draft_sampling_inputs.temperatures = torch::ones({int(max_bs_)}, options_cuda_float32);
+            inputs.draft_sampling_inputs.top_k        = torch::zeros({int(max_bs_)}, options_cuda_int32_);
+            inputs.draft_sampling_inputs.top_p        = torch::ones({int(max_bs_)}, options_cuda_float32);
+            inputs.draft_sampling_inputs.anchors      = torch::zeros({int(max_bs_)}, options_cuda_int32_);
+            inputs.draft_sampling_inputs.do_sample    = false;
+        }
+
         torch::Tensor output;
         capture_mem_hold_ = CaptureMemoryHold(output, inputs, is_prefill_cuda_graph_mode_);
         initKernelInternalMemory();
@@ -2395,8 +2477,18 @@ void CudaGraphRunner::initCapture() {
             throw;
         }
         RTP_LLM_LOG_INFO("initCapture forward for output datatype end");
-        output = torch::zeros({max_num_token_, hidden_size_}, options_cuda_float_);
-        capture_mem_hold_.setHiddenStates(output);
+        if (initial_outputs.hidden_states.defined() && initial_outputs.hidden_states.numel() > 0) {
+            const int64_t out_hidden_cols = hidden_size_ > 0 ?
+                                                static_cast<int64_t>(hidden_size_) :
+                                                (initial_outputs.hidden_states.dim() >= 2 ?
+                                                     initial_outputs.hidden_states.size(1) :
+                                                     1);
+            output = torch::zeros({max_num_token_, out_hidden_cols}, options_cuda_float_);
+            capture_mem_hold_.setHiddenStates(output);
+        } else if (!initial_outputs.draft_tokens.defined() && !initial_outputs.logits.defined()) {
+            output = torch::zeros({max_num_token_, hidden_size_}, options_cuda_float_);
+            capture_mem_hold_.setHiddenStates(output);
+        }
         if (initial_outputs.mtp_target_hidden_states.defined()) {
             RTP_LLM_CHECK_WITH_INFO(initial_outputs.mtp_target_hidden_states.dim() == 2,
                                     "MTP target hidden output must be rank 2, got %ld",
@@ -2421,6 +2513,44 @@ void CudaGraphRunner::initCapture() {
             capture_mem_hold_.setDsparkConfidenceHiddenLogits(
                 torch::zeros_like(initial_outputs.dspark_confidence_hidden_logits));
         }
+        if (initial_outputs.draft_tokens.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(initial_outputs.draft_tokens.dim() >= 1
+                                        && initial_outputs.draft_tokens.size(0) == static_cast<int64_t>(max_bs_),
+                                    "CUDA graph draft_tokens dim0 must match max_bs=%zu, got %ld",
+                                    max_bs_,
+                                    initial_outputs.draft_tokens.dim() >= 1 ? initial_outputs.draft_tokens.size(0) :
+                                                                              -1L);
+            capture_mem_hold_.setDraftTokens(torch::zeros_like(initial_outputs.draft_tokens));
+        }
+        if (initial_outputs.draft_probs.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(initial_outputs.draft_probs.dim() >= 1
+                                        && initial_outputs.draft_probs.size(0) == static_cast<int64_t>(max_bs_),
+                                    "CUDA graph draft_probs dim0 must match max_bs=%zu, got %ld",
+                                    max_bs_,
+                                    initial_outputs.draft_probs.dim() >= 1 ? initial_outputs.draft_probs.size(0) : -1L);
+            capture_mem_hold_.setDraftProbs(torch::zeros_like(initial_outputs.draft_probs));
+        }
+        if (initial_outputs.logits.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(initial_outputs.logits.dim() >= 2,
+                                    "CUDA graph logits output must have rank >= 2, got %ld",
+                                    initial_outputs.logits.dim());
+            const int64_t logits_rows = initial_outputs.logits.size(0);
+            int64_t       rows_per_bs = 0;
+            if (logits_rows == max_num_token_) {
+                rows_per_bs = -1;
+            } else if (logits_rows % static_cast<int64_t>(max_bs_) == 0) {
+                rows_per_bs = logits_rows / static_cast<int64_t>(max_bs_);
+            } else {
+                RTP_LLM_CHECK_WITH_INFO(false,
+                                        "CUDA graph logits rows (%ld) must equal max_num_token (%d) or a multiple of "
+                                        "max_bs (%zu)",
+                                        logits_rows,
+                                        max_num_token_,
+                                        max_bs_);
+            }
+            capture_mem_hold_.setLogits(torch::zeros_like(initial_outputs.logits), rows_per_bs);
+        }
+        capture_mem_hold_.setDraftPointMass(initial_outputs.draft_token_ids_are_point_mass);
         initCaptureAttentionInputsPost();
         logCudaGraphPoolMemory("before_capture");
 
@@ -2607,16 +2737,26 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
                 RTP_LLM_LOG_ERROR("Capture forward failed for %s %d: %s", key_type, key, e.what());
                 throw;
             }
-            graph_instances_[key].mem_hold_.decoder_layer_hidden_states_.copy_(outputs.hidden_states);
-            auto& mtp_target_hidden_states = graph_instances_[key].mem_hold_.mtp_target_hidden_states_;
-            RTP_LLM_CHECK_WITH_INFO(mtp_target_hidden_states.defined() == outputs.mtp_target_hidden_states.defined(),
-                                    "MTP target hidden output presence changed during CUDA graph capture");
-            if (mtp_target_hidden_states.defined()) {
-                RTP_LLM_CHECK_WITH_INFO(mtp_target_hidden_states.sizes() == outputs.mtp_target_hidden_states.sizes(),
-                                        "MTP target hidden output shape changed during CUDA graph capture");
-                mtp_target_hidden_states.copy_(outputs.mtp_target_hidden_states);
-            }
-            auto& dspark_confidence_hidden_logits = graph_instances_[key].mem_hold_.dspark_confidence_hidden_logits_;
+            auto copy_captured_tensor =
+                [](torch::Tensor& dst, const torch::Tensor& src, const char* name, bool allow_empty_when_dst_undefined) {
+                    if (!dst.defined() && allow_empty_when_dst_undefined && (!src.defined() || src.numel() == 0)) {
+                        return;
+                    }
+                    RTP_LLM_CHECK_WITH_INFO(dst.defined() == src.defined(),
+                                            "%s output presence changed during CUDA graph capture",
+                                            name);
+                    if (dst.defined()) {
+                        RTP_LLM_CHECK_WITH_INFO(
+                            dst.sizes() == src.sizes(), "%s output shape changed during CUDA graph capture", name);
+                        dst.copy_(src);
+                    }
+                };
+            auto& inst = graph_instances_[key];
+            copy_captured_tensor(
+                inst.mem_hold_.decoder_layer_hidden_states_, outputs.hidden_states, "hidden_states", true);
+            copy_captured_tensor(
+                inst.mem_hold_.mtp_target_hidden_states_, outputs.mtp_target_hidden_states, "MTP target hidden", false);
+            auto& dspark_confidence_hidden_logits = inst.mem_hold_.dspark_confidence_hidden_logits_;
             RTP_LLM_CHECK_WITH_INFO(dspark_confidence_hidden_logits.defined()
                                         == outputs.dspark_confidence_hidden_logits.defined(),
                                     "V4.1 confidence hidden-logit output presence changed during CUDA graph capture");
@@ -2628,11 +2768,19 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
                     "V4.1 confidence hidden-logit shape, dtype or device changed during CUDA graph capture");
                 dspark_confidence_hidden_logits.copy_(outputs.dspark_confidence_hidden_logits);
             }
+            copy_captured_tensor(inst.mem_hold_.draft_tokens_, outputs.draft_tokens, "draft_tokens", false);
+            copy_captured_tensor(inst.mem_hold_.draft_probs_, outputs.draft_probs, "draft_probs", false);
+            copy_captured_tensor(inst.mem_hold_.logits_, outputs.logits, "logits", false);
+            inst.mem_hold_.draft_token_ids_are_point_mass_ = outputs.draft_token_ids_are_point_mass;
             graph.capture_end();
             collectives.attr("end_graph_capture")();
         } catch (...) {
-            // Failed capture/registration cannot replay. Restore only local
-            // admission; never introduce another collective during unwinding.
+            // Failed capture/registration cannot replay. End any active stream
+            // capture locally and restore collectives without introducing another collective.
+            try {
+                graph.capture_end();
+            } catch (...) {
+            }
             collectives.attr("abort_graph_capture")();
             throw;
         }
@@ -2815,12 +2963,31 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     // Common direct assignments (no slice needed)
     inputs.attention_inputs.dtype       = capture_mem_hold_.py_model_inputs_.attention_inputs.dtype;
     inputs.bert_embedding_inputs        = capture_mem_hold_.py_model_inputs_.bert_embedding_inputs;
+    if (capture_mem_hold_.py_model_inputs_.draft_sampling_inputs.defined()) {
+        const auto& cap_ds = capture_mem_hold_.py_model_inputs_.draft_sampling_inputs;
+        if (cap_ds.temperatures.defined()) {
+            inputs.draft_sampling_inputs.temperatures = cap_ds.temperatures.slice(0, 0, batch_size);
+        }
+        if (cap_ds.top_k.defined()) {
+            inputs.draft_sampling_inputs.top_k = cap_ds.top_k.slice(0, 0, batch_size);
+        }
+        if (cap_ds.top_p.defined()) {
+            inputs.draft_sampling_inputs.top_p = cap_ds.top_p.slice(0, 0, batch_size);
+        }
+        if (cap_ds.anchors.defined()) {
+            inputs.draft_sampling_inputs.anchors = cap_ds.anchors.slice(0, 0, batch_size);
+        }
+        inputs.draft_sampling_inputs.do_sample = cap_ds.do_sample;
+    }
     inputs.attention_inputs.is_s_padded = true;
     refreshTaggedAttentionInputs(inputs);
 }
 
 CaptureMemoryHold CudaGraphRunner::createCaptureMemoryHold(PyModelInputs& inputs, int tokens_count) {
-    CaptureMemoryHold hold(capture_mem_hold_.decoder_layer_hidden_states_.slice(0, 0, tokens_count),
+    auto hidden_slice = capture_mem_hold_.decoder_layer_hidden_states_.defined() ?
+                            capture_mem_hold_.decoder_layer_hidden_states_.slice(0, 0, tokens_count) :
+                            torch::Tensor();
+    CaptureMemoryHold hold(hidden_slice,
                            inputs,
                            is_prefill_cuda_graph_mode_ || is_target_verify_ || num_tokens_per_bs_ > 1);
     if (capture_mem_hold_.mtp_target_hidden_states_.defined()) {
@@ -2830,6 +2997,22 @@ CaptureMemoryHold CudaGraphRunner::createCaptureMemoryHold(PyModelInputs& inputs
         hold.setDsparkConfidenceHiddenLogits(
             capture_mem_hold_.dspark_confidence_hidden_logits_.slice(0, 0, tokens_count));
     }
+    const int64_t batch_size = inputs.attention_inputs.input_lengths.defined() ?
+                                   inputs.attention_inputs.input_lengths.size(0) :
+                                   static_cast<int64_t>(max_bs_);
+    if (capture_mem_hold_.draft_tokens_.defined()) {
+        hold.setDraftTokens(capture_mem_hold_.draft_tokens_.slice(0, 0, batch_size));
+    }
+    if (capture_mem_hold_.draft_probs_.defined()) {
+        hold.setDraftProbs(capture_mem_hold_.draft_probs_.slice(0, 0, batch_size));
+    }
+    if (capture_mem_hold_.logits_.defined()) {
+        const int64_t logits_rows = capture_mem_hold_.logits_rows_per_batch_ > 0 ?
+                                        batch_size * capture_mem_hold_.logits_rows_per_batch_ :
+                                        static_cast<int64_t>(tokens_count);
+        hold.setLogits(capture_mem_hold_.logits_.slice(0, 0, logits_rows), capture_mem_hold_.logits_rows_per_batch_);
+    }
+    hold.setDraftPointMass(capture_mem_hold_.draft_token_ids_are_point_mass_);
     return hold;
 }
 

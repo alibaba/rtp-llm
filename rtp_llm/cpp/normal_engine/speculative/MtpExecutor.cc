@@ -23,6 +23,7 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/models/ModelInputsLogger.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
+#include "rtp_llm/cpp/models/SpeculativeHooks.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/models/logits_processor/TreeLogitsProcessor.h"
@@ -52,22 +53,21 @@
 
 namespace rtp_llm {
 
-bool pythonDraftSupportsMtpIndexerShare(const py::object& py_model) {
+namespace {
+
+bool pythonDraftHasMtpIndexerShareMethods(const py::object& py_model) {
     if (py_model.is_none()) {
         return false;
     }
     py::gil_scoped_acquire gil;
-    try {
-        const auto has_callable = [&py_model](const char* name) {
-            return py::hasattr(py_model, name) && PyCallable_Check(py_model.attr(name).ptr()) != 0;
-        };
-        return has_callable("clone_for_cuda_graph") && has_callable("set_mtp_indexer_role")
-               && has_callable("load_mtp_indexer_topk") && has_callable("snapshot_mtp_indexer_topk");
-    } catch (const py::error_already_set& e) {
-        RTP_LLM_LOG_WARNING("failed to inspect Python draft MTP indexer sharing APIs: %s", e.what());
-        return false;
-    }
+    const auto             has_callable = [&py_model](const char* name) {
+        return py::hasattr(py_model, name) && PyCallable_Check(py_model.attr(name).ptr()) != 0;
+    };
+    return has_callable("clone_for_cuda_graph") && has_callable("set_mtp_indexer_role")
+           && has_callable("load_mtp_indexer_topk") && has_callable("snapshot_mtp_indexer_topk");
 }
+
+}  // namespace
 
 HiddenStateCaptureAdmissionResult MtpExecutor::tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) {
     if (!model_) {
@@ -82,6 +82,25 @@ ServingDeviceHealthPtr MtpExecutor::servingDeviceHealth() const {
 
 bool MtpExecutor::speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type) {
     return !prefill_cp_config.is_enabled() || role_type == RoleType::PREFILL;
+}
+
+bool MtpExecutor::requiresPrefillRoleForSpeculativeCP(bool                             is_block_draft,
+                                                      const PySpeculativeCapabilities& target_caps) {
+    return is_block_draft || target_caps.requires_prefill_role_for_speculative_cp;
+}
+
+bool MtpExecutor::resolveMtpIndexerShareEnabled(bool                             is_block_draft,
+                                                const PySpeculativeCapabilities& draft_caps,
+                                                const HWKernelConfig&            hw_kernel_config,
+                                                const ParallelismConfig&         parallelism_config,
+                                                const ParallelismConfig&         draft_parallel,
+                                                const ModelConfig&               draft_config,
+                                                size_t                           propose_step) {
+    const int64_t topk =
+        draft_caps.mtp_indexer_topk > 0 ? draft_caps.mtp_indexer_topk : draft_config.attn_config.indexer_topk;
+    return !is_block_draft && draft_caps.supports_mtp_indexer_share && hw_kernel_config.enable_cuda_graph
+           && !parallelism_config.prefill_cp_config.is_enabled() && !draft_parallel.prefill_cp_config.is_enabled()
+           && draft_config.attn_config.is_sparse && draft_config.num_layers == 1 && topk > 0 && propose_step >= 3;
 }
 
 bool MtpExecutor::dsparkDraftGraphAllowed(bool is_dspark, RoleType role_type) {
@@ -737,9 +756,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     dspark_cache_store_sync_stream_(cuda_graph::graphGetStreamFromPool(true)) {
     /** Non-PP requires a local proposer; PPExecutor allows non-tail stages to run without one. */
     RTP_LLM_CHECK_WITH_INFO(propose_params != nullptr, "MtpExecutor requires local proposal parameters");
-    data_type_             = params.model_config_.data_type;
-    mtp_input_hidden_size_ = static_cast<size_t>(params.model_config_.getMtpInputHiddenSize());
-    propose_step_          = propose_params->gen_num_per_circle;
+    data_type_                 = params.model_config_.data_type;
+    propose_step_              = propose_params->gen_num_per_circle;
     RTP_LLM_CHECK_WITH_INFO(
         propose_step_ > 0, "speculative proposal width/gen_num_per_cycle must be positive, got %zu", propose_step_);
     vocab_size_                = params.model_config_.vocab_size;
@@ -748,15 +766,28 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
     const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
     const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
+    const auto  target_caps    = readPySpeculativeCapabilities(params.py_model);
+    draft_caps_                = readPySpeculativeCapabilities(params.py_sp_model);
+    const auto& draft_caps     = draft_caps_;
+    mtp_input_hidden_size_     = draft_caps_.cuda_graph_input_hidden_size > 0
+                                     ? static_cast<size_t>(draft_caps_.cuda_graph_input_hidden_size)
+                                     : static_cast<size_t>(params.model_config_.getMtpInputHiddenSize());
     // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
     // not share the target MTP indexer.
-    mtp_indexer_share_enabled_ =
-        !is_block_draft_ && !params.py_sp_model.is_none() && pythonDraftSupportsMtpIndexerShare(params.py_sp_model)
-        && params.hw_kernel_config.enable_cuda_graph && !params.parallelism_config.prefill_cp_config.is_enabled()
-        && !draft_parallel.prefill_cp_config.is_enabled() && draft_config.model_type == "glm_5_mtp"
-        && draft_config.attn_config.is_sparse && draft_config.num_layers == 1
-        && draft_config.attn_config.indexer_topk > 0 && propose_step_ >= 3;
-    mtp_indexer_topk_ = draft_config.attn_config.indexer_topk;
+    mtp_indexer_share_enabled_ = resolveMtpIndexerShareEnabled(is_block_draft_,
+                                                               draft_caps,
+                                                               params.hw_kernel_config,
+                                                               params.parallelism_config,
+                                                               draft_parallel,
+                                                               draft_config,
+                                                               propose_step_);
+    if (mtp_indexer_share_enabled_) {
+        RTP_LLM_CHECK_WITH_INFO(
+            pythonDraftHasMtpIndexerShareMethods(params.py_sp_model),
+            "Python draft model declared supports_mtp_indexer_share=true without required indexer share methods");
+    }
+    mtp_indexer_topk_ =
+        draft_caps.mtp_indexer_topk > 0 ? draft_caps.mtp_indexer_topk : draft_config.attn_config.indexer_topk;
     RTP_LLM_LOG_INFO("MTP index sharing enabled=%d topk=%ld", mtp_indexer_share_enabled_, mtp_indexer_topk_);
 
     dspark_prefill_commit_only_    = is_block_draft_ && role_type_ == RoleType::PREFILL;
@@ -825,15 +856,12 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                 params.sp_config.sp_dspark_mask_token_id);
     }
 
-    // Main renamed dsparkPrefillCPRoleIsValid to speculativePrefillCPRoleIsValid and
-    // extended the guard to GLM5; block drafts (DSpark/DFlash) keep the same
-    // prefill-only requirement for an enabled prefill-CP split.
-    if (is_block_draft_ || params.model_config_.model_type == "glm_5") {
+    if (requiresPrefillRoleForSpeculativeCP(is_block_draft_, target_caps)) {
         // Decode/verify blocks are not CP prefill inputs. Reject a split-enabled
         // colocated role before constructing graphs or accepting requests.
         RTP_LLM_CHECK_WITH_INFO(
             speculativePrefillCPRoleIsValid(params.parallelism_config.prefill_cp_config, role_type_),
-            "GLM5 MTP/block-draft with an enabled prefill-CP split requires the PREFILL role; "
+            "Target/block-draft with an enabled prefill-CP split requires the PREFILL role; "
             "decode workers must use the PREFILL_CP layout-only method");
     }
 
@@ -903,9 +931,12 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     // Cache-backed target and draft geometry comes from their own resolved configs.
     GroupedCacheLayerLayout target_cache_layer_layout;
     GroupedCacheLayerLayout draft_cache_layer_layout;
+    bool                    shared_target_kv_aliased = false;
     if (cache_manager) {
         target_cache_layer_layout = cache_manager->getMainModelGroupedCacheLayerLayout();
         draft_cache_layer_layout  = cache_manager->getMTPModuleGroupedCacheLayerLayout(0);
+        shared_target_kv_aliased =
+            mtp::maybeAliasSharedTargetKvLayout(target_cache_layer_layout, draft_cache_layer_layout, draft_caps);
     }
 
     GptModelInitParams model_init_params(
@@ -960,10 +991,34 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     }
 #endif
 
+    size_t max_target_n_blocks = 0;
+    if (cache_manager) {
+        for (const auto& [tag, group] : target_cache_layer_layout.groups()) {
+            (void)tag;
+            for (const auto& layer : group.layers()) {
+                if (layer.kv_addr.defined() && layer.kv_addr.dim() > 0) {
+                    max_target_n_blocks = std::max(max_target_n_blocks, static_cast<size_t>(layer.kv_addr.size(0)));
+                    break;
+                }
+            }
+        }
+    }
+    if (!params.py_sp_model.is_none()) {
+        initializePythonDraftResources(params.py_sp_model,
+                                       static_cast<int64_t>(max_target_n_blocks),
+                                       shared_target_kv_aliased,
+                                       /*is_commit_wrapper=*/false);
+    }
+
     if (!params.py_model.is_none()) {
         RTP_LLM_LOG_INFO("init executor with python model");
-        model_.reset(new PyWrappedModel(
-            model_init_params, params.py_model, false, true, DSparkModelRole::NONE, true, dspark_prefill_commit_only_));
+        model_.reset(new PyWrappedModel(model_init_params,
+                                        params.py_model,
+                                        false,
+                                        true,
+                                        PyModelRole::STANDARD,
+                                        true,
+                                        dspark_prefill_commit_only_));
     }
 
     const auto& cache_config = cache_manager ? cache_manager->cacheConfig() : CacheConfig();
@@ -1053,7 +1108,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        params.py_sp_model,
                                        false,
                                        false,
-                                       is_block_draft_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
+                                       is_block_draft_ ? PyModelRole::DRAFT_PROPOSE : PyModelRole::STANDARD,
                                        draft_graph_allowed,
                                        false,
                                        /*enable_cache_store=*/true,
@@ -1067,18 +1122,24 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                 // Ordinary MTP captures a prefill graph. DSpARK keeps the same
                 // runtime slot but constructs a gamma+1 decode-graph commit wrapper.
                 py::object prefill_py_model = params.py_sp_model;
-                {
+                bool       cloned_prefill   = false;
+                if (draft_caps.supports_cuda_graph_clone) {
                     py::gil_scoped_acquire gil;
-                    if (py::hasattr(prefill_py_model, "clone_for_cuda_graph")) {
-                        prefill_py_model = prefill_py_model.attr("clone_for_cuda_graph")();
-                    }
+                    prefill_py_model = prefill_py_model.attr("clone_for_cuda_graph")();
+                    cloned_prefill   = true;
+                }
+                if (cloned_prefill) {
+                    initializePythonDraftResources(prefill_py_model,
+                                                   static_cast<int64_t>(max_target_n_blocks),
+                                                   shared_target_kv_aliased,
+                                                   /*is_commit_wrapper=*/true);
                 }
                 sp_prefill_draft_model_.reset(
                     new PyWrappedModel(model_params,
                                        prefill_py_model,
                                        !is_block_draft_,
                                        false,
-                                       is_block_draft_ ? DSparkModelRole::COMMIT : DSparkModelRole::NONE,
+                                       is_block_draft_ ? PyModelRole::DRAFT_COMMIT : PyModelRole::STANDARD,
                                        draft_graph_allowed,
                                        dspark_prefill_commit_only_,
                                        /*enable_cache_store=*/true,
@@ -1087,7 +1148,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         }
         if (mtp_indexer_share_enabled_) {
             py::gil_scoped_acquire gil;
-            const bool             share_mega = params.moe_config.moe_strategy.rfind("mega_moe", 0) == 0
+            const bool             share_mega = draft_caps.supports_mega_moe_buffer_share
+                                    && params.moe_config.moe_strategy.rfind("mega_moe", 0) == 0
                                     && params.parallelism_config.ep_size > 1
                                     && params.parallelism_config.world_size > 1;
             py::object seed_py_model =
@@ -1097,7 +1159,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               seed_py_model,
                                                               false,
                                                               false,
-                                                              DSparkModelRole::NONE,
+                                                              PyModelRole::STANDARD,
                                                               true,
                                                               false,
                                                               true,
@@ -1105,10 +1167,25 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         }
         break;  // NOTE: only support one mtp model now
     }
+    if (ModelBase* hook_model = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get()) {
+        auto policy = hook_model->draftInputPolicy();
+        if (!policy.has_explicit_draft_input_policy && !params.sp_config.sp_multimodal_shift_mode.empty()) {
+            policy.multimodal_shift_mode = mtp::parseMultimodalShiftMode(params.sp_config.sp_multimodal_shift_mode);
+        }
+        batch_stream_processor_->setDraftInputPolicy(policy);
+        batch_stream_processor_->setDraftPrefillInputHook(
+            [hook_model](GptModelInputs& draft_input, const mtp::DraftPrefillHookContext& ctx, TensorHolder& holder) {
+                hook_model->prepareDraftPrefillInputs(draft_input, ctx, holder);
+            });
+    } else if (!params.sp_config.sp_multimodal_shift_mode.empty()) {
+        mtp::DraftInputPolicy policy;
+        policy.multimodal_shift_mode = mtp::parseMultimodalShiftMode(params.sp_config.sp_multimodal_shift_mode);
+        batch_stream_processor_->setDraftInputPolicy(policy);
+    }
     const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
     d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
     RTP_LLM_CHECK_WITH_INFO(!is_dflash_ || !d2t_map_.defined(), "DFlash does not use a draft-to-target vocabulary map");
-    if (is_block_draft_ && !is_dflash_ && !dspark_prefill_commit_only_) {
+    if (is_block_draft_ && !is_dflash_ && !dspark_prefill_commit_only_ && !draft_caps_.owns_draft_sampling) {
         dspark_markov_w1_ = draft_weights.dspark_markov_w1;
         dspark_markov_w2_ = draft_weights.dspark_markov_w2;
         RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
@@ -1157,13 +1234,15 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     }
     speculative_sampler_.reset(new speculative::SpeculativeSampler(d2t_map_, propose_step_));
 #if USING_CUDA
-    if (is_dspark_ && draft_model_) {
+    if (is_dspark_ && !draft_caps_.owns_draft_sampling && draft_model_) {
         if (auto* model = dynamic_cast<PyWrappedModel*>(draft_model_.get())) {
-            speculative_sampler_->prepareDSparkDraftGraphs(model->proposalLogitsBuffer(),
-                                                           dspark_markov_w1_,
-                                                           dspark_markov_w2_,
-                                                           draft_vocab_size_,
-                                                           params.hw_kernel_config.decode_capture_batch_sizes);
+            if (dspark_markov_w1_.defined() && dspark_markov_w2_.defined()) {
+                speculative_sampler_->prepareDSparkDraftGraphs(model->proposalLogitsBuffer(),
+                                                               dspark_markov_w1_,
+                                                               dspark_markov_w2_,
+                                                               draft_vocab_size_,
+                                                               params.hw_kernel_config.decode_capture_batch_sizes);
+            }
             if (model->proposalLogitsBuffer().defined()) {
                 auto sizes = params.hw_kernel_config.decode_capture_batch_sizes;
                 if (sizes.empty())
@@ -1798,6 +1877,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 batch_stream_processor_->prepareDSparkProposeModelInput(
                     dspark_round_state, proposal_input, buffer_holder_);
                 ensureModelInputsOnCuda(proposal_input, "decode.prepare_dspark_proposal");
+                if (draft_caps_.owns_draft_sampling && draft_caps_.sample_method.empty()) {
+                    proposal_input.draft_sampling_inputs = buildDraftSamplingInputsFromStreams(
+                        stream_groups, dspark_round_state.anchors, proposal_input.combo_tokens.device());
+                }
             }
             tpSyncModelInputs(proposal_input, parallelism_config_);
             if (proposal_input.skip_run) {
@@ -2730,6 +2813,28 @@ GptModelOutputs MtpExecutor::runDSparkProposeForward(GptModelInputs& model_input
     return draft_model_->forward(model_input);
 }
 
+DraftSamplingInputs MtpExecutor::buildDraftSamplingInputsFromStreams(const StreamGroups&  stream_groups,
+                                                                     const torch::Tensor& anchors,
+                                                                     c10::Device          device) {
+    const auto           streams = stream_groups.allStreams();
+    std::vector<float>   temps;
+    std::vector<int32_t> top_k;
+    std::vector<float>   top_p;
+    std::vector<bool>    stochastic;
+    temps.reserve(streams.size());
+    top_k.reserve(streams.size());
+    top_p.reserve(streams.size());
+    stochastic.reserve(streams.size());
+    for (const auto& stream : streams) {
+        const auto config = stream->generateConfig();
+        temps.push_back(config->temperature);
+        top_k.push_back(config->top_k);
+        top_p.push_back(config->top_p);
+        stochastic.push_back(config->stochastic());
+    }
+    return mtp::populateDraftSamplingInputs(temps, top_k, top_p, stochastic, anchors, device, buffer_holder_);
+}
+
 SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
                                              const torch::Tensor& base_logits,
                                              const torch::Tensor& anchors,
@@ -2932,6 +3037,13 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
 
     const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     mtp::applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
+    if (draft_caps_.owns_draft_sampling && draft_caps_.sample_method.empty()
+        && !proposal_input.draft_sampling_inputs.defined() && isTpRank0()) {
+        const auto dev = proposal_input.combo_tokens.defined() ? proposal_input.combo_tokens.device() :
+                                                                 round_state.anchors.device();
+        proposal_input.draft_sampling_inputs =
+            buildDraftSamplingInputsFromStreams(stream_groups, round_state.anchors, dev);
+    }
     // Only real, unseeded adaptive rounds produce observations. Bound pending
     // pinned buffers and use query() later instead of synchronizing this path.
     if (dspark_adaptive_budget_ && verify_plan.budget_per_request >= 0 && dspark_budget_observations_.size() < 8) {
@@ -2946,14 +3058,41 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
         RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "off"
                                     || propose_output.dspark_confidence_hidden_logits.defined(),
                                 "enabled DSpark confidence requires proposal hidden logits");
-        draft_sampler_output = is_dflash_ ? speculative_sampler_->sampleDFlashDraft(
-                                                propose_output.logits, stream_groups.allStreams(), draft_vocab_size_) :
-                                            sampleDSparkDraft(stream_groups,
-                                                              propose_output.logits,
-                                                              round_state.anchors,
-                                                              dspark_confidence_mode_ != "off" ?
-                                                                  propose_output.dspark_confidence_hidden_logits :
-                                                                  torch::Tensor());
+        const auto batch_size = static_cast<int64_t>(stream_groups.size());
+        if (propose_output.draft_tokens.defined()) {
+            draft_sampler_output = mtp::buildSamplerOutputFromPythonDraft(
+                propose_output, batch_size, static_cast<int64_t>(propose_step_));
+        } else if (draft_caps_.owns_draft_sampling && !draft_caps_.sample_method.empty()) {
+            const auto dev = propose_output.logits.defined()        ? propose_output.logits.device() :
+                             propose_output.hidden_states.defined() ? propose_output.hidden_states.device() :
+                                                                      round_state.anchors.device();
+            auto       sampling_inputs   = buildDraftSamplingInputsFromStreams(stream_groups, round_state.anchors, dev);
+            const bool point_mass_greedy = !sampling_inputs.do_sample;
+            auto       sampled_out       = draft_model_->samplePythonDraft(draft_caps_.sample_method,
+                                                               propose_output,
+                                                               sampling_inputs,
+                                                               draft_vocab_size_,
+                                                               /*valid_vocab_size=*/0,
+                                                               point_mass_greedy,
+                                                               d2t_map_,
+                                                               static_cast<int64_t>(propose_step_));
+            draft_sampler_output =
+                mtp::buildSamplerOutputFromPythonDraft(sampled_out, batch_size, static_cast<int64_t>(propose_step_));
+        } else if (!is_dflash_ && dspark_markov_w1_.defined() && dspark_markov_w2_.defined()) {
+            draft_sampler_output = sampleDSparkDraft(stream_groups,
+                                                     propose_output.logits,
+                                                     round_state.anchors,
+                                                     dspark_confidence_mode_ != "off" ?
+                                                         propose_output.dspark_confidence_hidden_logits :
+                                                         torch::Tensor());
+        } else if (propose_output.logits.defined()) {
+            draft_sampler_output = speculative_sampler_->sampleBlockDraftFromLogits(
+                propose_output.logits, stream_groups.allStreams(), draft_vocab_size_);
+        } else {
+            RTP_LLM_FAIL(
+                "Block draft model must return draft_tokens, declare owns_draft_sampling+sample_method, use DSpARK "
+                "Markov weights, or return logits");
+        }
         if (fake_draft_budget >= 0) {
             verify_plan.draft_budget                 = proposal_input.input_lengths.size(0) * fake_draft_budget;
             draft_sampler_output.valid_draft_lengths = torch::full({proposal_input.input_lengths.size(0)},

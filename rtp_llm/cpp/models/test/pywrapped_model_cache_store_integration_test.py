@@ -6912,5 +6912,353 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
                     )
 
 
+class GenericHookModel(ForwardModel):
+    def __init__(self):
+        super().__init__()
+        self.capture_begin_calls = 0
+        self.capture_end_calls = 0
+        self.before_hidden_read_flags = []
+        self._mtp_target_hidden = None
+
+    def get_speculative_capabilities(self):
+        return {
+            "commit_method": "forward_commit",
+            "skip_post_layers_on_commit": True,
+        }
+
+    def on_cuda_graph_capture_begin(self):
+        self.capture_begin_calls += 1
+
+    def on_cuda_graph_capture_end(self):
+        self.capture_end_calls += 1
+
+    def on_before_mtp_target_hidden_read(self, used_cuda_graph):
+        self.before_hidden_read_flags.append(bool(used_cuda_graph))
+
+    def get_mtp_target_hidden_states(self, num_tokens):
+        del num_tokens
+        return self._mtp_target_hidden
+
+    def forward(self, inputs, fmha_impl=None):
+        del fmha_impl
+        hidden = rms_norm(self.hidden(inputs))
+        self._mtp_target_hidden = hidden * 3
+        return PyModelOutputs(hidden, self._mtp_target_hidden)
+
+    def forward_commit(self, inputs, fmha_impl=None):
+        del fmha_impl
+        hidden = (
+            inputs.input_hiddens
+            if inputs.input_hiddens is not None
+            else self.hidden(inputs)
+        )
+        return PyModelOutputs(hidden, hidden)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/ROCm")
+class GenericPyWrappedModelHooksTest(unittest.TestCase):
+    def test_before_hidden_read_hook_and_commit_role_eager(self):
+        model = GenericHookModel()
+        result = _extension.run_generic_spec_hooks_scenario(
+            model, role=0, enable_graph=False
+        )
+        self.assertFalse(result["used_cuda_graph"])
+        self.assertEqual(model.before_hidden_read_flags, [False])
+        expected_hidden = rms_norm(
+            (
+                torch.tensor([0, 1], device="cuda").unsqueeze(1) * 4
+                + torch.arange(4, device="cuda")
+                + 1
+            ).to(torch.bfloat16)
+        )
+        torch.testing.assert_close(
+            result["logits"], expected_hidden.float(), rtol=1e-2, atol=1e-2
+        )
+        torch.testing.assert_close(
+            result["mtp_target_hidden_states"],
+            expected_hidden * 3,
+            rtol=0,
+            atol=0,
+        )
+
+        commit_model = GenericHookModel()
+        commit_result = _extension.run_generic_spec_hooks_scenario(
+            commit_model, role=2, enable_graph=False
+        )
+        self.assertIsNone(commit_result["logits"])
+        self.assertEqual(commit_model.before_hidden_read_flags, [False])
+
+    def test_cuda_graph_capture_begin_end_and_before_hidden_read(self):
+        model = GenericHookModel()
+        result = _extension.run_generic_spec_hooks_scenario(
+            model, role=0, enable_graph=True
+        )
+        self.assertEqual(model.capture_begin_calls, 1)
+        self.assertEqual(model.capture_end_calls, 1)
+        self.assertTrue(result["used_cuda_graph"])
+        self.assertEqual(model.before_hidden_read_flags, [True])
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/ROCm")
+class GenericDraftOutputsThreeTierTest(unittest.TestCase):
+    def test_tier_a_direct_draft_tokens_with_null_lm_head_and_cuda_graph_clone(
+        self,
+    ):
+        class TierAModel:
+            def initialize(self, _init_resources):
+                return True
+
+            def get_speculative_capabilities(self):
+                return {"owns_draft_sampling": True}
+
+            def prepare_fmha_impl(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def forward(self, inputs, fmha_impl=None):
+                del fmha_impl
+                base = inputs.input_ids.to(torch.int32).reshape(-1, 1)
+                draft_tokens = torch.cat([base + 1, base + 2], dim=1)
+                draft_probs = torch.full(
+                    (base.shape[0], 2, 6),
+                    1.0 / 6.0,
+                    device=base.device,
+                    dtype=torch.float32,
+                )
+                logits = torch.full(
+                    (base.shape[0], 2, 6),
+                    0.25,
+                    device=base.device,
+                    dtype=torch.float32,
+                )
+                return PyModelOutputs(
+                    logits=logits,
+                    draft_tokens=draft_tokens,
+                    draft_probs=draft_probs,
+                    draft_token_ids_are_point_mass=False,
+                )
+
+        eager = _extension.run_generic_draft_outputs_scenario(
+            TierAModel(), role=1, enable_graph=False
+        )
+        self.assertFalse(eager["used_cuda_graph"])
+        self.assertEqual(eager["draft_tokens"].tolist(), [[1, 2], [2, 3]])
+        self.assertFalse(eager["draft_token_ids_are_point_mass"])
+        self.assertEqual(tuple(eager["draft_probs"].shape), (2, 2, 6))
+
+        graphed = _extension.run_generic_draft_outputs_scenario(
+            TierAModel(), role=1, enable_graph=True
+        )
+        self.assertTrue(graphed["used_cuda_graph"])
+        # First replay result must NOT be overwritten when second replay runs.
+        self.assertEqual(graphed["draft_tokens"].tolist(), [[1, 2], [2, 3]])
+        self.assertEqual(
+            graphed["next_draft_tokens"].tolist(), [[4, 5], [5, 6]]
+        )
+
+    def test_tier_b_logits_and_tier_c_skip_lm_head_and_sample_draft(self):
+        class TierBModel:
+            def initialize(self, _init_resources):
+                return True
+
+            def get_speculative_capabilities(self):
+                return {
+                    "owns_draft_sampling": True,
+                    "sample_method": "sample_draft",
+                }
+
+            def prepare_fmha_impl(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def forward(self, inputs, fmha_impl=None):
+                del fmha_impl
+                logits = (
+                    inputs.input_ids.to(torch.float32)
+                    .unsqueeze(-1)
+                    .repeat(1, 6)
+                    + 1.0
+                )
+                return PyModelOutputs(logits=logits)
+
+            def sample_draft(self, propose_output, sampling_ctx):
+                del propose_output
+                toks = sampling_ctx.anchors.to(torch.int32).unsqueeze(
+                    -1
+                ) + torch.tensor(
+                    [[1, 2]],
+                    device=sampling_ctx.anchors.device,
+                    dtype=torch.int32,
+                )
+                return PyModelOutputs(
+                    draft_tokens=toks,
+                    draft_probs=None,
+                    draft_token_ids_are_point_mass=True,
+                )
+
+        tier_b = _extension.run_generic_draft_outputs_scenario(
+            TierBModel(), role=1, enable_graph=False
+        )
+        self.assertEqual(tuple(tier_b["logits"].shape), (2, 6))
+        self.assertIsNone(tier_b["draft_tokens"])
+        self.assertEqual(
+            tier_b["sampled_draft_tokens"].tolist(), [[11, 12], [21, 22]]
+        )
+        self.assertTrue(tier_b["sampled_point_mass"])
+
+        class TierCModel:
+            def initialize(self, _init_resources):
+                return True
+
+            def get_speculative_capabilities(self):
+                return {"skips_lm_head_on_propose": True}
+
+            def prepare_fmha_impl(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def forward(self, inputs, fmha_impl=None):
+                del fmha_impl
+                hidden = torch.ones(
+                    (inputs.input_ids.shape[0], 4),
+                    device=inputs.input_ids.device,
+                    dtype=torch.bfloat16,
+                )
+                return PyModelOutputs(hidden)
+
+        tier_c = _extension.run_generic_draft_outputs_scenario(
+            TierCModel(), role=1, enable_graph=False
+        )
+        self.assertEqual(tuple(tier_c["all_hidden_states"].shape), (2, 4))
+        self.assertIsNone(tier_c["logits"])
+
+    def test_tier_a_zero_row_hidden_states_cuda_graph_capture_and_replay(self):
+        class EmptyHiddenTierAModel:
+            def initialize(self, _init_resources):
+                return True
+
+            def get_speculative_capabilities(self):
+                return {"owns_draft_sampling": True}
+
+            def prepare_fmha_impl(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def forward(self, inputs, fmha_impl=None):
+                del fmha_impl
+                base = inputs.input_ids.to(torch.int32).reshape(-1, 1)
+                draft_tokens = torch.cat([base + 1, base + 2], dim=1)
+                empty_hidden = torch.empty(
+                    (0, 4), device=base.device, dtype=torch.bfloat16
+                )
+                return PyModelOutputs(
+                    hidden_states=empty_hidden,
+                    draft_tokens=draft_tokens,
+                    draft_token_ids_are_point_mass=True,
+                )
+
+        graphed = _extension.run_generic_draft_outputs_scenario(
+            EmptyHiddenTierAModel(), role=1, enable_graph=True
+        )
+        self.assertTrue(graphed["used_cuda_graph"])
+        self.assertIsNone(graphed["all_hidden_states"])
+        self.assertEqual(graphed["draft_tokens"].tolist(), [[1, 2], [2, 3]])
+        self.assertEqual(
+            graphed["next_draft_tokens"].tolist(), [[4, 5], [5, 6]]
+        )
+
+    def test_draft_sampling_inputs_do_sample_guard_and_unset_reset(self):
+        class DraftSamplingGuardModel:
+            def initialize(self, _init_resources):
+                return True
+
+            def get_speculative_capabilities(self):
+                return {"owns_draft_sampling": True}
+
+            def prepare_fmha_impl(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def forward(self, inputs, fmha_impl=None):
+                del fmha_impl
+                bs = int(inputs.input_ids.shape[0])
+                ds = inputs.draft_sampling_inputs
+                offset = 100 if ds.do_sample else 0
+                base = torch.full(
+                    (bs, 2),
+                    offset,
+                    device=inputs.input_ids.device,
+                    dtype=torch.int32,
+                )
+                base[:, 1] += 1
+                packed = torch.stack(
+                    [
+                        ds.temperatures.to(torch.float32),
+                        ds.top_k.to(torch.float32),
+                        ds.top_p.to(torch.float32),
+                        ds.anchors.to(torch.float32),
+                    ],
+                    dim=-1,
+                ).unsqueeze(1)
+                return PyModelOutputs(
+                    draft_tokens=base,
+                    draft_probs=packed,
+                    draft_token_ids_are_point_mass=False,
+                )
+
+        res = _extension.run_draft_sampling_cuda_graph_guard_scenario(
+            DraftSamplingGuardModel()
+        )
+        s1 = res["step1_do_sample_false"]
+        self.assertTrue(s1["used_cuda_graph"])
+        self.assertEqual(s1["draft_tokens"].tolist(), [[0, 1], [0, 1]])
+        torch.testing.assert_close(
+            s1["draft_probs"].cpu(),
+            torch.tensor(
+                [[[0.5, 3.0, 0.9, 10.0]], [[0.7, 4.0, 0.8, 20.0]]]
+            ),
+        )
+
+        # Unset draft_sampling_inputs must reset stale buffers & do_sample=false.
+        s2 = res["step2_unset_reset"]
+        self.assertTrue(s2["used_cuda_graph"])
+        self.assertEqual(s2["draft_tokens"].tolist(), [[0, 1], [0, 1]])
+        torch.testing.assert_close(
+            s2["draft_probs"].cpu(),
+            torch.tensor([[[1.0, 0.0, 1.0, 0.0]], [[1.0, 0.0, 1.0, 0.0]]]),
+        )
+
+        # do_sample=true after do_sample=false capture must fall back to eager and execute true branch.
+        s3 = res["step3_do_sample_true"]
+        self.assertFalse(s3["used_cuda_graph"])
+        self.assertEqual(s3["draft_tokens"].tolist(), [[100, 101], [100, 101]])
+        torch.testing.assert_close(
+            s3["draft_probs"].cpu(),
+            torch.tensor(
+                [[[0.25, 5.0, 0.85, 30.0]], [[0.5, 6.0, 0.95, 40.0]]]
+            ),
+        )
+
+        # Resuming do_sample=false reuses CUDA graph cleanly.
+        s4 = res["step4_resume_false"]
+        self.assertTrue(s4["used_cuda_graph"])
+        self.assertEqual(s4["draft_tokens"].tolist(), [[0, 1], [0, 1]])
+        torch.testing.assert_close(
+            s4["draft_probs"].cpu(),
+            torch.tensor(
+                [[[0.4, 2.0, 0.7, 50.0]], [[0.6, 3.0, 0.8, 60.0]]]
+            ),
+        )
+
+        # Partial batch (bs=1 < max_bs=2) exercises float32 pad fill on temperatures/top_p.
+        s5 = res["step5_bs1_partial_fill"]
+        self.assertTrue(s5["used_cuda_graph"])
+        self.assertEqual(s5["draft_tokens"].tolist(), [[0, 1]])
+        torch.testing.assert_close(
+            s5["draft_probs"].cpu(),
+            torch.tensor([[[0.3, 7.0, 0.95, 77.0]]]),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

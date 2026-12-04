@@ -29,3 +29,15 @@ cc_test(
     ],
     env = {},
 )
+
+cc_test(
+    name = "mtp_model_config_helper_test",
+    srcs = ["MTPModelConfigHelperTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/config:model_config",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {"GPU_COUNT": "0"},
+)

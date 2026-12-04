@@ -116,6 +116,12 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readonly("is_decode_role", &PyModelInitResources::is_decode_role)
         .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size);
 
+    pybind11::class_<PyDraftInitResources>(m, "PyDraftInitResources")
+        .def(pybind11::init<>())
+        .def_readwrite("max_target_n_blocks", &PyDraftInitResources::max_target_n_blocks)
+        .def_readwrite("shared_target_kv_aliased", &PyDraftInitResources::shared_target_kv_aliased)
+        .def_readwrite("is_commit_wrapper", &PyDraftInitResources::is_commit_wrapper);
+
     pybind11::class_<caffe2::TypeMeta>(m, "TypeMeta").def(pybind11::init<>());
 
     m.def(
@@ -246,6 +252,61 @@ void registerPyOpDefs(pybind11::module& m) {
             "mm_extra_input", &PyMultimodalInputs::mm_extra_input, "Multimodal model-specific extra input tensor")
         .def("__repr__", [](const PyMultimodalInputs& self) { return "PyMultimodalInputs"; });
 
+    pybind11::class_<PyDraftSamplingInputs>(m, "PyDraftSamplingInputs")
+        .def(pybind11::init<>())
+        .def(pybind11::init([](std::optional<torch::Tensor> temperatures,
+                               std::optional<torch::Tensor> top_k,
+                               std::optional<torch::Tensor> top_p,
+                               std::optional<torch::Tensor> anchors,
+                               bool                         do_sample) {
+                 PyDraftSamplingInputs result;
+                 result.temperatures = temperatures.value_or(torch::Tensor());
+                 result.top_k        = top_k.value_or(torch::Tensor());
+                 result.top_p        = top_p.value_or(torch::Tensor());
+                 result.anchors      = anchors.value_or(torch::Tensor());
+                 result.do_sample    = do_sample;
+                 return result;
+             }),
+             pybind11::arg("temperatures") = std::nullopt,
+             pybind11::arg("top_k")        = std::nullopt,
+             pybind11::arg("top_p")        = std::nullopt,
+             pybind11::arg("anchors")      = std::nullopt,
+             pybind11::arg("do_sample")    = false)
+        .def_property(
+            "temperatures",
+            [](const PyDraftSamplingInputs& self) -> std::optional<torch::Tensor> {
+                return self.temperatures.defined() ? std::optional<torch::Tensor>(self.temperatures) : std::nullopt;
+            },
+            [](PyDraftSamplingInputs& self, std::optional<torch::Tensor> v) {
+                self.temperatures = v.value_or(torch::Tensor());
+            })
+        .def_property(
+            "top_k",
+            [](const PyDraftSamplingInputs& self) -> std::optional<torch::Tensor> {
+                return self.top_k.defined() ? std::optional<torch::Tensor>(self.top_k) : std::nullopt;
+            },
+            [](PyDraftSamplingInputs& self, std::optional<torch::Tensor> v) {
+                self.top_k = v.value_or(torch::Tensor());
+            })
+        .def_property(
+            "top_p",
+            [](const PyDraftSamplingInputs& self) -> std::optional<torch::Tensor> {
+                return self.top_p.defined() ? std::optional<torch::Tensor>(self.top_p) : std::nullopt;
+            },
+            [](PyDraftSamplingInputs& self, std::optional<torch::Tensor> v) {
+                self.top_p = v.value_or(torch::Tensor());
+            })
+        .def_property(
+            "anchors",
+            [](const PyDraftSamplingInputs& self) -> std::optional<torch::Tensor> {
+                return self.anchors.defined() ? std::optional<torch::Tensor>(self.anchors) : std::nullopt;
+            },
+            [](PyDraftSamplingInputs& self, std::optional<torch::Tensor> v) {
+                self.anchors = v.value_or(torch::Tensor());
+            })
+        .def_readwrite("do_sample", &PyDraftSamplingInputs::do_sample)
+        .def("defined", &PyDraftSamplingInputs::defined);
+
     pybind11::class_<PyModelInputs>(m, "PyModelInputs")
         .def(pybind11::init<>())
         .def(pybind11::init([](torch::Tensor       input_ids,
@@ -326,7 +387,10 @@ void registerPyOpDefs(pybind11::module& m) {
                        "Capture configured hidden states for this homogeneous target-prefill batch")
         .def_readwrite("pp_intermediates",
                        &PyModelInputs::pp_intermediates,
-                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)");
+                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)")
+        .def_readwrite("draft_sampling_inputs",
+                       &PyModelInputs::draft_sampling_inputs,
+                       "Optional per-request draft sampling metadata for owns_draft_sampling=True");
 
     pybind11::class_<PyModelOutputs>(m, "PyModelOutputs")
         .def(pybind11::init<>(), "Default constructor")
@@ -340,20 +404,90 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("mtp_target_hidden_states"),
              pybind11::arg("dspark_confidence_hidden_logits"),
              "Initialize with hidden states, target features and scalar V4.1 confidence contributions")
-        .def_readwrite("hidden_states", &PyModelOutputs::hidden_states, "Canonical hidden states output tensor")
+        .def(pybind11::init([](std::optional<torch::Tensor> hidden_states,
+                               std::optional<torch::Tensor> mtp_target_hidden_states,
+                               PPIntermediates              pp_intermediates,
+                               std::optional<torch::Tensor> logits,
+                               std::optional<torch::Tensor> draft_tokens,
+                               std::optional<torch::Tensor> draft_probs,
+                               bool                         draft_token_ids_are_point_mass,
+                               std::optional<torch::Tensor> dspark_confidence_hidden_logits) {
+                 PyModelOutputs out(hidden_states.value_or(torch::Tensor()),
+                                    mtp_target_hidden_states.value_or(torch::Tensor()),
+                                    std::move(pp_intermediates),
+                                    logits.value_or(torch::Tensor()),
+                                    draft_tokens.value_or(torch::Tensor()),
+                                    draft_probs.value_or(torch::Tensor()),
+                                    draft_token_ids_are_point_mass);
+                 out.dspark_confidence_hidden_logits = dspark_confidence_hidden_logits.value_or(torch::Tensor());
+                 return out;
+             }),
+             pybind11::arg("hidden_states")                   = std::nullopt,
+             pybind11::arg("mtp_target_hidden_states")        = std::nullopt,
+             pybind11::arg("pp_intermediates")                = PPIntermediates(),
+             pybind11::arg("logits")                          = std::nullopt,
+             pybind11::arg("draft_tokens")                    = std::nullopt,
+             pybind11::arg("draft_probs")                     = std::nullopt,
+             pybind11::arg("draft_token_ids_are_point_mass")  = false,
+             pybind11::arg("dspark_confidence_hidden_logits") = std::nullopt)
+        .def_property(
+            "hidden_states",
+            [](const PyModelOutputs& self) -> std::optional<torch::Tensor> {
+                return self.hidden_states.defined() ? std::optional<torch::Tensor>(self.hidden_states) : std::nullopt;
+            },
+            [](PyModelOutputs& self, std::optional<torch::Tensor> v) {
+                self.hidden_states = v.value_or(torch::Tensor());
+            },
+            "Hidden states output tensor")
         .def_readwrite("captured_hidden_states",
                        &PyModelOutputs::captured_hidden_states,
                        "Optional packed hidden states for capture side path")
         .def_readwrite("capture_error", &PyModelOutputs::capture_error, "Recoverable capture-side diagnostic")
-        .def_readwrite("mtp_target_hidden_states",
-                       &PyModelOutputs::mtp_target_hidden_states,
-                       "Optional target features consumed by speculative decoding")
+        .def_property(
+            "mtp_target_hidden_states",
+            [](const PyModelOutputs& self) -> std::optional<torch::Tensor> {
+                return self.mtp_target_hidden_states.defined()
+                           ? std::optional<torch::Tensor>(self.mtp_target_hidden_states)
+                           : std::nullopt;
+            },
+            [](PyModelOutputs& self, std::optional<torch::Tensor> v) {
+                self.mtp_target_hidden_states = v.value_or(torch::Tensor());
+            },
+            "Optional target features consumed by speculative decoding")
         .def_readwrite("pp_intermediates",
                        &PyModelOutputs::pp_intermediates,
                        "PP stage-boundary tensors to send to the downstream stage (empty on last stage)")
         .def_readwrite("dspark_confidence_hidden_logits",
                        &PyModelOutputs::dspark_confidence_hidden_logits,
-                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits");
+                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits")
+        .def_property(
+            "logits",
+            [](const PyModelOutputs& self) -> std::optional<torch::Tensor> {
+                return self.logits.defined() ? std::optional<torch::Tensor>(self.logits) : std::nullopt;
+            },
+            [](PyModelOutputs& self, std::optional<torch::Tensor> v) { self.logits = v.value_or(torch::Tensor()); },
+            "Optional Python-computed logits tensor")
+        .def_property(
+            "draft_tokens",
+            [](const PyModelOutputs& self) -> std::optional<torch::Tensor> {
+                return self.draft_tokens.defined() ? std::optional<torch::Tensor>(self.draft_tokens) : std::nullopt;
+            },
+            [](PyModelOutputs& self, std::optional<torch::Tensor> v) {
+                self.draft_tokens = v.value_or(torch::Tensor());
+            },
+            "Optional Python-sampled draft token IDs")
+        .def_property(
+            "draft_probs",
+            [](const PyModelOutputs& self) -> std::optional<torch::Tensor> {
+                return self.draft_probs.defined() ? std::optional<torch::Tensor>(self.draft_probs) : std::nullopt;
+            },
+            [](PyModelOutputs& self, std::optional<torch::Tensor> v) {
+                self.draft_probs = v.value_or(torch::Tensor());
+            },
+            "Optional Python-computed draft probabilities")
+        .def_readwrite("draft_token_ids_are_point_mass",
+                       &PyModelOutputs::draft_token_ids_are_point_mass,
+                       "Explicit point-mass flag for draft_tokens");
 }
 
 }  // namespace torch_ext

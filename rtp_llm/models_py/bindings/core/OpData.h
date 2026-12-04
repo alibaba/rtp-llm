@@ -35,6 +35,18 @@ enum class ParallelMode {
     PP = 7,
 };
 
+struct DraftSamplingInputs {
+    torch::Tensor temperatures;
+    torch::Tensor top_k;
+    torch::Tensor top_p;
+    torch::Tensor anchors;
+    bool          do_sample{false};
+
+    bool defined() const {
+        return temperatures.defined() || top_k.defined() || top_p.defined() || anchors.defined() || do_sample;
+    }
+};
+
 // A batch includes two parts: context batch and decoder batch.
 // context batch is request for initial word, decoder batch is request for incremental word.
 // ids and lengths are int32_t
@@ -137,6 +149,8 @@ struct GptModelInputs {
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+    /** Optional per-request draft sampling metadata for owns_draft_sampling=True on DRAFT_PROPOSE. */
+    DraftSamplingInputs draft_sampling_inputs;
     // MTP draft model state extension after target verification. The outer
     // input remains prefill-shaped (input_lengths + prefix_lengths), while
     // MLA/Indexer must execute as flattened multi-token paged decode.
@@ -195,6 +209,10 @@ struct GptModelOutputs {
 
     /** Downstream activations from a non-last target stage. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+    /** Optional Python-sampled draft tokens [B, gamma] and probabilities [B, gamma, V]. */
+    torch::Tensor draft_tokens;
+    torch::Tensor draft_probs;
+    bool          draft_token_ids_are_point_mass{false};
 };
 
 struct CopyParams {
