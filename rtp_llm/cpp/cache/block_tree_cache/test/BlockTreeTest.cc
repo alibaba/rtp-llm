@@ -947,5 +947,49 @@ TEST(BlockTreeTest, VisitNodeRangeLockedStopsAtMaxNodes) {
     EXPECT_EQ(visited, 3u);
 }
 
+TEST(BlockTreeTest, PerRankRootsAndIsolatedPendingNodePools) {
+    BlockTree tree(makeGroupSets(1), /*num_dp_ranks=*/2);
+    EXPECT_EQ(tree.numDpRanks(), 2u);
+    EXPECT_TRUE(tree.isRoot(tree.root(0)));
+    EXPECT_TRUE(tree.isRoot(tree.root(1)));
+    EXPECT_NE(tree.root(0), tree.root(1));
+    EXPECT_EQ(tree.root(0)->dp_rank, 0u);
+    EXPECT_EQ(tree.root(1)->dp_rank, 1u);
+
+    const auto r0 = tree.insertNode({100}, make2DResources(1, 1, 10), false, false, false, /*dp_rank=*/0);
+    const auto r1 = tree.insertNode({100}, make2DResources(1, 1, 20), false, false, false, /*dp_rank=*/1);
+    ASSERT_EQ(r0.inserted_nodes.size(), 1u);
+    ASSERT_EQ(r1.inserted_nodes.size(), 1u);
+    EXPECT_EQ(tree.size(), 2u);
+
+    const auto path0 = tree.findNode({100}, /*dp_rank=*/0);
+    const auto path1 = tree.findNode({100}, /*dp_rank=*/1);
+    ASSERT_EQ(path0.size(), 1u);
+    ASSERT_EQ(path1.size(), 1u);
+    EXPECT_EQ(path0[0]->parent, tree.root(0));
+    EXPECT_EQ(path1[0]->parent, tree.root(1));
+    EXPECT_EQ(path0[0]->group_set_resources[0].device_blocks, (BlockIndicesType{10}));
+    EXPECT_EQ(path1[0]->group_set_resources[0].device_blocks, (BlockIndicesType{20}));
+
+    // Busy child on rank 1 stops ancestor pruning cleanly at rank-1 root and never touches rank 0.
+    const auto r1_child =
+        tree.insertNode({100, 200}, makeEmpty2DResources(2), false, false, false, /*dp_rank=*/1);
+    ASSERT_EQ(r1_child.inserted_nodes.size(), 1u);
+    TreeNode* child_node                                = r1_child.inserted_nodes.front();
+    child_node->group_set_resources[0].transfer_state   = GroupSetTransferState::LOAD_PENDING;
+    EXPECT_EQ(tree.removeNodeAndEmptyAncestors(child_node), child_node);
+    EXPECT_TRUE(tree.isRoot(path1[0]->parent));
+
+    // Removing rank 0 node leaves rank 1 path completely intact.
+    path0[0]->group_set_resources[0].evictFromTier(Tier::DEVICE);
+    EXPECT_EQ(tree.removeNodeAndEmptyAncestors(path0[0]), tree.root(0));
+    EXPECT_TRUE(tree.findNode({100}, /*dp_rank=*/0).empty());
+    EXPECT_EQ(tree.findNode({100}, /*dp_rank=*/1).size(), 1u);
+
+    child_node->group_set_resources[0].transfer_state = GroupSetTransferState::IDLE;
+    EXPECT_EQ(tree.removeNodeAndEmptyAncestors(child_node), path1[0]);
+    EXPECT_EQ(tree.size(), 1u);
+}
+
 }  // namespace
 }  // namespace rtp_llm

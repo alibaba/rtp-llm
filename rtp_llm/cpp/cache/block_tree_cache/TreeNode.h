@@ -21,6 +21,7 @@ struct TreeNode {
     // Tree key version at writeback publication, cleared on the first confirmed Prefill reuse.
     int64_t                                     unaccounted_writeback_version{-1};
     bool                                        is_resident{false};  // Must never change from true to false.
+    size_t                                      dp_rank{0};
 };
 
 }  // namespace rtp_llm

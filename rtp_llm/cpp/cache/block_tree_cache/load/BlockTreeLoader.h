@@ -52,7 +52,8 @@ public:
                                      const std::function<bool(size_t)>& valid_prefix           = {},
                                      bool                               enable_storage_backend = true,
                                      std::optional<int64_t>             request_id             = {},
-                                     bool                               skip_linear            = false);
+                                     bool                               skip_linear            = false,
+                                     size_t                             dp_rank                = 0);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);

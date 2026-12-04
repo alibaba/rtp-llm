@@ -7457,5 +7457,85 @@ TEST(BlockTreeEvictorAsyncTest, DeviceStoreFailurePreservesDeviceSource) {
     EXPECT_TRUE(node->group_set_resources[0].hasTier(Tier::DEVICE));
 }
 
+TEST_F(BlockTreeEvictorTest, BatchDropLockedRespectsDpRankWhileGlobalWatermarkEvictsAcrossRanks) {
+    // physical_blocks = 8, num_dp_ranks = 2 -> ppr = 4 -> rank 0 = [1, 4) (3 blocks), rank 1 = [4, 8) (4 blocks).
+    constexpr size_t   physical_blocks = 8;
+    constexpr size_t   block_bytes     = 16;
+    MemoryLayoutConfig layout;
+    layout.layer_num                  = 1;
+    layout.block_num                  = static_cast<uint32_t>(physical_blocks);
+    layout.dtype                      = TYPE_INT8;
+    layout.kv_cache_offset_bytes      = 0;
+    layout.kv_block_stride_bytes      = block_bytes;
+    layout.kv_block_pool_size_bytes   = physical_blocks * block_bytes;
+    layout.block_stride_bytes         = block_bytes;
+    layout.total_size_bytes           = layout.kv_block_pool_size_bytes;
+    layout.local_head_num_kv          = 1;
+    layout.seq_size_per_block         = 1;
+    layout.kernel_blocks_per_kv_block = 1;
+
+    auto pool_cfg                       = std::make_shared<DeviceBlockPoolConfig>();
+    pool_cfg->pool_type                 = BlockPoolType::DEVICE;
+    pool_cfg->pool_name                 = "dp_evict_rank_filter";
+    pool_cfg->physical_block_count      = physical_blocks;
+    pool_cfg->total_size_bytes          = layout.total_size_bytes;
+    pool_cfg->memory_layouts            = {layout};
+    pool_cfg->use_device_malloc_backing = true;
+    pool_cfg->num_dp_ranks              = 2;
+    auto pool                           = std::make_shared<DeviceBlockPool>(pool_cfg);
+    ASSERT_TRUE(pool->init());
+    ASSERT_EQ(pool->totalBlocksNumForRank(0), 3u);
+    ASSERT_EQ(pool->totalBlocksNumForRank(1), 4u);
+
+    auto group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
+    initializeFullGroup(group, pool);
+    std::vector<GroupSetPtr> groups = {group};
+    BlockTree                tree(groups, /*num_dp_ranks=*/2);
+
+    BlockTreeTaskPool task_pool(/*thread_count=*/1, /*queue_size=*/4, "dp_evict_rank_filter_pool");
+    ASSERT_TRUE(task_pool.start());
+    auto evict_config              = makeEvictorConfig(8);
+    evict_config.enable_disk_cache = false;
+    auto evictor                   = evictor_runtime_.make(&tree, evict_config, &task_pool);
+
+    // Insert rank 1 node FIRST so it is globally older (head of LRU), then rank 0 node SECOND.
+    auto b_r1 = pool->mallocForRank(1, 1);
+    ASSERT_TRUE(b_r1.has_value());
+    pool->incTreeRef(*b_r1, BlockTreeRefType::CACHE);
+    auto ins1 =
+        tree.insertNode({200}, {{makeResource(Tier::DEVICE, b_r1->front())}}, false, false, false, /*dp_rank=*/1);
+    pool->decTreeRef(*b_r1, BlockTreeRefType::CACHE);
+    evictor->onInserted(ins1);
+
+    auto b_r0 = pool->mallocForRank(1, 0);
+    ASSERT_TRUE(b_r0.has_value());
+    pool->incTreeRef(*b_r0, BlockTreeRefType::CACHE);
+    auto ins0 =
+        tree.insertNode({100}, {{makeResource(Tier::DEVICE, b_r0->front())}}, false, false, false, /*dp_rank=*/0);
+    pool->decTreeRef(*b_r0, BlockTreeRefType::CACHE);
+    evictor->onInserted(ins0);
+
+    ASSERT_EQ(pool->freeBlocksNumForRank(0), 2u);
+    ASSERT_EQ(pool->freeBlocksNumForRank(1), 3u);
+
+    // Sync rank-0 drop: must skip globally-older rank-1 node and drop only rank-0 node.
+    const auto drop_r0 = evictor->batchDropLocked(
+        /*group_set_id=*/0, Tier::DEVICE, /*required_free=*/3, pool->freeBlocksNumForRank(0), /*member_group_id=*/0, 0);
+    EXPECT_EQ(drop_r0.freed, 1u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), 3u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 3u);
+    EXPECT_TRUE(tree.findNode({100}, /*dp_rank=*/0).empty());
+    EXPECT_EQ(tree.findNode({200}, /*dp_rank=*/1).size(), 1u);
+
+    // Global eviction (dp_rank = std::nullopt) can evict/drop rank-1 node.
+    const auto drop_global = evictor->batchDropLocked(
+        /*group_set_id=*/0, Tier::DEVICE, /*required_free=*/1, pool->freeBlocksNum(), /*member_group_id=*/0, std::nullopt);
+    EXPECT_EQ(drop_global.freed, 1u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 4u);
+    EXPECT_TRUE(tree.findNode({200}, /*dp_rank=*/1).empty());
+
+    task_pool.shutdown();
+}
+
 }  // namespace
 }  // namespace rtp_llm

@@ -10,16 +10,35 @@ namespace rtp_llm {
 IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): config_(std::move(config)) {
     RTP_LLM_CHECK(config_ != nullptr);
     RTP_LLM_CHECK(config_->physical_block_count > 1);
+    num_dp_ranks_ = std::max<size_t>(1, config_->num_dp_ranks);
+    if (num_dp_ranks_ > 1) {
+        ppr_ = config_->physical_block_count / num_dp_ranks_;
+        RTP_LLM_CHECK_WITH_INFO(ppr_ >= 2,
+                                "block pool [%s] physical_block_count [%zu] / num_dp_ranks [%zu] must be >= 2",
+                                config_->pool_name.c_str(),
+                                config_->physical_block_count,
+                                num_dp_ranks_);
+    } else {
+        ppr_ = config_->physical_block_count;
+    }
     allocated_.assign(config_->physical_block_count, 0);
     tree_refcounts_.assign(config_->physical_block_count, 0);
     for (std::vector<uint32_t>& typed_refcounts : tree_refcounts_by_type_) {
         typed_refcounts.assign(config_->physical_block_count, 0);
     }
-    free_blocks_.reserve(config_->physical_block_count - 1);
-    for (BlockIdxType block = 1; block < static_cast<BlockIdxType>(config_->physical_block_count); ++block) {
-        free_blocks_.push_back(block);
+    rank_pools_.resize(num_dp_ranks_);
+    for (size_t r = 0; r < num_dp_ranks_; ++r) {
+        auto&        rp    = rank_pools_[r];
+        const size_t begin = std::max<size_t>(1, r * ppr_);
+        const size_t end   = (r + 1) * ppr_;
+        rp.free_blocks.reserve(end - begin);
+        for (size_t block = begin; block < end; ++block) {
+            rp.free_blocks.push_back(static_cast<BlockIdxType>(block));
+        }
+        rp.total_blocks_num     = rp.free_blocks.size();
+        rp.available_blocks_num = rp.free_blocks.size();
+        total_available_blocks_num_ += rp.available_blocks_num;
     }
-    available_blocks_num_ = free_blocks_.size();
 }
 
 void IBlockPool::setCapacityChangeCallback(std::function<void()> callback) {
@@ -37,7 +56,7 @@ std::string IBlockPool::debugString() const {
     const size_t free_blocks = availableFreeBlocksNoLock();
     const size_t used_blocks = totalBlocksNumNoLock() - free_blocks;
     oss << "IBlockPool{name=" << config_->pool_name << ", total=" << totalBlocksNumNoLock() << ", used=" << used_blocks
-        << ", free=" << free_blocks << ", available=" << available_blocks_num_
+        << ", free=" << free_blocks << ", available=" << total_available_blocks_num_
         << ", cache_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::CACHE)]
         << ", load_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::LOAD)]
         << ", eviction_ref_blocks="
@@ -46,35 +65,58 @@ std::string IBlockPool::debugString() const {
     return oss.str();
 }
 
+size_t IBlockPool::blockToRank(BlockIdxType block) const {
+    if (num_dp_ranks_ <= 1) {
+        return 0;
+    }
+    RTP_LLM_CHECK_WITH_INFO(
+        validBlockNoLock(block), "invalid block id [%d] for pool [%s]", block, config_->pool_name.c_str());
+    return static_cast<size_t>(block) / ppr_;
+}
+
 std::optional<BlockIdxType> IBlockPool::malloc() {
-    auto blocks = malloc(1);
+    return mallocForRank(0);
+}
+
+std::optional<BlockIdList> IBlockPool::malloc(size_t n) {
+    return mallocForRank(n, 0);
+}
+
+std::optional<BlockIdxType> IBlockPool::mallocForRank(size_t dp_rank) {
+    auto blocks = mallocForRank(1, dp_rank);
     if (!blocks.has_value()) {
         return std::nullopt;
     }
     return (*blocks)[0];
 }
 
-std::optional<BlockIdList> IBlockPool::malloc(size_t n) {
+std::optional<BlockIdList> IBlockPool::mallocForRank(size_t n, size_t dp_rank) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return mallocNoLock(n);
+    return mallocNoLock(n, dp_rank);
 }
 
-std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
+std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n, size_t dp_rank) {
     checkInitializedNoLock();
+    RTP_LLM_CHECK_WITH_INFO(dp_rank < num_dp_ranks_,
+                            "invalid dp_rank [%zu] >= num_dp_ranks [%zu] for pool [%s]",
+                            dp_rank,
+                            num_dp_ranks_,
+                            config_->pool_name.c_str());
     if (n == 0) {
         return BlockIdList{};
     }
-    if (availableFreeBlocksNoLock() < n) {
+    auto& rp = rank_pools_[dp_rank];
+    if (availableFreeBlocksNoLock(dp_rank) < n) {
         return std::nullopt;
     }
-    if (free_blocks_.size() - free_head_ < n) {
-        refillAscendingFreeBlocksNoLock();
+    if (rp.free_blocks.size() - rp.free_head < n) {
+        refillAscendingFreeBlocksNoLock(dp_rank);
     }
 
     BlockIdList result;
     result.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-        result.push_back(popFreeBlockNoLock());
+        result.push_back(popFreeBlockNoLock(dp_rank));
     }
 
     for (const auto block : result) {
@@ -159,11 +201,11 @@ void IBlockPool::releaseFrozenReferences(const BlockIdList& blocks, const std::f
             RTP_LLM_CHECK(tree_refcounts_by_type_[type][block] > 0);
         }
         const auto free_before      = availableFreeBlocksNoLock();
-        const auto available_before = available_blocks_num_;
+        const auto available_before = total_available_blocks_num_;
         for (const auto block : blocks) {
             decTreeRefNoLock(block, type);
         }
-        capacity_grew = availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before;
+        capacity_grew = availableFreeBlocksNoLock() > free_before || total_available_blocks_num_ > available_before;
     }
     if (capacity_grew && notify) {
         try {
@@ -236,7 +278,7 @@ size_t IBlockPool::referencedBlocksNum(BlockTreeRefType ref_type) const {
 size_t IBlockPool::activeBlocksNum() const {
     std::lock_guard<std::mutex> lock(mutex_);
     checkInitializedNoLock();
-    return active_blocks_num_;
+    return activeBlocksNumNoLock();
 }
 
 bool IBlockPool::validBlock(BlockIdxType block) const {
@@ -264,12 +306,37 @@ size_t IBlockPool::freeBlocksNum() const {
 size_t IBlockPool::availableBlocksNum() const {
     std::lock_guard<std::mutex> lock(mutex_);
     checkInitializedNoLock();
-    return available_blocks_num_;
+    return total_available_blocks_num_;
 }
 
 size_t IBlockPool::usedBlocksNum() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return totalBlocksNumNoLock() - availableFreeBlocksNoLock();
+}
+
+size_t IBlockPool::totalBlocksNumForRank(size_t dp_rank) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RTP_LLM_CHECK(dp_rank < num_dp_ranks_);
+    return rank_pools_[dp_rank].total_blocks_num;
+}
+
+size_t IBlockPool::freeBlocksNumForRank(size_t dp_rank) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RTP_LLM_CHECK(dp_rank < num_dp_ranks_);
+    return availableFreeBlocksNoLock(dp_rank);
+}
+
+size_t IBlockPool::availableBlocksNumForRank(size_t dp_rank) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    RTP_LLM_CHECK(dp_rank < num_dp_ranks_);
+    return rank_pools_[dp_rank].available_blocks_num;
+}
+
+size_t IBlockPool::usedBlocksNumForRank(size_t dp_rank) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RTP_LLM_CHECK(dp_rank < num_dp_ranks_);
+    return rank_pools_[dp_rank].total_blocks_num - availableFreeBlocksNoLock(dp_rank);
 }
 
 void IBlockPool::markInitialized() {
@@ -283,7 +350,7 @@ bool IBlockPool::initialized() const {
 }
 
 bool IBlockPool::validBlockNoLock(BlockIdxType block) const {
-    return block > 0 && static_cast<size_t>(block) < config_->physical_block_count && !isNullBlockIdx(block);
+    return block > 0 && static_cast<size_t>(block) < num_dp_ranks_ * ppr_ && !isNullBlockIdx(block);
 }
 
 void IBlockPool::checkInitializedNoLock() const {
@@ -316,13 +383,30 @@ size_t IBlockPool::treeRefTypeIndex(BlockTreeRefType ref_type) {
 }
 
 size_t IBlockPool::totalBlocksNumNoLock() const {
-    return config_->physical_block_count - 1;
+    return num_dp_ranks_ * ppr_ - 1;
+}
+
+size_t IBlockPool::activeBlocksNumNoLock() const {
+    size_t total = 0;
+    for (const auto& rp : rank_pools_) {
+        total += rp.active_blocks_num;
+    }
+    return total;
 }
 
 size_t IBlockPool::availableFreeBlocksNoLock() const {
-    RTP_LLM_CHECK(free_head_ <= free_blocks_.size());
-    const size_t available_blocks = free_blocks_.size() - free_head_ + released_blocks_.size();
-    RTP_LLM_CHECK(available_blocks <= totalBlocksNumNoLock());
+    size_t total = 0;
+    for (size_t r = 0; r < num_dp_ranks_; ++r) {
+        total += availableFreeBlocksNoLock(r);
+    }
+    return total;
+}
+
+size_t IBlockPool::availableFreeBlocksNoLock(size_t dp_rank) const {
+    const auto& rp = rank_pools_[dp_rank];
+    RTP_LLM_CHECK(rp.free_head <= rp.free_blocks.size());
+    const size_t available_blocks = rp.free_blocks.size() - rp.free_head + rp.released_blocks.size();
+    RTP_LLM_CHECK(available_blocks <= rp.total_blocks_num);
     return available_blocks;
 }
 
@@ -331,31 +415,33 @@ IBlockPool::TreeReferenceStats IBlockPool::treeReferenceStatsNoLock() const {
     const size_t free_blocks = availableFreeBlocksNoLock();
     return {totalBlocksNumNoLock(),
             free_blocks,
-            available_blocks_num_ - free_blocks,
-            active_blocks_num_,
+            total_available_blocks_num_ - free_blocks,
+            activeBlocksNumNoLock(),
             tree_referenced_block_counts_};
 }
 
-void IBlockPool::refillAscendingFreeBlocksNoLock() {
-    BlockIdList merged(free_blocks_.begin() + free_head_, free_blocks_.end());
-    merged.insert(merged.end(), released_blocks_.begin(), released_blocks_.end());
+void IBlockPool::refillAscendingFreeBlocksNoLock(size_t dp_rank) {
+    auto&       rp = rank_pools_[dp_rank];
+    BlockIdList merged(rp.free_blocks.begin() + rp.free_head, rp.free_blocks.end());
+    merged.insert(merged.end(), rp.released_blocks.begin(), rp.released_blocks.end());
     std::sort(merged.begin(), merged.end());
     merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-    free_blocks_ = std::move(merged);
-    free_head_   = 0;
-    released_blocks_.clear();
+    rp.free_blocks = std::move(merged);
+    rp.free_head   = 0;
+    rp.released_blocks.clear();
 }
 
-BlockIdxType IBlockPool::popFreeBlockNoLock() {
+BlockIdxType IBlockPool::popFreeBlockNoLock(size_t dp_rank) {
+    auto& rp = rank_pools_[dp_rank];
     RTP_LLM_CHECK_WITH_INFO(
-        free_head_ < free_blocks_.size(), "no free block available in pool [%s]", config_->pool_name.c_str());
-    const BlockIdxType block = free_blocks_[free_head_];
-    ++free_head_;
+        rp.free_head < rp.free_blocks.size(), "no free block available in pool [%s]", config_->pool_name.c_str());
+    const BlockIdxType block = rp.free_blocks[rp.free_head];
+    ++rp.free_head;
     return block;
 }
 
 void IBlockPool::pushFreeBlockNoLock(BlockIdxType block) {
-    released_blocks_.push_back(block);
+    rank_pools_[blockToRank(block)].released_blocks.push_back(block);
 }
 
 uint32_t IBlockPool::treeRefCountNoLock(BlockIdxType block) const {
@@ -389,11 +475,12 @@ bool IBlockPool::isAvailableNoLock(BlockIdxType block) const {
 void IBlockPool::updateActiveBlocksNumNoLock(BlockIdxType block, bool was_active) {
     const bool is_active = isActiveNoLock(block);
     if (was_active != is_active) {
+        auto& rp = rank_pools_[blockToRank(block)];
         if (is_active) {
-            ++active_blocks_num_;
+            ++rp.active_blocks_num;
         } else {
-            assert(active_blocks_num_ > 0);
-            --active_blocks_num_;
+            assert(rp.active_blocks_num > 0);
+            --rp.active_blocks_num;
         }
     }
 }
@@ -401,13 +488,18 @@ void IBlockPool::updateActiveBlocksNumNoLock(BlockIdxType block, bool was_active
 void IBlockPool::updateAvailableBlocksNumNoLock(BlockIdxType block, bool was_available) {
     const bool is_available = isAvailableNoLock(block);
     if (was_available != is_available) {
+        auto& rp = rank_pools_[blockToRank(block)];
         if (is_available) {
-            ++available_blocks_num_;
+            ++rp.available_blocks_num;
+            ++total_available_blocks_num_;
         } else {
-            assert(available_blocks_num_ > 0);
-            --available_blocks_num_;
+            assert(rp.available_blocks_num > 0);
+            assert(total_available_blocks_num_ > 0);
+            --rp.available_blocks_num;
+            --total_available_blocks_num_;
         }
-        assert(available_blocks_num_ <= totalBlocksNumNoLock());
+        assert(rp.available_blocks_num <= rp.total_blocks_num);
+        assert(total_available_blocks_num_ <= totalBlocksNumNoLock());
     }
 }
 

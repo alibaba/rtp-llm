@@ -1704,7 +1704,7 @@ absl::Status NormalEngine::step() try {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
         }
-        if (parallelism_config.dp_size > 1) {
+        if (parallelism_config.dp_size > 1 && parallelism_config.world_size > 1) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }
@@ -1793,7 +1793,7 @@ absl::Status NormalEngine::pp_step() {
         }
 
         PPExecutor::validateAndFilterStreams(streams, sp_config.type);
-        if (parallelism_config.dp_size > 1) {
+        if (parallelism_config.dp_size > 1 && parallelism_config.world_size > 1) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }

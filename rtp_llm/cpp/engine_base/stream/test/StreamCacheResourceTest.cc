@@ -4916,4 +4916,156 @@ TEST_F(StreamCacheResourceTest, testExternalKvImportPdfusionCudaNoopAndAsyncExpo
     export_pin.reset();
 }
 
+TEST_F(StreamCacheResourceTest, DpDeferredAllocatorLoadPinsRankAndRollbackResetsDpRank) {
+    // block_num = 12, dp_size = 2 -> ppr = 6 -> rank 0 = 5 blocks, rank 1 = 6 blocks.
+    auto cache_config = test::makeSimpleMhaCacheConfig(
+        /*layer_num=*/1, /*block_num=*/12, /*tokens_per_block=*/2, DataType::TYPE_INT8);
+    ParallelismConfig parallelism;
+    parallelism.world_size = 1;
+    parallelism.dp_size    = 2;
+    auto dp_manager =
+        std::make_shared<KVCacheManager>(cache_config, false, nullptr, KVCacheConfig{}, parallelism);
+    ASSERT_TRUE(dp_manager->init());
+
+    auto real_allocator = dp_manager->coordinator_manager_;
+    auto pool           = real_allocator->groupBlockPools().front();
+    ASSERT_EQ(pool->numDpRanks(), 2u);
+    ASSERT_EQ(pool->totalBlocksNumForRank(0), 5u);
+    ASSERT_EQ(pool->totalBlocksNumForRank(1), 6u);
+
+    auto mock_allocator                = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(dp_manager->config_);
+    mock_allocator->num_dp_ranks_      = real_allocator->num_dp_ranks_;
+    mock_allocator->block_tree_cache_  = real_allocator->block_tree_cache_;
+    mock_allocator->kv_cache_groups_   = real_allocator->kv_cache_groups_;
+    mock_allocator->full_group_ids_    = real_allocator->full_group_ids_;
+    mock_allocator->linear_group_ids_  = real_allocator->linear_group_ids_;
+    mock_allocator->swa_group_ids_     = real_allocator->swa_group_ids_;
+    mock_allocator->group_block_pools_ = real_allocator->group_block_pools_;
+    mock_allocator->cp_slot_mapper_    = real_allocator->cp_slot_mapper_;
+    mock_allocator->reserve_block_num_ = real_allocator->reserve_block_num_;
+    std::shared_ptr<LoadAsyncContext> pending_ctx;
+    int                               resolved_dp_rank_seen = -1;
+    ON_CALL(*mock_allocator, initMallocForCommonLen(testing::_))
+        .WillByDefault(testing::Invoke([&](const MallocInfo& info) {
+            resolved_dp_rank_seen = info.dp_rank;
+            auto result           = real_allocator->initMallocForCommonLen(info);
+            if (result.success) {
+                pending_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/1, {Tier::HOST}, /*commit=*/false);
+                const auto& blocks = info.batch_kv_cache_resource->blocks(0, "default");
+                if (!blocks.empty()) {
+                    pending_ctx->setTargetBlocks(0, {blocks.front()});
+                }
+                result.async_context = pending_ctx;
+            }
+            return result;
+        }));
+    ON_CALL(*mock_allocator, incrMalloc(testing::_)).WillByDefault(testing::Invoke([&](const MallocInfo& info) {
+        return real_allocator->incrMalloc(info);
+    }));
+    ON_CALL(*mock_allocator, free(testing::_)).WillByDefault(testing::Invoke([&](const FreeInfo& info) {
+        real_allocator->free(info);
+    }));
+    ON_CALL(*mock_allocator, insertIntoCache(testing::_, testing::_))
+        .WillByDefault(testing::Invoke([&](const InsertInfo& info, size_t& resident_prefix_length) {
+            real_allocator->insertIntoCache(info, resident_prefix_length);
+        }));
+    ON_CALL(*mock_allocator, singleBatchNeedBlocks(testing::_, testing::_, testing::_))
+        .WillByDefault(testing::Invoke([&](const BatchKVCacheResourcePtr& res, int seq_len, int reserve_step) {
+            return real_allocator->singleBatchNeedBlocks(res, seq_len, reserve_step);
+        }));
+    ON_CALL(*mock_allocator, seqSizePerBlock()).WillByDefault(testing::Invoke([&]() {
+        return real_allocator->seqSizePerBlock();
+    }));
+    ON_CALL(*mock_allocator, getNeedBlocks(testing::_)).WillByDefault(testing::Invoke([&](const MallocInfo& info) {
+        return real_allocator->getNeedBlocks(info);
+    }));
+    ON_CALL(*mock_allocator, availableBlocksNum()).WillByDefault(testing::Invoke([&]() {
+        return real_allocator->availableBlocksNum();
+    }));
+    ON_CALL(*mock_allocator, totalBlocksNum()).WillByDefault(testing::Invoke([&]() {
+        return real_allocator->totalBlocksNum();
+    }));
+    ON_CALL(*mock_allocator, maxAvailableTokensNum()).WillByDefault(testing::Invoke([&]() {
+        return real_allocator->maxAvailableTokensNum();
+    }));
+    dp_manager->coordinator_manager_ = mock_allocator;
+
+    auto make_dp_stream = [&](const std::vector<int>& tokens, int64_t req_id) {
+        ResourceContext rc;
+        rc.cache_manager = dp_manager;
+        rc.reuse_cache   = true;
+        rc.role_type     = RoleType::PDFUSION;
+
+        ModelConfig model_cfg;
+        model_cfg.max_seq_len = 2048;
+        RuntimeConfig runtime_cfg;
+
+        auto gen_input                           = std::make_shared<GenerateInput>();
+        auto gen_cfg                             = std::make_shared<GenerateConfig>();
+        gen_input->request_id                    = req_id;
+        gen_cfg->reuse_cache                     = true;
+        gen_cfg->num_return_sequences            = 1;
+        gen_input->input_ids                     = torch::tensor(tokens, torch::kInt32);
+        gen_input->generate_config               = gen_cfg;
+        return std::make_shared<NormalGenerateStream>(gen_input, model_cfg, runtime_cfg, rc, nullptr);
+    };
+
+    // 1. Deferred allocator load commits dpRank() BEFORE loadCacheDone() and materializes all blocks inside rank 1.
+    auto s1 = make_dp_stream({1, 2, 3, 4}, /*req_id=*/101);
+    s1->setEligibleDpRankMask(1ULL << 1);
+    auto& res1 = s1->streamCacheResource();
+    ASSERT_TRUE(res1.initKVBlock().ok());
+    ASSERT_NE(res1.allocator_load_context_, nullptr);
+    EXPECT_EQ(resolved_dp_rank_seen, 1);
+    EXPECT_EQ(s1->dpRank(), 1);
+    EXPECT_FALSE(res1.loadCacheDone());
+
+    ASSERT_TRUE(pending_ctx->completeTransfers(1, true));
+    EXPECT_TRUE(res1.loadCacheDone());
+    EXPECT_FALSE(s1->hasError());
+    EXPECT_EQ(s1->dpRank(), 1);
+    for (const auto b : res1.kvCache().blocks(0, "default")) {
+        EXPECT_EQ(pool->blockToRank(b), 1u);
+    }
+
+    // Incremental allocation stays in rank 1 while rank 0 stays untouched.
+    ASSERT_TRUE(res1.incrKVBlock(/*seq_len_override=*/6).ok());
+    for (const auto b : res1.kvCache().blocks(0, "default")) {
+        EXPECT_EQ(pool->blockToRank(b), 1u);
+    }
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), pool->totalBlocksNumForRank(0));
+
+    res1.releaseResource();
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), pool->totalBlocksNumForRank(1));
+
+    // 2. Async load failure resets dpRank() to -1 on finalizeAllocatorLoad() / releaseResource() rollback.
+    auto s2 = make_dp_stream({10, 11, 12, 13}, /*req_id=*/102);
+    s2->setEligibleDpRankMask(1ULL << 1);
+    auto& res2 = s2->streamCacheResource();
+    ASSERT_TRUE(res2.initKVBlock().ok());
+    ASSERT_NE(res2.allocator_load_context_, nullptr);
+    EXPECT_EQ(s2->dpRank(), 1);
+    ASSERT_TRUE(pending_ctx->completeTransfers(1, false));
+    EXPECT_TRUE(res2.loadCacheDone());
+    res2.releaseResource();
+    EXPECT_EQ(s2->dpRank(), -1);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), pool->totalBlocksNumForRank(1));
+
+    // 3. Deferred release on mid-LOAD cancel/timeout frees blocks and resets dpRank() to -1 cleanly.
+    auto s3 = make_dp_stream({20, 21, 22, 23}, /*req_id=*/103);
+    s3->setEligibleDpRankMask(1ULL << 0);
+    auto& res3 = s3->streamCacheResource();
+    ASSERT_TRUE(res3.initKVBlock().ok());
+    ASSERT_NE(res3.allocator_load_context_, nullptr);
+    EXPECT_EQ(s3->dpRank(), 0);
+    // Defer release while load is in flight, then settle.
+    res3.releaseResource();
+    EXPECT_EQ(s3->dpRank(), -1);
+    ASSERT_TRUE(pending_ctx->completeTransfers(1, false));
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), pool->totalBlocksNumForRank(0));
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), pool->totalBlocksNumForRank(1));
+
+    dp_manager->coordinator_manager_ = real_allocator;
+}
+
 }  // namespace rtp_llm

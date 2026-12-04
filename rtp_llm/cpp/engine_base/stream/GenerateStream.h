@@ -255,6 +255,10 @@ public:
     std::vector<int>                 textTokensMask() const;
     bool                             isStreaming() const;
     int64_t                          streamId() const;
+    int                              dpRank() const { return dp_rank_; }
+    void                             setDpRank(int dp_rank) { dp_rank_ = dp_rank; }
+    uint64_t                         eligibleDpRankMask() const { return eligible_dp_rank_mask_; }
+    void                             setEligibleDpRankMask(uint64_t mask) { eligible_dp_rank_mask_ = mask; }
     std::string                      streamLogTag() const;
     std::string                      adapterName() const;
     rtp_llm::SpecialTokens           specialTokens() const;
@@ -1246,6 +1250,8 @@ protected:
     // Effective Prefill KV-cache CP size; independent from TP size.
     int         prefill_cp_size_ = -1;
     std::string prefill_pipeline_layout_;
+    int         dp_rank_{-1};
+    uint64_t    eligible_dp_rank_mask_{~0ULL};
 
 private:
     AsyncProfileRequest request_profile_;

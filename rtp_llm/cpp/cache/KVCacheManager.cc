@@ -328,11 +328,16 @@ bool KVCacheManager::init() {
         return false;
     }
 
+    const size_t num_dp_ranks =
+        (parallelism_config_.world_size == 1 && parallelism_config_.dp_size > 1) ?
+            static_cast<size_t>(parallelism_config_.dp_size) :
+            1;
     coordinator_manager_ = std::make_shared<CoordinatorCacheManager>(config_,
                                                                      AllocationType::DEVICE,
                                                                      metrics_reporter_,
                                                                      kv_cache_config_.reserve_block_ratio,
-                                                                     pd_sep_config_.role_type);
+                                                                     pd_sep_config_.role_type,
+                                                                     num_dp_ranks);
 
     if (use_device_malloc_block_pool_) {
         RTP_LLM_LOG_INFO("use raw device malloc KV cache block-pool backing");
@@ -935,6 +940,10 @@ size_t KVCacheManager::totalBlocksNum() const {
 
 size_t KVCacheManager::maxAvailableTokensNum() const {
     return coordinator_manager_->maxAvailableTokensNum();
+}
+
+size_t KVCacheManager::maxAvailableTokensNumForRank(int dp_rank) const {
+    return coordinator_manager_->maxAvailableTokensNumForRank(dp_rank);
 }
 
 KVCacheInfo KVCacheManager::getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const {

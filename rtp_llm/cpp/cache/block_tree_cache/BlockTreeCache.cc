@@ -241,14 +241,72 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
                                            const std::function<bool(size_t)>& valid_prefix,
                                            bool                               enable_storage_backend,
                                            std::optional<int64_t>             request_id,
-                                           bool                               skip_linear) {
+                                           bool                               skip_linear,
+                                           size_t                             dp_rank) {
     BlockTreeMatchResult result;
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-        result = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear);
+        result =
+            loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear, dp_rank);
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
     return result;
+}
+
+int BlockTreeCache::findBestPrefixDpRank(const CacheKeysType& cache_keys,
+                                         uint64_t             eligible_mask,
+                                         bool                 skip_linear) const {
+    if (tree_->numDpRanks() <= 1 || cache_keys.empty()) {
+        return -1;
+    }
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "find_best_prefix_dp_rank");
+    const size_t   num_ranks = tree_->numDpRanks();
+    int            best_rank = -1;
+    size_t         best_len  = 0;
+    size_t         best_free = 0;
+
+    const auto has_usable_tier = [&](const TreeNode* node) {
+        for (size_t gid = 0; gid < tree_->groupSets().size(); ++gid) {
+            const auto& group_set = tree_->groupSets()[gid];
+            if (skip_linear && group_set->groupType() == CacheGroupType::LINEAR) {
+                continue;
+            }
+            const auto& res = node->group_set_resources[gid];
+            if (res.getTopTier() != Tier::NONE || res.transfer_state == GroupSetTransferState::LOADING) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    IBlockPool* primary_pool =
+        tree_->groupSets().empty() || tree_->groupSets().front()->devicePools().empty() ?
+            nullptr :
+            tree_->groupSets().front()->devicePools().front().get();
+
+    for (size_t r = 0; r < num_ranks; ++r) {
+        if (r < 64 && ((eligible_mask & (1ULL << r)) == 0)) {
+            continue;
+        }
+        const auto path       = tree_->findNode(cache_keys, r);
+        size_t     usable_len = 0;
+        for (const TreeNode* node : path) {
+            if (!has_usable_tier(node)) {
+                break;
+            }
+            ++usable_len;
+        }
+        if (usable_len == 0) {
+            continue;
+        }
+        const size_t rank_free = primary_pool ? primary_pool->freeBlocksNumForRank(r) : 0;
+        if (usable_len > best_len || (usable_len == best_len && rank_free > best_free)) {
+            best_rank = static_cast<int>(r);
+            best_len  = usable_len;
+            best_free = rank_free;
+        }
+    }
+    return best_rank;
 }
 
 ErrorInfo BlockTreeCache::matchForExternalInsert(const CacheKeysType&  cache_keys,
@@ -371,8 +429,9 @@ ErrorInfo BlockTreeCache::insertExternalBlocks(const CacheKeysType&             
 
 void BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
                             const std::vector<std::vector<GroupSetResource>>& resources,
-                            Tier                                              target_tier) {
-    (void)insert(cache_keys, resources, target_tier, false);
+                            Tier                                              target_tier,
+                            size_t                                            dp_rank) {
+    (void)insert(cache_keys, resources, target_tier, false, {}, 0, 0, {}, dp_rank);
 }
 
 size_t BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
@@ -382,7 +441,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
                               size_t                                            remote_reuse_end,
-                              const ReuseAccounting&                            accounting) {
+                              const ReuseAccounting&                            accounting,
+                              size_t                                            dp_rank) {
     size_t           resident_prefix_length = 0;
     StorageWriteTask storage_write;
     {
@@ -395,7 +455,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                                             request_id,
                                             remote_reuse_begin,
                                             remote_reuse_end,
-                                            accounting);
+                                            accounting,
+                                            dp_rank);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));
@@ -403,7 +464,7 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
     return resident_prefix_length;
 }
 
-int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
+int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks, std::optional<size_t> dp_rank) {
     CacheLockGuard lock(mutex_,
                         "force_drop",
                         CacheStageContext::forLock(metrics_reporter_.get(), "force_drop", Tier::DEVICE, Tier::NONE));
@@ -414,12 +475,16 @@ int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks)
     if (location == nullptr) {
         return 0;
     }
-    const size_t initial_free =
-        tree_->groupSets()[location->group_set_id]->devicePools()[location->member_group_id]->freeBlocksNum();
-    const size_t freed =
-        evictor_
-            .batchDropLocked(location->group_set_id, Tier::DEVICE, num_blocks, initial_free, location->member_group_id)
-            .freed;
+    const auto&  pool         = tree_->groupSets()[location->group_set_id]->devicePools()[location->member_group_id];
+    const size_t initial_free = dp_rank.has_value() ? pool->freeBlocksNumForRank(*dp_rank) : pool->freeBlocksNum();
+    const size_t freed        = evictor_
+                             .batchDropLocked(location->group_set_id,
+                                              Tier::DEVICE,
+                                              num_blocks,
+                                              initial_free,
+                                              location->member_group_id,
+                                              dp_rank)
+                             .freed;
     RTP_LLM_LOG_DEBUG("tag=%.*s group_set[%zu] freed %zu/%zu device blocks",
                       static_cast<int>(group_tag.size()),
                       group_tag.data(),

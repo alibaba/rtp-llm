@@ -50,22 +50,29 @@ void SingleTypeCacheManager::setEvictCallback(EvictCallback callback) {
     evict_callback_ = std::move(callback);
 }
 
-bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks) {
+void SingleTypeCacheManager::setRankEvictCallback(RankEvictCallback callback) {
+    rank_evict_callback_ = std::move(callback);
+}
+
+bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks, size_t dp_rank) {
     if (required_blocks <= 0) {
         return true;
     }
 
     while (true) {
-        const auto free_blocks = block_pool_->freeBlocksNum();
+        const auto free_blocks = freeBlocksNum(dp_rank);
         if (free_blocks >= static_cast<size_t>(required_blocks)) {
             break;
         }
 
         const size_t need_evict = static_cast<size_t>(required_blocks) - free_blocks;
-        if (evict_callback_) {
-            if (evict_callback_(need_evict) == 0) {
-                RTP_LLM_LOG_DEBUG("ensure free blocks failed, BTC evict freed no blocks for tag=%s need=%zu",
+        if (rank_evict_callback_ || evict_callback_) {
+            const size_t freed =
+                rank_evict_callback_ ? rank_evict_callback_(need_evict, dp_rank) : evict_callback_(need_evict);
+            if (freed == 0) {
+                RTP_LLM_LOG_DEBUG("ensure free blocks failed, BTC evict freed no blocks for tag=%s dp_rank=%zu need=%zu",
                                   tag().c_str(),
+                                  dp_rank,
                                   need_evict);
                 return false;
             }
@@ -82,8 +89,32 @@ bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks) {
     return true;
 }
 
-size_t SingleTypeCacheManager::freeBlocksNum() const {
-    return block_pool_->freeBlocksNum();
+size_t SingleTypeCacheManager::freeBlocksNum(size_t dp_rank) const {
+    return block_pool_->numDpRanks() > 1 ? block_pool_->freeBlocksNumForRank(dp_rank) : block_pool_->freeBlocksNum();
+}
+
+std::optional<BlockIndicesType>
+SingleTypeCacheManager::ensureAndMallocForRank(int need_blocks, size_t dp_rank, const char* caller) {
+    if (need_blocks <= 0) {
+        return BlockIndicesType{};
+    }
+    const auto free_blocks_num = freeBlocksNum(dp_rank);
+    if (free_blocks_num < static_cast<size_t>(need_blocks)) {
+        if (!ensureFreeBlocks(need_blocks, dp_rank)) {
+            RTP_LLM_LOG_WARNING("Insufficient free blocks for %s: dp_rank=%zu need=%d have=%zu",
+                                caller,
+                                dp_rank,
+                                need_blocks,
+                                free_blocks_num);
+            return std::nullopt;
+        }
+    }
+    auto allocated = block_pool_->mallocForRank(static_cast<size_t>(need_blocks), dp_rank);
+    if (!allocated.has_value() || allocated->size() != static_cast<size_t>(need_blocks)) {
+        return std::nullopt;
+    }
+    block_pool_->incRef(*allocated);
+    return allocated;
 }
 
 int SingleTypeCacheManager::seqSizePerBlock() const {

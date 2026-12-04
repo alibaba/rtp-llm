@@ -51,12 +51,17 @@ public:
                             AllocationType                     allocation_type     = AllocationType::DEVICE,
                             const kmonitor::MetricsReporterPtr metrics_reporter    = nullptr,
                             int64_t                            reserve_block_ratio = 0,
-                            RoleType                           role_type           = RoleType::PDFUSION):
+                            RoleType                           role_type           = RoleType::PDFUSION,
+                            size_t                             num_dp_ranks        = 1):
         config_(config),
         allocation_type_(allocation_type),
         metrics_reporter_(metrics_reporter),
         reserve_block_ratio_(reserve_block_ratio),
-        role_type_(role_type) {}
+        role_type_(role_type),
+        num_dp_ranks_(std::max<size_t>(1, num_dp_ranks)) {
+        RTP_LLM_CHECK_WITH_INFO(
+            num_dp_ranks_ <= 64, "CoordinatorCacheManager num_dp_ranks (%zu) must be <= 64", num_dp_ranks_);
+    }
 
     virtual ~CoordinatorCacheManager();
 
@@ -165,6 +170,7 @@ public:
     virtual size_t               totalTokensNum() const;
     virtual size_t               totalBlocksNum() const;
     virtual size_t               maxAvailableTokensNum() const;
+    virtual size_t               maxAvailableTokensNumForRank(int dp_rank) const;
     virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;
     virtual std::vector<CachePoolMetrics>          poolMetrics() const;
     std::vector<KVCachePoolCapacity>                poolCapacities() const;
@@ -277,7 +283,8 @@ protected:
                                                      const std::function<bool(size_t)>&   valid_prefix           = {},
                                                      bool                                 enable_storage_backend = true,
                                                      std::optional<int64_t>               request_id             = {},
-                                                     bool                                 skip_linear            = false);
+                                                     bool                                 skip_linear            = false,
+                                                     size_t                               dp_rank                = 0);
     bool                              materializeInitialBlocks(const MallocInfo& malloc_info,
                                                                PreparedKVCache&  prepared,
                                                                LoadAsyncContext* context,
@@ -319,11 +326,15 @@ protected:
                                                                     const std::vector<RequiredPositions>* required_positions) const;
     int                                    validateGroupIdForLayer(int layer_id, int group_id) const;
     int                                    defaultGroupIdForLayer(int layer_id) const;
+    int                                    selectBestDpRank(uint64_t eligible_mask, int64_t request_id) const;
+    size_t                                 inferDpRankFromResource(const BatchKVCacheResource& resource) const;
     size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only) const;
+    size_t                                 minTokenCapacityForRank(size_t dp_rank, bool full_groups_only) const;
     size_t                                 totalReservableFreeBlocks() const;
     size_t                                 reserveBlocksForPool(size_t group_id) const;
     std::vector<DeviceBlockPoolPtr>        group_block_pools_;
     RoleType                               role_type_{RoleType::PDFUSION};
+    size_t                                 num_dp_ranks_{1};
     bool                                   skip_remote_reused_write_{false};
     // Drain pending copies before releasing the cache groups and pools.
     std::unique_ptr<GpuBlockCopy> gpu_block_copy_;

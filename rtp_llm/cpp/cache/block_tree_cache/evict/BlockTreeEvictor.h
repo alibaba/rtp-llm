@@ -76,7 +76,8 @@ public:
                                         Tier                  source_tier,
                                         size_t                required_block_count,
                                         std::optional<size_t> initial_free,
-                                        std::optional<size_t> member_group_id);
+                                        std::optional<size_t> member_group_id,
+                                        std::optional<size_t> dp_rank = std::nullopt);
     // Release a detached operation's source CACHE reference after it settles, without publishing its target.
     void discardDetachedTransfer(DescriptorView transfer_descs);
 
@@ -106,6 +107,7 @@ private:
     struct EvictionBatchContext {
         const IBlockPool*                                drop_pool{nullptr};
         bool                                             watermark_drop{false};
+        std::optional<size_t>                            dp_rank;
         std::unordered_set<TreeNode*>                    rejected_candidates;
         std::unordered_map<TreeNode*, bool>              endpoint_matchable;
         std::optional<EvictionHeap::RejectedPrefixScope> rejected_prefix;

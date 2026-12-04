@@ -726,7 +726,11 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     auto         task_pool           = std::make_unique<BlockTreeTaskPool>(
         static_cast<size_t>(config.task_pool_size), business_queue_size, "btc_task");
 
-    auto tree = std::make_unique<BlockTree>(std::move(group_sets));
+    const size_t dp_rank_count =
+        (parallelism_config.world_size == 1 && parallelism_config.dp_size > 1) ?
+            static_cast<size_t>(parallelism_config.dp_size) :
+            1;
+    auto tree = std::make_unique<BlockTree>(std::move(group_sets), dp_rank_count);
 
     auto result = std::make_shared<BlockTreeCache>(std::move(tree),
                                                    std::move(config),

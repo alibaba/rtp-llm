@@ -111,6 +111,9 @@ struct MallocInfo {
     // pruning pages that an unfinished decode round may still use.
     bool preserve_inflight = false;
 
+    int      dp_rank               = -1;
+    uint64_t eligible_dp_rank_mask = ~0ULL;
+
     int incrSeqLen() const;
 };
 
@@ -172,6 +175,7 @@ struct MallocResult {
     int64_t load_prepare_latency_us = 0;
     int64_t device_input_length     = 0;
     bool    load_attempted          = false;
+    int     dp_rank                 = -1;
 };
 
 struct FreeInfo {

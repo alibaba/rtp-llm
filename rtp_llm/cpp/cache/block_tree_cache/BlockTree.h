@@ -57,10 +57,10 @@ struct BlockTreeNodeRangeResult {
 
 class BlockTree {
 public:
-    explicit BlockTree(std::vector<GroupSetPtr> group_sets);
+    explicit BlockTree(std::vector<GroupSetPtr> group_sets, size_t num_dp_ranks = 1);
     ~BlockTree();
 
-    std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
+    std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys, size_t dp_rank = 0) const;
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
@@ -69,16 +69,21 @@ public:
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
                                      bool                                              is_resident,
-                                     bool                                              is_writeback = false);
+                                     bool                                              is_writeback = false,
+                                     size_t                                            dp_rank      = 0);
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
     void      removePendingNodes(const std::unordered_map<TreeNode*, size_t>& nodes);
     TreeNode* removeNodeAndEmptyAncestors(TreeNode* node);
 
-    TreeNode* root() const {
-        return root_.get();
+    TreeNode* root(size_t dp_rank = 0) const {
+        return roots_.at(dp_rank).get();
     }
+    size_t numDpRanks() const {
+        return roots_.size();
+    }
+    bool isRoot(const TreeNode* node) const;
     const std::vector<GroupSetPtr>& groupSets() const {
         return group_sets_;
     }
@@ -120,18 +125,22 @@ private:
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
                                          bool                                              is_resident,
-                                         bool                                              is_writeback);
+                                         bool                                              is_writeback,
+                                         size_t                                            dp_rank);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);
     TreeNode* createNode(CacheKeyType key, TreeNode* parent, const std::vector<GroupSetResource>& resources);
     void      releaseNode(TreeNode* node);
+    std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>&       pendingNodePoolForRank(size_t dp_rank);
+    const std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>& pendingNodePoolForRank(size_t dp_rank) const;
 
-    std::vector<GroupSetPtr>              group_sets_;
-    ReusableGroupLocations                reusable_group_locations_;
-    std::unique_ptr<TreeNode>             root_;
-    std::deque<std::unique_ptr<TreeNode>> node_pool_;
-    std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>> pending_node_pool_;
+    std::vector<GroupSetPtr>                                            group_sets_;
+    ReusableGroupLocations                                              reusable_group_locations_;
+    std::vector<std::unique_ptr<TreeNode>>                              roots_;
+    std::deque<std::unique_ptr<TreeNode>>                               node_pool_;
+    std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>         pending_node_pool_;
+    std::vector<std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>> extra_pending_node_pools_;
     // Indexed together with node_pool_ for contiguous snapshot copies.
     CacheKeysType cache_keys_;
     int64_t       key_version_{-1};

@@ -97,6 +97,8 @@ protected:
     bool                            force_single_prefill_    = false;
     size_t                          max_inited_kv_cache_streams_ = 0;
     int64_t                         prefill_chunk_size_      = 0;
+    size_t                          dp_size_                 = 1;
+    bool                            is_single_engine_dp_     = false;
     bool                            need_fill_fake_stream_   = false;
     std::atomic<bool>               stop_                    = false;
     bool                            schedule_trigger_        = false;

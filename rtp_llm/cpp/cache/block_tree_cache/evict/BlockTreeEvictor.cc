@@ -287,7 +287,11 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
                                                       Tier                  source_tier,
                                                       size_t                required_block_count,
                                                       std::optional<size_t> initial_free,
-                                                      std::optional<size_t> member_group_id) {
+                                                      std::optional<size_t> member_group_id,
+                                                      std::optional<size_t> dp_rank) {
+    if (dp_rank.has_value()) {
+        RTP_LLM_CHECK(*dp_rank < tree_->numDpRanks());
+    }
     const auto& group_set          = *tree_->groupSets()[group_set_id];
     auto*       watermark_strategy = initial_free ? nullptr : watermarkStrategy(source_tier);
     const bool  device_request     = initial_free && source_tier == Tier::DEVICE;
@@ -298,6 +302,7 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
     const size_t         batch_limit = strategy.evictionBatchSize(group_set, required_block_count);
     EvictionBatchContext context;
     context.watermark_drop = watermark_strategy != nullptr;
+    context.dp_rank        = dp_rank;
     context.drop_pool      = initial_free && !device_request ? pool : nullptr;
     EvictionBatchResult result{required_block_count};
     auto                scope = DropScope::CASCADE;
@@ -330,8 +335,9 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
             result.freed =
                 std::max(result.freed, required_block_count - std::min(required_block_count, remaining_count));
         } else {
-            const size_t current_free = pool->freeBlocksNum();
-            result.freed              = current_free - std::min(current_free, *initial_free);
+            const size_t current_free =
+                (device_request && dp_rank.has_value()) ? pool->freeBlocksNumForRank(*dp_rank) : pool->freeBlocksNum();
+            result.freed = current_free - std::min(current_free, *initial_free);
         }
     }
     context.rejected_prefix.reset();
@@ -1213,10 +1219,17 @@ bool BlockTreeEvictor::canDropDeviceBlocks(TreeNode*             node,
                                            size_t                group_set_id,
                                            EvictionBatchContext* eviction_batch_context,
                                            DropScope             scope) const {
-    const auto can_reclaim = [this](size_t candidate_group_set_id, const BlockIdList& blocks) {
+    const auto dp_rank    = eviction_batch_context ? eviction_batch_context->dp_rank : std::nullopt;
+    const auto can_reclaim = [this, dp_rank](size_t candidate_group_set_id, const BlockIdList& blocks) {
         const auto& pools = tree_->groupSets()[candidate_group_set_id]->devicePools();
         for (size_t i = 0; i < blocks.size(); ++i) {
-            if (!isNullBlockIdx(blocks[i]) && !pools[i]->canReclaimCacheBlock(blocks[i])) {
+            if (isNullBlockIdx(blocks[i])) {
+                continue;
+            }
+            if (dp_rank.has_value() && pools[i]->blockToRank(blocks[i]) != *dp_rank) {
+                return false;
+            }
+            if (!pools[i]->canReclaimCacheBlock(blocks[i])) {
                 return false;
             }
         }
@@ -1490,7 +1503,7 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
     std::vector<bool>      endpoint_matchable;
     if (eviction_batch_context == nullptr
         || eviction_batch_context->endpoint_matchable.count(primary_node->parent) == 0) {
-        for (TreeNode* node = primary_node->parent; node != tree_->root(); node = node->parent) {
+        for (TreeNode* node = primary_node->parent; node != nullptr && !tree_->isRoot(node); node = node->parent) {
             ancestors.push_back(node);
         }
         std::reverse(ancestors.begin(), ancestors.end());
@@ -1516,7 +1529,7 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
     }
 
     size_t path_index = ancestors.size();
-    for (TreeNode* parent = primary_node->parent; parent != tree_->root(); parent = parent->parent) {
+    for (TreeNode* parent = primary_node->parent; parent != nullptr && !tree_->isRoot(parent); parent = parent->parent) {
         const bool matchable = eviction_batch_context ? eviction_batch_context->endpoint_matchable.at(parent) :
                                                         endpoint_matchable[--path_index];
         if (parent->is_resident || matchable) {

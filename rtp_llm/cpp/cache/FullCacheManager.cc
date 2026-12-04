@@ -59,12 +59,13 @@ NeedBlocksInfo FullCacheManager::getNeedBlocks(int                      common_s
     return info;
 }
 
-bool FullCacheManager::malloc(BlockIds&            block_ids,
-                              int                  seq_len,
-                              bool                 enable_reuse_cache,
-                              int                  reserve_step,
-                              std::vector<size_t>* backfilled_positions,
-                              const RequiredPositions& /*required_positions*/) {
+bool FullCacheManager::malloc(BlockIds&                block_ids,
+                              int                      seq_len,
+                              bool                     enable_reuse_cache,
+                              int                      reserve_step,
+                              std::vector<size_t>*     backfilled_positions,
+                              const RequiredPositions& /*required_positions*/,
+                              size_t                   dp_rank) {
     if (backfilled_positions != nullptr) {
         backfilled_positions->clear();
     }
@@ -85,20 +86,10 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
     if (need_blocks_num == 0) {
         return true;
     }
-    auto free_blocks_num = freeBlocksNum();
-    if (free_blocks_num < need_blocks_num) {
-        if (!ensureFreeBlocks(need_blocks_num)) {
-            RTP_LLM_LOG_WARNING(
-                "Insufficient free blocks for common part: need %d, have %zu", need_blocks_num, free_blocks_num);
-            return false;
-        }
-    }
-
-    auto result = block_pool_->malloc(static_cast<size_t>(need_blocks_num));
-    if (!result.has_value() || result->size() != static_cast<size_t>(need_blocks_num)) {
+    auto result = ensureAndMallocForRank(need_blocks_num, dp_rank, "FullCacheManager");
+    if (!result.has_value()) {
         return false;
     }
-    block_pool_->incRef(*result);
 
     size_t allocated_index = 0;
     for (const size_t position : positions_to_backfill) {

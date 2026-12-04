@@ -139,7 +139,7 @@ void detectNodeViolations(const BlockTree& tree, const TreeNode& node, std::vect
         }
         // The root is a sentinel: root(EMPTY) -> first data node is not a gap.
         const TreeNode* parent = node.parent;
-        if (parent == nullptr || parent == tree.root() || group_set_id >= parent->group_set_resources.size()) {
+        if (parent == nullptr || tree.isRoot(parent) || group_set_id >= parent->group_set_resources.size()) {
             continue;
         }
         const GroupSetResource& parent_resource = parent->group_set_resources[group_set_id];

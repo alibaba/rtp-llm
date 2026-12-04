@@ -419,4 +419,97 @@ TEST(IBlockPoolTest, CapacityNotificationsOnlyPublishReleasedCapacityOutsidePool
     EXPECT_EQ(pool->freeBlocksNum(), 3u);
 }
 
+TEST(IBlockPoolTest, RankPartitioningRemainderAndFreeRouting) {
+    // physical_block_count = 11 -> num_dp_ranks = 2 -> ppr = 11 / 2 = 5.
+    // Rank 0 owns [1, 5) (4 blocks); Rank 1 owns [5, 10) (5 blocks); block 10 is excluded remainder.
+    auto config          = std::make_shared<TestPoolConfig>("rank_partition", 11, BlockPoolType::DEVICE);
+    config->num_dp_ranks = 2;
+    auto pool            = std::make_shared<TestPool>(config);
+    ASSERT_TRUE(pool->init());
+
+    EXPECT_EQ(pool->numDpRanks(), 2u);
+    EXPECT_EQ(pool->totalBlocksNumForRank(0), 4u);
+    EXPECT_EQ(pool->totalBlocksNumForRank(1), 5u);
+    EXPECT_EQ(pool->totalBlocksNum(), 9u);
+    EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    EXPECT_EQ(pool->availableBlocksNum(), 9u);
+
+    EXPECT_FALSE(pool->validBlock(0));
+    EXPECT_EQ(pool->blockToRank(1), 0u);
+    EXPECT_EQ(pool->blockToRank(4), 0u);
+    EXPECT_EQ(pool->blockToRank(5), 1u);
+    EXPECT_EQ(pool->blockToRank(9), 1u);
+    EXPECT_FALSE(pool->validBlock(10));
+
+    // Exhaust rank 0 without touching rank 1.
+    auto r0 = pool->mallocForRank(4, 0);
+    ASSERT_TRUE(r0.has_value());
+    ASSERT_EQ(r0->size(), 4u);
+    for (const auto b : *r0) {
+        EXPECT_EQ(pool->blockToRank(b), 0u);
+        EXPECT_GE(b, 1);
+        EXPECT_LT(b, 5);
+    }
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), 0u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 5u);
+    EXPECT_FALSE(pool->mallocForRank(1, 0).has_value());
+
+    // Rank 1 allocation still succeeds when rank 0 is exhausted.
+    auto r1 = pool->mallocForRank(5, 1);
+    ASSERT_TRUE(r1.has_value());
+    ASSERT_EQ(r1->size(), 5u);
+    for (const auto b : *r1) {
+        EXPECT_EQ(pool->blockToRank(b), 1u);
+        EXPECT_GE(b, 5);
+        EXPECT_LT(b, 10);
+    }
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 0u);
+    EXPECT_EQ(pool->usedBlocksNumForRank(0), 4u);
+    EXPECT_EQ(pool->usedBlocksNumForRank(1), 5u);
+
+    // Freeing blocks routes each block back to its owning rank only.
+    pool->incTreeRef(*r1, BlockTreeRefType::CACHE);
+    pool->decTreeRef(*r1, BlockTreeRefType::CACHE);
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), 0u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 5u);
+    pool->incTreeRef(*r0, BlockTreeRefType::CACHE);
+    pool->decTreeRef(*r0, BlockTreeRefType::CACHE);
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), 4u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 5u);
+
+    // Under-provisioned pool (usable = 2 < 2 * num_dp_ranks = 4) must fail loudly.
+    auto too_small          = std::make_shared<TestPoolConfig>("too_small", 3, BlockPoolType::DEVICE);
+    too_small->num_dp_ranks = 2;
+    EXPECT_ANY_THROW({ auto invalid_pool = std::make_shared<TestPool>(too_small); });
+}
+
+TEST(IBlockPoolTest, ConcurrentRankMallocAndFreeUnderPoolMutex) {
+    auto config          = std::make_shared<TestPoolConfig>("concurrent_ranks", 32, BlockPoolType::DEVICE);
+    config->num_dp_ranks = 2;
+    auto pool            = std::make_shared<TestPool>(config);
+    ASSERT_TRUE(pool->init());
+
+    std::vector<std::thread> threads;
+    for (size_t rank = 0; rank < 2; ++rank) {
+        threads.emplace_back([&, rank]() {
+            for (int iter = 0; iter < 50; ++iter) {
+                auto blocks = pool->mallocForRank(3, rank);
+                if (blocks.has_value()) {
+                    for (const auto b : *blocks) {
+                        EXPECT_EQ(pool->blockToRank(b), rank);
+                    }
+                    EXPECT_GE(pool->availableBlocksNumForRank(rank), 0u);
+                    pool->incTreeRef(*blocks, BlockTreeRefType::CACHE);
+                    pool->decTreeRef(*blocks, BlockTreeRefType::CACHE);
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), pool->totalBlocksNumForRank(0));
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), pool->totalBlocksNumForRank(1));
+}
+
 }  // namespace rtp_llm

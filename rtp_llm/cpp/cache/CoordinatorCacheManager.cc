@@ -625,66 +625,173 @@ ErrorInfo CoordinatorCacheManager::commitWriteBackDecodeCache(const KVCacheResou
     return block_tree_cache_->insertExternalBlocks(tree_keys, start_block / cp_size, resources, deadline_ms);
 }
 
-MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo& malloc_info) {
-    auto finalize_init_failure = [this, &malloc_info](MallocResult result) {
-        // Cache matching can satisfy part of a request from lower tiers, so
-        // classify capacity only after materialization fails. Use the
-        // failure-time snapshot before rollback; freeing first can make a
-        // retryable shortage look like an internal error.
-        if (result.status == MallocStatus::NONE || result.status == MallocStatus::INTERNAL_ERROR) {
-            const auto status =
-                evaluateInitCapacity(malloc_info, reserveBlocksNum(), InitCapacityMode::TOTAL_AND_AVAILABLE);
-            result.status = status == MallocStatus::NONE ? MallocStatus::INTERNAL_ERROR : status;
+int CoordinatorCacheManager::selectBestDpRank(uint64_t eligible_mask, int64_t request_id) const {
+    if (num_dp_ranks_ <= 1) {
+        return 0;
+    }
+    int    best_rank  = -1;
+    size_t best_avail = 0;
+    size_t best_free  = 0;
+    const size_t start = static_cast<size_t>(std::max<int64_t>(0, request_id)) % num_dp_ranks_;
+    for (size_t offset = 0; offset < num_dp_ranks_; ++offset) {
+        const size_t r = (start + offset) % num_dp_ranks_;
+        if ((eligible_mask & (1ULL << r)) == 0) {
+            continue;
         }
-        FreeInfo free_info{malloc_info.batch_kv_cache_resource, malloc_info.complete_token_ids};
-        free(free_info);
-        return result;
+        size_t min_avail = std::numeric_limits<size_t>::max();
+        size_t min_free  = std::numeric_limits<size_t>::max();
+        for (const auto& pool : group_block_pools_) {
+            if (!pool) {
+                continue;
+            }
+            min_avail = std::min(min_avail, pool->availableBlocksNumForRank(r));
+            min_free  = std::min(min_free, pool->freeBlocksNumForRank(r));
+        }
+        if (best_rank < 0 || min_avail > best_avail || (min_avail == best_avail && min_free > best_free)) {
+            best_rank  = static_cast<int>(r);
+            best_avail = min_avail;
+            best_free  = min_free;
+        }
+    }
+    return best_rank;
+}
+
+size_t CoordinatorCacheManager::inferDpRankFromResource(const BatchKVCacheResource& resource) const {
+    if (num_dp_ranks_ <= 1) {
+        return 0;
+    }
+    for (int b = 0; b < resource.batchSize(); ++b) {
+        for (size_t gid = 0; gid < group_block_pools_.size(); ++gid) {
+            const auto& pool = group_block_pools_[gid];
+            if (!pool) {
+                continue;
+            }
+            const auto& tag = config_.groupTags()[gid];
+            for (const BlockIdxType blk : resource.blocks(b, tag)) {
+                if (!isNullBlockIdx(blk) && blk > 0) {
+                    return pool->blockToRank(blk);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo& malloc_info) {
+    auto try_on_rank = [this](const MallocInfo& resolved_info) -> MallocResult {
+        auto finalize_init_failure = [this, &resolved_info](MallocResult result) {
+            // Cache matching can satisfy part of a request from lower tiers, so
+            // classify capacity only after materialization fails. Use the
+            // failure-time snapshot before rollback; freeing first can make a
+            // retryable shortage look like an internal error.
+            if (result.status == MallocStatus::NONE || result.status == MallocStatus::INTERNAL_ERROR) {
+                const auto status =
+                    evaluateInitCapacity(resolved_info, reserveBlocksNum(), InitCapacityMode::TOTAL_AND_AVAILABLE);
+                result.status = status == MallocStatus::NONE ? MallocStatus::INTERNAL_ERROR : status;
+            }
+            FreeInfo free_info{resolved_info.batch_kv_cache_resource, resolved_info.complete_token_ids};
+            free(free_info);
+            return result;
+        };
+
+        auto init_result    = initMallocForCommonLen(resolved_info);
+        init_result.dp_rank = resolved_info.dp_rank;
+        if (resolved_info.batch_kv_cache_resource != nullptr) {
+            const CacheKeysType& cache_keys = resolved_info.batch_kv_cache_resource->cacheKeys(0);
+            init_result.device_input_length = static_cast<int64_t>(cache_keys.size()) * config_.seq_size_per_block;
+        }
+        if (!init_result.success) {
+            return finalize_init_failure(init_result);
+        }
+
+        std::shared_ptr<LoadAsyncContext> load_context =
+            std::dynamic_pointer_cast<LoadAsyncContext>(init_result.async_context);
+        if (!load_context || !load_context->needBackendMatch()) {
+            std::shared_ptr<AsyncContext> pending_async_context = std::move(init_result.async_context);
+            auto                          prefill_info          = resolved_info;
+            prefill_info.enable_remove_skipped_blocks           = false;
+            MallocResult incr_result                            = incrMalloc(prefill_info);
+            if (!incr_result.success) {
+                if (load_context != nullptr) {
+                    load_context->abortPending();
+                }
+                pending_async_context.reset();
+                load_context.reset();
+                incr_result.match_cost_time_us  = init_result.match_cost_time_us;
+                incr_result.match_end_time_us   = init_result.match_end_time_us;
+                incr_result.device_input_length = init_result.device_input_length;
+                incr_result.load_attempted      = init_result.load_attempted;
+                incr_result.dp_rank             = resolved_info.dp_rank;
+                return finalize_init_failure(std::move(incr_result));
+            }
+            if (pending_async_context != nullptr) {
+                load_context = std::dynamic_pointer_cast<LoadAsyncContext>(pending_async_context);
+                if (load_context == nullptr || !load_context->commit()) {
+                    load_context.reset();
+                    pending_async_context.reset();
+                    init_result.success   = false;
+                    init_result.reuse_len = 0;
+
+                    init_result.async_context = nullptr;
+                    return finalize_init_failure(std::move(init_result));
+                }
+                init_result.async_context = std::move(pending_async_context);
+            }
+        }
+
+        return init_result;
     };
 
-    auto init_result = initMallocForCommonLen(malloc_info);
-    if (malloc_info.batch_kv_cache_resource != nullptr) {
-        const CacheKeysType& cache_keys        = malloc_info.batch_kv_cache_resource->cacheKeys(0);
-        init_result.device_input_length        = static_cast<int64_t>(cache_keys.size()) * config_.seq_size_per_block;
-    }
-    if (!init_result.success) {
-        return finalize_init_failure(init_result);
+    if (num_dp_ranks_ <= 1) {
+        MallocInfo resolved_info = malloc_info;
+        resolved_info.dp_rank    = 0;
+        return try_on_rank(resolved_info);
     }
 
-    std::shared_ptr<LoadAsyncContext> load_context =
-        std::dynamic_pointer_cast<LoadAsyncContext>(init_result.async_context);
-    if (!load_context || !load_context->needBackendMatch()) {
-        std::shared_ptr<AsyncContext> pending_async_context = std::move(init_result.async_context);
-        auto                          prefill_info          = malloc_info;
-        prefill_info.enable_remove_skipped_blocks           = false;
-        MallocResult incr_result                            = incrMalloc(prefill_info);
-        if (!incr_result.success) {
-            if (load_context != nullptr) {
-                load_context->abortPending();
-            }
-            pending_async_context.reset();
-            load_context.reset();
-            incr_result.match_cost_time_us         = init_result.match_cost_time_us;
-            incr_result.match_end_time_us          = init_result.match_end_time_us;
-            incr_result.device_input_length        = init_result.device_input_length;
-            incr_result.load_attempted             = init_result.load_attempted;
-            return finalize_init_failure(std::move(incr_result));
+    if (malloc_info.dp_rank >= 0) {
+        if (static_cast<size_t>(malloc_info.dp_rank) >= num_dp_ranks_) {
+            RTP_LLM_LOG_ERROR("CoordinatorCacheManager::initMalloc invalid dp_rank=%d >= %zu",
+                              malloc_info.dp_rank,
+                              num_dp_ranks_);
+            return MallocResult{false, 0, 0, MallocStatus::INTERNAL_ERROR};
         }
-        if (pending_async_context != nullptr) {
-            load_context = std::dynamic_pointer_cast<LoadAsyncContext>(pending_async_context);
-            if (load_context == nullptr || !load_context->commit()) {
-                load_context.reset();
-                pending_async_context.reset();
-                init_result.success   = false;
-                init_result.reuse_len = 0;
-
-                init_result.async_context = nullptr;
-                return finalize_init_failure(std::move(init_result));
-            }
-            init_result.async_context = std::move(pending_async_context);
-        }
+        return try_on_rank(malloc_info);
     }
 
-    return init_result;
+    int r_prefix = -1;
+    if (malloc_info.enable_cache_lookup && block_tree_cache_ && malloc_info.batch_kv_cache_resource != nullptr) {
+        const auto&   cp_mapper         = cp_slot_mapper_;
+        const int     seq_len           = malloc_info.complete_token_ids->seqLength();
+        const int     reuse_unit_tokens = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+        CacheKeysType match_keys = cpCanonicalCacheKeys(cp_mapper, malloc_info.batch_kv_cache_resource->cacheKeys(0));
+        const size_t  max_keys   = static_cast<size_t>(config_.maxPrefixReuseTokens(seq_len))
+                                / static_cast<size_t>(std::max(1, reuse_unit_tokens));
+        match_keys.resize(std::min(match_keys.size(), max_keys));
+        while (!match_keys.empty()
+               && !malloc_info.complete_token_ids->isValidReuseLength(
+                   static_cast<int>(match_keys.size()) * reuse_unit_tokens, config_.cache_min_replay_tokens)) {
+            match_keys.pop_back();
+        }
+        r_prefix = block_tree_cache_->findBestPrefixDpRank(
+            match_keys, malloc_info.eligible_dp_rank_mask, malloc_info.pd_decode_linear_tail_only);
+    }
+
+    const int r_best = selectBestDpRank(malloc_info.eligible_dp_rank_mask, malloc_info.request_id);
+    if (r_best < 0) {
+        return MallocResult{false, 0, 0, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
+    }
+
+    const int  primary_rank  = r_prefix >= 0 ? r_prefix : r_best;
+    MallocInfo resolved_info = malloc_info;
+    resolved_info.dp_rank    = primary_rank;
+    MallocResult result      = try_on_rank(resolved_info);
+    if (!result.success && r_prefix >= 0 && r_best != r_prefix
+        && result.status == MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED) {
+        MallocInfo fallback_info = malloc_info;
+        fallback_info.dp_rank    = r_best;
+        result                   = try_on_rank(fallback_info);
+    }
+    return result;
 }
 
 size_t CoordinatorCacheManager::heldRequestBlocks(const MallocInfo& malloc_info, std::string_view tag) {
@@ -844,8 +951,10 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     block_tree_cache_ = std::move(block_tree_cache);
     for (const auto& group : cacheGroups()) {
         const std::string tag = group->tag();
-        group->setEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks) {
-            const int freed = cache->evictForGroup(tag, need_blocks);
+        group->setRankEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks, size_t dp_rank) {
+            const std::optional<size_t> rank_filter =
+                cache->tree()->numDpRanks() > 1 ? std::optional<size_t>(dp_rank) : std::nullopt;
+            const int freed = cache->evictForGroup(tag, need_blocks, rank_filter);
             return freed > 0 ? static_cast<size_t>(freed) : 0;
         });
     }
@@ -860,6 +969,7 @@ bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheR
     std::lock_guard<std::mutex> lock(malloc_mutex_);
     RTP_LLM_CHECK(resource != nullptr && device_ready_reuse_length >= 0);
 
+    const size_t dp_rank = num_dp_ranks_ > 1 ? inferDpRankFromResource(*resource) : 0;
     const auto groups    = cacheGroups();
     using BlockLocations = std::map<BlockIdxType, std::vector<std::pair<BlockIds*, size_t>>>;
     std::vector<BlockLocations>            block_locations(groups.size());
@@ -898,10 +1008,10 @@ bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheR
         if (locations.empty()) {
             continue;
         }
-        if (!group->ensureFreeBlocks(locations.size() + reserveBlocksForPoolMetrics(i))) {
+        if (!group->ensureFreeBlocks(locations.size() + reserveBlocksForPoolMetrics(i), dp_rank)) {
             return false;
         }
-        auto new_blocks = pool->malloc(locations.size());
+        auto new_blocks = pool->mallocForRank(locations.size(), dp_rank);
         if (!new_blocks) {
             return false;
         }
@@ -1071,13 +1181,14 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
                                         const std::function<bool(size_t)>&   valid_prefix,
                                         bool                                 enable_storage_backend,
                                         std::optional<int64_t>               request_id,
-                                        bool                                 skip_linear) {
+                                        bool                                 skip_linear,
+                                        size_t                               dp_rank) {
     if (!block_tree_cache_ || cache_keys.empty()) {
         return nullptr;
     }
     const int            cp_scale = (cp_mapper && cp_mapper->isSharded()) ? cp_mapper->cpSize() : 1;
     BlockTreeMatchResult match_result =
-        block_tree_cache_->match(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear);
+        block_tree_cache_->match(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear, dp_rank);
     prepared.reuse_accounting = std::move(match_result.reuse_accounting);
     std::shared_ptr<LoadAsyncContext> load_context = std::move(match_result.async_context);
     prepared.matched_device_blocks                 = match_result.matched_device_blocks;
@@ -1154,6 +1265,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
                    static_cast<int>(match_keys.size()) * reuse_unit_tokens, config_.cache_min_replay_tokens)) {
             match_keys.pop_back();
         }
+        const size_t dp_rank = num_dp_ranks_ > 1 ? static_cast<size_t>(std::max(0, malloc_info.dp_rank)) : 0;
         const int64_t begin_us = currentTimeUs();
         load_context           = prepareKVCache(
             match_keys,
@@ -1165,7 +1277,8 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
             },
             malloc_info.enable_storage_backend,
             malloc_info.request_id,
-            malloc_info.pd_decode_linear_tail_only);
+            malloc_info.pd_decode_linear_tail_only,
+            dp_rank);
         match_end_time_us  = currentTimeUs();
         match_cost_time_us = match_end_time_us - begin_us;
         load_attempted     = load_context != nullptr;
@@ -1206,6 +1319,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
                             load_context};
         result.match_end_time_us = match_end_time_us;
         result.load_attempted    = load_attempted;
+        result.dp_rank           = malloc_info.dp_rank;
         result.reuse_accounting  = std::move(deferred_prepared->reuse_accounting);
         return result;
     }
@@ -1217,6 +1331,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
         true, static_cast<int>(prepared.matched_device_blocks) * reuse_unit_tokens, match_cost_time_us, load_context};
     result.match_end_time_us = match_end_time_us;
     result.load_attempted    = load_attempted;
+    result.dp_rank           = malloc_info.dp_rank;
     result.reuse_accounting  = std::move(prepared.reuse_accounting);
     return result;
 }
@@ -1226,6 +1341,13 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
                                                        LoadAsyncContext* context,
                                                        size_t            matched_blocks) {
     auto&       kv_resource = *malloc_info.batch_kv_cache_resource;
+    size_t      dp_rank     = 0;
+    if (num_dp_ranks_ > 1) {
+        RTP_LLM_CHECK_WITH_INFO(malloc_info.dp_rank >= 0 && static_cast<size_t>(malloc_info.dp_rank) < num_dp_ranks_,
+                                "materializeInitialBlocks requires concrete dp_rank, got %d",
+                                malloc_info.dp_rank);
+        dp_rank = static_cast<size_t>(malloc_info.dp_rank);
+    }
     const auto& cp_mapper   = cp_slot_mapper_;
     const int   cp_scale    = cp_mapper && cp_mapper->isSharded() ? cp_mapper->cpSize() : 1;
     prepared.required_positions.assign(kv_cache_groups_.size(), {});
@@ -1319,7 +1441,8 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
                 reuseEnabledForGroup(malloc_info, config_, tag),
                 0,
                 &backfilled_positions,
-                prepared.required_positions[static_cast<size_t>(group_id)])) {
+                prepared.required_positions[static_cast<size_t>(group_id)],
+                dp_rank)) {
             return false;
         }
         const auto& blocks = block_ids.blocks();
@@ -1376,6 +1499,11 @@ bool CoordinatorCacheManager::finishDeferredMalloc(const MallocInfo& malloc_info
                                                    PreparedKVCache&  prepared,
                                                    LoadAsyncContext& context,
                                                    size_t            matched_blocks) {
+    if (num_dp_ranks_ > 1) {
+        RTP_LLM_CHECK_WITH_INFO(malloc_info.dp_rank >= 0 && static_cast<size_t>(malloc_info.dp_rank) < num_dp_ranks_,
+                                "finishDeferredMalloc requires concrete dp_rank, got %d",
+                                malloc_info.dp_rank);
+    }
     std::lock_guard<std::mutex> lock(malloc_mutex_);
     bool                        success = materializeInitialBlocks(malloc_info, prepared, &context, matched_blocks);
     if (success) {
@@ -1400,6 +1528,12 @@ bool CoordinatorCacheManager::finishDeferredMalloc(const MallocInfo& malloc_info
 
 MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) {
     auto&       kv_resource  = malloc_info.batch_kv_cache_resource;
+    size_t      dp_rank      = 0;
+    if (num_dp_ranks_ > 1) {
+        dp_rank = malloc_info.dp_rank >= 0 ? static_cast<size_t>(malloc_info.dp_rank) :
+                                             inferDpRankFromResource(*kv_resource);
+        RTP_LLM_CHECK_WITH_INFO(dp_rank < num_dp_ranks_, "incrMalloc invalid dp_rank=%zu", dp_rank);
+    }
     const auto& cp_mapper    = cp_slot_mapper_;
     const int   batch_size   = kv_resource->batchSize();
     const int   raw_seq_len  = malloc_info.incrSeqLen();
@@ -1456,14 +1590,16 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                                                    reuse,
                                                    group_reserve,
                                                    &filled_positions,
-                                                   required_positions);
+                                                   required_positions,
+                                                   dp_rank);
             } else {
                 allocated = group->malloc(block_ids,
                                           group_seq_len,
                                           reuse && !replay_mutable,
                                           group_reserve,
                                           &filled_positions,
-                                          required_positions);
+                                          required_positions,
+                                          dp_rank);
             }
             if (!allocated) {
                 all_success  = false;
@@ -1800,9 +1936,32 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             remote_reuse_begin =
                 std::min(resource.reuseBlockNum() - resource.storageBackendReuseBlockNum(), remote_reuse_end);
         }
-        resident_prefix_length += block_tree_cache_->insert(
-            insert_keys, resources, insert_info.target_tier, insert_info.is_resident, insert_info.request_id,
-            remote_reuse_begin, remote_reuse_end, insert_info.reuse_accounting);
+        size_t dp_rank = 0;
+        if (num_dp_ranks_ > 1) {
+            bool found_rank = false;
+            for (size_t i = 0; i < resources.size() && !found_rank; ++i) {
+                for (size_t gid = 0; gid < group_sets.size() && !found_rank; ++gid) {
+                    const auto& pools = group_sets[gid]->devicePools();
+                    for (size_t mid = 0; mid < resources[i][gid].device_blocks.size(); ++mid) {
+                        const BlockIdxType blk = resources[i][gid].device_blocks[mid];
+                        if (!isNullBlockIdx(blk) && blk > 0) {
+                            dp_rank    = pools[mid]->blockToRank(blk);
+                            found_rank = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        resident_prefix_length += block_tree_cache_->insert(insert_keys,
+                                                            resources,
+                                                            insert_info.target_tier,
+                                                            insert_info.is_resident,
+                                                            insert_info.request_id,
+                                                            remote_reuse_begin,
+                                                            remote_reuse_end,
+                                                            insert_info.reuse_accounting,
+                                                            dp_rank);
     }
 }
 
@@ -2020,7 +2179,10 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
         if (!pool->tryReplaceRequestReferences(
                 reference_updates, static_cast<int>(replacement_count), replacements, required_free_blocks)) {
             // Eviction takes the tree lock and must run outside the pool transaction.
-            kv_cache_groups_.front()->ensureFreeBlocks(required_free_blocks);
+            const size_t dp_rank = (num_dp_ranks_ > 1 && !reference_updates.empty()) ?
+                                       pool->blockToRank(reference_updates.front().block) :
+                                       0;
+            kv_cache_groups_.front()->ensureFreeBlocks(required_free_blocks, dp_rank);
             if (!pool->tryReplaceRequestReferences(
                     reference_updates, static_cast<int>(replacement_count), replacements, required_free_blocks)) {
                 RTP_LLM_LOG_WARNING("atomic kv cache update failed, need %zu replacement blocks", replacement_count);
@@ -2105,6 +2267,7 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
             blocks.clear();
         }
     };
+    const size_t multi_group_dp_rank = num_dp_ranks_ > 1 ? inferDpRankFromResource(*batch_kv_cache_resource) : 0;
     for (int group_id = 0; group_id < group_nums; ++group_id) {
         const int need_blocks = new_blocks_num[static_cast<size_t>(group_id)];
         auto&     reserved    = replacement_blocks[static_cast<size_t>(group_id)];
@@ -2112,7 +2275,13 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
         for (int i = static_cast<int>(reserved.size()); i < need_blocks; ++i) {
             BlockIds   one_block;
             const bool ok = kv_cache_groups_[static_cast<size_t>(group_id)]->malloc(
-                one_block, kv_cache_groups_[static_cast<size_t>(group_id)]->seqSizePerBlock());
+                one_block,
+                kv_cache_groups_[static_cast<size_t>(group_id)]->seqSizePerBlock(),
+                false,
+                0,
+                nullptr,
+                {},
+                multi_group_dp_rank);
             const auto& blocks = one_block.blocks();
             if (ok && blocks.size() == 1 && !isNullBlockIdx(blocks.front())) {
                 reserved.push_back(blocks.front());
@@ -2437,7 +2606,8 @@ bool CoordinatorCacheManager::doInit() {
     const auto& topology_groups = config_.topology().groups();
     for (const auto& group : topology_groups) {
         const int              group_id    = static_cast<int>(group_pool_configs.size());
-        DeviceBlockPoolConfig  pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config_, group);
+        DeviceBlockPoolConfig pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config_, group);
+        pool_config.num_dp_ranks          = num_dp_ranks_;
         const CacheGroupPolicy policy      = group.policy;
         if (policy.memory_placement == CacheMemoryPlacement::DEVICE) {
             pool_config.use_pinned_cpu_backing = allocation_type_ == AllocationType::HOST;
@@ -2860,6 +3030,50 @@ size_t CoordinatorCacheManager::maxAvailableTokensNum() const {
     return minTokenCapacity(/*use_available_blocks=*/false, /*full_groups_only=*/true);
 }
 
+size_t CoordinatorCacheManager::minTokenCapacityForRank(size_t dp_rank, bool full_groups_only) const {
+    if (group_block_pools_.empty()) {
+        return 0;
+    }
+    auto calculate = [&](bool only_full_groups) {
+        size_t      min_tokens = std::numeric_limits<size_t>::max();
+        bool        saw_group  = false;
+        const auto& groups     = config_.topology().groups();
+        for (size_t group_id = 0; group_id < group_block_pools_.size(); ++group_id) {
+            if (only_full_groups && groups[group_id].policy.group_type != CacheGroupType::FULL) {
+                continue;
+            }
+            if (!group_block_pools_[group_id]) {
+                continue;
+            }
+            saw_group        = true;
+            const auto block = group_block_pools_[group_id]->totalBlocksNumForRank(dp_rank);
+            min_tokens       = std::min(min_tokens, block * logicalSeqSizePerBlockForCapacity(groups[group_id].tag));
+        }
+        return std::make_pair(saw_group, min_tokens);
+    };
+
+    if (full_groups_only) {
+        const auto [saw_full_group, min_tokens] = calculate(/*only_full_groups=*/true);
+        if (saw_full_group) {
+            return min_tokens;
+        }
+    }
+
+    const auto [saw_group, min_tokens] = calculate(/*only_full_groups=*/false);
+    return saw_group ? min_tokens : 0;
+}
+
+size_t CoordinatorCacheManager::maxAvailableTokensNumForRank(int dp_rank) const {
+    if (num_dp_ranks_ <= 1 || dp_rank < 0) {
+        return maxAvailableTokensNum();
+    }
+    RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(dp_rank) < num_dp_ranks_,
+                            "invalid dp_rank=%d >= %zu",
+                            dp_rank,
+                            num_dp_ranks_);
+    return minTokenCapacityForRank(static_cast<size_t>(dp_rank), /*full_groups_only=*/true);
+}
+
 KVCacheTokenCapacity CoordinatorCacheManager::tokenCapacity(size_t default_seq_size_per_block) const {
     (void)default_seq_size_per_block;
     // Tail-sparse groups (LINEAR/SWA) do not retain one block per sequence
@@ -2950,6 +3164,9 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
     const int   raw_seq_len        = malloc_info.complete_token_ids->seqLength();
     const int   reserve_step       = malloc_info.complete_token_ids->getReserveStep();
 
+    const bool   rank_scoped = num_dp_ranks_ > 1 && malloc_info.dp_rank >= 0;
+    const size_t dp_rank     = rank_scoped ? static_cast<size_t>(malloc_info.dp_rank) : 0;
+
     size_t total_reservable_blocks = 0;
     {
         const auto& groups = config_.topology().groups();
@@ -2958,7 +3175,8 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
                 || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0) {
                 continue;
             }
-            total_reservable_blocks += group_block_pools_[group_id]->totalBlocksNum();
+            total_reservable_blocks += rank_scoped ? group_block_pools_[group_id]->totalBlocksNumForRank(dp_rank) :
+                                                     group_block_pools_[group_id]->totalBlocksNum();
         }
     }
 
@@ -2990,7 +3208,7 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
         const size_t planned_blocks = static_cast<size_t>(std::max(need_blocks, 0));
 
         const auto&  pool         = group_block_pools_[group_index];
-        const size_t total_blocks = pool->totalBlocksNum();
+        const size_t total_blocks = rank_scoped ? pool->totalBlocksNumForRank(dp_rank) : pool->totalBlocksNum();
         const auto   demand       = initBlockDemand(malloc_info, planned_blocks, tag, reuse_enabled);
         const size_t group_reserve_blocks =
             (!kv_cache_groups_[group_index]->isReservable()
@@ -3022,11 +3240,11 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
         }
 
         const size_t required_free_blocks = demand.additional_blocks + group_reserve_blocks;
-        size_t       free_blocks          = pool->freeBlocksNum();
+        size_t       free_blocks = rank_scoped ? pool->freeBlocksNumForRank(dp_rank) : pool->freeBlocksNum();
         if (free_blocks < required_free_blocks
             && required_free_blocks <= static_cast<size_t>(std::numeric_limits<int>::max())) {
-            (void)kv_cache_groups_[group_index]->ensureFreeBlocks(static_cast<int>(required_free_blocks));
-            free_blocks = pool->freeBlocksNum();
+            (void)kv_cache_groups_[group_index]->ensureFreeBlocks(static_cast<int>(required_free_blocks), dp_rank);
+            free_blocks = rank_scoped ? pool->freeBlocksNumForRank(dp_rank) : pool->freeBlocksNum();
         }
         if (free_blocks < required_free_blocks) {
             if (malloc_info.verbose) {
@@ -3154,8 +3372,11 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             need_blocks = failed_need_blocks;
         }
 
-        const auto&     pool               = group_block_pools_[group_index];
-        const size_t    free_blocks        = pool->freeBlocksNum();
+        const auto&     pool        = group_block_pools_[group_index];
+        const bool      rank_scoped = num_dp_ranks_ > 1 && malloc_info.dp_rank >= 0;
+        const size_t    dp_rank     = rank_scoped ? static_cast<size_t>(malloc_info.dp_rank) : 0;
+        const size_t    free_blocks = rank_scoped ? pool->freeBlocksNumForRank(dp_rank) : pool->freeBlocksNum();
+        const size_t    total_blocks = rank_scoped ? pool->totalBlocksNumForRank(dp_rank) : pool->totalBlocksNum();
         const size_t    group_reserve      = reserve_admission ? reserveBlocksForPool(group_index) : 0;
         const long long required_available = need_blocks < 0 ? -1 : static_cast<long long>(need_blocks + group_reserve);
         const long long shortfall =
@@ -3183,7 +3404,7 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             shortfall,
             current_slots,
             current_valid_blocks,
-            pool->totalBlocksNum(),
+            total_blocks,
             free_blocks,
             pool->referencedBlocksNum(),
             pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR),

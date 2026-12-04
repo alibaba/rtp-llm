@@ -51,6 +51,9 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                      allow_mixed_prefill_decode_,
                      prefill_cp_size_,
                      max_inited_kv_cache_streams_);
+    if (is_single_engine_dp_) {
+        RTP_LLM_CHECK_WITH_INFO(dp_size_ <= 64, "single-engine DP dp_size (%zu) must be <= 64", dp_size_);
+    }
 }
 
 FIFOScheduler::~FIFOScheduler() {
@@ -144,9 +147,58 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
     return {std::move(enqueue_successes), streams};
 }
 
+bool FIFOScheduler::checkRankSlotCapacityAndSetMask(const std::array<size_t, 64>& admitted_rank_counts,
+                                                    const GenerateStreamPtr&      new_stream) const {
+    if (!is_single_engine_dp_ || !new_stream) {
+        return true;
+    }
+    const size_t           s_loc       = std::max<size_t>(1, max_generate_batch_size_ / dp_size_);
+    std::array<size_t, 64> rank_counts = admitted_rank_counts;
+    auto                   count_stream = [&](const GenerateStreamPtr& s) {
+        if (s && s->dpRank() >= 0 && static_cast<size_t>(s->dpRank()) < dp_size_) {
+            ++rank_counts[static_cast<size_t>(s->dpRank())];
+        }
+    };
+    for (const auto& s : running_streams_) {
+        count_stream(s);
+    }
+    for (const auto& s : pending_decode_streams_) {
+        count_stream(s);
+    }
+    for (const auto& s : loading_cache_streams_) {
+        count_stream(s);
+    }
+    for (const auto& group : loading_cache_group_queue_) {
+        for (const auto& s : group) {
+            count_stream(s);
+        }
+    }
+
+    if (new_stream->dpRank() >= 0) {
+        const size_t r = static_cast<size_t>(new_stream->dpRank());
+        if (r >= dp_size_ || rank_counts[r] >= s_loc) {
+            return false;
+        }
+        new_stream->setEligibleDpRankMask(1ULL << r);
+        return true;
+    }
+
+    uint64_t mask = 0;
+    for (size_t r = 0; r < dp_size_; ++r) {
+        if (rank_counts[r] < s_loc) {
+            mask |= (1ULL << r);
+        }
+    }
+    new_stream->setEligibleDpRankMask(mask);
+    return mask != 0;
+}
+
 bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runtime,
                                          const GenerateStreamPtr& new_stream) const {
     RTP_LLM_PROFILE_FUNCTION();
+    if (!checkRankSlotCapacityAndSetMask(schedule_runtime.admitted_rank_counts, new_stream)) {
+        return false;
+    }
     const auto admitted_stream_count = schedule_runtime.admitted_stream_count;
     if (pd_sep_config_.role_type == RoleType::DECODE) {
         // Decode-only scheduling can top up an existing running decode batch.
@@ -187,6 +239,17 @@ bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runti
 bool FIFOScheduler::evaluateRunningBatch(const std::list<GenerateStreamPtr>& streams,
                                          const GenerateStreamPtr&            new_stream) const {
     RTP_LLM_PROFILE_FUNCTION();
+    if (is_single_engine_dp_) {
+        std::array<size_t, 64> admitted_rank_counts{};
+        for (const auto& stream : streams) {
+            if (stream && stream->dpRank() >= 0 && static_cast<size_t>(stream->dpRank()) < dp_size_) {
+                ++admitted_rank_counts[static_cast<size_t>(stream->dpRank())];
+            }
+        }
+        if (!checkRankSlotCapacityAndSetMask(admitted_rank_counts, new_stream)) {
+            return false;
+        }
+    }
     const auto admitted_count = streams.size();
     if (pd_sep_config_.role_type == RoleType::DECODE) {
         if (running_streams_.size() + admitted_count + 1 <= max_generate_batch_size_) {
@@ -408,6 +471,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         }
         ++schedule_runtime.admitted_stream_count;
         schedule_runtime.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
+        if (is_single_engine_dp_ && stream->dpRank() >= 0 && static_cast<size_t>(stream->dpRank()) < dp_size_) {
+            ++schedule_runtime.admitted_rank_counts[static_cast<size_t>(stream->dpRank())];
+        }
         schedule_runtime.admitted_prefill_max_seq_len_with_cache =
             std::max(schedule_runtime.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
         schedule_runtime.admitted_prefill_sequence_count += static_cast<size_t>(stream->currentBatchSize());
@@ -512,6 +578,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             // them reaches RUNNING.
             ++schedule_runtime.admitted_stream_count;
             schedule_runtime.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
+            if (is_single_engine_dp_ && stream->dpRank() >= 0 && static_cast<size_t>(stream->dpRank()) < dp_size_) {
+                ++schedule_runtime.admitted_rank_counts[static_cast<size_t>(stream->dpRank())];
+            }
             schedule_runtime.admitted_prefill_max_seq_len_with_cache =
                 std::max(schedule_runtime.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
             schedule_runtime.admitted_prefill_sequence_count += static_cast<size_t>(stream->currentBatchSize());

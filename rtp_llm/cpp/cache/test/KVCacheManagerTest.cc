@@ -4014,6 +4014,108 @@ TEST_F(KVCacheManagerTest, CompletionEvidenceUsesUniquePipelineAndTensorParticip
     }
 }
 
+TEST_F(KVCacheManagerTest, SingleEngineDpPrefixPinningAndRankIsolation) {
+    // block_num = 12, dp_size = 2 -> ppr = 6 -> rank 0 = 5 blocks, rank 1 = 6 blocks.
+    auto              config = makeSimpleMhaCacheConfig(1, 12, 2, rtp_llm::DataType::TYPE_INT8);
+    ParallelismConfig parallelism;
+    parallelism.world_size = 1;
+    parallelism.dp_size    = 2;
+    auto manager           = std::make_shared<KVCacheManager>(config, false, nullptr, KVCacheConfig{}, parallelism);
+    ASSERT_TRUE(manager->init());
+
+    auto pool = manager->coordinator_manager_->groupBlockPools().front();
+    ASSERT_EQ(pool->numDpRanks(), 2u);
+    ASSERT_EQ(pool->totalBlocksNumForRank(0), 5u);
+    ASSERT_EQ(pool->totalBlocksNumForRank(1), 6u);
+
+    auto make_tokens = [](const std::vector<int>& ids) {
+        auto tokens = std::make_shared<CompleteTokenIds>(1, 1, 16, 2);
+        auto gen    = std::make_shared<GenerateInput>();
+        gen->input_ids = torch::tensor(ids, torch::kInt32);
+        tokens->init(gen);
+        return tokens;
+    };
+    auto make_res = [&]() {
+        auto res = std::make_shared<BatchKVCacheResource>();
+        res->resetBatchSize(1);
+        res->initGroups(config.topologyPtr());
+        return res;
+    };
+
+    // 1. Populate prefix {1, 2, 3, 4} strictly on rank 1.
+    auto res_seed = make_res();
+    auto tok_seed = make_tokens({1, 2, 3, 4});
+    MallocInfo seed_info{res_seed, tok_seed, /*request_id=*/1};
+    seed_info.reuse_cache           = true;
+    seed_info.eligible_dp_rank_mask = (1ULL << 1);
+    auto seed_ret                   = manager->malloc(seed_info);
+    ASSERT_TRUE(seed_ret.success);
+    EXPECT_EQ(seed_ret.dp_rank, 1);
+    size_t resident = 0;
+    manager->insertIntoCache(InsertInfo{res_seed, tok_seed, /*is_resident=*/false, Tier::DEVICE, /*request_id=*/1},
+                             resident);
+    manager->free(FreeInfo{res_seed, tok_seed, /*request_id=*/1});
+    EXPECT_EQ(pool->availableBlocksNumForRank(1), 6u);
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 4u);
+
+    // 2. Request with eligible mask 0x3 matches prefix on rank 1 and is pinned to rank 1.
+    auto res_hit = make_res();
+    auto tok_hit = make_tokens({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});  // 5 blocks total (2 reused + 3 fresh on rank 1)
+    MallocInfo hit_info{res_hit, tok_hit, /*request_id=*/2};
+    hit_info.reuse_cache           = true;
+    hit_info.eligible_dp_rank_mask = 0x3;
+    auto hit_ret                   = manager->malloc(hit_info);
+    ASSERT_TRUE(hit_ret.success);
+    EXPECT_EQ(hit_ret.dp_rank, 1);
+    EXPECT_EQ(hit_ret.reuse_len, 4);
+    for (const auto b : res_hit->blocks(0, "default")) {
+        EXPECT_EQ(pool->blockToRank(b), 1u);
+    }
+    // 1 free block left on rank 1 (6 - 5 = 1).
+    EXPECT_EQ(pool->freeBlocksNumForRank(1), 1u);
+
+    // 3. Another request matching prefix {1, 2, 3, 4} needing 5 blocks (3 fresh on rank 1)
+    // cannot fit on rank 1; initMalloc falls back cleanly to rank 0 (which has 5 free blocks).
+    auto res_fallback = make_res();
+    auto tok_fallback = make_tokens({1, 2, 3, 4, 11, 12, 13, 14, 15, 16});
+    MallocInfo fb_info{res_fallback, tok_fallback, /*request_id=*/3};
+    fb_info.reuse_cache           = true;
+    fb_info.eligible_dp_rank_mask = 0x3;
+    auto fb_ret                   = manager->malloc(fb_info);
+    ASSERT_TRUE(fb_ret.success);
+    EXPECT_EQ(fb_ret.dp_rank, 0);
+    EXPECT_EQ(fb_ret.reuse_len, 0);
+    for (const auto b : res_fallback->blocks(0, "default")) {
+        EXPECT_EQ(pool->blockToRank(b), 0u);
+    }
+    EXPECT_EQ(pool->freeBlocksNumForRank(0), 0u);
+
+    // 4. Exhausted both ranks -> RETRYABLE_RESOURCE_EXHAUSTED, no leak.
+    auto res_oom = make_res();
+    auto tok_oom = make_tokens({20, 21, 22, 23});
+    MallocInfo oom_info{res_oom, tok_oom, /*request_id=*/4};
+    oom_info.reuse_cache           = true;
+    oom_info.eligible_dp_rank_mask = 0x3;
+    auto oom_ret                   = manager->malloc(oom_info);
+    EXPECT_FALSE(oom_ret.success);
+    EXPECT_EQ(oom_ret.status, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+
+    manager->free(FreeInfo{res_hit, tok_hit, /*request_id=*/2});
+    manager->free(FreeInfo{res_fallback, tok_fallback, /*request_id=*/3});
+    EXPECT_EQ(pool->availableBlocksNumForRank(0), pool->totalBlocksNumForRank(0));
+    EXPECT_EQ(pool->availableBlocksNumForRank(1), pool->totalBlocksNumForRank(1));
+    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
+
+    // 5. Strict guard: world_size > 1 && dp_size > 1 keeps num_dp_ranks == 1 (CUDA behavior unchanged).
+    ParallelismConfig cuda_multi;
+    cuda_multi.world_size = 2;
+    cuda_multi.dp_size    = 2;
+    KVCacheManager cuda_manager(config, false, nullptr, KVCacheConfig{}, cuda_multi);
+    ASSERT_TRUE(cuda_manager.init());
+    EXPECT_EQ(cuda_manager.coordinator_manager_->groupBlockPools().front()->numDpRanks(), 1u);
+}
+
 }  // namespace test
 
 }  // namespace rtp_llm

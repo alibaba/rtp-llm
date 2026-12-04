@@ -65,7 +65,11 @@ public:
                                const std::function<bool(size_t)>& valid_prefix           = {},
                                bool                               enable_storage_backend = true,
                                std::optional<int64_t>             request_id             = {},
-                               bool                               skip_linear            = false);
+                               bool                               skip_linear            = false,
+                               size_t                             dp_rank                = 0);
+    int                  findBestPrefixDpRank(const CacheKeysType& cache_keys,
+                                              uint64_t             eligible_mask,
+                                              bool                 skip_linear = false) const;
     ErrorInfo            matchForExternalInsert(const CacheKeysType&  cache_keys,
                                                 size_t                required_prefix_blocks,
                                                 BlockTreeMatchResult& match_result,
@@ -76,7 +80,8 @@ public:
                                               int64_t                                           deadline_ms);
     void                 insert(const CacheKeysType&                              cache_keys,
                                 const std::vector<std::vector<GroupSetResource>>& resources,
-                                Tier                                              target_tier);
+                                Tier                                              target_tier,
+                                size_t                                            dp_rank = 0);
     // Returns the resident key-prefix count, including nodes that were already resident.
     size_t insert(const CacheKeysType&                              cache_keys,
                   const std::vector<std::vector<GroupSetResource>>& resources,
@@ -85,11 +90,12 @@ public:
                   std::optional<int64_t>                            request_id         = {},
                   size_t                                            remote_reuse_begin = 0,
                   size_t                                            remote_reuse_end   = 0,
-                  const ReuseAccounting&                            accounting         = {});
+                  const ReuseAccounting&                            accounting         = {},
+                  size_t                                            dp_rank            = 0);
     // Evict on demand to free num_blocks in the DEVICE pool for this group
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     // Skips plans containing device blocks that would remain referenced after dropping.
-    int evictForGroup(std::string_view group_tag, size_t num_blocks);
+    int evictForGroup(std::string_view group_tag, size_t num_blocks, std::optional<size_t> dp_rank = std::nullopt);
 
     CacheStats                    getStats() const;
     std::vector<CachePoolMetrics> poolMetrics() const;

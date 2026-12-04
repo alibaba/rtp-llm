@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <list>
@@ -62,6 +63,7 @@ private:
         size_t admitted_prefill_sequence_count           = 0;
         size_t admitted_prefill_token_size_without_cache = 0;
         size_t newly_inited_kv_streams                   = 0;
+        std::array<size_t, 64> admitted_rank_counts{};
     };
 
     const char* schedulerName() const override {
@@ -71,6 +73,8 @@ private:
                                const GenerateStreamPtr&            new_stream) override;
     // Counter-based admission check used by admitWaitingStreams(). evaluateRunningMemory()
     // is the list-based FIFOSchedulerBase entry point and delegates here.
+    bool   checkRankSlotCapacityAndSetMask(const std::array<size_t, 64>& admitted_rank_counts,
+                                           const GenerateStreamPtr&      new_stream) const;
     bool   evaluateRunningBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& new_stream) const;
     // Overload for group-queue admission: the admitted streams are tracked as a list
     // because ScheduleRuntime is not built in the group-queue path.

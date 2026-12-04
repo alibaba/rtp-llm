@@ -527,6 +527,7 @@ void StreamCacheResource::releaseResource() {
     RTP_LLM_LOG_DEBUG("releaseResource: stream=%ld, curBlocksNum=%d", stream_->streamId(), curBlocksNum());
     tryReleaseKVBlock(curBlocksNum());
     batch_kv_cache_resource_->clearBlocks();
+    stream_->setDpRank(-1);
     stream_->clearLinearReplayWindow();
     linear_replay_.lease.reset();
     linear_replay_.clearInitialState();
@@ -731,6 +732,8 @@ absl::Status StreamCacheResource::initKVBlock() {
     malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
+    malloc_info.dp_rank               = stream_->dpRank();
+    malloc_info.eligible_dp_rank_mask = stream_->eligibleDpRankMask();
 
     MallocResult result = resource_context_.cache_manager->malloc(malloc_info);
     recordCacheReuseMallocResult(result);
@@ -755,6 +758,9 @@ absl::Status StreamCacheResource::initKVBlock() {
     }
 
     // HOST/DISK reuse is published after the asynchronous load completes.
+    if (result.dp_rank >= 0) {
+        stream_->setDpRank(result.dp_rank);
+    }
     publishReuseLengths(result.reuse_len, 0, 0, 0);
     allocator_load_context_ = std::move(result.async_context);
     if (!reuse_accounting_done_ && resource_context_.role_type != RoleType::DECODE) {
@@ -887,6 +893,7 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
             clearCacheReuseState();
         } else if (!manager->detachSharedBlocksForRecompute(batch_kv_cache_resource_, reuse_length)) {
             manager->free({batch_kv_cache_resource_, stream_->completeTokenIdsPtr()});
+            stream_->setDpRank(-1);
             clearCacheReuseState();
             malloc_status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
         } else if (reuse_local) {
@@ -897,6 +904,9 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
         }
     } else {
         clearCacheReuseState();
+        if (curBlocksNum() == 0) {
+            stream_->setDpRank(-1);
+        }
     }
     if (!cache_reuse_metrics_.report_load_metrics) {
         const int64_t load_end_time_us                = currentTimeUs();
@@ -953,6 +963,7 @@ bool StreamCacheResource::deferAllocatorLoadRelease() {
     replacement->initGroups(resource_context_.cache_manager->cacheConfig().topologyPtr());
     context->deferRelease(batch_kv_cache_resource_);
     batch_kv_cache_resource_ = std::move(replacement);
+    stream_->setDpRank(-1);
     allocator_load_context_.reset();
     return true;
 }
@@ -1027,6 +1038,7 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override, bool preserv
     malloc_info.preserve_inflight            = preserve_inflight;
     malloc_info.incr_seq_len_override        = seq_len_override;
     malloc_info.pd_decode_linear_tail_only   = pd_decode_linear_tail_only_;
+    malloc_info.dp_rank                      = std::max(0, stream_->dpRank());
     // One predicate with the estimators: only a request that actually owns the
     // committed-watermark retirement keeps its linear history across decode.
     malloc_info.linear_cache_policy = linearCachePolicy(std::max(1, batch_kv_cache_resource_->batchSize()));

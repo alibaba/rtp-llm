@@ -41,7 +41,10 @@ FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runt
     max_inited_kv_cache_streams_(
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams, 0)),
     prefill_chunk_size_(runtime_config.fifo_scheduler_config.prefill_chunk_size),
-    need_fill_fake_stream_(parallelism_config.dp_size > 1 && parallelism_config.tp_rank == 0),
+    dp_size_(static_cast<size_t>(std::max<int64_t>(parallelism_config.dp_size, 1))),
+    is_single_engine_dp_(parallelism_config.world_size == 1 && parallelism_config.dp_size > 1),
+    need_fill_fake_stream_(parallelism_config.dp_size > 1 && parallelism_config.world_size > 1
+                           && parallelism_config.tp_rank == 0),
     metrics_reporter_(metrics_reporter) {}
 
 bool FIFOSchedulerBase::empty() {
@@ -125,11 +128,14 @@ bool FIFOSchedulerBase::checkInputLength(const GenerateStreamPtr& stream) {
         stream->reportError(ErrorCode::LONG_PROMPT_ERROR, error_info);
         return false;
     }
-    if (stream->inputLength() > cache_manager_->maxAvailableTokensNum()) {
+    const size_t max_available_tokens = is_single_engine_dp_ ?
+                                            cache_manager_->maxAvailableTokensNumForRank(stream->dpRank()) :
+                                            cache_manager_->maxAvailableTokensNum();
+    if (stream->inputLength() > max_available_tokens) {
         stream->reportError(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN,
                             "input len " + std::to_string(stream->inputLength())
                                 + " is greater than kv cache max available tokens num "
-                                + std::to_string(cache_manager_->maxAvailableTokensNum()));
+                                + std::to_string(max_available_tokens));
         return false;
     }
     return true;

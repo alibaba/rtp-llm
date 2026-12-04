@@ -25,10 +25,11 @@ StorageWriteTask BlockTreeStorer::storeLocked(const CacheKeysType&              
                                               std::optional<int64_t>                            request_id,
                                               size_t                                            remote_reuse_begin,
                                               size_t                                            remote_reuse_end,
-                                              const ReuseAccounting&                            accounting) {
+                                              const ReuseAccounting&                            accounting,
+                                              size_t                                            dp_rank) {
     resident_prefix_length = 0;
     RTP_LLM_CHECK_WITH_INFO(target_tier == Tier::DEVICE, "unsupported store target tier: %s", tierName(target_tier));
-    resident_prefix_length = publishDeviceLocked(cache_keys, resources, is_resident, false, accounting);
+    resident_prefix_length = publishDeviceLocked(cache_keys, resources, is_resident, false, accounting, dp_rank);
     return storage_backend_ ? storage_backend_->prepareWrite(makeStorageRequest(
                                   cache_keys, resources, request_id, remote_reuse_begin, remote_reuse_end)) :
                               StorageWriteTask{};
@@ -38,9 +39,10 @@ size_t BlockTreeStorer::publishDeviceLocked(const CacheKeysType&                
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             bool                                              is_resident,
                                             bool                                              is_writeback,
-                                            const ReuseAccounting&                            accounting) {
-    const auto insert_result =
-        tree_->insertNode(cache_keys, resources, !accounting.unaccounted_blocks.empty(), is_resident, is_writeback);
+                                            const ReuseAccounting&                            accounting,
+                                            size_t                                            dp_rank) {
+    const auto insert_result = tree_->insertNode(
+        cache_keys, resources, !accounting.unaccounted_blocks.empty(), is_resident, is_writeback, dp_rank);
     // A concurrent writeback can publish or recreate a node after this request's prefix match.
     for (const auto& match : accounting.unaccounted_blocks) {
         if (match.index >= insert_result.path.size()) {

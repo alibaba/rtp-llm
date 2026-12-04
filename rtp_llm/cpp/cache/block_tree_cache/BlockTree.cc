@@ -12,7 +12,7 @@
 
 namespace rtp_llm {
 
-BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move(group_sets)) {
+BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets, size_t num_dp_ranks): group_sets_(std::move(group_sets)) {
     for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
         const auto& group_tags = group_sets_[group_set_id]->groupTags();
         for (size_t member_group_id = 0; member_group_id < group_tags.size(); ++member_group_id) {
@@ -23,10 +23,32 @@ BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move
         }
     }
 
-    root_            = std::make_unique<TreeNode>();
-    root_->cache_key = 0;
-    root_->parent    = nullptr;
-    root_->group_set_resources.resize(group_sets_.size());
+    const size_t rank_count = std::max<size_t>(1, num_dp_ranks);
+    roots_.reserve(rank_count);
+    for (size_t r = 0; r < rank_count; ++r) {
+        auto root       = std::make_unique<TreeNode>();
+        root->cache_key = 0;
+        root->parent    = nullptr;
+        root->dp_rank   = r;
+        root->group_set_resources.resize(group_sets_.size());
+        roots_.push_back(std::move(root));
+    }
+    extra_pending_node_pools_.resize(rank_count - 1);
+}
+
+bool BlockTree::isRoot(const TreeNode* node) const {
+    return node != nullptr && node->dp_rank < roots_.size() && roots_[node->dp_rank].get() == node;
+}
+
+std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>& BlockTree::pendingNodePoolForRank(size_t dp_rank) {
+    RTP_LLM_CHECK(dp_rank < roots_.size());
+    return dp_rank == 0 ? pending_node_pool_ : extra_pending_node_pools_[dp_rank - 1];
+}
+
+const std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>>&
+BlockTree::pendingNodePoolForRank(size_t dp_rank) const {
+    RTP_LLM_CHECK(dp_rank < roots_.size());
+    return dp_rank == 0 ? pending_node_pool_ : extra_pending_node_pools_[dp_rank - 1];
 }
 
 const ReusableGroupLocation* BlockTree::reusableGroupLocation(std::string_view group_tag) const {
@@ -54,18 +76,27 @@ BlockTreeNodeRangeResult BlockTree::visitNodeRangeLocked(size_t                 
 }
 
 BlockTree::~BlockTree() {
-    releaseNode(root_.get());
+    for (const auto& root : roots_) {
+        releaseNode(root.get());
+    }
     for (const std::unique_ptr<TreeNode>& node : node_pool_) {
         releaseNode(node.get());
     }
     for (const auto& [_, node] : pending_node_pool_) {
         releaseNode(node.get());
     }
+    for (const auto& pool : extra_pending_node_pools_) {
+        for (const auto& [_, node] : pool) {
+            releaseNode(node.get());
+        }
+    }
     for (auto& node : node_pool_) {
         node->children.clear();
         node->parent = nullptr;
     }
-    root_->children.clear();
+    for (auto& root : roots_) {
+        root->children.clear();
+    }
 }
 
 void BlockTree::releaseNode(TreeNode* node) {
@@ -111,9 +142,10 @@ TreeNode* BlockTree::createNode(CacheKeyType key, TreeNode* parent, const std::v
     return raw;
 }
 
-std::vector<TreeNode*> BlockTree::findNode(const CacheKeysType& cache_keys) const {
+std::vector<TreeNode*> BlockTree::findNode(const CacheKeysType& cache_keys, size_t dp_rank) const {
+    RTP_LLM_CHECK_WITH_INFO(dp_rank < roots_.size(), "invalid dp_rank=%zu >= %zu", dp_rank, roots_.size());
     std::vector<TreeNode*> path;
-    TreeNode*              current = root_.get();
+    TreeNode*              current = roots_[dp_rank].get();
 
     for (size_t i = 0; i < cache_keys.size(); ++i) {
         auto it = current->children.find(cache_keys[i]);
@@ -152,7 +184,9 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             bool                                              collect_path,
                                             bool                                              is_resident,
-                                            bool                                              is_writeback) {
+                                            bool                                              is_writeback,
+                                            size_t                                            dp_rank) {
+    RTP_LLM_CHECK_WITH_INFO(dp_rank < roots_.size(), "invalid dp_rank=%zu >= %zu", dp_rank, roots_.size());
     BlockTreeInsertResult result;
     if (resources.size() != cache_keys.size()) {
         RTP_LLM_LOG_WARNING("key/resource size mismatch, keys=%zu resources=%zu", cache_keys.size(), resources.size());
@@ -180,26 +214,29 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
     }
 
     // Writeback must leave the prefix untouched when a pending transfer blocks the suffix.
+    const auto& pending_pool = pendingNodePoolForRank(dp_rank);
     if (is_writeback && std::any_of(cache_keys.begin(), cache_keys.end(), [&](CacheKeyType key) {
-            return pending_node_pool_.count(key) != 0;
+            return pending_pool.count(key) != 0;
         })) {
         result.hard_stop = true;
         return result;
     }
-    return insertNodeImpl(cache_keys, resources, collect_path, is_resident, is_writeback);
+    return insertNodeImpl(cache_keys, resources, collect_path, is_resident, is_writeback, dp_rank);
 }
 
 BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&                              cache_keys,
                                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                                 bool                                              collect_path,
                                                 bool                                              is_resident,
-                                                bool                                              is_writeback) {
+                                                bool                                              is_writeback,
+                                                size_t                                            dp_rank) {
     BlockTreeInsertResult result;
     if (collect_path) {
         result.path.reserve(cache_keys.size());
     }
 
-    TreeNode* current                = root_.get();
+    TreeNode*   current                = roots_[dp_rank].get();
+    const auto& pending_pool           = pendingNodePoolForRank(dp_rank);
     size_t    inserted_prefix_length = 0;
     std::vector<std::array<BlockIdList, 2>> replaced_blocks;
     block_tree_cache_detail::ScopeRollback  settle_references([&]() {
@@ -232,7 +269,7 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
 
     for (size_t i = 0; i < cache_keys.size(); ++i) {
         CacheKeyType key = cache_keys[i];
-        if (pending_node_pool_.count(key)) {
+        if (pending_pool.count(key)) {
             result.hard_stop = true;
             break;
         }
@@ -319,6 +356,7 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
             }
         } else {
             TreeNode* child                        = createNode(key, current, resources[i]);
+            child->dp_rank                         = dp_rank;
             current->children[key]                 = child;
             current                                = child;
             current->unaccounted_writeback_version = is_writeback ? key_version_ : -1;
@@ -334,7 +372,7 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
             result.inserted_nodes.push_back(current);
         }
         if (is_resident && !current->is_resident) {
-            assert(current->parent == root_.get() || current->parent->is_resident);
+            assert(current->parent == roots_[dp_rank].get() || current->parent->is_resident);
             current->is_resident = true;
             result.newly_resident_nodes.push_back(current);
         }
@@ -363,7 +401,7 @@ void BlockTree::referenceNodeForNonOwnerTransfer(TreeNode* node) {
 }
 
 bool BlockTree::isRemovable(TreeNode* node) const {
-    return node != nullptr && node != root_.get() && !node->is_resident && node->children.empty()
+    return node != nullptr && !isRoot(node) && !node->is_resident && node->children.empty()
            && std::all_of(node->group_set_resources.begin(),
                           node->group_set_resources.end(),
                           [](const GroupSetResource& resource) { return resource.is_removable(); });
@@ -376,9 +414,10 @@ bool BlockTree::canReleaseNode(TreeNode* node) const {
 void BlockTree::removeNode(TreeNode* node) {
     RTP_LLM_LOG_DEBUG("removing node key=%ld, pool_size=%zu", node->cache_key, node_pool_.size());
 
+    auto& pending_pool = pendingNodePoolForRank(node->dp_rank);
     if (node->parent == nullptr) {
         RTP_LLM_CHECK(node->non_owner_transfer_ref_count == 0);
-        pending_node_pool_.erase(node->cache_key);
+        pending_pool.erase(node->cache_key);
         return;
     }
     removePublishedKey(node->cache_key);
@@ -393,7 +432,7 @@ void BlockTree::removeNode(TreeNode* node) {
     }
     node->index = std::numeric_limits<size_t>::max();
     if (!canReleaseNode(node)) {
-        pending_node_pool_.emplace(node->cache_key, std::move(node_pool_.back()));
+        pending_pool.emplace(node->cache_key, std::move(node_pool_.back()));
     }
     node_pool_.pop_back();
     cache_keys_.pop_back();

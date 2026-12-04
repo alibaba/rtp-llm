@@ -594,4 +594,48 @@ TEST(DeviceBlockPoolTest, MallocAllocatesLowestBlockFirst) {
     EXPECT_EQ(*b3, 3);
 }
 
+TEST(DeviceBlockPoolTest, TryReplaceRequestReferencesStaysWithinRank) {
+    auto config                       = makeConfig();
+    config->num_dp_ranks              = 2;
+    config->use_device_malloc_backing = false;
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+
+    ASSERT_EQ(pool.totalBlocksNumForRank(0), 4u);
+    ASSERT_EQ(pool.totalBlocksNumForRank(1), 5u);
+
+    auto donor = pool.mallocForRank(1, 0);
+    ASSERT_TRUE(donor.has_value());
+    pool.incRef(*donor);
+    // Add a connector reference so donor cannot be recycled in place; replacement must come from free rank-0 blocks.
+    pool.incRef(*donor, DeviceBlockRefType::REMOTE_CONNECTOR);
+
+    auto rest = pool.mallocForRank(3, 0);
+    ASSERT_TRUE(rest.has_value());
+    pool.incRef(*rest);
+    ASSERT_EQ(pool.freeBlocksNumForRank(0), 0u);
+    ASSERT_EQ(pool.freeBlocksNumForRank(1), 5u);
+
+    BlockIndicesType replacements;
+    int              required_free = 0;
+    EXPECT_FALSE(pool.tryReplaceRequestReferences({{donor->front(), 1, 0}}, 1, replacements, required_free));
+    EXPECT_EQ(required_free, 1);
+    EXPECT_TRUE(replacements.empty());
+
+    // Freeing one rank-0 block lets replacement succeed strictly within rank 0.
+    // Note: tryReplaceRequestReferences consumes donor->front()'s REQUEST ref (old_count=1, new_count=0).
+    pool.decRef(rest->back());
+    ASSERT_EQ(pool.freeBlocksNumForRank(0), 1u);
+    ASSERT_TRUE(pool.tryReplaceRequestReferences({{donor->front(), 1, 0}}, 1, replacements, required_free));
+    ASSERT_EQ(replacements.size(), 1u);
+    EXPECT_EQ(pool.blockToRank(replacements.front()), 0u);
+
+    pool.decRef(donor->front(), DeviceBlockRefType::REMOTE_CONNECTOR);
+    pool.decRef((*rest)[0]);
+    pool.decRef((*rest)[1]);
+    pool.decRef(replacements.front());
+    EXPECT_EQ(pool.freeBlocksNumForRank(0), 4u);
+    EXPECT_EQ(pool.freeBlocksNumForRank(1), 5u);
+}
+
 }  // namespace rtp_llm

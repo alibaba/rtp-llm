@@ -206,17 +206,28 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
             }
         }
 
+        const size_t rank = (numDpRanks() > 1 && !changes.empty()) ? blockToRank(changes[0].block) : 0;
+        if (numDpRanks() > 1) {
+            for (const auto& change : changes) {
+                RTP_LLM_CHECK_WITH_INFO(blockToRank(change.block) == rank,
+                                        "cross-rank request reference replacement in pool [%s]: block=%d rank=%zu != %zu",
+                                        poolName().c_str(),
+                                        change.block,
+                                        blockToRank(change.block),
+                                        rank);
+            }
+        }
         const size_t transfer_count = std::min(reclaimable.size(), static_cast<size_t>(replacement_count));
         required_free_blocks        = replacement_count - static_cast<int>(transfer_count);
         const size_t free_before    = availableFreeBlocksNoLock();
-        if (free_before < static_cast<size_t>(required_free_blocks)) {
+        if (availableFreeBlocksNoLock(rank) < static_cast<size_t>(required_free_blocks)) {
             return false;
         }
 
         // Prepare all potentially allocating work before committing ownership.
         notify = capacityChangeCallbackNoLock();
-        reserveReleasedBlocksNoLock(reclaimable.size() - transfer_count);
-        auto fresh_blocks = mallocNoLock(required_free_blocks);
+        reserveReleasedBlocksNoLock(reclaimable.size() - transfer_count, rank);
+        auto fresh_blocks = mallocNoLock(required_free_blocks, rank);
         RTP_LLM_CHECK(fresh_blocks.has_value());
         for (size_t i = 0; i < transfer_count; ++i) {
             auto& change     = changes[reclaimable[i]];

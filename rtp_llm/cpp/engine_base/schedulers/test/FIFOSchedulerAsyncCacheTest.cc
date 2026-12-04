@@ -169,6 +169,18 @@ protected:
         cache_manager_->coordinator_manager_ = mock_allocator_;
     }
 
+    void syncMockAllocatorDpState() {
+        mock_allocator_->num_dp_ranks_      = real_allocator_->num_dp_ranks_;
+        mock_allocator_->block_tree_cache_  = real_allocator_->block_tree_cache_;
+        mock_allocator_->kv_cache_groups_   = real_allocator_->kv_cache_groups_;
+        mock_allocator_->full_group_ids_    = real_allocator_->full_group_ids_;
+        mock_allocator_->linear_group_ids_  = real_allocator_->linear_group_ids_;
+        mock_allocator_->swa_group_ids_     = real_allocator_->swa_group_ids_;
+        mock_allocator_->group_block_pools_ = real_allocator_->group_block_pools_;
+        mock_allocator_->cp_slot_mapper_    = real_allocator_->cp_slot_mapper_;
+        mock_allocator_->reserve_block_num_ = real_allocator_->reserve_block_num_;
+    }
+
     void installRetryableAllocator() {
         real_allocator_ = cache_manager_->coordinator_manager_;
         mock_allocator_ = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
@@ -1024,6 +1036,212 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testPDFusionPendingAllocatorLoadsCountToward
     ASSERT_EQ(scheduler->waitingStreamsSize(), 1);
     ASSERT_EQ(scheduler->pendingDecodeStreamsSize(), 0);
     ASSERT_EQ(initial_malloc_calls_, 2);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, DpRankCapacityCountsLoadingCacheStreamsAndGroupQueueBeforeDecodeEarlyReturn) {
+    // 16 usable=15, dp_size=2 -> ppr=7 blocks per rank.
+    auto dp_cache_config = test::makeSimpleMhaCacheConfig(
+        /*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
+    ParallelismConfig dp_parallelism;
+    dp_parallelism.world_size = 1;
+    dp_parallelism.dp_size    = 2;
+
+    for (const RoleType role : {RoleType::PDFUSION, RoleType::DECODE}) {
+        SCOPED_TRACE(::testing::Message() << "role=" << static_cast<int>(role));
+        cache_config_  = dp_cache_config;
+        cache_manager_ = std::make_shared<KVCacheManager>(cache_config_, false, nullptr, KVCacheConfig{}, dp_parallelism);
+        ASSERT_TRUE(cache_manager_->init());
+        real_allocator_.reset();
+
+        std::shared_ptr<LoadAsyncContext> pending_ctx;
+        installReadinessAllocator([&](const MallocInfo&) -> std::shared_ptr<AsyncContext> {
+            return pending_ctx;
+        });
+        syncMockAllocatorDpState();
+
+        ModelConfig model_config;
+        model_config.max_seq_len = 8192;
+        RuntimeConfig runtime_config;
+        runtime_config.max_generate_batch_size                     = 2;  // dp_size = 2 -> s_loc = 1 per rank
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type = role;
+        auto scheduler = std::make_shared<FIFOScheduler>(
+            runtime_config, model_config, pd_sep_config, dp_parallelism, cache_manager_);
+
+        // Part 1: loading_cache_streams_ saturates the allocated rank (s_loc = 1) for both PDFUSION and DECODE.
+        // Rank 1 has 8 free blocks vs rank 0's 7 free blocks, so unpinned s0 selects rank 1 first.
+        pending_ctx = makeControlledAllocatorContext();
+        auto s0     = createStream({1, 2, 3, 4}, /*reuse_cache=*/true, false, 1, {}, role);
+        ASSERT_TRUE(scheduler->enqueue(s0).ok());
+        auto sched0 = scheduler->schedule();
+        ASSERT_TRUE(sched0.ok());
+        EXPECT_TRUE(sched0->streams.empty());
+        ASSERT_EQ(scheduler->loading_cache_streams_.size(), 1u);
+        EXPECT_EQ(s0->getStatus(), StreamState::LOADING_CACHE);
+        const int loaded_rank = s0->dpRank();
+        EXPECT_EQ(loaded_rank, 1);
+        const int other_rank = 1 - loaded_rank;
+
+        // Waiter pinned to loaded_rank must stay WAITING even in RoleType::DECODE (check runs before DECODE early return).
+        // Give w_unpinned a controlled context in DECODE mode (so DECODE without p2p_connector goes LOADING_CACHE -> RUNNING),
+        // without setting LoadInitiated beforehand (so initKVBlock() runs and assigns dpRank() = other_rank).
+        std::shared_ptr<LoadAsyncContext> ctx_unpinned =
+            (role == RoleType::DECODE) ? makeControlledAllocatorContext() : nullptr;
+        pending_ctx = ctx_unpinned;
+        auto w_pinned = createStream({5, 6, 7, 8}, /*reuse_cache=*/true, false, 1, {}, role);
+        w_pinned->setDpRank(loaded_rank);
+        auto w_unpinned = createStream({9, 10, 11, 12}, /*reuse_cache=*/true, false, 1, {}, role);
+        ASSERT_TRUE(scheduler->enqueue(w_pinned).ok());
+        ASSERT_TRUE(scheduler->enqueue(w_unpinned).ok());
+
+        auto sched1 = scheduler->schedule();
+        ASSERT_TRUE(sched1.ok());
+        EXPECT_EQ(w_pinned->getStatus(), StreamState::WAITING);
+        EXPECT_EQ(w_unpinned->dpRank(), other_rank);
+        EXPECT_EQ(w_unpinned->eligibleDpRankMask(), (1ULL << other_rank));
+        if (role == RoleType::DECODE) {
+            ASSERT_EQ(w_unpinned->getStatus(), StreamState::LOADING_CACHE);
+            ctx_unpinned->setTargetBlocks(0, {w_unpinned->streamCacheResource().kvCache().blocks(0, "default").front()});
+            ASSERT_TRUE(ctx_unpinned->completeTransfers(1, true));
+            auto sched1b = scheduler->schedule();
+            ASSERT_TRUE(sched1b.ok());
+            ASSERT_EQ(sched1b->streams.size(), 1u);
+            EXPECT_EQ(sched1b->streams.front(), w_unpinned);
+        } else {
+            ASSERT_EQ(sched1->streams.size(), 1u);
+            EXPECT_EQ(sched1->streams.front(), w_unpinned);
+        }
+
+        // Drain w_unpinned, settle s0 (which rejoins waiting_streams_ tail behind w_pinned), then run both.
+        w_unpinned->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_TRUE(scheduler->schedule().ok());
+
+        auto ctx0 = std::dynamic_pointer_cast<LoadAsyncContext>(s0->streamCacheResource().allocator_load_context_);
+        ASSERT_NE(ctx0, nullptr);
+        ctx0->setTargetBlocks(0, {s0->streamCacheResource().kvCache().blocks(0, "default").front()});
+        ASSERT_TRUE(ctx0->completeTransfers(1, true));
+        pending_ctx = (role == RoleType::DECODE) ? makeControlledAllocatorContext() : nullptr;
+        auto ctx_w_pinned = pending_ctx;
+        auto sched2       = scheduler->schedule();
+        ASSERT_TRUE(sched2.ok());
+        if (role == RoleType::DECODE) {
+            // w_pinned starts async allocator load on loaded_rank; settle it so it finishes LOADING_CACHE -> RUNNING.
+            ASSERT_EQ(w_pinned->getStatus(), StreamState::LOADING_CACHE);
+            ctx_w_pinned->setTargetBlocks(0, {w_pinned->streamCacheResource().kvCache().blocks(0, "default").front()});
+            ASSERT_TRUE(ctx_w_pinned->completeTransfers(1, true));
+            // s0 moved to waiting_streams_ tail before w_pinned; after w_pinned completes, schedule runs s0 & w_pinned.
+            auto sched2b = scheduler->schedule();
+            ASSERT_TRUE(sched2b.ok());
+            for (auto& st : sched2b->streams) {
+                st->reportEvent(StreamEvents::GenerateDone);
+            }
+            auto sched2c = scheduler->schedule();
+            ASSERT_TRUE(sched2c.ok());
+            for (auto& st : sched2c->streams) {
+                st->reportEvent(StreamEvents::GenerateDone);
+            }
+            ASSERT_TRUE(scheduler->schedule().ok());
+        } else {
+            // s0 transitioned LOADING_CACHE -> WAITING tail; w_pinned was head of waiting_streams_.
+            ASSERT_EQ(sched2->streams.size(), 1u);
+            EXPECT_EQ(sched2->streams.front(), w_pinned);
+            EXPECT_EQ(w_pinned->dpRank(), loaded_rank);
+            w_pinned->reportEvent(StreamEvents::GenerateDone);
+            auto sched3 = scheduler->schedule();
+            ASSERT_TRUE(sched3.ok());
+            ASSERT_EQ(sched3->streams.size(), 1u);
+            EXPECT_EQ(sched3->streams.front(), s0);
+            EXPECT_EQ(s0->dpRank(), loaded_rank);
+            s0->reportEvent(StreamEvents::GenerateDone);
+            ASSERT_TRUE(scheduler->schedule().ok());
+        }
+
+        // Part 2: loading_cache_group_queue_ also counts toward rank s_loc before DECODE early return.
+        pending_ctx = makeControlledAllocatorContext();
+        auto g0     = createStream({21, 22, 23, 24}, /*reuse_cache=*/true, false, 1, {}, role);
+        auto [accepted, group_streams] = scheduler->enqueueGroup({g0});
+        ASSERT_EQ(accepted.size(), 1u);
+        EXPECT_TRUE(accepted[0]);
+        ASSERT_EQ(group_streams.size(), 1u);
+
+        auto gsched0 = scheduler->schedule();
+        ASSERT_TRUE(gsched0.ok());
+        EXPECT_TRUE(gsched0->streams.empty());
+        ASSERT_EQ(scheduler->loading_cache_group_queue_.size(), 1u);
+        EXPECT_EQ(g0->getStatus(), StreamState::LOADING_CACHE);
+        const int group_rank       = g0->dpRank();
+        const int group_other_rank = 1 - group_rank;
+        EXPECT_GE(group_rank, 0);
+
+        std::shared_ptr<LoadAsyncContext> ctx_gw_unpinned =
+            (role == RoleType::DECODE) ? makeControlledAllocatorContext() : nullptr;
+        pending_ctx    = ctx_gw_unpinned;
+        auto gw_pinned = createStream({25, 26, 27, 28}, /*reuse_cache=*/true, false, 1, {}, role);
+        gw_pinned->setDpRank(group_rank);
+        auto gw_unpinned = createStream({29, 30, 31, 32}, /*reuse_cache=*/true, false, 1, {}, role);
+        ASSERT_TRUE(scheduler->enqueue(gw_pinned).ok());
+        ASSERT_TRUE(scheduler->enqueue(gw_unpinned).ok());
+
+        auto gsched1 = scheduler->schedule();
+        ASSERT_TRUE(gsched1.ok());
+        EXPECT_EQ(gw_pinned->getStatus(), StreamState::WAITING);
+        EXPECT_EQ(gw_unpinned->dpRank(), group_other_rank);
+        EXPECT_EQ(gw_unpinned->eligibleDpRankMask(), (1ULL << group_other_rank));
+        if (role == RoleType::DECODE) {
+            ASSERT_EQ(gw_unpinned->getStatus(), StreamState::LOADING_CACHE);
+            ctx_gw_unpinned->setTargetBlocks(
+                0, {gw_unpinned->streamCacheResource().kvCache().blocks(0, "default").front()});
+            ASSERT_TRUE(ctx_gw_unpinned->completeTransfers(1, true));
+            auto gsched1b = scheduler->schedule();
+            ASSERT_TRUE(gsched1b.ok());
+            ASSERT_EQ(gsched1b->streams.size(), 1u);
+            EXPECT_EQ(gsched1b->streams.front(), gw_unpinned);
+        } else {
+            ASSERT_EQ(gsched1->streams.size(), 1u);
+            EXPECT_EQ(gsched1->streams.front(), gw_unpinned);
+        }
+
+        gw_unpinned->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_TRUE(scheduler->schedule().ok());
+        auto gctx = std::dynamic_pointer_cast<LoadAsyncContext>(g0->streamCacheResource().allocator_load_context_);
+        ASSERT_NE(gctx, nullptr);
+        gctx->setTargetBlocks(0, {g0->streamCacheResource().kvCache().blocks(0, "default").front()});
+        ASSERT_TRUE(gctx->completeTransfers(1, true));
+        pending_ctx.reset();
+        auto gsched2 = scheduler->schedule();
+        ASSERT_TRUE(gsched2.ok());
+        ASSERT_EQ(gsched2->streams.size(), 1u);
+        EXPECT_EQ(gsched2->streams.front(), g0);
+        g0->reportEvent(StreamEvents::GenerateDone);
+        if (role == RoleType::DECODE) {
+            pending_ctx = makeControlledAllocatorContext();
+            auto ctx_gw_p = pending_ctx;
+            auto gsched3  = scheduler->schedule();
+            ASSERT_TRUE(gsched3.ok());
+            ASSERT_EQ(gw_pinned->getStatus(), StreamState::LOADING_CACHE);
+            EXPECT_EQ(gw_pinned->dpRank(), group_rank);
+            ctx_gw_p->setTargetBlocks(0, {gw_pinned->streamCacheResource().kvCache().blocks(0, "default").front()});
+            ASSERT_TRUE(ctx_gw_p->completeTransfers(1, true));
+            auto gsched3b = scheduler->schedule();
+            ASSERT_TRUE(gsched3b.ok());
+            ASSERT_EQ(gsched3b->streams.size(), 1u);
+            EXPECT_EQ(gsched3b->streams.front(), gw_pinned);
+            gw_pinned->reportEvent(StreamEvents::GenerateDone);
+            ASSERT_TRUE(scheduler->schedule().ok());
+        } else {
+            auto gsched3 = scheduler->schedule();
+            ASSERT_TRUE(gsched3.ok());
+            ASSERT_EQ(gsched3->streams.size(), 1u);
+            EXPECT_EQ(gsched3->streams.front(), gw_pinned);
+            EXPECT_EQ(gw_pinned->dpRank(), group_rank);
+            gw_pinned->reportEvent(StreamEvents::GenerateDone);
+            ASSERT_TRUE(scheduler->schedule().ok());
+        }
+
+        cache_manager_->coordinator_manager_ = real_allocator_;
+        real_allocator_.reset();
+    }
 }
 
 }  // namespace rtp_llm

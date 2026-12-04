@@ -57,13 +57,14 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&          
                                                   const std::function<bool(size_t)>& valid_prefix,
                                                   bool                               enable_storage_backend,
                                                   std::optional<int64_t>             request_id,
-                                                  bool                               skip_linear) {
+                                                  bool                               skip_linear,
+                                                  size_t                             dp_rank) {
     if (cache_keys.empty()) {
         RTP_LLM_LOG_DEBUG("empty cache_keys, returning empty result");
         return {};
     }
 
-    std::vector<TreeNode*> path = tree_->findNode(cache_keys);
+    std::vector<TreeNode*> path = tree_->findNode(cache_keys, dp_rank);
     const bool             has_considered_group_set =
         std::any_of(tree_->groupSets().begin(), tree_->groupSets().end(), [skip_linear](const GroupSetPtr& group_set) {
             return !skip_linear || group_set->groupType() != CacheGroupType::LINEAR;
@@ -520,7 +521,7 @@ bool BlockTreeLoader::settleLoadLocked(LoadTask&                task,
                 continue;
             }
             CacheKeysType cache_keys;
-            for (TreeNode* node = desc.node; node != tree_->root(); node = node->parent) {
+            for (TreeNode* node = desc.node; node != nullptr && node->parent != nullptr; node = node->parent) {
                 cache_keys.push_back(node->cache_key);
             }
             std::reverse(cache_keys.begin(), cache_keys.end());
@@ -567,7 +568,7 @@ bool BlockTreeLoader::settleLoadLocked(LoadTask&                task,
             if (desc.source_tier == Tier::HOST ? host_success : settlement_success) {
                 const bool install_target =
                     enable_device_cache_
-                    && (group_set->groupType() != CacheGroupType::FULL || desc.node->parent == tree_->root()
+                    && (group_set->groupType() != CacheGroupType::FULL || tree_->isRoot(desc.node->parent)
                         || desc.node->parent->group_set_resources[desc.group_set_id].hasCompleteDeviceValue());
                 if (install_target) {
                     resource.setBlocks(Tier::DEVICE, desc.target_blocks);

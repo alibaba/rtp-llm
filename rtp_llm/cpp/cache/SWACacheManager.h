@@ -33,13 +33,15 @@ public:
                 bool                     enable_reuse_cache   = false,
                 int                      reserve_step         = 0,
                 std::vector<size_t>*     backfilled_positions = nullptr,
-                const RequiredPositions& required_positions   = {}) override;
-    bool           mallocForDecode(BlockIds&            block_ids,
-                                   int                  seq_len,
-                                   bool                 enable_reuse_cache   = false,
-                                   int                  reserve_step         = 0,
-                                   std::vector<size_t>* backfilled_positions = nullptr,
-                                   const RequiredPositions& required_positions   = {}) override;
+                const RequiredPositions& required_positions   = {},
+                size_t                   dp_rank              = 0) override;
+    bool           mallocForDecode(BlockIds&                block_ids,
+                                   int                      seq_len,
+                                   bool                     enable_reuse_cache   = false,
+                                   int                      reserve_step         = 0,
+                                   std::vector<size_t>*     backfilled_positions = nullptr,
+                                   const RequiredPositions& required_positions   = {},
+                                   size_t                   dp_rank              = 0) override;
     void           removeSkippedBlocks(BlockIds& block_ids,
                                        bool      enable_reuse_cache = false,
                                        int       reserve_step       = 0,
@@ -79,7 +81,8 @@ private:
                     int                      tail_blocks,
                     bool                     is_prefill,
                     std::vector<size_t>*     backfilled_positions,
-                    const RequiredPositions& required_positions);
+                    const RequiredPositions& required_positions,
+                    size_t                   dp_rank);
 
     int tail_blocks_;
 };

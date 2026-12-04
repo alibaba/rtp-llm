@@ -40,6 +40,7 @@ struct BlockPoolConfigBase {
     std::string   pool_name;
     size_t        physical_block_count{0};
     bool          allocate_storage{true};
+    size_t        num_dp_ranks{1};
 };
 
 // IBlockPool owns allocation and Tree-internal lifetime shared by Device, Host, and Disk.
@@ -69,6 +70,11 @@ public:
 
     std::optional<BlockIdxType> malloc();
     std::optional<BlockIdList>  malloc(size_t n);
+    std::optional<BlockIdxType> mallocForRank(size_t dp_rank);
+    std::optional<BlockIdList>  mallocForRank(size_t n, size_t dp_rank);
+
+    size_t numDpRanks() const { return num_dp_ranks_; }
+    size_t blockToRank(BlockIdxType block) const;
 
     void     incTreeRef(BlockIdxType block, BlockTreeRefType ref_type);
     void     incTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type);
@@ -100,6 +106,11 @@ public:
     size_t usedBlocksNum() const;
     size_t activeBlocksNum() const;
 
+    size_t totalBlocksNumForRank(size_t dp_rank) const;
+    size_t freeBlocksNumForRank(size_t dp_rank) const;
+    size_t availableBlocksNumForRank(size_t dp_rank) const;
+    size_t usedBlocksNumForRank(size_t dp_rank) const;
+
 protected:
     explicit IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config);
 
@@ -129,11 +140,11 @@ protected:
                 validate(block);
             }
             const auto free_before      = availableFreeBlocksNoLock();
-            const auto available_before = available_blocks_num_;
+            const auto available_before = total_available_blocks_num_;
             for (const auto block : blocks) {
                 mutate(block);
             }
-            if (availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before) {
+            if (availableFreeBlocksNoLock() > free_before || total_available_blocks_num_ > available_before) {
                 notify = capacity_change_callback_;
             }
         }
@@ -143,14 +154,18 @@ protected:
     }
 
     // Helpers for derived-pool transactions; the caller holds mutex_.
-    std::optional<BlockIdList> mallocNoLock(size_t n);
+    std::optional<BlockIdList> mallocNoLock(size_t n, size_t dp_rank = 0);
     size_t                     availableFreeBlocksNoLock() const;
+    size_t                     availableFreeBlocksNoLock(size_t dp_rank) const;
     TreeReferenceStats         treeReferenceStatsNoLock() const;
-    void                       reserveReleasedBlocksNoLock(size_t additional) {
-        released_blocks_.reserve(released_blocks_.size() + additional);
+    void                       reserveReleasedBlocksNoLock(size_t additional, size_t dp_rank = 0) {
+        auto& released = rank_pools_[dp_rank].released_blocks;
+        released.reserve(released.size() + additional);
     }
     void reserveAllReleasedBlocksNoLock() {
-        released_blocks_.reserve(totalBlocksNumNoLock());
+        for (auto& rp : rank_pools_) {
+            rp.released_blocks.reserve(rp.total_blocks_num);
+        }
     }
     std::function<void()> capacityChangeCallbackNoLock() const {
         return capacity_change_callback_;
@@ -183,23 +198,32 @@ private:
     void          releaseFrozenReferences(const BlockIdList& blocks, const std::function<void()>& notify) noexcept;
 
     size_t       totalBlocksNumNoLock() const;
-    void         refillAscendingFreeBlocksNoLock();
-    BlockIdxType popFreeBlockNoLock();
+    size_t       activeBlocksNumNoLock() const;
+    void         refillAscendingFreeBlocksNoLock(size_t dp_rank);
+    BlockIdxType popFreeBlockNoLock(size_t dp_rank);
     void         pushFreeBlockNoLock(BlockIdxType block);
 
 private:
+    struct RankPool {
+        std::vector<BlockIdxType> free_blocks;
+        std::vector<BlockIdxType> released_blocks;
+        size_t                    free_head{0};
+        size_t                    total_blocks_num{0};
+        size_t                    active_blocks_num{0};
+        size_t                    available_blocks_num{0};
+    };
+
     std::shared_ptr<const BlockPoolConfigBase>                config_;
+    size_t                                                    num_dp_ranks_{1};
+    size_t                                                    ppr_{0};
     bool                                                      initialized_{false};
     std::function<void()>                                     capacity_change_callback_;
     std::vector<uint8_t>                                      allocated_;
     std::vector<uint32_t>                                     tree_refcounts_;
     std::array<std::vector<uint32_t>, kBlockTreeRefTypeCount> tree_refcounts_by_type_;
     std::array<size_t, kBlockTreeRefTypeCount>                tree_referenced_block_counts_{};
-    std::vector<BlockIdxType>                                 free_blocks_;
-    std::vector<BlockIdxType>                                 released_blocks_;
-    size_t                                                    free_head_{0};
-    size_t                                                    active_blocks_num_{0};
-    size_t                                                    available_blocks_num_{0};
+    std::vector<RankPool>                                     rank_pools_;
+    size_t                                                    total_available_blocks_num_{0};
 };
 
 }  // namespace rtp_llm

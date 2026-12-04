@@ -32,13 +32,15 @@ public:
                                  std::optional<int64_t>                            request_id         = {},
                                  size_t                                            remote_reuse_begin = 0,
                                  size_t                                            remote_reuse_end   = 0,
-                                 const ReuseAccounting&                            accounting = {});
+                                 const ReuseAccounting&                            accounting         = {},
+                                 size_t                                            dp_rank            = 0);
 
     size_t           publishDeviceLocked(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              is_resident,
                                          bool                                              is_writeback = false,
-                                         const ReuseAccounting&                            accounting = {});
+                                         const ReuseAccounting&                            accounting   = {},
+                                         size_t                                            dp_rank      = 0);
     StorageWriteTask preparePublishedWriteLocked(const CacheKeysType& keys, const std::vector<TreeNode*>& path) const;
 
 private:

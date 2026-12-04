@@ -54,14 +54,17 @@ public:
                         bool                     enable_reuse_cache   = false,
                         int                      reserve_step         = 0,
                         std::vector<size_t>*     backfilled_positions = nullptr,
-                        const RequiredPositions& required_positions   = {}) = 0;
-    virtual bool mallocForDecode(BlockIds&            block_ids,
-                                 int                  seq_len,
-                                 bool                 enable_reuse_cache   = false,
-                                 int                  reserve_step         = 0,
-                                 std::vector<size_t>* backfilled_positions = nullptr,
-                                 const RequiredPositions& required_positions   = {}) {
-        return malloc(block_ids, seq_len, enable_reuse_cache, reserve_step, backfilled_positions, required_positions);
+                        const RequiredPositions& required_positions   = {},
+                        size_t                   dp_rank              = 0) = 0;
+    virtual bool mallocForDecode(BlockIds&                block_ids,
+                                 int                      seq_len,
+                                 bool                     enable_reuse_cache   = false,
+                                 int                      reserve_step         = 0,
+                                 std::vector<size_t>*     backfilled_positions = nullptr,
+                                 const RequiredPositions& required_positions   = {},
+                                 size_t                   dp_rank              = 0) {
+        return malloc(
+            block_ids, seq_len, enable_reuse_cache, reserve_step, backfilled_positions, required_positions, dp_rank);
     }
     virtual void removeSkippedBlocks(BlockIds& block_ids,
                                      bool      enable_reuse_cache = false,
@@ -115,9 +118,10 @@ public:
     std::vector<BlockInfo>
     convertIndexToBuffer(int layer_id, int block_id, int partition_count, int partition_id) const;
 
-    size_t freeBlocksNum() const;
-    bool   ensureFreeBlocks(int need_blocks);
-    using EvictCallback = std::function<size_t(size_t)>;
+    size_t freeBlocksNum(size_t dp_rank = 0) const;
+    bool   ensureFreeBlocks(int need_blocks, size_t dp_rank = 0);
+    using EvictCallback     = std::function<size_t(size_t)>;
+    using RankEvictCallback = std::function<size_t(size_t, size_t)>;
     int                     seqSizePerBlock() const;
     const std::string&      tag() const;
     const GroupBase&        config() const;
@@ -138,6 +142,8 @@ public:
     virtual CacheMemoryPlacement memoryPlacement() const;
 
 protected:
+    std::optional<BlockIndicesType> ensureAndMallocForRank(int need_blocks, size_t dp_rank, const char* caller);
+
     int prefillTailBlocks(int reuse_tail_blocks, bool enable_reuse_cache) const {
         const int active_tail_blocks = static_cast<int>(std::max<size_t>(1, activeTailBlocks()));
         return enable_reuse_cache && prefixReuseEnabled() ? std::max(reuse_tail_blocks, active_tail_blocks) :
@@ -163,6 +169,7 @@ protected:
     DeviceBlockPoolPtr block_pool_;
     int                group_id_ = -1;
     EvictCallback      evict_callback_;
+    RankEvictCallback  rank_evict_callback_;
 
     std::unordered_map<int, torch::Tensor> global_layer_to_kv_tensors;
     std::unordered_map<int, torch::Tensor> global_layer_to_kv_scale_tensors;
@@ -171,6 +178,7 @@ protected:
 private:
     friend class CoordinatorCacheManager;
     void setEvictCallback(EvictCallback callback);
+    void setRankEvictCallback(RankEvictCallback callback);
 };
 
 using SingleTypeCacheManagerPtr = std::shared_ptr<SingleTypeCacheManager>;

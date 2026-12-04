@@ -314,19 +314,22 @@ bool LinearCacheManager::malloc(BlockIds&                block_ids,
                                 bool                     enable_reuse_cache,
                                 int                      reserve_step,
                                 std::vector<size_t>*     backfilled_positions,
-                                const RequiredPositions& required_positions) {
+                                const RequiredPositions& required_positions,
+                                size_t                   dp_rank) {
     (void)reserve_step;
-    return mallocImpl(block_ids, seq_len, 0, true, enable_reuse_cache, backfilled_positions, required_positions);
+    return mallocImpl(
+        block_ids, seq_len, 0, true, enable_reuse_cache, backfilled_positions, required_positions, dp_rank);
 }
 
-bool LinearCacheManager::mallocForDecode(BlockIds&            block_ids,
-                                         int                  seq_len,
-                                         bool                 enable_reuse_cache,
-                                         int                  reserve_step,
-                                         std::vector<size_t>* backfilled_positions,
-                                         const RequiredPositions& required_positions) {
-    return mallocImpl(block_ids, seq_len, reserve_step, false, enable_reuse_cache, backfilled_positions,
-                      required_positions);
+bool LinearCacheManager::mallocForDecode(BlockIds&                block_ids,
+                                         int                      seq_len,
+                                         bool                     enable_reuse_cache,
+                                         int                      reserve_step,
+                                         std::vector<size_t>*     backfilled_positions,
+                                         const RequiredPositions& required_positions,
+                                         size_t                   dp_rank) {
+    return mallocImpl(
+        block_ids, seq_len, reserve_step, false, enable_reuse_cache, backfilled_positions, required_positions, dp_rank);
 }
 
 bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
@@ -335,7 +338,8 @@ bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
                                     bool                     is_prefill,
                                     bool                     enable_reuse_cache,
                                     std::vector<size_t>*     backfilled_positions,
-                                    const RequiredPositions& required_positions) {
+                                    const RequiredPositions& required_positions,
+                                    size_t                   dp_rank) {
     if (backfilled_positions != nullptr) {
         backfilled_positions->clear();
     }
@@ -385,26 +389,13 @@ bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
         }
     }
 
-    if (need_alloc_blocks > 0) {
-        const auto free_blocks_num = freeBlocksNum();
-        if (free_blocks_num < static_cast<size_t>(need_alloc_blocks)) {
-            if (!ensureFreeBlocks(need_alloc_blocks)) {
-                RTP_LLM_LOG_WARNING("Insufficient free blocks for LinearCacheManager: need %d, have %zu",
-                                    need_alloc_blocks,
-                                    free_blocks_num);
-                return false;
-            }
-        }
-    }
-
     BlockIndicesType allocated_blocks;
     if (need_alloc_blocks > 0) {
-        auto allocated = block_pool_->malloc(static_cast<size_t>(need_alloc_blocks));
-        if (!allocated.has_value() || allocated->size() != static_cast<size_t>(need_alloc_blocks)) {
+        auto allocated = ensureAndMallocForRank(need_alloc_blocks, dp_rank, "LinearCacheManager");
+        if (!allocated.has_value()) {
             return false;
         }
         allocated_blocks = std::move(*allocated);
-        block_pool_->incRef(allocated_blocks);
     }
 
     size_t allocated_idx = 0;
