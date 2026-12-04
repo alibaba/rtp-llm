@@ -1687,12 +1687,13 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     double &value, int64_t timeBudgetUs, size_t maxEvaluations,
     DiscreteRefinementStats &stats, DiscreteStart start)
 {
-    if (start == DiscreteStart::Original || context.nodeCount() < 2 || timeBudgetUs == 0) {
+    if (start == DiscreteStart::Original || start == DiscreteStart::GroupedOriginal ||
+        context.nodeCount() < 2 || timeBudgetUs == 0) {
         const auto beginUs = autil::TimeUtility::monotonicTimeUs();
-        const auto ok = improveDiscreteAssignment(
+        const auto ok = improveDiscreteAssignmentImpl(
             context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
             tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
-            timeBudgetUs, maxEvaluations, stats);
+            timeBudgetUs, maxEvaluations, stats, start == DiscreteStart::GroupedOriginal);
         if (ok && stats.evaluations > 0) {
             context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
                                          stats.evaluations, stats.moves);
@@ -1750,9 +1751,10 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     const bool complete = candidate.size() == requestCount && !expired();
     const auto improve = [&](uint32_t *assignment, double &loss, int64_t budget,
                              DiscreteRefinementStats &work) {
-        return improveDiscreteAssignment(context, costs, assignment, requestTokenCounts,
-            inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
-            latencyWeightConcavity, loss, budget, maxEvaluations, work);
+        return improveDiscreteAssignmentImpl(
+            context, costs, assignment, requestTokenCounts, inverseRequestTokenCounts,
+            tokenNormalizationDenominator, lambda, latencyWeightConcavity, loss, budget,
+            maxEvaluations, work, true);
     };
     if (start == DiscreteStart::Greedy && !complete) {
         // Total capacity can be insufficient. Preserve ordinary result-stage
@@ -1791,12 +1793,134 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     return true;
 }
 
+bool CostSchedulerKernelInternal::improveGroupedAssignment(
+    const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    double &value, int64_t timeBudgetUs, size_t maxEvaluations,
+    DiscreteRefinementStats &stats)
+{
+    stats = {};
+    const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto requestCount = context.requestCount();
+    const auto nodeCount = context.nodeCount();
+    if (requestCount < 2 || nodeCount < 2 || timeBudgetUs == 0 || maxEvaluations == 0)
+        return true;
+    DiscreteForwardWorkspace baseline, trial;
+    value = forwardDiscrete(context, costs, nodeIndexes, requestTokenCounts,
+                            inverseRequestTokenCounts, tokenNormalizationDenominator,
+                            lambda, latencyWeightConcavity, baseline);
+    if (!std::isfinite(value)) return false;
+    std::vector<uint32_t> candidate(requestCount);
+    std::vector<size_t> capacities(nodeCount);
+    std::vector<uint8_t> visited(nodeCount, 0);
+    std::vector<size_t> requests;
+    requests.reserve(requestCount);
+    for (size_t node = 0; node < nodeCount; ++node)
+        capacities[node] = remainingAdmissionSlots(context.getNode(node));
+    const auto exhausted = [&]() {
+        return stats.evaluations >= maxEvaluations ||
+               (timeBudgetUs >= 0 &&
+                autil::TimeUtility::monotonicTimeUs() - beginUs >= timeBudgetUs);
+    };
+    // Bound both work and memory independently of N*M; inspect the largest
+    // remaining source without sorting. Each trial scans requests for two nodes.
+    constexpr size_t MAX_STEPS = 32;
+    for (size_t step = 0; step < MAX_STEPS && !exhausted(); ++step) {
+        size_t source = nodeCount;
+        for (size_t node = 0; node < nodeCount; ++node)
+            if (!visited[node] && baseline.requestWeightSums[node] >= 2 &&
+                (source == nodeCount ||
+                 baseline.requestWeightSums[node] > baseline.requestWeightSums[source]))
+                source = node;
+        if (source == nodeCount) break;
+        visited[source] = 1;
+        requests.clear();
+        for (size_t request = 0; request < requestCount; ++request)
+            if (nodeIndexes[request] == source) requests.push_back(request);
+        const auto originalRejected =
+            countRejectedRequests(context, baseline.requestWeightSums);
+        auto bestRejected = originalRejected;
+        auto bestValue = value;
+        size_t bestTarget = nodeCount, bestAmount = 0;
+        const auto tolerance = 1e-12 * std::max(1.0, std::abs(value));
+        for (size_t target = 0; target < nodeCount && !exhausted(); ++target) {
+            if (target == source) continue;
+            const auto assigned = static_cast<size_t>(baseline.requestWeightSums[target]);
+            if (assigned >= capacities[target]) continue;
+            size_t previousAmount = 0;
+            for (size_t quarter = 1; quarter <= 4 && !exhausted(); ++quarter) {
+                const auto amount = std::min((requests.size() * quarter + 3) / 4,
+                                             capacities[target] - assigned);
+                if (amount == 0 || amount == previousAmount) continue;
+                previousAmount = amount;
+                std::copy_n(nodeIndexes, requestCount, candidate.data());
+                for (size_t i = 0; i < amount; ++i) candidate[requests[i]] = target;
+                const auto pairValue = forwardDiscreteImpl(
+                    context, costs, candidate.data(), requestTokenCounts,
+                    inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+                    latencyWeightConcavity, trial, source, target);
+                ++stats.evaluations;
+                const auto score = value + pairValue - baseline.nodeValues[source] -
+                                   baseline.nodeValues[target];
+                const size_t oldOverflow = requests.size() > capacities[source]
+                                               ? requests.size() - capacities[source]
+                                               : 0;
+                const size_t remaining = requests.size() - amount;
+                const size_t newOverflow =
+                    remaining > capacities[source] ? remaining - capacities[source] : 0;
+                const auto rejected = originalRejected - oldOverflow + newOverflow;
+                if (std::isfinite(score) &&
+                    (rejected < bestRejected ||
+                     (rejected == bestRejected && score < bestValue - tolerance))) {
+                    bestRejected = rejected;
+                    bestValue = score;
+                    bestTarget = target;
+                    bestAmount = amount;
+                }
+            }
+        }
+        if (bestTarget == nodeCount) continue;
+        for (size_t i = 0; i < bestAmount; ++i) nodeIndexes[requests[i]] = bestTarget;
+        // Verify the full objective before committing this planning-only move.
+        DiscreteForwardWorkspace accepted;
+        const auto acceptedValue = forwardDiscrete(
+            context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
+            tokenNormalizationDenominator, lambda, latencyWeightConcavity, accepted);
+        const auto rejected = countRejectedRequests(context, accepted.requestWeightSums);
+        if (!std::isfinite(acceptedValue) || rejected > originalRejected ||
+            (rejected == originalRejected && acceptedValue > value)) {
+            for (size_t i = 0; i < bestAmount; ++i) nodeIndexes[requests[i]] = source;
+            break;
+        }
+        value = acceptedValue;
+        baseline = std::move(accepted);
+        stats.moves += bestAmount;
+        std::fill(visited.begin(), visited.end(), 0);
+    }
+    stats.budgetExhausted = exhausted();
+    return true;
+}
+
 bool CostSchedulerKernelInternal::improveDiscreteAssignment(
     const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
     double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
     double &value, int64_t timeBudgetUs, size_t maxEvaluations,
     DiscreteRefinementStats &stats)
+{
+    return improveDiscreteAssignmentImpl(
+        context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
+        tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
+        timeBudgetUs, maxEvaluations, stats, false);
+}
+
+bool CostSchedulerKernelInternal::improveDiscreteAssignmentImpl(
+    const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    double &value, int64_t timeBudgetUs, size_t maxEvaluations,
+    DiscreteRefinementStats &stats, bool allowGroups)
 {
     stats = {};
     const auto beginUs = autil::TimeUtility::monotonicTimeUs();
@@ -1887,6 +2011,26 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
             }
         }
         if (bestRequest == requestCount) {
+            // Concave node activation can make every single-request move worse
+            // while moving a group improves the very same objective. Do not
+            // mistake single-move stationarity for a good discrete assignment.
+            if (allowGroups && !exhausted()) {
+                const auto remainingUs =
+                    timeBudgetUs < 0
+                        ? int64_t(-1)
+                        : std::max<int64_t>(
+                              0, timeBudgetUs -
+                                     (autil::TimeUtility::monotonicTimeUs() - beginUs));
+                DiscreteRefinementStats groups;
+                if (!improveGroupedAssignment(
+                        context, costs, nodeIndexes, requestTokenCounts,
+                        inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+                        latencyWeightConcavity, value, remainingUs,
+                        maxEvaluations - stats.evaluations, groups))
+                    return false;
+                stats.evaluations += groups.evaluations;
+                stats.moves += groups.moves;
+            }
             break;
         }
         const auto source = nodeIndexes[bestRequest];

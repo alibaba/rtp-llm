@@ -1085,8 +1085,10 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
         }
     }
     using DiscreteStart = CostSchedulerKernelInternal::DiscreteStart;
-    const auto start = replayRefinementEvaluations < 0 ? DiscreteStart::Compare
-        : (replayAdoptedGreedy ? DiscreteStart::Greedy : DiscreteStart::Original);
+    const auto start = replayRefinementEvaluations < 0
+                           ? DiscreteStart::Compare
+                           : (replayAdoptedGreedy ? DiscreteStart::Greedy
+                                                  : DiscreteStart::GroupedOriginal);
     if (refinementBudget != 0 &&
         !CostSchedulerKernelInternal::refineDiscreteAssignment(
             *_context, _costs.get(), _bestNodeIndexes.get(), _requestTokenCounts.get(),
