@@ -25,6 +25,7 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #if USING_CUDA
 #include <c10/cuda/CUDAStream.h>
+#include <ATen/cuda/CachingHostAllocator.h>
 #include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/attention_input_metadata.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
@@ -122,9 +123,41 @@ torch::Tensor PyWrappedModel::tensorHoldHostAndToCuda(const torch::Tensor& tenso
     // create tensor on cuda
     auto cuda_tensor = torch::empty(tensor.sizes(), torch::TensorOptions(tensor.dtype()).device(torch::kCUDA));
 
+    pending_host_copy_sources_.push_back(tensor);
     d2d_copies_.add(tensor.data_ptr(), cuda_tensor.data_ptr(), tensor.nbytes());
 
     return cuda_tensor;
+}
+
+void PyWrappedModel::flushPendingHostCopies() {
+    // TensorHolder's two-round grace period does not bound asynchronous GPU
+    // latency. Register raw fused-copy reads with the pinned allocator before
+    // releasing their owners. External pinned storage uses a conservative drain.
+    try {
+        fusedCopy(d2d_copies_);
+#if USING_CUDA
+        bool needs_drain = false;
+        auto stream = c10::cuda::getCurrentCUDAStream();
+        for (const auto& source : pending_host_copy_sources_) {
+            if (!at::cuda::CachingHostAllocator_recordEvent(
+                    source.data_ptr(), source.storage().data_ptr().get_context(), stream)) {
+                needs_drain = true;
+            }
+        }
+        if (needs_drain) {
+            stream.synchronize();
+        }
+#endif
+    } catch (...) {
+#if USING_CUDA
+        // A fused copy or allocator registration may fail after submission.
+        // Keep all owners alive until any submitted reads have completed.
+        c10::cuda::getCurrentCUDAStream().synchronize();
+#endif
+        pending_host_copy_sources_.clear();
+        throw;
+    }
+    pending_host_copy_sources_.clear();
 }
 
 GraphBase* PyWrappedModel::selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const {
@@ -343,8 +376,28 @@ std::optional<std::string> PyWrappedModel::takeDeferredHiddenStateCaptureError()
     return hidden_state_capture_publisher_ ? hidden_state_capture_publisher_->takeDeferredError() : std::nullopt;
 }
 
+// Resolve a deferred device-context total before any host planner or eager
+// forward can consume it. Device-only graph planners use cu_kv_seqlens_device.
+static void materializeContextTotalKVLength(PyModelInputs& inputs) {
+    auto& attention = inputs.attention_inputs;
+    if (attention.context_total_kv_length >= 0) {
+        return;
+    }
+    int64_t total = attention.total_tokens;
+    if (attention.prefix_lengths.defined() && attention.prefix_lengths.numel() > 0) {
+        total += attention.prefix_lengths.sum().item<int64_t>();
+    }
+    RTP_LLM_CHECK_WITH_INFO(total >= 0 && total <= std::numeric_limits<int>::max(),
+                            "context total KV length exceeds int32 metadata capacity");
+    attention.context_total_kv_length = static_cast<int>(total);
+    for (auto& [tag, tagged] : inputs.attention_inputs_by_tag) {
+        (void)tag;
+        tagged.context_total_kv_length = attention.context_total_kv_length;
+    }
+}
+
 // Helper function to build PyAttentionInputs from GptModelInputs
-torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptModelInputs& inputs) {
+torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptModelInputs& inputs, bool defer_context_total) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
     torch_ext::PyAttentionInputs py_attn_inputs;
     if (const auto* replay = inputs.targetLinearReplay()) {
@@ -449,10 +502,14 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         // prefix_lengths here is a source tensor (never a deferred H2D copy),
         // so summing it is safe; item() adds one stream sync on this path.
         int64_t prefix_sum = 0;
-        if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
+        if (!defer_context_total && py_attn_inputs.prefix_lengths.defined()
+            && py_attn_inputs.prefix_lengths.numel() > 0) {
             prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
         }
-        py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
+        // -1 is internal to preparation. Resolve it before any host-based graph
+        // planner, or before eager fallback (including forward-time rejection).
+        py_attn_inputs.context_total_kv_length =
+            defer_context_total ? -1 : py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
         py_attn_inputs.cu_seqlens              = torch::empty({0}, host_i32);
         py_attn_inputs.cu_seqlens_device       = torch::empty({batch_size + 1}, cuda_i32);
         py_attn_inputs.cu_kv_seqlens_device    = torch::empty({batch_size + 1}, cuda_i32);
@@ -462,7 +519,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             // A CUDA input length can accompany a host prefix on MTP prefix
             // hits. Its device mirror is a deferred H2D destination: fill it
             // on this stream before the metadata kernel reads it.
-            fusedCopy(d2d_copies_);
+            flushPendingHostCopies();
             d2d_copies_.clear();
         }
         invokeBuildAttentionInputMetadata(py_attn_inputs.input_lengths_device,
@@ -899,7 +956,8 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     torch_ext::PyAttentionInputs attention_inputs;
     {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(build)");
-        attention_inputs = buildPyAttentionInputs(inputs);
+        attention_inputs = buildPyAttentionInputs(
+            inputs, enable_cuda_graph_ && (inputs.is_target_verify || inputs.is_draft_extend));
         // Fake/warmup streams alias reserved block zero and have no live cache rows.
         attention_inputs.is_s_padded = inputs.warmup || inputs.is_fake_stream;
     }
@@ -930,7 +988,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     // implicit ordering.)
     {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(fused_h2d)");
-        fusedCopy(d2d_copies_);
+        flushPendingHostCopies();
     }
 
     graph_state_                         = CudaGraphState();
@@ -953,8 +1011,15 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     if (moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
+        if (runner->requiresHostAttentionMetadata(py_model_inputs, state)) {
+            materializeContextTotalKVLength(py_model_inputs);
+        }
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
+    } else {
+        materializeContextTotalKVLength(py_model_inputs);
     }
+    attention_inputs_ = py_model_inputs.attention_inputs;
+    attention_inputs_by_tag_ = py_model_inputs.attention_inputs_by_tag;
     prepared_guard.commit();
 }
 
@@ -966,7 +1031,7 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
 
     d2d_copies_.clear();
     attention_inputs_by_tag_ = setupKVCacheForAttentionInputs(attention_inputs_, inputs);
-    fusedCopy(d2d_copies_);
+    flushPendingHostCopies();
 
     if (enable_cuda_graph_) {
         auto  empty           = torch::Tensor();
@@ -1072,6 +1137,26 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         CacheStoreWriteCycleGuard cache_store_write_cycle(
             cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_);
 
+        // Early draft-extend preparation precedes rejection sampling. Geometry
+        // is fixed-width, but the last accepted row must come from this forward,
+        // not the provisional verify input. Refresh both eager/tagged metadata;
+        // the graph runner copies these rows together with final token/hidden data.
+        if (inputs.is_draft_extend && inputs.lm_output_indexes.defined()) {
+            auto seed_rows = inputs.lm_output_indexes.to(torch::kInt32).contiguous();
+            if (!seed_rows.is_cuda()) {
+                if (!seed_rows.is_pinned()) {
+                    seed_rows = seed_rows.pin_memory();
+                }
+                buffer_holder_.hold_host(seed_rows);
+                seed_rows = seed_rows.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            attention_inputs_.mtp_indexer_seed_rows = seed_rows;
+            for (auto& [tag, tagged_inputs] : attention_inputs_by_tag_) {
+                (void)tag;
+                tagged_inputs.mtp_indexer_seed_rows = seed_rows;
+            }
+        }
+
         auto py_model_inputs = PyModelInputs({token_ids,
                                               input_hiddens,
                                               combo_position_ids,
@@ -1128,6 +1213,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             }
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
         } else {
+            materializeContextTotalKVLength(py_model_inputs);
             py::gil_scoped_acquire gil;
             RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",

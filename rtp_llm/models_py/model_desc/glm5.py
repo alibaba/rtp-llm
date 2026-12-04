@@ -197,9 +197,13 @@ class Glm5MoeLayer(GenericMoeLayer):
             hw_kernel_config,
         )
 
+        self._glm54_cmp_moe = bool(
+            getattr(config, "_glm_loop_checkpoint", False)
+            and resolve_glm5_cmp_enabled(hw_kernel_config)
+        )
         self._cmp_moe_streams = None
         if (
-            parallelism_config.role_type == RoleType.DECODE
+            (parallelism_config.role_type == RoleType.DECODE or self._glm54_cmp_moe)
             and parallelism_config.get_attn_tp_size() == 1
             and self.ffn_tp_size == 1
             and (hw_kernel_config is None or hw_kernel_config.glm5_cmp_moe_dual_stream)
@@ -240,6 +244,52 @@ class Glm5MoeLayer(GenericMoeLayer):
         return FusedMoeFactory().create_fused_moe(adapter, weights)
 
     def _route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            moe_decode_forward()
+            and self.fuse_router_pad
+            and hidden_states.is_cuda
+            and torch.version.hip is None
+            and self.correction_bias is not None
+            and self.group_topk is not None
+            and no_module_hooks(self.group_topk)
+            and self.top_k == 8
+            and self.config.moe_n_group == self.config.moe_topk_group == 1
+        ):
+            from rtp_llm.models_py.triton_kernels.moe.router_single_group import (
+                try_single_group_router,
+            )
+
+            # Keep the source gate projection; fuse only sigmoid, bias and
+            # expert selection with the existing CUDA-compatible router.
+            logits = self._gate_logits(hidden_states)
+            shape = (logits.size(0), self.top_k)
+            weights = logits.new_empty(shape, dtype=torch.float32)
+            ids = logits.new_empty(shape, dtype=self.fused_moe.topk_ids_dtype)
+            if not try_single_group_router(
+                logits,
+                self.correction_bias,
+                weights,
+                ids,
+                1,
+                1,
+                self.top_k,
+                self.config.has_moe_norm,
+                self.config.routed_scaling_factor,
+            ):
+                self.group_topk(
+                    weights,
+                    ids,
+                    logits,
+                    self.correction_bias,
+                    1,
+                    1,
+                    self.top_k,
+                    self.config.has_moe_norm,
+                    self.config.routed_scaling_factor,
+                )
+            if self.fake_balance_expert is not None:
+                self.fake_balance_expert(ids, weights)
+            return ids, weights
         if (
             self.gate_chunk_rows
             and self.fuse_router_pad
@@ -319,6 +369,7 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.layer_idx = self.layer_idx
         clone.hidden_dim = self.hidden_dim
         clone._cmp_moe_streams = self._cmp_moe_streams
+        clone._glm54_cmp_moe = getattr(self, "_glm54_cmp_moe", False)
         clone.ffn_dim = self.ffn_dim
         clone.num_experts = self.num_experts
         clone.top_k = self.top_k
@@ -350,6 +401,38 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.use_unified_tp_allreduce = self.use_unified_tp_allreduce
         return clone
 
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # GLM5.4 retains its residual and MLA operators. Its independent
+        # routed/shared experts can still use the GLM5 CMP fork/join.
+        if (
+            getattr(self, "_glm54_cmp_moe", False)
+            and self._cmp_moe_streams is not None
+            and moe_decode_forward()
+            and not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.size(0) <= 128
+            and not self.use_ep_shared_allreduce
+            and not self.use_unified_tp_allreduce
+            and all(no_module_hooks(module) for module in self.modules())
+        ):
+            kwargs = {}
+            if x_fp8 is not None and x_scale is not None:
+                kwargs.update(x_fp8=x_fp8, x_scale=x_scale)
+            routed, shared = self._cmp_moe_streams.run(
+                lambda: self._forward_routed(hidden_states),
+                lambda: self.shared_expert(hidden_states, **kwargs),
+                (hidden_states, x_fp8, x_scale),
+            )
+            return routed + shared
+        return super().forward(hidden_states, x_fp8=x_fp8, x_scale=x_scale)
+
     def forward_prepacked(
         self,
         hidden_states: torch.Tensor,
@@ -365,7 +448,7 @@ class Glm5MoeLayer(GenericMoeLayer):
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
-            and 0 < hidden_states.size(0) <= 32
+            and 0 < hidden_states.size(0) <= 128
             and no_module_hooks(self)
             and no_module_hooks(self.fused_moe)
             and all(no_module_hooks(module) for module in self.shared_expert.modules())
@@ -606,7 +689,10 @@ class Glm5MoeDecoderLayer(nn.Module):
         clone.self_attn.layer_idx = layer_idx
         clone.self_attn.indexer = None
         clone.self_attn.has_indexer = False
-        clone.cmp = None
+        clone.cmp = (
+            self.cmp.clone_for_layer_repeat(layer_idx, clone.self_attn)
+            if self.cmp is not None else None
+        )
         return clone
 
     def _wait_kv_prefetch_before_moe(self, fmha_impl) -> None:
@@ -671,6 +757,8 @@ class Glm5MoeDecoderLayer(nn.Module):
         kv_cache: Optional[LayerKVCache],
         prev_topk_indices: Optional[torch.Tensor],
         force_reuse_topk_indices: bool = False,
+        loop_pass1_cache: Optional[LayerKVCache] = None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> DecodeLayerOutput:
         """Run the GLM5 CMP attention and MoE preparation path."""
         cmp = self.cmp
@@ -684,23 +772,34 @@ class Glm5MoeDecoderLayer(nn.Module):
         )
         # Prepare MLA inputs with internal streams and PDL. MTP reuse layers
         # consume the TopK indices produced by the seed model.
-        output_residual, mla_query, topk_indices = cmp.mla_prologue(
+        if loop_pass1_cache is not None or loop_swa_inputs is not None:
+            if loop_pass1_cache is None or loop_swa_inputs is None or not force_reuse_topk_indices:
+                raise RuntimeError("loop CMP requires both banks and reused Pass1 TopK")
+        prologue = cmp.mla_prologue(
             hidden_states,
             residual,
             default_fmha,
             default_cache,
             prev_topk_indices,
             reuse_topk_indices=force_reuse_topk_indices,
+            loop_swa_inputs=loop_swa_inputs,
             indexer_fmha_impl=fmha_impl["indexer_kv"],
             indexer_kv_cache=(
                 kv_cache.get("indexer_kv") if kv_cache is not None else None
             ),
         )
 
-        # Run RTP's existing FlashMLA interface explicitly.
-        mla_output = cmp.sparse_mla(
-            mla_query, topk_indices, default_fmha, default_cache
-        )
+        if loop_pass1_cache is not None:
+            output_residual, mla_query, topk_indices, (extra_cache, plan) = prologue
+            implementation = cmp._attention_impl(default_fmha)
+            mla_output = implementation._attend_prepared_loop_banks(
+                mla_query, loop_pass1_cache, topk_indices, extra_cache, plan
+            )
+        else:
+            output_residual, mla_query, topk_indices = prologue
+            mla_output = cmp.sparse_mla(
+                mla_query, topk_indices, default_fmha, default_cache
+            )
 
         # Dense or unsupported MoE prepacking returns four None values and
         # falls back to the regular MLP/MoE path below.
@@ -757,6 +856,8 @@ class Glm5MoeDecoderLayer(nn.Module):
                 kv_cache,
                 prev_topk_indices,
                 force_reuse_topk_indices=force_reuse_topk_indices,
+                loop_pass1_cache=loop_pass1_cache,
+                loop_swa_inputs=loop_swa_inputs,
             )
 
         quantized_input = {}
@@ -870,6 +971,24 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 lambda source, idx: source.clone_for_layer_repeat(idx),
             )
         )
+        # Layers execute sequentially and each projection fork joins before
+        # returning. Reuse one model-owned side stream so graph allocations
+        # can be recycled across layers instead of belonging to many streams.
+        projection_streams = None
+        moe_streams = None
+        for layer in self.layers:
+            if getattr(getattr(layer, "mlp", None), "_glm54_cmp_moe", False):
+                streams = getattr(layer.mlp, "_cmp_moe_streams", None)
+                if streams is not None:
+                    if moe_streams is None:
+                        moe_streams = streams
+                    layer.mlp._cmp_moe_streams = moe_streams
+            attention = layer.self_attn
+            streams = getattr(attention, "_glm54_projection_streams", None)
+            if streams is not None:
+                if projection_streams is None:
+                    projection_streams = streams
+                attention._glm54_projection_streams = projection_streams
         if getattr(self.config, "_glm5_loop_allow_eager_decode_chunking", False):
             capacities = []
             for layer in self.layers:
@@ -1141,6 +1260,12 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 layer_reuses_topk = force_reuse_topk_indices
                 loop_attention = {}
                 in_pass2 = loop_gates is not None and pass2_start <= idx < pass2_end
+                if in_pass2 and idx == pass2_start:
+                    enable_cmp = cmp_available and should_enable_glm5_cmp(
+                        self.layers, pass2_end, hidden_states, default_fmha,
+                        self.kv_cache, force_reuse_topk_indices=True,
+                        first_layer_idx=idx, cache_tag=GLM5_LOOP_SWA_TAG,
+                    )
                 if loop_gates is not None and idx == pass2_end:
                     # Coda evaluates CMP separately from the loop region.
                     enable_cmp = cmp_available and should_enable_glm5_cmp(
@@ -1202,7 +1327,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                         fmha_impl,
                         kv_cache=caches,
                         prev_topk_indices=layer_topk,
-                        enable_cmp=enable_cmp and not in_pass2,
+                        enable_cmp=enable_cmp,
                         force_reuse_topk_indices=layer_reuses_topk,
                         **loop_attention,
                     )

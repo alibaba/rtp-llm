@@ -88,6 +88,7 @@ class Glm54PdvProfileTest(unittest.TestCase):
             self.assertEqual(backend["--prefill_cp_kv_cache_sharded"], "1")
             self.assertEqual(backend["--fp8_kv_cache"], "1")
         for key in (
+            "RTP_LLM_GLM5_CMP",
             "RTP_LLM_STREAM_ASYNC",
             "RTP_LLM_DROP_BROAD_SYNC",
             "RTP_LLM_DEVICE_INPUT",

@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/DecodePerfMode.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
@@ -381,6 +382,63 @@ TEST_F(NormalEngineTest, testDecodeWarmupReserveTokensAreConvertedToBlocksAfterA
         NormalEngine::warmUpReservedBlockCount(/*seq_len=*/1, /*reserve_tokens=*/1, /*tokens_per_block=*/0));
     EXPECT_ANY_THROW(NormalEngine::warmUpReservedBlockCount(
         std::numeric_limits<size_t>::max(), /*reserve_tokens=*/1, /*tokens_per_block=*/8));
+}
+
+TEST(NormalEnginePolicyTest, testDecodeOnlyPerfRejectsUnsupportedConfigurations) {
+    EngineInitParams params;
+    { autil::EnvGuard off("RTP_LLM_DECODE_ONLY_PERF", "0"); EXPECT_FALSE(decodeOnlyPerfMode(params)); }
+    autil::EnvGuard on("RTP_LLM_DECODE_ONLY_PERF", "1");
+    params.runtime_config.use_batch_decode_scheduler = true;
+    params.runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type = 0;
+    params.parallelism_config.tp_size = params.parallelism_config.pp_size = 1;
+    params.parallelism_config.role_type = params.pd_sep_config.role_type = RoleType::PDFUSION;
+    params.model_config_.model_type = "glm_5";
+    params.sp_config.type = SP_TYPE_MTP;
+    EXPECT_TRUE(decodeOnlyPerfMode(params));
+    params.runtime_config.use_batch_decode_scheduler = false;
+    EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.runtime_config.use_batch_decode_scheduler = true;
+    params.runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type = 1;
+    EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type = 0;
+    params.parallelism_config.tp_size = 2; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.parallelism_config.tp_size = 1;
+    params.parallelism_config.pp_size = 2; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.parallelism_config.pp_size = 1;
+    params.parallelism_config.role_type = RoleType::DECODE; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.parallelism_config.role_type = RoleType::PDFUSION;
+    params.pd_sep_config.role_type = RoleType::DECODE; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.pd_sep_config.role_type = RoleType::PDFUSION;
+    params.model_config_.model_type = "other"; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+    params.model_config_.model_type = "glm_5";
+    params.sp_config.type = SP_TYPE_EAGLE; EXPECT_ANY_THROW(decodeOnlyPerfMode(params));
+}
+
+TEST_F(NormalEngineTest, testDecodeOnlyPerfPadsEmptyRanksWithDecodeOnly) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.dp_size = 8;
+    engine->pd_sep_config.role_type = RoleType::PDFUSION;
+    engine->sp_config.type = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle = 5;
+    EngineInitParams proposal_params;
+    proposal_params.model_id = 0;
+    proposal_params.model_config_ = engine->model_config_;
+    proposal_params.sp_config = engine->sp_config;
+    engine->propose_params_ = makeLocalProposalParams(proposal_params);
+    engine->decode_only_perf_ = true;
+    std::list<GenerateStreamPtr> streams;
+    engine->mayAddFakeStream(streams);
+    ASSERT_EQ(streams.size(), 1u);
+    EXPECT_TRUE(streams.front()->isFakeStream());
+    EXPECT_FALSE(streams.front()->isContextStream());
+    EXPECT_EQ(streams.front()->getSPOutputBuffer()->propose_step, 5);
+    auto original = streams.front();
+    engine->mayAddFakeStream(streams);
+    ASSERT_EQ(streams.size(), 1u);
+    EXPECT_EQ(streams.front(), original);
+    streams.front()->setIsContextStream(true);
+    EXPECT_ANY_THROW(engine->mayAddFakeStream(streams));
 }
 
 TEST(NormalEnginePolicyTest, testBatchDecodeSchedulerCannotSuppressMultiDpMtpFakePrefill) {

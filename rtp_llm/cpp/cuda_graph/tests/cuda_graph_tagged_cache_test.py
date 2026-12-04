@@ -215,6 +215,45 @@ class HostPartitionModel(TaggedSequenceLengthModel):
         return self.impls
 
 
+class DeviceMetadataPrepare:
+    def __init__(self):
+        self.host_tables = []
+
+    def requires_cuda_graph_host_metadata(self, inputs):
+        return False
+
+    def prepare_cuda_graph(self, inputs):
+        # Observe the CPU staging mirror for this test only; graph outputs
+        # below consume device tables/lengths exclusively.
+        self.host_tables.append(inputs.kv_cache_kernel_block_id.clone())
+
+
+class DeviceMetadataModel(TaggedBlockTableModel):
+    def __init__(self, host_consumer=False):
+        self.impls = {tag: DeviceMetadataPrepare() for tag in GROUP_TAGS}
+        if host_consumer:
+            self.impls["aux"] = HostPartitionPrepare()
+
+    def prepare_fmha_impl(self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None):
+        return self.impls
+
+
+    def forward(self, inputs, fmha_impl=None):
+        groups = inputs.attention_inputs
+        full = groups["full"]
+        prefix = full.prefix_lengths_device
+        if prefix is None:
+            prefix = full.prefix_lengths.cuda()
+        width = 2 if full.is_target_verify else 1
+        signature = torch.stack((
+            groups["full"].kv_cache_kernel_block_id_device.sum(),
+            groups["aux"].kv_cache_kernel_block_id_device.sum(),
+            prefix.sum(),
+            (full.sequence_lengths_plus_1_device - width).sum(),
+        )).to(inputs.input_hiddens.dtype)
+        return PyModelOutputs(inputs.input_hiddens + signature)
+
+
 class LinearReplayMetadataModel:
     """Expose all live Verify rows and any stale graph bucket tail."""
 
@@ -1422,6 +1461,116 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 snapshot, expected_signature.unsqueeze(0).expand_as(snapshot)
             )
 
+    def test_device_only_graph_prepare_keeps_live_tables_without_host_copy(self):
+        for target in (False, True):
+            model = DeviceMetadataModel()
+            runner = CudaGraphRunner()
+            runner.init_decode(
+                model, HIDDEN_SIZE, 64, KERNEL_BLOCK_TABLE_WIDTH, [1, 4],
+                GROUP_TAGS, target, 2 if target else 1,
+            )
+            for batch, block in ((4, 3), (2, 7), (1, 2), (3, 11)):
+                inputs = (
+                    _build_target_verify_inputs(
+                        GROUP_TAGS, {"full": block, "aux": block + 1},
+                        batch_size=batch, query_len=2, prefix_len=13,
+                    ) if target else _build_decode_inputs(
+                        GROUP_TAGS, {"full": block, "aux": block + 1}, batch_size=batch,
+                    )
+                )
+                groups = inputs.attention_inputs
+                for attention in groups.values():
+                    attention.input_lengths = attention.input_lengths.cuda()
+                    attention.prefix_lengths = attention.prefix_lengths.cuda()
+                    attention.sequence_lengths = attention.sequence_lengths.cuda()
+                    attention.kv_cache_kernel_block_id = attention.kv_cache_kernel_block_id_device
+                inputs.attention_inputs = groups
+                expected = model.forward(inputs).hidden_states.clone()
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                    self.assertTrue(runner.prepare(inputs))
+                scopes = {event.key for event in prof.key_averages()}
+                self.assertNotIn("cuda_graph.prepareAttentionInputs(host_mirror_copy)", scopes)
+                self.assertNotIn("stridedCopyHost(D2H)", scopes)
+                actual = runner.forward(inputs).hidden_states
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.version.cuda and hasattr(torch.cuda, "_sleep"), "requires CUDA delay")
+    def test_device_prepare_orders_prior_replay_without_cpu_wait_and_retains_sources(self):
+        if not any(os.environ.get(k) == "1" for k in ("RTP_LLM_STREAM_ASYNC", "RTP_LLM_MTP_ASYNC_PREPARE")):
+            self.skipTest("device async preparation disabled")
+        model = DeviceMetadataModel()
+        runner = CudaGraphRunner()
+        runner.init_decode(model, HIDDEN_SIZE, 64, KERNEL_BLOCK_TABLE_WIDTH,
+                           [2], GROUP_TAGS, True, 2)
+        main = torch.cuda.current_stream()
+        prep = torch.cuda.Stream()
+        first = _build_target_verify_inputs(GROUP_TAGS, {"full": 2, "aux": 3},
+                                            batch_size=2, query_len=2, prefix_len=7)
+        second = _build_target_verify_inputs(GROUP_TAGS, {"full": 5, "aux": 7},
+                                             batch_size=2, query_len=2, prefix_len=11)
+        second_groups = second.attention_inputs
+        for attention in second_groups.values():
+            attention.input_lengths = attention.input_lengths.cuda()
+            attention.prefix_lengths = attention.prefix_lengths.cuda()
+            attention.kv_cache_kernel_block_id = attention.kv_cache_kernel_block_id_device
+        second.attention_inputs = second_groups
+        expected_first = model.forward(first).hidden_states.clone()
+        expected_second = model.forward(second).hidden_states.clone()
+        self.assertTrue(runner.prepare(first))
+        torch.cuda.synchronize()
+        torch.cuda._sleep(50_000_000)
+        actual_first = runner.forward(first).hidden_states.clone()
+        with torch.cuda.stream(prep):
+            # Inputs were initialized before the synchronize above. Only the
+            # runner's forward event may order this new write after old replay.
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                self.assertTrue(runner.prepare(second, skip_forward_event_sync=False))
+            ready = torch.cuda.Event()
+            ready.record()
+        scopes = {event.key for event in prof.key_averages()}
+        self.assertIn("cuda_graph.prepareAttentionInputs(block_forward_event)", scopes)
+        self.assertNotIn("cuda_graph.prepareAttentionInputs(wait_forward_event)", scopes)
+        self.assertNotIn("cuda_graph.prepareAttentionInputs(wait_host_mirror_d2h)", scopes)
+        # Release metadata owned by the producer stream before prep's fused
+        # D2D has executed. Force same-size producer allocations to exercise
+        # caching-allocator reuse; recordStream must keep old sources alive.
+        token_ids, hiddens = second.input_ids, second.input_hiddens
+        del second_groups, attention, second
+        churn = [torch.full((2, 2), 999, device="cuda", dtype=torch.int32) for _ in range(64)]
+        main.wait_event(ready)
+        replay = _build_target_verify_inputs(GROUP_TAGS, {"full": 0, "aux": 0},
+                                             batch_size=2, query_len=2, prefix_len=0)
+        replay.input_ids, replay.input_hiddens = token_ids, hiddens
+        actual_second = runner.forward(replay).hidden_states.clone()
+        torch.testing.assert_close(actual_first, expected_first, rtol=0, atol=0)
+        torch.testing.assert_close(actual_second, expected_second, rtol=0, atol=0)
+
+    def test_one_host_backend_preserves_mirrors_for_all_tagged_groups(self):
+        model = DeviceMetadataModel(host_consumer=True)
+        runner = CudaGraphRunner()
+        runner.init_decode(model, HIDDEN_SIZE, 64, KERNEL_BLOCK_TABLE_WIDTH,
+                           [2], GROUP_TAGS, True, 2)
+        inputs = _build_target_verify_inputs(
+            GROUP_TAGS, {"full": 3, "aux": 9}, batch_size=2, query_len=2, prefix_len=17,
+        )
+        groups = inputs.attention_inputs
+        for attention in groups.values():
+            attention.input_lengths = attention.input_lengths.cuda()
+            attention.prefix_lengths = attention.prefix_lengths.cuda()
+            attention.kv_cache_kernel_block_id = attention.kv_cache_kernel_block_id_device
+        inputs.attention_inputs = groups
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            self.assertTrue(runner.prepare(inputs))
+        scopes = {event.key for event in prof.key_averages()}
+        self.assertIn("cuda_graph.prepareAttentionInputs(host_mirror_copy)", scopes)
+        self.assertEqual(model.impls["aux"].snapshots[-1], ([2, 2], [0, 2, 4]))
+        host_table = model.impls["full"].host_tables[-1]
+        live_table = inputs.attention_inputs["full"].kv_cache_kernel_block_id_device.cpu()
+        torch.testing.assert_close(host_table[:, :live_table.shape[1]], live_table)
+        self.assertEqual(int(host_table[:, live_table.shape[1]:].sum()), 0)
+        torch.testing.assert_close(runner.forward(inputs).hidden_states,
+                                   model.forward(inputs).hidden_states, rtol=0, atol=0)
+
     def test_prefill_device_metadata_refreshes_host_partition(self) -> None:
         model = HostPartitionModel()
         runner = CudaGraphRunner()
@@ -2350,6 +2499,34 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 attention.mtp_indexer_seed_rows = rows
             inputs.attention_inputs = tagged
             self._assert_replay_signature(runner, inputs, expected)
+
+    def test_prefill_rebinds_mtp_seed_rows_after_early_prepare(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_prefill(
+            MtpSeedRowsModel(), 4, 24, KERNEL_BLOCK_TABLE_WIDTH,
+            [6, 24], HIDDEN_SIZE, GROUP_TAGS,
+        )
+        # Prepare with verify-start rows, then replace them with the distinct
+        # last-accepted rows. Exercise padding and a later batch expansion too.
+        for accepted in ([1, 3, 5, 6], [2], [6, 1, 4], [1, 1, 1, 1]):
+            with self.subTest(accepted=accepted):
+                inputs = _build_prefill_inputs(
+                    GROUP_TAGS, {"full": 2, "aux": 1}, seq_len=[6] * len(accepted)
+                )
+                starts = torch.arange(len(accepted), device="cuda", dtype=torch.int32) * 6
+                tagged = inputs.attention_inputs
+                for attention in tagged.values():
+                    attention.mtp_indexer_seed_rows = starts
+                inputs.attention_inputs = tagged
+                self.assertTrue(runner.canRun(inputs))
+                runner.prepareAttentionInputs(inputs)
+                final_rows = starts + torch.tensor(accepted, device="cuda", dtype=torch.int32) - 1
+                tagged = inputs.attention_inputs
+                for attention in tagged.values():
+                    attention.mtp_indexer_seed_rows = final_rows
+                inputs.attention_inputs = tagged
+                expected = sum(6 * i + n - 1 for i, n in enumerate(accepted))
+                self._assert_replay_signature(runner, inputs, expected)
 
     def test_decode_clears_hidden_rows_after_batch_shrink(self) -> None:
         runner = CudaGraphRunner()

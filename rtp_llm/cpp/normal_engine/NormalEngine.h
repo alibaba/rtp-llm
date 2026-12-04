@@ -61,6 +61,7 @@ private:
                                                                      size_t               temporary_block_num);
 #endif
 
+    bool                            decode_only_perf_ = false;
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;

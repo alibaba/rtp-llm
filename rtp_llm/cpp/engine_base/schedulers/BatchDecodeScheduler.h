@@ -38,8 +38,10 @@ public:
                          const kmonitor::MetricsReporterPtr     metrics_reporter,
                          int                                    dp_rank                 = 0,
                          std::chrono::milliseconds              allocation_wait_timeout = std::chrono::seconds(30),
-                         std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now):
-        allocation_wait_timeout_(allocation_wait_timeout), now_(std::move(now)) {
+                         std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now,
+                         int dp_size = 1, bool decode_only_perf = false):
+        allocation_wait_timeout_(allocation_wait_timeout), now_(std::move(now)), dp_size_(dp_size),
+        decode_only_perf_(decode_only_perf) {
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
@@ -51,6 +53,10 @@ public:
     // Reject inputs longer than the KV cache can hold; mark the stream errored so the caller
     // sees the failure via collectStreamOutput / pollStreamOutput. Mirrors FIFOScheduler.
     bool checkInputLength(const GenerateStreamPtr& stream) {
+        if (decode_only_perf_ && isPrefillOnly(stream)) {
+            stream->reportError(ErrorCode::INVALID_PARAMS, "decode-only perf rejects prefill-only requests");
+            return false;
+        }
         if (cache_manager_ && stream->inputLength() > cache_manager_->maxAvailableTokensNum()) {
             stream->reportError(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN,
                                 "input len " + std::to_string(stream->inputLength())
@@ -145,6 +151,9 @@ public:
         }
         if (config.mode_ != "decode" && config.mode_ != "prefill") {
             return absl::InvalidArgumentError("BatchDecodeScheduler mode must be decode or prefill");
+        }
+        if (decode_only_perf_ && config.mode_ != "decode") {
+            return absl::InvalidArgumentError("decode-only perf cannot switch to prefill mode");
         }
         if (cache_manager_) {
             const auto& cache  = cache_manager_->cacheConfig();
@@ -330,7 +339,12 @@ public:
 
     absl::StatusOr<ScheduleOutput> schedule() override {
         std::unique_lock<std::mutex> lock(lock_);
-        cond_.wait_for(lock, std::chrono::seconds(30), [this] {
+        // NormalEngine adds DP placeholder streams after schedule() returns.
+        // A locally finished rank must keep participating while peers still
+        // decode (unforced MTP can finish in different iteration counts).
+        // Match FIFOScheduler's DP polling bound without changing admission.
+        const auto idle_wait = dp_size_ > 1 ? std::chrono::milliseconds(10) : std::chrono::milliseconds(30000);
+        cond_.wait_for(lock, idle_wait, [this] {
             return stop_requested_.load() || waiting_streams_.size() >= batch_size_ || running_streams_.size() > 0
                    || !loading_cache_streams_.empty() || (draining_mixed_modes_ && !waiting_streams_.empty());
         });
@@ -445,6 +459,8 @@ private:
     int                                                          dp_rank_ = 0;
     const std::chrono::milliseconds                              allocation_wait_timeout_;
     const std::function<std::chrono::steady_clock::time_point()> now_;
+    const int                                                   dp_size_;
+    const bool                                                  decode_only_perf_;
 };
 
 }  // namespace rtp_llm

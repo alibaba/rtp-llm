@@ -406,6 +406,11 @@ class IndexerOp(nn.Module):
             min(max(int(max_seq_len), 1), logits.shape[1]),
         )
         if canonicalize:
+            if self.indexer_fused_topk:
+                from .indexer_launch_fusion import try_canonicalize_topk_
+
+                if try_canonicalize_topk_(output):
+                    return
             output.copy_(_canonicalize_topk_indices(output))
 
     def _run_prefill_topk(

@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
+#include "rtp_llm/cpp/normal_engine/DecodePerfMode.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
@@ -623,6 +624,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         params.parallelism_config.tp_rank == 0 && !warm_up ? metrics_reporter_ : nullptr)),
     warm_up_(warm_up),
     role_type_(params.pd_sep_config.role_type),
+    decode_only_perf_(decodeOnlyPerfMode(params)),
     collect_metrics_stream_(cuda_graph::graphGetStreamFromPool(true)),
     target_verify_prepare_runner_(cuda_graph::graphGetStreamFromPool(true), false),
     draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(false), false),
@@ -2209,6 +2211,18 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
     mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg);
     if (is_block_draft_) {
         batch_stream_processor_->expandDSparkTargetVerifyPositionIdsFromProposal(model_input_copy);
+    } else if (propose_step_ > 1 && model_input_copy.combo_position_ids.defined()
+               && model_input_copy.combo_position_ids.numel() > 0) {
+        // Ordinary draft input has one position row per request, while early
+        // target prepare already uses gamma+1 token rows. Expand each axis
+        // from the synchronized draft base without reading mutable host state.
+        // One-step speculation already carries both verify rows.
+        RTP_LLM_CHECK_WITH_INFO(batch_size > 0
+                                   && model_input_copy.combo_position_ids.numel() % batch_size == 0,
+                               "async MTP position rows do not match batch size");
+        auto bases = toCudaInt32WithHostHold(model_input_copy.combo_position_ids, buffer_holder_)
+                         .reshape({static_cast<int64_t>(batch_size), -1});
+        model_input_copy.combo_position_ids = mtp::expandDSparkPositionIds(bases, propose_step_ + 1);
     }
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_target_verify_input)");
@@ -2267,6 +2281,9 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
     model_input_copy.sequence_lengths =
         torch::empty({0}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
     model_input_copy.is_target_verify = true;
+    // Both metadata branches above fill every request with gamma+1 rows.
+    // Grouped-indexer graphs require this same guarantee in early prepare.
+    model_input_copy.uniform_verify_lengths = true;
     ensureModelInputsOnCuda(model_input_copy, "decode.target_prepare");
 
     // Device-first inputs are produced on the main stream; the async prepare
@@ -2289,7 +2306,13 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
 }
 
 void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection) {
-    if (mtp_indexer_share_enabled_) {
+    // Fixed-width draft extend has the verify attention geometry. Its seed
+    // rows are acceptance-dependent and are rebound immediately before forward.
+    // Compact requests and a shared draft wrapper still need synchronous prepare.
+    if (mtp_indexer_share_enabled_
+        && (!sp_prefill_draft_model_
+            || sp_prefill_draft_model_.get() == draft_model_.get()
+            || batch_stream_processor_->draftInputLayout() != mtp::DraftInputLayout::FIXED_WIDTH)) {
         return;
     }
     if (post_rejection) {
@@ -3144,7 +3167,10 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
     // step forward
     int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
-    if (role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION) {
+    if (decode_only_perf_ && !prefill_streams.empty()) {
+        return absl::InvalidArgumentError("decode-only perf received prefill streams");
+    }
+    if (!decode_only_perf_ && (role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)) {
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
     }
 

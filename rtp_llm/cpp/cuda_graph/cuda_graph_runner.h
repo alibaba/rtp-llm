@@ -181,6 +181,7 @@ public:
     void           capturePrefill();
     void           captureDecodeOneBatchSize(int bs);
     void           capturePrefillOneSeqLen(int seq_len);
+    bool           requiresHostAttentionMetadata(const PyModelInputs& inputs, const CudaGraphState& state) override;
     void           prepareInputs(const PyModelInputs& inputs, CudaGraphState& state);
     void           prepareInputData(const PyModelInputs& inputs, CudaGraphState& state);
     void           prepareAttentionInputs(const PyModelInputs& inputs,

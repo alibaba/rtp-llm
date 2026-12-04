@@ -159,3 +159,37 @@ def try_write_topk(
         BLOCK=256,
     )
     return True
+
+
+@triton.jit
+def _canonicalize_topk_inplace_kernel(
+    X, W: tl.constexpr, RS: tl.constexpr, SENTINEL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK).to(tl.int64)
+    value = tl.load(X + row * RS + col, col < W, other=-1)
+    value = tl.sort(tl.where(value >= 0, value, SENTINEL), descending=False)
+    value = tl.where(value == SENTINEL, -1, value)
+    tl.store(X + row * RS + col, value, col < W)
+
+
+def try_canonicalize_topk_(indices: torch.Tensor) -> bool:
+    """Canonicalize independent integer rows with the exact Torch sentinel rule."""
+    if not (
+        indices.is_cuda
+        and indices.dtype in (torch.int32, torch.int64)
+        and indices.ndim == 2
+        and indices.shape[1] <= 2048
+        and indices.stride(1) == 1
+        and indices.stride(0) >= indices.shape[1]
+    ):
+        return False
+    if not indices.numel():
+        return True
+    _canonicalize_topk_inplace_kernel[(indices.shape[0],)](
+        indices, indices.shape[1], indices.stride(0), torch.iinfo(indices.dtype).max,
+        BLOCK=triton.next_power_of_2(indices.shape[1]),
+        num_warps=16 if indices.shape[1] >= 1024 else 4,
+    )
+    return True

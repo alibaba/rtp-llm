@@ -18,6 +18,23 @@ inline constexpr uint32_t kMaxNumTie = base::TopKConfig::kMaxNumTie;
 inline constexpr uint32_t kRadixSize = base::TopKConfig::kRadixSize;
 inline constexpr uint32_t kWarpSize  = base::kWarpSize;
 
+// Stable boundary refinement frequently sees many identical score/index
+// radix digits. Combine equal-address increments within each active warp;
+// preserve unique returned offsets for candidate/output reservation.
+SGL_DEVICE uint32_t warp_aggregated_atomic_add(uint32_t* counter, uint32_t increment) {
+    const uint32_t active = __activemask();
+    const uint32_t peers = __match_any_sync(active, reinterpret_cast<unsigned long long>(counter));
+    const uint32_t lane = threadIdx.x % kWarpSize;
+    const int leader = __ffs(peers) - 1;
+    uint32_t base = 0;
+    if (lane == static_cast<uint32_t>(leader)) {
+        base = atomicAdd(counter, __popc(peers) * increment);
+    }
+    base = __shfl_sync(peers, base, leader);
+    const uint32_t earlier = peers & ((1u << lane) - 1u);
+    return base + __popc(earlier) * increment;
+}
+
 // Keep the exact score ordering identical to
 // dsv4_top_k_per_row_prefill::make_deterministic_sort_key(). In particular,
 // +0 (0x80000000) ranks above -0 (0x7fffffff); only bitwise-equal scores reach
@@ -50,7 +67,7 @@ SGL_DEVICE uint32_t radix_select_problem(const TopKProblem&                     
             const float    value = problem.in[idx];
             const uint32_t key   = key_fn(value, idx);
             if (predicate(value, idx) && (key & mask) == prefix) {
-                atomicAdd(&smem->histogram[0][(key >> shift) & 0xffu], 1u);
+                warp_aggregated_atomic_add(&smem->histogram[0][(key >> shift) & 0xffu], 1u);
             }
         }
         __syncthreads();
@@ -379,27 +396,81 @@ SGL_DEVICE void stable_exact_boundary_scan_topk(const TopKProblem&              
         }
         return in_threshold_bin<kHistBits>(value, threshold_bin);
     };
-    const uint32_t threshold_score_key = radix_select_problem(
-        problem, remaining_topk, smem, in_interval, [](float value, uint32_t) { return stable_score_key(value); });
-
-    if (tx == 0) {
-        smem->counter       = 0;
-        smem->counter_final = 0;
-    }
-    __syncthreads();
-    for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
+    // Repeated scores dominate the overflow path (including test-only KV).
+    // Probe an exact key, then prove its rank over the entire valid interval;
+    // sampling alone never decides membership. Mixed rows retain radix select.
+    uint32_t threshold_score_key = 0;
+    bool pivot_ready = false;
+    for (uint32_t sample = 0; sample < 4; ++sample) {
+        const uint32_t idx = (uint64_t(problem.seq_len) * sample) / 4;
         const float value = problem.in[idx];
-        if (!in_interval(value, idx)) {
-            continue;
-        }
-        const uint32_t key = stable_score_key(value);
-        if (key > threshold_score_key) {
-            atomicAdd(&smem->counter, 1u);
-        } else if (key == threshold_score_key) {
-            atomicAdd(&smem->counter_final, 1u);
+        if (!pivot_ready && in_interval(value, idx)) {
+            threshold_score_key = stable_score_key(value);
+            pivot_ready = true;
         }
     }
-    __syncthreads();
+    if (pivot_ready) {
+        if (tx == 0) { smem->counter = 0; smem->counter_final = 0; smem->match._pad = 0xffffffffu; }
+        __syncthreads();
+        uint32_t above = 0, equal = 0, first_equal = 0xffffffffu;
+        for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
+            const float value = problem.in[idx];
+            if (in_interval(value, idx)) {
+                const uint32_t key = stable_score_key(value);
+                above += key > threshold_score_key;
+                equal += key == threshold_score_key;
+                if (key == threshold_score_key) first_equal = min(first_equal, idx);
+            }
+        }
+        for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+            above += __shfl_down_sync(0xffffffffu, above, offset);
+            equal += __shfl_down_sync(0xffffffffu, equal, offset);
+            first_equal = min(first_equal, __shfl_down_sync(0xffffffffu, first_equal, offset));
+        }
+        if (tx % kWarpSize == 0) {
+            atomicAdd(&smem->counter, above);
+            atomicAdd(&smem->counter_final, equal);
+            atomicMin(&smem->match._pad, first_equal);
+        }
+        __syncthreads();
+        pivot_ready = smem->counter < remaining_topk
+                      && smem->counter + smem->counter_final >= remaining_topk;
+        __syncthreads();
+    }
+    if (!pivot_ready) {
+        threshold_score_key = radix_select_problem(
+            problem, remaining_topk, smem, in_interval,
+            [](float value, uint32_t) { return stable_score_key(value); });
+    }
+
+    if (!pivot_ready) {
+        if (tx == 0) {
+            smem->counter       = 0;
+            smem->counter_final = 0;
+            smem->match._pad = 0xffffffffu;
+        }
+        __syncthreads();
+        uint32_t first_equal = 0xffffffffu;
+        for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
+            const float value = problem.in[idx];
+            if (!in_interval(value, idx)) {
+                continue;
+            }
+            const uint32_t key = stable_score_key(value);
+            if (key > threshold_score_key) {
+                warp_aggregated_atomic_add(&smem->counter, 1u);
+            } else if (key == threshold_score_key) {
+                warp_aggregated_atomic_add(&smem->counter_final, 1u);
+                first_equal = min(first_equal, idx);
+            }
+        }
+        for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+            first_equal = min(first_equal, __shfl_down_sync(0xffffffffu, first_equal, offset));
+        }
+        if (tx % kWarpSize == 0) atomicMin(&smem->match._pad, first_equal);
+        __syncthreads();
+    }
+    const uint32_t first_equal = smem->match._pad;
     const uint32_t exact_above = smem->counter;
     const uint32_t exact_equal = smem->counter_final;
     const uint32_t need_equal  = remaining_topk - exact_above;
@@ -415,7 +486,7 @@ SGL_DEVICE void stable_exact_boundary_scan_topk(const TopKProblem&              
     for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
         const float value = problem.in[idx];
         if (in_interval(value, idx) && stable_score_key(value) > threshold_score_key) {
-            const uint32_t pos = atomicAdd(&smem->counter, 1u);
+            const uint32_t pos = warp_aggregated_atomic_add(&smem->counter, 1u);
             problem.emit(output_base + pos, idx);
         }
     }
@@ -429,35 +500,76 @@ SGL_DEVICE void stable_exact_boundary_scan_topk(const TopKProblem&              
         for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
             const float value = problem.in[idx];
             if (in_interval(value, idx) && stable_score_key(value) == threshold_score_key) {
-                const uint32_t pos = atomicAdd(&smem->counter_final, 1u);
+                const uint32_t pos = warp_aggregated_atomic_add(&smem->counter_final, 1u);
                 problem.emit(output_base + exact_above + pos, idx);
             }
         }
         return;
     }
 
-    const uint32_t threshold_index_key = radix_select_problem(
-        problem,
-        need_equal,
-        smem,
-        [=](float value, uint32_t idx) {
-            return in_interval(value, idx) && stable_score_key(value) == threshold_score_key;
-        },
-        [](float, uint32_t idx) { return 0xffffffffu - idx; });
-
-    if (tx == 0) {
-        smem->counter_final = 0;
-    }
-    __syncthreads();
-    for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
-        const float value = problem.in[idx];
-        if (in_interval(value, idx) && stable_score_key(value) == threshold_score_key
-            && 0xffffffffu - idx >= threshold_index_key) {
-            const uint32_t pos = atomicAdd(&smem->counter_final, 1u);
-            problem.emit(output_base + exact_above + pos, idx);
+    // Equal keys are selected by increasing relative index. A deterministic
+    // block prefix can stop once K are emitted, avoiding four full index-radix
+    // scans when a long row contains a large repeated-score boundary.
+    // Sparse boundaries retain radix selection: walking many nearly empty
+    // tiles would add block barriers without improving the selection work.
+    if (exact_equal < problem.seq_len / 8) {
+        const uint32_t threshold_index_key = radix_select_problem(
+            problem, need_equal, smem,
+            [=](float value, uint32_t idx) {
+                return in_interval(value, idx) && stable_score_key(value) == threshold_score_key;
+            }, [](float, uint32_t idx) { return 0xffffffffu - idx; });
+        if (tx == 0) smem->counter_final = 0;
+        __syncthreads();
+        for (uint32_t idx = tx; idx < problem.seq_len; idx += kBlockSize) {
+            const float value = problem.in[idx];
+            if (in_interval(value, idx) && stable_score_key(value) == threshold_score_key
+                && 0xffffffffu - idx >= threshold_index_key) {
+                const uint32_t pos = warp_aggregated_atomic_add(&smem->counter_final, 1u);
+                problem.emit(output_base + exact_above + pos, idx);
+            }
         }
+        return;
+    }
+    uint32_t selected = 0;
+    for (uint32_t begin = first_equal / kBlockSize * kBlockSize;
+         begin < problem.seq_len && selected < need_equal; begin += kBlockSize) {
+        const uint32_t idx = begin + tx;
+        bool match = false;
+        if (idx < problem.seq_len) {
+            const float value = problem.in[idx];
+            match = in_interval(value, idx) && stable_score_key(value) == threshold_score_key;
+        }
+        const uint32_t prefix = base::TopKConfig::block_exclusive_prefix(
+            uint32_t(match), smem->warp_sum, &smem->total_scratch[0]);
+        const uint32_t count = smem->total_scratch[0];
+        if (match && selected + prefix < need_equal) {
+            problem.emit(output_base + exact_above + selected + prefix, idx);
+        }
+        selected += count;
+        __syncthreads();
     }
 }
+
+// Reuse the GLM5.3 cooperative histogram/collection path while retaining
+// GLM5.4's exact score-bit ordering and smallest-index tie selection.
+struct StableClusterTiePolicy {
+    template<uint32_t Bits>
+    SGL_DEVICE static bool needs_exact(uint32_t threshold) {
+        return needs_exact_coarse_classification<Bits>(threshold);
+    }
+    template<uint32_t Bits>
+    SGL_DEVICE static void exact(const TopKProblem& problem,
+                                 base::TopKConfig::TieHandleSmem* smem,
+                                 uint32_t threshold, uint32_t output_base, bool full_row) {
+        stable_exact_boundary_scan_topk<Bits>(
+            problem, smem, full_row ? (1u << Bits) - 1u : threshold, output_base);
+    }
+    SGL_DEVICE static void handle(const TieValue* ties, const TopKProblem& problem,
+                                  uint32_t output_base, uint32_t count, uint32_t remaining,
+                                  base::TopKConfig::TieHandleSmem* smem) {
+        stable_handle_tie(ties, problem, output_base, count, remaining, smem);
+    }
+};
 
 template<uint32_t kLocalVecs_>
 struct TopKRegister: base::TopKRadixBase<12> {
@@ -632,7 +744,25 @@ struct TopKStreaming: TopKRegister<2> {
         // histogram, so every warp must read this before exact selection starts.
         constexpr uint32_t kNaNBin  = (1u << Base::kHistBits) - 1u;
         const bool         has_nans = smem->histogram[kNaNBin] != 0;
+        const float first = problem.in[0];
+        const bool one_coarse_bin =
+            smem->histogram[base::extract_coarse_bin<Base::kHistBits>(first)] == problem.seq_len;
         Base::find_threshold(problem.topk, problem.seq_len, smem);
+        // A uniform-score row has an exact answer: the first K relative
+        // indices. Only probe rows already known to occupy one coarse bin;
+        // ordinary mixed-score rows do not incur another input scan.
+        if (__builtin_expect(one_coarse_bin, false)) {
+            bool different = false;
+            Base::template for_each_input<kAlignedInput>(problem.in, problem.seq_len, [&](float value, uint32_t) {
+                different |= __float_as_uint(value) != __float_as_uint(first);
+            });
+            if (!__syncthreads_or(different)) {
+                for (uint32_t i = tx; i < problem.topk; i += kBlockSize) {
+                    problem.emit(i, i);
+                }
+                return;
+            }
+        }
         if (__builtin_expect(has_nans, false)) {
             stable_exact_boundary_scan_topk<Base::kHistBits>(problem, &smem->tie.handle, kNaNBin, 0u);
             return;

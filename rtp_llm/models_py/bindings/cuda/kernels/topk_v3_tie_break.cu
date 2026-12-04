@@ -91,7 +91,67 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void main_kernel(const __gr
     }
 }
 
+template<typename Cluster>
+__global__ __launch_bounds__(kBlockSize, kOccupancy)
+void stable_cluster_kernel(const __grid_constant__ Params params) {
+    auto problem = params.problem(blockIdx.x);
+    const uint32_t owner = blockIdx.x % Cluster::kClusterSize;
+    if (problem.seq_len <= problem.topk) {
+        if (blockIdx.y == owner) trivial(problem);
+        return;
+    }
+    __shared__ base::MaxSmem<typename Cluster::Smem> smem;
+    __shared__ int32_t indices[base::TopKConfig::kMaxTopK];
+    auto* destination = problem.out;
+    const auto cluster = cooperative_groups::this_cluster();
+    problem.out = cluster.map_shared_rank(indices, owner);
+    // Ragged row starts may be unaligned even with an aligned row stride.
+    if ((reinterpret_cast<uintptr_t>(problem.in) & 0xfu) == 0u) {
+        Cluster::template forward<false, true, impl::StableClusterTiePolicy>(problem, &smem);
+    } else {
+        Cluster::template forward<false, false, impl::StableClusterTiePolicy>(problem, &smem);
+    }
+    cluster.sync();
+    if (blockIdx.y == owner) {
+        for (uint32_t i = threadIdx.x; i < problem.topk; i += blockDim.x) {
+            destination[i] = problem.out[i];
+        }
+    }
+}
+
+template<uint32_t Size>
+cudaError_t launch_stable_cluster(const Params& params, cudaStream_t stream) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = 1;
+    attr.val.clusterDim.y = Size;
+    attr.val.clusterDim.z = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(params.rows, Size, 1);
+    config.blockDim = dim3(kBlockSize, 1, 1);
+    config.stream = stream;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, stable_cluster_kernel<base::TopKCluster<Size>>, params);
+}
+
 cudaError_t launch_topk(const Params& params, int64_t k, int64_t max_seq_len, cudaStream_t stream) {
+    // Match GLM5.3 topk_v3's long-context cooperative plan. max_seq_len
+    // is the score/table capacity; each row still scans only its valid range.
+    if (max_seq_len > 65536) {
+        if (params.rows <= 16) return launch_stable_cluster<8>(params, stream);
+        if (params.rows <= 36) {
+            return max_seq_len <= 524288 ? launch_stable_cluster<4>(params, stream)
+                                        : launch_stable_cluster<8>(params, stream);
+        }
+        if (params.rows <= 72) {
+            return max_seq_len <= 262144 ? launch_stable_cluster<2>(params, stream)
+                                        : launch_stable_cluster<4>(params, stream);
+        }
+        if (params.rows <= 144 && max_seq_len > 131072) {
+            return launch_stable_cluster<2>(params, stream);
+        }
+    }
     if (max_seq_len <= Register1::kMaxSeqLen && (params.rows <= 32 || k <= 1024)) {
         main_kernel<-1><<<params.rows, kBlockSize, 0, stream>>>(params);
     } else if (max_seq_len <= Register2::kMaxSeqLen) {

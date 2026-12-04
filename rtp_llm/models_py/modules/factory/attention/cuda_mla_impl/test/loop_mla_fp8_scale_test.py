@@ -668,6 +668,140 @@ class Glm54PackedAttentionTest(unittest.TestCase):
             window[1:, :2] = torch.tensor([63, 126], device="cuda")
         return Glm54PackedAttention(), query, cache, reference, indices, window
 
+    def test_vectorized_selected_gather_masks_tail_and_strided_pages_bitwise(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import dequantize_selected_rows
+        _, _, cache, reference, _, _ = self.setup_inputs(1, 4)
+        # Keep page and row strides larger than the logical packed page width.
+        storage = torch.zeros((8, 128, 656), dtype=torch.uint8, device="cuda")
+        strided = storage[::2, ::2]
+        strided.copy_(cache)
+        for source in (cache, strided, strided.unsqueeze(2)):
+            for count in (0, 1, 3, 5, 63, 65, 129):
+                slots = torch.randint(-3, 260, (1, count * 2), device="cuda", dtype=torch.int32)[:, ::2]
+                if count:
+                    slots[0, -1] = 2**31 - 1
+                rows, remapped = dequantize_selected_rows(source, slots)
+                valid = (slots >= 0) & (slots < 256)
+                expected = reference[slots.flatten().clamp(0, 255).long()].clone()
+                expected.masked_fill_(~valid.flatten()[:, None, None], 0)
+                torch.testing.assert_close(rows.view(torch.uint16), expected.view(torch.uint16), rtol=0, atol=0)
+                expected_map = torch.arange(count, device="cuda", dtype=torch.int32).view_as(slots).masked_fill(~valid, -1)
+                torch.testing.assert_close(remapped, expected_map, rtol=0, atol=0)
+
+    def test_fused_valid_rows_matches_integer_reference_and_graph_updates(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import (
+            _valid_selected_rows,
+        )
+        for device in ("cpu", "cuda"):
+            for dtype in (torch.int32, torch.int64):
+                for rows, width, second_width in ((0, 0, 0), (3, 0, 5), (3, 5, 0), (10, 2048, 128), (20, 7, 129)):
+                    a_storage = torch.randint(-3, 9, (rows, width * 2), device=device, dtype=dtype)
+                    b_storage = torch.randint(-3, 9, (rows, second_width * 2), device=device, dtype=dtype)
+                    a, b = a_storage[:, ::2], b_storage[:, ::2]
+                    if rows:
+                        a[0].fill_(-1)
+                        b[0].fill_(2**31 - 1)
+                    for other in (None, b):
+                        for limit in (0, 6, 2**31 + 1):
+                            expected = ((a >= 0) & (a < limit)).any(1)
+                            if other is not None:
+                                expected |= ((other >= 0) & (other < 6)).any(1)
+                            actual = _valid_selected_rows(a, limit, other, 6)
+                            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        a = torch.full((20, 2048), -1, device="cuda", dtype=torch.int32)
+        b = torch.full((20, 128), -1, device="cuda", dtype=torch.int64)
+        _valid_selected_rows(a, 4096, b, 256)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = _valid_selected_rows(a, 4096, b, 256)
+        for bank in (a, b, a, b):
+            a.fill_(-1); b.fill_(-1)
+            bank[::2, -1] = 0
+            graph.replay()
+            expected = ((a >= 0) & (a < 4096)).any(1) | ((b >= 0) & (b < 256)).any(1)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_decode_query_tiles_are_bitwise_identical_to_original_tiling(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import glm54_packed_attention as packed
+        for rows in (10, 12, 14, 16, 17, 18, 19, 20, 31, 32, 33, 60, 64, 65, 72, 84, 96, 108, 120, 129, 257):
+            reader, q, cache, reference, slots, window = self.setup_inputs(rows, 32)
+            slots.copy_(torch.arange(2048, device=q.device, dtype=torch.int32).flip(0))
+            slots[0].fill_(-1)
+            window.copy_(torch.arange(1920, 2048, device=q.device, dtype=torch.int32))
+            window[0].fill_(-1)
+            for other in (None, window):
+                kwargs = dict(decode_phase=True, window_cache=cache if other is not None else None, window_slots=other)
+                with patch.object(packed, "SELECTED_DECODE_QUERY_TILE", 16):
+                    expected = reader.attend(q, cache, slots, 0.0625, **kwargs)
+                actual = reader.attend(q, cache, slots, 0.0625, **kwargs)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_packed_attention_return_is_owned_across_subsequent_calls(self):
+        for rows, decode in ((14, True), (84, True), (129, True), (14, False)):
+            reader, q, cache, _, slots, window = self.setup_inputs(rows)
+            kwargs = dict(decode_phase=decode, window_cache=cache, window_slots=window)
+            first = reader.attend(q, cache, slots, 0.0625, **kwargs)
+            expected = first.clone()
+            q.mul_(0.5)
+            cache[:, :, 512:528].view(torch.float32).mul_(2)
+            slots.fill_(0)
+            second = reader.attend(q, cache, slots, 0.0625, **kwargs)
+            self.assertNotEqual(first.data_ptr(), second.data_ptr())
+            torch.testing.assert_close(first, expected, rtol=0, atol=0)
+
+    def test_full_decode_tile_graph_replays_keep_original_results(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import glm54_packed_attention as packed
+        for rows in (60, 120):
+            reader, q, cache, _, slots, window = self.setup_inputs(rows)
+            kwargs = dict(decode_phase=True, window_cache=cache, window_slots=window)
+            def run():
+                return reader.attend(q, cache, slots, 0.0625, **kwargs)
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = run()
+            for iteration in range(5):
+                q.normal_()
+                slots.random_(-1, 128)
+                window.random_(-1, 128)
+                slots[:2].fill_(-1)
+                window[:1].fill_(-1)
+                cache[:, :, 512:528].view(torch.float32).fill_(0.005 * (iteration + 1))
+                graph.replay()
+                with patch.object(packed, "SELECTED_DECODE_QUERY_TILE", 16):
+                    expected = run()
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_fused_bank_mask_preserves_bits_strides_and_graph_updates(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import (
+            _normalize_bf16_bank,
+        )
+        for rows, heads, strided in ((0, 8, False), (1, 1, False), (3, 8, True), (16, 64, False)):
+            factor = 2 if strided else 1
+            out = torch.randint(-32768, 32768, (rows, heads, 512 * factor), device="cuda", dtype=torch.int16).view(torch.bfloat16)[..., ::factor]
+            lse = torch.randint(-(2**31), 2**31 - 1, (rows, heads * factor), device="cuda", dtype=torch.int32).view(torch.float32)[:, ::factor]
+            valid = torch.arange(rows, device="cuda") % 2 == 0
+            old_out, old_lse = out.clone(), lse.clone()
+            def check():
+                actual, actual_lse = _normalize_bf16_bank(out, lse, valid)
+                expected = out.masked_fill(~valid[:, None, None], 0)
+                expected_lse = lse.masked_fill(~valid[:, None], float("-inf"))
+                self.assertTrue(torch.equal(actual.view(torch.int16), expected.view(torch.int16)))
+                self.assertTrue(torch.equal(actual_lse.view(torch.int32), expected_lse.view(torch.int32)))
+            check()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual, actual_lse = _normalize_bf16_bank(out, lse, valid)
+            for _ in range(3):
+                valid.logical_not_()
+                graph.replay()
+                expected = out.masked_fill(~valid[:, None, None], 0)
+                expected_lse = lse.masked_fill(~valid[:, None], float("-inf"))
+                self.assertTrue(torch.equal(actual.view(torch.int16), expected.view(torch.int16)))
+                self.assertTrue(torch.equal(actual_lse.view(torch.int32), expected_lse.view(torch.int32)))
+            self.assertTrue(torch.equal(out.view(torch.int16), old_out.view(torch.int16)))
+            self.assertTrue(torch.equal(lse.view(torch.int32), old_lse.view(torch.int32)))
+
     def test_selected_reader_uses_full_fp32_scale_and_masks_invalid_slots(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import (
             dequantize_selected_rows,
@@ -786,6 +920,240 @@ class Glm54PackedAttentionTest(unittest.TestCase):
             expected = self.reference_split(q, reference, slots, window)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+
+
+class DecodeCacheFusionTest(unittest.TestCase):
+    def test_contiguous_write_matches_explicit_slots(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import fused_qk_rope_cat_cache_mla
+        torch.manual_seed(5412)
+        for rows in (0, 1, 10, 12, 14, 16, 18, 20, 60, 72, 84, 96, 108, 120):
+            for mode in ("auto", "fp8", "pow2", "unit"):
+                for neox, block_size in ((False, 1), (True, 1), (False, 16), (True, 16)):
+                    with self.subTest(rows=rows, mode=mode, neox=neox, block_size=block_size):
+                        q = torch.randn(rows, 17, 576, device="cuda", dtype=torch.bfloat16)
+                        kv = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
+                        pe = torch.randn(rows, 64, device="cuda", dtype=torch.bfloat16)
+                        pos = torch.arange(rows, device="cuda", dtype=torch.int32) % 31
+                        phase = torch.randn(31, 32, device="cuda")
+                        rope = torch.cat((phase.cos(), phase.sin()), dim=-1)
+                        slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+                        ignored_slots = torch.full_like(slots, -1)
+                        shape = ((rows + block_size - 1) // block_size + 1, block_size, 576 if mode == "auto" else 656)
+                        cache = torch.zeros(shape, device="cuda", dtype=torch.bfloat16 if mode == "auto" else torch.uint8)
+                        expected_cache, actual_cache = cache.clone(), cache.clone()
+                        expected_q, actual_q = q.clone(), q.clone()
+                        expected_pe, actual_pe = pe.clone(), pe.clone()
+                        kwargs = dict(kv_lora_rank=512, rope_head_dim=64, is_neox_style=neox,
+                                      kv_cache_type="auto" if mode == "auto" else "fp8_ds_mla",
+                                      power_of_two_scales=mode == "pow2", unit_fp8_scales=mode == "unit")
+                        fused_qk_rope_cat_cache_mla(expected_q, kv, expected_pe, expected_cache, slots, pos, rope, **kwargs)
+                        fused_qk_rope_cat_cache_mla(actual_q, kv, actual_pe, actual_cache, ignored_slots, pos, rope,
+                                                  contiguous_write_slots=True, **kwargs)
+                        for actual, expected in ((actual_q, expected_q), (actual_pe, expected_pe), (actual_cache, expected_cache)):
+                            self.assertTrue(torch.equal(actual, expected))
+                        # Existing paged writes must still preserve the -1 sentinel.
+                        untouched = cache.clone()
+                        fused_qk_rope_cat_cache_mla(q.clone(), kv, pe.clone(), untouched, ignored_slots, pos, rope, **kwargs)
+                        self.assertTrue(torch.equal(untouched, cache))
+
+    def test_sparse_mla_caller_selects_contiguous_only_for_pinned_fusion(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import flashmla_sparse_impl as module
+        q = torch.zeros(3, 2, 576, dtype=torch.bfloat16)
+        kv = torch.zeros(3, 512, dtype=torch.bfloat16)
+        pe = torch.zeros(3, 64, dtype=torch.bfloat16)
+        slots = torch.tensor([17, -1, 39], dtype=torch.int64)
+        indices = torch.zeros(3, 1, 8, dtype=torch.int32)
+        cache = SimpleNamespace(kv_cache_base=torch.zeros(4, 16, 576, dtype=torch.bfloat16))
+        for pinned in (False, True):
+            for fused in (False, True):
+                with self.subTest(pinned=pinned, fused=fused):
+                    working = SimpleNamespace(write=Mock(), layer_cache=Mock(return_value=cache.kv_cache_base), physical_indices=indices)
+                    impl = SimpleNamespace(
+                        pinned_mla_groups={0: (working, 2)} if pinned else {},
+                        rope_params=SimpleNamespace(slot_mapping=slots, positions_d=torch.arange(3)),
+                        prefetch_kv=Mock(), _fuse_qk_rope_cat_cache_mla=fused,
+                        nope_head_dim=512, kv_lora_rank=512, rope_head_dim=64,
+                        _cos_sin_cache=torch.zeros(3, 64), _is_neox_style=True, _kv_cache_type="auto",
+                        kv_cache_write_op=SimpleNamespace(power_of_two_scales=False, unit_fp8_scales=False, forward=Mock()),
+                        rope_impl=SimpleNamespace(forward=Mock()),
+                        _apply_input_bmm=lambda x, layer: x, _apply_output_bmm=lambda x, layer: x,
+                        write_cache_store_impl=None, attn_inputs=SimpleNamespace(),
+                        fmha_impl=SimpleNamespace(expects_paged_kv=True, forward=Mock(return_value=q)),
+                    )
+                    with patch.object(module, "fused_qk_rope_cat_cache_mla") as writer, patch.object(module.common, "apply_write_cache_store"), patch.object(module.torch, "arange", wraps=torch.arange) as arange:
+                        module.SparseMlaImpl.forward(impl, q, kv, pe, cache, 0, indices)
+                    if fused:
+                        self.assertEqual(writer.call_count, 1)
+                        self.assertEqual(writer.call_args.kwargs["contiguous_write_slots"], pinned)
+                        self.assertIs(writer.call_args.kwargs["slot_mapping"], slots)
+                        arange.assert_not_called()
+                    else:
+                        writer.assert_not_called()
+                        override = impl.kv_cache_write_op.forward.call_args.kwargs["slot_mapping_override"]
+                        if pinned:
+                            self.assertTrue(torch.equal(override, torch.arange(3)))
+                        else:
+                            self.assertIsNone(override)
+                    if pinned:
+                        impl.prefetch_kv.assert_called_once_with(0, indices)
+                        self.assertIs(working.write.call_args.args[1], slots)
+                    else:
+                        impl.prefetch_kv.assert_not_called()
+
+    def test_contiguous_cache_graph_dynamic_inputs_and_capacity(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import fused_qk_rope_cat_cache_mla
+        rows = 20
+        q = torch.randn(rows, 3, 576, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
+        pe = torch.randn(rows, 64, device="cuda", dtype=torch.bfloat16)
+        slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+        pos = torch.arange(rows, device="cuda", dtype=torch.int32)
+        rope = torch.randn(128, 64, device="cuda", dtype=torch.float32)
+        for mode in ("auto", "fp8", "pow2", "unit"):
+            cache = torch.zeros((2, 16, 576 if mode == "auto" else 656), device="cuda",
+                                dtype=torch.bfloat16 if mode == "auto" else torch.uint8)
+            kwargs = dict(kv_lora_rank=512, rope_head_dim=64, is_neox_style=True,
+                          kv_cache_type="auto" if mode == "auto" else "fp8_ds_mla",
+                          power_of_two_scales=mode == "pow2", unit_fp8_scales=mode == "unit")
+            def run():
+                out_q, out_pe = q.clone(), pe.clone()
+                fused_qk_rope_cat_cache_mla(out_q, kv, out_pe, cache, slots, pos, rope,
+                                          contiguous_write_slots=True, **kwargs)
+                return out_q, out_pe
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run()
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual_q, actual_pe = run()
+            for step in range(5):
+                q.normal_(); kv.normal_(); pe.normal_(); pos.add_(1)
+                expected_q, expected_pe, expected_cache = q.clone(), pe.clone(), torch.zeros_like(cache)
+                fused_qk_rope_cat_cache_mla(expected_q, kv, expected_pe, expected_cache, slots, pos, rope, **kwargs)
+                graph.replay()
+                self.assertTrue(torch.equal(actual_q, expected_q))
+                self.assertTrue(torch.equal(actual_pe, expected_pe))
+                self.assertTrue(torch.equal(cache, expected_cache))
+            with self.assertRaises(AssertionError):
+                fused_qk_rope_cat_cache_mla(q, kv, pe, cache[:1], slots, pos, rope,
+                                          contiguous_write_slots=True, **kwargs)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class Glm54CmpCanonicalWriterTest(unittest.TestCase):
+    def test_cache_matches_ordinary_writer_with_graph_replay(self):
+        from rtp_llm.models_py.triton_kernels.common.fused_strided_rmsnorm import fused_strided_rmsnorm
+        from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import write_glm5_cmp_kv_pow2
+        torch.manual_seed(1361)
+        for rows in (1, 14, 84):
+            for neox in (False, True):
+                for pow2 in (False, True):
+                    with self.subTest(rows=rows, neox=neox, pow2=pow2):
+                        proj = torch.randn(rows, 2624, device="cuda", dtype=torch.bfloat16)
+                        weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+                        rope = torch.randn(128, 64, device="cuda")
+                        positions = torch.arange(rows, device="cuda", dtype=torch.int32)
+                        slots = torch.randperm(128, device="cuda")[:rows].clone()
+                        if rows > 1:
+                            slots[-1] = -1
+                        cache = torch.full((2, 64, 656), 23, device="cuda", dtype=torch.uint8)
+                        def run():
+                            write_glm5_cmp_kv_pow2(proj, weight, rope, positions, slots, cache,
+                                kv_epsilon=1e-6, is_neox_style=neox, power_of_two_scales=pow2)
+                        stream = torch.cuda.Stream()
+                        stream.wait_stream(torch.cuda.current_stream())
+                        with torch.cuda.stream(stream):
+                            run()
+                        torch.cuda.current_stream().wait_stream(stream)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            run()
+                        for step in range(3):
+                            proj.normal_(); positions.add_(1)
+                            expected = torch.full_like(cache, 23)
+                            kv = fused_strided_rmsnorm(proj[:, 2048:2560], weight, 1e-6)
+                            q = torch.zeros(rows, 64, 256, device="cuda", dtype=torch.bfloat16)
+                            fused_qk_rope_cat_cache_mla(q, kv, proj[:, 2560:].clone(), expected,
+                                slots, positions, rope, 512, 64, neox, kv_cache_type="fp8_ds_mla",
+                                power_of_two_scales=pow2)
+                            graph.replay()
+                            self.assertTrue(torch.equal(cache, expected))
+
+    def test_cmp_residual_rounding_with_capture_and_cross_stream_reuse(self):
+        from rtp_llm.models_py.modules.hybrid.glm5_cmp import Glm5Cmp
+        cmp = object.__new__(Glm5Cmp)
+        cmp.config = SimpleNamespace(_glm_loop_checkpoint=True)
+        cmp._zero_residuals = {}
+        hidden = torch.randn(84, 6144, device="cuda", dtype=torch.bfloat16)
+        residual = torch.randn_like(hidden)
+        first, zero = cmp._norm_inputs(hidden, residual)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            cmp._norm_inputs(hidden, residual)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            rounded, cached_zero = cmp._norm_inputs(hidden, residual)
+        self.assertEqual(zero.data_ptr(), cached_zero.data_ptr())
+        for step in range(3):
+            hidden.normal_(); residual.normal_()
+            expected = hidden + residual
+            graph.replay()
+            self.assertTrue(torch.equal(rounded, expected))
+            self.assertEqual(int(torch.count_nonzero(cached_zero)), 0)
+
+
+
+@unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
+                     "RTP CMP kernels require SM10")
+class Glm5CmpDeferredKvTest(unittest.TestCase):
+    def test_deferred_write_preserves_cache_and_q_during_graph_replay(self):
+        import rtp_kernel.glm5 as ops
+        from rtp_llm.models_py.modules.hybrid.glm5_cmp import Glm5Cmp
+
+        for count in (16, 96):
+            for power_of_two in (False, True):
+                with self.subTest(count=count, power_of_two=power_of_two):
+                    torch.manual_seed(874 + count)
+                    projected = torch.randn(count, 2624, device="cuda", dtype=torch.bfloat16)
+                    positions = torch.arange(count, device="cuda", dtype=torch.int32)
+                    slots = positions.to(torch.int64)
+                    angles = torch.randn(count + 4, 32, device="cuda")
+                    norm = lambda n: SimpleNamespace(weight=torch.randn(n, device="cuda", dtype=torch.bfloat16), variance_epsilon=1e-6)
+                    cmp = Glm5Cmp.__new__(Glm5Cmp)
+                    cmp.config = SimpleNamespace(_glm_loop_checkpoint=True)
+                    cmp.ops = ops
+                    cmp.self_attn = SimpleNamespace(q_a_layernorm=norm(2048), kv_a_layernorm=norm(512))
+                    impl = SimpleNamespace(fmha_params=SimpleNamespace(positions_d=positions),
+                                           _cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=1),
+                                           kv_cache_write_op=SimpleNamespace(power_of_two_scales=power_of_two),
+                                           rope_impl=SimpleNamespace(is_neox_style=False))
+                    reference = torch.zeros((2, 64, 656), device="cuda", dtype=torch.uint8)
+                    actual = torch.zeros_like(reference)
+                    cmp._project_q_and_write_kv(impl, projected, actual, slots)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        q, scale, _ = cmp._project_q_and_write_kv(
+                            impl, projected, actual, slots, defer_cache_write=True)
+                        # Q-path consumers run before the independent KV write.
+                        q_consumed = q.view(torch.uint8).clone()
+                        cmp._write_canonical_kv(impl, projected, actual, slots)
+                    for step in range(3):
+                        projected.normal_()
+                        positions.copy_((torch.arange(count, device="cuda", dtype=torch.int32) + step) % (count + 4))
+                        slots.copy_(torch.arange(count, device="cuda", dtype=torch.int64).roll(step))
+                        slots[0] = -1
+                        reference.zero_(); actual.zero_()
+                        ref_q, ref_scale, _ = cmp._project_q_and_write_kv(impl, projected, reference, slots)
+                        graph.replay()
+                        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                        torch.testing.assert_close(q_consumed, ref_q.view(torch.uint8), rtol=0, atol=0)
+                        torch.testing.assert_close(scale, ref_scale, rtol=0, atol=0)
 
 if __name__ == "__main__":
     unittest.main()

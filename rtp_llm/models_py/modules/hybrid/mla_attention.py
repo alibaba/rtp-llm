@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
 from typing import Dict, Optional, Tuple, Union, cast
@@ -7,9 +9,11 @@ from torch import nn
 
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
+from rtp_llm.models_py.kernels.cuda.mtp_frontend import no_module_hooks
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import MlaImplBase
+from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
 from rtp_llm.models_py.modules.hybrid.indexer import Indexer
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
@@ -20,6 +24,10 @@ from rtp_llm.utils.model_weight import W
 # per-token-group fp8 quant launch. ROCm path falls back to the unfused chain.
 _DEVICE_TYPE = get_device_type()
 if _DEVICE_TYPE == DeviceType.Cuda:
+    from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import (
+        CudaGlm54SourceFp32Linear,
+        Glm54SourceFp32Input,
+    )
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
         CudaFp8GEMMLinear,
     )
@@ -28,6 +36,8 @@ if _DEVICE_TYPE == DeviceType.Cuda:
         fused_strided_rmsnorm_per_token_fp8_quant_with_bf16_output,
     )
 else:
+    CudaGlm54SourceFp32Linear = None  # type: ignore
+    Glm54SourceFp32Input = None  # type: ignore
     CudaFp8GEMMLinear = None  # type: ignore
     fused_strided_rmsnorm = None  # type: ignore
     fused_strided_rmsnorm_per_token_fp8_quant_with_bf16_output = None  # type: ignore
@@ -71,6 +81,13 @@ class MlaAttention(nn.Module):
             bool(attn_config.is_sparse) if has_indexer is None else has_indexer
         )
         self.reuse_topk_indices = bool(reuse_topk_indices)
+        self._glm54_projection_streams = (
+            CmpMoeStreams()
+            if getattr(hw_kernel_config, "enable_glm5_cmp", False)
+            and getattr(attn_config, "glm54_indexer_source_semantics", False)
+            and parallelism_config.get_attn_tp_size() == 1
+            else None
+        )
 
         if self.has_indexer:
             source_indexer = bool(
@@ -174,6 +191,8 @@ class MlaAttention(nn.Module):
                 self._fuse_q_a_norm_mode = "bf16"
 
     def _expand_query(self, q_c, q_c_fp8, q_c_scale):
+        if Glm54SourceFp32Input is not None and isinstance(q_c_fp8, Glm54SourceFp32Input):
+            return self.q_b_proj(q_c, source_quantized=q_c_fp8)
         if q_c_fp8 is not None:
             return self.q_b_proj(q_c_fp8, input_scales=q_c_scale)
         return self.q_b_proj(q_c)
@@ -187,7 +206,7 @@ class MlaAttention(nn.Module):
         fmha_impl: MlaImplBase,
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
-        q_c_fp8: Optional[torch.Tensor] = None,
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input] = None,
         q_c_scale: Optional[torch.Tensor] = None,
         prev_topk_indices: Optional[torch.Tensor] = None,
         force_reuse_topk_indices: bool = False,
@@ -370,6 +389,7 @@ class MlaAttention(nn.Module):
             )
         )
         topk_indices = None
+        indexer_complete = False
         q_c = None
         q_c_fp8 = None
         q_c_scale = None
@@ -408,8 +428,49 @@ class MlaAttention(nn.Module):
                 )
             else:
                 q_c = self.q_a_layernorm(q.contiguous())
-            if early_prefetch:
-                topk_indices = self._run_sparse_indexer(
+            inputs = fmha_impl.attn_inputs
+            overlap_decode = (
+                self._glm54_projection_streams is not None
+                and self.indexer is not None
+                and no_module_hooks(self.q_b_proj)
+                and all(no_module_hooks(module) for module in self.indexer.modules())
+                and indexer_kv_cache is not None
+                and not self.reuse_topk_indices
+                and not force_reuse_topk_indices
+                and not defer_q_projection
+                and not attention_kwargs
+                and (
+                    not inputs.is_prefill
+                    or getattr(inputs, "is_target_verify", False)
+                    or getattr(inputs, "is_draft_extend", False)
+                )
+            )
+            source_q_quantized = None
+            if (
+                self.fuse_kernels_enabled
+                and CudaGlm54SourceFp32Linear is not None
+                and isinstance(self.q_b_proj, CudaGlm54SourceFp32Linear)
+                and self.indexer is not None
+                and isinstance(self.indexer.wq_b, CudaGlm54SourceFp32Linear)
+                # Indexer and projection hooks can replace or mutate Q-LoRA
+                # after a shared quantization would have been prepared.
+                and no_module_hooks(self.q_b_proj)
+                and no_module_hooks(self.indexer.wq_b)
+                and no_module_hooks(self.indexer)
+                and indexer_kv_cache is not None
+                and not self.reuse_topk_indices
+                and not force_reuse_topk_indices
+                and not attention_kwargs
+                and not defer_q_projection
+                and (not inputs.is_prefill or getattr(inputs, "is_target_verify", False)
+                     or getattr(inputs, "is_draft_extend", False))
+            ):
+                source_q_quantized = Glm54SourceFp32Input.prepare(q_c)
+                q_c_fp8 = source_q_quantized
+                q_c_scale = None
+
+            def index_and_prefetch():
+                indices = self._run_sparse_indexer(
                     hidden_states,
                     q_c,
                     None,
@@ -423,10 +484,26 @@ class MlaAttention(nn.Module):
                     force_reuse_topk_indices,
                     prepared_cp_k,
                 )
-                if topk_indices is None:
-                    raise RuntimeError("decode working set requires Indexer TopK")
-                fmha_impl.prefetch_kv(self.layer_idx, topk_indices)
-            if not defer_q_projection:
+                if early_prefetch:
+                    if indices is None:
+                        raise RuntimeError("decode working set requires Indexer TopK")
+                    fmha_impl.prefetch_kv(self.layer_idx, indices)
+                return indices
+
+            if overlap_decode:
+                # The indexer reads normalized Q-LoRA, independently of Q-B.
+                # Keep source-precision projection and cache writers intact.
+                topk_indices, q = self._glm54_projection_streams.run(
+                    index_and_prefetch,
+                    lambda: self._expand_query(q_c, q_c_fp8, q_c_scale),
+                    (q_c, source_q_quantized.values, source_q_quantized.scales)
+                    if source_q_quantized is not None
+                    else (q_c, q_c_fp8, q_c_scale),
+                )
+                indexer_complete = True
+            elif not defer_q_projection:
+                if early_prefetch:
+                    topk_indices = index_and_prefetch()
                 q = self._expand_query(q_c, q_c_fp8, q_c_scale)
         else:
             if x_fp8 is not None and x_scale is not None:
@@ -489,7 +566,11 @@ class MlaAttention(nn.Module):
                     )
                 q = self._expand_query(q_c, q_c_fp8, q_c_scale)
             q_view = q.reshape(-1, self.num_heads, self.q_head_dim)
-            if self.attn_config.is_sparse and not early_prefetch:
+            if (
+                self.attn_config.is_sparse
+                and not early_prefetch
+                and not indexer_complete
+            ):
                 topk_indices = self._run_sparse_indexer(
                     hidden_states,
                     q_c,

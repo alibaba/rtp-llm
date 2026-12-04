@@ -80,6 +80,37 @@ class IndexerFusedRopeQuantTest(unittest.TestCase):
         for tokens in (1, 2048):
             self._check_reference(tokens, zero=True)
 
+    def test_cmp_key_branch_graph_matches_unfused_with_mrope(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import GlmMropeRows
+
+        for tokens in (14, 84):
+            for neox in (False, True):
+                with self.subTest(tokens=tokens, neox=neox):
+                    torch.manual_seed(625 + tokens)
+                    angles = torch.randn(257, 32, device="cuda")
+                    cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+                    rows = GlmMropeRows(cache, (12, 10, 10))
+                    coords = torch.randint(0, 257, (tokens, 3), device="cuda")
+                    rows.prepare(coords)
+                    op = IndexerOp(32, 128, 16, 64, cos_sin_cache=cache,
+                                   is_neox_style=neox, enable_fuse_kernels=False)
+                    key = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+                    op.fused_rope_hadamard_k(key, rows)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        actual = op.fused_rope_hadamard_k(key, rows)
+                    for _ in range(3):
+                        key.normal_()
+                        coords.random_(0, 257)
+                        rows.prepare(coords, forbid_realloc=True)
+                        # Keep Q/K buffers disjoint: the key-only unfused
+                        # helper aliases both FlashInfer outputs.
+                        _, expected = op.apply_rope_and_rotate_q_k(
+                            key[:, None, :].clone(), key.clone(), rows
+                        )
+                        graph.replay()
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_direct_helpers_keep_ue8m0_default(self):
         q = torch.ones(1, 2, 128, device="cuda", dtype=torch.bfloat16)
         k = torch.ones(1, 128, device="cuda", dtype=torch.bfloat16)

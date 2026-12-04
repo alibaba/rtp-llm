@@ -38,6 +38,7 @@ class GlmMropeRows:
         self.lanes = torch.arange(width, device=cos_sin_cache.device)
         self.rows = None
         self.row_ids = None
+        self.valid = torch.empty((), device=cos_sin_cache.device, dtype=torch.bool)
 
     def prepare(self, positions, *, forbid_realloc=False):
         if positions.ndim != 2 or positions.shape[1] != 3:
@@ -46,11 +47,17 @@ class GlmMropeRows:
             raise ValueError("GLM MRoPE positions must be integers")
         # Reject negative coordinates too: Python advanced indexing would
         # otherwise silently wrap to the end of the rotary cache.
-        valid = ((positions >= 0) & (positions < self.cache.shape[0])).all()
-        if positions.is_cuda:
-            torch._assert_async(valid, "GLM MRoPE position outside rotary cache")
-        elif not bool(valid):
-            raise ValueError("GLM MRoPE position outside rotary cache")
+        fused_check = (
+            positions.is_cuda
+            and positions.device == self.cache.device
+            and positions.shape[0] * self.cache.shape[1] <= 16384
+        )
+        if not fused_check:
+            valid = ((positions >= 0) & (positions < self.cache.shape[0])).all()
+            if positions.is_cuda:
+                torch._assert_async(valid, "GLM MRoPE position outside rotary cache")
+            elif not bool(valid):
+                raise ValueError("GLM MRoPE position outside rotary cache")
         shape = (positions.shape[0], self.cache.shape[1])
         if self.rows is None or self.rows.shape != shape:
             if forbid_realloc:
@@ -61,6 +68,22 @@ class GlmMropeRows:
             self.row_ids = torch.arange(
                 shape[0], device=self.cache.device, dtype=torch.int32
             )
+        if positions.is_cuda and positions.device == self.cache.device:
+            from rtp_llm.models_py.triton_kernels.sparse_mla.glm_mrope_rows import (
+                prepare_rows,
+                prepare_rows_checked,
+            )
+
+            if fused_check:
+                prepare_rows_checked(
+                    self.cache, positions, self.axes, self.rows, self.valid
+                )
+                torch._assert_async(
+                    self.valid, "GLM MRoPE position outside rotary cache"
+                )
+            else:
+                prepare_rows(self.cache, positions, self.axes, self.rows)
+            return self.rows, self.row_ids
         coords = positions.to(device=self.cache.device, dtype=torch.long)
         self.rows.copy_(self.cache[coords[:, self.axes], self.lanes].float())
         return self.rows, self.row_ids

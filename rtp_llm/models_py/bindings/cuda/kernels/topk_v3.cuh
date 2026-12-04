@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "topk_v3_compat.cuh"
 
 #include <cfloat>
@@ -1046,13 +1048,13 @@ public:
     // Process one batch element per cluster. There is no trailing barrier, so
     // the kernel performs cluster.sync() after each forward(). Writes raw indices
     // to out; the kernel's transform pass applies the page-table transform.
-    template<bool kUsePDL, bool kAlignedInput>
+    template<bool kUsePDL, bool kAlignedInput, typename TiePolicy = void>
     SGL_DEVICE static void forward(TopKProblem problem, void* _smem) {
-        forward_impl<kUsePDL, kAlignedInput>(problem, _smem);
+        forward_impl<kUsePDL, kAlignedInput, TiePolicy>(problem, _smem);
     }
 
 private:
-    template<bool kUsePDL, bool kAlignedInput>
+    template<bool kUsePDL, bool kAlignedInput, typename TiePolicy>
     SGL_DEVICE static void forward_impl(TopKProblem problem, void* _smem) {
         const auto tx         = threadIdx.x;
         const auto smem       = static_cast<Smem*>(_smem);
@@ -1074,14 +1076,26 @@ private:
         if (tx == 0) {
             smem->count_eq = 0;
             smem->count_gt = 0;
+            if constexpr (!std::is_void_v<TiePolicy>) {
+                // This offset is unused until phase 3.5; reuse it as the
+                // per-CTA NaN flag without changing the legacy shared ABI.
+                smem->start_gt_local = 0;
+            }
         }
         __syncthreads();
 
         // Phase 1: Load and build histogram over this rank's contiguous chunk.
+        bool has_nan = false;
         for_each_input<kAlignedInput>(problem.in, local_seq_len, [&](float val, uint32_t) {
             const auto bin = extract_coarse_bin<kHistBits>(val);
             atomicAdd(&smem->histogram[bin], 1);
+            if constexpr (!std::is_void_v<TiePolicy>) {
+                has_nan |= is_nan(val);
+            }
         });
+        if constexpr (!std::is_void_v<TiePolicy>) {
+            if (has_nan) atomicOr(&smem->start_gt_local, 1u);
+        }
         __syncthreads();
 
         // Phase 1.5: reduce the histogram across the cluster.
@@ -1114,9 +1128,21 @@ private:
         // across ranks, so v_hi/v_lo are too.
         const auto topk          = problem.topk;
         const auto threshold_bin = smem->threshold_bin;
-        if (__builtin_expect(coarse_bin_needs_exact_scan<kHistBits>(threshold_bin), false)) {
+        bool exact_scan = coarse_bin_needs_exact_scan<kHistBits>(threshold_bin);
+        if constexpr (!std::is_void_v<TiePolicy>) {
+            exact_scan |= TiePolicy::template needs_exact<kHistBits>(threshold_bin);
+#pragma unroll
+            for (uint32_t rank = 0; rank < kClusterSize; ++rank) {
+                exact_scan |= cluster.map_shared_rank(smem, rank)->start_gt_local != 0;
+            }
+        }
+        if (__builtin_expect(exact_scan, false)) {
             if (is_primary) {
-                exact_boundary_scan_topk<true>(problem, &smem->tie.handle, 0.0f, 0.0f, 0);
+                if constexpr (std::is_void_v<TiePolicy>) {
+                    exact_boundary_scan_topk<true>(problem, &smem->tie.handle, 0.0f, 0.0f, 0);
+                } else {
+                    TiePolicy::template exact<kHistBits>(problem, &smem->tie.handle, threshold_bin, 0, true);
+                }
             }
             // The caller's cluster barrier keeps every peer's shared memory alive
             // while the primary block finishes the full-row scan and output writes.
@@ -1229,11 +1255,19 @@ private:
             const auto equal_count = smem->count_eq;
             if (__builtin_expect(equal_count > kMaxNumTie, 0)) {
                 if (above_count < topk) {
-                    exact_boundary_scan_topk(problem, &smem->tie.handle, v_lo, v_hi, above_count);
+                    if constexpr (std::is_void_v<TiePolicy>) {
+                        exact_boundary_scan_topk(problem, &smem->tie.handle, v_lo, v_hi, above_count);
+                    } else {
+                        TiePolicy::template exact<kHistBits>(problem, &smem->tie.handle, threshold_bin, above_count, false);
+                    }
                 }
             } else {
                 const auto remain_topk = above_count < topk ? topk - above_count : 0;
-                handle_tie(smem->tie.values, problem, above_count, equal_count, remain_topk, &smem->tie.handle);
+                if constexpr (std::is_void_v<TiePolicy>) {
+                    handle_tie(smem->tie.values, problem, above_count, equal_count, remain_topk, &smem->tie.handle);
+                } else {
+                    TiePolicy::handle(smem->tie.values, problem, above_count, equal_count, remain_topk, &smem->tie.handle);
+                }
             }
         }
     }

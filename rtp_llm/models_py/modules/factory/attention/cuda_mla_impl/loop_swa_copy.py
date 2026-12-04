@@ -69,3 +69,51 @@ def copy_staged_swa_rows(
         PACKED_MLA_ROW_BYTES,
         triton.next_power_of_2(PACKED_MLA_ROW_BYTES),
     )
+
+
+@triton.jit
+def _gather_prefix_rows(
+    source, destination, slots,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr, ROW_STRIDE: tl.constexpr, BYTE_STRIDE: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr, ROW_BYTES: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    # Match the previous clamp_min(0) gather, including the unreferenced
+    # missing-prefix rows. The attention plan masks those rows separately.
+    slot = tl.maximum(tl.load(slots + row * SLOT_STRIDE).to(tl.int64), 0)
+    byte = tl.arange(0, BLOCK)
+    offset = (slot // PAGE_SIZE) * PAGE_STRIDE + (slot % PAGE_SIZE) * ROW_STRIDE
+    value = tl.load(source + offset + byte * BYTE_STRIDE, mask=byte < ROW_BYTES)
+    tl.store(destination + row * ROW_BYTES + byte, value, mask=byte < ROW_BYTES)
+
+
+def gather_swa_prefix_rows(source, destination, prefix_slots):
+    """Copy resident packed prefix bytes directly into the temporary SWA bank.
+
+    Slots are forward-owned and may change on every graph replay. Source
+    strides are retained; no clamped indices, page/offset arrays, or gathered
+    intermediate bank are materialized. Destination rows after the prefix are
+    untouched, and valid source slots are supplied by the SWA planner.
+    """
+    if (
+        source.ndim != 3 or destination.ndim != 3
+        or source.shape[-1] != PACKED_MLA_ROW_BYTES
+        or destination.shape[-1] != PACKED_MLA_ROW_BYTES
+        or source.dtype != torch.uint8 or destination.dtype != torch.uint8
+        or not source.is_cuda or source.device != destination.device
+        or prefix_slots.device != source.device
+        or not destination.is_contiguous()
+        or prefix_slots.ndim != 1
+        or prefix_slots.dtype not in (torch.int32, torch.int64)
+        or prefix_slots.numel() > destination.shape[0] * destination.shape[1]
+        or source.shape[0] == 0 or source.shape[1] == 0
+    ):
+        raise ValueError("SWA prefix copy requires packed CUDA banks and valid planner slots")
+    if prefix_slots.numel():
+        _gather_prefix_rows[(prefix_slots.numel(),)](
+            source, destination, prefix_slots,
+            source.shape[1], *source.stride(), prefix_slots.stride(0),
+            PACKED_MLA_ROW_BYTES, triton.next_power_of_2(PACKED_MLA_ROW_BYTES),
+            num_warps=4,
+        )

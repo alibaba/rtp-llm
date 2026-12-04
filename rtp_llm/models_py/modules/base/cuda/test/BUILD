@@ -134,3 +134,9 @@ py_test(
     tags = ["H20_CU13"],
     deps = py_test_deps,
 )
+
+cuda13_sm100_py_test(
+    name = "decode_topk_postprocess_test",
+    srcs = ["decode_topk_postprocess_test.py"],
+    deps = py_test_deps,
+)

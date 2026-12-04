@@ -693,6 +693,8 @@ class PinnedMlaCacheTest(unittest.TestCase):
         from rtp_llm.ops.compute_ops import LayerKVCache
 
         attention = MlaAttention.__new__(MlaAttention)
+        attention._glm54_projection_streams = None
+        attention.fuse_kernels_enabled = False
         torch.nn.Module.__init__(attention)
         attention.q_lora_rank = attention.kv_lora_rank = attention.q_head_dim = 4
         attention.num_heads = attention.qk_rope_head_dim = attention.v_head_dim = 2

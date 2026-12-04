@@ -8,7 +8,8 @@ launcher assumes the requested GPUs are already allocated to this job.
 
 P uses resident packed MLA with sharded KV and device/L2 prefix reuse.
 CP Pass 2 requires resident KV, so the separate layer-wise host MLA mode is
-disabled. CMP is unavailable for formal Loop residual/cache semantics.
+disabled. Decode enables native GLM5.4 projection multistream scheduling
+through CMP while retaining the checkpoint's residual and cache operators.
 """
 
 import argparse
@@ -107,6 +108,7 @@ def role_configs(
         "GLM54_SOURCE_FP32_LINEAR": str(int(source_fp32_linear)),
         "RTP_LLM_GLM5_CMP": "0",
         "RTP_LLM_STREAM_ASYNC": "0",
+        "RTP_LLM_MTP_ASYNC_PREPARE": "0",
         "RTP_LLM_DROP_BROAD_SYNC": "0",
         "RTP_LLM_DEVICE_INPUT": "0",
     }
@@ -201,7 +203,9 @@ def role_configs(
             "DG_MEGA_MOE_NVLINK_BARRIER_TIMEOUT_SECS": "300",
         },
         "decode": {
+            "RTP_LLM_GLM5_CMP": "1",
             "RTP_LLM_STREAM_ASYNC": "1",
+            "RTP_LLM_MTP_ASYNC_PREPARE": "1",
             "RTP_LLM_DROP_BROAD_SYNC": "1",
             "RTP_LLM_DEVICE_INPUT": "1",
             "DG_MEGA_MOE_NVLINK_BARRIER_TIMEOUT_SECS": "30",

@@ -3684,5 +3684,45 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
                     )
 
 
+
+
+
+class RawHostCopyLifetimeTest(unittest.TestCase):
+    @unittest.skipUnless(torch.version.cuda and hasattr(torch.cuda, "_sleep"), "requires CUDA delay")
+    def test_pinned_sources_survive_more_than_two_queued_rounds(self):
+        model = SuccessfulGenerationPrefillCaptureModel()
+        # Initialize the native test runtime before placing work behind a delay.
+        _extension.run_raw_host_copy_lifetime(model)
+        torch.cuda.synchronize()
+        prep = torch.cuda.Stream()
+        with torch.cuda.stream(prep):
+            torch.cuda._sleep(100_000_000)
+            outputs = _extension.run_raw_host_copy_lifetime(model)
+        torch.cuda.current_stream().wait_stream(prep)
+        for i, output in enumerate(outputs):
+            torch.testing.assert_close(output.cpu(), torch.full((65536,), i + 1, dtype=torch.int32), rtol=0, atol=0)
+
+
+class DeferredContextFallbackTest(unittest.TestCase):
+    def test_forward_rejection_restores_total_for_eager_and_all_tags(self):
+        class Model(SuccessfulGenerationPrefillCaptureModel):
+            def __init__(self):
+                super().__init__()
+                self.observed = []
+
+            def prepare_fmha_impl(self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None):
+                groups = inputs.attention_inputs
+                self.observed.append({tag: value.context_total_kv_length for tag, value in groups.items()})
+                return None
+
+        for host in (False, True):
+            for draft_extend in (False, True):
+                with self.subTest(host=host, draft_extend=draft_extend):
+                    model = Model()
+                    result = _extension.run_deferred_context_fallback(model, host, draft_extend)
+                    self.assertEqual(result["prepared_total"], 32 if host else -1)
+                    self.assertEqual(model.observed, [{"full": 32, "aux": 32}])
+
+
 if __name__ == "__main__":
     unittest.main()

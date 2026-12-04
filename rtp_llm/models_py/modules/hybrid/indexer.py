@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
@@ -18,6 +20,10 @@ from rtp_llm.utils.model_weight import W
 
 _DEVICE_TYPE = get_device_type()
 if _DEVICE_TYPE == DeviceType.Cuda:
+    from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import (
+        CudaGlm54SourceFp32Linear,
+        Glm54SourceFp32Input,
+    )
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
         CudaFp8GEMMLinear,
     )
@@ -26,6 +32,8 @@ if _DEVICE_TYPE == DeviceType.Cuda:
         normalize_projected_key,
     )
 else:
+    CudaGlm54SourceFp32Linear = None  # type: ignore
+    Glm54SourceFp32Input = None  # type: ignore
     CudaFp8GEMMLinear = None  # type: ignore
     fused_logits_head_gate = None  # type: ignore
 
@@ -220,9 +228,13 @@ class Indexer(nn.Module):
     def _project_with_fp8(
         projection: nn.Module,
         activation: torch.Tensor,
-        fp8_activation: Optional[torch.Tensor],
+        fp8_activation: Optional[torch.Tensor | Glm54SourceFp32Input],
         scales: Optional[torch.Tensor],
     ) -> torch.Tensor:
+        if Glm54SourceFp32Input is not None and isinstance(fp8_activation, Glm54SourceFp32Input):
+            if isinstance(projection, CudaGlm54SourceFp32Linear):
+                return projection(activation, source_quantized=fp8_activation)
+            return projection(activation)
         # The MLA projections that produced these activations may use a
         # different backend or scale format than the indexer's projections.
         if (
@@ -242,7 +254,7 @@ class Indexer(nn.Module):
         x: torch.Tensor,
         x_fp8: Optional[torch.Tensor],
         x_scale: Optional[torch.Tensor],
-        q_c_fp8: Optional[torch.Tensor],
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input],
         q_c_scale: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         q = self._project_with_fp8(self.wq_b, q_lora, q_c_fp8, q_c_scale)
@@ -257,7 +269,7 @@ class Indexer(nn.Module):
         fmha_params: Any,
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
-        q_c_fp8: Optional[torch.Tensor] = None,
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input] = None,
         q_c_scale: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fused decode: QK kernel does K(RoPE+Had→bf16) + Q(RoPE+Had+FP8).
@@ -282,7 +294,7 @@ class Indexer(nn.Module):
         cp_params: Any,
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
-        q_c_fp8: Optional[torch.Tensor] = None,
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input] = None,
         q_c_scale: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
@@ -313,7 +325,7 @@ class Indexer(nn.Module):
         cp_params: Optional[Any],
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
-        q_c_fp8: Optional[torch.Tensor] = None,
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input] = None,
         q_c_scale: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
@@ -494,7 +506,7 @@ class Indexer(nn.Module):
         cp_params: Any = None,
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
-        q_c_fp8: Optional[torch.Tensor] = None,
+        q_c_fp8: Optional[torch.Tensor | Glm54SourceFp32Input] = None,
         q_c_scale: Optional[torch.Tensor] = None,
         prepared_cp_k=None,
         rope_context=None,

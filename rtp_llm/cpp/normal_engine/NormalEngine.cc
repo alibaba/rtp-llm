@@ -3,6 +3,7 @@
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
+#include "rtp_llm/cpp/normal_engine/DecodePerfMode.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPTransport.h"
 #include "rtp_llm/cpp/normal_engine/accuracy/AccuracyChecker.h"
@@ -293,6 +294,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
+    decode_only_perf_ = decodeOnlyPerfMode(params);
     PrefillProgressScope::initialize(runtime_config.prefill_progress_slot.c_str());
     // As in PyWrappedModel, failed construction must release Python references under the GIL.
     auto cleanup_on_failure = [](NormalEngine* engine) noexcept {
@@ -471,8 +473,14 @@ void NormalEngine::initScheduler() {
                                          metrics_reporter_));
         RTP_LLM_LOG_INFO("create pipeline parallel scheduler done");
     } else if (runtime_config.use_batch_decode_scheduler && pd_sep_config.role_type != RoleType::DECODE) {
-        scheduler_.reset(new BatchDecodeScheduler(
-            runtime_config, resource_context_.cache_manager, metrics_reporter_, parallelism_config.dp_rank));
+        scheduler_.reset(new BatchDecodeScheduler(runtime_config,
+                                                   resource_context_.cache_manager,
+                                                   metrics_reporter_,
+                                                   parallelism_config.dp_rank,
+                                                   std::chrono::seconds(30),
+                                                   std::chrono::steady_clock::now,
+                                                   parallelism_config.dp_size,
+                                                   decode_only_perf_));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
     } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO
                && pd_sep_config.role_type == RoleType::PDFUSION) {
@@ -1788,7 +1796,9 @@ void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
                         has_decode = true;
                     }
                 }
-                need_prefill = shouldAddMtpFakePrefill(
+                RTP_LLM_CHECK_WITH_INFO(!decode_only_perf_ || !has_prefill,
+                                        "decode-only perf received a context stream");
+                need_prefill = !decode_only_perf_ && shouldAddMtpFakePrefill(
                     has_prefill, runtime_config.use_batch_decode_scheduler, parallelism_config.dp_size);
                 need_decode = !has_decode;
                 break;

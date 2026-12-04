@@ -81,6 +81,28 @@ class RecordingLayer(nn.Module):
 
 
 class Glm5FmhaDispatchTest(unittest.TestCase):
+    def test_loop_clone_keeps_independent_cmp_without_mutating_pass1(self):
+        layer = Glm5MoeDecoderLayer.__new__(Glm5MoeDecoderLayer)
+        nn.Module.__init__(layer)
+        layer.layer_idx = 26
+        layer.self_attn = nn.Module()
+        layer.self_attn.layer_idx = 26
+        layer.self_attn.indexer = nn.Identity()
+        layer.self_attn.has_indexer = True
+        coordinator = object()
+        factory = Mock(return_value=coordinator)
+        layer.cmp = SimpleNamespace(clone_for_layer_repeat=factory)
+        original_indexer = layer.self_attn.indexer
+        clone = layer.clone_for_layer_repeat(54)
+        self.assertIs(clone.cmp, coordinator)
+        factory.assert_called_once_with(54, clone.self_attn)
+        self.assertEqual(clone.self_attn.layer_idx, 54)
+        self.assertFalse(clone.self_attn.has_indexer)
+        self.assertIsNone(clone.self_attn.indexer)
+        self.assertIs(layer.self_attn.indexer, original_indexer)
+        self.assertTrue(layer.self_attn.has_indexer)
+        self.assertEqual(layer.self_attn.layer_idx, 26)
+
     def test_source_indexer_semantics_reach_target_and_nextn_attention(self):
         # Both target and NextN construct this attention class. Stop at the
         # Indexer constructor so the CPU test observes its actual arguments.
@@ -1004,29 +1026,32 @@ class Glm5CmpCallContractTest(unittest.TestCase):
             ),
         )
 
-    def test_native_glm54_target_and_draft_do_not_initialize_cmp(self):
+    def test_native_glm54_target_and_draft_accept_v32_but_reject_unit_scales(self):
         for model_type in ("glm_5", "glm_5_mtp"):
             self.cmp.config.model_type = model_type
-            self.assertIsNone(self.cmp._static_disabled_reason())
             self.cmp.config._glm_loop_checkpoint = True
-            for unit_scales in (False, True):
-                with self.subTest(model_type=model_type, unit_scales=unit_scales):
-                    self.cmp.config.attn_config.mla_fp8_glm54_unit_scales = unit_scales
-                    self.cmp._disabled_reason = self.cmp._static_disabled_reason()
-                    self.assertIn("GLM5.4 residual", self.cmp._disabled_reason)
-                    with patch(
-                        "rtp_llm.models_py.modules.hybrid.glm5_cmp._load_ops"
-                    ) as load_ops:
-                        selected = should_enable_glm5_cmp(
-                            [SimpleNamespace(cmp=self.cmp)],
-                            1,
-                            torch.empty(2, 6144, dtype=torch.bfloat16),
-                            self.inputs(2),
-                            None,
-                        )
-                    self.assertFalse(selected)
-                    load_ops.assert_not_called()
-            self.cmp.config._glm_loop_checkpoint = False
+            self.cmp.config.attn_config.mla_fp8_glm54_unit_scales = False
+            self.assertIsNone(self.cmp._static_disabled_reason())
+            self.cmp.config.attn_config.mla_fp8_glm54_unit_scales = True
+            self.cmp._disabled_reason = self.cmp._static_disabled_reason()
+            self.assertIn("unit-scale", self.cmp._disabled_reason)
+            with patch("rtp_llm.models_py.modules.hybrid.glm5_cmp._load_ops") as load_ops:
+                self.assertFalse(should_enable_glm5_cmp(
+                    [SimpleNamespace(cmp=self.cmp)], 1,
+                    torch.empty(2, 6144, dtype=torch.bfloat16), self.inputs(2), None,
+                ))
+            load_ops.assert_not_called()
+
+    def test_bf16_indexer_key_does_not_require_unused_fp8_projection(self):
+        self.cmp.self_attn.indexer.bf16_indexer_key = torch.empty(128, 6144, dtype=torch.bfloat16)
+        del self.cmp.self_attn.indexer.wk
+        self.assertIsNone(self.cmp._static_disabled_reason())
+
+    def test_source_fp32_projection_keeps_explicit_quantization_contract(self):
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import CudaGlm54SourceFp32Linear
+        source = object.__new__(CudaGlm54SourceFp32Linear)
+        self.cmp.self_attn.fused_qkv_a_proj = source
+        self.assertIn("source-FP32", self.cmp._static_disabled_reason())
 
     def test_non_fp8_projections_disable_cmp_before_loading_operators(self):
         for projection in ("fused_qkv_a_proj", "q_b_proj", "o_proj", "wk", "wq_b"):
@@ -1135,6 +1160,200 @@ class GlmLoopPositionTransportTest(unittest.TestCase):
                 )
                 if formal:
                     self.assertEqual(model.cuda_graph_position_id_len_factor(), 3)
+
+
+class Glm54OptimizationContractTest(unittest.TestCase):
+    def test_decode_router_respects_disabled_fusion(self):
+        layer = Glm5MoeLayer.__new__(Glm5MoeLayer)
+        nn.Module.__init__(layer)
+        layer.fuse_router_pad = False
+        layer.gate_chunk_rows = 0
+        layer.correction_bias = torch.zeros(256)
+        layer.group_topk = nn.Identity()
+        layer.top_k = 8
+        layer.config = SimpleNamespace(moe_n_group=1, moe_topk_group=1)
+        hidden = SimpleNamespace(is_cuda=True)
+        expected = object()
+        with (
+            patch(
+                "rtp_llm.models_py.model_desc.glm5.moe_decode_forward",
+                return_value=True,
+            ),
+            patch.object(GenericMoeLayer, "_route", return_value=expected) as fallback,
+        ):
+            self.assertIs(layer._route(hidden), expected)
+        fallback.assert_called_once_with(hidden)
+
+    def test_projection_stream_is_model_owned_and_disabled_layers_stay_disabled(self):
+        from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
+
+        def initialize():
+            layers = []
+            for enabled in (True, False, True):
+                layer = nn.Module()
+                layer.self_attn = SimpleNamespace(
+                    _glm54_projection_streams=CmpMoeStreams() if enabled else None
+                )
+                layers.append(layer)
+            model = SimpleNamespace(config=SimpleNamespace())
+            with patch(
+                "rtp_llm.models_py.model_desc.glm5.build_execution_layers",
+                return_value=layers,
+            ):
+                Glm5ModelBase._initialize_decoder_layers(model)
+            self.assertIsNone(layers[1].self_attn._glm54_projection_streams)
+            self.assertIs(
+                layers[0].self_attn._glm54_projection_streams,
+                layers[2].self_attn._glm54_projection_streams,
+            )
+            return layers[0].self_attn._glm54_projection_streams
+
+        self.assertIsNot(initialize(), initialize())
+
+
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class Glm54MoeCmpReplayTest(unittest.TestCase):
+    def test_shared_expert_overlap_matches_serial_across_graph_replays(self):
+        from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4 import chunked_layer
+
+        class Routed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(512, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+
+            def forward(self, *, hidden_states, **kwargs):
+                return self.linear(hidden_states)
+
+        layer = Glm5MoeLayer.__new__(Glm5MoeLayer)
+        nn.Module.__init__(layer)
+        layer._glm54_cmp_moe = True
+        layer._cmp_moe_streams = CmpMoeStreams()
+        layer.shared_expert = nn.Linear(512, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+        layer.fused_moe = Routed()
+        layer.shared_expert_gate = None
+        layer.use_ep_shared_allreduce = False
+        layer.use_unified_tp_allreduce = False
+        layer._route = lambda x: (None, None)
+        for rows in (1, 10, 20, 60, 120, 128):
+            with self.subTest(rows=rows), torch.inference_mode():
+                x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
+                phase = chunked_layer._MOE_DECODE_FORWARD.set(True)
+                try:
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        layer(x)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        actual = layer(x)
+                    for scale in (1.0, -0.5, 0.0, 2.0):
+                        x.normal_().mul_(scale)
+                        graph.replay()
+                        expected = layer._forward_routed(x) + layer.shared_expert(x)
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                finally:
+                    chunked_layer._MOE_DECODE_FORWARD.reset(phase)
+
+    def test_prepacked_shared_expert_overlap_matches_serial_for_target_verify(self):
+        from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
+        class Routed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(512, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+            def forward_prepacked(self, hidden_states):
+                return self.linear(hidden_states)
+        layer = Glm5MoeLayer.__new__(Glm5MoeLayer)
+        nn.Module.__init__(layer)
+        layer._cmp_moe_streams = CmpMoeStreams()
+        layer.fake_balance_expert = None
+        layer.shared_expert = nn.Linear(512, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+        layer.fused_moe = Routed()
+        for rows in (14, 32, 33, 84, 120, 128):
+            with self.subTest(rows=rows), torch.inference_mode():
+                x = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
+                ids = torch.zeros(rows, 8, device="cuda", dtype=torch.int64)
+                weights = torch.ones(rows, 8, device="cuda")
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    layer.forward_prepacked(x, ids, weights)
+                torch.cuda.current_stream().wait_stream(stream)
+                self.assertIsNotNone(layer._cmp_moe_streams._stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = layer.forward_prepacked(x, ids, weights)
+                for scale in (1.0, -0.5, 0.0, 2.0):
+                    x.normal_().mul_(scale)
+                    graph.replay()
+                    expected = layer.fused_moe.forward_prepacked(x) + layer.shared_expert(x)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_prefill_and_hooks_keep_serial_forward(self):
+        from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4 import chunked_layer
+        layer = Glm5MoeLayer.__new__(Glm5MoeLayer)
+        nn.Module.__init__(layer)
+        layer._glm54_cmp_moe = True
+        layer._cmp_moe_streams = CmpMoeStreams()
+        layer.shared_expert = nn.Identity()
+        layer.use_ep_shared_allreduce = False
+        layer.use_unified_tp_allreduce = False
+        x = torch.ones(10, 8, device="cuda", dtype=torch.bfloat16)
+        with torch.inference_mode(), patch.object(GenericMoeLayer, "forward", return_value=x) as serial:
+            phase = chunked_layer._MOE_DECODE_FORWARD.set(False)
+            try:
+                self.assertIs(layer(x), x)
+            finally:
+                chunked_layer._MOE_DECODE_FORWARD.reset(phase)
+            handle = layer.shared_expert.register_forward_hook(lambda *args: None)
+            phase = chunked_layer._MOE_DECODE_FORWARD.set(True)
+            try:
+                self.assertIs(layer(x), x)
+            finally:
+                chunked_layer._MOE_DECODE_FORWARD.reset(phase)
+                handle.remove()
+            self.assertEqual(serial.call_count, 2)
+            self.assertIsNone(layer._cmp_moe_streams._stream)
+
+
+
+
+
+class SparseMlaDeviceMetadataContractTest(unittest.TestCase):
+    def test_decode_contract_requires_complete_device_inputs_and_exact_backend(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
+            SparseMlaImpl, SparseMlaFp8Op,
+        )
+        impl = object.__new__(SparseMlaImpl)
+        impl.fmha_impl = object.__new__(SparseMlaFp8Op)
+        impl.fmha_params = SimpleNamespace(multi_token_decode_total_tokens=12)
+        tensor = torch.ones(2, dtype=torch.int32, device="cuda")
+        attn = SimpleNamespace(is_prefill=False, is_target_verify=False, is_draft_extend=False,
+                              kv_cache_kernel_block_id_device=tensor.reshape(2, 1),
+                              sequence_lengths_plus_1_device=tensor,
+                              input_lengths_device=tensor, prefix_lengths_device=tensor)
+        self.assertFalse(impl.requires_cuda_graph_host_metadata(attn))
+        for phase in ("is_target_verify", "is_draft_extend"):
+            attn.is_prefill = True
+            setattr(attn, phase, True)
+            self.assertFalse(impl.requires_cuda_graph_host_metadata(attn))
+            for field in ("input_lengths_device", "prefix_lengths_device", "kv_cache_kernel_block_id_device"):
+                saved = getattr(attn, field)
+                setattr(attn, field, saved.cpu())
+                self.assertTrue(impl.requires_cuda_graph_host_metadata(attn))
+                setattr(attn, field, saved)
+            setattr(attn, phase, False)
+        self.assertTrue(impl.requires_cuda_graph_host_metadata(attn))
+        class Child(SparseMlaImpl):
+            pass
+        child = object.__new__(Child)
+        child.fmha_impl, child.fmha_params = impl.fmha_impl, impl.fmha_params
+        attn.is_prefill = False
+        self.assertTrue(child.requires_cuda_graph_host_metadata(attn))
 
 
 if __name__ == "__main__":

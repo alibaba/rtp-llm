@@ -42,6 +42,131 @@ class StableTopkTest(unittest.TestCase):
                     output.cpu().sort().values, expected.sort().values
                 )
 
+    def check_cluster_case(self, scores, starts, ends, k, graph=None, output=None):
+        width = scores.shape[1]
+        if output is None:
+            output = torch.empty(scores.size(0), k, dtype=torch.int32, device="cuda")
+        start = starts.clamp(0, width).to(torch.int64)
+        end = torch.maximum(ends.clamp(0, width).to(torch.int64), start)
+        bits = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        keys = torch.where((bits & 0x80000000) != 0, (~bits) & 0xFFFFFFFF, bits ^ 0x80000000)
+        columns = torch.arange(width, device="cuda").unsqueeze(0)
+        valid = (columns >= start[:, None]) & (columns < end[:, None])
+        indices = torch.argsort(keys.masked_fill(~valid, -1), dim=1, descending=True, stable=True)[:, :k]
+        expected = torch.where((indices >= start[:, None]) & (indices < end[:, None]), indices - start[:, None], -1).to(torch.int32)
+        if graph is None:
+            rtp_llm_ops.topk_v3_tie_break(scores, starts, ends, output, k, width)
+        else:
+            graph.replay()
+        torch.testing.assert_close(output.sort().values, expected.sort().values, rtol=0, atol=0)
+        return output
+
+    def test_long_repeated_boundary_exact_pivot_and_replay(self):
+        for rows in (72, 96, 192):
+            width = 145003
+            scores = torch.zeros(rows, width, device="cuda")
+            starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 3
+            ends = torch.full_like(starts, width)
+            output = torch.empty(rows, 2048, device="cuda", dtype=torch.int32)
+            # A long equal boundary plus a few strictly greater/lower keys.
+            scores[:, -100:] = 1.0
+            scores[:, 12000:16000] = -1.0
+            self.check_cluster_case(scores, starts, ends, 2048, output=output)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                rtp_llm_ops.topk_v3_tie_break(scores, starts, ends, output, 2048, width)
+            # Sampled keys agree but are NOT the Kth score: exact rank proof
+            # must reject this pivot and fall back to score radix selection.
+            scores.fill_(1.0)
+            for row in range(rows):
+                start = row % 3
+                length = width - start
+                for sample in range(4):
+                    scores[row, start + length * sample // 4] = 1.0000001192092896
+            self.check_cluster_case(scores, starts, ends, 2048, graph=graph, output=output)
+            # Boundary membership starts far into the row; prefix traversal
+            # must retain the lowest relative indices across many chunks.
+            scores.zero_()
+            scores[:, 70000:] = 1.0
+            self.check_cluster_case(scores, starts, ends, 2048, graph=graph, output=output)
+
+    def test_cluster_dispatch_boundaries_and_ragged_start(self):
+        for rows, width in ((1, 65536), (16, 65537), (17, 65537), (36, 65537),
+                            (37, 65537), (72, 65537), (73, 65537), (84, 100000), (128, 65537), (129, 65537),
+                            (1, 262144), (1, 262145), (96, 131073), (144, 131073),
+                            (145, 131073), (37, 262145), (17, 524289)):
+            with self.subTest(rows=rows, width=width):
+                scores = torch.randn(rows, width + 7, device="cuda")[:, :width]
+                starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 4
+                ends = torch.full_like(starts, width)
+                if rows > 2:
+                    ends[0] = 0; ends[1] = 127
+                self.check_cluster_case(scores, starts, ends, 2048)
+
+    def test_cluster_nonprimary_candidate_overflow_and_nonfinite(self):
+        for rows in (14, 28, 60, 84):
+            for k in (512, 1024, 2048):
+                with self.subTest(rows=rows, k=k):
+                    width = 100003
+                    scores = torch.zeros(rows, width + 3, device="cuda")[:, :width]
+                    scores[:, -10000:] = 1.0
+                    starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 4
+                    ends = torch.full_like(starts, width)
+                    self.check_cluster_case(scores, starts, ends, k)
+                    pattern = torch.tensor([0, -2147483648, 2139095040, -8388608,
+                                            2143289344, -4194304, 2143289345, -4194303],
+                                           dtype=torch.int32, device="cuda").view(torch.float32)
+                    scores.copy_(pattern.repeat((width + 7) // 8)[:width].expand(rows, -1))
+                    self.check_cluster_case(scores, starts, ends, k)
+
+    def test_glm53_ragged_96_row_cluster_replay(self):
+        lengths = [50243,154008,514077,18481,37276,134189,3280,149115,
+                   34242,5631,113525,284695,21512,129466,234475,165892]
+        width, k = 514112, 2048
+        scores = torch.randn(96, width, device="cuda")
+        ends = torch.tensor(lengths, device="cuda", dtype=torch.int32).repeat_interleave(6)
+        starts = torch.zeros_like(ends)
+        output = self.check_cluster_case(scores, starts, ends, k)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            rtp_llm_ops.topk_v3_tie_break(scores, starts, ends, output, k, width)
+        scores.round_()
+        self.check_cluster_case(scores, starts, ends, k, graph, output)
+
+    def test_streaming_uniform_score_keys_and_same_bin_distinct_values(self):
+        rows, width = 84, 100003
+        starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 4
+        ends = torch.full_like(starts, width)
+        scores = torch.empty(rows, width, device="cuda")
+        for value in (0.0, -0.0, 1.0, float("inf"), -float("inf"), float("nan"), -float("nan")):
+            with self.subTest(value=value):
+                scores.fill_(value)
+                self.check_cluster_case(scores, starts, ends, 2048)
+        # These FP32 scores round into one coarse FP16 bin but must NOT
+        # take the uniform-key early return.
+        pattern = torch.tensor([1.0, 1.0000001192092896, 1.000000238418579], device="cuda")
+        scores.copy_(pattern.repeat((width + 2) // 3)[:width].expand(rows, -1))
+        self.check_cluster_case(scores, starts, ends, 2048)
+
+    def test_cluster_graph_replays_new_scores_and_ragged_metadata(self):
+        width, k = 100003, 2048
+        for rows in (14, 28, 60, 84):
+            scores = torch.randn(rows, width + 3, device="cuda")[:, :width]
+            starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+            ends = torch.full_like(starts, width)
+            output = self.check_cluster_case(scores, starts, ends, k)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                rtp_llm_ops.topk_v3_tie_break(scores, starts, ends, output, k, width)
+            for step in range(3):
+                scores.normal_()
+                if step == 1:
+                    scores.round_()
+                starts.copy_(torch.arange(rows, device="cuda", dtype=torch.int32) % 7)
+                ends.fill_(width - step)
+                ends[0] = 0; ends[1] = k - 1; ends[2] = k
+                self.check_cluster_case(scores, starts, ends, k, graph, output)
+
     def test_dispatch_boundaries_and_strided_rows(self):
         for k in (512, 1024, 2048):
             for width in (4096, 4097, 8192, 8193, 16384, 16385):

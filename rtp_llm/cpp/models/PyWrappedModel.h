@@ -119,7 +119,7 @@ private:
 
 private:
     // Helper functions to reduce code duplication
-    torch_ext::PyAttentionInputs  buildPyAttentionInputs(const GptModelInputs& inputs);
+    torch_ext::PyAttentionInputs  buildPyAttentionInputs(const GptModelInputs& inputs, bool defer_context_total = false);
     torch_ext::PyEmbeddingInputs  buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs buildPyMultimodalInputs(const GptModelInputs& inputs);
     torch_ext::BertEmbeddingInputs
@@ -136,6 +136,7 @@ private:
     void          initializeCustomOutput();
     torch::Tensor runCustomOutput(const torch::Tensor& rows);
     torch::Tensor tensorHoldHostAndToCuda(const torch::Tensor& tensor);
+    void flushPendingHostCopies();
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
 
     // Methods absorbed from GptModel
@@ -208,6 +209,7 @@ private:
 
     // Accumulated H2D copies from tensorHoldHostAndToCuda(); flushed as one kernel per forward.
     FusedD2DCopyParams d2d_copies_;
+    std::vector<torch::Tensor> pending_host_copy_sources_;
 
     // is_pinned() is expensive on CPU; only assert during first N forwards as a sanity check.
     static constexpr int kPinnedCheckForwardCount = 3;

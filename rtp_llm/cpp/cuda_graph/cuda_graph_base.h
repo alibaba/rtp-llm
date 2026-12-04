@@ -97,6 +97,10 @@ public:
                                                   CudaGraphState&      state,
                                                   bool                 skip_forward_event_sync = false)  = 0;
 
+    // Conservative default: only backends that explicitly promise device-only
+    // replay planning may leave host attention mirrors unrefreshed.
+    virtual bool requiresHostAttentionMetadata(const PyModelInputs&, const CudaGraphState&) { return true; }
+
     // Refresh only captured kv_cache_kernel_block_id state and FlashInfer plan
     // buffers after page-table changes. Other captured fields stay untouched.
     virtual void updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) {}

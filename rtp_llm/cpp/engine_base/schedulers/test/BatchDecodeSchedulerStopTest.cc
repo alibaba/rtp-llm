@@ -132,6 +132,34 @@ TEST(BatchDecodeSchedulerStopTest, RejectedEnqueueAndGroupAreAlreadyTerminal) {
     EXPECT_TRUE(scheduler.finalizeStop().ok());
 }
 
+TEST(BatchDecodeSchedulerStopTest, DpIdleAndPartialBatchReturnForPeerCollectives) {
+    RuntimeConfig runtime;
+    BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0,
+                                   std::chrono::seconds(30), std::chrono::steady_clock::now, 8);
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"decode"})").ok());
+    auto check_returns_empty = [&] {
+        auto result = std::async(std::launch::async, [&] { return scheduler.schedule(); });
+        const auto status = result.wait_for(std::chrono::seconds(1));
+        if (status != std::future_status::ready) {
+            scheduler.stop();  // Never leave a failing test's worker blocked.
+        }
+        EXPECT_EQ(status, std::future_status::ready);
+        auto output = result.get();
+        ASSERT_TRUE(output.ok());
+        EXPECT_TRUE(output->streams.empty());
+    };
+    check_returns_empty();
+    auto partial = makeShutdownStream();
+    ASSERT_TRUE(scheduler.enqueue(partial).ok());
+    check_returns_empty();
+    // Polling for DP peers must not turn a requested batch of four into one.
+    EXPECT_EQ(scheduler.waiting_streams_.size(), 1);
+    EXPECT_TRUE(scheduler.running_streams_.empty());
+    EXPECT_EQ(partial->getStatus(), StreamState::WAITING);
+    ASSERT_TRUE(scheduler.stop().ok());
+    ASSERT_TRUE(scheduler.finalizeStop().ok());
+}
+
 TEST(BatchDecodeSchedulerStopTest, IdleScheduleWakesOnStop) {
     RuntimeConfig runtime;
     runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 1;
@@ -211,5 +239,35 @@ TEST(BatchDecodeSchedulerStopTest, StopDuringLoadingKeepsEverySelectedStreamForF
 }
 
 }  // namespace
+
+TEST(BatchDecodeSchedulerStopTest, DecodeOnlyPerfRejectsPrefillAdmissionAndModeChanges) {
+    RuntimeConfig runtime;
+    BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, std::chrono::seconds(30),
+                                    std::chrono::steady_clock::now, 8, true);
+    EXPECT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":10,"mode":"decode"})").ok());
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        scheduler.updateSchedulerInfo(R"({"batch_size":10,"mode":"prefill"})")));
+    EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchDecode);
+    auto single = makeShutdownStream();
+    single->generateConfig()->max_new_tokens = 0;
+    EXPECT_FALSE(scheduler.enqueue(single).ok());
+    EXPECT_TRUE(single->hasError());
+    auto first = makeShutdownStream();
+    auto second = makeShutdownStream();
+    first->generateConfig()->max_new_tokens = 0;
+    second->generateConfig()->max_new_tokens = 0;
+    auto grouped = scheduler.enqueueGroup({first, second});
+    EXPECT_EQ(grouped.first, (std::vector<bool>{false, false}));
+    EXPECT_EQ(scheduler.onflightStreams(), 0);
+    EXPECT_TRUE(first->hasError());
+    EXPECT_TRUE(second->hasError());
+    auto decode = makeShutdownStream();
+    EXPECT_TRUE(scheduler.enqueue(decode).ok());
+    EXPECT_EQ(scheduler.onflightStreams(), 1);
+    ASSERT_TRUE(scheduler.stop().ok());
+    ASSERT_TRUE(scheduler.finalizeStop().ok());
+    BatchDecodeScheduler ordinary(runtime, nullptr, nullptr);
+    EXPECT_TRUE(ordinary.updateSchedulerInfo(R"({"batch_size":1,"mode":"prefill"})").ok());
+}
 
 }  // namespace rtp_llm

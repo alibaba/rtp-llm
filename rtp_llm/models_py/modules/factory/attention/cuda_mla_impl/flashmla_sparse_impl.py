@@ -39,6 +39,7 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_atte
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_copy import (
     copy_staged_swa_rows,
+    gather_swa_prefix_rows,
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_mla import (
     PACKED_MLA_ROW_BYTES,
@@ -782,14 +783,39 @@ class SparseMlaImpl(MlaImplBase):
 
         self._refresh_glm_mrope(attn_inputs, forbid_realloc)
 
-    def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
-        prepared_by_fallback = False
+    def _device_graph_prepare_kind(self, attn_inputs):
+        def device_tensor(name):
+            value = getattr(attn_inputs, name, None)
+            return isinstance(value, torch.Tensor) and value.is_cuda and value.numel() > 0
+
+        if not device_tensor("kv_cache_kernel_block_id_device"):
+            return None
         if (
             _is_multi_token_decode(attn_inputs)
             and isinstance(self.fmha_impl, SparseMlaFp8Op)
-            and attn_inputs.kv_cache_kernel_block_id_device is not None
             and self.fmha_params.multi_token_decode_total_tokens > 0
+            and device_tensor("input_lengths_device")
+            and device_tensor("prefix_lengths_device")
         ):
+            return "multi_token"
+        if (
+            not getattr(attn_inputs, "is_prefill", True)
+            and isinstance(self.fmha_impl, SparseMlaOp)
+            and device_tensor("sequence_lengths_plus_1_device")
+        ):
+            return "decode"
+        return None
+
+    def requires_cuda_graph_host_metadata(self, attn_inputs) -> bool:
+        # CP/subclass planners may consume host lengths/tables. Opt in only
+        # this implementation's audited device-only decode branches, including
+        # paged-MQA schedule refresh and MRoPE. Eager/capture still build hosts.
+        return type(self) is not SparseMlaImpl or self._device_graph_prepare_kind(attn_inputs) is None
+
+    def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
+        prepared_by_fallback = False
+        device_kind = self._device_graph_prepare_kind(attn_inputs)
+        if device_kind == "multi_token":
             block_table = getattr(attn_inputs, "kv_cache_kernel_block_id_device", None)
             if not isinstance(block_table, torch.Tensor) or block_table.numel() == 0:
                 block_table = attn_inputs.kv_cache_block_id_device
@@ -805,12 +831,7 @@ class SparseMlaImpl(MlaImplBase):
         # configs because MlaFlashInferDecodeImpl rejects when is_sparse=True.
         # fillParams' 3 toHostContiguousI32 D2H syncs go away by delegating to
         # the device-only fillDecodeCudaGraphParams kernel.
-        elif (
-            not getattr(attn_inputs, "is_prefill", True)
-            and isinstance(self.fmha_impl, SparseMlaOp)
-            and attn_inputs.sequence_lengths_plus_1_device is not None
-            and attn_inputs.kv_cache_kernel_block_id_device is not None
-        ):
+        elif device_kind == "decode":
             block_table = getattr(attn_inputs, "kv_cache_kernel_block_id_device", None)
             if not isinstance(block_table, torch.Tensor) or block_table.numel() == 0:
                 block_table = attn_inputs.kv_cache_block_id_device
@@ -937,6 +958,8 @@ class SparseMlaImpl(MlaImplBase):
         k_pe: torch.Tensor,
         swa_cache: LayerKVCache,
         swa_inputs: PyAttentionInputs,
+        *,
+        packed_fresh: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, LoopSwaPlan]:
         """Write resident SWA, returning the read bank and query indices."""
         swa = view_loop_swa_pages(
@@ -968,25 +991,24 @@ class SparseMlaImpl(MlaImplBase):
             fresh_rows = compressed_kv.shape[0]
             pages = (prefix_rows + fresh_rows + page_size - 1) // page_size
             extra_cache = swa.new_empty((pages, page_size, swa.shape[-1]))
-            cached = plan.prefix_slots.clamp_min(0)
-            extra_cache.flatten(0, 1)[:prefix_rows].copy_(
-                swa[
-                    cached.div(page_size, rounding_mode="floor"),
-                    cached.remainder(page_size),
-                ]
-            )
-            staged = LayerKVCache()
-            staged.kv_cache_base = extra_cache
-            self.kv_cache_write_op.forward(
-                compressed_kv,
-                k_pe,
-                staged,
-                self.rope_params,
-                slot_mapping_override=plan.fresh_slots,
-            )
+            gather_swa_prefix_rows(swa, extra_cache, plan.prefix_slots)
+            if packed_fresh is not None:
+                copy_staged_swa_rows(packed_fresh, extra_cache, plan.fresh_slots, 0)
+            else:
+                staged = LayerKVCache()
+                staged.kv_cache_base = extra_cache
+                self.kv_cache_write_op.forward(
+                    compressed_kv,
+                    k_pe,
+                    staged,
+                    self.rope_params,
+                    slot_mapping_override=plan.fresh_slots,
+                )
             # Quantize fresh rows once. Preserve values, scales and RoPE bytes
             # in both banks; missing resident slots remain untouched.
             copy_staged_swa_rows(extra_cache, swa, plan.write_slots, prefix_rows)
+        elif packed_fresh is not None:
+            copy_staged_swa_rows(packed_fresh, swa, plan.write_slots, 0)
         else:
             write_cache = LayerKVCache()
             write_cache.kv_cache_base = swa
@@ -1103,6 +1125,13 @@ class SparseMlaImpl(MlaImplBase):
             compressed_kv, k_pe, swa_cache, swa_inputs
         )
         q_transformed = self._apply_input_bmm(q, layer_id)
+        attn_output = self._attend_prepared_loop_banks(
+            q_transformed, pass1_cache, topk_indices, extra_cache, plan
+        )
+        return self._apply_output_bmm(attn_output, layer_id)
+
+    def _attend_prepared_loop_banks(self, query, pass1_cache, topk_indices, extra_cache, plan):
+        """Attend with an already rotated/absorbed query; return latent values."""
         entry = getattr(self, "pinned_mla_groups", {}).get(pass1_cache.layer_id)
         if entry is None:
             prefix = _as_uint8(pass1_cache.kv_cache_base)
@@ -1116,17 +1145,21 @@ class SparseMlaImpl(MlaImplBase):
             working, group_layer = entry
             prefix = _as_uint8(working.layer_cache(group_layer))
             global_indices = working.physical_indices
-        global_indices = global_indices.squeeze(1).masked_fill(
-            ~plan.active_queries[:, None], -1
+        from rtp_llm.models_py.triton_kernels.sparse_mla.loop_swa_decode_plan import (
+            mask_inactive_rows,
+        )
+
+        global_indices = mask_inactive_rows(
+            global_indices.squeeze(1), plan.active_queries
         )
         attn_output = self._attend_loop_banks(
-            q_transformed,
+            query,
             prefix,
             extra_cache,
             global_indices,
             plan.attention_indices,
         )
-        return self._apply_output_bmm(attn_output, layer_id)
+        return attn_output
 
     def forward(
         self,
@@ -1172,9 +1205,12 @@ class SparseMlaImpl(MlaImplBase):
                 dtype=kv_cache.kv_cache_base.dtype,
                 device=q.device,
             )
-            write_slots = torch.arange(
-                q.shape[0], device=q.device, dtype=write_slots.dtype
-            )
+            # The fused kernel derives contiguous temporary slots from its
+            # token index. Only the unfused writer needs an explicit tensor.
+            if not self._fuse_qk_rope_cat_cache_mla:
+                write_slots = torch.arange(
+                    q.shape[0], device=q.device, dtype=write_slots.dtype
+                )
 
         # 1. RoPE on q_pe and k_pe; write KV to cache + optional store
         q_pe = q[:, :, self.nope_head_dim :]
@@ -1185,6 +1221,7 @@ class SparseMlaImpl(MlaImplBase):
                 k_pe=k_pe,
                 kv_cache=cache_target.kv_cache_base,
                 slot_mapping=write_slots,
+                contiguous_write_slots=entry is not None,
                 positions=(
                     self.glm_mrope.row_ids
                     if getattr(self, "glm_mrope", None) is not None

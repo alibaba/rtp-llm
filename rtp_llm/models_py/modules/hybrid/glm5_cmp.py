@@ -105,6 +105,7 @@ class Glm5Cmp:
     """
 
     _streams_by_device: dict[int, tuple[Any, Any, Any]] = {}
+    _zero_residuals: dict[tuple, torch.Tensor] = {}
 
     def __init__(
         self,
@@ -162,9 +163,9 @@ class Glm5Cmp:
             return reason
         if str(getattr(self.config, "model_type", "")) not in _SUPPORTED_MODEL_TYPES:
             return "unsupported model type"
-        if getattr(self.config, "_glm_loop_checkpoint", False):
-            return "GLM5 CMP does not support GLM5.4 residual and MLA cache semantics"
         attn = self.config.attn_config
+        if getattr(attn, "mla_fp8_glm54_unit_scales", False):
+            return "GLM5 CMP does not support unit-scale MLA cache"
         if not bool(getattr(attn, "use_mla", False)):
             return "attention is not MLA"
         if getattr(attn, "kv_cache_dtype", None) != KvCacheDataType.FP8:
@@ -177,8 +178,16 @@ class Glm5Cmp:
         ]
         if self.has_indexer:
             indexer = getattr(self.self_attn, "indexer", None)
-            projections.extend(getattr(indexer, name, None) for name in ("wk", "wq_b"))
+            projections.append(getattr(indexer, "wq_b", None))
+            if getattr(indexer, "bf16_indexer_key", None) is None:
+                projections.append(getattr(indexer, "wk", None))
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import (
+            CudaGlm54SourceFp32Linear,
+        )
+
         for projection in projections:
+            if isinstance(projection, CudaGlm54SourceFp32Linear):
+                return "GLM5 CMP does not support source-FP32 projections"
             weight = getattr(projection, "weight", None)
             scale = getattr(projection, "weight_scales", None)
             if (
@@ -497,6 +506,27 @@ class Glm5Cmp:
             event.record()
         return events
 
+    def _norm_inputs(self, hidden_states, residual):
+        if not getattr(self.config, "_glm_loop_checkpoint", False):
+            return hidden_states, residual
+        # GLM5.4 rounds the residual sum to BF16 before RMSNorm. The RTP
+        # producer adds in FP32, so provide the rounded sum and an immutable
+        # zero operand while preserving its PDL notification/output contract.
+        key = (hidden_states.device, hidden_states.dtype, tuple(hidden_states.shape))
+        zero = self._zero_residuals.get(key)
+        if zero is None:
+            if _is_capturing():
+                raise RuntimeError("warm up GLM5.4 residual operands before capture")
+            zero = torch.zeros_like(hidden_states)
+            ready = torch.cuda.Event()
+            ready.record()
+            # Complete this one-time immutable initialization before publishing
+            # it to other streams/graphs. Waiting on an eager event from inside
+            # graph capture would create an illegal external dependency.
+            ready.synchronize()
+            self._zero_residuals[key] = zero
+        return hidden_states + residual, zero
+
     def _project_q_and_write_kv(
         self,
         implementation: Any,
@@ -506,6 +536,7 @@ class Glm5Cmp:
         *,
         q_outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
         notify_event: torch.cuda.Event | None = None,
+        defer_cache_write: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attention = self.self_attn
         params = implementation.fmha_params
@@ -522,8 +553,11 @@ class Glm5Cmp:
             "power_of_two_scales",
             False,
         )
+        use_canonical_writer = canonical or bool(
+            getattr(self.config, "_glm_loop_checkpoint", False)
+        )
         cached = getattr(implementation, "_cmp_no_legacy_writes", None)
-        if canonical and (
+        if use_canonical_writer and (
             cached is None
             or cached.shape != write_slots.shape
             or cached.dtype != write_slots.dtype
@@ -540,31 +574,45 @@ class Glm5Cmp:
             attention.kv_a_layernorm.weight.data,
             rotary_cache,
             rotary_positions,
-            cached if canonical else write_slots,
+            cached if use_canonical_writer else write_slots,
             out=(*q_outputs, mla_cache) if q_outputs is not None else None,
             q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
             kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
             cache=mla_cache if q_outputs is None else None,
             notify_event=notify_event,
         )
-        if canonical:
-            from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
-                write_glm5_cmp_kv_pow2,
-            )
-
-            # Use the original BF16 projection for the cache. The external
-            # writer quantizes using arbitrary FP32 scales.
-            write_glm5_cmp_kv_pow2(
-                projected,
-                attention.kv_a_layernorm.weight.data,
-                rotary_cache,
-                rotary_positions,
-                write_slots,
-                mla_cache,
-                kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
-                is_neox_style=implementation.rope_impl.is_neox_style,
-            )
+        if use_canonical_writer and not defer_cache_write:
+            self._write_canonical_kv(implementation, projected, mla_cache, write_slots)
         return q_fp8, q_scale, mla_cache
+
+    def _write_canonical_kv(self, implementation, projected, mla_cache, write_slots):
+        canonical = getattr(
+            getattr(implementation, "kv_cache_write_op", None),
+            "power_of_two_scales",
+            False,
+        )
+        if not (canonical or getattr(self.config, "_glm_loop_checkpoint", False)):
+            return
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import (
+            resolve_rotary_inputs,
+        )
+        from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
+            write_glm5_cmp_kv_pow2,
+        )
+
+        rotary_cache, rotary_positions = resolve_rotary_inputs(
+            getattr(implementation, "glm_mrope", None)
+            or implementation.fmha_params.positions_d,
+            implementation._cos_sin_cache,
+        )
+        norm = self.self_attn.kv_a_layernorm
+        write_glm5_cmp_kv_pow2(
+            projected, norm.weight.data, rotary_cache, rotary_positions,
+            write_slots, mla_cache,
+            kv_epsilon=float(norm.variance_epsilon),
+            is_neox_style=implementation.rope_impl.is_neox_style,
+            power_of_two_scales=canonical,
+        )
 
     def mla_prologue(
         self,
@@ -577,6 +625,7 @@ class Glm5Cmp:
         reuse_topk_indices: bool = False,
         indexer_fmha_impl: Any = None,
         indexer_kv_cache: Any = None,
+        loop_swa_inputs: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare MLA inputs, optionally reusing the seed model's TopK indices."""
         implementation = self._attention_impl(fmha_impl)
@@ -600,7 +649,14 @@ class Glm5Cmp:
         mla_cache = mla_cache.view(-1, 64, 656)
         entry = getattr(implementation, "pinned_mla_groups", {}).get(self.layer_idx)
         write_slots = params.slot_mapping
-        if entry is not None:
+        if loop_swa_inputs is not None:
+            if not reuse_topk_indices or entry is not None:
+                raise RuntimeError("loop CMP requires resident banks and reused TopK")
+            mla_cache = torch.empty(
+                ((rows + 63) // 64, 64, 656), dtype=torch.uint8, device=hidden_states.device
+            )
+            write_slots = torch.arange(rows, dtype=write_slots.dtype, device=hidden_states.device)
+        elif entry is not None:
             working, group_layer = entry
             mla_cache = torch.empty(
                 ((rows + 63) // 64, 64, 656),
@@ -610,6 +666,8 @@ class Glm5Cmp:
             write_slots = torch.arange(
                 rows, dtype=write_slots.dtype, device=hidden_states.device
             )
+
+        hidden_states, residual = self._norm_inputs(hidden_states, residual)
 
         if not self.has_indexer or reuse_topk_indices:
             if prev_topk_indices is None:
@@ -635,7 +693,8 @@ class Glm5Cmp:
             # Split the projection, RMSNorm and quantize Q/latent-KV, apply
             # RoPE to K-PE, and write the latent KV and K-PE to the MLA cache.
             q_fp8, q_scale, mla_cache = self._project_q_and_write_kv(
-                implementation, projected, mla_cache, write_slots
+                implementation, projected, mla_cache, write_slots,
+                defer_cache_write=loop_swa_inputs is not None,
             )
             # Project Q-LoRA into per-head [NoPE | PE], keep NoPE for the
             # absorbed BMM, and RoPE the PE suffix of the SparseMLA query.
@@ -654,6 +713,13 @@ class Glm5Cmp:
                 implementation.weights[self.layer_idx][W.mla_kc],
                 out=q_for_sparse_mla,
             )
+            if loop_swa_inputs is not None:
+                self._write_canonical_kv(implementation, projected, mla_cache, write_slots)
+                extra_cache, plan = implementation._prepare_loop_swa_bank(
+                    projected[:, 2048:2560], projected[:, 2560:], kv_cache,
+                    loop_swa_inputs, packed_fresh=mla_cache,
+                )
+                return residual_out, q_for_sparse_mla, prev_topk_indices, (extra_cache, plan)
             if entry is not None:
                 working.write(
                     group_layer,
@@ -770,6 +836,7 @@ class Glm5Cmp:
                 write_slots,
                 q_outputs=(q_fp8, q_scale),
                 notify_event=events.qkv_to_indexer_q,
+                defer_cache_write=True,
             )
 
             # Project Q-LoRA into per-head [NoPE | PE], retain NoPE for the
@@ -790,6 +857,10 @@ class Glm5Cmp:
                 implementation.weights[self.layer_idx][W.mla_kc],
                 out=q_for_sparse_mla,
             )
+            # Keep the GLM5.3 Q-normalize -> Q-B -> absorbed-Q chain adjacent.
+            # GLM5.4's canonical KV bytes depend only on the original projection,
+            # and are consumed after the final main/Indexer join by SparseMLA.
+            self._write_canonical_kv(implementation, projected, mla_cache, write_slots)
             if serialize_score_after_q_path:
                 events.q_path_complete.record()
 
@@ -821,7 +892,14 @@ class Glm5Cmp:
                 # quantization, and write K plus its scale to the paged cache.
                 if bf16_indexer_key:
                     normalized_k = indexer._project_normalized_index_k(norm_out)
-                    key = indexer.indexer_op.apply_rope_and_rotate_k(
+                    # Use the GLM5.3 fused K branch on the independent Indexer
+                    # stream, preserving the GLM5.4 MRoPE coordinates.
+                    rotate_key = (
+                        indexer.indexer_op.fused_rope_hadamard_k
+                        if rotary_cache is not None
+                        else indexer.indexer_op.apply_rope_and_rotate_k
+                    )
+                    key = rotate_key(
                         normalized_k,
                         getattr(implementation, "glm_mrope", None)
                         or params.positions_d,
@@ -932,9 +1010,10 @@ class Glm5Cmp:
             # input and group-32 FP8/UE8M0 activation directly to MegaMoE buffers.
             moe_residual = torch.empty_like(attention_output)
             moe_norm = torch.empty_like(attention_output)
+            norm_hidden, norm_residual = self._norm_inputs(attention_output, residual)
             ops.add_rms_norm_mega_moe_quant(
-                attention_output,
-                residual,
+                norm_hidden,
+                norm_residual,
                 self.post_attention_layernorm.weight.data,
                 out=(moe_residual, moe_norm, moe_activation, moe_scale),
                 epsilon=float(self.post_attention_layernorm.variance_epsilon),
@@ -974,6 +1053,7 @@ def should_enable_glm5_cmp(
     force_reuse_topk_indices: bool = False,
     *,
     first_layer_idx: int = 0,
+    cache_tag: str = "default",
 ) -> bool:
     """Select CMP for a contiguous range of ordinary MLA layers."""
     selected_count = layer_num - first_layer_idx
@@ -992,7 +1072,7 @@ def should_enable_glm5_cmp(
     # Each range starts at an independent Indexer seed.
     cmp = cmps[0]
     first_cache = (
-        kv_cache.get_layer_cache(first_layer_idx, "default")
+        kv_cache.get_layer_cache(first_layer_idx, cache_tag)
         if kv_cache is not None
         else None
     )
@@ -1001,7 +1081,7 @@ def should_enable_glm5_cmp(
         if force_reuse_topk_indices
         else cmp._unsupported_call_reason(hidden_states, fmha_impl, first_cache)
     )
-    if not cmp.has_indexer or call_disabled_reason is not None:
+    if (not cmp.has_indexer and not force_reuse_topk_indices) or call_disabled_reason is not None:
         return False
 
     # Initialize RTP-kernel only after this concrete call has been selected for

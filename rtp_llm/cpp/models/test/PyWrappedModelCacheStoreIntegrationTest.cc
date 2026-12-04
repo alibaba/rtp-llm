@@ -40,6 +40,20 @@ void registerExecCtxOps(pybind11::module& m);
 namespace rtp_llm::test {
 
 struct PyWrappedModelTestPeer {
+    static torch::Tensor enqueueHostCopy(PyWrappedModel& model, const torch::Tensor& source) {
+        model.d2d_copies_.clear();
+        auto result = model.tensorHoldHostAndToCuda(source);
+        model.flushPendingHostCopies();
+        return result;
+    }
+
+    static void installTestGraph(PyWrappedModel& model, std::unique_ptr<GraphBase> graph) {
+        model.enable_cuda_graph_ = true;
+        model.graph_runner_ = std::move(graph);
+    }
+    static int preparedContextTotal(const PyWrappedModel& model) {
+        return model.attention_inputs_.context_total_kv_length;
+    }
     static void replaceContextParallelProcessor(PyWrappedModel&                            model,
                                                 std::unique_ptr<IContextParallelProcessor> processor) {
         model.context_parallel_processor_ = std::move(processor);
@@ -1403,6 +1417,86 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
     return result;
 }
 
+// Admit PREPARE then reject FORWARD, exercising the production eager fallback
+// after a device-only preparation without relying on a timing-sensitive capture.
+class PrepareOnlyGraph: public GraphBase {
+public:
+    PrepareOnlyGraph(py::object model, bool needs_host): GraphBase(std::move(model)), needs_host_(needs_host) {}
+    void initCapture() override {}
+    PyModelOutputs forward(const PyModelInputs&, CudaGraphState&) override {
+        throw std::runtime_error("test graph must reject forward");
+    }
+    void setPositionEncoding(torch::Tensor) override {}
+    void setTokenTypeEmbedding(torch::Tensor) override {}
+    void setInputEmbeddingScalar(float) override {}
+    bool canRun(const PyModelInputs&, CudaGraphState&, CudaGraphCheckMode mode) override {
+        return mode == CudaGraphCheckMode::PREPARE;
+    }
+    bool captureSessionMayBeDirty() const override { return false; }
+    void prepareAttentionInputs(const PyModelInputs&, CudaGraphState&, bool) override {}
+    bool requiresHostAttentionMetadata(const PyModelInputs&, const CudaGraphState&) override { return needs_host_; }
+private:
+    bool needs_host_;
+};
+
+py::dict runDeferredContextFallback(py::object py_model, bool needs_host, bool draft_extend) {
+    ensureRuntimeInitialized();
+    Weights weights;
+    weights.layers.resize(1);
+    GptModelDescription description;
+    description.data_type = DataType::TYPE_BF16;
+    description.norm_type = NormType::rmsnorm;
+    description.attention_conf.head_num = 1;
+    description.attention_conf.kv_head_num = 1;
+    description.attention_conf.size_per_head = 4;
+    auto layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}, {"aux", 4, 64}})).layout);
+    GptModelInitParams params{weights, description, layout};
+    PyWrappedModel model(params, py_model);
+    PyWrappedModelTestPeer::installTestGraph(model, std::make_unique<PrepareOnlyGraph>(py_model, needs_host));
+    auto inputs = makeInputs({2, 2}, {1, 2}, {0, 0}, 1, {0, 0, 0, 0}, {"full", "aux"}, 1, 4, 64);
+    inputs.input_lengths = inputs.input_lengths.cuda();
+    inputs.prefix_lengths = torch::tensor({11, 17}, torch::kInt32).cuda();
+    inputs.is_target_verify = !draft_extend;
+    inputs.uniform_verify_lengths = !draft_extend;
+    inputs.is_draft_extend = draft_extend;
+    inputs.pd_separation = false;
+    inputs.skip_lm_head = true;
+    model.prepareAttentionInputs(inputs);
+    py::dict result;
+    result["prepared_total"] = PyWrappedModelTestPeer::preparedContextTotal(model);
+    (void)model.forward(inputs);
+    return result;
+}
+
+std::vector<torch::Tensor> runRawHostCopyLifetime(py::object py_model) {
+    ensureRuntimeInitialized();
+    Weights weights;
+    weights.layers.resize(1);
+    GptModelDescription description;
+    description.data_type = DataType::TYPE_BF16;
+    description.norm_type = NormType::rmsnorm;
+    description.attention_conf.head_num = 1;
+    description.attention_conf.kv_head_num = 1;
+    description.attention_conf.size_per_head = 4;
+    auto layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}, {"aux", 4, 64}})).layout);
+    GptModelInitParams params{weights, description, layout};
+    PyWrappedModel model(params, py_model);
+    auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
+    std::vector<torch::Tensor> outputs;
+    for (int i = 0; i < 12; ++i) {
+        auto source = torch::full({65536}, i + 1, options);
+        outputs.push_back(PyWrappedModelTestPeer::enqueueHostCopy(model, source));
+        source = torch::Tensor();
+        model.releaseBuffers();
+        // More than the two-round TensorHolder grace period is queued behind
+        // the caller's delayed stream. Reuse must be gated by actual GPU reads.
+        for (int j = 0; j < 4; ++j) {
+            auto churn = torch::full({65536}, -1000 - i, options);
+        }
+    }
+    return outputs;
+}
+
 // Exercise input preparation, Python forward, graphs and custom output together.
 // Only decoder math is replaced; all routing and post-layers code is production.
 py::dict
@@ -1603,6 +1697,8 @@ runPyWrappedModelSpeculativeCommitBridge(py::object py_model, const std::string&
 PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
     torch_ext::registerPyOpDefs(m);
     rtp_llm::registerExecCtxOps(m);
+    m.def("run_deferred_context_fallback", &rtp_llm::test::runDeferredContextFallback);
+    m.def("run_raw_host_copy_lifetime", &rtp_llm::test::runRawHostCopyLifetime);
     m.def("make_native_lm_head",
           &rtp_llm::test::makeNativeLmHead,
           py::arg("py_model"),

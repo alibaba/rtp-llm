@@ -102,6 +102,7 @@ def _fused_qk_rope_cat_cache_mla_bf16_kernel(
     IS_NEOX: tl.constexpr,
     BLOCK_H_TILE: tl.constexpr,
     H_TILES: tl.constexpr,
+    CONTIGUOUS_WRITE_SLOTS: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     h_blk = tl.program_id(1)
@@ -147,7 +148,10 @@ def _fused_qk_rope_cat_cache_mla_bf16_kernel(
             tl.store(Q + addrs_e, ye.to(tl.bfloat16), mask=m2d)
             tl.store(Q + addrs_o, yo.to(tl.bfloat16), mask=m2d)
     else:
-        slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
+        if CONTIGUOUS_WRITE_SLOTS:
+            slot = t
+        else:
+            slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
         slot_valid = slot >= 0
         safe_slot = tl.where(slot_valid, slot, 0)
         page_idx = safe_slot // BLOCK_SIZE
@@ -224,6 +228,7 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
     IS_NEOX: tl.constexpr,
     BLOCK_H_TILE: tl.constexpr,
     H_TILES: tl.constexpr,
+    CONTIGUOUS_WRITE_SLOTS: tl.constexpr,
     NUM_K_BLOCKS: tl.constexpr,
     POWER_OF_TWO_SCALES: tl.constexpr,
     UNIT_FP8_SCALES: tl.constexpr,
@@ -273,7 +278,10 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
             tl.store(Q + addrs_o, yo.to(tl.bfloat16), mask=m2d)
 
     elif h_blk < H_TILES + NUM_K_BLOCKS - 1:
-        slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
+        if CONTIGUOUS_WRITE_SLOTS:
+            slot = t
+        else:
+            slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
         if slot < 0:
             return
 
@@ -306,7 +314,10 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
         tl.store(KV_CACHE_FP32 + scale_base + tile_id, tile_scale)
 
     else:
-        slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
+        if CONTIGUOUS_WRITE_SLOTS:
+            slot = t
+        else:
+            slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
         slot_valid = slot >= 0
         safe_slot = tl.where(slot_valid, slot, 0)
         page_idx = safe_slot // BLOCK_SIZE
@@ -376,6 +387,7 @@ def fused_qk_rope_cat_cache_mla(
     *,
     power_of_two_scales: bool = False,
     unit_fp8_scales: bool = False,
+    contiguous_write_slots: bool = False,
 ) -> None:
     """Fused RoPE + paged KV cache write for sparse MLA.
 
@@ -387,6 +399,8 @@ def fused_qk_rope_cat_cache_mla(
                        - "auto":       dtype=bf16, D = kv_lora_rank + rope_head_dim
                        - "fp8_ds_mla": dtype=uint8, D = 656
         slot_mapping:  [T]  int64, -1 skips KV-cache write for that token
+        contiguous_write_slots: Write token t to slot t, ignoring slot_mapping.
+            Only for the pinned-cache temporary buffer, not paged cache writes.
         positions:     [T]  int32
         cos_sin_cache: [max_pos, rope_head_dim]  fp32
         kv_lora_rank:  compressed KV dimension (e.g. 512)
@@ -412,6 +426,8 @@ def fused_qk_rope_cat_cache_mla(
     assert compressed_kv.size(0) == T and compressed_kv.size(1) == kv_lora_rank
     assert slot_mapping.size(0) == T and slot_mapping.dtype == torch.int64
     assert positions.size(0) == T
+    if contiguous_write_slots:
+        assert kv_cache.size(0) * block_size >= T
 
     if T == 0:
         return
@@ -446,6 +462,7 @@ def fused_qk_rope_cat_cache_mla(
             IS_NEOX=is_neox_style,
             BLOCK_H_TILE=_BLOCK_H_TILE,
             H_TILES=h_tiles,
+            CONTIGUOUS_WRITE_SLOTS=contiguous_write_slots,
             num_warps=4,
             num_stages=2,
         )
@@ -491,6 +508,7 @@ def fused_qk_rope_cat_cache_mla(
             IS_NEOX=is_neox_style,
             BLOCK_H_TILE=_BLOCK_H_TILE,
             H_TILES=h_tiles,
+            CONTIGUOUS_WRITE_SLOTS=contiguous_write_slots,
             NUM_K_BLOCKS=_NUM_FP8_K_BLOCKS,
             POWER_OF_TWO_SCALES=power_of_two_scales,
             UNIT_FP8_SCALES=unit_fp8_scales,
@@ -516,8 +534,9 @@ def _write_glm5_cmp_kv_pow2_kernel(
     STRIDE_PROJ: tl.constexpr,
     EPS: tl.constexpr,
     IS_NEOX: tl.constexpr,
+    POWER_OF_TWO_SCALES: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     slot = tl.load(SLOTS + row).to(tl.int64)
     if slot < 0:
         return
@@ -532,7 +551,8 @@ def _write_glm5_cmp_kv_pow2_kernel(
     tile_scale = tl.maximum(
         tl.max(tl.abs(tiles), axis=1) / 448.0, 1.1754943508222875e-38
     )
-    tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
+    if POWER_OF_TWO_SCALES:
+        tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
     quantized = (tiles / tile_scale[:, None]).to(tl.float8e4nv)
     tl.store(KV8 + slot * 656 + no_pe, tl.reshape(quantized, (512,)))
     tl.store(KV32 + slot * 164 + 128 + tl.arange(0, 4), tile_scale)
@@ -563,6 +583,7 @@ def write_glm5_cmp_kv_pow2(
     *,
     kv_epsilon: float,
     is_neox_style: bool,
+    power_of_two_scales: bool = True,
 ) -> None:
     """Write canonical V3.2 FP8 KV from CMP's BF16 [2048 Q | 512 KV | 64 PE] projection."""
     _write_glm5_cmp_kv_pow2_kernel[(projected.size(0),)](
@@ -577,5 +598,6 @@ def write_glm5_cmp_kv_pow2(
         STRIDE_PROJ=projected.stride(0),
         EPS=kv_epsilon,
         IS_NEOX=is_neox_style,
+        POWER_OF_TWO_SCALES=power_of_two_scales,
         num_warps=4,
     )

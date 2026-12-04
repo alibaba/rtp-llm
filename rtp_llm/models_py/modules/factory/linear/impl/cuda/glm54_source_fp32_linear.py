@@ -1,8 +1,32 @@
 """Formal GLM5.4 block-FP8 linear using the original FP32 scales."""
 
+from dataclasses import dataclass
+
 import torch
 
 from rtp_llm.models_py.modules.factory.linear import LinearBase
+
+
+@dataclass(frozen=True)
+class Glm54SourceFp32Input:
+    """A forward-local source quantization, never a generic FP8 scale pair.
+
+    Consumers must use the same unchanged activation object. No cross-forward
+    cache is retained, including during CUDA Graph capture/replay.
+    """
+
+    source: torch.Tensor
+    values: torch.Tensor
+    scales: torch.Tensor
+
+    @classmethod
+    def prepare(cls, activation):
+        from rtp_llm.models_py.triton_kernels.common.glm54_fp8_linear import (
+            quantize_glm54_source_fp32,
+        )
+
+        values, scales = quantize_glm54_source_fp32(activation)
+        return cls(activation, values, scales)
 
 
 class CudaGlm54SourceFp32Linear(LinearBase):
@@ -51,13 +75,34 @@ class CudaGlm54SourceFp32Linear(LinearBase):
         self.bias = bias
 
     @torch.inference_mode()
-    def forward(self, input, out=None, input_scales=None):
+    def forward(self, input, out=None, input_scales=None, *, source_quantized=None):
         if input_scales is not None or input.dtype != torch.bfloat16:
             raise ValueError("GLM5.4 source-scale FP8 linear expects unquantized BF16 input")
+        if source_quantized is not None:
+            if out is not None:
+                raise ValueError("Shared source quantization does not accept an output override")
+            return self.forward_source_quantized(input, source_quantized)
         from rtp_llm.models_py.triton_kernels.common.glm54_fp8_linear import (
             glm54_source_fp32_linear,
         )
 
         return glm54_source_fp32_linear(
             input, self.weight, self.weight_scales, out=out, bias=self.bias
+        )
+
+    @torch.inference_mode()
+    def forward_source_quantized(self, activation, prepared):
+        if (
+            not isinstance(prepared, Glm54SourceFp32Input)
+            or prepared.source is not activation
+            or activation.dtype != torch.bfloat16
+        ):
+            raise ValueError("Source quantization must belong to this BF16 activation")
+        from rtp_llm.models_py.triton_kernels.common.glm54_fp8_linear import (
+            glm54_source_fp32_linear,
+        )
+
+        return glm54_source_fp32_linear(
+            activation, self.weight, self.weight_scales, bias=self.bias,
+            prepared=(prepared.values, prepared.scales),
         )

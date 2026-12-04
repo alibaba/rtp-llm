@@ -171,6 +171,38 @@ def _needs_int64_gemm_offsets(x, weight, out, weight_scale):
     )
 
 
+def quantize_glm54_source_fp32(x: torch.Tensor):
+    """Quantize one activation once for source-scale projections in one forward."""
+    if x.ndim < 1 or not x.is_cuda or x.dtype not in (
+        torch.bfloat16, torch.float16, torch.float32
+    ):
+        raise ValueError("Expected a floating CUDA activation")
+    group_size = 128
+    k = x.shape[-1]
+    if k < 256 or k % group_size:
+        raise ValueError("Expected at least two full 128-value groups")
+    rows = x.numel() // k
+    k_groups = k // group_size
+    x_2d = x.reshape(rows, k).contiguous()
+    x_fp8 = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=x.device)
+    x_scale = torch.empty((rows, k_groups), dtype=torch.float32, device=x.device)
+    groups_per_block = 4
+    group_count = rows * k_groups
+    if rows:
+        _quantize_source_fp32_groups[(triton.cdiv(group_count, groups_per_block),)](
+            x_2d,
+            x_fp8,
+            x_scale,
+            group_count,
+            GROUP_SIZE=group_size,
+            GROUPS_PER_BLOCK=groups_per_block,
+            USE_INT64_OFFSETS=x_fp8.numel() >= 2**31,
+            num_warps=4,
+        )
+
+    return x_fp8, x_scale
+
+
 def glm54_source_fp32_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -178,6 +210,7 @@ def glm54_source_fp32_linear(
     *,
     out: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply the source-scaled W8A8 projection to an unquantized activation."""
     if (
@@ -227,22 +260,18 @@ def glm54_source_fp32_linear(
     if not rows:
         return out
 
-    x_2d = x.reshape(rows, k).contiguous()
     output = out.view(rows, n)
-    x_fp8 = torch.empty((rows, k), dtype=weight.dtype, device=x.device)
-    x_scale = torch.empty((rows, k_groups), dtype=torch.float32, device=x.device)
-    groups_per_block = 4
-    group_count = rows * k_groups
-    _quantize_source_fp32_groups[(triton.cdiv(group_count, groups_per_block),)](
-        x_2d,
-        x_fp8,
-        x_scale,
-        group_count,
-        GROUP_SIZE=group_size,
-        GROUPS_PER_BLOCK=groups_per_block,
-        USE_INT64_OFFSETS=x_fp8.numel() >= 2**31,
-        num_warps=4,
-    )
+    if prepared is None:
+        x_fp8, x_scale = quantize_glm54_source_fp32(x)
+    else:
+        x_fp8, x_scale = prepared
+        if (
+            x_fp8.shape != (rows, k) or x_fp8.dtype != torch.float8_e4m3fn
+            or x_fp8.device != x.device or not x_fp8.is_contiguous()
+            or x_scale.shape != (rows, k_groups) or x_scale.dtype != torch.float32
+            or x_scale.device != x.device or not x_scale.is_contiguous()
+        ):
+            raise ValueError("Invalid source-FP32 quantized input")
 
     # Default source GEMM schedule for block size 128x128.
     block_m = 64

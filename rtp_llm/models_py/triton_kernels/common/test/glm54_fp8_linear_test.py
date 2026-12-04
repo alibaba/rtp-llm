@@ -128,6 +128,66 @@ class Glm54Fp8LinearTest(unittest.TestCase):
         self.assert_projection(out, x, weights, scales)
         self.assertFalse(torch.equal(first_output, out))
 
+    def test_shared_source_quantization_exact_batch_grid(self):
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import (
+            CudaGlm54SourceFp32Linear,
+            Glm54SourceFp32Input,
+        )
+
+        for rows in (0, 1, 10, 12, 14, 16, 18, 20, 60, 72, 84, 96, 108, 120):
+            with self.subTest(rows=rows):
+                x, weights, scales = self.inputs(rows)
+                # Noncontiguous activation exercises the shared quantizer copy.
+                storage = torch.empty((rows, 512), dtype=x.dtype, device=x.device)
+                strided = storage[:, ::2]
+                strided.copy_(x)
+                first = CudaGlm54SourceFp32Linear(weights, scales.contiguous())
+                second = CudaGlm54SourceFp32Linear(weights.float().flip(0).to(weights.dtype), scales.contiguous())
+                prepared = Glm54SourceFp32Input.prepare(strided)
+                for projection in (first, second):
+                    expected = projection(strided)
+                    actual = projection(strided, source_quantized=prepared)
+                    self.assertTrue(torch.equal(actual, expected))
+                with self.assertRaisesRegex(ValueError, "belong to this"):
+                    first(strided.clone(), source_quantized=prepared)
+
+    def test_shared_quantization_cmp_graph_replay(self):
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.glm54_source_fp32_linear import (
+            CudaGlm54SourceFp32Linear,
+            Glm54SourceFp32Input,
+        )
+        from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
+
+        x, weights, scales = self.inputs(20)
+        first = CudaGlm54SourceFp32Linear(weights, scales.contiguous())
+        second = CudaGlm54SourceFp32Linear(weights.float().flip(0).to(weights.dtype), scales.contiguous())
+        streams = CmpMoeStreams()
+
+        @torch.inference_mode()
+        def run():
+            prepared = Glm54SourceFp32Input.prepare(x)
+            return streams.run(
+                lambda: first(x, source_quantized=prepared),
+                lambda: second(x, source_quantized=prepared),
+                (x, prepared.values, prepared.scales),
+            )
+
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            run()
+        torch.cuda.current_stream().wait_stream(warmup)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for factor in (1.0, -0.5, 0.0, 1.25, -2.0):
+            source, _, _ = self.inputs(20)
+            x.copy_(source * factor)
+            graph.replay()
+            for actual, projection in zip(captured, (first, second)):
+                self.assertTrue(torch.equal(actual, projection(x)))
+
+
 
 if __name__ == "__main__":
     unittest.main()

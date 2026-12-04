@@ -158,6 +158,49 @@ class LoopSwaPlanTest(unittest.TestCase):
         self.assertTrue(torch.all(decode.attention_indices[1] == -1))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class LoopSwaPrefixGatherTest(unittest.TestCase):
+    def test_prefix_gather_replays_slots_and_preserves_all_packed_bytes(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_copy import gather_swa_prefix_rows
+        for rows in (0, 127, 1778):
+            for strided in (False, True):
+                with self.subTest(rows=rows, strided=strided):
+                    raw = torch.randint(256, (64, 64, 1312 if strided else 656), device="cuda", dtype=torch.uint8)
+                    source = raw[..., ::2] if strided else raw
+                    slot_storage = torch.randint(-5, 64 * 64, (max(rows, 1) * 2,), device="cuda", dtype=torch.int64)
+                    slots = slot_storage[::2][:rows]
+                    output = torch.full(((rows + 64) // 64, 64, 656), 137, device="cuda", dtype=torch.uint8)
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        gather_swa_prefix_rows(source, output, slots)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        gather_swa_prefix_rows(source, output, slots)
+                    for _ in range(3):
+                        raw.random_(256); slot_storage.random_(-5, 64 * 64)
+                        output.fill_(137)
+                        expected = output.clone()
+                        safe = slots.clamp_min(0)
+                        expected.flatten(0, 1)[:rows].copy_(source[safe // 64, safe % 64])
+                        graph.replay()
+                        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    def test_prefix_gather_keeps_64_bit_byte_offsets(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_copy import gather_swa_prefix_rows
+        pages = (1 << 31) // (64 * 656) + 2
+        source = torch.empty((pages, 64, 656), device="cuda", dtype=torch.uint8)
+        source[0, 0].fill_(17); source[-1, -1].fill_(231)
+        slots = torch.tensor([-1, pages * 64 - 1], device="cuda", dtype=torch.int64)
+        output = torch.full((1, 64, 656), 137, device="cuda", dtype=torch.uint8)
+        gather_swa_prefix_rows(source, output, slots)
+        self.assertTrue(torch.all(output[0, 0] == 17))
+        self.assertTrue(torch.all(output[0, 1] == 231))
+        self.assertTrue(torch.all(output[0, 2:] == 137))
+
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
     "requires SM10x for two-bank native FlashMLA",
@@ -195,12 +238,20 @@ class LoopSwaNativeTest(unittest.TestCase):
             )
 
     def test_prefill_quantizes_once_and_publishes_identical_resident_rows(self):
-        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(unit_fp8_scales=False)
+        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(
+            unit_fp8_scales=False
+        )
 
-    def test_prefill_quantizes_once_and_publishes_identical_resident_rows_unit_fp8(self):
-        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(unit_fp8_scales=True)
+    def test_prefill_quantizes_once_and_publishes_identical_resident_rows_unit_fp8(
+        self,
+    ):
+        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(
+            unit_fp8_scales=True
+        )
 
-    def _check_prefill_quantizes_once_and_publishes_identical_resident_rows(self, *, unit_fp8_scales):
+    def _check_prefill_quantizes_once_and_publishes_identical_resident_rows(
+        self, *, unit_fp8_scales
+    ):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
             SparseMlaImpl,
         )
@@ -216,9 +267,7 @@ class LoopSwaNativeTest(unittest.TestCase):
             qo_indptr_d=i32([0, tokens], "cuda"),
             kvlen_d=i32([tokens], "cuda"),
         )
-        writer = MlaKVCacheWriteOp(
-            KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales
-        )
+        writer = MlaKVCacheWriteOp(KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales)
         impl = object.__new__(SparseMlaImpl)
         impl.__dict__.update(
             fmha_params=params,
@@ -266,6 +315,20 @@ class LoopSwaNativeTest(unittest.TestCase):
             )
         self.assertEqual(plan.write_slots[:64].tolist(), [-1] * 64)
         self.assertEqual(published, [resident])
+        # CMP supplies already quantized/rotated fresh rows. Both routes must
+        # publish exactly the same read bank and resident bytes, including gaps.
+        expected_staged = staged.flatten(0, 1)[:127 + tokens].clone()
+        packed = LayerKVCache(torch.zeros((3, 64, 656), device="cuda", dtype=torch.uint8), 64)
+        writer.forward(values, rope, packed, params,
+                       slot_mapping_override=torch.arange(tokens, device="cuda", dtype=torch.int64))
+        resident.kv_cache_base.fill_(137)
+        with patch.object(writer, "forward", side_effect=AssertionError("fresh rows must not be requantized")):
+            cmp_staged, _ = impl._prepare_loop_swa_bank(
+                values, rope, resident, inputs,
+                packed_fresh=packed.kv_cache_base.view(3, 64, 656),
+            )
+        torch.testing.assert_close(cmp_staged.flatten(0, 1)[:127 + tokens], expected_staged, rtol=0, atol=0)
+        torch.testing.assert_close(resident.kv_cache_base.view(-1, 656), expected, rtol=0, atol=0)
 
     def test_plan_operations_are_captured_after_warmup_and_refresh_on_replay(self):
         attention = SimpleNamespace()
@@ -586,16 +649,24 @@ class LoopSwaNativeTest(unittest.TestCase):
                 )
 
     def test_cross_page_target_verify_rejection_matches_accepted_only_decode(self):
-        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(unit_fp8_scales=False)
+        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(
+            unit_fp8_scales=False
+        )
 
     @unittest.skipUnless(
         platform.machine() == "x86_64" and (torch.version.cuda or "").startswith("13."),
         "requires CUDA13 x86 for GLM5.4 V32 FlashMLA",
     )
-    def test_cross_page_target_verify_rejection_matches_accepted_only_decode_unit_fp8(self):
-        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(unit_fp8_scales=True)
+    def test_cross_page_target_verify_rejection_matches_accepted_only_decode_unit_fp8(
+        self,
+    ):
+        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(
+            unit_fp8_scales=True
+        )
 
-    def _check_cross_page_target_verify_rejection_matches_accepted_only_decode(self, *, unit_fp8_scales):
+    def _check_cross_page_target_verify_rejection_matches_accepted_only_decode(
+        self, *, unit_fp8_scales
+    ):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
             SparseMlaFp8Op,
             SparseMlaImpl,
@@ -613,9 +684,7 @@ class LoopSwaNativeTest(unittest.TestCase):
         # Only the tail is resident. Physical pages do not follow logical order.
         window_table = i32([-1] * 13 + [4, 1, 5, 2], device)
         tables = (global_table, window_table)
-        write = MlaKVCacheWriteOp(
-            KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales
-        )
+        write = MlaKVCacheWriteOp(KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales)
         attn_op = SparseMlaFp8Op(64, 512, 64, 128, page_size, 1.0, topk)
         if unit_fp8_scales:
             from rtp_llm.models_py.utils.flash_mla_v32 import load_v32_sparse_decode
@@ -951,6 +1020,88 @@ class LoopSwaNativeTest(unittest.TestCase):
         torch.testing.assert_close(
             result, expected[:, None, None].expand_as(result), atol=0.04, rtol=0
         )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class LoopSwaFusedPlanTest(unittest.TestCase):
+    def test_staging_exact_with_padding_missing_pages_and_graph_updates(self):
+        table = torch.arange(1, 6001, dtype=torch.int32).reshape(3, 2000)
+        table[:, ::7] = -1
+        table[:, ::11] = 0
+        requests = i32([0, 0, 1, 1, 1, 1, 1, 1, 0, 0])
+        offsets = i32([0, 2, 8, 8])
+        lengths = i32([100000, 127, 0])
+        args = [table, requests, offsets, lengths]
+        device_args = []
+        for tensor in args:
+            shape = list(tensor.shape)
+            shape[-1] *= 2
+            backing = torch.empty(shape, dtype=torch.int32, device="cuda")
+            view = backing[..., ::2]
+            view.copy_(tensor)
+            device_args.append(view)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                plan_loop_swa(*device_args, 64, stage_prefill=True)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = plan_loop_swa(*device_args, 64, stage_prefill=True)
+        for values in ([100000, 127, 0], [0, 0, 0], [128, 129, 256], [120000, 3, 1]):
+            lengths.copy_(i32(values))
+            device_args[-1].copy_(lengths)
+            graph.replay()
+            expected = plan_loop_swa(*args, 64, stage_prefill=True)
+            for name in (
+                "write_slots",
+                "attention_indices",
+                "active_queries",
+                "prefix_slots",
+                "fresh_slots",
+            ):
+                torch.testing.assert_close(
+                    getattr(actual, name).cpu(), getattr(expected, name), rtol=0, atol=0
+                )
+
+
+
+class DecodeInactiveMaskTest(unittest.TestCase):
+    def test_mask_exact_strides_empty_and_fallback(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.loop_swa_decode_plan import mask_inactive_rows
+        for device in ("cpu", "cuda"):
+            for dtype in (torch.int32, torch.int64):
+                for rows in (0, 1, 10, 12, 14, 16, 18, 20, 120):
+                    for width in (0, 1, 127, 128, 257, 2048):
+                        storage = torch.randint(-1, 100000, (rows * 2, width * 2), device=device, dtype=dtype)
+                        indices = storage[::2, ::2]
+                        flags = (torch.arange(rows * 2, device=device) % 3 == 0)[::2]
+                        original = storage.clone()
+                        expected = indices.masked_fill(~flags[:, None], -1)
+                        actual = mask_inactive_rows(indices, flags)
+                        self.assertTrue(torch.equal(actual, expected))
+                        self.assertTrue(torch.equal(storage, original))
+        with self.assertRaises(ValueError):
+            mask_inactive_rows(torch.zeros(2, 3), torch.ones(3, dtype=torch.bool))
+
+    def test_mask_graph_updated_active_rows(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.loop_swa_decode_plan import mask_inactive_rows
+        indices = torch.arange(20 * 514, device="cuda", dtype=torch.int32).reshape(20, 514)[:, ::2]
+        flags = torch.ones(40, device="cuda", dtype=torch.bool)[::2]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mask_inactive_rows(indices, flags)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = mask_inactive_rows(indices, flags)
+        for step in range(5):
+            flags.copy_(torch.arange(20, device="cuda") % (step + 1) == 0)
+            indices.add_(17)
+            graph.replay()
+            self.assertTrue(torch.equal(actual, indices.masked_fill(~flags[:, None], -1)))
 
 
 if __name__ == "__main__":

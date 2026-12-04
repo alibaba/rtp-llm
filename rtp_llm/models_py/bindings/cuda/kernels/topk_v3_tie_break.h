@@ -8,8 +8,9 @@ namespace torch_ext {
 //
 // Each row reads scores[row, row_starts[row]:row_ends[row]]. Returned indices
 // are relative to row_starts[row]. Equal threshold scores are resolved by the
-// smallest relative index. The implementation uses exactly one CTA per row
-// and dispatches only to register-resident or streaming implementations.
+// smallest relative index. Long rows in small decode batches use the GLM5
+// cooperative cluster selector with stable tie resolution; other shapes retain
+// the register-resident or streaming implementation.
 void topk_v3_tie_break(const torch::Tensor& scores,
                        const torch::Tensor& row_starts,
                        const torch::Tensor& row_ends,

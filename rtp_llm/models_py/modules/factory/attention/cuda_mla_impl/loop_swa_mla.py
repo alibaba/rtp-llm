@@ -92,6 +92,39 @@ def plan_loop_swa(
     stage_prefill: bool,
 ) -> LoopSwaPlan:
     """Build device-only slots for flattened queries in request order."""
+    if (
+        table.is_cuda
+        and table.shape[1] > 0
+        and page_size > 0
+        and all(
+            tensor.dtype == torch.int32 and tensor.device == table.device
+            for tensor in (table, requests, query_offsets, kv_lengths)
+        )
+    ):
+        if stage_prefill:
+            from rtp_llm.models_py.triton_kernels.sparse_mla.loop_swa_staging_plan import (
+                plan_staging,
+            )
+
+            return LoopSwaPlan(
+                *plan_staging(
+                    table,
+                    requests,
+                    query_offsets,
+                    kv_lengths,
+                    page_size,
+                    LOOP_SWA_WINDOW,
+                )
+            )
+        from rtp_llm.models_py.triton_kernels.sparse_mla.loop_swa_decode_plan import (
+            plan_decode,
+        )
+
+        return LoopSwaPlan(
+            *plan_decode(
+                table, requests, query_offsets, kv_lengths, page_size, LOOP_SWA_WINDOW
+            )
+        )
     request_count = table.shape[0]
     query_counts = query_offsets[1:] - query_offsets[:-1]
     prefix_lengths = kv_lengths - query_counts

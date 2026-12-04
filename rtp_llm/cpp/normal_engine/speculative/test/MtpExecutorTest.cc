@@ -1545,6 +1545,47 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
     }
 }
 
+TEST_F(MtpExecutorTest, LinearReplayAsyncPrepareExpandsAllPositionAxes) {
+    for (const int gamma : {1, 5}) {
+        for (const int factor : {1, 3}) {
+            MtpExecutorTestConfig config;
+            config.gen_num_per_cycle = gamma;
+            auto components = createMtpExecutorComponents(config);
+            auto* executor = components.executor.get();
+            if (!executor->useAsyncPrepare()) {
+                GTEST_SKIP() << "Run with the mtp_linear_replay_async_test environment";
+            }
+            const auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+            const int batch = 2;
+            auto bases = torch::arange(batch * factor, options).reshape({batch, factor}) + 7;
+            auto steps = torch::arange(gamma + 1, options).reshape({1, gamma + 1, 1});
+            auto expected = (bases.unsqueeze(1) + steps).reshape({-1});
+            GptModelInputs input;
+            input.combo_tokens = torch::zeros({batch * (gamma == 1 ? 2 : 1)}, options);
+            input.input_lengths = torch::full({batch}, gamma == 1 ? 2 : 1, options);
+            input.sequence_lengths = torch::full({batch}, 10, options);
+            input.prefix_lengths = torch::full({batch}, 10, options);
+            input.lm_output_indexes = torch::zeros({batch}, options);
+            input.combo_position_ids = gamma == 1 ? expected.clone() : bases.reshape({-1}).clone();
+            auto original = input.combo_position_ids.clone();
+            bool prepared = false;
+            components.fake_target_model->setInputObserver([&](const GptModelInputs& actual) {
+                prepared = true;
+                EXPECT_EQ(actual.combo_tokens.numel(), batch * (gamma + 1));
+                EXPECT_TRUE(actual.is_target_verify);
+                EXPECT_TRUE(actual.uniform_verify_lengths);
+                EXPECT_TRUE(torch::equal(actual.input_lengths, torch::full({batch}, gamma + 1, options)));
+                EXPECT_TRUE(torch::equal(actual.combo_position_ids, expected));
+            });
+            executor->setTargetModel(std::move(components.fake_target_model));
+            executor->launchTargetVerifyPrepareAsync(input, batch);
+            executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+            EXPECT_TRUE(prepared);
+            EXPECT_TRUE(torch::equal(input.combo_position_ids, original));
+        }
+    }
+}
+
 TEST_F(MtpExecutorTest, LinearReplayTargetAnchorUsesDeviceStateOrHostFallback) {
     for (const bool has_device_state : {true, false}) {
         SCOPED_TRACE(has_device_state);

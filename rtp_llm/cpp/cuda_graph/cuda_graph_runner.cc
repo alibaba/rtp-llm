@@ -20,6 +20,9 @@
 #if USING_CUDA || USING_ROCM
 #include "rtp_llm/models_py/bindings/cuda/kernels/cuda_graph_prepare.h"
 #endif
+#if USING_CUDA
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
 using namespace torch_ext;
 namespace rtp_llm {
 
@@ -333,6 +336,18 @@ py::object CudaGraphRunner::prepareFmhaImpl(const PyModelInputs& inputs, bool is
 //   graphs by decode batch size.
 // clang-format on
 
+// Fused copies use raw pointers and cannot tell the caching allocator that a
+// source created on the caller stream is still being read by the prep stream.
+// Record that use before the wrapper may replace its source tensor next round.
+static void recordCopySourceStream(const torch::Tensor& source) {
+#if USING_CUDA
+    if (source.defined() && source.is_cuda() && source.numel() > 0) {
+        c10::cuda::CUDACachingAllocator::recordStream(source.storage().data_ptr(),
+                                                    c10::cuda::getCurrentCUDAStream());
+    }
+#endif
+}
+
 // Helper function for optimized tensor copy using async operations with current CUDA stream
 void optimizedCopyAsync(const torch::Tensor& src, torch::Tensor& dst, size_t size) {
     if (!src.defined() || !dst.defined() || src.numel() <= 0) {
@@ -340,6 +355,7 @@ void optimizedCopyAsync(const torch::Tensor& src, torch::Tensor& dst, size_t siz
     }
 
     RTP_LLM_PROFILE_SCOPE("optimizedCopyAsync");
+    recordCopySourceStream(src);
 
     void* stream = reinterpret_cast<void*>(cuda_graph::graphGetCurrentStream().stream());
     if (src.is_cuda() && dst.is_cuda()) {
@@ -370,6 +386,22 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
                             "input_ids exceed selected CUDA graph capacity: %d > %ld",
                             token_num,
                             py_model_inputs.input_ids.numel());
+    // Rejection sampling can replace seed rows after asynchronous attention
+    // preparation. They belong to the final data phase, just like token IDs.
+    auto& seed_rows = py_model_inputs.attention_inputs.mtp_indexer_seed_rows;
+    const auto& live_seed_rows = inputs.attention_inputs.mtp_indexer_seed_rows;
+    if (seed_rows.defined() && seed_rows.numel() > 0) {
+        RTP_LLM_CHECK_WITH_INFO(seed_rows.numel() >= state.current_batch_size,
+                                "captured MTP seed rows are smaller than the live batch");
+        seed_rows.slice(0, state.current_batch_size).zero_();
+        if (live_seed_rows.defined() && live_seed_rows.numel() > 0) {
+            RTP_LLM_CHECK_WITH_INFO(live_seed_rows.scalar_type() == torch::kInt32
+                                        && live_seed_rows.is_contiguous()
+                                        && live_seed_rows.numel() >= state.current_batch_size,
+                                    "MTP seed rows must be contiguous int32 with at least the live batch size");
+            optimizedCopyAsync(live_seed_rows, seed_rows, state.current_batch_size * sizeof(int32_t));
+        }
+    }
     optimizedCopyAsync(inputs.input_ids, py_model_inputs.input_ids, token_num * sizeof(int));
     if (engram_window_size_ > 0) {
         RTP_LLM_CHECK_WITH_INFO(inputs.engram_token_windows.defined() && inputs.engram_token_windows.dim() == 2
@@ -445,6 +477,41 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
     }
 }
 
+bool CudaGraphRunner::requiresHostAttentionMetadata(const PyModelInputs&, const CudaGraphState& state) {
+#if USING_CUDA
+    if (!isGenerationPrefillCudaGraph() && !isEmbeddingStylePrefillCudaGraph()) {
+        const size_t graph_idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len :
+                                                            state.current_real_graph_bs;
+        auto& instance = graph_instances_.at(graph_idx);
+        auto& captured = instance.mem_hold_.py_model_inputs_;
+        py::gil_scoped_acquire gil;
+        auto impl = instance.mem_hold_.attn_pyobj_;
+        auto needs_host = [](py::handle backend, const PyAttentionInputs& attention) {
+            return !backend || backend.is_none()
+                   || !py::hasattr(backend, "requires_cuda_graph_host_metadata")
+                   || backend.attr("requires_cuda_graph_host_metadata")(attention).cast<bool>();
+        };
+        if (captured.attention_inputs_by_tag.empty()) {
+            return needs_host(impl, captured.attention_inputs);
+        }
+        if (impl && py::isinstance<py::dict>(impl)) {
+            auto implementations = impl.cast<py::dict>();
+            if (implementations.size() == 0) {
+                return true;
+            }
+            for (auto item : implementations) {
+                auto it = captured.attention_inputs_by_tag.find(py::cast<std::string>(item.first));
+                if (it == captured.attention_inputs_by_tag.end() || needs_host(item.second, it->second)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
 void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                                              CudaGraphState&      state,
                                              bool                 skip_forward_event_sync) {
@@ -465,6 +532,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // 2.2.3 draft model do auto-agressive forward
     // for now we only support 2.2.1 and 2.2.3 in deocode cuda graph, and 2.2.2 will be support in prefill cuda graph.
 
+    const bool needs_host_metadata = requiresHostAttentionMetadata(inputs, state);
     if (isGenerationPrefillCudaGraph()) {
         // Generation-prefill owns its host metadata lifetime: wait for both
         // staging copies and the preceding replay before CPU mutation. This
@@ -477,6 +545,12 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
             RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(generation_prefill_wait_forward_event)");
             forward_event_.synchronize();
         }
+    } else if (!needs_host_metadata && streamAsyncReplayPrepEnabled()) {
+        // No CPU consumer touches capture staging in this audited path. Keep
+        // the write-after-read dependency on GPU; waiting on the CPU prevents
+        // the next target launch from overlapping the outstanding draft work.
+        RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(block_forward_event)");
+        forward_event_.block(cuda_graph::graphGetCurrentStream());
     } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
         forward_event_.synchronize();
@@ -537,6 +611,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
 
     auto tryAddD2DCopy = [&d2d_copies](const torch::Tensor& src, torch::Tensor& dst, size_t bytes) {
         if (src.defined() && src.numel() > 0) {
+            recordCopySourceStream(src);
             d2d_copies.add(src.data_ptr(), dst.data_ptr(), bytes);
         }
     };
@@ -544,20 +619,10 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // Collect a strided 2D D2D copy: copies src[0..rows, 0..cols] into dst[0..rows, 0..cols]
     // where src and dst may have different column strides (copySmallerIntoLarger semantics).
     // For 1D tensors, falls back to a contiguous D2D copy to avoid silent data loss.
-    // Every captured seed row is consumed by index_select, including dummy
-    // requests. A smaller prefill graph can have fewer TopK rows than the
-    // previous replay, so stale tail indices are not necessarily in bounds.
-    auto& seed_rows = py_model_inputs_.attention_inputs.mtp_indexer_seed_rows;
-    if (has_padded_rows && seed_rows.defined() && seed_rows.numel() > 0) {
-        seed_rows.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
-    }
-    tryAddD2DCopy(inputs.attention_inputs.mtp_indexer_seed_rows,
-                  py_model_inputs_.attention_inputs.mtp_indexer_seed_rows,
-                  state.current_batch_size * sizeof(int32_t));
-
     auto tryAddStridedD2DCopy = [&strided_d2d_copies, &d2d_copies](const torch::Tensor& src, torch::Tensor& dst) {
         if (!src.defined() || src.numel() <= 0)
             return;
+        recordCopySourceStream(src);
         const auto geometry = blockTableCopyGeometry(src, dst);
         if (geometry.cols == 0) {
             return;
@@ -596,6 +661,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
             dst.zero_();
             return;
         }
+        recordCopySourceStream(src);
         const auto geometry = blockTableCopyGeometry(src, dst);
         // The graph instance is reused across batch sizes. Clear exactly the
         // part not overwritten by this replay so a request that left the batch
@@ -896,7 +962,8 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                                     "CUDA graph capture has no attention input for tag=%s",
                                     tag.c_str());
             auto& dst_inputs = dst_it->second;
-            if (dst_inputs.kv_cache_kernel_block_id.defined() && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
+            if (needs_host_metadata && dst_inputs.kv_cache_kernel_block_id.defined()
+                && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
                 dst_inputs.kv_cache_kernel_block_id.zero_();
             }
             tryAddStridedD2DCopy(src_inputs.kv_cache_kernel_block_id_device,
@@ -914,7 +981,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // NOTE: we do H2H after D2D copies to let GPU finish the D2D copies as soon as possible,
     // so that the GPU can start the kernel launch as soon as possible.
 
-    {
+    if (needs_host_metadata) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(host_mirror_copy)");
 
         // H2H copies (common to both modes)
@@ -1091,7 +1158,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
 
     // Keep the host mirrors consistent with the device-side replay contract.
     // CUDA/HIP device tails were already prepared by the single fused launch above.
-    if (has_padded_rows && is_target_verify_) {
+    if (needs_host_metadata && has_padded_rows && is_target_verify_) {
         py_model_inputs_.attention_inputs.prefix_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
             .fill_(0);
         py_model_inputs_.attention_inputs.input_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
@@ -1122,7 +1189,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
             .slice(0, state.current_batch_size, selected_graph_batch_size)
             .fill_(num_tokens_per_bs_);
 #endif
-    } else if (has_padded_rows && is_prefill_cuda_graph_mode_ && !isGenerationPrefillCudaGraph()) {
+    } else if (needs_host_metadata && has_padded_rows && is_prefill_cuda_graph_mode_ && !isGenerationPrefillCudaGraph()) {
         py_model_inputs_.attention_inputs.prefix_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
             .fill_(0);
         py_model_inputs_.attention_inputs.input_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
@@ -1182,6 +1249,7 @@ void CudaGraphRunner::updateKVCacheKernelBlockId(const PyModelInputs& inputs, Cu
         if (!src.defined() || src.numel() == 0) {
             return;
         }
+        recordCopySourceStream(src);
         const auto geometry = blockTableCopyGeometry(src, dst);
         if (geometry.cols == 0) {
             return;
