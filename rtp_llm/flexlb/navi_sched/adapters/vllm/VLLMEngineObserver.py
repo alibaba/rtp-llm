@@ -6219,10 +6219,17 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         states = {}
         pending = list(self._pending_forward_batches.values())
         scheduled = list(self._scheduled_forward_batches.values())
+        seen = set()
         for state in itertools.chain(
             pending,
             scheduled,
         ):
+            # Both indexes contain one entry per request. Match each shared
+            # batch once, including batches that do not contain the target.
+            state_id = id(state)
+            if state_id in seen:
+                continue
+            seen.add(state_id)
             with state.lock:
                 if state.released:
                     continue
