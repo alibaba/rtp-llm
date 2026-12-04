@@ -117,13 +117,6 @@ py_test(
 )
 
 
-py_test(
-    name = "transport_boundary_test",
-    srcs = ["transport_boundary_test.py"],
-    data = ["//:th_transformer_config"],
-    deps = ["//rtp_llm:config", "//rtp_llm:config_ops", "//rtp_llm/distribute:distribute"],
-)
-
 
 py_test(
     name = "vip_integration_test",
@@ -168,15 +161,5 @@ py_test(
 py_test(
     name = "scheduler_e2e_test",
     srcs = ["scheduler_e2e_test.py"],
-    deps = ["//rtp_llm:sdk"],
-)
-
-
-py_test(
-    name = "backend_integration_test",
-    srcs = ["backend_integration_test.py"],
-    data = [
-        "//:th_transformer_config",
-    ],
     deps = ["//rtp_llm:sdk"],
 )

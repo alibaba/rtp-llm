@@ -50,8 +50,11 @@ def read_topology(
     if local_world_size <= 0 or world_size % local_world_size:
         raise ValueError("SCR VIP requires equally sized nodes")
     rows = gang_info.read()
-    if not isinstance(rows, dict):
-        raise ValueError("SCR gang info must be an object")
+    match rows:
+        case dict():
+            pass
+        case _:
+            raise ValueError("SCR gang info must be an object")
     nodes = {}
     node_count = world_size // local_world_size
     if len(rows) != node_count:
@@ -203,11 +206,17 @@ def resolve_world_info(current, parallelism_config, gang_info: GangInfoReader):
     for member in members:
         member.ip = "127.0.0.1"
     by_rank = {member.world_rank: member for member in members}
+    master = current.master
+    restored_master = (
+        by_rank[master.world_rank]
+        if master is not None and master.world_rank in by_rank
+        else None
+    )
     return replace(
         current,
         members=members,
         self=by_rank[current.self.world_rank] if current.self else None,
-        master=by_rank.get(current.master.world_rank) if current.master else None,
+        master=restored_master,
     )
 
 
@@ -268,7 +277,7 @@ def cache_store_advertise_ip(world_info, parallelism_config):
     if not local_comm_enabled(
         parallelism_config.world_size,
         parallelism_config.local_world_size,
-        getattr(world_info, "num_nodes", 1),
+        world_info.num_nodes,
     ):
         return None
     validate_local_members(world_info, parallelism_config)
@@ -290,7 +299,7 @@ def validate_local_world(world_size, local_world_size, num_nodes):
 def validate_local_members(world_info, parallelism_config):
     pc = parallelism_config
     validate_local_world(
-        pc.world_size, pc.local_world_size, getattr(world_info, "num_nodes", 1)
+        pc.world_size, pc.local_world_size, world_info.num_nodes
     )
     members = world_info.members
     # self.ip can retain the seed address while members resolve the restored Pod.

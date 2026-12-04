@@ -93,24 +93,38 @@ class TemplateLifecycle:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._hooks: dict[str, TemplateLifecycleHook] = {}
+        # Keep the caller's identity beside its lifecycle adapter.
+        self._hooks: dict[str, tuple[TemplateLifecycleHook, RestoreFixup | None]] = {}
         self._phase: str | None = None
         self._fixup_complete = False
 
     def register(
         self, name: str, hook: TemplateLifecycleHook, *, replace: bool = False
     ) -> None:
+        self._register(name, hook, fixup=None, replace=replace)
+
+    def _register(
+        self,
+        name: str,
+        hook: TemplateLifecycleHook,
+        *,
+        fixup: RestoreFixup | None,
+        replace: bool,
+    ) -> None:
         if not name:
             raise ValueError("template lifecycle hook name must be non-empty")
         with self._lock:
-            existing = self._hooks.get(name)
-            if existing is hook:
-                return
+            if name in self._hooks:
+                previous_hook, previous_fixup = self._hooks[name]
+                if previous_hook is hook or (
+                    fixup is not None and previous_fixup is fixup
+                ):
+                    return
             if self._phase is not None:
                 raise RuntimeError("cannot register hooks during a template lifecycle")
-            if existing is not None and existing is not hook and not replace:
+            if name in self._hooks and not replace:
                 raise ValueError(f"template lifecycle hook already registered: {name}")
-            self._hooks[name] = hook
+            self._hooks[name] = (hook, fixup)
 
     def register_fixup(
         self, name: str, fixup: RestoreFixup, *, replace: bool = False
@@ -123,15 +137,11 @@ class TemplateLifecycle:
         example a hook bound to one config object) overwrite its own entry
         instead of failing on the duplicate name.
         """
-        with self._lock:
-            existing = self._hooks.get(name)
-            if isinstance(existing, _FixupHook) and existing.target is fixup:
-                return
-            self.register(name, _FixupHook(fixup), replace=replace)
+        self._register(name, _FixupHook(fixup), fixup=fixup, replace=replace)
 
     def _snapshot(self) -> list[tuple[str, TemplateLifecycleHook]]:
         with self._lock:
-            return list(self._hooks.items())
+            return [(name, hook) for name, (hook, _) in self._hooks.items()]
 
     def prepare_for_template(self, phase: str) -> None:
         with self._lock:

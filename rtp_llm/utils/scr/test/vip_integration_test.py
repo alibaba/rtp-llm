@@ -14,13 +14,14 @@ from rtp_llm.distribute.distributed_server import (
     get_local_world_info,
     get_master,
 )
-from rtp_llm.utils.scr import network
+from rtp_llm.utils import scr_vip
 from rtp_llm.utils.gang_info import GangInfoReader
 
 
 class ScrVipIntegrationTest(unittest.TestCase):
     def test_custom_annotation_path_used_by_scr_and_original_c2_discovery(self):
         configs = PyEnvConfigs()
+        configs.server_config.ip = "10.0.0.3"
         pc = configs.parallelism_config
         pc.world_size, pc.local_world_size = 4, 2
         pc.world_rank, pc.local_rank = 2, 0
@@ -45,7 +46,7 @@ class ScrVipIntegrationTest(unittest.TestCase):
                     "RANK_SIZE": "2",
                 },
                 clear=True,
-            ), patch.object(network, "validate_device"):
+            ), patch.object(scr_vip, "validate_device"):
                 self.assertEqual(
                     get_master(configs.distribute_config, pc), ("22.0.1.2", "1234")
                 )
@@ -68,7 +69,7 @@ class ScrVipIntegrationTest(unittest.TestCase):
             )
             with patch.dict(
                 os.environ, {"RTPLLM_ENABLE_SCR": "0"}, clear=True
-            ), patch.object(network, "validate_device") as device:
+            ), patch.object(scr_vip, "validate_device") as device:
                 self.assertEqual(
                     get_master(configs.distribute_config, pc), ("10.0.0.2", "1234")
                 )
@@ -83,15 +84,25 @@ class ScrVipIntegrationTest(unittest.TestCase):
     def test_serving_children_keep_their_node_world_rank(self):
         from rtp_llm import start_dash_sc_server, start_frontend_server
 
-        for launcher, module_name, class_name in (
-            (start_frontend_server, "rtp_llm.frontend.frontend_app", "FrontendApp"),
-            (start_dash_sc_server, "rtp_llm.dash_sc", "DashScApp"),
+        for launcher, entry, module_name, class_name in (
+            (
+                start_frontend_server,
+                start_frontend_server.start_frontend_server,
+                "rtp_llm.frontend.frontend_app",
+                "FrontendApp",
+            ),
+            (
+                start_dash_sc_server,
+                start_dash_sc_server.start_dash_sc_server,
+                "rtp_llm.dash_sc",
+                "DashScApp",
+            ),
         ):
-            for node_rank in (0, 2):
+            for node_start_rank in (0, 2):
                 for local_rank, tp_size in itertools.product((0, 1), (1, 2, 4)):
                     with self.subTest(
                         launcher=launcher.__name__,
-                        node_rank=node_rank,
+                        node_start_rank=node_start_rank,
                         local_rank=local_rank,
                         tp_size=tp_size,
                     ):
@@ -99,7 +110,7 @@ class ScrVipIntegrationTest(unittest.TestCase):
                         pc = configs.parallelism_config
                         pc.world_size, pc.local_world_size = 4, 2
                         pc.tp_size, pc.dp_size, pc.ep_size = tp_size, 4 // tp_size, 4
-                        pc.world_rank = node_rank
+                        pc.world_rank = node_start_rank
                         app_type = MagicMock()
                         module = ModuleType(module_name)
                         setattr(module, class_name, app_type)
@@ -111,13 +122,14 @@ class ScrVipIntegrationTest(unittest.TestCase):
                             launcher, "set_global_controller"
                         ), patch.object(
                             launcher, "setproctitle"
+                        ), patch.object(
+                            launcher, "is_scr_template_phase_active", return_value=False
                         ):
-                            entry = getattr(launcher, launcher.__name__.split(".")[-1])
-                            entry(node_rank + local_rank, 0, None, configs)
-                        self.assertEqual(pc.world_rank, node_rank + local_rank)
+                            entry(local_rank, 0, None, configs, scr_manifest=MagicMock())
+                        self.assertEqual(pc.world_rank, node_start_rank + local_rank)
                         self.assertEqual(pc.local_rank, local_rank)
                         self.assertEqual(
-                            pc.dp_rank, (node_rank + local_rank) // tp_size
+                            pc.dp_rank, (node_start_rank + local_rank) // tp_size
                         )
                         app_type.return_value.start.assert_called_once()
 
@@ -142,7 +154,7 @@ class ScrVipIntegrationTest(unittest.TestCase):
                     },
                     clear=True,
                 ), patch.object(
-                    network, "topology", return_value={0: "22.0.1.2", 1: "22.0.1.3"}
+                    scr_vip, "topology", return_value={0: "22.0.1.2", 1: "22.0.1.3"}
                 ), patch(
                     "rtp_llm.distribute.distributed_server.get_master",
                     return_value=("22.0.1.2", "22290"),
@@ -165,14 +177,14 @@ class ScrVipIntegrationTest(unittest.TestCase):
                         [m.ip for m in world.members],
                         [f"22.0.1.{2 + rank // 2}"] * 2,
                     )
-                    restored = network.resolve_world_info(
+                    restored = scr_vip.validate_world_info(
                         world, pc, GangInfoReader.from_config(configs.distribute_config)
                     )
                     self.assertEqual(restored.self.ip, world.self.ip)
                     self.assertEqual(restored.self.server_port, world.self.server_port)
                     world.members[0].ip = "21.0.0.1"
                     with self.assertRaisesRegex(RuntimeError, "cannot change"):
-                        network.resolve_world_info(
+                        scr_vip.validate_world_info(
                             world,
                             pc,
                             GangInfoReader.from_config(configs.distribute_config),

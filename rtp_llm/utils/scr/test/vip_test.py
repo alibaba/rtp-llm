@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from rtp_llm.utils import scr_vip
 from rtp_llm.utils.scr import network
 from rtp_llm.utils.gang_info import GangInfoReader
 
@@ -16,6 +17,7 @@ class ScrVipTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "annotations"
         self.reader = GangInfoReader(str(self.path))
+        self.distribute_config = SimpleNamespace(gang_annocation_path=str(self.path))
         self.rows = {
             "model-rank-0": {"ip": "22.0.1.2", "real_ip": "10.0.0.2"},
             "model-rank-1": {"ip": "22.0.1.3", "real_ip": "10.0.0.3"},
@@ -195,7 +197,7 @@ class ScrVipTest(unittest.TestCase):
 
         self.pc.tp_size, self.pc.dp_size, self.pc.dp_rank = 4, 1, 0
         runtime = SimpleNamespace()
-        update_worker_addrs(runtime, self.pc, self._world(), self.reader.read())
+        update_worker_addrs(runtime, self.pc, self._world(), self.distribute_config)
         self.assertEqual(runtime.worker_addrs[0], "10.44.53.114:22292:22294")
         self.assertEqual(runtime.worker_addrs[2], "10.44.53.83:22292:22294")
         for phase in ("checkpoint", "restore"):
@@ -394,17 +396,17 @@ class ScrVipTest(unittest.TestCase):
         for real_ip in ("10.0.0.3", "10.2.0.3"):
             self.rows["model-rank-1"]["real_ip"] = real_ip
             self._write_rows(self.rows)
-            update_worker_addrs(config, self.pc, world, self.reader.read())
+            update_worker_addrs(config, self.pc, world, self.distribute_config)
             self.assertEqual(config.worker_addrs[0], "10.0.0.2:22292:22294")
             self.assertEqual(config.worker_addrs[2], f"{real_ip}:22292:22294")
             self.assertEqual(config.worker_grpc_addrs[2], "22.0.1.3:22291")
         world.members[2].ip = "22.0.1.99"
         with self.assertRaisesRegex(ValueError, "does not match platform topology"):
-            update_worker_addrs(config, self.pc, world, self.reader.read())
+            update_worker_addrs(config, self.pc, world, self.distribute_config)
 
     def test_backend_restore_rereads_underlay_with_the_same_reader(self):
         from rtp_llm.server.backend_manager import BackendManager
-        from rtp_llm.utils.scr.restore_context import RestoreContext
+        from rtp_llm.utils.scr_restore_context import RestoreContext
 
         self.pc.tp_size, self.pc.dp_size, self.pc.dp_rank = 4, 1, 0
         world = self._world()
@@ -413,7 +415,7 @@ class ScrVipTest(unittest.TestCase):
         backend.py_env_configs = SimpleNamespace(
             parallelism_config=self.pc,
             server_config=SimpleNamespace(ip="10.0.0.3"),
-            distribute_config=SimpleNamespace(),
+            distribute_config=self.distribute_config,
         )
         backend._distributed_server = SimpleNamespace(gang_info=self.reader)
         backend._engine_config = SimpleNamespace(
@@ -432,12 +434,12 @@ class ScrVipTest(unittest.TestCase):
                 },
             ),
             patch("rtp_llm.server.backend_manager.get_world_info", return_value=world),
-            patch.object(network, "validate_device"),
+            patch.object(scr_vip, "validate_device"),
         ):
             for real_ip in ("10.1.0.3", "10.2.0.3"):
                 self.rows["model-rank-1"]["real_ip"] = real_ip
                 self._write_rows(self.rows)
-                backend.restore_fixup(RestoreContext(real_ip))
+                backend.restore_fixup(RestoreContext("test-generation", real_ip))
                 self.assertEqual(runtime.worker_addrs[2], f"{real_ip}:22292:22294")
                 self.assertEqual(runtime.worker_grpc_addrs[2], "22.0.1.3:22291")
                 self.assertEqual(
@@ -468,13 +470,15 @@ class ScrVipTest(unittest.TestCase):
         for address in ("127.0.0.1", "0.0.0.0", "224.0.0.1", "22.0.1.3", "invalid"):
             with self.subTest(address=address):
                 self.rows["model-rank-1"]["real_ip"] = address
+                self._write_rows(self.rows)
                 with self.assertRaises(ValueError):
                     update_worker_addrs(
-                        SimpleNamespace(), self.pc, self._world(), self.rows
+                        SimpleNamespace(), self.pc, self._world(), self.distribute_config
                     )
         del self.rows["model-rank-1"]["real_ip"]
+        self._write_rows(self.rows)
         with self.assertRaisesRegex(KeyError, "real_ip"):
-            update_worker_addrs(SimpleNamespace(), self.pc, self._world(), self.rows)
+            update_worker_addrs(SimpleNamespace(), self.pc, self._world(), self.distribute_config)
 
     def test_non_scr_does_not_read_gang_projection(self):
         self.path.unlink()

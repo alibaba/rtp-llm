@@ -80,9 +80,13 @@ def _read_restore_env_file() -> Mapping[str, str | None]:
         raise ValueError(
             "SCR restore environment file must contain valid JSON"
         ) from None
-    if not isinstance(values, dict):
-        raise ValueError("SCR restore environment file must contain a JSON object")
-    return {key: value for key, value in values.items() if key in RESTORE_ENV_KEYS}
+    match values:
+        case dict():
+            return {
+                key: value for key, value in values.items() if key in RESTORE_ENV_KEYS
+            }
+        case _:
+            raise ValueError("SCR restore environment file must contain a JSON object")
 
 
 def _validate_environment(values: Mapping[str, str | None]) -> dict[str, str | None]:
@@ -131,11 +135,16 @@ def fixup_runtime_after_restore(
             source = "RequestedIP" if supplied_ip is not None else "hostname IP"
             raise ValueError(f"SCR restore {source} is not local") from exc
     extension = sys.modules.get("libth_transformer")
-    refresh_logger = getattr(extension, "refresh_logger_after_scr", None)
-    if extension is not None and not callable(refresh_logger):
-        raise RuntimeError(
-            "loaded native library lacks SCR Logger fixup; rebuild the complete image"
-        )
+    refresh_logger = None
+    if extension is not None:
+        try:
+            refresh_logger = extension.refresh_logger_after_scr
+        except AttributeError:
+            pass
+        if not callable(refresh_logger):
+            raise RuntimeError(
+                "loaded native library lacks SCR Logger fixup; rebuild the complete image"
+            )
 
     previous = _runtime_identity
     for key, value in updates.items():

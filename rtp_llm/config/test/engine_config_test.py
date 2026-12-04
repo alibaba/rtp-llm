@@ -17,7 +17,7 @@ class DummyFIFOSchedulerConfig:
 
 
 class PdRoleResolutionTest(TestCase):
-    def test_engine_config_preserves_launcher_role_for_vit_separation(self):
+    def test_engine_config_resolves_role_for_vit_separation(self):
         for role in (RoleType.PREFILL, RoleType.DECODE, RoleType.VIT, RoleType.PDFUSION):
             for separation in (
                 VitSeparation.VIT_SEPARATION_ROLE,
@@ -28,7 +28,12 @@ class PdRoleResolutionTest(TestCase):
                     configs.role_config.role_type = role
                     configs.vit_config.vit_separation = separation
                     engine = EngineConfig.create(configs)
-                    self.assertEqual(engine.pd_sep_config.role_type, role)
+                    expected = (
+                        RoleType.VIT
+                        if separation == VitSeparation.VIT_SEPARATION_ROLE
+                        else role
+                    )
+                    self.assertEqual(engine.pd_sep_config.role_type, expected)
 
 
 class EngineConfigTest(TestCase):

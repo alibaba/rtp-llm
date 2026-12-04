@@ -66,10 +66,13 @@ def _start_native_kmonitor() -> None:
     extension = sys.modules.get("libth_transformer")
     if extension is None:
         return
-    start = getattr(extension, "resume_kmonitor_after_scr", None)
     # Identity fixup remains mandatory. A monitoring sink failure must
     # have the same availability impact as it does during ordinary startup.
     try:
+        try:
+            start = extension.resume_kmonitor_after_scr
+        except AttributeError:
+            start = None
         if start is not None and start():
             return
     except Exception:
@@ -207,7 +210,7 @@ def _is_tensor(value: Any) -> bool:
     try:
         import torch
 
-        return isinstance(value, torch.Tensor)
+        return torch.is_tensor(value)
     except Exception:
         return False
 
@@ -543,10 +546,9 @@ def register_for_scr(
         return False
     engine_key = id(engine)
     with _registration_lock:
-        entry = _engine_registrations.get(engine_key)
-        if entry is None:
-            entry = _EngineRegistration(engine=engine)
-            _engine_registrations[engine_key] = entry
+        if engine_key not in _engine_registrations:
+            _engine_registrations[engine_key] = _EngineRegistration(engine=engine)
+        entry = _engine_registrations[engine_key]
     with entry.lock:
         return _register_for_scr_once(
             entry,
