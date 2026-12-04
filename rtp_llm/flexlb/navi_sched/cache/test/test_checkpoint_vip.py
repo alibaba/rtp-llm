@@ -27,7 +27,7 @@ class CheckpointVipTest(unittest.TestCase):
                 for _ in range(3):
                     pipe, peer = context.Pipe()
                     config = NaviSchedCacheServerConfig(
-                        vip_domain=domain, execution_reserve_bytes=16 * 1024 * 1024)
+                        vip_domain=domain, jmenv_domain=HOST, execution_reserve_bytes=16 * 1024 * 1024)
                     process = context.Process(target=_server_process, args=(peer, config))
                     process.start()
                     servers.append((process, pipe))

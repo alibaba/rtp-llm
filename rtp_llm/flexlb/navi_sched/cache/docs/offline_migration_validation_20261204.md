@@ -1,6 +1,6 @@
 # 2026-12-04 退出迁移隔离验收
 
-当前状态：源码与隔离测试通过，正式 wheel、镜像、部署及线上指标验收尚未完成，不能称为已上线。生产集群保持原镜像，最近只读核验 10 台 / 10 个物理节点均就绪。
+当前状态：源码、正式 wheel、OCI 镜像及 DADI 转换已通过检查；灰度部署及线上指标验收尚未完成，不能称为已上线。生产集群保持原镜像，最近只读核验 10 台 / 10 个物理节点均就绪。
 
 ## 实现边界
 
@@ -20,3 +20,15 @@
 信号测试全部在独立测试进程、静态 GIG 测试地址运行；128 MiB 是测试注入的内存规格，不能冒充真实生产 cgroup 压测。生产配置仍为每台 16 CPU / 120 GiB，至少预留 5 GiB 执行内存。
 
 原始证据索引：cache_migration_native_test_acceptance.json、cache_migration_frozen_core_build.json、cache_migration_signal_process_native435cc3be-attempt1_cases.json、cache_migration_signal_process_native435cc3be-multisource1_cases.json、cache_native_mapping_transaction_tests.json、cache_migration_spotless.json（本任务 outputs 目录）。正式打包还须通过既有 provenance 检查，记录 strip 后 hash，并对安装产物重新验证。
+
+## 正式安装包及 VIP 补充验收
+
+正式 wheel SHA256 为 8c37e07cc0aa84786c5bb3164edc955cd82b26c2e58fe70daf5e55aba5e8eca2，strip 后 native 为 17843eae34d8ca075f5d7b1f21cb4f71158f29e985f3ad90f804ebe1cf332362。正式安装目录重跑 4 项进程信号测试通过，21 个子进程全部加载该 packaged native。
+
+H3 CPU SPI 实际运行 51 项（checkpoint 38、legacy delete 4、read metrics 8、VIP 1），零跳过、零失败。使用用户指定基线的已适配后继分支，祖先及 conformance 文件身份另有证据。首轮测试启动器遗漏 spawn 入口保护导致的失败保留，不以覆盖原失败报告的方式宣称通过。
+
+VIP 退出迁移专项通过：测试 harness 模拟平台发布 3 节点；源未设置 diagnostic_nodes，通过 VIP/GIG 实测发现 3 节点，真实 SIGUSR1 后约 100 ms 退出；7 chunk / 204222 bytes 迁移成功。撤除源后，全新客户端仅通过相同 VIP 发现 2 个目标，3 文件完整 SHA 校验及删除成功。内部 rpc_failures=2，最终 complete=1、skip=0；不把内部探测失败藏成零。5 个子进程均加载正式 packaged native，未操作生产 VIP。
+
+原 OCI 注册表末层 20 个 wheel 文件、6 个运行库和 exec 启动入口逐文件通过校验；DADI run 97935606 官方输入为 b76c066a…，输出为 e9ec2f3b…，状态 SUCCESS。转换层没有原层 hash 回指，不声称转换前后层字节相等；后续仍须对实际部署镜像身份和功能验收。
+
+新增证据：cache_migration_canonical_release.json、cache_migration_canonical_wheel_h3_cpu_spi_spawnfix1.json、cache_migration_signal_process_canonical-wheel17843eae-all4_cases.json、cache_migration_vip_signal_acceptance.json、cache_migration_cpu_oci_identity.json、cache_migration_cpu_dadi_verified.json。
