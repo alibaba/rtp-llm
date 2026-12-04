@@ -1240,8 +1240,12 @@ class BatchedBoundedSWA(unittest.TestCase):
                     lengths, prefixes = (2048, 7, 133), (30720, 0, 17)
                     common, _ = self.common(lengths, prefixes)
                     sizes = [(p + n) // ratio for p, n in zip(prefixes, lengths)]
-                    globals_by_req = [(torch.empty(n, 2), None) for n in sizes]
-                    swa = [torch.empty(min(n, 128), 2) for n in lengths]
+                    globals_by_req = workspace.GlobalRows(
+                        (torch.empty(n, 2), None) for n in sizes
+                    )
+                    swa = workspace.SwaRowViews(
+                        torch.empty(min(n, 128), 2) for n in lengths
+                    )
                     starts = [p + max(0, n - 128) for p, n in zip(prefixes, lengths)]
                     reqs = torch.tensor([0, 0, 1, 2, 2, 1])
                     actual = owner._prefill_chunk_meta(
@@ -1262,8 +1266,8 @@ class BatchedBoundedSWA(unittest.TestCase):
                         )
                     if pool:
                         self.fast_meta.assert_called_once()
-                        self.assertTrue(
-                            self.fast_meta.call_args.kwargs["compact_replay"]
+                        self.assertEqual(
+                            self.fast_meta.call_args.kwargs["replay_tokens"], 128
                         )
                     else:
                         self.fast_meta.assert_not_called()

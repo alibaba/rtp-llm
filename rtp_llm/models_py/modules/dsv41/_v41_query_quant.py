@@ -61,10 +61,12 @@ def _native_signature(api, operation, x, rows):
     )
 
 
-def try_project_indexer_q(linear, qr, freqs, positions, quantized_input=None):
+def try_project_indexer_q(
+    linear: V41MXFP8Linear | None, qr, freqs, positions, quantized_input=None
+):
     """Project directly into RoPE/FP4 query storage; leave other linears unchanged."""
     if (
-        not isinstance(linear, V41MXFP8Linear)
+        linear is None
         or not qr.is_cuda
         or qr.dtype != torch.bfloat16
         or (linear.N, linear.K) != (4096, 1280)
@@ -120,8 +122,8 @@ def try_project_qkv_to_cache(attn, x, freqs, cache, slots, quantized_input=None)
         or os.environ.get("DSV41_FUSED_QKV_ROPE_CACHE", "1") != "1"
         or os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
         not in ("auto", "legacy")
-        or not isinstance(attn.wq_b, V41MXFP8Linear)
-        or not isinstance(linear, V41MXFP8Linear)
+        or linear is None
+        or attn.group32_qb is None
         or not is_supported(linear, x, attn.q_norm, attn.q_lora_rank)
         or (linear.N, linear.K, attn.q_lora_rank) != (1792, 5120, 1280)
         or not 0 < x.numel() // 5120 <= 512
@@ -315,7 +317,7 @@ def try_project_quantized_qkv(attn, x, quantized_input=None, *, pdl: bool = Fals
         linear = attn.wq_a_wkv
     except AttributeError:
         linear = None
-    if not isinstance(attn.wq_b, V41MXFP8Linear):
+    if linear is None or attn.group32_qb is None:
         return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None
@@ -359,23 +361,10 @@ def try_project_prefill_quantized_qkv(
         linear = attn.wq_a_wkv
     except AttributeError:
         linear = None
-    try:
-        wq_b = attn.wq_b
-    except AttributeError:
+    if linear is None or attn.group32_qb is None:
         return None
-    if not isinstance(wq_b, V41MXFP8Linear):
+    if attn.is_index_source and attn.group32_index_q is None:
         return None
-    try:
-        is_index_source = attn.is_index_source
-    except AttributeError:
-        is_index_source = False
-    if is_index_source:
-        try:
-            index_wq = attn.index_wq
-        except AttributeError:
-            return None
-        if not isinstance(index_wq, V41MXFP8Linear):
-            return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None
     if _device_capability(x.device.index)[0] != 10:

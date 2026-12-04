@@ -87,8 +87,10 @@ def release_v41_prefill_shared(shared: Dict, layer_id: Optional[int] = None) -> 
             shared.pop(key, None)
         return
 
-    unused_global = set(shared.get("global", ()))
-    unused_topk = set(shared.get("topk", ()))
+    globals_by_layer = shared["global"] if "global" in shared else {}
+    topk_by_layer = shared["topk"] if "topk" in shared else {}
+    unused_global = set(globals_by_layer)
+    unused_topk = set(topk_by_layer)
     has_future_index_source = False
     for index, attn in shared["layers"].items():
         if index <= layer_id:
@@ -107,11 +109,15 @@ def release_v41_prefill_shared(shared: Dict, layer_id: Optional[int] = None) -> 
             pass
         if not unused_global and not unused_topk and has_future_index_source:
             break
-    for key, unused_sources, dependent_keys in (
-        ("global", unused_global, ("prefill_chunk_meta", "prefill_kv_workspace")),
-        ("topk", unused_topk, ("prefill_index_plan",)),
+    for key, values, unused_sources, dependent_keys in (
+        (
+            "global",
+            globals_by_layer,
+            unused_global,
+            ("prefill_chunk_meta", "prefill_kv_workspace"),
+        ),
+        ("topk", topk_by_layer, unused_topk, ("prefill_index_plan",)),
     ):
-        values = shared.get(key, {})
         for source in unused_sources:
             del values[source]
         if not values:

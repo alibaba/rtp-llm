@@ -674,7 +674,7 @@ class OwnedPoolCudaTest(unittest.TestCase):
                     device_offsets=torch.tensor(
                         starts, dtype=torch.int64, device="cuda"
                     ),
-                    publish=lambda result, index_allocations=None: result,
+                    publish=lambda result, allocations: result,
                 )
                 before = workspace.output.clone()
 

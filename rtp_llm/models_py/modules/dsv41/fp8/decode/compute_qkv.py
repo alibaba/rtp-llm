@@ -265,7 +265,7 @@ def decode_compute_qkv(
         q = (
             attn._lin(attn.wq_b, qr)
             if qr_quantized is None
-            else attn.wq_b.forward_quantized(*qr_quantized)
+            else attn.group32_qb.forward_quantized(*qr_quantized)
         ).unflatten(
             -1, (attn.n_heads, attn.head_dim)
         )  # [B, S, H, D]

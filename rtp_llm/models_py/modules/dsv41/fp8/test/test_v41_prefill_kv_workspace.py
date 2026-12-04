@@ -17,6 +17,12 @@ workspace = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workspace)
 
 
+def combine_views(shared, globals_by_req, swa):
+    return workspace.combine_kv(
+        shared, workspace.GlobalRows(globals_by_req), workspace.SwaRowViews(swa)
+    )
+
+
 def reference(globals_by_req, swa):
     return torch.cat([t for (g, _), sw in zip(globals_by_req, swa) for t in (g, sw)])
 
@@ -136,6 +142,7 @@ class CPUFallbackTest(unittest.TestCase):
     def test_ragged_descriptor_is_lazy_and_supports_padded_row_starts(self):
         flat = torch.arange(70).view(14, 5)
         rows = workspace.SwaRows(flat, (0, 3, 2), row_starts=(0, 4, 10))
+        self.assertEqual(rows.sizes, (0, 3, 2))
         self.assertIsNone(rows._views)
         self.assertEqual(len(rows), 3)
         self.assertEqual([t.shape[0] for t in rows], [0, 3, 2])
@@ -150,16 +157,30 @@ class CPUFallbackTest(unittest.TestCase):
         globals_by_req = [(torch.ones(3, 4), None), (torch.ones(5, 4) * 2, None)]
         source = torch.arange(12).reshape(3, 4).float()
         rows = workspace.SwaRows(source, (2, 1))
-        result = workspace.combine_kv({}, globals_by_req, rows)
+        result = workspace.combine_kv({}, workspace.GlobalRows(globals_by_req), rows)
         self.assertTrue(torch.equal(result, reference(globals_by_req, rows)))
-        self.assertIsInstance(workspace.split_swa_rows(source, (2, 1)), list)
+        self.assertIsNone(workspace.split_swa_rows(source, (2, 1)).flat)
         self.assertIsNone(workspace.prepare_global_workspace(rows, (3, 5)))
+
+    def test_only_published_rows_expose_physical_offsets(self):
+        values = ((torch.ones(2, 4), None),)
+        plan = self._prepare_with_fake_streams([], None)
+        prepared = workspace.GlobalRows(values, plan)
+        self.assertIs(prepared.workspace, plan)
+        self.assertIsNone(workspace.GlobalRows(values).workspace)
+        scattered = workspace.SwaRowViews([values[0][0]])
+        self.assertIsNone(plan.try_layout(scattered))
+        self.assertEqual(scattered.sizes, (2,))
 
     def test_cpu_never_retains_batch_workspace(self):
         shared = {}
         globals_by_req = [(torch.ones(3, 4), None), (torch.ones(5, 4) * 2, None)]
         swa = [torch.zeros(2, 4), torch.zeros(1, 4)]
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        rows = workspace.SwaRowViews(swa)
+        self.assertEqual(rows.sizes, (2, 1))
+        output = workspace.combine_kv(
+            shared, workspace.GlobalRows(globals_by_req), rows
+        )
         self.assertTrue(torch.equal(output, reference(globals_by_req, swa)))
         self.assertNotIn("prefill_kv_workspace", shared)
 
@@ -167,9 +188,9 @@ class CPUFallbackTest(unittest.TestCase):
         shared = {}
         globals_by_req = [(torch.ones(3, 4), None)]
         swa = [torch.zeros(2, 4)]
-        first = workspace.combine_kv(shared, globals_by_req, swa)
+        first = combine_views(shared, globals_by_req, swa)
         swa[0].fill_(7)
-        self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), first)
+        self.assertIs(combine_views(shared, globals_by_req, swa), first)
         self.assertTrue(torch.equal(first, reference(globals_by_req, swa)))
 
 
@@ -373,7 +394,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
             workspace.SwaRows(flat, (31,), (0,)),
             workspace.SwaRows(flat[:, :256], (31, 127, 128), (0, 64, 256)),
             workspace.SwaRows(flat.float(), (31, 127, 128), (0, 64, 256)),
-            [flat],
+            workspace.SwaRowViews([flat]),
         ):
             self.assertIsNone(plan.try_layout(other))
 
@@ -482,7 +503,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
                 (total, 1024 if starts else 512), device="cuda", dtype=torch.bfloat16
             )[:, :512]
             rows = workspace.split_swa_rows(flat, sizes, row_starts=starts)
-            output = workspace.combine_kv(shared, gs, rows)
+            output = workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
             old_source = weakref.ref(flat)
             del rows, flat
             self.assertIsNone(old_source())
@@ -494,7 +515,9 @@ class CUDAWorkspaceTest(unittest.TestCase):
             with patch.object(
                 torch, "_foreach_copy_", side_effect=AssertionError("ragged foreach")
             ):
-                self.assertIs(workspace.combine_kv(shared, gs, rows), output)
+                self.assertIs(
+                    workspace.combine_kv(shared, workspace.GlobalRows(gs), rows), output
+                )
             self.assertIsNone(rows._views)
             self.assertTrue(
                 torch.equal(
@@ -507,7 +530,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
         shared = {}
         flat = torch.ones((64 + 127 + 256, 512), device="cuda", dtype=torch.bfloat16)
         rows = workspace.SwaRows(flat, (64, 127, 256))
-        output = workspace.combine_kv(shared, gs, rows)
+        output = workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
         for mutation in ("source", "reorder", "layout"):
             old = weakref.ref(output)
             del output
@@ -517,7 +540,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
                 gs.reverse()
             else:
                 rows = workspace.SwaRows(flat, (127, 256, 64))
-            output = workspace.combine_kv(shared, gs, rows)
+            output = workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
             self.assertIsNone(old())
             self.assertTrue(torch.equal(output, reference(gs, rows)))
         old = weakref.ref(output)
@@ -533,12 +556,12 @@ class CUDAWorkspaceTest(unittest.TestCase):
         stream.wait_stream(torch.cuda.current_stream())
         shared = {}
         with torch.cuda.stream(stream):
-            output = workspace.combine_kv(shared, gs, rows)
-            workspace.combine_kv(shared, gs, rows)
+            output = workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
+            workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            workspace.combine_kv(shared, gs, rows)
+            workspace.combine_kv(shared, workspace.GlobalRows(gs), rows)
         for value in (37, -18):
             flat.fill_(value)
             graph.replay()
@@ -610,7 +633,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
                     swa.reverse()
                 elif change == "source":
                     globals_by_req[0] = (globals_by_req[0][0].clone(), None)
-                output = workspace.combine_kv(shared, globals_by_req, swa)
+                output = combine_views(shared, globals_by_req, swa)
                 self.assertTrue(torch.equal(output, reference(globals_by_req, swa)))
                 self.assertIsNone(shared["prefill_kv_workspace"][1])
                 self.assertIsNone(shared["prefill_kv_workspace"][2])
@@ -619,20 +642,20 @@ class CUDAWorkspaceTest(unittest.TestCase):
                 self.assertIsNone(ref())
         # A new, profitable source group must not inherit the cached rejection.
         globals_by_req, swa = inputs(32)
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
         self.assertIs(shared["prefill_kv_workspace"][2], output)
         self.assertTrue(torch.equal(output, reference(globals_by_req, swa)))
-        self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), output)
+        self.assertIs(combine_views(shared, globals_by_req, swa), output)
 
     def test_raw_bf16_bits_and_empty_tail(self):
         shared = {}
         globals_by_req, swa = inputs()
         swa[0] = swa[0][:0]
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
         # Include signed zero, NaN payloads, infinities and arbitrary mantissas.
         for sw in swa:
             sw.view(torch.int16).random_(-32768, 32767)
-        self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), output)
+        self.assertIs(combine_views(shared, globals_by_req, swa), output)
         self.assertTrue(
             torch.equal(
                 output.view(torch.uint8),
@@ -643,18 +666,18 @@ class CUDAWorkspaceTest(unittest.TestCase):
     def test_misaligned_contiguous_source_falls_back(self):
         shared = {}
         globals_by_req, swa = inputs()
-        workspace.combine_kv(shared, globals_by_req, swa)
+        combine_views(shared, globals_by_req, swa)
         base = torch.ones(swa[0].numel() + 1, device="cuda", dtype=torch.bfloat16)
         swa[0] = base[1:].view_as(swa[0])
         self.assertTrue(swa[0].is_contiguous())
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
         self.assertNotIn("prefill_kv_workspace", shared)
         self.assertTrue(torch.equal(output, reference(globals_by_req, swa)))
 
     def test_mixed_batch32_exact_bytes_and_no_swa_retention(self):
         shared = {}
         globals_by_req, swa = inputs(32)
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
         self.assertTrue(
             torch.equal(
                 output.view(torch.uint8),
@@ -664,7 +687,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
         previous = [weakref.ref(t) for t in swa]
         swa = [torch.full_like(t, i + 97) for i, t in enumerate(swa)]
         self.assertTrue(all(ref() is None for ref in previous))
-        self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), output)
+        self.assertIs(combine_views(shared, globals_by_req, swa), output)
         self.assertTrue(
             torch.equal(
                 output.view(torch.uint8),
@@ -677,7 +700,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
     def test_source_replacement_reordering_shape_change_and_clear(self):
         shared = {}
         globals_by_req, swa = inputs()
-        output = workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
         for mutation in ("source", "order", "shape"):
             with self.subTest(mutation=mutation):
                 old = weakref.ref(output)
@@ -693,7 +716,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
                     swa.reverse()
                 else:
                     swa[0] = swa[0][:-1]
-                output = workspace.combine_kv(shared, globals_by_req, swa)
+                output = combine_views(shared, globals_by_req, swa)
                 self.assertIsNone(old())
                 if mutation == "source":
                     self.assertIsNone(old_source())
@@ -708,7 +731,7 @@ class CUDAWorkspaceTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 shared = {}
                 globals_by_req, swa = inputs()
-                output = workspace.combine_kv(shared, globals_by_req, swa)
+                output = combine_views(shared, globals_by_req, swa)
                 old = weakref.ref(output)
                 del output
                 if reason == "strided":
@@ -722,13 +745,13 @@ class CUDAWorkspaceTest(unittest.TestCase):
                 else:
                     swa = [torch.zeros_like(g) for g, _ in globals_by_req]
                     swa[0] = torch.cat((swa[0], swa[0]))
-                output = workspace.combine_kv(shared, globals_by_req, swa)
+                output = combine_views(shared, globals_by_req, swa)
                 self.assertIsNone(old())
                 if reason == "small":
                     self.assertIsNone(shared["prefill_kv_workspace"][2])
                     for sw in swa:
                         sw.fill_(18)
-                    output = workspace.combine_kv(shared, globals_by_req, swa)
+                    output = combine_views(shared, globals_by_req, swa)
                 else:
                     self.assertNotIn("prefill_kv_workspace", shared)
                 self.assertTrue(torch.equal(output, reference(globals_by_req, swa)))
@@ -736,9 +759,9 @@ class CUDAWorkspaceTest(unittest.TestCase):
     def test_batch_single_batch_transition(self):
         shared = {}
         globals_by_req, swa = inputs()
-        workspace.combine_kv(shared, globals_by_req, swa)
+        combine_views(shared, globals_by_req, swa)
         for gs, ss in ((globals_by_req[:1], [swa[0][:128]]), (globals_by_req, swa)):
-            output = workspace.combine_kv(shared, gs, ss)
+            output = combine_views(shared, gs, ss)
             self.assertTrue(torch.equal(output, reference(gs, ss)))
 
     def test_nondefault_stream_order_and_consumer_snapshot(self):
@@ -747,15 +770,15 @@ class CUDAWorkspaceTest(unittest.TestCase):
         stream.wait_stream(torch.cuda.current_stream())
         shared = {}
         with torch.cuda.stream(stream):
-            first = workspace.combine_kv(shared, globals_by_req, swa)
+            first = combine_views(shared, globals_by_req, swa)
             for sw in swa:
                 sw.fill_(91)
-            self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), first)
+            self.assertIs(combine_views(shared, globals_by_req, swa), first)
             snapshot = first.clone()
             expected = reference(globals_by_req, swa)
             for sw in swa:
                 sw.fill_(17)
-            self.assertIs(workspace.combine_kv(shared, globals_by_req, swa), first)
+            self.assertIs(combine_views(shared, globals_by_req, swa), first)
             expected_updated = reference(globals_by_req, swa)
         torch.cuda.current_stream().wait_stream(stream)
         self.assertTrue(torch.equal(snapshot, expected))
@@ -764,12 +787,12 @@ class CUDAWorkspaceTest(unittest.TestCase):
     def test_graph_replay_updates_same_output(self):
         globals_by_req, swa = inputs()
         shared = {}
-        output = workspace.combine_kv(shared, globals_by_req, swa)
-        workspace.combine_kv(shared, globals_by_req, swa)
+        output = combine_views(shared, globals_by_req, swa)
+        combine_views(shared, globals_by_req, swa)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            workspace.combine_kv(shared, globals_by_req, swa)
+            combine_views(shared, globals_by_req, swa)
         for value in (39, -13):
             for sw in swa:
                 sw.fill_(value)

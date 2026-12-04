@@ -11,6 +11,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer as indexer
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_topk as topk
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_sparse_decode as sparse
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
 from rtp_llm.models_py.modules.dsv41.fp8.decode import sparse_plan_overlap as overlap
 from rtp_llm.models_py.modules.dsv41.fp8.test import test_v41_sparse_decode as cases
@@ -104,7 +105,7 @@ class SparsePlanOverlapCPU(unittest.TestCase):
         valid_requests = torch.ones(2, dtype=torch.bool)
         shared = {
             "candidates": candidates,
-            "candidate_mask": Mock(),
+            "candidate_mask": sparse.CandidateMask(candidates, flags, 8),
             "decode_valid_requests": valid_requests,
         }
         source = SimpleNamespace(
@@ -249,7 +250,7 @@ class SparsePlanOverlapCUDA(unittest.TestCase):
 
         def forward(expect_async=True):
             AttentionV41FP8._begin_forward(first)
-            shared["global"] = {20: keys}
+            shared["global"] = {20: IndexerKeySource("decode_paged", keys)}
             lengths = (positions + 1).int()
             # Exercise the real FULL candidate producer, which returns before
             # the auxiliary stream's candidate/flag writes have completed.
@@ -264,7 +265,9 @@ class SparsePlanOverlapCUDA(unittest.TestCase):
                 source, lengths, 8, 2048, complete=True
             )
             shared["candidates"] = candidates
-            shared["candidate_mask"] = (candidates, flags, 8, "sorted_prefix")
+            shared["candidate_mask"] = sparse.CandidateMask(
+                candidates, flags, 8, complete_prefix=True
+            )
             plan_work = overlap.start_plan(
                 source_layer,
                 keys,

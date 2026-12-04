@@ -223,6 +223,7 @@ class PrefillGlobalGateTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class PrefillGlobalCudaTest(unittest.TestCase):
+
     def test_compress_and_state_single_launch(self):
         for rows, batch, offset, mapped in (
             (1, 1, 0, True),

@@ -39,6 +39,7 @@ def key_views(widths, slab_counts, device="cpu"):
 
 
 class GroupedCEDDispatchCPU(unittest.TestCase):
+
     def test_group_without_retained_rows_skips_candidate_publication(self):
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_batched_prefill_select
 
@@ -110,16 +111,15 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_topk as topk
 
         cases = (
-            (2, 2, "1", (10, 3), False, True, True),
-            (8, 2, "1", (10, 3), False, True, True),
-            (14, 2, "1", (10, 3), False, True, True),
-            (20, 1, "1", (10, 3), False, True, True),
-            (20, 1, None, (10, 3), False, True, True),
-            (20, 1, "0", (10, 3), False, True, False),
-            (20, 1, "1", (10, 0), False, True, False),
-            (20, 1, "1", (10, 3), True, True, False),
-            (21, 1, "1", (10, 3), False, True, False),
-            (20, 1, "1", (10, 3), False, False, False),
+            (2, 2, True, (10, 3), False, True, True),
+            (8, 2, True, (10, 3), False, True, True),
+            (14, 2, True, (10, 3), False, True, True),
+            (20, 1, True, (10, 3), False, True, True),
+            (20, 1, False, (10, 3), False, True, False),
+            (20, 1, True, (10, 0), False, True, False),
+            (20, 1, True, (10, 3), True, True, False),
+            (21, 1, True, (10, 3), False, True, False),
+            (20, 1, True, (10, 3), False, False, False),
         )
         cp = SimpleNamespace(
             prefix_lengths=torch.tensor([1024]),
@@ -148,6 +148,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
 
                 plan = SimpleNamespace(groups=groups, split_rows=lambda _: ())
                 owner = SimpleNamespace(
+                    prefill_balanced_score=flag,
                     _shared_attention={},
                     _cp_ctx=cp,
                     layer_id=layer,
@@ -155,12 +156,6 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     index_topk=512,
                 )
                 with ExitStack() as stack:
-                    env_name = "DSV41_PREFILL_INDEXER_BALANCED_SCORE"
-                    stack.enter_context(patch.dict(os.environ))
-                    if flag is None:
-                        os.environ.pop(env_name, None)
-                    else:
-                        os.environ[env_name] = flag
                     stack.enter_context(
                         patch.object(topk, "supports_bf16", return_value=True)
                     )
@@ -244,6 +239,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     "candidates": torch.zeros(start, 64, dtype=torch.int32),
                 }
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=24,
                     compress_ratio=2,
@@ -338,6 +334,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     "candidates": torch.full((rows, 64), -1, dtype=torch.int32),
                 }
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=20,
                     compress_ratio=2,
@@ -445,6 +442,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                 visible = torch.full((rows,), width, dtype=torch.int32)
                 shared = {}
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=2,
                     compress_ratio=2,
@@ -485,25 +483,25 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     out.copy_(torch.arange(512, dtype=torch.int32))
                     return out
 
-                with patch.object(
-                    topk, "supports_bf16", return_value=bf16_ready
-                ), patch.object(
-                    grouped,
-                    "try_grouped_scores",
-                    return_value=SimpleNamespace(
-                        groups=groups,
-                        split_rows=lambda tensor: (
-                            (tensor,)
-                            if len(lengths) == 1
-                            else tuple(tensor[span] for span in spans)
+                with (
+                    patch.object(topk, "supports_bf16", return_value=bf16_ready),
+                    patch.object(
+                        grouped,
+                        "try_grouped_scores",
+                        return_value=SimpleNamespace(
+                            groups=groups,
+                            split_rows=lambda tensor: (
+                                (tensor,)
+                                if len(lengths) == 1
+                                else tuple(tensor[span] for span in spans)
+                            ),
                         ),
                     ),
-                ), patch.object(
-                    grouped, "_mask_tail_kernel"
-                ), patch.object(
-                    torch.cuda, "get_device_capability", return_value=(10, 0)
-                ), patch.object(
-                    topk, "try_select_tokens", side_effect=select
+                    patch.object(grouped, "_mask_tail_kernel"),
+                    patch.object(
+                        torch.cuda, "get_device_capability", return_value=(10, 0)
+                    ),
+                    patch.object(topk, "try_select_tokens", side_effect=select),
                 ):
                     self.assertTrue(
                         batched.try_select_batched(
@@ -543,6 +541,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
         rows, chunk_rows = 12, 4
         shared = {}
         owner = SimpleNamespace(
+            prefill_balanced_score=True,
             _shared_attention=shared,
             layer_id=2,
             compress_ratio=2,
@@ -595,14 +594,12 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
 
         # Mock call history would itself retain score arguments, so install the
         # selector function directly when checking the consumer's tensor lifetime.
-        with patch.object(
-            grouped, "try_grouped_scores", return_value=plan
-        ), patch.object(plan, "_bounds", return_value=bounds), patch.object(
-            scorer, "fp8_fp4_mqa_indexer_score", side_effect=score
-        ), patch.object(
-            torch.cuda, "get_device_capability", return_value=(10, 0)
-        ), patch.object(
-            topk, "try_select_tokens", select
+        with (
+            patch.object(grouped, "try_grouped_scores", return_value=plan),
+            patch.object(plan, "_bounds", return_value=bounds),
+            patch.object(scorer, "fp8_fp4_mqa_indexer_score", side_effect=score),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+            patch.object(topk, "try_select_tokens", select),
         ):
             self.assertTrue(
                 batched.try_select_batched(
@@ -2239,6 +2236,7 @@ class GroupedTailSelectionTest(unittest.TestCase):
             if retained is not None:
                 shared["ced_candidate_rows"] = retained
         attn = SimpleNamespace(
+            prefill_balanced_score=True,
             _shared_attention=shared,
             _cp_ctx=SimpleNamespace(
                 prefix_lengths=torch.zeros(2, device="cuda", dtype=torch.int64),

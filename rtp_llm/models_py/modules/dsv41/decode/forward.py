@@ -20,7 +20,7 @@ decode impl.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
@@ -39,7 +39,10 @@ from rtp_llm.models_py.modules.dsv41.attn_type import (
 from rtp_llm.models_py.modules.dsv41.fp8._kv_cache_utils import (
     require_pool_tokens_per_block,
 )
-from rtp_llm.models_py.modules.dsv41.hc.decode_transition import forward_decode_layer
+from rtp_llm.models_py.modules.dsv41.hc.decode_transition import (
+    DecodePostState,
+    forward_decode_layer,
+)
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import (
     as_tagged_attention_inputs,
     swa_region_for_layer,
@@ -48,6 +51,10 @@ from rtp_llm.models_py.modules.dsv41.moe.routing_metadata import (
     prepare_model_gate_routing_metadata,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
+
+
+if TYPE_CHECKING:
+    from rtp_llm.models_py.modules.dsv41.block import Block
 
 
 def _dsv4_kernel_tokens_per_block(kv_cache: Any) -> int:
@@ -343,6 +350,8 @@ def forward_layers(
     attn_metadata: Any,  # DSv4DecodeAttnMetadata
     expert_token_counts: Optional[torch.Tensor],
     prepare_hidden_fn: Optional[Any] = None,
+    *,
+    native_blocks: Sequence[Block] = (),
 ) -> torch.Tensor:
     """qwen3-style decode per-layer loop. Same body shape as the prefill
     helper (:func:`rtp_llm.models_py.modules.dsv41.prefill.forward.forward_layers`)
@@ -358,7 +367,6 @@ def forward_layers(
     B = attn_metadata.batch_size
     q_len = attn_metadata.q_len_per_req
     input_ids = input_ids.reshape(-1)
-
 
     if prepare_hidden_fn is None:
         h = v4.embed(input_ids).view(B, q_len, -1)  # [B, q_len, dim]
@@ -379,14 +387,36 @@ def forward_layers(
     except AttributeError:
         verify_prefetch = None
     prefetch = verify_prefetch or DecodeEngramPrefetch(v4, attn_metadata)
+    post_state = DecodePostState(native_blocks=native_blocks)
     try:
         for layer_idx, layer in enumerate(v4.layers):
             prefetch.before_layer(layer_idx)
             with layer_forward_range(layer_idx):
-                h = forward_decode_layer(layer, h, attn_metadata, input_ids, next_layer=v4.layers[layer_idx + 1] if layer_idx + 1 < len(v4.layers) else None, preserve_output=False, kv_cache=kv_cache, routing_metadata=routing_metadata, capture_input=partial(v4.capture_aux_hidden, layer_idx) if layer_idx in capture_ids else None, expert_load=expert_load_for_layer(expert_token_counts, layer_idx))
+                h = forward_decode_layer(
+                    layer,
+                    h,
+                    attn_metadata,
+                    input_ids,
+                    post_state=post_state,
+                    next_layer=(
+                        v4.layers[layer_idx + 1]
+                        if layer_idx + 1 < len(v4.layers)
+                        else None
+                    ),
+                    preserve_output=False,
+                    kv_cache=kv_cache,
+                    routing_metadata=routing_metadata,
+                    capture_input=(
+                        partial(v4.capture_aux_hidden, layer_idx)
+                        if layer_idx in capture_ids
+                        else None
+                    ),
+                    expert_load=expert_load_for_layer(expert_token_counts, layer_idx),
+                )
     finally:
         if verify_prefetch is None:
             prefetch.close()
+    assert post_state.pending is None, "final decode layer left an unconsumed HC post"
     if v4._mtp_hidden_buffer is not None:
         if capture_ids:
             # DSpARK mode: the buffer already holds this forward's aux rows
@@ -495,6 +525,7 @@ def forward_decode(
         meta,
         prepare_hidden_fn=prepare_hidden_fn,
         expert_token_counts=inputs.expert_token_counts,
+        native_blocks=v4.native_blocks,
     )  # [B, q_len, dim]
     hidden = h.reshape(B * q_len, v4_args.dim)  # packed [T_total, dim]
     return PyModelOutputs(hidden)

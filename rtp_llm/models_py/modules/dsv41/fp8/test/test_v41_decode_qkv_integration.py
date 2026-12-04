@@ -11,6 +11,7 @@ from rtp_llm.models_py.modules.dsv41 import _v41_query_quant
 from rtp_llm.models_py.modules.dsv41._v41_fused_qkv import try_project_qr_kv
 from rtp_llm.models_py.modules.dsv41.attn_type import SWA_KV
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_qkv_rope_cache_triton as rope_cache
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.decode import compute_qkv
 from rtp_llm.models_py.modules.dsv41.fp8.decode.rope_metadata import (
     decode_rope_metadata,
@@ -123,6 +124,7 @@ class DecodeQKVIntegrationCPU(unittest.TestCase):
             skip_post_q_norm=True,
             freqs_cis=table,
             wq_b=consumer,
+            group32_qb=consumer,
             kv_norm=torch.ones(512, dtype=torch.bfloat16),
             eps=1e-6,
             _try_fused_qr_kv=Mock(side_effect=AssertionError("reprojected Q/KV")),
@@ -241,6 +243,8 @@ def native_attention(batch, span, dim=512):
         v41_config={},
         _lin=lambda layer, x: layer(x),
     )
+    attn.group32_qb = attn.wq_b
+    attn.group32_index_q = attn.index_wq
     attn._try_fused_qr_kv = lambda x, quantized=None: try_project_qr_kv(
         attn.wq_a_wkv,
         x,
@@ -251,7 +255,9 @@ def native_attention(batch, span, dim=512):
     )
     attn._shared_attention = {
         "layers": {0: attn},
-        "global": {0: torch.randn(batch, 11, 128, device="cuda")},
+        "global": {
+            0: IndexerKeySource("dense", torch.randn(batch, 11, 128, device="cuda"))
+        },
     }
     attn._begin_forward = lambda: AttentionV41FP8._begin_forward(attn)
     attn._decode_write_swa_fp8 = lambda *args: AttentionV41FP8._decode_write_swa_fp8(

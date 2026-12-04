@@ -5,7 +5,7 @@ import random
 import types
 import unittest
 from contextlib import ExitStack, contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -92,7 +92,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
             with (
                 self.subTest(fail_before_consume=fail_before_consume),
                 patch.object(STREAM, "prefill_stream_is_capturing", return_value=False),
-                patch.object(_v41_cp_async, "launch", side_effect=launch),
+                patch.object(_v41_cp_async, "launch_tensor", side_effect=launch),
                 patch.object(
                     _cp_collectives, "projected_gather_buffer", side_effect=borrow
                 ),
@@ -120,7 +120,28 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
             expected = ["borrow", "direct"]
             if not fail_before_consume:
                 expected += ["join", "consume"]
-            self.assertEqual(events, expected + ["join", "release"])
+            else:
+                expected.append("join")
+            self.assertEqual(events, expected + ["release"])
+
+    def test_unstarted_multigroup_iterator_joins_inflight_gather(self):
+        x = torch.ones((4, 2), dtype=torch.bfloat16)
+        weight = torch.ones((4, 2), dtype=x.dtype)
+        cp = types.SimpleNamespace(cp_size=4, cp_rank=0, chunk_length=4)
+        cohorts = [(0, 2, 0, 8, None), (2, 4, 8, 16, None)]
+        pending = Mock(spec=_v41_cp_async.Pending)
+        with (
+            patch.object(STREAM, "_CP_SOURCE_RECEIVE_BYTES", 64),
+            patch.object(STREAM, "prefill_stream_is_capturing", return_value=False),
+            patch.object(_v41_cp_async, "launch_tensor", return_value=pending),
+            ExitStack() as resources,
+        ):
+            tiles = STREAM._prefill_projected_x_cohorts(
+                x, cp, cohorts, [weight], direct_map=True, resources=resources
+            )
+            resources.callback(tiles.close)
+            pending.wait.assert_not_called()
+        pending.wait.assert_called_once_with()
 
     def test_multiple_communication_groups_never_borrow_the_window(self):
         x = torch.arange(8, dtype=torch.bfloat16).view(4, 2)

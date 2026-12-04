@@ -16,6 +16,7 @@ from rtp_llm.models_py.modules.dsv41.fp8._v41_fp4_triton import (
     dequantize_indexer_k_fp4,
     quantize_indexer_k_fp4,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 
 
 def make_case(b, s, capacity, physical, logical, ratio, seed=42):
@@ -1069,8 +1070,11 @@ class V41DecodeIndexerTest(unittest.TestCase):
                 v41_config={},
                 _shared_attention={
                     "global": {
-                        layer_id: fused.DecodeIndexerKeys(
-                            case["pool"], case["block_table"], 2053, logical
+                        layer_id: IndexerKeySource(
+                            "decode_paged",
+                            fused.DecodeIndexerKeys(
+                                case["pool"], case["block_table"], 2053, logical
+                            ),
                         )
                     }
                 },

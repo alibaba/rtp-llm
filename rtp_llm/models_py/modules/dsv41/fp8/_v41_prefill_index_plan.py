@@ -6,6 +6,7 @@ propagate.
 """
 
 from functools import lru_cache
+from typing import NamedTuple
 
 import torch
 
@@ -16,6 +17,17 @@ except ModuleNotFoundError as error:
     if error.name not in ("triton", "triton.language"):
         raise
     triton = None
+
+
+class BatchedSwaReplay(NamedTuple):
+    request_ids: torch.Tensor
+    fresh_lengths: torch.Tensor
+    retained_tokens: int
+
+    def starts(self, window_starts):
+        return window_starts + (
+            self.fresh_lengths[self.request_ids, None] - self.retained_tokens
+        ).clamp_min_(0)
 
 
 _MAX_WIDTH = 2048
@@ -131,6 +143,7 @@ if triton is not None:
         )
         tl.store(lengths + row, count)
 
+
 else:
     _prefill_index_plan_kernel = None
 
@@ -185,7 +198,8 @@ def try_build_index_plan(
     *,
     out=None,
     lengths_out=None,
-    swa_replay=None,
+    replay_start: int | None = None,
+    batch_replay: BatchedSwaReplay | None = None,
 ):
     """Return contiguous int32 (indices[M,pad64(K+window)], lengths[M]).
 
@@ -193,7 +207,7 @@ def try_build_index_plan(
     Global selected IDs are sorted; duplicates are retained. Negative selected
     entries are normalized to -1 before offsetting. SWA
     validity uses exactly the eager lower bound, with no extra upper clamp.
-    Replay accepts an absolute boundary for scalar metadata, or a tuple
+    Replay accepts an absolute boundary for scalar metadata, or a BatchedSwaReplay
     (row request IDs, per-request fresh lengths, retained token count).
     It restricts retained queries without shifting physical SWA offsets.
     Optional outputs avoid allocation during graph capture/replay. No tensor
@@ -204,31 +218,28 @@ def try_build_index_plan(
     ):
         return None
     rows, k = selected.shape
-    replay_start, request_ids, fresh_lengths, replay_tokens = 0, None, None, 0
-    if swa_replay is not None:
-        if type(swa_start) is int:
-            if type(swa_replay) is not int:
-                return None
-            replay_start = swa_replay
-        else:
-            if not isinstance(swa_replay, tuple) or len(swa_replay) != 3:
-                return None
-            request_ids, fresh_lengths, replay_tokens = swa_replay
-            if not (
-                isinstance(request_ids, torch.Tensor)
-                and isinstance(fresh_lengths, torch.Tensor)
-                and request_ids.shape == (rows,)
-                and fresh_lengths.ndim == 1
-                and all(
-                    x.device == selected.device
-                    and x.dtype in (torch.int32, torch.int64)
-                    and x.stride(0) > 0
-                    for x in (request_ids, fresh_lengths)
-                )
-                and type(replay_tokens) is int
-                and replay_tokens > 0
-            ):
-                return None
+    request_ids, fresh_lengths, replay_tokens = None, None, 0
+    if replay_start is not None and (
+        type(swa_start) is not int or batch_replay is not None
+    ):
+        return None
+    if batch_replay is not None:
+        request_ids, fresh_lengths, replay_tokens = batch_replay
+        if not (
+            torch.is_tensor(swa_start)
+            and torch.is_tensor(request_ids)
+            and torch.is_tensor(fresh_lengths)
+            and request_ids.shape == (rows,)
+            and fresh_lengths.ndim == 1
+            and all(
+                x.device == selected.device
+                and x.dtype in (torch.int32, torch.int64)
+                and x.stride(0) > 0
+                for x in (request_ids, fresh_lengths)
+            )
+            and replay_tokens > 0
+        ):
+            return None
     padded = ((k + window_size + 63) // 64) * 64
     for output, shape in ((out, (rows, padded)), (lengths_out, (rows,))):
         if output is not None and not (
@@ -266,7 +277,7 @@ def try_build_index_plan(
             offset,
             global_count,
             swa_start,
-            replay_start,
+            0 if replay_start is None else replay_start,
             request_ids,
             fresh_lengths,
             replay_tokens,
@@ -288,7 +299,7 @@ def try_build_index_plan(
                 if isinstance(offset, torch.Tensor)
                 else {}
             ),
-            REPLAY=swa_replay is not None,
+            REPLAY=replay_start is not None or batch_replay is not None,
             **(
                 {
                     "REQUEST_STRIDE": request_ids.stride(0),

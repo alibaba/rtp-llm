@@ -43,6 +43,8 @@ from rtp_llm.models_py.modules.dsv41.cp import (
     _cp_restore_gathered_full_2d,
     build_cp_full_prefill_positions,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
+from rtp_llm.models_py.modules.dsv41.fp8.decode.candidate_mask import CandidateMask
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_deepselect as prefill_deepselect
 from rtp_llm.models_py.modules.dsv41.fp8 import (
     _v41_indexer_q_triton as indexer_q_fusion,
@@ -82,8 +84,9 @@ from rtp_llm.models_py.modules.dsv41.fp8.attention import (
     _get_cp_comm_stream,
 )
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import indexer_region_for_ratio
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import PrefillAttentionLayout
 from rtp_llm.models_py.modules.dsv41.rope import apply_rotary_emb, precompute_freqs_cis
-from rtp_llm.models_py.modules.dsv41.utils import _v4_fp8_linear
+from rtp_llm.models_py.modules.dsv41.utils import _v4_fp8_linear, build_fp8_projection
 from rtp_llm.models_py.utils.memory import dispose_tensor
 
 # Bound one source AllGather receive independently of total Prefill rows.
@@ -235,7 +238,7 @@ def _prefill_projected_x_cohorts(
     """Gather bounded cohorts for the compressor's global-row mapping."""
     from rtp_llm.ops.compute_ops import rtp_llm_ops
 
-    from ._v41_cp_async import launch
+    from ._v41_cp_async import launch_tensor
     from ._v41_producer_metadata import restore_projected_cohort
 
     if (
@@ -327,7 +330,7 @@ def _prefill_projected_x_cohorts(
                 )
                 return packed
 
-            return launch(x.device, broadcast, inputs=(packed, x, *weights))
+            return launch_tensor(x.device, broadcast, inputs=(packed, x, *weights))
 
     # Project the first group on the compute stream, then overlap its
     # AllGather with QKV/SWA. Later groups overlap current-group compression.
@@ -356,51 +359,56 @@ def _prefill_projected_x_cohorts(
             )
         )
     if groups[0][2] is not None:
-        initial = start_broadcast(0)
-        if resources is not None:
-            resources.callback(initial.wait)
+        pending = start_broadcast(0)
     elif asynchronous:
         first_send, first_gathered = project(groups[0], out=borrowed)
         if borrowed is not None:
             borrowed = first_gathered
-            initial = launch(
+            pending = launch_tensor(
                 x.device, lambda: gather_inplace(first_gathered, first_send, Group.TP)
             )
-            # If QKV or metadata preparation raises before the first tile is
-            # requested, the generator has not entered and cannot join this.
-            # Join on the consumer stream before releasing the borrowed window.
-            resources.callback(initial.wait)
         else:
 
             def gather_first():
                 _gather_prefill_x_cohort(first_send, cp_ctx, first_gathered)
                 return first_gathered
 
-            initial = launch(x.device, gather_first, inputs=(first_gathered,))
+            pending = launch_tensor(x.device, gather_first, inputs=(first_gathered,))
     else:
-        initial = None
+        pending = None
 
-    def tiles(initial_pending, borrowed):
-        pending = initial_pending
-        del initial_pending
-        for index, group in enumerate(groups):
-            gathered = pending.wait() if pending is not None else gather(group)
-            if borrowed is not None:
-                gathered = borrowed
+    def join_pending():
+        nonlocal pending
+        if pending is not None:
+            pending.wait()
             pending = None
-            if asynchronous and index + 1 < len(groups):
-                next_group = groups[index + 1]
-                pending = (
-                    start_broadcast(index + 1)
-                    if next_group[2] is not None
-                    else launch(
-                        x.device, lambda g=next_group: gather(g), inputs=(x, *weights)
+
+    # A generator closed before its first next() cannot run its finally block.
+    if resources is not None:
+        resources.callback(join_pending)
+
+    def tiles():
+        nonlocal pending
+        try:
+            for index, group in enumerate(groups):
+                gathered = pending.wait() if pending is not None else gather(group)
+                if borrowed is not None:
+                    gathered = borrowed
+                pending = None
+                if asynchronous and index + 1 < len(groups):
+                    next_group = groups[index + 1]
+                    pending = (
+                        start_broadcast(index + 1)
+                        if next_group[2] is not None
+                        else launch_tensor(
+                            x.device,
+                            lambda g=next_group: gather(g),
+                            inputs=(x, *weights),
+                        )
                     )
-                )
-            first, stop, owner = group
-            local_start = cohorts[first][0]
-            local_rows = cohorts[stop - 1][1] - local_start
-            try:
+                first, stop, owner = group
+                local_start = cohorts[first][0]
+                local_rows = cohorts[stop - 1][1] - local_start
                 for global_start, global_end in _prefill_source_tile_ranges(
                     cohorts[first:stop]
                 ):
@@ -429,19 +437,17 @@ def _prefill_projected_x_cohorts(
                         )
                         yield global_start, restored, rows, None
                         del restored
-            except BaseException:
-                if pending is not None:
-                    pending.wait()
-                raise
-            if owner is not None:
-                # Python releasing a view does not complete its GPU reads.
-                slot = index % 2
-                if consumed[slot] is None:
-                    consumed[slot] = torch.cuda.Event()
-                consumed[slot].record(torch.cuda.current_stream(x.device))
-            del gathered
+                if owner is not None:
+                    # Python releasing a view does not complete its GPU reads.
+                    slot = index % 2
+                    if consumed[slot] is None:
+                        consumed[slot] = torch.cuda.Event()
+                    consumed[slot].record(torch.cuda.current_stream(x.device))
+                del gathered
+        finally:
+            join_pending()
 
-    return tiles(initial, borrowed)
+    return tiles()
 
 
 def _prefill_request_row_slices(common):
@@ -483,10 +489,12 @@ def _gather_prefill_x_cohort(x: torch.Tensor, cp_ctx, buffer):
             torch.distributed.all_gather_into_tensor(buffer, x, group=process_group)
         return
     stream.wait_stream(current)
-    with torch.cuda.stream(stream):
-        if not try_all_gather_into(buffer, x, process_group):
-            torch.distributed.all_gather_into_tensor(buffer, x, group=process_group)
-    current.wait_stream(stream)
+    try:
+        with torch.cuda.stream(stream):
+            if not try_all_gather_into(buffer, x, process_group):
+                torch.distributed.all_gather_into_tensor(buffer, x, group=process_group)
+    finally:
+        current.wait_stream(stream)
 
 
 def rms_norm(x, weight, eps):
@@ -689,6 +697,8 @@ def _prefill_sparse_plan(shared, key, candidates, visible, key_count, block_size
 
 
 class AttentionV41FP8(AttentionFP8):
+    prefill_layout = PrefillAttentionLayout.V41_FLAT
+
     def __init__(self, *args, v41_config, shared_attention, **kwargs):
         ratio = int(kwargs["compress_ratio"])
         if ratio not in (0, 1, 2):
@@ -701,6 +711,9 @@ class AttentionV41FP8(AttentionFP8):
         self.skip_post_q_norm = True
         self.v41_config = v41_config
         # Unsupported configurations still use dense selection; set 0 to opt out.
+        self.prefill_balanced_score = (
+            os.environ.get("DSV41_PREFILL_INDEXER_BALANCED_SCORE", "1") == "1"
+        )
         self.decode_sparse_mqa = os.environ.get("DSV41_DECODE_SPARSE_MQA", "1") == "1"
         # Read once: changing this policy in a running cache namespace is unsafe.
         # SWA-only DSpark draft layers have no global-source/CED boundary.
@@ -767,9 +780,10 @@ class AttentionV41FP8(AttentionFP8):
             self.index_wk = w[W.v41_indexer_wk]
             self.index_k_norm = w[W.v41_indexer_k_norm]
         if self.is_index_source:
-            self.index_wq = _v4_fp8_linear(
+            self._index_q_projection = build_fp8_projection(
                 w[W.v4_indexer_wq_b_w], w[W.v4_indexer_wq_b_s]
             )
+            self.index_wq = self._index_q_projection.linear
             self.index_weights = w[W.v4_indexer_weights_proj_w]
         self._pool_spec[CSA_STATE] = (torch.float32, 2 * self.head_dim)
         self._pool_spec[SWA_KV] = (torch.uint8, swa_codec.ENTRY_BYTES)
@@ -852,6 +866,11 @@ class AttentionV41FP8(AttentionFP8):
             cache[key] = entry
         return entry[1]
 
+    def supports_delayed_decode_quant(self, x: torch.Tensor) -> bool:
+        from rtp_llm.models_py.modules.dsv41._v41_fused_qkv import is_supported
+
+        return is_supported(self.wq_a_wkv, x, self.q_norm, self.q_lora_rank)
+
     def can_fuse_prefill_attn_norm_input_quant(self, x, norm_weight) -> bool:
         # Small eager inputs regressed in the standalone wrapper benchmark.
         if x.ndim != 2 or x.shape[0] < 32768 or x.shape[1] != 5120:
@@ -901,6 +920,11 @@ class AttentionV41FP8(AttentionFP8):
             result = rmsnorm_group32_quant(x, norm_weight, norm_eps, out_norm=x)
         norm, quantized, scales = result
         return norm, (quantized, scales)
+
+    def project_dspark_output(self, output, freqs, batch_size: int, query_len: int):
+        projected = self._project_output(output, freqs)
+        self._prefill_output_all_reduce(projected)
+        return projected.reshape(batch_size, query_len, -1)
 
     def _project_output(self, o, freqs, out=None, *, workspace=None):
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_output_projection
@@ -1141,13 +1165,9 @@ class AttentionV41FP8(AttentionFP8):
         if rows == 0:
             return q
         with record_function_range("dsv41.prefill.q_lora_b_rope"):
-            use_quant_qb = False
-            if qr_quantized is not None:
-                from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
-
-                use_quant_qb = isinstance(self.wq_b, V41MXFP8Linear)
-            if use_quant_qb:
-                projected = self.wq_b.forward_quantized(*qr_quantized, out=q_out)
+            quantized_qb = self.group32_qb if qr_quantized is not None else None
+            if quantized_qb is not None:
+                projected = quantized_qb.forward_quantized(*qr_quantized, out=q_out)
             else:
                 projected = self._lin(self.wq_b, qr, out=q_out)
             if projected is not q_out:
@@ -2054,7 +2074,10 @@ class AttentionV41FP8(AttentionFP8):
                             seq_ends,
                             self._block_tables_by_type[self._global_region()],
                             self._block_tables_by_type[INDEXER_KV],
-                            swa,
+                            *(swa.stream_tensors if swa is not None else ()),
+                        ),
+                        outputs=lambda rows: (
+                            () if rows is None else rows.stream_tensors
                         ),
                     )
                 batched = pending.value
@@ -2065,7 +2088,9 @@ class AttentionV41FP8(AttentionFP8):
             if batched is not None:
                 if pending is not None:
                     self._shared_attention["prefill_pool_ready"] = pending
-                self._shared_attention["global"] = {self.layer_id: batched}
+                self._shared_attention["global"] = {
+                    self.layer_id: IndexerKeySource("prefill_fp4", batched)
+                }
                 self._shared_attention.pop("prefill_chunk_meta", None)
                 self._shared_attention.pop("prefill_kv_workspace", None)
                 return
@@ -2127,7 +2152,12 @@ class AttentionV41FP8(AttentionFP8):
                 else:
                     g = None
             result.append((g, k))
-        self._shared_attention["global"] = {self.layer_id: result}
+        self._shared_attention["global"] = {
+            self.layer_id: IndexerKeySource(
+                "prefill_fp4" if fused_indexer else "dense",
+                prefill_kv_workspace.GlobalRows(result),
+            )
+        }
         # ``_prefill_chunk_meta`` caches per-request chunk offsets derived from
         # these globals; republishing them invalidates that cache.
         self._shared_attention.pop("prefill_chunk_meta", None)
@@ -2147,7 +2177,8 @@ class AttentionV41FP8(AttentionFP8):
         if not self.is_index_source:
             return shared["topk"][self.index_source_layer_id]
         rows_input = x if indexer_weights is None else indexer_weights
-        globals_by_req = shared["global"][self.kv_source_layer_id]
+        source = shared["global"][self.kv_source_layer_id]
+        globals_by_req = source.keys
         config = getattr(self, "v41_config", {})
         candidate_source = int(config.get("candidate_source_layer_id", -1))
         candidate_blocks = int(config.get("candidate_topk_blocks", 0))
@@ -2223,13 +2254,9 @@ class AttentionV41FP8(AttentionFP8):
                 dtype=torch.int32,
                 device=rows_input.device,
             )
-            use_quant_idx = False
-            if qr_quantized is not None:
-                from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
-
-                use_quant_idx = isinstance(self.index_wq, V41MXFP8Linear)
-            if use_quant_idx:
-                q = self.index_wq.forward_quantized(*qr_quantized).view(
+            quantized_index = self.group32_index_q if qr_quantized is not None else None
+            if quantized_index is not None:
+                q = quantized_index.forward_quantized(*qr_quantized).view(
                     -1, self.index_n_heads, self.index_head_dim
                 )
             else:
@@ -2241,9 +2268,7 @@ class AttentionV41FP8(AttentionFP8):
                 ced_projection = shared.get("ced_indexer_projection")
                 project = F.linear if ced_projection is None else ced_projection
                 raw_weights = project(x, self.index_weights)
-            fused_indexer = isinstance(
-                globals_by_req[0][1], prefill_indexer.PrefillIndexerKeys
-            )
+            fused_indexer = source.layout == "prefill_fp4"
             # Both dense and sparse DeepGEMM FP4 scorers consume BF16 weights.
             # Round once after the same FP32 scale inside fused Q preparation.
             prepared = (
@@ -2575,14 +2600,14 @@ class AttentionV41FP8(AttentionFP8):
                 [tails[b] + int(lengths_host[b]) for b in range(common.batch_size)],
                 row_starts=[b * buf.shape[1] for b in range(common.batch_size)],
             ), [int(p) - t for p, t in zip(prefixes_host, tails)]
-        return [
+        return prefill_kv_workspace.SwaRowViews(
             buf.as_strided(
                 (tails[b] + int(lengths_host[b]), buf.shape[2]),
                 (row_stride, width_stride),
                 base_offset + b * batch_stride,
             )
             for b in range(common.batch_size)
-        ], [int(p) - t for p, t in zip(prefixes_host, tails)]
+        ), [int(p) - t for p, t in zip(prefixes_host, tails)]
 
     def _swa_prefill_concat(self, qkv, common, *, fresh_store=None):
         """Pack prefix tails and fresh BF16 rows before overwriting the SWA ring."""
@@ -2647,12 +2672,10 @@ class AttentionV41FP8(AttentionFP8):
         if cached is not None:
             return cached
         physical_offsets = None
-        if isinstance(globals_by_req, prefill_kv_workspace.PreparedGlobalRows):
-            workspace = globals_by_req.workspace
-            # The consumer makes this same capacity/layout decision. CED can
-            # shorten SWA without moving global KV or changing its aliases.
-            if workspace.try_layout(swa) is not None:
-                physical_offsets = workspace.device_offsets
+        workspace = globals_by_req.workspace
+        # The consumer uses the same layout when CED shortens the SWA tail.
+        if workspace is not None and workspace.try_layout(swa) is not None:
+            physical_offsets = workspace.device_offsets
         pool_bound = (
             min(len(globals_by_req), len(swa)) != 1
             and self._source_pool(self._global_region()) is not None
@@ -2683,11 +2706,7 @@ class AttentionV41FP8(AttentionFP8):
                 return meta
         offsets, global_sizes = [], []
         offset = 0
-        swa_sizes = (
-            swa.sizes
-            if isinstance(swa, prefill_kv_workspace.SwaRows)
-            else tuple(sw.shape[0] for sw in swa)
-        )
+        swa_sizes = swa.sizes
         for (g, _), swa_rows in zip(globals_by_req, swa_sizes):
             offsets.append(offset)
             global_sizes.append(g.shape[0])
@@ -2898,7 +2917,7 @@ class AttentionV41FP8(AttentionFP8):
             from rtp_llm.models_py.distributed.collective_torch import Group
             from rtp_llm.models_py.modules.dsv41 import _cp_collectives
 
-            from ._v41_cp_async import launch
+            from ._v41_cp_async import launch_tensor
 
             state_pool = self._source_pool(CSA_STATE)
             state_table = self._block_tables_by_type[CSA_STATE]
@@ -2921,7 +2940,7 @@ class AttentionV41FP8(AttentionFP8):
             # Snapshot the old ring state before this layer can write it, while
             # QKV projection and SWA preparation proceed on the compute stream.
             with record_function_range("dsv41.prefill.state.async_start"):
-                previous_state = launch(
+                previous_state = launch_tensor(
                     x.device,
                     read_previous_state,
                     inputs=(
@@ -3080,7 +3099,7 @@ class AttentionV41FP8(AttentionFP8):
             # still consumes global KV. Keep their dependency at that boundary.
             with record_function_range("dsv41.prefill.pool.wait"):
                 pending.wait()
-        globals_by_req = self._shared_attention["global"][self.kv_source_layer_id]
+        globals_by_req = self._shared_attention["global"][self.kv_source_layer_id].keys
         device = indexer_weights.device if x is None else x.device
         offsets, ns, swstart = self._prefill_chunk_meta(
             globals_by_req, swa, swa_starts, req_ids, device, common=common
@@ -3097,13 +3116,18 @@ class AttentionV41FP8(AttentionFP8):
         if plan is not None and plan[0] is selected:
             indices, lens = plan[1], plan[2]
         else:
-            replay = None
-            replay_starts = self._shared_attention.get("ced_l20_swa_replay_starts")
+            replay_start = None
+            batch_replay = None
+            replay_starts = (
+                self._shared_attention["ced_l20_swa_replay_starts"]
+                if "ced_l20_swa_replay_starts" in self._shared_attention
+                else None
+            )
             if replay_starts is not None:
                 # Keep the full workspace's physical origin. The fused plan
                 # derives each logical boundary from device-resident lengths.
                 if len(replay_starts) == 1:
-                    replay = swa_starts[0] + replay_starts[0]
+                    replay_start = swa_starts[0] + replay_starts[0]
                 else:
                     lengths = (
                         common.cp_ctx.input_lengths_global
@@ -3116,7 +3140,9 @@ class AttentionV41FP8(AttentionFP8):
                             self._host_prefill_lengths(common), replay_starts
                         )
                     )
-                    replay = (req_ids, lengths, retained)
+                    batch_replay = prefill_index_plan.BatchedSwaReplay(
+                        req_ids, lengths, retained
+                    )
             fused_plan = prefill_index_plan.try_build_index_plan(
                 selected,
                 positions,
@@ -3124,7 +3150,8 @@ class AttentionV41FP8(AttentionFP8):
                 ns,
                 swstart,
                 self.window_size,
-                swa_replay=replay,
+                replay_start=replay_start,
+                batch_replay=batch_replay,
             )
             if fused_plan is not None:
                 indices, lens = fused_plan
@@ -3136,13 +3163,9 @@ class AttentionV41FP8(AttentionFP8):
                     + torch.arange(self.window_size, device=device)[None]
                 )
                 visible = swpos >= swstart
-                if replay is not None:
-                    replay_start = replay
-                    if isinstance(replay, tuple):
-                        requests, lengths, retained = replay
-                        replay_start = swstart + (
-                            lengths[requests, None] - retained
-                        ).clamp_min_(0)
+                if batch_replay is not None:
+                    replay_start = batch_replay.starts(swstart)
+                if replay_start is not None:
                     visible &= (positions[:, None] < replay_start) | (
                         swpos >= replay_start
                     )
@@ -3280,8 +3303,11 @@ class AttentionV41FP8(AttentionFP8):
             # Read the owning pool directly. Compact pages have one physical
             # row per logical entry; the legacy half-page layout stays valid.
             self._shared_attention["global"] = {
-                self.layer_id: decode_indexer.DecodeIndexerKeys(
-                    index_pool, table, capacity, logical_entries
+                self.layer_id: IndexerKeySource(
+                    "decode_paged",
+                    decode_indexer.DecodeIndexerKeys(
+                        index_pool, table, capacity, logical_entries
+                    ),
                 )
             }
             return
@@ -3299,7 +3325,9 @@ class AttentionV41FP8(AttentionFP8):
         keys = dequantize_indexer_k_fp4(index_pool, slots.reshape(-1)).view(
             B, capacity, self.index_head_dim
         )
-        self._shared_attention["global"] = {self.layer_id: keys}
+        self._shared_attention["global"] = {
+            self.layer_id: IndexerKeySource("dense", keys)
+        }
 
     def _prepare_indexer_query_decode(
         self,
@@ -3319,12 +3347,11 @@ class AttentionV41FP8(AttentionFP8):
         from rtp_llm.models_py.modules.dsv41.fp8 import (
             _v41_decode_indexer as decode_indexer,
         )
-        from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
-
         B, S, _ = x.shape
         T = B * S
-        keys = self._shared_attention["global"][self.kv_source_layer_id]
-        paged = isinstance(keys, decode_indexer.DecodeIndexerKeys) and (
+        source = self._shared_attention["global"][self.kv_source_layer_id]
+        keys = source.keys
+        paged = source.layout == "decode_paged" and (
             decode_indexer.is_supported(
                 x.device, keys.pool.shape[1], self.index_n_heads, self.index_head_dim
             )
@@ -3347,7 +3374,7 @@ class AttentionV41FP8(AttentionFP8):
             )
 
             pair = try_project_indexer_q(
-                self.index_wq, qr, self.freqs_cis, positions, qr_quantized
+                self.group32_index_q, qr, self.freqs_cis, positions, qr_quantized
             )
             if pair is not None:
                 weights = (
@@ -3374,10 +3401,10 @@ class AttentionV41FP8(AttentionFP8):
                     ),
                 )
         if index_q is None:
+            quantized_index = self.group32_index_q if qr_quantized is not None else None
             index_q = (
-                self.index_wq.forward_quantized(*qr_quantized)
-                if qr_quantized is not None
-                and isinstance(self.index_wq, V41MXFP8Linear)
+                quantized_index.forward_quantized(*qr_quantized)
+                if qr_quantized is not None and quantized_index is not None
                 else self._lin(self.index_wq, qr.reshape(T, -1))
             )
         q = index_q.view(T, self.index_n_heads, self.index_head_dim)
@@ -3421,13 +3448,14 @@ class AttentionV41FP8(AttentionFP8):
             return shared["topk"][self.index_source_layer_id]
         B, S, _ = x.shape
         T = B * S
-        keys = shared["global"][self.kv_source_layer_id]
+        source = shared["global"][self.kv_source_layer_id]
+        keys = source.keys
         from rtp_llm.models_py.modules.dsv41.fp8 import (
             _v41_decode_indexer as decode_indexer,
         )
         from rtp_llm.models_py.modules.dsv41.fp8.indexer import _run_topk_v3
 
-        paged = isinstance(keys, decode_indexer.DecodeIndexerKeys)
+        paged = source.layout == "decode_paged"
         capacity = keys.capacity if paged else keys.shape[1]
         if prepared_query is None:
             prepared_query = AttentionV41FP8._prepare_indexer_query_decode(
@@ -3586,18 +3614,17 @@ class AttentionV41FP8(AttentionFP8):
             compatible_mask = (
                 candidate_size > 0
                 and cached_mask is not None
-                and cached_mask[0] is candidates
-                and cached_mask[2] == candidate_size
+                and cached_mask.candidates is candidates
+                and cached_mask.block_size == candidate_size
                 and (
                     (
-                        cached_mask[1] is None
-                        and len(cached_mask) == 4
-                        and cached_mask[3] == "sorted_prefix"
+                        cached_mask.flags is None
+                        and cached_mask.complete_prefix
                         and candidates.shape[0] == T
                     )
                     or (
-                        cached_mask[1] is not None
-                        and cached_mask[1].shape
+                        cached_mask.flags is not None
+                        and cached_mask.flags.shape
                         == (T, (capacity + candidate_size - 1) // candidate_size)
                     )
                 )
@@ -3645,10 +3672,11 @@ class AttentionV41FP8(AttentionFP8):
                             ),
                         )
                         shared["candidates"] = candidates
-                        shared["candidate_mask"] = (
-                            (candidates, flags, candidate_size, "sorted_prefix")
-                            if complete_prefix
-                            else (candidates, flags, candidate_size)
+                        shared["candidate_mask"] = CandidateMask(
+                            candidates,
+                            flags,
+                            candidate_size,
+                            complete_prefix=complete_prefix,
                         )
                         from .decode.sparse_plan_overlap import start_plan
 
@@ -3667,22 +3695,19 @@ class AttentionV41FP8(AttentionFP8):
                         if plan_work is not None and overlap is not None:
                             overlap.handoff_candidates(plan_work)
                     elif candidate_source >= 0 and self.layer_id > candidate_source:
-                        if cached_mask[1] is None:
+                        if cached_mask.flags is None:
                             # Sparse consumers never need a bitmap. A dense
                             # fallback builds it once per forward, after the
                             # FULL producer's stream join; replay reruns writes.
                             flags = decode_topk.build_candidate_flags(
                                 candidates, capacity, candidate_size
                             )
-                            cached_mask = (
-                                candidates,
-                                flags,
-                                candidate_size,
-                                "sorted_prefix",
+                            cached_mask = CandidateMask(
+                                candidates, flags, candidate_size, complete_prefix=True
                             )
                             shared["candidate_mask"] = cached_mask
                         decode_topk.mask_candidates(
-                            all_logits, cached_mask[1], candidate_size
+                            all_logits, cached_mask.flags, candidate_size
                         )
                 if output is None:
                     output = decode_topk.select_tokens(

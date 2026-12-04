@@ -18,7 +18,7 @@ import torch
 from .mega_buf import _mega_moe_unavailable_reason
 
 _MEGA_SE_BUF_CACHE: dict = {}
-_MEGA_SE_OUTPUT_CACHE: dict = {}
+_MEGA_SE_OUTPUT_CACHE: dict[tuple[torch.device, int, torch.dtype], torch.Tensor] = {}
 _MEGA_SE_STRATEGY_REGISTRY: weakref.WeakSet = weakref.WeakSet()
 _USE_MEGA_MOE_SE_ENV = "DSV4_USE_MEGA_MOE_SE"
 _NUM_SHARED_EXPERTS = 1
@@ -164,12 +164,15 @@ def _get_or_create_mega_se_buf(
     return buf
 
 
-def _get_or_create_mega_se_output(capacity, hidden, dtype, device):
+def _get_or_create_mega_se_output(
+    capacity: int, hidden: int, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
     """Return a stable BF16 output allocation dedicated to the SE path."""
     key = (device, hidden, dtype)
-    cached = _MEGA_SE_OUTPUT_CACHE.get(key)
-    if cached is not None and cached.size(0) >= capacity:
-        return cached
+    if key in _MEGA_SE_OUTPUT_CACHE:
+        cached = _MEGA_SE_OUTPUT_CACHE[key]
+        if cached.size(0) >= capacity:
+            return cached
     cached = torch.empty((max(capacity, 1), hidden), dtype=dtype, device=device)
     _MEGA_SE_OUTPUT_CACHE[key] = cached
     return cached
@@ -223,12 +226,10 @@ def _mega_moe_se_unavailable_reason(shared_fp8_block_size: int = 128) -> str | N
         )
         if reason is not None:
             return reason
-        shared_recipe = {
-            32: (1, 1, 32),
-            128: (1, 128, 128),
-        }.get(shared_fp8_block_size)
-        if shared_recipe is None:
+        recipes = {32: (1, 1, 32), 128: (1, 128, 128)}
+        if shared_fp8_block_size not in recipes:
             return f"Unsupported MegaMoE-SE shared block size {shared_fp8_block_size}"
+        shared_recipe = recipes[shared_fp8_block_size]
         mega_moe_se_shared_recipe_kwargs(deep_gemm.fp8_fp4_mega_moe, shared_recipe)
         reason = _signature_has(
             deep_gemm.get_symm_buffer_for_mega_moe, ("num_shared_experts",)

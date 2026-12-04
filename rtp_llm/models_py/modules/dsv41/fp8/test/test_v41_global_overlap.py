@@ -12,6 +12,7 @@ import torch
 
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_full_projection, _v41_wo_a_quant
 from rtp_llm.models_py.modules.dsv41.fp8 import attention as fp8_attention
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
 from rtp_llm.models_py.modules.dsv41.fp8.decode import full_overlap
 from rtp_llm.models_py.modules.dsv41.fp8.decode import global_overlap as overlap
@@ -96,7 +97,9 @@ class GlobalOverlapCPUTest(unittest.TestCase):
                             projected=projected,
                             input_lengths=lengths,
                         )
-                        keys = owner._shared_attention["global"][2]
+                        source = owner._shared_attention["global"][2]
+                        self.assertEqual(source.layout, "decode_paged")
+                        keys = source.keys
                         self.assertIs(keys.pool, pool)
                         self.assertEqual(keys.logical_entries_per_block, 128 // ratio)
 
@@ -118,7 +121,7 @@ class GlobalOverlapCPUTest(unittest.TestCase):
             rope_head_dim=64,
             index_weights=torch.ones(32, 5120, dtype=torch.bfloat16),
             freqs_cis=torch.ones(1, 32, dtype=torch.complex64),
-            _shared_attention={"global": {2: keys}},
+            _shared_attention={"global": {2: IndexerKeySource("decode_paged", keys)}},
         )
         query, weights, packed = AttentionV41FP8._prepare_indexer_query_decode(
             attn,
@@ -357,7 +360,7 @@ class FullOverlapCPUTest(unittest.TestCase):
         )
         attn = SimpleNamespace(
             _begin_forward=lambda: None,
-            _shared_attention={"global": {2: object()}},
+            _shared_attention={"global": {}},
             freqs_cis=torch.ones(1, 32, dtype=torch.complex64),
             compress_ratio=1,
             is_kv_source=True,
@@ -378,40 +381,60 @@ class FullOverlapCPUTest(unittest.TestCase):
         aux.cuda_stream = 456
         aux.device = torch.device("cuda", 0)
         attn._full_decode_overlap_warmed = {(0, tuple(x.shape), 51, 456)}
-        with patch.dict(
-            sys.modules, {"deep_gemm": SimpleNamespace(get_pdl=lambda: True)}
-        ), patch.object(full_overlap, "is_supported", return_value=True), patch.object(
-            full_overlap,
-            "_GLOBAL_COMPUTE_STREAMS",
-            SimpleNamespace(streams={(0, 17, 51): aux}),
-        ), patch(
-            "rtp_llm.models_py.modules.dsv41.fp8.attention._cuda_device_index",
-            return_value=0,
-        ), patch(
-            "rtp_llm.models_py.modules.dsv41.fp8._v41_wo_a_quant._context",
-            return_value=17,
-        ), patch(
-            "torch.cuda.current_stream", return_value=main
-        ), patch(
-            "torch.cuda.device", side_effect=lambda _: contextlib.nullcontext()
-        ), patch(
-            "torch.cuda.stream", side_effect=lambda _: contextlib.nullcontext()
-        ), patch.object(
-            full_overlap.F, "linear", return_value=Mock()
-        ), patch.object(
-            full_overlap._v41_decode_indexer, "get_decode_metadata", return_value=None
+        with (
+            patch.dict(
+                sys.modules, {"deep_gemm": SimpleNamespace(get_pdl=lambda: True)}
+            ),
+            patch.object(full_overlap, "is_supported", return_value=True),
+            patch.object(
+                full_overlap,
+                "_GLOBAL_COMPUTE_STREAMS",
+                SimpleNamespace(streams={(0, 17, 51): aux}),
+            ),
+            patch(
+                "rtp_llm.models_py.modules.dsv41.fp8.attention._cuda_device_index",
+                return_value=0,
+            ),
+            patch(
+                "rtp_llm.models_py.modules.dsv41.fp8._v41_wo_a_quant._context",
+                return_value=17,
+            ),
+            patch("torch.cuda.current_stream", return_value=main),
+            patch("torch.cuda.device", side_effect=lambda _: contextlib.nullcontext()),
+            patch("torch.cuda.stream", side_effect=lambda _: contextlib.nullcontext()),
+            patch.object(full_overlap.F, "linear", return_value=Mock()),
+            patch.object(
+                full_overlap._v41_decode_indexer,
+                "get_decode_metadata",
+                return_value=None,
+            ) as prepare_metadata,
         ):
             for capturing in (False, True):
-                for quantized in (None, (object(), object())):
-                    with self.subTest(
-                        capturing=capturing, shared=quantized is not None
-                    ), patch(
-                        "torch.cuda.is_current_stream_capturing", return_value=capturing
-                    ), patch.object(
-                        full_overlap,
-                        "decode_compute_qkv",
-                        side_effect=RuntimeError("qkv stop"),
-                    ) as project:
+                for quantized, layout in (
+                    (None, "dense"),
+                    (None, "decode_paged"),
+                    ((object(), object()), "decode_paged"),
+                ):
+                    attn._shared_attention["global"][2] = IndexerKeySource(
+                        layout, object()
+                    )
+                    prepare_metadata.reset_mock()
+                    with (
+                        self.subTest(
+                            capturing=capturing,
+                            shared=quantized is not None,
+                            layout=layout,
+                        ),
+                        patch(
+                            "torch.cuda.is_current_stream_capturing",
+                            return_value=capturing,
+                        ),
+                        patch.object(
+                            full_overlap,
+                            "decode_compute_qkv",
+                            side_effect=RuntimeError("qkv stop"),
+                        ) as project,
+                    ):
                         with self.assertRaisesRegex(RuntimeError, "qkv stop"):
                             AttentionV41FP8._forward_decode_body(
                                 attn, x, metadata, shared_input_quant=quantized
@@ -420,6 +443,10 @@ class FullOverlapCPUTest(unittest.TestCase):
                             project.call_args.kwargs["shared_input_quant"], quantized
                         )
                         self.assertTrue(project.call_args.kwargs["qb_pdl"])
+                        self.assertEqual(
+                            prepare_metadata.called,
+                            not capturing and layout == "decode_paged",
+                        )
 
     def test_qb_pdl_gate_does_not_change_deepgemm_policy(self):
         dg = SimpleNamespace(get_pdl=Mock(return_value=True), set_pdl=Mock())
@@ -893,6 +920,8 @@ def full_attention_case(ratio, batch, span, context):
     attn.wq_a_wkv, _ = linear(1792, 5120)
     attn.wq_b, _ = linear(32768, 1280)
     attn.index_wq, index_scale = linear(4096, 1280)
+    attn.group32_qb = attn.wq_b
+    attn.group32_index_q = attn.index_wq
     attn.wo_b, _ = linear(5120, 8192)
     attn.index_weights = (
         torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) / 5120**0.5
@@ -967,7 +996,7 @@ def run_full_attention(case, concurrent):
     results = {"output": out, "tokens": shared["topk"][case.owner.layer_id]}
     if shared.get("candidates") is not None:
         results.update(
-            candidates=shared["candidates"], flags=shared["candidate_mask"][1]
+            candidates=shared["candidates"], flags=shared["candidate_mask"].flags
         )
     return results
 

@@ -17,6 +17,7 @@ try:
 except ImportError:
     deep_gemm = None
 
+from rtp_llm.models_py.modules.dsv41.fp8.decode.candidate_mask import CandidateMask
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_deepselect as deepselect
 from rtp_llm.models_py.modules.dsv41.fp8._v41_decode_indexer import (
     prepare_indexer_q_and_weights,
@@ -219,7 +220,9 @@ def _prepare_flags_plan_kernel(
     )
 
 
-def _plan_candidate_flags(candidates, block_table, candidate_mask):
+def _plan_candidate_flags(
+    candidates, block_table, candidate_mask: CandidateMask | None
+):
     """Reuse only the producer's mask bound to this forward's candidates.
 
     The producer must update candidates and flags together. Identity/shape
@@ -229,11 +232,11 @@ def _plan_candidate_flags(candidates, block_table, candidate_mask):
     if (
         candidates.shape[1] != 2048
         or candidate_mask is None
-        or candidate_mask[0] is not candidates
-        or candidate_mask[2] != BLOCK_SIZE
+        or candidate_mask.candidates is not candidates
+        or candidate_mask.block_size != BLOCK_SIZE
     ):
         return None
-    flags = candidate_mask[1]
+    flags = candidate_mask.flags
     if (
         flags is None
         or flags.ndim != 2
@@ -249,14 +252,13 @@ def _plan_candidate_flags(candidates, block_table, candidate_mask):
     return flags
 
 
-def _has_complete_prefix(candidates, candidate_mask):
+def _has_complete_prefix(candidates, candidate_mask: CandidateMask | None):
     """CPU provenance only: the current producer owns this sorted prefix."""
     return (
-        isinstance(candidate_mask, tuple)
-        and len(candidate_mask) == 4
-        and candidate_mask[0] is candidates
-        and candidate_mask[2] == BLOCK_SIZE
-        and candidate_mask[3] == "sorted_prefix"
+        candidate_mask is not None
+        and candidate_mask.complete_prefix
+        and candidate_mask.candidates is candidates
+        and candidate_mask.block_size == BLOCK_SIZE
     )
 
 

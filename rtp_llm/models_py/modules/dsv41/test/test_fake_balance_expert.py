@@ -94,18 +94,21 @@ class FakeBalanceExpertTest(unittest.TestCase):
             DeepSeekV4DSparkModel,
         )
         from rtp_llm.models_py.modules.dsv41.transformer import V4Args, _block_kwargs
-        from rtp_llm.ops import MoeConfig
+        from rtp_llm.ops import MoeConfig, ParallelismConfig
 
         self.assertFalse(MoeConfig().fake_balance_expert)
         model_config = SimpleNamespace(
             gen_num_per_cycle=5,
             inter_size=1536,
             ckpt_path="",
+            dspark_confidence_enabled=False,
             dspark_noise_token_id=1,
             dspark_target_layer_ids=[0, 10, 20],
             dspark_markov_rank=32,
         )
-        parallel = SimpleNamespace(dp_size=8, dp_rank=3, ep_size=4, ep_rank=1)
+        parallel = ParallelismConfig()
+        parallel.dp_size, parallel.dp_rank = 8, 3
+        parallel.ep_size, parallel.ep_rank = 4, 1
         for enabled in (False, True):
             for cls, layers, experts, topk in (
                 (model_module.DeepSeekV4Model, 40, 384, 6),

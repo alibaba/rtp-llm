@@ -578,6 +578,7 @@ class SparsePrefillCUDA(unittest.TestCase):
                         "prefill_sparse_candidates": True,
                     }
                     owner = SimpleNamespace(
+                        prefill_balanced_score=True,
                         _shared_attention=shared,
                         layer_id=20,
                         compress_ratio=ratio,

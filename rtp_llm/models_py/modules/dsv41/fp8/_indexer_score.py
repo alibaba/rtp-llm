@@ -111,7 +111,11 @@ _cached_mqa_accepts_schedule_meta = lru_cache(maxsize=2)(_mqa_accepts_schedule_m
 def balanced_mqa_schedule_builder(*, cache_capability=False):
     try:
         operation = _deep_gemm.fp8_fp4_mqa_logits
-        check = _cached_mqa_accepts_schedule_meta if cache_capability else _mqa_accepts_schedule_meta
+        check = (
+            _cached_mqa_accepts_schedule_meta
+            if cache_capability
+            else _mqa_accepts_schedule_meta
+        )
         if check(operation):
             return _deep_gemm.get_mqa_logits_metadata
     except AttributeError:

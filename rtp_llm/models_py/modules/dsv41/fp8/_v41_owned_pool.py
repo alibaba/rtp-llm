@@ -649,12 +649,12 @@ def _gather_planned(
 ):
     from . import _v41_joint_pool as joint
     from ._v41_prefill_indexer import PrefillIndexerKeys
+    from ._v41_prefill_kv_workspace import GlobalRows, prepare_global_workspace
 
     ratio, _, _, _, rank, _, _, _, _, cp = layout
     counts = tuple(end // ratio for end in ends)
-    if workspace is None and swa is not None:
-        from ._v41_prefill_kv_workspace import prepare_global_workspace
 
+    if workspace is None and swa is not None:
         workspace = prepare_global_workspace(swa, counts, output_stream=output_stream)
     if workspace is not None:
         joint._validate_workspace(workspace, counts, seq_ends.device)
@@ -678,7 +678,7 @@ def _gather_planned(
     pack_tile = codec.FP4_ROWS_PER_CTA if pack_words else 1
     result = [None] * len(ends)
     long_outputs = {}
-    index_allocations = []
+    allocations = []
     for group in plan.groups:
         first, stop, rows, local = group.first, group.stop, group.rows, group.local_rows
         segmented = group.base >= 0
@@ -692,7 +692,9 @@ def _gather_planned(
             oq = torch.empty((padded, 64), dtype=torch.int8, device=device)
             os = torch.empty(padded, dtype=torch.int32, device=device)
             long_outputs[first] = (global_keys, oq, os)
-            index_allocations.extend((oq, os))
+            if workspace is None:
+                allocations.append(global_keys)
+            allocations.extend((oq, os))
             result[first] = (
                 (
                     global_keys[: counts[first]]
@@ -766,7 +768,9 @@ def _gather_planned(
             )
             oq = torch.empty((rows, 64), dtype=torch.int8, device=device)
             os = torch.empty(rows, dtype=torch.int32, device=device)
-            index_allocations.extend((oq, os))
+            if workspace is None:
+                allocations.append(out)
+            allocations.extend((oq, os))
         if rows:
             with record_function_range("dsv41.prefill.pool.owned.restore"):
                 direct = workspace is not None
@@ -800,9 +804,9 @@ def _gather_planned(
                 )
             ]
     return (
-        result
+        GlobalRows(result, allocations=allocations)
         if workspace is None
-        else workspace.publish(result, tuple(index_allocations))
+        else workspace.publish(result, allocations)
     )
 
 

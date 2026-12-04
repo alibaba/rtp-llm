@@ -37,6 +37,7 @@ class FrontGemmTest(unittest.TestCase):
             q_norm=torch.ones(1280, device="cuda", dtype=torch.bfloat16),
             q_lora_rank=1280, eps=1e-6, is_index_source=True, is_kv_source=False,
         )
+        attn.group32_qb = attn.wq_b
         front.prepare(attn)
         self.assertIsNotNone(attn._front_weights)
         import deep_gemm

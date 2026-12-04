@@ -17,6 +17,7 @@ from rtp_llm.models_py.modules.dsv41.fp8 import _v41_sparse_decode as sparse
 from rtp_llm.models_py.modules.dsv41.fp8._indexer_score import (
     fp8_fp4_paged_indexer_score,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (
     AttentionFP8,
     AttentionV41FP8,
@@ -900,8 +901,10 @@ class SparseDecodeCUDA(unittest.TestCase):
             padded = torch.full((12, 512), -1, device="cuda", dtype=torch.int32)
             padded[:, : candidates.shape[1]] = candidates
             attn._shared_attention["candidates"] = padded
-            _, flags, block_size = attn._shared_attention["candidate_mask"][:3]
-            attn._shared_attention["candidate_mask"] = (padded, flags, block_size)
+            mask = attn._shared_attention["candidate_mask"]
+            attn._shared_attention["candidate_mask"] = sparse.CandidateMask(
+                padded, mask.flags, mask.block_size
+            )
             for api in (
                 "get_paged_sparse_mqa_logits_metadata",
                 "fp8_fp4_paged_sparse_mqa_logits",
@@ -962,12 +965,14 @@ class SparseDecodeCUDA(unittest.TestCase):
         def forward():
             AttentionV41FP8._begin_forward(first_layer)
             self.assertNotIn("decode_sparse_plan", shared)
-            shared["global"] = {20: keys}
+            shared["global"] = {20: IndexerKeySource("decode_paged", keys)}
             candidates, flags = topk.select_candidates(
                 source, (positions + 1).int(), 8, 2048, complete=True
             )
             shared["candidates"] = candidates
-            shared["candidate_mask"] = (candidates, flags, 8, "sorted_prefix")
+            shared["candidate_mask"] = sparse.CandidateMask(
+                candidates, flags, 8, complete_prefix=True
+            )
             outputs, plan = [], None
             for layer in layers:
                 outputs.append(layer._select_indices_decode(x, qr, positions))

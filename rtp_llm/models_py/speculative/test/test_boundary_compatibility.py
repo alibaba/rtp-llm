@@ -216,7 +216,9 @@ class BoundaryCompatibilityTest(unittest.TestCase):
             )
             for key in keys:
                 with self.subTest(batch=batch, width=width, ratios=ratios, field=key):
-                    torch.testing.assert_close(vars(new)[key], vars(ref)[key], rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        vars(new)[key], vars(ref)[key], rtol=0, atol=0
+                    )
 
     def test_state_fallback_for_host_indices_and_float_tables(self):
         from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (

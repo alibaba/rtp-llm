@@ -125,11 +125,12 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
             )
             for table in tables:
                 table.add_(1)
-            count = live_requests
             if i % 2:
                 count = impl.cuda_graph_valid_request_count_device
                 count.fill_(live_requests)
-            impl.prepare_cuda_graph(inputs, valid_request_count_device=count)
+                impl.prepare_cuda_graph(inputs, valid_request_count_device=count)
+            else:
+                impl.prepare_cuda_graph(inputs, valid_request_count=live_requests)
             graph.replay()
             self.assertEqual(meta.valid_requests.data_ptr(), validity_ptr)
             torch.testing.assert_close(
@@ -234,7 +235,7 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
             attn._produce_global_decode(x, positions, req, starts)
             topk = attn._select_indices_decode(x, qr, positions)
             return (
-                attn._shared_attention["global"][2].clone(),
+                attn._shared_attention["global"][2].keys.clone(),
                 topk.clone(),
                 attn._shared_attention["candidates"].clone(),
             )

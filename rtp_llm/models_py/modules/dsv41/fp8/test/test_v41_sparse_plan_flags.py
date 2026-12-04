@@ -24,8 +24,17 @@ class SparsePlanFlagsCPU(unittest.TestCase):
             for complete in (False, True):
                 for mask in (None, valid):
                     plan = sparse.make_plan(
-                        candidates, lengths, table, query_len=3,
-                        candidate_mask=(candidates, flags, 8, "sorted_prefix") if complete else None,
+                        candidates,
+                        lengths,
+                        table,
+                        query_len=3,
+                        candidate_mask=(
+                            sparse.CandidateMask(
+                                candidates, flags, 8, complete_prefix=True
+                            )
+                            if complete
+                            else None
+                        ),
                         valid_requests=mask,
                     )
                     self.assertEqual(plan.repair_rows is None, complete and mask is not None)
@@ -47,10 +56,21 @@ class SparsePlanFlagsCPU(unittest.TestCase):
              patch.object(sparse, "_prepare_plan_kernel", MagicMock()) as sorter, \
              patch.object(sparse, "_prepare_flags_plan_kernel", MagicMock()) as compact:
             for mask, wanted in (
-                ((candidates, flags, 8, "sorted_prefix"), True),
-                ((candidates.clone(), flags, 8, "sorted_prefix"), False),
-                ((candidates, flags, 16, "sorted_prefix"), False),
-                ((candidates, flags, 8), False),
+                (
+                    sparse.CandidateMask(candidates, flags, 8, complete_prefix=True),
+                    True,
+                ),
+                (
+                    sparse.CandidateMask(
+                        candidates.clone(), flags, 8, complete_prefix=True
+                    ),
+                    False,
+                ),
+                (
+                    sparse.CandidateMask(candidates, flags, 16, complete_prefix=True),
+                    False,
+                ),
+                (sparse.CandidateMask(candidates, flags, 8), False),
             ):
                 prefix.reset_mock()
                 sorter.reset_mock()
@@ -65,15 +85,25 @@ class SparsePlanFlagsCPU(unittest.TestCase):
         table = torch.ones(1, 265, dtype=torch.int32)
         flags = torch.empty(6, 4096, dtype=torch.uint8)
         cases = [
-            ((candidates, flags, 8), True),
+            (sparse.CandidateMask(candidates, flags, 8), True),
             (None, False),
-            ((candidates.clone(), flags, 8), False),
-            ((candidates, flags, 16), False),
-            ((candidates, flags.int(), 8), False),
-            ((candidates, flags[:3], 8), False),
-            ((candidates, flags[:, ::2], 8), False),
-            ((candidates, torch.empty(6, 4224, dtype=torch.uint8), 8), True),
-            ((candidates, torch.empty(6, 4240, dtype=torch.uint8), 8), False),
+            (sparse.CandidateMask(candidates.clone(), flags, 8), False),
+            (sparse.CandidateMask(candidates, flags, 16), False),
+            (sparse.CandidateMask(candidates, flags.int(), 8), False),
+            (sparse.CandidateMask(candidates, flags[:3], 8), False),
+            (sparse.CandidateMask(candidates, flags[:, ::2], 8), False),
+            (
+                sparse.CandidateMask(
+                    candidates, torch.empty(6, 4224, dtype=torch.uint8), 8
+                ),
+                True,
+            ),
+            (
+                sparse.CandidateMask(
+                    candidates, torch.empty(6, 4240, dtype=torch.uint8), 8
+                ),
+                False,
+            ),
         ]
         backend = SimpleNamespace(get_paged_sparse_mqa_logits_metadata=Mock())
         with patch.object(sparse, "deep_gemm", backend), \
@@ -90,7 +120,11 @@ class SparsePlanFlagsCPU(unittest.TestCase):
                     self.assertEqual(sorter.__getitem__.call_count, int(not wanted))
             for k in (512, 1024):
                 c = candidates[:, :k].contiguous()
-                self.assertIsNone(sparse._plan_candidate_flags(c, table, (c, flags, 8)))
+                self.assertIsNone(
+                    sparse._plan_candidate_flags(
+                        c, table, sparse.CandidateMask(c, flags, 8)
+                    )
+                )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -107,7 +141,7 @@ class SparsePlanFlagsCUDA(unittest.TestCase):
         table[1] = 0
         lengths = torch.full((rows,), 4093, device="cuda", dtype=torch.int32)
         valid = torch.tensor([True, False], device="cuda")
-        for mask in (None, (candidates, flags, 8)):
+        for mask in (None, sparse.CandidateMask(candidates, flags, 8)):
             plan = sparse.make_plan(
                 candidates, lengths, table, query_len=query_len,
                 candidate_mask=mask, valid_requests=valid,
@@ -134,8 +168,13 @@ class SparsePlanFlagsCUDA(unittest.TestCase):
 
             def run():
                 plan = sparse.make_plan(
-                    candidates, lengths, table, query_len=query_len,
-                    candidate_mask=(candidates, flags, 8, "sorted_prefix"),
+                    candidates,
+                    lengths,
+                    table,
+                    query_len=query_len,
+                    candidate_mask=sparse.CandidateMask(
+                        candidates, flags, 8, complete_prefix=True
+                    ),
                     valid_requests=valid,
                 )
                 return plan, sparse.select_tokens(raw, plan, inplace=True)
@@ -183,10 +222,18 @@ class SparsePlanFlagsCUDA(unittest.TestCase):
 
         def run():
             candidates, flags = topk.select_candidates(source, lengths, 8, 2048, complete=True)
-            return sparse.make_plan(
-                candidates, lengths, table, query_len=6,
-                candidate_mask=(candidates, flags, 8, "sorted_prefix"),
-            ), candidates
+            return (
+                sparse.make_plan(
+                    candidates,
+                    lengths,
+                    table,
+                    query_len=6,
+                    candidate_mask=sparse.CandidateMask(
+                        candidates, flags, 8, complete_prefix=True
+                    ),
+                ),
+                candidates,
+            )
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -228,10 +275,16 @@ class SparsePlanFlagsCUDA(unittest.TestCase):
 
                 def run():
                     candidates, flags = topk.select_candidates(source, lengths, 8, 2048)
-                    return sparse.make_plan(
-                        candidates, lengths, table, query_len=6,
-                        candidate_mask=(candidates, flags, 8),
-                    ), candidates
+                    return (
+                        sparse.make_plan(
+                            candidates,
+                            lengths,
+                            table,
+                            query_len=6,
+                            candidate_mask=sparse.CandidateMask(candidates, flags, 8),
+                        ),
+                        candidates,
+                    )
 
                 run()  # DG workspace/JIT warm-up on the capture stream.
                 graph = torch.cuda.CUDAGraph()
