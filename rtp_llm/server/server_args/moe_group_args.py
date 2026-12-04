@@ -30,6 +30,8 @@ MOE_STRATEGY_CHOICES = (
     "mega_moe_fused",
     "grouped_fp4",
     "local_loop",
+    "fp8_fp4_pure_cp",
+    "fp8_fp4_pure_dp",
     "rocm_ep_normal",
     "rocm_ep_low_latency",
     "rocm_fp8_per_channel_no_dp",
