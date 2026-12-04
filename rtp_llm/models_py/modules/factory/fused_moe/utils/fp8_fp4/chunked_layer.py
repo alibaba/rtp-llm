@@ -6,7 +6,7 @@ import logging
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import singledispatch
-from typing import Callable, ContextManager, Dict, Iterable, Optional
+from typing import Any, Callable, ContextManager, Dict, Iterable, Optional
 
 import torch
 
@@ -319,9 +319,10 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         has_shared_expert_gate: bool = False,
         observer_factory: Optional[ObserverFactory] = None,
         record_function_scope: Callable[[], ContextManager] = nullcontext,
+        weight_owner=None,
     ) -> None:
         super().__init__()
-        if layer_weights is None:
+        if layer_weights is None and weight_owner is None:
             raise ValueError("ChunkedFp8Fp4MoeLayer requires per-layer weights")
         self.layer_id = int(layer_id)
         self.dim = int(dim)
@@ -343,6 +344,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
             n_hash_layers=n_hash_layers,
             vocab_size=vocab_size,
             layer_weights=layer_weights,
+            weight_owner=weight_owner,
             ep_size=ep_size,
             ep_rank=ep_rank,
             world_size=world_size,
@@ -361,6 +363,9 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
     @property
     def fused_moe(self):
         return self._moe.fused_moe
+
+    def set_route_stats(self, stats):
+        self._moe.eplb_stats = stats
 
     @property
     def gate(self):
@@ -407,6 +412,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         observer: Optional[Callable[[str, torch.Tensor], None]] = None,
         out: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
+        routing_metadata: Optional[Any] = None,
     ) -> torch.Tensor:
         with self._record_function_scope():
             return self._moe(
@@ -415,6 +421,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
                 observer=observer,
                 out=out,
                 expert_load=expert_load,
+                routing_metadata=routing_metadata,
             )
 
     def forward(
@@ -425,6 +432,7 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
         is_decode_forward: bool = False,
         positions: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
+        routing_metadata: Optional[Any] = None,
     ) -> torch.Tensor:
         shape = x.shape
         flat_x = x.reshape(-1, self.dim)
@@ -448,6 +456,11 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
 
         def call_chunk(start, end, out_view):
             chunk_ids = None if flat_ids is None else flat_ids[start:end]
+            chunk_routing = (
+                routing_metadata.slice(start, end)
+                if routing_metadata is not None
+                else None
+            )
             chunk_observer = observer
             if observer is not None and synchronized_tokens > self.max_tokens_per_rank:
                 chunk_positions = (
@@ -455,9 +468,20 @@ class ChunkedFp8Fp4MoeLayer(nn.Module):
                 )
                 chunk_observer = self._observer(chunk_positions)
             if chunk_observer is None:
-                return self._call_moe(flat_x[start:end], chunk_ids, out=out_view, expert_load=expert_load)
+                return self._call_moe(
+                    flat_x[start:end],
+                    chunk_ids,
+                    out=out_view,
+                    expert_load=expert_load,
+                    routing_metadata=chunk_routing,
+                )
             return self._call_moe(
-                flat_x[start:end], chunk_ids, observer=chunk_observer, out=out_view, expert_load=expert_load
+                flat_x[start:end],
+                chunk_ids,
+                observer=chunk_observer,
+                out=out_view,
+                expert_load=expert_load,
+                routing_metadata=chunk_routing,
             )
 
         run_moe_chunks(

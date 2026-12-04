@@ -1,12 +1,16 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from functools import singledispatch
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 
 from rtp_llm.models_py.modules.base.common.kvcache_store import WriteCacheStoreOp
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
-from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
 
 
 class MtpAttentionCapabilities:

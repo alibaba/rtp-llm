@@ -4,6 +4,8 @@ from unittest import SkipTest, TestCase, main
 import torch
 from torch import dtype as _dtype
 
+from rtp_llm.models_py.layers.norm import RMSNorm as OwnedRMSNorm
+from rtp_llm.models_py.layers.norm import RMSResNorm as OwnedRMSResNorm
 from rtp_llm.models_py.modules import RMSNorm, RMSNormTorch, RMSResNorm, RMSResNormTorch
 
 
@@ -47,6 +49,14 @@ class NormTest(TestCase):
                 residual = torch.randn_like(hidden_states)
 
                 expected = RMSResNormTorch(weight)(hidden_states, residual)
+                owned = OwnedRMSNorm(769, params_dtype=dtype)
+                owned.load_weights({"weight": weight})
+                torch.testing.assert_close(
+                    owned(hidden_states), RMSNormTorch(weight)(hidden_states), atol=5e-2, rtol=5e-2
+                )
+                fused = OwnedRMSResNorm(769, params_dtype=dtype)
+                fused.load_weights({"weight": weight})
+                torch.testing.assert_close(fused(hidden_states, residual), expected, atol=5e-2, rtol=5e-2)
                 actual = RMSResNorm(weight)(hidden_states, residual)
                 torch.testing.assert_close(
                     actual,

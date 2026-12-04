@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from dataclasses import dataclass, replace
+from enum import Enum
 from functools import partial
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from PIL import Image
 from torch import nn
 
 from rtp_llm.metrics import GaugeMetrics
+from rtp_llm.models_py.module_base import RtpModelMixin, RtpModule
 from rtp_llm.models_py.modules.dsv41.mm_preprocess_result import (
     ImageSourceIdentity,
     MMPreprocessResult,
@@ -23,6 +25,7 @@ from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
     ResizeTables,
     prepare_resize_tables,
 )
+from rtp_llm.models_py.registry import register_model
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
     _METRIC_TAGS,
     V41ImageProcessorConfig,
@@ -787,4 +790,96 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         return results
 
 
-__all__ = ["DeepSeekV41VisionEmbedding", "V41VisionAttention"]
+def _vision_runtime_kwargs(vit_config):
+    if vit_config is None:
+        return {}
+    from rtp_llm.ops import VitSeparation
+
+    return {
+        "max_batch_images": vit_config.embedding_scheduler_args()["max_batch_images"],
+        "batch_max_bytes": vit_config.gpu_batch_max_bytes,
+        # Integrated LLM producers do not yet participate in this gate.
+        # Do not reserve otherwise unusable graph memory in that topology.
+        "graph_max_entries": (
+            vit_config.gpu_graph_cache_max_entries
+            if vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
+            else 0
+        ),
+        "graph_max_bytes": vit_config.gpu_graph_cache_max_bytes,
+        "cache_reserved_bytes": vit_config.mm_cache_gpu_max_bytes,
+    }
+
+
+@register_model("deepseek_v41_vision")
+class OwnedDeepSeekV41VisionEmbedding(
+    DeepSeekV41VisionEmbedding, RtpModelMixin, RtpModule
+):
+    """Direct checkpoint names with the existing BF16/FP32 vision runtime."""
+
+    # Each vision service owns a full replica, independent of language TP/EP.
+    fastsafetensors_load_isolated = True
+
+    def __init__(self, model_config, load_config):
+        vit_config = (
+            model_config["vit_config"]
+            if "vit_config" in model_config
+            else None
+        )
+        super().__init__(
+            model_config["v41_config"],
+            **_vision_runtime_kwargs(vit_config),
+        )
+        self.requires_grad_(False)
+
+    def process_weights_after_loading(self):
+        if self._packed_graph is not None:
+            self._packed_graph.clear()
+        self._resource_budget = None
+        if self._device.type == "cuda":
+            from rtp_llm.models_py.modules.dsv41.vision_preprocess_triton import (
+                warmup_preprocess,
+            )
+
+            warmup_preprocess(
+                self._device, patch_size=self.processor_config.vision_patch_size
+            )
+            self._warmup_packed_kernels()
+
+    def checkpoint_weight_name_filter(self):
+        delimiters = {"image_start", "image_newline", "image_end"}
+        return lambda name: name in delimiters or name.startswith(
+            ("vision.", "aligner.")
+        )
+
+
+def load_v41_service_vision(
+    config, checkpoint_path, compute_dtype, device, load_method, *, vit_config=None
+):
+    """Validate the direct owner before publishing it; never build a weight dict."""
+    from rtp_llm.models_py.model_loader import NewLoaderConfig, NewModelLoader
+
+    model_config = {"model_type": "deepseek_v41_vision", "v41_config": config}
+    if vit_config is not None:
+        model_config["vit_config"] = vit_config
+    loader = NewModelLoader(
+        model_config,
+        NewLoaderConfig(
+            device=device,
+            compute_dtype=compute_dtype,
+            load_method=(
+                load_method.value
+                if issubclass(type(load_method), Enum)
+                else load_method
+            ),
+        ),
+        model_path=checkpoint_path,
+    )
+    return loader.load(), loader
+
+
+__all__ = [
+    "DeepSeekV41VisionEmbedding",
+    "V41VisionAttention",
+    "OwnedDeepSeekV41VisionEmbedding",
+    "load_v41_service_vision",
+]

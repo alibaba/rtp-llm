@@ -110,6 +110,7 @@ class _FakeMoe(nn.Module):
         expert_load,
         observer=None,
         out=None,
+        routing_metadata=None,
     ):
         if x.size(0) > self.capacity:
             raise RuntimeError("chunk overflow")

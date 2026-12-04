@@ -23,6 +23,7 @@ py_test(
     srcs = ["test_cuda_strategies.py"],
     deps = [
         "//rtp_llm:testlib",
+        "//rtp_llm/models_py:new_weight_loader",
     ],
     tags = [
         "H20_CU13",

@@ -260,6 +260,11 @@ class FusedMoeExpertExecutor(ABC):
     def topk_ids_dtype(self) -> torch.dtype:
         return torch.int64
 
+    def eplb_kernel_weights(
+        self, raw: Dict[str, torch.Tensor], *, prepare: bool
+    ) -> Dict[str, torch.Tensor]:
+        return {}
+
     @property
     def supports_gate_pack(self) -> bool:
         """Whether ``execute`` accepts an ``ExpertGatePayload``."""
