@@ -1,4 +1,4 @@
-"""Preserve explicitly named dimensions when optional dashboard selectors are All.
+"""Aggregate selected dashboard scopes without changing metric semantics.
 
 Pure JSON transformation: callers own validation and publishing. This shared tool
 has no dependency on an application or a service client.
@@ -10,17 +10,18 @@ from pathlib import Path
 import re
 
 
-def repair_optional_selector_grouping(original):
-    """Add only missing grouping anchors for dimensions used by the legend.
+def aggregate_selected_scope(original):
+    """Use variables only as filters and remove their labels from legends.
 
-    KMon removes a selector filter whose substitution is the sentinel 'None'.
-    A preceding wildcard grouping anchor keeps that dimension in the response;
-    the original selector remains after it and must still narrow concrete values.
-    Other filter semantics and graph configuration are unchanged.
+    Preserve business dimensions such as status, reason and operation. The
+    datasource uses filters instead of tags whenever filters are nonempty, and
+    groupByVariable overrides groupBy; both fields therefore need attention.
+    This transformation does not add tags whose metric schema is unknown.
     """
     dashboard = copy.deepcopy(original)
-    optional = {v['name'] for v in dashboard.get('templating', {}).get('list', [])
-                if v.get('includeAll') and v.get('allValue') == 'None'}
+    variables = {v['name'] for v in dashboard.get('templating', {}).get('list', [])}
+    selector_tags = {'hippo_app', 'deployment_name', 'host_ip', 'container_ip',
+                     'ip', 'bucket_id', 'residual_bucket', 'hippo_role'}
 
     def walk(panels):
         for panel in panels:
@@ -29,25 +30,35 @@ def repair_optional_selector_grouping(original):
 
     for panel in walk(dashboard.get('panels', [])):
         for target in panel.get('targets', []):
-            named = set(re.findall(r'\$tag_([A-Za-z0-9_]+)', target.get('alias', '')))
             filters = target.get('filters', [])
-            needed = set()
+            selected_tags = set()
             for entry in filters:
-                if not entry.get('groupBy') or entry.get('tagk') not in named:
-                    continue
                 references = {a or b for a, b in re.findall(
                     r'\[\[([^\]]+)\]\]|\$\{([^}:]+)(?::[^}]+)?\}', str(entry.get('filter', '')))}
-                if references & optional:
-                    needed.add(entry['tagk'])
-            for tag in sorted(needed):
-                # An existing unconditional grouping filter is already enough.
-                if any(entry.get('tagk') == tag and entry.get('groupBy')
-                       and not re.search(r'\[\[|\$\{', str(entry.get('filter', '')))
-                       for entry in filters):
-                    continue
-                filters.insert(0, dict(tagk=tag, type='wildcard', filter='*', groupBy=True))
-            if needed:
-                target['filters'] = filters
+                if references & variables:
+                    selected_tags.add(entry['tagk'])
+            target['filters'] = [entry for entry in filters if not (
+                entry.get('tagk') in selected_tags
+                and entry.get('type') == 'wildcard' and entry.get('filter') == '*')]
+            aggregated_tags = selector_tags | selected_tags
+            for entry in target['filters']:
+                if entry.get('tagk') in aggregated_tags:
+                    entry['groupBy'] = False
+                    entry.pop('groupByVariable', None)
+            alias = target.get('alias', '')
+            # Keep descriptive text and meaningful business labels in each part.
+            for tag in aggregated_tags:
+                alias = re.sub(r'\$tag_' + re.escape(tag) + r'\b', '', alias)
+            parts = [part.strip(' /,;:-') for part in alias.split('/')]
+            target['alias'] = ' / '.join(part for part in parts if part) or panel.get('title', target.get('metric', ''))
+        if panel.get('targets') and panel.get('type') != 'table-old':
+            panel['title'] = panel.get('title', '').replace('单机', '所选节点').replace('（按部署聚合）', '（所选范围）')
+        if panel.get('type') == 'table-old' and panel.get('title') == '活跃主机':
+            panel['title'] = '所选范围活跃实例数'
+            for target in panel.get('targets', []):
+                target['alias'] = '活跃实例数'
+        elif panel.get('type') == 'row':
+            panel['title'] = panel.get('title', '').replace('单机', '所选节点')
     return dashboard
 
 
@@ -83,7 +94,7 @@ def configure_enumerated_app_scope(original):
 
 
 def standardize_monitoring_dashboard(original):
-    return repair_optional_selector_grouping(configure_enumerated_app_scope(original))
+    return aggregate_selected_scope(configure_enumerated_app_scope(original))
 
 
 def main():

@@ -23,32 +23,58 @@ class MonitoringGroupingTest(unittest.TestCase):
                                                          ('bucket', 'wildcard', '${bucket:pipe}'),
                                                          ('host', 'regexp', '^${host:regex}$')]]}]}]}]}
 
-    def test_only_named_optional_dimensions_get_anchors_and_selectors_survive(self):
+    def test_selectors_keep_filter_values_but_stop_grouping_and_naming_dimensions(self):
         before = self.fixture()
         original = copy.deepcopy(before)
-        repaired = module.repair_optional_selector_grouping(before)
+        repaired = module.aggregate_selected_scope(before)
         self.assertEqual(before, original)
         source = original['panels'][0]['panels'][0]['targets'][0]
         target = repaired['panels'][0]['panels'][0]['targets'][0]
         anchors = [f for f in target['filters'] if f['filter'] == '*']
-        self.assertEqual({'app', 'bucket'}, {f['tagk'] for f in anchors})
-        self.assertEqual(source['filters'], target['filters'][len(anchors):])
-        for key in set(source) - {'filters'}:
+        self.assertEqual([], anchors)
+        for original_filter, actual in zip(source['filters'], target['filters']):
+            self.assertEqual(original_filter['filter'], actual['filter'])
+            self.assertEqual(original_filter['type'], actual['type'])
+            self.assertFalse(actual['groupBy'])
+        self.assertEqual('latency', target['alias'])
+        for key in set(source) - {'filters', 'alias'}:
             self.assertEqual(source[key], target[key])
-        self.assertEqual(repaired, module.repair_optional_selector_grouping(repaired))
+        self.assertEqual(repaired, module.aggregate_selected_scope(repaired))
 
-    def test_aggregated_or_unnamed_dimension_is_not_forced_into_grouping(self):
+    def test_business_groups_and_aggregation_survive_selector_repair(self):
         value = self.fixture()
         target = value['panels'][0]['panels'][0]['targets'][0]
-        target['alias'] = 'latency / $tag_host'
-        self.assertEqual(value, module.repair_optional_selector_grouping(value))
+        target['alias'] = 'latency / $tag_status / $tag_host'
+        target['aggregator'] = 'global_avg'
+        business = dict(tagk='status', type='wildcard', filter='*', groupBy=True)
+        target['filters'].append(business)
+        repaired = module.aggregate_selected_scope(value)['panels'][0]['panels'][0]['targets'][0]
+        self.assertEqual('latency / $tag_status', repaired['alias'])
+        self.assertEqual(business, repaired['filters'][-1])
+        self.assertEqual('global_avg', repaired['aggregator'])
 
-    def test_existing_fixed_grouping_and_non_sentinel_all_values_are_preserved(self):
+    def test_redundant_anchor_and_grouping_override_cannot_restore_selector_groups(self):
         value = self.fixture()
         target = value['panels'][0]['panels'][0]['targets'][0]
         target['filters'].insert(0, dict(tagk='app', type='wildcard', filter='*', groupBy=True))
+        target['filters'][1]['groupByVariable'] = 'true'
         value['templating']['list'][2]['allValue'] = '*'
-        self.assertEqual(value, module.repair_optional_selector_grouping(value))
+        repaired = module.aggregate_selected_scope(value)
+        filters = repaired['panels'][0]['panels'][0]['targets'][0]['filters']
+        self.assertEqual(4, len(filters))
+        self.assertTrue(all(not f['groupBy'] and 'groupByVariable' not in f for f in filters))
+        self.assertEqual(value['templating'], repaired['templating'])
+
+    def test_nested_rows_and_tables_have_legends_for_aggregated_results(self):
+        value = self.fixture()
+        table = value['panels'][0]['panels'][0]
+        table.update(type='table-old', title='活跃主机')
+        table['targets'][0]['alias'] = '$tag_host'
+        repaired = module.aggregate_selected_scope(value)
+        table = repaired['panels'][0]['panels'][0]
+        self.assertEqual('所选范围活跃实例数', table['title'])
+        self.assertEqual('活跃实例数', table['targets'][0]['alias'])
+        self.assertEqual(repaired, module.aggregate_selected_scope(repaired))
 
 
     def test_enumerated_app_scope_keeps_query_and_choices_but_uses_empty_safe_regex(self):

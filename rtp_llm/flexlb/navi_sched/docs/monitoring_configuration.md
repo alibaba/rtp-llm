@@ -5,16 +5,17 @@
 ## 变量和筛选
 
 - 全页只保留一个 Host 选择器，名称为 host。业务指标的 host_ip、container_ip，以及 ASI 容器资源的 ip 使用同一个选择值。应用、角色、Deployment、bucket 等维度使用既有变量，不新增缓存专用变量或独立 IP 选择器。
-- Host 的 All 内部值为正则 .*，界面选择 All 即表示通配 *。使用 Grafana 的 ${host:regex} 格式替换，单值和多值均自动转义。数据请求采用 regexp 类型 filter，表达式为 ^${host:regex}$。是否按 Host 分曲线取决于面板语义：总体视图聚合所选 Host，明确标注“单机”的明细和活跃主机表才按 Host 展开。
+- Host 沿用已经实测的 All=None、wildcard 类型与 `[[host]]`。插件替换后删除 None，因此 All 不限制节点；原生 `*` 仍须作为通配符实测，不得在验收 helper 中将它偷偷改成 All。单值与多值限制节点集合，不能只因变量可筛选就设置 groupBy=true。
 - 业务 host_ip 与 container_ip 在缓存中都取容器地址，物理机地址另报 physical_host_ip。跨数据源映射前，必须验证应用 host_ip 与 ASI ip 的真实对应关系，不能把物理机地址当作容器地址。
-- 其他选择器的单值、多值和通配通过数据源支持的 filters 替换。可变的通配条件不得使用 literal_or 类型。对于沿用 All=None 的变量，先保留一个分组 wildcard，再放具体选择条件，避免空条件移除后丢失图例维度。
+- 全页所有适用变量只筛选：App、Deployment、Host、Execution Bucket、Residual Bucket 和容器角色在 All、单选和多选时均汇总所选范围，不自动拆成多条曲线。对应 filter 的 groupBy=false，并删除能够覆盖它的 groupByVariable。移除与具体选择器重复的 wildcard 分组锚点；聚合后图例不引用这些标签。变量不适用的指标记录实际 schema 和原因，不添加不存在的 tag。
+- 非空 filters 优先于 tags，二者不是叠加关系。修改 tags 不能证明 filters 已跟随变量；必须核对真实插件转换并发出的请求。可变的通配条件不得使用 literal_or 类型，App 保留下文已验证的有界枚举规则。
 - 同一个 tag 的重复 filters 在 KMon 中以后项覆盖前项，不表示逻辑求交。不得用它组合两个独立 IP 选择器。
-- suggest_tagv 变量查询限定应用及适用的角色或 Deployment。共享 master_deployment/client_deployment 使用 role.alive 的 App 有界、无 role 候选查询，覆盖原 master/client 及 cache_server/cache_client；具体面板仍保留自己的 role 筛选。该插件不能解析嵌套 regexp 括号，变量候选查询使用简单标签范围，面板请求负责 Host 的精确筛选。
+- 全页只保留一个 deployment 和一个 host，不增加 master_deployment、client_deployment、client_host 或隐式别名变量。suggest_tagv 候选查询的 App/Deployment 联动另行实测；数字查询支持多选不能证明建议接口也支持。具体面板保留指标所需的固定 role。
 - 每个变量须测试 All、单选、多选和无匹配值。每次查看返回的 app、host、角色和其他相关标签，不能仅凭请求成功或序列非空判断联动正确。
 
 ## 分组和图例
 
-- 容器资源与网络指标归入同一容器资源分组；“容器资源与健康”汇总组默认聚合所选 Host，保留各 target 原有 sum/avg/max 和时间下采样。缓存总体图例显示真实应用及适用的 status/reason 等分组，不引用已聚合的 Host；单机详情中的 Host 只写一次。
+- 容器资源与网络指标归入同一容器资源分组，汇总所选范围，保留各 target 原有 sum/avg/max 和时间下采样。业务 status/reason/operation/parameter_index 等有意义的维度按指标语义保留，选择器维度不再进入图例。活跃实例表显示所选范围内的实例数，不能引用已聚合的 Host。
 - KMon 旧前端不能将 regexp tags 正确映射回 target，因此使用正式 regexp filters。它对 filters 按 metric 映射，同一个 metric 的平均值、峰值或分位数须拆成独立图，避免多条查询被错标为首个 target。
 - 图例不能包含未解析的模板、缺失标签或完全相同的多条序列名称。API 响应的标签、映射后的 target 和最终图例都要验收。
 
@@ -26,7 +27,7 @@
 - 清理请求、清理失败、服务端实际回收和淘汰分别统计。失败日志记录阶段和请求身份，指标标签不加入 key 或 lineage 等高基数字段。
 - QPS 和吞吐在空闲时报告零。延迟、大小等样本指标没有操作时不伪造零。标题区分端到端耗时、RPC 批次耗时和服务端处理耗时，统一单位。
 - 原有延迟 GAUGE 是 SDK 采样均值；不能对这些均值再次求 P95/P99 并称为请求尾延迟。真实请求分布使用官方 SUMMARY：客户端 `navi_sched.cache.client_operation_latency_distribution_ms.p95/.p99`，服务端 `navi_sched.cache.operation_latency_distribution_ms.p95/.p99`，保留原有标签和毫秒单位。
-- 尾延迟面板标题为“实例 P95/P99 最大值”，查询聚合和时间下采样均使用 max，图例显示所选 Host 范围内的最大值，不平均分位数，也不称为全局 P95/P99。每个点是实例 SDK 采样窗口内的分位数在所选 Host 和绘图时间桶上的最大值；按应用、Deployment 和角色维度分组。Host 仍使用全页唯一选择器，但这些图对所选 Host 取 max，不逐 Host 展开；容器资源汇总图同样聚合所选 Host；原有明确标注单机的明细图继续按 Host 展开。
+- 尾延迟面板标题为“实例 P95/P99 最大值”，查询聚合和时间下采样均使用 max。每个点是实例 SDK 采样窗口内的分位数在所选 App、Deployment、Host、角色范围及绘图时间桶上的最大值，不平均分位数，不称全局 P95/P99，也不按选择器维度展开。
 - SUMMARY 的 PUT/GET 尾延迟仅展示成功请求；DELETE 沿用 Key 回收请求口径，不限定返回状态。服务端 DELETE 表示一次 Key 回收请求执行耗时，可能删除多个 Chunk，不表示每个 Chunk 的回收耗时或后台 TTL/LRU 淘汰耗时。
 - 客户端尾延迟的边界是 client._report_operation 对 append/append_file、get/get_file、delete/delete_files 单次 SDK 调用的端到端计时，不是整次视频或整 Key 所有文件的耗时，也不是纯网络耗时。一次 SPI put_tensors 可能对应多次 append。服务端统计单次 RPC 请求执行阶段，不包含序列化和网络传输。SUMMARY 少于 100 个样本时使用精确样本分位数，至少 100 个样本时使用 DDSketch，约 1% 相对精度。
 - SDK FATAL 指标采样周期为 1 秒；QPS/吞吐严格在 `[start,end)` 内将每个原始点乘 1 秒后积分，不按相邻时间戳间隔推算，不用下采样均值冒充原始累计。宣称全段为 0 须证明正确 App/Host/版本范围、活跃采样覆盖和无序列截断；缺数据不等于零。GAUGE 和 QPS 各自持锁，采样可能穿过一次报告过程；不能把同秒大小均值乘同秒 QPS 强行当成精确总量。Druid count 是存储采样行数，不是 SDK 更新次数。共享服务端窗口没有请求方应用/请求身份标签时，额外流量须保留未归因，不能凭时间窗归给某个客户端。
@@ -37,7 +38,7 @@
 - 保存前读取当前版本，提交时保留版本检查。保存后重新读取，核对线上配置与生成器输出一致。
 - 查询使用每个面板真实 aggregateMethod、aggregateNumber 和 getLinesLimit，不能统一硬编码 top:2000。活跃主机表可使用自己的 2,000 条上限。
 - 隔离查询应复制数据源和 templateSrv 模型，初始化完整变量，再使用空 scopedVars 走正常格式化。自定义 All 只在变量处于 All 状态时跳过 regex 转义，不能把 scopedVars.value 人工设成 .* 代替 All。查询完成后不得改变用户当前页面选择。
-- 大盘链接使用 Grafana 正式 queryparam 格式。实测 All 输出 var-host=All，多选输出重复的 var-host 参数。旧链接中的 var-host=* 表示字面星号，须删除参数或改为 All，不能把内部正则值手工写进 URL。
+- 大盘链接使用 Grafana 正式 queryparam 格式，All 输出 var-host=All，多选输出重复的 var-host 参数。兼容旧链接中的 var-host=* 必须按原生通配路径验收，不能用改写测试输入或重置用户选择掩盖缺陷。
 
 ## 客户端 RPC 无回复原因
 
@@ -47,25 +48,25 @@
 
 ## 缓存查询分组和可选标签
 
-缓存总体曲线保留真实 App，默认聚合所选 Host：QPS、字节和数量使用 sum；普通耗时和单次大小保留 global_avg；实例 P95/P99 使用 max。容量使用 sum；利用率为所选节点利用率的算术平均，节点预算不等时不等于总 used/总 budget。Host selector 始终保留精确过滤，不增加 client_host 或展开变量。活跃主机表、明确单机详情和无关的原 Agent 单机行维持展开。
+缓存总体曲线汇总所选 App、Deployment、Host：QPS、字节和数量使用 sum；普通耗时和单次大小保留 global_avg；实例 P95/P99 使用 max。容量使用 sum；利用率为所选节点利用率的算术平均，节点预算不等时不等于总 used/总 budget。Host selector 始终保留精确过滤，不增加 client_host 或展开变量。此规则同样适用于原 Agent/Master 面板，标题中的“单机”须与实际汇总范围一致。
 
-All=None 的可选选择器会被当前数据源移除。图例不得引用此时未返回的 deployment_name/hippo_role；缓存视图将这些维度 groupBy=false，保留具体值筛选，选择多个 Deployment 时聚合到所选 App；明确单机详情才同时保留 Host。App 使用仅缓存查询必要的固定 wildcard 分组 anchor，后续具体 App 约束仍必须保留并实测单选、多选及不存在的 App，防止 anchor 覆盖选择。不要把所有页面恢复一套固定 filters。
+All=None 的可选选择器会被当前数据源移除。图例不得引用已聚合的 deployment_name/hippo_role/hippo_app/host_ip 等标签。保留具体值筛选，选择多个值时仍按原统计口径汇总；不以图例缺标签为由添加 wildcard 分组 anchor。不能将所有页面重写为一套固定 filters。
 
 `repair_cache_query_grouping` 可对既有面板执行这一范围明确的修复，不改变量或其他业务面板，不添加尚未验证的新指标；仅已纳入维护范围的“Master - 容器资源与健康”汇总组同步聚合所选 Host，保持其原聚合函数。变更后逐项检查所有非固定 groupBy 维度都有真实图例字段、无占位符/同名曲线，并回读实际生效 query。发布使用当前 version 和所有 targets 的 hash 双重检查，防止覆盖并发修改。v140 的实际 filters 变更已证明只看生成器源码不能证明线上配置仍相同；此处不推断是谁或哪个进程发布。
 
-## 公共可选选择器分组修复
+## 公共选择器汇总与验收
 
-公共工具为 `scripts/monitoring_dashboard.py`，不依赖 cache 或其他应用；`--input saved-dashboard.json --output candidate.json` 只生成候选，不发布。它只处理图例已经引用、groupBy=true 且自定义 All=None 会删除原筛选的维度：插入必要的 `wildcard(*)` 分组 anchor，原具体选择器保持在后方。不要替换原选择器，也不要给图例未引用的维度增加分组。
+公共工具为 `scripts/monitoring_dashboard.py`，不依赖 cache 或其他应用；`--input saved-dashboard.json --output candidate.json` 只生成候选，不发布。`aggregate_selected_scope` 关闭选择器标签分组、清理冗余 anchor 与图例，保留原筛选、聚合、采样和业务维度。缓存生成器不得重写公共面板；公共标准也不得反向依赖缓存。
 
-原 Agent/Master 的 Deployment、预测 bucket_id 和 residual_bucket 是需要区分的曲线维度，All 时仍须返回真实标签，不能把不同 bucket 平均成一条曲线。与之不同，实例分位最大值等明确聚合的视图只命名所选 App，不命名已聚合的 Host/Deployment，公共修复不得改变它们。
+原 Agent/Master 的 Deployment、预测 bucket_id 和 residual_bucket 同样只筛选，不因 All 自动展开。保留原 sum/avg/global_avg 的含义，不为满足汇总而替换统计函数。Master 控制输入为能力加权占空比，不能解释成普通节点均值；窗口 token 数不是累计计数，QPS 不重复求 rate。
 
-验证必须按每个代表 metric 实际出现的 Host/Deployment 选择正例，不能拿 Agent 的 Host 去验证 Master 后把空结果视为成功。对 bucket/residual 验证 All 下独立标签及单/多选在同 Host 下的原始数值子集一致；单选、集合与不存在值都要排除串选。覆盖结构审计中的全部 targets；历史窗口没有指标或仅一个真实 Host/Deployment 时明确记录边界，不冒充两真实实例测试。保留面板原采样、聚合函数、线数上限和图例文本。
+验证必须按每个 metric 实际出现的 App/Host/Deployment 选择正例，不能拿 Agent 的 Host 验证 Master 后把空结果视为成功。逐查询验证 All、原生 *、单选、多选、不存在值及依赖联动，记录 HTTP、序列数、返回标签、窗口和数值。bucket/residual 同样验证所选集合的汇总与排除串选。无数据区分未上报、不活跃、版本、窗口和错误过滤，不当 0，不冒充通过；仅一个真实实例时明确多实例测试边界。保留面板原采样、聚合函数和线数上限，不统一硬编码 topN。分组均值不能直接平均成全局均值，Druid count 也不能未经实测当成 SDK 样本权重。
 
 ### App 的 All 范围与未初始化边界
 
 App 候选源保持 `suggest_tagv(navi_sched.role.alive,hippo_app)(1h-ago)(default)`，包含原调度应用及 cache 客户端/服务端。App 的自定义 All 值使用 null，让 Grafana 原生展开实际 options；All 表示这些 NaviSched 候选，不表示全公司 ASI 应用。索引可包含当前原始查询窗口没有心跳的历史应用，验证应要求真实活跃应用不遗漏、All 展开恰等完整候选，不能强令索引集合等于原始活跃序列集合。
 
-App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步。空 options 原生展开 `()`，查询保留 `^()$` 并返回空；不得因空 options 删除 App 限制、退回全公司扫描。固定缓存 App 分组 anchor 可以保留，但必须以实际单/多选、不存在与空候选证明后续 regexp 约束仍生效。容器 All App/All Host 查询也须实际验证，不得只通过单 App 或有限 Host 推断全选可用。
+App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步。空 options 原生展开 `()`，查询保留 `^()$` 并返回空；不得因空 options 删除 App 限制、退回全公司扫描。移除固定缓存 App 分组 anchor，保留单一实际选择条件；必须实测单/多选、不存在与空候选。容器 All App/All Host 查询也须实际验证，不得只通过单 App 或有限 Host 推断全选可用。原生 App 星号与 regex 转义的兼容性单独记录，不能把 Host 星号成功推断为 App 星号也成功。
 
 只读审计脚本在隔离 templateSrv 中按同一查询窗口执行已有 App query，填入正常 options 后再测原生 All；不能硬编码候选应用或更改用户 UI 模型。枚举失败应停止该轮查询，不能使用空值撤销筛选。公共 CLI 同时修复该范围和必要图例分组，Bazel 工具/单测为 `navi_sched_monitoring_dashboard` / `navi_sched_monitoring_dashboard_test`。
 
@@ -85,7 +86,7 @@ native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 lat
 
 新版 `client_written_keys/client_written_bytes` 按完整 service/namespace/wire-tags context 汇总本进程各 Runtime 的本地绝对贡献，stop/析构注销自己的贡献。相同 Key 被多个实例跟踪可以重复计数，不能称全局去重库存或远端驻留量。这两个 STATUS 及客户端 events reporter 使用真实 `getpid()` 的 `process_id` 标签；这是新增的受控范围，不是原标准默认已有标签。客户端 QPS/吞吐、单 Key 样本、读取成功和延迟等 events 以进程区分，同进程多个 Runtime 仍共享一次计数源，不重放事件。服务端、live reporter 和 role.alive 标签保持原样。
 
-全页仍只用既有 Host，按 App 分组，对所选 Host 及 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
+全页仍只用既有 Host，对所选 App、Deployment、Host 及 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
 
 客户端 events 跨进程验收须同时检查实际调用日志、逐 PID wire/原始序列及原 App 及所选 Host 范围内聚合。只看单进程 collector 或只有一个活跃 PID 的桶不能证明后端不会合并丢失。原始 QPS/字节严格按1秒积分闭合；单 Key GAUGE不从 Druid 行数或均值臆造更新次数。若不同 PID 的共享原标签事件确实缺失，保存原失败镜像/App/窗口证据后才增加受控身份，不通过新变量、改变真实事件数或调整采样来掩盖。
 
