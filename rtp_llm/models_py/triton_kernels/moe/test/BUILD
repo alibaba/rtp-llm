@@ -100,6 +100,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -109,6 +110,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -118,6 +120,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 dsv4_sm100_py_test(
@@ -127,6 +130,7 @@ dsv4_sm100_py_test(
         "//rtp_llm/models_py:modules",
     ],
     visibility = ["//visibility:public"],
+    only_x86 = True,
 )
 
 dsv4_sm100_py_test(
@@ -137,6 +141,7 @@ dsv4_sm100_py_test(
         "//rtp_llm/models_py:modules",
     ],
     visibility = ["//visibility:public"],
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(

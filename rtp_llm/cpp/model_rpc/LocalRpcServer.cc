@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
@@ -96,14 +98,15 @@ startBatchItemSpan(const GenerateInputPB&                                       
 
 void recordBatchItemCompletion(telemetry::GrpcStatusSpanGuard&        guard,
                                const std::shared_ptr<GenerateStream>& stream,
+                               const GenerateInput&                   input,
                                bool                                   request_ok,
                                const char*                            error_type) {
     if (!guard.valid()) {
         return;
     }
-    const auto             time_info = stream->getTimeInfo();
+    const auto             time_info = stream ? stream->getTimeInfo() : GenerateStream::TimeInfo{};
     telemetry::PhaseTiming timing;
-    timing.begin_time_us           = time_info.begin_time_us;
+    timing.begin_time_us           = stream ? time_info.begin_time_us : input.begin_time_us;
     timing.running_started         = time_info.running_started;
     timing.running_started_time_us = time_info.running_started_time_us;
     timing.first_token_committed   = time_info.first_token_committed;
@@ -111,9 +114,9 @@ void recordBatchItemCompletion(telemetry::GrpcStatusSpanGuard&        guard,
     timing.generation_done         = time_info.generation_done;
     timing.generation_done_time_us = time_info.generation_done_time_us;
     timing.synthesis_end_time_us   = currentTimeUs();
-    timing.request_id              = stream->streamId();
+    timing.request_id              = stream ? stream->streamId() : input.request_id;
     timing.error_type              = error_type;
-    if (request_ok && time_info.generation_done) {
+    if (stream && request_ok && time_info.generation_done) {
         const auto sequence_count =
             stream->hasNumBeams() ? std::max(stream->numReturnSequences(), 1) : stream->currentBatchSize();
         telemetry::setUsageTokenAttributes(
@@ -943,11 +946,7 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
                 admission_errors[i] =
                     cancel_registry->admit(request->inputs(i), "", "", currentTimeMs() + timeout, cancel_handles[i]);
             }
-            if (!admission_errors[i].ok()) {
-                streams[i] = engine_->makeStream(inputs[i]);
-                streams[i]->reportError(admission_errors[i].code(), admission_errors[i].ToString());
-                streams[i]->finishWithoutGenerate();
-            } else {
+            if (admission_errors[i].ok()) {
                 active_inputs.push_back(inputs[i]);
                 active_indices.push_back(i);
             }
@@ -974,25 +973,24 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         // For batch decode this is bounded (all streams advance together), but TODO: parallelize for
         // mixed-length batches.
         for (int i = 0; i < (int)streams.size(); i++) {
-            if (!streams[i]) {
+            if (admission_errors[i].ok() && !streams[i]) {
                 throw std::runtime_error("enqueueMultiple returned a null stream at index " + std::to_string(i));
             }
             auto* result = response->add_results();
             if (!enqueue_successes[i]) {
-                const auto code =
-                    streams[i]->hasError() ? streams[i]->statusInfo().code() : ErrorCode::EXECUTION_EXCEPTION;
-                mark_item_error(i, code, "Batch enqueue was rejected", "BusinessError");
-                auto* error_info = result->mutable_error_info();
-                if (streams[i]->hasError()) {
-                    const auto stream_error = streams[i]->statusInfo();
-                    error_info->set_error_code(transErrorCodeToRPC(stream_error.code()));
-                    error_info->set_error_message(stream_error.ToString());
-                } else {
-                    error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
-                    error_info->set_error_message("enqueueMultiple rejected input at index " + std::to_string(i));
+                auto error = admission_errors[i].ok() ? streams[i]->statusInfo() : admission_errors[i];
+                if (error.ok()) {
+                    error = {ErrorCode::EXECUTION_EXCEPTION,
+                             "enqueueMultiple rejected input at index " + std::to_string(i)};
                 }
+                const char* error_type =
+                    !streams[i] && error.code() == ErrorCode::CANCELLED ? "Cancelled" : "BusinessError";
+                mark_item_error(i, error.code(), "Batch enqueue was rejected", error_type);
+                auto* error_info = result->mutable_error_info();
+                error_info->set_error_code(transErrorCodeToRPC(error.code()));
+                error_info->set_error_message(error.ToString());
                 stream_cleanup_guard.markHandled(static_cast<size_t>(i));
-                recordBatchItemCompletion(item_guard(i), streams[i], false, "BusinessError");
+                recordBatchItemCompletion(item_guard(i), streams[i], *inputs[i], false, error_type);
                 continue;
             }
 
@@ -1014,7 +1012,7 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
                                               maga_init_params_.misc_config.aux_string,
                                               streams[i]->specialTokens().eos_token_id);
             }
-            recordBatchItemCompletion(item_guard(i), streams[i], err.ok(), error_type);
+            recordBatchItemCompletion(item_guard(i), streams[i], *inputs[i], err.ok(), error_type);
         }
 
         stream_cleanup_guard.dismiss();
@@ -1059,6 +1057,12 @@ LocalRpcServer::GetCacheStatus(grpc::ServerContext* context, const CacheVersionP
     RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s, request cache version: [%d]",
                       context->peer().c_str(),
                       request->latest_cache_version());
+    if (engine_) {
+        const auto health = engine_->checkHealth();
+        if (!health.ok()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, health.ToString());
+        }
+    }
     KVCacheInfo cache_status = getCacheStatusInfo(request->latest_cache_version(), request->need_cache_keys());
     response->set_available_kv_cache(cache_status.available_kv_cache);
     response->set_total_kv_cache(cache_status.total_kv_cache);
@@ -1069,6 +1073,84 @@ LocalRpcServer::GetCacheStatus(grpc::ServerContext* context, const CacheVersionP
         (*cache_map)[static_cast<int64_t>(key)] = true;
     }
     return grpc::Status::OK;
+}
+
+namespace {
+int maxStartupWarmupInputTokens(const EngineInitParams& params, const std::shared_ptr<KVCacheManager>& cache_manager) {
+    if (!cache_manager) {
+        return 0;
+    }
+    const int     reserve = NormalEngine::calculateReserveStep(params);
+    const int64_t limit   = std::min<int64_t>(params.model_config_.max_seq_len, std::numeric_limits<int>::max());
+    return limit > std::max(1, reserve) ?
+               cache_manager->maxWarmupInputTokens(static_cast<int>(warmUpInputLength(limit, reserve)), reserve) :
+               0;
+}
+}  // namespace
+
+grpc::Status LocalRpcServer::runStartupPrefillWarmup(grpc::ServerContext* context, const StartupPrefillWarmupRequestPB& request) {
+    const auto& params = maga_init_params_;
+    if (params.pd_sep_config.role_type != RoleType::PREFILL || params.model_config_.model_type != "glm_5"
+        || !params.runtime_config.warm_up || !params.runtime_config.model_warm_up) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "GLM5 Prefill startup warmup is disabled");
+    }
+    const auto gate = autil::EnvUtil::getEnv("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE", std::string());
+    if (gate.empty() || ::access(gate.c_str(), F_OK) == 0 || errno != ENOENT) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Prefill startup gate is not active");
+    }
+    const auto peer = context ? endpointHost(context->peer()) : std::string();
+    if (peer != "127.0.0.1" && peer != "::1" && !isConfiguredWorkerPeer(context)) {
+        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "Prefill startup warmup requires a worker peer");
+    }
+    const auto now = std::chrono::system_clock::now();
+    const auto deadline = std::min(context->deadline(), now + std::chrono::milliseconds(kDefaultRpcTimeoutMs));
+    const auto timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (timeout_ms <= 0) {
+        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Prefill startup warmup deadline expired");
+    }
+    if (request.input_tokens() <= 0) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Prefill warmup requires a positive input length");
+    }
+    const auto& model = params.model_config_;
+    const auto input_vocab_size = model.input_vocab_size ? model.input_vocab_size : model.vocab_size;
+    if (!engine_ || input_vocab_size <= 0) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Prefill model is not initialized");
+    }
+    const auto key = std::to_string(request.request_id());
+    if (request.input_tokens() > maxStartupWarmupInputTokens(params, engine_->getCacheManager())) {
+        return serializeErrorMsg(key, {ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN, "Prefill warmup exceeds available KV"});
+    }
+    BatchGenerateInputPB batch;
+    auto* input = batch.add_inputs();
+    input->set_request_id(request.request_id());
+    input->set_start_time(currentTimeUs());
+    const int warmup_token_id = static_cast<int>(std::min<int64_t>(100, input_vocab_size - 1));
+    input->mutable_token_ids()->Resize(request.input_tokens(), warmup_token_id);
+    auto* config = input->mutable_generate_config();
+    config->set_prefill_only(true);
+    config->set_num_beams(1);
+    config->set_num_return_sequences(1);
+    config->set_repetition_penalty(1.0f);
+    config->set_timeout_ms(static_cast<int32_t>(timeout_ms));
+    config->mutable_aux_info()->set_value(true);
+
+    BatchGenerateOutputsPB outputs;
+    auto status = generateLocalBatch(context, &batch, &outputs, nullptr);
+    if (!status.ok()) {
+        return status;
+    }
+    if (outputs.results_size() == 1) {
+        const auto& result = outputs.results(0);
+        if (result.has_error_info()) {
+            return serializeErrorMsg(key, {transRPCErrorCode(result.error_info().error_code()), result.error_info().error_message()});
+        }
+        const auto& out = result.final_output().flatten_output();
+        if (out.finished_size() == 1 && out.finished(0) && out.aux_info_size() == 1
+            && out.aux_info(0).input_len() >= request.input_tokens() && out.aux_info(0).output_len() == 0) {
+            return grpc::Status::OK;
+        }
+    }
+    return serializeErrorMsg(key, {ErrorCode::EXECUTION_EXCEPTION, "Prefill warmup did not return a completed prompt"});
 }
 
 grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
@@ -1160,11 +1242,14 @@ grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
                                           std::max<int64_t>(1, std::min(batch_tokens, fifo_config.max_batch_kv_len));
     }
     response->set_max_batch_tokens_size(batch_tokens);
-    auto kv_info = engine_->getCacheStatusInfo(-1, false);
+    auto kv_info = status_info.alive ? engine_->getCacheStatusInfo(-1, false) : KVCacheInfo{};
     response->set_available_kv_cache(kv_info.available_kv_cache);
     response->set_total_kv_cache(kv_info.total_kv_cache);
     auto       group_mode    = KV_CACHE_GROUP_MODE_UNSPECIFIED;
     const auto cache_manager = engine_->getCacheManager();
+    if (request->include_warmup_input_limit()) {
+        response->set_max_warmup_input_tokens(maxStartupWarmupInputTokens(maga_init_params_, cache_manager));
+    }
     if (cache_manager && cache_manager->cacheConfig().groupNums() > 0) {
         for (const auto& group : cache_manager->cacheConfig().topology().groups()) {
             // Match the HBM publisher's eligibility, including its exact tag exclusions.
@@ -1194,7 +1279,7 @@ WorkerStatusInfo LocalRpcServer::getWorkerStatusInfo(int64_t latest_finished_ver
     status_info.dp_rank                 = maga_init_params_.parallelism_config.dp_rank;
     status_info.status_version          = currentTimeUs();
     status_info.latest_finished_version = status_info.engine_schedule_info.latest_finished_version;
-    status_info.alive                   = true;
+    status_info.alive                   = !engine_ || engine_->checkHealth().ok();
     auto quant_method                   = maga_init_params_.model_config_.quant_algo.getQuantMethod();
 
     switch (quant_method) {
@@ -1296,27 +1381,44 @@ LocalRpcServer::StartProfile(grpc::ServerContext* context, const StartProfileReq
                      request->num_steps(),
                      int(request->enable_all_rank()));
     if (!request->enable_all_rank()) {
-        engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
+        engine_->startTimelineProfiling(
+            request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
         return grpc::Status::OK;
     }
     if (maga_init_params_.parallelism_config.tp_rank != 0) {
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                             "enable_all_rank start_profile must be sent to tp_rank 0");
     }
-    if (!tp_broadcaster_) {
-        if (maga_init_params_.parallelism_config.tp_size <= 1) {
-            RTP_LLM_LOG_INFO("start_profile enable_all_rank with tp_size=1, fallback to local start");
-            engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
-            return grpc::Status::OK;
-        }
-        return grpc::Status(grpc::StatusCode::INTERNAL, "tp broadcaster unavailable for enable_all_rank start_profile");
+    const auto& worker_addrs = maga_init_params_.runtime_config.shutdown_worker_grpc_addrs;
+    const auto  world_size   = maga_init_params_.parallelism_config.world_size;
+    if (worker_addrs.empty() && world_size == 1) {
+        engine_->startTimelineProfiling(
+            request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
+        return grpc::Status::OK;
+    }
+    if (worker_addrs.size() != size_t(world_size)) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "enable_all_rank start_profile requires all world worker addresses: expected "
+                                + std::to_string(world_size) + ", got " + std::to_string(worker_addrs.size()));
     }
 
-    std::vector<StartProfileInternalRequestPB> requests(tp_broadcaster_->workerNum());
+    // Reuse the RPC pool and completion thread across profiling requests.
+    std::call_once(world_broadcaster_init_, [this] {
+        auto broadcaster = std::make_unique<BroadcastManager>(maga_init_params_.runtime_config.shutdown_worker_grpc_addrs);
+        if (broadcaster->init()) {
+            world_broadcaster_ = std::move(broadcaster);
+        }
+    });
+    if (!world_broadcaster_) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to initialize world profiler broadcaster");
+    }
+
+    std::vector<StartProfileInternalRequestPB> requests(world_broadcaster_->workerNum());
     for (auto& internal_request : requests) {
         internal_request.set_trace_name(request->trace_name());
         internal_request.set_start_step(request->start_step());
         internal_request.set_num_steps(request->num_steps());
+        internal_request.set_profile_light(request->profile_light());
     }
     auto rpc_call = [](const std::shared_ptr<RpcService::Stub>&    stub,
                        const std::shared_ptr<grpc::ClientContext>& context,
@@ -1324,14 +1426,16 @@ LocalRpcServer::StartProfile(grpc::ServerContext* context, const StartProfileReq
                        grpc::CompletionQueue*                      completion_queue) {
         return stub->AsyncStartProfileInternal(context.get(), internal_request, completion_queue);
     };
-    auto broadcast_result =
-        tp_broadcaster_->broadcast<StartProfileInternalRequestPB, EmptyPB>(requests, /*timeout_ms=*/3000, rpc_call);
+    auto broadcast_result = world_broadcaster_->broadcast<StartProfileInternalRequestPB, EmptyPB>(
+        requests, /*timeout_ms=*/3000, rpc_call, std::nullopt, "profiling", /*fatal_on_error=*/false);
     if (!broadcast_result) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to broadcast start_profile_internal to tp group");
+        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to broadcast start_profile_internal to world group");
     }
-    broadcast_result->waitDone();
+    broadcast_result->waitDone(/*timeout_ms=*/0, /*fatal_on_error=*/false);
     if (!broadcast_result->success()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "broadcast start_profile_internal to tp group failed");
+        return grpc::Status(
+            broadcast_result->deadlineExceeded() ? grpc::StatusCode::DEADLINE_EXCEEDED : grpc::StatusCode::INTERNAL,
+            "broadcast start_profile_internal to world group failed: " + broadcast_result->failureSummary());
     }
     return grpc::Status::OK;
 }
@@ -1344,7 +1448,8 @@ grpc::Status LocalRpcServer::StartProfileInternal(grpc::ServerContext*          
                      context->peer().c_str(),
                      request->start_step(),
                      request->num_steps());
-    engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
+    engine_->startTimelineProfiling(
+        request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
     return grpc::Status::OK;
 }
 
@@ -1370,13 +1475,13 @@ grpc::Status LocalRpcServer::authorizeTorchAllocatorDumpInternal(grpc::ServerCon
     }
     const auto& parallelism_config = maga_init_params_.parallelism_config;
     if ((parallelism_config.tp_size <= 1 && parallelism_config.pp_size <= 1)
-        || !isTorchAllocatorDumpInternalPeer(context)) {
+        || !isConfiguredWorkerPeer(context)) {
         return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "allocator dump internal fanout denied");
     }
     return grpc::Status::OK;
 }
 
-bool LocalRpcServer::isTorchAllocatorDumpInternalPeer(grpc::ServerContext* context) const {
+bool LocalRpcServer::isConfiguredWorkerPeer(grpc::ServerContext* context) const {
     if (context == nullptr) {
         return false;
     }
@@ -1575,30 +1680,14 @@ grpc::Status LocalRpcServer::DumpTorchAllocatorInternal(grpc::ServerContext*    
 grpc::Status
 LocalRpcServer::CheckHealth(grpc::ServerContext* context, const EmptyPB* request, CheckHealthResponsePB* response) {
     RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s", context->peer().c_str());
-    response->set_health("OK");
-    return grpc::Status::OK;
-}
-
-grpc::Status LocalRpcServer::UpdateEplbConfig(grpc::ServerContext*             context,
-                                              const UpdateEplbConfigRequestPB* request,
-                                              EmptyPB*                         response) {
-    RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s", context->peer().c_str());
-    const string mode_str = request->mode();
-    EPLBConfig   config;
-    if (mode_str == "EPLB" || mode_str == "eplb") {
-        config.eplb_mode = EplbMode::EPLB;
-    } else if (mode_str == "STATS" || mode_str == "stats") {
-        config.eplb_mode = EplbMode::STATS;
-    } else if (mode_str == "NONE" || mode_str == "none") {
-        config.eplb_mode = EplbMode::NONE;
-    } else if (mode_str == "ALL" || mode_str == "all") {
-        config.eplb_mode = EplbMode::ALL;
-    } else {
-        RTP_LLM_LOG_WARNING("set eplb mode failed, unknown mode : %s", mode_str.c_str());
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid eplb mode");
+    if (engine_) {
+        const auto health = engine_->checkHealth();
+        if (!health.ok()) {
+            response->set_health("UNHEALTHY");
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, health.ToString());
+        }
     }
-    config.eplb_update_time = request->update_time();
-    engine_->updateEplbConfig(config);
+    response->set_health("OK");
     return grpc::Status::OK;
 }
 

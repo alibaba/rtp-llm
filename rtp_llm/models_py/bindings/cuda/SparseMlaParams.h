@@ -66,6 +66,8 @@ private:
 public:
     int  multi_token_decode_total_tokens_ = 0;
     int  prefill_tokens_per_batch_        = 0;
+    using FlashInferMlaAttnParams::fillParams;
+
     void fillParams(torch_ext::PyAttentionInputs attn_inputs, int seq_size_per_block, bool forbid_realloc = false);
     void fillMultiTokenDecodeCudaGraphParams(torch::Tensor input_lengths_d,
                                              torch::Tensor prefix_lengths_d,
@@ -100,6 +102,7 @@ public:
 
     // schedule_metadata for deep_gemm
     torch::Tensor schedule_metadata;
+    int           schedule_next_n = 1;
 
     // CP Plan: compute CP indices on CPU, single cudaMemcpyAsync to device
     void fillCpPlanParams(const torch::Tensor&        padding_mask,

@@ -677,8 +677,10 @@ protected:
         const size_t                               count = fully_cached ? keys_.size() : keys_.size() - 1;
         std::vector<std::vector<GroupSetResource>> slots(count, std::vector<GroupSetResource>(1));
         for (size_t i = 1; i < count; ++i) {
-            slots[i][0].host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-            ASSERT_NE(slots[i][0].host_block, NULL_BLOCK_IDX);
+            const auto host_block = group->hostPool()->malloc();
+            ASSERT_TRUE(host_block.has_value());
+            group->hostPool()->incTreeRef(*host_block, BlockTreeRefType::CACHE);
+            slots[i][0].host_block = *host_block;
             const auto& device_blocks =
                 cache->tree()->findNode({keys_[0]}).front()->group_set_resources[group->groupSetId()].device_blocks;
             ASSERT_TRUE(
@@ -1078,16 +1080,22 @@ TEST_F(P2PConnectorWriteSchedulerTest, ReceiverBuildsLocalDeadlineFromRemainingB
     createPrefill();
     const auto                           input = request();
     P2PConnectorStartWriteBackResponsePB response;
-    const auto                           before_ms = currentTimeMs();
+    const auto                           before_steady_ms = P2PNotification::nowMs();
+    const auto                           before_ms        = currentTimeMs();
     auto handling = std::async(std::launch::async, [&]() { prefill_->handleWrite(input, response); });
     EXPECT_TRUE(awaitDecodeStarts());
+    const auto after_ms   = currentTimeMs();
+    const auto elapsed_ms = P2PNotification::nowMs() - before_steady_ms;
     completeAll();
     handling.get();
-    const auto after_ms = currentTimeMs();
+    // The receiver converts the remaining steady-clock budget back to wall time
+    // when dispatching to the workers. Bound that budget over the observed dispatch interval.
+    const auto min_remaining_ms = std::max<int64_t>(0, prefill_config_.load_cache_timeout_ms - elapsed_ms);
+
     ASSERT_EQ(response.error_code(), ErrorCodePB::NONE_ERROR) << response.error_message();
     for (const auto& worker : prefill_workers_) {
         const auto receive = worker.lastStart();
-        EXPECT_GE(receive.deadline_ms(), before_ms + prefill_config_.load_cache_timeout_ms);
+        EXPECT_GE(receive.deadline_ms(), before_ms + min_remaining_ms);
         EXPECT_LE(receive.deadline_ms(), after_ms + prefill_config_.load_cache_timeout_ms);
         EXPECT_EQ(receive.request_deadline_ms(), receive.deadline_ms());
     }

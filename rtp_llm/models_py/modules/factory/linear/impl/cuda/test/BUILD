@@ -56,6 +56,10 @@ py_test(
     name = "fp4_gemm_linear_test",
     srcs = ["fp4_gemm_linear_test.py"],
     deps = py_test_deps,
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13"},
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

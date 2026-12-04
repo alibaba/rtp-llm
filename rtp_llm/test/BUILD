@@ -295,18 +295,6 @@ py_test(
     tags = ["L20_CU13"],
 )
 
-py_test(
-    name = "start_server_warmup_test",
-    srcs = [
-        "start_server_warmup_test.py",
-    ],
-    deps = [
-        "//rtp_llm:sdk",
-        "//rtp_llm:testlib",
-    ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
-)
 
 py_test(
     name = "auto_configure_deepep_test",
@@ -491,32 +479,44 @@ py_test(
     name = "deepseekv41_renderer_test",
     srcs = ["deepseekv41_renderer_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "deepseek_v41_image_renderer_test",
     srcs = ["deepseek_v41_image_renderer_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "v41_recipe_endpoint_test",
     srcs = ["v41_recipe_endpoint_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "v41_recipe_protocol_test",
     srcs = ["v41_recipe_protocol_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
@@ -548,4 +548,17 @@ py_test(
     name = "compact_logprobs_renderer_test",
     srcs = ["compact_logprobs_renderer_test.py"],
     deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "start_server_warmup_test",
+    srcs = [
+        "start_server_warmup_test.py",
+    ],
+    deps = [
+        "//rtp_llm:sdk",
+        "//rtp_llm:testlib",
+    ],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )

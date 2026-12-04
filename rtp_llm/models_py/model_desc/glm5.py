@@ -5,7 +5,9 @@ from typing import Any, Dict, Optional
 import torch
 from torch import nn
 
-from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES, MegaMoeExecutionPolicy
+from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy, is_mega_moe_strategy
+from rtp_llm.models_py.kernels.cuda.mtp_frontend import no_module_hooks
+from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
@@ -31,6 +33,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
     synchronized_moe_chunk_plan,
 )
 from rtp_llm.models_py.modules.factory.linear.fixed_m_linear import fixed_m_linear
+from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 from rtp_llm.models_py.modules.hybrid.glm5_cmp import (
     Glm5Cmp,
     resolve_glm5_cmp_enabled,
@@ -39,6 +42,7 @@ from rtp_llm.models_py.modules.hybrid.glm5_cmp import (
 from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer, dsa_layer_skips_topk
+from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext, expert_load_for_layer
 from rtp_llm.utils.model_weight import W
 
 try:
@@ -74,6 +78,9 @@ class Glm5MoeLayer(GenericMoeLayer):
             parallelism_config.role_type != RoleType.DECODE
             and parallelism_config.prefill_cp_config.is_enabled()
         )
+        self.fuse_router_pad = fuse_kernels_enabled(hw_kernel_config) and (
+            hw_kernel_config is None or hw_kernel_config.fused_router_pad
+        )
         self.gate_chunk_rows = (
             8192 if config.model_type == "glm_5" and cp_prefill_enabled else 0
         )
@@ -85,7 +92,20 @@ class Glm5MoeLayer(GenericMoeLayer):
             max_generate_batch_size,
             enable_cuda_graph,
             hw_kernel_config,
+            layer_id=layer_idx,
         )
+
+        self._cmp_moe_streams = None
+        if (
+            parallelism_config.role_type == RoleType.DECODE
+            and parallelism_config.get_attn_tp_size() == 1
+            and self.ffn_tp_size == 1
+            and (hw_kernel_config is None or hw_kernel_config.glm5_cmp_moe_dual_stream)
+            and moe_config.moe_strategy in ("mega_moe", "mega_moe_fp8", "gc_moe")
+            and self.shared_expert is not None
+            and self.shared_expert_gate is None
+        ):
+            self._cmp_moe_streams = CmpMoeStreams()
 
     def _create_fused_moe(
         self,
@@ -94,7 +114,7 @@ class Glm5MoeLayer(GenericMoeLayer):
         max_generate_batch_size: int,
         enable_cuda_graph: bool,
     ):
-        if moe_config.moe_strategy not in MEGA_MOE_STRATEGIES:
+        if not is_mega_moe_strategy(moe_config.moe_strategy):
             return super()._create_fused_moe(
                 weights, moe_config, max_generate_batch_size, enable_cuda_graph
             )
@@ -117,6 +137,64 @@ class Glm5MoeLayer(GenericMoeLayer):
         adapter.has_shared_expert_gate = weights.get(W.shared_expert_gate) is not None
         return FusedMoeFactory().create_fused_moe(adapter, weights)
 
+    def _route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.gate_chunk_rows
+            and self.fuse_router_pad
+            and hidden_states.is_cuda
+            and torch.version.hip is None
+            and not moe_decode_forward()
+        ):
+            from rtp_llm.models_py.modules.hybrid.glm5_router import try_route
+            from rtp_llm.models_py.triton_kernels.moe.router_single_group import (
+                try_single_group_router,
+            )
+
+            routing = try_route(self, hidden_states)
+            if routing is not None:
+                weights, ids = routing
+            elif (
+                self.correction_bias is not None
+                and self.group_topk is not None
+                and no_module_hooks(self.group_topk)
+                and self.top_k == 8
+                and self.config.moe_n_group == self.config.moe_topk_group == 1
+            ):
+                logits = fixed_m_linear(
+                    self.gate, hidden_states, self.gate_chunk_rows, fuse_pad=True
+                )
+                shape = (logits.size(0), self.top_k)
+                weights = logits.new_empty(shape, dtype=torch.float32)
+                ids = logits.new_empty(shape, dtype=self.fused_moe.topk_ids_dtype)
+                if not try_single_group_router(
+                    logits,
+                    self.correction_bias,
+                    weights,
+                    ids,
+                    1,
+                    1,
+                    self.top_k,
+                    self.config.has_moe_norm,
+                    self.config.routed_scaling_factor,
+                ):
+                    self.group_topk(
+                        weights,
+                        ids,
+                        logits.float(),
+                        self.correction_bias,
+                        1,
+                        1,
+                        self.top_k,
+                        self.config.has_moe_norm,
+                        self.config.routed_scaling_factor,
+                    )
+            else:
+                return super()._route(hidden_states)
+            if self.fake_balance_expert is not None:
+                self.fake_balance_expert(ids, weights)
+            return ids, weights
+        return super()._route(hidden_states)
+
     def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
             self.gate_chunk_rows > 0
@@ -124,7 +202,7 @@ class Glm5MoeLayer(GenericMoeLayer):
             and not moe_decode_forward()
         ):
             return fixed_m_linear(
-                self.gate, hidden_states, self.gate_chunk_rows
+                self.gate, hidden_states, self.gate_chunk_rows, fuse_pad=self.fuse_router_pad
             ).float()
         return self.gate(hidden_states).float()
 
@@ -134,10 +212,13 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.config = self.config
         clone.parallelism_config = self.parallelism_config
         clone.layer_idx = self.layer_idx
+        clone.layer_id = self.layer_id
         clone.hidden_dim = self.hidden_dim
+        clone._cmp_moe_streams = self._cmp_moe_streams
         clone.ffn_dim = self.ffn_dim
         clone.num_experts = self.num_experts
         clone.top_k = self.top_k
+        clone.fuse_router_pad = self.fuse_router_pad
         clone.gate_chunk_rows = self.gate_chunk_rows
         clone.gate = self.gate
         clone.select_topk = self.select_topk
@@ -179,6 +260,19 @@ class Glm5MoeLayer(GenericMoeLayer):
         """Consume router/quant resources already prepared by GLM5 CMP."""
         if self.fake_balance_expert is not None:
             self.fake_balance_expert(topk_ids, topk_weights)
+        if (
+            self._cmp_moe_streams is not None and not torch.is_grad_enabled()
+            and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2 and 0 < hidden_states.size(0) <= 32
+            and no_module_hooks(self) and no_module_hooks(self.fused_moe)
+            and all(no_module_hooks(module) for module in self.shared_expert.modules())
+        ):
+            routed, shared = self._cmp_moe_streams.run(
+                lambda: self.fused_moe.forward_prepacked(hidden_states),
+                lambda: self.shared_expert(hidden_states),
+                (hidden_states, topk_ids, topk_weights),
+            )
+            return routed + shared
         return self._add_shared_expert(
             hidden_states, self.fused_moe.forward_prepacked(hidden_states)
         )
@@ -248,7 +342,7 @@ class Glm5MoeDecoderLayer(nn.Module):
                 quant_config,
                 hw_kernel_config=hw_kernel_config,
             )
-        elif moe_config.moe_strategy in MEGA_MOE_STRATEGIES:
+        elif is_mega_moe_strategy(moe_config.moe_strategy):
             self.mlp = Glm5MoeLayer(
                 config,
                 parallelism_config,
@@ -270,6 +364,7 @@ class Glm5MoeDecoderLayer(nn.Module):
                 max_generate_batch_size,
                 enable_cuda_graph=enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
+                layer_id=layer_idx,
             )
 
         # 使用 RMSResNorm 来 fuse residual add 和 layernorm
@@ -297,7 +392,6 @@ class Glm5MoeDecoderLayer(nn.Module):
         # AND emit a bf16 normed output so downstream consumers (e.g. Indexer)
         # still see the normed feature vector. Single-output variant cannot be
         # used here because Indexer reads hidden_states directly.
-        from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 
         _fuse_on = fuse_kernels_enabled(hw_kernel_config)
         self._fuse_input_norm_quant = False
@@ -387,6 +481,7 @@ class Glm5MoeDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run residual add, RMSNorm, then the dense MLP or MoE."""
         # Dense MLP: fuse add + RMSNorm + FP8 quant; up_proj consumes FP8 directly.
@@ -410,13 +505,16 @@ class Glm5MoeDecoderLayer(nn.Module):
                 group_size=128,
                 scale_ue8m0=self.mlp.shared_expert.up_proj.scale_ue8m0,
             )
-            hidden_states = self.mlp(bf16_hs, x_fp8=fp8_hs, x_scale=scale)
+            hidden_states = self.mlp(bf16_hs, x_fp8=fp8_hs, x_scale=scale, expert_load=expert_load)
         # Fallback: use the standard norm path and let MLP/MoE prepare its inputs.
         else:
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
-            hidden_states = self.mlp(hidden_states)
+            if isinstance(self.mlp, GenericMoeLayer):
+                hidden_states = self.mlp(hidden_states, expert_load=expert_load)
+            else:
+                hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
     def _forward_cmp(
@@ -501,8 +599,12 @@ class Glm5MoeDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         enable_cmp: bool = False,
         force_reuse_topk_indices: bool = False,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> DecodeLayerOutput:
-        if enable_cmp:
+        # CMP's prepacked route has neither the EPLB mapping nor the monitor
+        # write contract. Use the regular MoE path when either is active.
+        eplb_active = isinstance(self.mlp, GenericMoeLayer) and self.mlp.fused_moe.eplb_layer is not None
+        if enable_cmp and expert_load is None and not eplb_active:
             return self._forward_cmp(
                 hidden_states,
                 residual,
@@ -545,7 +647,7 @@ class Glm5MoeDecoderLayer(nn.Module):
                 **quantized_input,
             )
 
-        hidden_states, residual = self._fwd_mlp_or_moe(hidden_states, residual)
+        hidden_states, residual = self._fwd_mlp_or_moe(hidden_states, residual, expert_load=expert_load)
 
         return DecodeLayerOutput(hidden_states, residual, topk_indices)
 
@@ -602,7 +704,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
     def prepare_moe_forward(self, tokens: int, is_prefill: bool) -> bool:
         """Called by the engine before graph selection for non-MTP PDFUSION DP."""
         self._moe_forward_plan = None
-        if self.moe_config.moe_strategy not in MEGA_MOE_STRATEGIES:
+        if not is_mega_moe_strategy(self.moe_config.moe_strategy):
             return True
         backend = torch.distributed.get_backend()
         device = (
@@ -623,6 +725,9 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         *,
         force_reuse_topk_indices: bool = False,
         capture: Optional[CaptureContext] = None,
+        expert_token_counts: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        layer_progress=None,
     ) -> DecodeLayerOutput:
         default_fmha = (
             fmha_impl["default"] if isinstance(fmha_impl, Mapping) else fmha_impl
@@ -646,7 +751,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             is_decode_forward=is_decode,
             synchronized_tokens=forward_plan[0] if forward_plan is not None else None,
         ):
-            enable_cmp = should_enable_glm5_cmp(
+            enable_cmp = expert_token_counts is None and should_enable_glm5_cmp(
                 self.layers,
                 self.layer_num,
                 hidden_states,
@@ -654,7 +759,10 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 self.kv_cache,
                 force_reuse_topk_indices=force_reuse_topk_indices,
             )
-            residual = torch.zeros_like(hidden_states)
+            if residual is None or residual.shape != hidden_states.shape or residual.dtype != hidden_states.dtype or residual.device != hidden_states.device:
+                residual = torch.zeros_like(hidden_states)
+            if layer_progress is not None:
+                layer_progress(-1)
             for idx, layer in enumerate(self.layers[: self.layer_num]):
                 caches = None
                 if self.kv_cache is not None:
@@ -672,10 +780,13 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                     kv_cache=caches,
                     prev_topk_indices=prev_topk_indices,
                     enable_cmp=enable_cmp,
+                    expert_load=expert_load_for_layer(expert_token_counts, idx),
                     force_reuse_topk_indices=force_reuse_topk_indices,
                 )
                 hidden_states, residual = result.hidden_states, result.residual
                 prev_topk_indices = result.topk_indices
+                if layer_progress is not None:
+                    layer_progress(idx)
                 if capture is not None:
                     capture.capture_layer(idx, hidden_states, residual)
             return DecodeLayerOutput(hidden_states, residual, prev_topk_indices)
@@ -729,7 +840,13 @@ class Glm5MoeModel(Glm5ModelBase):
         }:
             raise RuntimeError("GLM5 requires default and indexer_kv attention routes")
         capture = self.capture_context(inputs.capture_hidden_states)
-        result = self._forward_decoder_layers(hidden_states, fmha_impl, capture=capture)
+        result = self._forward_decoder_layers(
+            hidden_states,
+            fmha_impl,
+            capture=capture,
+            layer_progress=inputs.prefill_layer_progress,
+            expert_token_counts=inputs.expert_token_counts,
+        )
         return capture.finalize(result.hidden_states, result.residual)
 
 

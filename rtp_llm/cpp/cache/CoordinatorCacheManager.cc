@@ -842,12 +842,13 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     RTP_LLM_CHECK_WITH_INFO(block_tree_cache_ == nullptr, "BlockTreeCache has already been attached");
 
     block_tree_cache_ = std::move(block_tree_cache);
-    for (const auto& group : cacheGroups()) {
-        const std::string tag = group->tag();
-        group->setEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks) {
-            const int freed = cache->evictForGroup(tag, need_blocks);
-            return freed > 0 ? static_cast<size_t>(freed) : 0;
-        });
+    for (const auto& group_set : block_tree_cache_->groupSets()) {
+        const auto& tags = group_set->groupTags();
+        for (size_t i = 0; i < tags.size(); ++i) {
+            const ReusableGroupLocation member{group_set->groupSetId(), i};
+            kv_cache_groups_[config_.topology().groupIdForTag(tags[i])]->setEvictCallback(
+                [cache = block_tree_cache_, member](size_t blocks) { return cache->evictForGroupSet(member, blocks); });
+        }
     }
 }
 
@@ -2858,6 +2859,34 @@ size_t CoordinatorCacheManager::totalBlocksNum() const {
 
 size_t CoordinatorCacheManager::maxAvailableTokensNum() const {
     return minTokenCapacity(/*use_available_blocks=*/false, /*full_groups_only=*/true);
+}
+
+int CoordinatorCacheManager::maxWarmupInputTokens(int max_input_tokens, int reserve_step) const {
+    if (max_input_tokens <= 0 || reserve_step < 0) {
+        return 0;
+    }
+    int limit = static_cast<int>(std::min(static_cast<size_t>(max_input_tokens), maxAvailableTokensNum()));
+    for (size_t id = 0; id < kv_cache_groups_.size(); ++id) {
+        const auto& group = kv_cache_groups_[id];
+        // A resident system prompt can have only CACHE references and still be ineligible for eviction.
+        const auto free   = group_block_pools_[id]->freeBlocksNum();
+        const auto usable = free - std::min(free, reserveBlocksForPool(id));
+        int        low    = 0;
+        int        high   = limit;
+        while (low < high) {
+            const int prompt = high - (high - low) / 2;
+            // Initial allocation maps the whole prompt to local pages before adding the speculative reserve.
+            const int local_len = cpEffectiveSeqLenForReserve(cp_slot_mapper_, config_, group->tag(), prompt);
+            // GLM5 has FULL groups. Counting all logical slots also bounds sparse groups' chunk writes.
+            if (static_cast<size_t>(group->needBlocksNum(local_len, 0, reserve_step)) <= usable) {
+                low = prompt;
+            } else {
+                high = prompt - 1;
+            }
+        }
+        limit = low;
+    }
+    return limit;
 }
 
 KVCacheTokenCapacity CoordinatorCacheManager::tokenCapacity(size_t default_seq_size_per_block) const {

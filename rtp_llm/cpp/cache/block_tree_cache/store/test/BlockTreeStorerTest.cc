@@ -294,7 +294,7 @@ protected:
         ASSERT_NE(engine_, nullptr);
         std::vector<std::vector<GroupSetResource>> lower(keys_.size(), std::vector<GroupSetResource>(1));
         for (auto& item : lower) {
-            const auto block = env_->groups[0]->allocateSingleBlock(GetParam(), BlockTreeRefType::CACHE);
+            const auto block = allocateBlockForTest(*env_->groups[0], GetParam(), BlockTreeRefType::CACHE);
             ASSERT_NE(block, NULL_BLOCK_IDX);
             item[0].setBlocks(GetParam(), {block});
             if (GetParam() == Tier::DISK) {
@@ -706,7 +706,7 @@ TEST(BlockTreeStorerTest, DeviceEvictionWaitsForPendingRemoteWriteReferences) {
         EXPECT_TRUE(pool->isAllocated(holder[0]));
         EXPECT_EQ(pool->refCount(holder[0]), 2u);
     }
-    EXPECT_EQ(env.cache->evictForGroup(env.groups[0]->groupTags().front(), 2), 0);
+    EXPECT_EQ(env.cache->evictForGroupSet({0, 0}, 2), 0);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 2u);
     backend->finishWrite();
     EXPECT_EQ(uploaded_bytes, (std::vector<int>{17, 18}));
@@ -718,7 +718,7 @@ TEST(BlockTreeStorerTest, DeviceEvictionWaitsForPendingRemoteWriteReferences) {
     }
     BlockTreeCacheTestPeer::runMaintenanceForTest(*env.cache);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 2u);
-    EXPECT_EQ(env.cache->evictForGroup(env.groups[0]->groupTags().front(), 2), 2);
+    EXPECT_EQ(env.cache->evictForGroupSet({0, 0}, 2), 2);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 0u);
     for (const auto& holder : holders) {
         EXPECT_FALSE(pool->isAllocated(holder[0]));
@@ -831,7 +831,7 @@ TEST(BlockTreeStorerTest, WritebackRejectsDemotedLinearEndpointBeforePublishingA
     backend->setCache(cache.get());
 
     std::vector<std::vector<GroupSetResource>> seed(2, std::vector<GroupSetResource>(2));
-    const auto old_state = linear->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const auto old_state = allocateBlockForTest(*linear, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(old_state, NULL_BLOCK_IDX);
     seed[1][1].host_block = old_state;
     const CacheKeysType keys{100, 200};

@@ -3,6 +3,8 @@ load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
 
+exports_files(["mega_moe_routed_only_execution_test.py"])
+
 py_test(
     name = "deepgemm_sm90_mixed_graph_test",
     srcs = [
@@ -246,6 +248,7 @@ py_test (
 
 py_test (
     name = "trtllm_fp4_executor_test",
+    timeout = "long",
     srcs = ["trtllm_fp4_executor_test.py"],
     deps = [
         "//rtp_llm:config",
@@ -258,13 +261,17 @@ py_test (
         "GPU_COUNT": "1",
     },
     tags = [
-        "SM100_ARM_CU13",
+        "SM103_CU13",
         "open_skip",
     ],
     exec_properties = {
-        "gpu": "SM100_ARM_CU13",
+        "gpu": "SM103_CU13",
         "gpu_count": "1",
     },
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test (
@@ -282,13 +289,17 @@ py_test (
         "FLASHINFER_DISABLE_VERSION_CHECK": "1",
     },
     tags = [
-        "SM100_ARM_CU13",
+        "SM103_CU13",
         "open_skip",
     ],
     exec_properties = {
-        "gpu": "SM100_ARM_CU13",
+        "gpu": "SM103_CU13",
         "gpu_count": "1",
     },
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
@@ -309,6 +320,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -319,6 +331,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -332,6 +345,7 @@ cuda13_sm100_py_test(
     ],
     timeout = "long",
     gpu_count = 2,
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -379,6 +393,7 @@ dsv4_sm100_py_test(
         "//rtp_llm/models_py:modules",
     ],
     visibility = ["//visibility:public"],
+    only_x86 = True,
 )
 
 py_test(
@@ -418,6 +433,7 @@ cuda13_sm100_py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
+    only_x86 = True,
 )
 
 # Constructor synchronization is a CPU-only contract; exercise it in normal UT.
@@ -444,4 +460,5 @@ cuda13_sm100_py_test(
         "//rtp_llm/resident_weights",
     ],
     timeout = "long",
+    only_x86 = True,
 )

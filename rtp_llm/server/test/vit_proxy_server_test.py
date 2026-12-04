@@ -1250,6 +1250,17 @@ class VitProxyRpcServerForwardingTest(TestCase):
             load_balancer, connection_pool, min_healthy_workers=min_healthy_workers
         )
 
+    def test_hash_forwarding_cancels_worker_when_caller_has_finished(self):
+        stub = MagicMock()
+        call = FakeGrpcFuture(response=MultimodalHashResponsePB())
+        stub.GetMultimodalHashes.future.return_value = call
+        server = self._make_server({"worker": stub})
+        context = FakeContext()
+        context.add_callback = MagicMock(return_value=False)
+        with patch.object(call, "cancel") as cancel:
+            server.GetMultimodalHashes(MultimodalHashRequestPB(keys=["image"]), context)
+            cancel.assert_called_once()
+
     def test_status_health_is_used_by_forwarding(self):
         dead_stub = self._make_status_stub(
             WorkerStatusPB(role="VIT", alive=False, status_version=1)

@@ -24,6 +24,8 @@ def fused_moe_kernel(
     sorted_token_ids_ptr,
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
+    load_topk_ids_ptr,
+    expert_token_counts_ptr,
     # Matrix dimensions
     N,
     K,
@@ -56,6 +58,8 @@ def fused_moe_kernel(
     use_fp8_w8a8: tl.constexpr,
     scale_ue8m0: tl.constexpr,
     even_Ks: tl.constexpr,
+    load_expert_offset: tl.constexpr = 0,
+    num_local_experts: tl.constexpr = 0,
     REMOTE_EXPERT: tl.constexpr = None,
     SWAP_AB: tl.constexpr = False,
     PDL: tl.constexpr = False,
@@ -115,6 +119,22 @@ def fused_moe_kernel(
 
     if PDL and PRE_READY_ROUTING:
         tl.extra.cuda.gdc_wait()
+
+    if expert_token_counts_ptr is not None:
+        if pid_n == 0:
+            # Count original routes: the TP executor clamps nonlocal IDs only
+            # to make their zero-weight GEMM rows safe to evaluate.
+            load_experts = (
+                tl.load(load_topk_ids_ptr + offs_token, mask=token_mask, other=-1)
+                - load_expert_offset
+            )
+            local_routes = (
+                token_mask & (load_experts >= 0) & (load_experts < num_local_experts)
+            )
+            tl.atomic_add(
+                expert_token_counts_ptr + off_experts,
+                tl.sum(local_routes.to(tl.int32)),
+            )
 
     # Pointers for A and B
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
@@ -227,6 +247,8 @@ def fixed_shape_moe_kernel(
     sorted_token_ids_ptr,
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
+    load_topk_ids_ptr,
+    expert_token_counts_ptr,
     # Matrix dimensions
     N: tl.constexpr,
     K: tl.constexpr,
@@ -261,6 +283,8 @@ def fixed_shape_moe_kernel(
     even_Ks: tl.constexpr,
     NARROW: tl.constexpr,
     UNROLL: tl.constexpr,
+    load_expert_offset: tl.constexpr = 0,
+    num_local_experts: tl.constexpr = 0,
     REMOTE_EXPERT: tl.constexpr = None,
     SWAP_AB: tl.constexpr = False,
     PDL: tl.constexpr = False,
@@ -320,6 +344,22 @@ def fixed_shape_moe_kernel(
 
     if PDL and PRE_READY_ROUTING:
         tl.extra.cuda.gdc_wait()
+
+    if expert_token_counts_ptr is not None:
+        if pid_n == 0:
+            # Count original routes: the TP executor clamps nonlocal IDs only
+            # to make their zero-weight GEMM rows safe to evaluate.
+            load_experts = (
+                tl.load(load_topk_ids_ptr + offs_token, mask=token_mask, other=-1)
+                - load_expert_offset
+            )
+            local_routes = (
+                token_mask & (load_experts >= 0) & (load_experts < num_local_experts)
+            )
+            tl.atomic_add(
+                expert_token_counts_ptr + off_experts,
+                tl.sum(local_routes.to(tl.int32)),
+            )
 
     # Pointers for A and B
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int32 if NARROW else tl.int64)) % N
@@ -433,6 +473,9 @@ def invoke_fused_moe_kernel(
     top_k: int,
     config: Dict[str, Any],
     compute_type: tl.dtype,
+    expert_token_counts: torch.Tensor | None = None,
+    load_topk_ids: torch.Tensor | None = None,
+    load_expert_offset: int = 0,
     A_scale: torch.Tensor | None = None,
     B_scale: torch.Tensor | None = None,
     block_shape: list[int] | None = None,
@@ -507,6 +550,8 @@ def invoke_fused_moe_kernel(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
+        load_topk_ids,
+        expert_token_counts,
         B.shape[1],  # N
         K,  # K
         sorted_token_ids.shape[0],  # EM
@@ -531,6 +576,8 @@ def invoke_fused_moe_kernel(
         use_fp8_w8a8=use_fp8_w8a8,
         scale_ue8m0=scale_ue8m0,
         even_Ks=even_Ks,
+        load_expert_offset=load_expert_offset,
+        num_local_experts=B.shape[0],
         REMOTE_EXPERT=B.shape[0] if skip_remote_experts else None,
         SWAP_AB=swap_ab,
         PDL=pdl,

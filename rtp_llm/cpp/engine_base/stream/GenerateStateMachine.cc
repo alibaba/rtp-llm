@@ -190,16 +190,29 @@ void GenerateStateMachine::handleRunning(bool coalesce_mtp_lookahead) {
     GenerateStream* stream           = stream_cache_resource_->stream();
     std::optional<CacheBlockLayout> committed_cache_layout;
     if (stream != nullptr) {
-        const bool  pending        = stream->hasPendingAsyncBookkeeping();
-        const bool  snapshot_stale = stream->mtpCacheSnapshotNeedsHostRegather();
-        const auto  mtp_state      = stream->getMtpAsyncDeviceState();
-        const int   reservation_seq_len = pending ? mtp_state.next_seq_len_upper_bound : stream->seqLength();
-        int64_t     coalesced_target_len = -1;
+        const bool pending        = stream->hasPendingAsyncBookkeeping();
+        const bool snapshot_stale = stream->mtpCacheSnapshotNeedsHostRegather();
+        const auto mtp_state      = stream->getMtpAsyncDeviceState();
+        if (pending && !snapshot_stale && stream->canReserveMtpCacheWithoutBookkeepingJoin(mtp_state)) {
+            if (stream_cache_resource_->singleBatchNeedBlocks(mtp_state.next_seq_len_upper_bound,
+                                                              static_cast<int>(reserve_step_))
+                > 0) {
+                auto result = stream->reserveMtpCacheFromUpperBound(mtp_state);
+                if (!result.ok()) {
+                    reportEvent(StreamEvents::Error, ErrorCode::MALLOC_FAILED, "async MTP KV reservation failed");
+                    status.store(StreamState::FINISHED, std::memory_order_release);
+                    releaseResource();
+                }
+            }
+            return;
+        }
+        const int reservation_seq_len  = pending ? mtp_state.next_seq_len_upper_bound : stream->seqLength();
+        int64_t   coalesced_target_len = -1;
         if (coalesce_mtp_lookahead && !pending && !snapshot_stale && GenerateStream::hasMtpCacheSnapshot(mtp_state)
             && mtp_state.batch && reserve_step_ > 1) {
-            const int64_t committed = stream->seqLength();
-            const int64_t block_sz  = static_cast<int64_t>(stream->seqSizePerBlock());
-            const int64_t reserve   = static_cast<int64_t>(reserve_step_);
+            const int64_t committed      = stream->seqLength();
+            const int64_t block_sz       = static_cast<int64_t>(stream->seqSizePerBlock());
+            const int64_t reserve        = static_cast<int64_t>(reserve_step_);
             int64_t       max_useful_seq = static_cast<int64_t>(stream->maxSeqLen());
             if (stream->generateConfig() && stream->generateConfig()->max_new_tokens > 0) {
                 max_useful_seq = std::min<int64_t>(

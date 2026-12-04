@@ -134,9 +134,16 @@ class PLEExecution:
             return {}
         device = enabled[0][1].ple_embedding.vocab_sizes.device
         min_width = max(ple.ple_embedding.ngram_size for _, ple in enabled)
+        expected_rows = int(inputs.input_ids.numel())
+        if expected_rows == 0:
+            pp_intermediates = getattr(inputs, "pp_intermediates", None)
+            if isinstance(pp_intermediates, Mapping):
+                pp_hidden = pp_intermediates.get("hidden_states")
+                if isinstance(pp_hidden, torch.Tensor) and pp_hidden.ndim >= 1:
+                    expected_rows = int(pp_hidden.shape[0])
         windows = self._resolve_engram_windows(
             raw_windows,
-            int(inputs.input_ids.numel()),
+            expected_rows,
             device,
             min_width=min_width,
         )
@@ -226,7 +233,6 @@ class PLEExecution:
                 if prefetch is not None
                 else None
             )
-
             if state_inputs.is_target_verify:
                 return self._apply_ple_target_verify(
                     ple=ple,

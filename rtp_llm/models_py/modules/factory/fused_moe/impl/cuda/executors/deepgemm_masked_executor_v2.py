@@ -124,6 +124,7 @@ class DeepGemmMaskedExecutorV2(DeepGemmHybridExecutor):
                 apply_router_weight_on_input,
                 extra_expert_args,
                 use_eager_layout=True,
+                expert_load=payload.expert_load,
             )
         return self.execute_masked(
             payload,
@@ -132,4 +133,5 @@ class DeepGemmMaskedExecutorV2(DeepGemmHybridExecutor):
             a2_scale,
             apply_router_weight_on_input,
             extra_expert_args,
+            expert_load=payload.expert_load,
         )

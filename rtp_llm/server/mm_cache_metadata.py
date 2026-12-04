@@ -50,9 +50,10 @@ def get_mm_cache_metadata(
 ):
     if engine is None:
         raise NotImplementedError("worker-local cache required")
-    # A worker behind a proxy still owns a real local cache. The proxy forwards
-    # this response (including worker_instance) without aggregating residency.
-    # Cache-directory snapshots remain unsupported for proxy-mode workers.
+    # Proxy-mode engines are real child workers with their own local cache. The
+    # proxy forwards this response (including worker_instance) without
+    # aggregating residency. Cache-directory snapshots remain unsupported for
+    # proxy-mode workers.
     if len(keys) > MAX_METADATA_KEYS:
         raise ValueError("too many multimodal cache keys")
     if any(not key or len(key) > 4096 for key in keys):

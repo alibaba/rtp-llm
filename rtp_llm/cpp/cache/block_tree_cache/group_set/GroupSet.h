@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,10 +96,7 @@ public:
     void unreferenceBlocks(const MultiNodeResource& resource) const;
     void referenceBlocks(const MultiNodeResource& resource, BlockTreeRefType ref_type) const;
     void unreferenceBlocks(const MultiNodeResource& resource, BlockTreeRefType ref_type) const;
-
-    BlockIdxType               allocateSingleBlock(Tier tier, BlockTreeRefType ref_type);
-    std::optional<BlockIdList> allocateBlocks(size_t n, Tier tier, BlockTreeRefType ref_type);
-    void                       unreferenceBlocks(Tier tier, const BlockIdList& blocks, BlockTreeRefType ref_type) const;
+    void unreferenceBlocks(Tier tier, const BlockIdList& blocks, BlockTreeRefType ref_type) const;
 
 private:
     std::vector<DeviceBlockPoolPtr>      device_pools_;

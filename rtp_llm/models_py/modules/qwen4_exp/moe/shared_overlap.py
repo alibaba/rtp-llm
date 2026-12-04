@@ -113,11 +113,18 @@ class Qwen4MoeLayer(GenericMoeLayer):
         enable_cuda_graph=False,
         hw_kernel_config=None,
         linear_factory=None,
+        layer_id: int = -1,
     ):
         super().__init__(
-            config, parallelism_config, weights, moe_config,
-            max_generate_batch_size, enable_cuda_graph, hw_kernel_config,
+            config,
+            parallelism_config,
+            weights,
+            moe_config,
+            max_generate_batch_size,
+            enable_cuda_graph,
+            hw_kernel_config,
             linear_factory,
+            layer_id=layer_id,
         )
         self._sm90_mega_decode_limit = max_generate_batch_size
         self._sm90_mega_moe = None
@@ -217,9 +224,30 @@ class Qwen4MoeLayer(GenericMoeLayer):
         self._shared_input_ready = torch.cuda.Event()
         self._shared_output_ready = torch.cuda.Event()
 
-    def _forward_routed(self, hidden_states):
+    def _forward_routed(
+        self,
+        hidden_states,
+        expert_load=None,
+        *,
+        skip_tp_allreduce: bool = False,
+    ):
         mega = getattr(self, "_sm90_mega_moe", None)
-        if mega is None or not mega.supports(hidden_states):
+        if (
+            expert_load is not None
+            or skip_tp_allreduce
+            or mega is None
+            or not mega.supports(hidden_states)
+        ):
+            if expert_load is not None:
+                return super()._forward_routed(
+                    hidden_states,
+                    expert_load=expert_load,
+                    skip_tp_allreduce=skip_tp_allreduce,
+                )
+            if skip_tp_allreduce:
+                return super()._forward_routed(
+                    hidden_states, skip_tp_allreduce=True
+                )
             return super()._forward_routed(hidden_states)
         tokens = hidden_states.shape[0]
         logits = self.gate(hidden_states)
@@ -571,7 +599,11 @@ class Qwen4MoeLayer(GenericMoeLayer):
         reduced = getattr(self, "tp_all_reduce", all_reduce)(packed, group=Group.TP)
         return reduced[:rows] + reduced[rows:]
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, expert_load=None
+    ) -> torch.Tensor:
+        if expert_load is not None:
+            return super().forward(hidden_states, expert_load=expert_load)
         graph = self._mega_prefill_graph
         if (
             graph is not None

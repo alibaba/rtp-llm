@@ -2,6 +2,7 @@
 
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -15,6 +16,7 @@
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionCandidates.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
@@ -77,6 +79,9 @@ makeDevicePool(const std::vector<DeviceLayerBufferSpec>& specs, size_t usable_co
 using MultiNodeBlocks = std::vector<std::vector<BlockIdxType>>;
 
 BlockIdxType    poolMalloc(IBlockPool& pool);
+std::optional<BlockIdList>
+                allocateBlocksForTest(GroupSet& group_set, size_t count, Tier tier, BlockTreeRefType ref_type);
+BlockIdxType    allocateBlockForTest(GroupSet& group_set, Tier tier, BlockTreeRefType ref_type);
 MultiNodeBlocks allocateDeviceBlocksForTest(GroupSet& group_set, size_t count);
 MultiNodeBlocks allocateDeviceBlocksForTest(GroupSet& group_set, size_t count, BlockTreeRefType ref_type);
 void            referenceDeviceBlocksForTest(GroupSet& group_set, const MultiNodeBlocks& blocks);
@@ -96,6 +101,8 @@ void releaseRequestRefsForTest(BlockTreeCache& cache, const std::vector<MultiNod
 
 void prepareGroupSetsForTest(std::vector<GroupSetPtr>& group_sets);
 void reserveEvictionSourceForTest(BlockTreeEvictor& evictor, const TransferDescriptor& desc);
+EvictionTransferBatch chooseTransferVictimsForTest(
+    BlockTreeEvictor& evictor, size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
 
 class CallbackBarrier {
 public:

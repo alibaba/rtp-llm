@@ -186,6 +186,10 @@ def InvokeHipcc(argv, log=False):
   if HIPCC_IS_HIPCLANG:
     hipccopts += ' --include=hip/hip_runtime.h '
   hipccopts += ' ' + hipcc_compiler_options
+  # Use the Bazel target architecture even on build workers without that GPU.
+  for arch in re.split(r'[,;\s]+', os.environ.get('GPU_ARCHS', '')):
+    if arch:
+      hipccopts += ' ' + quote('--offload-arch=' + arch)
   # Use -fno-gpu-rdc by default for early GPU kernel finalization
   # This flag would trigger GPU kernels be generated at compile time, instead
   # of link time. This allows the default host compiler (gcc) be used as the

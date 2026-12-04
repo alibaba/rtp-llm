@@ -13,9 +13,9 @@ namespace rtp_llm {
 // Each row is [current, previous, previous-2, previous-3]. Explicit history
 // makes CP boundaries, prefix reuse, PD handover and speculative rollback
 // independent of a worker-local token cache.
-inline void
-fillEngramTokenWindows(const std::vector<int>& history, int start_position, size_t token_count, int32_t* output) {
-    if (start_position < 0 || static_cast<size_t>(start_position) + token_count > history.size()) {
+inline void fillEngramTokenWindows(
+    const int32_t* history, size_t history_size, int start_position, size_t token_count, int32_t* output) {
+    if (start_position < 0 || static_cast<size_t>(start_position) + token_count > history_size) {
         throw std::invalid_argument("Engram token window exceeds complete request history");
     }
     for (size_t row = 0; row < token_count; ++row) {
@@ -24,6 +24,13 @@ fillEngramTokenWindows(const std::vector<int>& history, int start_position, size
             output[row * 4 + lag] = position >= 0 ? history[position] : -1;
         }
     }
+}
+
+inline void fillEngramTokenWindows(const std::vector<int32_t>& history,
+                                   int                         start_position,
+                                   size_t                      token_count,
+                                   int32_t*                    output) {
+    fillEngramTokenWindows(history.data(), history.size(), start_position, token_count, output);
 }
 
 // Resolve multimodal prompt positions into semantic vocabulary IDs (when
@@ -36,8 +43,9 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
                                            int                      start_position,
                                            size_t                   token_count,
                                            int32_t*                 output) {
-    const auto history = stream->completeTokenIdsVec(batch_index);
-    if (start_position < 0 || static_cast<size_t>(start_position) + token_count > history.size()) {
+    const auto* history_ptr  = stream->getCompleteTokenIds()->data(batch_index);
+    const auto  history_size = static_cast<size_t>(stream->seqLength());
+    if (start_position < 0 || static_cast<size_t>(start_position) + token_count > history_size) {
         throw std::invalid_argument("Engram token window exceeds complete request history");
     }
     if (token_count == 0) {
@@ -49,13 +57,13 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
     const bool  has_mask  = gen_input && gen_input->text_tokens_mask.has_value()
                           && gen_input->text_tokens_mask->defined() && gen_input->text_tokens_mask->numel() > 0;
     if (!has_extra && !has_mask) {
-        fillEngramTokenWindows(history, start_position, token_count, output);
+        fillEngramTokenWindows(history_ptr, history_size, start_position, token_count, output);
         return;
     }
 
     const int            win_start = std::max(0, start_position - 3);
     const int            win_end   = start_position + static_cast<int>(token_count);
-    std::vector<int32_t> window_tokens(history.begin() + win_start, history.begin() + win_end);
+    std::vector<int32_t> window_tokens(history_ptr + win_start, history_ptr + win_end);
 
     if (has_extra) {
         const auto&         extra   = *gen_input->mm_extra_input;

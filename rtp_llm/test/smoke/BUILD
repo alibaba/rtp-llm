@@ -48,6 +48,18 @@ py_test(
 )
 
 py_test(
+    name = "entry_env_test",
+    srcs = glob(
+        ["*.py"],
+        exclude = ["*_test.py"],
+    ) + ["test/entry_env_test.py"],
+    main = "test/entry_env_test.py",
+    imports = [".."],
+    env = {"GPU_COUNT": "0"},
+    deps = SMOKE_FRAMEWORK_DEPS,
+)
+
+py_test(
     name = "remote_cache_cleanup_test",
     srcs = glob(["*.py"], exclude = ["entry.py"]),
     main = "remote_cache_cleanup_test.py",

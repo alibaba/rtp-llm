@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
+#include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 
 namespace rtp_llm {
 
@@ -9,6 +10,7 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const CacheConfig&                 cache_config,
     bool                               warm_up,
     int                                async_worker_count,
+    kmonitor::MetricsReporterPtr       capture_metrics_reporter,
     bool                               device_input) {
     model_input_gatherer_config_.num_layers              = model_config.num_layers;
     model_input_gatherer_config_.vocab_size              = model_config.vocab_size;
@@ -47,6 +49,14 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         }
     }
     model_input_gatherer_config_.warm_up                 = warm_up;
+    model_input_gatherer_config_.enable_hidden_state_capture =
+        !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
+                                          pd_sep_config.role_type,
+                                          warm_up,
+                                          model_config.hidden_state_capture_layer_ids)
+             .empty();
+    model_input_gatherer_config_.capture_metrics_reporter =
+        model_input_gatherer_config_.enable_hidden_state_capture ? capture_metrics_reporter : nullptr;
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
 
@@ -103,9 +113,9 @@ SamplerInputs NormalBatchStreamProcessor::allocateSamplerInputs(const StreamGrou
                                                                 size_t              total_batch_size_in,
                                                                 size_t              total_batch_size_out,
                                                                 size_t              propose_step,
-                                                                bool                include_token_history) const {
+                                                                bool                materialize_host_token_ids) const {
     return sampler_input_gatherer_->allocateSamplerInputs(
-        stream_groups, total_batch_size_in, total_batch_size_out, propose_step, include_token_history);
+        stream_groups, total_batch_size_in, total_batch_size_out, propose_step, materialize_host_token_ids);
 }
 
 void NormalBatchStreamProcessor::fillSamplerCommonInputs(SamplerInputs&                sampler_inputs,

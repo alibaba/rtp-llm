@@ -63,6 +63,7 @@ class FixedLinearCapacityTest(unittest.TestCase):
                 restored = pickle.loads(pickle.dumps(desc))
                 self.assertEqual(restored.tp_transfer_mode, expected[desc.cache_type])
                 self.assertEqual(restored.tag, desc.tag)
+                self.assertEqual(restored.group_type, desc.group_type)
 
     def test_legacy_descriptor_pickle_defaults_to_legacy_transfer(self):
         layers = build_qwen4_exp_kv_cache_spec_descs(

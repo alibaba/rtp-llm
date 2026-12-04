@@ -1368,6 +1368,8 @@ class Qwen4ExpModel(Qwen35Model):
             )
         fp8_embedding = (
             compute_weights is not weights
+            and self.owns_model_input
+            and self.embed_tokens is not None
             and self.embed_tokens.weight.dtype == torch.float8_e4m3fn
         )
         if fp8_embedding:
@@ -1395,6 +1397,7 @@ class Qwen4ExpModel(Qwen35Model):
 
         self._target_head_graph = TargetHeadGraph(
             enabled=hasattr(self, "_fp8_lm_head")
+            and self.owns_model_output
             and bool(self.ple_layers)
             and not getattr(self.config, "is_mtp", False)
         )
@@ -1403,7 +1406,9 @@ class Qwen4ExpModel(Qwen35Model):
         )
 
         self._head_ipc_gather = prepare_head_ipc_gather(
-            config, parallelism_config, getattr(self, "_fp8_lm_head", None)
+            config,
+            parallelism_config,
+            getattr(self, "_fp8_lm_head", None) if self.owns_model_output else None,
         )
         from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
             prepare_tp2_ar_hc_workspace,
@@ -1420,7 +1425,19 @@ class Qwen4ExpModel(Qwen35Model):
                 prepare_moe_communicator,
             )
 
-            device = self.embed_tokens.weight.device
+            if self.embed_tokens is not None:
+                device = self.embed_tokens.weight.device
+            else:
+                first_param = next(self.parameters(), None)
+                device = (
+                    first_param.device
+                    if first_param is not None
+                    else (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+                )
             if (
                 parallelism_config.tp_size in (2, 4, 8)
                 and collective_torch._tp_group_is_single_node(parallelism_config)
@@ -1626,6 +1643,18 @@ class Qwen4ExpModel(Qwen35Model):
             )
         return hidden_states.repeat(*(1,) * (hidden_states.dim() - 1), self.hc_mult)
 
+    def make_empty_intermediate_tensors(
+        self, hidden_template: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Build the materialized HyperConnection boundary used by Qwen4 PP."""
+        expected = int(self.config.hidden_size)
+        if hidden_template.dim() != 2 or int(hidden_template.shape[-1]) != expected:
+            raise RuntimeError(
+                "qwen4_exp PP warmup template must be [T, hidden_size], got "
+                f"shape={tuple(hidden_template.shape)}, hidden_size={expected}"
+            )
+        return {"hidden_states": self._initial_hyper_states(hidden_template)}
+
     def _build_ple_layers(self) -> None:
         layer_ids = list(getattr(self.config, "_qwen4_ple_layer_ids", []))
         total_shards = int(getattr(self.config, "_qwen4_split_ngram_parts", 0))
@@ -1644,12 +1673,22 @@ class Qwen4ExpModel(Qwen35Model):
         per_rank = total_shards // tp_size
         expected_shards = set(range(tp_rank * per_rank, (tp_rank + 1) * per_rank))
         prefix = W.qwen4_ple_ngram_shards + "."
+        global_to_local = {
+            global_layer_idx: local_layer_idx
+            for local_layer_idx, global_layer_idx in enumerate(self.layer_ids())
+        }
 
         for upstream_layer_id in layer_ids:
-            layer_idx = int(upstream_layer_id) - 1
-            if not 0 <= layer_idx < len(self.layers):
-                raise RuntimeError(f"qwen4_exp PLE layer {layer_idx} is out of range")
-            layer_weights = self.weight.weights[layer_idx]
+            global_layer_idx = int(upstream_layer_id) - 1
+            if not 0 <= global_layer_idx < self.layer_num:
+                raise RuntimeError(
+                    "qwen4_exp PLE global layer "
+                    f"{global_layer_idx} is outside [0, {self.layer_num})"
+                )
+            if global_layer_idx not in global_to_local:
+                continue
+            local_layer_idx = global_to_local[global_layer_idx]
+            layer_weights = self.weight.weights[global_layer_idx]
             shard_pairs = sorted(
                 (
                     (int(name[len(prefix) :]), tensor)
@@ -1661,7 +1700,7 @@ class Qwen4ExpModel(Qwen35Model):
             shard_indices = [index for index, _ in shard_pairs]
             if set(shard_indices) != expected_shards:
                 raise RuntimeError(
-                    f"qwen4_exp PLE layer {layer_idx} expected local shards "
+                    f"qwen4_exp PLE global layer {global_layer_idx} expected local shards "
                     f"{sorted(expected_shards)}, got {shard_indices}"
                 )
             required = (
@@ -1678,7 +1717,8 @@ class Qwen4ExpModel(Qwen35Model):
             missing = [name for name in required if name not in layer_weights]
             if missing:
                 raise RuntimeError(
-                    f"qwen4_exp PLE layer {layer_idx} is missing weights {missing}"
+                    "qwen4_exp PLE global layer "
+                    f"{global_layer_idx} is missing weights {missing}"
                 )
             embedding = Qwen4ExpNGramEmbedding(
                 [tensor for _, tensor in shard_pairs],
@@ -1698,9 +1738,9 @@ class Qwen4ExpModel(Qwen35Model):
             storage = getattr(self.weight, "_fp8_storage_owner", self.weight)
             for (index, _), shard in zip(shard_pairs, embedding.shards):
                 layer_weights[prefix + str(index)] = shard
-                storage.weights[layer_idx][prefix + str(index)] = shard
+                storage.weights[global_layer_idx][prefix + str(index)] = shard
             conv_weight = layer_weights[W.qwen4_ple_conv_w]
-            self.ple_layers[str(layer_idx)] = Qwen4ExpPLELayer(
+            self.ple_layers[str(local_layer_idx)] = Qwen4ExpPLELayer(
                 embedding,
                 layer_weights[W.qwen4_ple_key_proj_w],
                 layer_weights[W.qwen4_ple_value_proj_w],
@@ -1718,14 +1758,15 @@ class Qwen4ExpModel(Qwen35Model):
                 norm_eps=self.config.layernorm_eps,
             )
 
-            unit = self.ple_layers[str(layer_idx)]
-            if unit.pack_decode_projections():
+            unit = self.ple_layers[str(local_layer_idx)]
+            pack_decode = getattr(unit, "pack_decode_projections", None)
+            if callable(pack_decode) and pack_decode():
                 for name, view in (
                     (W.qwen4_ple_key_proj_w, unit.key_proj),
                     (W.qwen4_ple_value_proj_w, unit.value_proj),
                 ):
                     layer_weights[name] = view
-                    storage.weights[layer_idx][name] = view
+                    storage.weights[global_layer_idx][name] = view
                     if isinstance(layer_weights, PreparedWeightDict):
                         layer_weights.consumer_views[name] = WeightView(
                             name, view, None, view, False, view._base
@@ -1745,7 +1786,7 @@ class Qwen4ExpModel(Qwen35Model):
         return
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
-        """Retain model-owned tensors for this captured graph instance."""
+        """Register the addresses used by the captured TP reduction."""
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         target_reduce = self.__dict__.get("_target_reduce")
@@ -1921,6 +1962,9 @@ class Qwen4ExpModel(Qwen35Model):
         self, model_config: ModelConfig, weights: ModelWeights
     ) -> None:
         self.hc_mult = model_config.hc_mult
+        self.hyper_connection_mixer = None
+        if not self.owns_model_output:
+            return
         self.hyper_connection_mixer = GatedResidual(
             weights.get_global_weight(W.qwen4_hc_mixer_norm),
             weights.get_global_weight(W.qwen4_hc_mixer_mix_down),
@@ -2029,16 +2073,28 @@ class Qwen4ExpModel(Qwen35Model):
                 raise RuntimeError(
                     "qwen4_exp side caches are required outside prefill warmup"
                 )
-            hidden = self.word_embedding(inputs)
-            target_hidden = (
-                self._initial_hyper_states(hidden)
-                if getattr(self, "_capture_mtp_target_hidden", False)
-                else None
+            capture_target_hidden = bool(
+                getattr(self, "_capture_mtp_target_hidden", False)
             )
+            if self.owns_model_input:
+                hidden_states = self.word_embedding(inputs)
+                if self.owns_model_output and not capture_target_hidden:
+                    return PyModelOutputs(hidden_states)
+                hyper_states = self._initial_hyper_states(hidden_states)
+            else:
+                hyper_states = inputs.pp_intermediates["hidden_states"]
+
+            if not self.owns_model_output:
+                outputs = PyModelOutputs(hyper_states)
+                outputs.pp_intermediates = {"hidden_states": hyper_states}
+                return outputs
+
+            if not self.owns_model_input:
+                hidden_states = hyper_states[:, : int(self.config.hidden_size)]
             return (
-                PyModelOutputs(hidden, target_hidden)
-                if target_hidden is not None
-                else PyModelOutputs(hidden)
+                PyModelOutputs(hidden_states, hyper_states)
+                if capture_target_hidden
+                else PyModelOutputs(hidden_states)
             )
         attention_inputs = prepare_state_cache_inputs(attention_inputs, self.kv_cache)
         side_cache_writers = (
@@ -2067,13 +2123,19 @@ class Qwen4ExpModel(Qwen35Model):
                 inputs, attention_inputs, ple_engram_windows
             )
         )
-        with record_function_range("qwen4.embedding"):
-            prepared_hyper = self._try_fp8_hyper_embedding(inputs)
-            hidden_states = (
-                self.word_embedding(inputs)
-                if prepared_hyper is None
-                else prepared_hyper
-            )
+        if self.owns_model_input:
+            with record_function_range("qwen4.embedding"):
+                prepared_hyper = self._try_fp8_hyper_embedding(inputs)
+                if prepared_hyper is None:
+                    layer_input_states = self.word_embedding(inputs)
+                    needs_hyper_materialization = True
+                else:
+                    layer_input_states = prepared_hyper
+                    needs_hyper_materialization = False
+        else:
+            prepared_hyper = None
+            layer_input_states = inputs.pp_intermediates["hidden_states"]
+            needs_hyper_materialization = False
         if prefetch_after_embedding:
             ple_prefetch = self._start_eager_ple_prefetch(
                 inputs, attention_inputs, ple_engram_windows
@@ -2082,7 +2144,9 @@ class Qwen4ExpModel(Qwen35Model):
         is_cuda_graph = _is_cuda_graph_forward(inputs, fmha_impl)
         if not is_cuda_graph:
             self._mtp_target_hidden_states = None
-        attn_meta = self._build_attn_meta(inputs, hidden_states.device, is_cuda_graph)
+        attn_meta = self._build_attn_meta(
+            inputs, layer_input_states.device, is_cuda_graph
+        )
 
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
@@ -2092,11 +2156,11 @@ class Qwen4ExpModel(Qwen35Model):
         # hidden vector per hyper-connection branch.
         with record_function_range("qwen4.embedding"):
             hyper_states = (
-                self._initial_hyper_states(hidden_states)
-                if prepared_hyper is None
-                else prepared_hyper
+                self._initial_hyper_states(layer_input_states)
+                if needs_hyper_materialization
+                else layer_input_states
             )
-        del prepared_hyper, hidden_states
+        del prepared_hyper, layer_input_states
 
         pending_injection = None
         hc_defer_shape = (
@@ -2195,6 +2259,17 @@ class Qwen4ExpModel(Qwen35Model):
                 publish_layer_side_caches(self.kv_cache, i, side_cache_writers)
 
         # PLE and MTP/global-mixer consumers observe the materialized BF16 stream.
+        if not self.owns_model_output:
+            if pending_injection is not None:
+                hyper_states = inject_into_residual(hyper_states, *pending_injection)
+            self._mtp_target_hidden_states = None
+            outputs = PyModelOutputs(hyper_states)
+            outputs.pp_intermediates = {"hidden_states": hyper_states}
+            return outputs
+
+        if self.hyper_connection_mixer is None:
+            raise RuntimeError("qwen4_exp output stage is missing the HC mixer")
+
         if (
             pending_injection is not None
             and isinstance(self.hyper_connection_mixer, GatedResidual)

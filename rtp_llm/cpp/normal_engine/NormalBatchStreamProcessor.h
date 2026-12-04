@@ -24,7 +24,8 @@ public:
                                const CacheConfig&                 cache_config,
                                bool                               warm_up,
                                int                                async_worker_count = 0,
-                               bool                               device_input       = false);
+                               kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr,
+                               bool                               device_input             = false);
     virtual ~NormalBatchStreamProcessor() = default;
 
     StreamGroups::NormalDeviceStates prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
@@ -52,8 +53,8 @@ protected:
     SamplerInputs allocateSamplerInputs(const StreamGroups& stream_groups,
                                         size_t              total_batch_size_in,
                                         size_t              total_batch_size_out,
-                                        size_t              propose_step          = 0,
-                                        bool                include_token_history = true) const;
+                                        size_t              propose_step               = 0,
+                                        bool                materialize_host_token_ids = true) const;
 
     void setCommonSamplerInputs(SamplerInputs&                sampler_inputs,
                                 std::list<GenerateStreamPtr>& all_streams,

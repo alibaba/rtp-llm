@@ -1578,6 +1578,12 @@ def _get_manager_and_scope(weights) -> Tuple[Optional[ResidentWeights], ScopeKey
     return None, GLOBAL_SCOPE
 
 
+def uses_resident_weights(weights: Optional[Mapping[str, torch.Tensor]]) -> bool:
+    """Return whether the weight dictionary is bound to a live resident manager."""
+    manager, _ = _get_manager_and_scope(weights)
+    return manager is not None
+
+
 def resident_init_tensors(
     weight_dict: Mapping[str, torch.Tensor],
     transform_key: str,

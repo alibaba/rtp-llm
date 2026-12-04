@@ -2,17 +2,20 @@
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/models/models_weight/Weights.h"
-#include "rtp_llm/cpp/models/eplb/stats/ExpertStats.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
+#include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
-#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -50,6 +53,7 @@ struct GptModelDescription {
     // description produced by Executor::genModelDescription so every model
     // construction path receives the same fail-closed eligibility inputs.
     MoeConfig moe_runtime_config;
+    bool      uses_glm5_buckets = false;
 };
 
 enum class MtpIndexerRole : int32_t {
@@ -83,9 +87,18 @@ struct GptModelInitParams {
 
     std::vector<int64_t>    hidden_state_capture_layer_ids;
     HiddenStateCaptureDtype hidden_state_capture_dtype = HiddenStateCaptureDtype::BF16;
+    int64_t                 hidden_state_capture_max_inflight_samples = 64;
+    int64_t                 hidden_state_capture_max_inflight_bytes   = 1073741824;
+    int64_t                 hidden_state_capture_max_inflight_tokens  = 131072;
+    int64_t                 hidden_state_capture_max_pending_batches  = 8;
+    int64_t                 hidden_state_capture_poll_interval_ms     = 1000;
 
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
+    // Set uniformly on all ranks constructing the temporary accuracy-check executor.
+    bool accuracy_check_mode = false;
+    EPLBConfig              eplb_config;
+    QuantAlgo               quant_algo;
 };
 
 enum GptModelInputIndex : size_t {
@@ -195,10 +208,11 @@ enum GptModelInputControlFlag : uint32_t {
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
     kControlDraftExtend         = 1u << 12,
+    kControlUniformVerify      = 1u << 13,
     // Transport-only decision: every rank continues from its committed local state.
-    kControlReuseLocalInputs   = 1u << 13,
-    kControlRefreshReusedCache = 1u << 14,
-    kControlLmHeadArgmaxOnly   = 1u << 15,
+    kControlReuseLocalInputs   = 1u << 14,
+    kControlRefreshReusedCache = 1u << 15,
+    kControlLmHeadArgmaxOnly   = 1u << 16,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -206,6 +220,7 @@ torch::Tensor           makeModelInputShapeHintsTensor(const GptModelInputs& inp
 std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t rows);
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
+bool hasRealPdPrefillRequest(const GptModelInputs& inputs);
 // Rank 0 selects reuse by supplying a callback. Peers may supply a candidate,
 // but invoke it only after the root-owned header confirms unchanged scheduling.
 // A normal/empty round still uses the same header and full synchronization path.
@@ -214,20 +229,70 @@ void tpSyncModelInputs(GptModelInputs&                                          
                        const std::function<void(GptModelInputs&, bool reuse_cache_tables)>& reuse_local_inputs = {},
                        bool refresh_reused_cache                                                               = false);
 
+struct HiddenStateCaptureFatalState {
+    bool        failed{false};
+    std::string message;
+};
+
+// Shared by stream copies, but never owns an Executor/model. The cancellation
+// callback must be noexcept and may only release an unsubmitted reservation.
+class HiddenStateCaptureReservation final {
+public:
+    explicit HiddenStateCaptureReservation(std::function<void()> cancel_callback):
+        cancel_callback_(std::move(cancel_callback)) {}
+
+    ~HiddenStateCaptureReservation() {
+        cancel();
+    }
+
+    bool active() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<bool>(cancel_callback_);
+    }
+
+    void cancel() noexcept {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            callback.swap(cancel_callback_);
+        }
+        if (callback) {
+            callback();
+        }
+    }
+
+private:
+    mutable std::mutex    mutex_;
+    std::function<void()> cancel_callback_;
+};
+
+using HiddenStateCaptureReservationPtr = std::shared_ptr<HiddenStateCaptureReservation>;
+// Success must carry an active reservation; failures never represent an admitted request.
+using HiddenStateCaptureAdmissionResult = ErrorResult<HiddenStateCaptureReservationPtr>;
+
 class ModelBase {
 public:
     virtual ~ModelBase() = default;
+    virtual ServingDeviceHealthPtr servingDeviceHealth() const {
+        return nullptr;
+    }
     /** Runs this model instance; a partitioned target executes only its local stage. */
     virtual GptModelOutputs forward(const GptModelInputs& inputs) = 0;
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
-    virtual void releaseBuffers(std::optional<torch::Stream> consumer_stream) { releaseBuffers(); }
-    virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
-    // Cancel speculative preparation when scheduling selects a different batch.
-    virtual void                       discardPreparedAttentionInputs() noexcept {}
-    virtual std::optional<std::string> takeDeferredHiddenStateCaptureError() {
+    virtual void releaseBuffers(std::optional<torch::Stream> consumer_stream) {
+        releaseBuffers();
+    }
+    virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
+    }
+    virtual void prepareAttentionInputs(const GptModelInputs& inputs) {}
+    // Cancel speculative preparation when scheduling selects a different batch.
+    virtual void discardPreparedAttentionInputs() noexcept {}
+    virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
+                                                                           int64_t /*valid_tokens*/) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "model does not support hidden-state capture"};
     }
 
     // Refresh only kv_cache_kernel_block_id-dependent state on a previously-
@@ -314,7 +379,6 @@ public:
     virtual std::string settleSpeculativeTargetVerdict() {
         return {};
     }
-
     // Optional spec-decode hand-off: target model exposes the pre-output-projection
     // residual buffer (DSv4: pre-``hc_head`` ``[T, hc*D]``) so MtpExecutor can
     // normalize it into ``GptModelOutputs::all_hidden_states`` instead of the
@@ -351,9 +415,8 @@ public:
         return torch::Tensor();
     }
 
-    rtp_llm::Weights            weights_;
-    rtp_llm::OverallExpertStats overall_expert_stats_;
-    size_t                      model_id_ = 0;
+    rtp_llm::Weights weights_;
+    size_t           model_id_ = 0;
 };
 
 }  // namespace rtp_llm

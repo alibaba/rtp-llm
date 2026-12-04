@@ -74,14 +74,17 @@ def _build_qwen4_geometry_ple(page_size: int, num_blocks: int = 32, seed: int = 
     nn.Module.__init__(model)
     model.ple_layers = nn.ModuleDict({"1": ple})
     model.kv_cache = _Cache()
+    model.layer_num = 2
     model.config = SimpleNamespace(
-        special_tokens=SimpleNamespace(eos_token_id=9),
         is_mtp=False,
+        num_layers=2,
+        special_tokens=SimpleNamespace(eos_token_id=9),
     )
     model.parallelism_config = SimpleNamespace(
+        pp_size=1,
         prefill_cp_config=SimpleNamespace(
             is_enabled=lambda: False, is_prefill_enabled=lambda: False
-        )
+        ),
     )
     return model, ple, state_base
 

@@ -14,6 +14,26 @@
 
 namespace rtp_llm {
 
+bool hasRealPdPrefillRequest(const GptModelInputs& inputs) {
+    if (inputs.skip_run || inputs.warmup || inputs.is_fake_stream || inputs.is_target_verify || inputs.is_draft_extend
+        || !inputs.input_lengths.defined() || inputs.input_lengths.dim() != 1 || !inputs.sequence_lengths.defined()
+        || inputs.sequence_lengths.dim() != 1) {
+        return false;
+    }
+
+    const auto  context_batch_size = inputs.input_lengths.size(0) - inputs.sequence_lengths.size(0);
+    const auto& pd_flags           = inputs.request_pd_separation;
+    if (context_batch_size <= 0 || !pd_flags.defined() || !pd_flags.device().is_cpu() || pd_flags.dim() != 1
+        || pd_flags.scalar_type() != torch::kBool || !pd_flags.is_contiguous()
+        || pd_flags.numel() != context_batch_size) {
+        return false;
+    }
+
+    // Startup preRuns can reach the Prefill executor with real-shaped inputs and PD disabled per request.
+    const auto* flags = pd_flags.data_ptr<bool>();
+    return std::any_of(flags, flags + context_batch_size, [](bool pd_enabled) { return pd_enabled; });
+}
+
 namespace {
 
 struct KvBlockTableShapeHint {
@@ -228,6 +248,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.shutdown, GptModelInputControlFlag::kControlShutdown);
     encode_flag(inputs.is_fake_stream, GptModelInputControlFlag::kControlFakeStream);
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
+    encode_flag(inputs.uniform_verify_lengths && inputs.is_target_verify,
+                GptModelInputControlFlag::kControlUniformVerify);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
@@ -392,8 +414,11 @@ void tpSyncModelInputs(GptModelInputs&                                   inputs,
         const bool refresh_cache = shape_hints_ptr[GptModelInputIndex::modelControlFlags] & kControlRefreshReusedCache;
         const bool lm_head_argmax_only =
             (shape_hints_ptr[GptModelInputIndex::modelControlFlags] & kControlLmHeadArgmaxOnly) != 0;
+        const bool uniform_verify_lengths =
+            (shape_hints_ptr[GptModelInputIndex::modelControlFlags] & kControlUniformVerify) != 0;
         reuse_local_inputs(inputs, !refresh_cache);
-        inputs.lm_head_argmax_only = lm_head_argmax_only;
+        inputs.lm_head_argmax_only    = lm_head_argmax_only;
+        inputs.uniform_verify_lengths = uniform_verify_lengths;
         if (refresh_cache) {
             RTP_LLM_PROFILE_SCOPE("model_inputs.refresh_reused_cache");
             const auto groups         = shape_hints_ptr[GptModelInputIndex::kvCacheGroupNum];
@@ -463,6 +488,7 @@ void tpSyncModelInputs(GptModelInputs&                                   inputs,
     inputs.shutdown                  = has_flag(GptModelInputControlFlag::kControlShutdown);
     inputs.is_fake_stream            = has_flag(GptModelInputControlFlag::kControlFakeStream);
     inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
+    inputs.uniform_verify_lengths    = has_flag(GptModelInputControlFlag::kControlUniformVerify);
     inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
     inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);

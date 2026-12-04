@@ -1,3 +1,8 @@
+load(
+    "@rtp_cuda13_profile//:cuda13_requirements.bzl",
+    "CUDA13_ARM_REQUIREMENTS_LOCK",
+    "CUDA13_X86_REQUIREMENTS_LOCK",
+)
 load("@rules_python//python:pip.bzl", "package_annotation", "pip_parse")
 
 # Index selection is caller-injected, never file content. Locks carry no
@@ -64,6 +69,32 @@ CUDA13_ANNOTATIONS = {
     # rules_python omits RECORD by default; retain it for the compiler integrity check.
     "nvidia-cutlass-dsl-libs-cu13": package_annotation(data = [":dist_info"]),
 }
+CUDA13_ANNOTATIONS["deep-gemm"] = package_annotation(
+    whl_patches = {
+        "@rtp_llm//patches/deep_gemm:0002-normal-gemm-pdl-trigger.patch": json.encode({
+            "whls": [
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+            ],
+            "patch_strip": 1,
+        }),
+        "@rtp_llm//patches/deep_gemm:0003-dsv41-swa-kv-numerical-boundaries.patch": json.encode({
+            "whls": [
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+            ],
+            "patch_strip": 1,
+        }),
+    },
+)
+CUDA13_ANNOTATIONS["flash-attn-4"] = package_annotation(
+    whl_patches = {
+        "@rtp_llm//patches/flash_attn4:0001-quack-packed-sub.patch": json.encode({
+            "whls": ["flash_attn_4-4.0.0b21-py3-none-any.whl"],
+            "patch_strip": 1,
+        }),
+    },
+)
 
 def pip_deps():
     pip_parse(
@@ -117,7 +148,7 @@ def pip_deps():
     pip_parse(
         name = "pip_gpu_cuda13_torch",
         annotations = CUDA13_ANNOTATIONS,
-        requirements_lock = "@rtp_pip_deps//:requirements_lock_torch_gpu_cuda13.txt",
+        requirements_lock = CUDA13_X86_REQUIREMENTS_LOCK,
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS + ["--quiet"],
         envsubst = PIP_INDEX_ENVSUBST,
@@ -139,7 +170,7 @@ def pip_deps():
     pip_parse(
         name = "pip_cuda13_arm_torch",
         annotations = CUDA13_ANNOTATIONS,
-        requirements_lock = "@rtp_pip_deps//:requirements_lock_cuda13_arm.txt",
+        requirements_lock = CUDA13_ARM_REQUIREMENTS_LOCK,
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,
         envsubst = PIP_INDEX_ENVSUBST,

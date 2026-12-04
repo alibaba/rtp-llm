@@ -310,8 +310,12 @@ struct PyContextParallelParams {
 struct PyAttentionInputs {
     bool          is_prefill{false};
     bool          is_target_verify{false};
+    bool          uniform_verify_lengths{false};
+    // Capture output set by a backend that groups multiple queries per page-table row.
+    bool                                       requires_uniform_verify_lengths{false};
     bool          is_draft_extend{false};
     std::optional<rtp_llm::LinearReplayInputs> linear_replay;
+    bool          is_packed_target_verify{false};
     torch::Tensor prefix_lengths;
     torch::Tensor sequence_lengths;
     torch::Tensor input_lengths;
@@ -332,6 +336,9 @@ struct PyAttentionInputs {
     torch::Tensor cu_seqlens_device;
     torch::Tensor cu_kv_seqlens_device;  // device only (no host mirror needed)
     torch::Tensor decode_cu_seqlens;
+    // Exact host KV total, or -1 when a model explicitly supports device-only
+    // attention metadata. In that case cu_kv_seqlens_device's live tail is
+    // authoritative; CUDA graph padding consumes that device value directly.
     int           context_total_kv_length = 0;
     int           total_tokens            = 0;
     torch::Tensor padding_offset;
@@ -395,14 +402,25 @@ struct PyModelInputs {
     AttentionInputsByTag attention_inputs_by_tag;
     BertEmbeddingInputs  bert_embedding_inputs;
     torch::Tensor        engram_token_windows;
-    bool                 need_all_logits        = true;
-    bool                 need_all_hidden_states = true;
+    // CP-local CPU history owned by normal prefill; undefined for decode and graphs.
+    torch::Tensor engram_token_windows_host;
+    bool          need_all_logits        = true;
+    bool          need_all_hidden_states = true;
 
     // Internal homogeneous-batch signal; not part of the Generate RPC/config surface.
     bool capture_hidden_states = false;
+    void (*prefill_layer_progress)(int) = nullptr;
 
     /** PP boundary tensors received from the upstream stage; empty under pp_size=1. */
     PPIntermediates pp_intermediates;
+
+    // Fixed-address int32 [layers, local_experts] accumulators; undefined when monitoring is disabled.
+    torch::Tensor expert_token_counts;
+
+    // Optional aliases to host metadata retained by the input owner. Encoder
+    // scheduling can consume these without synchronizing device tensors.
+    torch::Tensor input_ids_host;
+    torch::Tensor text_tokens_mask_host;
 
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
@@ -410,15 +428,24 @@ struct PyModelInputs {
 };
 
 struct PyModelOutputs {
+    // Canonical final hidden states consumed by LM head/sampler/response.
     torch::Tensor hidden_states;
     // Native graph-owned ordinary MTP proposal, [batch, remaining draft steps].
     torch::Tensor draft_token_ids;
+    // Optional packed auxiliary payload consumed only by the capture side path.
+    std::optional<torch::Tensor> captured_hidden_states;
+    // Recoverable capture-only diagnostic. Canonical serving output remains valid.
+    std::optional<std::string> capture_error;
     // Optional model-side features consumed by speculative decoders.  This is
     // a first-class forward output because CUDA graph replay does not execute
     // Python and therefore cannot safely recover it from mutable model state.
     torch::Tensor mtp_target_hidden_states;
     /** PP boundary tensors returned by non-last stages; empty on the last stage. */
     PPIntermediates pp_intermediates;
+    // Optional V4.1 confidence-head hidden contribution: CUDA FP32 [B*gamma, 1],
+    // computed from pre-norm proposal hidden. The sampler adds the Markov term.
+    // Explicit output ownership lets CUDA graph replay return current values.
+    torch::Tensor dspark_confidence_hidden_logits;
 
     PyModelOutputs() = default;
 
@@ -426,6 +453,13 @@ struct PyModelOutputs {
 
     PyModelOutputs(torch::Tensor hidden_states, torch::Tensor mtp_target_hidden_states):
         hidden_states(std::move(hidden_states)), mtp_target_hidden_states(std::move(mtp_target_hidden_states)) {}
+
+    PyModelOutputs(torch::Tensor hidden_states,
+                   torch::Tensor mtp_target_hidden_states,
+                   torch::Tensor dspark_confidence_hidden_logits):
+        hidden_states(std::move(hidden_states)),
+        mtp_target_hidden_states(std::move(mtp_target_hidden_states)),
+        dspark_confidence_hidden_logits(std::move(dspark_confidence_hidden_logits)) {}
 };
 
 void registerPyOpDefs(pybind11::module& m);

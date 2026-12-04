@@ -3,6 +3,8 @@
 
 #include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
 
+#include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
+
 #include "absl/status/statusor.h"
 #include "autil/TimeUtility.h"
 #include "kmonitor/client/MetricsReporter.h"
@@ -19,10 +21,11 @@
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include <atomic>
 #include <condition_variable>
-#include <iterator>
-#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -30,6 +33,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace rtp_llm {
 
@@ -114,6 +118,7 @@ struct StreamSpecUpdateInfo {
     torch::Tensor top_logprobs;
     int32_t       logprobs_offset = 0;
     int           kv_ready_token_count = -1;
+    int64_t verified_draft_tokens = -1;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -184,6 +189,17 @@ public:
         return stream_magic_ == STREAM_MAGIC;
     }
 
+    // Request intent used to check capture eligibility before admission.
+    bool requiresFullContextForHiddenStateCapture() const;
+    bool isHiddenStateCaptureCandidate() const;
+    bool canExecuteReservedHiddenStateCapture() const;
+    bool hasHiddenStateCaptureReservation() const;
+    // Installed before scheduling; a non-owner marker is not publisher admission.
+    void setHiddenStateCaptureReservation(HiddenStateCaptureReservationPtr reservation, bool owns_admission = true);
+    // Rejection before scheduling, executor-side failure, or final resource release only.
+    // An RPC cancelling a scheduled stream must reportError, not revoke a token mid-forward.
+    void cancelHiddenStateCapture() const;
+
 public:
     void setIsFakeStream(bool is_fake) {
         is_fake_stream_ = is_fake;
@@ -251,7 +267,7 @@ public:
 
     // Only used in C++ world.
     int                  reuseBlockSize() const;
-    void                 fakeInitKVBlock(size_t reserved_blocks = 0);
+    void                 fakeInitKVBlock(size_t reserved_blocks = 0, BlockIdxType block_id = 0);
     virtual absl::Status initKVBlock();
     virtual absl::Status incrKVBlock();
     virtual void         releaseResource();
@@ -534,6 +550,9 @@ public:
     const std::vector<int32_t>& speculativeAcceptedTokensPerPos() const {
         return speculative_accepted_tokens_per_pos_;
     }
+    int64_t speculativeVerifiedDraftTokens() const {
+        return speculative_verified_draft_tokens_;
+    }
 
     void setLogProbs(const torch::Tensor& token_logprobs,
                      const torch::Tensor& top_logprob_token_ids,
@@ -577,6 +596,9 @@ public:
         last_hidden_states_ = std::move(hidden_states);
     };
     torch::Tensor        getSoftmaxProbs();
+    torch::Tensor        getTokenLogProbs() const;
+    torch::Tensor        getTopLogprobTokenIds() const;
+    torch::Tensor        getTopLogProbs() const;
     StreamCacheResource& streamCacheResource();
     void                 setPerfTest(bool perf_test_);
     bool                 isPerfTest() const {
@@ -754,6 +776,8 @@ public:
         return sampling_state_.logits_processors;
     }
 
+    bool xgrammarUpdateTimedOut() const;
+
     at::Generator getGenerator() {
         return sampling_state_.generator;
     }
@@ -797,6 +821,7 @@ public:
         uint64_t      epoch = 0;
         torch::Tensor accept_len_gpu;
         torch::Tensor accept_tokens_gpu;
+        torch::Tensor selected_target_token_gpu;
         torch::Tensor next_seq_len_gpu;
         // Position tuple of the next round's newest committed token. MTP
         // carries this beside next_seq_len so draft and MRoPE/DSpARK target-verify
@@ -831,6 +856,16 @@ public:
         int next_seq_len_upper_bound = -1;
         std::shared_ptr<const MtpDecodeBatchState> batch;
         int64_t                                    batch_row = -1;
+        // Opt-in from the V4.1 TP1 decode executor. The stream additionally
+        // verifies the retained SWA tail against this round's maximum advance.
+        bool allow_async_cache_reservation = false;
+        int  max_mtp_advance               = 0;
+        // Immutable pinned sources for an asynchronously published grown table.
+        std::vector<torch::Tensor> cache_snapshot_host_buffers;
+        // The MTP executor materializes these immutable host snapshots at its
+        // batch boundary, before constructing StreamGroups or reading pages.
+        bool batch_cache_snapshot_upload   = false;
+        bool cache_snapshot_upload_pending = false;
     };
 
     uint64_t setMtpAsyncDeviceState(MtpAsyncDeviceState state) {
@@ -928,12 +963,25 @@ public:
         has_cache_snapshot = hasMtpCacheSnapshot(mtp_async_state_);
         return mtp_async_state_.batch;
     }
+    bool canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDeviceState& state) const;
+    // Called under the stream mutex; cache-key reads and host table updates
+    // must not race specUpdate. Preserves every non-table field and the epoch.
+    absl::Status reserveMtpCacheFromUpperBound(const MtpAsyncDeviceState& state);
+    static void  flushMtpCacheSnapshotUploads(const std::list<std::shared_ptr<GenerateStream>>& streams,
+                                              std::optional<torch::Stream> upload_stream = std::nullopt);
+    bool         replaceMtpCacheSnapshot(uint64_t                   expected_epoch,
+                                         torch::Tensor              physical,
+                                         torch::Tensor              kernel,
+                                         std::vector<torch::Tensor> host_buffers,
+                                         bool                       upload_pending = false);
     // Allocation changes only page mappings. The immutable token/hidden-state
     // continuation remains valid for the same ordered batch after a table refresh.
     void clearMtpCacheSnapshot(bool retain_batch = false) {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         mtp_async_state_.next_kv_cache_block_id_gpu        = torch::Tensor();
         mtp_async_state_.next_kv_cache_kernel_block_id_gpu = torch::Tensor();
+        mtp_async_state_.cache_snapshot_upload_pending     = false;
+        mtp_async_state_.cache_snapshot_host_buffers.clear();
         mtp_cache_snapshot_needs_host_regather_            = false;
         if (!retain_batch) {
             mtp_async_state_.batch.reset();
@@ -1139,6 +1187,11 @@ protected:
     void reportMetricOnce();
 
 protected:
+    bool hasFullContextCaptureGeometry() const;
+    HiddenStateCaptureReservationPtr hidden_state_capture_reservation_;
+    // Latched at admission. KV release can run after submission or cancellation.
+    bool bypass_cache_for_admitted_capture_ = false;
+
     uint64_t                              stream_magic_ = STREAM_MAGIC;
     std::shared_ptr<GenerateInput>        generate_input_;
     std::shared_ptr<GenerateStateMachine> generate_status_;
@@ -1204,6 +1257,7 @@ protected:
     int  max_chunk_size_      = 0;
     bool chunk_advanced_      = false;
     bool warmup_chunk_window_ = false;
+    int64_t speculative_verified_draft_tokens_ = 0;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
     bool    prefill_independent_block_pools_ = false;
     int     prefill_writeback_first_use_length_ = 0;

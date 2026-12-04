@@ -25,9 +25,8 @@ def use_nvfp4_tensor_parallel(config) -> bool:
         (online or mixed_nvfp4)
         and config.tp_size == 2
         and config.ep_size == 1
-        and pc.world_size == 2
+        and pc.world_size == pc.pp_size * config.tp_size
         and pc.dp_size == 1
-        and pc.pp_size == 1
         and not pc.prefill_cp_config.is_enabled()
         and not pc.prefill_cp_config.is_prefill_enabled()
         and pc.get_ffn_tp_size() == 2
