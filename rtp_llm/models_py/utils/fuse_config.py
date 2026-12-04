@@ -32,4 +32,9 @@ if TYPE_CHECKING:
 
 def fuse_kernels_enabled(hw_kernel_config: Optional[HWKernelConfig] = None) -> bool:
     """Read the resolved fusion policy, defaulting to enabled."""
-    return hw_kernel_config is None or hw_kernel_config.enable_fuse_kernels
+    if hw_kernel_config is None:
+        return True
+    try:
+        return bool(hw_kernel_config.enable_fuse_kernels)
+    except AttributeError:
+        return True

@@ -12,8 +12,8 @@ import torch.distributed as dist
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import KernelTuningConfig
-from rtp_llm.device.device_impl import RocmImpl
 from rtp_llm.models_py.kernel_tuning import configure_kernel_tuning
+from rtp_llm.models_py.quant_methods.moe_layout import prepare_moe_weight_layout
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
@@ -92,35 +92,22 @@ def _parallelism_config(rank: int) -> ParallelismConfig:
 
 
 def _build_executor(rank: int, device: torch.device) -> RocmExpertsFp8PerChannel:
-    runtime_device = RocmImpl.__new__(RocmImpl)
     w1_quantized, w1_scale = _quantize_per_channel(
         (_EXPERTS, 2 * _LOCAL_INTER_SIZE, _HIDDEN_SIZE), 1000 + rank, device
     )
     w2_quantized, w2_scale = _quantize_per_channel(
         (_EXPERTS, _HIDDEN_SIZE, _LOCAL_INTER_SIZE), 2000 + rank, device
     )
-    w1_quantized = runtime_device.cat_0(
-        [
-            w1_quantized[:, _LOCAL_INTER_SIZE:, :],
-            w1_quantized[:, :_LOCAL_INTER_SIZE, :],
-        ],
-        dim=1,
-    )
-    w1_scale = torch.cat(
-        [
-            w1_scale[:, _LOCAL_INTER_SIZE:, :],
-            w1_scale[:, :_LOCAL_INTER_SIZE, :],
-        ],
-        dim=1,
-    )
     weights = {
-        W.moe_w1: runtime_device.shuffle_moe_weight(
-            w1_quantized, w1_quantized.dtype, W.moe_w1
+        W.moe_w1: prepare_moe_weight_layout(
+            w1_quantized, projection="gate_up", is_scale=False, gate_first=True
         ),
-        W.moe_w2: runtime_device.shuffle_moe_weight(
-            w2_quantized, w2_quantized.dtype, W.moe_w2
+        W.moe_w2: prepare_moe_weight_layout(
+            w2_quantized, projection="down", is_scale=False
         ),
-        W.moe_s1: runtime_device.shuffle_moe_weight(w1_scale, w1_scale.dtype, W.moe_s1),
+        W.moe_s1: prepare_moe_weight_layout(
+            w1_scale, projection="gate_up", is_scale=True, gate_first=True
+        ),
         W.moe_s2: w2_scale,
     }
 

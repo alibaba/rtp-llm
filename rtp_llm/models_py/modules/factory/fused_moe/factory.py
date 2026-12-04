@@ -3,6 +3,7 @@
 Uses strategy pattern to simplify FusedMoe creation logic.
 """
 
+from collections.abc import Mapping
 from typing import Dict, Optional
 
 import torch
@@ -51,10 +52,14 @@ class FusedMoeFactory:
         Raises:
             ValueError: If no suitable strategy is found or configuration is not supported
         """
-        logical_to_physical = weights[W.log2phy] if W.log2phy in weights else None
-        logical_count = (
-            weights[W.logic_expert_cnt] if W.logic_expert_cnt in weights else None
-        )
+        if issubclass(type(weights), Mapping):
+            logical_to_physical = weights[W.log2phy] if W.log2phy in weights else None
+            logical_count = (
+                weights[W.logic_expert_cnt] if W.logic_expert_cnt in weights else None
+            )
+        else:
+            logical_to_physical = None
+            logical_count = None
         if (logical_to_physical is None) != (logical_count is None):
             raise ValueError("EPLB requires both log2phy and logic_expert_cnt")
         strategy = self.registry.get_strategy(config)

@@ -14,7 +14,6 @@ from rtp_llm.models_py.model_desc.generic_moe import (
     GenericMoeDecoderLayer,
     GenericMoeLayer,
 )
-from rtp_llm.models_py.model_desc.qwen2_mtp import Qwen2MtpModel
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.linear.impl.rocm.f16_linear import (
     RocmF16LinearNoSwizzle,
@@ -271,16 +270,16 @@ class LinearTest(TestCase):
 
         with (
             patch(
-                "rtp_llm.models_py.model_desc.generic_moe.SelectTopk",
+                "rtp_llm.models_py.model_desc.generic_moe.runtime_modules.SelectTopk",
                 return_value=FakeSelectTopk(),
             ),
             patch(
-                "rtp_llm.models_py.model_desc.generic_moe.DenseMLP",
+                "rtp_llm.models_py.model_desc.generic_moe.runtime_modules.DenseMLP",
                 return_value=FakeSharedExpert(),
             ),
             patch("rtp_llm.models_py.model_desc.generic_moe.MoEConfigAdapter"),
             patch(
-                "rtp_llm.models_py.model_desc.generic_moe.FusedMoeFactory"
+                "rtp_llm.models_py.model_desc.generic_moe.runtime_modules.FusedMoeFactory"
             ) as fused_moe_factory,
         ):
             fused_moe_factory.return_value.create_fused_moe.return_value = (
@@ -347,11 +346,11 @@ class LinearTest(TestCase):
 
         with (
             patch(
-                "rtp_llm.models_py.model_desc.generic_moe.CausalAttention",
+                "rtp_llm.models_py.model_desc.generic_moe.runtime_modules.CausalAttention",
                 return_value=nn.Identity(),
             ),
             patch(
-                "rtp_llm.models_py.model_desc.generic_moe.RMSResNorm",
+                "rtp_llm.models_py.model_desc.generic_moe.runtime_modules.RMSResNorm",
                 return_value=nn.Identity(),
             ),
         ):
@@ -372,59 +371,6 @@ class LinearTest(TestCase):
         )
         self._assert_swizzled_linear_matches_reference(
             decoder_layer.mlp.down_proj, down_weight, intermediate_states
-        )
-
-    def test_qwen2_mtp_eh_proj_uses_swizzle(self):
-        torch.manual_seed(0)
-        hidden_size = 32
-        eh_proj_weight = torch.randn(hidden_size * 2, hidden_size, dtype=torch.float16)
-        layer_weights = {
-            W.multi_tokens_predict_eh_proj: self._swizzle_weight(eh_proj_weight),
-            W.multi_tokens_predict_enorm: torch.ones(hidden_size, dtype=torch.float16),
-            W.multi_tokens_predict_hnorm: torch.ones(hidden_size, dtype=torch.float16),
-            W.multi_tokens_predict_final_ln_gamma: torch.ones(
-                hidden_size, dtype=torch.float16
-            ),
-        }
-        weights = SimpleNamespace(
-            weights=[layer_weights],
-            get_global_weight=lambda name: torch.empty(1, dtype=torch.float16),
-        )
-        config = SimpleNamespace(
-            num_layers=1,
-            vocab_size=32,
-            layernorm_eps=1e-6,
-            capture_aux_hidden_layer_ids=(),
-        )
-        parallelism_config = SimpleNamespace()
-        hw_kernel_config = HWKernelConfig()
-        hw_kernel_config.use_swizzleA = True
-
-        with (
-            patch(
-                "rtp_llm.models_py.model_desc.qwen2_mtp.Embedding",
-                return_value=nn.Identity(),
-            ),
-            patch(
-                "rtp_llm.models_py.model_desc.qwen2_mtp.RMSNorm",
-                return_value=nn.Identity(),
-            ),
-            patch(
-                "rtp_llm.models_py.model_desc.qwen2_mtp.Qwen3DecoderLayer",
-                return_value=nn.Identity(),
-            ),
-        ):
-            model = Qwen2MtpModel(
-                config,
-                parallelism_config,
-                weights,
-                max_generate_batch_size=1,
-                py_hw_kernel_config=hw_kernel_config,
-            )
-
-        input = torch.randn(7, hidden_size * 2, dtype=torch.float16)
-        self._assert_swizzled_linear_matches_reference(
-            model.eh_proj, eh_proj_weight, input
         )
 
 

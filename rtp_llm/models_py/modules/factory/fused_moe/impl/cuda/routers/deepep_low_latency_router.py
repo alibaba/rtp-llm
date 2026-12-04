@@ -6,7 +6,6 @@ from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
 from rtp_llm.models_py.distributed.deepep_wrapper import (
     DeepEPMode,
     DeepEPWrapper,
-    DeepepWrapperConfig,
 )
 from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import is_deep_gemm_e8m0_used
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
@@ -70,15 +69,8 @@ class DeepEpLowLatencyRouter(FusedMoeDataRouter):
 
         # DeepEpLowLatency-specific initialization
         self._num_experts = config.physical_expert_num
-        self._ll_num_max_token_per_rank = (
-            DeepepWrapperConfig.calc_low_latency_max_token_per_rank(
-                config.ll_num_max_token, config.tp_size, config.quant_config
-            )
-        )
-        deepep_config = DeepepWrapperConfig.from_config_adapter(
-            self.config, self._ll_num_max_token_per_rank
-        )
-        wrapper = DeepEPWrapper.get_instance(deepep_config)
+        wrapper = DeepEPWrapper.get_instance(self.config)
+        self._ll_num_max_token_per_rank = wrapper.ll_num_max_token_per_rank
         assert (
             wrapper.mode == DeepEPMode.LOW_LATENCY
         ), "DeepEP mode should be LOW_LATENCY"

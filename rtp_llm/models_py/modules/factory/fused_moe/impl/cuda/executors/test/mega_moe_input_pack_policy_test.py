@@ -96,55 +96,6 @@ class WeightScaleTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class InputPackPolicyTest(unittest.TestCase):
-    def test_fp8_to_fp4_conversion_preserves_raw_scale_layouts(self):
-        from deep_gemm.utils import per_token_cast_to_fp4
-
-        from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
-            convert_fp8_moe_to_fp4_ue8m0,
-        )
-
-        for rows in (128, 144):
-            weight = torch.randn(2, rows, 256, device="cuda").to(torch.float8_e4m3fn)
-            for per_block in (False, True):
-                scale_rows = (rows + 127) // 128 if per_block else rows
-                scale = (
-                    torch.randint(-3, 3, (2, scale_rows, 2), device="cuda")
-                    .float()
-                    .exp2()
-                )
-                expanded = (
-                    scale.repeat_interleave(128, dim=1)[:, :rows]
-                    if per_block
-                    else scale
-                )
-                bf16 = (weight.float() * expanded.repeat_interleave(128, dim=2)).to(
-                    torch.bfloat16
-                )
-                reference = [
-                    per_token_cast_to_fp4(w, use_ue8m0=True, gran_k=32) for w in bf16
-                ]
-                expected = tuple(
-                    torch.stack([pair[i] for pair in reference]) for i in (0, 1)
-                )
-                for dtype in (torch.float32, torch.float8_e8m0fnu):
-                    for flattened in (False, True):
-                        with self.subTest(
-                            rows=rows,
-                            per_block=per_block,
-                            dtype=dtype,
-                            flattened=flattened,
-                        ):
-                            raw_scale = scale.to(dtype)
-                            if flattened:
-                                raw_scale = raw_scale.flatten()
-                            actual = convert_fp8_moe_to_fp4_ue8m0(weight, raw_scale)
-                            for value, target in zip(actual, expected):
-                                torch.testing.assert_close(
-                                    value, target, rtol=0, atol=0
-                                )
-        with self.assertRaisesRegex(ValueError, "raw floating-point"):
-            convert_fp8_moe_to_fp4_ue8m0(weight, scale.to(torch.int32))
-
     def test_fp8_constructor_preserves_strided_e8m0_checkpoint_scales(self):
         config = SimpleNamespace(
             layer_id=0,

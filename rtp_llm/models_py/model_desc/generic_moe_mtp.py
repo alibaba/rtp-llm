@@ -1,12 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.kernels.cuda.mtp_frontend import native, try_mtp_frontend
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.models_py.model_desc.glm5 import Glm5ModelBase
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
@@ -16,8 +18,10 @@ from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
 )
 from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 from rtp_llm.ops import MoeConfig, ParallelismConfig, RoleType
-from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 
 _MTP_INDEXER_ROLE_NORMAL = 0
 _MTP_INDEXER_ROLE_SEED = 1
@@ -69,15 +73,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
             weights.global_weights[W.multi_tokens_predict_hnorm],
             eps=model_config.layernorm_eps,
         )
-        self._mtp_frontend_native = (
-            native()
-            if model_config.model_type in ("glm_5", "glm_5_mtp")
-            and parallelism_config.role_type == RoleType.DECODE
-            and parallelism_config.get_attn_tp_size() == 1
-            and fuse_kernels_enabled(py_hw_kernel_config)
-            and (py_hw_kernel_config is None or py_hw_kernel_config.glm5_eh_fusion)
-            else None
-        )
+        self._mtp_frontend_native = self._resolve_mtp_frontend_native()
         self.fc = LinearFactory.create_linear_from_weights(
             weights.global_weights, W.multi_tokens_predict_eh_proj
         )
@@ -87,21 +83,42 @@ class GenericMoeMTPModel(Glm5ModelBase):
             weights.global_weights[W.multi_tokens_predict_final_ln_gamma],
             eps=model_config.layernorm_eps,
         )
-        topk = int(model_config.attn_config.indexer_topk)
+        self._init_mtp_indexer_state(
+            max_generate_batch_size, weights.global_weights[W.multi_tokens_predict_enorm].device
+        )
+
+    def _resolve_mtp_frontend_native(self):
+        if (
+            self.config.model_type not in ("glm_5", "glm_5_mtp")
+            or self.parallelism_config.role_type != RoleType.DECODE
+            or self.parallelism_config.get_attn_tp_size() != 1
+            or not fuse_kernels_enabled(self.py_hw_kernel_config)
+        ):
+            return None
+        if self.py_hw_kernel_config is not None:
+            try:
+                eh_fusion = self.py_hw_kernel_config.glm5_eh_fusion
+            except AttributeError:
+                eh_fusion = True
+            if not eh_fusion:
+                return None
+        return native()
+
+    def _init_mtp_indexer_state(self, max_generate_batch_size, buffer_device):
+        topk = int(self.config.attn_config.indexer_topk)
         self._mtp_indexer_share_enabled = _mtp_indexer_share_active(
-            model_config, parallelism_config, self.layer_num, topk
+            self.config, self.parallelism_config, self.layer_num, topk
         )
         self._mtp_indexer_role = _MTP_INDEXER_ROLE_NORMAL
-        buffer_device = weights.global_weights[W.multi_tokens_predict_enorm].device
         buffer_shape = (
             (max_generate_batch_size, topk)
             if self._mtp_indexer_share_enabled
             else (0, 0)
         )
-        self._mtp_shared_topk_indices = torch.zeros(
-            buffer_shape,
-            dtype=torch.int32,
-            device=buffer_device,
+        self.register_buffer(
+            "_mtp_shared_topk_indices",
+            torch.zeros(buffer_shape, dtype=torch.int32, device=buffer_device),
+            persistent=False,
         )
 
     def clone_for_cuda_graph(
@@ -159,6 +176,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
             role if self._mtp_indexer_share_enabled else _MTP_INDEXER_ROLE_NORMAL
         )
 
+    @torch.inference_mode()
     def load_mtp_indexer_topk(self, topk_indices: torch.Tensor) -> None:
         if not self._mtp_indexer_share_enabled:
             return
@@ -286,14 +304,22 @@ class GenericMoeMTPModel(Glm5ModelBase):
             if reuse_topk_indices
             else None
         )
+        try:
+            expert_token_counts = inputs.expert_token_counts
+        except AttributeError:
+            expert_token_counts = None
+        try:
+            prefill_layer_progress = inputs.prefill_layer_progress
+        except AttributeError:
+            prefill_layer_progress = None
         result = self._forward_decoder_layers(
             hidden_states,
             fmha_impl,
             prev_topk_indices,
             force_reuse_topk_indices=reuse_topk_indices,
-            expert_token_counts=inputs.expert_token_counts,
+            expert_token_counts=expert_token_counts,
             residual=residual,
-            layer_progress=inputs.prefill_layer_progress,
+            layer_progress=prefill_layer_progress,
         )
 
         if (
@@ -307,6 +333,8 @@ class GenericMoeMTPModel(Glm5ModelBase):
 
         hidden_states, _ = self.norm(result.hidden_states, result.residual)
         self.capture_cp_mtp_hidden(hidden_states)
+        from rtp_llm.ops.compute_ops import PyModelOutputs
+
         return PyModelOutputs(hidden_states)
 
     def _mask_position_zero_embeddings(
