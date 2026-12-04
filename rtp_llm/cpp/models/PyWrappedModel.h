@@ -618,11 +618,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 #if USING_ROCM
         const char* verify_env = std::getenv("RTP_LLM_ROCM_BF16_VERIFY_HEAD");
         if (!verify_head_packed_.defined() && verify_env && std::string(verify_env) == "1" && is_target_verify_decode
-            && params.sp_config.type == SP_TYPE_MTP && params.parallelism_config.role_type == RoleType::DECODE && params.parallelism_config.tp_size == 2
+            && params.sp_config.type == SP_TYPE_MTP
+            && (params.parallelism_config.role_type == RoleType::DECODE
+                || params.parallelism_config.role_type == RoleType::PDFUSION)
             && weights_.lm_head && weights_.lm_head->kernel.defined()
             && py::str(py_instance.attr("__class__").attr("__module__")).cast<std::string>().rfind("atom.", 0) == 0) {
             const auto& w = weights_.lm_head->kernel;
-            if (w.scalar_type() == torch::kBFloat16 && w.dim() == 2 && w.size(0) == 124160 && w.size(1) == 2560) {
+            if (w.scalar_type() == torch::kBFloat16 && w.dim() == 2 && w.size(0) >= 128 && (w.size(0) % 128 == 0)
+                && w.size(1) >= 64 && (w.size(1) % 64 == 0)) {
                 py::gil_scoped_acquire gil;
                 auto packed = py::module_::import("rtp_llm.models_py.kernels.rocm.bf16_verify_head")
                                   .attr("pack_bf16_verify_head")(w);
@@ -637,14 +640,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             && (graph_params.role == CudaGraphRole::DECODE || graph_params.role == CudaGraphRole::MTP_DRAFT_PREFILL)
             && (params.parallelism_config.role_type == RoleType::DECODE
                 || params.parallelism_config.role_type == RoleType::PDFUSION)
-            && params.parallelism_config.tp_size == 2
             && py::str(py_instance.attr("__class__").attr("__module__")).cast<std::string>().rfind("atom.", 0) == 0;
         if (!draft_fp8_weight_.defined() && is_atom_draft_decode_role && weights_.lm_head
             && weights_.lm_head->kernel.defined()) {
             const char* enable = std::getenv("RTP_LLM_ROCM_DRAFT_PTPC_LM_HEAD");
             if (!enable || std::string(enable) != "0") {
                 const auto& w = weights_.lm_head->kernel;
-                if (w.scalar_type() == torch::kBFloat16 && w.dim() == 2 && w.size(0) == 124160 && w.size(1) == 2560) {
+                if (w.scalar_type() == torch::kBFloat16 && w.dim() == 2 && w.size(0) >= 64 && (w.size(0) % 64 == 0)
+                    && w.size(1) >= 64 && (w.size(1) % 64 == 0)) {
                     py::gil_scoped_acquire gil;
                     auto head_module = py::module_::import("rtp_llm.models_py.kernels.rocm.fp8_kernel");
                     auto packed      = head_module.attr("prepare_draft_lm_head")(w);
@@ -683,7 +686,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                          hidden, draft_fp8_weight, draft_fp8_scales)
                                          .template cast<torch::Tensor>();
                         }
-                        logits = tpSyncEmbeddingOrLogits(logits).to(torch::kFloat32);
+                        if (device_props_.tp_size > 1) {
+                            logits = tpSyncEmbeddingOrLogits(logits);
+                        }
+                        logits = logits.to(torch::kFloat32);
                     } else {
                         logits = computeLogits(hidden);
                     }
