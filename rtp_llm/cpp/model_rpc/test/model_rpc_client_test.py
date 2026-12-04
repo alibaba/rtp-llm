@@ -44,7 +44,11 @@ import grpc
 import torch
 from grpc import StatusCode
 
-from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.config.exceptions import (
+    ExceptionCategory,
+    ExceptionType,
+    FtRuntimeException,
+)
 from rtp_llm.config.generate_config import (
     GenerateConfig,
     RoleAddr,
@@ -52,6 +56,7 @@ from rtp_llm.config.generate_config import (
     ThinkingMode,
 )
 from rtp_llm.config.log_config import setup_logging
+from rtp_llm.config.py_config_modules import GenerateEnvConfig
 from rtp_llm.config.response_format_compiler import ReasoningFormat
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
@@ -117,6 +122,7 @@ class FakeStub:
         aux_info2.iter_count = 2
         aux_info2.output_len = 2
         aux_info2.speculative_draft_rounds = 4
+        aux_info2.speculative_verified_draft_tokens = 11
         aux_info2.speculative_accepted_tokens_per_pos.extend([3, 2, 1])
         output_pb2.logits.data_type = TensorPB.DataType.FP32
         output_pb2.logits.shape.extend([1, 1, 2])
@@ -548,7 +554,6 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(actual.images[0].content_sha256, image.content_sha256)
         self.assertEqual(actual.images[0].patches.shape, [1, 2])
         self.assertEqual(actual.images[0].patches.fp32_data, image.patches.numpy().tobytes())
-
     def test_multimodal_rpc_preserves_url_without_tensor(self):
         def mm_input(url, tensor):
             return SimpleNamespace(
@@ -618,6 +623,45 @@ class ModelRpcClientTest(TestCase):
         )
 
         self.assertTrue(trans_input(input_py).generate_config.frontend_metric_streaming)
+
+    def test_trans_input_preserves_original_image_source_for_backend_inspection(self):
+        import base64
+
+        from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+        source = b"\x89PNG\0\xff"
+        url = "data:image/png;base64," + base64.b64encode(source).decode("ascii")
+        request = GenerateInput(
+            request_id=123,
+            token_ids=torch.tensor([7, 129264, 8]),
+            mm_inputs=[
+                SimpleNamespace(
+                    url=url,
+                    mm_type=MMUrlType.IMAGE,
+                    tensor=torch.empty(0),
+                    mm_preprocess_config=SimpleNamespace(
+                        width=-1,
+                        height=-1,
+                        min_pixels=-1,
+                        max_pixels=-1,
+                        fps=-1,
+                        min_frames=-1,
+                        max_frames=-1,
+                        crop_positions=[],
+                        mm_timeout_ms=0,
+                        max_long_side_pixel=-1,
+                    ),
+                )
+            ],
+            generate_config=GenerateConfig(),
+        )
+        wire = GenerateInputPB.FromString(trans_input(request).SerializeToString())
+        self.assertEqual(list(wire.token_ids), [7, 129264, 8])
+        self.assertEqual(len(wire.multimodal_inputs), 1)
+        self.assertEqual(
+            base64.b64decode(wire.multimodal_inputs[0].multimodal_url.split(",", 1)[1]),
+            source,
+        )
 
     def test_trans_input_fills_request_info_from_typed_headers(self):
         input_py = GenerateInput(
@@ -697,20 +741,29 @@ class ModelRpcClientTest(TestCase):
                     )
                     self.assertEqual(received.generate_config.is_streaming, streaming)
 
-    @staticmethod
-    def _make_batch_client(max_rpc_timeout_ms: int = 0) -> ModelRpcClient:
+    def _make_batch_client(
+        self, max_rpc_timeout_ms: int = 0, *, batch_call=None
+    ) -> ModelRpcClient:
         channel_pool = MagicMock()
         channel_pool.get = AsyncMock(return_value=MagicMock())
         with patch(
             "rtp_llm.cpp.model_rpc.model_rpc_client.GrpcHostChannelPool",
             return_value=channel_pool,
         ):
-            return ModelRpcClient(
+            client = ModelRpcClient(
                 addresses=["localhost:1234"],
                 client_config={},
                 max_rpc_timeout_ms=max_rpc_timeout_ms,
                 role_type=RoleType.PDFUSION,
             )
+        if batch_call is not None:
+            patcher = patch(
+                "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub",
+                return_value=MagicMock(BatchGenerateCall=batch_call),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return client
 
     def test_thinking_mode_values_match_proto_contract(self):
         cases = (
@@ -748,6 +801,15 @@ class ModelRpcClientTest(TestCase):
         round_tripped_input_pb.ParseFromString(input_pb.SerializeToString())
         return round_tripped_input_pb.generate_config
 
+    def test_trans_input_round_trips_timeline_detail(self):
+        for options, expected in (({}, False), ({"profile_light": True}, True)):
+            with self.subTest(options=options):
+                wire = self._round_trip_generate_config(
+                    GenerateConfig(gen_timeline=True, **options)
+                )
+                self.assertTrue(wire.gen_timeline)
+                self.assertEqual(wire.profile_light, expected)
+
     def test_trans_input_serializes_resolved_positive_default_max_new_tokens(self):
         config = GenerateConfig()
 
@@ -759,6 +821,32 @@ class ModelRpcClientTest(TestCase):
         self.assertIn(
             "max_new_tokens", {field.name for field, _ in config_pb.ListFields()}
         )
+
+    def test_trans_input_round_trips_capture_hidden_states_without_changing_response(
+        self,
+    ):
+        self.assertFalse(
+            self._round_trip_generate_config(GenerateConfig()).capture_hidden_states
+        )
+        for max_new_tokens in (0, 7):
+            for enabled in (False, True):
+                with self.subTest(max_new_tokens=max_new_tokens, enabled=enabled):
+                    config = GenerateConfig(
+                        max_new_tokens=max_new_tokens,
+                        capture_hidden_states=enabled,
+                        reuse_cache=False,
+                        is_streaming=True,
+                    )
+                    before = config.model_dump()
+                    config_pb = self._round_trip_generate_config(config)
+                    self.assertEqual(config.model_dump(), before)
+                    self.assertEqual(config_pb.capture_hidden_states, enabled)
+                    self.assertFalse(config_pb.reuse_cache)
+                    self.assertEqual(config_pb.max_new_tokens, max_new_tokens)
+                    self.assertEqual(config_pb.prefill_only, max_new_tokens == 0)
+                    self.assertTrue(config_pb.is_streaming)
+                    self.assertFalse(config_pb.return_hidden_states)
+                    self.assertFalse(config_pb.return_all_hidden_states)
 
     def test_trans_input_round_trips_zero_max_new_tokens_with_prefill_flag(self):
         config_pb = self._round_trip_generate_config(GenerateConfig(max_new_tokens=0))
@@ -947,28 +1035,38 @@ class ModelRpcClientTest(TestCase):
         stub.assert_not_called()
 
     def test_batch_generate_rejects_invalid_result_cardinality(self):
-        response = BatchGenerateOutputsPB()
-        client = self._make_batch_client()
-        stub = MagicMock()
-        stub.BatchGenerateCall = AsyncMock(return_value=response)
-        inputs = [
-            self._make_generate_input(GenerateConfig()),
-            self._make_generate_input(GenerateConfig()),
-        ]
-
-        with (
-            patch(
-                "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub",
-                return_value=stub,
-            ),
-            self.assertRaises(FtRuntimeException) as context,
-        ):
-            asyncio.run(client.batch_generate(inputs))
-
-        self.assertEqual(
-            context.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION
-        )
-        self.assertIn("received 0 results for 2 requests", context.exception.message)
+        for preserve, result_count in ((False, 0), (True, 1), (True, 3)):
+            with self.subTest(preserve=preserve, result_count=result_count):
+                inputs = (
+                    self._make_capture_batch_inputs(2)
+                    if preserve
+                    else [self._make_generate_input(GenerateConfig()) for _ in range(2)]
+                )
+                response = self._make_capture_batch_response(
+                    [ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE] * result_count
+                )
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response)
+                )
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.trans_output"
+                    ) as convert,
+                    self.assertRaises(FtRuntimeException) as context,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            inputs, preserve_capture_backpressure=preserve
+                        )
+                    )
+                self.assertEqual(
+                    context.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION
+                )
+                self.assertIn(
+                    f"received {result_count} results for 2 requests",
+                    context.exception.message,
+                )
+                convert.assert_not_called()
 
     def test_batch_generate_is_atomic_when_one_item_fails(self):
         response = BatchGenerateOutputsPB()
@@ -995,6 +1093,272 @@ class ModelRpcClientTest(TestCase):
 
         self.assertEqual(context.exception.exception_type, ExceptionType.INVALID_PARAMS)
         self.assertIn("batch item 1 failed: invalid batch item", context.exception.message)
+
+    def _make_capture_batch_inputs(self, count):
+        inputs = [
+            self._make_generate_input(
+                GenerateConfig(
+                    max_new_tokens=0, capture_hidden_states=True, reuse_cache=False
+                )
+            )
+            for _ in range(count)
+        ]
+        for i, inp in enumerate(inputs):
+            inp.request_id = i + 1
+        return inputs
+
+    def _make_capture_batch_response(self, codes, message=""):
+        response = BatchGenerateOutputsPB()
+        for i, code in enumerate(codes):
+            result = response.results.add()
+            if code is not None:
+                result.error_info.error_code = code
+                result.error_info.error_message = message
+            else:
+                result.final_output.CopyFrom(_make_response(output_len=0))
+                result.final_output.flatten_output.aux_info[0].input_len = i + 1
+        return response
+
+    def test_batch_capture_backpressure_preserves_order_and_item_traces(self):
+        busy = ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+        for codes, message in (
+            ((busy, None), ""),
+            ((None, busy), "full"),
+            ((busy, busy), "full"),
+        ):
+            with self.subTest(codes=codes, message=message):
+                inputs = self._make_capture_batch_inputs(len(codes))
+                before = [inp.generate_config.model_dump() for inp in inputs]
+                response = self._make_capture_batch_response(codes, message)
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response)
+                )
+                item_spans = [_FakeClientSpan() for _ in inputs]
+                rpc_span = _FakeClientSpan()
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.start_batch_item_span",
+                        side_effect=[(span, []) for span in item_spans],
+                    ),
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.start_client_span",
+                        return_value=(rpc_span, []),
+                    ),
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.trans_output",
+                        wraps=trans_output,
+                    ) as convert,
+                ):
+                    results = asyncio.run(
+                        client.batch_generate(
+                            inputs, preserve_capture_backpressure=True
+                        )
+                    )
+                self.assertEqual(len(results), len(inputs))
+                self.assertEqual(
+                    [call.args[0].request_id for call in convert.call_args_list],
+                    [i + 1 for i, code in enumerate(codes) if code is None],
+                )
+                for i, (result, code) in enumerate(zip(results, codes)):
+                    if code is not None:
+                        self.assertIsInstance(result, FtRuntimeException)
+                        self.assertEqual(
+                            result.exception_type,
+                            ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE,
+                        )
+                        self.assertIn(f"batch item {i} failed:", result.message)
+                        self.assertEqual(item_spans[i].error_type, "BusinessError")
+                    else:
+                        self.assertIsInstance(result, GenerateOutputs)
+                        self.assertTrue(result.generate_outputs[0].finished)
+                        self.assertEqual(
+                            result.generate_outputs[0].aux_info.input_len, i + 1
+                        )
+                    self.assertEqual(
+                        item_spans[i].status, "ERROR" if code is not None else "OK"
+                    )
+                    self.assertEqual(item_spans[i].end_count, 1)
+                self.assertEqual(rpc_span.status, "OK")
+                self.assertEqual(rpc_span.attributes["rpc.response.status_code"], "OK")
+                self.assertEqual(
+                    [inp.generate_config.model_dump() for inp in inputs], before
+                )
+
+    def test_batch_capture_backpressure_raises_in_atomic_mode(self):
+        for kwargs in ({}, {"preserve_capture_backpressure": False}):
+            with self.subTest(kwargs=kwargs):
+                response = self._make_capture_batch_response(
+                    (ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE, None)
+                )
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response)
+                )
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.trans_output"
+                    ) as convert,
+                    self.assertRaises(FtRuntimeException) as caught,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            self._make_capture_batch_inputs(2), **kwargs
+                        )
+                    )
+                self.assertEqual(
+                    caught.exception.exception_type,
+                    ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE,
+                )
+                convert.assert_not_called()
+
+    def test_batch_capture_backpressure_rejects_ambiguous_partial_mode(self):
+        client = self._make_batch_client()
+        with self.assertRaises(FtRuntimeException) as caught:
+            asyncio.run(
+                client.batch_generate(
+                    self._make_capture_batch_inputs(1),
+                    allow_partial=True,
+                    preserve_capture_backpressure=True,
+                )
+            )
+        self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
+        client._channel_pool.get.assert_not_awaited()
+
+    def test_batch_capture_backpressure_rejects_non_strict_inputs_before_rpc(self):
+        for overrides in (
+            {"max_new_tokens": 1},
+            {"capture_hidden_states": False},
+            {"reuse_cache": True},
+            {"return_prompt_logits": True},
+        ):
+            with self.subTest(overrides=overrides):
+                inputs = self._make_capture_batch_inputs(2)
+                inputs[1].generate_config = inputs[1].generate_config.model_copy(
+                    update=overrides
+                )
+                before = [inp.generate_config.model_dump() for inp in inputs]
+                client = self._make_batch_client()
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub"
+                    ) as stub,
+                    self.assertRaises(FtRuntimeException) as caught,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            inputs, preserve_capture_backpressure=True
+                        )
+                    )
+                self.assertEqual(
+                    caught.exception.exception_type, ExceptionType.INVALID_PARAMS
+                )
+                self.assertIn("invalid batch item 1", caught.exception.message)
+                client._channel_pool.get.assert_not_awaited()
+                stub.assert_not_called()
+                self.assertEqual(
+                    [inp.generate_config.model_dump() for inp in inputs], before
+                )
+
+    def test_batch_capture_backpressure_never_preserves_other_item_errors(self):
+        for code, expected in (
+            (ErrorCodePB.INVALID_PARAMS, ExceptionType.INVALID_PARAMS),
+            (ErrorCodePB.EXECUTION_EXCEPTION, ExceptionType.EXECUTION_EXCEPTION),
+            (ErrorCodePB.NONE_ERROR, ExceptionType.UNKNOWN_ERROR),
+            (8107, ExceptionType.UNKNOWN_ERROR),
+            (2_000_000_000, ExceptionType.UNKNOWN_ERROR),
+        ):
+            with self.subTest(code=code):
+                response = self._make_capture_batch_response(
+                    (ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE, code, None),
+                    "HIDDEN_STATE_CAPTURE_BACKPRESSURE busy 8107",
+                )
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response)
+                )
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.trans_output"
+                    ) as convert,
+                    self.assertRaises(FtRuntimeException) as caught,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            self._make_capture_batch_inputs(3),
+                            preserve_capture_backpressure=True,
+                        )
+                    )
+                self.assertEqual(caught.exception.exception_type, expected)
+                self.assertIn("batch item 1 failed:", caught.exception.message)
+                convert.assert_not_called()
+
+    def test_batch_capture_backpressure_transport_and_conversion_still_raise(self):
+        details = ErrorDetailsPB(
+            error_code=8107, error_message="capture admission full"
+        )
+        transport_error = _FakeRpcError(
+            StatusCode.RESOURCE_EXHAUSTED,
+            {"grpc-status-details-bin": details.SerializeToString()},
+        )
+        for rpc_error, conversion_error, expected in (
+            (transport_error, None, FtRuntimeException),
+            (None, ValueError("invalid output tensor"), ValueError),
+        ):
+            with self.subTest(expected=expected):
+                response = self._make_capture_batch_response(
+                    (ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE, None)
+                )
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response, side_effect=rpc_error)
+                )
+                with (
+                    patch(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client.trans_output",
+                        wraps=trans_output,
+                        side_effect=conversion_error,
+                    ) as convert,
+                    self.assertRaises(expected) as caught,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            self._make_capture_batch_inputs(2),
+                            preserve_capture_backpressure=True,
+                        )
+                    )
+                if rpc_error is not None:
+                    convert.assert_not_called()
+                    self.assertEqual(
+                        caught.exception.exception_type,
+                        ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE,
+                    )
+                else:
+                    convert.assert_called_once()
+                    self.assertIs(caught.exception, conversion_error)
+
+    def test_capture_backpressure_code_category_and_single_grpc_details(self):
+        code = ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+        self.assertEqual(code.value, 8107)
+        self.assertEqual(code.category, ExceptionCategory.CAPACITY)
+        self.assertEqual(
+            _trans_rpc_error_code(ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE), code
+        )
+        # A capacity transport status or matching text is not an item rejection.
+        for raw_code, expected in (
+            (8107, code),
+            (28, ExceptionType.UNKNOWN_ERROR),
+            (606, ExceptionType.EXECUTION_EXCEPTION),
+            (None, ExceptionType.MALLOC_ERROR),
+        ):
+            with self.subTest(raw_code=raw_code):
+                metadata = {}
+                if raw_code is not None:
+                    metadata["grpc-status-details-bin"] = ErrorDetailsPB(
+                        error_code=raw_code,
+                        error_message="HIDDEN_STATE_CAPTURE_BACKPRESSURE busy 8107",
+                    ).SerializeToString()
+                error = _FakeRpcError(StatusCode.RESOURCE_EXHAUSTED, metadata)
+                client = self._make_batch_client()
+                with self.assertRaises(FtRuntimeException) as caught:
+                    client._handle_grpc_error(error, "request: [1]")
+                self.assertEqual(caught.exception.exception_type, expected)
 
     def test_batch_enqueue_is_compatibility_alias_for_batch_generate(self):
         client = self._make_batch_client()
@@ -1166,6 +1530,21 @@ class ModelRpcClientTest(TestCase):
         self.assertIn("request_id=1", log_text)
         self.assertIn("aux_info[0]", log_text)
 
+    def test_batch_rejects_metric_only_final_even_without_aux_info(self):
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                inputs = self._make_capture_batch_inputs(2)
+                inputs[1].generate_config.aux_info = False
+                response = self._make_capture_batch_response(
+                    (ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE if preserve else None, None)
+                )
+                response.results[1].final_output.frontend_metric_only = True
+                client = self._make_batch_client(batch_call=AsyncMock(return_value=response))
+                with self.assertRaises(FtRuntimeException) as error:
+                    asyncio.run(client.batch_generate(inputs, preserve_capture_backpressure=preserve))
+                self.assertEqual(error.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION)
+                self.assertIn("batch item 1 returned a metric-only frame", error.exception.message)
+
     def test_batch_prefill_only_accepts_missing_aux_info_when_disabled(self):
         response = BatchGenerateOutputsPB()
         response.results.add().final_output.CopyFrom(_make_response())
@@ -1188,37 +1567,46 @@ class ModelRpcClientTest(TestCase):
         self.assertIsNone(results[0].generate_outputs[0].aux_info)
 
     def test_batch_prefill_only_rejects_missing_aux_info(self):
-        response = BatchGenerateOutputsPB()
-        response.results.add().final_output.CopyFrom(_make_response())
-        client = self._make_batch_client()
-        stub = MagicMock()
-        stub.BatchGenerateCall = AsyncMock(return_value=response)
-
-        with (
-            patch(
-                "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub",
-                return_value=stub,
-            ),
-            self.assertLogs(
-                "rtp_llm.cpp.model_rpc.model_rpc_client", level="ERROR"
-            ) as logs,
-            self.assertRaises(FtRuntimeException) as context,
-        ):
-            asyncio.run(
-                client.batch_enqueue(
-                    [
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                inputs = (
+                    self._make_capture_batch_inputs(2)
+                    if preserve
+                    else [
                         self._make_generate_input(
                             GenerateConfig(max_new_tokens=0, aux_info=True)
                         )
                     ]
                 )
-            )
-
-        self.assertEqual(
-            context.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION
-        )
-        self.assertIn("completed without aux_info", context.exception.message)
-        self.assertIn("request_id=1", "\n".join(logs.output))
+                response = BatchGenerateOutputsPB()
+                if preserve:
+                    response.results.add().error_info.error_code = (
+                        ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+                    )
+                response.results.add().final_output.CopyFrom(_make_response())
+                client = self._make_batch_client(
+                    batch_call=AsyncMock(return_value=response)
+                )
+                with (
+                    self.assertLogs(
+                        "rtp_llm.cpp.model_rpc.model_rpc_client", level="ERROR"
+                    ) as logs,
+                    self.assertRaises(FtRuntimeException) as context,
+                ):
+                    asyncio.run(
+                        client.batch_generate(
+                            inputs, preserve_capture_backpressure=True
+                        )
+                        if preserve
+                        else client.batch_enqueue(inputs)
+                    )
+                self.assertEqual(
+                    context.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION
+                )
+                self.assertIn("completed without aux_info", context.exception.message)
+                self.assertIn(
+                    f"request_id={inputs[-1].request_id}", "\n".join(logs.output)
+                )
 
     def test_batch_enqueue_maps_unknown_numeric_error_code_without_message(self):
         unknown_error_code = 2_000_000_000
@@ -1295,6 +1683,165 @@ class ModelRpcClientTest(TestCase):
 
                 with self.assertRaisesRegex(ValueError, expected_message):
                     trans_tensor(tensor_pb)
+
+    def test_prefill_only_rejects_invalid_raw_output_ids(self):
+        cases = (
+            (TensorPB(data_type=TensorPB.INT32, shape=[0, -1]), "non-negative"),
+            (TensorPB(data_type=TensorPB.INT32, shape=[2], int32_data=bytes(4)), "expected 8 bytes, got 4"),
+            (TensorPB(data_type=TensorPB.INT32, shape=[1]), "expected 4 bytes, got 0"),
+            (TensorPB(data_type=TensorPB.INT32, int32_data=bytes(8)), "expected 4 bytes, got 8"),
+            (TensorPB(data_type=TensorPB.INT32, shape=[0], int32_data=bytes(4)), "payload must be empty"),
+            (TensorPB(data_type=TensorPB.INT32, fp32_data=bytes(1)), "non-empty fp32_data"),
+            (TensorPB(data_type=TensorPB.BF16, bf16_data=bytes(2), int32_data=bytes(4)), "non-empty int32_data"),
+            (TensorPB(data_type=TensorPB.INT32, shape=[1, 1, 0], fp16_data=bytes(1)), "non-empty fp16_data"),
+            (TensorPB(data_type=TensorPB.FP16, shape=[0], bf16_data=bytes(1)), "non-empty bf16_data"),
+            (TensorPB(data_type=999, shape=[0]), "unsupported TensorPB data_type"),
+            (TensorPB(shape=[0, 2147483647, 2147483647, 2147483647]), "overflow"),
+        )
+        input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=False))
+        for tensor, message in cases:
+            with self.subTest(message=message):
+                response = GenerateOutputsPB()  # No finished entries: validate before skipping the frame.
+                response.flatten_output.output_ids.CopyFrom(tensor)
+                with self.assertRaises(FtRuntimeException) as error:
+                    trans_output(input_py, response, StreamState())
+                self.assertEqual(error.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION)
+                self.assertIn("invalid output_ids:", error.exception.message)
+                self.assertIn(message, error.exception.message)
+
+    def test_prefill_only_rejects_raw_output_ids_before_stream_delivery(self):
+        scalar = TensorPB(data_type=TensorPB.INT32, int32_data=struct.pack("<i", 123456789))
+        for tensor, message in (
+            (scalar, "output_ids contains 1 tokens"),
+            (TensorPB(int32_data=bytes(1)), "unexpected non-empty int32_data for data_type=0"),
+        ):
+            with self.subTest(message=message):
+                response = GenerateOutputsPB()
+                response.flatten_output.output_ids.CopyFrom(tensor)
+                wire = GenerateOutputsPB.FromString(response.SerializeToString())
+                stub = _RoutingStub(generate_responses=[wire])
+                client = self._make_batch_client()
+                input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=False))
+                delivered = []
+
+                async def consume():
+                    async for output in client.enqueue(input_py):
+                        delivered.extend(output.generate_outputs)
+
+                with (
+                    patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub),
+                    self.assertLogs("rtp_llm.cpp.model_rpc.model_rpc_client", level="ERROR") as logs,
+                    self.assertRaises(FtRuntimeException) as error,
+                ):
+                    asyncio.run(consume())
+                self.assertEqual(error.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION)
+                self.assertIn(message, error.exception.message)
+                self.assertIn("output_ids", error.exception.message)
+                self.assertNotIn("123456789", error.exception.message)
+                log_text = "\n".join(logs.output)
+                self.assertIn("request_id=1", log_text)
+                self.assertNotIn("123456789", log_text)
+                self.assertEqual(delivered, [])
+                self.assertTrue(stub.generate_iterator.cancelled)
+                self.assertEqual(stub.fetch_calls, [])
+
+    def test_prefill_only_native_batch_checks_raw_output_ids(self):
+        response = BatchGenerateOutputsPB()
+        first = response.results.add().final_output
+        first.CopyFrom(_make_response())
+        first.flatten_output.output_ids.CopyFrom(TensorPB(data_type=TensorPB.INT32, shape=[1, 1, 0]))
+        first.flatten_output.logits.CopyFrom(TensorPB(shape=[1, 2], fp32_data=struct.pack("<ff", 1.0, 2.0)))
+        stub = MagicMock()
+        stub.BatchGenerateCall = AsyncMock(return_value=response)
+        client = self._make_batch_client()
+        peer = self._make_generate_input(
+            GenerateConfig(
+                max_new_tokens=0,
+                capture_hidden_states=True,
+                reuse_cache=False,
+                aux_info=False,
+                logits_index=0,
+            )
+        )
+        peer.request_id = 2
+        with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
+            (result,) = asyncio.run(client.batch_generate([peer], preserve_capture_backpressure=True))
+            (terminal,) = result.generate_outputs
+            self.assertTrue(terminal.finished)
+            self.assertIsNone(terminal.aux_info)
+            self.assertEqual(tuple(terminal.output_ids.shape), (1, 0))
+            self.assertEqual(terminal.logits.tolist(), [1.0, 2.0])
+            config_pb = stub.BatchGenerateCall.await_args.args[0].inputs[0].generate_config
+            self.assertTrue(config_pb.prefill_only and config_pb.capture_hidden_states)
+            self.assertFalse(config_pb.reuse_cache)
+            self.assertTrue(config_pb.HasField("logits_index"))
+            stub.BatchGenerateCall.assert_awaited_once()
+            stub.BatchGenerateCall.reset_mock()
+
+            # A valid sibling followed by tokens must fail the entire native call,
+            # even when the backend reports output_len=0.
+            second = response.results.add().final_output
+            second.CopyFrom(_make_response(output_len=0))
+            second.flatten_output.output_ids.CopyFrom(
+                TensorPB(data_type=TensorPB.INT32, shape=[1, 1, 2], int32_data=struct.pack("<ii", 7, 8))
+            )
+            input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=True))
+            with (
+                self.assertLogs("rtp_llm.cpp.model_rpc.model_rpc_client", level="ERROR") as logs,
+                self.assertRaises(FtRuntimeException) as error,
+            ):
+                asyncio.run(client.batch_generate([peer, input_py]))
+            self.assertIn("request_id=1", "\n".join(logs.output))
+            self.assertEqual(error.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION)
+            self.assertIn("output_ids contains 2 tokens", error.exception.message)
+            stub.BatchGenerateCall.assert_awaited_once()
+            stub.GenerateStreamCall.assert_not_called()
+            stub.FetchResponse.assert_not_called()
+
+    def test_master_enqueued_decode_rejects_prefill_only_before_rpc(self):
+        client = self._make_batch_client()
+        input_py = self._make_generate_input(
+            GenerateConfig(max_new_tokens=0, role_addrs=[_decode_role_addr()])
+        )
+        input_py.enqueued_by_master = True
+        with self.assertRaises(FtRuntimeException) as caught:
+            asyncio.run(self._run(client, input_py))
+        self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
+        self.assertIn("max_new_tokens > 1", caught.exception.message)
+        client._channel_pool.get.assert_not_awaited()
+
+    def test_fusion_prefill_only_stream_accepts_raw_empty_output_ids(self):
+        tensors = (
+            None,
+            TensorPB(),
+            TensorPB(data_type=TensorPB.INT32),
+            TensorPB(shape=[0]),
+            TensorPB(data_type=TensorPB.FP16, shape=[0, 4]),
+            TensorPB(data_type=TensorPB.BF16, shape=[1, 1, 0]),
+            TensorPB(data_type=TensorPB.INT32, shape=[1, 1, 0]),
+        )
+        responses = [GenerateOutputsPB()]
+        for index, tensor in enumerate(tensors):
+            last = index == len(tensors) - 1
+            response = _make_response(finished=last, output_len=0 if last else None)
+            if tensor is not None:
+                response.flatten_output.output_ids.CopyFrom(tensor)
+            responses.append(GenerateOutputsPB.FromString(response.SerializeToString()))
+        input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=True))
+        client = self._make_batch_client()
+        stub = _RoutingStub(generate_responses=responses)
+        with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
+            outputs = asyncio.run(self._run(client, input_py))
+        self.assertFalse(stub.generate_iterator.cancelled)
+        self.assertEqual(stub.fetch_calls, [])
+        self.assertEqual([o.finished for o in outputs], [False] * 6 + [True])
+        self.assertIsNotNone(outputs[-1].aux_info)
+        for output in outputs[:-2]:
+            self.assertIsNone(output.output_ids)
+        for output, dtype in zip(outputs[-2:], (torch.bfloat16, torch.int32)):
+            self.assertEqual(output.output_ids.dtype, dtype)
+            self.assertEqual(tuple(output.output_ids.shape), (1, 0))
+            self.assertEqual(output.output_ids.numel(), 0)
 
     def test_trans_output_accepts_prefill_only_empty_output_ids(self):
         input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0))
@@ -1405,7 +1952,10 @@ class ModelRpcClientTest(TestCase):
             max_thinking_tokens=16,
         )
         config.finalize_response_format(
-            reasoning_format=ReasoningFormat(tag_begin="", tag_end="</think>")
+            reasoning_format=ReasoningFormat(
+                tag_begin="",
+                tag_end="</think>",
+            )
         )
         config_before_rpc = config.model_dump()
 
@@ -1416,6 +1966,7 @@ class ModelRpcClientTest(TestCase):
         elements = structural_tag["format"]["elements"]
         self.assertEqual(len(elements), 2)
         self.assertEqual(elements[0]["type"], "tag")
+        self.assertNotIn("excludes", elements[0]["content"])
         self.assertEqual(elements[1]["type"], "json_schema")
 
     def test_trans_output_preserves_writeback_billing_and_physical_reuse(self):
@@ -1443,6 +1994,51 @@ class ModelRpcClientTest(TestCase):
                 self.assertEqual(actual.writeback_first_use_len, first_use_len)
                 self.assertEqual(actual.local_reuse_len, 6)
 
+    def test_trans_input_preserves_enabled_reasoning_envelope_and_explicit_format(self):
+        for fields in ({}, {"response_format": {"type": "json_object"}}):
+            with self.subTest(fields=fields):
+                config = GenerateConfig(max_thinking_tokens=16, **fields)
+                env = GenerateEnvConfig()
+                env.think_mode = "enabled"
+                env.think_end_token_id = 7
+                config.add_thinking_params(None, env)
+                config = config.model_copy(deep=True)
+                config_before_rpc = config.model_dump()
+                first_pb = trans_input(
+                    self._make_generate_input(config)
+                ).generate_config
+                second_pb = trans_input(
+                    self._make_generate_input(config)
+                ).generate_config
+                self.assertEqual(config.model_dump(), config_before_rpc)
+                self.assertEqual(first_pb, second_pb)
+                self.assertTrue(first_pb.in_think_mode)
+                self.assertEqual(first_pb.thinking_mode, int(ThinkingMode.ENABLED))
+                self.assertEqual(list(first_pb.end_think_token_ids), [7])
+                self.assertTrue(first_pb.HasField("structural_tag"))
+                self.assertFalse(first_pb.HasField("json_schema"))
+                self.assertFalse(first_pb.HasField("regex"))
+                self.assertFalse(first_pb.HasField("ebnf"))
+                envelope = json.loads(first_pb.structural_tag.value)
+                final = envelope["format"]["elements"][-1]
+                if fields:
+                    self.assertEqual(
+                        final,
+                        {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "anyOf": [{"type": "object"}, {"type": "array"}]
+                            },
+                            "style": "json",
+                        },
+                    )
+                else:
+                    self.assertEqual(final, {"type": "any_text"})
+                self.assertTrue(config._reasoning_envelope_applied)
+                self.assertNotIn(
+                    "enable_think_processor", first_pb.DESCRIPTOR.fields_by_name
+                )
+
     def test_trans_output_preserves_speculative_acceptance_counters(self):
         input_py = GenerateInput(
             token_ids=torch.tensor([1, 2], dtype=torch.int32),
@@ -1463,6 +2059,80 @@ class ModelRpcClientTest(TestCase):
         actual = outputs.generate_outputs[0].aux_info
         self.assertEqual(actual.speculative_draft_rounds, 7)
         self.assertEqual(actual.speculative_accepted_tokens_per_pos, [6, 4, 2])
+        self.assertEqual(actual.speculative_verified_draft_tokens, -1)
+
+    def test_verified_draft_counter_presence_distinguishes_zero_unknown_and_int64(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2], dtype=torch.int32),
+            generate_config=GenerateConfig(aux_info=True),
+            request_id=1,
+            mm_inputs=[],
+        )
+        for value in (None, 0, -1, 2**40):
+            with self.subTest(value=value):
+                output = GenerateOutputsPB()
+                output.flatten_output.finished.append(False)
+                aux = output.flatten_output.aux_info.add()
+                if value is not None:
+                    aux.speculative_verified_draft_tokens = value
+                decoded = trans_output(input_py, output, StreamState())
+                self.assertEqual(
+                    decoded.generate_outputs[
+                        0
+                    ].aux_info.speculative_verified_draft_tokens,
+                    -1 if value is None else value,
+                )
+
+    def test_trans_output_preserves_prefill_reuse_and_decode_diagnostics(self):
+        for prefill_reuse in (343040, 0):
+            for streaming in (True, False):
+                with self.subTest(prefill_reuse=prefill_reuse, streaming=streaming):
+                    input_py = GenerateInput(
+                        token_ids=torch.zeros(347211, dtype=torch.int32),
+                        generate_config=GenerateConfig(
+                            aux_info=True, is_streaming=streaming
+                        ),
+                        request_id=1,
+                        mm_inputs=[],
+                    )
+                    response = GenerateOutputsPB()
+                    output = response.flatten_output
+                    output.finished.append(True)
+                    output.output_ids.data_type = TensorPB.INT32
+                    output.output_ids.shape.extend([1, 1])
+                    output.output_ids.int32_data = struct.pack("<i", 42)
+                    aux = output.aux_info.add()
+                    aux.pd_sep = True
+                    aux.input_len = 347211
+                    aux.output_len = 1
+                    aux.total_reuse_len = prefill_reuse
+                    aux.local_reuse_len = prefill_reuse
+                    aux.memory_reuse_len = prefill_reuse
+                    aux.prefill_total_reuse_len = prefill_reuse
+                    aux.prefill_local_reuse_len = prefill_reuse
+                    aux.prefill_memory_reuse_len = prefill_reuse
+                    aux.decode_total_reuse_len = 347136
+                    aux.decode_local_reuse_len = 347136
+
+                    wire_response = GenerateOutputsPB.FromString(
+                        response.SerializeToString()
+                    )
+                    actual = (
+                        trans_output(input_py, wire_response, StreamState())
+                        .generate_outputs[0]
+                        .aux_info
+                    )
+
+                    self.assertTrue(actual.pd_sep)
+                    self.assertEqual(actual.input_len, 347211)
+                    self.assertEqual(actual.reuse_len, prefill_reuse)
+                    self.assertEqual(actual.local_reuse_len, prefill_reuse)
+                    self.assertEqual(actual.memory_reuse_len, prefill_reuse)
+                    self.assertEqual(actual.prefill_total_reuse_len, prefill_reuse)
+                    self.assertEqual(actual.prefill_memory_reuse_len, prefill_reuse)
+                    self.assertEqual(actual.decode_total_reuse_len, 347136)
+                    self.assertEqual(actual.decode_local_reuse_len, 347136)
+                    self.assertEqual(actual.decode_memory_reuse_len, 0)
 
     def test_trans_output_generation_prefill_cuda_graph_status_compatibility(self):
         input_py = GenerateInput(
@@ -1569,6 +2239,28 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(output.frontend_generate_token_num, 7)
         self.assertEqual(output.generate_outputs, [])
 
+    def test_single_prefill_metric_frame_is_private_progress(self):
+        async def collect(client, inp):
+            return [frame async for frame in client.enqueue(inp)]
+
+        fusion = RoleAddr(role=RoleType.PDFUSION, ip="fusion", http_port=8000, grpc_port=9000)
+        for route in ([], [fusion]):
+            for opted_in in (False, True):
+                with self.subTest(route=route, opted_in=opted_in):
+                    marker = _make_response(finished=True, output_len=1)
+                    marker.frontend_metric_only = True
+                    frames = [marker, _make_response(finished=True, output_len=0)]
+                    stub = _RoutingStub(generate_responses=frames)
+                    client = self._make_batch_client()
+                    config = GenerateConfig(
+                        max_new_tokens=0, role_addrs=route
+                    )
+                    inp = self._make_generate_input(config.model_copy(update={"frontend_metric_streaming": opted_in}))
+                    with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
+                        result = asyncio.run(collect(client, inp))
+                    self.assertEqual([o.frontend_metric_only for o in result], [True, False] if opted_in else [False])
+                    self.assertEqual(result[-1].generate_outputs[0].aux_info.output_len, 0)
+
     def test_metric_only_frame_does_not_advance_business_output_state(self):
         input_py = GenerateInput(
             request_id=123,
@@ -1604,6 +2296,38 @@ class ModelRpcClientTest(TestCase):
         self.assertIsNone(output.frontend_generate_token_num)
         self.assertIsNone(output.frontend_generate_execute_time_us)
         self.assertEqual(output.generate_outputs, [])
+    def test_trans_output_xgrammar_update_timeout(self):
+        for timed_out in (None, False, True):
+            for aux_info_enabled in (False, True):
+                with self.subTest(
+                    timed_out=timed_out, aux_info_enabled=aux_info_enabled
+                ):
+                    input_py = GenerateInput(
+                        token_ids=torch.tensor([1, 2], dtype=torch.int32),
+                        generate_config=GenerateConfig(aux_info=aux_info_enabled),
+                        request_id=1,
+                        mm_inputs=[],
+                    )
+                    outputs_pb = GenerateOutputsPB()
+                    output_pb = outputs_pb.flatten_output
+                    output_pb.finished.append(True)
+                    aux_info = output_pb.aux_info.add()
+                    # Omitted fields from older workers retain the false default.
+                    if timed_out is not None:
+                        aux_info.xgrammar_update_timeout = timed_out
+                    wire_output = GenerateOutputsPB.FromString(
+                        outputs_pb.SerializeToString()
+                    )
+
+                    outputs = trans_output(input_py, wire_output, StreamState())
+
+                    actual = outputs.generate_outputs[0].aux_info
+                    if aux_info_enabled:
+                        self.assertEqual(
+                            actual.xgrammar_update_timeout, bool(timed_out)
+                        )
+                    else:
+                        self.assertIsNone(actual)
 
     @unittest.skip("need fix")
     def test_generate_stream(self):
@@ -1700,6 +2424,7 @@ class ModelRpcClientTest(TestCase):
         self.assertAlmostEqual(logits_1[0][0], 0.1, places=6)
         self.assertAlmostEqual(logits_1[0][1], 0.2, places=6)
         self.assertEqual(res[1].aux_info.speculative_draft_rounds, 4)
+        self.assertEqual(res[1].aux_info.speculative_verified_draft_tokens, 11)
         self.assertEqual(res[1].aux_info.speculative_accepted_tokens_per_pos, [3, 2, 1])
 
         # res[2] 是完成标记，包含指定位置token的logits
@@ -1758,6 +2483,177 @@ class ModelRpcClientTest(TestCase):
             [role_addr.role_str for role_addr in input_pb.generate_config.role_addrs],
             ["PREFILL", "DECODE"],
         )
+
+    def test_compact_logprobs_config_and_output_roundtrip(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2, 3]),
+            generate_config=GenerateConfig(return_logprobs=True, top_logprobs=2),
+            request_id=123,
+            mm_inputs=[],
+        )
+        input_pb = trans_input(input_py)
+        self.assertTrue(input_pb.generate_config.return_logprobs)
+        self.assertEqual(input_pb.generate_config.top_logprobs, 2)
+
+        outputs_pb = GenerateOutputsPB()
+        output_pb = outputs_pb.flatten_output
+        output_pb.finished.append(False)
+        output_pb.output_ids.data_type = TensorPB.DataType.INT32
+        output_pb.output_ids.shape.extend([1, 2])
+        output_pb.output_ids.int32_data = struct.pack("<ii", 10, 11)
+
+        output_pb.token_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.token_logprobs.shape.extend([1, 2])
+        output_pb.token_logprobs.fp32_data = struct.pack("<ff", -0.1, -0.2)
+
+        output_pb.top_logprob_token_ids.data_type = TensorPB.DataType.INT32
+        output_pb.top_logprob_token_ids.shape.extend([1, 2, 2])
+        output_pb.top_logprob_token_ids.int32_data = struct.pack(
+            "<iiii", 10, 12, 11, 13
+        )
+
+        output_pb.top_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.top_logprobs.shape.extend([1, 2, 2])
+        output_pb.top_logprobs.fp32_data = struct.pack("<ffff", -0.1, -1.1, -0.2, -1.2)
+        output_pb.logprobs_offsets.append(0)
+        output_pb.logprobs_counts.append(2)
+
+        result = trans_output(input_py, outputs_pb, StreamState())
+        self.assertEqual(len(result.generate_outputs), 1)
+        output = result.generate_outputs[0]
+        self.assertEqual(output.token_logprobs.shape, torch.Size([2]))
+        self.assertEqual(output.top_logprob_token_ids.shape, torch.Size([2, 2]))
+        self.assertEqual(output.top_logprobs.shape, torch.Size([2, 2]))
+        self.assertEqual(output.logprobs_offset, 0)
+        self.assertEqual(output.logprobs_count, 2)
+        self.assertTrue(
+            torch.equal(
+                output.top_logprob_token_ids,
+                torch.tensor([[10, 12], [11, 13]], dtype=torch.int32),
+            )
+        )
+        self.assertTrue(
+            torch.allclose(
+                output.token_logprobs,
+                torch.tensor([-0.1, -0.2], dtype=torch.float32),
+            )
+        )
+
+    def test_compact_logprobs_zero_top_k_output_roundtrip(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2, 3]),
+            generate_config=GenerateConfig(return_logprobs=True, top_logprobs=0),
+            request_id=123,
+            mm_inputs=[],
+        )
+
+        outputs_pb = GenerateOutputsPB()
+        output_pb = outputs_pb.flatten_output
+        output_pb.finished.append(False)
+        output_pb.output_ids.data_type = TensorPB.DataType.INT32
+        output_pb.output_ids.shape.extend([1, 2])
+        output_pb.output_ids.int32_data = struct.pack("<ii", 10, 11)
+
+        output_pb.token_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.token_logprobs.shape.extend([1, 2])
+        output_pb.token_logprobs.fp32_data = struct.pack("<ff", -0.1, -0.2)
+
+        output_pb.top_logprob_token_ids.data_type = TensorPB.DataType.INT32
+        output_pb.top_logprob_token_ids.shape.extend([1, 2, 0])
+        output_pb.top_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.top_logprobs.shape.extend([1, 2, 0])
+        output_pb.logprobs_offsets.append(0)
+        output_pb.logprobs_counts.append(2)
+
+        result = trans_output(input_py, outputs_pb, StreamState())
+
+        self.assertEqual(len(result.generate_outputs), 1)
+        output = result.generate_outputs[0]
+        self.assertEqual(output.token_logprobs.shape, torch.Size([2]))
+        self.assertEqual(output.top_logprob_token_ids.shape, torch.Size([2, 0]))
+        self.assertEqual(output.top_logprob_token_ids.dtype, torch.int32)
+        self.assertEqual(output.top_logprobs.shape, torch.Size([2, 0]))
+        self.assertEqual(output.top_logprobs.dtype, torch.float32)
+
+    def test_compact_logprobs_boundary_uses_count_to_remove_rpc_padding(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2, 3]),
+            generate_config=GenerateConfig(return_logprobs=True, top_logprobs=1),
+            request_id=123,
+            mm_inputs=[],
+        )
+
+        outputs_pb = GenerateOutputsPB()
+        output_pb = outputs_pb.flatten_output
+        output_pb.finished.extend([False, False])
+        output_pb.output_ids.data_type = TensorPB.DataType.INT32
+        output_pb.output_ids.shape.extend([2, 1, 5])
+        output_pb.output_ids.int32_data = struct.pack(
+            "<10i", 10, 11, 128822, 271, 20, 30, 31, 32, 0, 0
+        )
+
+        # Row 0 owns two real content rows plus one transport padding row;
+        # row 1 owns all three rows.
+        output_pb.token_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.token_logprobs.shape.extend([2, 3])
+        output_pb.token_logprobs.fp32_data = struct.pack(
+            "<6f", -0.13, -0.20, 0.0, -0.30, -0.31, -0.32
+        )
+        output_pb.top_logprob_token_ids.data_type = TensorPB.DataType.INT32
+        output_pb.top_logprob_token_ids.shape.extend([2, 3, 1])
+        output_pb.top_logprob_token_ids.int32_data = struct.pack(
+            "<6i", 271, 20, 0, 30, 31, 32
+        )
+        output_pb.top_logprobs.data_type = TensorPB.DataType.FP32
+        output_pb.top_logprobs.shape.extend([2, 3, 1])
+        output_pb.top_logprobs.fp32_data = struct.pack(
+            "<6f", -0.13, -0.20, 0.0, -0.30, -0.31, -0.32
+        )
+        output_pb.logprobs_offsets.extend([3, 0])
+        output_pb.logprobs_counts.extend([2, 3])
+
+        result = trans_output(input_py, outputs_pb, StreamState())
+
+        first, second = result.generate_outputs
+        self.assertEqual(first.logprobs_offset, 3)
+        self.assertEqual(first.logprobs_count, 2)
+        self.assertEqual(first.token_logprobs.shape, torch.Size([2]))
+        self.assertTrue(
+            torch.allclose(
+                first.token_logprobs,
+                torch.tensor([-0.13, -0.20], dtype=torch.float32),
+            )
+        )
+        self.assertEqual(first.top_logprob_token_ids.tolist(), [[271], [20]])
+        self.assertEqual(second.logprobs_offset, 0)
+        self.assertEqual(second.logprobs_count, 3)
+        self.assertEqual(second.token_logprobs.shape, torch.Size([3]))
+
+    def test_compact_logprobs_thinking_only_metadata_survives_without_tensors(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2, 3]),
+            generate_config=GenerateConfig(return_logprobs=True, top_logprobs=0),
+            request_id=123,
+            mm_inputs=[],
+        )
+
+        outputs_pb = GenerateOutputsPB()
+        output_pb = outputs_pb.flatten_output
+        output_pb.finished.append(False)
+        output_pb.output_ids.data_type = TensorPB.DataType.INT32
+        output_pb.output_ids.shape.extend([1, 3])
+        output_pb.output_ids.int32_data = struct.pack("<3i", 10, 11, 128822)
+        output_pb.logprobs_offsets.append(3)
+        output_pb.logprobs_counts.append(0)
+
+        result = trans_output(input_py, outputs_pb, StreamState())
+
+        output = result.generate_outputs[0]
+        self.assertEqual(output.logprobs_offset, 3)
+        self.assertEqual(output.logprobs_count, 0)
+        self.assertIsNone(output.token_logprobs)
+        self.assertIsNone(output.top_logprob_token_ids)
+        self.assertIsNone(output.top_logprobs)
 
     def test_trans_input_request_info_fallback(self):
         input_pb = trans_input(
@@ -3954,6 +4850,32 @@ class ClientSpanSettlementTest(TestCase):
                 self.assertEqual(span.status, "ERROR")
                 self.assertEqual(span.end_count, 1)
 
+    def test_greennet_rpc_preserves_request_id_and_multimodal_inputs(self):
+        greennet_hook = importlib.import_module("rtp_llm.multimodal.greennet_hook")
+        client = self._build_client(_FakeClientSpan(), total=1)
+        inp = self._make_input()
+        inp.generate_config.role_addrs = [
+            RoleAddr(role=RoleType.VIT, ip="127.0.0.1", grpc_port=8001, http_port=8000)
+        ]
+        request_pb = GenerateInputPB(request_id=7)
+        request_pb.multimodal_inputs.add(multimodal_url="image://test")
+        stub = MagicMock()
+        stub.WaitGreenNetVerdict = AsyncMock()
+        with (
+            patch.object(greennet_hook, "greennet_enabled", return_value=True),
+            patch(
+                "rtp_llm.cpp.model_rpc.model_rpc_client.MultimodalRpcServiceStub",
+                return_value=stub,
+            ),
+        ):
+            asyncio.run(client._wait_greennet_verdict(inp, request_pb))
+        stub.WaitGreenNetVerdict.assert_awaited_once()
+        sent = stub.WaitGreenNetVerdict.call_args.args[0]
+        self.assertEqual(sent.request_id, 7)
+        self.assertEqual(
+            list(sent.multimodal_inputs), list(request_pb.multimodal_inputs)
+        )
+
     def test_greennet_transport_failure_is_not_content_rejection(self):
         # String patch lookup can resolve through rtp_llm.__getattr__ to the
         # mocked ops module before the real greennet_hook has been imported.
@@ -4731,6 +5653,7 @@ class FirstCauseRpcErrorTest(TestCase):
         for wire_code, expected in (
             (26, ExceptionType.INVALID_PARAMS),
             (27, ExceptionType.EXECUTION_EXCEPTION),
+            (28, ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE),
         ):
             with self.subTest(wire_code=wire_code), self.assertRaises(
                 FtRuntimeException
@@ -4860,13 +5783,15 @@ class MixedPdfusionBatchTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PdTraceDecisionTest(unittest.TestCase):
-    def test_decode_matches_pd_support_and_master_admission(self):
+    def test_pd_trace_rejects_unsupported_requests_even_after_master_admission(self):
         config = GenerateConfig(max_new_tokens=8)
         self.assertTrue(_selected_pd_separation(RoleType.DECODE, config, False))
-        self.assertFalse(_selected_pd_separation(RoleType.PREFILL, config, False))
+        self.assertTrue(_selected_pd_separation(RoleType.PREFILL, config, False))
         config.can_use_pd_separation = False
-        self.assertFalse(_selected_pd_separation(RoleType.DECODE, config, False))
-        self.assertTrue(_selected_pd_separation(RoleType.DECODE, config, True))
+        for master_admitted in (False, True):
+            with self.assertRaises(FtRuntimeException) as caught:
+                _selected_pd_separation(RoleType.DECODE, config, master_admitted)
+            self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
         self.assertFalse(_selected_pd_separation(RoleType.PDFUSION, config, True))
 
 

@@ -79,6 +79,8 @@ void CudaGraphRunner::captureDecode() {
         graph_instances_[bs].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
         graph_instances_[bs].mem_hold_.attn_pyobj_ =
             prepareFmhaImpl(graph_instances_[bs].mem_hold_.py_model_inputs_, true);
+        graph_instances_[bs].mem_hold_.skip_host_block_table_mirror_d2h_ =
+            shouldSkipHostBlockTableMirrorD2H(graph_instances_[bs].mem_hold_.attn_pyobj_);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(bs, "batch size");

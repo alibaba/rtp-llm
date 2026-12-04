@@ -642,7 +642,7 @@ TEST_F(KVCacheManagerTest, EventPublisherWiresEligibleGroupsInTopologyOrder) {
             EXPECT_EQ(cache->logicalCacheSnapshot().block_groups,
                       (std::map<int64_t, std::vector<size_t>>{{100, {0}}, {200, {0, 1}}}));
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 1u);
-            EXPECT_EQ(cache->evictForGroup("swa", 1), 1);
+            EXPECT_EQ(cache->evictForGroupSet({1, 0}, 1), 1);
             EXPECT_TRUE(cache->getKeySnapshot().keys.empty());
             EXPECT_TRUE(cache->logicalCacheSnapshot().block_groups.empty());
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 4u);
@@ -729,7 +729,7 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
                 const auto body = reporter->waitForRequest("EVENT_BLOCK_ADD", "rtp_llm_hbm_1_" + tag);
                 EXPECT_NE(body.find("\"block_key\":\"200\""), std::string::npos);
             }
-            EXPECT_EQ(cache->evictForGroup("full", 2), 2);
+            EXPECT_EQ(cache->evictForGroupSet({0, 0}, 2), 2);
             EXPECT_TRUE(cache->logicalCacheSnapshot().block_groups.empty());
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 6u);
             for (const auto& tag : expected_tags) {
@@ -2378,13 +2378,10 @@ protected:
             for (const auto* req : {&a, &b, &c, &d}) {
                 const auto path = cache->tree()->findNode(req->keys);
                 ASSERT_EQ(path.size(), 2u);
-                for (size_t block = 0; block < path.size(); ++block) {
-                    // FULL eviction starts at the leaf; its completion makes
-                    // the parent eligible for the next watermark pass.
-                    const auto expected = req->pattern_id <= 2 ? GroupSetTransferState::LOADING :
-                                          block == 1           ? GroupSetTransferState::EVICTING :
-                                                                 GroupSetTransferState::IDLE;
-                    EXPECT_EQ(path[block]->group_set_resources[0].transfer_state, expected);
+                const auto expected =
+                    req->pattern_id <= 2 ? GroupSetTransferState::LOADING : GroupSetTransferState::EVICTING;
+                for (const auto* node : path) {
+                    EXPECT_EQ(node->group_set_resources[0].transfer_state, expected);
                 }
             }
         }

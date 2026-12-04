@@ -220,7 +220,7 @@ void BlockTreeCacheMetricsReporter::reportEvictionMetrics(const EvictionVictimMe
                         &tags, &collector);
                     // Zero deltas keep previously active reason series current during idle periods.
                     for (size_t i = 0; i < counters.skipped.size(); ++i) {
-                        collector.skip_reason = kEvictionVictimSkipReasonNames[i];
+                        collector.skip_reason = kEvictionCandidateSkipReasonNames[i];
                         collector.skipped     = counters.skipped[i];
                         metrics_reporter_
                             ->report<RtpLLMCacheEvictionMetrics, RtpLLMCacheEvictionVictimMetricsCollector>(&tags,

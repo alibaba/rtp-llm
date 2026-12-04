@@ -4,9 +4,14 @@
 #include <cstdint>
 
 #include "rtp_llm/cpp/cache/CacheTier.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionHeap.h"
 
 namespace rtp_llm {
+
+enum class EvictionPolicy : int8_t {
+    LRU,   // Least recently used (by last_access_seq ascending)
+    LFU,   // Least frequently used (by hit_count ascending)
+    FIFO,  // First in first out (by admission_seq ascending)
+};
 
 enum class LastTierEvictionMode {
     ON_DEMAND,

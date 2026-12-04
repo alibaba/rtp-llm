@@ -292,6 +292,7 @@ protected:
 };
 
 TEST_F(TransferWorkLoopTest, HostWatermarkBatchFitsOneResidentTransfer) {
+    using block_tree_cache_test::allocateBlockForTest;
     using block_tree_cache_test::BlockTreeCacheTestPeer;
     BlockTreeCacheConfig config;
     config.enable_host_cache = config.enable_disk_cache = true;
@@ -304,7 +305,7 @@ TEST_F(TransferWorkLoopTest, HostWatermarkBatchFitsOneResidentTransfer) {
     const size_t initial_disk            = disk->usedBlocksNum();
     for (int64_t key : {1, 2}) {
         std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(1));
-        resources[0][0].host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+        resources[0][0].host_block = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
         ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {key}, resources));
     }
     BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);

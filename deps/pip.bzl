@@ -63,6 +63,32 @@ CUDA13_ANNOTATIONS = {
     # rules_python omits RECORD by default; retain it for the compiler integrity check.
     "nvidia-cutlass-dsl-libs-cu13": package_annotation(data = [":dist_info"]),
 }
+CUDA13_ANNOTATIONS["deep-gemm"] = package_annotation(
+    whl_patches = {
+        "@rtp_llm//patches/deep_gemm:0002-normal-gemm-pdl-trigger.patch": json.encode({
+            "whls": [
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+            ],
+            "patch_strip": 1,
+        }),
+        "@rtp_llm//patches/deep_gemm:0003-dsv41-swa-kv-numerical-boundaries.patch": json.encode({
+            "whls": [
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_x86_64.whl",
+                "deep_gemm-2.8.2+341b656.cu132-cp310-cp310-linux_aarch64.whl",
+            ],
+            "patch_strip": 1,
+        }),
+    },
+)
+CUDA13_ANNOTATIONS["flash-attn-4"] = package_annotation(
+    whl_patches = {
+        "@rtp_llm//patches/flash_attn4:0001-quack-packed-sub.patch": json.encode({
+            "whls": ["flash_attn_4-4.0.0b21-py3-none-any.whl"],
+            "patch_strip": 1,
+        }),
+    },
+)
 
 def pip_deps():
     pip_parse(

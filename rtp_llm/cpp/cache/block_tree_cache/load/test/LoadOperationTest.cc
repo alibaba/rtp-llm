@@ -13,6 +13,7 @@
 namespace rtp_llm {
 namespace {
 
+using block_tree_cache_test::allocateBlockForTest;
 using block_tree_cache_test::makeLoadOperationForTest;
 
 TEST(LoadOperationTest, CompletionIsOnceAndSupportsLateReentrantSubscribers) {
@@ -329,7 +330,7 @@ TEST(LoadOperationTest, RollbackReleasesProtectionBeforeDestruction) {
         EXPECT_EQ(group->hostPool()->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
         EXPECT_EQ(group->diskPool()->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
         EXPECT_FALSE(group->devicePools().front()->isAllocated(target));
-        const auto reused_source = group->allocateSingleBlock(tier, BlockTreeRefType::LOAD);
+        const auto reused_source = allocateBlockForTest(*group, tier, BlockTreeRefType::LOAD);
         ASSERT_EQ(reused_source, operation->descriptor().source_blocks.front());
         operation.reset();
         EXPECT_EQ(group->hostPool()->referencedBlocksNum(BlockTreeRefType::LOAD), tier == Tier::HOST ? 1u : 0u);
@@ -345,7 +346,7 @@ TEST(LoadOperationTest, SettlementReleasesProtectionWhileRequestStillHoldsOperat
     auto       device_pool = makeTestDevicePool({{kv_bytes, config.group.kvScaleStrideBytes()}}, 2, "load_operation");
     auto       host_pool   = makeHostPool(kv_bytes, 2);
     auto       group       = makeTestGroupSet(0, makeTestTopology({config}), {"group0"}, {device_pool}, host_pool);
-    const auto source      = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::LOAD);
+    const auto source      = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::LOAD);
     const auto targets     = device_pool->malloc(1);
     ASSERT_TRUE(targets.has_value());
     group->referenceBlocks(MultiNodeResource{0, Tier::DEVICE, {{nullptr, *targets}}}, BlockTreeRefType::LOAD);

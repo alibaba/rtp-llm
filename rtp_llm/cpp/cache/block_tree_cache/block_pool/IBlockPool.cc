@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <sstream>
 
@@ -20,6 +21,19 @@ IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): confi
         free_blocks_.push_back(block);
     }
     available_blocks_num_ = free_blocks_.size();
+}
+
+std::optional<BlockIdList> IBlockPool::reserveTreeBlocks(size_t count, BlockTreeRefType ref_type) {
+    RTP_LLM_CHECK(ref_type != BlockTreeRefType::FROZEN);
+    const auto                  type = treeRefTypeIndex(ref_type);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto                        blocks = mallocNoLock(count);
+    if (blocks) {
+        for (const auto block : *blocks) {
+            incTreeRefNoLock(block, type);
+        }
+    }
+    return blocks;
 }
 
 void IBlockPool::setCapacityChangeCallback(std::function<void()> callback) {
@@ -298,7 +312,7 @@ void IBlockPool::checkAllocatedNoLock(BlockIdxType block) const {
 }
 
 void IBlockPool::checkUniqueBlocksNoLock(const BlockIdList& blocks) const {
-    if (blocks.size() < 2) {
+    if (std::adjacent_find(blocks.begin(), blocks.end(), std::greater_equal<BlockIdxType>{}) == blocks.end()) {
         return;
     }
     BlockIdList sorted_blocks(blocks.begin(), blocks.end());

@@ -41,7 +41,6 @@ from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.uvicorn_config import get_uvicorn_logging_config
 from rtp_llm.distribute.distributed_server import (
     get_dp_addrs_from_world_info,
-    get_eplb_stage_root_addresses,
     get_frontend_world_info,
 )
 from rtp_llm.embedding.embedding_type import TYPE_STR, EmbeddingType
@@ -437,12 +436,6 @@ class FrontendApp(object):
         self.shutdown_manager = FrontendShutdownManager()
         self.separated_frontend = separated_frontend
         self.client_config = self.py_env_configs.grpc_config.get_client_config()
-        # Resolve stage roots only on PP EPLB updates, after backend bootstrap.
-        self.eplb_address_resolver = None
-        if py_env_configs.parallelism_config.pp_size > 1:
-            self.eplb_address_resolver = lambda: get_eplb_stage_root_addresses(
-                py_env_configs
-            )
         # Built after the SCR prebind barrier: the restored pod must resolve
         # backend addresses from the refreshed config, not from the snapshot.
         self._grpc_client: Optional[GrpcClientWrapper] = None
@@ -465,14 +458,18 @@ class FrontendApp(object):
 
     async def _wait_backend_health_ready_impl(self) -> None:
         """Loop until backend gRPC health_check returns ok (used when PD 不分离)."""
-        if self.frontend_server.is_embedding:
-            return
         timeout_s = 3600
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             try:
-                response = await self.grpc_client.post_request("health_check", {})
-                if response.get("status") == "ok":
+                if self.frontend_server.is_embedding:
+                    # Each worker must reconnect its own pooled channel before
+                    # accepting requests; another worker's health is insufficient.
+                    ready = await self.frontend_server._embedding_endpoint.health_check()
+                else:
+                    response = await self.grpc_client.post_request("health_check", {})
+                    ready = response.get("status") == "ok"
+                if ready:
                     logging.info(
                         "Backend health_check ready, starting frontend rank_id=%s frontend_server_id=%s",
                         self.server_config.rank_id,
@@ -512,7 +509,6 @@ class FrontendApp(object):
             self.server_config.rpc_server_port,
             dp_addresses=dp_addresses,
             client_config=self.client_config,
-            eplb_address_resolver=self.eplb_address_resolver,
         )
 
     def start(
@@ -983,13 +979,6 @@ class FrontendApp(object):
                 )
             finally:
                 allocator_dump_guard.finish()
-
-        # request format: {"mode": "NONE", "update_time": 5000}
-        @app.post("/update_eplb_config")
-        async def update_eplb_config(req: Union[str, Dict[Any, Any]], request: Request):
-            check_not_draining(request)
-            result = await self.grpc_client.post_request("update_eplb_config", req)
-            return result
 
         @app.post("/")
         async def inference(req: Union[str, Dict[Any, Any]], raw_request: RawRequest):

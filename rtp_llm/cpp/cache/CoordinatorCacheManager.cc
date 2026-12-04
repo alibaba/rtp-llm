@@ -842,12 +842,13 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     RTP_LLM_CHECK_WITH_INFO(block_tree_cache_ == nullptr, "BlockTreeCache has already been attached");
 
     block_tree_cache_ = std::move(block_tree_cache);
-    for (const auto& group : cacheGroups()) {
-        const std::string tag = group->tag();
-        group->setEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks) {
-            const int freed = cache->evictForGroup(tag, need_blocks);
-            return freed > 0 ? static_cast<size_t>(freed) : 0;
-        });
+    for (const auto& group_set : block_tree_cache_->groupSets()) {
+        const auto& tags = group_set->groupTags();
+        for (size_t i = 0; i < tags.size(); ++i) {
+            const ReusableGroupLocation member{group_set->groupSetId(), i};
+            kv_cache_groups_[config_.topology().groupIdForTag(tags[i])]->setEvictCallback(
+                [cache = block_tree_cache_, member](size_t blocks) { return cache->evictForGroupSet(member, blocks); });
+        }
     }
 }
 

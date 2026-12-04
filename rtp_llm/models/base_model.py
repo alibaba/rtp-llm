@@ -142,7 +142,6 @@ class BaseModel(object):
 
         self.linear_bias_slopes: Optional[torch.Tensor] = None
         self.prefix_tokens: Optional[torch.Tensor] = None
-        self.py_eplb = None
         self.tokenizer: Optional[BaseTokenizer] = None
         self.custom_module: Optional[CustomModule] = None
         self.py_model = None
@@ -172,15 +171,16 @@ class BaseModel(object):
             generate_config = json.load(
                 open(os.path.join(generation_config_path, "generation_config.json"))
             )
-            # Checkpoint null means unspecified; request updates remain strict.
-            self.default_generate_config.update(
-                {
-                    key: value
-                    for key, value in generate_config.items()
-                    if key not in {"max_new_tokens", "min_new_tokens"}
-                    or value is not None
-                }
-            )
+            defaults = {}
+            for key, value in generate_config.items():
+                # Checkpoint null means unspecified; request updates remain strict.
+                if key in {"max_new_tokens", "min_new_tokens"} and value is None:
+                    continue
+                # Only an explicitly disabled legacy export is a checkpoint no-op.
+                if key == "export_hidden_states" and value is False:
+                    continue
+                defaults[key] = value
+            self.default_generate_config.update(defaults)
             logging.info(
                 f"load generate config:{generation_config_path}/generation_config.json: \n\
                          {json.dumps(self.default_generate_config.model_dump(), indent=4)}"
@@ -206,7 +206,6 @@ class BaseModel(object):
 
         self.custom_module = self._init_custom_module()
         self.model_weights_loader = self.create_model_loader()
-        self.py_eplb = self.model_weights_loader._py_eplb
         device_str = self._get_device_str()
         self._load(device_str)
         from rtp_llm.model_loader.weight_manager import WeightManager

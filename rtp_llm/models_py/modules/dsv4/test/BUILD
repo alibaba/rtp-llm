@@ -96,6 +96,7 @@ dsv4_py_test(
         ] if name == "test_hc_impl" else []) + ([
             "//rtp_llm/models_py:models",
         ] if name == "test_prefill_fast_path" else []),
+        data = ["//rtp_llm/models_py:ppu_sources"] if name == "test_prefill_fast_path" else [],
     )
     for name in _MODEL_CONTRACT_TESTS + _GPU_TESTS
     if name not in _KNOWN_HANG_TESTS
@@ -111,6 +112,12 @@ dsv4_py_test(
 dsv4_sm100_py_test(
     name = "test_prefill_fast_path_cuda",
     extra_srcs = ["test_prefill_fast_path.py"],
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
+)
+
+dsv4_py_test(
+    name = "test_moe_warmup",
+    gpu_count = 0,
     deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
 )
 
@@ -179,7 +186,7 @@ _PAIRED_GPU_TESTS = [
 
 test_suite(
     name = "dsv4_cuda13_unit",
-    tests = [":" + name for name in _CP_HELPER_TESTS + _MODEL_CONTRACT_TESTS + _GPU_TESTS] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
+    tests = [":" + name for name in _CP_HELPER_TESTS + _MODEL_CONTRACT_TESTS + _GPU_TESTS] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS + [":test_moe_warmup"],
 )
 
 # The ARM lane covers every runnable ordinary target. x86 additionally checks
@@ -190,6 +197,7 @@ test_suite(
         ":test_dsv4_kernel_jit_warmup_x86",
         ":test_hc_impl_x86",
         ":test_layer_profiler_ranges_x86",
+        ":test_moe_warmup_x86",
     ] + [name + "_x86" for name in _PAIRED_GPU_TESTS],
 )
 

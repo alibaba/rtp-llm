@@ -80,7 +80,8 @@ BlockTreeInsertResult insertLowerTierPrefix(BlockTree& tree, const CacheKeysType
     std::vector<std::vector<GroupSetResource>> resources(keys.size(),
                                                          std::vector<GroupSetResource>(tree.groupSets().size()));
     for (size_t group_id = 0; group_id < tree.groupSets().size(); ++group_id) {
-        const auto blocks = tree.groupSets()[group_id]->allocateBlocks(keys.size(), tier, BlockTreeRefType::EVICT);
+        const auto blocks = block_tree_cache_test::allocateBlocksForTest(
+            *tree.groupSets()[group_id], keys.size(), tier, BlockTreeRefType::EVICT);
         RTP_LLM_CHECK(blocks.has_value());
         for (size_t index = 0; index < keys.size(); ++index) {
             resources[index][group_id].setBlocks(tier, {(*blocks)[index]});
@@ -261,7 +262,8 @@ TEST(BlockTreeTest, NewNodeImportsBlocksWithoutRuntimeState) {
         if (tier == Tier::DEVICE) {
             incoming.device_blocks = {10};
         } else if (tier != Tier::NONE) {
-            const auto block = tree.groupSets()[0]->allocateSingleBlock(tier, BlockTreeRefType::EVICT);
+            const auto block =
+                block_tree_cache_test::allocateBlockForTest(*tree.groupSets()[0], tier, BlockTreeRefType::EVICT);
             ASSERT_NE(block, NULL_BLOCK_IDX);
             incoming.setBlocks(tier, {block});
         }
@@ -719,7 +721,8 @@ TEST(BlockTreeTest, ReplacedEvictionSourcesStayReferencedWithActiveOrPendingSuff
         std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(2));
         std::array<BlockIdList, 2>                 source_blocks;
         for (size_t group_id = 0; group_id < 2; ++group_id) {
-            const auto blocks = tree.groupSets()[group_id]->allocateBlocks(2, Tier::HOST, BlockTreeRefType::EVICT);
+            const auto blocks = block_tree_cache_test::allocateBlocksForTest(
+                *tree.groupSets()[group_id], 2, Tier::HOST, BlockTreeRefType::EVICT);
             ASSERT_TRUE(blocks.has_value());
             source_blocks[group_id] = *blocks;
             resources[0][group_id].host_block = source_blocks[group_id][0];
@@ -795,7 +798,8 @@ TEST(BlockTreeTest, InsertBatchesReplacedReferencesByGroupAndTier) {
     std::vector<std::vector<GroupSetResource>> original(4, std::vector<GroupSetResource>(2));
     for (size_t group_id = 0; group_id < 2; ++group_id) {
         for (Tier tier : {Tier::HOST, Tier::DISK}) {
-            const auto blocks = tree.groupSets()[group_id]->allocateBlocks(2, tier, BlockTreeRefType::EVICT);
+            const auto blocks = block_tree_cache_test::allocateBlocksForTest(
+                *tree.groupSets()[group_id], 2, tier, BlockTreeRefType::EVICT);
             ASSERT_TRUE(blocks.has_value());
             const size_t begin = tier == Tier::HOST ? 0 : 2;
             for (size_t index = 0; index < 2; ++index) {
