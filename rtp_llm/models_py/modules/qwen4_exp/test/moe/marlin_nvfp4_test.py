@@ -30,6 +30,7 @@ from rtp_llm.models_py.modules.qwen4_exp.weight_views import (
     PreparedWeightDict,
     prepare_compute_weights,
 )
+from rtp_llm.models_py.utils.quant_layout import swizzle_nvfp4_scales
 from rtp_llm.resident_weights import ResidentWeights, resident_init_tensors, store
 from rtp_llm.utils.model_weight import W
 
@@ -90,7 +91,7 @@ def _packed_snapshot(executor):
 
 
 def _resident_restart(path):
-    from rtp_llm.model_loader.model_weight_info import ModelWeights
+    from rtp_llm.models_py.model_weights import ModelWeights
 
     expected = torch.load(path, weights_only=True)
     manager = ResidentWeights("draft", 0, _RESIDENT_FINGERPRINT, False)
@@ -305,7 +306,7 @@ class MarlinNvfp4Test(MarlinNvfp4TestFixture, unittest.TestCase):
 
     def test_resident_source_mtp_restart(self):
         from rtp_llm.device.device_impl import CudaImpl
-        from rtp_llm.model_loader.model_weight_info import ModelWeights
+        from rtp_llm.models_py.model_weights import ModelWeights
         from rtp_llm.models_py.modules.factory.fused_moe.factory import FusedMoeFactory
 
         config = _source_mtp_config()
@@ -318,8 +319,8 @@ class MarlinNvfp4Test(MarlinNvfp4TestFixture, unittest.TestCase):
                     {
                         W.moe_w1: self.q1.clone(),
                         W.moe_w2: self.q2.clone(),
-                        W.moe_s1: CudaImpl.swizzle_blockscale(self.s1.cpu()),
-                        W.moe_s2: CudaImpl.swizzle_blockscale(self.s2.cpu()),
+                        W.moe_s1: swizzle_nvfp4_scales(self.s1.cpu()).cuda(),
+                        W.moe_s2: swizzle_nvfp4_scales(self.s2.cpu()).cuda(),
                         W.moe_w1_s2: self.g1.clone(),
                         W.moe_w2_s2: self.g2.clone(),
                         W.moe_w1_i_s: torch.ones(self.experts, device="cuda"),
@@ -449,8 +450,8 @@ class MarlinNvfp4Test(MarlinNvfp4TestFixture, unittest.TestCase):
             {
                 W.moe_w1: self.q1.clone(),
                 W.moe_w2: self.q2.clone(),
-                W.moe_s1: CudaImpl.swizzle_blockscale(self.s1.cpu()),
-                W.moe_s2: CudaImpl.swizzle_blockscale(self.s2.cpu()),
+                W.moe_s1: swizzle_nvfp4_scales(self.s1.cpu()).cuda(),
+                W.moe_s2: swizzle_nvfp4_scales(self.s2.cpu()).cuda(),
                 W.moe_w1_s2: self.g1,
                 W.moe_w2_s2: self.g2,
                 W.moe_w1_i_s: torch.ones(self.experts, device="cuda"),

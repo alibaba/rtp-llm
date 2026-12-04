@@ -7,6 +7,7 @@ known. Target and draft build independent snapshots; pickle preserves them.
 import json
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Optional, Tuple
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
@@ -26,6 +27,29 @@ def ple_eos_token_id(config):
 
 
 class Qwen4ModelConfig(ModelConfig):
+    # Model-family private config metadata (kept scoped to Qwen4ModelConfig).
+    _qwen4_nvfp4_source: bool = False
+    _qwen4_fp8_source: bool = False
+    _qwen4_full_fp8_nvfp4: bool = False
+    _qwen4_dense_storage: Optional[str] = None
+    _qwen4_vocab_storage: Optional[str] = None
+    _qwen4_mtp_use_dedicated_embeddings: bool = True
+    _qwen4_mtp_dense_storage_mode: str = "inherit"
+    _qwen4_ple_eos_token_id: Optional[int] = None
+    _qwen4_ple_layer_ids: Tuple[int, ...] = ()
+    _qwen4_ngram_size: int = 0
+    _qwen4_ple_conv_kernel_size: int = 0
+    _qwen4_split_ngram_parts: int = 0
+    _qwen4_ngram_vocab_size_base: int = 0
+    _qwen4_ple_embed_dim: int = 0
+    _qwen4_heads_per_ngram: int = 8
+    _qwen4_indexer_head_dim: int = 0
+    _qwen4_indexer_compress_ratio: int = 0
+    _qwen4_indexer_budget: int = 0
+    _qwen4_indexer_kv_heads: int = 0
+    _qwen4_runtime_snapshot: Optional["Qwen4RuntimeSnapshot"] = None
+    _qwen4_ple_prefetch_mb: Optional[int] = None
+
     _python_fields = ModelConfig._python_fields | {
         "qwen4_ple_prefetch_mb",
         "linear_attn_norm_activation",
@@ -34,18 +58,20 @@ class Qwen4ModelConfig(ModelConfig):
     # Checkpoint capabilities are read-only; they are not model options.
     @property
     def enable_qwen4_ple(self) -> bool:
-        return bool(getattr(self, "_qwen4_ple_layer_ids", ()))
+        return bool(self._qwen4_ple_layer_ids)
 
     @property
     def enable_qwen4_qsa(self) -> bool:
-        return int(getattr(self, "_qwen4_indexer_head_dim", 0)) > 0
+        return int(self._qwen4_indexer_head_dim) > 0
 
     @property
     def qwen4_ple_prefetch_mb(self) -> int:
-        snapshot = getattr(self, "_qwen4_runtime_snapshot", None)
+        snapshot = self._qwen4_runtime_snapshot
         if snapshot is not None:
             return snapshot.options.ple_prefetch_mb
-        return getattr(self, "_qwen4_ple_prefetch_mb", Qwen4Options.ple_prefetch_mb)
+        if self._qwen4_ple_prefetch_mb is not None:
+            return self._qwen4_ple_prefetch_mb
+        return Qwen4Options.ple_prefetch_mb
 
     @qwen4_ple_prefetch_mb.setter
     def qwen4_ple_prefetch_mb(self, value: int) -> None:
@@ -54,7 +80,7 @@ class Qwen4ModelConfig(ModelConfig):
 
     def _validate_ple_budget(self, value: int) -> None:
         options = Qwen4Options(value)
-        snapshot = getattr(self, "_qwen4_runtime_snapshot", None)
+        snapshot = self._qwen4_runtime_snapshot
         if snapshot is not None and options != snapshot.options:
             raise RuntimeError(
                 "qwen4_exp resource options are frozen after model loading"
@@ -153,6 +179,18 @@ class Qwen4RuntimeSnapshot:
 
 
 def freeze_runtime_config(config, parallelism):
+    try:
+        dense_storage = config._qwen4_dense_storage
+    except AttributeError:
+        dense_storage = None
+    if dense_storage is None:
+        dense_storage = "fp8"
+    try:
+        vocab_storage = config._qwen4_vocab_storage
+    except AttributeError:
+        vocab_storage = None
+    if vocab_storage is None:
+        vocab_storage = dense_storage
     snapshot = Qwen4RuntimeSnapshot(
         Qwen4Options(config.qwen4_ple_prefetch_mb),
         CheckpointGeometry.from_config(config),
@@ -179,12 +217,8 @@ def freeze_runtime_config(config, parallelism):
                 KvCacheDataType.BASE,
             )
         ),
-        getattr(config, "_qwen4_dense_storage", "fp8"),
-        getattr(
-            config,
-            "_qwen4_vocab_storage",
-            getattr(config, "_qwen4_dense_storage", "fp8"),
-        ),
+        dense_storage,
+        vocab_storage,
         getattr(config, "_qwen4_mtp_dense_storage_mode", "inherit"),
     )
     previous = getattr(config, "_qwen4_runtime_snapshot", None)
