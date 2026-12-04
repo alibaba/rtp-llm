@@ -258,6 +258,9 @@ public:
         int64_t windowBusyUs = 0;
         int64_t windowElapsedUs = 0;
         int64_t windowSampleMonoUs = 0;
+        uint64_t windowInputTokens = 0;
+        uint64_t windowOutputTokens = 0;
+        double tokenThroughput = -1.0;
         size_t activeCount = 0;
         int32_t runningRequests = 0;
         int32_t queuedRequests = 0;
@@ -269,6 +272,25 @@ public:
         int32_t readyBatchQueuedRequests = 0;
     };
     ExecutionUtilizationSnapshot getExecutionUtilizationSnapshot() const;
+    const std::shared_ptr<std::atomic<double>> &getWindowExecutionUtilizationSource() const
+    {
+        return _windowExecutionUtilization;
+    }
+    void recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens) const;
+    const std::shared_ptr<std::atomic<double>> &getTokenThroughputSource() const
+    {
+        return _tokenThroughput;
+    }
+private:
+    mutable uint64_t _pendingWindowInputTokens = 0;
+    mutable uint64_t _pendingWindowOutputTokens = 0;
+    mutable uint64_t _windowInputTokens = 0;
+    mutable uint64_t _windowOutputTokens = 0;
+    std::shared_ptr<std::atomic<double>> _windowExecutionUtilization =
+        std::make_shared<std::atomic<double>>(-1.0);
+    std::shared_ptr<std::atomic<double>> _tokenThroughput =
+        std::make_shared<std::atomic<double>>(-1.0);
+public:
     const std::shared_ptr<std::atomic<double>> &getExecutionUtilizationSource() const
     {
         return _executionUtilization;

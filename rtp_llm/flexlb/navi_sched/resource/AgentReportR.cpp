@@ -1479,6 +1479,9 @@ AgentUpdateToMasterDataPtr AgentReportR::makeUpdate(NaviSchedAgentEvent::Type ev
         update->peerCacheReadRevision = _peerCacheReadRevision;
         update->peerCacheReadAgentStartTimeUs = _agentStartTimeUs;
     }
+    if (const auto source = _tokenThroughputSource.load(std::memory_order_acquire)) {
+        update->tokenThroughput = source->load(std::memory_order_relaxed);
+    }
     update->event = event;
     update->eventTimeUs =
         eventTimeUs > 0 ? eventTimeUs : autil::TimeUtility::currentTime();
@@ -1490,6 +1493,14 @@ AgentUpdateToMasterDataPtr AgentReportR::makeUpdate(NaviSchedAgentEvent::Type ev
         update->executionBusyUtilization = source->load(std::memory_order_relaxed);
     }
     return update;
+}
+
+void AgentReportR::setTokenThroughputSource(
+    const std::shared_ptr<const std::atomic<double>> &source)
+{
+    autil::ScopedLock lock(_mutex);
+    _tokenThroughputOwner = source;
+    _tokenThroughputSource.store(source.get(), std::memory_order_release);
 }
 
 bool AgentReportR::setExecutionUtilizationSource(

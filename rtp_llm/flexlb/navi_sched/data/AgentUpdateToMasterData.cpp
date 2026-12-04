@@ -23,6 +23,7 @@ navi::SummaryErrorCode AgentUpdateToMasterData::getSummary(
     TABLE_ADD_COLUMN_VALUE(table, "event", static_cast<int32_t>(event));
     TABLE_ADD_COLUMN_VALUE(table, "event_type", NaviSchedAgentEvent::getName(event));
     TABLE_ADD_COLUMN_VALUE(table, "event_time_us", eventTimeUs);
+    TABLE_ADD_COLUMN_VALUE(table, "execution_token_throughput", tokenThroughput);
     TABLE_ADD_COLUMN_VALUE(table, "execution_utilization", executionUtilization);
     TABLE_ADD_COLUMN_VALUE(table, "execution_busy_utilization", executionBusyUtilization);
     TABLE_ADD_COLUMN_VALUE(table, "deserialize_begin_mono_us", deserializeBeginMonoUs);
@@ -234,7 +235,7 @@ void AgentUpdateToMasterData::serialize(autil::DataBuffer &dataBuffer) const
 {
     dataBuffer.write(version);
     if ((version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION ||
-        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION)) {
+        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION || version == 27)) {
         dataBuffer.write(static_cast<uint32_t>(updates.size()));
         for (const auto &update : updates) {
             dataBuffer.write(update->version);
@@ -267,6 +268,7 @@ void AgentUpdateToMasterData::serialize(autil::DataBuffer &dataBuffer) const
     dataBuffer.write(mambaRetentionInterval);
     dataBuffer.write(mambaAlign);
     dataBuffer.write(fullAttentionQueryDropTokens);
+    if (version >= 30) dataBuffer.write(tokenThroughput);
     if (version >= 28 && workload) {
         dataBuffer.write(workload->admissionRunningRequestCount);
         dataBuffer.write(workload->admissionWaitingRequestCount);
@@ -286,7 +288,7 @@ void AgentUpdateToMasterData::deserialize(autil::DataBuffer &dataBuffer)
     });
     dataBuffer.read(version);
     if ((version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION ||
-        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION)) {
+        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION || version == 27)) {
         uint32_t count = 0;
         dataBuffer.read(count);
         if (count < 2 || count > NAVI_SCHED_AGENT_UPDATE_MAX_BATCH_SIZE) {
@@ -300,7 +302,7 @@ void AgentUpdateToMasterData::deserialize(autil::DataBuffer &dataBuffer)
             const auto expectedChildVersion =
                 version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION
                     ? NAVI_SCHED_AGENT_UPDATE_VERSION
-                    : NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION;
+                    : (version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION ? 28 : NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION);
             if (childVersion != expectedChildVersion) {
                 updates.clear();
                 return;
@@ -316,7 +318,7 @@ void AgentUpdateToMasterData::deserialize(autil::DataBuffer &dataBuffer)
         return;
     }
     if (version < NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION ||
-        version > NAVI_SCHED_AGENT_UPDATE_VERSION || version == 27) {
+        version > NAVI_SCHED_AGENT_UPDATE_VERSION || (version == 27 || version == 29)) {
         return;
     }
     deserializePayload(dataBuffer);
@@ -365,6 +367,7 @@ void AgentUpdateToMasterData::serializeCompactPayload(autil::DataBuffer &dataBuf
     dataBuffer.write(mambaRetentionInterval);
     dataBuffer.write(mambaAlign);
     dataBuffer.write(fullAttentionQueryDropTokens);
+    if (version >= 30) dataBuffer.write(tokenThroughput);
     if (version >= 28 && workload) {
         dataBuffer.write(workload->admissionRunningRequestCount);
         dataBuffer.write(workload->admissionWaitingRequestCount);
@@ -422,6 +425,7 @@ void AgentUpdateToMasterData::deserializeCompactPayload(autil::DataBuffer &dataB
     dataBuffer.read(mambaRetentionInterval);
     dataBuffer.read(mambaAlign);
     dataBuffer.read(fullAttentionQueryDropTokens);
+    if (version >= 30) dataBuffer.read(tokenThroughput);
     if (version >= 28 && workload) {
         dataBuffer.read(workload->admissionRunningRequestCount);
         dataBuffer.read(workload->admissionWaitingRequestCount);
@@ -455,6 +459,7 @@ void AgentUpdateToMasterData::deserializePayload(autil::DataBuffer &dataBuffer)
     dataBuffer.read(mambaRetentionInterval);
     dataBuffer.read(mambaAlign);
     dataBuffer.read(fullAttentionQueryDropTokens);
+    if (version >= 30) dataBuffer.read(tokenThroughput);
     if (version >= 28 && workload) {
         dataBuffer.read(workload->admissionRunningRequestCount);
         dataBuffer.read(workload->admissionWaitingRequestCount);
@@ -465,10 +470,10 @@ void AgentUpdateToMasterData::deserializePayload(autil::DataBuffer &dataBuffer)
 bool AgentUpdateToMasterData::validEnvelope() const
 {
     return (version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION ||
-            version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION) &&
+            version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION || version == 27) &&
            event == NaviSchedAgentEvent::UNKNOWN && !control && !requestEvent && !cache &&
            !pendingCache && !latency && !workload && eventTimeUs == 0 &&
-           executionUtilization == -1.0 && executionBusyUtilization == -1.0 &&
+           tokenThroughput == -1.0 && executionUtilization == -1.0 && executionBusyUtilization == -1.0 &&
            !peerCacheReadAvailable && peerCacheReadRevision == 0 &&
            peerCacheReadAgentStartTimeUs == 0 && !mambaReplayStopShift &&
            mambaRetentionInterval == -1 && !mambaAlign && fullAttentionQueryDropTokens == 0 &&
@@ -481,7 +486,7 @@ bool AgentUpdateToMasterData::validEnvelope() const
            std::all_of(updates.begin(), updates.end(), [this](const auto &update) {
                const auto expected = version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION
                                          ? NAVI_SCHED_AGENT_UPDATE_VERSION
-                                         : NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION;
+                                         : (version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION ? 28 : NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION);
                return update && update->version == expected && update->updates.empty();
            });
 }
@@ -489,11 +494,12 @@ bool AgentUpdateToMasterData::validEnvelope() const
 bool AgentUpdateToMasterData::valid() const
 {
     if ((version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION ||
-        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION)) {
+        version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION || version == 27)) {
         return validEnvelope() &&
                std::all_of(updates.begin(), updates.end(),
                            [](const auto &update) { return update->valid(); });
     }
+    if (!std::isfinite(tokenThroughput) || (tokenThroughput < 0.0 && tokenThroughput != -1.0)) return false;
     if (!std::isfinite(executionBusyUtilization) ||
         (executionBusyUtilization != -1.0 &&
          (executionBusyUtilization < 0.0 || executionBusyUtilization > 1.0)) ||
@@ -502,7 +508,7 @@ bool AgentUpdateToMasterData::valid() const
         return false;
     }
     if ((version != NAVI_SCHED_AGENT_UPDATE_VERSION &&
-         version != NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION) ||
+         version != NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION && version != 28) ||
         NaviSchedAgentEvent::UNKNOWN == event ||
         (control && control->projectedExecutionGeometryEnabled &&
          !control->executionGeometryEnabled) ||
@@ -634,6 +640,7 @@ public:
         }
         if ((update->version != NAVI_SCHED_AGENT_UPDATE_VERSION &&
             update->version != NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION &&
+            update->version != 28 && update->version != 27 &&
             update->version != NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION &&
             update->version != NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION) ||
             (update->cache && !validCacheKeyType(update->cache->cacheKeyType)) ||

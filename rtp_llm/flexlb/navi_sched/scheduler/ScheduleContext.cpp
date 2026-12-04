@@ -193,6 +193,11 @@ double NaviSchedScheduleNode::getEstimatedBacklogLatencyMs() const
                                              latencyWithoutReportedWorkloadMs));
 }
 
+double NaviSchedScheduleNode::getTokenThroughput() const
+{
+    return _node->getTokenThroughput();
+}
+
 double NaviSchedScheduleNode::getExecutionUtilization() const
 {
     return _node->getExecutionUtilization();
