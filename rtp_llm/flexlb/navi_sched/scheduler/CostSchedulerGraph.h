@@ -40,6 +40,9 @@ public:
     bool setReplayLockCounts(const std::vector<size_t> &counts);
     bool runFinalRow(size_t workerIndex);
     bool finalize(int64_t replayRefinementEvaluations = -1, bool replayAdoptedGreedy = false);
+    bool finalizeWithGroupVersion(int64_t replayRefinementEvaluations,
+                                  bool replayAdoptedGreedy,
+                                  int64_t groupRefinementVersion);
     bool resetWeights(const double *weights, size_t weightCount);
     void armIncidentCapture(const std::string &directory, size_t minimumNodeRequests = 4900);
 
@@ -61,6 +64,10 @@ private:
     bool init(std::shared_ptr<const std::vector<double>> randomWeights);
     bool writeIncidentCapture(double initialLoss,
         const CostSchedulerKernelInternal::DiscreteRefinementStats &refinementStats);
+    bool writeIncidentCaptureWithGroupVersion(
+        double initialLoss,
+        const CostSchedulerKernelInternal::DiscreteRefinementStats &refinementStats,
+        int64_t groupRefinementVersion);
     void beginOptimization();
     void                      traceWorkerPhase(const char* phase, size_t iteration, int64_t readyUs);
     void fail();

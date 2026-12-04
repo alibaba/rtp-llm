@@ -1046,9 +1046,19 @@ bool CostSchedulerGraphState::runFinalRow(size_t workerIndex)
 
 bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool replayAdoptedGreedy)
 {
+    // Legacy recordings have no group-order field. Keep their original search
+    // order; newly executed live rounds use groups before single-request scans.
+    return finalizeWithGroupVersion(replayRefinementEvaluations, replayAdoptedGreedy,
+                                    replayRefinementEvaluations < 0 ? 1 : 0);
+}
+
+bool CostSchedulerGraphState::finalizeWithGroupVersion(
+    int64_t replayRefinementEvaluations, bool replayAdoptedGreedy,
+    int64_t groupRefinementVersion)
+{
     const auto finalizeBeginUs = autil::TimeUtility::monotonicTimeUs();
     const auto optimizationEndUs = autil::TimeUtility::monotonicTimeUs();
-    if (failed()) {
+    if (failed() || groupRefinementVersion < 0 || groupRefinementVersion > 1) {
         _context->fail("scheduler_error");
         return false;
     }
@@ -1085,10 +1095,15 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
         }
     }
     using DiscreteStart = CostSchedulerKernelInternal::DiscreteStart;
-    const auto start = replayRefinementEvaluations < 0
-                           ? DiscreteStart::Compare
-                           : (replayAdoptedGreedy ? DiscreteStart::Greedy
-                                                  : DiscreteStart::GroupedOriginal);
+    const auto start =
+        replayRefinementEvaluations < 0
+            ? (groupRefinementVersion == 1 ? DiscreteStart::Compare
+                                           : DiscreteStart::LegacyCompare)
+            : (replayAdoptedGreedy
+                   ? (groupRefinementVersion == 1 ? DiscreteStart::Greedy
+                                                  : DiscreteStart::LegacyGreedy)
+                   : (groupRefinementVersion == 1 ? DiscreteStart::GroupFirstOriginal
+                                                  : DiscreteStart::GroupedOriginal));
     if (refinementBudget != 0 &&
         !CostSchedulerKernelInternal::refineDiscreteAssignment(
             *_context, _costs.get(), _bestNodeIndexes.get(), _requestTokenCounts.get(),
@@ -1158,6 +1173,8 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
                                refinementStats.moves, refinementStats.adoptedGreedy);
         _replayInfo->finish(*_context, _costs.get(), _weights.get(), _requestCount,
                             _nodeCount);
+        _context->_replay->schedulerInfo["group_refinement_version"] =
+            groupRefinementVersion;
     }
     const auto replayEndUs = autil::TimeUtility::monotonicTimeUs();
     if (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
@@ -1175,7 +1192,8 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
     }
     try {
         if (!_incidentCaptureDirectory.empty() &&
-            !writeIncidentCapture(initialLoss, refinementStats)) {
+            !writeIncidentCaptureWithGroupVersion(initialLoss, refinementStats,
+                                                  groupRefinementVersion)) {
             NAVI_KERNEL_LOG(WARN, "one-shot incident capture failed, schedule_id=%lu", _context->_scheduleId);
         }
     } catch (...) {
@@ -1196,6 +1214,13 @@ void CostSchedulerGraphState::armIncidentCapture(const std::string &directory, s
 
 bool CostSchedulerGraphState::writeIncidentCapture(
     double initialLoss, const CostSchedulerKernelInternal::DiscreteRefinementStats &stats)
+{
+    return writeIncidentCaptureWithGroupVersion(initialLoss, stats, 0);
+}
+
+bool CostSchedulerGraphState::writeIncidentCaptureWithGroupVersion(
+    double initialLoss, const CostSchedulerKernelInternal::DiscreteRefinementStats &stats,
+    int64_t groupRefinementVersion)
 {
     // Bound matrices below 320 MiB: 32M cells * (2 floats + one queue-hit byte)
     // plus one 32MiB random table. Metadata is separately limited to 64MiB.
@@ -1244,6 +1269,7 @@ bool CostSchedulerGraphState::writeIncidentCapture(
         metadata["refinement_evaluations"] = stats.evaluations;
         metadata["refinement_moves"] = stats.moves;
         metadata["refinement_adopted_greedy"] = stats.adoptedGreedy;
+        metadata["group_refinement_version"] = groupRefinementVersion;
         metadata["steps"] = ToJson(_incidentSteps);
         metadata["final_per_node"] = ToJson(finalCounts);
         NaviSchedScheduleReplay replay;

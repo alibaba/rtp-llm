@@ -140,6 +140,7 @@ bool CostSchedulerKernel::schedule(NaviSchedScheduleContext &context) const
     }
     if (replayInfo) {
         replayInfo->finish(context, costs.get(), weights.get(), requestCount, nodeCount);
+        context._replay->schedulerInfo["group_refinement_version"] = int64_t(1);
     }
     return true;
 }

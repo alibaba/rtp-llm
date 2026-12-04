@@ -128,7 +128,15 @@ public:
     static size_t countRejectedRequests(const NaviSchedScheduleContext& context, const uint32_t* nodeIndexes);
     static bool   betterAssignment(double loss, size_t rejectedRequests, double bestLoss, size_t bestRejectedRequests);
 
-    enum class DiscreteStart { Original, Greedy, Compare, GroupedOriginal };
+    enum class DiscreteStart {
+        Original,
+        Greedy,
+        Compare,
+        GroupedOriginal,
+        GroupFirstOriginal,
+        LegacyGreedy,
+        LegacyCompare
+    };
 
     struct DiscreteRefinementStats {
         size_t evaluations = 0;
@@ -383,6 +391,13 @@ private:
         const double *inverseRequestTokenCounts, double tokenNormalizationDenominator,
         double lambda, double latencyWeightConcavity, double &value, int64_t timeBudgetUs,
         size_t maxEvaluations, DiscreteRefinementStats &stats, bool allowGroups);
+    static bool improveDiscreteAssignmentImpl(
+        const NaviSchedScheduleContext &context, const float *costs,
+        uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
+        const double *inverseRequestTokenCounts, double tokenNormalizationDenominator,
+        double lambda, double latencyWeightConcavity, double &value, int64_t timeBudgetUs,
+        size_t maxEvaluations, DiscreteRefinementStats &stats, bool allowGroups,
+        bool groupBeforeSingleSearch);
     static bool improveDiscreteAssignment(
         const NaviSchedScheduleContext &context, const float *costs,
         uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
