@@ -337,7 +337,7 @@ NaviSchedWorkloadSnapshot AgentReportR::observedWorkloadLocked() const
     if (snapshot.eventTimeUs > 0 && snapshot.runningRequestCount > 0) {
         snapshot.runningElapsedTimeMs +=
             std::max<int64_t>(0, nowUs - snapshot.eventTimeUs) / 1000.0 *
-            snapshot.runningCapacityPrefillRequestCount;
+            snapshot.getRunningPrefillProgressRequestCount();
     }
     snapshot.revision = 1;
     snapshot.eventTimeUs = nowUs;
