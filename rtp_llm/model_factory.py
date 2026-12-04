@@ -543,9 +543,12 @@ class ModelFactory:
         propose_model_config.is_mtp = True
         # Ensure max_seq_len and prefill MoE token budget match main model
         propose_model_config.max_seq_len = model_config.max_seq_len
-        propose_model_config.moe_prefill_max_tokens_per_rank = (
-            model_config.moe_prefill_max_tokens_per_rank
-        )
+        try:
+            prefill_cap = model_config.moe_prefill_max_tokens_per_rank
+        except AttributeError:
+            prefill_cap = None
+        if prefill_cap is not None:
+            propose_model_config.moe_prefill_max_tokens_per_rank = prefill_cap
         propose_model_config.quantization = sp_config.quantization
 
         logging.info(
