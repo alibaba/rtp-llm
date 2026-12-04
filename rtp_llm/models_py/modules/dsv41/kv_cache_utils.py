@@ -40,6 +40,7 @@ SWA_KV = "swa_kv"
 CSA_KV = "csa_kv"
 HCA_KV = "hca_kv"
 INDEXER_KV = "indexer_kv"
+INDEXER_KV_C2 = "indexer_kv_c2"
 INDEXER_STATE = "indexer_state"
 CSA_STATE = "csa_state"
 HCA_STATE = "hca_state"
@@ -49,7 +50,7 @@ DEFAULT_TAG = "default"
 
 # Paged (FULL) KV pools — a block-table row covers ``kernel_seq_size_per_block``
 # raw tokens.
-DSV4_KERNEL_ROW_TAGS: Tuple[str, ...] = (CSA_KV, HCA_KV, INDEXER_KV)
+DSV4_KERNEL_ROW_TAGS: Tuple[str, ...] = (CSA_KV, HCA_KV, INDEXER_KV, INDEXER_KV_C2)
 # Fixed / ring pools — a block-table row covers ``seq_size_per_block`` raw
 # tokens.
 DSV4_PHYSICAL_ROW_TAGS: Tuple[str, ...] = (
@@ -78,6 +79,13 @@ def group_tags(kv_cache: Optional[Any]) -> List[str]:
     if not tags:
         return []
     return [str(tag) for tag in tags]
+
+
+def indexer_region_for_ratio(kv_cache: Optional[Any], ratio: int) -> str:
+    """Physical V4.1 indexer group, retaining older cache/mock compatibility."""
+    if int(ratio) == 2 and INDEXER_KV_C2 in group_tags(kv_cache):
+        return INDEXER_KV_C2
+    return INDEXER_KV
 
 
 def as_attention_inputs_by_tag(
@@ -281,6 +289,45 @@ def bind_swa_table(block_tables, region):
     if block_tables is None or region == SWA_KV:
         return block_tables
     return {**block_tables, SWA_KV: block_tables[region]}
+
+
+def host_block_table_for_tag(kv_cache, attention_inputs, tag):
+    """Return the existing per-forward CPU physical table, without any D2H."""
+    by_tag = as_attention_inputs_by_tag(attention_inputs, kv_cache)
+    if tag not in by_tag:
+        return None
+    try:
+        table = by_tag[tag].kv_cache_block_id
+    except AttributeError:
+        return None
+    return table if torch.is_tensor(table) and table.device.type == "cpu" else None
+
+
+def device_attention_metadata(attention_inputs, name):
+    """Use the framework-uploaded mirror for tensor math, including prefill."""
+    if name == "input_lengths":
+        try:
+            tensor = attention_inputs.input_lengths_device
+        except AttributeError:
+            tensor = None
+        if torch.is_tensor(tensor) and tensor.numel():
+            return tensor
+        try:
+            return attention_inputs.input_lengths
+        except AttributeError:
+            return None
+    if name == "prefix_lengths":
+        try:
+            tensor = attention_inputs.prefix_lengths_device
+        except AttributeError:
+            tensor = None
+        if torch.is_tensor(tensor) and tensor.numel():
+            return tensor
+        try:
+            return attention_inputs.prefix_lengths
+        except AttributeError:
+            return None
+    return None
 
 
 def host_block_tables(kv_cache, attention_inputs):

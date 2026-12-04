@@ -564,7 +564,7 @@ class BackendScrIntegrationTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, scr_env, clear=True), mock.patch.object(
             launcher, "_spawn_backend_process", side_effect=spawn_backend
-        ), mock.patch.object(launcher, "_maybe_run_startup_real_warmup"):
+        ):
             restarter = launcher._create_backend_restarter(
                 None, config, mock.Mock(shutdown_requested=False), None, DrainFlag()
             )

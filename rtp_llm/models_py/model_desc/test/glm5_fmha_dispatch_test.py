@@ -190,7 +190,9 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         first_output = None
         for step, token_ids in enumerate(([0, 1], [2])):
             inputs = SimpleNamespace(
-                input_ids=torch.tensor(token_ids), capture_hidden_states=True
+                input_ids=torch.tensor(token_ids),
+                capture_hidden_states=True,
+                expert_token_counts=None,
             )
             embedded = model.embed_tokens(inputs.input_ids)
             final = (embedded + 6) / 2
@@ -198,24 +200,30 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
                 return_value=False,
             ):
-                output = model(inputs, fmha).hidden_states
-            expected = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
-            torch.testing.assert_close(output, expected)
+                output = model(inputs, fmha)
+            expected_capture = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
+            torch.testing.assert_close(output.hidden_states, final)
+            torch.testing.assert_close(output.captured_hidden_states, expected_capture)
+            self.assertIsNone(output.capture_error)
             self.assertEqual(model.norm.calls, step + 1)
             torch.testing.assert_close(
                 model.get_mtp_target_hidden_states(len(token_ids)), final
             )
             if first_output is None:
                 first_output = output
-                first_expected = expected.clone()
-        torch.testing.assert_close(first_output, first_expected)
+                first_final = final.clone()
+                first_capture = expected_capture.clone()
+        torch.testing.assert_close(first_output.hidden_states, first_final)
+        torch.testing.assert_close(first_output.captured_hidden_states, first_capture)
 
     def test_capture_disabled_or_unconfigured_returns_only_final_hidden(self):
         for layer_ids, requested in (([1, 0], False), ([], True)):
             with self.subTest(layer_ids=layer_ids, requested=requested):
                 model = self.make_capture_model(layer_ids)
                 inputs = SimpleNamespace(
-                    input_ids=torch.tensor([0, 1]), capture_hidden_states=requested
+                    input_ids=torch.tensor([0, 1]),
+                    capture_hidden_states=requested,
+                    expert_token_counts=None,
                 )
                 with patch(
                     "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
@@ -223,9 +231,10 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 ):
                     output = model(
                         inputs, {"default": object(), "indexer_kv": object()}
-                    ).hidden_states
+                    )
                 expected = (model.embed_tokens(inputs.input_ids) + 6) / 2
-                torch.testing.assert_close(output, expected)
+                torch.testing.assert_close(output.hidden_states, expected)
+                self.assertIsNone(output.captured_hidden_states)
                 self.assertEqual(model.norm.calls, 1)
 
     def test_dense_layer_honors_explicit_fusion_config(self):
@@ -308,12 +317,15 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                     layer.self_attn = FakeMla() if mla else FakeCausal()
                     layer._fuse_input_norm_quant = fused
                     layer._fuse_input_scale_ue8m0 = False
+                    layer.mlp = nn.Identity()
                     layer.input_layernorm = Mock(
                         weight=SimpleNamespace(data=torch.ones(4)),
                         variance_epsilon=1e-6,
                         return_value=(normalized, normalized_residual),
                     )
-                    layer._fwd_mlp_or_moe = Mock(side_effect=lambda x, r: (x, r))
+                    layer._fwd_mlp_or_moe = Mock(
+                        side_effect=lambda x, r, expert_load=None: (x, r)
+                    )
                     with (
                         patch(
                             "rtp_llm.models_py.model_desc.glm5.MlaAttention", FakeMla

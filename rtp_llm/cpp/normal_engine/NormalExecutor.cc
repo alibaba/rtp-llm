@@ -59,6 +59,18 @@ NormalExecutor::~NormalExecutor() {
     cudaProfilerEnd();
 }
 
+HiddenStateCaptureAdmissionResult NormalExecutor::tryReserveHiddenStateCapture(int64_t request_id,
+                                                                               int64_t valid_tokens) {
+    if (!model_) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "hidden-state capture model is unavailable"};
+    }
+    return model_->tryReserveHiddenStateCapture(request_id, valid_tokens);
+}
+
+ServingDeviceHealthPtr NormalExecutor::servingDeviceHealth() const {
+    return model_ ? model_->servingDeviceHealth() : nullptr;
+}
+
 NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                const std::shared_ptr<KVCacheManager>& cache_manager,
                                bool                                   warm_up,
@@ -128,28 +140,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                 metrics_reporter_);
     }
 
-    if (params.eplb_config.enable_eplb() && params.model_config_.moe_style != 0 && !accuracy_check_mode_) {
-        // use first moe layer weight as moe weight type
-        int         first_moe_layer = params.model_config_.moe_layer_index.front();
-        const auto& moe_kernel      = params.gpt_weights.layers[first_moe_layer].ffn_weights.moe_gate_weight->kernel;
-        auto        moe_weight_type = torchDTypeToDataType(moe_kernel.dtype());
-        bool        is_gated_activation = params.model_config_.isGatedActivation();
-        auto        moe_inter_size      = is_gated_activation ? moe_kernel.size(1) / 2 : moe_kernel.size(1);
-
-        expert_balancer_ = make_shared<ExpertBalancer>(params.model_config_.expert_num,
-                                                       params.eplb_config.phy_exp_num(params.model_config_.expert_num),
-                                                       params.model_config_.num_layers,
-                                                       moe_inter_size,
-                                                       params.model_config_.hidden_size,
-                                                       params.parallelism_config,
-                                                       std::pair<int64_t, int64_t>{0, params.model_config_.num_layers},
-                                                       params.py_eplb,
-                                                       moe_weight_type,
-                                                       params.model_config_.quant_algo,
-                                                       metrics_reporter_,
-                                                       params.eplb_config);
-    }
-
     // Scheduler limits the number of streams, but a stream may fan out into more sampler rows
     // through num_return_sequences or variable beams. Preallocate the common case and grow safely.
     const auto initial_sampler_batch_size =
@@ -175,17 +165,36 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          cache_manager,
          is_propose_ ? std::make_optional(propose_model_index_) : std::nullopt,
          params.model_config_.hc_mult});
-    model_init_params.owns_py_model                  = !warm_up_ && !accuracy_check_mode_;
-    model_init_params.metrics_reporter               = metrics_reporter_;
+    model_init_params.owns_py_model = !warm_up_ && !accuracy_check_mode_;
+    model_init_params.metrics_reporter = metrics_reporter_;
+    model_init_params.quant_algo       = params.model_config_.quant_algo;
+    model_init_params.eplb_config      = params.eplb_config;
+    if (accuracy_check_mode_) {
+        model_init_params.eplb_config = EPLBConfig{};
+    } else if (warm_up_) {
+        // Disable EPLB metrics during warmup.
+        model_init_params.eplb_config.eplb_metrics_report_interval = 0;
+    }
     model_init_params.hidden_state_capture_layer_ids = selectHiddenStateCaptureLayerIds(
         is_propose_ ? HiddenStateCaptureModelRole::DRAFT : HiddenStateCaptureModelRole::TARGET,
         role_type_,
         warm_up_,
         params.model_config_.hidden_state_capture_layer_ids);
-    if (accuracy_check_mode) {
+    model_init_params.accuracy_check_mode = accuracy_check_mode_;
+    if (model_init_params.accuracy_check_mode) {
         model_init_params.hidden_state_capture_layer_ids.clear();
     }
     model_init_params.hidden_state_capture_dtype = params.model_config_.hidden_state_capture_dtype;
+    model_init_params.hidden_state_capture_max_inflight_samples =
+        params.model_config_.hidden_state_capture_max_inflight_samples;
+    model_init_params.hidden_state_capture_max_inflight_bytes =
+        params.model_config_.hidden_state_capture_max_inflight_bytes;
+    model_init_params.hidden_state_capture_max_inflight_tokens =
+        params.model_config_.hidden_state_capture_max_inflight_tokens;
+    model_init_params.hidden_state_capture_max_pending_batches =
+        params.model_config_.hidden_state_capture_max_pending_batches;
+    model_init_params.hidden_state_capture_poll_interval_ms =
+        params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
         const auto& model_cache_config =
@@ -220,6 +229,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
 
     if (!params.py_model.is_none()) {
         RTP_LLM_LOG_INFO("init executor with python model");
+        allow_cuda_graph = allow_cuda_graph && !(params.sp_config.type == SP_TYPE_DSPARK && warm_up_ && !cache_manager);
         if (params.hw_kernel_config.enable_dynamic_decode_backend) {
             py::gil_scoped_acquire gil;
             params.py_model.attr("configure_dynamic_decode")(dynamic_decode_enabled && !warm_up && !accuracy_check_mode
@@ -254,7 +264,9 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                                  params.profiling_debug_logging_config,
                                                                  cache_config,
                                                                  warm_up_,
-                                                                 async_worker_count));
+                                                                 async_worker_count,
+                                                                 tp_rank_ == 0 && !warm_up_ && !is_propose_ && !accuracy_check_mode_ ?
+                                                                     metrics_reporter_ : nullptr));
     LogitsProcessorFactory::init(
         params.model_config_,
         params.grammar_config,
@@ -428,23 +440,6 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         model_output                        = std::move(model_->forward(model_input));
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
-    if (expert_balancer_) {
-        int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        expert_balancer_->stepForward(*model_, executor_collector);
-        executor_collector.eplb_step_latency_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-    }
-
-    if (auto capture_error = model_->takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
-        cudaSyncAndCheck();
-        model_->releaseBuffers();
-        for (const auto& stream : streams) {
-            stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *capture_error);
-        }
-        if (profile_step_finish_) {
-            profile_step_finish_();
-        }
-        return absl::OkStatus();
-    }
 
     if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
         && !model_input.skip_lm_head) {
@@ -469,6 +464,8 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
         return absl::OkStatus();
     }
+
+    reportHiddenStateCaptureError(streams, model_output.hidden_state_capture_error);
 
     // Gather selects the execution mode from non-errored streams in model order.
     // Use that same decision: streams.front() may already have failed or be reordered.
@@ -622,13 +619,6 @@ void NormalExecutor::reportMetrics(const StreamGroups&                        st
         tps_reporter_.report(&tps_collector);
         wall_tps_reporter_.report(&tps_collector);
     }
-}
-
-bool NormalExecutor::updateEplbConfig(const EPLBConfig& config) {
-    if (expert_balancer_) {
-        return expert_balancer_->updateEplbConfig(config);
-    }
-    return true;
 }
 
 bool NormalExecutor::useStreamAsync() const {

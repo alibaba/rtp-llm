@@ -4,7 +4,6 @@
 #include <memory>
 #include <tuple>
 #include <vector>
-#include <algorithm>
 #include <chrono>
 #include "autil/EnvUtil.h"
 #include "autil/Log.h"
@@ -72,37 +71,29 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
     const size_t weight_count          = py_layers_weights_vec.size();
     size_t       gen_num_per_cycle     = base_params.sp_config.gen_num_per_cycle;
 
-    // Get py_eplb if available (from model)
-    py::object py_eplb = py::none();
-    if (py::hasattr(sp_model, "py_eplb")) {
-        py_eplb = sp_model.attr("py_eplb");
-    }
-
     if (isBlockDraftType(sp_type)) {
         // DSpARK is one multi-layer draft model: gen_num_per_cycle controls the
         // width of its draft block, not the number of one-layer MTP modules, so
         // it keeps the full checkpoint config instead of an MTP module plan.
         auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
         mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
-                                                                           model_config,
-                                                                           base_params.parallelism_config,
-                                                                           base_params.runtime_config,
-                                                                           base_params.pd_sep_config,
-                                                                           base_params.concurrency_config,
-                                                                           base_params.fmha_config,
-                                                                           base_params.kv_cache_config,
-                                                                           base_params.profiling_debug_logging_config,
-                                                                           base_params.hw_kernel_config,
-                                                                           base_params.moe_config,
-                                                                           base_params.sp_config,
-                                                                           base_params.cache_store_config,
-                                                                           base_params.misc_config,
-                                                                           base_params.arpc_config,
-                                                                           base_params.grpc_config,
-                                                                           base_params.vit_config,
-                                                                           std::move(*gpt_weight),
-                                                                           py::none(),
-                                                                           py_eplb)));
+                                                                          model_config,
+                                                                          base_params.parallelism_config,
+                                                                          base_params.runtime_config,
+                                                                          base_params.pd_sep_config,
+                                                                          base_params.concurrency_config,
+                                                                          base_params.fmha_config,
+                                                                          base_params.kv_cache_config,
+                                                                          base_params.profiling_debug_logging_config,
+                                                                          base_params.hw_kernel_config,
+                                                                          base_params.moe_config,
+                                                                          base_params.sp_config,
+                                                                          base_params.cache_store_config,
+                                                                          base_params.misc_config,
+                                                                          base_params.arpc_config,
+                                                                          base_params.grpc_config,
+                                                                          base_params.vit_config,
+                                                                          std::move(*gpt_weight))));
         return std::move(
             std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params)));
     }
@@ -144,14 +135,12 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
                                                                            base_params.misc_config,
                                                                            base_params.arpc_config,
                                                                            base_params.grpc_config,
-                                                                           base_params.vit_config,
-                                                                           std::move(*gpt_weight),
-                                                                           py::none(),
-                                                                           py_eplb)));
+                                                                            base_params.vit_config,
+                                                                           std::move(*gpt_weight))));
         model_id++;
     }
 
-    return std::move(std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params)));
+    return std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params));
 };
 
 RtpLLMOp::RtpLLMOp() {}
@@ -164,6 +153,12 @@ void RtpLLMOp::init(py::object model,
                     py::object trace_config) {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
 
+    std::unique_lock<std::mutex> lifecycle_lock(stop_mutex_, std::defer_lock);
+    {
+        pybind11::gil_scoped_release release;
+        lifecycle_lock.lock();
+    }
+    RTP_LLM_CHECK_WITH_INFO(!stop_requested_ && !model_rpc_service_, "RPC service already initialized or stopped");
     EngineInitParams params = initModel(model, engine_config, vit_config);
 
     if (!propose_model.is_none()) {
@@ -231,40 +226,22 @@ void RtpLLMOp::init(py::object model,
 }
 
 void RtpLLMOp::startRPCServer() {
-    RTP_LLM_CHECK_WITH_INFO(!stop_requested_, "RPC server stopped during startup");
-    if (grpc_server_thread_.joinable()) {
-        return;
+    pybind11::gil_scoped_release release;
+    std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
+    RTP_LLM_CHECK_WITH_INFO(!stop_requested_ && init_params_ && model_rpc_service_, "RPC service is not available");
+    if (!services_started_) {
+        startRPCServerInternal(*init_params_);
+        RTP_LLM_CHECK_WITH_INFO(!stop_requested_, "RPC service stopped during startup");
+        services_started_ = true;
     }
-    RTP_LLM_CHECK_WITH_INFO(init_params_ != nullptr, "RPC init params are missing");
-    // Publish the thread before releasing the GIL so Python stop() can join it.
-    grpc_server_thread_ = std::thread([this]() {
-        try {
-            startRPCServerInternal(*init_params_);
-        } catch (const std::exception& e) {
-            setServerStartError(e.what());
-        } catch (...) {
-            setServerStartError("unknown exception while starting RPC server");
-        }
-    });
-    {
-        pybind11::gil_scoped_release release;
-        while (!is_server_ready_ && !stop_requested_) {
-            {
-                std::lock_guard<std::mutex> lock(server_state_mutex_);
-                if (!server_start_error_.empty()) {
-                    RTP_LLM_FAIL("%s", server_start_error_.c_str());
-                }
-            }
-            sleep(1);
-        }
-    }
-    RTP_LLM_CHECK_WITH_INFO(!stop_requested_, "RPC server stopped during startup");
 }
 
 void RtpLLMOp::updateRuntimeEndpoints(py::object runtime_config) {
-    RTP_LLM_CHECK_WITH_INFO(!stop_requested_ && !grpc_server_thread_.joinable() && init_params_ != nullptr,
-                            "runtime endpoints can only be updated before RPC start");
     auto config = runtime_config.cast<RuntimeConfig>();
+    pybind11::gil_scoped_release release;
+    std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
+    RTP_LLM_CHECK_WITH_INFO(!stop_requested_ && !services_started_ && init_params_ && model_rpc_service_,
+                            "runtime endpoints can only be updated before RPC start");
     init_params_->runtime_config.worker_addrs = config.worker_addrs;
     init_params_->runtime_config.worker_grpc_addrs = config.worker_grpc_addrs;
     if (model_rpc_service_) {
@@ -308,12 +285,6 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         auto weight_manager = model.attr("weight_manager");
         // TODO(wangyin.yx): Only one of `py_model` and `gpt_weight` is actually needed.
 
-        // Get py_eplb if available (from model)
-        py::object py_eplb = py::none();
-        if (py::hasattr(model, "py_eplb")) {
-            py_eplb = model.attr("py_eplb");
-        }
-
         EngineInitParams params(model_id_,
                                 model_config,
                                 parallelism_config,
@@ -333,8 +304,7 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
                                 vit_config_cpp,
                                 std::move(*gpt_weight),
                                 py_model,
-                                weight_manager,
-                                py_eplb);
+                                weight_manager);
         params.grammar_config   = grammar_config;
         params.nccl_comm_config = engine_config.attr("nccl_comm_config").cast<NcclCommConfig>();
         params.server_config    = engine_config.attr("server_config");
@@ -374,21 +344,9 @@ std::unique_ptr<ProposeModelEngineInitParams> RtpLLMOp::initProposeModel(py::obj
             auto convert    = WeightsConverter(false, model_config.quant_algo);
             auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
 
-            // Get py_eplb if available (from model)
-            py::object py_eplb = py::none();
-            if (py::hasattr(sp_model, "py_eplb")) {
-                py_eplb = sp_model.attr("py_eplb");
-            }
-
             size_t gen_num_per_cycle = base_params.sp_config.gen_num_per_cycle;
-            params                   = std::make_unique<ProposeModelEngineInitParams>(model_id_,
-                                                                    sp_type,
-                                                                    gen_num_per_cycle,
-                                                                    model_config,
-                                                                    base_params,
-                                                                    std::move(*gpt_weight),
-                                                                    py::none(),
-                                                                    py_eplb);
+            params                   = std::make_unique<ProposeModelEngineInitParams>(
+                model_id_, sp_type, gen_num_per_cycle, model_config, base_params, std::move(*gpt_weight));
             model_id_++;
         } else if (sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3
                    || isBlockDraftType(sp_type)) {
@@ -419,24 +377,36 @@ void RtpLLMOp::prepareRPCService(const EngineInitParams&                       m
     {
         pybind11::gil_scoped_acquire acquire;
         auto role_type = maga_init_params.pd_sep_config.role_type;
+        std::unique_ptr<RpcServiceImpl> rpc_service;
         if (role_type == RoleType::PREFILL || role_type == RoleType::DECODE) {
-            model_rpc_service_.reset(new RemoteRpcServiceImpl());
+            rpc_service = std::make_unique<RemoteRpcServiceImpl>();
         } else {
-            model_rpc_service_.reset(new LocalRpcServiceImpl());
+            rpc_service = std::make_unique<LocalRpcServiceImpl>();
         }
-        // Listeners always start in startRPCServerInternal(); init prepares the service.
-        grpc::Status grpc_status =
-            model_rpc_service_->init(maga_init_params, std::move(propose_params), mm_process_engine);
-        if (!grpc_status.ok()) {
-            RTP_LLM_FAIL("init rpc server failed, error msg: %s", grpc_status.error_message().c_str());
+        try {
+            grpc::Status grpc_status =
+                rpc_service->init(maga_init_params, std::move(propose_params), mm_process_engine);
+            if (!grpc_status.ok()) {
+                RTP_LLM_FAIL("init rpc server failed, error msg: %s", grpc_status.error_message().c_str());
+            }
+        } catch (...) {
+            // A partially initialized service may already own a running engine.
+            // Join it without the GIL, then destroy Python members with the GIL.
+            {
+                pybind11::gil_scoped_release release;
+                rpc_service->stop();
+            }
+            rpc_service.reset();
+            throw;
         }
+        model_rpc_service_ = std::move(rpc_service);
 
     }
 }
 
 void RtpLLMOp::startRPCServerInternal(const EngineInitParams& maga_init_params) {
 #if USING_CUDA || USING_ROCM
-    // Startup runs on a new thread; bind its device before cache initialization.
+    // The release caller may differ from the thread that prepared the cache.
     // Use the PyTorch device registry so ROCm can use its CUDA-compatible device type.
     const int device_id = static_cast<int>(getDeviceId());
     const c10::DeviceGuard device_guard(c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(device_id)));
@@ -459,8 +429,8 @@ void RtpLLMOp::startRPCServerInternal(const EngineInitParams& maga_init_params) 
                                       maga_init_params.parallelism_config.world_rank);
     // Start workers and transports even on ranks without a model RPC port.
     model_rpc_service_->startServices();
+    RTP_LLM_CHECK_WITH_INFO(!stop_requested_, "RPC service stopped during startup");
     if (model_rpc_port < 0) {
-        is_server_ready_ = true;
         return;
     }
     const std::string server_address = "0.0.0.0:" + std::to_string(model_rpc_port);
@@ -481,31 +451,11 @@ void RtpLLMOp::startRPCServerInternal(const EngineInitParams& maga_init_params) 
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(model_rpc_service_.get());
 
-    auto server = builder.BuildAndStart();
-    grpc::Server* grpc_server = server.get();
-    {
-        std::lock_guard<std::mutex> lock(server_state_mutex_);
-        grpc_server_ = std::move(server);
-    }
-    RTP_LLM_CHECK_WITH_INFO(grpc_server != nullptr,
-                            "grpc server start failed at address " + server_address);
+    grpc_server_ = builder.BuildAndStart();
+    RTP_LLM_CHECK_WITH_INFO(grpc_server_ != nullptr, "grpc server start failed at address " + server_address);
     RTP_LLM_LOG_INFO("Server listening on %s", server_address.c_str());
-    is_server_ready_ = true;
-    // stop() may race with BuildAndStart.  Check the shutdown intent after
-    // publishing the server pointer so the joining thread cannot wait forever
-    // on a listener that the stopper observed as not-yet-created.
-    if (stop_requested_) {
-        grpc_server->Shutdown();
-    }
-    grpc_server->Wait();
-    RTP_LLM_LOG_INFO("Server exit on %s", server_address.c_str());
-}
-
-void RtpLLMOp::setServerStartError(const std::string& error) {
-    {
-        std::lock_guard<std::mutex> lock(server_state_mutex_);
-        server_start_error_ = "RPC server start failed: " + error;
-    }
+    // BuildAndStart owns the gRPC polling threads; the member keeps the server
+    // alive until stop() calls Shutdown(). No separate Wait() thread is needed.
 }
 
 void RtpLLMOp::setServing(bool serving) {
@@ -513,82 +463,57 @@ void RtpLLMOp::setServing(bool serving) {
 }
 
 void RtpLLMOp::stop() {
+    // A concurrent start holds stop_mutex_ while it prepares the transport.
+    // Publish shutdown intent before waiting, so it can abort listener startup.
+    stop_requested_ = true;
     setKmonServiceServing(false);
-    const int64_t stop_timeout_ms = getGrpcStopTimeoutMs();
-    if (!is_server_shutdown_) {
-        stop_requested_ = true;
-        auto cache_manager = model_rpc_service_ ? model_rpc_service_->getCacheManager() : nullptr;
-        const bool writeback_enabled = cache_manager && cache_manager->hasP2PWriteback();
-        const auto now = ShutdownClock::now();
-        const auto max_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-            ShutdownClock::time_point::max() - now);
-        const auto deadline = now + std::min(std::chrono::milliseconds(stop_timeout_ms), max_timeout);
-        if (model_rpc_service_) {
-            model_rpc_service_->beginShutdown();
-        }
-        grpc::Server* grpc_server = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(server_state_mutex_);
-            grpc_server = grpc_server_.get();
-        }
-        if (grpc_server) {
-            auto                         begin_wait_us = autil::TimeUtility::currentTimeInMicroSeconds();
-            pybind11::gil_scoped_release release;
-            while (auto onflight_request = model_rpc_service_->onflightRequestNum()) {
-                RTP_LLM_LOG_INFO("rpc service has [%lu] onflight request, waiting 1s, stop_timeout_ms=%ld",
-                                 onflight_request,
-                                 stop_timeout_ms);
-                sleep(1);
-                if (autil::TimeUtility::currentTimeInMicroSeconds() - begin_wait_us > stop_timeout_ms * 1000) {
-                    RTP_LLM_LOG_INFO("rpc service wait timeout, no more waiting");
-                    break;
-                }
-            }
-        }
-        if (writeback_enabled) {
-            pybind11::gil_scoped_release release;
-            cache_manager->stopWriteback(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline.time_since_epoch()).count());
-        }
-        cache_manager.reset();
-        if (grpc_server) {
-            RTP_LLM_LOG_INFO("Shutting down gRPC server");
-            {
-                pybind11::gil_scoped_release release;
-                grpc_server->Shutdown();
-            }
-        }
-        // The listener thread may still be constructing the server or waiting
-        // in Server::Wait.  Join before releasing the service/params it uses;
-        // this avoids the detached-thread lifetime race during CRIU restore
-        // and shutdown.
-        if (grpc_server_thread_.joinable()) {
-            // Startup reads Python configuration under the GIL. Joining with
-            // the GIL held can deadlock even during ordinary startup.
-            pybind11::gil_scoped_release release;
-            grpc_server_thread_.join();
-        }
-        {
-            std::lock_guard<std::mutex> lock(server_state_mutex_);
-            grpc_server_.reset();
-        }
-        if (model_rpc_service_) {
-            pybind11::gil_scoped_release release;
-            model_rpc_service_->stop();
-            pybind11::gil_scoped_acquire acquire;
-            model_rpc_service_.reset();
-        }
-        init_params_.reset();
-        is_server_shutdown_ = true;
-        // bounded flush of remaining spans; never blocks process exit
-        {
-            pybind11::gil_scoped_release release;
-            /** Release the grammar reporter before KMonitor shutdown to avoid use-after-free at static destruction. */
-            LogitsProcessorFactory::shutdown();
-            telemetry::TelemetryRuntime::shutdown();
-        }
-        stopKmonitorFactory();
+    // Python forwards (including CUDA graph replay) still need the GIL while
+    // requests drain. Release it before waiting, including on another stop().
+    pybind11::gil_scoped_release release;
+    std::lock_guard<std::mutex>  stop_lock(stop_mutex_);
+    if (is_server_shutdown_) {
+        return;
     }
+    auto cache_manager = model_rpc_service_ ? model_rpc_service_->getCacheManager() : nullptr;
+    const auto steady_now = ShutdownClock::now();
+    const auto system_now = std::chrono::system_clock::now();
+    const auto budget = std::min({
+        std::chrono::milliseconds(getGrpcStopTimeoutMs()),
+        std::chrono::duration_cast<std::chrono::milliseconds>(ShutdownClock::time_point::max() - steady_now),
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::time_point::max() - system_now)});
+    const auto writeback_deadline = steady_now + budget;
+    auto deadline = system_now + budget;
+    if (model_rpc_service_) {
+        model_rpc_service_->beginShutdown();
+        if (!model_rpc_service_->waitForDrain(deadline)) {
+            RTP_LLM_LOG_WARNING("RPC drain deadline expired; cancelling remaining requests");
+            deadline = std::chrono::system_clock::now();
+        }
+    }
+    if (cache_manager && cache_manager->hasP2PWriteback()) {
+        cache_manager->stopWriteback(
+            std::chrono::duration_cast<std::chrono::milliseconds>(writeback_deadline.time_since_epoch()).count());
+    }
+    cache_manager.reset();
+    if (grpc_server_) {
+        // Use the remaining drain budget; a synchronous Shutdown() without a
+        // deadline can wait forever for a stalled streaming client.
+        grpc_server_->Shutdown(deadline);
+        grpc_server_.reset();
+    }
+    if (model_rpc_service_) {
+        model_rpc_service_->stop();
+    }
+    {
+        // The service owns Python model references.
+        pybind11::gil_scoped_acquire acquire;
+        model_rpc_service_.reset();
+        init_params_.reset();
+    }
+    is_server_shutdown_ = true;
+    LogitsProcessorFactory::shutdown();
+    telemetry::TelemetryRuntime::shutdown();
+    stopKmonitorFactory();
 }
 
 RtpLLMOp::~RtpLLMOp() {

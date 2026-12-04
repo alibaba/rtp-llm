@@ -89,13 +89,15 @@ def ple_state_desc(
     desc = KVCacheSpecDesc()
     desc.tag = PLE_STATE_TAG
     desc.cache_type = KVCacheSpecType.OPAQUE_STATE
+    # PLE resumes from the checkpoint at the end of the matched prefix.
+    desc.group_type = CacheGroupType.LINEAR
     desc.is_state_cache = True
     desc.dtype = dtype
     desc.entry_dtype = dtype
     desc.entry_elems = hc_hidden_size
     desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
     desc.explicit_entry_count = state_len
-    return _full_group_state_desc(desc)
+    return desc
 
 
 def ple_ngram_ctx_desc(ngram_size: int) -> KVCacheSpecDesc:
@@ -111,6 +113,7 @@ def ple_ngram_ctx_desc(ngram_size: int) -> KVCacheSpecDesc:
     desc = KVCacheSpecDesc()
     desc.tag = PLE_NGRAM_CTX_TAG
     desc.cache_type = KVCacheSpecType.OPAQUE_STATE
+    desc.group_type = CacheGroupType.LINEAR
     desc.is_state_cache = True
     desc.dtype = DataType.TYPE_INT64
     desc.entry_dtype = DataType.TYPE_INT64
@@ -118,7 +121,7 @@ def ple_ngram_ctx_desc(ngram_size: int) -> KVCacheSpecDesc:
     desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
     desc.explicit_entry_count = context_len
     # Page-level context chain, restored together with the conv state above.
-    return _full_group_state_desc(desc)
+    return desc
 
 
 def indexer_kv_desc(indexer_head_dim: int, compress_ratio: int) -> KVCacheSpecDesc:

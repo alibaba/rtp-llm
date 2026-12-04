@@ -173,6 +173,13 @@ message GenerateConfigPB {
     bool return_logprobs = 80;
     // Missing on legacy clients: preserve the service-level writeback behavior.
     google.protobuf.BoolValue enable_p2p_writeback = 81;
+    // Prompt capture requires reuse_cache=false. Effective max_new_tokens == 0 with capture=true
+    // requires admission and this forward's synchronous capture success;
+    // transient admission rejection precedes any reservation/publication.
+    // Success does not guarantee publication completion; consumers must confirm ready.
+    // Bare zero-token prefill and positive-token capture remain best-effort (fail-open).
+    bool capture_hidden_states = 82;
+    bool profile_light = 83;
 }
 
 message MMPreprocessConfigPB {
@@ -360,6 +367,10 @@ message AuxInfoPB {
     int32 prefill_disk_reuse_len = 32;
     int32 decode_disk_reuse_len = 33;
     int32 writeback_first_use_len = 34;
+    bool xgrammar_update_timeout = 36;
+    oneof speculative_verified_draft_tokens_presence {
+        int64 speculative_verified_draft_tokens = 35;
+    }
 }
 
 message PromptLogitsOutputPB {
@@ -462,6 +473,8 @@ enum ErrorCodePB {
     // Stable protobuf wire IDs; internal ErrorCode uses explicit conversion.
     INVALID_PARAMS = 26;
     EXECUTION_EXCEPTION = 27;
+    // Transient strict capture admission rejection; no reservation/publication is possible.
+    HIDDEN_STATE_CAPTURE_BACKPRESSURE = 28;
     EXCEEDS_KV_CACHE_MAX_LEN = 607;
     MM_LONG_PROMPT_ERROR = 901;
     MM_WRONG_FORMAT_ERROR = 902;
@@ -551,12 +564,14 @@ message StartProfileRequestPB {
     int32 start_step = 2;
     int32 num_steps = 3;
     bool enable_all_rank = 4;
+    bool profile_light = 5;
 }
 
 message StartProfileInternalRequestPB {
     string trace_name = 1;
     int32 start_step = 2;
     int32 num_steps = 3;
+    bool profile_light = 4;
 }
 
 message TorchAllocatorDumpRequestPB {
@@ -582,11 +597,6 @@ message TorchAllocatorDumpResponsePB {
 
 message CheckHealthResponsePB {
     string health = 1;
-}
-
-message UpdateEplbConfigRequestPB {
-    string mode = 1;
-    int32 update_time = 2;
 }
 
 enum TaskPhase {
@@ -730,6 +740,7 @@ message EmbeddingInputPB {
     bool gen_timeline = 7;
     int32 profile_step = 8;
     string profile_trace_name = 9;
+    bool profile_light = 10;
 }
 
 message EmbeddingHealthRequestPB {
@@ -1177,6 +1188,29 @@ message TransferCompletionForgetResponsePB {
     repeated TransferCompletionForgetEntryPB entries = 2;
 }
 
+// The ordered incarnation list certifies that every member closed admission
+// and drained. It prevents an idle rank from exiting while a busy DP rank runs.
+message ShutdownRequestPB {
+    string          group_id          = 1;
+    repeated string drained_instances = 2;
+    bool            begin_shutdown    = 3;
+    int64           deadline_unix_ms  = 4;
+    // Optional release provenance. An empty instance id is the legacy protocol
+    // and does not imply that rank 0 (the scalar default) holds the certificate.
+    // A sender advertises only its own rank/incarnation, bound to this exact
+    // drained_instances vector. This is a trusted-worker protocol, not auth.
+    uint32 sender_rank        = 5;
+    string sender_instance_id = 6;
+}
+
+message ShutdownResponsePB {
+    bool            draining          = 1;
+    uint64 onflight = 2;
+    string instance_id = 3;
+    repeated string drained_instances = 4;
+    int64 deadline_unix_ms = 5;
+}
+
 message FunctionRequestPB {
     oneof request {
         MemoryOperationRequestPB mem_request = 1;
@@ -1184,6 +1218,7 @@ message FunctionRequestPB {
         P2PConnectorBroadcastTpRequestPB p2p_request = 3;
         TransferCompletionQueryRequestPB completion_query = 5;
         TransferCompletionForgetRequestPB completion_forget = 6;
+        ShutdownRequestPB shutdown_request = 4;
     }
 }
 
@@ -1278,6 +1313,7 @@ message FunctionResponsePB {
         P2PConnectorBroadcastTpResponsePB p2p_response = 3;
         TransferCompletionQueryResponsePB completion_query = 5;
         TransferCompletionForgetResponsePB completion_forget = 6;
+        ShutdownResponsePB shutdown_response = 4;
     }
 }
 
@@ -1377,7 +1413,6 @@ service RpcService {
     rpc BatchGenerateCall(BatchGenerateInputPB) returns (BatchGenerateOutputsPB);
 
     rpc CheckHealth(EmptyPB) returns (CheckHealthResponsePB);
-    rpc UpdateEplbConfig(UpdateEplbConfigRequestPB) returns (EmptyPB);
     rpc SetPause(EmptyPB) returns (EmptyPB);
     rpc SetRestart(EmptyPB) returns (EmptyPB);
     rpc SetLogLevel(SetLogLevelRequestPB) returns (EmptyPB);
