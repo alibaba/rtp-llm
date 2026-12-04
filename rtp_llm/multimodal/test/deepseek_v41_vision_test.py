@@ -6,11 +6,14 @@ import json
 import os
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
+from safetensors.torch import save_file
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from rtp_llm.config.dsv41_config import V41Config
@@ -89,6 +92,49 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
         self.assertTrue(torch.equal(result[0], adapter.image_start))
         self.assertTrue(torch.equal(result[-2], adapter.image_newline))
         self.assertTrue(torch.equal(result[-1], adapter.image_end))
+
+    def test_mixin_load_rounds_fp32_norm_weights_directly_to_bf16(self):
+        from rtp_llm.config.py_config_modules import VitConfig
+        from rtp_llm.model_loader.load_config import LoadMethod
+        from rtp_llm.model_loader.multimodal_mixin_loader import MultimodalMixinLoader
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_mixin import (
+            DeepSeekV41Mixin,
+        )
+        from rtp_llm.utils.base_model_datatypes import VitParameters
+
+        config = tiny_config()
+        state = DeepSeekV41VisionEmbedding(config, device="cpu").state_dict()
+        norm_names = (
+            "vision.blocks.0.norm1.weight",
+            "vision.blocks.0.norm2.weight",
+            "vision.norm.weight",
+        )
+        for name in norm_names:
+            # Just above a BF16 midpoint. FP16 rounds to the midpoint first.
+            offsets = torch.arange(1, 1 + state[name].numel(), dtype=torch.float32)
+            state[name] = 1 + 2**-8 + offsets * 2**-16
+            self.assertFalse(
+                torch.equal(state[name].bfloat16(), state[name].half().bfloat16())
+            )
+
+        params = VitParameters()
+        params.config["v41_config"] = config
+        with TemporaryDirectory() as checkpoint:
+            save_file(state, str(Path(checkpoint) / "model.safetensors"))
+            with patch.object(MultimodalMixinLoader, "force_clean_cuda_memory"):
+                mixin = DeepSeekV41Mixin(
+                    compute_dtype=torch.bfloat16,
+                    device="cpu",
+                    mm_related_params=params,
+                    load_method=LoadMethod.AUTO,
+                    vit_config=VitConfig(),
+                    ckpt_path=checkpoint,
+                )
+        loaded = mixin.mm_part.state_dict()
+        for name in norm_names:
+            with self.subTest(weight=name):
+                self.assertEqual(loaded[name].dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(loaded[name], state[name].bfloat16()))
 
 
 class V41VisionEmbeddingTest(TestCase):

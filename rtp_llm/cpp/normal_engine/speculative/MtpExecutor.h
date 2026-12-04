@@ -103,12 +103,11 @@ public:
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
 
-    static bool hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
-                                               const CacheConfig&                  cache_config,
-                                               const std::vector<CacheGroupType>&  group_types,
-                                               int64_t                             physical_width,
-                                               int64_t                             kernel_width,
-                                               int64_t                             max_accept_length);
+    static bool              hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
+                                                            const CacheConfig&                  cache_config,
+                                                            int64_t                             physical_width,
+                                                            int64_t                             kernel_width,
+                                                            int64_t                             max_accept_length);
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
@@ -135,17 +134,6 @@ protected:
     bool finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
                                              const std::list<GenerateStreamPtr>& streams);
 
-    bool                reduceSpeculativeTargetPrepareStatus(bool local_ok);
-    static bool         asyncPrepareAllowed(bool requested, bool target_commit_hooks);
-    static absl::Status validateSpeculativeTargetExecutionPolicy(bool target_commit_hooks, bool eplb_enabled);
-    bool                speculativeTargetTransactionsEnabled() const;
-    absl::Status        rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase);
-    absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
-    absl::Status
-    prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream = false);
-    void rollbackSpeculativeTargetStateOrFailStop(const char* phase);
-    void rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
-
     void maybePrintModelInput(const GptModelInputs& model_input, const std::string& prefix) const;
     void beginProfiledWork();
 
@@ -169,6 +157,7 @@ protected:
     void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
     void
     launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size, bool geometry_ready = false);
+    // Fork draft prepare only when the attention metadata is already final.
     void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
     void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
@@ -285,10 +274,8 @@ protected:
                                     const std::vector<GenerateStream::LinearReplayRound>& rounds,
                                     const torch::Tensor&                                  accept_lengths);
 
-    // Opt-in gate for the post-rejection draft-prefill prepare fork. The
-    // forked input is final (post-commit), so the hooks-mode restriction of
-    // useAsyncPrepare() does not apply. Keep synchronous preparation by default
-    // until the shared speculative path is qualified; read once at first use.
+    // Opt-in to overlap post-rejection draft prepare with the TP broadcast
+    // when an earlier prepare was not launched.
     // Enable with RTP_LLM_MTP_ASYNC_DRAFT_PREPARE_POST_REJECTION=1.
     bool useAsyncDraftPreparePostRejection() const;
 
@@ -448,10 +435,6 @@ private:
 
     AsyncRunner target_verify_prepare_runner_;
     AsyncRunner draft_prefill_prepare_runner_;
-    // True between the post-rejection prepare fork and runDraftPrefillForward:
-    // the forked worker already prepared the final input, so the hooks-mode
-    // synchronous rebuild inside the forward is skipped for that call only.
-    bool draft_prefill_prepare_forked_ = false;
     // Declare the worker after its target so destruction joins the worker first.
     std::unique_ptr<SpecLogitsVerifyRunner> spec_logits_verify_runner_;
     AsyncRunner                             spec_logits_verify_async_runner_;
@@ -464,8 +447,6 @@ private:
     torch::Tensor             dspark_cache_store_status_;
     std::function<bool(bool)> dspark_cache_store_status_reducer_for_test_;
 
-    // Test seam for the host transaction control transport.
-    std::function<bool(bool)> speculative_target_status_reducer_for_test_;
     std::function<void()>     before_model_forward_;
     std::function<void()>     after_model_forward_;
     bool                      profile_work_started_ = false;

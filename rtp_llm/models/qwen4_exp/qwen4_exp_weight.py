@@ -2,6 +2,7 @@ from typing import Any, Collection, Dict, List, Optional, Union
 
 import torch
 
+from rtp_llm.config.layer_partition import is_last_stage
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
@@ -398,13 +399,18 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
             )
 
     def _create_global_weights(self) -> List[WeightModule]:
-        mixer = self.prefix + "hyper_connection_mixer."
-        return [
+        weights = [
             AtomicWeight(
                 W.embedding,
                 [CkptWeightInfo(self.prefix + "embed_tokens.weight", identity)],
             ),
             AtomicWeight(W.lm_head, [CkptWeightInfo("lm_head.weight", identity)]),
+        ]
+        if not is_last_stage(self.pp_rank, self.pp_size):
+            return weights
+
+        mixer = self.prefix + "hyper_connection_mixer."
+        return weights + [
             # The mixer's own norm is the model's final norm; there is no
             # separate `norm.weight` in this checkpoint. Stored raw, see the
             # class docstring on why this one skips `plus_one`.

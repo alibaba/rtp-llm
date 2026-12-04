@@ -91,6 +91,23 @@ public:
                    MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL);
     ~PyWrappedModel();
 
+    bool usePooledEmbeddingForward(const py::object& handler) {
+        // Graph replay produces full token rows. Its scorer must use the full-output contract.
+        if (enable_cuda_graph_ || !py::hasattr(handler, "score_pooled_rows")
+            || !py::hasattr(py_model_, "get_pooled_embedding_forward")) {
+            return false;
+        }
+        auto forward = py_model_.attr("get_pooled_embedding_forward")(handler);
+        if (forward.is_none()) {
+            return false;
+        }
+        // A pooled encoder may build its own ragged attention plan from CPU lengths.
+        pooled_host_attention_lengths_ =
+            py::getattr(forward, "uses_host_attention_lengths", py::bool_(false)).cast<bool>();
+        py_forward_method_ = std::move(forward);
+        return true;
+    }
+
     GptModelOutputs      forward(const GptModelInputs& inputs) override;
     const torch::Tensor& proposalLogitsBuffer() const {
         return proposal_logits_buffer_;
@@ -109,11 +126,6 @@ public:
     std::string                           waitCacheStorePublication() override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
     py::object& getPyModel() { return py_model_; }
-    bool                       hasSpeculativeTargetCommitHooks() const override;
-    std::string                prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override;
-    std::string                finishSpeculativeTargetCommit(bool commit) override;
-    std::string                finalizeSpeculativeTargetCommit() override;
-    std::optional<bool>        reduceSpeculativeTargetPrepareStatus(bool local_ok) override;
     void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
     torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
@@ -130,7 +142,9 @@ private:
                                                            bool                  defer_device_metadata = false);
     torch_ext::PyEmbeddingInputs    buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs   buildPyMultimodalInputs(const GptModelInputs& inputs);
-    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs& inputs, const torch::Tensor& prepared_position_ids = torch::Tensor());
+    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs& inputs,
+                                                             const torch::Tensor&  prepared_position_ids,
+                                                             const torch::Tensor&  prepared_type_ids);
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                                    const GptModelInputs&         inputs);
     GptModelOutputs                 callForwardPostLayers(torch::Tensor         hidden_states,
@@ -206,9 +220,12 @@ private:
     int                                dspark_capacity_query_width_{0};
     std::vector<DSparkCudaGraphBudget> dspark_graph_budgets_;
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
-    py::object                         py_model_;
-    py::object                         py_forward_method_;
-    py::object                         held_attn_pyobj_;
+    py::object                 py_model_;
+    py::object                 py_forward_method_;
+    bool                       pooled_host_attention_lengths_ = false;
+    bool                       prepare_attention_in_forward_  = false;
+    bool                       use_host_multimodal_locs_      = false;
+    py::object                 held_attn_pyobj_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};
@@ -218,8 +235,6 @@ private:
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
     bool use_spec_decoding_{false};
     bool has_mtp_hidden_buffer_{false};
-    bool has_speculative_target_commit_hooks_{false};
-    bool has_speculative_target_status_reducer_{false};
     bool supports_device_only_attention_metadata_{false};
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
@@ -409,42 +424,6 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
-    // MtpExecutor passes use_spec_decoding only to its target wrapper. The
-    // normal and draft wrappers may share the same Python class, but must not
-    // activate target transactions.
-    if (use_spec_decoding_) {
-        const bool has_prepare_speculative_target_commit = py::hasattr(py_model_, "prepare_speculative_target_commit");
-        const bool has_finish_speculative_target_commit  = py::hasattr(py_model_, "finish_speculative_target_commit");
-        const bool has_finalize_speculative_target_commit =
-            py::hasattr(py_model_, "finalize_speculative_target_commit");
-        RTP_LLM_CHECK_WITH_INFO(has_prepare_speculative_target_commit == has_finish_speculative_target_commit
-                                    && has_prepare_speculative_target_commit == has_finalize_speculative_target_commit,
-                                "Python speculative target model must implement prepare_speculative_target_commit and "
-                                "finish_speculative_target_commit as a pair, together with "
-                                "finalize_speculative_target_commit");
-        has_speculative_target_commit_hooks_ =
-            has_prepare_speculative_target_commit
-            && (!py::hasattr(py_model_, "requires_speculative_target_commit")
-                || py_model_.attr("requires_speculative_target_commit")().cast<bool>());
-        if (has_speculative_target_commit_hooks_ && py::hasattr(py_model_, "has_speculative_target_status_reducer")) {
-            has_speculative_target_status_reducer_ =
-                py_model_.attr("has_speculative_target_status_reducer")().cast<bool>();
-            RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_status_reducer_
-                                        || py::hasattr(py_model_, "reduce_speculative_target_prepare_status"),
-                                    "Python target status reducer capability requires its reduce hook");
-        }
-        if (has_speculative_target_commit_hooks_ && enable_cuda_graph_) {
-            RTP_LLM_CHECK_WITH_INFO(py::hasattr(py_model_, "on_cuda_graph_warmup")
-                                        && py::hasattr(py_model_, "on_cuda_graph_capture")
-                                        && py::hasattr(py_model_, "on_cuda_graph_replay"),
-                                    "speculative target CUDA Graph requires capture, save and replay transaction "
-                                    "hooks to preserve side-state across graph instances");
-        }
-        RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size <= 1
-                                    || has_speculative_target_status_reducer_,
-                                "speculative target transactions require a CPU TP status reducer");
-    }
-
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
@@ -471,6 +450,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                  dspark_model_role_ == DSparkModelRole::COMMIT  ? "forward_commit" :
                                                                                   "forward";
     py_forward_method_         = py_model_.attr(forward_method);
+    prepare_attention_in_forward_ =
+        py::getattr(py_model_, "prepare_attention_in_forward", py::bool_(false)).cast<bool>();
+    use_host_multimodal_locs_ = py::getattr(py_model_, "use_host_multimodal_locs", py::bool_(false)).cast<bool>();
+
     // NormalExecutor's cache-backed decode warmup does not set
     // use_spec_decoding, so identify target verification from the model too.
     const bool is_target_verify_decode = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0

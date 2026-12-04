@@ -181,6 +181,7 @@ test_suite(
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_graph_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_host_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_prefetch_test",
+        "//rtp_llm/models_py/model_desc/test/qwen4_exp:pp_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:qsa_wiring_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:wiring_test",
     ],
@@ -223,4 +224,26 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
     srcs = ["glm5_mtp_indexer_state_test.py"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+# Keep the broader Bert model integration suite on H20. The focused operator
+# contract is exercised by the CUDA target below.
+py_test(
+    name = "bert_multimodal_embedding_test",
+    srcs = ["bert_multimodal_embedding_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "1"},
+    timeout = "long",
+    tags = ["H20_CU13"],
+    exec_properties = {'gpu': 'H20_CU13', 'gpu_count': '1'},
+)
+
+py_test(
+    name = "embedding_lookup_op_cuda_test",
+    srcs = ["embedding_lookup_op_test.py"],
+    main = "embedding_lookup_op_test.py",
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
