@@ -142,7 +142,8 @@ public:
                 model_config.input_embedding_scalar,
                 model_config.residual_scalar,
                 model_config.reverse_e_h_norm,
-                moe_config};
+                moe_config,
+                model_config.model_type == "glm_5" || model_config.model_type == "glm_5_mtp"};
     }
 
     virtual ~Executor() {};

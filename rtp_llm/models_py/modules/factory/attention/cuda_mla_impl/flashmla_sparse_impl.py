@@ -527,6 +527,14 @@ class SparseMlaImpl(MlaImplBase):
         self._indexer_native_mtp = fmha_config is None or fmha_config.indexer_native_mtp
         self.create_params(attn_inputs)
 
+    @property
+    def requires_uniform_verify_lengths(self) -> bool:
+        return self.fmha_params.schedule_next_n > 1
+
+    @property
+    def mtp_positions(self) -> Optional[torch.Tensor]:
+        return self.fmha_params.positions_d if self.fmha_params is not None else None
+
     def configure_fusion(self, hw_kernel_config) -> None:
         """Use the same resolved fusion policy as the model's MLA/Indexer layers."""
         self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled(hw_kernel_config)

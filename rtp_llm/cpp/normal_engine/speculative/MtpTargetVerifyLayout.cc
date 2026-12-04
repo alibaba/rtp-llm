@@ -45,7 +45,8 @@ void setVerifyPairInputs(GptModelInputs& model_input,
     model_input.sequence_lengths   = emptyInt32OnCuda({0});
     model_input.last_hidden_states = torch::Tensor();
     model_input.prefix_lengths     = toCudaInt32(model_input.prefix_lengths, host_holder).contiguous();
-    model_input.input_lengths      = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
+    model_input.input_lengths          = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
+    model_input.uniform_verify_lengths = true;
     model_input.lm_output_indexes  = torch::arange(static_cast<int64_t>(batch_size * score_len), cudaInt32Options());
 }
 
@@ -87,7 +88,8 @@ void prepareDSparkTargetVerifyModelInput(int                     propose_step,
         model_input.sequence_lengths   = emptyInt32OnCuda({0});
         model_input.last_hidden_states = torch::Tensor();
         model_input.prefix_lengths     = toCudaInt32(round_state.committed_ends, host_holder).contiguous();
-        model_input.is_target_verify   = true;
+        model_input.is_target_verify       = true;
+        model_input.uniform_verify_lengths = true;
         if (owned_proposals) {
             *owned_proposals = std::move(fused.proposals);
         }
@@ -140,7 +142,8 @@ DSparkPackedTargetLayout prepareDSparkPackedTargetVerifyModelInput(int          
     DSparkPackedTargetLayout result;
     result.dense_tokens       = model_input.combo_tokens.reshape({batch_size, verify_width});
     result.dense_position_ids = model_input.combo_position_ids;
-    if (total_draft_budget == batch_size * propose_step && !force_packed_layout) {
+    const bool full_width = total_draft_budget == batch_size * propose_step;
+    if (full_width && !force_packed_layout) {
         return result;
     }
 
@@ -171,6 +174,7 @@ DSparkPackedTargetLayout prepareDSparkPackedTargetVerifyModelInput(int          
         model_input.engram_token_windows = model_input.engram_token_windows.index_select(0, result.packed_to_dense);
     }
     model_input.input_lengths           = std::move(query_lengths);
+    model_input.uniform_verify_lengths  = full_width;
     model_input.sequence_lengths_plus_1 = model_input.prefix_lengths + 1;
     model_input.lm_output_indexes       = packed_indexes;
     return result;
@@ -239,6 +243,7 @@ DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int         
             model_input.sequence_lengths_plus_1 = std::move(fused.sequence_lengths_plus_1);
             model_input.last_hidden_states      = torch::Tensor();
             model_input.is_target_verify        = true;
+            model_input.uniform_verify_lengths  = total_draft_budget == confidence_rates.numel();
             if (round_state.engram_windows.defined()) {
                 model_input.engram_token_windows = std::move(fused.packed.history);
             }

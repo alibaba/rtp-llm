@@ -113,6 +113,7 @@ public:
     CaptureMemoryHold               mem_hold_;
     rtp_llm::CudaGraphPrepareReplay prepare_replay_;
     rtp_llm::CudaGraphPrepareReplay metadata_replay_;
+    bool                            requires_uniform_verify_lengths = false;
 };
 
 class CudaGraphStreamLife {

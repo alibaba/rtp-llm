@@ -64,6 +64,7 @@ public:
         is_target_verify_(graph_params.is_target_verify),
         is_packed_target_verify_(graph_params.is_packed_target_verify),
         dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
+        uses_glm5_buckets_(graph_params.uses_glm5_buckets),
         role_(graph_params.role),
         capture_stream_(cuda_graph::graphGetStreamFromPool(true)),
         enable_cuda_graph_debug_mode_(graph_params.enable_cuda_graph_debug_mode),
@@ -247,7 +248,7 @@ private:
     // Common memory hold creation logic
     CaptureMemoryHold createCaptureMemoryHold(PyModelInputs& inputs, int tokens_count);
     void              initKernelInternalMemory();
-    py::object        prepareFmhaImpl(const PyModelInputs& inputs, bool is_cuda_graph);
+    py::object prepareFmhaImpl(const PyModelInputs& inputs, bool is_cuda_graph, bool* requires_uniform = nullptr);
     void              logCudaGraphPoolMemory(const char* phase);
     void              setPositionEncoding(torch::Tensor position_encoding) override;
     void              setTokenTypeEmbedding(torch::Tensor token_type_embedding) override;
@@ -280,6 +281,7 @@ private:
     bool                    draft_prefill_uses_request_lanes_{false};
     bool                    is_packed_target_verify_{false};
     int                     dspark_capacity_query_width_{0};
+    bool                    uses_glm5_buckets_{false};
     CudaGraphRole           role_{CudaGraphRole::AUTO};
     cuda_graph::GraphStream capture_stream_;
     bool                    enable_cuda_graph_debug_mode_{false};

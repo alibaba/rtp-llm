@@ -10,6 +10,7 @@ from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
     FMHAImplBase,
     MlaImplBase,
+    get_mtp_attention_capabilities,
 )
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, ParallelismConfig, RopeStyle
 from rtp_llm.ops.compute_ops import PyAttentionInputs
@@ -490,6 +491,12 @@ class AttnImplFactory(object):
             enable_workspace = getattr(instance, "enable_glm53_prefill_workspace", None)
             if enable_workspace is not None:
                 enable_workspace()
+        if is_cuda_graph:
+            capabilities = get_mtp_attention_capabilities(instance)
+            if capabilities is not None and attn_inputs.is_target_verify:
+                attn_inputs.requires_uniform_verify_lengths = (
+                    capabilities.requires_uniform_verify_lengths
+                )
         logging.debug(f"get fmha impl: {type(instance).__name__}")
         return instance
 

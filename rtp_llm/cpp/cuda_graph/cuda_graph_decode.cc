@@ -34,7 +34,13 @@ std::vector<int> CudaGraphRunner::getDecodeBatchSizesToCapture() {
     int              max_generate_batch_size = max_bs_;
     RTP_LLM_LOG_INFO("max_generate_batch_size for cuda graph: %d", max_generate_batch_size);
     // Add key batch sizes up to 32
-    for (int i : {1, 8, 16, 24, 32}) {
+    capture_bs.push_back(1);
+    if (uses_glm5_buckets_) {
+        for (int i = 2; i < 8 && i <= max_generate_batch_size; ++i) {
+            capture_bs.push_back(i);
+        }
+    }
+    for (int i : {8, 16, 24, 32}) {
         if (i <= max_generate_batch_size) {
             capture_bs.push_back(i);
         }
@@ -76,11 +82,14 @@ void CudaGraphRunner::captureDecode() {
         // capture-specific metadata above was written after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
 
-        graph_instances_[bs].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
-        graph_instances_[bs].mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph_instances_[bs].mem_hold_.py_model_inputs_, true);
-        graph_instances_[bs].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[bs].mem_hold_.attn_pyobj_);
+        auto& graph     = graph_instances_[bs];
+        graph.mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
+        graph.mem_hold_.attn_pyobj_ =
+            prepareFmhaImpl(graph.mem_hold_.py_model_inputs_,
+                            true,
+                            is_target_verify_ ? &graph.requires_uniform_verify_lengths : nullptr);
+        graph.mem_hold_.skip_host_block_table_mirror_d2h_ =
+            shouldSkipHostBlockTableMirrorD2H(graph.mem_hold_.attn_pyobj_);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(bs, "batch size");
