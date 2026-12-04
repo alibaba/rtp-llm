@@ -64,6 +64,23 @@ py_test(
     ],
 )
 
+py_library(
+    name = "concurrent_request_helper",
+    srcs = ["concurrent_request_helper.py"],
+    deps = [
+        "//rtp_llm:testlib",
+    ],
+)
+
+py_test(
+    name = "concurrent_request_helper_test",
+    srcs = ["concurrent_request_helper_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = [
+        ":concurrent_request_helper",
+    ],
+)
+
 py_test(
     name = "comparison_utils_test",
     srcs = [

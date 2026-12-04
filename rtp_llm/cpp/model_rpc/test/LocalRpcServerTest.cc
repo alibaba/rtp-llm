@@ -38,6 +38,7 @@ public:
         GenerateStream(input, model_config, runtime_config, ResourceContext{}, nullptr) {}
 
     MOCK_METHOD((ErrorResult<GenerateOutputs>), nextOutput, (int64_t), (override));
+    MOCK_METHOD(bool, hasOutput, (), (override));
     MOCK_METHOD(void, updateOutput, (const StreamUpdateInfo&), (override));
 
     void setPhaseTimingForTest(int64_t request_id, bool running) {
@@ -1995,6 +1996,30 @@ TEST(LocalRpcServerTest, TerminalRpcPackingIsOutsideStreamLockAndCancellationSto
             EXPECT_EQ(output.output_ids().int32_data(), std::string("\x07\0\0\0", 4));
         }
     }
+}
+
+TEST(LocalRpcServerTest, PriorityPreemptionDuringBatchPollPreservesTerminalError) {
+    TestLocalRpcServer server;
+    auto               victim = createMockStream();
+    EXPECT_CALL(*victim, hasOutput())
+        .WillOnce(Invoke([&] {
+            victim->reportError(ErrorCode::PRIORITY_PREEMPTED, "preempted by higher priority request");
+            victim->moveToNext();
+            return false;
+        }))
+        .WillOnce(Return(false));
+
+    BatchGenerateOutputsPB response;
+    response.add_results();
+    int  failures = 0;
+    auto status   = server.pollBatchStreamOutput(
+        nullptr, {victim}, &response, [&](int64_t id, const ErrorInfo& error) {
+            ++failures;
+            EXPECT_EQ(id, victim->streamId());
+            EXPECT_EQ(error.code(), ErrorCode::PRIORITY_PREEMPTED);
+        });
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(failures, 1);
 }
 
 }  // namespace rtp_llm

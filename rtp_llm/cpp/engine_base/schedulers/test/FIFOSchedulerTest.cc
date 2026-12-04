@@ -147,9 +147,6 @@ protected:
         ON_CALL(*allocator, seqSizePerBlock()).WillByDefault(testing::Invoke([real_allocator] {
             return real_allocator->seqSizePerBlock();
         }));
-        ON_CALL(*allocator, getNeedBlocks(testing::_))
-            .WillByDefault(testing::Invoke(
-                [real_allocator](const MallocInfo& info) { return real_allocator->getNeedBlocks(info); }));
         ON_CALL(*allocator, singleBatchNeedBlocks(testing::_, testing::_, testing::_))
             .WillByDefault(testing::Invoke(
                 [real_allocator](const BatchKVCacheResourcePtr& resource, int seq_len, int reserve_step) {

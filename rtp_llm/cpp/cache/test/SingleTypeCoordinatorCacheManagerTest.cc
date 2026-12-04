@@ -269,7 +269,7 @@ TEST(MallocResultTest, FailedResultDefaultsToInternalError) {
 // against the *failure-time* capacity snapshot before rollback; freeing first would make capacity
 // look sufficient and downgrade a retryable race to an internal error. The InSequence expectations
 // pin that ordering (materialize, classify, then free).
-// getNeedBlocks/initMallocForCommonLen are protected template-method hooks; EXPECT_CALL reaches
+// evaluateInitCapacity/initMallocForCommonLen are protected template-method hooks; EXPECT_CALL reaches
 // their gmock_* helpers because this target is built with -fno-access-control (test_copts).
 TEST(CoordinatorCacheManagerTest, ClassifiesInitFailureBeforeRollback) {
     class CapacityMockAllocator: public MockCoordinatorCacheManager {
@@ -277,7 +277,7 @@ TEST(CoordinatorCacheManagerTest, ClassifiesInitFailureBeforeRollback) {
         using MockCoordinatorCacheManager::MockCoordinatorCacheManager;
         MOCK_METHOD(MallocStatus,
                     evaluateInitCapacity,
-                    (const MallocInfo&, size_t, InitCapacityMode),
+                    (const MallocInfo&, size_t, const std::vector<RequiredPositions>*),
                     (const, override));
     };
     auto config    = createSingleTypeTestConfig(/*layer_num=*/4, /*block_num=*/10, /*seq_size_per_block=*/1);
@@ -770,7 +770,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, InitWithDifferentLayerNum) {
     EXPECT_EQ(allocator_->totalBlocksNum(), 20 - 1);
 }
 
-TEST_F(SingleTypeCoordinatorCacheManagerTest, GetNeedBlocksComputesCommonAndExtra) {
+TEST_F(SingleTypeCoordinatorCacheManagerTest, InitialMallocSharesCommonBlocksAndReservesPerBatchSuffix) {
     auto config = createSingleTypeTestConfig(/*layer_num=*/4, /*block_num=*/10, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
     ASSERT_TRUE(allocator_->init());
@@ -784,7 +784,10 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, GetNeedBlocksComputesCommonAndExtr
     // total per-batch blocks = ceil((17+3)/4) = 5 => extra per-batch = 1
     // total = common + batch * extra = 4 + 3*1 = 7
     MallocInfo malloc_info{batch_res, token_ids};
-    EXPECT_EQ(allocator_->getNeedBlocks(malloc_info), 7);
+    const auto free_before = allocator_->freeBlocksNum();
+    ASSERT_TRUE(allocator_->malloc(malloc_info).success);
+    EXPECT_EQ(free_before - allocator_->freeBlocksNum(), 7u);
+    allocator_->free({batch_res, token_ids});
 }
 
 // Test malloc

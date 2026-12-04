@@ -613,6 +613,17 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(request_info_pb.request_id, "request-id")
         self.assertEqual(request_info_pb.source_role, "frontend")
 
+    def test_trans_input_resolves_qos_priority(self):
+        default_req = self._make_generate_input(GenerateConfig())
+        self.assertEqual(trans_input(default_req).priority, 0)
+
+        config_req = self._make_generate_input(GenerateConfig(qos_priority=40))
+        self.assertEqual(trans_input(config_req).priority, 40)
+
+        header_req = self._make_generate_input(GenerateConfig(qos_priority=40))
+        header_req.headers = {"x-dashscope-inner-qos-level": "85"}
+        self.assertEqual(trans_input(header_req).priority, 85)
+
     def test_trans_input_writes_internal_frontend_metric_flag(self):
         config = GenerateConfig().model_copy(update={"frontend_metric_streaming": True})
         input_py = GenerateInput(

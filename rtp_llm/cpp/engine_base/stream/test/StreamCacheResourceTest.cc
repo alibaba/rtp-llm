@@ -527,6 +527,190 @@ protected:
     std::shared_ptr<KVCacheManager> cache_manager_;
 };
 
+TEST_F(StreamCacheResourceTest, PdInitReservesSpeculativeDecodePagesAndKeepsPromptTargets) {
+    autil::EnvGuard real_outputs("PERF_TEST", "0");
+    // At this block boundary the first decode needs a new SWA block and three LINEAR proposal states.
+    auto config = test::makeFullSwaLinearCacheConfig();
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    std::vector<int> prompt(32, 1);
+    prepareResourceWithCacheConfig(config, prompt, true, RoleType::DECODE, {}, 1, 16);
+    stream_->generateConfig()->pd_separation = true;
+    stream_->generateConfig()->reuse_cache = true;
+    stream_->setReserveStep(4);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto& cache = resource.kvCache();
+    // Cache reuse makes every prompt block a transfer target. An ordinary decode would retire
+    // some of this history. Proposal pages must extend only the physical table, not the transfer keys.
+    const auto prompt_blocks = prompt.size() / config.seq_size_per_block;
+    ASSERT_EQ(cache.cacheKeys(0).size(), prompt_blocks);
+    for (const auto& tag : {"full", "swa", "linear"}) {
+        SCOPED_TRACE(tag);
+        const auto& blocks = cache.blocks(0, tag);
+        ASSERT_GE(blocks.size(), prompt_blocks);
+        for (size_t i = 0; i < prompt_blocks; ++i) {
+            EXPECT_GT(blocks[i], 0) << i;
+        }
+    }
+    std::vector<std::pair<DeviceBlockPoolPtr, BlockIndicesType>> held;
+    block_tree_cache_detail::ScopeRollback release([&] {
+        for (const auto& [pool, pages] : held) {
+            pool->decRef(pages);
+        }
+    });
+    // A peer takes every page still free at handoff. The first forward must require no fresh page.
+    for (const auto& group : cache_manager_->coordinator_manager_->cacheGroups()) {
+        auto pool = group->blockPool();
+        auto pages = pool->malloc(pool->freeBlocksNum());
+        ASSERT_TRUE(pages.has_value());
+        pool->incRef(*pages);
+        held.emplace_back(pool, std::move(*pages));
+    }
+    stream_->setIsContextStream(false);
+    stream_->step();
+    stream_->update({.new_tokens = torch::full({1, 1}, 17, torch::kInt32), .num_new_tokens = 1});
+    ASSERT_FALSE(stream_->hasError());
+    ASSERT_EQ(stream_->seqLength(), prompt.size() + 1);
+    EXPECT_TRUE(resource.incrKVBlock().ok());
+}
+
+TEST_F(StreamCacheResourceTest, PdInitReservesPrivateLinearReplayTailAndRetainsEarlierPrefix) {
+    autil::EnvGuard real_outputs("PERF_TEST", "0");
+    for (const bool seed_prefix : {false, true}) {
+        SCOPED_TRACE(seed_prefix);
+        auto config = test::makeFullSwaLinearCacheConfig();
+        const int linear_id = config.topology().groupIdForTag("linear");
+        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+        config.linear_replay = LinearReplayPlan::create({linear_id}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+        const std::vector<int> prompt(13, 1);
+        prepareResourceWithCacheConfig(config, prompt, seed_prefix, RoleType::DECODE, {}, 1, 16);
+        stream_->generateConfig()->pd_separation = true;
+        stream_->generateConfig()->reuse_cache   = seed_prefix;
+        stream_->setReserveStep(4);
+        auto& resource = stream_->streamCacheResource();
+        resource.resource_context_.enable_device_cache = seed_prefix;
+        auto allocator = cache_manager_->coordinator_manager_;
+        std::vector<std::pair<DeviceBlockPoolPtr, BlockIndicesType>> held;
+        block_tree_cache_detail::ScopeRollback release([&] {
+            for (const auto& [pool, pages] : held) {
+                pool->decRef(pages);
+            }
+        });
+        BlockIndicesType published_full;
+        if (seed_prefix) {
+            initCacheKeys(resource.batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), config.seq_size_per_block);
+            auto keys = resource.cacheKeys(0);
+            keys.resize(3);
+            const auto& tree = cache_manager_->block_tree_cache_;
+            std::vector<std::vector<GroupSetResource>> slots(keys.size(),
+                                                             std::vector<GroupSetResource>(tree->groupSets().size()));
+            for (auto& row : slots) {
+                for (const auto& group : tree->groupSets()) {
+                    for (size_t i = 0; i < group->devicePools().size(); ++i) {
+                        auto pool  = group->devicePools()[i];
+                        auto pages = pool->malloc(1);
+                        ASSERT_TRUE(pages.has_value());
+                        pool->incRef(*pages);
+                        row[group->groupSetId()].device_blocks.push_back(pages->front());
+                        if (group->groupTags()[i] == "full") {
+                            published_full.push_back(pages->front());
+                        }
+                        held.emplace_back(pool, std::move(*pages));
+                    }
+                }
+            }
+            const auto result = tree->insertExternalBlocks(keys, 0, slots, std::numeric_limits<int64_t>::max());
+            ASSERT_FALSE(result.hasError()) << result.ToString();
+        }
+
+        ASSERT_TRUE(resource.reserveLinearReplaySlot());
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        if (resource.allocator_load_context_) {
+            resource.allocator_load_context_->waitDone();
+            ASSERT_TRUE(resource.loadCacheDone());
+        }
+        const size_t covered = seed_prefix ? 2 : 0;
+        EXPECT_EQ(resource.treeCoveredBlockNum(), covered);
+        // Pin the same prompt projection as the P2P reader. Earlier FULL keys retain their original
+        // physical pages, while both ranks route the remaining prompt keys to materialized targets.
+        const auto& cache = resource.kvCache();
+        {
+            auto targets = allocator->incrKVCacheRef(cache.cacheResource(0), cache.cacheKeys(0), true);
+            ASSERT_NE(targets, nullptr);
+            ASSERT_EQ(targets->cacheKeys().size(), 4u);
+            const auto& full = targets->blocks("full");
+            ASSERT_GE(full.size(), 4u);
+            for (size_t i = 0; i < covered; ++i) {
+                EXPECT_EQ(full[i], published_full.at(i));
+            }
+            for (size_t i = covered; i < 4; ++i) {
+                EXPECT_GT(full[i], 0);
+            }
+            EXPECT_GT(targets->blocks("swa").at(2), 0);
+            EXPECT_GT(targets->blocks("swa").at(3), 0);
+            EXPECT_GT(targets->blocks("linear").at(3), 0);
+        }
+        const auto pool = allocator->groupBlockPools().at(linear_id);
+        auto pages = pool->malloc(pool->freeBlocksNum());
+        ASSERT_TRUE(pages.has_value());
+        pool->incRef(*pages);
+        held.emplace_back(pool, std::move(*pages));
+        stream_->setIsContextStream(false);
+        stream_->step();
+        stream_->update({.new_tokens = torch::full({1, 1}, 9, torch::kInt32), .num_new_tokens = 1});
+        ASSERT_EQ(stream_->seqLength(), 14);
+        const auto status = resource.incrKVBlock();
+        EXPECT_TRUE(status.ok()) << status;
+    }
+}
+
+TEST_F(StreamCacheResourceTest, PdInitPreservesReserveFloorInSpeculativeLinearPool) {
+    auto config = test::makeFullSwaLinearCacheConfig();
+    auto groups = config.groups();
+    for (auto& group : groups) {
+        group.policy.reservable = (group.tag == "linear");
+    }
+    config.setTopology(std::move(groups), config.topology().layers());
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4}, false, RoleType::DECODE, {}, 1, 16);
+    stream_->generateConfig()->pd_separation = true;
+    stream_->setReserveStep(4);
+    auto allocator = cache_manager_->coordinator_manager_;
+    allocator->setReserveBlocksNum(1);
+    const auto pool = allocator->groupBlockPools().at(config.topology().groupIdForTag("linear"));
+    // The request needs five physical pages, and one further page must remain free.
+    const auto pages = pool->malloc(pool->freeBlocksNum() - 5);
+    ASSERT_TRUE(pages.has_value());
+    pool->incRef(*pages);
+    block_tree_cache_detail::ScopeRollback release([&] { pool->decRef(*pages); });
+    auto& resource = stream_->streamCacheResource();
+    EXPECT_TRUE(absl::IsUnavailable(resource.initKVBlock()));
+    EXPECT_EQ(resource.curBlocksNum(), 0);
+    EXPECT_EQ(pool->freeBlocksNum(), 5u);
+    release.run();
+    EXPECT_TRUE(resource.initKVBlock().ok());
+}
+
+TEST_F(StreamCacheResourceTest, PdInitUsesOnlyPromptPagesWhenSequenceLimitEndsAtFirstToken) {
+    prepareResourceWithCacheConfig(init_config(), {1, 2, 3, 4}, false, RoleType::DECODE, {}, 1, 8);
+    stream_->generateConfig()->pd_separation = true;
+    stream_->max_seq_len_ = stream_->inputLength() + 1;
+    stream_->setReserveStep(4);
+    ASSERT_FALSE(stream_->needsDecodeAfterPrefill());
+    auto& resource = stream_->streamCacheResource();
+    const auto available = cache_manager_->freeBlocksNum();
+    auto group = cache_manager_->coordinator_manager_->cacheGroups().front();
+    auto pool = group->blockPool();
+    const auto pages = pool->malloc(available - 2);
+    ASSERT_TRUE(pages.has_value());
+    pool->incRef(*pages);
+    block_tree_cache_detail::ScopeRollback release([&] { pool->decRef(*pages); });
+
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    EXPECT_EQ(resource.kvCache().blocks(0, "default").size(), 2u);
+    EXPECT_EQ(cache_manager_->freeBlocksNum(), 0u);
+    EXPECT_EQ(stream_->completeTokenIdsPtr()->getReserveStep(), 4);
+}
+
 TEST_F(StreamCacheResourceTest, LinearHistoryReclaimedAfterCommittedPrefillAndNotBackfilled) {
     prepareLinearHistoryResource();
     auto&      resource    = stream_->streamCacheResource();

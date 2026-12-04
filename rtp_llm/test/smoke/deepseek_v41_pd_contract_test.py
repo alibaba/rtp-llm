@@ -8,6 +8,9 @@ from pathlib import Path
 
 from rtp_llm.server.host_service import EndPoint, GroupEndPoint, ServiceRoute
 from rtp_llm.test.smoke import deepseek_v41_contract_test as contract
+from rtp_llm.test.smoke.concurrent_request_helper import (
+    assert_priority_scheduler_enabled,
+)
 from rtp_llm.test.utils.device_resource import get_gpu_ids
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
@@ -145,6 +148,10 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
         self.assertTrue(
             any(int(before) > int(after) for before, after in compactions),
             f"No actual bounded CED row reduction observed on CP{self.prefill_cp_size} prefill",
+        )
+        assert_priority_scheduler_enabled(
+            self,
+            {"prefill": self.server, "decode": self.graph_server},
         )
 
 

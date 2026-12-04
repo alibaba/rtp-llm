@@ -12,6 +12,9 @@ import requests
 import torch
 from transformers import AutoTokenizer
 
+from rtp_llm.test.smoke.concurrent_request_helper import (
+    assert_priority_scheduler_enabled,
+)
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
 FIXTURE = Path(__file__).parent / "data/model/qwen3/q_r_1_7b_bf16_sm120.json"
@@ -355,6 +358,12 @@ class SM120Qwen3Test(unittest.TestCase):
             ),
             ("openai", lambda: self.run_openai(references[2])),
             ("decode_graph", self.check_graph),
+            (
+                "priority_scheduler_default",
+                lambda: assert_priority_scheduler_enabled(
+                    self, {"qwen3_bf16": self.server}
+                ),
+            ),
         )
         for name, run in phases:
             with self.subTest(scenario=name):
