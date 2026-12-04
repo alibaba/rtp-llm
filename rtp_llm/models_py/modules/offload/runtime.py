@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import prod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
@@ -53,13 +53,17 @@ class SparseOffloadRuntime:
         ):
             raise ValueError("generations must be contiguous CUDA int64[N]")
         if not first.resident_planes or first.resident_planes[0].ndim != 3:
-            raise ValueError("offload planes must be native paged pinned-host/CUDA tensors")
+            raise ValueError(
+                "offload planes must be native paged pinned-host/CUDA tensors"
+            )
         total = int(first.generations.shape[0])
         hbm = int(first.hbm_blocks)
         block = int(first.rows_per_block)
         page = int(first.resident_planes[0].shape[1])
         derived_capacity = int(first.resident_planes[0].shape[0]) * page - hbm * block
-        maximum = derived_capacity if max_selected_rows is None else int(max_selected_rows)
+        maximum = (
+            derived_capacity if max_selected_rows is None else int(max_selected_rows)
+        )
         if not (
             2 <= hbm <= total
             and block > 0
@@ -77,9 +81,7 @@ class SparseOffloadRuntime:
                 or storage.generations.data_ptr() != first.generations.data_ptr()
                 or storage.generations.device != self.device
             ):
-                raise ValueError(
-                    "group storages must share geometry and generations"
-                )
+                raise ValueError("group storages must share geometry and generations")
             if not storage.host_planes or len(storage.host_planes) != len(
                 storage.resident_planes
             ):
@@ -172,7 +174,9 @@ class SparseOffloadRuntime:
                 or error.dtype != torch.int32
                 or error.numel() != 1
             ):
-                raise ValueError("shared offload error must be a scalar CUDA int32 tensor")
+                raise ValueError(
+                    "shared offload error must be a scalar CUDA int32 tensor"
+                )
             self._counts = torch.zeros((1,), dtype=torch.int32, device=self.device)
             self._miss_count = self._counts[0]
             self.error = error.reshape(())
@@ -190,6 +194,15 @@ class SparseOffloadRuntime:
         self._started = False
         self._capturing = False
         self._indices = None
+
+    def shared_error_tensor(self) -> Optional[torch.Tensor]:
+        if (
+            not self.error.is_cuda
+            or self.error.dtype != torch.int32
+            or self.error.numel() != 1
+        ):
+            return None
+        return self.error.reshape(())
 
     @staticmethod
     def _check_plane(plane: torch.Tensor) -> None:

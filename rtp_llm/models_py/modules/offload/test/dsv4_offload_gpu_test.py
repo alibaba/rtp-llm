@@ -170,7 +170,13 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
                 [
                     SimpleNamespace(
                         tag="csa_kv",
-                        offload=SimpleNamespace(enabled=True, runtime_group=None),
+                        offload=SimpleNamespace(
+                            enabled=True,
+                            runtime_group=None,
+                            max_selected_rows=None,
+                            max_requests=1,
+                            eviction_policy="rr",
+                        ),
                     )
                 ]
             ]

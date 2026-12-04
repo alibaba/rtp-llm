@@ -123,6 +123,7 @@ class PoolSlotMappingSplitTest(unittest.TestCase):
 
         class FakeAttn:
             _kv_cache = None
+            offload_plan = None
 
             def __init__(self, layer_id: int) -> None:
                 self.layer_id = layer_id

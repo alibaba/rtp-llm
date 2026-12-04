@@ -2,6 +2,7 @@ import functools
 import logging
 from collections.abc import Mapping
 from typing import Any, Optional
+from weakref import WeakSet
 
 import torch
 from torch import nn
@@ -28,22 +29,29 @@ from rtp_llm.ops.compute_ops import (
 )
 from rtp_llm.utils.model_weight import W
 
+_OFFLOAD_WRAPPED_FORWARDS: WeakSet[Any] = WeakSet()
+
 
 class GptModelBase(nn.Module):
     offload_plans: dict[tuple[int, str], Any] = {}
     _offload_signature: Any = None
+    _in_offload_forward: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        orig_forward = cls.__dict__.get("forward")
-        if orig_forward is None or getattr(orig_forward, "_offload_wrapped", False):
+        if "forward" not in cls.__dict__:
+            return
+        orig_forward = cls.__dict__["forward"]
+        if orig_forward in _OFFLOAD_WRAPPED_FORWARDS:
             return
 
         @functools.wraps(orig_forward)
         def _wrapped_forward(self, *args: Any, **kwargs: Any):
-            if not self.offload_plans or getattr(self, "_in_offload_forward", False):
+            if not self.offload_plans or self._in_offload_forward:
                 return orig_forward(self, *args, **kwargs)
-            inputs = args[0] if args else kwargs.get("inputs")
+            inputs = (
+                args[0] if args else (kwargs["inputs"] if "inputs" in kwargs else None)
+            )
             if inputs is not None:
                 self.validate_sparse_kv_offload_inputs(inputs.attention_inputs)
             self._in_offload_forward = True
@@ -55,7 +63,7 @@ class GptModelBase(nn.Module):
             finally:
                 self._in_offload_forward = False
 
-        _wrapped_forward._offload_wrapped = True  # type: ignore[attr-defined]
+        _OFFLOAD_WRAPPED_FORWARDS.add(_wrapped_forward)
         cls.forward = _wrapped_forward  # type: ignore[assignment]
 
     def __init__(
@@ -216,9 +224,7 @@ class GptModelBase(nn.Module):
 
     def release_sparse_kv_offload(self) -> None:
         """Release only buffers separately budgeted by offload capacity sizing."""
-        runtimes = {
-            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
-        }
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
         for runtime in runtimes:
             runtime.drain()
             runtime.transfer_stream.synchronize()
@@ -237,15 +243,13 @@ class GptModelBase(nn.Module):
         self.kv_cache = None
 
     def reset_sparse_kv_offload(self) -> None:
-        runtimes = {
-            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
-        }
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
         for runtime in runtimes:
             runtime.drain()
             runtime.reset()
 
     def cleanup_sparse_kv_offload_after_forward_error(self) -> None:
-        if not getattr(self, "offload_plans", {}) or not torch.cuda.is_initialized():
+        if not self.offload_plans or not torch.cuda.is_initialized():
             return
         try:
             if torch.cuda.is_current_stream_capturing():
@@ -258,18 +262,17 @@ class GptModelBase(nn.Module):
             logging.exception("Failed to drain sparse KV offload after forward error")
 
     def validate_sparse_kv_offload_inputs(self, attention_inputs: Any) -> None:
-        if not getattr(self, "offload_plans", {}):
+        if not self.offload_plans:
             return
-        groups = (
-            attention_inputs.values()
-            if isinstance(attention_inputs, Mapping)
-            else (attention_inputs,)
-        )
+        try:
+            groups = attention_inputs.values()
+        except AttributeError:
+            groups = (attention_inputs,)
         for attn in groups:
             if (
-                bool(getattr(attn, "is_prefill", False))
-                and not bool(getattr(attn, "is_target_verify", False))
-                and not bool(getattr(attn, "is_draft_extend", False))
+                bool(attn.is_prefill)
+                and not bool(attn.is_target_verify)
+                and not bool(attn.is_draft_extend)
             ):
                 raise ValueError(
                     "sparse KV offload does not support ordinary context prefill; "
@@ -278,22 +281,15 @@ class GptModelBase(nn.Module):
 
     def sparse_kv_offload_error_tensor(self) -> Optional[torch.Tensor]:
         """Return the shared scalar error tensor when all runtimes share one."""
-        runtimes = {
-            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
-        }
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
         if not runtimes:
             return None
         unique_errors: dict[int, torch.Tensor] = {}
         for runtime in runtimes:
-            err = getattr(runtime, "error", None)
-            if (
-                not isinstance(err, torch.Tensor)
-                or not err.is_cuda
-                or err.dtype != torch.int32
-                or err.numel() != 1
-            ):
+            err = runtime.shared_error_tensor()
+            if err is None:
                 return None
-            unique_errors[err.data_ptr()] = err.reshape(())
+            unique_errors[err.data_ptr()] = err
         if len(unique_errors) == 1:
             return next(iter(unique_errors.values()))
         return None
@@ -305,9 +301,7 @@ class GptModelBase(nn.Module):
         barrier. This production assertion is independent of TRITON_DEBUG;
         an internal cache invariant violation fails at the next CUDA boundary.
         """
-        runtimes = {
-            plan.runtime for plan in getattr(self, "offload_plans", {}).values()
-        }
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
         if not runtimes:
             return
         for runtime in runtimes:
@@ -318,9 +312,7 @@ class GptModelBase(nn.Module):
             unique_errors[err.data_ptr()] = err.reshape(())
         errors = list(unique_errors.values())
         condition = (
-            errors[0].eq(0)
-            if len(errors) == 1
-            else torch.stack(errors).eq(0).all()
+            errors[0].eq(0) if len(errors) == 1 else torch.stack(errors).eq(0).all()
         )
         torch._assert_async(
             condition,

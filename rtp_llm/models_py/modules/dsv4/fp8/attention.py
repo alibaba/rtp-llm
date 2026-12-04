@@ -270,6 +270,8 @@ _V4_FP8_BLOCK_CFG = Fp8BlockWiseQuantConfig()
 
 from rtp_llm.models_py.modules.dsv4.fp8._compressor_consts import (
     KV_ENTRY_BYTES as _DSV4_FP8_KV_ENTRY_BYTES,
+)
+from rtp_llm.models_py.modules.dsv4.fp8._compressor_consts import (
     KV_TOKEN_DATA_SIZE as _DSV4_FP8_KV_PAYLOAD_BYTES,
 )
 
@@ -825,6 +827,9 @@ class PrefillQKV(NamedTuple):
 
 
 class AttentionFP8(nn.Module):
+    offload_plan: Any = None
+    compressor: Any = None
+
     def __init__(
         self,
         layer_id: int,
@@ -1245,7 +1250,7 @@ class AttentionFP8(nn.Module):
         """
         if self._kv_cache is None:
             return None
-        plan = getattr(self, "offload_plan", None)
+        plan = self.offload_plan
         if attn_type == "csa_kv" and plan is not None:
             payload = plan.storage.resident_planes[0]
             return payload.as_strided(
@@ -1356,7 +1361,7 @@ class AttentionFP8(nn.Module):
         this layer + cache tag.  Returns 0 if pool unavailable."""
         if self._kv_cache is None:
             return 0
-        plan = getattr(self, "offload_plan", None)
+        plan = self.offload_plan
         if attn_type == "csa_kv" and plan is not None:
             return int(plan.storage.resident_planes[0].shape[1])
         spec = self._pool_spec.get(attn_type)
@@ -2311,7 +2316,7 @@ class AttentionFP8(nn.Module):
             compressor_meta=indexer_compressor_meta,
         )
         cmp_local_raw = attn_metadata.topk_buffer_compressed[:bsz]
-        plan = getattr(self, "offload_plan", None)
+        plan = self.offload_plan
         if plan is not None:
             # Compressor compute targets private staging. Its runtime.write
             # waits for this fetch before updating Host/resident KV rows.
@@ -2477,7 +2482,7 @@ class AttentionFP8(nn.Module):
         assert attn_metadata.swa_global_slots is not None
         swa_global = attn_metadata.swa_global_slots[:T]
 
-        plan = getattr(self, "offload_plan", None)
+        plan = self.offload_plan
         if cmp_attn_type == "csa_kv" and plan is not None:
             if not prefetch_started:
                 # Mega CSA still produces its selection in the fused tail.

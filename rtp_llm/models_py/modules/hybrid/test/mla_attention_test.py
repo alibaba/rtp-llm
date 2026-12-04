@@ -84,7 +84,7 @@ class RecordingSparseMlaImpl(MlaImplBase):
         self.attn_inputs = attn_inputs
         self.output = output
         self.fmha_params = object()
-        self.cp_params = object()
+        self.cp_params = SimpleNamespace(total_local_ids=None)
         self.calls = []
 
     @staticmethod

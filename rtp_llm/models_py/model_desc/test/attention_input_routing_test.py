@@ -550,7 +550,11 @@ class AttentionInputRoutingTest(unittest.TestCase):
         runtime = Mock()
         model.kv_cache = object()
         model.offload_plans = {(0, "csa_kv"): SimpleNamespace(runtime=runtime)}
-        inputs = SimpleNamespace(attention_inputs=SimpleNamespace(is_prefill=False))
+        inputs = SimpleNamespace(
+            attention_inputs=SimpleNamespace(
+                is_prefill=False, is_target_verify=False, is_draft_extend=False
+            )
+        )
         initialized = patch.object(torch.cuda, "is_initialized", return_value=True)
         initialized.start()
         self.addCleanup(initialized.stop)
@@ -560,7 +564,9 @@ class AttentionInputRoutingTest(unittest.TestCase):
         )
         fail_attn.start()
         self.addCleanup(fail_attn.stop)
-        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
             with patch.object(torch.cuda, "current_stream") as stream:
                 with self.assertRaises(RuntimeError) as raised:
                     model.forward(inputs)

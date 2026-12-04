@@ -462,6 +462,8 @@ class SparseMlaFp8Op(SparseMlaOp):
 class SparseMlaImpl(MlaImplBase):
     """Wraps a SparseMlaOp / SparseMlaFp8Op with rope, KV write, and absorbed BMMs."""
 
+    _offload_write_ids: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
@@ -497,6 +499,7 @@ class SparseMlaImpl(MlaImplBase):
             attn_inputs.is_target_verify or attn_inputs.is_draft_extend
         )
         self.parallelism_config = parallelism_config
+        self._offload_write_ids = None
 
         # Pick the right op class
         if fmha_impl is not None:
@@ -797,6 +800,9 @@ class SparseMlaImpl(MlaImplBase):
         torch.bmm(attn_output.transpose(0, 1), v_weight, out=output.transpose(0, 1))
         return output
 
+    def supports_sparse_kv_offload(self) -> bool:
+        return not self.is_prefill
+
     # -- Main forward --------------------------------------------------------
 
     def _forward_offload(
@@ -815,7 +821,7 @@ class SparseMlaImpl(MlaImplBase):
         q_pe = q[:, :, self.nope_head_dim :]
         self.rope_impl.forward(q_pe, k_pe, self.rope_params)
         n = compressed_kv.shape[0]
-        write_ids = getattr(self, "_offload_write_ids", None)
+        write_ids = self._offload_write_ids
         if layer_id == 0 or write_ids is None or write_ids.shape != (n,):
             write_ids = offload_writer.pack_write_ids(self.rope_params, n)
             self._offload_write_ids = write_ids
@@ -851,7 +857,13 @@ class SparseMlaImpl(MlaImplBase):
         Returns [T, H, nope_head_dim]."""
         if offload_plan is not None:
             return self._forward_offload(
-                q, compressed_kv, k_pe, layer_id, topk_indices, offload_plan, offload_writer
+                q,
+                compressed_kv,
+                k_pe,
+                layer_id,
+                topk_indices,
+                offload_plan,
+                offload_writer,
             )
         assert topk_indices is not None and kv_cache is not None
 

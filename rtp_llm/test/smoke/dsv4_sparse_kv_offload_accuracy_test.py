@@ -9,9 +9,9 @@ the GLM/DSA smoke and attention tensor parity by the V4 GPU tests.
 import json
 import logging
 import os
-from pathlib import Path
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import requests
 
@@ -182,7 +182,8 @@ class Dsv4SparseKVOffloadAccuracyTest(unittest.TestCase):
                     response.raise_for_status()
                     result = response.json()
                     self.assertNotIn("error_code", result)
-                    self.assertTrue(result.get("finished"))
+                    self.assertIn("finished", result)
+                    self.assertTrue(result["finished"])
                     self.assertTrue(result["aux_info"]["pd_sep"])
                     self.assertEqual(len(result["output_ids"][0]), 32)
                     self.assertGreater(
