@@ -1,20 +1,39 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 namespace navi_sched {
 
-// Temporary diagnostics: sample one round in ten during the first 3000 rounds.
+// Optional diagnostics: eligible rounds sample once in ten; the graph caps the
+// number of actual captures rather than spending the limit on smaller rounds.
 inline bool shouldTraceSchedulePerformance(uint64_t scheduleId) {
     static const bool enabled = [] {
         const auto *value = std::getenv("NAVI_SCHED_PERFORMANCE_TRACE");
         return value && std::strcmp(value, "1") == 0;
     }();
-    return enabled && scheduleId < 3000 && scheduleId % 10 == 0;
+    return enabled && scheduleId % 10 == 0;
 }
+
+class SchedulePerformanceSampleBudget {
+public:
+    explicit SchedulePerformanceSampleBudget(size_t limit): _limit(limit) {}
+    bool tryAcquire() {
+        auto samples = _samples.load(std::memory_order_relaxed);
+        while (samples < _limit) {
+            if (_samples.compare_exchange_weak(samples, samples + 1, std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+
+private:
+    const size_t        _limit;
+    std::atomic<size_t> _samples{0};
+};
 
 struct ScheduleCacheMatchTiming {
     int64_t calls = 0;

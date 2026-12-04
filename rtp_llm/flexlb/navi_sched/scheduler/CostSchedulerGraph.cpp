@@ -354,6 +354,10 @@ bool CostSchedulerGraphState::init(
     _requestCount = _context->requestCount();
     _tracePerformance =
         shouldTraceSchedulePerformance(_context->_scheduleId) && (_requestCount >= 5000 || _context->_scheduleId < 10);
+    if (_tracePerformance) {
+        static SchedulePerformanceSampleBudget samples(128);
+        _tracePerformance = samples.tryAcquire();
+    }
     _nodeCount = _context->nodeCount();
     if (0 == _requestCount || 0 == _nodeCount ||
         _nodeCount > std::numeric_limits<uint32_t>::max() ||
@@ -461,8 +465,6 @@ bool CostSchedulerGraphState::init(
 
 void CostSchedulerGraphState::beginOptimization()
 {
-    _gradientReadyUs = autil::TimeUtility::monotonicTimeUs();
-    _lastLoopEndUs = _optimizationBeginUs;
     _runBeginUs = bool(_replayInfo) ? _optimizationBeginUs : 0;
     _stepBeginUs = _runBeginUs;
     if (_replayInfo) {
@@ -473,6 +475,8 @@ void CostSchedulerGraphState::beginOptimization()
         _context->addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                             replayBeginUs);
     }
+    _gradientReadyUs = autil::TimeUtility::monotonicTimeUs();
+    _lastLoopEndUs   = _gradientReadyUs;
 }
 
 bool CostSchedulerGraphState::prepareWorker(size_t workerIndex)
@@ -603,6 +607,9 @@ bool CostSchedulerGraphState::finishPreparation()
     }
     if (_parallelPreparation) {
         beginOptimization();
+    } else {
+        _gradientReadyUs = autil::TimeUtility::monotonicTimeUs();
+        _lastLoopEndUs   = _gradientReadyUs;
     }
     if (_tracePerformance || _context->_scheduleId < 10 || _context->_scheduleId % 100 == 0) {
         NAVI_KERNEL_LOG(INFO,
@@ -674,8 +681,11 @@ bool CostSchedulerGraphState::updateBestResult(double loss)
     if (!std::isfinite(loss)) {
         return false;
     }
-    if (loss < _bestLoss) {
+    const auto rejected =
+        CostSchedulerKernelInternal::countRejectedRequests(*_context, _discreteForwardWorkspace.requestWeightSums);
+    if (CostSchedulerKernelInternal::betterAssignment(loss, rejected, _bestLoss, _bestRejectedRequests)) {
         _bestLoss = loss;
+        _bestRejectedRequests = rejected;
         _bestNodeIndexes.swap(_candidateNodeIndexes);
     }
     return true;
@@ -944,8 +954,11 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
                 _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
                 _config.latencyWeightConcavity, _discreteForwardWorkspace);
             if (!std::isfinite(loss)) { fail(); return false; }
-            if (loss < _bestLoss) {
+            const auto rejected = CostSchedulerKernelInternal::countRejectedRequests(
+                *_context, _discreteForwardWorkspace.requestWeightSums);
+            if (CostSchedulerKernelInternal::betterAssignment(loss, rejected, _bestLoss, _bestRejectedRequests)) {
                 _bestLoss = loss;
+                _bestRejectedRequests = rejected;
                 std::copy_n(_candidateNodeIndexes.get(), _requestCount, _bestNodeIndexes.get());
             }
         }
@@ -1084,6 +1097,9 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
         _context->fail("scheduler_error");
         return false;
     }
+    if (refinementStats.moves > 0 || refinementStats.adoptedGreedy) {
+        _bestRejectedRequests = CostSchedulerKernelInternal::countRejectedRequests(*_context, _bestNodeIndexes.get());
+    }
     const auto refinementEndUs = autil::TimeUtility::monotonicTimeUs();
     if (!CostSchedulerKernelInternal::selectNodes(*_context, _bestNodeIndexes.get()) ||
         !_context->setScheduleLoss(_bestLoss)) {
@@ -1093,16 +1109,25 @@ bool CostSchedulerGraphState::finalize(int64_t replayRefinementEvaluations, bool
     }
     _context->recordDiscreteSearchLosses(initialLoss, _bestLoss);
     _forwardValue = _bestLoss;
-    NAVI_KERNEL_LOG(
-        INFO,
-        "[navi-geometry-search-audit] path=parallel_graph schedule_id=%lu "
-        "schedule_time_us=%ld requests=%lu candidates=%lu budget_us=%ld "
-        "evaluations=%lu moves=%lu budget_exhausted=%d "
-        "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s",
-        _context->_scheduleId, _context->getScheduleTimeUs(), _requestCount,
-        _nodeCount, refinementBudget, _context->_discreteSearchEvaluations,
-        refinementStats.moves, refinementStats.budgetExhausted, initialLoss,
-        _bestLoss, _actualLoopCount, _stopReason.c_str());
+    NAVI_KERNEL_LOG(INFO,
+                    "[navi-geometry-search-audit] path=parallel_graph schedule_id=%lu "
+                    "schedule_time_us=%ld requests=%lu candidates=%lu budget_us=%ld "
+                    "evaluations=%lu moves=%lu budget_exhausted=%d "
+                    "initial_loss=%.9f final_loss=%.9f gradient_loops=%lu stop_reason=%s "
+                    "rejected_requests=%lu",
+                    _context->_scheduleId,
+                    _context->getScheduleTimeUs(),
+                    _requestCount,
+                    _nodeCount,
+                    refinementBudget,
+                    _context->_discreteSearchEvaluations,
+                    refinementStats.moves,
+                    refinementStats.budgetExhausted,
+                    initialLoss,
+                    _bestLoss,
+                    _actualLoopCount,
+                    _stopReason.c_str(),
+                    _bestRejectedRequests);
     if (auditAssignment) {
         std::vector<size_t> finalNodeRequests(_nodeCount, 0);
         for (size_t i = 0; i < _requestCount; ++i) {

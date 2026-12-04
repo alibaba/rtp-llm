@@ -121,6 +121,13 @@ public:
         std::vector<std::vector<size_t>> geometryRequests;
     };
 
+    // Prefer fewer requests rejected by the existing result-stage in-flight
+    // limit; compare the original cost only when admitted counts are equal.
+    static size_t countRejectedRequests(const NaviSchedScheduleContext& context,
+                                        const std::vector<double>&      nodeRequests);
+    static size_t countRejectedRequests(const NaviSchedScheduleContext& context, const uint32_t* nodeIndexes);
+    static bool   betterAssignment(double loss, size_t rejectedRequests, double bestLoss, size_t bestRejectedRequests);
+
     enum class DiscreteStart { Original, Greedy, Compare };
 
     struct DiscreteRefinementStats {

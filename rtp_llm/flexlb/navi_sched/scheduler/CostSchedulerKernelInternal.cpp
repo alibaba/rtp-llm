@@ -1,6 +1,7 @@
 #include "aios/navi_sched/scheduler/CostSchedulerKernelInternal.h"
 #include "aios/navi_sched/resource/NonLinearPrefillModelR.h"
 #include "aios/navi_sched/scheduler/CostSchedulerConfig.h"
+#include "aios/navi_sched/common/NaviSchedConstants.h"
 #include "autil/TimeUtility.h"
 #include "navi/log/NaviLogger.h"
 
@@ -15,6 +16,11 @@
 namespace navi_sched {
 namespace {
 constexpr double SELECTION_JITTER_RATIO = 1.0 / 1000.0;
+
+size_t remainingAdmissionSlots(const NaviSchedScheduleNode& node) {
+    return static_cast<size_t>(
+        std::max<int64_t>(0, int64_t(NAVI_SCHED_MAX_INFLIGHT_REQUEST_COUNT) - node.getInflightRequests()));
+}
 
 double aggregateCapacitySplitCost(const float *runningCosts, const float *waitingCosts,
                                   const double *weights, size_t requestCount,
@@ -438,7 +444,7 @@ size_t CostSchedulerKernelInternal::ProjectionLocks::target(
     if (final) return nodes.size();
     size_t horizon = maximum;
     if (budget >= 0) {
-        auto estimate = std::max<int64_t>({1, last, elapsed / static_cast<int64_t>(completed)});
+        auto estimate  = std::max<int64_t>(1, last);
         auto remaining = std::max<int64_t>(0, budget - elapsed);
         horizon = completed + std::min(maximum - completed, static_cast<size_t>(remaining / estimate));
         horizon = std::clamp(horizon, std::min(minimum, maximum), maximum);
@@ -1218,6 +1224,42 @@ double CostSchedulerKernelInternal::forwardNodeRange(
     return sum1 * firstScale + sum2 * secondScale;
 }
 
+size_t CostSchedulerKernelInternal::countRejectedRequests(const NaviSchedScheduleContext& context,
+                                                          const std::vector<double>&      nodeRequests) {
+    if (nodeRequests.size() != context.nodeCount())
+        return std::numeric_limits<size_t>::max();
+    size_t rejected = 0;
+    for (size_t node = 0; node < context.nodeCount(); ++node) {
+        const auto count = nodeRequests[node];
+        if (!std::isfinite(count) || count < 0 || count > context.requestCount())
+            return std::numeric_limits<size_t>::max();
+        const auto capacity = remainingAdmissionSlots(context.getNode(node));
+        if (count > capacity)
+            rejected += static_cast<size_t>(count - capacity);
+    }
+    return rejected;
+}
+
+size_t CostSchedulerKernelInternal::countRejectedRequests(const NaviSchedScheduleContext& context,
+                                                          const uint32_t*                 nodeIndexes) {
+    if (!nodeIndexes)
+        return std::numeric_limits<size_t>::max();
+    std::vector<double> counts(context.nodeCount(), 0.0);
+    for (size_t request = 0; request < context.requestCount(); ++request) {
+        if (nodeIndexes[request] >= counts.size())
+            return std::numeric_limits<size_t>::max();
+        ++counts[nodeIndexes[request]];
+    }
+    return countRejectedRequests(context, counts);
+}
+
+bool CostSchedulerKernelInternal::betterAssignment(double loss,
+                                                   size_t rejectedRequests,
+                                                   double bestLoss,
+                                                   size_t bestRejectedRequests) {
+    return rejectedRequests < bestRejectedRequests || (rejectedRequests == bestRejectedRequests && loss < bestLoss);
+}
+
 double CostSchedulerKernelInternal::forwardDiscrete(
     const NaviSchedScheduleContext &context, const float *costs,
     const uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
@@ -1584,6 +1626,9 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     // with the same node objective used for discrete moves and final selection.
     DiscreteForwardWorkspace trial;
     std::vector<std::vector<size_t>> queues(nodeCount);
+    std::vector<size_t>              capacities(nodeCount);
+    for (size_t node = 0; node < nodeCount; ++node)
+        capacities[node] = remainingAdmissionSlots(context.getNode(node));
     std::vector<double> committedValues(nodeCount, 0.0);
     std::vector<uint32_t> candidate;
     candidate.reserve(requestCount);
@@ -1597,6 +1642,8 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
         double winnerValue = 0.0;
         for (size_t node = 0; node < nodeCount; ++node) {
             if (expired()) break;
+            if (queues[node].size() >= capacities[node])
+                continue;
             const auto score = forwardDiscreteImpl(
                 context, costs, nodeIndexes, requestTokenCounts,
                 inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
@@ -1620,7 +1667,11 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
             inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
             latencyWeightConcavity, loss, budget, maxEvaluations, work);
     };
-    if (start == DiscreteStart::Greedy && !complete) return false;
+    if (start == DiscreteStart::Greedy && !complete) {
+        // Total capacity can be insufficient. Preserve ordinary result-stage
+        // rejection instead of turning a partial greedy build into an error.
+        return improve(nodeIndexes, value, remainingBudget(), stats);
+    }
     // Replay executes only the winning start with its recorded evaluation count.
     // Live searches compare both refined assignments against the same full objective.
     size_t totalEvaluations = 0;
@@ -1635,7 +1686,9 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
         DiscreteRefinementStats candidateStats;
         if (improve(candidate.data(), candidateValue, remainingBudget(), candidateStats)) {
             totalEvaluations += candidateStats.evaluations;
-            if (start == DiscreteStart::Greedy || candidateValue < value) {
+            // A complete greedy candidate remains feasible after refinement.
+            if (start == DiscreteStart::Greedy || countRejectedRequests(context, nodeIndexes) > 0
+                || candidateValue < value) {
                 std::copy(candidate.begin(), candidate.end(), nodeIndexes);
                 stats = candidateStats;
                 stats.adoptedGreedy = true;
@@ -1673,9 +1726,13 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
         return true;
     }
     const auto originalValue = value;
+    const auto                       originalRejected = countRejectedRequests(context, workspace.requestWeightSums);
     const std::vector<uint32_t> original(nodeIndexes, nodeIndexes + requestCount);
     auto nodeValues = workspace.nodeValues;
     std::vector<std::vector<size_t>> nodeRequests(nodeCount);
+    std::vector<size_t>              capacities(nodeCount);
+    for (size_t node = 0; node < nodeCount; ++node)
+        capacities[node] = remainingAdmissionSlots(context.getNode(node));
     for (size_t requestIndex = 0; requestIndex < requestCount; ++requestIndex) {
         nodeRequests[nodeIndexes[requestIndex]].push_back(requestIndex);
     }
@@ -1684,10 +1741,15 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
                (timeBudgetUs > 0 &&
                 autil::TimeUtility::monotonicTimeUs() - beginUs >= timeBudgetUs);
     };
-    while (!exhausted()) {
+    size_t freeSlots = 0;
+    for (size_t node = 0; node < nodeCount; ++node)
+        if (capacities[node] > nodeRequests[node].size())
+            freeSlots += capacities[node] - nodeRequests[node].size();
+    while (freeSlots > 0 && !exhausted()) {
         auto bestRequest = requestCount;
         uint32_t bestTarget = 0;
         auto bestDelta = 0.0;
+        size_t     bestRejectionReduction = 0;
         double bestSourceValue = 0.0;
         double bestTargetValue = 0.0;
         const auto tolerance = 1e-12 * std::max(1.0, std::abs(value));
@@ -1698,7 +1760,7 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
             // Accepted moves occur only after this entire candidate scan.
             bool sourceNodeReady = false;
             for (size_t target = 0; target < nodeCount && !exhausted(); ++target) {
-                if (target == source) {
+                if (target == source || nodeRequests[target].size() >= capacities[target]) {
                     continue;
                 }
                 nodeIndexes[requestIndex] = static_cast<uint32_t>(target);
@@ -1713,7 +1775,11 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
                 nodeIndexes[requestIndex] = source;
                 ++stats.evaluations;
                 const auto delta = pairValue - nodeValues[source] - nodeValues[target];
-                if (std::isfinite(delta) && delta < bestDelta - tolerance) {
+                const size_t rejectionReduction = nodeRequests[source].size() > capacities[source] ? 1 : 0;
+                if (std::isfinite(delta)
+                    && (rejectionReduction > bestRejectionReduction
+                        || (rejectionReduction == bestRejectionReduction && delta < bestDelta - tolerance))) {
+                    bestRejectionReduction = rejectionReduction;
                     bestDelta = delta;
                     bestRequest = requestIndex;
                     bestTarget = static_cast<uint32_t>(target);
@@ -1727,6 +1793,8 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
         }
         const auto source = nodeIndexes[bestRequest];
         auto &sourceRequests = nodeRequests[source];
+        if (sourceRequests.size() > capacities[source])
+            --freeSlots;
         sourceRequests.erase(
             std::lower_bound(sourceRequests.begin(), sourceRequests.end(), bestRequest));
         auto &targetRequests = nodeRequests[bestTarget];
@@ -1743,7 +1811,9 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
     value = forwardDiscrete(context, costs, nodeIndexes, requestTokenCounts,
                             inverseRequestTokenCounts, tokenNormalizationDenominator,
                             lambda, latencyWeightConcavity, workspace);
-    if (!std::isfinite(value) || value > originalValue) {
+    const auto finalRejected = countRejectedRequests(context, workspace.requestWeightSums);
+    if (!std::isfinite(value) || finalRejected > originalRejected
+        || (finalRejected == originalRejected && value > originalValue)) {
         std::copy(original.begin(), original.end(), nodeIndexes);
         value = originalValue;
         stats.moves = 0;
@@ -1917,7 +1987,7 @@ bool CostSchedulerKernelInternal::optimize(
     auto collectTiming = (replayInfo && replayInfo->enabled);
     auto trackLoopTime = collectTiming || optimizationTimeBudgetUs >= 0;
 
-    auto lastLoopEndUs = optimizationBeginUs;
+    auto        lastLoopEndUs   = autil::TimeUtility::monotonicTimeUs();
     auto runBeginUs = collectTiming ? optimizationBeginUs : 0;
     size_t actualLoopCount = 0;
     std::string stopReason = "max_loop_count";
@@ -1933,6 +2003,7 @@ bool CostSchedulerKernelInternal::optimize(
     if (!std::isfinite(bestLoss)) {
         return false;
     }
+    auto bestRejected = countRejectedRequests(context, discreteForwardWorkspace.requestWeightSums);
     if (replayInfo && replayInfo->enabled) {
         const auto collectionBeginUs = autil::TimeUtility::monotonicTimeUs();
         replayInfo->beginRun(weights, weightCount);
@@ -1964,7 +2035,9 @@ bool CostSchedulerKernelInternal::optimize(
             if (!std::isfinite(discreteLoss)) {
                 return false;
             }
-            if (discreteLoss < bestLoss) {
+            const auto rejected = countRejectedRequests(context, discreteForwardWorkspace.requestWeightSums);
+            if (betterAssignment(discreteLoss, rejected, bestLoss, bestRejected)) {
+                bestRejected    = rejected;
                 bestLoss = discreteLoss;
                 bestNodeIndexes = candidateNodeIndexes;
             }
@@ -2054,7 +2127,9 @@ bool CostSchedulerKernelInternal::optimize(
                                         tokenNormalizationDenominator, lambda, latencyWeightConcavity,
                                         discreteForwardWorkspace);
             if (!std::isfinite(loss)) return false;
-            if (loss < bestLoss) {
+            const auto rejected = countRejectedRequests(context, discreteForwardWorkspace.requestWeightSums);
+            if (betterAssignment(loss, rejected, bestLoss, bestRejected)) {
+                bestRejected    = rejected;
                 bestLoss = loss;
                 bestNodeIndexes = candidateNodeIndexes;
             }
@@ -2086,7 +2161,9 @@ bool CostSchedulerKernelInternal::optimize(
     if (!std::isfinite(finalDiscreteLoss)) {
         return false;
     }
-    if (finalDiscreteLoss < bestLoss) {
+    const auto rejected = countRejectedRequests(context, discreteForwardWorkspace.requestWeightSums);
+    if (betterAssignment(finalDiscreteLoss, rejected, bestLoss, bestRejected)) {
+        bestRejected    = rejected;
         bestLoss = finalDiscreteLoss;
         bestNodeIndexes = candidateNodeIndexes;
     }
@@ -2140,9 +2217,9 @@ bool CostSchedulerKernelInternal::shouldRunNextLoop(size_t completedLoopCount,
     if (optimizationTimeBudgetUs > 0 && elapsedUs >= optimizationTimeBudgetUs) {
         return false;
     }
-    auto averageLoopUs = (elapsedUs + static_cast<int64_t>(completedLoopCount) - 1) /
-                         static_cast<int64_t>(completedLoopCount);
-    auto nextLoopUs = std::max(lastLoopUs, averageLoopUs);
+    // Shared elapsed time includes snapshot and cost preparation. Estimate the
+    // next iteration from the latest completed iteration instead.
+    auto nextLoopUs = std::max<int64_t>(1, lastLoopUs);
     return elapsedUs < optimizationTimeBudgetUs &&
            nextLoopUs <= optimizationTimeBudgetUs - elapsedUs;
 }
