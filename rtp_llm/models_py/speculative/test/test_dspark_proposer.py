@@ -112,7 +112,9 @@ class CommitStepTest(unittest.TestCase):
             input_hiddens=hidden,
             attention_inputs=SimpleNamespace(
                 input_lengths=torch.tensor([3, 1], dtype=torch.int32),
+                input_lengths_device=None,
                 prefix_lengths=torch.tensor([10, 20], dtype=torch.int32),
+                prefix_lengths_device=None,
             ),
         )
 
@@ -159,7 +161,9 @@ def _propose_inputs(input_ids, input_lengths, prefix_lengths):
         input_ids=input_ids,
         attention_inputs=SimpleNamespace(
             input_lengths=input_lengths,
+            input_lengths_device=None,
             prefix_lengths=prefix_lengths,
+            prefix_lengths_device=None,
         ),
     )
 
