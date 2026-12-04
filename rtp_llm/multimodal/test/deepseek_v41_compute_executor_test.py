@@ -296,7 +296,6 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         client._control_lock = threading.Lock()
         client._execute_lock = threading.Lock()
         client._executing_batch = None
-        client._release_after_execution = False
         client._buffers = {}
         client._free_buffers = []
         client._releasing = set()
@@ -323,6 +322,7 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "lookahead full"):
             client.prepare(groups, 64)
         a.close()
+        client._control.send.assert_called_with(dict(op="drop", id=a.batch_id))
         b.close()
         c = client.prepare(groups, 64)
         c.close()
@@ -408,11 +408,17 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
             peak_reserved_bytes=0,
         )
         client._receive.return_value = reply
+        client._control.send.reset_mock()
         with (
             mock.patch("torch.cuda.device", return_value=nullcontext()),
             mock.patch("torch.cuda.current_stream"),
         ):
             groups, stats = client.embed_prepared(batch, [1, 0], "cpu")
+        self.assertEqual(client.buffer_stats()["cached"], 1)
+        batch.close()
+        client._control.send.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "no longer available"):
+            client.embed_prepared(batch, [0], "cpu")
         source.fill_(-1)
         self.assertEqual(stats["mode"], "cuda")
         self.assertTrue(torch.equal(groups[0][0], torch.tensor([[0, 1]])))

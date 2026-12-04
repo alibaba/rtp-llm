@@ -24,11 +24,11 @@ from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.mm_batch_pipeline import PrefetchedMMBatch
 from rtp_llm.multimodal.mm_work_item import prepare_batch_feature_hashes
-from rtp_llm.multimodal.vit_metrics import VIT_PHASE_METRICS, report_vit_phase
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MMWorkEstimate,
     MultiModalEmbeddingInterface,
 )
+from rtp_llm.multimodal.vit_metrics import VIT_PHASE_METRICS, report_vit_phase
 from rtp_llm.telemetry import vit_media
 from rtp_llm.utils.time_util import Timer, current_time_ms
 
@@ -996,9 +996,17 @@ class MMScheduler:
                     # Do not retain the producer's traceback or staged inputs
                     # while waiting for the next request.
                     completed = None
-                    current.close()
-                    current = None
                     claimed = None
+                    if pending is not None and pending.done():
+                        # B is ready. Release A's model resources in order, then
+                        # let the upload worker discard its CPU references while
+                        # B executes. The same worker collects C after this task.
+                        current.close_prepared()
+                        pool.submit(current.clear_items)
+                    else:
+                        # No ready successor: never park inputs behind an idle wait.
+                        current.close()
+                    current = None
         finally:
             # Shutdown joins the sole collector before _fail_all_queued touches
             # _pending. close(timeout) can return False while this drains, but
@@ -1196,7 +1204,9 @@ class MMScheduler:
             **{"seal_" + reason: 1},
         )
         if VIT_PHASE_METRICS:
-            report_vit_phase(AccMetrics.VIT_BATCH_SEAL_QPS_METRIC, 1, {"reason": reason})
+            report_vit_phase(
+                AccMetrics.VIT_BATCH_SEAL_QPS_METRIC, 1, {"reason": reason}
+            )
             if self._low_load_batch_size:
                 report_vit_phase(
                     AccMetrics.VIT_BATCH_COLLECTION_LIMIT_QPS_METRIC,

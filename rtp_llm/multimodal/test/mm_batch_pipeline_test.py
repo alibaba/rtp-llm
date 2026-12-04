@@ -423,6 +423,48 @@ class BatchPipelineTest(unittest.TestCase):
         )
         self.assertEqual(set(model.forward_threads), {"mm-scheduler"})
 
+    def test_ready_batch_runs_while_upload_worker_drops_previous_inputs(self):
+        ready, cleaning, finish = (threading.Event() for _ in range(3))
+        clear_items = PrefetchedMMBatch.clear_items
+
+        class ObservedPool(ThreadPoolExecutor):
+            collections = 0
+
+            def submit(self, fn, *args, **kwargs):
+                future = super().submit(fn, *args, **kwargs)
+                if fn.__name__ == "_collect_and_prepare_batch":
+                    self.collections += 1
+                    if self.collections == 2:
+                        future.add_done_callback(lambda _: ready.set())
+                return future
+
+        def clear(batch):
+            if batch.chunks and batch.chunks[0].work_items[0].preprocess_result == 0:
+                cleaning.set()
+                if not finish.wait(5):
+                    raise RuntimeError("test cleanup blocked")
+            clear_items(batch)
+
+        model = Backend(block=True)
+        with (
+            patch("rtp_llm.multimodal.mm_scheduler.ThreadPoolExecutor", ObservedPool),
+            patch.object(PrefetchedMMBatch, "clear_items", clear),
+        ):
+            scheduler = self.scheduler(model)
+            first = scheduler.submit([Item(0)])
+            self.assertTrue(model.entered.wait(5))
+            second = scheduler.submit([Item(1)])
+            try:
+                self.assertTrue(ready.wait(5))
+                model.release.set()
+                self.assertTrue(cleaning.wait(5))
+                scheduler.wait(second)
+                self.assertEqual(model.closed[:1], [0])
+            finally:
+                finish.set()
+            scheduler.wait(first)
+            self.assertTrue(scheduler.close())
+
     def test_cancelled_uploaded_batch_is_released_without_forward(self):
         model = Backend(block=True)
         scheduler = self.scheduler(model)

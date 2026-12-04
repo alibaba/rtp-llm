@@ -500,7 +500,6 @@ class IsolatedVisionExecutor:
         self._free_buffers = []
         self._releasing = set()
         self._executing_batch = None
-        self._release_after_execution = False
         self._preparing = 0
         self._shm_allocations = 0
         self._closed = False
@@ -658,7 +657,6 @@ class IsolatedVisionExecutor:
 
     def embed_prepared(self, batch, indices, device):
         started = time.perf_counter()
-        release = False
         try:
             with self._execute_lock:
                 with self._state_lock:
@@ -671,25 +669,27 @@ class IsolatedVisionExecutor:
                         raise RuntimeError("prepared ViT batch is no longer available")
                     self._executing_batch = batch.batch_id
                 try:
-                    return self._embed_owned(batch, indices, device, started)
+                    result = self._embed_owned(batch, indices, device, started)
                 except BaseException:
                     # A timed-out reply or failed copy may leave unread messages or
                     # an IPC view in use. Never send another execution on this pipe.
                     with self._state_lock:
                         self._failed = True
                     raise
+                else:
+                    # The final execution reply follows child disposal, and the
+                    # parent has synchronized its output copy. Both slots are ours.
+                    with self._state_lock:
+                        if not self._closed and not self._failed:
+                            self._free_buffers.append(self._buffers.pop(batch.batch_id))
+                    return result
                 finally:
                     with self._state_lock:
                         self._executing_batch = None
-                        release = self._release_after_execution
-                        self._release_after_execution = False
         finally:
-            # close() also takes _execute_lock. Never clean up the child while
-            # owning this lock, including after a deferred drop fails.
+            # close() takes _execute_lock and retires all slots after a failure.
             if self._failed:
                 self.close()
-            elif release:
-                self.release(batch.batch_id)
 
     def _embed_owned(self, batch, indices, device, started):
         import torch
@@ -757,8 +757,8 @@ class IsolatedVisionExecutor:
 
     def release(self, batch_id):
         with self._state_lock:
-            if batch_id == self._executing_batch:
-                self._release_after_execution = True
+            if self._closed or self._failed or batch_id == self._executing_batch:
+                # Execution owns this slot until its output copy completes.
                 return
             if batch_id in self._releasing:
                 return

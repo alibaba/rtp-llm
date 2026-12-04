@@ -44,11 +44,19 @@ class PrefetchedMMBatch:
             vit_media.failure("embedding.prefetch", error, vit_media.item_media(items))
             raise
 
-    def close(self):
+    def close_prepared(self):
         try:
             if self.prepared is not None:
                 self.prepared.close()
         finally:
             self.prepared = None
-            self.data_by_item.clear()
-            self.chunks = []
+
+    def clear_items(self):
+        self.data_by_item.clear()
+        self.chunks = []
+
+    def close(self):
+        try:
+            self.close_prepared()
+        finally:
+            self.clear_items()
