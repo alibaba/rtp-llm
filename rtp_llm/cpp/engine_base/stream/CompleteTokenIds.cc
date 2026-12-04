@@ -17,8 +17,8 @@ CompleteTokenIds::CompleteTokenIds(const CompleteTokenIds& other, bool share, in
     max_batch_size_(other.max_batch_size_),
     max_seq_len_(other.max_seq_len_),
     seq_size_per_block_(other.seq_size_per_block_),
-    seq_length_(other.seq_length_),
-    common_len_(other.common_len_),
+    seq_length_(other.seq_length_.load(std::memory_order_acquire)),
+    common_len_(other.common_len_.load(std::memory_order_acquire)),
     start_check_seq_length_(other.start_check_seq_length_),
     first_token_time_us_(other.first_token_time_us_),
     first_token_latency_us_(other.first_token_latency_us_) {
@@ -49,13 +49,15 @@ void CompleteTokenIds::init(const std::shared_ptr<GenerateInput>& generate_input
 
     v41_inputs_       = generate_input->v41_inputs;
     canonical_offset_ = 0;
-    seq_length_       = generate_input->inputLength();
+    const int input_len = generate_input->inputLength();
+    seq_length_.store(input_len, std::memory_order_release);
     RTP_LLM_CHECK_WITH_INFO(
-        (seq_length_ <= max_seq_len_), "seq_length[%d] must be less than max_seq_len[%d]", seq_length_, max_seq_len_);
+        (input_len <= max_seq_len_), "seq_length[%d] must be less than max_seq_len[%d]", input_len, max_seq_len_);
 
-    common_len_ = max_batch_size_ == 1 ? seq_length_ : seq_length_ / seq_size_per_block_ * seq_size_per_block_;
+    common_len_.store(max_batch_size_ == 1 ? input_len : input_len / seq_size_per_block_ * seq_size_per_block_,
+                      std::memory_order_release);
 
-    start_check_seq_length_ = seq_length_;
+    start_check_seq_length_ = input_len;
 
     size_t max_token_num = max_seq_len_ + extra_reserve_token_num;
 
@@ -269,28 +271,29 @@ int CompleteTokenIds::getReserveStep() const {
 
 void CompleteTokenIds::setSeqLength(int seq_length) {
     RTP_LLM_CHECK(seq_length <= complete_token_ids_.size(1));
-    if (seq_length > seq_length_) {
-        start_check_seq_length_ = seq_length_ + 1;
+    const int prev_seq_length = seq_length_.load(std::memory_order_relaxed);
+    if (seq_length > prev_seq_length) {
+        start_check_seq_length_ = prev_seq_length + 1;
     } else {
         start_check_seq_length_ = seq_length;
     }
-    seq_length_ = seq_length;
+    seq_length_.store(seq_length, std::memory_order_release);
 
     if (batch_size_ == 1) {  // reset common len
-        common_len_ = seq_length_;
+        common_len_.store(seq_length, std::memory_order_release);
     }
 }
 
 int CompleteTokenIds::totalSeqLength() const {
-    return seq_length_ + (int)reserve_step_;
+    return seq_length_.load(std::memory_order_acquire) + (int)reserve_step_;
 }
 
 int CompleteTokenIds::commonSeqLength() const {
-    return common_len_;
+    return common_len_.load(std::memory_order_acquire);
 }
 
 int CompleteTokenIds::seqLength() const {
-    return seq_length_;
+    return seq_length_.load(std::memory_order_acquire);
 }
 
 void CompleteTokenIds::copyTokensTo(int batch_id, void* dst, int offset, size_t token_num) {

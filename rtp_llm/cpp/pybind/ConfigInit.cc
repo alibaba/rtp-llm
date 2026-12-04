@@ -1650,6 +1650,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("max_batch_kv_len", &FIFOSchedulerConfig::max_batch_kv_len)
         .def_readwrite("pdfusion_scheduler_mode", &FIFOSchedulerConfig::pdfusion_scheduler_mode)
         .def_readwrite("decode_prefill_ratio", &FIFOSchedulerConfig::decode_prefill_ratio)
+        .def_readwrite("pdfusion_schedule_trace", &FIFOSchedulerConfig::pdfusion_schedule_trace)
+        .def_readwrite("pdfusion_trace_run_id", &FIFOSchedulerConfig::pdfusion_trace_run_id)
+        .def_readwrite("pdfusion_coord_group_id", &FIFOSchedulerConfig::pdfusion_coord_group_id)
+        .def_readwrite("pdfusion_coord_mode", &FIFOSchedulerConfig::pdfusion_coord_mode)
+        .def_readwrite("pdfusion_coord_timeout_ms", &FIFOSchedulerConfig::pdfusion_coord_timeout_ms)
         .def_readwrite("cp_force_single_prefill", &FIFOSchedulerConfig::cp_force_single_prefill)
         .def_readwrite("force_single_prefill", &FIFOSchedulerConfig::force_single_prefill)
         .def_readwrite("max_inited_kv_cache_streams", &FIFOSchedulerConfig::max_inited_kv_cache_streams)
@@ -1667,13 +1672,19 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.max_batch_tokens_without_cache,
                                       self.prefill_chunk_size,
                                       self.force_single_prefill,
-                                      self.max_batch_kv_len);
+                                      self.max_batch_kv_len,
+                                      self.pdfusion_schedule_trace,
+                                      self.pdfusion_trace_run_id,
+                                      self.pdfusion_coord_mode,
+                                      self.pdfusion_coord_timeout_ms,
+                                      self.pdfusion_coord_group_id);
             },
             [](py::tuple t) {
                 // Main's nine-slot state ends in force_single_prefill (bool);
-                // older KV-budget states end in max_batch_kv_len (int).
+                // older KV-budget states end in max_batch_kv_len (int);
+                // legacy pdfusion-coord states have 13 slots.
                 if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8
-                    && t.size() != 9 && t.size() != 10)
+                    && t.size() != 9 && t.size() != 10 && t.size() != 13 && t.size() != 15)
                     throw std::runtime_error("Invalid state!");
                 FIFOSchedulerConfig c;
                 try {
@@ -1693,15 +1704,28 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() >= 8) {
                         c.prefill_chunk_size = t[7].cast<int64_t>();
                     }
-                    if (t.size() >= 9) {
-                        if (t.size() == 10 || py::isinstance<py::bool_>(t[8])) {
+                    if (t.size() == 13) {
+                        c.pdfusion_schedule_trace   = t[8].cast<bool>();
+                        c.pdfusion_trace_run_id     = t[9].cast<std::string>();
+                        c.pdfusion_coord_mode       = t[10].cast<std::string>();
+                        c.pdfusion_coord_timeout_ms = t[11].cast<int64_t>();
+                        c.pdfusion_coord_group_id   = t[12].cast<std::string>();
+                    } else if (t.size() >= 9) {
+                        if (t.size() >= 10 || py::isinstance<py::bool_>(t[8])) {
                             c.force_single_prefill = t[8].cast<bool>();
                         } else {
                             c.max_batch_kv_len = t[8].cast<int64_t>();
                         }
-                    }
-                    if (t.size() == 10) {
-                        c.max_batch_kv_len = t[9].cast<int64_t>();
+                        if (t.size() >= 10) {
+                            c.max_batch_kv_len = t[9].cast<int64_t>();
+                        }
+                        if (t.size() == 15) {
+                            c.pdfusion_schedule_trace   = t[10].cast<bool>();
+                            c.pdfusion_trace_run_id     = t[11].cast<std::string>();
+                            c.pdfusion_coord_mode       = t[12].cast<std::string>();
+                            c.pdfusion_coord_timeout_ms = t[13].cast<int64_t>();
+                            c.pdfusion_coord_group_id   = t[14].cast<std::string>();
+                        }
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FIFOSchedulerConfig unpickle error: ") + e.what());

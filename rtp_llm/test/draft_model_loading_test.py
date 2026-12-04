@@ -131,7 +131,10 @@ class DraftModelLoadingTest(unittest.TestCase):
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
                 target_config = SimpleNamespace(
-                    num_layers=7, max_seq_len=128, eplb_config=SimpleNamespace()
+                    num_layers=7,
+                    max_seq_len=128,
+                    eplb_config=SimpleNamespace(),
+                    moe_prefill_max_tokens_per_rank=None,
                 )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls
