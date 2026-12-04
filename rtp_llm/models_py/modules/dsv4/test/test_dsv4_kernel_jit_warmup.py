@@ -710,7 +710,6 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
 
     def test_fp8_mqa_logits_warmup_respects_runtime_support_predicate(self):
         from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as score_mod
-        from rtp_llm.models_py.utils import arm_legacy_mqa
 
         shapes = {
             (6, 128): {"name": "unsupported_heads"},
@@ -743,7 +742,7 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
             # so JIT warmup must not launch DeepGEMM fp8_mqa_logits.
             non_restored = SimpleNamespace(fp8_mqa_logits=mock.Mock())
             warmup_module._FP8_MQA_LOGITS_JIT_WARMED_KEYS.clear()
-            with mock.patch.object(arm_legacy_mqa, "_ARM64", False), mock.patch.object(
+            with mock.patch.object(
                 torch.cuda, "get_device_capability", return_value=(10, 0)
             ), mock.patch.multiple(
                 score_mod,
@@ -754,13 +753,13 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
                 warmup_fp8_mqa_logits_jit(shapes, device=torch.device("cuda"))
             self.assertEqual(launched, [])
 
-            # Restored ARM wheel on SM100 warms only valid group-128 head counts.
+            # Restored wheel on SM100 warms only valid group-128 head counts.
             restored = SimpleNamespace(
                 fp8_mqa_logits=mock.Mock(),
                 get_legacy_paged_mqa_logits_metadata=mock.Mock(),
             )
             warmup_module._FP8_MQA_LOGITS_JIT_WARMED_KEYS.clear()
-            with mock.patch.object(arm_legacy_mqa, "_ARM64", True), mock.patch.object(
+            with mock.patch.object(
                 torch.cuda, "get_device_capability", return_value=(10, 0)
             ), mock.patch.multiple(
                 score_mod,

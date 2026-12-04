@@ -1,11 +1,8 @@
-"""Group-128 MQA entry points restored in the ARM CUDA 13 DeepGEMM wheel."""
+"""Group-128 MQA entry points restored in the CUDA 13 DeepGEMM wheels."""
 
-import platform
 from typing import Optional, Tuple
 
 import torch
-
-_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
 
 
 def _device_capability(device) -> Optional[Tuple[int, int]]:
@@ -18,7 +15,7 @@ def _device_capability(device) -> Optional[Tuple[int, int]]:
 
 
 def has_restored_api(deep_gemm) -> bool:
-    if not _ARM64 or deep_gemm is None:
+    if deep_gemm is None:
         return False
     try:
         getter = deep_gemm.get_legacy_paged_mqa_logits_metadata

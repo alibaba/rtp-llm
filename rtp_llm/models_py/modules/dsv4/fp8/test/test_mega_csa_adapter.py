@@ -711,8 +711,8 @@ class MegaCSARuntimeTest(unittest.TestCase):
         context_lens = torch.tensor([[64, 128], [256, 512]], dtype=torch.int32)
 
         with patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}), patch.object(
-            arm_legacy_mqa, "_ARM64", True
-        ), patch.object(arm_legacy_mqa, "_device_capability", return_value=(10, 0)):
+            arm_legacy_mqa, "_device_capability", return_value=(10, 0)
+        ):
             runtime = MegaCSARuntime()
             got = runtime.mqa_schedule(context_lens, 64)
             self.assertIs(got, legacy_sched)
@@ -731,8 +731,8 @@ class MegaCSARuntimeTest(unittest.TestCase):
         fake_deep_gemm.get_paged_mqa_logits_metadata.reset_mock()
         fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.reset_mock()
         with patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}), patch.object(
-            arm_legacy_mqa, "_ARM64", True
-        ), patch.object(arm_legacy_mqa, "_device_capability", return_value=(10, 3)):
+            arm_legacy_mqa, "_device_capability", return_value=(10, 3)
+        ):
             runtime = MegaCSARuntime()
             got = runtime.mqa_schedule(context_lens, 64)
             self.assertIs(got, modern_sched)
