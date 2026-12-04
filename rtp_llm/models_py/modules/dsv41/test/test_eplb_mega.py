@@ -303,11 +303,10 @@ class EplbPrivateMegaTest(unittest.TestCase):
                 join=True,
             )
 
-    @unittest.skip("debug: isolate the two fast-FF mega_se cases on ARM")
     def test_native32_shared_standalone_materialized_gate(self):
         self._run("mega", 32, gate_pack=False)
 
-    @unittest.skip("debug: isolate the two fast-FF mega_se cases on ARM")
+    @unittest.skip("debug: 3-case combo test4+test3+test1")
     def test_native32_shared_standalone_mega(self):
         self._run("mega", 32)
 
