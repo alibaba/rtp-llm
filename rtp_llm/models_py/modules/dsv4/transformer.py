@@ -1,17 +1,14 @@
-"""DeepSeek-V4 standalone Transformer.
-
-Top-level model: embed -> hc-expand -> N Blocks -> hc_head -> lm_head.
-
-Mirrors `inference/model.py:Transformer` for TP=1 (full vocab embed/lm_head,
-all experts on one device). Used to validate end-to-end correctness with
-mock per-layer KV cache before wiring into RTP-LLM's GptModelBase.
-"""
+"""DeepSeek-V4 standalone Transformer: embed -> hc-expand -> Blocks -> hc_head -> lm_head."""
 
 import copy
 import logging
-import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    from rtp_llm.models_py.modules.dsv4.decode.decode_attn_metadata import (
+        DSv4DecodeAttnMetadata,
+    )
 
 import torch
 import torch.nn as nn
@@ -22,38 +19,27 @@ from rtp_llm.models_py.modules.base.common.embedding import EmbeddingTorch
 from rtp_llm.models_py.modules.dsv4 import _profiler
 from rtp_llm.models_py.modules.dsv4.block import Block
 from rtp_llm.models_py.modules.dsv4.cp import CPContext, build_cp_context
-from rtp_llm.models_py.modules.dsv4.hc import build_hc_head
+from rtp_llm.models_py.modules.dsv4.hc import (
+    build_hc_head,
+    copy_2d_buffer,
+    mhc_mean_copy,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     synchronized_moe_chunk_plan,
 )
 
-_TRUE_ENV_VALUES = frozenset(("1", "true", "yes", "on"))
-_FALSE_ENV_VALUES = frozenset(("0", "false", "no", "off", ""))
 
-
-def _optional_env_bool(name: str) -> Optional[bool]:
-    if name not in os.environ:
-        return None
-    value = os.environ[name].strip().lower()
-    if value in _TRUE_ENV_VALUES:
-        return True
-    if value in _FALSE_ENV_VALUES:
-        return False
-    raise RuntimeError(
-        f"{name} must be one of {sorted(_TRUE_ENV_VALUES | _FALSE_ENV_VALUES)}, "
-        f"got {os.environ[name]!r}"
-    )
+def _default_compress_ratios() -> List[int]:
+    return [0, 0] + [4, 128] * 20 + [4, 0]
 
 
 @dataclass
 class V4Args:
-    # geometry
     vocab_size: int = 129280
     dim: int = 4096
     n_heads: int = 64
     n_layers: int = 43
     n_mtp_layers: int = 1
-    # attention
     q_lora_rank: int = 1024
     head_dim: int = 512
     rope_head_dim: int = 64
@@ -61,21 +47,16 @@ class V4Args:
     o_lora_rank: int = 1024
     window_size: int = 128
     kernel_tokens_per_block: int = 128
-    compress_ratios: List[int] = field(
-        default_factory=lambda: [0, 0] + [4, 128] * 20 + [4, 0]
-    )
-    # rope
+    compress_ratios: List[int] = field(default_factory=_default_compress_ratios)
     rope_theta: float = 10000.0
     compress_rope_theta: float = 160000.0
     rope_factor: float = 16.0
     beta_fast: int = 32
     beta_slow: int = 1
     original_seq_len: int = 65536
-    # indexer
     index_n_heads: int = 64
     index_head_dim: int = 128
     index_topk: int = 512
-    # moe
     moe_inter_dim: int = 2048
     n_routed_experts: int = 256
     n_physical_experts: Optional[int] = None
@@ -86,24 +67,13 @@ class V4Args:
     route_scale: float = 1.5
     swiglu_limit: float = 10.0
     n_hash_layers: int = 3
-    # mhc
     hc_mult: int = 4
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
-    # general
     norm_eps: float = 1e-6
-    # runtime
     max_batch_size: int = 4
     max_seq_len: int = 4096
-    # Peak per-rank token count that the routed-MoE path must budget
-    # for (Mega MoE's symmetric-memory dispatch buffer is sized from
-    # this at init).  Defaults to ``max_seq_len`` downstream when not
-    # explicitly set; kept separate so non-MoE engines can leave the
-    # buffer small.
     max_tokens_per_rank: int = 8192
-    # parallelism (S7 scaffold — currently unused; populated from
-    # ParallelismConfig in deepseek_v4_model.py and threaded down so
-    # downstream patches can shard without re-wiring the constructor.)
     tp_size: int = 1
     tp_rank: int = 0
     ep_size: int = 1
@@ -113,79 +83,63 @@ class V4Args:
     world_size: int = 1
     world_rank: int = 0
     is_decode_role: bool = False
-    # Dedicated DSpARK prefill workers only project target features into the
-    # draft SWA pools; they do not construct proposal, FFN, or mHC modules.
     commit_only: bool = False
-    # KV-cache dtype switch.  True selects ``AttentionFP8`` (paged 584B
-    # SWA/CSA/HCA pools, FlashMLA dual-pool decode); False keeps the BF16
-    # ``Attention`` path. Resolved from
-    # ``attn_config.kv_cache_dtype == KvCacheDataType.FP8`` in
-    # ``DeepSeekV4Model._args_from_model_config`` — production is FP8, so
-    # the default reflects that; the BF16 path remains supported for
-    # debugging by callers that pass ``fp8_kv_cache=False`` explicitly.
     fp8_kv_cache: bool = True
+    skip_python_lm_head: bool = False
 
 
 def _block_kwargs(
-    layer_id: int,
-    args: V4Args,
-    layer_weights: Optional[Dict[str, torch.Tensor]],
-    commit_only: bool = False,
+    layer_id: int, args: V4Args, layer_weights=None, commit_only: bool = False
 ) -> Dict:
-    """Kwargs common to Block construction.
-
-    ``compress_ratios`` is sized ``n_layers + n_mtp_layers`` (44 for
-    V4-Flash default) so ``compress_ratios[layer_id]`` works directly.
-    """
-    return dict(
-        layer_id=layer_id,
-        dim=args.dim,
-        n_heads=args.n_heads,
-        q_lora_rank=args.q_lora_rank,
-        head_dim=args.head_dim,
-        rope_head_dim=args.rope_head_dim,
-        o_lora_rank=args.o_lora_rank,
-        o_groups=args.o_groups,
-        window_size=args.window_size,
-        compress_ratio=args.compress_ratios[layer_id],
-        compress_rope_theta=args.compress_rope_theta,
-        rope_theta=args.rope_theta,
-        rope_factor=args.rope_factor,
-        beta_fast=args.beta_fast,
-        beta_slow=args.beta_slow,
-        original_seq_len=args.original_seq_len,
-        max_batch_size=args.max_batch_size,
-        max_seq_len=args.max_seq_len,
-        index_n_heads=args.index_n_heads,
-        index_head_dim=args.index_head_dim,
-        index_topk=args.index_topk,
-        moe_inter_dim=args.moe_inter_dim,
-        n_routed_experts=args.n_routed_experts,
-        n_physical_experts=args.n_physical_experts,
-        n_activated_experts=args.n_activated_experts,
-        n_shared_experts=args.n_shared_experts,
-        moe_strategy=args.moe_strategy,
-        score_func=args.score_func,
-        route_scale=args.route_scale,
-        swiglu_limit=args.swiglu_limit,
-        n_hash_layers=args.n_hash_layers,
-        vocab_size=args.vocab_size,
-        hc_mult=args.hc_mult,
-        hc_sinkhorn_iters=args.hc_sinkhorn_iters,
-        hc_eps=args.hc_eps,
-        norm_eps=args.norm_eps,
-        layer_weights=layer_weights,
-        tp_size=args.tp_size,
-        tp_rank=args.tp_rank,
-        ep_size=args.ep_size,
-        ep_rank=args.ep_rank,
-        world_size=args.world_size,
-        world_rank=args.world_rank,
-        max_tokens_per_rank=args.max_tokens_per_rank,
-        is_decode_role=args.is_decode_role,
-        fp8_kv_cache=args.fp8_kv_cache,
-        commit_only=commit_only,
-    )
+    return {
+        "layer_id": layer_id,
+        "dim": args.dim,
+        "n_heads": args.n_heads,
+        "q_lora_rank": args.q_lora_rank,
+        "head_dim": args.head_dim,
+        "rope_head_dim": args.rope_head_dim,
+        "o_lora_rank": args.o_lora_rank,
+        "o_groups": args.o_groups,
+        "window_size": args.window_size,
+        "compress_ratio": args.compress_ratios[layer_id],
+        "compress_rope_theta": args.compress_rope_theta,
+        "rope_theta": args.rope_theta,
+        "rope_factor": args.rope_factor,
+        "beta_fast": args.beta_fast,
+        "beta_slow": args.beta_slow,
+        "original_seq_len": args.original_seq_len,
+        "max_batch_size": args.max_batch_size,
+        "max_seq_len": args.max_seq_len,
+        "index_n_heads": args.index_n_heads,
+        "index_head_dim": args.index_head_dim,
+        "index_topk": args.index_topk,
+        "moe_inter_dim": args.moe_inter_dim,
+        "n_routed_experts": args.n_routed_experts,
+        "n_physical_experts": args.n_physical_experts,
+        "n_activated_experts": args.n_activated_experts,
+        "n_shared_experts": args.n_shared_experts,
+        "moe_strategy": args.moe_strategy,
+        "score_func": args.score_func,
+        "route_scale": args.route_scale,
+        "swiglu_limit": args.swiglu_limit,
+        "n_hash_layers": args.n_hash_layers,
+        "vocab_size": args.vocab_size,
+        "hc_mult": args.hc_mult,
+        "hc_sinkhorn_iters": args.hc_sinkhorn_iters,
+        "hc_eps": args.hc_eps,
+        "norm_eps": args.norm_eps,
+        "tp_size": args.tp_size,
+        "tp_rank": args.tp_rank,
+        "ep_size": args.ep_size,
+        "ep_rank": args.ep_rank,
+        "world_size": args.world_size,
+        "world_rank": args.world_rank,
+        "max_tokens_per_rank": args.max_tokens_per_rank,
+        "is_decode_role": args.is_decode_role,
+        "fp8_kv_cache": args.fp8_kv_cache,
+        "layer_weights": layer_weights,
+        "commit_only": commit_only,
+    }
 
 
 def _build_block(
@@ -199,340 +153,181 @@ def _build_block(
     )
 
 
+def _copy_mtp_buf(
+    buf: Optional[torch.Tensor], attr_name: str, flat: torch.Tensor
+) -> Optional[int]:
+    if buf is None:
+        return None
+    rows = int(flat.size(0))
+    assert rows <= buf.size(0), f"{attr_name} overflow: T={rows} > cap={buf.size(0)}"
+    copy_2d_buffer(flat, buf, rows=rows)
+    return rows
+
+
 class V4Transformer(nn.Module):
     """V4 forward with framework-provided parallelism and weights."""
 
-    def __init__(self, args: V4Args, mw):
-        """``mw`` is the framework's ``ModelWeights`` (with ``.global_weights``
-        ``Dict[str, Tensor]`` keyed by ``W.*`` enum and ``.weights[layer_id]``
-        per-layer dicts).  Required — every dsv4 sub-module reads its
-        weights from ``mw`` at construction; there is no unit-test path
-        that constructs the transformer with empty weights."""
-        super().__init__()
-        self.args = args
-        self.max_seq_len = args.max_seq_len
-        self.hc_mult = args.hc_mult
-        self.commit_only = bool(getattr(args, "commit_only", False))
-        # Surface ``fp8_kv_cache`` as a top-level attr so
-        # ``prefill/forward.py`` and ``DeepSeekV4Model.prepare_fmha_impl``
-        # can dispatch via ``v4.fp8_kv_cache`` without reading args.
-        self.fp8_kv_cache = args.fp8_kv_cache
+    _cp_info = None
+    _cp_size, _cp_rank, _kv_cache_sharded = 1, 0, False
+    _dsv4_prefill_fast_layer_calls_ready: bool = False
+    _dsv4_prefill_fast_layer_calls = None
+    fp8_kv_cache: bool = False
 
+    def __init__(self, args: V4Args, mw):
+        super().__init__()
+        self.args, self.max_seq_len, self.hc_mult = args, args.max_seq_len, args.hc_mult
+        co = self.commit_only = bool(args.commit_only)
+        self.fp8_kv_cache = args.fp8_kv_cache
         from rtp_llm.utils.model_weight import W
 
         gw = mw.global_weights
         self._mega_csa_runtime = None
-        self._mega_decode_enabled = False
-        embedding_weight = None
-        if not self.commit_only:
-            embedding_weight = gw[W.embedding]
-            # Process-level deployment override, intentionally outside V4Args.
-            # Set it consistently in each worker's environment.
-            mega_request = _optional_env_bool("DSV4_MEGA")
-            # SWA-only MTP/DSpark drafts share the process switch, but have no
-            # Mega sublayers to initialize or require from the runtime.
-            if mega_request is not False and any(args.compress_ratios[: args.n_layers]):
-                from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_support import (
+        self._mega_decode_enabled, emb_w = False, None
+        if not co:
+            emb_w = gw[W.embedding]
+            if any(args.compress_ratios[: args.n_layers]):
+                from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_runtime import (
                     mega_decode_unavailable_reason,
                 )
 
-                unavailable_reason = mega_decode_unavailable_reason(
-                    args,
-                    embedding_weight.device,
+                reason = mega_decode_unavailable_reason(args, emb_w.device)
+                self._mega_decode_enabled = reason is None
+                msg = (
+                    f"enabled (dim={args.dim})"
+                    if reason is None
+                    else f"unavailable: {reason}"
                 )
-                if unavailable_reason is not None and mega_request is True:
-                    raise RuntimeError(
-                        f"DSV4_MEGA=1 is unsupported: {unavailable_reason}"
-                    )
-                if unavailable_reason is not None:
-                    logging.info(
-                        "DSV4 Mega decode is unavailable; using the ordinary path: %s",
-                        unavailable_reason,
-                    )
-                else:
-                    self._mega_decode_enabled = True
-                    logging.info(
-                        "DSV4 Mega attention decode enabled on %s (TP1, dim=%d); "
-                        "set DSV4_MEGA=0 to disable",
-                        embedding_weight.device,
-                        args.dim,
-                    )
+                logging.info("DSV4 Mega decode %s", msg)
 
         self.layers = nn.ModuleList(
-            [
-                _build_block(
-                    i,
-                    args,
-                    layer_weights=mw.weights[i],
-                    commit_only=self.commit_only,
-                )
-                for i in range(args.n_layers)
-            ]
+            _build_block(i, args, mw.weights[i], commit_only=co)
+            for i in range(args.n_layers)
         )
-
-        # MTP draft is a separate model (``DeepSeekV4MtpModel``) that
-        # holds its own V4Transformer — no MTP layers live on the main
-        # model's transformer.  ``args.n_mtp_layers`` exists only to
-        # surface that contract via an assert.
-        assert args.n_mtp_layers == 0, (
-            "V4Transformer does not host MTP layers; the draft is a "
-            "separate DeepSeekV4MtpModel instance."
-        )
-
-        if self.commit_only:
-            # The commit path neither embeds tokens nor runs the final norm,
-            # LM head, or mHC head. None-valued members make accidental use of
-            # the ordinary transformer path fail at its call site.
-            self.embed = None
-            self.norm = None
-            self.head_weight = None
-            self.head_hc = None
+        assert args.n_mtp_layers == 0, "V4Transformer does not host MTP layers"
+        if co:
+            self.embed = self.norm = self.head_weight = self.head_hc = None
         else:
-            # ``EmbeddingTorch`` keeps ``self.weight`` as a plain attribute (no
-            # ``nn.Parameter``); the framework dict supplies the real tensor.
-            assert embedding_weight is not None
-            self.embed = EmbeddingTorch(embedding_weight)
+            assert emb_w is not None
+            self.embed = EmbeddingTorch(emb_w)
             self.norm = RMSNorm(gw[W.final_ln_gamma], args.norm_eps)
             if self._mega_decode_enabled:
-                from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_csa_runtime import (
+                from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_runtime import (
                     MegaCSARuntime,
                 )
 
-                self._mega_csa_runtime = MegaCSARuntime()
-                for layer_id, layer in enumerate(self.layers):
-                    layer.enable_mega_csa(self._mega_csa_runtime, mw.weights[layer_id])
-                    layer.enable_mega_hca(self._mega_csa_runtime, mw.weights[layer_id])
-
-            # LM head — plain weight matrix [vocab_size, dim].  Accept either
-            # BF16 (ckpt-native) or FP32 (legacy path).
-            self.head_weight = gw[W.lm_head]
-            if self.head_weight.dtype not in (torch.float32, torch.bfloat16):
-                raise TypeError(
-                    f"DSV4 lm_head must be FP32 or BF16, got {self.head_weight.dtype}"
-                )
-            self.head_hc = build_hc_head(
+                rt = self._mega_csa_runtime = MegaCSARuntime()
+                for lid, layer in enumerate(self.layers):
+                    layer.enable_mega_csa(rt, mw.weights[lid])
+                    layer.enable_mega_hca(rt, mw.weights[lid])
+            hw = self.head_weight = None if args.skip_python_lm_head else gw[W.lm_head]
+            if hw is not None and hw.dtype not in (torch.float32, torch.bfloat16):
+                raise TypeError(f"DSV4 lm_head must be FP32/BF16, got {hw.dtype}")
+            hfn, hbase, hsc = (
                 gw[W.v4_hc_head_fn],
                 gw[W.v4_hc_head_base],
                 gw[W.v4_hc_head_scale],
+            )
+            hkw = dict(
                 dim=args.dim,
                 hc_mult=args.hc_mult,
                 norm_eps=args.norm_eps,
                 hc_eps=args.hc_eps,
             )
+            self.head_hc = build_hc_head(hfn, hbase, hsc, **hkw)
 
         self.register_buffer("_mtp_hidden_buffer", None, persistent=False)
         self.register_buffer("_mtp_last_hidden_buffer", None, persistent=False)
-        self._mtp_hidden_valid_tokens = 0
-        self._mtp_last_hidden_valid_tokens = 0
-        # Max-sized per-forward prefill workspace dims (plain ints; not buffers).
-        # Filled by ``_bind_prefill_workspace_dims`` at init; read by
-        # ``forward_layers`` to build a per-forward ``PrefillWorkspace``.
-        self._prefill_ws_q_rows = 0
-        self._prefill_ws_q_dim = 0
-        self._prefill_ws_full_rows = 0
-        # Separate CP gather widths for the concurrent compressor gathers — each
-        # backs a dedicated workspace buffer pair:
-        #   main / indexer — back-to-back on the compressor side stream.
-        self._prefill_ws_main_w = 0
-        self._prefill_ws_idx_w = 0
-
-        # DSpARK target-feature export. The target model config fills this
-        # with 0-based layer ids (V4-Flash uses 40/41/42); the empty tuple is
-        # the no-auxiliary-tensor default for ordinary inference and MTP.
+        self._mtp_hidden_valid_tokens = self._mtp_last_hidden_valid_tokens = 0
+        self._prefill_ws_q_rows = self._prefill_ws_q_dim = 0
+        self._prefill_ws_full_rows = self._prefill_ws_main_w = (
+            self._prefill_ws_idx_w
+        ) = 0
         self.capture_aux_hidden_layer_ids: tuple[int, ...] = ()
 
     def set_aux_hidden_capture_layer_ids(self, layer_ids: Sequence[int]) -> None:
-        """Configure target residual-stream layers exported to DSpARK.
-
-        Each selected layer is reduced over the mHC axis *after* that layer,
-        matching the reference model's ``h.mean(dim=-2)`` semantics. Capture
-        order follows ``layer_ids`` rather than model traversal order.
-        """
-        capture_ids = tuple(int(layer_id) for layer_id in layer_ids)
-        if len(set(capture_ids)) != len(capture_ids):
-            raise ValueError(
-                "DSpARK auxiliary hidden capture layer ids must be unique, "
-                f"got {capture_ids}"
-            )
-        invalid_ids = [
-            layer_id
-            for layer_id in capture_ids
-            if layer_id < 0 or layer_id >= len(self.layers)
-        ]
-        if invalid_ids:
-            raise ValueError(
-                "DSpARK auxiliary hidden capture layer ids are out of range: "
-                f"invalid={invalid_ids}, num_layers={len(self.layers)}"
-            )
-        self.capture_aux_hidden_layer_ids = capture_ids
+        cids, n = tuple(int(lid) for lid in layer_ids), len(self.layers)
+        if len(set(cids)) != len(cids) or any(not 0 <= i < n for i in cids):
+            raise ValueError(f"Invalid DSpARK aux capture layer ids: {cids}")
+        self.capture_aux_hidden_layer_ids = cids
 
     def capture_aux_hidden(self, layer_id: int, hidden: torch.Tensor) -> None:
-        """Write one selected layer's mean-pooled hidden into the shared
-        runtime buffer.
-
-        In DSpARK mode the buffer rows are ``[T, len(capture_ids)*dim]``;
-        the segment index is the layer's position in
-        ``capture_aux_hidden_layer_ids`` (capture order follows the
-        configured ids, not model traversal order). ``hidden`` is
-        ``[T, hc, H]`` in prefill and ``[B, S, hc, H]`` in decode/verify; the
-        mHC lane is mean-reduced and token rows are flattened. The ``copy_``
-        into the fixed-address registered buffer keeps the write inside a
-        captured CUDA graph, mirroring ``_write_mtp_hidden_buffer``. In CP
-        prefill the rows intentionally stay rank-local zigzag order — the
-        same semantics as the MTP pre-hc rows in this buffer.
-        """
         try:
-            segment = self.capture_aux_hidden_layer_ids.index(layer_id)
+            seg = self.capture_aux_hidden_layer_ids.index(layer_id)
         except ValueError:
             return
         buf = self._mtp_hidden_buffer
-        assert buf is not None, (
-            "DSpARK aux capture requires the shared MTP hidden buffer; "
-            "the target model must request it before binding runtime buffers"
-        )
-        pooled = hidden.mean(dim=-2)
-        flat = pooled.reshape(-1, pooled.size(-1))
-        rows, dim = flat.shape
-        assert (segment + 1) * dim <= buf.size(1), (
-            f"aux segment overflow: segment={segment} dim={dim} "
-            f"row_width={buf.size(1)}"
-        )
-        assert rows <= buf.size(
-            0
-        ), f"_mtp_hidden_buffer overflow: T={rows} > cap={buf.size(0)}"
-        buf[:rows, segment * dim : (segment + 1) * dim].copy_(flat)
+        assert buf is not None, "DSpARK aux capture requires shared _mtp_hidden_buffer"
+        hm, dim = int(hidden.size(-2)), int(hidden.size(-1))
+        rows = int(hidden.numel() // max(hm * dim, 1))
+        assert (seg + 1) * dim <= buf.size(1) and rows <= buf.size(0)
+        mhc_mean_copy(hidden, buf, col_offset=seg * dim, rows=rows, dim=dim)
 
     def _note_aux_hidden_rows(self, rows: int, is_cuda_graph: bool) -> None:
-        """Row accounting for the per-layer aux writes of one forward.
-
-        Same contract as ``_write_mtp_hidden_buffer``: the Python-side valid
-        count is only advanced outside CUDA graph capture/replay; graphed
-        readers pass an explicit row count instead.
-        """
-        assert self._mtp_hidden_buffer is not None
-        assert rows <= self._mtp_hidden_buffer.size(0), (
-            f"_mtp_hidden_buffer overflow: T={rows} > "
-            f"cap={self._mtp_hidden_buffer.size(0)}"
-        )
+        b = self._mtp_hidden_buffer
+        assert b is not None and rows <= b.size(0)
         if not is_cuda_graph:
             self._mtp_hidden_valid_tokens = int(rows)
 
-    def _bind_runtime_buffers(
-        self,
-        mtp_hidden_buffer: Optional[torch.Tensor],
-    ) -> None:
-        self.register_buffer("_mtp_hidden_buffer", mtp_hidden_buffer, persistent=False)
+    def _bind_runtime_buffers(self, buf: Optional[torch.Tensor]) -> None:
+        self.register_buffer("_mtp_hidden_buffer", buf, persistent=False)
 
     def _bind_prefill_workspace_dims(
-        self,
-        q_rows: int,
-        q_dim: int,
-        full_rows: int,
-        main_w: int,
-        idx_w: int,
+        self, qr: int, qd: int, fr: int, mw: int, iw: int
     ) -> None:
-        """Stash the max-sized per-forward prefill workspace dimensions.
+        self._prefill_ws_q_rows, self._prefill_ws_q_dim = int(qr), int(qd)
+        self._prefill_ws_full_rows = int(fr)
+        self._prefill_ws_main_w, self._prefill_ws_idx_w = int(mw), int(iw)
 
-        These are configuration ints (derived from ``max_seq_len + cp_size +
-        max_context_batch_size + model dims``), not buffers — they carry no
-        cross-forward lifetime. ``forward_layers`` reads them to allocate one
-        ``PrefillWorkspace`` per forward that is released when the forward
-        returns.
-        """
-        self._prefill_ws_q_rows = int(q_rows)
-        self._prefill_ws_q_dim = int(q_dim)
-        self._prefill_ws_full_rows = int(full_rows)
-        self._prefill_ws_main_w = int(main_w)
-        self._prefill_ws_idx_w = int(idx_w)
-
-    def _allocate_mtp_last_hidden_buffer(
-        self,
-        device: torch.device,
-        token_capacity: int,
-    ) -> None:
-        token_capacity = int(token_capacity)
-        assert token_capacity > 0, token_capacity
-        hc_dim = self.args.hc_mult * self.args.dim
-        if self._mtp_last_hidden_buffer is not None and int(
-            self._mtp_last_hidden_buffer.size(0)
-        ) >= int(token_capacity):
-            return
-        self.register_buffer(
-            "_mtp_last_hidden_buffer",
-            torch.empty(
-                token_capacity,
-                hc_dim,
-                dtype=torch.bfloat16,
-                device=device,
-            ),
-            persistent=False,
-        )
+    def _allocate_mtp_last_hidden_buffer(self, device, token_capacity: int) -> None:
+        cap, buf = int(token_capacity), self._mtp_last_hidden_buffer
+        assert cap > 0, cap
+        if buf is None or int(buf.size(0)) < cap:
+            cols = self.args.hc_mult * self.args.dim
+            t = torch.empty(cap, cols, dtype=torch.bfloat16, device=device)
+            self.register_buffer("_mtp_last_hidden_buffer", t, persistent=False)
 
     def _write_mtp_hidden_buffer(self, flat: torch.Tensor, is_cuda_graph: bool) -> None:
-        if self._mtp_hidden_buffer is None:
-            return
-        T = flat.size(0)
-        assert T <= self._mtp_hidden_buffer.size(0), (
-            f"_mtp_hidden_buffer overflow: T={T} > "
-            f"cap={self._mtp_hidden_buffer.size(0)}"
-        )
-        self._mtp_hidden_buffer[:T].copy_(flat)
-        if not is_cuda_graph:
-            self._mtp_hidden_valid_tokens = int(T)
+        rows = _copy_mtp_buf(self._mtp_hidden_buffer, "_mtp_hidden_buffer", flat)
+        if rows is not None and not is_cuda_graph:
+            self._mtp_hidden_valid_tokens = rows
 
     def _write_mtp_last_hidden_buffer(self, flat: torch.Tensor) -> None:
-        if self._mtp_last_hidden_buffer is None:
-            return
-        T = flat.size(0)
-        buf = self._mtp_last_hidden_buffer
-        assert T <= buf.size(
-            0
-        ), f"_mtp_last_hidden_buffer overflow: T={T} > cap={buf.size(0)}"
-        buf[:T].copy_(flat)
-        self._mtp_last_hidden_valid_tokens = int(T)
+        rows = _copy_mtp_buf(
+            self._mtp_last_hidden_buffer, "_mtp_last_hidden_buffer", flat
+        )
+        if rows is not None:
+            self._mtp_last_hidden_valid_tokens = rows
 
     def set_cp_info(
         self, cp_info, cp_size: int, cp_rank: int, kv_cache_sharded: bool = False
     ) -> None:
-        """Bind / clear the framework's Context-Parallel metadata for the
-        NEXT forward. Stores a shallow snapshot without retaining the
-        owning request inputs; the derived
-        ``CPContext`` (global positions, stripped restore indices, etc.)
-        is built inside ``forward`` once chunk_length is known and then
-        propagated to every layer's attn + compressor + indexer via
-        ``set_cp_ctx``.
-
-        ``kv_cache_sharded`` is the Stage 5b switch: when True the CSA /
-        HCA / INDEXER paged pools are RR-sharded across CP ranks, and
-        attention's compressed-K reader takes the CP-aware path.
-        """
-        self._cp_info = copy.copy(cp_info)
-        self._cp_size = int(cp_size)
-        self._cp_rank = int(cp_rank)
-        self._kv_cache_sharded = bool(kv_cache_sharded)
+        self._cp_info, self._cp_size = copy.copy(cp_info), int(cp_size)
+        self._cp_rank, self._kv_cache_sharded = int(cp_rank), bool(kv_cache_sharded)
 
     def _propagate_cp_ctx(self, cp_ctx: Optional[CPContext]) -> None:
         for layer in self.layers:
-            attn = getattr(layer, "attn", None)
+            attn = layer.attn
             if attn is None:
                 continue
             attn.set_cp_ctx(cp_ctx)
-            c = getattr(attn, "compressor", None)
-            if c is not None:
-                c.set_cp_ctx(cp_ctx)
-            idx = getattr(attn, "indexer", None)
+            if attn.compressor is not None:
+                attn.compressor.set_cp_ctx(cp_ctx)
+            idx = attn.indexer
             if idx is not None:
                 idx.set_cp_ctx(cp_ctx)
-                ic = getattr(idx, "compressor", None)
-                if ic is not None:
-                    ic.set_cp_ctx(cp_ctx)
+                if idx.compressor is not None:
+                    idx.compressor.set_cp_ctx(cp_ctx)
+
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed(input_ids)
+
+    def _norm(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(x)
 
     def _hc_head_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        """Reduce the hc axis for ``[B, S, hc, d]`` or flat ``[T, hc, d]``."""
         return self.head_hc.head(x)
 
     def begin_decode(self, attn_metadata: object) -> None:
-        """Advance model-wide decode state before entering the layer loop."""
         if self._mega_csa_runtime is not None:
             self._mega_csa_runtime.begin_decode(attn_metadata)
 

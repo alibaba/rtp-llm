@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import random
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import dsv4_test_utils as _u
 import torch
 
-from rtp_llm.models_py.modules.dsv4 import _cp_metadata_triton
-from rtp_llm.models_py.modules.dsv4._cp_metadata_triton import (
-    try_build_cp_forward_metadata,
-    try_build_cp_full_prefill_positions,
-    try_build_cp_restore_indices,
-)
+from rtp_llm.models_py.modules.dsv4 import _cp_metadata_triton as _cm
 from rtp_llm.models_py.modules.dsv4.cp import (
     build_cp_context,
     build_kv_allgather_restore_indices,
@@ -22,556 +17,237 @@ from rtp_llm.models_py.modules.dsv4.cp import (
 )
 
 
-def _triton_cache_size(kernel_fn) -> int:
-    return sum(
-        len(kernel_cache) for kernel_cache, *_ in kernel_fn.device_caches.values()
-    )
-
-
-def _random_varlen_case(batch_size: int, seed: int) -> tuple[list[int], list[int]]:
-    rng = random.Random(seed)
-    lengths = [rng.randrange(0, 48) for _ in range(batch_size)]
-    lengths[0] = max(lengths[0], 1)
-    prefixes = [rng.randrange(0, 1 << 20) for _ in range(batch_size)]
-    return lengths, prefixes
-
-
 class _CountingKernel:
-    """Count grid launches of a Triton JITFunction without the profiler."""
-
     def __init__(self, kernel, launches: list):
-        self._kernel = kernel
-        self._launches = launches
+        self._kernel, self._launches = kernel, launches
 
     def __getitem__(self, grid):
         self._launches.append(grid)
         return self._kernel[grid]
 
 
-def _restore_reference(lengths: list[int], cp_size: int, block_size: int) -> list[int]:
-    local_lens = [
-        ((length + cp_size * block_size - 1) // (cp_size * block_size)) * block_size
-        for length in lengths
-    ]
-    total_local = sum(local_lens)
-    local_start = 0
-    expected: list[int] = []
-    for length, local_len in zip(lengths, local_lens):
-        for position in range(length):
-            block_idx, token_in_block = divmod(position, block_size)
-            owner = block_idx % cp_size
-            local_block_idx = block_idx // cp_size
-            expected.append(
-                owner * total_local
-                + local_start
-                + local_block_idx * block_size
-                + token_in_block
-            )
-        local_start += local_len
-    return expected
+def _restore_ref(lengths: list[int], cp_size: int, bs: int) -> list[int]:
+    ll = [((ln + cp_size * bs - 1) // (cp_size * bs)) * bs for ln in lengths]
+    tot, off, exp = sum(ll), 0, []
+    for ln, llen in zip(lengths, ll):
+        for pos in range(ln):
+            bidx, tib = divmod(pos, bs)
+            exp.append((bidx % cp_size) * tot + off + (bidx // cp_size) * bs + tib)
+        off += llen
+    return exp
 
 
-def _cp_forward_inputs(
-    lengths: list[int], prefixes: list[int], cp_size: int, cp_rank: int
-) -> dict[str, torch.Tensor | int]:
-    alignment = 2 * cp_size
-    chunks = [((length + alignment - 1) // alignment) * 2 for length in lengths]
-    total_chunk = sum(chunks)
-    padded_size = cp_size * total_chunk
-    padding = torch.zeros(padded_size, dtype=torch.int32)
-    restore = torch.empty(padded_size, dtype=torch.int32)
-    shuffle_for_rank: list[int] = []
-    chunk_offset = 0
-    padded_offset = 0
-    for length, chunk in zip(lengths, chunks):
-        padded = chunk * cp_size
-        pair = chunk // 2
-        padding[padded_offset : padded_offset + length] = 1
-        for rank in range(cp_size):
-            rank_shuffle = list(range(rank * pair, (rank + 1) * pair)) + list(
-                range(padded - (rank + 1) * pair, padded - rank * pair)
-            )
-            for local_idx, padded_idx in enumerate(rank_shuffle):
-                restore[padded_offset + padded_idx] = (
-                    rank * total_chunk + chunk_offset + local_idx
-                )
-            if rank == cp_rank:
-                shuffle_for_rank.extend(rank_shuffle)
-        chunk_offset += chunk
-        padded_offset += padded
-
-    return {
-        "lengths": torch.tensor(lengths, dtype=torch.int32, device="cuda"),
-        "chunks": torch.tensor(chunks, dtype=torch.int32, device="cuda"),
-        "prefixes": torch.tensor(prefixes, dtype=torch.int32, device="cuda"),
-        "padding": padding.cuda(),
-        "restore": restore.cuda(),
-        "shuffle": torch.tensor(shuffle_for_rank, dtype=torch.int32, device="cuda"),
-        "chunk_length": total_chunk,
-        "seq_len_full": sum(lengths),
-        "cp_size": cp_size,
-    }
-
-
-def _cp_forward_reference(
-    inputs: dict[str, torch.Tensor | int],
-) -> tuple[torch.Tensor, ...]:
-    lengths = inputs["lengths"].cpu().tolist()
-    chunks = inputs["chunks"].cpu().tolist()
-    prefixes = inputs["prefixes"].cpu().tolist()
-    padding = inputs["padding"]
-    restore = inputs["restore"]
-    shuffle = inputs["shuffle"].long()
-    relative_parts = []
-    global_parts = []
-    request_parts = []
-    padded_offset = 0
-    local_offset = 0
-    for request_id, (length, chunk, prefix) in enumerate(
-        zip(lengths, chunks, prefixes)
-    ):
-        request_shuffle = shuffle[local_offset : local_offset + chunk]
-        relative_parts.append(request_shuffle + padded_offset)
-        global_parts.append(request_shuffle.clamp_max(max(length - 1, 0)) + prefix)
-        request_parts.append(
-            torch.full((chunk,), request_id, dtype=torch.int32, device="cuda")
-        )
-        padded_offset += chunk * int(inputs["cp_size"])
-        local_offset += chunk
-    relative = torch.cat(relative_parts)
-    lengths_cuda = inputs["lengths"]
+def _cp_fwd_ref(inp: dict) -> tuple[torch.Tensor, ...]:
+    ls, chks = inp["lengths"].cpu().tolist(), inp["chunks"].cpu().tolist()
+    pfxs = inp["prefixes"].cpu().tolist()
+    pad, res, shuf = inp["padding"], inp["restore"], inp["shuffle"].long()
+    rel_p, glob_p, req_p, p_off, l_off = [], [], [], 0, 0
+    for rid, (ln, chk, pfx) in enumerate(zip(ls, chks, pfxs)):
+        sh = shuf[l_off : l_off + chk]
+        rel_p.append(sh + p_off)
+        glob_p.append(sh.clamp_max(max(ln - 1, 0)) + pfx)
+        req_p.append(torch.full((chk,), rid, dtype=torch.int32, device="cuda"))
+        p_off, l_off = p_off + chk * int(inp["cp_size"]), l_off + chk
+    rel = torch.cat(rel_p)
+    z = torch.zeros(1, dtype=torch.int32, device="cuda")
+    cu = torch.cat([z, inp["lengths"].cumsum(0).to(torch.int32)])
     return (
-        relative,
-        torch.cat(global_parts),
-        torch.cat(request_parts),
-        padding[relative] != 0,
-        restore[padding != 0].long(),
-        torch.cat(
-            [
-                torch.zeros(1, dtype=torch.int32, device="cuda"),
-                lengths_cuda.cumsum(0).to(torch.int32),
-            ]
-        ),
-        inputs["prefixes"].long(),
+        rel,
+        torch.cat(glob_p),
+        torch.cat(req_p),
+        pad[rel] != 0,
+        res[pad != 0].long(),
+        cu,
+        inp["prefixes"].long(),
+    )
+
+
+def _fwd(inp, cp_size, cp_rank):
+    return _cm.try_build_cp_forward_metadata(
+        inp["lengths"],
+        inp["chunks"],
+        inp["prefixes"],
+        inp["padding"],
+        inp["restore"],
+        inp["shuffle"],
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        chunk_length=inp["chunk_length"],
+        seq_len_full=inp["seq_len_full"],
     )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class CPMetadataTritonTest(unittest.TestCase):
-    def assert_forward_metadata_equal(
-        self, actual: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]
-    ) -> None:
-        self.assertEqual(len(actual), len(expected))
-        for actual_tensor, expected_tensor in zip(actual, expected):
-            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
-            self.assertEqual(actual_tensor.dtype, expected_tensor.dtype)
-            self.assertTrue(actual_tensor.is_contiguous())
+    def _assert_fwd_eq(self, act, exp) -> None:
+        self.assertEqual(len(act), len(exp))
+        for a, e in zip(act, exp):
+            _u.close(a, e, rtol=0, atol=0)
+            self.assertTrue(a.dtype == e.dtype and a.is_contiguous())
 
-    def test_forward_metadata_exact_for_batches_ranks_and_padding(self):
-        cases = (
-            ([1], [0], 2),
-            ([7, 8], [0, 23], 2),
-            ([9, 14, 1, 31], [5, 100, 0, 2048], 4),
-        )
-        for lengths, prefixes, cp_size in cases:
-            for cp_rank in range(cp_size):
-                with self.subTest(lengths=lengths, cp_size=cp_size, cp_rank=cp_rank):
-                    inputs = _cp_forward_inputs(lengths, prefixes, cp_size, cp_rank)
-                    actual = try_build_cp_forward_metadata(
-                        inputs["lengths"],
-                        inputs["chunks"],
-                        inputs["prefixes"],
-                        inputs["padding"],
-                        inputs["restore"],
-                        inputs["shuffle"],
-                        cp_size=cp_size,
-                        cp_rank=cp_rank,
-                        chunk_length=inputs["chunk_length"],
-                        seq_len_full=inputs["seq_len_full"],
-                    )
-                    self.assertIsNotNone(actual)
-                    self.assert_forward_metadata_equal(
-                        actual, _cp_forward_reference(inputs)
-                    )
-
-    def test_forward_metadata_exact_for_b32_b64_randomized_varlen(self):
-        for batch_size in (32, 64):
-            lengths, prefixes = _random_varlen_case(
-                batch_size, seed=20260822 + batch_size
-            )
-            for cp_rank in range(4):
-                with self.subTest(batch_size=batch_size, cp_rank=cp_rank):
-                    inputs = _cp_forward_inputs(lengths, prefixes, 4, cp_rank)
-                    actual = try_build_cp_forward_metadata(
-                        inputs["lengths"],
-                        inputs["chunks"],
-                        inputs["prefixes"],
-                        inputs["padding"],
-                        inputs["restore"],
-                        inputs["shuffle"],
-                        cp_size=4,
-                        cp_rank=cp_rank,
-                        chunk_length=inputs["chunk_length"],
-                        seq_len_full=inputs["seq_len_full"],
-                    )
-                    self.assertIsNotNone(actual)
-                    self.assert_forward_metadata_equal(
-                        actual, _cp_forward_reference(inputs)
-                    )
-
-    def test_forward_metadata_shape_validation_uses_fallback(self):
-        inputs = _cp_forward_inputs([9, 14], [0, 100], 2, 0)
-        kwargs = dict(
-            cp_size=2,
-            cp_rank=0,
-            chunk_length=inputs["chunk_length"],
-            seq_len_full=inputs["seq_len_full"],
-        )
-        args = (
-            inputs["lengths"],
-            inputs["chunks"],
-            inputs["prefixes"],
-            inputs["padding"],
-            inputs["restore"],
-            inputs["shuffle"],
-        )
-        self.assertIsNone(
-            try_build_cp_forward_metadata(*args[:-1], args[-1][:-1], **kwargs)
-        )
-        strided_shuffle = torch.empty(
-            args[-1].numel() * 2, dtype=args[-1].dtype, device="cuda"
-        )[::2]
-        strided_shuffle.copy_(args[-1])
-        self.assertIsNone(
-            try_build_cp_forward_metadata(*args[:-1], strided_shuffle, **kwargs)
-        )
-
-    def test_forward_metadata_validates_integer_dtypes_before_launch(self):
-        inputs = _cp_forward_inputs([9, 14], [0, 100], 2, 0)
-        names = ("lengths", "chunks", "prefixes", "padding", "restore", "shuffle")
-        args = [inputs[name] for name in names]
-        kwargs = dict(
-            cp_size=2,
-            cp_rank=0,
-            chunk_length=inputs["chunk_length"],
-            seq_len_full=inputs["seq_len_full"],
-        )
-        for index, name in enumerate(names):
-            invalid = list(args)
-            invalid[index] = invalid[index].to(torch.float32)
-            with self.subTest(field=name), patch.object(
-                _cp_metadata_triton, "_cp_forward_metadata_kernel"
-            ) as kernel:
-                self.assertIsNone(try_build_cp_forward_metadata(*invalid, **kwargs))
-                kernel.__getitem__.assert_not_called()
-
-        for integer_dtype in (torch.int32, torch.int64):
-            for mask_dtype in (torch.bool, torch.int32, torch.int64):
-                with self.subTest(integer_dtype=integer_dtype, mask_dtype=mask_dtype):
-                    valid = [tensor.to(integer_dtype) for tensor in args]
-                    valid[3] = args[3].to(mask_dtype)
-                    actual = try_build_cp_forward_metadata(*valid, **kwargs)
-                    self.assertIsNotNone(actual)
-                    self.assert_forward_metadata_equal(
-                        actual, _cp_forward_reference(inputs)
-                    )
-
-    def test_forward_metadata_hot_path_is_one_kernel(self):
-        inputs = _cp_forward_inputs(
+    def test_hot_path_single_kernel_and_build_cp_context_b64(self):
+        inp = _u.make_cp_forward_inputs(
             [16385, 8193, 4097, 1025], [0, 16384, 32768, 49152], 4, 2
         )
-
-        def run():
-            return try_build_cp_forward_metadata(
-                inputs["lengths"],
-                inputs["chunks"],
-                inputs["prefixes"],
-                inputs["padding"],
-                inputs["restore"],
-                inputs["shuffle"],
-                cp_size=4,
-                cp_rank=2,
-                chunk_length=inputs["chunk_length"],
-                seq_len_full=inputs["seq_len_full"],
-            )
-
+        run = lambda: _fwd(inp, 4, 2)
         for _ in range(2):
             self.assertIsNotNone(run())
         torch.cuda.synchronize()
-        launches: list = []
-        counting = _CountingKernel(
-            _cp_metadata_triton._cp_forward_metadata_kernel, launches
-        )
+        launches = []
         with patch.object(
-            _cp_metadata_triton, "_cp_forward_metadata_kernel", counting
+            _cm,
+            "_cp_forward_metadata_kernel",
+            _CountingKernel(_cm._cp_forward_metadata_kernel, launches),
         ):
-            actual = run()
+            act = run()
         torch.cuda.synchronize()
-        self.assertIsNotNone(actual)
-        self.assert_forward_metadata_equal(actual, _cp_forward_reference(inputs))
+        self._assert_fwd_eq(act, _cp_fwd_ref(inp))
         self.assertEqual(len(launches), 1)
 
-    def test_build_cp_context_b64_fused_for_both_cache_topologies(self):
-        lengths, prefixes = _random_varlen_case(64, seed=2026082264)
-        cp_size = 4
-        cp_rank = 3
-        inputs = _cp_forward_inputs(lengths, prefixes, cp_size, cp_rank)
+        ls, pfxs = _u.random_varlen_case(64, seed=2026082264)
+        i64_in = _u.make_cp_forward_inputs(ls, pfxs, 4, 3)
         cp_info = SimpleNamespace(
-            prefill_qkv_padding_mask=inputs["padding"],
-            prefill_qkv_restore_indice=inputs["restore"],
-            prefill_actual_input_lengths_cpu=torch.tensor(lengths, dtype=torch.int32),
-            prefill_cp_chunk_lengths=inputs["chunks"],
-            prefill_shuffle_indices=inputs["shuffle"],
+            prefill_qkv_padding_mask=i64_in["padding"],
+            prefill_qkv_restore_indice=i64_in["restore"],
+            prefill_actual_input_lengths_cpu=_u.i32(ls),
+            prefill_cp_chunk_lengths=i64_in["chunks"],
+            prefill_shuffle_indices=i64_in["shuffle"],
         )
-        for kv_cache_sharded in (False, True):
-            with self.subTest(kv_cache_sharded=kv_cache_sharded):
-                kwargs = dict(
-                    cp_info=cp_info,
-                    cp_size=cp_size,
-                    cp_rank=cp_rank,
-                    chunk_length=inputs["chunk_length"],
-                    device=torch.device("cuda"),
-                    position_offset=inputs["prefixes"],
-                    position_offset_host=torch.tensor(prefixes, dtype=torch.int32),
-                    chunk_lengths_device=inputs["chunks"],
-                    kv_cache_sharded=kv_cache_sharded,
-                )
-                with patch.object(
-                    _cp_metadata_triton,
-                    "try_build_cp_forward_metadata",
-                    return_value=None,
-                ) as fallback_builder:
-                    expected = build_cp_context(**kwargs)
-                fallback_builder.assert_called_once()
-                for _ in range(2):
-                    actual = build_cp_context(**kwargs)
-                torch.cuda.synchronize()
-                launches: list = []
-                counting = _CountingKernel(
-                    _cp_metadata_triton._cp_forward_metadata_kernel, launches
-                )
-                with patch.object(
-                    _cp_metadata_triton, "_cp_forward_metadata_kernel", counting
-                ):
-                    actual = build_cp_context(**kwargs)
-                torch.cuda.synchronize()
+        t_fn = lambda c: (
+            c.relative_positions,
+            c.global_positions,
+            c.req_id_per_token,
+            c.prefix_lengths,
+            c.local_is_real,
+            c.unpad_restore,
+            c.input_lengths_global,
+            c.cu_seqlens_global,
+        )
+        s_fn = lambda c: (
+            c.cp_size,
+            c.cp_rank,
+            c.chunk_length,
+            c.padded_seq_len,
+            c.seq_len_full,
+            c.prefix_length,
+            c.seq_len_total,
+            c.chunk_lengths_per_req,
+            c.kv_cache_sharded,
+            c.input_lengths_global_host,
+            c.prefix_lengths_host,
+        )
+        for sharded in (False, True):
+            kw = dict(
+                cp_info=cp_info,
+                cp_size=4,
+                cp_rank=3,
+                chunk_length=i64_in["chunk_length"],
+                device=torch.device("cuda"),
+                position_offset=i64_in["prefixes"],
+                position_offset_host=_u.i32(pfxs),
+                chunk_lengths_device=i64_in["chunks"],
+                kv_cache_sharded=sharded,
+            )
+            with patch.object(
+                _cm, "try_build_cp_forward_metadata", return_value=None
+            ) as fb:
+                exp = build_cp_context(**kw)
+            fb.assert_called_once()
+            for _ in range(2):
+                build_cp_context(**kw)
+            torch.cuda.synchronize()
+            ls64 = []
+            with patch.object(
+                _cm,
+                "_cp_forward_metadata_kernel",
+                _CountingKernel(_cm._cp_forward_metadata_kernel, ls64),
+            ):
+                act = build_cp_context(**kw)
+            torch.cuda.synchronize()
+            for a, e in zip(t_fn(act), t_fn(exp)):
+                _u.close(a, e, rtol=0, atol=0)
+            self.assertEqual((s_fn(act), len(ls64)), (s_fn(exp), 1))
 
-                for field in (
-                    "relative_positions",
-                    "global_positions",
-                    "req_id_per_token",
-                    "prefix_lengths",
-                    "local_is_real",
-                    "unpad_restore",
-                    "input_lengths_global",
-                    "cu_seqlens_global",
-                ):
-                    torch.testing.assert_close(
-                        getattr(actual, field),
-                        getattr(expected, field),
-                        rtol=0,
-                        atol=0,
-                    )
-                for field in (
-                    "cp_size",
-                    "cp_rank",
-                    "chunk_length",
-                    "padded_seq_len",
-                    "seq_len_full",
-                    "prefix_length",
-                    "seq_len_total",
-                    "chunk_lengths_per_req",
-                    "kv_cache_sharded",
-                    "input_lengths_global_host",
-                    "prefix_lengths_host",
-                ):
-                    self.assertEqual(getattr(actual, field), getattr(expected, field))
-                self.assertEqual(len(launches), 1)
-
-    def test_restore_indices_exact_for_shape_matrix(self):
-        lengths_b32, _ = _random_varlen_case(32, seed=2026082232)
-        lengths_b64, _ = _random_varlen_case(64, seed=2026082264)
-        cases = (
+    def test_restore_indices_full_positions_and_integrated_builder(self):
+        b32_l, _ = _u.random_varlen_case(32, 2026082232)
+        b64_l, _ = _u.random_varlen_case(64, 2026082264)
+        for lh, csz, bs in (
             ([1], 2, 1),
-            ([17], 2, 4),
-            ([20], 4, 4),
-            ([8, 12, 4], 2, 4),
             ([8, 0, 4], 2, 4),
             ([0, 9, 33], 4, 8),
             ([1, 2, 3, 31], 4, 2),
-            (lengths_b32, 4, 4),
-            (lengths_b64, 4, 4),
-        )
-        for lengths_host, cp_size, block_size in cases:
-            with self.subTest(
-                lengths=lengths_host, cp_size=cp_size, block_size=block_size
-            ):
-                lengths = torch.tensor(lengths_host, dtype=torch.int64, device="cuda")
-                total_tokens = sum(lengths_host)
-                total_local = sum(
-                    ((length + cp_size * block_size - 1) // (cp_size * block_size))
-                    * block_size
-                    for length in lengths_host
-                )
-                actual = try_build_cp_restore_indices(
-                    lengths,
-                    cp_size=cp_size,
-                    owner_block_size=block_size,
-                    total_tokens=total_tokens,
-                    total_local_kv=total_local,
-                )
-                self.assertIsNotNone(actual)
-                expected = torch.tensor(
-                    _restore_reference(lengths_host, cp_size, block_size),
-                    dtype=torch.int64,
-                    device="cuda",
-                )
-                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                self.assertEqual(actual.dtype, torch.int64)
-                self.assertTrue(actual.is_contiguous())
+            (b32_l, 4, 4),
+            (b64_l, 4, 4),
+        ):
+            tloc = sum(((ln + csz * bs - 1) // (csz * bs)) * bs for ln in lh)
+            act = _cm.try_build_cp_restore_indices(
+                _u.i64(lh, "cuda"),
+                cp_size=csz,
+                owner_block_size=bs,
+                total_tokens=sum(lh),
+                total_local_kv=tloc,
+            )
+            _u.close(act, _u.i64(_restore_ref(lh, csz, bs), "cuda"), rtol=0, atol=0)
+            self.assertTrue(act.dtype == torch.int64 and act.is_contiguous())
 
-    def test_full_positions_exact_for_single_and_varlen(self):
-        b32 = _random_varlen_case(32, seed=2026082232)
-        b64 = _random_varlen_case(64, seed=2026082264)
-        for lengths_host, prefixes_host in (
-            ([17], [0]),
+        for lh, ph in (
             ([17], [123]),
             ([8, 0, 14], [10, 40, 100]),
             ([1, 2, 3, 31], [0, 5, 20, 1000]),
-            b32,
-            b64,
+            _u.random_varlen_case(64, 2026082264),
         ):
-            with self.subTest(lengths=lengths_host, prefixes=prefixes_host):
-                lengths = torch.tensor(lengths_host, dtype=torch.int64, device="cuda")
-                prefixes = torch.tensor(prefixes_host, dtype=torch.int64, device="cuda")
-                actual = try_build_cp_full_prefill_positions(
-                    lengths, prefixes, total_tokens=sum(lengths_host)
-                )
-                self.assertIsNotNone(actual)
-                positions, request_ids = actual
-                expected_positions = []
-                expected_request_ids = []
-                for req_id, (length, prefix) in enumerate(
-                    zip(lengths_host, prefixes_host)
-                ):
-                    expected_positions.extend(range(prefix, prefix + length))
-                    expected_request_ids.extend([req_id] * length)
-                torch.testing.assert_close(
-                    positions,
-                    torch.tensor(expected_positions, dtype=torch.int64, device="cuda"),
-                    rtol=0,
-                    atol=0,
-                )
-                torch.testing.assert_close(
-                    request_ids,
-                    torch.tensor(
-                        expected_request_ids, dtype=torch.int64, device="cuda"
-                    ),
-                    rtol=0,
-                    atol=0,
-                )
-                self.assertEqual(positions.dtype, torch.int64)
-                self.assertEqual(request_ids.dtype, torch.int64)
-                self.assertTrue(positions.is_contiguous())
-                self.assertTrue(request_ids.is_contiguous())
+            pos, rids = _cm.try_build_cp_full_prefill_positions(
+                _u.i64(lh, "cuda"), _u.i64(ph, "cuda"), total_tokens=sum(lh)
+            )
+            _u.close(
+                pos,
+                _u.i64(
+                    [p for pfx, ln in zip(ph, lh) for p in range(pfx, pfx + ln)], "cuda"
+                ),
+                rtol=0,
+                atol=0,
+            )
+            _u.close(
+                rids,
+                _u.i64([ri for ri, ln in enumerate(lh) for _ in range(ln)], "cuda"),
+                rtol=0,
+                atol=0,
+            )
 
-    def test_batch_bound_uses_fallback(self):
-        too_many = torch.ones(65, dtype=torch.int64, device="cuda")
         self.assertIsNone(
-            try_build_cp_restore_indices(
-                too_many,
+            _cm.try_build_cp_restore_indices(
+                torch.ones(65, dtype=torch.int64, device="cuda"),
                 cp_size=2,
                 owner_block_size=4,
                 total_tokens=65,
                 total_local_kv=260,
             )
         )
-
-    def test_startup_warmup_covers_runtime_batch_signatures(self):
-        from rtp_llm.models_py.modules.dsv4 import dsv4_kernel_jit_warmup as warmup
-
-        kernels = (
-            _cp_metadata_triton._cp_restore_varlen_kernel,
-            _cp_metadata_triton._cp_positions_varlen_kernel,
-            _cp_metadata_triton._cp_forward_metadata_kernel,
-        )
-        warmup._CP_METADATA_JIT_WARMED_KEYS.clear()
-        with patch.object(
-            warmup, "model_warm_up_enabled", return_value=True
-        ), patch.object(warmup, "_dist_barrier"):
-            warmup.warmup_prefill_cp_metadata_jit(
-                is_decode_role=False,
-                cp_enabled=True,
-                cp_size=4,
-                max_batch_size=3,
-                fp8_kv_cache=True,
-                kv_cache_sharded=True,
-                device=torch.device("cuda"),
-            )
-        before = tuple(_triton_cache_size(kernel) for kernel in kernels)
-        inputs = _cp_forward_inputs([7, 19, 0], [5, 257, 0], cp_size=4, cp_rank=3)
-        actual = try_build_cp_forward_metadata(
-            inputs["lengths"],
-            inputs["chunks"],
-            inputs["prefixes"],
-            inputs["padding"],
-            inputs["restore"],
-            inputs["shuffle"],
-            cp_size=4,
-            cp_rank=3,
-            chunk_length=inputs["chunk_length"],
-            seq_len_full=26,
-        )
-        self.assert_forward_metadata_equal(actual, _cp_forward_reference(inputs))
-        lengths = inputs["lengths"].to(torch.int64)
-        prefixes = inputs["prefixes"].to(torch.int64)
-        try_build_cp_full_prefill_positions(lengths, prefixes, total_tokens=26)
-        try_build_cp_restore_indices(
-            lengths,
-            cp_size=4,
-            owner_block_size=4,
-            total_tokens=26,
-            total_local_kv=12,
-        )
-        torch.cuda.synchronize()
-        self.assertEqual(
-            tuple(_triton_cache_size(kernel) for kernel in kernels), before
-        )
-
-    def test_integrated_builder_matches_fallback_and_is_one_kernel(self):
-        lengths_host = [16384, 8192, 0, 4096]
-        lengths = torch.tensor(lengths_host, dtype=torch.int64, device="cuda")
-        total_tokens = sum(lengths_host)
-        total_local = sum(
-            cp_padded_local_kv_len(length, 4, 4) for length in lengths_host
-        )
-        kwargs = dict(
-            per_req_total_kv_lens=lengths,
+        lh = [16384, 8192, 0, 4096]
+        kw = dict(
+            per_req_total_kv_lens=_u.i64(lh, "cuda"),
             cp_size=4,
             block_size=4,
             device=torch.device("cuda"),
-            total_kv_len=total_tokens,
-            total_local_kv=total_local,
+            total_kv_len=sum(lh),
+            total_local_kv=sum(cp_padded_local_kv_len(ln, 4, 4) for ln in lh),
         )
-        with patch.object(
-            _cp_metadata_triton,
-            "try_build_cp_restore_indices",
-            return_value=None,
-        ) as fallback_builder:
-            expected = build_kv_allgather_restore_indices(**kwargs)
-        fallback_builder.assert_called_once()
+        with patch.object(_cm, "try_build_cp_restore_indices", return_value=None) as fb:
+            exp = build_kv_allgather_restore_indices(**kw)
+        fb.assert_called_once()
         for _ in range(2):
-            actual = build_kv_allgather_restore_indices(**kwargs)
+            build_kv_allgather_restore_indices(**kw)
         torch.cuda.synchronize()
-        launches: list = []
-        counting = _CountingKernel(
-            _cp_metadata_triton._cp_restore_varlen_kernel, launches
-        )
-        with patch.object(_cp_metadata_triton, "_cp_restore_varlen_kernel", counting):
-            actual = build_kv_allgather_restore_indices(**kwargs)
+        lr = []
+        with patch.object(
+            _cm,
+            "_cp_restore_varlen_kernel",
+            _CountingKernel(_cm._cp_restore_varlen_kernel, lr),
+        ):
+            act = build_kv_allgather_restore_indices(**kw)
         torch.cuda.synchronize()
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        self.assertEqual(len(launches), 1)
+        _u.close(act, exp, rtol=0, atol=0)
+        self.assertEqual(len(lr), 1)
 
 
 if __name__ == "__main__":

@@ -1662,22 +1662,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风3级\",\"update_time\":\"2025-04-05 10:00\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风 3级\",\"update_time\":\"2025-04-07 10:00\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 18,
-          "total_tokens": 61,
-          "completion_tokens": 43,
+          "total_tokens": 62,
+          "completion_tokens": 44,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -1696,8 +1690,8 @@
           "weather": "晴",
           "temperature": "15°C",
           "humidity": "30%",
-          "wind": "北风3级",
-          "update_time": "2025-04-05 10:00"
+          "wind": "北风 3级",
+          "update_time": "2025-04-07 10:00"
         },
         "required_json_keys": [
           "city",
@@ -1751,22 +1745,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风 3级\",\"update_time\":\"2025-04-10 10:00\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"-4°C\",\"humidity\":\"20%\",\"wind\":\"西北风 3级\",\"update_time\":\"2025-01-14 10:00\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 58,
-          "total_tokens": 102,
-          "completion_tokens": 44,
+          "total_tokens": 103,
+          "completion_tokens": 45,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -1783,10 +1771,10 @@
         "expected_json": {
           "city": "北京",
           "weather": "晴",
-          "temperature": "15°C",
-          "humidity": "30%",
-          "wind": "北风 3级",
-          "update_time": "2025-04-10 10:00"
+          "temperature": "-4°C",
+          "humidity": "20%",
+          "wind": "西北风 3级",
+          "update_time": "2025-01-14 10:00"
         },
         "required_json_keys": [
           "city",
@@ -1962,22 +1950,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"advice\": \"北京今天天气晴朗，气温适宜，建议穿着轻薄外套。\", \"city\": \"北京\", \"date\": \"2025-04-09\", \"weather\": \"晴\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"advice\": \"天气寒冷，建议穿羽绒服、毛衣等厚衣物，注意保暖。\", \"city\": \"北京\", \"date\": \"2025-01-15\", \"weather\": \"晴转多云，气温-6℃~3℃，北风3-4级\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 18,
-          "total_tokens": 62,
-          "completion_tokens": 44,
+          "total_tokens": 81,
+          "completion_tokens": 63,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -1998,10 +1980,10 @@
           "weather"
         ],
         "expected_json": {
-          "advice": "北京今天天气晴朗，气温适宜，建议穿着轻薄外套。",
+          "advice": "天气寒冷，建议穿羽绒服、毛衣等厚衣物，注意保暖。",
           "city": "北京",
-          "date": "2025-04-09",
-          "weather": "晴"
+          "date": "2025-01-15",
+          "weather": "晴转多云，气温-6℃~3℃，北风3-4级"
         }
       }
     },
@@ -2080,22 +2062,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\n  \"advice\": \"北京今天天气晴朗，气温适宜，适合户外活动。\",\n  \"city\": \"北京\",\n  \"date\": \"2025-04-05\",\n  \"weather\": \"晴转多云，微风，气温12°C~24°C\"\n}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\n  \"advice\": \"北京今天天气晴朗，气温适宜，建议穿着轻薄外套。\",\n  \"city\": \"北京\",\n  \"date\": \"2025-04-09\",\n  \"weather\": \"晴转多云，微风，空气质量良好。\"\n}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 21,
-          "total_tokens": 83,
-          "completion_tokens": 62,
+          "total_tokens": 79,
+          "completion_tokens": 58,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -2116,10 +2092,10 @@
           "weather"
         ],
         "expected_json": {
-          "advice": "北京今天天气晴朗，气温适宜，适合户外活动。",
+          "advice": "北京今天天气晴朗，气温适宜，建议穿着轻薄外套。",
           "city": "北京",
-          "date": "2025-04-05",
-          "weather": "晴转多云，微风，气温12°C~24°C"
+          "date": "2025-04-09",
+          "weather": "晴转多云，微风，空气质量良好。"
         }
       }
     },

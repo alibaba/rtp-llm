@@ -1,13 +1,4 @@
-"""DeepSeek-V4 partial RoPE with YaRN scaling.
-
-Direct port of `inference/model.py:precompute_freqs_cis / apply_rotary_emb`.
-V4 applies RoPE only to the LAST `rope_head_dim` dims of each head; the
-non-RoPE dims pass through unchanged.
-
-Two RoPE bases per model:
-  - rope_theta = 10000          (main, used by SWA-only layers)
-  - compress_rope_theta = 160000 (used by CSA/HCA layers' compressed branch)
-"""
+"""DeepSeek-V4 partial RoPE with YaRN scaling."""
 
 import math
 import weakref
@@ -15,10 +6,6 @@ from typing import Optional, Tuple
 
 import torch
 
-# Process-local memoization keyed by (params, device). Weak values let active
-# model modules share one tensor while ensuring a model reload can reclaim the
-# old device allocation once its last user is gone. Tensor-owning modules keep
-# normal strong references, so eviction cannot invalidate a running model.
 _FREQS_CIS_CACHE: weakref.WeakValueDictionary[
     Tuple[int, int, int, float, float, int, int, Optional[str]], torch.Tensor
 ] = weakref.WeakValueDictionary()
@@ -34,10 +21,7 @@ def precompute_freqs_cis(
     beta_slow: int,
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
-    """Returns complex cis tensor `[seqlen, dim/2]`.
-    When `original_seq_len > 0`, applies YaRN frequency interpolation.
-    When `device` is given, returns the tensor on that device and shares
-    it across all callers with the same params+device tuple."""
+    """Return YaRN complex cis tensor ``[seqlen, dim/2]`` (memoized per device)."""
     key = (
         dim,
         seqlen,
@@ -52,34 +36,25 @@ def precompute_freqs_cis(
     if cached is not None:
         return cached
 
-    def find_correction_dim(num_rotations, dim_, base_, max_seq_len_):
+    def _corr_dim(rot):
         return (
-            dim_
-            * math.log(max_seq_len_ / (num_rotations * 2 * math.pi))
-            / (2 * math.log(base_))
+            dim
+            * math.log(original_seq_len / (rot * 2 * math.pi))
+            / (2 * math.log(base))
         )
-
-    def find_correction_range(low_rot, high_rot, dim_, base_, max_seq_len_):
-        low = math.floor(find_correction_dim(low_rot, dim_, base_, max_seq_len_))
-        high = math.ceil(find_correction_dim(high_rot, dim_, base_, max_seq_len_))
-        return max(low, 0), min(high, dim_ - 1)
-
-    def linear_ramp_factor(min_, max_, dim_):
-        if min_ == max_:
-            max_ = max_ + 0.001
-        linear_func = (torch.arange(dim_, dtype=torch.float32) - min_) / (max_ - min_)
-        return torch.clamp(linear_func, 0, 1)
 
     freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
     if original_seq_len > 0:
-        low, high = find_correction_range(
-            beta_fast, beta_slow, dim, base, original_seq_len
+        low = max(math.floor(_corr_dim(beta_fast)), 0)
+        high = min(math.ceil(_corr_dim(beta_slow)), dim // 2 - 1)
+        span = (high - low) if low != high else 0.001
+        ramp = torch.clamp(
+            (torch.arange(dim // 2, dtype=torch.float32) - low) / span, 0, 1
         )
-        smooth = 1 - linear_ramp_factor(low, high, dim // 2)
+        smooth = 1 - ramp
         freqs = freqs / factor * (1 - smooth) + freqs * smooth
 
-    t = torch.arange(seqlen)
-    freqs = torch.outer(t, freqs)
+    freqs = torch.outer(torch.arange(seqlen), freqs)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
     if device is not None and freqs_cis.device != torch.device(device):
         freqs_cis = freqs_cis.to(device)
@@ -87,65 +62,38 @@ def precompute_freqs_cis(
     return freqs_cis
 
 
+def _rotate_inplace(
+    x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool, batched: bool
+) -> torch.Tensor:
+    if x.numel() == 0 or freqs_cis.numel() == 0:
+        return x
+    y = x
+    bsz, seqlen, last = x.size(0), x.size(1), x.size(-1)
+    xc = torch.view_as_complex(x.float().unflatten(-1, (last // 2, 2)))
+    if inverse:
+        freqs_cis = freqs_cis.conj()
+    if batched:
+        if xc.ndim == 3:
+            fv = freqs_cis.view(bsz, 1, last // 2).expand(bsz, seqlen, last // 2)
+        else:
+            fv = freqs_cis.view(bsz, 1, 1, last // 2).expand(
+                bsz, seqlen, xc.size(2), last // 2
+            )
+    elif xc.ndim == 3:
+        fv = freqs_cis.view(bsz, seqlen, xc.size(-1))
+    else:
+        fv = freqs_cis.view(bsz, seqlen, 1, xc.size(-1))
+    y.copy_(torch.view_as_real(xc * fv).flatten(-2))
+    return y
+
+
 def apply_rotary_emb_batched(
     x: torch.Tensor, freqs_cis_per_b: torch.Tensor, inverse: bool = False
 ) -> torch.Tensor:
-    """In-place partial RoPE with PER-REQUEST freqs_cis (Stage 3B).
-
-    Identical to :func:`apply_rotary_emb` except ``freqs_cis_per_b`` is
-    ``[B, freqs_dim]`` (one row per batch entry) rather than ``[S, freqs_dim]``
-    (broadcast across batch). Used by the CUDA-graph decode path where each
-    request has its own ``start_pos`` and therefore its own RoPE row.
-
-    Shapes:
-        x                : ``[B, S, ..., 2k]`` (S typically 1 for decode)
-        freqs_cis_per_b  : ``[B, k]`` complex64
-    """
-    if x.numel() == 0 or freqs_cis_per_b.numel() == 0:
-        return x
-    y = x
-    B = x.size(0)
-    S = x.size(1)
-    last = x.size(-1)
-    x = torch.view_as_complex(x.float().unflatten(-1, (last // 2, 2)))
-    if inverse:
-        freqs_cis_per_b = freqs_cis_per_b.conj()
-    # freqs_cis_per_b: [B, k] -> broadcastable shape [B, S, ..., k]
-    if x.ndim == 3:
-        freqs_cis = freqs_cis_per_b.view(B, 1, last // 2).expand(B, S, last // 2)
-    else:
-        # x.ndim == 4 (B, S, H, k)
-        freqs_cis = freqs_cis_per_b.view(B, 1, 1, last // 2).expand(
-            B, S, x.size(2), last // 2
-        )
-    x = torch.view_as_real(x * freqs_cis).flatten(-2)
-    y.copy_(x)
-    return y
+    return _rotate_inplace(x, freqs_cis_per_b, inverse, batched=True)
 
 
 def apply_rotary_emb(
     x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False
 ) -> torch.Tensor:
-    """In-place partial RoPE. x: [..., S, (..., 2k)]; rotates last dim only.
-    `inverse=True` applies the conjugate rotation (used on attention output).
-
-    Empty-batch safe: if either ``x`` or the sliced ``freqs_cis`` has zero
-    elements (DP rank with no local tokens, or start_pos past max_seq_len
-    during warmup), return ``x`` unchanged rather than crashing in ``.view``.
-    """
-    if x.numel() == 0 or freqs_cis.numel() == 0:
-        return x
-    y = x
-    # Use explicit size (last_dim // 2, 2) rather than (-1, 2).  Some
-    # torch paths (dynamo/fakemode, certain warmup shapes) reject the
-    # ``-1`` inferred dim to ``unflatten`` with "unknown parameter type".
-    x = torch.view_as_complex(x.float().unflatten(-1, (x.size(-1) // 2, 2)))
-    if inverse:
-        freqs_cis = freqs_cis.conj()
-    if x.ndim == 3:
-        freqs_cis = freqs_cis.view(x.size(0), x.size(1), x.size(-1))
-    else:
-        freqs_cis = freqs_cis.view(x.size(0), x.size(1), 1, x.size(-1))
-    x = torch.view_as_real(x * freqs_cis).flatten(-2)
-    y.copy_(x)
-    return y
+    return _rotate_inplace(x, freqs_cis, inverse, batched=False)

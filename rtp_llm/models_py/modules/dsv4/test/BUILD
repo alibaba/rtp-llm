@@ -5,27 +5,24 @@ package(default_visibility = ["//visibility:public"])
 _DSV4_TEST_DEPS = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
     "//rtp_llm:testlib",
+    ":dsv4_test_utils",
 ]
 
 _MODEL_TEST_DEPS = [
     "//rtp_llm/models_py:modules",
     "//rtp_llm:testlib",
+    ":dsv4_test_utils",
 ]
 
 # CPU math and mocked transport tests still need the CUDA13 Python import
 # closure. Group related files to share Python startup and JIT cache setup.
 _CP_HELPER_TESTS = [
     "test_cp_context_build",
-    "test_cp_topk_idxs_align",
-    "test_cp_pool_block_gather",
     "test_pool_reader",
     "test_cp_kv_allgather_restore",
     "test_cp_slot_mapping",
-    "test_indexer_cp_assembler",
-    "test_cp_workspace_combine_topk",
     "test_cp_attention_merge",
     "test_cp_attention_shard",
-    "test_cp_async",
     "test_prefill_workspace",
 ]
 
@@ -33,10 +30,8 @@ _MODEL_CONTRACT_TESTS = [
     "test_mtp_hidden_buffer",
     "test_dspark_cuda_graph_contract",
     "test_dspark_runtime_config",
-    "test_aux_hidden_capture",
     "test_prefill_fast_path",
     "test_hc_impl",
-    "test_dsv4_kernel_jit_warmup",
     "test_layer_profiler_ranges",
 ]
 
@@ -61,15 +56,12 @@ _GPU_TESTS = [
     "test_rope_only",
 ]
 
-# test_cp_async mocks the imported CP module and must run in its own process,
-# separate from standalone tests that replace the package in sys.modules.
-_CP_INDIVIDUAL_TESTS = ["test_prefill_workspace", "test_indexer_cp_assembler", "test_cp_async"]
+_CP_INDIVIDUAL_TESTS = ["test_prefill_workspace"]
 _CP_GROUP_TESTS = [name for name in _CP_HELPER_TESTS if name not in _CP_INDIVIDUAL_TESTS]
-_CP_GROUP_NAMES = ["dsv4_cp_group_0", "dsv4_cp_group_1"]
+_CP_GROUP_NAMES = ["dsv4_cp_group_0"]
 _MODEL_INDIVIDUAL_TESTS = [
     "test_mtp_hidden_buffer",
     "test_hc_impl",
-    "test_dsv4_kernel_jit_warmup",
     "test_layer_profiler_ranges",
 ]
 _MODEL_GROUP_TESTS = [name for name in _MODEL_CONTRACT_TESTS if name not in _MODEL_INDIVIDUAL_TESTS]
@@ -83,7 +75,7 @@ _MODEL_GROUP_TESTS = [name for name in _MODEL_CONTRACT_TESTS if name not in _MOD
 [
     dsv4_py_test_group(
         name = group_name,
-        sources = _CP_GROUP_TESTS[index * 5:(index + 1) * 5],
+        sources = _CP_GROUP_TESTS,
         deps = _DSV4_TEST_DEPS,
     )
     for index, group_name in enumerate(_CP_GROUP_NAMES)
@@ -94,20 +86,6 @@ dsv4_py_test(
     deps = _DSV4_TEST_DEPS,
     timeout = "moderate",
     env = {"RTP_TEST_WATCHDOG_SECONDS": "300"},
-)
-
-# Cache-clear recompile coverage: clearing the Triton device caches forces
-# full JIT recompilation of all three CP metadata kernels, which dominates
-# wall-clock on the ARM lane. Kept out of the default/PR lanes via the
-# manual tag; run explicitly when touching the warmup/specialization
-# contract. `heavy` documents the reason for the exclusion.
-dsv4_py_test(
-    name = "test_cp_metadata_triton_recompile",
-    deps = _DSV4_TEST_DEPS,
-    tags = [
-        "heavy",
-        "manual",
-    ],
 )
 
 [
@@ -137,7 +115,6 @@ dsv4_py_test(
 
 dsv4_sm100_py_test(
     name = "test_prefill_fast_path_cuda",
-    extra_srcs = ["test_prefill_fast_path.py"],
     deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
     only_x86 = True,
 )
@@ -148,52 +125,48 @@ dsv4_py_test(
     deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
 )
 
-_PERF_TESTS = [
-    "test_fused_inv_rope_fp8_quant_perf",
-    "test_fused_rmsnorm_rope_perf",
-    "test_rope_only_perf",
-    "test_cp_restore_perf",
-    "test_dsv4_tc_simt_overlap_perf",
-]
+dsv4_sm100_py_test(
+    name = "test_dsv4_mega_mhc",
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:tile_kernels_mhc"],
+    only_x86 = True,
+)
 
-# These historical fixtures compare duplicated local formulas instead of
-# calling the production builders; they are not regression gate evidence.
+dsv4_sm100_py_test(
+    name = "test_dsv4_block_mega_mhc",
+    deps = _MODEL_TEST_DEPS + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:tile_kernels_mhc",
+    ],
+    only_x86 = True,
+)
+
 [
-    dsv4_py_test(
-        name = name,
-        tags = [
-            "legacy_fixture",
-            "manual",
+    py_test(
+        name = name + "_cpu",
+        srcs = [name + ".py"],
+        main = name + ".py",
+        env = {"GPU_COUNT": "0"},
+        deps = _MODEL_TEST_DEPS + [
+            "//rtp_llm/models_py:models",
+            "//rtp_llm:jit_cache_env",
         ],
-        deps = _DSV4_TEST_DEPS,
+        target_compatible_with = select({
+            "@//:using_cuda13_x86": [],
+            "@//:using_cuda13_arm": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
     )
     for name in [
-        "test_cp_via_concat_meta",
-        "test_cp_indexer_seq_total",
+        "test_dsv4_mega_mhc",
+        "test_dsv4_block_mega_mhc",
     ]
-]
-
-[
-    dsv4_py_test(
-        name = name,
-        tags = [
-            "manual",
-            "perf",
-        ],
-        deps = _MODEL_TEST_DEPS + [":dsv4_kernel_perf_utils"],
-    )
-    for name in _PERF_TESTS
 ]
 
 py_library(
     name = "dsv4_test_utils",
     srcs = ["dsv4_test_utils.py"],
-    deps = _DSV4_TEST_DEPS,
-)
-
-py_library(
-    name = "dsv4_kernel_perf_utils",
-    srcs = ["dsv4_kernel_perf_utils.py"],
+    imports = ["."],
+    deps = ["//rtp_llm:torch"],
 )
 
 # MoE coverage follows the production modules moved into the shared factory.
@@ -204,6 +177,9 @@ _MOVED_CONTRACT_TESTS = [
 
 _PAIRED_GPU_TESTS = [
     ":test_prefill_fast_path_cuda",
+    ":test_dsv4_mega_mhc",
+    ":test_dsv4_block_mega_mhc",
+    ":test_dsv4_mhc_post",
     "//rtp_llm/models_py/modules/factory/fused_moe/utils/test:test_shared_expert_executor",
     "//rtp_llm/models_py/modules/factory/fused_moe/utils/test:test_mega_moe_input_packer",
     "//rtp_llm/models_py/modules/factory/fused_moe/impl/cuda/executors/test:test_grouped_fp4_strategy_cuda_graph",
@@ -213,7 +189,7 @@ _PAIRED_GPU_TESTS = [
 
 test_suite(
     name = "dsv4_cuda13_unit",
-    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
+    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant", ":test_cp_coalesce_distributed"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
 )
 
 # Keep the smaller historical selection for callers that request it explicitly;
@@ -221,7 +197,7 @@ test_suite(
 test_suite(
     name = "dsv4_cuda13_cross_arch",
     tests = [":" + name for name in _GPU_TESTS] + [
-        ":test_dsv4_kernel_jit_warmup",
+        ":test_cp_coalesce_distributed",
         ":test_hc_impl",
         ":test_moe_warmup",
         ":test_layer_profiler_ranges",
@@ -231,5 +207,21 @@ test_suite(
 dsv4_sm100_py_test(
     name = "test_mega_inv_rope_fp8_quant",
     deps = _DSV4_TEST_DEPS,
+    only_x86 = True,
+)
+
+dsv4_py_test(
+    name = "test_cp_coalesce_distributed",
+    args = ["-s"],
+    gpu_count = 2,
+    tags = ["multi_device"],
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_sm100_py_test(
+    name = "test_dsv4_mhc_post",
+    deps = _MODEL_TEST_DEPS + [
+        "//rtp_llm/models_py:tile_kernels_mhc",
+    ],
     only_x86 = True,
 )

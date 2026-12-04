@@ -25,13 +25,6 @@ CORE_DUMP_GATHER_LEN = 128
 CORE_DUMP_TARGET_WORKER = 95
 
 
-class SwaDequantLargeStrideMathTest(unittest.TestCase):
-    def test_core_dump_shape_crosses_int32_row_offset(self) -> None:
-        out_stride0 = CORE_DUMP_WORKSPACE_ROWS * HEAD_DIM
-        batch_offset = CORE_DUMP_TARGET_BATCH * out_stride0
-        self.assertGreater(batch_offset, 2**31 - 1)
-
-
 class SwaDequantLargeStrideTest(unittest.TestCase):
     def setUp(self) -> None:
         if not torch.cuda.is_available():

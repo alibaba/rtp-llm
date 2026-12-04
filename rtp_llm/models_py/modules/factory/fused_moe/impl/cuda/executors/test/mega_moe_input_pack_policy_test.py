@@ -244,7 +244,13 @@ class InputPackPolicyTest(unittest.TestCase):
 
     def test_launch_policy_uses_shared_tile_size_and_recipe_specific_inputs(self):
         module = "rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack"
-        for tokens in (1, 2049):
+        for tokens, expected_block_m in (
+            (1, 1),
+            (5, 4),
+            (33, 8),
+            (512, 16),
+            (2049, 16),
+        ):
             x = torch.ones(tokens, 256, dtype=torch.bfloat16, device="cuda")
             weights = torch.ones(tokens, 8, device="cuda")
             ids = torch.zeros(tokens, 8, dtype=torch.int64, device="cuda")
@@ -261,7 +267,7 @@ class InputPackPolicyTest(unittest.TestCase):
                     launch = kernel.__getitem__.return_value
                     launch.assert_called_once()
                     self.assertEqual(
-                        launch.call_args.kwargs["BLOCK_M"], 8 if tokens >= 2048 else 2
+                        launch.call_args.kwargs["BLOCK_M"], expected_block_m
                     )
                     self.assertEqual(
                         launch.call_args.kwargs["SANITIZE_NON_FINITE"], not prepared

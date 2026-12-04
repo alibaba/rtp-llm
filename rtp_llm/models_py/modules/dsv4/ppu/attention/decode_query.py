@@ -12,9 +12,13 @@ def slice_compressor_query(meta, batch_size, query_length, query_index):
             raise ValueError("Speculative compressor metadata row counts differ")
         return tensor.reshape(batch_size, query_length)[:, query_index].contiguous()
 
+    positions = select(meta.positions)
     values = {
-        name: select(getattr(meta, name))
-        for name in ("positions", "b_idx", "state_slots", "kv_slots", "token_to_req")
+        "positions": positions,
+        "b_idx": select(meta.b_idx),
+        "state_slots": select(meta.state_slots),
+        "kv_slots": select(meta.kv_slots),
+        "token_to_req": select(meta.token_to_req),
     }
     if meta.compressed_lens_per_token is not None:
         values["compressed_lens_per_token"] = select(meta.compressed_lens_per_token)
@@ -22,6 +26,6 @@ def slice_compressor_query(meta, batch_size, query_length, query_index):
         meta,
         **values,
         is_batched=False,
-        seq_start_per_req=values["positions"],
+        seq_start_per_req=positions,
         cu_seq_per_req=None,
     )

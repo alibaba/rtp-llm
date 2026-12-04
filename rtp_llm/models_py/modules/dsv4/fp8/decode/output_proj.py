@@ -1,23 +1,8 @@
-"""DSv4 decode output projection — extracted from ``Attention._forward_decode_body``.
-
-Mirrors :meth:`rtp_llm.models_py.modules.dsv4.fp8.attention.AttentionFP8._prefill_output_proj`
-for the decode path (per-request batched ``[B, q_len, H, D]``).
-
-Pipeline:
-    1. Inverse partial RoPE (unrotate the ``[rope_head_dim:]`` slice).
-    2. Per-group per-token FP8 quant (UE8M0 scale layout).
-    3. ``wo_a`` grouped einsum via ``deep_gemm.fp8_einsum``.
-    4. ``wo_b`` linear.
-    5. Optional TP ``all_reduce``.
-
-The CUDA fast path fuses steps 1+2 into a single Triton kernel
-(``fused_inv_rope_fp8_quant``). The eager fallback (CPU / empty) mirrors
-the original per-op path, kept for warmup / unit tests.
-"""
+"""DSv4 decode output projection — fused inv-RoPE + FP8 quant + wo_a + wo_b + all-reduce."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -30,42 +15,42 @@ from rtp_llm.models_py.modules.dsv4.rope import (
     apply_rotary_emb_batched,
 )
 
-if TYPE_CHECKING:  # pragma: no cover - typing only
+if TYPE_CHECKING:
     from rtp_llm.models_py.modules.dsv4.fp8.attention import AttentionFP8
 
 
 def decode_output_proj(
     attn: "AttentionFP8",
-    o: torch.Tensor,  # [B, q_len, H, D]
-    freqs_cis: torch.Tensor,  # [B, freqs_dim] or flat [B*q_len, freqs_dim]
+    o: torch.Tensor,
+    freqs_cis: torch.Tensor,
     bsz: int,
     q_len: int,
+    position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Inverse-RoPE + grouped ``wo_a`` + ``wo_b`` + (TP) all-reduce.
-
-    Fast path (CUDA, non-empty): ``fused_inv_rope_fp8_quant`` collapses
-    ``apply_rotary_emb_batched`` (5 launches) + per-group
-    ``per_token_group_quant_fp8`` (G launches) into ONE Triton kernel
-    emitting ``(fp8 [M, G, K], scale [M, G, K/512])`` in the UE8M0 layout
-    ``deep_gemm.fp8_einsum`` consumes. Matches vLLM
-    ``deepseek_v4_attention.py``.
-
-    Eager fallback (CPU / empty): explicit inv-rotary + bf16-dequant +
-    ``einsum("bsgd,grd->bsgr")``, preserved for framework warmup forwards.
-    """
-    rd = attn.rope_head_dim
-
+    rd, o_flat = attn.rope_head_dim, None
     if o.is_cuda and o.numel() > 0:
-        o_fp8, o_scale = fused_inv_rope_fp8_quant(
+        ofp8, osc = fused_inv_rope_fp8_quant(
             o,
             freqs_cis,
             n_groups=attn.n_groups,
             heads_per_group=attn.n_heads // attn.n_groups,
-            nope_dim=attn.head_dim - attn.rope_head_dim,
-            rope_head_dim=attn.rope_head_dim,
+            nope_dim=attn.head_dim - rd,
+            rope_head_dim=rd,
+            position_ids=position_ids,
         )
-        o = attn._wo_a_einsum_from_fp8(o_fp8, o_scale, bsz, q_len)
-    else:
+        o_flat = attn._wo_a_einsum_from_fp8(ofp8, osc, bsz, q_len).flatten(2)
+    elif o.is_cuda and o.numel() == 0:
+        wo_a_w = attn.wo_a_w
+        if wo_a_w is not None:
+            o_flat = torch.empty(
+                (bsz, q_len, int(wo_a_w.shape[0])), dtype=o.dtype, device=o.device
+            )
+    if o_flat is None:
+        if position_ids is not None:
+            freqs_cis = freqs_cis.index_select(
+                0,
+                position_ids.reshape(-1).to(device=freqs_cis.device, dtype=torch.long),
+            ).contiguous()
         if freqs_cis.dim() == 2 and int(freqs_cis.shape[0]) == bsz:
             apply_rotary_emb_batched(o[..., -rd:], freqs_cis, inverse=True)
         else:
@@ -74,15 +59,19 @@ def decode_output_proj(
                 freqs_cis.reshape(-1, freqs_cis.shape[-1]).contiguous(),
                 inverse=True,
             )
-        o = o.reshape(bsz, q_len, attn.n_groups, -1)
-        wo_a_bf16 = dequantize_fp8_weight(attn.wo_a_w, attn.wo_a_s).to(o.dtype)
-        wo_a = wo_a_bf16.view(attn.n_groups, attn.o_lora_rank, -1)
-        o = torch.einsum("bsgd,grd->bsgr", o, wo_a)
-    out = attn._lin(attn.wo_b, o.flatten(2))
+        wo_a = (
+            dequantize_fp8_weight(attn.wo_a_w, attn.wo_a_s)
+            .to(o.dtype)
+            .view(attn.n_groups, attn.o_lora_rank, -1)
+        )
+        o_flat = torch.einsum(
+            "bsgd,grd->bsgr", o.reshape(bsz, q_len, attn.n_groups, -1), wo_a
+        ).flatten(2)
+    out = attn._lin(attn.wo_b, o_flat)
     if attn.tp_size > 1:
         from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 
-        reduced = all_reduce(out, Group.TP, inplace=True)
-        if reduced is not out:
-            out.copy_(reduced)
+        red = all_reduce(out, Group.TP, inplace=True)
+        if red is not out:
+            out.copy_(red)
     return out

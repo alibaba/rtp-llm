@@ -126,11 +126,9 @@ class TestMegaMoEInputPacker(unittest.TestCase):
                     layer_weights=weights,
                 )
                 gate.fuse_hash_gate = True
-                with _env("MOE_GATE_FUSED", "0"):
+                with patch.object(gate, "_fused_gate", False):
                     expected_weights, expected_ids = gate(x, input_ids)
                 with (
-                    _env("MOE_GATE_FUSED", "1"),
-                    _env("MOE_GATE_FP32", "0"),
                     patch.object(gate_module, "fused_sqrtsoftplus_gate") as fused,
                     patch.object(gate_module, "fused_sqrtsoftplus_hash_gate") as hashed,
                 ):
@@ -235,6 +233,113 @@ class TestMegaMoEInputPacker(unittest.TestCase):
         self.assertNotEqual(buf.x.stride(-1), 1)
         with self.assertRaisesRegex(ValueError, "out_fp8 must be contiguous"):
             FusedMegaMoEInputPacker().pack(x, weights, indices, buf, tokens)
+
+    def _assert_x_pack_shared_sf(
+        self, x, out_fp8, out_sf, *, block_m: int, col_major_cap: int | None = None
+    ):
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.shared_fp8_scale import (
+            stage_shared_fp8_input_scales,
+        )
+        from rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack import (
+            fused_pack_mega_moe_x_inputs,
+        )
+
+        tokens, dim = x.shape
+        packed_k = dim // 128
+        aligned = ((block_m + 127) // 128) * 128
+        active_rows = ((tokens + block_m - 1) // block_m) * aligned
+        if col_major_cap is None:
+            got = torch.full(
+                (active_rows, packed_k), -1, device="cuda", dtype=torch.int32
+            )
+            ref = torch.empty_like(got)
+        else:
+            cap = max(col_major_cap, active_rows + 256)
+            got, ref = (
+                torch.empty_strided(
+                    (cap, packed_k), (1, cap), dtype=torch.int32, device="cuda"
+                ).fill_(7654321)
+                for _ in range(2)
+            )
+
+        fused_pack_mega_moe_x_inputs(
+            x, out_fp8, out_sf, out_shared_l1_sf=got, shared_l1_block_m=block_m
+        )
+        stage_shared_fp8_input_scales(out_sf, ref, tokens=tokens, block_m=block_m)
+        self.assertTrue(torch.equal(got[:active_rows], ref[:active_rows]))
+        if col_major_cap is not None:
+            self.assertTrue(torch.all(got[active_rows:] == 7654321).item())
+
+    def test_fused_pack_x_inputs_matches_torch_bits(self):
+        from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+            per_token_cast_to_fp8_packed_ue8m0,
+        )
+        from rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack import (
+            fused_pack_mega_moe_x_inputs,
+        )
+
+        torch.manual_seed(7)
+        dim = 512
+        for tokens in (0, 1, 17, 128):
+            with self.subTest(tokens=tokens):
+                x = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+                out_fp8 = torch.empty(
+                    (tokens, dim), device="cuda", dtype=torch.float8_e4m3fn
+                )
+                out_sf = torch.empty(
+                    (tokens, dim // 128), device="cuda", dtype=torch.int32
+                )
+                fused_pack_mega_moe_x_inputs(x, out_fp8, out_sf)
+                if tokens > 0:
+                    ref_fp8, ref_sf = per_token_cast_to_fp8_packed_ue8m0(x, gran_k=32)
+                    self.assertTrue(
+                        torch.equal(
+                            ref_fp8.view(torch.uint8), out_fp8.view(torch.uint8)
+                        )
+                    )
+                    self.assertTrue(torch.equal(ref_sf, out_sf))
+
+    def test_fused_pack_x_inputs_stages_shared_l1_sf(self):
+        from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+            per_token_cast_to_fp8_packed_ue8m0,
+        )
+
+        cases = (
+            (512, (1, 17, 257), lambda t: 192, None, False),
+            (7168, (1, 16, 64, 558), lambda t: 16 if t <= 64 else 64, 4096, True),
+        )
+        for dim, token_list, block_m_fn, col_major_cap, check_bits in cases:
+            for tokens in token_list:
+                with self.subTest(dim=dim, tokens=tokens):
+                    torch.manual_seed(100 + tokens)
+                    x = (
+                        torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+                        * 0.3
+                    )
+                    out_fp8 = torch.empty(
+                        (tokens, dim), device="cuda", dtype=torch.float8_e4m3fn
+                    )
+                    out_sf = torch.empty(
+                        (tokens, dim // 128), device="cuda", dtype=torch.int32
+                    )
+                    self._assert_x_pack_shared_sf(
+                        x,
+                        out_fp8,
+                        out_sf,
+                        block_m=block_m_fn(tokens),
+                        col_major_cap=col_major_cap,
+                    )
+                    if check_bits:
+                        ref_fp8, ref_sf = per_token_cast_to_fp8_packed_ue8m0(
+                            x, gran_k=32
+                        )
+                        torch.cuda.synchronize()
+                        self.assertTrue(
+                            torch.equal(
+                                ref_fp8.view(torch.uint8), out_fp8.view(torch.uint8)
+                            )
+                        )
+                        self.assertTrue(torch.equal(ref_sf, out_sf))
 
 
 if __name__ == "__main__":

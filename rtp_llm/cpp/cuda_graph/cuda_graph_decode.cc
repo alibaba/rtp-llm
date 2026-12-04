@@ -82,14 +82,8 @@ void CudaGraphRunner::captureDecode() {
         // capture-specific metadata above was written after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
 
-        auto& graph     = graph_instances_[bs];
-        graph.mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
-        graph.mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph.mem_hold_.py_model_inputs_,
-                            true,
-                            is_target_verify_ ? &graph.requires_uniform_verify_lengths : nullptr);
-        graph.mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph.mem_hold_.attn_pyobj_);
+        graph_instances_[bs].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
+        bindGraphFmhaImpl(bs);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(bs, "batch size");

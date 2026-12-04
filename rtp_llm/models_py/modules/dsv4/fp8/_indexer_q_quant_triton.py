@@ -1,229 +1,266 @@
-"""DSv4 Indexer Q per-(token, head) FP8 quant + weight fold.
-
-Companion to :func:`deep_gemm.fp8_paged_mqa_logits` — that kernel takes
-``q`` already in FP8 e4m3fn (no per-token Q scale tensor; the per-token
-scale must be folded into ``weights`` upstream).
-
-Math:
-
-    For each (b, s, h):
-        absmax_h = max_d(|q_bf16[b,s,h,d]|)
-        scale_h  = absmax_h / 448.0           (clamped to avoid /0)
-        q_fp8_h  = round_e4m3(q_bf16 / scale_h)
-        w_fold_h = w_bf16[b,s,h] * scale_h
-
-Then DeepGEMM does ``score = q_fp8 @ k_dequant`` and the caller multiplies
-by ``w_fold`` head-wise to get the correct ``ReLU(real_q · k) * w``
-weighted sum (positive scale commutes with ReLU).
-
-Public API:
-
-  * :func:`indexer_q_fp8_quant_fold` — bf16 q [B,S,H,D] + bf16 weights [B,S,H]
-    → (fp8 q [B,S,H,D], folded weights [B,S,H] fp32). One kernel pass.
-  * :func:`indexer_q_rope_fp8_quant_fold` — same output contract, but applies
-    RoPE to the q tail in registers before quantization. This replaces
-    ``rope_only_inplace(q[..., -rope_dim:])`` followed by
-    :func:`indexer_q_fp8_quant_fold` on the hot indexer path.
-"""
+"""DSv4 Indexer Q per-(token, head) FP8 quant + weight fold."""
 
 from __future__ import annotations
+
+import functools
 
 import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.modules.dsv4.fp8._kv_cache_utils import fast_launch
+
 INDEXER_HEAD_DIM = 128
 FP8_E4M3_MAX = 448.0
 
 
+@functools.lru_cache(maxsize=1)
+def _get_cuda_indexer_q_rope_op():
+    try:
+        from rtp_llm.ops import rtp_llm_ops
+
+        return rtp_llm_ops.dsv4_indexer_q_rope_fp8_fold
+    except Exception:
+        return None
+
+
+@triton.jit
+def _load_rope_cs(
+    f_ptr, fi, fb, fk, D: tl.constexpr, RDH: tl.constexpr, RS: tl.constexpr
+):
+    rp = tl.arange(0, D // 2) - (RS // 2)
+    is_rp = (rp >= 0) & (rp < RDH)
+    fb_p = f_ptr + fi * fb + tl.where(is_rp, rp, 0) * fk
+    return (
+        tl.load(fb_p, mask=is_rp, other=1.0),
+        tl.load(fb_p + 1, mask=is_rp, other=0.0),
+        is_rp,
+    )
+
+
+@triton.jit
+def _rot_quant_store(
+    q, w_ptr, qp, wp, off, D: tl.constexpr, fmax: tl.constexpr, IS2: tl.constexpr
+):
+    doff = tl.arange(0, D)
+    if IS2:
+        sc = tl.maximum(tl.max(tl.abs(q), axis=1) / fmax, 1e-12)
+        qf = (q / sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        dst = off[:, None] * D + doff[None, :]
+    else:
+        sc = tl.maximum(tl.max(tl.abs(q), axis=0) / fmax, 1e-12)
+        qf = (q / sc).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        dst = off * D + doff
+    tl.store((qp + dst).to(tl.pointer_type(tl.uint8)), qf)
+    tl.store(wp + off, tl.load(w_ptr + off).to(tl.float32) * sc)
+
+
 @triton.jit(do_not_specialize=["BSH"])
 def _indexer_q_fp8_fold_kernel(
-    q_ptr,  # [B*S, H, D] bf16
-    w_ptr,  # [B*S, H]    bf16/fp32
-    q_fp8_ptr,  # [B*S, H, D] fp8e4nv (uint8 view)
-    w_fold_ptr,  # [B*S, H]    fp32
-    # geometry
-    BSH,  # B*S*H — rows
-    D: tl.constexpr,  # head_dim = 128
-    fp8_max: tl.constexpr,
+    q_p, w_p, qp, wp, BSH, D: tl.constexpr, fmax: tl.constexpr, BR: tl.constexpr = 8
 ):
-    """One program per (b, s, h) row. Each row is one 128-elem vector;
-    fits in registers, no inner-D tiling needed."""
-    pid = tl.program_id(0).to(tl.int64)
-    if pid >= BSH:
-        return
-
-    d_off = tl.arange(0, D)
-    q = tl.load(q_ptr + pid * D + d_off).to(tl.float32)
-
-    absmax = tl.max(tl.abs(q), axis=0)
-    scale = tl.maximum(absmax / fp8_max, 1e-12)
-
-    q_fp8 = (q / scale).to(tl.float8e4nv)
+    rows = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+    rm, doff = rows < BSH, tl.arange(0, D)
+    q = tl.load(
+        q_p + rows[:, None] * D + doff[None, :], mask=rm[:, None], other=0.0
+    ).to(tl.float32)
+    sc = tl.maximum(tl.max(tl.abs(q), axis=1) / fmax, 1e-12)
+    qf = (q / sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     tl.store(
-        (q_fp8_ptr + pid * D + d_off).to(tl.pointer_type(tl.uint8)),
-        q_fp8.to(tl.uint8, bitcast=True),
+        (qp + rows[:, None] * D + doff[None, :]).to(tl.pointer_type(tl.uint8)),
+        qf,
+        mask=rm[:, None],
+    )
+    tl.store(
+        wp + rows, tl.load(w_p + rows, mask=rm, other=0.0).to(tl.float32) * sc, mask=rm
     )
 
-    w = tl.load(w_ptr + pid).to(tl.float32)
-    tl.store(w_fold_ptr + pid, w * scale)
 
-
-def indexer_q_fp8_quant_fold(
-    q_bf16: torch.Tensor,  # [B, S, H, D] bf16, D=128
-    weights: torch.Tensor,  # [B, S, H]    bf16 or fp32
-):
-    """Per-(token, head) FP8 quant of indexer Q + scale-fold into weights.
-
-    Returns ``(q_fp8, w_folded)`` where ``q_fp8`` is contiguous
-    ``[B, S, H, D] float8_e4m3fn`` and ``w_folded`` is contiguous
-    ``[B, S, H] float32``.
-    """
+def indexer_q_fp8_quant_fold(q_bf16: torch.Tensor, weights: torch.Tensor):
+    """Per-(token, head) FP8 quant of indexer Q + scale-fold into weights."""
     assert q_bf16.dim() == 4 and q_bf16.shape[-1] == INDEXER_HEAD_DIM
-    assert q_bf16.dtype == torch.bfloat16
-    assert q_bf16.is_contiguous()
+    assert q_bf16.dtype == torch.bfloat16 and q_bf16.is_contiguous()
     assert weights.shape == q_bf16.shape[:3]
-    if weights.dtype != torch.bfloat16 and weights.dtype != torch.float32:
-        weights = weights.float()
-    weights = weights.contiguous()
-
+    w = weights if weights.dtype in (torch.bfloat16, torch.float32) else weights.float()
+    w = w.contiguous()
     B, S, H, D = q_bf16.shape
-    BSH = B * S * H
-    q_fp8 = torch.empty(B, S, H, D, dtype=torch.float8_e4m3fn, device=q_bf16.device)
-    w_fold = torch.empty(B, S, H, dtype=torch.float32, device=q_bf16.device)
-    if BSH == 0:
-        return q_fp8, w_fold
-
-    _indexer_q_fp8_fold_kernel[(BSH,)](
-        q_bf16,
-        weights,
-        q_fp8,
-        w_fold,
-        BSH=BSH,
-        D=D,
-        fp8_max=FP8_E4M3_MAX,
-        num_warps=4,
-    )
-    return q_fp8, w_fold
+    BSH, dev = B * S * H, q_bf16.device
+    qf = torch.empty(B, S, H, D, dtype=torch.float8_e4m3fn, device=dev)
+    wf = torch.empty(B, S, H, dtype=torch.float32, device=dev)
+    if BSH > 0:
+        cfg = (q_bf16, w, qf, wf, BSH, D, FP8_E4M3_MAX, 8)
+        fast_launch(
+            _indexer_q_fp8_fold_kernel, (triton.cdiv(BSH, 8),), *cfg, num_warps=4
+        )
+    return qf, wf
 
 
 @triton.jit(do_not_specialize=["BSH"])
 def _indexer_q_rope_fp8_fold_kernel(
-    q_ptr,  # [B*S, H, D] bf16, pre-RoPE
-    w_ptr,  # [B*S, H]    bf16/fp32
-    freqs_ri_ptr,  # [N_freq, RD/2, 2] float32 view_as_real(complex freqs)
-    q_fp8_ptr,  # [B*S, H, D] fp8e4nv (uint8 view)
-    w_fold_ptr,  # [B*S, H]    fp32
-    BSH,  # B*S*H — rows
-    freq_stride_n: tl.constexpr,
-    freqs_stride_b,
-    freqs_stride_k,
+    q_p,
+    w_p,
+    f_p,
+    qp,
+    wp,
+    BSH,
+    fsn: tl.constexpr,
+    fb,
+    fk,
     D: tl.constexpr,
     RD: tl.constexpr,
-    RD_HALF: tl.constexpr,
-    ROPE_START: tl.constexpr,
-    fp8_max: tl.constexpr,
+    RDH: tl.constexpr,
+    RS: tl.constexpr,
+    fmax: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     if pid >= BSH:
         return
-
-    d_off = tl.arange(0, D)
-    q = tl.load(q_ptr + pid * D + d_off).to(tl.float32)
-
-    is_rope = d_off >= ROPE_START
-    rope_local = d_off - ROPE_START
-    partner_off = ROPE_START + (rope_local ^ 1)
-    partner = tl.load(q_ptr + pid * D + partner_off, mask=is_rope, other=0.0).to(
-        tl.float32
+    q = tl.load(q_p + pid * D + tl.arange(0, D)).to(tl.float32)
+    c, s, is_rp = _load_rope_cs(f_p, pid // fsn, fb, fk, D, RDH, RS)
+    qe, qo = tl.split(tl.reshape(q, (D // 2, 2)))
+    qr = tl.interleave(
+        tl.where(is_rp, qe * c - qo * s, qe), tl.where(is_rp, qo * c + qe * s, qo)
+    )
+    _rot_quant_store(
+        qr.to(tl.bfloat16).to(tl.float32), w_p, qp, wp, pid, D, fmax, False
     )
 
-    pair_idx = tl.maximum(rope_local >> 1, 0)
-    freq_idx = pid // freq_stride_n
-    freq_base = freqs_ri_ptr + freq_idx * freqs_stride_b + pair_idx * freqs_stride_k
-    cos = tl.load(freq_base, mask=is_rope, other=1.0)
-    sin = tl.load(freq_base + 1, mask=is_rope, other=0.0)
 
-    is_even = (rope_local & 1) == 0
-    q_rot_even = q * cos - partner * sin
-    q_rot_odd = q * cos + partner * sin
-    q_rot = tl.where(is_even, q_rot_even, q_rot_odd)
-    q = tl.where(is_rope, q_rot, q)
-    # Old path stores the RoPE result back to a BF16 q tensor, then the
-    # quant-fold kernel reloads it.  Preserve that boundary rounding so the
-    # fused path keeps the same FP8/scale contract as closely as possible.
-    q = q.to(tl.bfloat16).to(tl.float32)
-
-    absmax = tl.max(tl.abs(q), axis=0)
-    scale = tl.maximum(absmax / fp8_max, 1e-12)
-
-    q_fp8 = (q / scale).to(tl.float8e4nv)
-    tl.store(
-        (q_fp8_ptr + pid * D + d_off).to(tl.pointer_type(tl.uint8)),
-        q_fp8.to(tl.uint8, bitcast=True),
+@triton.jit(do_not_specialize=["fsn"])
+def _indexer_q_rope_fp8_fold_group_heads_kernel(
+    q_p,
+    w_p,
+    f_p,
+    qp,
+    wp,
+    fsn,
+    fb,
+    fk,
+    D: tl.constexpr,
+    RD: tl.constexpr,
+    RDH: tl.constexpr,
+    RS: tl.constexpr,
+    fmax: tl.constexpr,
+    GH: tl.constexpr,
+):
+    fi = tl.program_id(0).to(tl.int64)
+    rows = fi * fsn + tl.program_id(1).to(tl.int64) * GH + tl.arange(0, GH)
+    q = tl.load(q_p + rows[:, None] * D + tl.arange(0, D)[None, :]).to(tl.float32)
+    c, s, irp = _load_rope_cs(f_p, fi, fb, fk, D, RDH, RS)
+    qe, qo = tl.split(tl.reshape(q, (GH, D // 2, 2)))
+    c2, s2, m2 = c[None, :], s[None, :], irp[None, :]
+    qr = tl.interleave(
+        tl.where(m2, qe * c2 - qo * s2, qe), tl.where(m2, qo * c2 + qe * s2, qo)
+    )
+    _rot_quant_store(
+        qr.to(tl.bfloat16).to(tl.float32), w_p, qp, wp, rows, D, fmax, True
     )
 
-    w = tl.load(w_ptr + pid).to(tl.float32)
-    tl.store(w_fold_ptr + pid, w * scale)
+
+def _indexer_q_rope_fp8_quant_fold_impl(
+    q_bf16: torch.Tensor,
+    weights: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    rope_head_dim: int,
+    *,
+    group_heads: int | None = None,
+    allow_cuda: bool = True,
+    out_q_fp8: torch.Tensor | None = None,
+    out_w_fold: torch.Tensor | None = None,
+):
+    qb, rhd = q_bf16, rope_head_dim
+    assert qb.dim() == 4 and qb.shape[-1] == INDEXER_HEAD_DIM
+    assert qb.dtype == torch.bfloat16 and qb.is_cuda
+    assert weights.shape == qb.shape[:3] and 0 < rhd <= qb.shape[-1] and rhd % 2 == 0
+    qb = qb.contiguous()
+    w = weights if weights.dtype in (torch.bfloat16, torch.float32) else weights.float()
+    w, fc = w.contiguous(), freqs_cis.contiguous()
+    B, S, H, D = qb.shape
+    BSH, dev = B * S * H, qb.device
+    if out_q_fp8 is not None:
+        oq = out_q_fp8
+        assert oq.shape == qb.shape and oq.dtype == torch.float8_e4m3fn
+        assert oq.device == dev and oq.is_contiguous()
+        qf = oq
+    else:
+        qf = torch.empty(B, S, H, D, dtype=torch.float8_e4m3fn, device=dev)
+    if out_w_fold is not None:
+        ow = out_w_fold
+        assert ow.shape == w.shape and ow.dtype == torch.float32
+        assert ow.device == dev and ow.is_contiguous()
+        wf = ow
+    else:
+        wf = torch.empty(B, S, H, dtype=torch.float32, device=dev)
+    if BSH == 0:
+        return qf, wf
+
+    ff = fc.view(-1, fc.shape[-1])
+    nf = ff.shape[0]
+    assert nf > 0 and BSH % nf == 0 and ff.shape[-1] == rhd // 2
+    fri, fsn = torch.view_as_real(ff), BSH // nf
+
+    if allow_cuda and group_heads is None:
+        op = _get_cuda_indexer_q_rope_op()
+        al_ok = (qb.data_ptr() & 15) == 0 == (qf.data_ptr() & 7)
+        rp_ok = rhd != 64 or (fri.data_ptr() & 15) == 0
+        if op is not None and D == INDEXER_HEAD_DIM and al_ok and rp_ok:
+            op(
+                qb.view(BSH, D),
+                w.view(BSH),
+                fri,
+                qf.view(BSH, D),
+                wf.view(BSH),
+                fsn,
+                rhd,
+                FP8_E4M3_MAX,
+            )
+            return qf, wf
+
+    if group_heads is not None:
+        if group_heads not in (1, 2, 4, 8, 16):
+            raise ValueError(f"invalid group_heads={group_heads}")
+        sel = group_heads
+    elif D == INDEXER_HEAD_DIM:
+        ok = lambda c: (c != 16 or BSH >= 65536) and fsn % c == 0 and fsn // c <= 65535
+        sel = next((c for c in (16, 8, 4, 2) if ok(c)), 1)
+    else:
+        sel = 1
+
+    args = (qb, w, fri, qf, wf)
+    tail = (fsn, fri.stride(0), fri.stride(1), D, rhd, rhd // 2, D - rhd, FP8_E4M3_MAX)
+    if sel > 1 and D == INDEXER_HEAD_DIM and fsn % sel == 0 and fsn // sel <= 65535:
+        fast_launch(
+            _indexer_q_rope_fp8_fold_group_heads_kernel,
+            (nf, fsn // sel),
+            *args,
+            *tail,
+            sel,
+            num_warps=4,
+        )
+    else:
+        fast_launch(
+            _indexer_q_rope_fp8_fold_kernel, (BSH,), *args, BSH, *tail, num_warps=4
+        )
+    return qf, wf
 
 
 def indexer_q_rope_fp8_quant_fold(
-    q_bf16: torch.Tensor,  # [B, S, H, D] bf16, D=128, pre-RoPE
-    weights: torch.Tensor,  # [B, S, H] bf16 or fp32
-    freqs_cis: torch.Tensor,  # complex [N_freq, RD/2]
+    q_bf16: torch.Tensor,
+    weights: torch.Tensor,
+    freqs_cis: torch.Tensor,
     rope_head_dim: int,
+    *,
+    group_heads: int | None = None,
+    out_q_fp8: torch.Tensor | None = None,
+    out_w_fold: torch.Tensor | None = None,
 ):
-    """Fused RoPE + per-(token, head) FP8 quant + scale fold.
-
-    Output contract is identical to :func:`indexer_q_fp8_quant_fold`.
-    ``freqs_cis`` follows the same flattened-frequency mapping as
-    ``rope_only_inplace``: each frequency row covers
-    ``(B*S*H) // N_freq`` consecutive q rows.
-    """
-    assert q_bf16.dim() == 4 and q_bf16.shape[-1] == INDEXER_HEAD_DIM
-    assert q_bf16.dtype == torch.bfloat16
-    assert q_bf16.is_cuda
-    assert weights.shape == q_bf16.shape[:3]
-    assert rope_head_dim > 0 and rope_head_dim <= q_bf16.shape[-1]
-    assert rope_head_dim % 2 == 0
-    if not q_bf16.is_contiguous():
-        q_bf16 = q_bf16.contiguous()
-    if weights.dtype != torch.bfloat16 and weights.dtype != torch.float32:
-        weights = weights.float()
-    weights = weights.contiguous()
-    if not freqs_cis.is_contiguous():
-        freqs_cis = freqs_cis.contiguous()
-
-    B, S, H, D = q_bf16.shape
-    BSH = B * S * H
-    q_fp8 = torch.empty(B, S, H, D, dtype=torch.float8_e4m3fn, device=q_bf16.device)
-    w_fold = torch.empty(B, S, H, dtype=torch.float32, device=q_bf16.device)
-    if BSH == 0:
-        return q_fp8, w_fold
-
-    freqs_flat = freqs_cis.view(-1, freqs_cis.shape[-1])
-    n_freq = freqs_flat.shape[0]
-    assert n_freq > 0
-    assert BSH % n_freq == 0, f"N_rows={BSH} not divisible by N_freq={n_freq}"
-    assert freqs_flat.shape[-1] == rope_head_dim // 2
-    freqs_ri = torch.view_as_real(freqs_flat)
-    freq_stride_n = BSH // n_freq
-
-    _indexer_q_rope_fp8_fold_kernel[(BSH,)](
-        q_bf16,
-        weights,
-        freqs_ri,
-        q_fp8,
-        w_fold,
-        BSH=BSH,
-        freq_stride_n=freq_stride_n,
-        freqs_stride_b=freqs_ri.stride(0),
-        freqs_stride_k=freqs_ri.stride(1),
-        D=D,
-        RD=rope_head_dim,
-        RD_HALF=rope_head_dim // 2,
-        ROPE_START=D - rope_head_dim,
-        fp8_max=FP8_E4M3_MAX,
-        num_warps=4,
+    """Fused RoPE + per-(token, head) FP8 quant + scale fold."""
+    kw = dict(
+        group_heads=group_heads,
+        allow_cuda=True,
+        out_q_fp8=out_q_fp8,
+        out_w_fold=out_w_fold,
     )
-    return q_fp8, w_fold
+    return _indexer_q_rope_fp8_quant_fold_impl(
+        q_bf16, weights, freqs_cis, rope_head_dim, **kw
+    )
