@@ -32,7 +32,16 @@ def cross_layer_mhc_enabled() -> bool:
 def _plain_decode_block(layer) -> bool:
     from rtp_llm.models_py.modules.dsv41.block import Block
 
-    return type(layer) is Block
+    cls = type(layer)
+    # The direct checkpoint block replaces construction, not execution. Don't
+    # inherit this opt-in into further subclasses that can override semantics.
+    cls_dict = cls.__dict__
+    return cls is Block or (
+        "_dsv41_native_decode_block" in cls_dict
+        and cls_dict["_dsv41_native_decode_block"] is Block
+        and Block in cls.__bases__
+        and cls.forward_decode is Block.forward_decode
+    )
 
 
 def has_delayed_post_connection(layer, next_layer) -> bool:
@@ -56,6 +65,18 @@ def can_defer_decode_post(layer, next_layer, preserve_output: bool) -> bool:
     )
 
 
+def _plain_v41_attention(attn, attention_cls) -> bool:
+    cls = type(attn)
+    cls_dict = cls.__dict__
+    return cls is attention_cls or (
+        "_dsv41_native_attention" in cls_dict
+        and cls_dict["_dsv41_native_attention"] is attention_cls
+        and attention_cls in cls.__bases__
+        and cls.forward_decode is attention_cls.forward_decode
+        and cls._try_fused_qr_kv is attention_cls._try_fused_qr_kv
+    )
+
+
 def _can_quantize_attention_input(layer, x, attn_fn) -> bool:
     if attn_fn is not None:
         return False
@@ -63,7 +84,7 @@ def _can_quantize_attention_input(layer, x, attn_fn) -> bool:
     from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
 
     attn = layer.attn
-    if type(attn) is not AttentionV41FP8:
+    if not _plain_v41_attention(attn, AttentionV41FP8):
         return False
     try:
         projection = attn.wq_a_wkv

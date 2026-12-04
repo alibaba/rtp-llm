@@ -551,32 +551,115 @@ class V41CPCollectivesInitializationTest(unittest.TestCase):
                 self.assertEqual(vote.call_args.args[1], not local_failure)
 
     def test_target_creation_registers_the_retained_model(self):
-        from rtp_llm.models.deepseek_v41 import DeepSeekV41, DeepSeekV41DSpark
-
-        owner = SimpleNamespace(
-            model_config=object(),
-            parallelism_config=object(),
-            weight=object(),
-            moe_config=object(),
-            max_generate_batch_size=16,
-            fmha_config=object(),
-            hw_kernel_config=object(),
-            device="cuda:3",
+        from rtp_llm.models import direct_checkpoint
+        from rtp_llm.models_py.model_desc.deepseek_v41_model import DeepSeekV41Model
+        from rtp_llm.models_py.model_loader import NewLoaderLoadMethod
+        from rtp_llm.models_py.new_models.deepseek_v41.language import (
+            DeepSeekV41ForCausalLM,
         )
-        with patch(
-            "rtp_llm.models_py.model_desc.deepseek_v41_model.DeepSeekV41Model"
-        ) as create:
-            DeepSeekV41._create_python_model(owner)
-        self.assertIs(owner.py_model, create.return_value)
-        owner.py_model.initialize_prefill_cp_collectives.assert_called_once_with(
+        from rtp_llm.models_py.new_models.deepseek_v41_dspark.language import (
+            DeepSeekV41DSparkForCausalLM,
+        )
+        from rtp_llm.models_py.registry import get_model_class
+
+        self.assertIs(get_model_class("deepseek_v41"), DeepSeekV41ForCausalLM)
+        self.assertIs(
+            get_model_class("deepseek_v41_dspark"), DeepSeekV41DSparkForCausalLM
+        )
+        self.assertIs(
+            DeepSeekV41ForCausalLM.initialize_prefill_cp_collectives,
+            DeepSeekV41Model.initialize_prefill_cp_collectives,
+        )
+        with self.assertRaises(AttributeError):
+            _ = DeepSeekV41DSparkForCausalLM.initialize_prefill_cp_collectives
+
+        def make_service(model_type):
+            return SimpleNamespace(
+                model_config=SimpleNamespace(
+                    model_type=model_type,
+                    quant_config=None,
+                    compute_dtype=torch.bfloat16,
+                    ckpt_path="/tmp/ckpt",
+                    lora_infos=None,
+                ),
+                parallelism_config=object(),
+                hw_kernel_config=None,
+                moe_config=object(),
+                fmha_config=object(),
+                max_generate_batch_size=16,
+                load_method=NewLoaderLoadMethod.AUTO,
+                force_cpu_load_weights=False,
+                reserve_runtime_mem_mb=0,
+                moe_pure_tp_preshard=False,
+                custom_module=None,
+                merge_lora=False,
+                resident_weights_config=None,
+                tokenizer=None,
+                _weight_alias_names=(),
+                _weight_alias_owner=None,
+                _get_device_str=lambda: "cuda:3",
+            )
+
+        target_module = SimpleNamespace(initialize_prefill_cp_collectives=Mock())
+        target_loader = SimpleNamespace(
+            load=Mock(return_value=target_module),
+            loaded_method=NewLoaderLoadMethod.AUTO,
+            checkpoint_group=Mock(return_value=None),
+        )
+        target_service = make_service("deepseek_v41")
+        with (
+            patch.object(
+                direct_checkpoint.NewLoaderConfig,
+                "from_runtime",
+                return_value=SimpleNamespace(load_method=NewLoaderLoadMethod.AUTO),
+            ),
+            patch.object(
+                direct_checkpoint, "NewModelLoader", return_value=target_loader
+            ),
+            patch.object(direct_checkpoint, "_runtime_view", return_value=object()),
+            patch(
+                "rtp_llm.models_py.lora_checkpoint.RankLocalCheckpointAdapters",
+                return_value=object(),
+            ),
+            patch(
+                "rtp_llm.models_py.new_weight_manager.NewLoaderWeightManager",
+                return_value=object(),
+            ),
+        ):
+            direct_checkpoint.load_owned_model(target_service)
+        self.assertIs(target_service.py_model, target_module)
+        target_module.initialize_prefill_cp_collectives.assert_called_once_with(
             torch.device("cuda", 3)
         )
-        with patch(
-            "rtp_llm.models_py.model_desc.deepseek_v41_dspark_model.DeepSeekV41DSparkModel"
-        ) as create_draft:
-            DeepSeekV41DSpark._create_python_model(owner)
-        self.assertIs(owner.py_model, create_draft.return_value)
-        owner.py_model.initialize_prefill_cp_collectives.assert_not_called()
+
+        draft_module = SimpleNamespace()
+        draft_loader = SimpleNamespace(
+            load=Mock(return_value=draft_module),
+            loaded_method=NewLoaderLoadMethod.AUTO,
+            checkpoint_group=Mock(return_value=None),
+        )
+        draft_service = make_service("deepseek_v41_dspark")
+        with (
+            patch.object(
+                direct_checkpoint.NewLoaderConfig,
+                "from_runtime",
+                return_value=SimpleNamespace(load_method=NewLoaderLoadMethod.AUTO),
+            ),
+            patch.object(
+                direct_checkpoint, "NewModelLoader", return_value=draft_loader
+            ),
+            patch.object(direct_checkpoint, "_runtime_view", return_value=object()),
+            patch(
+                "rtp_llm.models_py.lora_checkpoint.RankLocalCheckpointAdapters",
+                return_value=object(),
+            ),
+            patch(
+                "rtp_llm.models_py.new_weight_manager.NewLoaderWeightManager",
+                return_value=object(),
+            ),
+        ):
+            direct_checkpoint.load_owned_model(draft_service)
+        self.assertIs(draft_service.py_model, draft_module)
 
     def test_model_registration_only_runs_for_the_v41_prefill_target(self):
         from rtp_llm.models_py.model_desc.deepseek_v41_model import DeepSeekV41Model

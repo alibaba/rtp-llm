@@ -32,7 +32,7 @@ import weakref
 from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 import numpy as np
 import torch
@@ -487,27 +487,66 @@ class _PinnedSharedTable:
     one-time creation. Each reader holds LOCK_SH on the file while mapped; the
     last reader to release it removes the file. Tables orphaned by SIGKILL, for
     any checkpoint, are reclaimed when the next table is loaded.
+
+    The copy source may be a lazy ``loader`` callable invoked only by the lock
+    winner on a cache miss, so attaching readers never read the checkpoint.
+    Alternatively ``load_into`` fills the unpublished mapping in place.
     """
 
-    def __init__(self, weight, scales, source_identity, device):
+    def __init__(
+        self,
+        weight,
+        scales,
+        source_identity,
+        device,
+        *,
+        loader: Optional[Callable[[], tuple]] = None,
+        table_shape: Optional[tuple] = None,
+        load_into: Optional[Callable[[mmap.mmap], None]] = None,
+        before_rebuild: Optional[Callable[[], None]] = None,
+    ):
         digest = hashlib.sha256(source_identity.encode()).hexdigest()[:_DIGEST_CHARS]
         data_path = _SHARED_TABLE_DIR / (_shared_table_prefix() + digest)
-        weight_bytes = weight.numel()
-        total_bytes = weight_bytes + scales.numel()
-        if weight.element_size() != 1 or scales.element_size() != 1:
-            raise ValueError("Pinned Engram tables require native FP8/E8M0 bytes")
+        if loader is not None and load_into is not None:
+            raise ValueError("Choose one shared Engram table source")
+        if loader is None and load_into is None:
+            weight_bytes = weight.numel()
+            scale_bytes = scales.numel()
+            if weight.element_size() != 1 or scales.element_size() != 1:
+                raise ValueError("Pinned Engram tables require native FP8/E8M0 bytes")
+            weight_shape, weight_dtype = tuple(weight.shape), weight.dtype
+            scales_shape = tuple(scales.shape)
+        else:
+            if weight is not None or scales is not None or table_shape is None:
+                raise ValueError(
+                    "PinnedSharedTable lazy mode takes table_shape, not tensors"
+                )
+            rows, width = table_shape
+            # Same block-size expression as HostEngramEmbedding so the shared
+            # file geometry and the consumer's scale view can never disagree.
+            weight_shape, scales_shape = table_shape, (rows, width // 32)
+            weight_dtype = torch.float8_e4m3fn
+            weight_bytes, scale_bytes = rows * width, rows * (width // 32)
+            if weight_dtype.itemsize != 1:
+                raise ValueError("Pinned Engram tables require native FP8/E8M0 bytes")
+        total_bytes = weight_bytes + scale_bytes
         # Free orphans first so they do not count against the space check.
         reclaim_stale_shared_tables(keep=data_path)
         lock = _lock_table(Path(str(data_path) + ".lock"))
         try:
             _prune_stale_files(data_path)
             if not data_path.exists():
+                if before_rebuild is not None:
+                    before_rebuild()
                 free = shutil.disk_usage(data_path.parent).free
                 if free < total_bytes:
                     raise RuntimeError(
                         f"Engram needs {total_bytes / 1024**3:.2f} GiB shared RAM, "
                         f"but /dev/shm has {free / 1024**3:.2f} GiB free"
                     )
+                # At most one invocation, by the flock winner, only on a miss;
+                # attaching processes (lock waiters that find the file present)
+                # never materialize the ~94 GiB pair from the checkpoint.
                 partial = Path(str(data_path) + f".tmp.{os.getpid()}")
                 try:
                     with open(partial, "w+b") as file:
@@ -515,17 +554,32 @@ class _PinnedSharedTable:
                         file.truncate(total_bytes)
                         mapping = mmap.mmap(file.fileno(), total_bytes)
                         try:
-                            destination = np.frombuffer(mapping, dtype=np.uint8)
-                            offset = 0
-                            for tensor in (weight, scales):
-                                source = tensor.view(torch.uint8).reshape(-1).numpy()
-                                for begin in range(0, source.size, 64 * 1024**2):
-                                    end = min(begin + 64 * 1024**2, source.size)
-                                    destination[offset + begin : offset + end] = source[
-                                        begin:end
-                                    ]
-                                offset += source.size
-                            del destination, source
+                            if load_into is not None:
+                                # Native FST fills the final unpublished pages.
+                                # Never allocate a second, table-sized CPU buffer.
+                                logger.info(
+                                    "Staging cold host Engram table %s (%.2f GiB) directly into shared RAM",
+                                    data_path,
+                                    total_bytes / 1024**3,
+                                )
+                                load_into(mapping)
+                            else:
+                                sources = (
+                                    (weight, scales) if loader is None else loader()
+                                )
+                                destination = np.frombuffer(mapping, dtype=np.uint8)
+                                offset = 0
+                                for tensor in sources:
+                                    source = (
+                                        tensor.view(torch.uint8).reshape(-1).numpy()
+                                    )
+                                    for begin in range(0, source.size, 64 * 1024**2):
+                                        end = min(begin + 64 * 1024**2, source.size)
+                                        destination[offset + begin : offset + end] = (
+                                            source[begin:end]
+                                        )
+                                    offset += source.size
+                                del destination, source, sources
                         finally:
                             mapping.close()
                     os.replace(partial, data_path)
@@ -548,8 +602,8 @@ class _PinnedSharedTable:
         finally:
             os.close(lock)
         self.storage = torch.frombuffer(mapping, dtype=torch.uint8)
-        self.weight = self.storage[:weight_bytes].view(weight.dtype).view(weight.shape)
-        self.scales = self.storage[weight_bytes:].view(torch.uint8).view(scales.shape)
+        self.weight = self.storage[:weight_bytes].view(weight_dtype).view(weight_shape)
+        self.scales = self.storage[weight_bytes:].view(torch.uint8).view(scales_shape)
         self.device = torch.device(device)
         from cuda.bindings import runtime
 
@@ -1343,6 +1397,7 @@ class _EngramCPULookupSlot:
     """Fixed host storage; request outputs belong to their allocation stream."""
 
     def __init__(self, module, capacity):
+        from rtp_llm.models_py.modules.dsv41._v41_linear_unwrap import unwrap_v41_linear
         from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
         self.embedding = module.embed_tokens
@@ -1356,7 +1411,9 @@ class _EngramCPULookupSlot:
         self.collect_timing = os.getenv("DSV41_CPU_ENGRAM_LOOKUP_TIMING", "0") == "1"
         self.last_timing = None
         self.deadline_enabled = True
-        self.packed = type(module.wkv) is V41MXFP8Linear
+        self.packed = (
+            type(unwrap_v41_linear(module.wkv, V41MXFP8Linear)) is V41MXFP8Linear
+        )
         self.head_dim = module.layout.head_dim
         self.width = self.heads * (
             self.head_dim + self.head_dim // 32 if self.packed else self.head_dim
@@ -2069,9 +2126,14 @@ class Engram(nn.Module):
             and layout.head_dim == 256
             and os.getenv("DSV41_ENGRAM_DIRECT_FP8", "1") == "1"
         ):
+            from rtp_llm.models_py.modules.dsv41._v41_linear_unwrap import (
+                unwrap_v41_linear,
+            )
             from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
-            self._direct_fp8_lookup = type(wkv) is V41MXFP8Linear
+            self._direct_fp8_lookup = (
+                type(unwrap_v41_linear(wkv, V41MXFP8Linear)) is V41MXFP8Linear
+            )
 
     def warmup_lookup(self, ids, device):
         if self._direct_fp8_lookup:

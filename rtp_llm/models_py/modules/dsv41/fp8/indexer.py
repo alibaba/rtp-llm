@@ -59,7 +59,11 @@ from rtp_llm.models_py.modules.dsv41.fp8.compressor import (
 )
 from rtp_llm.models_py.modules.dsv41.prefill_workspace import PrefillWorkspace
 from rtp_llm.models_py.modules.dsv41.qlinear import QuantizedLinear
-from rtp_llm.ops.compute_ops import rtp_llm_ops
+from rtp_llm.models_py.modules.dsv4 import native_ops as rtp_llm_ops
+from rtp_llm.models_py.modules.dsv4.native_ops import (
+    has_fast_prefill_topk as _has_fast_prefill_topk,
+    has_topk_v3 as _has_topk_v3,
+)
 
 
 def _as_bf16_contig(t: torch.Tensor) -> torch.Tensor:
@@ -74,21 +78,31 @@ def _flat_1d(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1).contiguous()
 
 
-_TOPK_V3_OK = hasattr(rtp_llm_ops, "topk_v3")
-_FAST_PREFILL_TOPK_OK = hasattr(rtp_llm_ops, "fast_topk_v2_variable")
+_TOPK_V3_OK = _has_topk_v3()
+_INITIAL_TOPK_V3_OK = _TOPK_V3_OK
+_FAST_PREFILL_TOPK_OK = _has_fast_prefill_topk()
+_INITIAL_FAST_PREFILL_TOPK_OK = _FAST_PREFILL_TOPK_OK
 _TOPK_V3_WORKSPACE_SIZE = 1024 * 1024
 _FAST_PREFILL_TOPK_MAX_INPUT_TOKENS = 12 * 1024
 _topk_v3_workspace_cache: Dict[torch.device, torch.Tensor] = {}
 
 
 def _topk_v3_enabled() -> bool:
-    if not _TOPK_V3_OK:
+    available = (
+        bool(_TOPK_V3_OK) if _TOPK_V3_OK != _INITIAL_TOPK_V3_OK else bool(_has_topk_v3())
+    )
+    if not available:
         return False
     return os.environ.get("DSV4_TOPK_V3", "1") != "0"
 
 
 def _fp8_prefill_fast_topk_enabled() -> bool:
-    if not _FAST_PREFILL_TOPK_OK:
+    available = (
+        bool(_FAST_PREFILL_TOPK_OK)
+        if _FAST_PREFILL_TOPK_OK != _INITIAL_FAST_PREFILL_TOPK_OK
+        else bool(_has_fast_prefill_topk())
+    )
+    if not available:
         return False
     return os.environ.get("DSV4_PREFILL_FAST_TOPK", "1") != "0"
 
