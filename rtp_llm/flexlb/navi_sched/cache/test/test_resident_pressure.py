@@ -53,7 +53,7 @@ class ResidentPressureTests(unittest.TestCase):
         c=contract();c['keys_per_writer']=2
         with tempfile.TemporaryDirectory()as temp:
             args=SimpleNamespace(worker=mode,index=0,output=Path(temp)/'worker.json')
-            with patch.object(m.resource,'getrusage',return_value=SimpleNamespace(ru_maxrss=100*1024)),patch.object(m.h,'load_sdk',return_value=(object(),dict(native_sha256='controlled',client_py_sha256='controlled'))),patch.object(m.h,'new_client',side_effect=lambda _:Client()),patch.object(m.h,'make_key',side_effect=lambda *a:'probe'),patch.object(m,'owned_key',side_effect=lambda sdk,c,w,i:f'{w}:{i}'),patch.object(m.h,'node_snapshot',return_value=[dict(host='test',port=1,biz='test',available_bytes=100*m.GIB)]),patch.object(m,'command_wait',side_effect=command or(lambda:'delete')):
+            with patch.object(m,'process_memory',return_value=dict(current_mm_HWM_bytes=100*1024**2,current_RSS_bytes=90*1024**2,ru_maxrss_bytes=600*1024**2)),patch.object(m.h,'load_sdk',return_value=(object(),dict(native_sha256='controlled',client_py_sha256='controlled'))),patch.object(m.h,'new_client',side_effect=lambda _:Client()),patch.object(m.h,'make_key',side_effect=lambda *a:'probe'),patch.object(m,'owned_key',side_effect=lambda sdk,c,w,i:f'{w}:{i}'),patch.object(m.h,'node_snapshot',return_value=[dict(host='test',port=1,biz='test',available_bytes=100*m.GIB)]),patch.object(m,'command_wait',side_effect=command or(lambda:'delete')):
                 code=m.child(args,c)
             return code,json.loads(args.output.read_text())
 
@@ -98,12 +98,12 @@ class ResidentPressureTests(unittest.TestCase):
             def kill(self):self.killed=True
         children=[dict(process=Process(i+100),index=i,log=io.StringIO(),output=Path('/not-a-real-test-file'))for i in range(2)]
         values,failed,pids=m.wait_all(children,time.monotonic())
-        self.assertTrue(failed);self.assertEqual([100,101],pids);self.assertEqual([],values);self.assertTrue(all(c['process'].terminated and c['process'].killed for c in children))
+        self.assertTrue(failed);self.assertEqual([100,101],pids);self.assertEqual(2,len(values));self.assertTrue(all(v['errors'][0]['reason']=='child_result_missing'for v in values));self.assertTrue(all(c['process'].terminated and c['process'].killed for c in children))
 
     def test_real_stdin_ipc_keeps_original_child_alive_until_delete(self):
         with tempfile.TemporaryDirectory()as temp:
             output=Path(temp)/'result.json';ready=Path(temp)/'ready.json'
-            code="import json,os,sys;from pathlib import Path;Path(sys.argv[2]).write_text(str(os.getpid()));command=sys.stdin.readline().strip();Path(sys.argv[1]).write_text(json.dumps(dict(pid=os.getpid(),command=command)))"
+            code="import json,os,sys;from pathlib import Path;Path(sys.argv[2]).write_text(str(os.getpid()));command=sys.stdin.readline().strip();Path(sys.argv[1]).write_text(json.dumps(dict(pid=os.getpid(),command=command,errors=[])))"
             fd=os.open(Path(temp)/'child.private.log',os.O_WRONLY|os.O_CREAT,0o600);log=os.fdopen(fd,'w')
             process=subprocess.Popen([sys.executable,'-c',code,str(output),str(ready)],stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,text=True)
             deadline=time.monotonic()+5
@@ -111,7 +111,7 @@ class ResidentPressureTests(unittest.TestCase):
             self.assertTrue(ready.exists());self.assertIsNone(process.poll());self.assertEqual(process.pid,int(ready.read_text()))
             children=[dict(process=process,index=0,log=log,output=output)]
             m.notify(children,'delete');values,failed,killed=m.wait_all(children,deadline)
-            self.assertFalse(failed);self.assertFalse(killed);self.assertEqual(dict(pid=process.pid,command='delete'),values[0])
+            self.assertFalse(failed);self.assertFalse(killed);self.assertEqual(process.pid,values[0]['pid']);self.assertEqual('delete',values[0]['command']);self.assertEqual(0,values[0]['child_exit_code'])
 
     def test_64_profile_requires_exact_limits_and_checkpoint_binding(self):
         c=contract();c.update(profile='resident_64GiB',keys_per_writer=2048,minimum_initial_available_bytes=256*m.GIB,minimum_per_node_available_bytes=66*m.GIB)
@@ -165,6 +165,22 @@ class ResidentPressureTests(unittest.TestCase):
                 else:
                     result=m.spi_smoke(contract());self.assertEqual('PASS',result['status']);self.assertTrue(result['writer_closed_before_new_reader']);self.assertEqual(0,result['cold_head_RPC_observation']['payload_leaf_GET_requests']);self.assertGreater(result['cold_head_RPC_observation']['metadata_GET_reply_bytes'],0)
             self.assertEqual(2,state['created']);self.assertTrue(state['cleaned']);self.assertEqual([0,1],state['closed'])
+
+    def test_current_mm_guard_ignores_inherited_ru_peak_without_raising_limit(self):
+        memory=dict(current_mm_HWM_bytes=100*1024**2,current_RSS_bytes=90*1024**2,ru_maxrss_bytes=643338240)
+        with patch.object(m,'process_memory',return_value=memory):m.rss_guard(contract())
+        memory['current_mm_HWM_bytes']=513*1024**2
+        with patch.object(m,'process_memory',return_value=memory):
+            with self.assertRaisesRegex(RuntimeError,'worker_rss_limit'):m.rss_guard(contract())
+
+    def test_broken_stdin_close_preserves_original_worker_error_and_exitcode(self):
+        class Stdin:
+            def close(self):raise BrokenPipeError('controlled test close')
+        process=SimpleNamespace(pid=123,stdin=Stdin(),wait=lambda timeout:1)
+        with tempfile.TemporaryDirectory()as temp:
+            output=Path(temp)/'failed.json';m.atomic(output,dict(pid=123,errors=[dict(reason='worker_rss_limit')],samples_ms=dict(append=[],read=[],delete=[])))
+            values,failed,killed=m.wait_all([dict(process=process,index=0,log=io.StringIO(),output=output)],time.monotonic()+1)
+        self.assertTrue(failed);self.assertFalse(killed);self.assertEqual(1,values[0]['child_exit_code']);self.assertEqual('worker_rss_limit',values[0]['errors'][0]['reason']);self.assertEqual('BrokenPipeError',values[0]['stdin_close_error'])
 
     def test_atomic_evidence_is_private(self):
         with tempfile.TemporaryDirectory()as temp:
