@@ -22,17 +22,91 @@ def atomic(path,value):
 
 
 def validate(c):
-    if c['schema']!='cache-resident-pressure/v1' or c['profile']!='resident_32GiB':raise ValueError('profile')
+    if c['schema']!='cache-resident-pressure/v1' or c['profile']not in ('resident_32GiB','resident_64GiB'):raise ValueError('profile')
+    large=c['profile']=='resident_64GiB'
+    keys=2048 if large else 1024
     if c['program_sha256']!=h.file_hash(__file__) or c['helper_sha256']!=h.file_hash(HELPER):raise ValueError('program_identity')
     if len(c['run_id'])!=32 or any(x not in '0123456789abcdef'for x in c['run_id']):raise ValueError('run_id')
-    if (c['writers'],c['readers'],c['keys_per_writer'],c['key_bytes'],c['replicas'],c['expected_nodes'])!=(8,8,1024,4*MIB,2,10):raise ValueError('workload')
-    if c['max_worker_rss_bytes']!=512*MIB or c['max_seconds']!=900 or c['minimum_initial_available_bytes']!=128*GIB or c['resident_observe_seconds']!=30:raise ValueError('bounds')
+    if (c['writers'],c['readers'],c['keys_per_writer'],c['key_bytes'],c['replicas'],c['expected_nodes'])!=(8,8,keys,4*MIB,2,10):raise ValueError('workload')
+    if c['max_worker_rss_bytes']!=512*MIB or c['max_seconds']!=900 or c['minimum_initial_available_bytes']!=(256 if large else 128)*GIB or c['resident_observe_seconds']!=30:raise ValueError('bounds')
+    if large and c.get('minimum_per_node_available_bytes')!=66*GIB:raise ValueError('per_node_headroom')
     return c
 
 
 def bindings_ready(c):
-    return (all(len(c['sdk'][x])==64 and all(ch in '0123456789abcdef'for ch in c['sdk'][x])for x in('native_sha256','client_py_sha256','wheel_sha256'))
+    fields=['native_sha256','client_py_sha256','wheel_sha256']
+    if c['profile']=='resident_64GiB':fields.append('checkpoint_py_sha256')
+    return (all(len(c['sdk'].get(x,''))==64 and all(ch in '0123456789abcdef'for ch in c['sdk'][x])for x in fields)
             and c['expected_image_digest'].startswith('sha256:') and len(c['expected_image_digest'])==71)
+
+
+def load_sdk(c, *, checkpoint_import=False):
+    sdk,identity=h.load_sdk(c)
+    if c['profile']=='resident_64GiB':
+        path=Path(sdk.__file__).with_name('checkpoint.py')
+        observed=h.file_hash(path)
+        if observed!=c['sdk']['checkpoint_py_sha256']:raise RuntimeError('checkpoint_module_identity')
+        identity.update(checkpoint_py_sha256=observed,checkpoint_identity_method='installed_file_sha256')
+        if checkpoint_import:
+            module=importlib.import_module('navi_sched.cache.checkpoint')
+            if h.file_hash(module.__file__)!=observed:raise RuntimeError('checkpoint_import_identity')
+            identity['checkpoint_identity_method']='direct_imported_module_sha256'
+    return sdk,identity
+
+
+def spi_smoke(c):
+    """One cold SPI object in an isolated root; not a tensor/model benchmark."""
+    module=importlib.import_module('navi_sched.cache.checkpoint')
+    uri='navicache://navi_sched_cache_pressure/resident_spi_'+c['run_id']
+    name='canary/lineage/state.bin';data=h.payload(c,'spi',0,0,128*1024+17)
+    writer=module.NaviSchedCacheCheckpointBackend(uri,single_writer=True);reader=None
+    result=dict(bytes=len(data),checkpoint_py_sha256=h.file_hash(module.__file__),steps=[])
+    try:
+        meta=writer.put(name,data)
+        if meta.size_bytes!=len(data):raise RuntimeError('spi_put_size')
+        result['steps'].append('put')
+        writer.close();writer=None
+        reader=module.NaviSchedCacheCheckpointBackend(uri,single_writer=True)
+        result['writer_closed_before_new_reader']=True
+        metadata_hash=reader._key(name,metadata=True).hash()
+        original=reader._client._call
+        observed=dict(metadata_GET_requests=0,metadata_GET_reply_bytes=0,payload_leaf_GET_requests=0)
+        def head_call(nodes,requests,deadline):
+            for request in requests:
+                if request.action==module.core._Action.GET:
+                    if request.key_hash!=metadata_hash:
+                        observed['payload_leaf_GET_requests']+=1
+                        raise RuntimeError('spi_head_payload_GET')
+                    observed['metadata_GET_requests']+=1
+            replies=original(nodes,requests,deadline)
+            for request,reply in zip(requests,replies):
+                if request.action==module.core._Action.GET and reply is not None:
+                    observed['metadata_GET_reply_bytes']+=len(reply.data)
+            return replies
+        reader._client._call=head_call
+        try:meta=reader.head(name)
+        finally:reader._client._call=original
+        if meta is None or meta.size_bytes!=len(data):raise RuntimeError('spi_head_size')
+        if observed['metadata_GET_requests']<1 or not 0<observed['metadata_GET_reply_bytes']<=64*1024:raise RuntimeError('spi_head_metadata_observation')
+        result['cold_head_RPC_observation']=observed;result['steps'].append('cold_head_metadata_only')
+        h.verify_bytes(reader.get(name),data);result['steps'].append('cold_get_SHA256')
+        if reader.delete([name])!=1 or reader.head(name)is not None:raise RuntimeError('spi_delete_head')
+        try:reader.get(name)
+        except module.CheckpointNotFoundError:pass
+        else:raise RuntimeError('spi_delete_get')
+        result['steps'].append('delete_MISS')
+    finally:
+        if writer is not None:writer.close()
+        cleanup=reader or module.NaviSchedCacheCheckpointBackend(uri,single_writer=True)
+        try:
+            cleanup.on_session_complete('canary/lineage')
+            root=cleanup._key(name)
+            if cleanup._client.list_files(root):raise RuntimeError('spi_session_files_remaining')
+            if cleanup._client.get(root)is not None or cleanup._client.get(cleanup._key(name,metadata=True))is not None:raise RuntimeError('spi_session_flat_remaining')
+            result['steps'].append('session_complete_empty')
+        finally:cleanup.close()
+    result['status']='PASS'
+    return result
 
 
 def owned_key(sdk,c,writer,index):return h.make_key(sdk,c,'resident',writer,index)
@@ -55,7 +129,7 @@ def command_wait():
 
 
 def child(args,c):
-    sdk,identity=h.load_sdk(c);began=time.monotonic();folder=args.output.parent
+    sdk,identity=load_sdk(c);began=time.monotonic();folder=args.output.parent
     result=dict(pid=os.getpid(),mode=args.worker,worker=args.index,sdk=identity,
                 errors=[],samples_ms=dict(append=[],read=[],delete=[]),written_bytes=0,read_bytes=0,completed=0)
     attempted=0;deleted=0
@@ -173,7 +247,7 @@ def main():
     parser.add_argument('--index',type=int,default=0);parser.add_argument('--output',type=Path);args=parser.parse_args()
     c=validate(json.loads(Path(args.contract).read_text()))
     if args.plan_only:
-        print(json.dumps(dict(status='PLAN_ONLY_NO_CACHE_OPERATIONS',bindings_ready=bindings_ready(c),keys=8192,logical_resident_bytes=32*GIB,replicated_payload_resident_bytes=64*GIB,max_parallel_processes=16,max_individual_RSS_bytes=512*MIB)))
+        print(json.dumps(dict(status='PLAN_ONLY_NO_CACHE_OPERATIONS',bindings_ready=bindings_ready(c),keys=c['writers']*c['keys_per_writer'],logical_resident_bytes=c['writers']*c['keys_per_writer']*c['key_bytes'],replicated_payload_resident_bytes=2*c['writers']*c['keys_per_writer']*c['key_bytes'],max_parallel_processes=16,max_individual_RSS_bytes=512*MIB)))
         return 0
     if not bindings_ready(c):raise ValueError('unbound_sdk_or_image_contract')
     if args.worker:
@@ -184,12 +258,15 @@ def main():
     started=time.monotonic();work_deadline=started+760;cleanup_deadline=started+865
     report=dict(status='RUNNING',run_id=c['run_id'],groups=[],capacity={},cgroup_highwater_before=h.cgroup_highwater())
     writers=[];readers=[];joined_writers=False
-    sdk,_=h.load_sdk(c)
+    total_keys=c['writers']*c['keys_per_writer']
+    sdk,identity=load_sdk(c,checkpoint_import=c['profile']=='resident_64GiB')
+    report['controller_sdk']=identity
+    if c['profile']=='resident_64GiB':report['spi_smoke']=spi_smoke(c)
     with h.new_client(sdk)as observer:
         probe=h.make_key(sdk,c,'observer',0,0)
         try:
             before=h.node_snapshot(observer,probe,10)
-            if sum(n['available_bytes']for n in before)<c['minimum_initial_available_bytes']:raise RuntimeError('resident_headroom')
+            if sum(n['available_bytes']for n in before)<c['minimum_initial_available_bytes'] or any(n['available_bytes']<c.get('minimum_per_node_available_bytes',0)for n in before):raise RuntimeError('resident_headroom')
             report['capacity']['before']=before
             writers=[spawn(args,folder,'writer',i)for i in range(8)]
             while not all((folder/f'writer_{i}.ready.json').exists()for i in range(8)):
@@ -210,7 +287,7 @@ def main():
             read_start=time.monotonic();readers=[spawn(args,folder,'reader',i)for i in range(8)]
             values,failed,killed=wait_all(readers,work_deadline);readers=[]
             report['groups'].append(group('resident_readers',values,failed,killed));report['read_phase_wall_seconds']=time.monotonic()-read_start
-            if failed or any(w['errors']for w in values)or sum(w['completed']for w in values)!=8192:raise RuntimeError('cold_read_failed')
+            if failed or any(w['errors']for w in values)or sum(w['completed']for w in values)!=total_keys:raise RuntimeError('cold_read_failed')
             if any(w['process'].poll()is not None for w in writers):raise RuntimeError('writer_exited_during_read')
             report['writers_alive_after_read']=True
             report['capacity']['after_read']=h.node_snapshot(observer,probe,10,require_headroom=False)
@@ -218,7 +295,7 @@ def main():
             notify(writers,'delete');delete_start=time.monotonic()
             values,failed,killed=wait_all(writers,cleanup_deadline);joined_writers=True
             report['groups'].append(group('resident_writers',values,failed,killed));report['delete_phase_wall_seconds']=time.monotonic()-delete_start
-            if failed or any(w['errors']for w in values)or sum(w.get('roots_verified_empty_and_miss',0)for w in values)!=8192:raise RuntimeError('writer_delete_failed')
+            if failed or any(w['errors']for w in values)or sum(w.get('roots_verified_empty_and_miss',0)for w in values)!=total_keys:raise RuntimeError('writer_delete_failed')
             if any(w['remaining_root_placement_hints']for w in values):raise RuntimeError('writer_placement_hints_remaining')
             phase(report,'ORIGINAL_WRITERS_ALL_ROOTS_DELETED')
             report['status']='PASS'
@@ -237,7 +314,7 @@ def main():
                 phase(report,'FINAL_CAPACITY_AFTER_CLEANUP',report['capacity']['after'])
             except Exception as error:report.update(status='FAILED',after_capacity_error=type(error).__name__)
     report['cgroup_highwater_after']=h.cgroup_highwater();report['wall_seconds']=time.monotonic()-started
-    report['scope']='32GiB retained payload/64GiB replicas on realVIP; bounded CPU test, not full-memory/1500fleet. Shared capacity includes concurrent business; metadata/allocator are not payload. No cache/main changes.'
+    report['scope']=f"{total_keys*c['key_bytes']//GIB}GiB retained payload/{2*total_keys*c['key_bytes']//GIB}GiB replicas on realVIP; bounded CPU test, not full-memory/1500fleet. Shared capacity includes concurrent business; metadata/allocator are not payload. No cache/main changes."
     atomic(folder/'summary.json',report);h.emit_report(report)
     return int(report['status']!='PASS')
 

@@ -1,5 +1,6 @@
 """Local protocol/cleanup tests; no SDK import, network, or real subprocess."""
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -111,6 +112,59 @@ class ResidentPressureTests(unittest.TestCase):
             children=[dict(process=process,index=0,log=log,output=output)]
             m.notify(children,'delete');values,failed,killed=m.wait_all(children,deadline)
             self.assertFalse(failed);self.assertFalse(killed);self.assertEqual(dict(pid=process.pid,command='delete'),values[0])
+
+    def test_64_profile_requires_exact_limits_and_checkpoint_binding(self):
+        c=contract();c.update(profile='resident_64GiB',keys_per_writer=2048,minimum_initial_available_bytes=256*m.GIB,minimum_per_node_available_bytes=66*m.GIB)
+        m.validate(c)
+        for key,value in [('keys_per_writer',2047),('minimum_initial_available_bytes',128*m.GIB),('minimum_per_node_available_bytes',65*m.GIB)]:
+            wrong=copy.deepcopy(c);wrong[key]=value
+            with self.assertRaises(ValueError):m.validate(wrong)
+        c['sdk'].update(native_sha256='1'*64,client_py_sha256='2'*64,wheel_sha256='3'*64)
+        c['expected_image_digest']='sha256:'+'4'*64
+        self.assertFalse(m.bindings_ready(c));c['sdk']['checkpoint_py_sha256']='5'*64;self.assertTrue(m.bindings_ready(c))
+
+    def test_checkpoint_file_hash_and_actual_parent_import_are_distinguished(self):
+        c=contract();c['profile']='resident_64GiB'
+        with tempfile.TemporaryDirectory()as temp:
+            path=Path(temp)/'checkpoint.py';path.write_text('local controlled test fixture')
+            c['sdk']['checkpoint_py_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+            sdk=SimpleNamespace(__file__=str(Path(temp)/'__init__.py'))
+            with patch.object(m.h,'load_sdk',side_effect=lambda c:(sdk,{})),patch.object(m.importlib,'import_module',return_value=SimpleNamespace(__file__=str(path)))as imported:
+                _,identity=m.load_sdk(c);self.assertEqual('installed_file_sha256',identity['checkpoint_identity_method']);self.assertFalse(imported.called)
+                _,identity=m.load_sdk(c,checkpoint_import=True);self.assertEqual('direct_imported_module_sha256',identity['checkpoint_identity_method']);self.assertEqual(1,imported.call_count)
+                c['sdk']['checkpoint_py_sha256']='0'*64
+                with self.assertRaisesRegex(RuntimeError,'checkpoint_module_identity'):m.load_sdk(c)
+
+    def test_cold_spi_head_cannot_fetch_payload_leaf(self):
+        for bad_head in (False,True):
+            state=dict(data=None,created=0,cleaned=False,closed=[])
+            class Missing(Exception):pass
+            class Key:
+                def __init__(self,value):self.value=value
+                def hash(self):return self.value
+            class Backend:
+                def __init__(self,*a,**k):
+                    self.index=state['created'];state['created']+=1
+                    self._client=SimpleNamespace(_call=lambda nodes,requests,deadline:[SimpleNamespace(data=b'metadata')for r in requests],list_files=lambda key:[],get=lambda key:None)
+                def _key(self,name,metadata=False):return Key('metadata'if metadata else'root')
+                def put(self,name,data):state['data']=data;return SimpleNamespace(size_bytes=len(data))
+                def close(self):state['closed'].append(self.index)
+                def head(self,name):
+                    if state['data']is None:return None
+                    self._client._call([], [SimpleNamespace(action=1,key_hash='payload'if bad_head else'metadata')],0)
+                    return SimpleNamespace(size_bytes=len(state['data']))
+                def get(self,name):
+                    if state['data']is None:raise Missing()
+                    return state['data']
+                def delete(self,names):state['data']=None;return 1
+                def on_session_complete(self,name):state['cleaned']=True;state['data']=None
+            fake=SimpleNamespace(NaviSchedCacheCheckpointBackend=Backend,core=SimpleNamespace(_Action=SimpleNamespace(GET=1)),CheckpointNotFoundError=Missing,__file__=m.__file__)
+            with patch.object(m.importlib,'import_module',return_value=fake):
+                if bad_head:
+                    with self.assertRaisesRegex(RuntimeError,'spi_head_payload_GET'):m.spi_smoke(contract())
+                else:
+                    result=m.spi_smoke(contract());self.assertEqual('PASS',result['status']);self.assertTrue(result['writer_closed_before_new_reader']);self.assertEqual(0,result['cold_head_RPC_observation']['payload_leaf_GET_requests']);self.assertGreater(result['cold_head_RPC_observation']['metadata_GET_reply_bytes'],0)
+            self.assertEqual(2,state['created']);self.assertTrue(state['cleaned']);self.assertEqual([0,1],state['closed'])
 
     def test_atomic_evidence_is_private(self):
         with tempfile.TemporaryDirectory()as temp:
