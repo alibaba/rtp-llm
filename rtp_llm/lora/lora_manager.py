@@ -5,7 +5,6 @@ from typing import Any, Dict, Optional
 from rtp_llm.async_decoder_engine.base_engine import BaseEngine
 from rtp_llm.async_decoder_engine.rpc_engine import LanguageCppEngine
 from rtp_llm.lora.lora_exception import LoraCountException, LoraException
-from rtp_llm.model_loader.loader import ModelLoader
 from rtp_llm.utils.time_util import Timer
 
 
@@ -15,7 +14,7 @@ class LoraManager:
 
     engine_: BaseEngine
     lora_cpp_wrapper_: Any
-    weights_loader_: ModelLoader
+    weights_loader_: Any
 
     def __init__(
         self, engine: BaseEngine, max_lora_model_size: int = -1, local_rank: int = 0
@@ -26,7 +25,6 @@ class LoraManager:
         self.device: str = f"cuda:{local_rank}"
         assert isinstance(self.engine_, LanguageCppEngine)
         self.lora_cpp_wrapper_ = self.engine_.rtp_llm_op_.ft_op
-        assert isinstance(self.engine_.model.model_weights_loader, ModelLoader)
         self.weights_loader_ = self.engine_.model.model_weights_loader
         with Timer() as timer:
             model_lora_infos = self.engine_.model.model_config.lora_infos

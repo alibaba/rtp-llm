@@ -19,6 +19,16 @@ def make_engine_config(sp_type, pp_size, pp_rank):
             tp_rank=1,
             dp_size=1,
             dp_rank=0,
+            ep_size=1,
+            ep_rank=0,
+            world_size=2 * pp_size,
+            local_world_size=2 * pp_size,
+            world_rank=pp_rank * 2 + 1,
+            prefill_cp_config=None,
+            get_attn_tp_size=lambda: 2,
+            get_attn_tp_rank=lambda: 1,
+            get_ffn_tp_size=lambda: 2,
+            get_ffn_tp_rank=lambda: 1,
             pp_stage_layer_counts=[2, 3, 2] if pp_size > 1 else [],
         ),
         sp_config=SimpleNamespace(type=sp_type, gen_num_per_cycle=2),
@@ -27,6 +37,7 @@ def make_engine_config(sp_type, pp_size, pp_rank):
             model_warm_up=False,
             max_generate_batch_size=8,
             use_batch_decode_scheduler=False,
+            reserve_runtime_mem_mb=0,
         ),
         load_config=SimpleNamespace(
             load_method="auto",
@@ -63,6 +74,15 @@ class DraftModelLoadingTest(unittest.TestCase):
                     num_layers=12,
                     max_seq_len=128,
                     model_name="target",
+                    is_mtp=False,
+                    ptuning_path="",
+                    phy2log_path="",
+                    lora_infos={},
+                    eplb_config=None,
+                    expert_num=0,
+                    moe_style=0,
+                    moe_layer_index=[],
+                    quant_config=None,
                     attn_config=SimpleNamespace(tokens_per_block=16),
                     to_string=lambda: "target",
                 )
@@ -100,6 +120,40 @@ class DraftModelLoadingTest(unittest.TestCase):
                     engine.parallelism_config.pp_stage_layer_counts, expected
                 )
 
+    def test_legacy_eagle3_draft_options_select_eagle3_execution(self):
+        for model_type in ("qwen_3_moe_eagle3", "qwen_3_moe-mtp"):
+            for strategy in (
+                SpeculativeType.MTP,
+                SpeculativeType.EAGLE,
+                SpeculativeType.EAGLE3,
+            ):
+                with self.subTest(model_type=model_type, strategy=strategy):
+                    engine = make_engine_config(strategy, 1, 0)
+                    sp = engine.sp_config
+                    sp.model_type, sp.checkpoint_path, sp.quantization = (
+                        model_type,
+                        "draft",
+                        None,
+                    )
+                    engine.profiling_debug_logging_config = MagicMock()
+                    model_cls = MagicMock()
+                    target = SimpleNamespace(max_seq_len=128, is_mtp=False)
+                    with patch.object(
+                        ModelFactory, "get_model_cls", return_value=model_cls
+                    ), patch("rtp_llm.model_factory.build_model_config"), patch.object(
+                        ModelFactory, "_setup_eagle3_configs"
+                    ) as configure:
+                        draft = ModelFactory.create_propose_model_config(
+                            engine, target, ModelArgs()
+                        )
+                    self.assertEqual(sp.type, SpeculativeType.EAGLE3)
+                    configure.assert_called_once_with(
+                        target, draft, engine.parallelism_config
+                    )
+        sp.model_type = "other_draft"
+        with self.assertRaisesRegex(ValueError, "qwen_3_moe_eagle3 requires"):
+            ModelFactory.create_propose_model_config(engine, target, ModelArgs())
+
     def test_factory_sets_draft_role_before_building_config(self):
         for sp_type in (
             SpeculativeType.MTP,
@@ -131,7 +185,10 @@ class DraftModelLoadingTest(unittest.TestCase):
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
                 target_config = SimpleNamespace(
-                    num_layers=7, max_seq_len=128, eplb_config=SimpleNamespace()
+                    num_layers=7,
+                    max_seq_len=128,
+                    is_mtp=False,
+                    eplb_config=SimpleNamespace(),
                 )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls
@@ -177,12 +234,12 @@ class DraftModelLoadingTest(unittest.TestCase):
                 (1, 0, "scratch", "scratch", False),
                 (3, 0, "fastsafetensors", None, False),
                 (3, 1, "fastsafetensors", None, False),
-                (3, 2, "auto", "scratch", False),
-                (3, 2, "fastsafetensors", "scratch", False),
+                (3, 2, "auto", "auto", False),
+                (3, 2, "fastsafetensors", "fastsafetensors", False),
                 (3, 2, "scratch", "scratch", False),
                 (1, 0, "auto", "auto", True),
                 (3, 1, "auto", None, True),
-                (3, 2, "auto", "scratch", True),
+                (3, 2, "auto", "auto", True),
             ):
                 with self.subTest(
                     sp_type=sp_type,
@@ -201,6 +258,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                     target_config = SimpleNamespace(
                         max_seq_len=128,
                         gen_num_per_cycle=2,
+                        is_mtp=False,
                         eplb_config=SimpleNamespace(),
                     )
                     draft_config = SimpleNamespace(
@@ -260,8 +318,8 @@ class DraftModelLoadingTest(unittest.TestCase):
                     "rtp_llm.model_factory.configure_warmup"
                 ):
                     propose = ModelFactory.get_sp_model(
-                        SimpleNamespace(),
-                        SimpleNamespace(model_type=model_type),
+                        SimpleNamespace(is_mtp=False),
+                        SimpleNamespace(model_type=model_type, is_mtp=True),
                         engine_config,
                     )
                 self.assertIsNone(propose)
@@ -305,17 +363,41 @@ class DraftModelLoadingTest(unittest.TestCase):
                         task_type=TaskType.LANGUAGE_MODEL,
                         num_layers=2,
                         is_mtp=is_mtp,
+                        ptuning_path="",
+                        phy2log_path="",
+                        lora_infos={},
+                        eplb_config=None,
+                        expert_num=0,
+                        moe_style=0,
+                        moe_layer_index=[],
+                        quant_config=None,
                     )
-                    model.parallelism_config = SimpleNamespace(pp_size=pp_size)
+                    model.parallelism_config = SimpleNamespace(
+                        pp_size=pp_size,
+                        pp_rank=0,
+                        tp_size=1,
+                        tp_rank=0,
+                        dp_size=1,
+                        dp_rank=0,
+                        ep_size=1,
+                        ep_rank=0,
+                        world_size=pp_size,
+                        local_world_size=pp_size,
+                        world_rank=0,
+                        prefill_cp_config=None,
+                        get_attn_tp_size=lambda: 1,
+                        get_attn_tp_rank=lambda: 0,
+                        get_ffn_tp_size=lambda: 1,
+                        get_ffn_tp_rank=lambda: 0,
+                    )
                     model.hw_kernel_config = SimpleNamespace(enable_cuda_graph=False)
                     self.assertEqual(model.support_pp(), supports_pp)
                     # Drafts run in full on the last stage and are not PP-partitioned.
                     reject = pp_size > 1 and not is_mtp and not supports_pp
                     with patch.object(
                         model, "_init_custom_module", return_value=None
-                    ), patch.object(
-                        model,
-                        "create_model_loader",
+                    ), patch(
+                        "rtp_llm.models.direct_checkpoint.load_owned_model",
                         side_effect=RuntimeError("reached loader"),
                     ) as loader:
                         expected = (
@@ -325,22 +407,50 @@ class DraftModelLoadingTest(unittest.TestCase):
                         )
                         with self.assertRaisesRegex(Exception, expected):
                             model.load()
+                        if reject:
+                            loader.assert_not_called()
+                        else:
+                            loader.assert_called_once_with(model, publish_runtime=True)
+
     def test_dflash_rejects_pp_gt_1_before_weight_loading(self):
         from rtp_llm.models.qwen_3_dflash import Qwen3DFlash
 
         target_config = SimpleNamespace(
             hidden_size=64,
             vocab_size=128,
+            input_vocab_size=128,
             data_type="bf16",
             enable_fp32_lm_head=False,
             normalize_lm_head_weight=True,
+            logit_scale=1.0,
             enable_output_vocab_pruning=False,
             output_vocab_ids=None,
+            output_vocab_padded_size=0,
+            is_mtp=False,
+            ptuning_path="",
+            phy2log_path="",
         )
         draft_config = SimpleNamespace(**vars(target_config))
         target = SimpleNamespace(
             model_config=target_config,
-            parallelism_config=SimpleNamespace(pp_size=1),
+            parallelism_config=SimpleNamespace(
+                pp_size=1,
+                pp_rank=0,
+                tp_size=1,
+                tp_rank=0,
+                dp_size=1,
+                dp_rank=0,
+                ep_size=1,
+                ep_rank=0,
+                world_size=1,
+                local_world_size=1,
+                world_rank=0,
+                prefill_cp_config=None,
+                get_attn_tp_size=lambda: 1,
+                get_attn_tp_rank=lambda: 0,
+                get_ffn_tp_size=lambda: 1,
+                get_ffn_tp_rank=lambda: 0,
+            ),
         )
         self.assertEqual(
             Qwen3DFlash.speculative_weight_alias_names(target, draft_config),
@@ -348,13 +458,85 @@ class DraftModelLoadingTest(unittest.TestCase):
         )
         pipelined = SimpleNamespace(
             model_config=target_config,
-            parallelism_config=SimpleNamespace(pp_size=2),
+            parallelism_config=SimpleNamespace(
+                pp_size=2,
+                pp_rank=0,
+                tp_size=1,
+                tp_rank=0,
+                dp_size=1,
+                dp_rank=0,
+                ep_size=1,
+                ep_rank=0,
+                world_size=2,
+                local_world_size=2,
+                world_rank=0,
+                prefill_cp_config=None,
+                get_attn_tp_size=lambda: 1,
+                get_attn_tp_rank=lambda: 0,
+                get_ffn_tp_size=lambda: 1,
+                get_ffn_tp_rank=lambda: 0,
+            ),
         )
         # W.embedding only lives on PP stage 0; the last-stage owner cannot
         # serve the alias, so the borrow must fail at config time with an
         # actionable message instead of a bare KeyError during weight loading.
         with self.assertRaisesRegex(ValueError, "pp_size=1 only"):
             Qwen3DFlash.speculative_weight_alias_names(pipelined, draft_config)
+
+    def test_dspark_torchspec_head_and_explicit_embedding_loans_agree(self):
+        from rtp_llm.models.qwen_3_dspark import Qwen3DSpark
+
+        raw = {
+            "vocab_size": 8,
+            "mask_token_id": 7,
+            "aux_hidden_state_layer_ids": [1],
+            "markov_rank": 2,
+            "lm_head_source": "target",
+            "dspark_shared_target_weights": ["embedding"],
+        }
+        draft = SimpleNamespace(
+            hidden_size=4,
+            data_type="bf16",
+            enable_fp32_lm_head=False,
+            normalize_lm_head_weight=False,
+            enable_output_vocab_pruning=False,
+            output_vocab_ids=(),
+            output_vocab_padded_size=0,
+            is_mtp=True,
+            _dspark_shared_target_weights=None,
+            dspark_share_target_lm_head=False,
+            attn_config=SimpleNamespace(),
+        )
+        target = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hidden_size=4,
+                input_vocab_size=8,
+                vocab_size=8,
+                is_mtp=False,
+                data_type="bf16",
+                enable_fp32_lm_head=False,
+                normalize_lm_head_weight=False,
+                enable_output_vocab_pruning=False,
+                output_vocab_ids=(),
+                output_vocab_padded_size=0,
+            ),
+            py_model=object(),
+            weight=SimpleNamespace(
+                get_global_weight_or_none={"embedding": object(), "lm_head": object()}.get
+            ),
+        )
+        with patch("rtp_llm.models.qwen_3_dspark.get_config_from_path", return_value=raw), patch.object(
+            Qwen3DSpark, "_create_config_from_json", return_value=draft
+        ):
+            parsed = Qwen3DSpark._create_config("test-checkpoint")
+            self.assertTrue(parsed.dspark_share_target_lm_head)
+            self.assertEqual(
+                Qwen3DSpark.speculative_weight_alias_names(target, parsed),
+                ("embedding", "lm_head"),
+            )
+            raw.update(lm_head_source="checkpoint", dspark_shared_target_weights=["lm_head"])
+            with self.assertRaisesRegex(ValueError, "lm_head_source"):
+                Qwen3DSpark._create_config("test-checkpoint")
 
 
 if __name__ == "__main__":

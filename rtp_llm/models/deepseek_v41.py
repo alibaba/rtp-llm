@@ -1,22 +1,12 @@
-"""DeepSeek V4.1 Flash configuration and checkpoint weight descriptors."""
+"""DeepSeek V4.1 Flash configuration and model registration."""
 
 import json
 import os
 
-import torch
-
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
-from rtp_llm.model_loader.weight_module import AtomicWeight
-from rtp_llm.models.deepseek_v4 import (
-    DeepSeekV4,
-    DeepSeekV4DSpark,
-    DeepSeekV4DSparkWeight,
-    DeepSeekV4Weight,
-)
-from rtp_llm.ops import HybridAttentionType
-from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, sp_id
+from rtp_llm.models.deepseek_v4 import DeepSeekV4, DeepSeekV4DSpark
+
 
 _V41_MOE_LAYOUT_ENV = (
     "DSV4_MOE_STRATEGY",
@@ -27,81 +17,10 @@ _V41_MOE_LAYOUT_ENV = (
 )
 
 
-class DeepSeekV41Weight(DeepSeekV4Weight):
-    resident_weights_env_vars = (
-        DeepSeekV4Weight.resident_weights_env_vars + _V41_MOE_LAYOUT_ENV
-    )
-
-    def _process_meta(self, meta_dict, weight_keys):
-        super()._process_meta(meta_dict, weight_keys)
-        self._has_vision_router_bias = any(
-            key.endswith(".ffn.gate.bias_vl") for key in weight_keys
-        )
-
-    def _build_router(self, layer_id):
-        weights = super()._build_router(layer_id)
-        if self._has_vision_router_bias:
-            weights.append(
-                AtomicWeight(
-                    W.v4_router_bias_vl,
-                    [CkptWeightInfo(self._key("ffn.gate.bias_vl"), identity)],
-                    identity,
-                    data_type=torch.float32,
-                )
-            )
-        return weights
-
-    def _get_hf_layer_weight_info(self, layer_id):
-        # Reuse V4's common projections/MoE/mHC, whose checkpoint names match.
-        # Ratios 1/2 deliberately do not enter V4's 4/128 compressor builders.
-        weights = super()._get_hf_layer_weight_info(layer_id)
-        config = self.model_config.deepseek_v41_config
-        if layer_id in config["kv_source_layer_ids"]:
-            compressor = [
-                (W.v4_compressor_wkv, "wkv.weight"),
-                (W.v4_compressor_norm, "norm.weight"),
-            ]
-            if self._compress_ratio(layer_id) == 2:
-                compressor.append((W.v4_compressor_wgate, "wgate.weight"))
-            for name, suffix in compressor:
-                weights.append(
-                    AtomicWeight(
-                        name,
-                        [
-                            CkptWeightInfo(
-                                self._key(f"attn.compressor.{suffix}"), identity
-                            )
-                        ],
-                        identity,
-                        data_type=torch.bfloat16,
-                    )
-                )
-            for name, suffix in (
-                (W.v41_indexer_wk, "wk.weight"),
-                (W.v41_indexer_k_norm, "k_norm.weight"),
-            ):
-                weights.append(
-                    AtomicWeight(
-                        name,
-                        [CkptWeightInfo(self._key(f"attn.indexer.{suffix}"), identity)],
-                        identity,
-                        data_type=torch.bfloat16,
-                    )
-                )
-        if layer_id in config["index_source_layer_ids"]:
-            weights += self._build_indexer(layer_id)
-        # Engram tables and projection are loaded by the host-memory Engram
-        # module. Declaring the 196 GB tables here would copy them to every GPU.
-        return weights
-
-    def _get_weight_info(self):
-        info = super()._get_weight_info()
-        obsolete_head = {W.v4_hc_head_base, W.v4_hc_head_fn, W.v4_hc_head_scale}
-        info.weights = [w for w in info.weights if w.name not in obsolete_head]
-        return info
-
-
 class DeepSeekV41(DeepSeekV4):
+    resident_weights_env_vars = (
+        DeepSeekV4.resident_weights_env_vars + _V41_MOE_LAYOUT_ENV
+    )
 
     @classmethod
     def _create_config(cls, ckpt_path):
@@ -143,72 +62,6 @@ class DeepSeekV41(DeepSeekV4):
 
         configure_v41_kv_cache(model_config, kv_cache_config)
 
-    def _create_python_model(self):
-        from rtp_llm.models_py.model_desc.deepseek_v41_model import DeepSeekV41Model
-        from rtp_llm.models_py.modules.dsv41.engram_distributed import process_runtime
-
-        self.py_model = DeepSeekV41Model(
-            self.model_config,
-            self.parallelism_config,
-            self.weight,
-            self.moe_config,
-            max_generate_batch_size=self.max_generate_batch_size,
-            fmha_config=self.fmha_config,
-            py_hw_kernel_config=self.hw_kernel_config,
-            engram_runtime=process_runtime,
-        )
-        # The native engine sizes its KV cache after model creation. Keep the
-        # target's workspace live across sizing, including without warmup.
-        self.py_model.initialize_prefill_cp_collectives(torch.device(self.device))
-
-    @staticmethod
-    def get_weight_cls():
-        return DeepSeekV41Weight
-
-
-class DeepSeekV41DSparkWeight(DeepSeekV4DSparkWeight):
-    resident_weights_env_vars = (
-        DeepSeekV4DSparkWeight.resident_weights_env_vars + _V41_MOE_LAYOUT_ENV
-    )
-
-    def _get_weight_info(self):
-        info = super()._get_weight_info()
-        obsolete_head = {W.v4_hc_head_base, W.v4_hc_head_fn, W.v4_hc_head_scale}
-        info.weights = [w for w in info.weights if w.name not in obsolete_head]
-        # The new checkpoint renamed the Markov embedding and projection.
-        for weight in info.weights:
-            if weight.name == W.dspark_markov_w1:
-                weight.weights = [
-                    CkptWeightInfo(
-                        f"mtp.{self._num_layers - 1}.markov_head.embed.weight", identity
-                    )
-                ]
-            elif weight.name == W.dspark_markov_w2:
-                weight.weights = [
-                    CkptWeightInfo(
-                        f"mtp.{self._num_layers - 1}.markov_head.head.weight", identity
-                    )
-                ]
-        try:
-            confidence_enabled = self.model_config.dspark_confidence_enabled
-        except AttributeError:
-            confidence_enabled = False
-        if confidence_enabled and not self.prefill_commit_only:
-            info.weights.append(
-                AtomicWeight(
-                    W.dspark_confidence_head,
-                    [
-                        CkptWeightInfo(
-                            f"mtp.{self._num_layers - 1}.confidence_head.proj.weight",
-                            identity,
-                        )
-                    ],
-                    identity,
-                    data_type=torch.float32,
-                )
-            )
-        return info
-
 
 class DeepSeekV41DSpark(DeepSeekV41, DeepSeekV4DSpark):
     @classmethod
@@ -233,25 +86,6 @@ class DeepSeekV41DSpark(DeepSeekV41, DeepSeekV4DSpark):
         )
         config.deepseek_v41_config = text
         return config
-
-    def _create_python_model(self):
-        from rtp_llm.models_py.model_desc.deepseek_v41_dspark_model import (
-            DeepSeekV41DSparkModel,
-        )
-
-        self.py_model = DeepSeekV41DSparkModel(
-            self.model_config,
-            self.parallelism_config,
-            self.weight,
-            self.moe_config,
-            max_generate_batch_size=self.max_generate_batch_size,
-            fmha_config=self.fmha_config,
-            py_hw_kernel_config=self.hw_kernel_config,
-        )
-
-    @staticmethod
-    def get_weight_cls():
-        return DeepSeekV41DSparkWeight
 
 
 register_model("deepseek_v41", DeepSeekV41, ["DeepseekV41ForCausalLM"])

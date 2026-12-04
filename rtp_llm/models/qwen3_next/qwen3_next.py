@@ -8,37 +8,11 @@ from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.base_model import BaseModel
 from rtp_llm.models.hybrid_kv_cache import build_hybrid_kv_cache_spec_descs
 from rtp_llm.models.mrope_utils import apply_mrope_section
-from rtp_llm.models.qwen3_next.qwen3_next_weight import (
-    Qwen3NextWeight,
-    Qwen35DenseWeight,
-    Qwen35MoeWeight,
-)
 from rtp_llm.ops import DataType, HybridAttentionType, KVCacheSpecType, TaskType
 
 
 class Qwen3NextBase(BaseModel):
     _model_config_cls = ModelConfig
-
-    def _create_python_model(self):
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        moe_config = self.moe_config
-        max_generate_batch_size = self.max_generate_batch_size
-
-        from rtp_llm.models_py.model_desc.qwen3_next import Qwen3NextModel
-
-        self.py_model = Qwen3NextModel(
-            model_config,
-            parallelism_config,
-            self.weight,
-            moe_config,
-            max_generate_batch_size=max_generate_batch_size,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
-        )
-        return self.py_model
 
     def support_cuda_graph(self) -> bool:
         return True
@@ -189,10 +163,6 @@ class Qwen3NextBase(BaseModel):
 
 
 class Qwen3Next(Qwen3NextBase):
-    @staticmethod
-    def get_weight_cls():
-        return Qwen3NextWeight
-
     @classmethod
     def _parse_rope_config(cls, config_json: dict, config: ModelConfig):
         config.attn_config.rope_config.style = 1
@@ -210,10 +180,6 @@ class Qwen35Moe(Qwen3NextBase):
         # GDN prefill skips null historical checkpoint slots. Decode and verify
         # require the cache manager to retain active and speculative state slots.
         config.linear_attention_config.supports_history_state_reclaim = True
-
-    @staticmethod
-    def get_weight_cls():
-        return Qwen35MoeWeight
 
     @classmethod
     def _preprocess_config_json(cls, config_json: dict) -> dict:
@@ -296,52 +262,8 @@ class Qwen35Moe(Qwen3NextBase):
 
         config.mm_related_params.config["ckpt_path"] = config.ckpt_path
 
-    def _py_model_class(self):
-        from rtp_llm.models_py.model_desc.qwen3_next import Qwen35Model
-
-        return Qwen35Model
-
-    def _create_python_model(self):
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        moe_config = self.moe_config
-        max_generate_batch_size = self.max_generate_batch_size
-
-        from rtp_llm.models_py.utils.arch import (
-            get_device_type,
-            is_cuda,
-            is_hip,
-            is_ppu,
-        )
-
-        # Per-model allowlist: a device belongs here once it has the attention,
-        # MoE and MRoPE impls Qwen35Model needs. Naming the device in the message
-        # keeps it truthful as the list grows.
-        if not is_cuda() and not is_hip() and not is_ppu():
-            raise RuntimeError(
-                "Qwen3Next has no python-model implementation for "
-                f"{get_device_type().name}"
-            )
-
-        self.py_model = self._py_model_class()(
-            model_config,
-            parallelism_config,
-            self.weight,
-            moe_config,
-            max_generate_batch_size=max_generate_batch_size,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
-        )
-        return self.py_model
-
 
 class Qwen35Dense(Qwen35Moe):
-    @staticmethod
-    def get_weight_cls():
-        return Qwen35DenseWeight
-
     @classmethod
     def _parse_moe_config(cls, config_json: Dict[str, Any], config: ModelConfig):
         config.inter_size = config_json["intermediate_size"]

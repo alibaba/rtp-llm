@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 from rtp_llm.config.py_config_modules import VitConfig
@@ -162,9 +162,21 @@ class ModelConfig(CppModelConfig):
     _replicated_extra_weight_bytes: float = 0.0
     _extra_weight_param_count: int = 0
 
+    # Static defaults for optional model metadata.
+    _checkpoint_num_layers_before_override: Optional[int] = None
+    _dspark_shared_target_weights: Optional[Tuple[str, ...]] = None
+    checkpoint_intermediate_size: Optional[int] = None
+    eplb_attention_only: bool = False
+    model_path: str = ""
+    linear_attn_norm_activation: Optional[str] = None
+
     # Python-only fields that are allowed to be set
     _python_fields = {
         "is_mtp",
+        "checkpoint_intermediate_size",
+        "eplb_attention_only",
+        "model_path",
+        "linear_attn_norm_activation",
         "is_deepseek_v41",
         "deepseek_v41_config",
         "dspark_noise_token_id",
@@ -832,6 +844,7 @@ class ModelConfig(CppModelConfig):
         self.model_name: str = (
             ""  # Model name (also set to engine_config.runtime_config.model_name)
         )
+        self.phy2log_path: str = ""  # Optional expert placement file, also for offline export.
         self.lora_infos: Dict[str, str] = {}  # Python-only (C++ lora code removed)
 
         # Model architecture fields
@@ -1008,7 +1021,9 @@ class ModelConfig(CppModelConfig):
                 except ValueError:
                     if not quant_config:
                         raise
-            supported_models = getattr(requested, "supported_model_types", None)
+            supported_models = (
+                requested.supported_model_types if requested is not None else None
+            )
             if supported_models and self.model_type not in supported_models:
                 raise ValueError(
                     f"Requested quantization is only valid for {', '.join(supported_models)}"
@@ -1062,8 +1077,7 @@ class ModelConfig(CppModelConfig):
         elif (
             quant_config
             and isinstance(quant_config, ModelOptFp4Config)
-            and getattr(quant_config, "hybrid_attn_quant_method", None)
-            == "FP8_PER_BLOCK"
+            and quant_config.hybrid_attn_quant_method == "FP8_PER_BLOCK"
         ):
             original_data_type = data_type
             data_type = WEIGHT_TYPE.BF16
@@ -1265,6 +1279,13 @@ def apply_layer_num_override(model_config: ModelConfig, num_layers: int) -> None
         layer_id for layer_id in model_config.moe_layer_index if layer_id < num_layers
     ]
     model_config.kv_cache_spec_descs = []
+    # Keep the original bound so a direct checkpoint owner can distinguish
+    # explicitly pruned decoder layers from invalid checkpoint layer indices.
+    if (
+        num_layers < old_num_layers
+        and model_config._checkpoint_num_layers_before_override is None
+    ):
+        model_config._checkpoint_num_layers_before_override = old_num_layers
     model_config.num_layers = num_layers
 
 

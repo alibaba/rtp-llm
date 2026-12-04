@@ -48,6 +48,7 @@ py_library(
         "//rtp_llm:ops",
         "//rtp_llm:utils",
         "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:new_weight_loader",
         "//rtp_llm/model_loader:loader",
         "//rtp_llm:device",
         "//rtp_llm:rtp_llm_frontend_lib",

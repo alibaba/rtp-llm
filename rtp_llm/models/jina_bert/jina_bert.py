@@ -1,6 +1,5 @@
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.bert import Bert
-from rtp_llm.models.jina_bert.jina_bert_weight import JinaBertWeightInfo
 
 # jina bert相比于bert有3点区别
 """
@@ -19,10 +18,6 @@ class JinaBert(Bert):
         config.has_positional_encoding = False
         config.qk_norm = True
         return config
-
-    @staticmethod
-    def get_weight_cls():
-        return JinaBertWeightInfo
 
 
 register_model("jina_bert_code", JinaBert, [], ["jinaai/jina-bert-v2-qk-post-norm"])

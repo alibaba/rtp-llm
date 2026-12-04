@@ -15,7 +15,6 @@ from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Moe
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     build_qwen4_exp_kv_cache_spec_descs,
 )
-from rtp_llm.models.qwen4_exp.qwen4_exp_weight import Qwen4ExpWeight
 from rtp_llm.ops import HybridAttentionType
 
 _LAYER_TYPE_TO_HYBRID_ATTENTION: Dict[str, HybridAttentionType] = {
@@ -40,10 +39,6 @@ class Qwen4Exp(Qwen35Moe):
         if config.mm_model_config.is_multimodal:
             config.mm_model_config.include_sep_tokens = True
 
-    @staticmethod
-    def get_weight_cls():
-        return Qwen4ExpWeight
-
     def support_cuda_graph(self) -> bool:
         # Capability only; common graph settings decide capture.
         # CPU PLE rows are prepared before capture/replay.
@@ -61,30 +56,25 @@ class Qwen4Exp(Qwen35Moe):
 
     @staticmethod
     def _validate_checkpoint(config: ModelConfig) -> None:
-        if getattr(config, "_qwen4_nvfp4_source", False):
+        nvfp4 = config._qwen4_nvfp4_source
+        if not (nvfp4 or config._qwen4_fp8_source):
+            return
+        root = Path(config.ckpt_path)
+        index = json.loads((root / "model.safetensors.index.json").read_text())
+        if "is_ft_style_weight" in index and index["is_ft_style_weight"] is True:
+            raise ValueError(
+                "FT-style checkpoints (is_ft_style_weight=true) are no longer supported; "
+                "use HuggingFace checkpoints."
+            )
+        config_json = json.loads((root / "config.json").read_text())
+        if nvfp4:
             from rtp_llm.models.qwen4_exp.moe_nvfp4 import validate_nvfp4_manifest
 
-            root = Path(config.ckpt_path)
-            validate_nvfp4_manifest(
-                json.loads((root / "config.json").read_text()),
-                json.loads((root / "model.safetensors.index.json").read_text())[
-                    "weight_map"
-                ],
-            )
-            return
-        if not getattr(config, "_qwen4_fp8_source", False):
+            validate_nvfp4_manifest(config_json, index["weight_map"])
             return
         from rtp_llm.models.qwen4_exp.moe_fp8 import validate_moe_fp8_checkpoint
 
-        root = Path(config.ckpt_path)
-        config_json = json.loads((root / "config.json").read_text())
-        index = json.loads((root / "model.safetensors.index.json").read_text())
         validate_moe_fp8_checkpoint(config_json, index["weight_map"], root)
-
-    def _py_model_class(self):
-        from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
-
-        return Qwen4ExpModel
 
     @classmethod
     def _create_config_from_json(cls, ckpt_path: str, config_json: dict) -> ModelConfig:
@@ -141,8 +131,10 @@ class Qwen4Exp(Qwen35Moe):
         config.quant_config = build_qwen4_quant_config(
             config.quantization, config._qwen4_full_fp8_nvfp4
         )
-        config._qwen4_dense_storage = getattr(
-            config.quant_config, "dense_storage", "fp8"
+        config._qwen4_dense_storage = (
+            config.quant_config.dense_storage
+            if config.quant_config is not None
+            else ("fp8" if config._qwen4_full_fp8_nvfp4 else "source_bf16")
         )
         if config.quant_config is not None:
             if config.enable_fp32_lm_head:

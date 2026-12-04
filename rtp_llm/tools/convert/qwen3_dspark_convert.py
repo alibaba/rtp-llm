@@ -327,7 +327,7 @@ def convert(source_dir: str, draft_config: str, output_dir: str) -> Path:
             ],
             "unused_by_current_runtime": {
                 "confidence_keys": confidence,
-                "reason": "preserved checkpoint tensors; Qwen3DSparkWeight does not currently consume confidence_head",
+                "reason": "preserved checkpoint tensors; Qwen3DSpark does not currently consume confidence_head",
             },
         }
         (temp / "conversion-report.json").write_text(

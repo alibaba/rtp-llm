@@ -12,7 +12,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.mrope_utils import apply_mrope_section
-from rtp_llm.models.qwen_v3 import QwenV3, QWenV3Weight
+from rtp_llm.models.qwen_v3 import QwenV3
 
 if not hasattr(tl, "wrap_triton"):
 
@@ -25,28 +25,6 @@ if not hasattr(tl, "wrap_triton"):
 class QWen3_VL(QwenV3):
     def support_pp(self) -> bool:
         return False
-
-    def _create_python_model(self):
-        from rtp_llm.models_py.model_desc.qwen3vl import Qwen3VLModel
-
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        quant_config = self.model_config.quant_config
-        self.py_model = Qwen3VLModel(
-            model_config,
-            parallelism_config,
-            self.weight,
-            max_generate_batch_size=self.max_generate_batch_size,
-            quant_config=quant_config,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
-        )
-
-    @staticmethod
-    def get_weight_cls():
-        return QWenV3Weight
 
     @classmethod
     def _create_config(cls, ckpt_path: str):
