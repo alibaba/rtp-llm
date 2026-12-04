@@ -1325,6 +1325,9 @@ class _NaviSchedScheduler:
             try:
                 with state.lock:
                     state.admission_ready = True
+                    report_batch_admission = (
+                        len(state.arrived_request_ids) == len(state.request_ids)
+                    )
             finally:
                 timing["ready_ms"] = (
                     time.perf_counter_ns() - phase_started_ns
@@ -1332,13 +1335,13 @@ class _NaviSchedScheduler:
             timing["phase"] = "report"
             phase_started_ns = time.perf_counter_ns()
             try:
-                self._observer._refresh_and_report_workload(
-                    self._scheduler,
-                    added_request_ids,
-                    "admission",
-                    admitted_state=state,
-                    admitted_request_ids=(self._observer._navi_request_id(request),),
-                )
+                if report_batch_admission:
+                    self._observer._refresh_and_report_workload(
+                        self._scheduler,
+                        tuple(state.external_request_ids.values()),
+                        "admission",
+                        admitted_state=state,
+                    )
             finally:
                 timing["report_ms"] = (
                     time.perf_counter_ns() - phase_started_ns
@@ -4347,13 +4350,29 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             if timing is not None:
                 timing.finish(logger, reason, waiting_requests)
 
+    def _retire_prepared_scheduler_admissions(self) -> None:
+        # Run only after taking a fresh scheduler snapshot. Until then, keep
+        # admitted members in prepared workload so concurrent arrival snapshots
+        # retain the complete load without rebuilding it for every ADD.
+        if not self._prepared_contributions:
+            return
+        with self._prepared_workload_lock:
+            retired = [request_id for request_id in self._prepared_contributions
+                       if request_id in self._scheduled_forward_batches]
+            for request_id in retired:
+                state, contribution = self._prepared_contributions.pop(request_id)
+                self._prepared_workload.apply(contribution, -1)
+                if self._pending_forward_batches.get(request_id) is state:
+                    self._pending_forward_batches.pop(request_id, None)
+            if not self._prepared_contributions:
+                self._prepared_workload = _WorkloadAggregate()
+
     def _refresh_and_report_workload(
         self,
         scheduler,
         request_ids,
         reason,
         admitted_state=None,
-        admitted_request_ids=None,
     ) -> None:
         timing = (
             _execution_timing_probe.WorkloadReportTiming()
@@ -4371,20 +4390,7 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     workload = self._synchronize_workload_locked(scheduler, request_ids)
                     if workload is None:
                         return
-                    if admitted_state is not None:
-                        retired_request_ids = (
-                            admitted_state.request_ids
-                            if admitted_request_ids is None else admitted_request_ids
-                        )
-                        self._remove_prepared_workload(
-                            admitted_state, retired_request_ids
-                        )
-                        for request_id in retired_request_ids:
-                            if (
-                                self._pending_forward_batches.get(request_id)
-                                is admitted_state
-                            ):
-                                self._pending_forward_batches.pop(request_id, None)
+                    self._retire_prepared_scheduler_admissions()
                     reported_workload = self._workload_with_pending_admissions_locked(
                         workload
                     )
