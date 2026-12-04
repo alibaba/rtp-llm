@@ -5,7 +5,7 @@
 ## 变量和筛选
 
 - 全页只保留一个 Host 选择器，名称为 host。业务指标的 host_ip、container_ip，以及 ASI 容器资源的 ip 使用同一个选择值。应用、角色、Deployment、bucket 等维度使用既有变量，不新增缓存专用变量或独立 IP 选择器。
-- Host 的 All 内部值为正则 .*，界面选择 All 即表示通配 *。使用 Grafana 的 ${host:regex} 格式替换，单值和多值均自动转义。数据请求采用 regexp 类型 filter，表达式为 ^${host:regex}$，按 host 维度展开。
+- Host 的 All 内部值为正则 .*，界面选择 All 即表示通配 *。使用 Grafana 的 ${host:regex} 格式替换，单值和多值均自动转义。数据请求采用 regexp 类型 filter，表达式为 ^${host:regex}$。是否按 Host 分曲线取决于面板语义：总体视图聚合所选 Host，明确标注“单机”的明细和活跃主机表才按 Host 展开。
 - 业务 host_ip 与 container_ip 在缓存中都取容器地址，物理机地址另报 physical_host_ip。跨数据源映射前，必须验证应用 host_ip 与 ASI ip 的真实对应关系，不能把物理机地址当作容器地址。
 - 其他选择器的单值、多值和通配通过数据源支持的 filters 替换。可变的通配条件不得使用 literal_or 类型。对于沿用 All=None 的变量，先保留一个分组 wildcard，再放具体选择条件，避免空条件移除后丢失图例维度。
 - 同一个 tag 的重复 filters 在 KMon 中以后项覆盖前项，不表示逻辑求交。不得用它组合两个独立 IP 选择器。
@@ -14,7 +14,7 @@
 
 ## 分组和图例
 
-- 容器资源与网络指标归入同一容器资源分组，按 Host 展开。缓存图例包含应用、Host 和适用角色，一个 Host 只写一次。
+- 容器资源与网络指标归入同一容器资源分组；“容器资源与健康”汇总组默认聚合所选 Host，保留各 target 原有 sum/avg/max 和时间下采样。缓存总体图例显示真实应用及适用的 status/reason 等分组，不引用已聚合的 Host；单机详情中的 Host 只写一次。
 - KMon 旧前端不能将 regexp tags 正确映射回 target，因此使用正式 regexp filters。它对 filters 按 metric 映射，同一个 metric 的平均值、峰值或分位数须拆成独立图，避免多条查询被错标为首个 target。
 - 图例不能包含未解析的模板、缺失标签或完全相同的多条序列名称。API 响应的标签、映射后的 target 和最终图例都要验收。
 
@@ -26,7 +26,7 @@
 - 清理请求、清理失败、服务端实际回收和淘汰分别统计。失败日志记录阶段和请求身份，指标标签不加入 key 或 lineage 等高基数字段。
 - QPS 和吞吐在空闲时报告零。延迟、大小等样本指标没有操作时不伪造零。标题区分端到端耗时、RPC 批次耗时和服务端处理耗时，统一单位。
 - 原有延迟 GAUGE 是 SDK 采样均值；不能对这些均值再次求 P95/P99 并称为请求尾延迟。真实请求分布使用官方 SUMMARY：客户端 `navi_sched.cache.client_operation_latency_distribution_ms.p95/.p99`，服务端 `navi_sched.cache.operation_latency_distribution_ms.p95/.p99`，保留原有标签和毫秒单位。
-- 尾延迟面板标题为“实例 P95/P99 最大值”，查询聚合和时间下采样均使用 max，图例显示所选 Host 范围内的最大值，不平均分位数，也不称为全局 P95/P99。每个点是实例 SDK 采样窗口内的分位数在所选 Host 和绘图时间桶上的最大值；按应用、Deployment 和角色维度分组。Host 仍使用全页唯一选择器，但这些图对所选 Host 取 max，不逐 Host 展开；容器资源图和原有明细图继续按 Host 展开。
+- 尾延迟面板标题为“实例 P95/P99 最大值”，查询聚合和时间下采样均使用 max，图例显示所选 Host 范围内的最大值，不平均分位数，也不称为全局 P95/P99。每个点是实例 SDK 采样窗口内的分位数在所选 Host 和绘图时间桶上的最大值；按应用、Deployment 和角色维度分组。Host 仍使用全页唯一选择器，但这些图对所选 Host 取 max，不逐 Host 展开；容器资源汇总图同样聚合所选 Host；原有明确标注单机的明细图继续按 Host 展开。
 - SUMMARY 的 PUT/GET 尾延迟仅展示成功请求；DELETE 沿用 Key 回收请求口径，不限定返回状态。服务端 DELETE 表示一次 Key 回收请求执行耗时，可能删除多个 Chunk，不表示每个 Chunk 的回收耗时或后台 TTL/LRU 淘汰耗时。
 - 客户端尾延迟的边界是 client._report_operation 对 append/append_file、get/get_file、delete/delete_files 单次 SDK 调用的端到端计时，不是整次视频或整 Key 所有文件的耗时，也不是纯网络耗时。一次 SPI put_tensors 可能对应多次 append。服务端统计单次 RPC 请求执行阶段，不包含序列化和网络传输。SUMMARY 少于 100 个样本时使用精确样本分位数，至少 100 个样本时使用 DDSketch，约 1% 相对精度。
 - SDK FATAL 指标采样周期为 1 秒；QPS/吞吐严格在 `[start,end)` 内将每个原始点乘 1 秒后积分，不按相邻时间戳间隔推算，不用下采样均值冒充原始累计。宣称全段为 0 须证明正确 App/Host/版本范围、活跃采样覆盖和无序列截断；缺数据不等于零。GAUGE 和 QPS 各自持锁，采样可能穿过一次报告过程；不能把同秒大小均值乘同秒 QPS 强行当成精确总量。Druid count 是存储采样行数，不是 SDK 更新次数。共享服务端窗口没有请求方应用/请求身份标签时，额外流量须保留未归因，不能凭时间窗归给某个客户端。
@@ -47,11 +47,11 @@
 
 ## 缓存查询分组和可选标签
 
-缓存实例曲线至少用真实 App/Host 区分，实例分位最大值图保留真实 App，跨所选 Host 取 max。容器资源曲线仍按 Host 展开，两者不得用同一次全局 groupBy 重建混为一谈。
+缓存总体曲线保留真实 App，默认聚合所选 Host：QPS、字节和数量使用 sum；普通耗时和单次大小保留 global_avg；实例 P95/P99 使用 max。容量使用 sum；利用率为所选节点利用率的算术平均，节点预算不等时不等于总 used/总 budget。Host selector 始终保留精确过滤，不增加 client_host 或展开变量。活跃主机表、明确单机详情和无关的原 Agent 单机行维持展开。
 
-All=None 的可选选择器会被当前数据源移除。图例不得引用此时未返回的 deployment_name/hippo_role；缓存视图将这些维度 groupBy=false，保留具体值筛选，选择多个 Deployment 时聚合到所选 App/Host。App 使用仅缓存查询必要的固定 wildcard 分组 anchor，后续具体 App 约束仍必须保留并实测单选、多选及不存在的 App，防止 anchor 覆盖选择。不要把所有页面恢复一套固定 filters。
+All=None 的可选选择器会被当前数据源移除。图例不得引用此时未返回的 deployment_name/hippo_role；缓存视图将这些维度 groupBy=false，保留具体值筛选，选择多个 Deployment 时聚合到所选 App；明确单机详情才同时保留 Host。App 使用仅缓存查询必要的固定 wildcard 分组 anchor，后续具体 App 约束仍必须保留并实测单选、多选及不存在的 App，防止 anchor 覆盖选择。不要把所有页面恢复一套固定 filters。
 
-`repair_cache_query_grouping` 可对既有面板执行这一范围明确的修复，不改变量、容器或其他业务面板，不添加尚未验证的新指标。变更后逐项检查所有非固定 groupBy 维度都有真实图例字段、无占位符/同名曲线，并回读实际生效 query。发布使用当前 version 和所有 targets 的 hash 双重检查，防止覆盖并发修改。v140 的实际 filters 变更已证明只看生成器源码不能证明线上配置仍相同；此处不推断是谁或哪个进程发布。
+`repair_cache_query_grouping` 可对既有面板执行这一范围明确的修复，不改变量或其他业务面板，不添加尚未验证的新指标；仅已纳入维护范围的“Master - 容器资源与健康”汇总组同步聚合所选 Host，保持其原聚合函数。变更后逐项检查所有非固定 groupBy 维度都有真实图例字段、无占位符/同名曲线，并回读实际生效 query。发布使用当前 version 和所有 targets 的 hash 双重检查，防止覆盖并发修改。v140 的实际 filters 变更已证明只看生成器源码不能证明线上配置仍相同；此处不推断是谁或哪个进程发布。
 
 ## 公共可选选择器分组修复
 
@@ -85,6 +85,6 @@ native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 lat
 
 新版 `client_written_keys/client_written_bytes` 按完整 service/namespace/wire-tags context 汇总本进程各 Runtime 的本地绝对贡献，stop/析构注销自己的贡献。相同 Key 被多个实例跟踪可以重复计数，不能称全局去重库存或远端驻留量。这两个 STATUS 及客户端 events reporter 使用真实 `getpid()` 的 `process_id` 标签；这是新增的受控范围，不是原标准默认已有标签。客户端 QPS/吞吐、单 Key 样本、读取成功和延迟等 events 以进程区分，同进程多个 Runtime 仍共享一次计数源，不重放事件。服务端、live reporter 和 role.alive 标签保持原样。
 
-全页仍只用既有 Host，App/Host 分组下对 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
+全页仍只用既有 Host，按 App 分组，对所选 Host 及 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
 
-客户端 events 跨进程验收须同时检查实际调用日志、逐 PID wire/原始序列及原 App/Host 聚合。只看单进程 collector 或只有一个活跃 PID 的桶不能证明后端不会合并丢失。原始 QPS/字节严格按1秒积分闭合；单 Key GAUGE不从 Druid 行数或均值臆造更新次数。若不同 PID 的共享原标签事件确实缺失，保存原失败镜像/App/窗口证据后才增加受控身份，不通过新变量、改变真实事件数或调整采样来掩盖。
+客户端 events 跨进程验收须同时检查实际调用日志、逐 PID wire/原始序列及原 App 及所选 Host 范围内聚合。只看单进程 collector 或只有一个活跃 PID 的桶不能证明后端不会合并丢失。原始 QPS/字节严格按1秒积分闭合；单 Key GAUGE不从 Druid 行数或均值臆造更新次数。若不同 PID 的共享原标签事件确实缺失，保存原失败镜像/App/窗口证据后才增加受控身份，不通过新变量、改变真实事件数或调整采样来掩盖。

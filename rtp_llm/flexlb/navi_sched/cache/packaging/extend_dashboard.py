@@ -359,7 +359,7 @@ def configure_cache_filters(original):
                 prefix = target.get("alias", "").split(" / ")[0]
                 # OpenTSDB tags implicitly group by every wildcard. Use filters
                 # to aggregate selected nodes and keep only intentional dimensions.
-                grouped = {"host_ip"} if host_list else {"operation", "status", "reason", "record_type"}
+                grouped = {"host_ip"} if host_list else {"operation", "status", "reason", "record_type", "failure_reason", "navi_ec"}
                 target["filters"] = [dict(tagk=name, type="wildcard" if value == "*" else "literal_or",
                                           filter=value, groupBy=name in grouped)
                                      for name, value in sorted(tags.items())]
@@ -385,12 +385,21 @@ def repair_cache_query_grouping(original):
     following optional app filter still narrows it for concrete selections.
     """
     dashboard = copy.deepcopy(original)
-    def walk(panels):
+    def walk(panels, resource_overview=False):
         for panel in panels:
-            yield panel
-            yield from walk(panel.get("panels", []))
-    for panel in walk(dashboard.get("panels", [])):
+            overview = resource_overview or panel.get("title") == "Master - 容器资源与健康"
+            if panel.get("type") == "row" and any(word in panel.get("title", "") for word in ("单机", "详情", "明细")):
+                overview = False
+            yield panel, overview
+            yield from walk(panel.get("panels", []), overview)
+    for panel, resource_overview in walk(dashboard.get("panels", [])):
         for target in panel.get("targets", []):
+            if resource_overview:
+                for item in target.get("filters", []):
+                    if item.get("tagk") in ("host_ip", "host", "ip", "container_ip", "physical_host_ip"):
+                        item["groupBy"] = False
+                target["alias"] = " / ".join(part for part in target.get("alias", panel.get("title", "")).split(" / ")
+                                             if not any("$tag_" + tag in part for tag in ("host_ip", "host", "ip", "container_ip", "physical_host_ip")))
             if not target.get("metric", "").startswith("navi_sched.cache."):
                 continue
             filters = target.get("filters", [])
@@ -398,10 +407,13 @@ def repair_cache_query_grouping(original):
                        and item.get("groupBy") for item in filters):
                 filters.insert(0, dict(tagk="hippo_app", type="wildcard", filter="*", groupBy=True))
             target["filters"] = filters
-            # These optional dimensions remain selectors, but the cache views
-            # aggregate them into the selected app/host rather than naming them.
+            # Cache overview curves aggregate selected Hosts, matching the
+            # scheduler's aggregate views. The existing Host filter stays exact;
+            # only the active-host detail table deliberately expands addresses.
             for item in filters:
-                if item.get("tagk") in ("deployment_name", "hippo_role", "container_ip", "physical_host_ip"):
+                if item.get("tagk") == "hippo_app":
+                    item["groupBy"] = True
+                if item.get("tagk") in ("deployment_name", "hippo_role", "host_ip", "host", "ip", "container_ip", "physical_host_ip"):
                     item["groupBy"] = False
             summary = target.get("cache_instance_percentile", False)
             if summary:
@@ -412,14 +424,22 @@ def repair_cache_query_grouping(original):
             # grouping; their selectors keep working when chosen explicitly.
             alias = " / ".join(part for part in target.get("alias", panel["title"]).split(" / ")
                                if not any("$tag_" + name in part for name in
-                                          ("deployment_name", "hippo_role", "container_ip", "physical_host_ip")))
+                                          ("deployment_name", "hippo_role", "host_ip", "host", "ip", "container_ip", "physical_host_ip")))
             if summary:
                 alias = target["cache_percentile_label"] + " / 所选 Host 最大值"
             if "$tag_hippo_app" not in alias:
                 alias += " / $tag_hippo_app"
-            if not summary and "$tag_host_ip" not in alias:
-                alias += " / $tag_host_ip"
             target["alias"] = alias
+        if resource_overview and panel.get("targets"):
+            description = "容器资源与网络汇总所选 Host，不逐 IP 绘制；Host 筛选和应用/角色分组仍生效。各 target 原有 sum/avg/max 及时间下采样保持不变；max 表示所选节点的最大值，不代表集群总量。"
+            if description not in panel.get("description", ""):
+                panel["description"] = panel.get("description", "") + "\n" + description
+        if any(target.get("metric", "").startswith("navi_sched.cache.") for target in panel.get("targets", [])):
+            description = "主图按应用及有意义的状态/原因汇总所选 Host，Host 筛选仍限定查询范围，默认不按 IP 分曲线。QPS、字节和计数沿用 sum；普通耗时/大小沿用 global_avg 的 SDK 样本均值口径；实例 P95/P99 沿用 max，不是全局请求分位数。"
+            if any(target.get("metric") == "navi_sched.cache.utilization_pct" for target in panel.get("targets", [])):
+                description += "缓存利用率是所选 Host 节点利用率的算术平均；预算不同时不等于总 used/总 budget 的加权利用率。"
+            if description not in panel.get("description", ""):
+                panel["description"] = panel.get("description", "") + "\n" + description
     return dashboard
 
 
@@ -500,6 +520,7 @@ def standardize_dashboard(original):
     for panel in walk(dashboard["panels"]):
         for target in panel.get("targets", []):
             filters = target.get("filters", [])
+            previous_grouping = {item["tagk"]: item.get("groupBy", True) for item in filters}
             if filters and all(item.get("type") in ("literal_or", "wildcard") for item in filters):
                 tags = dict(target.get("tags", {}))
                 for item in filters:
@@ -523,12 +544,12 @@ def standardize_dashboard(original):
                          type="regexp" if value.startswith("regexp(") else
                               "wildcard" if "[[" in value or "${" in value or "*" in value else "literal_or",
                          filter=value[7:-1] if value.startswith("regexp(") else value,
-                         groupBy=True)
+                         groupBy=previous_grouping.get(name, True))
                     for name, value in sorted(tags.items())]
                 # Keep a grouping wildcard when a legacy All=None substitution drops the
                 # optional selector. A concrete selection follows it and narrows the same tag.
                 target["filters"] = [
-                    dict(tagk=name, type="wildcard", filter="*", groupBy=True)
+                    dict(tagk=name, type="wildcard", filter="*", groupBy=previous_grouping.get(name, True))
                     for name, value in sorted(tags.items()) if value.startswith("[[")
                 ] + target["filters"]
             if target.get("cache_instance_percentile"):
@@ -585,7 +606,7 @@ def standardize_dashboard(original):
                 description = description.replace(old_scope, "").strip()
             if scope not in description:
                 panel["description"] = (description + "\n\n" + scope).strip()
-    return dashboard
+    return repair_cache_query_grouping(dashboard)
 
 
 if __name__ == '__main__':

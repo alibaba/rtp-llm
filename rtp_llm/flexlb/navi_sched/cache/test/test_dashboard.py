@@ -124,11 +124,8 @@ class DashboardTest(unittest.TestCase):
                         self.assertEqual(1, link.count('var-host='))
                         self.assertIn('var-host=${__cell:raw}', link)
                         continue
-                    if target.get('cache_instance_percentile'):
-                        self.assertNotIn('$tag_host_ip', target['alias'])
-                        self.assertFalse(filters['host_ip']['groupBy'])
-                    else:
-                        self.assertIn('$tag_host_ip', target['alias'])
+                    self.assertNotIn('$tag_host_ip', target['alias'])
+                    self.assertFalse(filters['host_ip']['groupBy'])
                     self.assertNotIn('$tag_container_ip', target['alias'])
                     if 'cache_fixed_tags' in target:
                         for k, v in target['cache_fixed_tags'].items():
@@ -241,7 +238,7 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual('?var-host=${host}&x=$host', result['links'][0]['url'])
         self.assertNotIn('client_host', str(result))
 
-    def test_standardization_keeps_network_in_resources_and_expands_host_by_default(self):
+    def test_standardization_keeps_network_in_resources_and_aggregates_hosts_by_default(self):
         original = module.extend_dashboard(dashboard())
         original['panels'].insert(0, {
             'id': 901, 'title': 'Master - 容器资源与健康', 'type': 'row',
@@ -260,7 +257,8 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(['Master 网络收发带宽'], [p['title'] for p in resources['panels']])
         self.assertFalse(any(p['title'] == 'Master - 容器网络' for p in result['panels']))
         target, = resources['panels'][0]['targets']
-        self.assertIn('$tag_ip', target['alias'])
+        self.assertNotIn('$tag_ip', target['alias'])
+        self.assertFalse(next(f['groupBy'] for f in target['filters'] if f['tagk']=='ip'))
         self.assertIn('全页共用 Host', resources['description'])
         self.assertEqual('regexp(^${host:regex}$)', target['tags']['ip'])
         self.assertNotIn('host_ip', target['tags'])
@@ -279,8 +277,7 @@ class DashboardTest(unittest.TestCase):
             for panel in row.get('panels', []):
                 for target in panel.get('targets', []):
                     if target.get('metric', '').startswith('navi_sched.cache.'):
-                        self.assertEqual(0 if target.get('cache_instance_percentile') else 1,
-                                         target['alias'].count('$tag_host_ip'))
+                        self.assertEqual(0, target['alias'].count('$tag_host_ip'))
                         self.assertNotIn('$tag_container_ip', target['alias'])
 
     def test_request_percentiles_use_summary_scalars_and_max_not_gauge_quantiles(self):
@@ -348,7 +345,7 @@ class DashboardTest(unittest.TestCase):
                 self.assertTrue(filters[tag]['groupBy'])
                 self.assertEqual('*', filters[tag]['filter'])
                 self.assertEqual(1, target['alias'].count('$tag_' + tag))
-            self.assertEqual(1, target['alias'].count('$tag_host_ip'))
+            self.assertEqual(0, target['alias'].count('$tag_host_ip'))
             self.assertNotIn('$tag_container_ip', target['alias'])
             self.assertIn('不是最终业务失败', panel['description'])
         # The reason/ec cardinality is exclusive to the new metric, not the old
@@ -401,9 +398,69 @@ class DashboardTest(unittest.TestCase):
                 self.assertNotIn('$tag_hippo_role', new['alias'])
                 self.assertEqual(1, new['alias'].count('$tag_hippo_app'))
                 summary = new.get('cache_instance_percentile', False)
-                self.assertEqual(0 if summary else 1, new['alias'].count('$tag_host_ip'))
-                self.assertEqual(not summary, next(f['groupBy'] for f in new['filters'] if f['tagk']=='host_ip'))
+                self.assertEqual(0, new['alias'].count('$tag_host_ip'))
+                self.assertFalse(next(f['groupBy'] for f in new['filters'] if f['tagk']=='host_ip'))
         self.assertEqual(repaired, module.repair_cache_query_grouping(repaired))
+
+    def test_cache_overviews_aggregate_selected_hosts_without_changing_statistics(self):
+        original = module.extend_dashboard(dashboard())
+        # Simulate the saved forced-IP presentation while preserving selectors.
+        for row in original['panels']:
+            for panel in row.get('panels', []):
+                for target in panel.get('targets', []):
+                    if target.get('metric', '').startswith('navi_sched.cache.'):
+                        for item in target.get('filters', []):
+                            if item['tagk'] == 'host_ip':
+                                item['groupBy'] = True
+                        target['alias'] += ' / $tag_host_ip'
+        before = copy.deepcopy(original)
+        result = module.repair_cache_query_grouping(original)
+        self.assertEqual(before, original)
+        self.assertEqual(before['templating'], result['templating'])
+        targets = []
+        for old_row, new_row in zip(before['panels'], result['panels']):
+            for old, new in zip(old_row.get('panels', []), new_row.get('panels', [])):
+                if new.get('description') == 'navi_sched_cache_host_list':
+                    self.assertEqual(old, new)
+                for old_target, target in zip(old.get('targets', []), new.get('targets', [])):
+                    if not target.get('metric', '').startswith('navi_sched.cache.'):
+                        self.assertEqual(old_target, target)
+                        continue
+                    targets.append(target)
+                    for field in ('metric', 'tags', 'aggregator', 'downsampleAggregator', 'granularity', 'aggregateNumber'):
+                        self.assertEqual(old_target.get(field), target.get(field))
+                    host = next(item for item in target['filters'] if item['tagk'] == 'host_ip')
+                    self.assertFalse(host['groupBy'])
+                    self.assertEqual('^${host:regex}$', host['filter'])
+                    self.assertNotIn('$tag_host_ip', target['alias'])
+                    self.assertIn('$tag_hippo_app', target['alias'])
+                    if target['metric'].endswith('utilization_pct'):
+                        self.assertEqual('global_avg', target['aggregator'])
+                        self.assertIn('算术平均', new['description'])
+        self.assertTrue(targets)
+        self.assertEqual(result, module.repair_cache_query_grouping(result))
+        # Regenerating the full board must not restore forced Host expansion.
+        regenerated = module.standardize_dashboard(result)
+        for row in regenerated['panels']:
+            for panel in row.get('panels', []):
+                for target in panel.get('targets', []):
+                    if target.get('metric', '').startswith('navi_sched.cache.'):
+                        self.assertFalse(next(item['groupBy'] for item in target['filters'] if item['tagk']=='host_ip'))
+
+    def test_resource_overview_aggregates_but_unrelated_single_host_intent_survives(self):
+        original = dashboard()
+        target = original['panels'][0]['panels'][0]['targets'][0]
+        target['filters'] = [dict(tagk='host_ip', type='regexp', filter='^${host:regex}$', groupBy=False)]
+        original['panels'].append(dict(id=1000, type='row', title='Master - 容器资源与健康', panels=[
+            dict(id=1001, title='quota', targets=[dict(metric='pod_cpu_quota', tenant='asi', tags={'ip':'[[host]]'},
+                aggregator='max', downsampleAggregator='avg', filters=[dict(tagk='ip',type='regexp',filter='^${host:regex}$',groupBy=True)],alias='配额 / $tag_ip')])]))
+        result = module.standardize_dashboard(original)
+        self.assertFalse(result['panels'][0]['panels'][0]['targets'][0]['filters'][0]['groupBy'])
+        resource = next(row for row in result['panels'] if row['title']=='Master - 容器资源与健康')['panels'][0]
+        target = resource['targets'][0]
+        self.assertEqual('max',target['aggregator']);self.assertEqual('avg',target['downsampleAggregator'])
+        self.assertFalse(next(f['groupBy']for f in target['filters']if f['tagk']=='ip'))
+        self.assertNotIn('$tag_ip',target['alias']);self.assertIn('所选 Host',resource['description'])
 
     def test_same_metric_statistics_are_not_mapped_to_the_first_query(self):
         original = dashboard()

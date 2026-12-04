@@ -2,7 +2,7 @@
 
 本修复只改变 `client_written_keys`、`client_written_bytes` 两个 inventory STATUS 的归属。每个 Python SDK 仍独立记录自己的已确认、尚未由本实例删除的 Key/字节；native 按完整指标 context 汇总本进程多个 Runtime 的绝对贡献。reader 初始化或 close 的零值只影响它自身，不能覆盖同 context writer 的贡献。同一个 Key 被两个 Runtime 跟踪时可计两次；这不是全局去重 Key 数，也不是远端驻留缓存库存。远端淘汰或其他客户端删除不反向更新本地记录。
 
-context 包含 service、固定 inventory 指标 namespace 和全部现有 wire tags，包括 App、Host、Deployment、角色、物理机及 KMonitor 公共标签。每个 context 使用同一个 factory-owned inventory reporter；这两项 STATUS 及客户端 events reporter 使用真实 `getpid()` 的 `process_id` 标签。这是为多进程身份明确增加的受控维度，不是原 NaviSched 默认已有标签。客户端 QPS/吞吐、单 Key 字节样本、读取成功、延迟/SUMMARY 等 events 共用该标签；同进程多 Runtime 仍共享一个 factory source，真实调用只计一次。服务端和 live reporter（包括 role.alive）的原标签不变。不加入 client UUID 或独立 UI 变量，仍只有一个 Host。面板按既有 App/Host 分组及 sum 聚合不同 process_id，发布前必须用实际新版本数据验证单选、多选、All、* 和无匹配值，不以当前旧版本数据冒充验收。
+context 包含 service、固定 inventory 指标 namespace 和全部现有 wire tags，包括 App、Host、Deployment、角色、物理机及 KMonitor 公共标签。每个 context 使用同一个 factory-owned inventory reporter；这两项 STATUS 及客户端 events reporter 使用真实 `getpid()` 的 `process_id` 标签。这是为多进程身份明确增加的受控维度，不是原 NaviSched 默认已有标签。客户端 QPS/吞吐、单 Key 字节样本、读取成功、延迟/SUMMARY 等 events 共用该标签；同进程多 Runtime 仍共享一个 factory source，真实调用只计一次。服务端和 live reporter（包括 role.alive）的原标签不变。不加入 client UUID 或独立 UI 变量，仍只有一个 Host。缓存总体面板按既有 App 分组，用 sum 聚合所选 Host 和不同 process_id；Host 筛选始终生效，活跃主机表仍可展开，发布前必须用实际新版本数据验证单选、多选、All、* 和无匹配值，不以当前旧版本数据冒充验收。
 
 Runtime 持有固定生命周期的 RAII token，登记和更新的是该 Runtime 的绝对贡献。`Runtime::stop` 显式、幂等注销；不等待 Python 对象被 GC。并发 stop/update 通过 token active 状态与 context 锁协调，停止后的晚到报告不能复活贡献，也不重放事件。聚合更新只发布两个 STATUS，不能重复上报 new-key QPS 或单 Key GAUGE。最后贡献归零后，factory source 保留零样本供正常采样/退出 flush；最近最多 64 个空 context 保留 reporter，活跃 context 不被驱逐。旧空 context 被清理后按相同 factory metric/tag 身份重建仍只有一个 wire 样本，没有永久 Runtime UUID 序列。
 
