@@ -8,15 +8,19 @@ from rtp_llm.ops import EPLBConfig, EplbMode, SpeculativeType
 
 class DSparkRuntimeConfigTest(unittest.TestCase):
 
-    def test_confidence_defaults_off_and_is_v41_only(self):
+    def test_confidence_defaults_off_and_requires_supported_pair(self):
         sp, target, draft = self._configs(3)
         ModelFactory._setup_dspark_configs(sp, target, draft)
         self.assertFalse(draft.dspark_confidence_enabled)
         sp.sp_dspark_confidence_mode = "observe"
-        with self.assertRaisesRegex(ValueError, "only for DeepSeek V4.1"):
+        with self.assertRaisesRegex(
+            ValueError, "requires a DeepSeek V4.1 or GLM 5.3 target/draft pair"
+        ):
             ModelFactory._setup_dspark_configs(sp, target, draft)
         draft.is_deepseek_v41 = True
-        with self.assertRaisesRegex(ValueError, "only for DeepSeek V4.1"):
+        with self.assertRaisesRegex(
+            ValueError, "requires a DeepSeek V4.1 or GLM 5.3 target/draft pair"
+        ):
             ModelFactory._setup_dspark_configs(sp, target, draft)
         target.is_deepseek_v41 = True
         ModelFactory._setup_dspark_configs(sp, target, draft)
@@ -40,10 +44,10 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires bounded"):
             ModelFactory._setup_dspark_configs(sp, target, draft)
         sp.sp_dspark_confidence_mode = "bounded"
-        for budget in (-1, 0, 1, 3):
+        for budget in (-1, 0, 0.25, 1, 2.5, 3):
             sp.sp_dspark_verify_budget = budget
             ModelFactory._setup_dspark_configs(sp, target, draft)
-        for budget in (-2, 4):
+        for budget in (-2, -0.25, 3.25, 4, float("nan"), float("inf"), -float("inf")):
             sp.sp_dspark_verify_budget = budget
             with self.assertRaisesRegex(ValueError, "between 0 and gamma"):
                 ModelFactory._setup_dspark_configs(sp, target, draft)
@@ -114,6 +118,16 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Adaptive DSpark verification"):
                     ModelFactory._setup_dspark_configs(sp, target, draft)
 
+    def test_adaptive_rejects_fractional_cold_start_budget(self):
+        sp, target, draft = self._configs(3)
+        target.is_deepseek_v41 = draft.is_deepseek_v41 = True
+        sp.sp_dspark_confidence_mode = "bounded"
+        sp.sp_dspark_verify_mode = "packed"
+        sp.sp_dspark_verify_budget_mode = "adaptive"
+        sp.sp_dspark_verify_budget = 1.5
+        with self.assertRaisesRegex(ValueError, "integer cold-start budget"):
+            ModelFactory._setup_dspark_configs(sp, target, draft)
+
     def test_adaptive_accepts_zero_partial_and_full_cold_start_budget(self):
         for budget in (0, 1, 3):
             with self.subTest(budget=budget):
@@ -128,7 +142,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 self.assertEqual(sp.gen_num_per_cycle, 3)
                 self.assertTrue(draft.dspark_confidence_enabled)
 
-    def test_packed_requires_v41_target_and_draft(self):
+    def test_packed_rejects_incomplete_v41_pair(self):
         for target_v41, draft_v41 in ((False, False), (False, True), (True, False)):
             with self.subTest(target_v41=target_v41, draft_v41=draft_v41):
                 sp, target, draft = self._configs(3)
@@ -137,11 +151,13 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 sp.sp_dspark_verify_mode = "packed"
                 sp.sp_dspark_confidence_mode = "bounded"
                 sp.sp_dspark_verify_budget = 1
-                with self.assertRaisesRegex(ValueError, "only for DeepSeek V4.1"):
+                with self.assertRaisesRegex(
+                    ValueError, "requires a DeepSeek V4.1 or GLM 5.3 target/draft pair"
+                ):
                     ModelFactory._setup_dspark_configs(sp, target, draft)
 
     def test_packed_budget_zero_partial_and_full_width_are_valid(self):
-        for budget in (0, 1, 3):
+        for budget in (0, 0.25, 1, 2.5, 3):
             with self.subTest(budget=budget):
                 sp, target, draft = self._configs(3)
                 target.is_deepseek_v41 = draft.is_deepseek_v41 = True

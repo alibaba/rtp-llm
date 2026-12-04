@@ -216,6 +216,26 @@ class GatedResidual(nn.Module):
             if fused is not None:
                 residual, normed, scale = fused
                 return self._forward_normed(residual, normed, down_input_scale=scale)
+        if (
+            not self._has_forward_hooks()
+            and hyper_input.is_cuda
+            and torch.version.hip is None
+            and self.hc_mult == 4
+        ):
+            from rtp_llm.models_py.triton_kernels.gated_residual.norm import (
+                try_fused_inject_grouped_rms_norm,
+            )
+
+            fused = try_fused_inject_grouped_rms_norm(
+                hyper_input,
+                sublayer_out,
+                inject_weights,
+                self.norm_gamma,
+                self.norm_eps,
+            )
+            if fused is not None:
+                residual, normed = fused
+                return self._forward_normed(residual, normed)
         return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
 
     def _persistent_mix_inputs(self):
@@ -332,7 +352,7 @@ class GatedResidual(nn.Module):
             and normed.is_contiguous()
             and normed.dtype == merged.dtype
             and normed.device == merged.device
-            and 1 <= normed.numel() // self.hc_hidden_size <= 32
+            and 1 <= normed.numel() // self.hc_hidden_size <= 512
         ):
             from rtp_llm.models_py.triton_kernels.gated_residual.down import (
                 down_inject_epilogue,

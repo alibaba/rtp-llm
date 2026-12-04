@@ -338,6 +338,11 @@ class FlashInferTRTLLMPrefillOp(object):
         # PyFlashinferPagedPrefillImpl instead.
         if is_sm12x():
             return False
+        # trtllm_batch_context_with_kv_cache is causal-only; non-causal
+        # attention (e.g. DSpark/DFlash block proposals) must fall through to
+        # a bidirectional paged backend.
+        if not self.attn_configs.is_causal:
+            return False
         return (
             is_blackwell()
             and attention_inputs.is_prefill
@@ -455,9 +460,12 @@ class FlashInferTRTLLMDecodeOp(object):
         if is_sm12x():
             return False
         # Note: this max q length is used for mtp decode verification.
+        # trtllm_batch_decode_with_kv_cache applies causal masking across
+        # multi-token query blocks, so reject non-causal prefill/proposal calls.
         decode_kernel_max_q_len = 11
         if (
             attention_inputs.is_prefill
+            and self.attn_configs.is_causal
             and attention_inputs.input_lengths[0] < decode_kernel_max_q_len
             and (attention_inputs.input_lengths == attention_inputs.input_lengths[0])
             .all()

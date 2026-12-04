@@ -3,6 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/BFloat16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -225,6 +226,7 @@ struct ConfidenceParams {
     int64_t      embedding_row_stride, embedding_col_stride;
     int64_t      weight_stride, hidden_row_stride, hidden_col_stride;
     float        inverse_temperature;
+    bool         bf16_output;
 };
 
 template<typename Embedding>
@@ -242,7 +244,10 @@ __global__ void dsparkConfidenceRatesKernel(const Embedding* embeddings, Confide
                 static_cast<float>(embeddings[token * p.embedding_row_stride + k * p.embedding_col_stride]);
             dot = __fmaf_rn(embedding, p.weights[k * p.weight_stride], dot);
         }
-        const float logit = __fadd_rn(p.hidden[row * p.hidden_row_stride + step * p.hidden_col_stride], dot);
+        float logit = __fadd_rn(p.hidden[row * p.hidden_row_stride + step * p.hidden_col_stride], dot);
+        if (p.bf16_output) {
+            logit = static_cast<float>(c10::BFloat16(logit));
+        }
         // ATen divides by a scalar using an FP32 reciprocal multiplication.
         const float scaled = __fmul_rn(logit, p.inverse_temperature);
         // fminf/fmaxf would turn NaN into a finite boundary unlike Tensor.clamp.
@@ -414,7 +419,8 @@ void invokeDSparkConfidenceRates(const torch::Tensor& anchors,
                                  const torch::Tensor& hidden_logits,
                                  torch::Tensor&       confidence_rates,
                                  float                temperature,
-                                 cudaStream_t         stream) {
+                                 cudaStream_t         stream,
+                                 bool                 bf16_output) {
     const int64_t batch = confidence_rates.size(0), gamma = confidence_rates.size(1);
     if (batch == 0 || gamma == 0) {
         return;
@@ -441,7 +447,8 @@ void invokeDSparkConfidenceRates(const torch::Tensor& anchors,
                             confidence_w_markov.stride(0),
                             hidden_logits.stride(0),
                             hidden_logits.stride(1),
-                            1.0f / temperature};
+                            1.0f / temperature,
+                            bf16_output};
     const int        grid = static_cast<int>(std::min<int64_t>((params.count + 127) / 128, 65535));
     AT_DISPATCH_FLOATING_TYPES_AND2(
         torch::kBFloat16, torch::kHalf, markov_w1.scalar_type(), "dsparkConfidenceRates", [&] {

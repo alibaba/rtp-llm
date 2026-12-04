@@ -202,6 +202,9 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("glm_5", "rtp_llm.models.glm5", ["GlmMoeDsaForCausalLM"])
     register_lazy_model("glm_5_mtp", "rtp_llm.models.glm5", ["GlmMoeDsaMtpForCausalLM"])
     register_lazy_model(
+        "glm_53_dspark", "rtp_llm.models.glm_53_dspark", ["Glm53DSparkForCausalLM"]
+    )
+    register_lazy_model(
         "deepseek_v41", "rtp_llm.models.deepseek_v41", ["DeepseekV41ForCausalLM"]
     )
     register_lazy_model("deepseek_v41_dspark", "rtp_llm.models.deepseek_v41")
@@ -394,6 +397,13 @@ class ModelDict:
         if config.get("architectures", []):
             # hack for ChatGLMModel: chatglm and chatglm2 use same architecture
             architecture = config.get("architectures")[0]
+            if (
+                architecture == "DSparkDraftModel"
+                and config.get("model_type") == "qwen3"
+                and config.get("use_gated_residual")
+                and config.get("use_dflash2_conv")
+            ):
+                return "glm_53_dspark"
             if architecture in ["ChatGLMModel", "ChatGLMForConditionalGeneration"]:
                 _name_or_path = config.get("_name_or_path", "")
                 if (

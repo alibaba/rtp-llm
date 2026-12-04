@@ -716,7 +716,7 @@ __global__ void prepareTargetVerifyCumsumKernel(const int32_t* __restrict__ inpu
             kv_len                  = input_len + pfx;
             const int32_t pages_raw = (kv_len + safe_page_sz - 1) / safe_page_sz;
             pages                   = pages_raw < max_blocks_per_batch ? pages_raw : max_blocks_per_batch;
-            last_pg_len             = (kv_len - 1) % safe_page_sz + 1;
+            last_pg_len             = kv_len > 0 ? ((kv_len - 1) % safe_page_sz + 1) : 0;
         }
 
         const int32_t tok_inclusive = warpInclusiveScan(input_len);

@@ -1106,14 +1106,15 @@ class PyFlashinferPagedPrefillImpl(PyFlashinferPrefillImplBase):
         """Check if paged prefill implementation is supported.
 
         Returns True if:
-        1. Not running on SM10x datacenter Blackwell, where TRTLLMGen is preferred.
-           SM12x consumer Blackwell keeps this FlashInfer paged fallback because
-           TRTLLMGen/XQA do not have sm_120a support in this build.
+        1. Not running on SM10x datacenter Blackwell for causal attention, where
+           TRTLLMGen is preferred. Non-causal attention (e.g. DSpark/DFlash
+           block proposals) and SM12x consumer Blackwell keep this FlashInfer
+           paged path because TRTLLMGen is causal-only / lacks sm_120a cubins.
         2. The underlying paged FMHA op supports the inputs
         3. MhaRotaryEmbeddingOp supports the inputs
         """
         return (
-            not is_sm10x()
+            (not is_sm10x() or not attn_configs.is_causal)
             and PyFlashinferPrefillPagedAttnOp.support(attn_inputs)
             and attn_configs.rope_config.style != RopeStyle.Mrope
         )

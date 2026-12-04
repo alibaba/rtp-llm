@@ -125,11 +125,13 @@ public:
     // When both tensors are defined the sampler also evaluates the DSpARK
     // confidence head for the Markov conditioning tokens and returns per-position
     // acceptance rates in ``SamplerOutput::confidence_rates``; tokens are
-    // unaffected. confidence_hidden_logits is the pre-norm hidden projection
-    // h*w_hidden, contiguous CUDA FP32 [B*gamma, 1] in request-major order.
+    // unaffected. confidence_hidden_logits is the model-specific hidden projection
+    // h*w_hidden + bias, contiguous CUDA FP32 [B*gamma, 1] in request-major order.
     // confidence_head_w retains [1, hidden+markov_rank]; only its last
     // markov_rank columns are consumed here. Both tensors must be present or
     // both absent. Confidence temperature is independent of sampling temperature.
+    // GLM's BF16 head rounds the combined hidden+Markov logit before sigmoid;
+    // confidence_bf16_output preserves that checkpoint behavior.
     SamplerOutput sampleDSparkDraft(const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
                                     const torch::Tensor& temperature,
@@ -144,7 +146,8 @@ public:
                                     bool                 copy_token_ids           = true,
                                     const torch::Tensor& confidence_hidden_logits = torch::Tensor(),
                                     const torch::Tensor& confidence_head_w        = torch::Tensor(),
-                                    double               confidence_temperature   = 1.0) const;
+                                    double               confidence_temperature   = 1.0,
+                                    bool                 confidence_bf16_output   = false) const;
 
     void prepareDSparkDraftGraphs(const torch::Tensor&    logits_buffer,
                                   const torch::Tensor&    markov_w1,

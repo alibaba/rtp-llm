@@ -400,6 +400,7 @@ py_library(
         "model_desc/*.py",
         "model_desc/cuda_graph/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
+        "model_desc/glm_53_dspark/*.py",
         "speculative/*.py",
     ]) + select({
         "@//:using_ppu": glob(["model_desc/deepseek_v4_ppu/**/*.py"]),

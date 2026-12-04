@@ -33,6 +33,12 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
 )
 
+cuda13_sm100_py_test(
+    name = "indexer_paged_fallback_cuda_test",
+    srcs = ["indexer_paged_fallback_cuda_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+)
+
 flashinfer_test_envs = {
     "FLASHINFER_JIT_VERBOSE": "1",  # Enable verbose JIT compilation logs
 }

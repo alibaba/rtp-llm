@@ -409,9 +409,12 @@ struct SpeculativeExecutionConfig {
     // verifies a confidence-selected prefix using a budget fixed before draw.
     std::string sp_dspark_confidence_mode        = "off";
     double      sp_dspark_confidence_temperature = 1.0;
-    // Average draft positions per request (not including the anchor), or -1
-    // for the full gamma budget. Also the cold-start budget in adaptive mode.
-    int64_t sp_dspark_verify_budget = -1;
+    // Average draft positions per request, excluding the anchor. Fixed mode
+    // accepts fractional averages; adaptive uses an integral cold-start budget.
+    // The -1 sentinel requests the full gamma width.
+    double sp_dspark_verify_budget = -1.0;
+    // Derived at engine startup for fractional fixed budgets. Index B stores the draft rows for B requests.
+    std::vector<int64_t> sp_dspark_draft_rows_by_batch;
     // dense preserves the legacy physical width; packed computes only each
     // selected prefix and its anchor in DeepSeek V4.1 decode.
     std::string sp_dspark_verify_mode = "dense";

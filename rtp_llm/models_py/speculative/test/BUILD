@@ -8,6 +8,28 @@ _DSV4_CUDA13_ONLY = select({
 })
 
 py_test(
+    name = "test_glm53_dspark_convolution",
+    srcs = ["test_glm53_dspark_convolution.py"],
+    deps = ["//rtp_llm/models_py:models", "//rtp_llm:torch"],
+)
+
+py_test(
+    name = "test_glm53_dspark_runtime",
+    srcs = ["test_glm53_dspark_runtime.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:models"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "test_glm53_dspark_gpu",
+    srcs = ["test_glm53_dspark_gpu.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:models"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
     name = "test_dspark_proposer",
     srcs = ["test_dspark_proposer.py"],
     deps = [
@@ -107,5 +129,22 @@ py_test(
         "@//:using_cuda13_x86": {"gpu": "L20_CU13", "gpu_count": "2"},
         "@//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13", "gpu_count": "2"},
         "//conditions:default": {"gpu": "SM100_ARM_CU13", "gpu_count": "2"},
+    }),
+)
+
+py_test(
+    name = "glm53_fused_kernels_cuda_test",
+    srcs = ["glm53_fused_kernels_cuda_test.py"],
+    deps = [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    env = {"GPU_COUNT": "1"},
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
     }),
 )

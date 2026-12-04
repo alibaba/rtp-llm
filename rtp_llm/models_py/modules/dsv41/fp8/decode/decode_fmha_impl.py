@@ -74,6 +74,7 @@ class DSv4DecodeFmhaImplConfigFP8:
     # snapshot-at-construct is safe.
     group_tags: List[int] = field(default_factory=list)
     packed_target_verify: bool = False
+    packed_request_capacity: int | None = None
 
 
 class DSv4DecodeFmhaImplFP8:
@@ -110,6 +111,7 @@ class DSv4DecodeFmhaImplFP8:
             from .packed_metadata import allocate_packed_decode_metadata
 
             allocator = allocate_packed_decode_metadata
+            allocation_kwargs["request_capacity"] = config.packed_request_capacity
             allocation_kwargs["paged_block_tables"] = self._extract_paged_block_tables(
                 attn_inputs
             )
@@ -131,8 +133,9 @@ class DSv4DecodeFmhaImplFP8:
         self._paged_tokens_per_block: Dict[int, int] = {
             at: spec[1] for at, spec in config.paged_pool_specs.items()
         }
+        request_capacity = config.packed_request_capacity or config.max_batch_size
         self.cuda_graph_valid_request_count_device = torch.full(
-            (), self.metadata.start_pos.numel(), dtype=torch.int32, device=device
+            (), request_capacity, dtype=torch.int32, device=device
         )
         self._metadata_in_graph = False
         self.prepare(attn_inputs, forbid_realloc=True)
@@ -205,7 +208,11 @@ class DSv4DecodeFmhaImplFP8:
                 raise ValueError(
                     "Decode live request count must be one contiguous device int32"
                 )
-        elif not 0 <= valid_request_count <= self.metadata.start_pos.numel():
+        elif (
+            not 0
+            <= valid_request_count
+            <= (self.config.packed_request_capacity or self.config.max_batch_size)
+        ):
             raise ValueError("Decode valid request count must fit the captured batch")
         if not self._metadata_in_graph:
             self._update_replay_metadata(attn_inputs, valid_request_count)

@@ -558,7 +558,16 @@ class SparseMlaImpl(MlaImplBase):
             import deep_gemm
         except Exception:
             return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
+        from rtp_llm.models_py.modules.base.cuda.indexer_op import (
+            _get_paged_mqa_logits_metadata_compat,
+            _has_native_fp8_paged_mqa,
+        )
+
+        # The MX-only DeepGEMM API cannot consume the indexer's FP32 scales.
+        # Its Triton fallback has no schedule to allocate or refresh on replay.
+        if not _has_native_fp8_paged_mqa() or not hasattr(
+            deep_gemm, "get_paged_mqa_logits_metadata"
+        ):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -567,10 +576,6 @@ class SparseMlaImpl(MlaImplBase):
             lengths = self.fmha_params.kvlen_d
         if not isinstance(lengths, torch.Tensor) or lengths.numel() == 0:
             return
-        from rtp_llm.models_py.modules.base.cuda.indexer_op import (
-            _get_paged_mqa_logits_metadata_compat,
-        )
-
         new_schedule = _get_paged_mqa_logits_metadata_compat(
             lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
         )
@@ -638,6 +643,63 @@ class SparseMlaImpl(MlaImplBase):
             block_table,
             attn_inputs=attn_inputs,
         )
+
+    def _uses_device_only_cuda_graph_prepare(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> bool:
+        def _has_device_tensor(tensor: Optional[torch.Tensor]) -> bool:
+            return (
+                isinstance(tensor, torch.Tensor)
+                and tensor.is_cuda
+                and tensor.numel() > 0
+            )
+
+        if (
+            attn_inputs is None
+            or not bool(
+                getattr(self, "is_cuda_graph", False)
+                or getattr(attn_inputs, "is_cuda_graph", False)
+            )
+            or self._cuda_dag_indexer_metadata is not None
+            or not _has_device_tensor(
+                getattr(attn_inputs, "kv_cache_kernel_block_id_device", None)
+            )
+        ):
+            return False
+        if (
+            _is_multi_token_decode(attn_inputs)
+            and isinstance(self.fmha_impl, SparseMlaFp8Op)
+            and _has_device_tensor(getattr(attn_inputs, "input_lengths_device", None))
+            and _has_device_tensor(getattr(attn_inputs, "prefix_lengths_device", None))
+            and self.fmha_params.multi_token_decode_total_tokens > 0
+        ):
+            return True
+        if (
+            not getattr(attn_inputs, "is_prefill", True)
+            and isinstance(self.fmha_impl, SparseMlaOp)
+            and _has_device_tensor(
+                getattr(attn_inputs, "sequence_lengths_plus_1_device", None)
+            )
+        ):
+            return True
+        if (
+            getattr(attn_inputs, "is_prefill", False)
+            and not _is_multi_token_decode(attn_inputs)
+            and isinstance(self.fmha_impl, SparseMlaFp8Op)
+            and _has_device_tensor(getattr(attn_inputs, "input_lengths_device", None))
+            and _has_device_tensor(getattr(attn_inputs, "prefix_lengths_device", None))
+            and self.fmha_params.prefill_tokens_per_batch > 0
+        ):
+            return True
+        return False
+
+    @property
+    def cuda_graph_uses_device_metadata(self) -> bool:
+        return self._uses_device_only_cuda_graph_prepare(self.attn_inputs)
+
+    @property
+    def skip_host_block_table_mirror_d2h(self) -> bool:
+        return self._uses_device_only_cuda_graph_prepare(self.attn_inputs)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         if (

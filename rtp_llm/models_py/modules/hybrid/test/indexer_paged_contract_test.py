@@ -26,7 +26,9 @@ class IndexerPagedContractTest(unittest.TestCase):
                 return lengths.flatten().clone()
 
             vendor = SimpleNamespace(
-                get_paged_mqa_logits_metadata=metadata, get_num_sms=lambda: 1
+                get_paged_mqa_logits_metadata=metadata,
+                fp8_paged_mqa_logits=Mock(),
+                get_num_sms=lambda: 1,
             )
             for phase in ("decode", "target_verify", "draft_extend"):
                 impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
@@ -59,6 +61,58 @@ class IndexerPagedContractTest(unittest.TestCase):
             self.assertEqual(
                 observed_dims, ([2, 1, 1] if expected_dim == 1 else [2, 2]) * 3
             )
+
+    def test_mx_only_vendor_does_not_schedule_fp32_scale_fallback(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+            flashmla_sparse_impl as sparse,
+        )
+
+        vendor = SimpleNamespace(
+            get_paged_mqa_logits_metadata=Mock(
+                side_effect=RuntimeError("SM10x MX metadata requires indices")
+            ),
+            fp8_fp4_paged_mqa_logits=Mock(),
+            get_num_sms=Mock(),
+        )
+        for phase in ("decode", "target_verify", "draft_extend"):
+            impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+            impl.seq_size_per_block = 64
+            lengths = torch.tensor([65, 66, 0], dtype=torch.int32)
+            impl.fmha_params = SimpleNamespace(
+                kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
+            )
+            inputs = SimpleNamespace(
+                is_prefill=phase != "decode",
+                is_target_verify=phase == "target_verify",
+                is_draft_extend=phase == "draft_extend",
+            )
+            with (
+                self.subTest(phase=phase),
+                patch.dict("sys.modules", {"deep_gemm": vendor}),
+                patch.object(indexer_op, "deep_gemm", vendor),
+                patch.object(sparse, "is_sm10x", return_value=True),
+                patch.object(
+                    indexer_op,
+                    "legacy_fp8_paged_mqa_logits",
+                    return_value=torch.ones(3, 128),
+                ) as fallback,
+            ):
+                impl._refresh_paged_mqa_schedule_metadata(inputs, False)
+                impl._refresh_paged_mqa_schedule_metadata(inputs, True)
+                self.assertIsNone(impl.fmha_params.schedule_metadata)
+                indexer_op._fp8_paged_mqa_logits_compat(
+                    torch.empty(0),
+                    torch.empty(0),
+                    torch.empty(0),
+                    lengths,
+                    torch.empty(0),
+                    64,
+                    128,
+                )
+                fallback.assert_called_once()
+        vendor.get_paged_mqa_logits_metadata.assert_not_called()
+        vendor.fp8_fp4_paged_mqa_logits.assert_not_called()
+        vendor.get_num_sms.assert_not_called()
 
     def test_sm10x_accepts_old_and_new_context_abis_with_cached_metadata(self):
         lengths = torch.tensor([7, 11], dtype=torch.int32)

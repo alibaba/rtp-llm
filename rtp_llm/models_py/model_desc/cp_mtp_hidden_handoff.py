@@ -37,7 +37,14 @@ class CpMtpHiddenHandoff:
     def get_mtp_target_hidden_states(self, num_tokens: int) -> Optional[torch.Tensor]:
         if not self.has_mtp_hidden_buffer():
             return super().get_mtp_target_hidden_states(num_tokens)
-        hidden = self._cp_mtp_hidden
+        aux_hidden = (
+            getattr(self, "_mtp_target_hidden_states", None)
+            if getattr(self, "_mtp_aux_capture_layer_ids", None)
+            else None
+        )
+        hidden = aux_hidden if aux_hidden is not None else self._cp_mtp_hidden
+        if hidden is None:
+            return None
         requested = int(num_tokens)
         if requested < 0:
             return hidden

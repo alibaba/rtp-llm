@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 #include <utility>
 #include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
@@ -18,6 +19,58 @@ TEST(DSparkCudaGraphBudgetTest, FixedBudgetCapturesOnlyItsOwnGeometry) {
             EXPECT_EQ(selected.has_value(), budget == expected);
         }
     }
+}
+
+TEST(DSparkCudaGraphBudgetTest, FractionalBudgetsCaptureExactRowsWithBoundedGhosts) {
+    const std::vector<int> buckets{1,   16,  32,  36,  40,  48,  56,  64,  72,  80,  84,  88,  96, 104,
+                                   112, 120, 128, 136, 144, 152, 160, 168, 184, 200, 216, 232, 256};
+    constexpr int          scale = 10000;
+    for (int numerator : {1000, 5000, 11000, 22500, 25000, 33636, 34000, 49000}) {
+        const double budget = static_cast<double>(numerator) / scale;
+        // Model the configured table with an independent integer oracle.
+        const auto expected_drafts = [=](int64_t batch) { return (batch * numerator + scale - 1) / scale; };
+        const auto bank            = makeDSparkCudaGraphBudgets(5, budget, false);
+        ASSERT_EQ(bank.size(), 1u);
+        ASSERT_TRUE(bank.front().packed);
+        const int            width = bank.front().tokensPerBatch();
+        std::vector<int64_t> draft_rows;
+        for (int batch = 0; batch <= buckets.back(); ++batch) {
+            draft_rows.push_back(expected_drafts(batch));
+        }
+        auto table = makeDSparkFractionalCapacityTable(buckets, draft_rows);
+        ASSERT_EQ(table.size(), static_cast<size_t>(buckets.back() + 1));
+        for (int batch = 1; batch <= buckets.back(); ++batch) {
+            SCOPED_TRACE(::testing::Message() << "budget=" << budget << " batch=" << batch);
+            const auto&   captured    = table[batch];
+            const auto    graph_batch = *std::lower_bound(buckets.begin(), buckets.end(), batch);
+            const int64_t rows        = batch + expected_drafts(batch);
+            const int64_t capacity    = graph_batch + expected_drafts(graph_batch);
+            EXPECT_EQ(captured.graph_batch, graph_batch);
+            EXPECT_EQ(captured.token_capacity, capacity);
+            ASSERT_EQ(captured.exact_query_rows, rows);
+            auto plan = makeDSparkCapacityPlan(captured, batch, 5);
+            ASSERT_TRUE(plan);
+            EXPECT_EQ(plan->draftBudget(), expected_drafts(batch));
+            EXPECT_TRUE(isDSparkCapacityShape(*plan, rows));
+            EXPECT_FALSE(isDSparkCapacityShape(*plan, rows + 1));
+            EXPECT_FALSE(isDSparkCapacityShape(*plan, rows - 1));
+            int64_t total = rows;
+            for (int ghost = 0; ghost < graph_batch - batch; ++ghost) {
+                total += dsparkDummyQueryLength(rows, capacity, ghost, width);
+            }
+            EXPECT_EQ(total, capacity);
+        }
+    }
+    const std::vector<int64_t> drafts{0, 3, 5, 8, 10};
+    EXPECT_THROW(makeDSparkFractionalCapacityTable({4, 4}, drafts), std::invalid_argument);
+    EXPECT_THROW(makeDSparkFractionalCapacityTable({2, 1}, drafts), std::invalid_argument);
+    EXPECT_THROW(makeDSparkFractionalCapacityTable({5}, drafts), std::out_of_range);
+    EXPECT_THROW(makeDSparkFractionalCapacityTable({2}, {0, 1, std::numeric_limits<int32_t>::max()}),
+                 std::overflow_error);
+    EXPECT_FALSE(makeDSparkCapacityPlan({4, 14, 3, 11}, 4, 5));  // No ghost can own spare rows.
+    EXPECT_FALSE(makeDSparkCapacityPlan({4, 14, 3, 15}, 3, 5));
+    EXPECT_THROW(makeDSparkCudaGraphBudgets(5, 2.5, true), std::invalid_argument);
+    EXPECT_THROW(makeDSparkCudaGraphBudgets(5, -0.5, false), std::invalid_argument);
 }
 
 TEST(DSparkCudaGraphBudgetTest, AdaptiveCaptureOrderDoesNotDependOnRankFallback) {

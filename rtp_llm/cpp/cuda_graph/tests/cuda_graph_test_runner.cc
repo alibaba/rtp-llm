@@ -176,10 +176,11 @@ public:
                              std::vector<int>             decode_capture_batch_sizes,
                              std::vector<std::string>     group_tags,
                              int                          gamma,
-                             int                          configured_budget,
+                             double                       configured_budget,
                              bool                         adaptive,
                              std::optional<torch::Tensor> expert_token_counts,
-                             int                          capacity_query_width) {
+                             int                          capacity_query_width,
+                             const std::vector<int64_t>&  draft_rows_by_batch) {
         reset_runner();
         RTP_LLM_CHECK_WITH_INFO(!decode_capture_batch_sizes.empty()
                                     && std::all_of(decode_capture_batch_sizes.begin(),
@@ -203,6 +204,7 @@ public:
             params.is_target_verify            = true;
             params.is_packed_target_verify     = budget.packed;
             params.dspark_capacity_query_width = capacity_query_width;
+            params.dspark_draft_rows_by_batch  = draft_rows_by_batch;
             params.role                        = CudaGraphRole::TARGET_VERIFY;
             params.max_seq_len                 = static_cast<int>(max_seq_len);
             params.input_hidden_size           = static_cast<size_t>(hidden_size);
@@ -225,15 +227,15 @@ public:
         }
     }
 
-    std::vector<int> capturedBudgets() const {
-        std::vector<int> result;
+    std::vector<double> capturedBudgets() const {
+        std::vector<double> result;
         for (const auto& budget : budgets_) {
             result.push_back(budget.budget);
         }
         return result;
     }
 
-    int selectedBudget() const {
+    double selectedBudget() const {
         return runner_ == nullptr || budgets_.empty() ? -1 : budgets_.at(selected_budget_).budget;
     }
 
@@ -398,7 +400,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("configured_budget"),
              py::arg("adaptive"),
              py::arg("expert_token_counts")  = py::none(),
-             py::arg("capacity_query_width") = 0)
+             py::arg("capacity_query_width") = 0,
+             py::arg("draft_rows_by_batch")  = std::vector<int64_t>{})
         .def("capturedBudgets", &CudaGraphTestRunner::capturedBudgets)
         .def("selectedBudget", &CudaGraphTestRunner::selectedBudget)
         .def("init_prefill",

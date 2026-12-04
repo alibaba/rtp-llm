@@ -64,6 +64,7 @@ public:
         is_target_verify_(graph_params.is_target_verify),
         is_packed_target_verify_(graph_params.is_packed_target_verify),
         dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
+        dspark_draft_rows_by_batch_(graph_params.dspark_draft_rows_by_batch),
         role_(graph_params.role),
         capture_stream_(cuda_graph::graphGetStreamFromPool(true)),
         enable_cuda_graph_debug_mode_(graph_params.enable_cuda_graph_debug_mode),
@@ -136,7 +137,10 @@ public:
                                     && max_seq_len_ <= max_index && max_bs_ <= max_index / num_tokens_per_bs_
                                     && (isGenerationPrefillCudaGraph() || max_bs_ <= max_index / max_seq_len_),
                                 "CUDA graph capacities exceed int32 token/padding indexing limits");
-        py_attn_pyobj_method_ = py_instance_.attr("prepare_fmha_impl");
+        py_attn_pyobj_method_ = (std::string(forward_method_name) == "forward_commit"
+                                 && py::hasattr(py_instance_, "prepare_commit_fmha_impl")) ?
+                                    py_instance_.attr("prepare_commit_fmha_impl") :
+                                    py_instance_.attr("prepare_fmha_impl");
         py_forward_method_    = py_instance_.attr(forward_method_name);
         // Optional model bookkeeping after eager warmup, capture and replay.
         // These callbacks run outside capture and do not prepare device inputs.
@@ -266,20 +270,22 @@ private:
                                   size_t&               copy_numel) const;
     bool
     canReplaySelectedGraph(const PyModelInputs& inputs, const CudaGraphState& state, CudaGraphCheckMode mode) const;
-    void                    initCaptureAttentionInputs(PyModelInputs& inputs, int max_bs, int num_tokens_per_bs);
-    void                    initCaptureBertEmbeddingInputs(PyModelInputs& inputs, int max_bs, int max_num_token);
-    void                    initCaptureAttentionInputsPost();
-    py::object              py_forward_method_;
-    py::object              py_attn_pyobj_method_;
-    py::object              py_after_warmup_method_;
-    py::object              py_after_capture_method_;
-    py::object              py_after_replay_method_;
-    bool                    enable_cuda_graph_{false};
-    bool                    is_prefill_cuda_graph_mode_{false};
-    bool                    is_target_verify_{false};
-    bool                    draft_prefill_uses_request_lanes_{false};
-    bool                    is_packed_target_verify_{false};
-    int                     dspark_capacity_query_width_{0};
+    void                 initCaptureAttentionInputs(PyModelInputs& inputs, int max_bs, int num_tokens_per_bs);
+    void                 initCaptureBertEmbeddingInputs(PyModelInputs& inputs, int max_bs, int max_num_token);
+    void                 initCaptureAttentionInputsPost();
+    py::object           py_forward_method_;
+    py::object           py_attn_pyobj_method_;
+    py::object           py_after_warmup_method_;
+    py::object           py_after_capture_method_;
+    py::object           py_after_replay_method_;
+    bool                 enable_cuda_graph_{false};
+    bool                 is_prefill_cuda_graph_mode_{false};
+    bool                 is_target_verify_{false};
+    bool                 draft_prefill_uses_request_lanes_{false};
+    bool                 is_packed_target_verify_{false};
+    int                  dspark_capacity_query_width_{0};
+    std::vector<int64_t> dspark_draft_rows_by_batch_;
+    std::vector<DSparkCapturedCapacity> dspark_fractional_capacities_;
     CudaGraphRole           role_{CudaGraphRole::AUTO};
     cuda_graph::GraphStream capture_stream_;
     bool                    enable_cuda_graph_debug_mode_{false};

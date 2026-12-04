@@ -143,6 +143,7 @@ class DecodeMetadataContractTest(unittest.TestCase):
                 host_prefix = torch.tensor([0, 64], dtype=torch.int32)
                 inputs = SimpleNamespace(
                     is_prefill=True,
+                    is_cuda_graph=True,
                     is_target_verify=phase == "verify",
                     is_draft_extend=phase == "draft_extend",
                     input_lengths=host_query,
@@ -153,6 +154,10 @@ class DecodeMetadataContractTest(unittest.TestCase):
                         (2, 3), dtype=torch.int32, device="cuda"
                     ),
                 )
+                impl.attn_inputs = inputs
+                impl.is_cuda_graph = True
+                self.assertTrue(impl.cuda_graph_uses_device_metadata)
+                self.assertTrue(impl.skip_host_block_table_mirror_d2h)
                 impl.prepare_cuda_graph(inputs)
                 selected = prefill if phase == "prefill" else multi
                 selected.assert_called_once()

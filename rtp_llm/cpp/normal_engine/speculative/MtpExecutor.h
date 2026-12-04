@@ -188,9 +188,10 @@ protected:
         // Adaptive observations preserve proposal row identities even if the
         // scheduler reorders or retires streams before the D2H copy completes.
         std::vector<int64_t>          request_ids;
-        int                           budget_per_request = -1;
+        double                        budget_per_request = -1;
         std::shared_ptr<torch::Event> start_event;
     };
+    void             resolveFixedDSparkBudget(DSparkVerifyPlan& plan, int64_t batch) const;
     DSparkVerifyPlan runDSparkProposal(GptModelInputs&         proposal_input,
                                        const StreamGroups&     stream_groups,
                                        const DSparkRoundState& round_state,
@@ -377,13 +378,15 @@ private:
     size_t        draft_vocab_size_;
     torch::Tensor dspark_markov_w1_;
     torch::Tensor dspark_markov_w2_;
-    // DeepSeek V4.1 only; proposal width stays fixed. Adaptive verification
-    // chooses the packed target/commit width independently each round.
+    // Confidence and packed/adaptive verification support V4.1 and GLM 5.3;
+    // proposal width stays fixed.
     std::string   dspark_confidence_mode_ = "off";
     torch::Tensor dspark_confidence_head_;
+    bool          dspark_confidence_bf16_output_ = false;
     // Independent sigmoid temperature; checkpoint training temperature is unknown.
     double                                             dspark_confidence_temperature_ = 1.0;
-    int64_t                                            dspark_verify_budget_          = -1;
+    double                                             dspark_verify_budget_          = -1;
+    std::vector<int64_t>                               dspark_draft_rows_by_batch_;
     bool                                               dspark_packed_verify_          = false;
     std::unique_ptr<speculative::DSparkAdaptiveBudget> dspark_adaptive_budget_;
     struct DSparkBudgetObservation {

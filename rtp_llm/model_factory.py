@@ -611,6 +611,7 @@ class ModelFactory:
         except AttributeError:
             sample_from_anchor = True
         confidence_enabled = confidence_mode != "off"
+        glm_draft = getattr(propose_model_config, "glm53_dspark_config", None)
         if confidence_enabled:
             try:
                 v41_pair = (
@@ -619,14 +620,18 @@ class ModelFactory:
                 )
             except AttributeError:
                 v41_pair = False
-            if not v41_pair:
+            glm_pair = (
+                getattr(model_config, "model_type", None) == "glm_5"
+                and propose_model_config.model_type == "glm_53_dspark"
+                and glm_draft is not None
+            )
+            if not (v41_pair or glm_pair):
                 raise ValueError(
-                    "DSpark confidence is supported only for DeepSeek V4.1"
+                    "DSpark confidence requires a DeepSeek V4.1 or GLM 5.3 "
+                    "target/draft pair"
                 )
             if not sample_from_anchor:
-                raise ValueError(
-                    "DeepSeek V4.1 confidence requires sampling from anchor"
-                )
+                raise ValueError("DSpark confidence requires sampling from anchor")
         try:
             temperature = sp_config.sp_dspark_confidence_temperature
         except AttributeError:
@@ -640,9 +645,13 @@ class ModelFactory:
             budget = sp_config.sp_dspark_verify_budget
         except AttributeError:
             budget = -1
-        verify_budget = int(budget)
-        if verify_budget < -1 or verify_budget > gamma:
-            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        verify_budget = float(budget)
+        if not math.isfinite(verify_budget) or (
+            verify_budget != -1 and not 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpark verify budget must be finite and either -1 or between 0 and gamma"
+            )
         if confidence_mode != "bounded" and verify_budget != -1:
             raise ValueError("DSpark verify budget requires bounded confidence mode")
         if verify_budget_mode == "adaptive" and (
@@ -652,6 +661,10 @@ class ModelFactory:
                 "Adaptive DSpark verification requires bounded confidence mode, "
                 "packed verification and an explicit nonnegative cold-start budget"
             )
+        if verify_budget_mode == "adaptive" and not verify_budget.is_integer():
+            raise ValueError(
+                "Adaptive DSpark verification requires an integer cold-start budget"
+            )
         if verify_mode == "packed" and (
             confidence_mode != "bounded" or verify_budget < 0
         ):
@@ -660,6 +673,16 @@ class ModelFactory:
                 "and an explicit nonnegative verification budget"
             )
         propose_model_config.dspark_confidence_enabled = confidence_enabled
+
+        if glm_draft is not None:
+            if gamma != int(glm_draft["block_size"]):
+                raise ValueError(
+                    "GLM DSpark gen_num_per_cycle must equal checkpoint block_size"
+                )
+            if model_config.num_layers != int(glm_draft["target_num_hidden_layers"]):
+                raise ValueError("GLM DSpark target layer count differs from training")
+            if model_config.hidden_size != propose_model_config.hidden_size:
+                raise ValueError("GLM DSpark target and draft hidden sizes must match")
 
         noise_token_id = int(propose_model_config.dspark_noise_token_id)
         # The noise token is consumed by the draft backbone embedding, not by

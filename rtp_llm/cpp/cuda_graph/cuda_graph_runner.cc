@@ -1537,7 +1537,7 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
                 "cuda_graph.decode_geometry(packed=%d,capture_bs=%d,query_rows=%d,real_rows=%d)",
                 is_packed_target_verify_,
                 state.current_real_graph_bs,
-                state.current_real_graph_bs * num_tokens_per_bs_,
+                state.graph_token_capacity,
                 state.seq_len_sum);
             replayDecode(state.current_real_graph_bs);
         }
@@ -1661,6 +1661,12 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
 }
 
 std::optional<DSparkCapturedCapacity> CudaGraphRunner::capturedDSparkCapacity(int64_t batch) const {
+    if (!dspark_fractional_capacities_.empty()) {
+        if (batch <= 0 || static_cast<uint64_t>(batch) >= dspark_fractional_capacities_.size()) {
+            return std::nullopt;
+        }
+        return dspark_fractional_capacities_[batch];
+    }
     if (!enable_cuda_graph_ || !is_target_verify_ || !is_packed_target_verify_
         || dspark_capacity_query_width_ <= num_tokens_per_bs_ || num_tokens_per_bs_ <= 0 || batch <= 0
         || batch > std::numeric_limits<int>::max()) {
@@ -1695,17 +1701,22 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
         }
         return false;
     }
-    auto it = std::lower_bound(capture_range_.begin(), capture_range_.end(), state.current_batch_size);
-    // No captured graph for batch >= current (all captures smaller)
-    if (it == capture_range_.end()) {
+    if ((!dspark_fractional_capacities_.empty() && cuda_graph_bs <= 0) || cuda_graph_bs > capture_range_.back()) {
         if (observe_fallback) {
-            RTP_LLM_LOG_WARNING("decode batch size %d exceeds max captured %d, fallback to normal run",
-                                state.current_batch_size,
+            RTP_LLM_LOG_WARNING("decode batch size %d outside captured range up to %d, fallback to normal run",
+                                cuda_graph_bs,
                                 capture_range_.back());
         }
         return false;
     }
-    state.current_real_graph_bs = *it;
+    if (!dspark_fractional_capacities_.empty()) {
+        const auto& geometry        = dspark_fractional_capacities_[cuda_graph_bs];
+        state.current_real_graph_bs = geometry.graph_batch;
+        state.graph_token_capacity  = geometry.token_capacity;
+    } else {
+        state.current_real_graph_bs = *std::lower_bound(capture_range_.begin(), capture_range_.end(), cuda_graph_bs);
+        state.graph_token_capacity  = state.current_real_graph_bs * num_tokens_per_bs_;
+    }
     RTP_LLM_LOG_DEBUG(
         "batch size used in replay: %d (graph key %d)", state.current_batch_size, state.current_real_graph_bs);
 
@@ -2004,7 +2015,6 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state,
         if (!tryGetRealGraphDecodeBatchSize(inputs, state, observe_fallback)) {
             return false;
         }
-        const int expected_tokens = state.current_batch_size * num_tokens_per_bs_;
         if (dspark_capacity_query_width_ != 0) {
             const auto geometry = capturedDSparkCapacity(state.current_batch_size);
             const auto plan =
@@ -2019,6 +2029,7 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state,
             }
             return canReplaySelectedGraph(inputs, state, mode);
         }
+        const int expected_tokens = state.current_batch_size * num_tokens_per_bs_;
         if (is_packed_target_verify_ && state.seq_len_sum != expected_tokens) {
             // Never reinterpret captured row strides as another budget. The
             // multi-budget wrapper treats a miss as an error for served decode.
@@ -2105,6 +2116,15 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
 
     // input_lengths [batch_size, int32] (decode only)
     inputs.attention_inputs.input_lengths         = torch::full({int(max_bs_)}, num_tokens_per_bs_, options_cpu_int32_);
+    if (!dspark_fractional_capacities_.empty()) {
+        // Initializing by prefix differences gives every graph bucket exactly
+        // its captured number of tokens, including the eager datatype probe.
+        auto* lengths = inputs.attention_inputs.input_lengths.data_ptr<int32_t>();
+        for (size_t b = 1; b <= max_bs_; ++b) {
+            lengths[b - 1] = dspark_fractional_capacities_[b].exact_query_rows
+                             - dspark_fractional_capacities_[b - 1].exact_query_rows;
+        }
+    }
     inputs.attention_inputs.input_lengths         = inputs.attention_inputs.input_lengths.pin_memory();
     inputs.attention_inputs.input_lengths_device  = inputs.attention_inputs.input_lengths.cuda();
     inputs.attention_inputs.mtp_indexer_seed_rows = torch::zeros({int(max_bs_)}, options_cuda_int32_);
@@ -2119,8 +2139,7 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
     // by PyWrappedModel — 0 means "no combo_position_ids" and the buffer stays unset
     // (non-Mrope models pay zero memory and the captured graph never references it).
     if (position_id_len_factor_ > 0) {
-        const int64_t position_token_capacity =
-            isGenerationPrefillCudaGraph() ? max_num_token_ : static_cast<int64_t>(max_bs_) * num_tokens_per_bs_;
+        const int64_t position_token_capacity = max_num_token_;
         inputs.combo_position_ids =
             torch::ones({position_token_capacity * position_id_len_factor_}, options_cuda_int32_);
         inputs.attention_inputs.combo_position_ids = inputs.combo_position_ids;
@@ -2291,7 +2310,18 @@ void CudaGraphRunner::initCapture() {
         } else {
             capture_range_ = getDecodeBatchSizesToCapture();
         }
-        max_num_token_ = isGenerationPrefillCudaGraph() ? capture_range_.back() : max_bs_ * num_tokens_per_bs_;
+        if (!dspark_draft_rows_by_batch_.empty()) {
+            RTP_LLM_CHECK_WITH_INFO(is_target_verify_ && is_packed_target_verify_ && dspark_capacity_query_width_ > 0
+                                        && !capture_range_.empty() && capture_range_.back() > 0
+                                        && static_cast<size_t>(capture_range_.back()) <= max_bs_,
+                                    "invalid fractional DSpARK capture geometry");
+            dspark_fractional_capacities_ =
+                makeDSparkFractionalCapacityTable(capture_range_, dspark_draft_rows_by_batch_);
+            max_bs_        = capture_range_.back();
+            max_num_token_ = dspark_fractional_capacities_.back().token_capacity;
+        } else {
+            max_num_token_ = isGenerationPrefillCudaGraph() ? capture_range_.back() : max_bs_ * num_tokens_per_bs_;
+        }
         if (is_target_verify_) {
             RTP_LLM_LOG_INFO("Target verification graph: packed=%d, tokens_per_bs=%d, max_bs=%zu, max_query_rows=%d",
                              is_packed_target_verify_,
@@ -2765,8 +2795,9 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     if (capture_mem_hold_.py_model_inputs_.combo_position_ids.defined()) {
         // Generation-prefill graphs are keyed by token capacity; decode and
         // legacy prefill graphs retain the batch * tokens-per-batch contract.
-        const int position_token_count =
-            isGenerationPrefillCudaGraph() ? seq_len_or_tokens : batch_size * num_tokens_per_bs_;
+        const int position_token_count = (isGenerationPrefillCudaGraph() || !dspark_fractional_capacities_.empty()) ?
+                                             seq_len_or_tokens :
+                                             batch_size * num_tokens_per_bs_;
         inputs.combo_position_ids = capture_mem_hold_.py_model_inputs_.combo_position_ids.slice(
             0, 0, position_token_count * position_id_len_factor_);
         inputs.attention_inputs.combo_position_ids = inputs.combo_position_ids;

@@ -26,13 +26,19 @@ def is_supported(
     query_width: int,
     *,
     cache_layout: DFlashCacheLayout = DFlashCacheLayout.CUDA,
+    allow_fp8_cache_write: bool = False,
 ) -> bool:
     """Shape/device gate; no device data reads or backend-specific imports."""
     if query.ndim != 3 or cache.ndim != 5 or cache.shape[1] != 2:
         return False
     if query.device.type != "cuda" or query.device != cache.device:
         return False
-    if query.dtype != torch.bfloat16 or cache.dtype != query.dtype:
+    fp8_write = (
+        allow_fp8_cache_write
+        and cache_layout == DFlashCacheLayout.CUDA
+        and cache.dtype == torch.float8_e4m3fn
+    )
+    if query.dtype != torch.bfloat16 or (cache.dtype != query.dtype and not fp8_write):
         return False
     if not cache.is_contiguous() or query.stride(-1) != 1:
         return False
@@ -294,6 +300,7 @@ def _dflash_write_kv_kernel(
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     LAYOUT: tl.constexpr,
+    FP8_MAX: tl.constexpr,
 ):
     # Promote the row index to int64 before the constexpr stride multiplies
     # below: a strided commit V view reaches row * value_stride_row >= 2^31
@@ -331,6 +338,10 @@ def _dflash_write_kv_kernel(
         mask=valid,
         other=0,
     )
+    if FP8_MAX > 0:
+        # Match the CUDA attention path's saturating, unit-scale FP8 cast.
+        key = tl.minimum(tl.maximum(key.to(tl.float32), -FP8_MAX), FP8_MAX)
+        value = tl.minimum(tl.maximum(value.to(tl.float32), -FP8_MAX), FP8_MAX)
     tl.store(Cache + k_offset, key, mask=valid)
     tl.store(Cache + v_offset, value, mask=valid)
 
@@ -349,8 +360,12 @@ def dflash_write_paged_kv(
 
     Each valid (request,position) must occur once. K is already QK-normalized
     and rotated; V is unnormalized. Works for both context commit and query KV.
+    CUDA also supports E4M3 FP8 caches with the engine's unit-scale contract.
+    The portable attention kernel remains BF16-only.
     """
-    if not is_supported(key, cache, 1, cache_layout=cache_layout):
+    if not is_supported(
+        key, cache, 1, cache_layout=cache_layout, allow_fp8_cache_write=True
+    ):
         raise ValueError("unsupported DFlash KV write shape, dtype or layout")
     if key.shape[1] != cache.shape[2] or value.shape != key.shape:
         raise ValueError("DFlash K/V head geometry must match the cache")
@@ -398,5 +413,8 @@ def dflash_write_paged_kv(
         PAGE_SIZE=cache.shape[3],
         HEAD_DIM=cache.shape[4],
         LAYOUT=int(cache_layout),
+        FP8_MAX=(
+            torch.finfo(cache.dtype).max if cache.dtype == torch.float8_e4m3fn else 0
+        ),
         num_warps=4,
     )

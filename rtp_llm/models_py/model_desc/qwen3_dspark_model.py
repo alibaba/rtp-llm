@@ -187,6 +187,14 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
         )
+        self._init_dspark_context(
+            config, parallelism_config, weights, py_hw_kernel_config
+        )
+
+    def _init_dspark_context(
+        self, config, parallelism_config, weights, py_hw_kernel_config
+    ) -> None:
+        """Initialize the context cache independently of the draft decoder."""
         proposal_width = int(config.gen_num_per_cycle)
         query_width = proposal_width + int(not config.dspark_sample_from_anchor)
         self.init_dspark_proposer(
@@ -261,7 +269,7 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
         table = attention.kv_cache_kernel_block_id_device
         if table is None or table.numel() == 0:
             table = attention.kv_cache_kernel_block_id.to(
-                device=self.embed_tokens.weight.device, non_blocking=True
+                device=self._forward_device(), non_blocking=True
             )
         return table[0] if table.dim() == 3 else table
 
@@ -339,7 +347,7 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
         inputs: PyModelInputs,
         fmha_impl: Any,
     ) -> torch.Tensor:
-        del query_ids, prefix_lengths, active_requests
+        del prefix_lengths, active_requests
 
         # The target owns the engine input geometry, so an MRoPE target can
         # publish three position ids per token into the shared attention input.
@@ -376,10 +384,13 @@ class Qwen3DSparkModel(DSparkProposerMixin, Qwen3Model):
             )
 
         try:
-            return super().forward(inputs, fmha_impl).hidden_states
+            return self._forward_query_hidden(inputs, fmha_impl, query_ids)
         finally:
             if restore_position_ids is not None:
                 position_slice.copy_(restore_position_ids)
+
+    def _forward_query_hidden(self, inputs, fmha_impl, query_ids) -> torch.Tensor:
+        return super().forward(inputs, fmha_impl).hidden_states
 
     def _forward_device(self) -> torch.device:
         device = self.embed_tokens.weight.device

@@ -11,6 +11,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.attn_type import DECODER_SWA_KV, SWA_KV
 from rtp_llm.models_py.modules.dsv41.fp8.decode.packed_metadata import (
     allocate_packed_decode_metadata,
+    packed_execution_shape,
     packed_pool_slots,
     packed_row_mapping,
     update_packed_decode_metadata,
@@ -18,10 +19,12 @@ from rtp_llm.models_py.modules.dsv41.fp8.decode.packed_metadata import (
 
 
 def _fixture(device, lengths=(1, 2, 6)):
-    batch, width = len(lengths), sum(lengths) // len(lengths)
+    batch = len(lengths)
+    groups, width = packed_execution_shape(batch, sum(lengths))
     specs = {SWA_KV: (256, 128, 5), DECODER_SWA_KV: (140, 128, 5)}
     meta = allocate_packed_decode_metadata(
-        max_batch_size=batch,
+        max_batch_size=groups,
+        request_capacity=batch,
         q_len=width,
         window_size=128,
         head_dim=512,
@@ -33,7 +36,9 @@ def _fixture(device, lengths=(1, 2, 6)):
     )
     lens = torch.tensor(lengths, dtype=torch.int32, device=device)
     prefixes = torch.tensor(
-        [127, 255, 7, 510][:batch], dtype=torch.int32, device=device
+        list(itertools.islice(itertools.cycle((127, 255, 7, 510)), batch)),
+        dtype=torch.int32,
+        device=device,
     )
     inputs = SimpleNamespace(
         input_lengths=torch.full((batch,), -123, dtype=torch.int32),
@@ -138,6 +143,52 @@ def _capacity_oracle(lengths, prefixes, tables, entries, spans, live):
 
 
 class PackedVerifyCPU(unittest.TestCase):
+    def test_nonintegral_shapes_keep_query_ownership_and_inactive_request_slots(self):
+        for lengths, groups, width in (
+            ([1, 3, 3, 6], 13, 1),  # prime token count
+            ([2, 3, 3, 6], 7, 2),  # largest admissible exact divisor is 2
+            ([2, 4, 3, 6], 5, 3),
+            ([3, 4, 3, 6], 4, 4),  # historical divisible shape
+        ):
+            with self.subTest(lengths=lengths):
+                args = _fixture("cpu", lengths)
+                meta, inputs, tables, entries, spans = args
+                update_packed_decode_metadata(*args, valid_request_count=3)
+                self.assertEqual((meta.batch_size, meta.q_len_per_req), (groups, width))
+                self.assertEqual(meta.total_tokens, sum(lengths))
+                padding = groups - len(lengths)
+                for view in (meta, meta.decoder_swa_metadata):
+                    self.assertEqual(view.packed_request_capacity, 4)
+                    self.assertEqual(
+                        view.input_lengths.tolist(), lengths + [0] * padding
+                    )
+                    self.assertEqual(
+                        view.decode_cu_seq_per_req.tolist(),
+                        [0, *itertools.accumulate(lengths)] + [sum(lengths)] * padding,
+                    )
+                    self.assertEqual(
+                        view.start_pos.tolist(), [127, 255, 7, 510] + [0] * padding
+                    )
+                    self.assertEqual(
+                        view.decode_seq_start_per_req.tolist(), view.start_pos.tolist()
+                    )
+                    self.assertEqual(
+                        view.valid_requests.tolist(),
+                        [True] * 3 + [False] * (groups - 3),
+                    )
+                self.assertEqual(
+                    meta.req_id_per_token.tolist(),
+                    [
+                        request
+                        for request, length in enumerate(lengths)
+                        for _ in range(length)
+                    ],
+                )
+                for tag, src in tables.items():
+                    dst = meta.pool_block_tables[tag]
+                    torch.testing.assert_close(dst[:4], src)
+                    self.assertEqual(torch.count_nonzero(dst[4:]).item(), 0)
+
     def test_capacity_commit_maps_real_rows_and_skips_partial_zero_ghosts(self):
         from rtp_llm.models_py.model_desc.deepseek_v41_base_dspark_model import (
             DeepSeekV4DSparkModel,
@@ -578,6 +629,27 @@ class PackedTaggedTableCapacityCPU(unittest.TestCase):
                     selected.swa_global_slots[row].tolist(), expected_reads
                 )
 
+    def test_prime_capture_keeps_request_count_separate_from_compute_shape(self):
+        from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_fmha_impl import (
+            DSv4DecodeFmhaImplFP8,
+        )
+
+        config, tagged = self._fixture()
+        config.max_batch_size, config.q_len = 13, 1
+        config.packed_request_capacity = 4
+        for attn in tagged.values():
+            attn.input_lengths.copy_(torch.tensor([1, 3, 3, 6]))
+            attn.cu_seqlens_device.copy_(torch.tensor([0, 1, 4, 7, 13]))
+        impl = DSv4DecodeFmhaImplFP8(config, torch.device("cpu"), tagged)
+        self.assertEqual(impl.cuda_graph_valid_request_count_device.item(), 4)
+        self._assert_swa_slots(impl.metadata, tagged)
+        impl.prepare_cuda_graph(tagged, valid_request_count=2)
+        self.assertEqual(
+            impl.metadata.valid_requests.tolist(), [True] * 2 + [False] * 11
+        )
+        with self.assertRaisesRegex(ValueError, "captured batch"):
+            impl.prepare_cuda_graph(tagged, valid_request_count=5)
+
     def test_captured_packed_preparation_consumes_live_device_count(self):
         from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_fmha_impl import (
             DSv4DecodeFmhaImplFP8,
@@ -758,14 +830,16 @@ class PackedTaggedTableCapacityCPU(unittest.TestCase):
         )
         # Keep B=4 and the physical tables fixed while crossing every average
         # budget, including shrinking after full width and returning to b=2.
-        for lengths in (
-            [1, 2, 3, 6],
-            [1, 1, 1, 1],
-            [1, 1, 1, 5],
-            [4, 6, 5, 5],
-            [6, 6, 6, 6],
-            [2, 6, 3, 5],
-            [6, 3, 2, 1],
+        for lengths, width in (
+            ([1, 2, 3, 6], 3),
+            ([1, 1, 1, 1], 1),
+            ([1, 1, 1, 5], 2),
+            ([4, 6, 5, 5], 5),
+            ([6, 6, 6, 6], 6),
+            ([2, 6, 3, 5], 4),
+            ([1, 3, 3, 6], 1),
+            ([2, 3, 3, 6], 2),
+            ([6, 3, 2, 1], 3),
         ):
             with self.subTest(lengths=lengths):
                 for attn in tagged.values():
@@ -782,7 +856,9 @@ class PackedTaggedTableCapacityCPU(unittest.TestCase):
                     total_tokens=sum(lengths),
                 )
                 self.assertFalse(meta.is_cuda_graph)
-                self.assertEqual(meta.q_len_per_req, sum(lengths) // 4)
+                self.assertEqual(meta.q_len_per_req, width)
+                self.assertEqual(meta.batch_size, sum(lengths) // width)
+                self.assertEqual(meta.packed_request_capacity, 4)
                 self.assertEqual(meta.total_tokens, sum(lengths))
                 self.assertEqual(
                     meta.req_id_per_token.tolist(),
@@ -1059,6 +1135,129 @@ class PackedHiddenHandoffCPU(unittest.TestCase):
 
 
 class PackedVerifyCUDA(unittest.TestCase):
+    @torch.inference_mode()
+    def test_fractional_replay_reads_and_writes_only_current_request_pages(self):
+        # b=3.4 gives C=18 (6 x 3) and prime C=71 (71 x 1) for these buckets.
+        for group, capacity in ((4, 18), (16, 71)):
+            with self.subTest(group=group):
+                initial = [
+                    capacity // group + (r < capacity % group) for r in range(group)
+                ]
+                args = _fixture("cuda", initial)
+                meta, inputs, tables, entries, spans = args
+                live = inputs.input_lengths_device.new_tensor(group)
+                update_packed_decode_metadata(*args, valid_request_count=live)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    update_packed_decode_metadata(*args, valid_request_count=live)
+
+                for step, batch in enumerate((group, 1, group - 1, group)):
+                    drafts = (34 * batch + 9) // 10
+                    lengths = [
+                        1 + min(5, max(0, drafts - 5 * ((r + step) % batch)))
+                        for r in range(batch)
+                    ]
+                    real_rows = sum(lengths)
+                    lengths += [
+                        min(5, max(0, capacity - real_rows - 5 * ghost))
+                        for ghost in range(group - batch)
+                    ]
+                    prefixes = [
+                        (127, 255, 383, 1)[(r + step) % 4] for r in range(batch)
+                    ]
+                    prefixes += [0] * (group - batch)
+                    for tensor, values in (
+                        (inputs.input_lengths_device, lengths),
+                        (inputs.prefix_lengths_device, prefixes),
+                        (inputs.cu_seqlens_device, [0, *itertools.accumulate(lengths)]),
+                    ):
+                        tensor.copy_(tensor.new_tensor(values))
+                    live.fill_(batch)
+                    pages = {}
+                    for pool, (tag, table) in enumerate(tables.items()):
+                        # Distinct physical pages for every request, column and pool.
+                        # Rotate both axes so stale graph bindings pick a wrong page.
+                        ids = torch.arange(1, table.numel() + 1).reshape(table.shape)
+                        ids = ids.roll((step, -step), (0, 1)) + pool * table.numel()
+                        ids[batch:] = 0
+                        pages[tag] = ids.tolist()
+                        table.copy_(ids)
+                    graph.replay()
+
+                    # Enumerate the original requests, without using device owners,
+                    # cumulative lengths, or the slot translator under test.
+                    queries = [
+                        (r, prefixes[r] + offset)
+                        for r, length in enumerate(lengths)
+                        for offset in range(length)
+                    ]
+                    self.assertEqual(len(queries), capacity)
+                    self.assertEqual(
+                        meta.req_id_per_token.tolist(), [r for r, _ in queries]
+                    )
+                    for tag, view in (
+                        (SWA_KV, meta),
+                        (DECODER_SWA_KV, meta.decoder_swa_metadata),
+                    ):
+
+                        def slot(owner, pos):
+                            if owner >= batch:
+                                return -1
+                            page = pages[tag][owner][pos // spans[tag]]
+                            return page * entries[tag] + pos % entries[tag]
+
+                        writes = [slot(r, pos) for r, pos in queries]
+                        windows = []
+                        for r, pos in queries:
+                            start = max(0, pos + 1 - meta.window_size)
+                            window = [slot(r, t) for t in range(start, pos + 1)]
+                            window.extend([-1] * (meta.window_size - len(window)))
+                            windows.append(window)
+                        self.assertEqual(
+                            meta.pool_write_slot_mappings[tag].tolist(), writes
+                        )
+                        self.assertEqual(
+                            view.swa_global_slots.reshape(capacity, -1).tolist(),
+                            windows,
+                        )
+
+    @torch.inference_mode()
+    def test_prime_capacity_graph_keeps_four_request_slots_for_thirteen_rows(self):
+        lengths = [1, 3, 3, 6]
+        args = _fixture("cuda", lengths)
+        meta, inputs, tables, entries, spans = args
+        live = torch.tensor(4, dtype=torch.int32, device="cuda")
+        update_packed_decode_metadata(*args, valid_request_count=live)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            update_packed_decode_metadata(*args, valid_request_count=live)
+        for lengths, count in (([6, 2, 4, 1], 4), ([3, 5, 5, 0], 3)):
+            inputs.input_lengths_device.copy_(torch.tensor(lengths, device="cuda"))
+            inputs.cu_seqlens_device.copy_(
+                torch.tensor([0, *itertools.accumulate(lengths)], device="cuda")
+            )
+            live.fill_(count)
+            tables[SWA_KV].add_(1)
+            graph.replay()
+            self.assertEqual(meta.input_lengths.tolist(), lengths + [0] * 9)
+            self.assertEqual(
+                meta.valid_requests.tolist(), [True] * count + [False] * (13 - count)
+            )
+            request, positions, _ = packed_row_mapping(
+                inputs.input_lengths_device, inputs.prefix_lengths_device, 13
+            )
+            torch.testing.assert_close(meta.req_id_per_token.long(), request)
+            torch.testing.assert_close(meta.position_ids.long(), positions)
+            expected = packed_pool_slots(
+                tables[SWA_KV], request, positions, entries[SWA_KV], spans[SWA_KV]
+            )
+            torch.testing.assert_close(
+                meta.pool_write_slot_mappings[SWA_KV].long(), expected
+            )
+            self.assertEqual(
+                torch.count_nonzero(meta.pool_block_tables[SWA_KV][4:]).item(), 0
+            )
+
     def setUp(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
             self.skipTest("SM10x CUDA required")
@@ -1244,9 +1443,9 @@ class PackedVerifyCUDA(unittest.TestCase):
             _clone_case,
         )
 
-        lengths = [1, 2, 6]
-        for ratio in (1, 2):
-            dense = _case("cuda", ratio, 3, 6)
+        for lengths, ratio in itertools.product(((1, 2, 6), (2, 3, 6)), (1, 2)):
+            groups, width = packed_execution_shape(len(lengths), sum(lengths))
+            dense = _case("cuda", ratio, len(lengths), 6)
             packed = _clone_case(dense)
             chosen = torch.tensor(
                 [b * 6 + j for b, length in enumerate(lengths) for j in range(length)],
@@ -1255,11 +1454,20 @@ class PackedVerifyCUDA(unittest.TestCase):
             packed.x = (
                 dense.x.flatten(0, 1)
                 .index_select(0, chosen)
-                .reshape(3, 3, -1)
+                .reshape(groups, width, -1)
                 .contiguous()
             )
             packed.req_ids = dense.req_ids.index_select(0, chosen)
             packed.positions = dense.positions.index_select(0, chosen)
+            pad = groups - len(lengths)
+            packed_lengths = torch.nn.functional.pad(
+                torch.tensor(lengths, device="cuda"), (0, pad)
+            )
+            packed.starts = torch.nn.functional.pad(dense.starts, (0, pad))
+            packed.owner._block_tables_by_type = {
+                tag: torch.nn.functional.pad(table, (0, 0, 0, pad))
+                for tag, table in packed.owner._block_tables_by_type.items()
+            }
             initial = {
                 tag: pool.clone() for tag, pool in packed.owner._test_pools.items()
             }
@@ -1275,7 +1483,7 @@ class PackedVerifyCUDA(unittest.TestCase):
                     packed.positions,
                     packed.req_ids,
                     packed.starts,
-                    input_lengths=torch.tensor(lengths, device="cuda"),
+                    input_lengths=packed_lengths,
                 )
             )
             for tag, actual in packed.owner._test_pools.items():
@@ -1301,10 +1509,16 @@ class PackedVerifyCUDA(unittest.TestCase):
                             else:
                                 mask[block, offset] = True
                 torch.testing.assert_close(
-                    actual[mask], dense.owner._test_pools[tag][mask], rtol=0, atol=0
+                    actual[mask].view(torch.uint8),
+                    dense.owner._test_pools[tag][mask].view(torch.uint8),
+                    rtol=0,
+                    atol=0,
                 )
                 torch.testing.assert_close(
-                    actual[~mask], initial[tag][~mask], rtol=0, atol=0
+                    actual[~mask].view(torch.uint8),
+                    initial[tag][~mask].view(torch.uint8),
+                    rtol=0,
+                    atol=0,
                 )
 
     @torch.inference_mode()

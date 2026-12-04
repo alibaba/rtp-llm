@@ -1,6 +1,6 @@
 """Request-major packed V4.1 verification metadata with static token capacity.
 
-The model tensor may be viewed as [B, average_width, H] for existing GEMMs.
+The model tensor uses [execution_groups, group_width, H] for existing GEMMs.
 That view never defines request boundaries: device lengths/cumulative lengths
 own all positions, cache writes and attention request ids.
 
@@ -49,6 +49,16 @@ def _load_fused_kernels():
     except ImportError:  # pragma: no cover - Triton/CUDA not installed
         return None
     return _fused_prepare_meta_triton
+
+
+def packed_execution_shape(request_capacity: int, token_count: int) -> tuple[int, int]:
+    """Factor all token rows into rectangular groups, with room for every request."""
+    if request_capacity <= 0 or token_count < request_capacity:
+        raise ValueError("Packed verification needs at least one row per request slot")
+    width = token_count // request_capacity
+    while token_count % width:
+        width -= 1
+    return token_count // width, width
 
 
 def packed_row_mapping(lengths, prefixes, row_count, cu_seqlens=None):
@@ -149,8 +159,8 @@ def update_packed_decode_metadata(
     lengths = lengths.to(device=device, dtype=torch.int64)
     prefixes = prefixes.to(device=device, dtype=torch.int64)
     batch = int(lengths.numel())
-    rows = batch * meta.q_len_per_req
-    if batch != meta.batch_size or rows != meta.total_tokens:
+    rows = meta.total_tokens
+    if batch != meta.packed_request_capacity:
         raise ValueError(
             "Packed metadata capacity must match the captured token/request shapes"
         )
@@ -186,19 +196,18 @@ def update_packed_decode_metadata(
                 f"src_shape={tuple(src.shape)}, dst_shape={tuple(dst.shape)}"
             )
     meta.is_packed = True
-    meta.start_pos.copy_(prefixes)
-    meta.input_lengths.copy_(lengths)
+    meta.start_pos[:batch].copy_(prefixes)
+    meta.input_lengths[:batch].copy_(lengths)
     meta.position_ids.copy_(positions)
     meta.position_ids_long.copy_(positions)
     meta.req_id_per_token.copy_(request)
     meta.req_id_per_token_long.copy_(request)
-    meta.decode_seq_start_per_req.copy_(prefixes)
-    meta.decode_cu_seq_per_req.copy_(cu)
+    meta.decode_seq_start_per_req[:batch].copy_(prefixes)
+    meta.decode_cu_seq_per_req[: batch + 1].copy_(cu)
     fused = _load_fused_kernels()
-    if fused is None or not fused.packed_valid_requests_fused(
-        meta.valid_requests, live
-    ):
-        meta.valid_requests.copy_(torch.arange(batch, device=device) < live)
+    valid_requests = meta.valid_requests[:batch]
+    if fused is None or not fused.packed_valid_requests_fused(valid_requests, live):
+        valid_requests.copy_(torch.arange(batch, device=device) < live)
 
     win = meta.window_size
     if fused is not None and fused.packed_swa_abs_idx_fused(
@@ -217,7 +226,9 @@ def update_packed_decode_metadata(
     if capture_full_width_lengths:
         meta.swa_topk_length.fill_(win)
     else:
-        visible = (positions + 1).clamp(0, win).reshape(batch, meta.q_len_per_req)
+        visible = (
+            (positions + 1).clamp(0, win).reshape(meta.batch_size, meta.q_len_per_req)
+        )
         meta.swa_topk_length.copy_(visible.max(dim=1).values)
     meta.topk_buffer_compressed.fill_(-1)
     # ``zero_() + copy_()`` per tag is exactly what the batched snapshot writes:
@@ -228,7 +239,7 @@ def update_packed_decode_metadata(
         for tag, dst in meta.pool_block_tables.items():
             src = paged_block_tables[tag]
             dst.zero_()
-            dst[:, : src.shape[1]].copy_(src)
+            dst[:batch, : src.shape[1]].copy_(src)
 
     for tag in (SWA_KV, DECODER_SWA_KV):
         if tag not in meta.pool_block_tables:
@@ -273,7 +284,9 @@ def update_packed_decode_metadata(
             )
 
 
-def allocate_packed_decode_metadata(*, paged_block_tables=None, **kwargs):
+def allocate_packed_decode_metadata(
+    *, paged_block_tables=None, request_capacity=None, **kwargs
+):
     from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (
         allocate_decode_metadata_fp8,
     )
@@ -282,9 +295,13 @@ def allocate_packed_decode_metadata(*, paged_block_tables=None, **kwargs):
     # legacy metadata allocator only owns the sliding-window mappings here.
     if any(r != 0 for r in kwargs["compress_ratios"]):
         raise ValueError("Packed verification is restricted to V4.1 attention")
+    groups = kwargs["max_batch_size"]
+    requests = groups if request_capacity is None else request_capacity
+    if not 0 < requests <= groups:
+        raise ValueError("Packed request capacity must fit the execution groups")
     if paged_block_tables is not None:
         specs = kwargs["paged_pool_specs"]
-        _validate_packed_tables(specs, paged_block_tables, kwargs["max_batch_size"])
+        _validate_packed_tables(specs, paged_block_tables, requests)
         # Native graph tables include the physical block reserve expanded to
         # kernel granularity. Its width can exceed ceil(max_seq/kernel)+1.
         # Allocate that full schema before capture; replay must never truncate
@@ -295,9 +312,16 @@ def allocate_packed_decode_metadata(*, paged_block_tables=None, **kwargs):
         }
     meta = allocate_decode_metadata_fp8(**kwargs)
     meta.is_packed = True
+    meta.packed_request_capacity = requests
     meta.input_lengths = torch.empty_like(meta.start_pos)
+    if requests < groups:
+        # Extra groups tile real token rows, but never own requests or KV pages.
+        # Their start positions and block tables were zeroed by the allocator.
+        meta.input_lengths[requests:].zero_()
+        meta.decode_cu_seq_per_req[requests + 1 :].fill_(meta.total_tokens)
     # The allocator can create a decoder SWA child before this field exists.
     if meta.decoder_swa_metadata is not None:
         meta.decoder_swa_metadata.is_packed = True
+        meta.decoder_swa_metadata.packed_request_capacity = requests
         meta.decoder_swa_metadata.input_lengths = meta.input_lengths
     return meta

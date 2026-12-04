@@ -1266,6 +1266,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
+                // Older workers read this tuple slot with cast<int64_t>(), including the default -1.
+                py::object budget = py::float_(self.sp_dspark_verify_budget);
+                if (budget.attr("is_integer")().cast<bool>()) {
+                    budget = py::int_(budget);
+                }
                 return py::make_tuple(self.model_type,
                                       SpeculativeExecutionConfig::to_string(self.type),
                                       self.tree_decode_config,
@@ -1276,7 +1281,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.sp_dspark_sample_from_anchor,
                                       self.sp_dspark_confidence_mode,
                                       self.sp_dspark_confidence_temperature,
-                                      self.sp_dspark_verify_budget,
+                                      budget,
                                       self.sp_dspark_verify_mode,
                                       self.sp_dspark_verify_budget_mode);
             },
@@ -1301,9 +1306,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() == 13) {
                         c.sp_dspark_confidence_mode = t[8].cast<std::string>();
                         c.sp_dspark_confidence_temperature = t[9].cast<double>();
-                        c.sp_dspark_verify_budget = t[10].cast<int64_t>();
-                        c.sp_dspark_verify_mode = t[11].cast<std::string>();
-                        c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
+                        c.sp_dspark_verify_budget          = t[10].cast<double>();
+                        c.sp_dspark_verify_mode            = t[11].cast<std::string>();
+                        c.sp_dspark_verify_budget_mode     = t[12].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());

@@ -37,6 +37,13 @@ def _fp8_mqa_logits_compat(*args, **kwargs):
     return legacy_fp8_mqa_logits(*args, **kwargs)
 
 
+def _has_native_fp8_paged_mqa() -> bool:
+    # The newer fp8_fp4 API requires MX scales on SM10x. Our cache stores
+    # FP32 scales, so both logits and scheduling must use the legacy fallback
+    # when the original FP8 entry point is absent.
+    return deep_gemm is not None and hasattr(deep_gemm, "fp8_paged_mqa_logits")
+
+
 _paged_mqa_context_lens_dim: Optional[int] = None
 
 
@@ -79,7 +86,7 @@ def _fp8_paged_mqa_logits_compat(
     rank only after the complete logits call succeeds, instead of coupling
     RTP-LLM to a vendor package version string.
     """
-    if deep_gemm is None or not hasattr(deep_gemm, "fp8_paged_mqa_logits"):
+    if not _has_native_fp8_paged_mqa():
         return legacy_fp8_paged_mqa_logits(
             q, kv_cache, weights, context_lens, block_table, max_context_len
         )
@@ -921,7 +928,14 @@ class IndexerOp(nn.Module):
 
         # The shared attention metadata includes history before this chunk;
         # Q contains only the current window.
-        total_kv_tokens = attention_inputs.context_total_kv_length
+        total_kv_tokens = int(attention_inputs.context_total_kv_length)
+        if total_kv_tokens < 0:
+            cu_kv = getattr(attention_inputs, "cu_kv_seqlens_device", None)
+            if cu_kv is None or cu_kv.numel() == 0:
+                raise RuntimeError(
+                    "ragged indexer requires context_total_kv_length or cu_kv_seqlens_device"
+                )
+            total_kv_tokens = int(cu_kv[-1].item())
         k_fp8 = torch.empty(
             (total_kv_tokens, self.index_head_dim),
             dtype=torch.float8_e4m3fn,

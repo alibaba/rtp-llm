@@ -1527,12 +1527,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             if (const auto index = selectDSparkGraphIndex(py_model_inputs.attention_inputs)) {
                 const auto& budget = dspark_graph_budgets_[*index];
                 RTP_LLM_PROFILE_SCOPE_DYNAMIC(
-                    "py_model.dspark_graph(role=%s,budget=%d,batch=%d,logical_rows=%d,graph_rows=%d)",
+                    "py_model.dspark_graph(role=%s,budget=%.17g,batch=%d,logical_rows=%d,graph_rows=%d)",
                     dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
                     budget.budget,
                     graph_state.current_batch_size,
                     graph_state.seq_len_sum,
-                    graph_state.current_real_graph_bs * budget.tokensPerBatch());
+                    graph_state.graph_token_capacity);
                 py_model_outputs = forward_graph();
             } else {
                 py_model_outputs = forward_graph();
@@ -1581,7 +1581,11 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
                               py_model_inputs.attention_inputs.is_target_verify,
                               py_model_inputs.attention_inputs.is_prefill);
-            held_attn_pyobj_ = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+            auto prepare_method =
+                (dspark_model_role_ == DSparkModelRole::COMMIT && py::hasattr(py_model_, "prepare_commit_fmha_impl")) ?
+                    py_model_.attr("prepare_commit_fmha_impl") :
+                    py_model_.attr("prepare_fmha_impl");
+            held_attn_pyobj_ = prepare_method(py_model_inputs, false);
             auto outputs     = py_forward_method_(py_model_inputs, held_attn_pyobj_);
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }

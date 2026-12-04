@@ -33,7 +33,8 @@ torch::Tensor tryDSparkConfidenceStats(const torch::Tensor& confidence_rates,
 // Finish the confidence head from sampled previous-token embeddings. The
 // embedding can be FP32, BF16, or FP16; all arithmetic and other floating-point
 // tensors are FP32. Strided int32/int64 [B] anchors and [B, gamma] tokens are
-// read without conversion. No synchronization occurs.
+// read without conversion. bf16_output rounds the combined logit before
+// temperature/sigmoid for BF16-trained heads. No synchronization occurs.
 void invokeDSparkConfidenceRates(const torch::Tensor& anchors,
                                  const torch::Tensor& token_ids,
                                  const torch::Tensor& markov_w1,
@@ -41,6 +42,7 @@ void invokeDSparkConfidenceRates(const torch::Tensor& anchors,
                                  const torch::Tensor& hidden_logits,
                                  torch::Tensor&       confidence_rates,
                                  float                temperature,
-                                 cudaStream_t         stream);
+                                 cudaStream_t         stream,
+                                 bool                 bf16_output = false);
 
 }  // namespace rtp_llm

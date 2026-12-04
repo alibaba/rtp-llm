@@ -254,6 +254,7 @@ TEST(MtpExecutorPolicyTest, MtpSequenceUpperBoundChainsUntilBookkeepingCatchesUp
 
 TEST(MtpExecutorPolicyTest, V41DecodeReservationKeepsGenericAndPrefillPolicies) {
     EXPECT_TRUE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::DECODE, 1, false));
+    EXPECT_TRUE(MtpExecutor::v41AsyncCacheReservationAllowed("glm_5", RoleType::DECODE, 1, false));
     EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PREFILL, 1, false));
     EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::DECODE, 4, false));
     EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::DECODE, 1, true));
@@ -6399,6 +6400,74 @@ TEST_F(MtpExecutorTest, testDSparkExactJointSmallTopKUsesFullVocabularyTopPAndRe
         for (int i = 3; i < vocab; ++i)
             EXPECT_EQ(d[i], 0.0f);
     }
+}
+
+TEST_F(MtpExecutorTest, testGlm53ConfidenceRoundsCompleteLogitAndPreservesV41Default) {
+    constexpr int32_t     gamma = 3, vocab = 4, hidden_dim = 2, rank = 2;
+    constexpr float       temperature = 0.75f;
+    MtpExecutorTestConfig test_config;
+    test_config.vocab_size           = vocab;
+    test_config.gen_num_per_cycle    = gamma;
+    test_config.vocab_size_override  = vocab;
+    test_config.sp_type              = SP_TYPE_DSPARK;
+    test_config.dspark_mask_token_id = 0;
+    auto components                  = createMtpExecutorComponents(test_config);
+    auto stream =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
+    stream->generateConfig()->do_sample = false;
+    StreamGroups groups({stream});
+    const auto   floats = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    const auto   ints   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto         logits =
+        torch::tensor({0.f, 0.f, 3.f, 0.f, 0.f, 0.f, 0.f, 3.f, 0.f, 3.f, 0.f, 0.f}, floats).reshape({gamma, vocab});
+    auto anchors = torch::tensor({1}, ints);
+    auto final_hidden =
+        torch::tensor({1.f, 0.f, 0.5f, 1.f, -1.f, 0.f}, floats).reshape({gamma, hidden_dim}).to(torch::kBFloat16);
+    auto head = torch::tensor({1.f, 0.f, 1.f / 1024.f, 0.f}, floats).reshape({1, hidden_dim + rank});
+    auto bias = torch::tensor({1.f / 256.f}, floats);
+    auto embeddings =
+        torch::tensor({0.5f, 0.f, 1.f, 0.f, 2.f, 0.f, 3.f, 0.f}, floats).reshape({vocab, rank}).to(torch::kBFloat16);
+    auto hidden_logits = final_hidden.to(torch::kFloat32).mm(head.narrow(1, 0, hidden_dim).transpose(0, 1)) + bias;
+    components.executor->dspark_markov_w1_              = embeddings;
+    components.executor->dspark_markov_w2_              = torch::zeros({vocab, rank}, floats).to(torch::kBFloat16);
+    components.executor->dspark_confidence_head_        = head;
+    components.executor->dspark_confidence_temperature_ = temperature;
+
+    // Preserve V4.1's default FP32 path; the GLM bool must be opt-in.
+    EXPECT_FALSE(components.executor->dspark_confidence_bf16_output_);
+    auto v41 = components.executor->sampleDSparkDraft(groups, logits, anchors, hidden_logits);
+    components.executor->dspark_confidence_bf16_output_ = true;
+    auto glm = components.executor->sampleDSparkDraft(groups, logits, anchors, hidden_logits);
+    EXPECT_TRUE(torch::equal(glm.token_ids.cpu(), torch::tensor({{2, 3, 1}}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(glm.token_ids, v41.token_ids));
+    EXPECT_EQ(glm.all_probs.defined(), v41.all_probs.defined());
+    if (glm.all_probs.defined()) {
+        EXPECT_TRUE(torch::equal(glm.all_probs, v41.all_probs));
+    }
+    ASSERT_EQ(torch::kFloat32, glm.confidence_rates.scalar_type());
+    ASSERT_EQ((std::vector<int64_t>{1, gamma}), glm.confidence_rates.sizes().vec());
+
+    auto previous = torch::cat({anchors.reshape({1}).to(torch::kLong),
+                                glm.token_ids.reshape({gamma}).narrow(0, 0, gamma - 1).to(torch::kLong)});
+    auto markov =
+        embeddings.index_select(0, previous).to(torch::kFloat32).mm(head.narrow(1, hidden_dim, rank).transpose(0, 1));
+    auto full_logit = hidden_logits + markov;
+    auto expected_glm =
+        torch::sigmoid((full_logit.to(torch::kBFloat16).to(torch::kFloat32) / temperature).clamp(-60.f, 60.f))
+            .reshape({1, gamma});
+    auto expected_v41 = torch::sigmoid((full_logit / temperature).clamp(-60.f, 60.f)).reshape({1, gamma});
+    EXPECT_TRUE(torch::allclose(glm.confidence_rates, expected_glm, 1e-6, 1e-6));
+    EXPECT_TRUE(torch::allclose(v41.confidence_rates, expected_v41, 1e-6, 1e-6));
+    // The first scalar is a BF16 tie before adding Markov. Rounding the hidden
+    // projection early yields 1.0; the complete head must round to 1.0078125.
+    auto early_logit =
+        (hidden_logits.to(torch::kBFloat16).to(torch::kFloat32) + markov).to(torch::kBFloat16).to(torch::kFloat32);
+    auto early_rates = torch::sigmoid((early_logit / temperature).clamp(-60.f, 60.f)).reshape({1, gamma});
+    EXPECT_GT((glm.confidence_rates - early_rates).abs().max().item<float>(), 1e-4f);
+    EXPECT_GT((glm.confidence_rates - v41.confidence_rates).abs().max().item<float>(), 1e-4f);
+    auto omitted_bias  = (full_logit - bias).to(torch::kBFloat16).to(torch::kFloat32);
+    auto omitted_rates = torch::sigmoid((omitted_bias / temperature).clamp(-60.f, 60.f)).reshape({1, gamma});
+    EXPECT_GT((glm.confidence_rates - omitted_rates).abs().max().item<float>(), 1e-4f);
 }
 
 }  // namespace rtp_llm

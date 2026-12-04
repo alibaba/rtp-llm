@@ -218,6 +218,14 @@ py_test(
 )
 
 py_test(
+    name = "glm5_dspark_capture_test",
+    srcs = ["glm5_dspark_capture_test.py"],
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+py_test(
     name = "glm5_mtp_indexer_state_test",
     tags = ["L20_CU13"],
     exec_properties = {"gpu": "L20_CU13"},

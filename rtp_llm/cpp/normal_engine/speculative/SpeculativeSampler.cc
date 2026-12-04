@@ -545,11 +545,12 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                                                     bool                 copy_token_ids,
                                                     const torch::Tensor& confidence_hidden_logits,
                                                     const torch::Tensor& confidence_head_w,
-                                                    double               confidence_temperature) const {
+                                                    double               confidence_temperature,
+                                                    bool                 confidence_bf16_output) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft");
     const bool compute_confidence = confidence_head_w.defined() || confidence_hidden_logits.defined();
     const auto batch_size         = compute_confidence ? temperature.numel() : 0;
-    // Python projects the pre-norm proposal hidden to FP32 scalars. Finish
+    // Python projects the model-specific proposal hidden plus bias to FP32 scalars. Finish
     // the head using the same previous-token embedding as the Markov bias.
     // No full hidden tensor crosses this API.
     RTP_LLM_CHECK_WITH_INFO(confidence_head_w.defined() == confidence_hidden_logits.defined(),
@@ -593,7 +594,7 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
     }
 
     // Sampling graphs retain the fused Markov walk. The confidence for position
-    // t depends on its pre-norm projection and token t-1, so it can be evaluated
+    // t depends on its hidden projection and token t-1, so it can be evaluated
     // from the finished proposal without changing sampling or RNG consumption.
     auto finish = [&](SamplerOutput output) {
         if (compute_confidence) {
@@ -611,7 +612,8 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                                         hidden_logits,
                                         confidence_rates,
                                         static_cast<float>(confidence_temperature),
-                                        at::cuda::getCurrentCUDAStream().stream());
+                                        at::cuda::getCurrentCUDAStream().stream(),
+                                        confidence_bf16_output);
 #else
             for (int64_t step = 0; step < static_cast<int64_t>(propose_step_); ++step) {
                 auto previous_tokens = step == 0 ? anchors.reshape({batch_size}) : output.token_ids.select(1, step - 1);
@@ -621,6 +623,9 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                 auto markov_embedding = markov_w1.index_select(0, previous_tokens);
                 auto markov_logit     = markov_embedding.to(torch::kFloat32).mm(confidence_w_markov);
                 auto logit            = (hidden_logits.select(1, step) + markov_logit).squeeze(1);
+                if (confidence_bf16_output) {
+                    logit = logit.to(torch::kBFloat16).to(torch::kFloat32);
+                }
                 auto scaled           = (logit / static_cast<float>(confidence_temperature)).clamp(-60.0, 60.0);
                 confidence_rates.select(1, step).copy_(torch::sigmoid(scaled));
             }

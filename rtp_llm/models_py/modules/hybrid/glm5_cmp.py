@@ -390,6 +390,9 @@ class Glm5Cmp:
         tokens_per_request = _tokens_per_request(rows, context_lens, block_table)
         is_prefill = bool(getattr(attn_inputs, "is_prefill", False))
         is_target_verify = bool(getattr(attn_inputs, "is_target_verify", False))
+        is_packed_target_verify = bool(
+            getattr(attn_inputs, "is_packed_target_verify", False)
+        )
         is_draft_prefill = (
             str(getattr(self.config, "model_type", "")) == "glm_5_mtp"
             and self._draft_prefill_clone
@@ -407,7 +410,21 @@ class Glm5Cmp:
             return "GLM5 CMP supports at most 256 rows"
         if is_prefill and not is_target_verify and not is_draft_prefill:
             return "ordinary prefill is unsupported"
-        if self.has_indexer and require_indexer_metadata and tokens_per_request is None:
+        has_valid_indexer_metadata = tokens_per_request is not None or (
+            is_target_verify
+            and is_packed_target_verify
+            and isinstance(context_lens, torch.Tensor)
+            and context_lens.dtype == torch.int32
+            and context_lens.numel() == rows
+            and isinstance(block_table, torch.Tensor)
+            and block_table.dim() == 2
+            and block_table.size(0) > 0
+        )
+        if (
+            self.has_indexer
+            and require_indexer_metadata
+            and not has_valid_indexer_metadata
+        ):
             return "invalid Indexer request metadata"
         if is_draft_prefill:
             expected = int(getattr(self.config, "gen_num_per_cycle", 0) or 0) + 1

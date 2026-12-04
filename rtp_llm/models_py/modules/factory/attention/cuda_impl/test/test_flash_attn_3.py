@@ -226,6 +226,8 @@ class FlashAttn3CudaGraphPrepareTest(unittest.TestCase):
         )
         impl.rope_kvcache_impl.prepare.assert_not_called()
         self.assertEqual(impl.rope_params.kv_cache_offset.item(), 7)
+        self.assertTrue(impl.cuda_graph_uses_device_metadata)
+        self.assertTrue(impl.skip_host_block_table_mirror_d2h)
 
 
 class FlashAttn3SplitSchedulerTest(unittest.TestCase):

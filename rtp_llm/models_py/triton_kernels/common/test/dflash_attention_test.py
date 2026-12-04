@@ -222,6 +222,30 @@ class DFlashAttentionGpuTest(unittest.TestCase):
             torch.testing.assert_close(key_pages, expected_k, atol=0, rtol=0)
             torch.testing.assert_close(value_pages, expected_v, atol=0, rtol=0)
 
+    @unittest.skipIf(torch.version.hip is not None, "FP8 writer uses CUDA layout")
+    def test_fp8_write_saturates_and_skips_padding(self):
+        _, cache, table = self._fixture(2, 8, 32)
+        cache = torch.full_like(cache, 3).to(torch.float8_e4m3fn)
+        requests = torch.tensor([0, 1, -1], device="cuda", dtype=torch.int32)
+        positions = torch.tensor([16, 7, -1], device="cuda", dtype=torch.int32)
+        packed = torch.linspace(-640, 640, 3 * 8 * 128, device="cuda").reshape(
+            3, 8, 128
+        )
+        key, value = packed[:, :4].bfloat16(), packed[:, 4:].bfloat16()
+        self.assertFalse(is_supported(key, cache, 1))
+        dflash_write_paged_kv(key, value, cache, table, requests, positions)
+        expected = torch.full_like(cache.float(), 3)
+        for row in range(2):
+            page = table[requests[row].item(), positions[row].item() // 16].item()
+            slot = positions[row].item() % 16
+            expected[page, 0, :, slot] = (
+                key[row].float().clamp(-448, 448).to(cache.dtype).float()
+            )
+            expected[page, 1, :, slot] = (
+                value[row].float().clamp(-448, 448).to(cache.dtype).float()
+            )
+        torch.testing.assert_close(cache.float(), expected, rtol=0, atol=0)
+
     def test_graph_growth_shrink_and_page_remapping(self):
         q_width = 8
         query, cache, table = self._fixture(4, q_width, 8192)

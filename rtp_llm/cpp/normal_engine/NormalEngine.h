@@ -66,7 +66,8 @@ private:
                                                                     size_t temporary_block_num);
 #endif
 
-    void                            initScheduler();
+    void                            initScheduler(std::optional<int64_t> fractional_limit);
+    static std::optional<int64_t>   fractionalDSparkBatchLimit(const EngineInitParams& params);
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>

@@ -8,7 +8,10 @@ from torch import nn
 from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES, MegaMoeExecutionPolicy
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
-from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
+from rtp_llm.models_py.model_desc.block_map import (
+    get_layer_caches_for_groups,
+    get_primary_attention_inputs,
+)
 from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer, GenericMoeModel
 from rtp_llm.models_py.model_desc.hidden_state_capture import CaptureContext
@@ -630,6 +633,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         force_reuse_topk_indices: bool = False,
         capture: Optional[CaptureContext] = None,
         expert_token_counts: Optional[torch.Tensor] = None,
+        capture_aux_hidden: bool = False,
     ) -> DecodeLayerOutput:
         default_fmha = (
             fmha_impl["default"] if isinstance(fmha_impl, Mapping) else fmha_impl
@@ -684,6 +688,10 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 )
                 hidden_states, residual = result.hidden_states, result.residual
                 prev_topk_indices = result.topk_indices
+                if capture_aux_hidden:
+                    # DSpark consumes decoder OUTPUTS before the final norm.
+                    # GLM keeps this value split across hidden and residual.
+                    self.capture_aux_hidden(idx, hidden_states, residual)
                 if capture is not None:
                     capture.capture_layer(idx, hidden_states, residual)
             return DecodeLayerOutput(hidden_states, residual, prev_topk_indices)
@@ -691,6 +699,12 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
 
 class Glm5MoeModel(Glm5ModelBase):
     """GLM5 model with shared DSA selection and optional CMP execution."""
+
+    @property
+    def supports_device_only_attention_metadata(self) -> bool:
+        return bool(
+            self.config.attn_config.use_mla and self.config.attn_config.is_sparse
+        )
 
     def __init__(
         self,
@@ -711,6 +725,7 @@ class Glm5MoeModel(Glm5ModelBase):
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
         )
+        self._validate_aux_hidden_capture_config()
         self._initialize_decoder_layers()
         self.norm = RMSResNorm(
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
@@ -719,6 +734,27 @@ class Glm5MoeModel(Glm5ModelBase):
             self._capture_canonical_layer,
             self._capture_canonical_final,
         )
+
+    def _validate_aux_hidden_capture_config(self) -> None:
+        layer_ids = self._mtp_aux_capture_layer_ids
+        if not layer_ids:
+            return
+        if tuple(sorted(set(layer_ids))) != layer_ids or any(
+            idx < 0 or idx >= self.layer_num for idx in layer_ids
+        ):
+            raise ValueError(
+                "GLM auxiliary capture layers must be unique, increasing, "
+                "zero-based decoder layer IDs"
+            )
+        cp = getattr(self.parallelism_config, "prefill_cp_config", None)
+        if cp is not None and cp.is_enabled():
+            role = getattr(self.parallelism_config, "role_type", RoleType.PDFUSION)
+            if role != RoleType.PREFILL:
+                raise ValueError(
+                    "GLM DSpark auxiliary capture with prefill CP requires RoleType.PREFILL"
+                )
+        if getattr(self.parallelism_config, "pp_size", 1) != 1:
+            raise ValueError("GLM DSpark auxiliary capture requires pp_size=1")
 
     def _capture_canonical_final(
         self, hidden_states: torch.Tensor, residual: torch.Tensor | None
@@ -737,11 +773,25 @@ class Glm5MoeModel(Glm5ModelBase):
         }:
             raise RuntimeError("GLM5 requires default and indexer_kv attention routes")
         capture = self.capture_context(inputs.capture_hidden_states)
+        capture_aux_hidden = bool(self._mtp_aux_capture_layer_ids)
+        if capture_aux_hidden:
+            self.begin_aux_hidden_capture(
+                hidden_states,
+                get_primary_attention_inputs(inputs).is_target_verify,
+            )
         result = self._forward_decoder_layers(
-            hidden_states, fmha_impl, capture=capture,
+            hidden_states,
+            fmha_impl,
+            capture=capture,
+            capture_aux_hidden=capture_aux_hidden,
             expert_token_counts=inputs.expert_token_counts,
         )
-        return capture.finalize(result.hidden_states, result.residual)
+        if capture_aux_hidden:
+            self.finish_aux_hidden_capture()
+        outputs = capture.finalize(result.hidden_states, result.residual)
+        if capture_aux_hidden:
+            outputs.mtp_target_hidden_states = self._mtp_target_hidden_states
+        return outputs
 
 
 __all__ = [

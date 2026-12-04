@@ -105,6 +105,8 @@ class FlashAttn3PagedShortGraphImpl(FMHAImplBase):
     """
 
     cuda_graph_device_metadata_only = True
+    cuda_graph_uses_device_metadata = True
+    skip_host_block_table_mirror_d2h = True
 
     def __init__(
         self,
