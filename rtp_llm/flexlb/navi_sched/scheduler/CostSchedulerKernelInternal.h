@@ -385,6 +385,21 @@ private:
         size_t firstNode, size_t secondNode,
         const std::vector<std::vector<size_t>> *nodeRequests = nullptr,
         size_t movedRequest = 0, bool reuseSourceNode = false);
+    static double forwardDiscreteImpl(const NaviSchedScheduleContext&         context,
+                                      const float*                            costs,
+                                      const uint32_t*                         nodeIndexes,
+                                      const int64_t*                          requestTokenCounts,
+                                      const double*                           inverseRequestTokenCounts,
+                                      double                                  tokenNormalizationDenominator,
+                                      double                                  lambda,
+                                      double                                  latencyWeightConcavity,
+                                      DiscreteForwardWorkspace&               workspace,
+                                      size_t                                  firstNode,
+                                      size_t                                  secondNode,
+                                      const std::vector<std::vector<size_t>>* nodeRequests,
+                                      size_t                                  movedRequest,
+                                      bool                                    reuseSourceNode,
+                                      const DiscreteForwardWorkspace*         assignedTotals);
     static void normalizeWeights(double *weights, size_t requestCount, size_t nodeCount,
                                  const std::vector<double> &inverseWeightSums);
     static bool isValidNode(const NaviSchedScheduleNode &node);

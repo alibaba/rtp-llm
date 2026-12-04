@@ -1272,15 +1272,52 @@ double CostSchedulerKernelInternal::forwardDiscrete(
                                context.nodeCount(), context.nodeCount());
 }
 
-double CostSchedulerKernelInternal::forwardDiscreteImpl(
-    const NaviSchedScheduleContext &context, const float *costs,
-    const uint32_t *nodeIndexes, const int64_t *requestTokenCounts,
-    const double *inverseRequestTokenCounts, double tokenNormalizationDenominator,
-    double lambda, double latencyWeightConcavity, DiscreteForwardWorkspace &workspace,
-    size_t firstNode, size_t secondNode,
-    const std::vector<std::vector<size_t>> *nodeRequests, size_t movedRequest,
-    bool reuseSourceNode)
-{
+double CostSchedulerKernelInternal::forwardDiscreteImpl(const NaviSchedScheduleContext& context,
+                                                        const float*                    costs,
+                                                        const uint32_t*                 nodeIndexes,
+                                                        const int64_t*                  requestTokenCounts,
+                                                        const double*                   inverseRequestTokenCounts,
+                                                        double                          tokenNormalizationDenominator,
+                                                        double                          lambda,
+                                                        double                          latencyWeightConcavity,
+                                                        DiscreteForwardWorkspace&       workspace,
+                                                        size_t                          firstNode,
+                                                        size_t                          secondNode,
+                                                        const std::vector<std::vector<size_t>>* nodeRequests,
+                                                        size_t                                  movedRequest,
+                                                        bool                                    reuseSourceNode) {
+    return forwardDiscreteImpl(context,
+                               costs,
+                               nodeIndexes,
+                               requestTokenCounts,
+                               inverseRequestTokenCounts,
+                               tokenNormalizationDenominator,
+                               lambda,
+                               latencyWeightConcavity,
+                               workspace,
+                               firstNode,
+                               secondNode,
+                               nodeRequests,
+                               movedRequest,
+                               reuseSourceNode,
+                               nullptr);
+}
+
+double CostSchedulerKernelInternal::forwardDiscreteImpl(const NaviSchedScheduleContext& context,
+                                                        const float*                    costs,
+                                                        const uint32_t*                 nodeIndexes,
+                                                        const int64_t*                  requestTokenCounts,
+                                                        const double*                   inverseRequestTokenCounts,
+                                                        double                          tokenNormalizationDenominator,
+                                                        double                          lambda,
+                                                        double                          latencyWeightConcavity,
+                                                        DiscreteForwardWorkspace&       workspace,
+                                                        size_t                          firstNode,
+                                                        size_t                          secondNode,
+                                                        const std::vector<std::vector<size_t>>* nodeRequests,
+                                                        size_t                                  movedRequest,
+                                                        bool                                    reuseSourceNode,
+                                                        const DiscreteForwardWorkspace*         assignedTotals) {
     workspace.nodeCapacityLoads = 0;
     workspace.nodeBaselineLoads = 0;
     auto requestCount = context.requestCount();
@@ -1421,6 +1458,56 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(
             auto &cacheCounts = workspace.cacheCountSnapshots[nodeIndex];
             if (node.usesCacheMemberQueuePrediction() && !cacheCounts) cacheCounts = context.getCacheHitBlockCountsSnapshot(nodeIndex);
             if (node.usesCacheMemberQueuePrediction() && !cacheCounts) return false;
+            // A candidate changes only its own contribution and the request at
+            // the running/waiting boundary. Every target reads the same totals
+            // from the current assignment.
+            if (assignedTotals && !geometry) {
+                const auto& assignedRequests = (*nodeRequests)[nodeIndex];
+                const auto  position =
+                    static_cast<size_t>(std::lower_bound(assignedRequests.begin(), assignedRequests.end(), movedRequest)
+                                        - assignedRequests.begin());
+                const auto& baseline           = baselineFor(nodeIndex);
+                const auto  requestCountChange = source ? -1.0 : 1.0;
+                const auto  costAfterMove      = [&](double total, int32_t runningSlotsUsed) {
+                    const auto capacity = static_cast<size_t>(std::max(0, baseline.maxRunning - runningSlotsUsed));
+                    const auto running  = costs + nodeIndex * requestCount;
+                    const auto waiting  = running + context.nodeCount() * requestCount;
+                    if (!baseline.capacitySplit)
+                        return total + requestCountChange * running[movedRequest];
+                    const auto own     = position < capacity ? running[movedRequest] : waiting[movedRequest];
+                    double     updated = total + requestCountChange * own;
+                    if (position < capacity) {
+                        if (source && assignedRequests.size() > capacity) {
+                            const auto promoted = assignedRequests[capacity];
+                            updated += double(running[promoted]) - waiting[promoted];
+                        } else if (!source && assignedRequests.size() >= capacity && capacity > 0) {
+                            const auto demoted = assignedRequests[capacity - 1];
+                            updated += double(waiting[demoted]) - running[demoted];
+                        }
+                    }
+                    return updated;
+                };
+                ++workspace.nodeCapacityLoads;
+                workspace.requestCostSums[nodeIndex] =
+                    costAfterMove(assignedTotals->requestCostSums[nodeIndex], baseline.workloadSlots);
+                workspace.requestCostSumsWithoutReportedWorkload[nodeIndex] = costAfterMove(
+                    assignedTotals->requestCostSumsWithoutReportedWorkload[nodeIndex], baseline.reservedSlots);
+                workspace.totalPromptTokenSums[nodeIndex] = assignedTotals->totalPromptTokenSums[nodeIndex]
+                                                            + requestCountChange * requestTokenCounts[movedRequest];
+                workspace.requestWeightSums[nodeIndex] =
+                    assignedTotals->requestWeightSums[nodeIndex] + requestCountChange;
+                workspace.inverseTokenWeightSums[nodeIndex] =
+                    assignedTotals->inverseTokenWeightSums[nodeIndex]
+                    + requestCountChange * inverseRequestTokenCounts[movedRequest];
+                workspace.hitMemberWeightSums[nodeIndex] =
+                    assignedTotals->hitMemberWeightSums[nodeIndex]
+                    + requestCountChange
+                          * (cacheCounts && context.getCacheHitBlockCount(*cacheCounts, movedRequest) > 0);
+                workspace.lookupMemberWeightSums[nodeIndex] =
+                    assignedTotals->lookupMemberWeightSums[nodeIndex]
+                    + requestCountChange * node.hasQueueLookupOpportunity(requestTokenCounts[movedRequest]);
+                return true;
+            }
             double hitMembers = workspace.hitMemberWeightSums[nodeIndex];
             double lookupMembers = workspace.lookupMemberWeightSums[nodeIndex];
             ++workspace.nodeCapacityLoads;
@@ -1729,6 +1816,7 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
     const auto                       originalRejected = countRejectedRequests(context, workspace.requestWeightSums);
     const std::vector<uint32_t> original(nodeIndexes, nodeIndexes + requestCount);
     auto nodeValues = workspace.nodeValues;
+    auto                             assignedTotals = workspace;
     std::vector<std::vector<size_t>> nodeRequests(nodeCount);
     std::vector<size_t>              capacities(nodeCount);
     for (size_t node = 0; node < nodeCount; ++node)
@@ -1766,11 +1854,21 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
                 nodeIndexes[requestIndex] = static_cast<uint32_t>(target);
                 // Preserve ordered queues and running-slot promotion on both
                 // sides; only the unchanged source calculation can be reused.
-                const auto pairValue = forwardDiscreteImpl(
-                    context, costs, nodeIndexes, requestTokenCounts,
-                    inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
-                    latencyWeightConcavity, workspace, source, target, &nodeRequests,
-                    requestIndex, sourceNodeReady);
+                const auto pairValue      = forwardDiscreteImpl(context,
+                                                                costs,
+                                                                nodeIndexes,
+                                                                requestTokenCounts,
+                                                                inverseRequestTokenCounts,
+                                                                tokenNormalizationDenominator,
+                                                                lambda,
+                                                                latencyWeightConcavity,
+                                                                workspace,
+                                                                source,
+                                                                target,
+                                                                &nodeRequests,
+                                                                requestIndex,
+                                                                sourceNodeReady,
+                                                                &assignedTotals);
                 sourceNodeReady = sourceNodeReady || std::isfinite(pairValue);
                 nodeIndexes[requestIndex] = source;
                 ++stats.evaluations;
@@ -1804,7 +1902,17 @@ bool CostSchedulerKernelInternal::improveDiscreteAssignment(
         nodeIndexes[bestRequest] = bestTarget;
         nodeValues[source] = bestSourceValue;
         nodeValues[bestTarget] = bestTargetValue;
-        value += bestDelta;
+        value                    = forwardDiscrete(context,
+                                                   costs,
+                                                   nodeIndexes,
+                                                   requestTokenCounts,
+                                                   inverseRequestTokenCounts,
+                                                   tokenNormalizationDenominator,
+                                                   lambda,
+                                                   latencyWeightConcavity,
+                                                   workspace);
+        assignedTotals           = workspace;
+        nodeValues               = workspace.nodeValues;
         ++stats.moves;
     }
     stats.budgetExhausted = exhausted();
