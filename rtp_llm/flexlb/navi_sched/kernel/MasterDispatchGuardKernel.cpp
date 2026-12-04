@@ -1,5 +1,7 @@
 #include "aios/navi_sched/kernel/MasterDispatchGuardKernel.h"
 #include "navi/log/NaviLogger.h"
+#include "autil/TimeUtility.h"
+#include <limits>
 
 namespace navi_sched {
 
@@ -40,14 +42,12 @@ navi::ErrorCode MasterDispatchGuardKernel::init(navi::KernelInitContext &ctx)
                         _admissionTimeoutMs);
         return navi::EC_INIT_SUB_GRAPH;
     }
-    if (!ctx.registerPeriodicPipe(
-            _admissionTimeoutPipe, _admissionTimeoutMs, 1)) {
-        NAVI_KERNEL_LOG(ERROR,
-                        "register Master dispatch guard timeout failed, "
-                        "admissionTimeoutMs [%ld]",
-                        _admissionTimeoutMs);
-        return navi::EC_INIT_SUB_GRAPH;
-    }
+    // Retain the original init-time deadline even if scheduling takes time.
+    // Rejected decisions and ACKs already available need no periodic timer.
+    const auto nowUs = autil::TimeUtility::currentTime();
+    const auto maxUs = std::numeric_limits<int64_t>::max();
+    _admissionDeadlineUs = _admissionTimeoutMs > (maxUs - nowUs) / 1000
+        ? maxUs : nowUs + _admissionTimeoutMs * 1000;
     return navi::EC_NONE;
 }
 
@@ -81,6 +81,10 @@ MasterDispatchGuardKernel::compute(navi::KernelComputeContext &ctx)
 
     auto ec = consumeForwardDecision(ctx);
     if (navi::EC_NONE != ec || _finished) {
+        return ec;
+    }
+    ec = armAdmissionTimeout(ctx);
+    if (navi::EC_NONE != ec) {
         return ec;
     }
     if (_admissionTimedOut) {
@@ -129,6 +133,13 @@ void MasterDispatchGuardKernel::consumeAdmissionTimeout(
     if (_admissionTimeoutStopped || _admissionTimedOut) {
         return;
     }
+    if (autil::TimeUtility::currentTime() >= _admissionDeadlineUs) {
+        _admissionTimedOut = true;
+        return;
+    }
+    if (!_admissionTimeoutArmed) {
+        return;
+    }
     int64_t activatedCount = 0;
     int64_t remainingCount = 0;
     int64_t periodMs = 0;
@@ -139,6 +150,33 @@ void MasterDispatchGuardKernel::consumeAdmissionTimeout(
         activatedCount > 0) {
         _admissionTimedOut = true;
     }
+}
+
+navi::ErrorCode MasterDispatchGuardKernel::armAdmissionTimeout(
+    navi::KernelComputeContext &ctx)
+{
+    if (_admissionTimeoutArmed || _admissionTimeoutStopped || _admissionTimedOut) {
+        return navi::EC_NONE;
+    }
+    const auto nowUs = autil::TimeUtility::currentTime();
+    if (nowUs >= _admissionDeadlineUs) {
+        _admissionTimedOut = true;
+        return navi::EC_NONE;
+    }
+    const auto remainingUs = _admissionDeadlineUs - nowUs;
+    // Round up to the native periodic pipe's millisecond resolution without
+    // overflowing a large deadline by adding a rounding constant.
+    const auto remainingMs = remainingUs / 1000 + (remainingUs % 1000 != 0);
+    if (!ctx.registerPeriodicPipe(_admissionTimeoutPipe, remainingMs, 1)) {
+        NAVI_KERNEL_LOG(ERROR,
+                        "register Master dispatch guard timeout failed, "
+                        "remainingMs [%ld]",
+                        remainingMs);
+        releaseUnacknowledgedReservation();
+        return navi::EC_INIT_SUB_GRAPH;
+    }
+    _admissionTimeoutArmed = true;
+    return navi::EC_NONE;
 }
 
 bool MasterDispatchGuardKernel::consumeDispatchAck()
@@ -195,6 +233,9 @@ void MasterDispatchGuardKernel::stopAdmissionTimeout(
         return;
     }
     _admissionTimeoutStopped = true;
+    if (!_admissionTimeoutArmed) {
+        return;
+    }
     int64_t activatedCount = 0;
     int64_t remainingCount = 0;
     int64_t periodMs = 0;
