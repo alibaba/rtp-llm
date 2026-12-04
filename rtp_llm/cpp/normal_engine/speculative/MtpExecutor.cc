@@ -2287,6 +2287,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             const auto cuda_i32            = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
             model_input.lm_output_indexes  = torch::empty({(int64_t)batch_size}, cuda_i32);
             model_input.last_hidden_states = model_output.all_hidden_states;
+            model_input.input_lengths_host.reset();
+            model_input.prefix_lengths_host.reset();
+            model_input.sequence_lengths_host.reset();
         }
     }
 
@@ -2533,6 +2536,8 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
         if (can_fuse_target_prepare) {
             model_input_copy.input_lengths           = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
             model_input_copy.prefix_lengths          = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+            model_input_copy.input_lengths_host.reset();
+            model_input_copy.prefix_lengths_host.reset();
             model_input_copy.sequence_lengths_plus_1 = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
             model_input_copy.lm_output_indexes       = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_target_verify_input_fused)");
@@ -3927,6 +3932,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
     // prefix_lengths belongs to the eventual target verify input. Draft decode
     // attention metadata must be driven only by sequence_lengths.
     model_input.prefix_lengths = torch::empty({0}, cuda_i32);
+    model_input.prefix_lengths_host.reset();
 
     torch::Tensor pre_propose_token_t_raw;
     {
@@ -4066,6 +4072,9 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
 
         model_input.input_lengths  = std::move(input_lengths);
         model_input.prefix_lengths = spec_prefix_lengths;
+        model_input.input_lengths_host.reset();
+        model_input.prefix_lengths_host.reset();
+        model_input.sequence_lengths_host.reset();
         model_input.combo_tokens   = draft_token_ids_t.reshape({(int64_t)(batch_size * (propose_step_ + 1))});
         // Non-driver ranks have no stream-local device state, but their TP
         // prefix tensor still supplies the target position receiver's shape

@@ -63,6 +63,9 @@ public:
     virtual absl::Status updateSchedulerInfo(const std::string& scheduler_info) {
         return absl::OkStatus();
     }
+    virtual bool isDecodeOnlyMode() const {
+        return false;
+    }
 };
 
 }  // namespace rtp_llm

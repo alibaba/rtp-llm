@@ -211,6 +211,92 @@ class CollectiveTorchCommOpsUnitTest(unittest.TestCase):
 
         get_global_rank.assert_called_once_with(process_group, 0)
 
+    def test_dp_cpu_allreduce_uses_gloo_group_without_cuda(self):
+        world_group = MagicMock()
+        world_group.size.return_value = 2
+        dp_gloo_group = MagicMock()
+        dp_gloo_group.size.return_value = 2
+        config = SimpleNamespace(
+            tp_size=1,
+            dp_size=2,
+            pp_size=1,
+            world_size=2,
+            local_world_size=2,
+            tp_rank=0,
+            dp_rank=0,
+        )
+        compute_ops = SimpleNamespace(register_comm_ops=MagicMock())
+        with (
+            patch.dict(sys.modules, {"librtp_compute_ops": compute_ops}),
+            patch.object(
+                collective,
+                "_group_map",
+                {
+                    collective.Group.WORLD: world_group,
+                    collective.Group.STAGE: world_group,
+                    "DP0_gloo": dp_gloo_group,
+                },
+            ),
+            patch.object(collective, "_parallelism_config", config),
+            patch.object(collective, "_get_group", return_value=world_group),
+            patch.object(torch.distributed, "get_rank", return_value=0),
+        ):
+            collective._register_process_groups_to_cpp()
+        allreduce = compute_ops.register_comm_ops.call_args.args[1]
+
+        tensor = torch.tensor([0, 1], dtype=torch.int32)
+        with (
+            patch.object(
+                torch.cuda,
+                "current_device",
+                side_effect=AssertionError(
+                    "unexpected cuda current_device on CPU DP allreduce"
+                ),
+            ),
+            patch.object(torch.distributed, "all_reduce") as all_reduce,
+        ):
+            result = allreduce(tensor, 2, collective._CPP_PARALLEL_MODE_DP, None)
+            self.assertIs(result, tensor)
+            all_reduce.assert_called_once_with(
+                tensor,
+                op=torch.distributed.ReduceOp.MAX,
+                group=dp_gloo_group,
+            )
+
+        dest = torch.full_like(tensor, -1)
+        with (
+            patch.object(
+                torch.cuda,
+                "current_device",
+                side_effect=AssertionError(
+                    "unexpected cuda current_device on CPU DP allreduce"
+                ),
+            ),
+            patch.object(torch.distributed, "all_reduce") as all_reduce,
+        ):
+            result = allreduce(tensor, 0, collective._CPP_PARALLEL_MODE_DP, dest)
+            self.assertIs(result, dest)
+            torch.testing.assert_close(dest, tensor)
+            all_reduce.assert_called_once_with(
+                dest,
+                op=torch.distributed.ReduceOp.SUM,
+                group=dp_gloo_group,
+            )
+
+        cuda_tensor = MagicMock(spec=torch.Tensor)
+        cuda_tensor.is_cuda = True
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.distributed, "all_reduce") as all_reduce,
+        ):
+            result = allreduce(cuda_tensor, 2, collective._CPP_PARALLEL_MODE_DP, None)
+            self.assertIs(result, cuda_tensor)
+            all_reduce.assert_called_once_with(
+                cuda_tensor,
+                op=torch.distributed.ReduceOp.MAX,
+                group=world_group,
+            )
+
     def test_regular_allreduce_supports_explicit_out_of_place(self):
         tensor = torch.tensor([1.0, 2.0])
 

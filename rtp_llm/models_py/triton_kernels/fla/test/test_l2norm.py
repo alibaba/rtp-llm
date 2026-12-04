@@ -277,6 +277,55 @@ class TestFusedL2NormQK(unittest.TestCase):
         with self.assertRaises(AssertionError):
             fused_l2norm_qk(q, k_bad_dtype)
 
+    def test_large_rows_no_int32_overflow(self):
+        """行偏移超过 2^31 元素（int32 溢出边界）时，l2norm_fwd 与 fused_l2norm_qk 都必须正确。"""
+        # D<=512 走 BT-tiled small kernel，D>512 走 per-row kernel，两条 dispatch 分支都覆盖。
+        # 采样行特意跨过 2^31 元素偏移边界（如 4_194_304*512 == 2^31）；除采样行外输入
+        # 保持全零，若行偏移被截断成 int32，高位行会读到错误数据，对比立即失败。
+        cases = [
+            (4_200_000, 512, [0, 1, 4_194_303, 4_194_304, 4_199_999]),
+            (2_100_000, 1024, [0, 1, 2_097_151, 2_097_152, 2_099_999]),
+        ]
+        for tokens, D, sample_rows in cases:
+            with self.subTest(tokens=tokens, D=D):
+                # 前置条件：最后一行的元素偏移必须真的越过 int32 上界。
+                self.assertGreater((tokens - 1) * D, 2**31 - 1)
+
+                q = torch.zeros(tokens, D, device=self.device, dtype=torch.bfloat16)
+                torch.manual_seed(0)
+                q[sample_rows] = torch.randn(
+                    len(sample_rows), D, device=self.device, dtype=torch.float32
+                ).to(torch.bfloat16)
+                q_ref = l2norm_reference(
+                    q[sample_rows].float(), eps=self.eps
+                ).to(torch.bfloat16)
+
+                q_fwd = l2norm_fwd(q, eps=self.eps)
+                torch.testing.assert_close(
+                    q_fwd[sample_rows], q_ref, rtol=2e-2, atol=2e-2
+                )
+                del q_fwd
+                torch.cuda.empty_cache()
+
+                k = torch.zeros(tokens, D, device=self.device, dtype=torch.bfloat16)
+                torch.manual_seed(1)
+                k[sample_rows] = torch.randn(
+                    len(sample_rows), D, device=self.device, dtype=torch.float32
+                ).to(torch.bfloat16)
+                k_ref = l2norm_reference(
+                    k[sample_rows].float(), eps=self.eps
+                ).to(torch.bfloat16)
+
+                q_fused, k_fused = fused_l2norm_qk(q, k, eps=self.eps)
+                torch.testing.assert_close(
+                    q_fused[sample_rows], q_ref, rtol=2e-2, atol=2e-2
+                )
+                torch.testing.assert_close(
+                    k_fused[sample_rows], k_ref, rtol=2e-2, atol=2e-2
+                )
+                del q, k, q_fused, k_fused
+                torch.cuda.empty_cache()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

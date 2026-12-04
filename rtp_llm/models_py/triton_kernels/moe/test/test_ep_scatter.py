@@ -340,6 +340,113 @@ class TestEpScatter1Correctness(unittest.TestCase):
         self.assertTrue(torch.all(output_storage[capacity:] == sentinel).item())
         self.assertTrue(torch.all(scale_storage[capacity:] == sentinel).item())
 
+    def test_uninitialized_output_index_and_multi_chunk_hidden(self) -> None:
+        """ep_scatter fills -1 into invalid/overflow output_index slots and handles H=3072/1536."""
+        alignment = 128
+        num_experts = 16
+        for hidden_size in (512, 1536, 3072, 4096):
+            for idx_dtype in (torch.int32, torch.int64):
+                with self.subTest(hidden_size=hidden_size, idx_dtype=idx_dtype):
+                    num_tokens = 37
+                    topk = 8
+                    recv_x = torch.randint(
+                        -10, 10, (num_tokens, hidden_size), device=self.device
+                    ).to(torch.float8_e4m3fn)
+                    scale_cols = ((hidden_size // 128) + 3) // 4
+                    recv_x_scale = torch.randint(
+                        1,
+                        120,
+                        (scale_cols, num_tokens),
+                        device=self.device,
+                        dtype=torch.int32,
+                    ).transpose(0, 1)
+                    recv_topk = torch.randint(
+                        0,
+                        num_experts * 2,
+                        (num_tokens, topk),
+                        device=self.device,
+                        dtype=idx_dtype,
+                    )
+                    recv_topk[::3, ::2] = -1
+                    counts = torch.zeros(
+                        num_experts, device=self.device, dtype=torch.int32
+                    )
+                    valid = (recv_topk >= 0) & (recv_topk < num_experts)
+                    if valid.any():
+                        counts.scatter_add_(
+                            0,
+                            recv_topk[valid].to(torch.int64),
+                            torch.ones(
+                                int(valid.sum().item()),
+                                device=self.device,
+                                dtype=torch.int32,
+                            ),
+                        )
+                    all_tokens = sum(
+                        align_up(int(c), alignment) for c in counts.cpu().tolist()
+                    )
+                    expert_start_loc = torch.empty(
+                        num_experts, device=self.device, dtype=torch.int32
+                    )
+                    output_tensor = torch.empty(
+                        (all_tokens, hidden_size),
+                        device=self.device,
+                        dtype=torch.float8_e4m3fn,
+                    )
+                    output_tensor_scale = torch.empty(
+                        (scale_cols, all_tokens), device=self.device, dtype=torch.int32
+                    ).transpose(0, 1)
+                    m_indices = torch.empty(
+                        (all_tokens,), device=self.device, dtype=torch.int32
+                    )
+                    # Pre-fill output_index with positive poison (e.g. 999) to verify
+                    # ep_scatter unconditionally writes -1 to invalid slots.
+                    output_index = torch.full(
+                        (num_tokens, topk), 999, device=self.device, dtype=idx_dtype
+                    )
+
+                    ep_scatter(
+                        recv_x,
+                        recv_x_scale,
+                        recv_topk,
+                        counts,
+                        expert_start_loc,
+                        output_tensor,
+                        output_tensor_scale,
+                        m_indices,
+                        output_index,
+                        scale_ue8m0=True,
+                        align_m=alignment,
+                    )
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.all(output_index[~valid] == -1).item())
+                    dst = output_index[valid].to(torch.int64)
+                    self.assertEqual(dst.numel(), torch.unique(dst).numel())
+                    src_tok = (
+                        torch.arange(num_tokens, device=self.device)
+                        .unsqueeze(1)
+                        .expand_as(recv_topk)[valid]
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            output_tensor[dst].view(torch.uint8),
+                            recv_x[src_tok].view(torch.uint8),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(output_tensor_scale[dst], recv_x_scale[src_tok])
+                    )
+                    # Verify m_indices contains exact expert IDs and -1 padding
+                    off = 0
+                    m_cpu = m_indices.cpu().tolist()
+                    for eid, c in enumerate(counts.cpu().tolist()):
+                        al = align_up(int(c), alignment)
+                        self.assertEqual(m_cpu[off : off + int(c)], [eid] * int(c))
+                        self.assertEqual(
+                            m_cpu[off + int(c) : off + al], [-1] * (al - int(c))
+                        )
+                        off += al
+
 
 class TestEpScatter1PoisonRegression(unittest.TestCase):
     """Poison-fill regression test for the cross-warp store-load race.

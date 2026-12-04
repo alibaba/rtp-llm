@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
+from rtp_llm.device.device_type import is_cuda
 from rtp_llm.lora.lora_weights import LoRAWeights
 from rtp_llm.model_loader.ffn_weight import iter_stacked_moe_weights
 from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
@@ -25,7 +26,7 @@ from rtp_llm.model_loader.model_weight_info import (
 )
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorCollector
 from rtp_llm.model_loader.weight_module import CustomAtomicWeight, WeightModule
-from rtp_llm.ops import EplbMode, TaskType, VitSeparation
+from rtp_llm.ops import EplbMode, RoleType, TaskType, VitSeparation
 from rtp_llm.resident_weights import GLOBAL_SCOPE, RestoredTensor
 from rtp_llm.utils.database import BaseDatabase, CkptDatabase
 from rtp_llm.utils.model_weight import W, WeightStyle, identity
@@ -87,6 +88,7 @@ class ModelLoader:
         # with these names are excluded before checkpoint iteration and the
         # resulting ModelWeights points directly at the owner's tensors.
         self._global_weight_aliases: Dict[str, torch.Tensor] = {}
+        self._lm_head_quant_source: Optional[torch.Tensor] = None
 
         # Get compute_dtype from model_config
         compute_dtype = model_config.compute_dtype
@@ -126,48 +128,55 @@ class ModelLoader:
         self,
         device: str,
         global_weight_aliases: Optional[Mapping[str, torch.Tensor]] = None,
+        lm_head_quant_source: Optional[torch.Tensor] = None,
     ):
-        self._global_weight_aliases = dict(global_weight_aliases or {})
-        descriptors = {
-            weight.name: weight for weight in self._model_weights_info.weights
-        }
-        descriptors.update(
-            {
-                name: weight
-                for weight in self._model_weights_info.weights
-                for name in getattr(weight, "additional_output_names", ())
+        if lm_head_quant_source is not None:
+            self._lm_head_quant_source = lm_head_quant_source
+        try:
+            self._global_weight_aliases = dict(global_weight_aliases or {})
+            descriptors = {
+                weight.name: weight for weight in self._model_weights_info.weights
             }
-        )
-        descriptor_names = set(descriptors)
-        unknown_aliases = set(self._global_weight_aliases) - descriptor_names
-        if unknown_aliases:
-            raise KeyError(
-                f"global weight aliases are not declared by this model: {sorted(unknown_aliases)}"
+            descriptors.update(
+                {
+                    name: weight
+                    for weight in self._model_weights_info.weights
+                    for name in weight.additional_output_names
+                }
             )
-        for name, tensor in self._global_weight_aliases.items():
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(f"global weight alias {name!r} is not a torch.Tensor")
-            descriptor = descriptors[name]
-            expected_device = torch.device(
-                getattr(descriptor, "resident_output_devices", {}).get(
-                    name, descriptor.resident_device or device
+            if W.lm_head in descriptors and W.lm_head_s not in descriptors:
+                descriptors[W.lm_head_s] = descriptors[W.lm_head]
+            descriptor_names = set(descriptors)
+            unknown_aliases = set(self._global_weight_aliases) - descriptor_names
+            if unknown_aliases:
+                raise KeyError(
+                    f"global weight aliases are not declared by this model: {sorted(unknown_aliases)}"
                 )
-            )
-            if tensor.device != expected_device:
-                raise ValueError(
-                    f"global weight alias {name!r} is on {tensor.device}, expected {expected_device}"
+            for name, tensor in self._global_weight_aliases.items():
+                descriptor = descriptors[name]
+                res_devs = descriptor.resident_output_devices
+                expected_device = torch.device(
+                    res_devs[name]
+                    if name in res_devs
+                    else (descriptor.resident_device or device)
                 )
-        if self._load_config.is_ft_style_weight:
-            weights = self._load_from_ft_style(device)
-        else:
-            weights = self._load_weight(device)
-            self.force_clean_cuda_memory()
+                if tensor.device != expected_device:
+                    raise ValueError(
+                        f"global weight alias {name!r} is on {tensor.device}, expected {expected_device}"
+                    )
+            if self._load_config.is_ft_style_weight:
+                weights = self._load_from_ft_style(device)
+            else:
+                weights = self._load_weight(device)
+                self.force_clean_cuda_memory()
 
-        # load dynamic weight
-        self._load_dynamic_weights(weights, device)
-        # load eplb weight
-        self._init_eplb_weight(weights, device)
-        return weights
+            # load dynamic weight
+            self._load_dynamic_weights(weights, device)
+            # load eplb weight
+            self._init_eplb_weight(weights, device)
+            return weights
+        finally:
+            self._lm_head_quant_source = None
 
     def load_lora_weights(self, adapter_name: str, lora_path: str, device: str = "cpu"):
         lora_weights = LoRAWeights(self._load_config.num_layers)
@@ -707,6 +716,11 @@ class ModelLoader:
     def _maybe_skip_weight(self, weight: WeightModule):
         if weight.name in self._global_weight_aliases:
             return True
+        if (
+            weight.name == W.lm_head
+            and self._lm_head_quant_source is not None
+        ):
+            return True
         if self._task_type != TaskType.LANGUAGE_MODEL and weight.name in [W.lm_head]:
             return True
         return not self.is_global_weight_local(weight.name)
@@ -715,7 +729,9 @@ class ModelLoader:
         """Place boundary globals by layer range so full-range drafts keep both ends."""
         if name in (W.embedding, W.positional_embedding):
             return 0 in self._load_config.layer_range
-        if name in (W.lm_head, W.lm_head_b) or name.startswith("final_layernorm."):
+        if name in (W.lm_head, W.lm_head_b, W.lm_head_s) or name.startswith(
+            "final_layernorm."
+        ):
             return self._load_config.num_layers - 1 in self._load_config.layer_range
         return True
 
@@ -947,6 +963,76 @@ class ModelLoader:
                 f"embedding_size is {self._weights_info.model_config.embedding_size}, vocab size is {self._weights_info.model_config.vocab_size}"
             )
 
+    @staticmethod
+    def _is_prefill_role(role_type) -> bool:
+        if role_type is None:
+            return False
+        if role_type == RoleType.PREFILL:
+            return True
+        return str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
+
+    def _maybe_quantize_lm_head(
+        self, weight: ModelWeights, lm_head_w: torch.Tensor
+    ) -> None:
+        if (
+            not is_cuda()
+            or W.lm_head_s in weight.global_weights
+            or not lm_head_w.is_cuda
+            or lm_head_w.dim() != 2
+            or lm_head_w.dtype != torch.bfloat16
+        ):
+            weight.set_global_weight(W.lm_head, lm_head_w)
+            return
+        model_config = self.model_config or self._weights_info.model_config
+        model_type = str(model_config.model_type or "").strip().lower()
+        is_dsv4 = model_type.startswith("deepseek_v4") or model_type.startswith("dsv4")
+        is_mtp = bool(model_config.is_mtp)
+        enable_fp32_lm_head = bool(model_config.enable_fp32_lm_head)
+        want_target = (
+            not is_mtp
+            and bool(model_config.quantize_lm_head_fp8)
+            and not enable_fp32_lm_head
+        )
+        want_draft = (
+            is_mtp
+            and bool(model_config.quantize_draft_lm_head)
+            and not enable_fp32_lm_head
+        )
+        if is_dsv4 and (want_target or want_draft):
+            logging.warning(
+                "skipping lm_head quantization for %s: V4Transformer requires FP32/BF16 lm_head "
+                "(disable --quantize_lm_head_fp8 / quantize_draft_lm_head)",
+                model_config.model_type,
+            )
+            weight.set_global_weight(W.lm_head, lm_head_w)
+            return
+        role_type = self._weights_info.role_type
+        if (want_target or want_draft) and not self._is_prefill_role(role_type):
+            from rtp_llm.models_py.modules.factory.linear.lm_head_quant import (
+                maybe_quantize_lm_head,
+            )
+
+            quantized = maybe_quantize_lm_head(
+                lm_head_w, prefer_w4a8_mxfp4=want_draft, allow_fp8=True
+            )
+            if quantized is not None:
+                w_q, s_q, label = quantized
+                w_q._rtp_requires_restart_for_update = True
+                weight.set_global_weight(W.lm_head, w_q)
+                weight.set_global_weight(W.lm_head_s, s_q)
+                role_tag = "[speculative decoding]" if want_draft else "[target model]"
+                logging.info(
+                    "%s quantized lm_head to %s (shape=%s, dtype=%s)",
+                    role_tag,
+                    label,
+                    tuple(w_q.shape),
+                    w_q.dtype,
+                )
+                del lm_head_w
+                self.force_clean_cuda_memory()
+                return
+        weight.set_global_weight(W.lm_head, lm_head_w)
+
     def _load_dynamic_weights(self, weight: ModelWeights, device: str):
         assert weight is not None, "weight is None"
 
@@ -954,15 +1040,28 @@ class ModelLoader:
 
         if self._task_type == TaskType.LANGUAGE_MODEL:
             if self.is_global_weight_local(W.lm_head):
-                lm_head_w = weight.steal_global_weight(W.lm_head)
-                if lm_head_w == None:
-                    lm_head_w = weight.global_weights[W.embedding]
-                if self._weights_info.model_config.normalize_lm_head_weight:
-                    lm_head_w = F.normalize(lm_head_w)
-                logit_scale = self._weights_info.model_config.logit_scale
-                if logit_scale != 1.0:
-                    lm_head_w = logit_scale * lm_head_w
-                weight.set_global_weight(W.lm_head, lm_head_w)
+                if W.lm_head in self._global_weight_aliases:
+                    pass
+                else:
+                    lm_head_w = weight.steal_global_weight(W.lm_head)
+                    if lm_head_w is None:
+                        lm_head_w = self._lm_head_quant_source
+                    if lm_head_w is None:
+                        emb_tp = self._load_config.embedding_tp_size
+                        if emb_tp is None:
+                            emb_tp = self._load_config.tp_size
+                        if self._load_config.lm_head_tp_size != emb_tp:
+                            raise ValueError(
+                                "tied lm_head fallback requires matching lm_head_tp_size "
+                                f"({self._load_config.lm_head_tp_size}) and embedding_tp_size ({emb_tp})"
+                            )
+                        lm_head_w = weight.global_weights[W.embedding]
+                    if self._weights_info.model_config.normalize_lm_head_weight:
+                        lm_head_w = F.normalize(lm_head_w)
+                    logit_scale = self._weights_info.model_config.logit_scale
+                    if logit_scale != 1.0:
+                        lm_head_w = logit_scale * lm_head_w
+                    self._maybe_quantize_lm_head(weight, lm_head_w)
         else:
             # Some LLM can be used for other tasks, e.g. classification, in which case lm_head is not needed
             weight.steal_global_weight(W.lm_head)

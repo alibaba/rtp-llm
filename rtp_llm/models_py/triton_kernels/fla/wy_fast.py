@@ -44,6 +44,7 @@ def recompute_w_u_fwd_kernel(
 ):
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
+    i_b64, i_h64 = i_b.to(tl.int64), i_h.to(tl.int64)
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
             chunk_indices + i_t * 2 + 1
@@ -53,19 +54,21 @@ def recompute_w_u_fwd_kernel(
         ).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
-    p_beta_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+        bos, eos = i_b64 * T, i_b64 * T + T
+    bos64 = bos.to(tl.int64)
+    i_t64 = i_t.to(tl.int64)
+    p_beta_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
     p_beta_m0 = (p_beta_i0 >= 0) & (p_beta_i0 < (T))
-    p_beta = (beta + bos * H + i_h) + p_beta_i0 * (H)
-    p_g_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+    p_beta = (beta + bos64 * H + i_h64) + p_beta_i0 * (H)
+    p_g_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
     p_g_m0 = (p_g_i0 >= 0) & (p_g_i0 < (T))
-    p_g = (g + (bos * H + i_h)) + p_g_i0 * (H)
-    p_A_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+    p_g = (g + (bos64 * H + i_h64)) + p_g_i0 * (H)
+    p_A_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
     p_A_m0 = (p_A_i0 >= 0) & (p_A_i0 < (T))
     p_A_i1 = tl.arange(0, BT).to(tl.int64) + (0)
     p_A_m1 = (p_A_i1 >= 0) & (p_A_i1 < (BT))
     p_A = (
-        (A + (bos * H + i_h) * BT) + p_A_i0[:, None] * (H * BT) + p_A_i1[None, :] * (1)
+        (A + (bos64 * H + i_h64) * BT) + p_A_i0[:, None] * (H * BT) + p_A_i1[None, :] * (1)
     )
     b_beta = tl.load(p_beta, mask=p_beta_m0, other=0)
     b_A = tl.load(p_A, mask=p_A_m0[:, None] & p_A_m1[None, :], other=0)
@@ -78,21 +81,21 @@ def recompute_w_u_fwd_kernel(
         b_g = exp(tl.load(p_g, mask=p_g_m0, other=0))
 
     for i_v in range(tl.cdiv(V, BV)):
-        p_v_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+        p_v_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
         p_v_m0 = (p_v_i0 >= 0) & (p_v_i0 < (T))
         p_v_i1 = tl.arange(0, BV).to(tl.int64) + (i_v * BV)
         p_v_m1 = (p_v_i1 >= 0) & (p_v_i1 < (V))
         p_v = (
-            (v + (bos * H + i_h) * V)
+            (v + (bos64 * H + i_h64) * V)
             + p_v_i0[:, None] * (H * V)
             + p_v_i1[None, :] * (1)
         )
-        p_u_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+        p_u_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
         p_u_m0 = (p_u_i0 >= 0) & (p_u_i0 < (T))
         p_u_i1 = tl.arange(0, BV).to(tl.int64) + (i_v * BV)
         p_u_m1 = (p_u_i1 >= 0) & (p_u_i1 < (V))
         p_u = (
-            (u + (bos * H + i_h) * V)
+            (u + (bos64 * H + i_h64) * V)
             + p_u_i0[:, None] * (H * V)
             + p_u_i1[None, :] * (1)
         )
@@ -104,21 +107,21 @@ def recompute_w_u_fwd_kernel(
         )
 
     for i_k in range(tl.cdiv(K, BK)):
-        p_k_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+        p_k_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
         p_k_m0 = (p_k_i0 >= 0) & (p_k_i0 < (T))
         p_k_i1 = tl.arange(0, BK).to(tl.int64) + (i_k * BK)
         p_k_m1 = (p_k_i1 >= 0) & (p_k_i1 < (K))
         p_k = (
-            (k + (bos * Hg + i_h // (H // Hg)) * K)
+            (k + (bos64 * Hg + i_h64 // (H // Hg)) * K)
             + p_k_i0[:, None] * (Hg * K)
             + p_k_i1[None, :] * (1)
         )
-        p_w_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
+        p_w_i0 = tl.arange(0, BT).to(tl.int64) + (i_t64 * BT)
         p_w_m0 = (p_w_i0 >= 0) & (p_w_i0 < (T))
         p_w_i1 = tl.arange(0, BK).to(tl.int64) + (i_k * BK)
         p_w_m1 = (p_w_i1 >= 0) & (p_w_i1 < (K))
         p_w = (
-            (w + (bos * H + i_h) * K)
+            (w + (bos64 * H + i_h64) * K)
             + p_w_i0[:, None] * (H * K)
             + p_w_i1[None, :] * (1)
         )
@@ -146,8 +149,17 @@ def recompute_w_u_fwd(
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = 64
-    BV = min(128, V) if is_amd else 64
+    if is_amd:
+        BK = 64
+        BV = min(128, V)
+        num_warps = 4
+        num_stages = 3
+    else:
+        BK = min(128, max(64, triton.next_power_of_2(K)))
+        BV = min(128, max(64, triton.next_power_of_2(V)))
+        use_large_tile = BK >= 128 and BV >= 128
+        num_warps = 8 if use_large_tile else 4
+        num_stages = 2 if use_large_tile else 3
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
     recompute_w_u_fwd_kernel[(NT, B * H)](
@@ -169,8 +181,8 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         IS_LOG2=is_amd,
-        num_warps=4,
-        num_stages=3,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return w, u
 

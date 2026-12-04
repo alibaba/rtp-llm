@@ -38,10 +38,7 @@ class CudaFp4GEMMLinear(LinearBase):
             or input_scale is None
         ):
             return False
-
-        # Check quantization method
-        quant_method = quant_config.get_method()
-        return quant_method == "modelopt_fp4"
+        return quant_config.get_method() == "modelopt_fp4"
 
     @torch.inference_mode()
     def __init__(
@@ -59,10 +56,12 @@ class CudaFp4GEMMLinear(LinearBase):
         # [n, k // 2]
         self.hidden_size = weight.shape[1] * 2  # k
         self.output_size = weight.shape[0]  # n
+        self.K = self.hidden_size
+        self.N = self.output_size
         self.weight = weight
         self.weight_scales = weight_scales
-        self.weight_scale_2 = weight_scale_2
-        self.input_scale = input_scales
+        self.weight_scale_2 = self._normalize_scalar_scale(weight_scale_2, weight.device)
+        self.input_scale = self._normalize_scalar_scale(input_scales, weight.device)
         self.bias = bias
         # CUDA12 pins FlashInfer 0.6.0, which has no quantization backend
         # argument or CuTe GEMM. Resolve this once, outside graph capture.
@@ -73,62 +72,102 @@ class CudaFp4GEMMLinear(LinearBase):
         )
         default_backend = "cute-dsl" if self._quantize_kwargs else "cutlass"
         self.backend = os.getenv("RTP_LLM_FP4_GEMM_BACKEND", default_backend)
-        self.alpha = self.weight_scale_2 * self.input_scale
-        self.input_scale_inv = 1 / self.input_scale
+        self.alpha = (self.weight_scale_2 * self.input_scale).contiguous()
+        self.input_scale_inv = (1.0 / self.input_scale).contiguous()
+        self._cached_weight_ref: Optional[torch.Tensor] = weight
+        self._cached_weight_t: torch.Tensor = weight.T
+        self._cached_scales_ref: Optional[torch.Tensor] = weight_scales
+        self._cached_scales_t: torch.Tensor = weight_scales.T
+        self._cached_bias_ref: Optional[torch.Tensor] = None
+        self._cached_bias_dtype: Optional[torch.dtype] = None
+        self._cached_bias_tensor: Optional[torch.Tensor] = None
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        # Get input dimensions
-        input_m = input.shape[0]
-        output_n = self.output_size
+    @staticmethod
+    def _normalize_scalar_scale(scale: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if scale.numel() != 1:
+            raise ValueError(f"Expected scalar scale tensor, got shape {tuple(scale.shape)}")
+        return scale.to(device=device, dtype=torch.float32).reshape(1).contiguous()
+
+    def _get_transposed_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.weight is not self._cached_weight_ref:
+            self._cached_weight_ref, self._cached_weight_t = self.weight, self.weight.T
+        if self.weight_scales is not self._cached_scales_ref:
+            self._cached_scales_ref, self._cached_scales_t = self.weight_scales, self.weight_scales.T
+        return self._cached_weight_t, self._cached_scales_t
+
+    def _get_bias(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        assert self.bias is not None
+        if (
+            self._cached_bias_ref is not self.bias
+            or self._cached_bias_dtype != dtype
+            or self._cached_bias_tensor is None
+            or self._cached_bias_tensor.device != device
+        ):
+            self._cached_bias_ref = self.bias
+            self._cached_bias_dtype = dtype
+            self._cached_bias_tensor = self.bias.to(device=device, dtype=dtype)
+        return self._cached_bias_tensor
+
+    def forward(self, input: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         output_dtype = input.dtype
-        output_shape = [input_m, output_n]
-
-        # Check input dtype - accept BF16 and FP16
-        if input.dtype not in (torch.bfloat16, torch.float16):
-            error_msg = (
-                f"CudaFp4GEMMLinear accepts bfloat16 and float16 input, but got {input.dtype}. "
-                "Please convert input to bfloat16 or float16 before calling CudaFp4GEMMLinear."
+        if output_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"CudaFp4GEMMLinear accepts bfloat16 and float16 input, but got {output_dtype}."
             )
-            logger.error(error_msg)
-            raise ValueError(error_msg)
-
-        if self.backend == "trtllm" and input.dtype == torch.float16:
-            error_msg = (
-                "CudaFp4GEMMLinear with trtllm backend only supoorts bfloat16 input, "
-                f"but got {input.dtype}. Please convert input to bfloat16 with trtllm backend."
+        if self.backend == "trtllm" and output_dtype == torch.float16:
+            raise ValueError(
+                f"CudaFp4GEMMLinear with trtllm backend only supoorts bfloat16 input, got {output_dtype}."
             )
-            logger.error(error_msg)
-            raise ValueError(error_msg)
+        input_shape = input.shape
+        if input_shape[-1] != self.hidden_size:
+            raise ValueError(f"CudaFp4GEMMLinear expects last dim {self.hidden_size}, got {input_shape[-1]}")
 
-        # Quantize BF16 or FP16 input to (FP4 and interleaved block scale)
+        expected_out_shape = (*input_shape[:-1], self.output_size)
+        if out is not None and (
+            tuple(out.shape) != tuple(expected_out_shape) or out.dtype != output_dtype or not out.is_contiguous()
+        ):
+            raise ValueError(f"Invalid out buffer: shape={tuple(out.shape)} dtype={out.dtype}")
+
+        input_2d = input.reshape(-1, self.hidden_size) if input.dim() != 2 else input
+        if not input_2d.is_contiguous():
+            input_2d = input_2d.contiguous()
+        input_m = input_2d.shape[0]
+        if input_m == 0:
+            return out if out is not None else torch.empty(expected_out_shape, dtype=output_dtype, device=input.device)
+
+        out_2d = out.reshape(input_m, self.output_size) if (out is not None and out.dim() != 2) else out
         input_fp4, input_scale_interleaved = fp4_quantize(
-            input, self.input_scale_inv, **self._quantize_kwargs
+            input_2d, self.input_scale_inv, **self._quantize_kwargs
         )
         assert input_fp4.dtype == torch.uint8
 
         if self.backend == "sgl_cutlass":
-            output = cutlass_scaled_fp4_mm_wrapper(
+            output_2d = cutlass_scaled_fp4_mm_wrapper(
                 input_fp4,
                 self.weight,
                 input_scale_interleaved.view(torch.float8_e4m3fn),
                 self.weight_scales.view(torch.float8_e4m3fn),
                 self.alpha,
                 output_dtype,
-            ).view(*output_shape)
+            )
+            if out_2d is not None:
+                out_2d.copy_(output_2d)
+                output_2d = out_2d
         else:
-            # Honor the caller's FlashInfer autotune context.
-            output = mm_fp4(
+            weight_t, weight_scales_t = self._get_transposed_weights()
+            output_2d = mm_fp4(
                 input_fp4,
-                self.weight.T,
+                weight_t,
                 input_scale_interleaved,
-                self.weight_scales.T,
+                weight_scales_t,
                 self.alpha,
                 output_dtype,
                 block_size=16,
                 use_nvfp4=True,
+                out=out_2d,
                 backend=self.backend,
-            ).view(*output_shape)
+            )
 
         if self.bias is not None:
-            output = output + self.bias.to(output.dtype)
-        return output
+            output_2d.add_(self._get_bias(output_dtype, output_2d.device))
+        return output_2d.reshape(expected_out_shape) if len(input_shape) != 2 else output_2d

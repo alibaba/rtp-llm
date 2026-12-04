@@ -5,14 +5,14 @@
 #include "util.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/util/Float8_e4m3fn.h>
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace rtp_llm {
 
-__device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
-    unsigned mask = 0xffff;
-
+__device__ __forceinline__ float GroupReduceMax(float val, const unsigned mask) {
     val = fmaxf(val, __shfl_xor_sync(mask, val, 8));
     val = fmaxf(val, __shfl_xor_sync(mask, val, 4));
     val = fmaxf(val, __shfl_xor_sync(mask, val, 2));
@@ -40,9 +40,13 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
     const int64_t local_group_id    = threadIdx.x / threads_per_group;
     const int     lane_id           = threadIdx.x % threads_per_group;
 
-    const int64_t block_group_id     = blockIdx.x * groups_per_block;
-    const int64_t global_group_id    = block_group_id + local_group_id;
-    const int64_t block_group_offset = global_group_id * group_size;
+    const int64_t block_group_id  = static_cast<int64_t>(blockIdx.x) * groups_per_block;
+    const int64_t global_group_id = block_group_id + local_group_id;
+    if (global_group_id >= num_groups) {
+        return;
+    }
+    const unsigned active_mask       = __activemask();
+    const int64_t  block_group_offset = global_group_id * group_size;
 
     float local_absmax = eps;
 
@@ -92,7 +96,7 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
         }
     }
 
-    local_absmax = GroupReduceMax(local_absmax, lane_id);
+    local_absmax = GroupReduceMax(local_absmax, active_mask);
 
     float y_s = local_absmax / max_8bit;
     if constexpr (SCALE_UE8M0) {
@@ -151,30 +155,26 @@ void per_token_group_quant_8bit(torch::Tensor input,
     CHECK_INPUT(input);
     CHECK_INPUT(output_q);
     TORCH_CHECK(output_q.numel() == input.numel(), "legacy group quantization requires matching input/output sizes");
-
-    const int num_groups = input.numel() / group_size;
-
+    TORCH_CHECK(group_size > 0, "group_size must be positive");
     CHECK_EQ(input.numel() % group_size, 0);
     CHECK_EQ(output_s.dim(), 2);
+
+    const int64_t num_groups_64 = input.numel() / group_size;
+    TORCH_CHECK(num_groups_64 <= std::numeric_limits<int>::max(), "num_groups exceeds int32 range");
+    const int num_groups = static_cast<int>(num_groups_64);
+
+    if (num_groups == 0) {
+        return;
+    }
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     constexpr int THREADS_PER_GROUP = 16;
 
-    int groups_per_block = 1;
-
-    if (num_groups % 16 == 0) {
-        groups_per_block = 16;
-    } else if (num_groups % 8 == 0) {
-        groups_per_block = 8;
-    } else if (num_groups % 4 == 0) {
-        groups_per_block = 4;
-    } else if (num_groups % 2 == 0) {
-        groups_per_block = 2;
-    }
+    const int groups_per_block = static_cast<int>(std::min<int64_t>(16, std::max<int64_t>(1, num_groups)));
 
     auto      dst_type    = output_q.scalar_type();
-    const int num_blocks  = num_groups / groups_per_block;
+    const int num_blocks  = static_cast<int>((static_cast<int64_t>(num_groups) + groups_per_block - 1) / groups_per_block);
     const int num_threads = groups_per_block * THREADS_PER_GROUP;
 
     const bool is_column_major    = output_s.stride(0) < output_s.stride(1);

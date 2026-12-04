@@ -150,8 +150,9 @@ struct FMHAConfig {
     // Default off: Triton PA on ROCm regressed vs ASM PA after the rocm_impl
     // refactor. Set to true to select Triton for decode and no-prefix prefill;
     // the latter is the ROCm generation-prefill graph-capable backend.
-    bool        use_triton_pa  = false;
-    int64_t     absorb_opt_len = 1024;
+    bool        use_triton_pa           = false;
+    bool        enable_sm90_fp8_prefill = false;
+    int64_t     absorb_opt_len          = 1024;
     std::string to_string() const;
 };
 

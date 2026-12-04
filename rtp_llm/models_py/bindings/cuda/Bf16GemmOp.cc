@@ -1,4 +1,5 @@
 #include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/skinny_bf16_gemm.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -130,6 +131,10 @@ void cublas_gemm_bf16_bf16_fp32_packed(const at::Tensor&              input,
                                           CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT));
     }
+}
+
+at::Tensor skinny_bf16_gemm(const at::Tensor& input, const at::Tensor& weight, int64_t sm90_opt) {
+    return rtp_llm::skinny_bf16_gemm_cuda(input, weight, sm90_opt);
 }
 
 }  // namespace torch_ext

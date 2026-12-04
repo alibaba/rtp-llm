@@ -159,6 +159,29 @@ class ModelConfigOverrideTest(unittest.TestCase):
                     self.config.to_string(),
                 )
 
+    def test_replicated_vocab_overrides_validate_and_apply_atomically(self) -> None:
+        self.assertFalse(self.config.lm_head_replicated)
+        self.assertFalse(self.config.embedding_replicated)
+
+        self.config.apply_override_args(
+            '{"lm_head_replicated":true,"embedding_replicated":true}'
+        )
+        self.assertTrue(self.config.lm_head_replicated)
+        self.assertTrue(self.config.embedding_replicated)
+
+        self.config.apply_override_args('{"lm_head_replicated":false}')
+        self.assertFalse(self.config.lm_head_replicated)
+        self.assertTrue(self.config.embedding_replicated)
+
+        with self.assertRaisesRegex(
+            ValueError, "embedding_replicated must be a boolean"
+        ):
+            self.config.apply_override_args(
+                '{"lm_head_replicated":true,"embedding_replicated":1}'
+            )
+        self.assertFalse(self.config.lm_head_replicated)
+        self.assertTrue(self.config.embedding_replicated)
+
 
 if __name__ == "__main__":
     unittest.main()

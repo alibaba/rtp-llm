@@ -948,6 +948,7 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                 const auto cuda_i32            = torch::TensorOptions(torch::kInt32).device(torch::kCUDA);
                 draft_input.is_target_verify   = false;
                 draft_input.combo_tokens       = torch::empty({request_batch_size * (propose_step_ + 1)}, cuda_i32);
+                draft_input.text_tokens_mask   = torch::Tensor();
                 draft_input.lm_output_indexes  = torch::empty({request_batch_size}, cuda_i32);
                 draft_input.last_hidden_states = target_hidden_states;
             }

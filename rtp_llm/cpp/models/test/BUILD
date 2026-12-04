@@ -91,6 +91,9 @@ cc_library(
         ],
         "//conditions:default": [
             "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",
+            "//rtp_llm/models_py/bindings/cuda:per_token_group_quant_fp8",
+            "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp8_quant",
             "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
             "//rtp_llm/models_py/bindings/cuda/ops:gpu_base",
         ],
@@ -111,7 +114,10 @@ pywrapped_model_test_data = [
 pywrapped_model_test_deps = [
     "//rtp_llm:config",
     "//rtp_llm:eplb",
+    "//rtp_llm:device",
     "//rtp_llm:torch",
+    "//rtp_llm:utils",
+    "//rtp_llm/models_py:modules",
 ]
 
 py_test(
@@ -173,9 +179,7 @@ py_test(
         "PyWrappedModelCacheStoreIntegrationTest.test_dirty_generation_prefill_capture_does_not_retain_cache_manager",
     ],
     data = pywrapped_model_test_data,
-    deps = pywrapped_model_test_deps + [
-        "//rtp_llm/models_py:modules",
-    ],
+    deps = pywrapped_model_test_deps,
     env = {
         "ENABLE_CUDA_GRAPH_DEBUG_MODE": "1",
         "NOT_USE_DEFAULT_STREAM": "1",
@@ -194,9 +198,7 @@ py_test(
         "PyWrappedModelCacheStoreIntegrationTest.test_dirty_generation_prefill_capture_does_not_retain_cache_manager",
     ],
     data = pywrapped_model_test_data,
-    deps = pywrapped_model_test_deps + [
-        "//rtp_llm/models_py:modules",
-    ],
+    deps = pywrapped_model_test_deps,
     env = {
         "ENABLE_CUDA_GRAPH_DEBUG_MODE": "1",
         "NOT_USE_DEFAULT_STREAM": "1",

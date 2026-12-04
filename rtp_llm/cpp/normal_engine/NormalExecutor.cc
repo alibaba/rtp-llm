@@ -681,6 +681,15 @@ void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const 
         tensor = tensor.to(torch::kCUDA, /*non_blocking=*/true);
     };
 
+    auto preserve_host = [](const torch::Tensor& src, torch::Tensor& dst) {
+        if (src.defined() && !src.is_cuda() && src.numel() > 0 && !dst.defined()) {
+            dst = src;
+        }
+    };
+    preserve_host(model_input.input_lengths, model_input.input_lengths_host);
+    preserve_host(model_input.sequence_lengths, model_input.sequence_lengths_host);
+    preserve_host(model_input.prefix_lengths, model_input.prefix_lengths_host);
+
     to_cuda(model_input.combo_tokens, "combo_tokens");
     to_cuda(model_input.input_lengths, "input_lengths");
     to_cuda(model_input.sequence_lengths, "sequence_lengths");

@@ -432,6 +432,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_asm_pa", &FMHAConfig::use_asm_pa)
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
+        .def_readwrite("enable_sm90_fp8_prefill", &FMHAConfig::enable_sm90_fp8_prefill)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
@@ -447,11 +448,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
-                                      self.deterministic_gemm);
+                                      self.deterministic_gemm,
+                                      self.enable_sm90_fp8_prefill);
             },
             [](py::tuple t) {
-                if (t.size() != 11 && t.size() != 12)
-                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
+                if (t.size() != 11 && t.size() != 12 && t.size() != 13)
+                    throw std::runtime_error("FMHAConfig: expected 11-, 12-, or 13-element state, got "
                                              + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
@@ -466,8 +468,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.absorb_opt_len                      = t[8].cast<int64_t>();
                     c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
-                    if (t.size() == 12)
+                    if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
+                    if (t.size() >= 13)
+                        c.enable_sm90_fp8_prefill = t[12].cast<bool>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -2379,6 +2383,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("has_pre_decoder_layernorm", &ModelConfig::has_pre_decoder_layernorm)
         .def_readwrite("has_post_decoder_layernorm", &ModelConfig::has_post_decoder_layernorm)
         .def_readwrite("has_lm_head", &ModelConfig::has_lm_head)
+        .def_readwrite("enable_fp32_lm_head", &ModelConfig::enable_fp32_lm_head)
+        .def_readwrite("quantize_lm_head_fp8", &ModelConfig::quantize_lm_head_fp8)
+        .def_readwrite("lm_head_replicated", &ModelConfig::lm_head_replicated)
         .def_readwrite("use_attention_linear_bias", &ModelConfig::use_attention_linear_bias)
         .def_readwrite("use_fp32_to_compute_logit", &ModelConfig::use_fp32_to_compute_logit)
         .def_readwrite("add_bias_linear", &ModelConfig::add_bias_linear)
@@ -2504,7 +2511,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         c.max_rpc_timeout_ms                  = t[timeout_index + 1].cast<int64_t>();
                         c.worker_port_offset                  = t[timeout_index + 2].cast<int64_t>();
                         if (t.size() == 13 || t.size() == 20)
-                            c.decode_linear_tail_only = t[t.size() == 13 ? 12 : 19].cast<bool>();
+                            c.decode_linear_tail_only = t[t.size() == 20 ? 19 : 12].cast<bool>();
                     } catch (const std::exception& e) {
                         throw std::runtime_error(std::string("PDSepConfig unpickle error: ") + e.what());
                     }

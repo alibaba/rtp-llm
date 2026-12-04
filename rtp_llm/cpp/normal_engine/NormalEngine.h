@@ -99,6 +99,18 @@ private:
     static size_t warmUpReservedBlockCount(size_t seq_len, size_t reserve_tokens, size_t tokens_per_block);
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
+    static void   resolveMultiDpFakeStreamNeeds(RoleType role_type,
+                                                bool     is_mtp_eagle,
+                                                bool     local_has_prefill,
+                                                bool     local_has_decode,
+                                                bool     dp_has_prefill,
+                                                bool     dp_has_decode,
+                                                bool&    need_prefill,
+                                                bool&    need_decode,
+                                                bool&    need_single_fake);
+    static bool   needsDpFakeStreamSync(const ParallelismConfig& parallelism_config,
+                                        const ModelConfig&       model_config,
+                                        const ModelConfig*       propose_model_config = nullptr);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
 
     void initExecutor(const EngineInitParams& params);

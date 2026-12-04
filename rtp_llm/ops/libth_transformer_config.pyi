@@ -471,6 +471,7 @@ class FMHAConfig:
     enable_flashinfer_trt_fmha_v2: bool
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
+    enable_sm90_fp8_prefill: bool
     enable_xqa: bool
     use_aiter_pa: bool
     use_asm_pa: bool
@@ -1085,6 +1086,7 @@ class ModelConfig:
     deepseek_mscale_all_dim: float
     deepseek_rope_mscale: float
     embedding_size: int
+    enable_fp32_lm_head: bool
     eplb_config: EPLBConfig
     kv_cache_spec_descs: list[list[KVCacheSpecDesc]]
     use_page_rr_kv_cache: bool
@@ -1110,6 +1112,7 @@ class ModelConfig:
     input_vocab_size: int
     layernorm_eps: float
     linear_attention_config: LinearAttentionConfig
+    lm_head_replicated: bool
     local_extra_data_path: str
     logit_scale: float
     lora_infos: dict[str, str]
@@ -1137,6 +1140,7 @@ class ModelConfig:
     ptuning_path: str
     qk_norm: bool
     quant_algo: QuantAlgo
+    quantize_lm_head_fp8: bool
     residual_scalar: float
     reverse_e_h_norm: bool
     routed_scaling_factor: float
@@ -1686,6 +1690,8 @@ class SpeculativeExecutionConfig:
     gen_num_per_cycle: int
     model_type: str
     quantization: str
+    sp_dspark_mask_token_id: int
+    sp_dspark_sample_from_anchor: bool
     tree_decode_config: str
     sp_dspark_confidence_mode: str
     sp_dspark_confidence_temperature: float
@@ -1721,14 +1727,20 @@ class SpeculativeType:
       EAGLE
     
       DETERMINISTIC
+
+      DSPARK
+
+      DFLASH
     """
     DETERMINISTIC: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DETERMINISTIC: 5>
+    DFLASH: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DFLASH: 7>
+    DSPARK: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DSPARK: 6>
     EAGLE: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE: 4>
     EAGLE3: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE3: 3>
     MTP: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.MTP: 2>
     NONE: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.NONE: 0>
     VANILLA: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.VANILLA: 1>
-    __members__: typing.ClassVar[dict[str, SpeculativeType]]  # value = {'NONE': <SpeculativeType.NONE: 0>, 'VANILLA': <SpeculativeType.VANILLA: 1>, 'MTP': <SpeculativeType.MTP: 2>, 'EAGLE3': <SpeculativeType.EAGLE3: 3>, 'EAGLE': <SpeculativeType.EAGLE: 4>, 'DETERMINISTIC': <SpeculativeType.DETERMINISTIC: 5>}
+    __members__: typing.ClassVar[dict[str, SpeculativeType]]  # value = {'NONE': <SpeculativeType.NONE: 0>, 'VANILLA': <SpeculativeType.VANILLA: 1>, 'MTP': <SpeculativeType.MTP: 2>, 'EAGLE3': <SpeculativeType.EAGLE3: 3>, 'EAGLE': <SpeculativeType.EAGLE: 4>, 'DETERMINISTIC': <SpeculativeType.DETERMINISTIC: 5>, 'DSPARK': <SpeculativeType.DSPARK: 6>, 'DFLASH': <SpeculativeType.DFLASH: 7>}
     def __eq__(self, other: typing.Any) -> bool:
         ...
     def __getstate__(self) -> int:

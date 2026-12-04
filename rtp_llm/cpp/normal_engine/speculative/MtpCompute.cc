@@ -418,6 +418,8 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     torch::Tensor&                               hidden_states_d_t,
                                     TensorHolder&                                host_holder) {
     model_input.is_target_verify = false;
+    // Verify-row combo_tokens replace the prefill rows; a stale per-prefill-token mask would mismatch.
+    model_input.text_tokens_mask = torch::Tensor();
     if (layout == DraftInputLayout::COMPACT) {
         if (speculative_sampler_output.accept_len_cpu.defined()
             && speculative_sampler_output.accept_len_cpu.is_pinned()) {
@@ -474,6 +476,7 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
 
         model_input.combo_tokens       = std::move(combo_tokens);
         model_input.input_lengths      = std::move(input_lengths);
+        model_input.input_lengths_host.reset();
         model_input.lm_output_indexes  = std::move(lm_output_indexes);
         hidden_states_d_t              = torch::cat(hidden_states_list).contiguous();
         model_input.last_hidden_states = hidden_states_d_t;
@@ -604,6 +607,7 @@ void advanceDraftInput(GptModelInputs&      draft_input,
     }
 
     draft_input.sequence_lengths = draft_input.sequence_lengths + 1;
+    draft_input.sequence_lengths_host.reset();
 }
 
 void prepareDSparkProposeInput(GptModelInputs&            draft_input,
@@ -664,6 +668,9 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     draft_input.prefix_lengths          = toCudaInt32(committed_ends, host_holder).contiguous();
     draft_input.input_lengths           = buffers.input_lengths.narrow(0, 0, batch_size);
     draft_input.sequence_lengths        = torch::empty({0}, cuda_i32);
+    draft_input.prefix_lengths_host.reset();
+    draft_input.input_lengths_host.reset();
+    draft_input.sequence_lengths_host.reset();
     draft_input.sequence_lengths_plus_1 = torch::Tensor();
     draft_input.lm_output_indexes       = buffers.lm_output_indexes.narrow(0, 0, logits_rows);
     /** This flag selects multi-token CUDA graph geometry; forward_propose selects the model phase. */

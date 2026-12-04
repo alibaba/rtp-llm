@@ -1,9 +1,13 @@
+import fcntl
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import torch
 
 from rtp_llm.models_py.kernels.cuda.qsa import histogram_topk
+from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import _load_inline_with_flock
 from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_tokens
 
 
@@ -129,6 +133,58 @@ class HistogramTopKTest(unittest.TestCase):
         self.assertIsNone(
             histogram_topk.try_histogram_qsa_tokens(scores.bfloat16(), lengths)
         )
+
+
+class HistogramTopKLockRecoveryTest(unittest.TestCase):
+    def test_load_inline_with_flock_clears_stale_file_baton_lock(self):
+        from torch.utils import cpp_extension
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext_name = "qwen4_qsa_histogram_test"
+            expected_build_dir = os.path.join(tmpdir, ext_name)
+            os.makedirs(expected_build_dir, exist_ok=True)
+            stale_lock = os.path.join(expected_build_dir, "lock")
+            with open(stale_lock, "w", encoding="utf-8") as fh:
+                fh.write("stale")
+
+            flock_path = os.path.join(tmpdir, f"{ext_name}.flock")
+            observed: dict[str, object] = {}
+            sentinel = object()
+
+            def _fake_load_inline(*args, **kwargs):
+                observed["name"] = kwargs["name"] if "name" in kwargs else None
+                observed["build_directory"] = kwargs["build_directory"] if "build_directory" in kwargs else None
+                observed["stale_lock_exists"] = os.path.exists(stale_lock)
+                observed["flock_exists"] = os.path.exists(flock_path)
+                with open(flock_path, "a+") as probe_fh:
+                    try:
+                        fcntl.flock(probe_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        observed["flock_held"] = False
+                    except BlockingIOError:
+                        observed["flock_held"] = True
+                    finally:
+                        if not observed["flock_held"]:
+                            fcntl.flock(probe_fh.fileno(), fcntl.LOCK_UN)
+                return sentinel
+
+            with (
+                patch.object(
+                    cpp_extension,
+                    "_get_build_directory",
+                    return_value=expected_build_dir,
+                ),
+                patch.object(cpp_extension, "load_inline", side_effect=_fake_load_inline),
+            ):
+                result = _load_inline_with_flock(ext_name, cpp_sources="", verbose=False)
+
+            self.assertIs(result, sentinel)
+            self.assertEqual(observed["name"], ext_name)
+            self.assertEqual(
+                observed["build_directory"], os.path.normpath(expected_build_dir)
+            )
+            self.assertFalse(observed["stale_lock_exists"])
+            self.assertTrue(observed["flock_exists"])
+            self.assertTrue(observed["flock_held"])
 
 
 if __name__ == "__main__":

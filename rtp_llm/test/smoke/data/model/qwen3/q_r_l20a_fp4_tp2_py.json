@@ -24,7 +24,8 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "当然可以。以下是围绕“英语听力方法”"
+                            "content": "当然可以！以下是围绕“英语听力方法”",
+                            "partial": false
                         },
                         "finish_reason": "length"
                     }
@@ -33,6 +34,19 @@
                     "prompt_tokens": 16,
                     "total_tokens": 26,
                     "completion_tokens": 10
+                },
+                "model": "",
+                "aux_info": {
+                    "iter_count": 10,
+                    "input_len": 16,
+                    "output_len": 10,
+                    "step_output_len": 10,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         }

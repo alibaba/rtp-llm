@@ -12,6 +12,7 @@ import torch
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.model_desc.qwen3_next import (
     HybridAttentionType,
+    Qwen3NextGatedDeltaNet,
     Qwen3NextGatedDeltaNetDecode,
     Qwen3NextMetadata,
     Qwen3NextModel,
@@ -79,7 +80,11 @@ class LinearReplayDispatchTest(unittest.TestCase):
                         output = decode.forward(*projected, inputs, cache, metadata)
                         self.assertIs(
                             output,
-                            replay_output if target_verify and selected else legacy_output,
+                            (
+                                replay_output
+                                if target_verify and selected
+                                else legacy_output
+                            ),
                         )
                     if target_verify and selected:
                         decode._conv1d.assert_not_called()
@@ -101,6 +106,113 @@ class LinearReplayDispatchTest(unittest.TestCase):
                         bind.assert_not_called()
                         decode._conv1d.assert_called_once()
                         decode._fla.assert_called_once()
+
+    def test_fused_decode_norm_quant_skips_linear_replay_target_verify(self):
+        prefix = "rtp_llm.models_py.model_desc.qwen3_next."
+        gdn = object.__new__(Qwen3NextGatedDeltaNet)
+        torch.nn.Module.__init__(gdn)
+        gdn.head_k_dim, gdn.head_v_dim, gdn.local_num_k_heads, gdn.local_num_v_heads = 128, 128, 2, 4
+        gdn.parallelism_config = SimpleNamespace(get_attn_tp_size=lambda: 1)
+        decode = object.__new__(Qwen3NextGatedDeltaNetDecode)
+        torch.nn.Module.__init__(decode)
+        decode.head_k_dim, decode.head_v_dim, decode.local_num_k_heads, decode.local_num_v_heads, decode._linear_replay = 128, 128, 2, 4, None
+        gdn.decode_gdn = decode
+        qkv_dim, v_dim = (2 * 2 + 4) * 128, 4 * 128
+        projected_qkvz, projected_ba = torch.zeros(2, qkv_dim + v_dim), torch.zeros(2, 8)
+        mixed_qkv, z, a, b, kv_base = torch.zeros(2, qkv_dim), torch.zeros(2, v_dim), torch.zeros(2, 4), torch.ones(2, 4), torch.zeros(1, 1)
+        replay_output, projected_output = object(), object()
+        bound, bs_probe, conv_probe, fla_probe, out_proj_probe = Mock(return_value=replay_output), Mock(return_value=(1, 10)), Mock(return_value=mixed_qkv), Mock(return_value=object()), Mock(return_value=projected_output)
+        cache_r = SimpleNamespace(kv_cache_base=kv_base, seq_size_per_block=1, group_id=-1, linear_replay=object())
+        attn_r = SimpleNamespace(is_prefill=False, is_target_verify=True, linear_replay=object())
+        attn_nr = SimpleNamespace(is_prefill=False, is_target_verify=True, linear_replay=None)
+        meta_v = SimpleNamespace(is_target_verify=True)
+        with patch.object(torch.version, "hip", None), patch(prefix + "_get_gdn_fused_recurrent_norm_quant_op", return_value=Mock()), patch.object(Qwen3NextGatedDeltaNet, "_output_project", out_proj_probe), patch.object(Qwen3NextGatedDeltaNetDecode, "_is_target_verify", return_value=True), patch.object(Qwen3NextGatedDeltaNetDecode, "_get_bs_from_attenion_input", bs_probe), patch.object(Qwen3NextGatedDeltaNetDecode, "_conv1d", conv_probe), patch.object(Qwen3NextGatedDeltaNetDecode, "_fla", fla_probe), patch.object(LinearReplay, "bind", return_value=bound):
+            self.assertIs(gdn._forward_from_projected(projected_qkvz, projected_ba, attn_r, cache_r, meta_v), projected_output)
+            bs_probe.assert_not_called()
+            conv_probe.assert_not_called()
+            fla_probe.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "round metadata"):
+                gdn._forward_from_projected(projected_qkvz, projected_ba, attn_nr, cache_r, meta_v)
+            cache_nr = SimpleNamespace(kv_cache_base=kv_base, seq_size_per_block=1, group_id=-1, linear_replay=None)
+            self.assertIsNone(gdn._try_forward_fused_decode_norm_quant(mixed_qkv, z, b, a, attn_r, cache_nr, meta_v))
+            bs_probe.assert_not_called()
+            self.assertIsNone(gdn._try_forward_fused_decode_norm_quant(mixed_qkv, z, b, a, attn_nr, cache_nr, meta_v))
+            self.assertEqual(bs_probe.call_count, 1)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, "NVIDIA CUDA is required")
+    def test_linear_replay_norm_quant_dispatch_and_cuda_parity(self):
+        from rtp_llm.models_py.triton_kernels.common.layernorm_gated import RmsNormGated
+        from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
+        from rtp_llm.ops import DataType, LinearAttentionConfig, ParallelismConfig
+        from rtp_llm.utils.model_weight import W
+
+        torch.manual_seed(41)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        H, HV, dim, cw, batch, seq, hidden = 2, 8, 128, 4, 2, 4, 256
+        qkv_dim, z_dim = (2 * H + HV) * dim, HV * dim
+        cfg, par = LinearAttentionConfig(), ParallelismConfig()
+        cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim, cfg.linear_conv_kernel_dim = H, HV, dim, dim, cw
+        cfg.ssm_state_dtype, cfg.conv_state_dtype = DataType.TYPE_FP32, DataType.TYPE_BF16
+        par.tp_size, par.tp_rank = 1, 0
+        weights = {
+            W.linear_attn_conv1d_w: torch.randn(qkv_dim, 1, cw, dtype=torch.bfloat16, device=dev) * 0.1,
+            W.linear_attn_dt_b: torch.randn(HV, dtype=torch.bfloat16, device=dev) * 0.2,
+            W.linear_attn_alog: torch.randn(HV, dtype=torch.float32, device=dev) * 0.3,
+            W.linear_attn_norm_w: torch.randn(dim, dtype=torch.bfloat16, device=dev) * 0.5 + 1.0,
+            W.linear_attn_qkvz_w: torch.randn(hidden, qkv_dim + z_dim, dtype=torch.bfloat16, device=dev) * 0.02,
+            W.linear_attn_qkvz_s: None,
+            W.linear_attn_ba_w: torch.randn(hidden, HV * 2, dtype=torch.bfloat16, device=dev) * 0.02,
+            W.linear_attn_out_w: torch.randn(z_dim, hidden, dtype=torch.bfloat16, device=dev) * 0.02,
+            W.linear_attn_out_s: None,
+        }
+        mod = Qwen3NextGatedDeltaNet(cfg, par, weights, layernorm_eps=1e-6, norm_activation="sigmoid").to(dev).eval()
+        for p in mod.parameters():
+            p.requires_grad_(False)
+        conv = LinearCacheConverter(local_num_v_heads=HV, head_v_dim=dim, head_k_dim=dim, ssm_state_dtype=torch.float32, linear_conv_kernel_dim=cw, qkv_size=qkv_dim, conv_state_dtype=torch.bfloat16)
+        kv_fused = torch.zeros(12, conv.block_size_bytes // torch.bfloat16.itemsize, dtype=torch.bfloat16, device=dev)
+        mod.decode_gdn._get_ssm_states(kv_fused.reshape(12, -1))[1:].normal_(0, 0.05)
+        mod.decode_gdn._get_conv_states(kv_fused.reshape(12, -1))[1:].normal_(0, 0.05)
+        kv_ref = kv_fused.clone()
+
+        def make_lc():
+            return SimpleNamespace(k=torch.zeros(4, 6, H, dim, device=dev, dtype=torch.float32), u=torch.zeros(4, 6, HV, dim, device=dev, dtype=torch.float32), g=torch.zeros(4, 6, HV, 1, device=dev, dtype=torch.float32), conv_inputs=torch.zeros(4, 6, qkv_dim, device=dev, dtype=torch.bfloat16))
+
+        lc_f, lc_r = make_lc(), make_lc()
+        ri = SimpleNamespace(slot_ids=torch.tensor([0, 1], device=dev, dtype=torch.int32), state_read_block_ids=torch.tensor([[1, 2]], device=dev, dtype=torch.int32), active_block_ids=torch.tensor([[3, 4]], device=dev, dtype=torch.int32), prev_accept_lengths=torch.tensor([0, 0], device=dev, dtype=torch.int32), history_valid_lengths=torch.tensor([0, 0], device=dev, dtype=torch.int32), history_log_banks=torch.tensor([0, 0], device=dev, dtype=torch.int32), init_kinds=torch.tensor([1, 2], device=dev, dtype=torch.int32))
+        ai = SimpleNamespace(is_cuda_graph=False, is_prefill=False, is_target_verify=True, prefix_lengths=torch.tensor([5, 5], dtype=torch.int32), linear_replay=ri)
+        am = Qwen3NextMetadata(is_target_verify=True)
+        h_in = torch.randn(batch * seq, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+        prefix = "rtp_llm.models_py.model_desc.qwen3_next."
+        from rtp_llm.models_py.model_desc import qwen3_next
+
+        orig_op = qwen3_next._get_gdn_linear_replay_norm_quant_op()
+        calls = 0
+
+        def wrapped(*a, **kw):
+            nonlocal calls
+            calls += 1
+            return orig_op(*a, **kw)
+
+        with torch.inference_mode():
+            with patch(prefix + "_get_gdn_linear_replay_norm_quant_op", return_value=wrapped):
+                out_f = mod(h_in, None, SimpleNamespace(kv_cache_base=kv_fused, seq_size_per_block=64, group_id=0, linear_replay=lc_f), ai, am)
+            with patch(prefix + "_get_gdn_linear_replay_norm_quant_op", return_value=None):
+                out_r = mod(h_in, None, SimpleNamespace(kv_cache_base=kv_ref, seq_size_per_block=64, group_id=0, linear_replay=lc_r), ai, am)
+            self.assertEqual(calls, 1)
+            self.assertGreaterEqual(torch.nn.functional.cosine_similarity(out_f.float().reshape(-1), out_r.float().reshape(-1), dim=0).item(), 0.9995)
+            qkvz, ba = mod._input_project(h_in)
+            mq, z, b_t, a_t = mod.fix_query_key_value_ordering(qkvz, ba)
+            ev, waited = torch.cuda.Event(), [False]
+            ev.record(torch.cuda.current_stream(dev))
+            self.assertIsNotNone(mod._try_forward_linear_replay_norm_quant(mq, z, b_t, a_t, ai, SimpleNamespace(kv_cache_base=kv_fused.clone(), seq_size_per_block=64, group_id=0, linear_replay=make_lc()), am, ba_ready_event=ev, ba_waited=waited))
+            self.assertTrue(waited[0])
+        hk = mod.norm.register_forward_hook(lambda *_a: None)
+        try:
+            with torch.inference_mode(), patch(prefix + "_get_gdn_linear_replay_norm_quant_op", return_value=Mock(side_effect=AssertionError("hook bypass"))):
+                self.assertIsNone(mod._try_forward_linear_replay_norm_quant(mq, z, b_t, a_t, ai, SimpleNamespace(kv_cache_base=kv_fused.clone(), seq_size_per_block=64, group_id=0, linear_replay=make_lc()), am))
+        finally:
+            hk.remove()
+        self.assertIs(type(RmsNormGated), type(mod.norm.__class__))
 
 
 class QwenGdnGraphReplayTest(unittest.TestCase):
@@ -386,6 +498,7 @@ class QwenGdnGraphReplayTest(unittest.TestCase):
             group.is_cuda_graph = False
         with patch.object(torch.version, "hip", "rocm"):
             self.assertTrue(_is_cuda_graph_forward(inputs, impls))
+            self.assertTrue(_is_cuda_graph_forward(inputs, target_impls))
             self.assertFalse(_is_cuda_graph_forward(inputs, {"full": full}))
 
     @unittest.skipUnless(torch.version.hip is not None, "requires ROCm")

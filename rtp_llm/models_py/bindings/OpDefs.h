@@ -316,6 +316,9 @@ struct PyAttentionInputs {
     torch::Tensor prefix_lengths;
     torch::Tensor sequence_lengths;
     torch::Tensor input_lengths;
+    torch::Tensor prefix_lengths_host;
+    torch::Tensor sequence_lengths_host;
+    torch::Tensor input_lengths_host;
     torch::Tensor mtp_indexer_seed_rows;
     // Group-local kernel-granularity block IDs for attention compute.
     // Shape: [batch, max_kernel_blocks].

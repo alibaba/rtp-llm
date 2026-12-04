@@ -46,6 +46,9 @@ void setVerifyPairInputs(GptModelInputs& model_input,
     model_input.last_hidden_states = torch::Tensor();
     model_input.prefix_lengths     = toCudaInt32(model_input.prefix_lengths, host_holder).contiguous();
     model_input.input_lengths      = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
+    model_input.sequence_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
+    model_input.input_lengths_host.reset();
     model_input.lm_output_indexes  = torch::arange(static_cast<int64_t>(batch_size * score_len), cudaInt32Options());
 }
 

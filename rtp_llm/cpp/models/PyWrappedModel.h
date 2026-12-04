@@ -208,7 +208,9 @@ private:
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
     py::object                         py_model_;
     py::object                         py_forward_method_;
+    py::object                         py_lm_head_module_;
     py::object                         held_attn_pyobj_;
+    const bool                         emit_bf16_logits_{false};
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};
@@ -282,6 +284,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     description_(params.description),
     cache_manager_(params.cache_manager),
     expert_balancer_(description_.ffn_conf.moe_configs, params),
+    emit_bf16_logits_(params.emit_bf16_logits),
     owns_generation_prefill_cuda_graph_(shouldCreateGenerationPrefillCudaGraph(params.hw_kernel_config,
                                                                                allow_cuda_graph,
                                                                                is_prefill_cuda_graph_mode,
@@ -480,6 +483,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         && params.sp_config.sp_dspark_verify_mode == "packed" && params.sp_config.sp_dspark_confidence_mode == "bounded"
         && (dspark_model_role_ == DSparkModelRole::COMMIT
             || (dspark_model_role_ == DSparkModelRole::NONE && is_target_verify_decode));
+    if (weights_.lm_head) {
+        auto lm_head_mod   = py::module_::import("rtp_llm.models_py.modules.base.common.lm_head");
+        auto scales_obj    = weights_.lm_head->scales.defined() ? py::cast(weights_.lm_head->scales) : py::none();
+        auto bias_obj      = weights_.lm_head->bias.defined() ? py::cast(weights_.lm_head->bias) : py::none();
+        py_lm_head_module_ = lm_head_mod.attr("LmHeadModule")(
+            weights_.lm_head->kernel, scales_obj, bias_obj, py::arg("emit_bf16") = emit_bf16_logits_);
+    }
     if (enable_cuda_graph_ && !params.kv_cache_layer_layout.has_value()) {
         // Synthetic no-cache memory warmup explicitly opts out of graphs at
         // construction. A served budget-graph model must not silently turn the

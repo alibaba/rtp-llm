@@ -61,6 +61,15 @@ _worker_preprocess_params: Optional[dict] = None
 _worker_preprocess_func: Optional[Callable] = None
 
 
+def _parallel_preprocess_workers(vit_config: Optional[VitConfig]) -> int:
+    cfg_workers = (
+        int(vit_config.mm_preprocess_max_workers or 4)
+        if vit_config is not None
+        else 4
+    )
+    return max(6, min(8, max(4, cfg_workers)))
+
+
 class _PreprocessTaskError(Exception):
     """Keep task I/O failures distinct from broken pool communication."""
 
@@ -129,35 +138,26 @@ def _validate_embedding_result(result: Any) -> None:
 
 @cuda_graph_gate.operation()
 def _feature_hashes_from_result(result: Any) -> List[torch.Tensor]:
-    """Build one sidecar hash tensor for every validated embedding tensor."""
     _validate_embedding_result(result)
     embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
-    hashes = [get_multimodal_feature_hash(embedding) for embedding in embeddings]
-    extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
     if (
-        extra
-        and len(extra) == len(embeddings)
-        and all(
-            isinstance(ids, torch.Tensor)
-            and ids.dtype == torch.int32
-            and ids.ndim == 1
-            and ids.numel() == embedding.shape[0]
-            for ids, embedding in zip(extra, embeddings)
-        )
+        len(embeddings) >= 2
+        and all(e.ndim >= 2 and e.shape[0] > 0 and e.shape[1:] == embeddings[0].shape[1:] and e.dtype == embeddings[0].dtype and e.device == embeddings[0].device for e in embeddings)
     ):
+        cat_hashes = get_multimodal_feature_hash(torch.cat(embeddings, dim=0))
+        hashes = list(torch.split(cat_hashes, [int(e.shape[0]) for e in embeddings]))
+    else:
+        hashes = [get_multimodal_feature_hash(e) for e in embeddings]
+    extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
+    if extra and len(extra) == len(embeddings) and all(torch.Tensor in type(ids).__mro__ and ids.dtype == torch.int32 and ids.ndim == 1 and ids.numel() == emb.shape[0] for ids, emb in zip(extra, embeddings)):
         import hashlib
-
-        # Equal media embeddings with different vocabulary IDs or positions
-        # must not share language-model KV state (e.g. PLE and MRoPE).
-        identity = hashlib.sha256()
-        for tensor in [*extra, *maybe_tensor_to_list(result[1], ndim_threshold=2)]:
-            if tensor.device.type != "cpu":
-                raise ValueError(
-                    "semantic IDs and media coordinates must be produced on CPU"
-                )
-            identity.update(tensor.contiguous().numpy().tobytes())
-        salt = int.from_bytes(identity.digest()[:4], "little", signed=True)
-        hashes = [(value.to(torch.int64) ^ salt).to(torch.int32) for value in hashes]
+        ident = hashlib.sha256()
+        for t in [*extra, *maybe_tensor_to_list(result[1], ndim_threshold=2)]:
+            if t.device.type != "cpu":
+                raise ValueError("semantic IDs and media coordinates must be produced on CPU")
+            ident.update(memoryview(t.contiguous().numpy()))
+        salt = int.from_bytes(ident.digest()[:4], "little", signed=True)
+        hashes = [(v.to(torch.int64) ^ salt).to(torch.int32) for v in hashes]
     return hashes
 
 
@@ -179,6 +179,7 @@ def _worker_initializer(
     _worker_vit_config = vit_config
     _worker_preprocess_params = preprocess_params
     _worker_preprocess_func = preprocess_func
+    url_data_cache_.resize_cache(vit_config.url_cache_item_num)
     logging.info(f"Worker process {os.getpid()} initialized.")
 
 
@@ -270,48 +271,123 @@ def _report_vit_preprocess_samples(samples: List[VitMetricSample]) -> None:
 class PreprocessExecutor:
     """预处理执行器抽象基类，封装预处理逻辑"""
 
+    supports_batch_submit: bool = False
+    is_multiprocess: bool = False
+
     def submit(self, work_item: "MMWorkItem") -> None:
         raise NotImplementedError
 
+    def submit_batch(self, work_items: List["MMWorkItem"]) -> None:
+        for work_item in work_items:
+            self.submit(work_item)
+
     def get_result(self, work_item: "MMWorkItem") -> None:
         raise NotImplementedError
+
+    def cancel(self, work_item: "MMWorkItem") -> None:
+        pass
 
     def shutdown(self) -> None:
         pass
 
 
 class LocalPreprocessExecutor(PreprocessExecutor):
-    """本地预处理执行器（同步执行）"""
+    supports_batch_submit: bool = True
 
-    def __init__(
-        self,
-        preprocess_func: Callable,
-        vit_config: VitConfig,
-        preprocess_params: dict,
-    ):
-        self.preprocess_func = preprocess_func
-        self.vit_config = vit_config
-        self.preprocess_params = preprocess_params
+    def __init__(self, preprocess_func: Callable, vit_config: VitConfig, preprocess_params: dict):
+        self.preprocess_func, self.vit_config, self.preprocess_params = preprocess_func, vit_config, preprocess_params
+        self._parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._parallel_pool_lock = threading.Lock()
         _report_preprocess_queue_size(0)
+
+    def _get_parallel_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._parallel_pool is not None:
+            return self._parallel_pool
+        with self._parallel_pool_lock:
+            if self._parallel_pool is None:
+                self._parallel_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_parallel_preprocess_workers(self.vit_config), thread_name_prefix="mm-local-preprocess"
+                )
+            return self._parallel_pool
 
     def submit(self, work_item: "MMWorkItem") -> None:
         if not work_item.should_preprocess:
             return
-
         try:
-            result, preprocess_time, download_time, samples = _run_preprocess_task(
-                self.preprocess_func,
-                work_item.mm_inputs,
-                self.vit_config,
-                self.preprocess_params,
-            )
-            work_item.preprocess_result = result
-            # 使用简单的对象模拟 future 行为
-            work_item.future = _LocalResult(
-                result, preprocess_time, download_time, samples
-            )
+            res, p_t, d_t, samples = _run_preprocess_task(self.preprocess_func, work_item.mm_inputs, self.vit_config, self.preprocess_params)
+            work_item.preprocess_result = res
+            work_item.future = _LocalResult(res, p_t, d_t, samples)
         except Exception as e:
             logging.error(f"Error in local preprocessing: {e}", exc_info=True)
+            raise
+
+    def submit_batch(self, work_items: List["MMWorkItem"]) -> None:
+        pending = [wi for wi in work_items if wi.should_preprocess]
+        if len(pending) <= 1:
+            for wi in work_items:
+                self.submit(wi)
+            return
+        pool = self._get_parallel_pool()
+        for wi in pending:
+            wi.future = pool.submit(_run_preprocess_task, self.preprocess_func, wi.mm_inputs, self.vit_config, self.preprocess_params)
+
+    def get_result(self, work_item: "MMWorkItem") -> None:
+        if work_item.future is None:
+            if work_item.embedding_result is None:
+                raise ValueError("Embedding result and future cannot both be None")
+            return
+        try:
+            try:
+                payload = work_item.future.result(timeout=work_item.remaining_timeout_s())
+            except concurrent.futures.TimeoutError as e:
+                raise TimeoutError(f"Preprocessing timeout after {work_item.mm_timeout_ms}ms") from e
+            work_item.preprocess_result, p_t, d_t = _unpack_preprocess_result(payload)
+            _report_preprocess_timing(p_t, d_t)
+        except Exception as e:
+            logging.error(f"Error getting local preprocess result: {e}", exc_info=True)
+            raise
+
+    def cancel(self, work_item: "MMWorkItem") -> None:
+        if work_item.future is not None:
+            work_item.future.cancel()
+
+    def shutdown(self) -> None:
+        with self._parallel_pool_lock:
+            pool, self._parallel_pool = self._parallel_pool, None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+
+class ThreadedPreprocessExecutor(PreprocessExecutor):
+    def __init__(self, vit_config: VitConfig, preprocess_params: dict, preprocess_func: Callable):
+        self.vit_config, self.preprocess_params, self.preprocess_func = vit_config, preprocess_params, preprocess_func
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(vit_config.mm_preprocess_max_workers)), thread_name_prefix="mm-preprocess")
+        self._lock, self._pending, self._next_id = threading.Lock(), set(), 0
+        _report_preprocess_queue_size(0)
+
+    def _finish_task(self, tid: int) -> None:
+        with self._lock:
+            if tid not in self._pending:
+                return
+            self._pending.remove(tid)
+            qsz = len(self._pending)
+        _report_preprocess_queue_size(qsz)
+
+    def submit(self, work_item: "MMWorkItem") -> None:
+        if not work_item.should_preprocess:
+            return
+        with self._lock:
+            self._next_id += 1
+            tid = self._next_id
+            self._pending.add(tid)
+            qsz = len(self._pending)
+        _report_preprocess_queue_size(qsz)
+        try:
+            fut = self.pool.submit(_run_preprocess_task, self.preprocess_func, work_item.mm_inputs, self.vit_config, self.preprocess_params)
+            fut.add_done_callback(lambda _f: self._finish_task(tid))
+            work_item.future = fut
+        except Exception:
+            self._finish_task(tid)
             raise
 
     def get_result(self, work_item: "MMWorkItem") -> None:
@@ -319,15 +395,20 @@ class LocalPreprocessExecutor(PreprocessExecutor):
             if work_item.embedding_result is None:
                 raise ValueError("Embedding result and future cannot both be None")
             return
-
         try:
-            _, preprocess_time, download_time = _unpack_preprocess_result(
-                work_item.future.get()
-            )
-            _report_preprocess_timing(preprocess_time, download_time)
-        except Exception as e:
-            logging.error(f"Error getting local preprocess result: {e}", exc_info=True)
-            raise
+            work_item.preprocess_result, p_t, d_t = _unpack_preprocess_result(work_item.future.result(timeout=work_item.remaining_timeout_s()))
+            _report_preprocess_timing(p_t, d_t)
+        except concurrent.futures.TimeoutError as e:
+            raise TimeoutError(f"Preprocessing timeout after {work_item.mm_timeout_ms}ms") from e
+
+    def cancel(self, work_item: "MMWorkItem") -> None:
+        if work_item.future is not None:
+            work_item.future.cancel()
+
+    def shutdown(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=False)
+            self.pool = None
 
 
 class MultiprocessPreprocessExecutor(PreprocessExecutor):
@@ -340,6 +421,8 @@ class MultiprocessPreprocessExecutor(PreprocessExecutor):
       2. get_result() — catches the same errors or consecutive timeouts exceeding
          ``_max_consecutive_timeouts``, then rebuilds for subsequent requests.
     """
+
+    is_multiprocess: bool = True
 
     def __init__(
         self,
@@ -544,15 +627,23 @@ class _LocalResult:
     def __init__(
         self, result: Any, preprocess_time: float, download_time: float, samples=None
     ):
-        self.result = result
+        self._result = result
         self.preprocess_time = preprocess_time
         self.download_time = download_time
         self.samples = samples or []
 
+    def result(
+        self, timeout: Optional[float] = None
+    ) -> Tuple[Any, float, float, List[VitMetricSample]]:
+        return (self._result, self.preprocess_time, self.download_time, self.samples)
+
     def get(
         self, timeout: Optional[float] = None
     ) -> Tuple[Any, float, float, List[VitMetricSample]]:
-        return (self.result, self.preprocess_time, self.download_time, self.samples)
+        return self.result(timeout=timeout)
+
+    def cancel(self) -> bool:
+        return False
 
 
 class MMEmbeddingRes:
@@ -667,6 +758,8 @@ class MMWorkItem:
 
         # future 可以是 ApplyResult (multiprocess) 或 _LocalResult (local)
         self.future: Optional[Any] = None
+        self.tp_dp_remote: bool = False
+        self._tp_dp_state: Optional[Any] = None
 
     def remaining_timeout_s(self) -> float:
         timeout_s = self.mm_timeout_ms / 1000.0
@@ -730,8 +823,27 @@ class MMWorkItem:
         self.embedding_cache.fail(self.cache_key, self.cache_entry, error)
 
 
+class _TpVitRemoteBatch:
+    """Per-request remote TP-DP dispatch state shared across remote work items."""
+
+    __slots__ = ("remote_shards", "futures", "deadline", "collected")
+
+    def __init__(
+        self,
+        remote_shards: Dict[int, List[Tuple[int, MMWorkItem]]],
+        futures: Dict[int, concurrent.futures.Future],
+        deadline: Optional[float],
+    ) -> None:
+        self.remote_shards = remote_shards
+        self.futures = futures
+        self.deadline = deadline
+        self.collected = False
+
+
 class MMProcessEngine:
     """Engine for processing multimodal inputs with preprocessing and embedding."""
+
+    _tp_vit_coordinator: Optional[Any] = None
 
     def __init__(
         self,
@@ -743,6 +855,7 @@ class MMProcessEngine:
         is_proxy_mode: bool = False,
         device: str = "cuda:0",
         kv_cache_config: Optional[Any] = None,
+        tp_vit_coordinator: Optional[Any] = None,
     ):
         """
         Initialize the multimodal process engine.
@@ -775,6 +888,7 @@ class MMProcessEngine:
         )
 
         self.mm_part = mm_part
+        self._tp_vit_coordinator = tp_vit_coordinator
 
         self._remote_embedding_cache = None
         self._remote_cache_init = None
@@ -816,12 +930,11 @@ class MMProcessEngine:
                 f"MMProcessEngine: Using LOCAL preprocessing mode (no subprocess pool)"
             )
         else:
-            mp_context = multiprocessing.get_context("spawn")
-            self.preprocess_executor = MultiprocessPreprocessExecutor(
-                mp_context, vit_config, preprocess_params, preprocess_func
+            self.preprocess_executor = ThreadedPreprocessExecutor(
+                vit_config, preprocess_params, preprocess_func
             )
             logging.info(
-                f"MMProcessEngine: Using MULTIPROCESS preprocessing mode with {vit_config.mm_preprocess_max_workers} workers"
+                f"MMProcessEngine: Using THREADED preprocessing mode with {vit_config.mm_preprocess_max_workers} workers"
             )
 
         async_compute_workers = max(1, int(vit_config.vit_concurrency))
@@ -864,6 +977,8 @@ class MMProcessEngine:
             self.preprocess_executor.shutdown()
             if self._remote_embedding_cache is not None:
                 self._remote_embedding_cache.close()
+            if self._tp_vit_coordinator is not None:
+                self._tp_vit_coordinator.close()
             raise
         self._stopped = False
         logging.info(
@@ -1499,7 +1614,10 @@ class MMProcessEngine:
         )
         try:
             with cuda_graph_gate.operation():
-                res.position_ids = [pos.cpu() for pos in res.position_ids]
+                res.position_ids = [
+                    pos if pos.device.type == "cpu" else pos.cpu()
+                    for pos in res.position_ids
+                ]
         except Exception as error:
             self.report_vit_error(error)
             raise
@@ -1587,9 +1705,11 @@ class MMProcessEngine:
 
             return result, work_items
         except Exception as e:
+            self._cancel_tp_dp_remote(work_items)
             if report_vit_error:
                 self.report_vit_error(e)
             for work_item in work_items:
+                self.preprocess_executor.cancel(work_item)
                 work_item.fail_cache(e)
             if not isinstance(e, MMSchedulerError) and (
                 isinstance(e, torch.cuda.OutOfMemoryError)
@@ -1603,68 +1723,90 @@ class MMProcessEngine:
             if query_started:
                 self.dec_query_num()
 
-    def _create_work_items(
-        self,
-        mm_inputs: List[MultimodalInput],
-        cache_claim: Optional[Tuple[str, MMEmbeddingCacheEntry, str]] = None,
-        defer_cache_complete: bool = False,
-        defer_feature_hashes: bool = False,
-        deadline: Optional[float] = None,
-    ) -> List[MMWorkItem]:
-        """Create work items and submit preprocessing tasks."""
-        # Request-level image-count cap BEFORE any preprocessing: a request whose
-        # media count exceeds the scheduler's per-request limit can never fit a
-        # batch, so reject it up front instead of spending preprocess on it. (Serial
-        # mode's cap is sys.maxsize, i.e. no limit — matches the old behavior.)
-        max_images = self._scheduler.max_request_images
-        if len(mm_inputs) > max_images:
-            raise MMSchedulerRequestTooLargeError(
-                f"request image count {len(mm_inputs)} exceeds per-request limit "
-                f"{max_images}, request rejected"
-            )
+    @staticmethod
+    def _is_tp_dp_eligible_input(mm_input: MultimodalInput) -> bool:
+        t = mm_input.tensor
+        return mm_input.mm_type in (MMUrlType.DEFAULT, MMUrlType.IMAGE) and bool(mm_input.url) and (t is None or (t.dim() <= 1 and t.numel() <= 1))
 
+    @staticmethod
+    def _is_tp_dp_eligible(wi: MMWorkItem) -> bool:
+        return wi.should_preprocess and wi.mm_type in (MMUrlType.DEFAULT, MMUrlType.IMAGE) and len(wi.mm_inputs) == 1 and MMProcessEngine._is_tp_dp_eligible_input(wi.mm_inputs[0])
+
+    def _cancel_tp_dp_remote(self, work_items: List[MMWorkItem]) -> None:
+        if (coord := self._tp_vit_coordinator) is None:
+            return
+        seen: Set[int] = set()
+        for wi in work_items:
+            if (st := wi._tp_dp_state) is not None and not st.collected and id(st) not in seen:
+                seen.add(id(st))
+                coord.cancel_futures(st.futures)
+
+    def _collect_tp_dp_remote(self, work_items: List[MMWorkItem], deadline: Optional[float] = None) -> None:
+        if (coord := self._tp_vit_coordinator) is None:
+            return
+        seen: Set[int] = set()
+        for wi in work_items:
+            st = wi._tp_dp_state
+            if st is None or st.collected or id(st) in seen:
+                continue
+            seen.add(id(st))
+            out = coord.collect_remote(st.futures, deadline=deadline if deadline is not None else st.deadline)
+            st.collected = True
+            for shard in st.remote_shards.values():
+                for oidx, w in shard:
+                    item_res, item_hashes = out[oidx]
+                    w.embedding_result = item_res
+                    if not w.defer_feature_hashes and item_hashes is not None:
+                        w.feature_hashes = item_hashes
+                    w.complete_cache(item_res)
+
+    def _create_work_items(
+        self, mm_inputs: List[MultimodalInput], cache_claim: Optional[Tuple[str, MMEmbeddingCacheEntry, str]] = None,
+        defer_cache_complete: bool = False, defer_feature_hashes: bool = False, deadline: Optional[float] = None,
+    ) -> List[MMWorkItem]:
+        if len(mm_inputs) > self._scheduler.max_request_images:
+            raise MMSchedulerRequestTooLargeError(f"request image count {len(mm_inputs)} exceeds per-request limit {self._scheduler.max_request_images}, request rejected")
         if cache_claim is not None and len(mm_inputs) != 1:
             raise ValueError("cache_claim is only valid for one multimodal input")
-        batch_size = (
-            self.mm_preprocess_batch_size
-            if self.mm_preprocess_batch_size != -1
-            else len(mm_inputs)
-        )
-
-        work_items = []
+        coord = self._tp_vit_coordinator
+        bs = 1 if (coord is not None and len(mm_inputs) >= 2) else (self.mm_preprocess_batch_size if self.mm_preprocess_batch_size != -1 else len(mm_inputs))
+        work_items: List[MMWorkItem] = []
+        defer_local = coord is None and self.preprocess_executor.supports_batch_submit and len(mm_inputs) > bs
         try:
-            for index in range(0, len(mm_inputs), batch_size):
-                batch = mm_inputs[index : index + batch_size]
-                work_item = MMWorkItem(
-                    batch,
-                    mm_timeout_ms=self.vit_config.mm_timeout_ms,
-                    embedding_cache=self._embedding_cache,
-                    hash_key_cache=self._hash_key_cache,
-                    cache_claim=cache_claim if index == 0 else None,
-                    defer_cache_complete=defer_cache_complete,
-                    defer_feature_hashes=defer_feature_hashes,
-                    deadline=deadline,
+            for idx in range(0, len(mm_inputs), bs):
+                wi = MMWorkItem(
+                    mm_inputs[idx : idx + bs], mm_timeout_ms=self.vit_config.mm_timeout_ms, embedding_cache=self._embedding_cache,
+                    hash_key_cache=self._hash_key_cache, cache_claim=cache_claim if idx == 0 else None,
+                    defer_cache_complete=defer_cache_complete, defer_feature_hashes=defer_feature_hashes, deadline=deadline,
                 )
-                work_items.append(work_item)
-                remote_cache = self._remote_embedding_cache
-                if (
-                    remote_cache is not None
-                    and work_item.cache_state == "miss"
-                    and work_item.should_preprocess
-                ):
-                    work_item.embedding_result = remote_cache.load(
-                        work_item.cache_key,
-                        timeout_ms=max(1, int(work_item.remaining_timeout_s() * 1000)),
-                    )
-                work_item.remaining_timeout_s()
-                self.preprocess_executor.submit(work_item)
-
+                work_items.append(wi)
+                if self._remote_embedding_cache is not None and wi.cache_state == "miss" and wi.should_preprocess:
+                    wi.embedding_result = self._remote_embedding_cache.load(wi.cache_key, timeout_ms=max(1, int(wi.remaining_timeout_s() * 1000)))
+                wi.remaining_timeout_s()
+                if coord is None and not defer_local:
+                    self.preprocess_executor.submit(wi)
+            if defer_local:
+                self.preprocess_executor.submit_batch(work_items)
+            elif coord is not None:
+                dp_misses = [wi for wi in work_items if self._is_tp_dp_eligible(wi)]
+                r_shards = {r: s for r, s in coord.assign_shards(dp_misses, balance_busy=True).items() if r != 0 and s} if len(dp_misses) >= 2 else {}
+                if r_shards:
+                    st = _TpVitRemoteBatch(remote_shards=r_shards, futures=coord.submit_remote(r_shards, deadline=deadline), deadline=deadline)
+                    for s in r_shards.values():
+                        for _, w in s:
+                            w.tp_dp_remote, w._tp_dp_state = True, st
+                local_items = [wi for wi in work_items if not wi.tp_dp_remote]
+                if self.preprocess_executor.supports_batch_submit and sum(1 for wi in local_items if wi.should_preprocess) >= 2:
+                    self.preprocess_executor.submit_batch(local_items)
+                else:
+                    for wi in local_items:
+                        self.preprocess_executor.submit(wi)
         except Exception as error:
-            # The caller has not received this list yet and cannot roll it back.
-            for work_item in work_items:
-                work_item.fail_cache(error)
+            self._cancel_tp_dp_remote(work_items)
+            for wi in work_items:
+                self.preprocess_executor.cancel(wi)
+                wi.fail_cache(error)
             raise
-
         return work_items
 
     def _wait_for_preprocessing(
@@ -1687,6 +1829,9 @@ class MMProcessEngine:
                 work_item.embedding_result = work_item.cache_entry.wait(
                     timeout=timeout_s
                 )
+            if work_item.tp_dp_remote:
+                work_item.remaining_timeout_s()
+                continue
             work_item.remaining_timeout_s()
             self.preprocess_executor.get_result(work_item)
             work_item.remaining_timeout_s()
@@ -1708,11 +1853,15 @@ class MMProcessEngine:
         pending_items = [
             wi
             for wi in work_items
-            if wi.embedding_result is None and not wi.waiting_for_cache
+            if wi.embedding_result is None
+            and not wi.waiting_for_cache
+            and not wi.tp_dp_remote
         ]
 
         if pending_items:
             self._scheduler.submit_and_wait(pending_items, deadline=deadline)
+
+        self._collect_tp_dp_remote(work_items, deadline=deadline)
 
         emb_res, pos_res, tensor_res = [], [], []
         local_producers = {
@@ -2161,6 +2310,21 @@ class MMProcessEngine:
                     self.report_vit_error(cleanup_error, entry)
                     logging.exception("Failed to release ViT async admission slot")
 
+    def _on_async_tp_dp_item_done(
+        self,
+        cache_key: str,
+        entry: MMEmbeddingCacheEntry,
+        future: concurrent.futures.Future,
+        rank_future: concurrent.futures.Future,
+        shard_futures: Tuple[concurrent.futures.Future, ...],
+    ) -> None:
+        if future.cancelled() and all(fut.cancelled() for fut in shard_futures):
+            try:
+                rank_future.cancel()
+            except Exception:
+                pass
+        self._on_async_compute_done(cache_key, entry, future)
+
     def _run_async_compute(
         self,
         mm_inputs: List[MultimodalInput],
@@ -2227,37 +2391,72 @@ class MMProcessEngine:
                     self._fail_async_compute(cache_key, entry, error)
                 raise error
 
-            timeout_ms = self._resolve_async_timeout_ms(
-                active_pending, queue_timeout_ms
-            )
-            deadline = time.monotonic() + timeout_ms / 1000.0
-            submitted = 0
+            deadline = time.monotonic() + self._resolve_async_timeout_ms(active_pending, queue_timeout_ms) / 1000.0
+            coord = self._tp_vit_coordinator
+            r_shards: Dict[int, List[Any]] = {}
+            if coord is not None and not self._greennet_enabled():
+                dp_items = [item for item in active_pending if self._is_tp_dp_eligible_input(item[0])]
+                if len(dp_items) >= 2:
+                    r_shards = {r: s for r, s in coord.assign_shards(dp_items, balance_busy=True).items() if r != 0 and s}
+            handled_entries: Set[MMEmbeddingCacheEntry] = set()
+            sub_rank_futs: Dict[int, concurrent.futures.Future] = {}
             try:
-                for mm_input, cache_key, entry in active_pending:
-                    future = self._async_compute_executor.submit(
-                        self._run_async_compute,
-                        [mm_input],
-                        cache_key,
-                        entry,
-                        request_id,
-                        deadline,
-                        user_id,
-                        service_name,
-                    )
-                    self._async_tasks[entry].future = future
-                    future.add_done_callback(
-                        lambda completed, key=cache_key, cache_entry=entry: self._on_async_compute_done(
-                            key, cache_entry, completed
-                        )
-                    )
-                    submitted += 1
+                for rank, shard in r_shards.items():
+                    recs, swi = [], []
+                    for oidx, (mm_in, ckey, entry) in shard:
+                        defer_h = not self._embedding_cache.enabled and not self._hash_key_cache.enabled and not entry.has_read_callback
+                        wi = MMWorkItem([mm_in], mm_timeout_ms=self.vit_config.mm_timeout_ms, embedding_cache=self._embedding_cache, hash_key_cache=self._hash_key_cache, cache_claim=(ckey, entry, "miss"), defer_cache_complete=True, defer_feature_hashes=defer_h, deadline=deadline)
+                        fut: concurrent.futures.Future = concurrent.futures.Future()
+                        swi.append((oidx, wi))
+                        recs.append((oidx, ckey, entry, wi, fut))
+                    rf = coord.submit_remote({rank: swi}, deadline=deadline)[rank]
+                    sub_rank_futs[rank] = rf
+                    all_f = tuple(r[4] for r in recs)
+                    for _, ckey, entry, _, fut in recs:
+                        self._async_tasks[entry].future = fut
+                        handled_entries.add(entry)
+                        fut.add_done_callback(lambda comp, key=ckey, ce=entry, r_f=rf, sf=all_f: self._on_async_tp_dp_item_done(key, ce, comp, r_f, sf))
+
+                    def _on_rank_done(r_f: concurrent.futures.Future, records=recs) -> None:
+                        err = FtRuntimeException(ExceptionType.CANCELLED_ERROR, "ViT async TP-DP compute cancelled before execution") if r_f.cancelled() else r_f.exception()
+                        try:
+                            out_map = {oidx: (ir, ih) for oidx, ir, ih in r_f.result()} if err is None else {}
+                        except Exception as exc:
+                            err, out_map = exc, {}
+                        for oidx, _, entry, wi, it_f in records:
+                            if not it_f.set_running_or_notify_cancel():
+                                continue
+                            if err is not None:
+                                it_f.set_exception(err)
+                                continue
+                            try:
+                                ir, ih = out_map[oidx]
+                                entry.set_greennet_verdict(GreenNetVerdict(passed=True), checked=False)
+                                wi.embedding_result = ir
+                                if not wi.defer_feature_hashes and ih is not None:
+                                    wi.feature_hashes = ih
+                                wi.complete_cache(ir, force=True)
+                                it_f.set_result(None)
+                            except Exception as exc:
+                                it_f.set_exception(exc)
+
+                    rf.add_done_callback(_on_rank_done)
+                for mm_in, ckey, entry in active_pending:
+                    if entry in handled_entries:
+                        continue
+                    fut = self._async_compute_executor.submit(self._run_async_compute, [mm_in], ckey, entry, request_id, deadline, user_id, service_name)
+                    self._async_tasks[entry].future = fut
+                    handled_entries.add(entry)
+                    fut.add_done_callback(lambda comp, key=ckey, ce=entry: self._on_async_compute_done(key, ce, comp))
             except Exception as error:
                 self.report_vit_error(error)
-                unsubmitted = active_pending[submitted:]
-                self._release_async_slots(len(unsubmitted))
-                for _, cache_key, entry in unsubmitted:
+                if coord is not None and sub_rank_futs:
+                    coord.cancel_futures(sub_rank_futs)
+                unsub = [item for item in active_pending if item[2] not in handled_entries]
+                self._release_async_slots(len(unsub))
+                for _, ckey, entry in unsub:
                     self._forget_async_task_locked(entry)
-                    self._fail_async_compute(cache_key, entry, error)
+                    self._fail_async_compute(ckey, entry, error)
                 raise
 
     def _async_compute(
@@ -2387,3 +2586,5 @@ class MMProcessEngine:
         self._hash_key_cache.clear()
         if self._remote_embedding_cache is not None:
             self._remote_embedding_cache.close()
+        if self._tp_vit_coordinator is not None:
+            self._tp_vit_coordinator.close()

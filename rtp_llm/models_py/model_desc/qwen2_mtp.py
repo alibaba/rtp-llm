@@ -70,7 +70,12 @@ class Qwen2MtpModel(GptModelBase):
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         input_ids: torch.Tensor = inputs.input_ids
-        inputs_embeds = self.embed_tokens(input_ids)
+        # MM hardening (mirrors qwen3_next_mtp.py): multimodal-expanded ids
+        # carry feature hashes at image positions, not token ids; pass
+        # text_tokens_mask so the masked embedding kernel skips the gather
+        # instead of reading out of bounds. Text-only requests pass None.
+        text_tokens_mask = inputs.embedding_inputs.text_tokens_mask
+        inputs_embeds = self.embed_tokens(input_ids, None, None, text_tokens_mask)
         embedding_hidden_states = inputs_embeds
         last_hidden_states = inputs.input_hiddens
 

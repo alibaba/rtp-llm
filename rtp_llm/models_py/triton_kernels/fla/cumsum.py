@@ -41,6 +41,7 @@ def chunk_local_cumsum_scalar_kernel(
 ):
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
+    i_b64, i_h64 = i_b.to(tl.int64), i_h.to(tl.int64)
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
             chunk_indices + i_t * 2 + 1
@@ -50,22 +51,24 @@ def chunk_local_cumsum_scalar_kernel(
         ).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos, eos = i_b64 * T, i_b64 * T + T
+
+    bos64 = bos.to(tl.int64)
 
     if HEAD_FIRST:
         p_s_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
         p_s_m0 = (p_s_i0 >= 0) & (p_s_i0 < (T))
-        p_s = (s + bos * H + i_h * T) + p_s_i0 * (1)
+        p_s = (s + bos64 * H + i_h64 * T) + p_s_i0 * (1)
         p_o_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
         p_o_m0 = (p_o_i0 >= 0) & (p_o_i0 < (T))
-        p_o = (o + bos * H + i_h * T) + p_o_i0 * (1)
+        p_o = (o + bos64 * H + i_h64 * T) + p_o_i0 * (1)
     else:
         p_s_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
         p_s_m0 = (p_s_i0 >= 0) & (p_s_i0 < (T))
-        p_s = (s + bos * H + i_h) + p_s_i0 * (H)
+        p_s = (s + bos64 * H + i_h64) + p_s_i0 * (H)
         p_o_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
         p_o_m0 = (p_o_i0 >= 0) & (p_o_i0 < (T))
-        p_o = (o + bos * H + i_h) + p_o_i0 * (H)
+        p_o = (o + bos64 * H + i_h64) + p_o_i0 * (H)
     # [BT]
     b_s = tl.load(p_s, mask=p_s_m0, other=0).to(tl.float32)
     b_o = tl.cumsum(b_s, axis=0)
@@ -111,6 +114,7 @@ def chunk_local_cumsum_vector_kernel(
 ):
     i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
+    i_b64, i_h64 = i_b.to(tl.int64), i_h.to(tl.int64)
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
             chunk_indices + i_t * 2 + 1
@@ -120,7 +124,9 @@ def chunk_local_cumsum_vector_kernel(
         ).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos, eos = i_b64 * T, i_b64 * T + T
+
+    bos64 = bos.to(tl.int64)
 
     o_i = tl.arange(0, BT)
     if REVERSE:
@@ -134,7 +140,7 @@ def chunk_local_cumsum_vector_kernel(
         p_s_i1 = tl.arange(0, BS).to(tl.int64) + (i_s * BS)
         p_s_m1 = (p_s_i1 >= 0) & (p_s_i1 < (S))
         p_s = (
-            (s + (bos * H + i_h * T) * S)
+            (s + (bos64 * H + i_h64 * T) * S)
             + p_s_i0[:, None] * (S)
             + p_s_i1[None, :] * (1)
         )
@@ -143,7 +149,7 @@ def chunk_local_cumsum_vector_kernel(
         p_o_i1 = tl.arange(0, BS).to(tl.int64) + (i_s * BS)
         p_o_m1 = (p_o_i1 >= 0) & (p_o_i1 < (S))
         p_o = (
-            (o + (bos * H + i_h * T) * S)
+            (o + (bos64 * H + i_h64 * T) * S)
             + p_o_i0[:, None] * (S)
             + p_o_i1[None, :] * (1)
         )
@@ -153,7 +159,7 @@ def chunk_local_cumsum_vector_kernel(
         p_s_i1 = tl.arange(0, BS).to(tl.int64) + (i_s * BS)
         p_s_m1 = (p_s_i1 >= 0) & (p_s_i1 < (S))
         p_s = (
-            (s + (bos * H + i_h) * S)
+            (s + (bos64 * H + i_h64) * S)
             + p_s_i0[:, None] * (H * S)
             + p_s_i1[None, :] * (1)
         )
@@ -162,7 +168,7 @@ def chunk_local_cumsum_vector_kernel(
         p_o_i1 = tl.arange(0, BS).to(tl.int64) + (i_s * BS)
         p_o_m1 = (p_o_i1 >= 0) & (p_o_i1 < (S))
         p_o = (
-            (o + (bos * H + i_h) * S)
+            (o + (bos64 * H + i_h64) * S)
             + p_o_i0[:, None] * (H * S)
             + p_o_i1[None, :] * (1)
         )

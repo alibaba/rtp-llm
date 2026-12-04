@@ -248,6 +248,27 @@ TEST(XGrammarBackendTest, CompileMalformedJsonSchemaIsInvalid) {
     EXPECT_FALSE(result.status().message().empty());
 }
 
+TEST(XGrammarBackendTest, CompileEmptyEnumSchemaIsInvalidNotUnknown) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+
+    GrammarKeyCpp json_key{
+        "json",
+        R"({"type":"object","properties":{"unit":{"type":"string","enum":[]}},"required":["unit"]})"};
+    auto json_result = backend->createMatcherFromKey(json_key);
+    EXPECT_FALSE(json_result.ok());
+    EXPECT_EQ(json_result.status().code(), absl::StatusCode::kInvalidArgument)
+        << json_result.status().ToString();
+
+    GrammarKeyCpp st_key{
+        "structural_tag",
+        R"({"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{"type":"tag","begin":"<tool_call>","content":{"type":"json_schema","json_schema":{"type":"object","properties":{"unit":{"type":"string","enum":[]}}}},"end":"</tool_call>"}],"at_least_one":true}})"};
+    auto st_result = backend->createMatcherFromKey(st_key);
+    EXPECT_FALSE(st_result.ok());
+    EXPECT_EQ(st_result.status().code(), absl::StatusCode::kInvalidArgument)
+        << st_result.status().ToString();
+}
+
 TEST(XGrammarBackendTest, CreateMatcherFromStructuralTagWithBoundedAnyText) {
     auto backend = makeBackend();
     ASSERT_TRUE(backend);

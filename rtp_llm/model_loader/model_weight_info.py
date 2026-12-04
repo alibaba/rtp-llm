@@ -428,9 +428,20 @@ class ModelDeployWeightInfo:
 
         self.is_attn_model = False
 
-        # for global weights: [lm_head]
-        self.lm_head_tp_size = parallelism_config.tp_size
-        self.lm_head_tp_rank = parallelism_config.tp_rank
+        # for global weights: [lm_head, embedding]
+        if model_config.lm_head_replicated:
+            self.lm_head_tp_size = 1
+            self.lm_head_tp_rank = 0
+        else:
+            self.lm_head_tp_size = parallelism_config.tp_size
+            self.lm_head_tp_rank = parallelism_config.tp_rank
+
+        if model_config.embedding_replicated:
+            self.embedding_tp_size = 1
+            self.embedding_tp_rank = 0
+        else:
+            self.embedding_tp_size = self.tp_size
+            self.embedding_tp_rank = self.tp_rank
 
     @property
     def support_lora(self):
@@ -951,6 +962,8 @@ class ModelDeployWeightInfo:
             layer_range=self.layer_range,
             lm_head_tp_rank=self.lm_head_tp_rank,
             lm_head_tp_size=self.lm_head_tp_size,
+            embedding_tp_rank=self.embedding_tp_rank,
+            embedding_tp_size=self.embedding_tp_size,
             num_nodes=self.num_nodes,
             ffn_tp_rank=self.ffn_tp_rank,
             ffn_tp_size=self.ffn_tp_size,

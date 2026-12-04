@@ -164,6 +164,10 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
         target_config = SimpleNamespace(
             num_layers=43,
             capture_aux_hidden_layer_ids=None,
+            lm_head_replicated=False,
+            embedding_replicated=False,
+            shared_expert_replicated=False,
+            quant_algo=None,
         )
         draft_config = SimpleNamespace(
             dspark_noise_token_id=128799,
@@ -171,6 +175,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
             dspark_markov_rank=256,
             vocab_size=129280,
             input_vocab_size=129280,
+            enable_fp32_lm_head=True,
         )
         return sp_config, target_config, draft_config
 
@@ -251,6 +256,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                     sp_config=sp_config,
                     kv_cache_config=SimpleNamespace(),
                     profiling_debug_logging_config=SimpleNamespace(),
+                    parallelism_config=SimpleNamespace(tp_size=1),
                 )
                 model_args = SimpleNamespace(
                     tokenizer_path="/unused/tokenizer",

@@ -65,7 +65,9 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
         self.assertTrue(torch.equal(adjusted, expected_adj))
 
         # count: each of experts [0,1,2,3] gets exactly 1, padded rows ignored
-        expected_count = torch.tensor([1, 1, 1, 1], dtype=torch.int32, device=self.device)
+        expected_count = torch.tensor(
+            [1, 1, 1, 1], dtype=torch.int32, device=self.device
+        )
         self.assertTrue(torch.equal(count, expected_count))
 
     def test_mixed_sentinel_and_out_of_range(self) -> None:
@@ -74,10 +76,10 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
         start, num_local = 4, 4
         topk_ids = torch.tensor(
             [
-                [4, 5],   # both local → adjusted (0, 1)
-                [0, 6],   # 0 is remote (out of range) → -1; 6 → adjusted 2
+                [4, 5],  # both local → adjusted (0, 1)
+                [0, 6],  # 0 is remote (out of range) → -1; 6 → adjusted 2
                 [-1, 7],  # sentinel + adjusted 3
-                [-1, -1], # padded row
+                [-1, -1],  # padded row
             ],
             dtype=torch.int32,
             device=self.device,
@@ -104,7 +106,9 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
         )
 
         # count: experts 0,1,2,3 each get exactly 1; out-of-range and -1 contribute 0
-        expected_count = torch.tensor([1, 1, 1, 1], dtype=torch.int32, device=self.device)
+        expected_count = torch.tensor(
+            [1, 1, 1, 1], dtype=torch.int32, device=self.device
+        )
         self.assertTrue(
             torch.equal(count, expected_count),
             f"count mismatch:\n  got={count}\n  want={expected_count}",
@@ -113,9 +117,7 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
     def test_all_sentinel_input(self) -> None:
         """All-sentinel input → adjusted preserves -1, count is all zero."""
         start, num_local = 0, 8
-        topk_ids = torch.full(
-            (5, 4), -1, dtype=torch.int32, device=self.device
-        )
+        topk_ids = torch.full((5, 4), -1, dtype=torch.int32, device=self.device)
 
         adjusted, count = recompute_topk_ids_sum_expert_count(
             topk_ids, start, num_local
@@ -137,7 +139,11 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
         start = 16  # rank 2 owns [16, 24)
 
         topk_ids = torch.randint(
-            0, num_total_experts, (num_tokens, topk), dtype=torch.int32, device=self.device
+            0,
+            num_total_experts,
+            (num_tokens, topk),
+            dtype=torch.int32,
+            device=self.device,
         )
         # Inject -1 sentinels into random positions
         sentinel_mask = torch.rand(num_tokens, topk, device=self.device) < 0.2
@@ -158,6 +164,45 @@ class TestRecomputeTopkIdsSentinel(unittest.TestCase):
             torch.equal(count, ref_count),
             f"count mismatch:\n  got={count}\n  want={ref_count}",
         )
+
+    def test_large_batch_histogram_and_edge_shapes(self) -> None:
+        """Histogram path (>=16384 entries), non-pow2 experts, int64, and empty batch."""
+        torch.manual_seed(7)
+        for num_tokens, topk, num_total_experts, start, num_local, dtype in [
+            (4096, 8, 256, 128, 128, torch.int32),  # 32768 entries, ep2
+            (4096, 8, 128, 0, 128, torch.int32),  # 32768 entries, ep1
+            (3000, 8, 150, 35, 72, torch.int64),  # non-pow2 num_local + int64
+            (2560, 8, 5, 1, 3, torch.int32),  # tiny non-pow2 num_local
+            (0, 8, 128, 0, 128, torch.int32),  # empty batch
+        ]:
+            with self.subTest(
+                num_tokens=num_tokens,
+                topk=topk,
+                num_local=num_local,
+                dtype=dtype,
+            ):
+                topk_ids = torch.randint(
+                    0,
+                    num_total_experts,
+                    (num_tokens, topk),
+                    dtype=dtype,
+                    device=self.device,
+                )
+                if num_tokens > 0:
+                    topk_ids[torch.rand(num_tokens, topk, device=self.device) < 0.2] = (
+                        -1
+                    )
+                adjusted, count = recompute_topk_ids_sum_expert_count(
+                    topk_ids, start, num_local
+                )
+                ref_adj = topk_ids - start
+                valid = (topk_ids >= 0) & (ref_adj >= 0) & (ref_adj < num_local)
+                expected_adj = torch.where(valid, ref_adj, -1)
+                self.assertEqual(adjusted.dtype, topk_ids.dtype)
+                self.assertTrue(torch.equal(adjusted, expected_adj))
+                self.assertTrue(
+                    torch.equal(count, self._ref_count(topk_ids, start, num_local))
+                )
 
 
 if __name__ == "__main__":

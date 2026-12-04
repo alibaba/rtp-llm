@@ -258,6 +258,7 @@ class PyAttentionInputs:
     decode_cu_seqlens: torch.Tensor
     dtype: TypeMeta
     input_lengths: torch.Tensor
+    input_lengths_host: torch.Tensor
     is_cuda_graph: bool
     is_prefill: bool
     is_s_padded: bool
@@ -269,7 +270,9 @@ class PyAttentionInputs:
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
+    prefix_lengths_host: torch.Tensor
     sequence_lengths: torch.Tensor
+    sequence_lengths_host: torch.Tensor
     sequence_lengths_plus_1_device: torch.Tensor
     total_tokens: int
     headwise_config: dict | None

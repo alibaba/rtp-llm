@@ -3,7 +3,10 @@ import os
 import tempfile
 import unittest
 
-from rtp_llm.config.quant_config import ModelOptFp4Config, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    ModelOptFp4Config,
+    QuantizationConfig,
+)
 
 
 class QuantConfigTest(unittest.TestCase):
@@ -148,6 +151,15 @@ class QuantConfigTest(unittest.TestCase):
                 del quantization_config[missing_key]
                 with self.assertRaisesRegex(ValueError, missing_key):
                     self._load_config({"quantization_config": quantization_config})
+
+    def test_modelopt_fp4_hybrid_attn_quant_method_parsing(self):
+        for schema in (self._grouped_modelopt_config(), self._flat_modelopt_config()):
+            schema["hybrid_attn_quant_method"] = "fp8_per_block"
+            schema["mixed_attention"] = False
+            cfg = self._load_config({"quantization_config": schema})
+            self.assertIsInstance(cfg, ModelOptFp4Config)
+            self.assertFalse(cfg.mixed_attention)
+            self.assertEqual(cfg.hybrid_attn_quant_method, "FP8_PER_BLOCK")
 
 
 if __name__ == "__main__":

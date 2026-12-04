@@ -1,6 +1,7 @@
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+load("@pip_dsv4_test//:requirements.bzl", test_requirement = "requirement")
 
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
@@ -72,7 +73,7 @@ py_test (
 py_test (
     name = "cutlass_fp4_scaled_mm_test",
     srcs = ["cutlass_fp4_scaled_mm_test.py"],
-    deps = py_test_deps,
+    deps = py_test_deps + [test_requirement("pytest")],
     tags = ["manual"],
 )
 
@@ -126,4 +127,34 @@ py_test(
     name = "auto_legacy_quant_dispatch_test",
     srcs = ["auto_legacy_quant_dispatch_test.py"],
     deps = py_test_deps,
+)
+
+cuda13_sm100_py_test(
+    name = "norm_ue8m0_quant_test",
+    srcs = ["norm_ue8m0_quant_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+    ],
+)
+
+cuda13_sm100_py_test(
+    name = "gdn_fused_recurrent_norm_quant_test",
+    srcs = ["gdn_fused_recurrent_norm_quant_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+        "//rtp_llm:flashinfer-python",
+    ],
+)
+
+cuda13_sm100_py_test(
+    name = "gdn_linear_replay_norm_quant_test",
+    srcs = ["gdn_linear_replay_norm_quant_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+        "//rtp_llm:flashinfer-python",
+    ],
 )

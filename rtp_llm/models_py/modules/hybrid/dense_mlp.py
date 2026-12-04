@@ -42,6 +42,12 @@ class DenseMLP(nn.Module):
     - For GELU (Gelu): Uses intermediate_proj + GELU activation + output_proj
     """
 
+    is_dense_mlp: bool = True
+    is_moe_layer: bool = False
+    supports_quantized_input_forward: bool = True
+    needs_quantized_bf16_input: bool = False
+    _fuse_kernels_enabled: bool = False
+
     def __init__(
         self,
         activation_type: ActivationType,
@@ -111,15 +117,14 @@ class DenseMLP(nn.Module):
 
         from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 
+        self._fuse_kernels_enabled = fuse_kernels_enabled(hw_kernel_config)
         self._fuse_silu_quant = (
-            fuse_kernels_enabled(hw_kernel_config)
+            self._fuse_kernels_enabled
             and self.is_gated
             and CudaFp8GEMMLinear is not None
             and isinstance(self.down_proj, CudaFp8GEMMLinear)
             and (self.down_proj.K % 128 == 0)
         )
-        if self._fuse_silu_quant and self.down_proj.scale_ue8m0:
-            self._fuse_silu_quant = self.down_proj.K % 512 == 0
 
     @property
     def accepts_fp8_input(self) -> bool:
@@ -127,44 +132,45 @@ class DenseMLP(nn.Module):
             self.up_proj, CudaFp8GEMMLinear
         )
 
+    def _finish_forward(self, up: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
+        output = None
+        if self._fuse_kernels_enabled and self.is_gated and self.down_proj.supports_fused_silu_quant:
+            output = self.down_proj.forward_silu_and_mul_quantized(up)
+        if output is None and self._fuse_silu_quant and up.dim() == 2:
+            fp8_out, scale_out = silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(
+                up.contiguous(), quant_group_size=128, scale_ue8m0=self.down_proj.scale_ue8m0
+            )
+            output = self.down_proj(fp8_out, input_scales=scale_out)
+        elif output is None:
+            output = self.down_proj(self.act_fn(up))
+        if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
+            output = all_reduce(output, group=Group.TP)
+        return output
+
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return (self.is_gated or self.activation_type != ActivationType.Gelu) and self.up_proj.supports_forward_quantized_ue8m0(m, k)
+
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return (self.is_gated or self.activation_type != ActivationType.Gelu) and self.up_proj.supports_forward_quantized_fp32(m, k)
+
+    def clone_for_cuda_graph(self):
+        return self
+
+    def forward_quantized_input(self, x_fp8: torch.Tensor, x_scales: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
+        return self._finish_forward(self.up_proj.forward_quantized(x_fp8, x_scales), skip_allreduce=skip_allreduce)
+
     def forward(
         self,
         x: torch.Tensor,
         skip_allreduce: bool = False,
         *,
-        x_fp8: "Optional[torch.Tensor]" = None,
-        x_scale: "Optional[torch.Tensor]" = None,
-    ):
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
-            activated = self.up_proj.forward_with_bias_gelu(x)
-            output = self.down_proj(activated)
+            output = self.down_proj(self.up_proj.forward_with_bias_gelu(x))
             if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
                 output = all_reduce(output, group=Group.TP)
             return output
-        if x_fp8 is not None and x_scale is not None and self.accepts_fp8_input:
-            up = self.up_proj(x_fp8, input_scales=x_scale)
-        else:
-            up = self.up_proj(x)
-        output = None
-        if self.is_gated and getattr(
-            self.down_proj, "supports_fused_silu_quant", False
-        ):
-            output = self.down_proj.forward_silu_and_mul_quantized(up)
-        if output is not None:
-            pass
-        elif self._fuse_silu_quant and up.dim() == 2:
-            scale_ue8m0 = self.down_proj.scale_ue8m0
-            fp8_out, scale_out = (
-                silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(
-                    up.contiguous(),
-                    quant_group_size=128,
-                    scale_ue8m0=scale_ue8m0,
-                )
-            )
-            output = self.down_proj(fp8_out, input_scales=scale_out)
-        else:
-            activated = self.act_fn(up)
-            output = self.down_proj(activated)
-        if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
-            output = all_reduce(output, group=Group.TP)
-        return output
+        up = self.up_proj(x_fp8, input_scales=x_scale) if (x_fp8 is not None and x_scale is not None and self.accepts_fp8_input) else self.up_proj(x)
+        return self._finish_forward(up, skip_allreduce=skip_allreduce)

@@ -2945,5 +2945,55 @@ TEST_F(P2PConnectorWorkerTest, InvalidLayerPublishesErrorUsingInstalledLocalHori
     }
 }
 
+TEST_F(P2PConnectorWorkerTest, WriteByLayerTag_PreservesCompactedSwaBlocksUnderCp) {
+    worker_config_.tp_size                    = 2;
+    worker_config_.tp_rank                    = 0;
+    worker_config_.cp_size                    = 2;
+    worker_config_.layer_all_num              = 1;
+    worker_config_.cache_key_tokens_per_block = 256;
+    worker_config_.topology =
+        makeTestCacheTopology(/*group_num=*/1,
+                              /*layer_num=*/1,
+                              /*layer_group_ids=*/{{0}},
+                              /*kernel_blocks_per_kv_block=*/512,
+                              /*group_types=*/{CacheGroupType::SWA});
+
+    prefill_.reset();
+    prefill_ = std::make_unique<P2PWorkerPrefillRead>(
+        worker_config_, std::make_shared<RecordingLayerBlockConverter>(), nullptr, mock_sender_);
+    ASSERT_TRUE(prefill_->init());
+    computed_buffers_ = prefill_->getComputedBuffersStore();
+
+    mock_sender_->setAsyncCallback(false);
+    mock_sender_->setCallbackDelayMs(0);
+
+    auto resource = std::make_shared<KVCacheResource>();
+    resource->initGroups(worker_config_.topology);
+    resource->cacheKeys() = {5001, 5002};
+    resource->mutableBlockIds("group0").assign({4, 3});
+
+    const int64_t request_id  = 9600;
+    const int64_t deadline_ms = currentTimeMs() + 10000;
+    ASSERT_TRUE(prefill_->writeByLayerTag(0, "group0", resource, request_id, nullptr, deadline_ms));
+    prefill_->finishPublication(request_id, deadline_ms);
+
+    const auto result = prefill_->sendKVCache(
+        request_id, "cp-swa-compacted-blocks", deadline_ms, makeRoutePlan({{"127.0.0.1", 12345}}), deadline_ms);
+    ASSERT_TRUE(result.ok()) << result.ToString();
+
+    const auto calls = mock_sender_->getTransferCalls();
+    ASSERT_EQ(calls.size(), 1u);
+    const auto& call = calls.front();
+    ASSERT_EQ(call.block_info.size(), 2u);
+    ASSERT_EQ(call.block_info.count(5001), 1u);
+    ASSERT_EQ(call.block_info.count(5002), 1u);
+    ASSERT_EQ(call.block_info.at(5001)->blocks.size(), 1u);
+    ASSERT_EQ(call.block_info.at(5002)->blocks.size(), 1u);
+    EXPECT_EQ(call.block_info.at(5001)->blocks.front().addr,
+              reinterpret_cast<void*>(static_cast<uintptr_t>(4 + 1)));
+    EXPECT_EQ(call.block_info.at(5002)->blocks.front().addr,
+              reinterpret_cast<void*>(static_cast<uintptr_t>(3 + 1)));
+}
+
 }  // namespace test
 }  // namespace rtp_llm

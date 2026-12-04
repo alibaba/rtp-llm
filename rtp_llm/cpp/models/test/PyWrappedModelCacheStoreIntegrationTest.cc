@@ -38,6 +38,11 @@
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#ifndef USING_ROCM
+#include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
+#include "rtp_llm/models_py/bindings/cuda/PerTokenGroupQuantFp8.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
+#endif
 
 namespace py = pybind11;
 
@@ -2092,17 +2097,19 @@ py::object makeNativeLmHead(py::object                   py_model,
                             int                          tp_size,
                             int                          tp_rank,
                             size_t                       vocab_size,
-                            std::optional<torch::Tensor> proposal_buffer) {
+                            std::optional<torch::Tensor> proposal_buffer,
+                            bool                         emit_bf16_logits) {
     if (!isRuntimeInitialized()) {
         initRuntime(kernel.get_device());
     }
-    auto                weights = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
+    const int64_t hidden_width = (kernel.scalar_type() == torch::kInt8) ? kernel.size(1) * 2 : kernel.size(1);
+    auto          weights      = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
     GptModelDescription description;
     description.data_type                    = DataType::TYPE_BF16;
     description.norm_type                    = NormType::rmsnorm;
     description.attention_conf.head_num      = 1;
     description.attention_conf.kv_head_num   = 1;
-    description.attention_conf.size_per_head = kernel.size(1);
+    description.attention_conf.size_per_head = hidden_width;
     description.output_vocab_size            = vocab_size;
     description.output_vocab_padded_size     = kernel.size(0) * tp_size;
     GptModelInitParams params{*weights, description, std::nullopt};
@@ -2110,6 +2117,7 @@ py::object makeNativeLmHead(py::object                   py_model,
     params.parallelism_config.tp_size    = tp_size;
     params.parallelism_config.tp_rank    = tp_rank;
     params.parallelism_config.local_rank = kernel.get_device();
+    params.emit_bf16_logits              = emit_bf16_logits;
     auto model                           = std::make_shared<PyWrappedModel>(params, std::move(py_model));
     if (proposal_buffer) {
         PyWrappedModelTestPeer::setProposalLogitsBuffer(*model, *proposal_buffer);
@@ -2199,15 +2207,77 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
         .def("build", &rtp_llm::test::AttentionInputBuilder::build)
         .def("build_cache_store_inputs", &rtp_llm::test::AttentionInputBuilder::buildCacheStoreInputs);
 
+#ifndef USING_ROCM
+    m.def("cublas_gemm_bf16_bf16_fp32",
+          &torch_ext::cublas_gemm_bf16_bf16_fp32,
+          py::arg("input"),
+          py::arg("weight"));
+    m.def("per_tensor_quant_fp8",
+          &rtp_llm::per_tensor_quant_fp8,
+          py::arg("input"),
+          py::arg("output_q"),
+          py::arg("output_s"),
+          py::arg("is_static"));
+    m.def(
+        "per_token_quant_fp8",
+        &rtp_llm::per_token_quant_fp8,
+        py::arg("input"),
+        py::arg("output_q"),
+        py::arg("output_s"));
+    m.def("per_token_group_quant_int8",
+          &torch_ext::per_token_group_quant_int8,
+          py::arg("input"),
+          py::arg("output_q"),
+          py::arg("output_s"),
+          py::arg("group_size"),
+          py::arg("eps"),
+          py::arg("int8_min"),
+          py::arg("int8_max"),
+          py::arg("scale_ue8m0"));
+    m.def("per_token_group_quant_fp8",
+          &torch_ext::per_token_group_quant_fp8,
+          py::arg("input"),
+          py::arg("output_q"),
+          py::arg("output_s"),
+          py::arg("group_size"),
+          py::arg("eps"),
+          py::arg("fp8_min"),
+          py::arg("fp8_max"),
+          py::arg("scale_ue8m0"));
+    m.def("per_token_group_quant_fp8_v2",
+          &torch_ext::per_token_group_quant_fp8_v2,
+          py::arg("input"),
+          py::arg("output_q"),
+          py::arg("output_s"),
+          py::arg("group_size"),
+          py::arg("eps"),
+          py::arg("fp8_min"),
+          py::arg("fp8_max"),
+          py::arg("scale_ue8m0"),
+          py::arg("fuse_silu_and_mul"),
+          py::arg("masked_m"),
+          py::arg("preserve_silu_mul_rounding") = false);
+    m.def("fused_silu_mul_per_token_group_quant_fp8_ue8m0",
+          &torch_ext::fused_silu_mul_per_token_group_quant_fp8_ue8m0,
+          py::arg("gate_up"),
+          py::arg("eps")         = 1e-4,
+          py::arg("gate_second") = false);
+    m.def("fused_silu_mul_per_token_group_quant_fp8",
+          &torch_ext::fused_silu_mul_per_token_group_quant_fp8,
+          py::arg("gate_up"),
+          py::arg("eps")         = 1e-4,
+          py::arg("scale_ue8m0") = false);
+#endif
     m.def("make_native_lm_head",
           &rtp_llm::test::makeNativeLmHead,
           py::arg("py_model"),
           py::arg("kernel"),
-          py::arg("scales")          = torch::Tensor(),
-          py::arg("tp_size")         = 1,
-          py::arg("tp_rank")         = 0,
-          py::arg("vocab_size")      = 0,
-          py::arg("proposal_buffer") = py::none());
+          py::arg("scales")           = torch::Tensor(),
+          py::arg("tp_size")          = 1,
+          py::arg("tp_rank")          = 0,
+          py::arg("vocab_size")       = 0,
+          py::arg("proposal_buffer")  = py::none(),
+          py::arg("emit_bf16_logits") = false);
     m.def(
         "convert_native_lm_head",
         [](torch::Tensor kernel, std::optional<torch::Tensor> scales, bool mixed_quantization) {

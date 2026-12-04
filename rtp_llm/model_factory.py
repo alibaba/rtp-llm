@@ -23,18 +23,46 @@ from rtp_llm.config.py_config_modules import (
     RenderConfig,
     VitConfig,
 )
-from rtp_llm.device.device_type import is_hip
+from rtp_llm.device.device_type import is_cuda, is_hip
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
 from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
     ProfilingDebugLoggingConfig,
+    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
 )
+from rtp_llm.utils.model_weight import W
 from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
+
+
+def _is_prefill_role(role_type: Any) -> bool:
+    if role_type is None:
+        return False
+    if role_type == RoleType.PREFILL:
+        return True
+    return str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
+
+
+def _is_dsv4_family(model_type: Any) -> bool:
+    mt = str(model_type or "").strip().lower()
+    return mt.startswith("deepseek_v4") or mt.startswith("dsv4")
+
+
+def _is_target_quant_eligible_for_draft_lm_head(model_config: ModelConfig) -> bool:
+    quant_algo = model_config.quant_algo
+    if quant_algo is None:
+        return False
+    return bool(
+        quant_algo.isFp8()
+        or quant_algo.isFp8PTPC()
+        or quant_algo.isW4a8Int4PTPC()
+        or quant_algo.isModelOptFP4()
+        or quant_algo.isQuarkMXFP4()
+    )
 
 
 class ModelFactory:
@@ -202,6 +230,7 @@ class ModelFactory:
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
             alias_names = ()
+            lm_head_quant_source = None
             if target_model is not None:
                 alias_names = tuple(
                     model_cls.speculative_weight_alias_names(
@@ -210,6 +239,40 @@ class ModelFactory:
                 )
             if alias_names and target_model.weight is None:
                 raise RuntimeError("speculative shared-weight owner is not loaded")
+
+            if target_model is not None and W.lm_head in alias_names:
+                from rtp_llm.models.base_model import BaseModel
+
+                target_lm_head_scale = target_model.weight.get_global_weight_or_none(
+                    W.lm_head_s
+                )
+                if target_lm_head_scale is not None:
+                    # Case B: target already quantized its lm_head; share both
+                    # W.lm_head and W.lm_head_s with zero extra HBM.
+                    if W.lm_head_s not in alias_names:
+                        alias_names = alias_names + (W.lm_head_s,)
+                elif (
+                    propose_model_config.quantize_draft_lm_head
+                    and not propose_model_config.enable_fp32_lm_head
+                    and not _is_prefill_role(engine_config.parallelism_config.role_type)
+                    and is_cuda()
+                    and sp_type
+                    not in (
+                        SpeculativeType.DSPARK,
+                        SpeculativeType.DFLASH,
+                        SpeculativeType.VANILLA,
+                        SpeculativeType.DETERMINISTIC,
+                    )
+                    and model_cls._create_python_model is not BaseModel._create_python_model
+                ):
+                    # Case C: target kept BF16 lm_head, while draft will own a
+                    # quantized copy seeded from target's in-memory BF16 tensor.
+                    alias_names = tuple(
+                        name for name in alias_names if name != W.lm_head
+                    )
+                    lm_head_quant_source = target_model.weight.get_global_weight(
+                        W.lm_head
+                    )
 
             propose_hw_kernel_config = engine_config.hw_kernel_config
             if (
@@ -248,6 +311,7 @@ class ModelFactory:
                 resident_weights_config=resident_config.with_role("draft"),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
+                lm_head_quant_source=lm_head_quant_source,
             )
             aliased_local_bytes = 0
             for name in alias_names:
@@ -427,6 +491,12 @@ class ModelFactory:
         if eplb_config is not None:
             model_config.eplb_config = eplb_config
 
+        if _is_dsv4_family(model_config.model_type) and model_config.quantize_lm_head_fp8:
+            raise ValueError(
+                "--quantize_lm_head_fp8 is not supported for deepseek_v4/deepseek_v41 "
+                "models (V4Transformer requires FP32/BF16 lm_head); disable --quantize_lm_head_fp8"
+            )
+
         logging.info("model_config: %s", model_config.to_string())
 
         return model_config
@@ -525,7 +595,16 @@ class ModelFactory:
         propose_model_config.is_mtp = True
         # Ensure max_seq_len matches main model
         propose_model_config.max_seq_len = model_config.max_seq_len
-        propose_model_config.quantization = sp_config.quantization
+        tp_size = engine_config.parallelism_config.tp_size
+        propose_model_config.quantization = (
+            ModelFactory._resolve_propose_model_quantization(
+                sp_config=sp_config,
+                model_config=model_config,
+                model_args=propose_model_args,
+                propose_model_config=propose_model_config,
+                tp_size=tp_size,
+            )
+        )
 
         logging.info(
             f"load propose model from tokenizer_path: {propose_model_config.tokenizer_path}, "
@@ -548,6 +627,25 @@ class ModelFactory:
         )
         propose_model_cls._post_build_model_config(propose_model_config)
 
+        if model_config.lm_head_replicated:
+            propose_model_config.lm_head_replicated = True
+        if model_config.embedding_replicated:
+            propose_model_config.embedding_replicated = True
+        if (
+            model_config.shared_expert_replicated
+            and propose_model_config.moe_style in (1, 2)
+        ):
+            propose_model_config.shared_expert_replicated = True
+
+        enable_fp32_lm_head = propose_model_config.enable_fp32_lm_head
+        propose_model_config.quantize_draft_lm_head = (
+            sp_config.type not in (SpeculativeType.DSPARK, SpeculativeType.DFLASH)
+            and not _is_dsv4_family(model_config.model_type)
+            and not _is_dsv4_family(propose_model_config.model_type)
+            and _is_target_quant_eligible_for_draft_lm_head(model_config)
+            and not enable_fp32_lm_head
+        )
+
         if sp_config.type == SpeculativeType.DSPARK:
             ModelFactory._setup_dspark_configs(
                 sp_config, model_config, propose_model_config
@@ -558,6 +656,92 @@ class ModelFactory:
             )
 
         return propose_model_config
+
+    @staticmethod
+    def _can_auto_fp8_per_block_draft(
+        sp_config: Any, model_config: ModelConfig, model_args: ModelArgs, propose_model_config: ModelConfig, tp_size: int
+    ) -> bool:
+        if sp_config.model_type != "qwen35_dense_mtp":
+            return False
+        tq = (model_config.quantization or "").strip().upper() or (
+            (model_config.quant_config.get_method() or "").strip().upper() if model_config.quant_config is not None else ""
+        )
+        if tq not in ("FP8_PER_BLOCK", "MODELOPT_FP4", "W4A8_MXFP4"):
+            return False
+        av = model_args.act_type
+        if av is not None and av != DataType.TYPE_BF16 and str(av).strip().lower() not in ("", "auto", "bf16", "bfloat16"):
+            return False
+        if model_config.data_type is not None and model_config.data_type != DataType.TYPE_BF16:
+            return False
+        ckpt_path = propose_model_config.ckpt_path or sp_config.checkpoint_path
+        if ckpt_path and os.path.isdir(ckpt_path):
+            cfg_file = os.path.join(ckpt_path, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        raw_cfg = json.load(f)
+                    qcfg = raw_cfg["quantization_config"] if "quantization_config" in raw_cfg else None
+                    if qcfg is not None:
+                        if type(qcfg) is dict:
+                            if "ignore" in qcfg and qcfg["ignore"]:
+                                pats = qcfg["ignore"]
+                            elif "modules_to_not_convert" in qcfg and qcfg["modules_to_not_convert"]:
+                                pats = qcfg["modules_to_not_convert"]
+                            else:
+                                pats = []
+                        else:
+                            pats = []
+                        if not (type(pats) is list and any(str(p).strip().lower() in ("mtp", "mtp.*", "mtp*", "*mtp*", "model.mtp", "model.mtp.*") for p in pats)):
+                            return False
+                    raw_dt = str(raw_cfg["torch_dtype"] if "torch_dtype" in raw_cfg else "").strip().lower()
+                    if (model_args.act_type or "").strip().lower() in ("", "auto") and raw_dt not in ("", "bfloat16", "bf16"):
+                        return False
+                except (OSError, ValueError):
+                    return False
+        hs, inter, ac = propose_model_config.hidden_size or 0, propose_model_config.inter_size or 0, propose_model_config.attn_config
+        tp = max(int(tp_size or 1), 1)
+        dims = (hs, ((ac.head_num or 0) * (ac.size_per_head or 0)) // tp, ((ac.kv_head_num or 0) * (ac.size_per_head or 0)) // tp, inter // tp)
+        if any(d <= 0 or d % 128 != 0 for d in dims):
+            return False
+        import torch
+
+        if is_hip() or not torch.cuda.is_available():
+            return False
+        try:
+            from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import is_deep_gemm_e8m0_used
+
+            return bool(is_deep_gemm_e8m0_used())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _resolve_propose_model_quantization(
+        sp_config: Any,
+        model_config: ModelConfig,
+        model_args: ModelArgs,
+        propose_model_config: ModelConfig,
+        tp_size: int,
+    ) -> Optional[str]:
+        raw_quant = sp_config.quantization
+        if raw_quant:
+            normalized = str(raw_quant).strip()
+            if normalized.lower() in ("bf16", "none", "off", "disabled"):
+                return ""
+            return normalized
+        if ModelFactory._can_auto_fp8_per_block_draft(
+            sp_config=sp_config,
+            model_config=model_config,
+            model_args=model_args,
+            propose_model_config=propose_model_config,
+            tp_size=tp_size,
+        ):
+            logging.info(
+                "Auto-enabled FP8_PER_BLOCK draft quantization for model_type=%s (target_quant=%s)",
+                sp_config.model_type,
+                model_config.quantization,
+            )
+            return "FP8_PER_BLOCK"
+        return raw_quant
 
     @staticmethod
     def _setup_dspark_configs(

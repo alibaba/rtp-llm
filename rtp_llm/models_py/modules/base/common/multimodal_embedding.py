@@ -49,7 +49,11 @@ class MultimodalEmbeddingInjector(nn.Module):
                 "embeddings must be a 2D tensor of shape [tokens, hidden_size]"
             )
 
-        locs = multimodal_locs.to(device="cpu", dtype=torch.long).view(-1).tolist()
+        locs = (
+            multimodal_locs.to(device="cpu", dtype=torch.long)
+            if multimodal_locs.device.type != "cpu" or multimodal_locs.dtype != torch.long
+            else multimodal_locs
+        ).view(-1).tolist()
 
         hidden_size = embeddings.size(-1)
         for idx, (feature, loc) in enumerate(zip(multimodal_features, locs)):
@@ -105,7 +109,11 @@ class MultimodalDeepstackInjector(nn.Module):
                     f"multimodal_locs has {multimodal_locs.numel()} entries "
                     f"but {len(mm_deepstack_embeds)} deepstack tensors were provided"
                 )
-            locs = multimodal_locs.to(device="cpu", dtype=torch.long).view(-1).tolist()
+            locs = (
+            multimodal_locs.to(device="cpu", dtype=torch.long)
+            if multimodal_locs.device.type != "cpu" or multimodal_locs.dtype != torch.long
+            else multimodal_locs
+        ).view(-1).tolist()
         else:
             if len(multimodal_locs) != len(mm_deepstack_embeds):
                 raise ValueError(

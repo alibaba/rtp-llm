@@ -379,5 +379,67 @@ class TestPrefillPagedCudaGraphFP8(TestPrefillPagedCudaGraph):
             quantize_to_fp8_if_needed(values, torch.bfloat16)
 
 
+class TestPrefillPagedCudaGraphDraftFA2(_PrefillPagedCudaGraphTestMixin, BaseAttentionTest):
+    def test_sm90_draft_extend_uses_fa2_and_shared_workspace(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha
+
+        cfg = self._create_config(head_num=12, head_num_kv=2, size_per_head=128, seq_size_per_block=PAGE_SIZE)
+        cfg.attn_configs.kv_cache_dtype = KvCacheDataType.BASE
+        d1 = self._make_inputs([5, 5], [0, 0], with_copy_params=True, max_seq_len=5)
+        d2 = self._make_inputs([3, 3], [0, 0], with_copy_params=True, max_seq_len=3)
+        nd = self._make_inputs([5, 5], [0, 0], with_copy_params=True, max_seq_len=5)
+        d1.is_draft_extend, d2.is_draft_extend, nd.is_draft_extend = True, True, False
+        create_fn = py_flashinfer_mha.PyFlashinferPagedPrefillImpl._create_fmha_impl
+        with patch.object(py_flashinfer_mha, "is_sm90", return_value=True):
+            op1, op2, op_n = create_fn(SimpleNamespace(), cfg.attn_configs, d1), create_fn(SimpleNamespace(), cfg.attn_configs, d2), create_fn(SimpleNamespace(), cfg.attn_configs, nd)
+        self.assertEqual((op1.prefill_wrapper._backend, op2.prefill_wrapper._backend, op_n.prefill_wrapper._backend), ("fa2", "fa2", "auto"))
+        self.assertFalse(op1._owns_workspace or op2._owns_workspace)
+        self.assertTrue(op1._workspace_compacted and op_n._owns_workspace)
+        self.assertEqual(op1.g_workspace_buffer.data_ptr(), op2.g_workspace_buffer.data_ptr())
+        with patch.object(py_flashinfer_mha, "release_py_flashinfer_workspace_buffer") as rel:
+            op1.__del__()
+            rel.assert_not_called()
+            op_n.__del__()
+            rel.assert_called_once()
+
+    def test_draft_extend_fa2_prefix0_capture_replay_with_padded_zeros(self):
+        cfg = self._create_config(head_num=12, head_num_kv=2, size_per_head=128, seq_size_per_block=PAGE_SIZE)
+        cfg.attn_configs.kv_cache_dtype = KvCacheDataType.BASE
+        act_in, act_pfx = [5, 3], [256, 512]
+        seqs = [p + i for p, i in zip(act_pfx, act_in)]
+        tot_q, tot_kv, max_blk = sum(act_in), sum(seqs), max(math.ceil(s / PAGE_SIZE) for s in seqs)
+        q = torch.randn(tot_q, 12, 128, dtype=torch.float16, device=self.device)
+        k = torch.randn(tot_kv, 2, 128, dtype=torch.float16, device=self.device)
+        v = torch.randn(tot_kv, 2, 128, dtype=torch.float16, device=self.device)
+        norm_inp = self._make_inputs(act_in, act_pfx)
+        offs = [0]
+        for s in seqs:
+            offs.append(offs[-1] + s)
+        kv_cache = fill_paged_kv_cache([k[offs[i] : offs[i + 1]] for i in range(2)], [v[offs[i] : offs[i + 1]] for i in range(2)], seqs, norm_inp.kv_cache_kernel_block_id, PAGE_SIZE, 2, 128, torch.float16, self.device)
+        eager_op = PyFlashinferPrefillPagedAttnOp(cfg.attn_configs, norm_inp, backend="fa2")
+        eager_op.prepare(norm_inp)
+        eager_out = eager_op.forward(q, kv_cache)
+
+        cap_inp = self._make_inputs([5, 5, 5, 5], [0, 0, 0, 0], with_copy_params=True, max_seq_len=5)
+        cap_inp.is_draft_extend, cap_inp.kv_cache_kernel_block_id = True, torch.zeros(4, max_blk, dtype=torch.int32)
+        cg_op = PyFlashinferPrefillPagedAttnOp(cfg.attn_configs, cap_inp, backend="fa2")
+        cg_op.prepare(cap_inp)
+        q_g = torch.zeros(20, 12, 128, dtype=torch.float16, device=self.device)
+        s = torch.cuda.Stream()
+        with torch.cuda.stream(s):
+            _ = cg_op.forward(q_g, kv_cache)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_out = cg_op.forward(q_g, kv_cache)
+        rep_inp = self._make_inputs(act_in, act_pfx, with_copy_params=True, max_seq_len=5)
+        rep_inp.is_draft_extend = True
+        q_g.zero_()
+        q_g[:tot_q].copy_(q)
+        cg_op.prepare(rep_inp, forbid_realloc=True)
+        g.replay()
+        torch.cuda.synchronize()
+        compare_tensors(eager_out, g_out[:tot_q], rtol=1e-3, atol=1e-3, name="draft FA2 prefix0 capture -> padded replay")
+
+
 if __name__ == "__main__":
     unittest.main()

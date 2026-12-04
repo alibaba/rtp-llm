@@ -390,7 +390,11 @@ void PPBatchStreamProcessor::fillTargetVerifyModelInput(const std::list<Generate
     model_input.prefix_lengths     = model_input.sequence_lengths.clone();
     model_input.sequence_lengths   = torch::empty({0}, model_input.sequence_lengths.options());
     model_input.input_lengths      = torch::full({stream_count}, score_len, model_input.input_lengths.options());
+    model_input.input_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
+    model_input.sequence_lengths_host.reset();
     model_input.lm_output_indexes  = torch::arange(stream_count * score_len, model_input.input_lengths.options());
+    model_input.text_tokens_mask   = torch::Tensor();
     model_input.is_target_verify   = true;
 }
 
@@ -1110,11 +1114,15 @@ void PPBatchStreamProcessor::prepareDraftDecodeAfterPrefill(GptModelInputs&     
         (draft_input.prefix_lengths.to(torch::kCUDA, /*non_blocking=*/true) + valid_lengths).to(torch::kInt32);
     draft_input.input_lengths           = torch::ones_like(draft_input.input_lengths);
     draft_input.prefix_lengths          = torch::empty({0}, draft_input.prefix_lengths.options());
+    draft_input.input_lengths_host.reset();
+    draft_input.prefix_lengths_host.reset();
+    draft_input.sequence_lengths_host.reset();
     draft_input.sequence_lengths_plus_1 = torch::Tensor();
     draft_input.lm_output_indexes       = torch::arange(batch_size, output_indexes.options().dtype(torch::kInt32));
     draft_input.request_id              = torch::Tensor();
     draft_input.request_pd_separation   = torch::Tensor();
     draft_input.cache_keys              = torch::Tensor();
+    draft_input.text_tokens_mask        = torch::Tensor();
     if (draft_input.combo_position_ids.defined()) {
         const auto position_id_len_factor = model_input_gatherer_config_.position_id_len_factor;
         const auto positions =

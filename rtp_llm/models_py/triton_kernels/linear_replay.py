@@ -514,9 +514,13 @@ def _serial_verify_kernel(
         v = tl.load(QKV + token * c + 2 * H * K + hv * V + iv, iv < V, other=0).to(
             tl.float32
         )
-        q /= tl.sqrt(tl.sum(q * q) + 1e-6)
-        k /= tl.sqrt(tl.sum(k * k) + 1e-6)
-        q *= K**-0.5
+        if GD == 1:
+            k *= tl.rsqrt(tl.sum(k * k) + 1e-6)
+            q *= (K**-0.5) * tl.rsqrt(tl.sum(q * q) + 1e-6)
+        else:
+            q /= tl.sqrt(tl.sum(q * q) + 1e-6)
+            k /= tl.sqrt(tl.sum(k * k) + 1e-6)
+            q *= K**-0.5
         if GD == 1:
             raw_gate = tl.load(RawGate + token * GATE_STRIDE + hv).to(tl.float32)
             x = raw_gate + bias

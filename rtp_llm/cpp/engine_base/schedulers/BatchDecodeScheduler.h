@@ -46,7 +46,7 @@ public:
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
-        scheduler_type_   = SchedulerType::kBatchDecode;
+        scheduler_type_.store(SchedulerType::kBatchDecode, std::memory_order_release);
         dp_rank_          = dp_rank;
     }
     virtual ~BatchDecodeScheduler() = default;
@@ -163,12 +163,16 @@ public:
         const auto mode       = config.mode_ == "decode" ? SchedulerType::kBatchDecode : SchedulerType::kBatchPrefill;
         {
             std::lock_guard<std::mutex> lock(lock_);
-            batch_size_     = batch_size;
-            scheduler_type_ = mode;
+            batch_size_ = batch_size;
+            scheduler_type_.store(mode, std::memory_order_release);
         }
         cond_.notify_all();
         RTP_LLM_LOG_INFO("BatchDecodeScheduler update batch size to %u, mode to %d", batch_size, int(mode));
         return absl::OkStatus();
+    }
+
+    bool isDecodeOnlyMode() const override {
+        return scheduler_type_.load(std::memory_order_acquire) == SchedulerType::kBatchDecode;
     }
 
     // 根据状态机转移后的目标状态，将 stream 路由到对应的队列
@@ -296,7 +300,7 @@ public:
                 if (stop_requested_.load()) {
                     return 0ms;
                 }
-                if (scheduler_type_ == SchedulerType::kBatchDecode && replay_batch) {
+                if (scheduler_type_.load(std::memory_order_relaxed) == SchedulerType::kBatchDecode && replay_batch) {
                     // Initialize the processed prefix before the first KV grow in direct decode.
                     stream->setPerfTest(true);
                     stream->setIsContextStream(false);
@@ -400,7 +404,7 @@ public:
             if (dp_rank_ != 0) {
                 (*it)->setGenTimeline(false);
             }
-            if (scheduler_type_ == SchedulerType::kBatchDecode && !isPrefillOnly(*it)) {
+            if (scheduler_type_.load(std::memory_order_relaxed) == SchedulerType::kBatchDecode && !isPrefillOnly(*it)) {
                 // Forced decode bypasses the context gather that would consume this reservation.
                 (*it)->cancelHiddenStateCapture();
                 (*it)->setIsContextStream(false);
@@ -558,7 +562,7 @@ private:
 
     std::shared_ptr<KVCacheManager>                              cache_manager_;
     kmonitor::MetricsReporterPtr                                 metrics_reporter_;
-    SchedulerType                                                scheduler_type_;
+    std::atomic<SchedulerType>                                   scheduler_type_{SchedulerType::kBatchDecode};
     int                                                          dp_rank_ = 0;
     const std::chrono::milliseconds                              allocation_wait_timeout_;
     const std::function<std::chrono::steady_clock::time_point()> now_;

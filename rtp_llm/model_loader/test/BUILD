@@ -127,3 +127,14 @@ py_test(
     deps = py_test_deps,
     env = {"CUDA_VISIBLE_DEVICES": ""},
 )
+
+py_test(
+    name = "test_lm_head_quant_loader",
+    srcs = ["test_lm_head_quant_loader.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/standalone:auto_model",
+    ],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

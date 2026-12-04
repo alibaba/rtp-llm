@@ -7,7 +7,9 @@
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include <algorithm>
 #include <chrono>
-#include <thread>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 
 namespace rtp_llm {
 
@@ -293,8 +295,22 @@ P2PSchedulerPrefillRead::waitForBroadcastCompletion(const std::shared_ptr<P2PBro
                                                          bool*                                              deadline_exceeded_out) {
 
     std::shared_ptr<P2PBroadcastClient::Result> cancel_result = nullptr;
-    int                                         sleep_ms      = 1;
-    constexpr int                               kBackoffCapMs = 8;
+    constexpr int64_t                           kCancelCheckCapMs = 5;
+    struct WaitState {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    woken{false};
+    };
+    auto wait_state = std::make_shared<WaitState>();
+    if (result) {
+        result->setDoneCallback([wait_state]() {
+            {
+                std::lock_guard<std::mutex> lock(wait_state->mutex);
+                wait_state->woken = true;
+            }
+            wait_state->cv.notify_all();
+        });
+    }
     const auto                                  cancel_workers = [&] {
         try {
             return tp_broadcast_client_->cancel(unique_key,
@@ -339,8 +355,20 @@ P2PSchedulerPrefillRead::waitForBroadcastCompletion(const std::shared_ptr<P2PBro
         if (cancel_result) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-        sleep_ms = std::min(sleep_ms * 2, kBackoffCapMs);
+        const int64_t now_ms        = currentTimeMs();
+        int64_t       wait_slice_ms = deadline_ms > now_ms ? (deadline_ms - now_ms) : 0;
+        if (is_cancelled) {
+            // Re-check gRPC client cancellation periodically while awaiting worker progress.
+            wait_slice_ms = std::min<int64_t>(wait_slice_ms, kCancelCheckCapMs);
+        }
+        if (wait_slice_ms > 0) {
+            std::unique_lock<std::mutex> lock(wait_state->mutex);
+            if (!wait_state->woken && !result->done()) {
+                wait_state->cv.wait_for(
+                    lock, std::chrono::milliseconds(wait_slice_ms), [&] { return wait_state->woken || result->done(); });
+            }
+            wait_state->woken = false;
+        }
     }
 
     // The HANDLE_READ RPC and the transfer share the same deadline. gRPC may

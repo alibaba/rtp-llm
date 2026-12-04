@@ -202,7 +202,9 @@ py_library(
     srcs = glob([
         "modules/*.py",
         "modules/**/*.py",
-    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/test/**"]) + select({
+    ], exclude = _DSV4_PPU_MODULES + [
+        "modules/**/test/**",
+    ]) + select({
         "@//:using_ppu": glob(_DSV4_PPU_MODULES),
         "//conditions:default": [],
     }),
@@ -454,7 +456,11 @@ filegroup(
 )
 
 exports_files(
-    ["model_desc/cp_mtp_hidden_handoff.py"],
+    [
+        "model_desc/cp_mtp_hidden_handoff.py",
+        "model_desc/qwen3_next.py",
+        "model_desc/qwen3_next_mtp.py",
+    ],
     visibility = ["//rtp_llm/models_py/model_desc/test:__pkg__"],
 )
 

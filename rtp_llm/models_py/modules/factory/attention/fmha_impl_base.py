@@ -107,6 +107,34 @@ class FMHAImplBase(ABC):
     """
 
     accepts_fmha_config = False
+    supports_graph_bind: bool = False
+    _cg: Any = None
+    fmha_params: Any = None
+    rope_params: Any = None
+    write_cache_store_impl: Any = None
+    _use_fused_rope_fp8: bool = False
+    _fused_decode_seq_lens: Optional[torch.Tensor] = None
+    _q_len_per_req: int = 0
+    workspace_buffer: Optional[torch.Tensor] = None
+    g_workspace_buffer: Optional[torch.Tensor] = None
+    _owns_workspace: bool = True
+    _fused_rope_cache: Optional[torch.Tensor] = None
+    attn_configs: Optional[AttentionConfigs] = None
+    need_rope_kv_cache: bool = False
+    rope_kvcache_impl: Any = None
+    fmha_impl: Any = None
+
+    def forward_with_qk_norm(
+        self,
+        raw_qkv: torch.Tensor,
+        kv_cache: Optional[LayerKVCache],
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        qk_norm_eps: float,
+        *,
+        qk_norm_plus_one: bool = False,
+    ) -> Optional[torch.Tensor]:
+        return None
 
     @abstractmethod
     def forward(
@@ -181,6 +209,9 @@ class FMHAImplBase(ABC):
     @classmethod
     def support_prefill_cp(cls) -> bool:
         return False
+
+    def _get_fusable_rope_seq_lens_buffer(self) -> Optional[torch.Tensor]:
+        return None
 
     # def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs):
     #     pass

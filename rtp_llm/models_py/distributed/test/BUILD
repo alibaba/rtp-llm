@@ -181,6 +181,28 @@ py_test(
 )
 
 py_test(
+    name = "flashinfer_all_reduce_sm103_tp2_test",
+    srcs = ["flashinfer_all_reduce_integration_test.py"],
+    main = "flashinfer_all_reduce_integration_test.py",
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "2"},
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
+    tags = ["SM103_CU13", "open_skip"],
+    timeout = "long",
+)
+
+py_test(
+    name = "flashinfer_all_reduce_sm103_tp4_test",
+    srcs = ["flashinfer_all_reduce_integration_test.py"],
+    main = "flashinfer_all_reduce_integration_test.py",
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "4"},
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "4"},
+    tags = ["SM103_CU13", "open_skip"],
+    timeout = "long",
+)
+
+py_test(
    name = "user_buffers_test",
    srcs = ["user_buffers_test.py"],
     deps = [
@@ -287,5 +309,74 @@ py_test(
     env = {"GPU_COUNT": "2"},
     exec_properties = {"gpu": "L20_CU13", "gpu_count": "2"},
     tags = ["L20_CU13"],
+    timeout = "moderate",
+)
+
+py_test(
+    name = "nvlink_fused_ar_unit_test",
+    srcs = ["nvlink_fused_ar_test.py"],
+    main = "nvlink_fused_ar_test.py",
+    args = ["NvlinkFusedArUnitTest"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    timeout = "short",
+)
+
+py_test(
+    name = "nvlink_fused_ar_single_gpu_test",
+    srcs = ["nvlink_fused_ar_test.py"],
+    main = "nvlink_fused_ar_test.py",
+    args = ["NvlinkFusedArIntegrationTest.test_sp_triton_helpers_single_gpu"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["H20_CU13"],
+    timeout = "moderate",
+)
+
+py_test(
+    name = "nvlink_fused_ar_tp2_test",
+    srcs = ["nvlink_fused_ar_test.py"],
+    main = "nvlink_fused_ar_test.py",
+    args = ["NvlinkFusedArIntegrationTest.test_tp2_nvlink_fused_ar_and_argmax"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "2"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "2"},
+    tags = ["H20_CU13", "open_skip"],
+    timeout = "moderate",
+)
+
+py_test(
+    name = "nvlink_fused_ar_tp4_test",
+    srcs = ["nvlink_fused_ar_test.py"],
+    main = "nvlink_fused_ar_test.py",
+    args = ["NvlinkFusedArIntegrationTest.test_tp4_nvlink_fused_ar_and_argmax"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "4"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "4"},
+    tags = ["H20_CU13", "open_skip"],
+    timeout = "moderate",
+)
+
+py_test(
+    name = "lamport_fused_ar_quant_single_gpu_test",
+    srcs = ["test_lamport_fused_ar_quant.py"],
+    main = "test_lamport_fused_ar_quant.py",
+    args = ["LamportFusedArQuantTest.test_single_gpu_logic_and_routing"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["H20_CU13"],
+    timeout = "moderate",
+)
+
+py_test(
+    name = "lamport_fused_ar_quant_tp4_test",
+    srcs = ["test_lamport_fused_ar_quant.py"],
+    main = "test_lamport_fused_ar_quant.py",
+    args = ["LamportFusedArQuantTest.test_tp4_lamport_fused_ar_quant"],
+    deps = ["//rtp_llm:config", "//rtp_llm:testlib", "//rtp_llm/models_py:modules", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "4"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "4"},
+    tags = ["H20_CU13", "open_skip"],
     timeout = "moderate",
 )

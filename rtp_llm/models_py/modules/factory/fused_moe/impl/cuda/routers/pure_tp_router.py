@@ -58,10 +58,10 @@ class PureTpRouterBase(FusedMoeDataRouter):
     def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
         """Check if PureTpRouter can handle the configuration"""
         resolver = MoeConfigResolver()
-        # Keep the existing CUDA strategy coverage for EP-equivalent layouts.
-        # The unified TP all-reduce optimization is independently restricted to
-        # ep_size == 1 in GenericMoeLayer, so this router selection predicate
-        # must not narrow the pre-existing CUDA policy here.
+        # Keep PureTpRouter coverage for both pure-TP (ep_size == 1) and
+        # TP-equal-EP (dp_size == 1, ep_size == tp_size) layouts; GenericMoeLayer
+        # unifies routed + shared TP all-reduce whenever supports_skip_tp_allreduce
+        # holds for those layouts.
         checker.check(resolver.is_single_gpu(config) or resolver.is_tp_equal_ep(config))
         checker.check(resolver.use_all_gather(config))
 
@@ -224,6 +224,38 @@ class PureTpRouterFp8PerBlock(PureTpRouterBase):
             from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
 
             return trt_fp8_quantize_128(a1, False)
+
+    @property
+    def supports_prequantized_ue8m0_input(self) -> bool:
+        return is_deep_gemm_e8m0_used()
+
+    def prepare_prequantized(
+        self,
+        a1: torch.Tensor,
+        a1_fp8: torch.Tensor,
+        a1_scale: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> ExpertForwardPayload:
+        assert (
+            is_deep_gemm_e8m0_used()
+        ), "prequantized UE8M0 input requires DeepGEMM"
+        adjusted_topk_ids = topk_ids
+        num_recv_tokens_per_expert = None
+        if self.do_recompute_topk:
+            adjusted_topk_ids, num_recv_tokens_per_expert = (
+                recompute_topk_ids_sum_expert_count(
+                    topk_ids, self.expert_start_id, self.expert_num_per_rank
+                )
+            )
+        return ExpertForwardPayload(
+            a1_fp8,
+            a1.dtype,
+            a1_scale,
+            ExpertTokensMetadata(None, num_recv_tokens_per_expert, None),
+            adjusted_topk_ids,
+            topk_weights,
+        )
 
 
 class PureTpRouterW4a8Int4PerChannel(PureTpRouterBase):

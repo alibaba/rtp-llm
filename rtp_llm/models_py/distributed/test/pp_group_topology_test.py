@@ -49,11 +49,18 @@ def _worker(rank, world_size, pp_size, dp_size, tp_size, master_port, queue):
                     assert "PP process groups require pp_size > 1" in str(exc)
                 else:
                     raise AssertionError("PP group lookup must fail when pp_size=1")
+        if dp_size == 1:
+            try:
+                ct._get_group(ct.Group.DP, cpu_backend=True)
+            except ValueError as exc:
+                assert "DP CPU process groups require dp_size > 1" in str(exc)
+            else:
+                raise AssertionError("DP CPU group lookup must fail when dp_size=1")
 
         callbacks = {}
         cpp_ops = SimpleNamespace(
             register_comm_ops=lambda broadcast, allreduce, allgather, isend, irecv: callbacks.update(
-                allgather=allgather, isend=isend, irecv=irecv
+                allreduce=allreduce, allgather=allgather, isend=isend, irecv=irecv
             ),
         )
         with patch.dict("sys.modules", {"librtp_compute_ops": cpp_ops}):
@@ -63,6 +70,39 @@ def _worker(rank, world_size, pp_size, dp_size, tp_size, master_port, queue):
             str(key): torch.distributed.get_process_group_ranks(pg)
             for key, pg in ct._group_map.items()
         }
+        if dp_size > 1:
+            dp_group = ct._get_group(ct.Group.DP)
+            dp_cpu_group = ct._get_group(ct.Group.DP, cpu_backend=True)
+            assert dp_cpu_group is not torch.distributed.group.WORLD
+            assert dp_cpu_group is not dp_group
+            dp_ranks = torch.distributed.get_process_group_ranks(dp_group)
+            assert torch.distributed.get_process_group_ranks(dp_cpu_group) == dp_ranks
+            # CPU DP phase coordination must use the Gloo twin without staging on CUDA.
+            local_flags = torch.tensor(
+                [1 if cfg.dp_rank == 0 else 0, 1 if cfg.dp_rank == dp_size - 1 else 0],
+                dtype=torch.int32,
+            )
+            with (
+                patch.object(
+                    torch.cuda,
+                    "current_device",
+                    side_effect=AssertionError(
+                        "unexpected cuda call in CPU DP allreduce"
+                    ),
+                ),
+                patch.object(
+                    torch.Tensor,
+                    "to",
+                    side_effect=AssertionError(
+                        "unexpected Tensor.to in CPU DP allreduce"
+                    ),
+                ),
+            ):
+                reduced = callbacks["allreduce"](
+                    local_flags, 2, ct._CPP_PARALLEL_MODE_DP, None
+                )
+            assert reduced is local_flags
+            assert reduced.tolist() == [1, 1]
         if pp_size > 1:
             assert (f"PP_RESULT{cfg.dp_rank}" in membership) == (
                 cfg.tp_rank == 0 and cfg.pp_rank in (0, pp_size - 1)

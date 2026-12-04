@@ -5,7 +5,7 @@ import time
 import traceback
 import weakref
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import torch
 
@@ -27,6 +27,13 @@ class WeightModule(ABC):
     # loader's temporary conversion device and the model's execution device.
     resident_device: Optional[str] = None
     resident_output_devices: Dict[str, str] = {}
+    weights: Sequence[CkptWeightInfo] = ()
+    is_atomic: bool = False
+    scale: Optional["WeightModule"] = None
+    scale_2: Optional["WeightModule"] = None
+    stacked_ckpt_keys: bool = False
+    quant_weight_kind: Optional[str] = None
+    additional_output_names: Tuple[str, ...] = ()
     lora_base_name = "base_model.model.{}.{}.weight"
     lora_A_suffix = "lora_A"
     lora_B_suffix = "lora_B"
@@ -328,6 +335,7 @@ class WeightModule(ABC):
 
 
 class AtomicWeight(WeightModule):
+    is_atomic: bool = True
     weights: List[CkptWeightInfo]
     process_fun: Callable[[List[torch.Tensor]], torch.Tensor]
     data_type: Optional[torch.dtype] = None
@@ -453,6 +461,13 @@ class AtomicWeight(WeightModule):
         if self.name in [W.lm_head]:
             tp = load_config.lm_head_tp_size
             tp_rank = load_config.lm_head_tp_rank
+        elif (
+            self.name in (W.embedding, W.positional_embedding, W.token_type_embedding)
+            and load_config.embedding_tp_size is not None
+        ):
+            tp = load_config.embedding_tp_size
+            embedding_tp_rank = load_config.embedding_tp_rank
+            tp_rank = embedding_tp_rank if embedding_tp_rank is not None else 0
         else:
             tp = load_config.tp_size
             tp_rank = load_config.tp_rank
@@ -662,6 +677,11 @@ class AtomicWeight(WeightModule):
         # so the bypass and the actual ``__split_tensor`` agree.
         if self.name in [W.lm_head]:
             tp_for_skip = load_config.lm_head_tp_size
+        elif (
+            self.name in (W.embedding, W.positional_embedding, W.token_type_embedding)
+            and load_config.embedding_tp_size is not None
+        ):
+            tp_for_skip = load_config.embedding_tp_size
         else:
             tp_for_skip = load_config.tp_size
         if tp_for_skip <= 1 and load_config.dp_size <= 1 and load_config.ep_size <= 1:

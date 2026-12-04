@@ -17,6 +17,22 @@ from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
 )
 from rtp_llm.models_py.modules.factory.linear import LinearBase
 
+try:
+    from rtp_llm.ops.compute_ops import (
+        fused_silu_mul_per_token_group_quant_fp8 as _fused_silu_mul_quant_fp8_op,
+        fused_silu_mul_per_token_group_quant_fp8_ue8m0 as _fused_silu_mul_quant_op,
+        splitk_bf16_reduce as _splitk_bf16_reduce_op,
+        splitk_repack_ue8m0_scales as _splitk_repack_ue8m0_scales_op,
+    )
+except ImportError:
+    _fused_silu_mul_quant_op = _fused_silu_mul_quant_fp8_op = _splitk_bf16_reduce_op = _splitk_repack_ue8m0_scales_op = None
+
+try:
+    from deep_gemm import fp8_einsum as _deep_gemm_fp8_einsum
+except ImportError:
+    _deep_gemm_fp8_einsum = None
+
+
 if TYPE_CHECKING:
     from rtp_llm.ops import HWKernelConfig
 
@@ -27,6 +43,7 @@ class CudaFp8DeepGEMMLinear(LinearBase):
     """CUDA FP8 DeepGEMM quantized Linear"""
 
     supports_fused_silu_quant = True
+    supports_quantized_forward = True
 
     # 全局共享的 scale cache，key = (device, K, max_len)
     _global_scale_cache: dict = {}
@@ -55,9 +72,8 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             return True
         # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are FP8 per-block.
         if (
-            quant_method == "modelopt_fp4"
-            and getattr(quant_config, "hybrid_attn_quant_method", None)
-            == "FP8_PER_BLOCK"
+            quant_method in ("modelopt_fp4", "W4A8_MXFP4")
+            and quant_config.hybrid_attn_quant_method == "FP8_PER_BLOCK"
             and weight_scale_2 is None
             and input_scale is None
         ):
@@ -152,6 +168,7 @@ class CudaFp8DeepGEMMLinear(LinearBase):
         # Initialize cached scales attributes
         self.cached_scales = None
         self.cached_scales_max_len = 0
+        self._splitk_weight_cache, self._splitk_weight_cache_ptrs, self._is_sm103_splitk_device = None, None, None
 
     def maybe_cache_quant_scale(self, max_len: int) -> None:
         if not self.scale_ue8m0:
@@ -287,6 +304,30 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             )
         return input_fp8, input_scales
 
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return bool(self.scale_ue8m0 and m > 0 and k == self.K)
+
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return bool(not self.scale_ue8m0 and m > 0 and k == self.K and self.weight_scales.dtype == torch.float32)
+
+    def _try_forward_splitk_ue8m0(self, input_fp8: torch.Tensor, input_scales: torch.Tensor, M: int) -> Optional[torch.Tensor]:
+        sk = (2 if M <= 16 else 4) if (self.N == 5120 and self.K == 17408 and 1 <= M <= 72) else 0
+        if not (sk and self.scale_ue8m0 and _deep_gemm_fp8_einsum and _splitk_repack_ue8m0_scales_op and _splitk_bf16_reduce_op and has_deep_gemm() and is_deep_gemm_e8m0_used() and input_fp8.is_cuda and input_fp8.is_contiguous() and input_scales.is_cuda and input_scales.dim() == 2 and input_scales.dtype == torch.int32 and input_scales.stride(0) == 1 and self.weight.is_cuda and self.weight.is_contiguous() and self.weight_scales.is_cuda and self.weight_scales.stride(0) == 1):
+            return None
+        if self._is_sm103_splitk_device is None:
+            self._is_sm103_splitk_device = torch.cuda.get_device_capability(input_fp8.device) == (10, 3)
+        if not self._is_sm103_splitk_device:
+            return None
+        ptrs = (self.weight.data_ptr(), self.weight_scales.data_ptr())
+        if self._splitk_weight_cache is None or self._splitk_weight_cache_ptrs != ptrs:
+            self._splitk_weight_cache, self._splitk_weight_cache_ptrs = {}, ptrs
+        if sk not in self._splitk_weight_cache:
+            self._splitk_weight_cache[sk] = (self.weight.view(self.N, sk, self.K // sk).permute(1, 0, 2), _splitk_repack_ue8m0_scales_op(self.weight_scales, sk, self.K // 128).permute(1, 0, 2))
+        bias_bf16 = None if self.bias is None else (self.bias if (self.bias.dtype == torch.bfloat16 and self.bias.is_contiguous()) else self.bias.to(torch.bfloat16).contiguous())
+        d_ein = torch.empty((M, sk, self.N), device=input_fp8.device, dtype=torch.bfloat16)
+        _deep_gemm_fp8_einsum("bhr,hdr->bhd", (input_fp8.view(M, sk, self.K // sk), _splitk_repack_ue8m0_scales_op(input_scales, sk, self.K // 128)), self._splitk_weight_cache[sk], d_ein, recipe=(1, 1, 128))
+        return _splitk_bf16_reduce_op(d_ein, bias_bf16)
+
     def forward_quantized(
         self,
         input_fp8: torch.Tensor,
@@ -295,12 +336,12 @@ class CudaFp8DeepGEMMLinear(LinearBase):
     ) -> torch.Tensor:
         """Run DeepGEMM with a caller-provided FP8 input and matching scales."""
         if input_fp8.dtype != torch.float8_e4m3fn:
-            error_msg = (
-                f"Quantized input dtype must be float8_e4m3fn, got {input_fp8.dtype}"
-            )
-            logger.error(error_msg)
-            raise ValueError(error_msg)
+            raise ValueError(f"Quantized input dtype must be float8_e4m3fn, got {input_fp8.dtype}")
         M, _ = self._validate_input(input_fp8)
+        if out is None:
+            splitk_out = self._try_forward_splitk_ue8m0(input_fp8, input_scales, M)
+            if splitk_out is not None:
+                return splitk_out
         output = self._prepare_output(input_fp8, M, out)
         fp8_gemm_nt(
             (input_fp8, input_scales),
@@ -335,22 +376,17 @@ class CudaFp8DeepGEMMLinear(LinearBase):
         formats retain the existing activation + Linear path.
         """
         if (
-            not self.scale_ue8m0
-            or gate_up.dtype != torch.bfloat16
-            or gate_up.dim() != 2
-            or gate_up.shape[-1] != 2 * self.K
-            or self.K % 512 != 0
-            or not gate_up.is_contiguous()
+            not gate_up.is_cuda or gate_up.dtype != torch.bfloat16 or gate_up.dim() != 2
+            or gate_up.shape[-1] != 2 * self.K or not gate_up.is_contiguous()
+            or self.K % 128 != 0 or (gate_up.shape[0] > 0 and gate_up.data_ptr() % 16 != 0)
         ):
             return None
-        input_fp8, input_scales = sgl_per_token_group_quant_fp8(
-            gate_up,
-            group_size=128,
-            eps=1e-4,
-            column_major_scales=True,
-            scale_tma_aligned=True,
-            scale_ue8m0=True,
-            fuse_silu_and_mul=True,
-            preserve_silu_mul_rounding=True,
-        )
-        return self.forward_quantized(input_fp8, input_scales)
+        if self.scale_ue8m0:
+            x_q, x_s = _fused_silu_mul_quant_op(gate_up, 1e-4) if _fused_silu_mul_quant_op is not None else sgl_per_token_group_quant_fp8(
+                gate_up, group_size=128, eps=1e-4, column_major_scales=True, scale_tma_aligned=True, scale_ue8m0=True, fuse_silu_and_mul=True, preserve_silu_mul_rounding=True
+            )
+            return self.forward_quantized(x_q, x_s)
+        if _fused_silu_mul_quant_fp8_op is None:
+            return None
+        x_q, x_s = _fused_silu_mul_quant_fp8_op(gate_up, 1e-4, False)
+        return self.forward_quantized(x_q, x_s)

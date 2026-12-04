@@ -15,4 +15,6 @@ void       cublas_gemm_bf16_bf16_fp32_packed(const at::Tensor&              inpu
                                              const std::vector<at::Tensor>& weights,
                                              const at::Tensor&              output);
 
+at::Tensor skinny_bf16_gemm(const at::Tensor& input, const at::Tensor& weight, int64_t sm90_opt = 0);
+
 }  // namespace torch_ext

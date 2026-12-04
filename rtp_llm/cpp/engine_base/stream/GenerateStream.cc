@@ -204,8 +204,9 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                              config.return_all_hidden_states                 ? "return_all_hidden_states" :
                              getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
                              input->custom_output_token_position >= 0        ? "custom_output" :
-                             multimodalFeaturesLength() != 0                 ? "multimodal" :
-                                                                               nullptr;
+                             (resource_context.enable_prefill_cp && multimodalFeaturesLength() != 0) ?
+                                 "prefill_cp_multimodal" :
+                                 nullptr;
         if (reason != nullptr) {
             reportEvent(
                 StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: " + std::string(reason));
@@ -880,10 +881,19 @@ vector<int> GenerateStream::textTokensMask() const {
     if (!generate_input_->text_tokens_mask) {
         return {};
     }
-    auto& mask  = generate_input_->text_tokens_mask.value();
-    auto* data  = mask.data_ptr<int>();
-    int   start = reuseLength() > 0 ? reuseLength() : 0;
-    return vector<int>(data + start, data + mask.numel());
+    const auto& raw_mask = generate_input_->text_tokens_mask.value();
+    if (!raw_mask.defined() || raw_mask.numel() == 0) {
+        return {};
+    }
+    const auto mask = (raw_mask.is_cpu() && raw_mask.is_contiguous()) ? raw_mask : raw_mask.cpu().contiguous();
+    RTP_LLM_CHECK_WITH_INFO(mask.scalar_type() == torch::kInt32,
+                            "text_tokens_mask must have int32 dtype, got %s",
+                            c10::toString(mask.scalar_type()));
+    const auto* data  = mask.data_ptr<int>();
+    const int   total = static_cast<int>(mask.numel());
+    const int   start = std::clamp(reuseLength(), 0, total);
+    const int   end   = std::min(start + std::max(contextLength(), 0), total);
+    return vector<int>(data + start, data + end);
 }
 
 torch::Tensor GenerateStream::generateContextPositionIds() {

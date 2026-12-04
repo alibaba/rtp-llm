@@ -591,6 +591,8 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
         verify_input.is_target_verify    = true;
         verify_input.combo_position_ids  = torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt32).to(device);
         verify_input.prefix_lengths      = torch::tensor({10, 20}, torch::kInt32).to(device);
+        // Multimodal prefill leaves a per-token mask that must not leak into verify-row draft inputs.
+        verify_input.text_tokens_mask    = torch::ones({6}, torch::kInt32).to(device);
         auto          hidden_states      = torch::arange(12, torch::kFloat32).reshape({6, 2}).cuda();
         auto          accepted_lengths   = torch::tensor({1, 3}, torch::kInt32).to(device);
         auto          accepted_token_ids = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).to(device);
@@ -619,6 +621,8 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
         EXPECT_TRUE(draft_input.combo_tokens.is_pinned());
         EXPECT_TRUE(draft_input.combo_position_ids.is_pinned());
         EXPECT_FALSE(draft_input.is_target_verify);
+        EXPECT_FALSE(draft_input.text_tokens_mask.defined());
+        EXPECT_TRUE(verify_input.text_tokens_mask.defined());
         EXPECT_TRUE(torch::equal(
             draft_input.last_hidden_states,
             hidden_states.index_select(
@@ -627,6 +631,26 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
         EXPECT_EQ(toVec<int32_t>(verify_input.combo_position_ids), (std::vector<int32_t>{10, 11, 12, 20, 21, 22}));
         EXPECT_EQ(toVec<int32_t>(accepted_token_ids), (std::vector<int32_t>{4, 0, 0, 5, 6, 7}));
     }
+}
+
+TEST_F(MtpComputeTest, DraftPrefillAfterVerifyFixedWidthClearsTextTokensMask) {
+    GptModelInputs draft_input;
+    draft_input.text_tokens_mask = torch::ones({6}, torch::kInt32);
+    speculative::SpeculativeSamplerOutput output;
+    output.accept_tokens = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).cuda();
+    output.accept_len    = torch::tensor({1, 3}, torch::kInt32).cuda();
+    torch::Tensor hidden_states_d_t;
+    TensorHolder  holder;
+    mtp::prepareDraftPrefillAfterVerify(draft_input,
+                                        torch::zeros({6, 2}).cuda(),
+                                        output,
+                                        2,
+                                        2,
+                                        mtp::DraftInputLayout::FIXED_WIDTH,
+                                        1,
+                                        hidden_states_d_t,
+                                        holder);
+    EXPECT_FALSE(draft_input.text_tokens_mask.defined());
 }
 
 TEST_F(MtpComputeTest, DraftPrefillAfterVerifyRejectsAcceptLengthBatchMismatch) {

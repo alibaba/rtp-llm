@@ -1,6 +1,6 @@
 import copy
 import functools
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 import torch
 
 from rtp_llm.config.quant_config import ModelOptFp4Config, MXFp4QuarkQuantConfig, QuantizationConfig
@@ -11,7 +11,11 @@ from rtp_llm.model_loader.linear_attn_weight import (
     _linear_attn_split_stratey,
 )
 from rtp_llm.model_loader.load_config import LoadConfig
-from rtp_llm.model_loader.per_group_fp4_quant_weight import _is_fp4_weight_excluded
+from rtp_llm.model_loader.per_group_fp4_quant_weight import (
+    _is_fp4_weight_excluded,
+    load_rescaled_merged_fp4_raw_tensors,
+)
+from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -22,6 +26,8 @@ from rtp_llm.model_loader.weight_module import (
 from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
     W,
+    ffn_sp_0,
+    ffn_sp_neg1,
     identity,
     max_scalar,
     merge_ba_transpose_reorder,
@@ -29,10 +35,8 @@ from rtp_llm.utils.model_weight import (
     merge_qkvz_transpose_reorder,
     pad,
     pad_w13,
-    sp_0,
     sp_0_w13,
     sp_id,
-    sp_neg1,
     split_q_gate,
     stack_,
     stack_moe_w1,
@@ -59,16 +63,16 @@ SELF_ATTN_V_SUFFIX = ".self_attn.v_proj."
 
 def mixed_fp4_gpt_style_tp_strategy():
     mixed_fp4_weight_tp_strategy: Dict[str, Any] = {
-        W.ffn_w1: sp_0,
-        W.ffn_s1: sp_0,
+        W.ffn_w1: ffn_sp_0,
+        W.ffn_s1: ffn_sp_0,
         W.ffn_w1_s2: sp_id,
         W.ffn_w1_i_s: sp_id,
-        W.ffn_w3: sp_0,
-        W.ffn_s3: sp_0,
+        W.ffn_w3: ffn_sp_0,
+        W.ffn_s3: ffn_sp_0,
         W.ffn_w3_s2: sp_id,
         W.ffn_w3_i_s: sp_id,
-        W.ffn_w2: sp_neg1,
-        W.ffn_s2: sp_neg1,
+        W.ffn_w2: ffn_sp_neg1,
+        W.ffn_s2: ffn_sp_neg1,
         W.ffn_w2_s2: sp_id,
         W.ffn_w2_i_s: sp_id,
         W.ffn_w13: sp_0_w13,
@@ -655,6 +659,17 @@ class MixedFp4Weight(CompositeWeight, QuantWeight):
             config=src_weight_info.config,
         )
         return [kernel, scale, scale_2, input_scale]
+
+    def _load_raw_tensor(
+        self,
+        tensor_source: TensorSource,
+        layer_id: Optional[int],
+        device: str,
+        load_config: LoadConfig,
+    ):
+        return load_rescaled_merged_fp4_raw_tensors(
+            self, tensor_source, layer_id, device, load_config
+        )
 
     def _postprocess(
         self,

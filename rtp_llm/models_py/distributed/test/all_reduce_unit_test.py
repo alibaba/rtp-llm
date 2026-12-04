@@ -43,6 +43,9 @@ class AllReduceUnitTest(unittest.TestCase):
         self.device = torch.device("cuda", 0)
         self.options = CollectiveConfig("sm120_ipc")
         self.patches = [
+            patch.object(
+                all_reduce_module, "_is_flashinfer_auto_device", return_value=False
+            ),
             patch.object(all_reduce_module.dist, "get_world_size", return_value=2),
             patch.object(all_reduce_module.dist, "get_rank", return_value=0),
             patch.object(

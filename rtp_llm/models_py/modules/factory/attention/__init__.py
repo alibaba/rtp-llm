@@ -72,7 +72,10 @@ elif device_type == DeviceType.Cuda:
         FlashInferTRTLLMPrefillImpl,
         FlashInferTRTLLMSpecDecodeImpl,
     )
-    from rtp_llm.models_py.modules.factory.attention.cuda_impl.xqa import XQADecodeImpl
+    from rtp_llm.models_py.modules.factory.attention.cuda_impl.xqa import (
+        XQADecodeImpl,
+        XQASpecVerifyImpl,
+    )
 
     PREFILL_MHA_IMPS.extend(
         [
@@ -80,6 +83,7 @@ elif device_type == DeviceType.Cuda:
             HeadWisePrefillImpl,
             FlashAttn3PagedShortGraphImpl,
             FlashInferTRTLLMSpecDecodeImpl,
+            XQASpecVerifyImpl,
             FlashInferTRTLLMPrefillImpl,
             FlashInferTRTLLMFMHAv2PrefillImpl,
             PyFlashinferPrefillImpl,

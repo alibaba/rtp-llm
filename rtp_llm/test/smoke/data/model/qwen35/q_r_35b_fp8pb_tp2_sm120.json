@@ -32,6 +32,21 @@
                     "prompt_tokens": 18,
                     "total_tokens": 118,
                     "completion_tokens": 100
+                },
+                "id": "chat-",
+                "object": "chat.completion",
+                "model": "",
+                "aux_info": {
+                    "iter_count": 100,
+                    "input_len": 18,
+                    "output_len": 100,
+                    "step_output_len": 100,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         },

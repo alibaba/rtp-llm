@@ -35,10 +35,13 @@ def _install_isolated_graph_capture_stubs() -> None:
     these are the no-op graph admission hooks and single-rank RCCL hooks.
     """
 
+    import rtp_llm
+
+    models_py_dir = os.path.join(os.path.dirname(rtp_llm.__file__), "models_py")
     models_py = types.ModuleType("rtp_llm.models_py")
-    models_py.__path__ = []
+    models_py.__path__ = [models_py_dir]
     distributed = types.ModuleType("rtp_llm.models_py.distributed")
-    distributed.__path__ = []
+    distributed.__path__ = [os.path.join(models_py_dir, "distributed")]
     collectives = types.ModuleType("rtp_llm.models_py.distributed.all_reduce")
     collectives.begin_graph_capture = lambda: None
     collectives.end_graph_capture = lambda: None
@@ -60,9 +63,13 @@ def _install_isolated_graph_capture_stubs() -> None:
 
 _install_isolated_graph_capture_stubs()
 
+import rtp_llm.ops as _rtp_ops
+
 _extension = importlib.import_module(
     "rtp_llm.cpp.models.test.libth_pywrapped_model_cache_store_integration_test"
 )
+_rtp_ops.compute_ops = _extension
+sys.modules["rtp_llm.ops.compute_ops"] = _extension
 _skip_rocm_context_parallel = unittest.skipIf(
     os.environ.get("TEST_USING_DEVICE") == "ROCM",
     "context parallel is not supported on ROCm",

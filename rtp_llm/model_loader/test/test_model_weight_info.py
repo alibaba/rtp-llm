@@ -582,6 +582,8 @@ def make_minimal_configs(
         enable_fp32_lm_head=enable_fp32_lm_head,
         output_vocab_ids=list(output_vocab_ids),
         has_lm_head_bias=has_lm_head_bias,
+        lm_head_replicated=False,
+        embedding_replicated=False,
         vocab_size=5,
     )
     parallelism_config = SimpleNamespace(
@@ -844,10 +846,11 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
         def get_real_tokenizer(self):
             return FinalizeOutputVocabConfigTest._FakeRealTokenizer()
 
-    def _make_fake(self, tp, dp, ep, pruning=True, has_lm_head=True):
+    def _make_fake(self, tp, dp, ep, pruning=True, has_lm_head=True, lm_head_replicated=False):
         model_config = SimpleNamespace(
             enable_output_vocab_pruning=pruning,
             has_lm_head=has_lm_head,
+            lm_head_replicated=lm_head_replicated,
             vocab_size=100,
             input_vocab_size=0,
             ckpt_path="",
@@ -905,6 +908,15 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
         fake = self._make_fake(tp=1, dp=1, ep=1, has_lm_head=False)
         with self.assertRaisesRegex(ValueError, "requires a model LM head"):
             BaseModel._finalize_output_vocab_config(fake)
+
+    def test_replicated_lm_head_uses_effective_tp1_padding(self):
+        fake_tp_only = self._make_fake(tp=2, dp=1, ep=1, lm_head_replicated=True)
+        self._finalize_with_manifest(fake_tp_only, [1, 3, 5])
+        self.assertEqual(fake_tp_only.model_config.output_vocab_padded_size, 4)
+
+        fake_dp = self._make_fake(tp=2, dp=2, ep=1, lm_head_replicated=True)
+        self._finalize_with_manifest(fake_dp, [1, 3, 5])
+        self.assertEqual(fake_dp.model_config.output_vocab_padded_size, 8)
 
 
 class MegaMoeCompositeDelegationTest(unittest.TestCase):
@@ -974,6 +986,96 @@ class MegaMoeCompositeDelegationTest(unittest.TestCase):
             tensors,
             SimpleNamespace(tp_size=1, ffn_tp_size=2),
         )
+
+
+class ReplicatedGlobalVocabSplitTest(unittest.TestCase):
+    def test_replicated_lm_head_and_embedding_stay_unsharded_under_tp_dp_ep(self):
+        vocab_size = 16
+        hidden_size = 8
+        lm_src = torch.arange(vocab_size * hidden_size, dtype=torch.bfloat16).reshape(
+            vocab_size, hidden_size
+        )
+        emb_src = torch.arange(
+            1000, 1000 + vocab_size * hidden_size, dtype=torch.bfloat16
+        ).reshape(vocab_size, hidden_size)
+
+        for replicated in (False, True):
+            for tp_rank in (0, 1):
+                with self.subTest(replicated=replicated, tp_rank=tp_rank):
+                    model, parallel, hw = make_minimal_configs()
+                    model.hidden_size = hidden_size
+                    model.vocab_size = vocab_size
+                    model.lm_head_replicated = replicated
+                    model.embedding_replicated = replicated
+                    parallel.tp_size = 2
+                    parallel.tp_rank = tp_rank
+                    parallel.dp_size = 4
+                    parallel.dp_rank = 1
+                    parallel.ep_size = 8
+                    parallel.ep_rank = 3
+                    parallel.world_size = 8
+                    parallel.world_rank = 3
+                    parallel.get_attn_tp_size = lambda: 2
+                    parallel.get_attn_tp_rank = lambda: tp_rank
+                    parallel.get_ffn_tp_size = lambda: 2
+                    parallel.get_ffn_tp_rank = lambda: tp_rank
+
+                    weights_info = ModelDeployWeightInfo(model, parallel, hw, object())
+                    load_config = weights_info.create_load_config(
+                        torch.bfloat16, make_database([])
+                    )
+
+                    lm_desc = AtomicWeight(
+                        W.lm_head,
+                        [CkptWeightInfo("lm_head.weight")],
+                        lambda tensors: tensors[0],
+                    )
+                    emb_desc = AtomicWeight(
+                        W.embedding,
+                        [CkptWeightInfo("model.embed_tokens.weight")],
+                        lambda tensors: tensors[0],
+                    )
+                    lm_split = lm_desc._split(lm_src, load_config)[W.lm_head]
+                    emb_split = emb_desc._split(emb_src, load_config)[W.embedding]
+
+                    # Bert position/type tables must follow the token table's layout, otherwise
+                    # embedding_bert would index a column-sharded table with replicated rows.
+                    for table_name, ckpt_name in (
+                        (W.positional_embedding, "embeddings.position_embeddings.weight"),
+                        (W.token_type_embedding, "embeddings.token_type_embeddings.weight"),
+                    ):
+                        table_desc = AtomicWeight(
+                            table_name,
+                            [CkptWeightInfo(ckpt_name)],
+                            lambda tensors: tensors[0],
+                        )
+                        table_split = table_desc._split(emb_src, load_config)[
+                            table_name
+                        ]
+                        if replicated:
+                            torch.testing.assert_close(
+                                table_split, emb_src, rtol=0, atol=0
+                            )
+                        else:
+                            self.assertEqual(
+                                tuple(table_split.shape),
+                                (vocab_size, hidden_size // 2),
+                            )
+
+                    if replicated:
+                        self.assertEqual(weights_info.lm_head_tp_size, 1)
+                        self.assertEqual(weights_info.embedding_tp_size, 1)
+                        torch.testing.assert_close(lm_split, lm_src, rtol=0, atol=0)
+                        torch.testing.assert_close(emb_split, emb_src, rtol=0, atol=0)
+                    else:
+                        self.assertEqual(weights_info.lm_head_tp_size, 2)
+                        self.assertEqual(weights_info.embedding_tp_size, 2)
+                        self.assertEqual(
+                            tuple(lm_split.shape), (vocab_size // 2, hidden_size)
+                        )
+                        self.assertEqual(
+                            tuple(emb_split.shape), (vocab_size, hidden_size // 2)
+                        )
 
 
 if __name__ == "__main__":

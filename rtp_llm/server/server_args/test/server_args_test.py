@@ -13,8 +13,19 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
-from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    CPRotateMethod,
+    HWKernelConfig,
+    ParallelismConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
+from rtp_llm.server.server_args.util import (
+    str2_cp_all_gather_impl,
+    str2_cp_rotate_method,
+)
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
 
@@ -231,6 +242,26 @@ class AllReduceArgumentsTest(TestCase):
         with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit):
                 server_args.setup_args(["--all_reduce_backend", "invalid"])
+
+    def test_flashinfer_backend_cli_env_and_topology_validation(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {"RTP_LLM_ALL_REDUCE_BACKEND": "flashinfer", "TP_SIZE": "4", "WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "4"}, clear=True):
+            self.assertEqual(EngineConfig.create(server_args.setup_args([])).collective_config, CollectiveConfig("flashinfer", None))
+            self.assertEqual(EngineConfig.create(server_args.setup_args(["--all_reduce_backend", "flashinfer"])).collective_config, CollectiveConfig("flashinfer", None))
+
+        policy = CollectiveConfig("flashinfer", None)
+        for kw in ({"tp_size": 2, "world_size": 2, "local_world_size": 2, "dp_size": 1, "pp_size": 1}, {"tp_size": 4, "world_size": 8, "local_world_size": 4, "dp_size": 2, "pp_size": 1}):
+            pc = ParallelismConfig()
+            pc.tp_size, pc.world_size, pc.local_world_size, pc.dp_size, pc.pp_size = kw["tp_size"], kw["world_size"], kw["local_world_size"], kw["dp_size"], kw["pp_size"]
+            policy.validate_topology(pc)
+        for kw in ({"tp_size": 1, "world_size": 1, "local_world_size": 1, "dp_size": 1, "pp_size": 1}, {"tp_size": 4, "world_size": 8, "local_world_size": 6, "dp_size": 2, "pp_size": 1}):
+            pc = ParallelismConfig()
+            pc.tp_size, pc.world_size, pc.local_world_size, pc.dp_size, pc.pp_size = kw["tp_size"], kw["world_size"], kw["local_world_size"], kw["dp_size"], kw["pp_size"]
+            with self.assertRaisesRegex(ValueError, "flashinfer requires"):
+                policy.validate_topology(pc)
+        with self.assertRaisesRegex(ValueError, "large-prefill requires auto or sm120_ipc"):
+            CollectiveConfig("flashinfer", True)
 
 
 class PipelinePartitionArgumentsTest(TestCase):
@@ -1436,6 +1467,15 @@ class ServerArgsSetTest(TestCase):
     def test_invalid_cp_all_gather_impl_is_rejected(self):
         with self.assertRaises(argparse.ArgumentTypeError):
             str2_cp_all_gather_impl("fuse")
+
+    def test_cp_rotate_method_parses_disabled(self):
+        self.assertEqual(str2_cp_rotate_method("DISABLED"), CPRotateMethod.DISABLED)
+        self.assertEqual(str2_cp_rotate_method("disabled"), CPRotateMethod.DISABLED)
+        self.assertEqual(
+            str2_cp_rotate_method(CPRotateMethod.DISABLED), CPRotateMethod.DISABLED
+        )
+        with self.assertRaises(ValueError):
+            str2_cp_rotate_method("INVALID_METHOD")
 
     def test_env_vars_set_to_py_env_configs(self):
         """Test that environment variables are correctly set to py_env_configs."""
@@ -3133,6 +3173,45 @@ class ResidentWeightsArgsTest(TestCase):
         ).resident_weights_config
         with self.assertRaises(ValueError):
             bad_min_gb.store_host_reserve()
+
+
+class QuantizeLmHeadFp8ArgumentsTest(TestCase):
+    def test_default_cli_and_model_config_propagation(self):
+        from rtp_llm.config.model_args import ModelArgs
+        from rtp_llm.config.model_config import ModelConfig, build_model_config
+        from rtp_llm.config.py_config_modules import EmbeddingConfig, KVCacheConfig, ProfilingDebugLoggingConfig, QuantizationConfig, VitConfig
+        from rtp_llm.ops import DataType
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(setup_args([]).quantization_config.quantize_lm_head_fp8)
+            self.assertTrue(setup_args(["--quantize_lm_head_fp8", "1"]).quantization_config.quantize_lm_head_fp8)
+            self.assertFalse(setup_args(["--quantize_lm_head_fp8", "0"]).quantization_config.quantize_lm_head_fp8)
+
+        with patch.object(ModelConfig, "init_precision_config"), patch(
+            "rtp_llm.config.model_config.get_task_type_from_ckpt_path", return_value=TaskType.LANGUAGE_MODEL
+        ), patch("rtp_llm.config.model_config.resolve_ssm_state_dtype", return_value=DataType.TYPE_BF16):
+            mc, ma, qc = ModelConfig(), ModelArgs(), QuantizationConfig()
+            mc.num_layers, mc.hidden_size, ma.enable_fp32_lm_head, qc.quantize_lm_head_fp8 = 1, 64, False, True
+            build_model_config(mc, ma, KVCacheConfig(), ProfilingDebugLoggingConfig(), EmbeddingConfig(), qc, VitConfig())
+            self.assertTrue(mc.quantize_lm_head_fp8)
+            self.assertFalse(mc.enable_fp32_lm_head)
+
+
+class RuntimeOptimizationArgumentsTest(TestCase):
+    def test_defaults_cli_and_sys_argv_overrides(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            d = setup_args([])
+            self.assertFalse(d.fmha_config.enable_sm90_fp8_prefill or d.vit_config.enable_vit_fp8)
+            self.assertIsNone(d.vit_config.enable_vit_tp_dp)
+            c = setup_args(["--enable_sm90_fp8_prefill", "1", "--enable_vit_fp8", "1", "--enable_vit_tp_dp", "0"])
+            self.assertTrue(c.fmha_config.enable_sm90_fp8_prefill and c.vit_config.enable_vit_fp8)
+            self.assertFalse(c.vit_config.enable_vit_tp_dp)
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["prog", "--enable_sm90_fp8_prefill", "1", "--enable_vit_fp8", "1", "--enable_vit_tp_dp", "0"]):
+            cfg = setup_args()
+            self.assertTrue(cfg.fmha_config.enable_sm90_fp8_prefill and cfg.vit_config.enable_vit_fp8)
 
 
 if __name__ == "__main__":

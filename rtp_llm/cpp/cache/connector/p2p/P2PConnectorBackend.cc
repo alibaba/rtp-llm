@@ -1,7 +1,6 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorBackend.h"
 
 #include "rtp_llm/cpp/utils/Logger.h"
-#include <cstdlib>
 #include <exception>
 
 namespace rtp_llm::p2p_internal {
@@ -18,13 +17,10 @@ transfer::TransferBackendPair createAndRegisterTransferBackend(
 
     const bool rdma_mode = config.transfer_backend_config.cache_store_rdma_mode;
     auto       backend   = rdma_mode ? transfer::TransferBackend::kBarexRdma : transfer::TransferBackend::kTcp;
-    const char* env_raw  = std::getenv("CACHE_STORE_RDMA_MODE");
     RTP_LLM_LOG_INFO(
-        "P2PConnectorWorker init: effective_cache_store_rdma_mode=%d -> TransferBackend=%s, "
-        "env CACHE_STORE_RDMA_MODE=%s",
+        "P2PConnectorWorker init: effective_cache_store_rdma_mode=%d -> TransferBackend=%s",
         rdma_mode ? 1 : 0,
-        rdma_mode ? "kBarexRdma" : "kTcp",
-        env_raw ? env_raw : "(unset)");
+        rdma_mode ? "kBarexRdma" : "kTcp");
 
     transfer::TransferBackendPair backend_pair;
     try {

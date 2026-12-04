@@ -18,7 +18,9 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.test.atten_test_util 
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.trtllm_gen import (
     FlashInferTRTLLMDecodeImpl,
     FlashInferTRTLLMDecodeOp,
+    FlashInferTRTLLMPrefillImpl,
     FlashInferTRTLLMPrefillOp,
+    FlashInferTRTLLMSpecDecodeImpl,
     _compute_cg_grid,
     _prepare_cg_decode_kernel,
     _prepare_cg_prefill_kernel,
@@ -29,8 +31,15 @@ from rtp_llm.test.utils.numeric_util import assert_close_with_mismatch_tolerance
 
 device = torch.device("cuda")
 
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType
-from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
+from rtp_llm.ops import AttentionConfigs, KvCacheDataType, RopeConfig, RopeStyle
+from rtp_llm.ops.compute_ops import (
+    FusedRopeKVCacheDecodeOp,
+    FusedRopeKVCachePrefillOpQOut,
+    LayerKVCache,
+    PyAttentionInputs,
+    get_typemeta,
+    rtp_llm_ops,
+)
 
 
 class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
@@ -64,6 +73,7 @@ class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
             def __init__(self, device):
                 self.calls = 0
                 self.buffer = torch.empty(1, dtype=torch.int32, device=device)
+                self._sequence_lengths_device = None
 
             def refresh_sequence_lengths(self, inputs, *, forbid_reallocation=False):
                 self.calls += 1
@@ -96,6 +106,69 @@ class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
         self.assertEqual(fake_rope.calls, 1)
         self.assertIs(impl.rope_params.sequence_lengths, fake_rope.buffer)
         torch.testing.assert_close(fake_rope.buffer.cpu(), host_lengths)
+
+    def test_fuses_rope_seq_lens_when_device_buffer_present(self):
+        # Simulate padded graph capacity N=4 with 2 live requests (lengths 8, 15 -> plus1 9, 16)
+        # and 2 padded rows (plus1 = 1 -> clamped max(1 - 1, 0) = 0 for RoPE).
+        replay_inputs = PyAttentionInputs()
+        replay_inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
+        replay_inputs.sequence_lengths_plus_1_device = torch.tensor(
+            [9, 16, 1, 1], dtype=torch.int32, device=self.device
+        )
+        replay_inputs.kv_cache_kernel_block_id_device = torch.tensor(
+            [[1, 2], [3, 4], [0, 0], [0, 0]], dtype=torch.int32, device=self.device
+        )
+
+        class FusableRope:
+            def __init__(self, device):
+                self.calls = 0
+                self._sequence_lengths_device = torch.full(
+                    (4,), 99, dtype=torch.int32, device=device
+                )
+
+            def refresh_sequence_lengths(self, inputs, *, forbid_reallocation=False):
+                self.calls += 1
+                raise AssertionError(
+                    "refresh_sequence_lengths should be bypassed when fused into _prepare_cg_decode_kernel"
+                )
+
+        rope_impl = FusableRope(self.device)
+        impl = FlashInferTRTLLMDecodeImpl.__new__(FlashInferTRTLLMDecodeImpl)
+        impl._cg = trtllm_gen._init_decode_cg_params(
+            4,
+            replay_inputs.kv_cache_kernel_block_id_device,
+            torch.empty(4, dtype=torch.int32, device=self.device),
+            torch.empty((4, 2, 2), dtype=torch.int32, device=self.device),
+        )
+        impl.need_rope_kv_cache = True
+        impl.rope_kvcache_impl = rope_impl
+        impl.rope_params = SimpleNamespace(
+            sequence_lengths=torch.empty(4, dtype=torch.int32, device=self.device)
+        )
+
+        impl.prepare_cuda_graph(replay_inputs)
+        torch.cuda.synchronize()
+
+        self.assertEqual(rope_impl.calls, 0)
+        self.assertIs(impl.rope_params.sequence_lengths, rope_impl._sequence_lengths_device)
+        torch.testing.assert_close(
+            impl._cg.seq_lens.cpu(),
+            torch.tensor([9, 16, 1, 1], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
+            rope_impl._sequence_lengths_device.cpu(),
+            torch.tensor([8, 15, 0, 0], dtype=torch.int32),
+        )
+        expected_offset = torch.tensor(
+            [
+                [[2, 4], [3, 5]],
+                [[6, 8], [7, 9]],
+                [[0, 0], [1, 1]],
+                [[0, 0], [1, 1]],
+            ],
+            dtype=torch.int32,
+        )
+        torch.testing.assert_close(impl._cg.kv_cache_offset.cpu(), expected_offset)
 
 
 def set_seed(seed: int):
@@ -311,6 +384,22 @@ class FlashInferPythonMHATest(TestCase):
             is_prefill=False,
             use_prefill_op=False,
         )
+
+    def test_shared_workspace_buffer_per_device(self):
+        """Verify live Decode/Prefill ops share one 512 MiB workspace per CUDA device."""
+        config = self._create_config(torch.float8_e4m3fn)
+        decode_ops = [FlashInferTRTLLMDecodeOp(config) for _ in range(4)]
+        prefill_ops = [FlashInferTRTLLMPrefillOp(config) for _ in range(4)]
+        ptrs = {op.workspace_buffer.data_ptr() for op in (*decode_ops, *prefill_ops)}
+        self.assertEqual(len(ptrs), 1)
+        expected_ptr = next(iter(ptrs))
+        self.assertEqual(
+            decode_ops[0].workspace_buffer.numel(),
+            trtllm_gen.DEFAULT_TRT_WORKSPACE_SIZE_MB * 1024 * 1024,
+        )
+        del decode_ops, prefill_ops
+        next_op = FlashInferTRTLLMDecodeOp(config)
+        self.assertEqual(next_op.workspace_buffer.data_ptr(), expected_ptr)
 
 
 class PrepareCudaGraphKernelTest(TestCase):
@@ -688,6 +777,222 @@ class PrepareCudaGraphKernelTest(TestCase):
 
         torch.testing.assert_close(seq_lens_out, src1)
         torch.testing.assert_close(kv_offset, self._reference_kv_offset(block_id))
+
+    def test_prefill_impl_routes_short_and_q11_cuda_graph_to_spec_prepare(self):
+        N, M = 4, 4
+        prefix_dev = torch.tensor([100, 200, 0, 0], dtype=torch.int32, device=self.device)
+        input_dev = torch.tensor([5, 2, 0, 0], dtype=torch.int32, device=self.device)
+        block_id = self._make_block_id(N, M)
+        replay = SimpleNamespace(prefix_lengths_device=prefix_dev, input_lengths_device=input_dev, kv_cache_kernel_block_id_device=block_id)
+        impl = trtllm_gen.FlashInferTRTLLMPrefillImpl.__new__(trtllm_gen.FlashInferTRTLLMPrefillImpl)
+        cu_kv_sentinel = torch.full((N + 1,), -7, dtype=torch.int32, device=self.device)
+        impl._cg = trtllm_gen._init_prefill_cg_params(
+            N, block_id, torch.zeros(N, dtype=torch.int32, device=self.device), cu_kv_sentinel.clone(),
+            torch.zeros((N, 2, M), dtype=torch.int32, device=self.device), 64,
+        )
+
+        class _Spy:
+            def __init__(self, target):
+                self.target, self.calls = target, 0
+            def __getitem__(self, grid):
+                self.calls += 1
+                return self.target[grid]
+
+        for q_len, exp_spec, exp_pre in ((11, 1, 0), (16, 0, 1)):
+            input_dev.copy_(torch.tensor([q_len, q_len, 0, 0], dtype=torch.int32, device=self.device))
+            impl.fmha_params = trtllm_gen.FlashInferTRTLLMParams(batch_size=N, max_q_len=q_len)
+            s_spec, s_pre = _Spy(trtllm_gen._prepare_cg_spec_decode_kernel), _Spy(trtllm_gen._prepare_cg_prefill_kernel)
+            with patch.object(trtllm_gen, "_prepare_cg_spec_decode_kernel", s_spec), patch.object(
+                trtllm_gen, "_prepare_cg_prefill_kernel", s_pre
+            ):
+                impl.prepare_cuda_graph(replay)
+            torch.cuda.synchronize()
+            self.assertEqual((s_spec.calls, s_pre.calls), (exp_spec, exp_pre))
+
+
+class FlashInferTRTLLMRaggedShortPrefillTest(TestCase):
+    def setUp(self) -> None:
+        if not torch.cuda.is_available() or not is_sm10x():
+            raise SkipTest("FlashInferTRTLLM requires SM10x Blackwell")
+        self.device = torch.device("cuda")
+        set_seed(2026)
+
+    def test_ragged_short_prefill_uses_decode_kernel_and_matches_context(self):
+        import flashinfer
+
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 16, 2, 256
+        cfg.tokens_per_block, cfg.kernel_tokens_per_block = 64, 64
+        cfg.kv_cache_dtype, cfg.use_mla, cfg.is_causal, cfg.q_scaling = KvCacheDataType.FP8, False, True, 1.0
+        kv = LayerKVCache()
+        kv.kv_cache_base = (torch.rand(512, 2, 2, 64, 256, dtype=torch.bfloat16, device=self.device) * 2 - 1).to(torch.float8_e4m3fn)
+        op = FlashInferTRTLLMPrefillOp(cfg)
+        params = op.prepare(gen_attention_inputs(64, 512, input_lengths=[5, 2, 1, 4]))
+        q = torch.rand(12, 16, 256, dtype=torch.bfloat16, device=self.device) * 2 - 1
+        with patch.object(flashinfer.decode, "trtllm_batch_decode_with_kv_cache", wraps=flashinfer.decode.trtllm_batch_decode_with_kv_cache) as spy_dec:
+            out_short = op.forward(q, kv, params)
+            self.assertEqual(spy_dec.call_count, 1)
+        out_ctx = flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+            query=q.to(torch.float8_e4m3fn), kv_cache=kv.kv_cache_base, workspace_buffer=op.workspace_buffer,
+            block_tables=params.block_tables, seq_lens=params.seq_lens, max_q_len=params.max_q_len, max_kv_len=params.max_kv_len,
+            bmm1_scale=op.scaling, bmm2_scale=1.0, batch_size=params.batch_size, cum_seq_lens_q=params.cu_seqlens,
+            cum_seq_lens_kv=params.cu_kv_seqlens, window_left=-1, sinks=None, out_dtype=torch.bfloat16,
+        ).view(-1, 16 * 256)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_short, out_ctx, atol=0.04, rtol=0.04)
+
+
+class FlashInferTRTLLMDraftPrefillRoutingTest(TestCase):
+    def test_spec_decode_op_routing_and_request_lanes(self):
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 24, 4, 256
+        cfg.tokens_per_block, cfg.kernel_tokens_per_block, cfg.is_causal, cfg.q_scaling = 64, 64, True, 1.0
+        with patch.object(trtllm_gen, "is_blackwell", return_value=True), patch.object(
+            trtllm_gen, "is_sm12x", return_value=False
+        ), patch.object(trtllm_gen, "get_trt_workspace_buffer", return_value=torch.empty(0)):
+            dec_op, pre_op = FlashInferTRTLLMDecodeOp(cfg), FlashInferTRTLLMPrefillOp(cfg)
+            inp = SimpleNamespace(
+                is_prefill=True, is_cuda_graph=True, is_target_verify=False,
+                input_lengths=torch.tensor([5, 5, 5, 5], dtype=torch.int32), input_lengths_host=None,
+                kv_cache_kernel_block_id_device=torch.empty(0, dtype=torch.int32),
+            )
+            self.assertFalse(dec_op.support(inp))
+            self.assertTrue(pre_op.support(inp))
+            inp.is_target_verify = True
+            self.assertTrue(dec_op.support(inp))
+        from rtp_llm.models_py.model_desc.qwen3_next_mtp import Qwen3NextMTPModel
+
+        self.assertTrue(Qwen3NextMTPModel.cuda_graph_draft_prefill_uses_request_lanes(None))
+
+
+class FusedRopeFp8KvCacheTest(TestCase):
+    def setUp(self) -> None:
+        if not torch.cuda.is_available() or not is_sm10x():
+            raise SkipTest("FlashInferTRTLLM requires SM10x Blackwell")
+        self.device = torch.device("cuda")
+        set_seed(2026)
+
+    @staticmethod
+    def _make_cfg() -> AttentionConfigs:
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 24, 4, 256
+        cfg.tokens_per_block, cfg.kernel_tokens_per_block = 64, 64
+        cfg.kv_cache_dtype, cfg.dtype, cfg.use_mla, cfg.is_causal = KvCacheDataType.FP8, torch.bfloat16, False, True
+        cfg.q_scaling, cfg.need_rope_kv_cache, cfg.max_seq_len = 1.0, True, 8192
+        rope = RopeConfig()
+        rope.style, rope.dim, rope.base, rope.scale, rope.is_neox_style = RopeStyle.Mrope, 64, 10000000, 1.0, True
+        rope.mrope_dim1, rope.mrope_dim2, rope.mrope_dim3, rope.mrope_interleaved, rope.index_factor = 11, 11, 10, True, 3
+        cfg.rope_config = rope
+        return cfg
+
+    def test_fused_rope_fp8_kvcache_matches_reference_decode_verify_prefill(self):
+        cfg = self._make_cfg()
+        for mode, in_lens, seq_lens, pfx_lens, is_pre, uni_q in (
+            ("decode", [1, 1, 1], [7, 130, 511], [], False, 1),
+            ("verify", [4, 4], [0, 0], [12, 195], True, 4),
+            ("prefill", [5, 3], [0, 0], [7, 128], True, 0),
+        ):
+            with self.subTest(mode=mode):
+                tot, cols, bs = sum(in_lens), (cfg.head_num + 2 * cfg.kv_head_num) * cfg.size_per_head, len(in_lens)
+                qkv = torch.randn((tot, cols), dtype=torch.bfloat16, device=self.device) * 0.5
+                kv_ref = torch.zeros((32, 2, 4, 64, 256), dtype=torch.float8_e4m3fn, device=self.device)
+                kv_fused = torch.zeros_like(kv_ref)
+                lkv = LayerKVCache()
+                lkv.kv_cache_base, lkv.kv_scale_base = kv_ref, torch.ones((32, 2, 4, 64), dtype=torch.float32, device=self.device)
+                bt = torch.arange(bs * 8, dtype=torch.int32, device=self.device).view(bs, 8) + 1
+                ai = PyAttentionInputs()
+                ai.is_prefill, ai.is_target_verify = is_pre, mode == "verify"
+                ai.input_lengths = torch.tensor(in_lens, dtype=torch.int32)
+                if is_pre:
+                    ai.prefix_lengths = torch.tensor(pfx_lens, dtype=torch.int32, device=self.device)
+                    cu_q = [0]
+                    for x in in_lens:
+                        cu_q.append(cu_q[-1] + x)
+                    ai.cu_seqlens = torch.tensor(cu_q, dtype=torch.int32)
+                    ai.cu_seqlens_device = ai.cu_seqlens.cuda()
+                    ai.padding_offset = torch.zeros(tot, dtype=torch.int32, device=self.device)
+                    ai.combo_position_ids = torch.randint(0, 512, (tot * 3,), dtype=torch.int32, device=self.device)
+                    ref_op = FusedRopeKVCachePrefillOpQOut(cfg)
+                    seq_t, cu_t = ai.prefix_lengths, (ai.cu_seqlens_device if uni_q == 0 else None)
+                else:
+                    ai.sequence_lengths = torch.tensor(seq_lens, dtype=torch.int32)
+                    ai.sequence_lengths_plus_1_device = ai.sequence_lengths.cuda() + 1
+                    ai.decode_cu_seqlens_device = torch.arange(bs + 1, dtype=torch.int32, device=self.device)
+                    ai.prefix_lengths = torch.empty(0, dtype=torch.int32)
+                    ai.combo_position_ids = torch.randint(0, 512, (tot,), dtype=torch.int32, device=self.device).repeat_interleave(3)
+                    ref_op = FusedRopeKVCacheDecodeOp(cfg)
+                    seq_t, cu_t = ai.sequence_lengths.cuda(), None
+                ai.kv_cache_kernel_block_id, ai.kv_cache_kernel_block_id_device, ai.dtype = bt.cpu(), bt, get_typemeta(qkv)
+                q_ref = ref_op.forward(qkv, lkv, ref_op.prepare(ai)).to(torch.float8_e4m3fn)
+                rc = cfg.rope_config
+                q_fused = rtp_llm_ops.fused_rope_fp8_kvcache(
+                    qkv, kv_fused, bt, seq_t, cu_t, ai.combo_position_ids, None,
+                    cfg.head_num, cfg.kv_head_num, cfg.size_per_head, cfg.kernel_tokens_per_block,
+                    is_pre, uni_q, int(rc.style), rc.dim, float(rc.base), float(rc.scale), int(rc.offset),
+                    int(rc.index_factor), int(rc.mrope_dim1), int(rc.mrope_dim2), int(rc.mrope_dim3), bool(rc.mrope_interleaved),
+                )
+                torch.cuda.synchronize()
+                torch.testing.assert_close(q_fused.float(), q_ref.float(), atol=0.25, rtol=0.125)
+                torch.testing.assert_close(kv_fused.float(), kv_ref.float(), atol=0.125, rtol=0.125)
+
+
+class FlashInferTRTLLMSupportAndPrepareSyncTest(TestCase):
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            raise SkipTest("CUDA is not available")
+        self.device = torch.device("cuda")
+
+    @staticmethod
+    def _make_config() -> AttentionConfigs:
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 24, 4, 256
+        cfg.tokens_per_block, cfg.kernel_tokens_per_block = 64, 64
+        cfg.use_mla, cfg.is_causal, cfg.q_scaling, cfg.dtype = False, True, 1.0, torch.bfloat16
+        return cfg
+
+    def test_support_cache_no_workspace_and_spec_q_bounds(self):
+        cfg = self._make_config()
+        cuda_in = torch.tensor([5, 5, 5, 5], dtype=torch.int32, device=self.device)
+        ai = SimpleNamespace(
+            is_prefill=True, is_cuda_graph=False, is_target_verify=False,
+            input_lengths=cuda_in, input_lengths_host=None, kv_cache_kernel_block_id_device=torch.empty(0, dtype=torch.int32),
+        )
+        with patch.object(trtllm_gen, "is_blackwell", return_value=True), patch.object(
+            trtllm_gen, "is_sm12x", return_value=False
+        ), patch.object(trtllm_gen, "get_trt_workspace_buffer", side_effect=AssertionError("no workspace")):
+            self.assertTrue(FlashInferTRTLLMSpecDecodeImpl.support(cfg, ai))
+            with patch.object(torch, "stack", side_effect=AssertionError("cached")):
+                self.assertTrue(FlashInferTRTLLMSpecDecodeImpl.support(cfg, ai))
+            cuda_in.fill_(16)
+            self.assertFalse(FlashInferTRTLLMSpecDecodeImpl.support(cfg, ai))
+            for q_len, exp in ((9, True), (15, True), (16, False)):
+                spec_in = SimpleNamespace(
+                    is_prefill=True, is_cuda_graph=True, is_target_verify=True,
+                    input_lengths=torch.full((4,), q_len, dtype=torch.int32, device=self.device),
+                    input_lengths_host=None, kv_cache_kernel_block_id_device=torch.empty(0, dtype=torch.int32),
+                )
+                self.assertEqual(FlashInferTRTLLMSpecDecodeImpl.support(cfg, spec_in), exp)
+
+    def test_prepare_mixed_devices_empty_prefill_and_rope_none(self):
+        cfg = self._make_config()
+        pre_op, dec_op = FlashInferTRTLLMPrefillOp(cfg), FlashInferTRTLLMDecodeOp(cfg)
+        mixed = PyAttentionInputs()
+        mixed.is_prefill, mixed.is_cuda_graph = True, False
+        mixed.input_lengths = torch.tensor([32, 48], dtype=torch.int32, device=self.device)
+        mixed.prefix_lengths = torch.tensor([64, 128], dtype=torch.int32)
+        mixed.kv_cache_kernel_block_id_device = torch.zeros((2, 4), dtype=torch.int32, device=self.device)
+        p = pre_op.prepare(mixed)
+        self.assertEqual((p.max_q_len, p.max_kv_len), (48, 176))
+        empty = PyAttentionInputs()
+        empty.is_prefill = True
+        empty.input_lengths = torch.empty(0, dtype=torch.int32, device=self.device)
+        empty.prefix_lengths = torch.empty(0, dtype=torch.int32, device=self.device)
+        empty.kv_cache_kernel_block_id_device = torch.empty((0, 1), dtype=torch.int32, device=self.device)
+        empty.dtype = get_typemeta(torch.empty(0, dtype=torch.bfloat16, device=self.device))
+        self.assertEqual(dec_op.prepare(empty).batch_size, 0)
+        impl = FlashInferTRTLLMDecodeImpl.__new__(FlashInferTRTLLMDecodeImpl)
+        impl.need_rope_kv_cache, impl._cg, impl.rope_kvcache_impl = True, SimpleNamespace(N=4), None
+        self.assertIsNone(impl._get_fusable_rope_seq_lens_buffer())
 
 
 if __name__ == "__main__":

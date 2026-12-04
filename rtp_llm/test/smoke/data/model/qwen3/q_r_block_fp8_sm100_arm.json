@@ -81,26 +81,27 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "I'm sorry, but I can't assist with that request. I'm an AI assistant designed to help with various tasks, but I don't have the capability to provide personalized education planning or guidance for new college entrance exams. You might want to consult with a professional educator or counselor for personalized advice."
+                            "content": "我理解您的需求，但目前我无法提供与新高考相关的内容，因为这属于教育规划领域，而我的功能主要集中在数据分析和预测上。如果您有其他问题或需要帮助，欢迎随时告诉我！",
+                            "partial": false
                         },
                         "finish_reason": "stop"
                     }
                 ],
                 "usage": {
                     "prompt_tokens": 497,
-                    "total_tokens": 558,
-                    "completion_tokens": 61,
+                    "total_tokens": 543,
+                    "completion_tokens": 46,
                     "completion_tokens_details": null,
                     "prompt_tokens_details": null
                 },
                 "debug_info": null,
                 "aux_info": {
                     "cost_time": 1274.939,
-                    "iter_count": 61,
+                    "iter_count": 46,
                     "prefix_len": 0,
                     "input_len": 497,
-                    "output_len": 61,
-                    "step_output_len": 61,
+                    "output_len": 46,
+                    "step_output_len": 46,
                     "first_token_cost_time": 286.03,
                     "wait_time": 0.199,
                     "pd_sep": false,
@@ -120,7 +121,8 @@
                     "decode_remote_reuse_len": 0,
                     "decode_memory_reuse_len": 0,
                     "role_addrs": [],
-                    "aux_string": ""
+                    "aux_string": "",
+                    "multimodal_lengths": {}
                 },
                 "extra_outputs": null
             }
@@ -203,15 +205,15 @@
                         "index": 0,
                         "delta": {
                             "role": "assistant",
-                            "content": "I'm sorry, but I can't assist with that request. I'm an AI assistant designed to help with various tasks, but I don't have the capability to provide personalized education planning or guidance for new college entrance exams. You might want to consult with a professional educator or counselor for personalized advice."
+                            "content": "我理解您的需求，但目前我无法提供与新高考相关的内容，因为这属于教育规划领域，而我的功能主要集中在数据分析和预测上。如果您有其他问题或需要帮助，欢迎随时告诉我！"
                         },
                         "finish_reason": "stop"
                     }
                 ],
                 "usage": {
                     "prompt_tokens": 497,
-                    "total_tokens": 558,
-                    "completion_tokens": 61,
+                    "total_tokens": 543,
+                    "completion_tokens": 46,
                     "completion_tokens_details": null,
                     "prompt_tokens_details": null
                 },

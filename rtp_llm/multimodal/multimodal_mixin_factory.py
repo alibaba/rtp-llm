@@ -1,4 +1,5 @@
 import logging
+from typing import Any, Optional
 
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.model_config import ModelConfig
@@ -41,6 +42,7 @@ class MultimodalMixinFactory:
         device: str = "cuda:0",
         server_id: int = 0,
         is_proxy_mode: bool = False,
+        tp_vit_coordinator: Optional[Any] = None,
     ) -> MMProcessEngine:
         mm_mixin = MultimodalMixinFactory._create_multimodal_mixin(
             model_config=model_config,
@@ -57,4 +59,5 @@ class MultimodalMixinFactory:
             is_proxy_mode,
             device=device,
             kv_cache_config=engine_config.kv_cache_config,
+            tp_vit_coordinator=tp_vit_coordinator,
         )

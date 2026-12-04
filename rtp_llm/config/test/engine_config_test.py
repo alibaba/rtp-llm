@@ -53,11 +53,64 @@ class EngineConfigTest(TestCase):
 
     def test_explicit_collective_topology_is_validated_on_single_rank(self):
         configs = PyEnvConfigs()
-        for backend in ("sm120_ipc", "sm120_p2p"):
+        for backend in ("sm120_ipc", "sm120_p2p", "flashinfer"):
             with self.subTest(backend=backend):
                 configs.all_reduce_backend = backend
                 with self.assertRaisesRegex(ValueError, "requires single-node"):
                     EngineConfig.create(configs)
+
+    def test_flashinfer_allows_single_node_tp_plus_dp_and_rejects_multinode_or_pp_or_cp(
+        self,
+    ):
+        from rtp_llm.config.collective_config import CollectiveConfig
+        from rtp_llm.ops import CPRotateMethod, ParallelismConfig
+
+        cfg = CollectiveConfig("flashinfer")
+        for tp, dp in ((2, 1), (2, 2), (2, 4), (4, 2)):
+            pc = ParallelismConfig()
+            pc.tp_size = tp
+            pc.dp_size = dp
+            pc.ep_size = tp * dp
+            pc.world_size = tp * dp
+            pc.local_world_size = tp * dp
+            cfg.validate_topology(pc)
+
+        # Multi-node TP2+DP4 with local_world_size=4 (2 GPUs/TP group inside node) is allowed.
+        pc_multi = ParallelismConfig()
+        pc_multi.tp_size = 2
+        pc_multi.dp_size = 4
+        pc_multi.world_size = 8
+        pc_multi.local_world_size = 4
+        cfg.validate_topology(pc_multi)
+
+        # Reject node boundary splitting a single TP group (local_world_size < tp_size)
+        pc_split = ParallelismConfig()
+        pc_split.tp_size = 4
+        pc_split.dp_size = 2
+        pc_split.world_size = 8
+        pc_split.local_world_size = 2
+        with self.assertRaisesRegex(ValueError, "requires single-node"):
+            cfg.validate_topology(pc_split)
+
+        # Reject PP > 1
+        pc_pp = ParallelismConfig()
+        pc_pp.tp_size = 2
+        pc_pp.dp_size = 1
+        pc_pp.pp_size = 2
+        pc_pp.world_size = 4
+        pc_pp.local_world_size = 4
+        with self.assertRaisesRegex(ValueError, "requires single-node"):
+            cfg.validate_topology(pc_pp)
+
+        # Reject CP enabled
+        pc_cp = ParallelismConfig()
+        pc_cp.tp_size = 2
+        pc_cp.dp_size = 2
+        pc_cp.world_size = 4
+        pc_cp.local_world_size = 4
+        pc_cp.prefill_cp_config.method = CPRotateMethod.ALL_GATHER
+        with self.assertRaisesRegex(ValueError, "requires single-node"):
+            cfg.validate_topology(pc_cp)
 
     def _finalize(self, chunk_size=0, **overrides):
         cfg = DummyFIFOSchedulerConfig()

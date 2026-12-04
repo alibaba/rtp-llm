@@ -1,4 +1,6 @@
 import logging
+import os
+import tempfile
 import time
 from typing import Dict, Optional
 
@@ -10,6 +12,12 @@ from rtp_llm.models.base_model import BaseModel
 from rtp_llm.models.propose_model.propose_model import ProposeModel
 from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
 from rtp_llm.multimodal.multimodal_mixin_factory import MultimodalMixinFactory
+from rtp_llm.multimodal.tp_vit_dp import (
+    TpVitCoordinator,
+    TpVitWorker,
+    is_single_node_tp,
+    tp_vit_dp_enabled,
+)
 from rtp_llm.ops import RoleType, VitSeparation
 from rtp_llm.ops.rtp_llm.rtp_llm_op import RtpLLMOp
 from rtp_llm.utils.time_util import timer_wrapper
@@ -33,36 +41,53 @@ class LanguageCppEngine(BaseEngine):
         self.propose_model = propose_model
         # BaseModel no longer has config attribute, use model_config instead
         self.config = model.model_config
-        self.mm_process_engine = None
-        # Gate on the leading stage too: only it admits requests and runs the multimodal processor.
-        is_pp_stage_root = (
-            engine_config.parallelism_config.pp_size <= 1
-            or engine_config.parallelism_config.pp_rank == 0
-        )
-        if (
+        self.mm_process_engine = self._tp_vit_coordinator = self._tp_vit_worker = None
+        pc = engine_config.parallelism_config
+        is_mm_local = (
             self.model.is_multimodal()
-            and self.model.vit_config.vit_separation
-            == VitSeparation.VIT_SEPARATION_LOCAL
-            and engine_config.parallelism_config.tp_rank == 0
-            and is_pp_stage_root
-            and engine_config.pd_sep_config.role_type
-            in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION)
-        ):
-            self.mm_process_engine = (
-                MultimodalMixinFactory.create_multimodal_process_engine(
-                    model_config=self.model.model_config,
-                    engine_config=engine_config,
-                    vit_config=self.model.vit_config,
-                    device=f"cuda:{engine_config.parallelism_config.local_rank}",
-                )
-            )
-        self.rtp_llm_op_ = RtpLLMOp(
-            engine_config,
-            model,
-            propose_model,
-            self.mm_process_engine,
+            and self.model.vit_config is not None
+            and self.model.vit_config.vit_separation == VitSeparation.VIT_SEPARATION_LOCAL
+            and (pc.pp_size <= 1 or pc.pp_rank == 0)
+            and engine_config.pd_sep_config.role_type in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION)
         )
         self._service_started = False
+        tp_dp = is_mm_local and tp_vit_dp_enabled(self.config.model_type, vit_config=self.model.vit_config) and pc.tp_size > 1 and is_single_node_tp(pc)
+        base_sock: Optional[str] = None
+        if tp_dp:
+            from rtp_llm.models_py.distributed import collective_torch
+            base_sock = collective_torch.get_cpu_tp_broadcaster_base_path() or os.path.join(
+                tempfile.gettempdir(), f"rtp_llm_{os.getuid()}", f"ppid{os.getppid()}_port{engine_config.nccl_comm_config.tp_nccl_port}",
+            )
+        try:
+            if is_mm_local and pc.tp_rank == 0:
+                logging.info("TP-ViT-DP active=%s tp=%d base_sock=%s", tp_dp, pc.tp_size, base_sock)
+                kw = {}
+                if tp_dp:
+                    self._tp_vit_coordinator = TpVitCoordinator(tp_size=pc.tp_size, base_sock_path=base_sock, dp_rank=pc.dp_rank, pp_rank=pc.pp_rank, local_device=f"cuda:{pc.local_rank}")
+                    kw["tp_vit_coordinator"] = self._tp_vit_coordinator
+                self.mm_process_engine = MultimodalMixinFactory.create_multimodal_process_engine(
+                    model_config=self.model.model_config, engine_config=engine_config, vit_config=self.model.vit_config, device=f"cuda:{pc.local_rank}", **kw,
+                )
+            elif tp_dp and pc.tp_rank > 0:
+                self._tp_vit_worker = TpVitWorker(model_config=self.model.model_config, engine_config=engine_config, vit_config=self.model.vit_config, tp_rank=pc.tp_rank, local_rank=pc.local_rank, base_sock_path=base_sock, dp_rank=pc.dp_rank, pp_rank=pc.pp_rank)
+                self._tp_vit_worker.start()
+                if self._tp_vit_worker.dp_config.warmup:
+                    self._tp_vit_worker.warmup()
+            self.rtp_llm_op_ = RtpLLMOp(engine_config, model, propose_model, self.mm_process_engine)
+        except Exception:
+            self._cleanup_mm()
+            raise
+
+    def _cleanup_mm(self) -> None:
+        if self.mm_process_engine is not None:
+            self.mm_process_engine.stop()
+            self.mm_process_engine = None
+        if self._tp_vit_coordinator is not None:
+            self._tp_vit_coordinator.close()
+            self._tp_vit_coordinator = None
+        if self._tp_vit_worker is not None:
+            self._tp_vit_worker.stop()
+            self._tp_vit_worker = None
 
     @timer_wrapper(description="start async engine")
     @override
@@ -101,6 +126,4 @@ class LanguageCppEngine(BaseEngine):
         # then close the local MMProcessEngine (stops its MMScheduler thread and
         # preprocessing executor).
         self.rtp_llm_op_.stop()
-        if self.mm_process_engine is not None:
-            self.mm_process_engine.stop()
-            self.mm_process_engine = None
+        self._cleanup_mm()

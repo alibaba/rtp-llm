@@ -4,7 +4,13 @@ from typing import Any, Dict, List, Optional, Union
 
 import torch
 
-from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    Fp8BlockWiseQuantConfig,
+    ModelOptFp4Config,
+    QuantizationConfig,
+    W4a8Mxfp4QuantConfig,
+)
+from rtp_llm.model_loader.per_group_fp4_quant_weight import _is_fp4_weight_excluded
 from rtp_llm.model_loader.attn_weight import AttnAtomicWeight, MlaAttnAtomicWeight
 from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.linear_attn_weight import (
@@ -26,6 +32,8 @@ from rtp_llm.utils.model_weight import (
     concat_0,
     convert_down_proj_,
     convert_gate_up_proj_,
+    ffn_sp_0,
+    ffn_sp_neg1,
     identity,
     is_v4_weight,
     merge_block_scale,
@@ -191,14 +199,14 @@ def gemm_block_fp8_gpt_style_tp_strategy():
         W.attn_o_s: sp_neg1,
         W.attn_qkv_w: sp_head_gemm_a8,
         W.attn_qkv_s: sp_head_s_gemm_a8_block,
-        W.ffn_w1: sp_0,
-        W.ffn_s1: sp_0,
-        W.ffn_w3: sp_0,
-        W.ffn_s3: sp_0,
+        W.ffn_w1: ffn_sp_0,
+        W.ffn_s1: ffn_sp_0,
+        W.ffn_w3: ffn_sp_0,
+        W.ffn_s3: ffn_sp_0,
         W.ffn_w13: sp_0_w13,
         W.ffn_s13: sp_0_w13,
-        W.ffn_w2: sp_neg1,
-        W.ffn_s2: sp_neg1,
+        W.ffn_w2: ffn_sp_neg1,
+        W.ffn_s2: ffn_sp_neg1,
         # mla
         # W.mla_kv_a_w: sp_id,
         W.mla_kv_b_w: sp_0,
@@ -295,6 +303,7 @@ def create_w8a8_fp8_per_block_weight(
 
 
 class PerBlockFp8Weight(CompositeWeight, QuantWeight):
+    quant_weight_kind: Optional[str] = "per_block_fp8"
     w8a8_weight_list: Dict[str, str] = {
         W.attn_qkv_w: W.attn_qkv_s,
         W.attn_o_w: W.attn_o_s,
@@ -320,19 +329,27 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     def support(
         cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
     ) -> bool:
-        if not quant_config.is_quanted() or not isinstance(
-            quant_config, Fp8BlockWiseQuantConfig
-        ):
-            return False
         name = src_weight_info.name
-        if name not in cls.w8a8_weight_list:
+        if name not in cls.w8a8_weight_list or is_v4_weight(src_weight_info):
             return False
-        # V4 names are dispatched to the V4-specific subclass
-        # (V4PerBlockFp8Weight) — keep the base class out of contention so the
-        # registry's "must be exactly one match" check passes.
-        if is_v4_weight(src_weight_info):
-            return False
-        return True
+        method = quant_config.get_method()
+        if quant_config.is_quanted() and method == "FP8_PER_BLOCK":
+            return True
+        # Hybrid selective W4A8_MXFP4 / ModelOptFp4 checkpoints store ignored dense
+        # layers as pre-quantized FP8_PER_BLOCK tensors (.weight + .weight_scale_inv).
+        if (
+            quant_config.is_quanted()
+            and method in ("W4A8_MXFP4", "modelopt_fp4")
+            and quant_config.hybrid_attn_quant_method == "FP8_PER_BLOCK"
+            and not quant_config.mixed_attention
+            and _is_fp4_weight_excluded(quant_config, src_weight_info)
+            and not any(
+                w.name.startswith(("mtp.", "model.mtp."))
+                for w in src_weight_info.weights
+            )
+        ):
+            return True
+        return False
 
     @staticmethod
     def _get_scale_dtype(scale_fmt: Optional[str]) -> torch.dtype:
@@ -359,13 +376,13 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     ):
         kernel: WeightModule
         scale: WeightModule
-        self.group_size = quant_config.group_size()
-        self.scale_dtype = self._get_scale_dtype(
-            getattr(quant_config, "scale_fmt", None)
+        self.group_size = (
+            Fp8BlockWiseQuantConfig.DEFAULT_FP8_QUANT_BLOCK_SIZE
+            if quant_config.get_method() in ("W4A8_MXFP4", "modelopt_fp4")
+            else quant_config.group_size()
         )
-        self.qs_suffix = self._get_scale_suffix(
-            getattr(quant_config, "scale_fmt", None)
-        )
+        self.scale_dtype = self._get_scale_dtype(quant_config.scale_fmt)
+        self.qs_suffix = self._get_scale_suffix(quant_config.scale_fmt)
         if src_weight_info.name == W.attn_qkv_w:
             kernel, scale = self._get_qkv_quant_weight(src_weight_info, self.group_size)
         elif src_weight_info.name == W.attn_o_w:

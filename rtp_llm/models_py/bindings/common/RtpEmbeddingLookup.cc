@@ -32,6 +32,18 @@ void embedding(at::Tensor&               output,
     auto       tensor_data_or_null = [](const std::optional<at::Tensor>& t) -> const int* {
         return (t.has_value() && t.value().defined() && t.value().numel() > 0) ? t.value().data_ptr<int>() : nullptr;
     };
+    // MM hardening: image positions of multimodal-expanded input_ids carry
+    // feature hashes, not token ids; consumers must pass text_tokens_mask. A
+    // mask shorter than the token rows would silently read OOB in the kernel.
+    if (text_tokens_mask.has_value() && text_tokens_mask->defined() && text_tokens_mask->numel() > 0) {
+        CHECK_INPUT(text_tokens_mask.value());
+        CHECK_EQ(text_tokens_mask->device(), device);
+        CHECK_DIM(1, text_tokens_mask.value());
+        CHECK_EQ(text_tokens_mask->numel(), input.size(0));  // mask must cover every token row
+    }
+    if (tokens == 0) {
+        return;
+    }
     auto* pos_ptr  = tensor_data_or_null(position_ids);
     auto* type_ptr = tensor_data_or_null(token_type_ids);
     auto* mask_ptr = tensor_data_or_null(text_tokens_mask);
@@ -96,6 +108,12 @@ void embeddingBert(at::Tensor& output,
     const int hidden_size = weight.size(1);
     CHECK_EQ(output.size(0), tokens);
     CHECK_EQ(output.size(1), hidden_size);
+    // Position/type tables must be as wide as the (possibly replicated) token table.
+    CHECK_EQ(position_encoding.size(1), hidden_size);
+    CHECK_EQ(token_type_embedding.size(1), hidden_size);
+    if (tokens == 0) {
+        return;
+    }
     StreamType stream = GET_CURRENT_STREAM();
 
     DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FP16(weight.scalar_type(), c_type, [&] {

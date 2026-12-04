@@ -14,6 +14,17 @@ py_test (
     tags = ["L20_CU13"],
 )
 
+py_test(
+    name = "embeding_cache_unit_test",
+    srcs = ["embeding_test.py"],
+    main = "embeding_test.py",
+    args = ["EmbeddingCacheUnitTest"],
+    deps = py_test_deps,
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+    timeout = "short",
+)
+
 py_test (
     name = "multimodal_embedding_test",
     srcs = ["multimodal_embedding_test.py"],
@@ -73,4 +84,12 @@ models_py_test(
     name = "fp8_dense_gemv_test",
     src = "fp8_dense_gemv_test.py",
     gpu = "RTX_5000_PRO_CU13",
+)
+
+py_test(
+    name = "lm_head_module_test",
+    srcs = ["lm_head_module_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )

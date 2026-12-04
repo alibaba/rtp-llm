@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 import torch.distributed
@@ -33,6 +33,12 @@ _group_map: Dict[Union[Group, str], torch.distributed.ProcessGroup] = {}
 _parallelism_config: Optional[ParallelismConfig] = None
 _initialized: bool = False  # Track if we've initialized (to prevent double init)
 _cpu_tp_broadcaster_base_path: Optional[str] = None
+
+
+def get_cpu_tp_broadcaster_base_path() -> Optional[str]:
+    return _cpu_tp_broadcaster_base_path
+
+
 _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
@@ -72,6 +78,25 @@ def _get_all_reduce_module():
     return _all_reduce_module
 
 
+def _make_nccl_pg_options(backend: str):
+    if backend != "nccl" or not torch.cuda.is_available():
+        return None
+    try:
+        from torch.distributed import ProcessGroupNCCL
+        opts_cls = ProcessGroupNCCL.Options
+    except (ImportError, AttributeError):
+        return None
+    try:
+        return opts_cls(is_high_priority_stream=True)
+    except TypeError:
+        try:
+            opts = opts_cls()
+            opts.is_high_priority_stream = True
+            return opts
+        except AttributeError:
+            return None
+
+
 def _tp_group_is_single_node(parallelism_config: ParallelismConfig) -> bool:
     # PP stages can start partway through a node, so TP size alone does not
     # establish locality. Every member must make the same transport choice.
@@ -90,14 +115,24 @@ def _init_all_reduce(
     if parallelism_config.tp_size <= 1:
         collective_config.validate_topology(parallelism_config)
         return
+    tp_group = _get_group(Group.TP)
+    dev = torch.device("cuda", parallelism_config.local_rank)
     module = _get_all_reduce_module()
     module.init_all_reduce(
-        _get_group(Group.TP),
-        torch.device("cuda", parallelism_config.local_rank),
+        tp_group,
+        dev,
         parallelism_config,
         collective_config,
     )
     _canonical_p2p = module.get_canonical_p2p()
+    if _tp_group_is_single_node(parallelism_config):
+        from rtp_llm.models_py.distributed.lamport_fused_ar_quant import init_lamport_fused_ar, lamport_fused_ar_norm_quant_enabled
+        from rtp_llm.models_py.distributed.nvlink_fused_ar import init_nvlink_fused_ar
+
+        tp_rank, tp_size = parallelism_config.tp_rank, parallelism_config.tp_size
+        init_nvlink_fused_ar(tp_group, dev, tp_rank, tp_size)
+        if lamport_fused_ar_norm_quant_enabled(dev):
+            init_lamport_fused_ar(tp_group, dev, tp_rank, tp_size)
 
 
 def _make_cpu_tp_broadcaster_base_path(
@@ -268,6 +303,7 @@ def init_distributed_environment(
     infinite_timeout = timedelta(days=36500)
 
     # WORLD (global group) - initialized via init_process_group
+    pg_options = _make_nccl_pg_options(backend)
     torch.distributed.init_process_group(
         backend=backend,
         init_method=f"tcp://{ip}:{port}",
@@ -275,6 +311,7 @@ def init_distributed_environment(
         rank=world_rank,
         # device_id=torch.device(f"cuda:{local_rank}"), # https://github.com/pytorch/pytorch/pull/149144
         timeout=infinite_timeout,
+        **({"pg_options": pg_options} if pg_options is not None else {}),
     )
     torch.distributed.barrier(group=torch.distributed.group.WORLD)
     _group_map[Group.WORLD] = torch.distributed.group.WORLD
@@ -321,29 +358,35 @@ def _create_process_groups(
 
     # Singleton TP/DP groups in a larger WORLD still need their own communicator.
     # All ranks create subgroups in the same order; only members store them.
-    if world_size != dp_size:
+    if world_size != dp_size or dp_size > 1:
         # DP group: ranks with the same (pp_rank, tp_rank).
         for dp_ranks in layout.groups(Group.DP):
             first = layout.coord_of(dp_ranks[0])
-            logging.info(
-                f"[rank: {world_rank}] Creating DP group for pp_rank {first.pp}, "
-                f"tp_rank {first.tp} with ranks: {dp_ranks}"
-            )
-            dp_group = torch.distributed.new_group(
-                ranks=dp_ranks,
-                backend=backend,
-                timeout=timedelta(days=36500),
-            )
-            if world_rank in dp_ranks:
-                group_key = Group.DP.name + str(first.pp * tp_size + first.tp)
-                _group_map[group_key] = dp_group
+            if world_size != dp_size:
                 logging.info(
-                    f"[rank: {world_rank}] Stored DP group with key: {group_key} {dp_group} with ranks: {dp_ranks}"
+                    f"[rank: {world_rank}] Creating DP group for pp_rank {first.pp}, "
+                    f"tp_rank {first.tp} with ranks: {dp_ranks}"
                 )
-            torch.distributed.barrier()
+                dp_group = torch.distributed.new_group(
+                    ranks=dp_ranks,
+                    backend=backend,
+                    timeout=timedelta(days=36500),
+                )
+                if world_rank in dp_ranks:
+                    group_key = Group.DP.name + str(first.pp * tp_size + first.tp)
+                    _group_map[group_key] = dp_group
+                    logging.info(
+                        f"[rank: {world_rank}] Stored DP group with key: {group_key} {dp_group} with ranks: {dp_ranks}"
+                    )
+                torch.distributed.barrier()
+            if dp_size > 1:
+                dp_gloo_group = torch.distributed.new_group(ranks=dp_ranks, backend="gloo", timeout=timedelta(days=36500))
+                if world_rank in dp_ranks:
+                    _group_map[Group.DP.name + str(first.pp * tp_size + first.tp) + "_gloo"] = dp_gloo_group
 
     if world_size != tp_size:
         # TP group: ranks with the same (pp_rank, dp_rank).
+        tp_pg_options = _make_nccl_pg_options(backend)
         for tp_ranks in layout.groups(Group.TP):
             first = layout.coord_of(tp_ranks[0])
             logging.info(
@@ -354,6 +397,7 @@ def _create_process_groups(
                 ranks=tp_ranks,
                 backend=backend,
                 timeout=timedelta(days=36500),
+                **({"pg_options": tp_pg_options} if tp_pg_options is not None else {}),
             )
             if world_rank in tp_ranks:
                 group_key = Group.TP.name + str(first.pp * dp_size + first.dp)
@@ -537,6 +581,13 @@ def _register_process_groups_to_cpp():
         if pg_world is not None:
             mode_to_group[_CPP_PARALLEL_MODE_DP] = pg_world
 
+    dp_gloo_key = (
+        Group.DP.name + str(my_coord.pp * _parallelism_config.tp_size + my_coord.tp) + "_gloo"
+        if (_parallelism_config is not None and _parallelism_config.dp_size > 1 and my_coord is not None)
+        else ""
+    )
+    dp_cpu_group = _group_map[dp_gloo_key] if (dp_gloo_key and dp_gloo_key in _group_map) else None
+
     p2p_groups: Dict[str, torch.distributed.ProcessGroup] = {}
     if _parallelism_config is not None and _parallelism_config.pp_size > 1:
         pp_group = _get_group(Group.PP)
@@ -603,6 +654,13 @@ def _register_process_groups_to_cpp():
         Returns:
             The reduced tensor (dest if provided, otherwise tensor).
         """
+        if mode == _CPP_PARALLEL_MODE_DP and not tensor.is_cuda and (dest is None or not dest.is_cuda) and dp_cpu_group is not None and dp_cpu_group.size() >= 2:
+            target = dest if dest is not None else tensor
+            if dest is not None:
+                target.copy_(tensor)
+            reduce_op = _REDUCE_OPS[op] if op in _REDUCE_OPS else torch.distributed.ReduceOp.SUM
+            torch.distributed.all_reduce(target, op=reduce_op, group=dp_cpu_group)
+            return target
         pg = mode_to_group.get(mode)
         if pg is None or pg.size() < 2:
             if dest is None:
@@ -831,6 +889,14 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
+    from rtp_llm.models_py.distributed.nvlink_fused_ar import destroy_nvlink_fused_ar
+
+    destroy_nvlink_fused_ar()
+    from rtp_llm.models_py.distributed.lamport_fused_ar_quant import (
+        destroy_lamport_fused_ar,
+    )
+
+    destroy_lamport_fused_ar()
 
     try:
         import librtp_compute_ops
@@ -875,8 +941,8 @@ def _get_group(
 
     Args:
         group: Group type (DP, TP, STAGE, PP, or WORLD)
-        cpu_backend: Only valid for Group.PP; selects the gloo twin group
-            used for CPU-object transport.
+        cpu_backend: Valid for Group.PP and Group.DP; selects the gloo twin
+            group used for CPU-object or CPU control-flag transport.
 
     Returns:
         Process group for the specified group type
@@ -885,8 +951,8 @@ def _get_group(
         RuntimeError: If distributed environment is not explicitly initialized
         ValueError: If group type is invalid
     """
-    if cpu_backend and group != Group.PP:
-        raise ValueError("cpu_backend is only supported for the PP group")
+    if cpu_backend and group not in (Group.PP, Group.DP):
+        raise ValueError("cpu_backend is only supported for PP and DP groups")
     global _parallelism_config, _initialized
 
     if not torch.distributed.is_initialized() or not _initialized:
@@ -903,9 +969,11 @@ def _get_group(
     world_size = _parallelism_config.world_size
     if group == Group.PP and pp_size == 1:
         raise ValueError("PP process groups require pp_size > 1")
+    if group == Group.DP and cpu_backend and dp_size == 1:
+        raise ValueError("DP CPU process groups require dp_size > 1")
     rank = torch.distributed.get_rank()
     needs_key = (
-        (group == Group.DP and world_size != dp_size)
+        (group == Group.DP and (world_size != dp_size or (cpu_backend and dp_size > 1)))
         or (group == Group.TP and world_size != tp_size)
         or (group == Group.PP and pp_size > 1)
         or (group == Group.STAGE and pp_size > 1)
@@ -915,6 +983,8 @@ def _get_group(
         coord = layout.coord_of(rank)
         if group == Group.DP:
             group_key = Group.DP.name + str(coord.pp * tp_size + coord.tp)
+            if cpu_backend:
+                group_key = group_key + "_gloo"
         elif group == Group.TP:
             group_key = Group.TP.name + str(coord.pp * dp_size + coord.dp)
         elif group == Group.STAGE:
@@ -1025,6 +1095,35 @@ def all_reduce(
         target, op=torch.distributed.ReduceOp.SUM, group=process_group
     )
     return target
+
+
+def _flashinfer_ar_rmsnorm_comm(tensor: torch.Tensor, residual: Optional[torch.Tensor], rms_gamma: Optional[torch.Tensor], group: Group) -> Any:
+    if group != Group.TP or residual is None or rms_gamma is None or torch.version.hip is not None or _canonical_p2p is not None:
+        return None
+    rocm_rccl = _get_rocm_rccl()
+    if rocm_rccl is not None and rocm_rccl.should_use_capture_collectives(True):
+        return None
+    if not (tensor.is_cuda and residual.is_cuda and rms_gamma.is_cuda and tensor.dtype == residual.dtype == rms_gamma.dtype == torch.bfloat16
+            and tensor.ndim == 2 and residual.shape == tensor.shape and rms_gamma.shape == (tensor.shape[1],)
+            and tensor.is_contiguous() and residual.is_contiguous() and rms_gamma.is_contiguous()):
+        return None
+    comm = _get_all_reduce_module().get_all_reduce()
+    if comm is None or not comm.supports_residual_rmsnorm or (torch.cuda.is_current_stream_capturing() and comm._workspace is None):
+        return None
+    return comm if comm.should_use_residual_rmsnorm(tensor) else None
+
+
+def can_all_reduce_residual_rmsnorm(tensor: torch.Tensor, residual: Optional[torch.Tensor], rms_gamma: Optional[torch.Tensor], group: Group) -> bool:
+    return _flashinfer_ar_rmsnorm_comm(tensor, residual, rms_gamma, group) is not None
+
+
+def all_reduce_residual_rmsnorm(tensor: torch.Tensor, residual: torch.Tensor, rms_gamma: torch.Tensor, rms_eps: float = 1e-6, group: Group = Group.TP) -> tuple[torch.Tensor, torch.Tensor]:
+    if (comm := _flashinfer_ar_rmsnorm_comm(tensor, residual, rms_gamma, group)) is not None:
+        return comm.all_reduce_residual_rmsnorm(tensor, residual, rms_gamma, rms_eps=rms_eps)
+    reduced = all_reduce(tensor, group=group)
+    import flashinfer
+    flashinfer.norm.fused_add_rmsnorm(reduced, residual, rms_gamma, eps=rms_eps)
+    return reduced, residual
 
 
 def _all_gather_impl(

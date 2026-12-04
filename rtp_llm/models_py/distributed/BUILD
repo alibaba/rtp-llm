@@ -15,6 +15,8 @@ py_library(
         "flashinfer_all_reduce.py",
         "flashinfer_ipc_all_reduce.py",
         "all_reduce.py",
+        "nvlink_fused_ar.py",
+        "lamport_fused_ar_quant.py",
         "rocm_rccl.py",
         "symm_mem.py",
     ],

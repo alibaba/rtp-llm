@@ -16,6 +16,7 @@ from flashinfer.page import append_paged_kv_cache
 from rtp_llm.models_py.distributed.collective_torch import Group, all_gather_into
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
     get_py_flashinfer_workspace_buffer,
+    plan_flashinfer_wrapper_with_workspace_growth,
     release_py_flashinfer_workspace_buffer,
 )
 from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig
@@ -355,17 +356,21 @@ class PCPFusedPagedAttnOp:
         qo_indptr, kv_indptr, page_indices, last_page_lengths = (
             geometry.paged_plan_tensors(attention_inputs.kv_cache_kernel_block_id)
         )
-        self.paged_wrapper.plan(
-            qo_indptr=qo_indptr,
-            paged_kv_indptr=kv_indptr,
-            paged_kv_indices=page_indices,
-            paged_kv_last_page_len=last_page_lengths,
-            num_qo_heads=self.num_qo_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim_qk=self.head_dim,
-            page_size=self.seq_size_per_block,
-            causal=True,
-            q_data_type=self.dtype,
+        self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.paged_wrapper,
+            self.workspace_buffer,
+            lambda: self.paged_wrapper.plan(
+                qo_indptr=qo_indptr,
+                paged_kv_indptr=kv_indptr,
+                paged_kv_indices=page_indices,
+                paged_kv_last_page_len=last_page_lengths,
+                num_qo_heads=self.num_qo_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim_qk=self.head_dim,
+                page_size=self.seq_size_per_block,
+                causal=True,
+                q_data_type=self.dtype,
+            ),
         )
         return params
 

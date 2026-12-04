@@ -114,6 +114,66 @@ class TestPyFlashinferWorkspacePlanning(unittest.TestCase):
                 )
             )
 
+    def _clear_cpu_workspace_state(self) -> None:
+        cpu_dev = torch.device("cpu")
+        with py_flashinfer_mha._g_py_flashinfer_pool_lock:
+            py_flashinfer_mha._g_py_flashinfer_min_workspace_bytes.pop(cpu_dev, None)
+            for k in [k for k in py_flashinfer_mha._g_py_flashinfer_workspace_pool if k[0] == cpu_dev]:
+                py_flashinfer_mha._g_py_flashinfer_workspace_pool.pop(k, None)
+
+    def test_plan_grows_float_and_int_workspace_and_respects_allow_growth(self) -> None:
+        self._clear_cpu_workspace_state()
+        try:
+            ws = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu")
+
+            class FakeWrapper:
+                def __init__(self, float_buf: torch.Tensor) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = torch.empty(4 * 1024 * 1024, dtype=torch.uint8, device="cpu")
+                    self.reset_calls = 0
+
+                def reset_workspace_buffer(self, float_buf: torch.Tensor, int_buf: torch.Tensor) -> None:
+                    self._float_workspace_buffer, self._int_workspace_buffer = float_buf, int_buf
+                    self.reset_calls += 1
+
+            w1, w2 = FakeWrapper(ws), FakeWrapper(ws)
+            calls = 0
+
+            def fake_float_plan() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("Buffer overflow when allocating memory for batch_prefill_tmp_v with size 147849216 and alignment 16, but only 134217728 bytes available in AlignedAllocator.")
+
+            new_ws = py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(w1, ws, fake_float_plan, sibling_wrappers=(w2,))
+            self.assertEqual((calls, new_ws.numel(), w1.reset_calls, w2.reset_calls), (2, 256 * 1024 * 1024, 1, 1))
+            no_growth_calls = 0
+
+            def no_growth_plan() -> None:
+                nonlocal no_growth_calls
+                no_growth_calls += 1
+                raise RuntimeError("Buffer overflow when allocating memory for batch_prefill_tmp_v with size 147849216 and alignment 16, but only 134217728 bytes available in AlignedAllocator.")
+
+            w_no_growth = FakeWrapper(ws)
+            with self.assertRaises(RuntimeError):
+                py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(w_no_growth, ws, no_growth_plan, allow_growth=False)
+            self.assertEqual((no_growth_calls, w_no_growth.reset_calls), (1, 0))
+
+            int_calls = 0
+
+            def fake_int_plan() -> None:
+                nonlocal int_calls
+                int_calls += 1
+                if int_calls == 1:
+                    raise RuntimeError("Buffer overflow when allocating memory for batch_prefill_merge_indptr with size 1048576 and alignment 16, but only 524288 bytes available in AlignedAllocator.")
+
+            w_tgt, w_sib = FakeWrapper(ws), FakeWrapper(ws)
+            py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(w_tgt, ws, fake_int_plan, sibling_wrappers=(w_sib,))
+            self.assertGreater(w_tgt._int_workspace_buffer.numel(), 4 * 1024 * 1024)
+            self.assertEqual(w_sib.reset_calls, 0)
+        finally:
+            self._clear_cpu_workspace_state()
+
 
 class PageMetadata(NamedTuple):
     page_indptr: List[int]

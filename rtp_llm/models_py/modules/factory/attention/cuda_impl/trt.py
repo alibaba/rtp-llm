@@ -8,12 +8,16 @@ except (ImportError, AttributeError):
     trtllm_fmha_v2_prefill = None
 
 from rtp_llm.models_py.modules.factory.attention import common
+from rtp_llm.models_py.modules.factory.attention.cuda_impl.sm90_fp8_prefill_fmha import (
+    SM90FP8RaggedPrefillOp,
+    should_use_sm90_fp8_prefill,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.utils import (
     is_cuda_12_9_or_later,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.models_py.utils.arch import is_sm12x, is_sm90
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
+from rtp_llm.ops import AttentionConfigs, FMHAConfig, KvCacheDataType, ParallelismConfig, RopeStyle
 from rtp_llm.ops.compute_ops import (
     FusedRopeKVCachePrefillOpQKVOut,
     FusedRopeKVCachePrefillOpQOut,
@@ -441,19 +445,29 @@ class FlashInferTRTLLMFMHAv2PagedPrefillImpl(FMHAImplBase):
 class FlashInferTRTLLMFMHAv2PrefillImpl(FMHAImplBase):
     """Non-paged prefill selecting packed MHA or contiguous GQA input."""
 
+    accepts_fmha_config = True
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
         attn_inputs: PyAttentionInputs,
         parallelism_config: Optional[ParallelismConfig] = None,
+        fmha_config: Optional[FMHAConfig] = None,
     ) -> None:
+        self.attn_configs = attn_configs
         self.need_rope = attn_configs.rope_config.style != RopeStyle.No
-        self.fmha_impl = TRTLLMFMHAv2PrefillOp(attn_configs)
         self.rope_kvcache_impl = FusedRopeKVCachePrefillOpQKVOut(attn_configs)
         self.attn_inputs = attn_inputs
-        self.fmha_params = self.fmha_impl.prepare(attn_inputs)
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
+        self._sm90_fp8_op: Optional[SM90FP8RaggedPrefillOp] = None
+        if should_use_sm90_fp8_prefill(attn_configs, attn_inputs, fmha_config=fmha_config):
+            self.fmha_impl = self.fmha_params = None
+            self._sm90_fp8_op = SM90FP8RaggedPrefillOp(attn_configs)
+            self._sm90_fp8_op.prepare(attn_inputs)
+        else:
+            self.fmha_impl = TRTLLMFMHAv2PrefillOp(attn_configs)
+            self.fmha_params = self.fmha_impl.prepare(attn_inputs)
 
     @classmethod
     def support(
@@ -475,10 +489,14 @@ class FlashInferTRTLLMFMHAv2PrefillImpl(FMHAImplBase):
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
         )
+        if self._sm90_fp8_op is not None:
+            return self._sm90_fp8_op.forward(fmha_input)
+        assert self.fmha_impl is not None
         return self.fmha_impl.forward(fmha_input, kv_cache, self.fmha_params)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
-        self.fmha_impl.prepare_cuda_graph(self.fmha_params)
+        if self.fmha_impl is not None:
+            self.fmha_impl.prepare_cuda_graph(self.fmha_params)
         new_kv_cache_offset = self.rope_kvcache_impl.prepare(
             attn_inputs
         ).kv_cache_offset
@@ -490,8 +508,13 @@ class FlashInferTRTLLMFMHAv2PrefillImpl(FMHAImplBase):
                 self.rope_params.kv_cache_offset, new_kv_cache_offset
             )
 
+    def support_cuda_graph(self) -> bool:
+        return self._sm90_fp8_op is None
+
     def supports_generation_prefill_cuda_graph(self) -> bool:
-        configs = self.fmha_impl.attn_configs
+        if self._sm90_fp8_op is not None:
+            return False
+        configs = self.attn_configs
         return (
             (is_sm90() or is_sm12x())
             and configs.dtype == torch.bfloat16

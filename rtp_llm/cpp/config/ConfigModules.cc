@@ -105,6 +105,7 @@ std::string FMHAConfig::to_string() const {
         << "use_aiter_pa: " << use_aiter_pa << "\n"
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
+        << "enable_sm90_fp8_prefill: " << enable_sm90_fp8_prefill << "\n"
         << "absorb_opt_len: " << absorb_opt_len << "\n"
         << "deterministic_gemm: " << deterministic_gemm << "\n";
     return oss.str();

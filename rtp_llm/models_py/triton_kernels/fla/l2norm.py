@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from rtp_llm.models_py.triton_kernels.fla.index import fast_launch_triton_kernel
 from rtp_llm.models_py.triton_kernels.fla.utils import input_guard
 
 BT_LIST = [8, 16, 32, 64, 128]
@@ -26,11 +27,11 @@ def l2norm_fwd_kernel1(
     BD: tl.constexpr,
     eps,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
-    cols = tl.arange(0, BD)
+    cols = tl.arange(0, BD).to(tl.int64)
     mask = cols < D
     b_x = tl.load(x + cols, mask=mask, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=0)
@@ -41,67 +42,24 @@ def l2norm_fwd_kernel1(
     tl.store(y + cols, b_y, mask=mask)
 
 
-@triton.jit
-def fused_l2norm_qk_kernel_small(
-    q,
-    k,
-    q_out,
-    k_out,
-    eps,
-    T,
-    D,
-    BT: tl.constexpr,
-    BD: tl.constexpr,
-):
-    i_t = tl.program_id(0)
-
-    rows = i_t * BT + tl.arange(0, BT)
-    cols = tl.arange(0, BD)
-    row_mask = rows < T
-    col_mask = cols < D
-    mask = row_mask[:, None] & col_mask[None, :]
-    offs = rows[:, None] * D + cols[None, :]
-
+@triton.jit(do_not_specialize=["T"])
+def fused_l2norm_qk_kernel_small(q, k, q_out, k_out, eps, T, D, BT: tl.constexpr, BD: tl.constexpr):
+    rows, cols = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT).to(tl.int64), tl.arange(0, BD).to(tl.int64)
+    mask, offs = (rows < T)[:, None] & (cols < D)[None, :], rows[:, None] * D + cols[None, :]
     b_q = tl.load(q + offs, mask=mask, other=0.0).to(tl.float32)
-    b_q_var = tl.sum(b_q * b_q, axis=1)
-    b_q_rstd = tl.math.rsqrt(b_q_var + eps)
-    b_q_out = b_q * b_q_rstd[:, None]
-    tl.store(q_out + offs, b_q_out.to(q_out.dtype.element_ty), mask=mask)
-
+    tl.store(q_out + offs, (b_q * tl.math.rsqrt(tl.sum(b_q * b_q, axis=1) + eps)[:, None]).to(q_out.dtype.element_ty), mask=mask)
     b_k = tl.load(k + offs, mask=mask, other=0.0).to(tl.float32)
-    b_k_var = tl.sum(b_k * b_k, axis=1)
-    b_k_rstd = tl.math.rsqrt(b_k_var + eps)
-    b_k_out = b_k * b_k_rstd[:, None]
-    tl.store(k_out + offs, b_k_out.to(k_out.dtype.element_ty), mask=mask)
+    tl.store(k_out + offs, (b_k * tl.math.rsqrt(tl.sum(b_k * b_k, axis=1) + eps)[:, None]).to(k_out.dtype.element_ty), mask=mask)
 
 
 @triton.jit
-def fused_l2norm_qk_kernel(
-    q,
-    k,
-    q_out,
-    k_out,
-    D,
-    BD: tl.constexpr,
-    eps,
-):
-    i_t = tl.program_id(0)
-
-    cols = tl.arange(0, BD)
-    mask = cols < D
-    offs = i_t * D + cols
-
+def fused_l2norm_qk_kernel(q, k, q_out, k_out, D, BD: tl.constexpr, eps):
+    cols = tl.arange(0, BD).to(tl.int64)
+    mask, offs = cols < D, tl.program_id(0).to(tl.int64) * D + cols
     b_q = tl.load(q + offs, mask=mask, other=0.0).to(tl.float32)
-    b_q_var = tl.sum(b_q * b_q, axis=0)
-    b_q_rstd = tl.math.rsqrt(b_q_var + eps)
-    b_q_out = b_q * b_q_rstd
-    tl.store(q_out + offs, b_q_out.to(q_out.dtype.element_ty), mask=mask)
-
+    tl.store(q_out + offs, (b_q * tl.math.rsqrt(tl.sum(b_q * b_q, axis=0) + eps)).to(q_out.dtype.element_ty), mask=mask)
     b_k = tl.load(k + offs, mask=mask, other=0.0).to(tl.float32)
-    b_k_var = tl.sum(b_k * b_k, axis=0)
-    b_k_rstd = tl.math.rsqrt(b_k_var + eps)
-    b_k_out = b_k * b_k_rstd
-    tl.store(k_out + offs, b_k_out.to(k_out.dtype.element_ty), mask=mask)
+    tl.store(k_out + offs, (b_k * tl.math.rsqrt(tl.sum(b_k * b_k, axis=0) + eps)).to(k_out.dtype.element_ty), mask=mask)
 
 
 # @triton.autotune(
@@ -123,7 +81,7 @@ def l2norm_fwd_kernel(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     p_x_i0 = tl.arange(0, BT).to(tl.int64) + (i_t * BT)
     p_x_m0 = (p_x_i0 >= 0) & (p_x_i0 < (T))
     p_x_i1 = tl.arange(0, BD).to(tl.int64) + (0)
@@ -193,67 +151,77 @@ def l2norm_fwd(
     return y.view(x_shape_og)
 
 
-def fused_l2norm_qk(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    eps: float = 1e-6,
-    output_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    assert (
-        q.shape == k.shape
-    ), f"fused_l2norm_qk expects q and k to share shape, got {q.shape} vs {k.shape}"
-    assert (
-        q.dtype == k.dtype
-    ), f"fused_l2norm_qk expects q and k to share dtype, got {q.dtype} vs {k.dtype}"
-    shape_og = q.shape
-    q_flat = q.reshape(-1, q.shape[-1])
-    k_flat = k.reshape(-1, k.shape[-1])
+@triton.jit(do_not_specialize=["M", "stride_row"])
+def fused_scatter_qkv_l2norm_kernel(
+    src_ptr, q_ptr, k_ptr, v_ptr, M, stride_row: tl.int64, eps,
+    HG: tl.constexpr, H: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr, BT: tl.constexpr, G: tl.constexpr,
+):
+    i_m, i_g = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    rows = i_m * BT + tl.arange(0, BT).to(tl.int64)
+    row_mask, cols_k, cols_v = rows < M, tl.arange(0, BK).to(tl.int64), tl.arange(0, BV).to(tl.int64)
+    src_row_base = src_ptr + rows[:, None] * stride_row
+    mask_qk, q_dst_offs = row_mask[:, None] & (cols_k < K)[None, :], (rows[:, None] * HG + i_g) * K + cols_k[None, :]
+    b_q = tl.load(src_row_base + (i_g * K + cols_k[None, :]), mask=mask_qk, other=0.0).to(tl.float32)
+    tl.store(q_ptr + q_dst_offs, (b_q * tl.math.rsqrt(tl.sum(b_q * b_q, axis=1) + eps)[:, None]).to(q_ptr.dtype.element_ty), mask=mask_qk)
+    b_k = tl.load(src_row_base + ((HG + i_g) * K + cols_k[None, :]), mask=mask_qk, other=0.0).to(tl.float32)
+    tl.store(k_ptr + q_dst_offs, (b_k * tl.math.rsqrt(tl.sum(b_k * b_k, axis=1) + eps)[:, None]).to(k_ptr.dtype.element_ty), mask=mask_qk)
+    mask_v, v_src_base = row_mask[:, None] & (cols_v < V)[None, :], 2 * HG * K
+    for part in tl.static_range(G):
+        i_hv = i_g * G + part
+        b_v = tl.load(src_row_base + (v_src_base + i_hv * V + cols_v[None, :]), mask=mask_v, other=0.0)
+        tl.store(v_ptr + (rows[:, None] * H + i_hv) * V + cols_v[None, :], b_v, mask=mask_v)
+
+
+def _align_mask4(*tensors: torch.Tensor) -> int:
+    return sum(int((t.data_ptr() & 15) == 0) << i for i, t in enumerate(tensors))
+
+
+def fused_scatter_qkv_l2norm(
+    mixed_qkv: torch.Tensor, num_k_heads: int, num_v_heads: int, head_k_dim: int, head_v_dim: int,
+    eps: float = 1e-6, block_t: int | None = None, num_warps: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split packed [Q|K|V] (M, 2*Hg*K + H*V) and L2-normalize Q and K in one pass."""
+    M = mixed_qkv.shape[0]
+    assert mixed_qkv.dim() == 2 and mixed_qkv.stride(1) == 1 and num_k_heads > 0 and num_v_heads % num_k_heads == 0
+    assert mixed_qkv.shape[1] == 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+    dtype, device = mixed_qkv.dtype, mixed_qkv.device
+    q = torch.empty((1, M, num_k_heads, head_k_dim), dtype=dtype, device=device)
+    k = torch.empty((1, M, num_k_heads, head_k_dim), dtype=dtype, device=device)
+    v = torch.empty((1, M, num_v_heads, head_v_dim), dtype=dtype, device=device)
+    if M == 0:
+        return q, k, v
+    BK, BV, BT = triton.next_power_of_2(head_k_dim), triton.next_power_of_2(head_v_dim), (block_t if block_t is not None else 4)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    cache_key = ("fused_scatter_qkv_l2norm", dev_idx, dtype, num_k_heads, num_v_heads, head_k_dim, head_v_dim, eps, BT, num_warps, _align_mask4(mixed_qkv, q, k, v))
+    fast_launch_triton_kernel(
+        fused_scatter_qkv_l2norm_kernel, cache_key, (M + BT - 1) // BT, num_k_heads, 1, stream,
+        (mixed_qkv, q, k, v, M, mixed_qkv.stride(0), eps, num_k_heads, num_v_heads, head_k_dim, head_v_dim, BK, BV, BT, num_v_heads // num_k_heads),
+        num_warps=num_warps, num_stages=1,
+    )
+    return q, k, v
+
+
+def fused_l2norm_qk(q: torch.Tensor, k: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    assert q.shape == k.shape and q.dtype == k.dtype
+    shape_og, q_flat, k_flat = q.shape, q.contiguous().reshape(-1, q.shape[-1]), k.contiguous().reshape(-1, k.shape[-1])
     tokens, hidden_dim = q_flat.shape
-
-    if output_dtype is None:
-        q_out = torch.empty_like(q_flat)
-        k_out = torch.empty_like(k_flat)
-    else:
-        q_out = torch.empty_like(q_flat, dtype=output_dtype)
-        k_out = torch.empty_like(k_flat, dtype=output_dtype)
+    out_dtype = output_dtype or q_flat.dtype
+    q_out, k_out = torch.empty_like(q_flat, dtype=out_dtype), torch.empty_like(k_flat, dtype=out_dtype)
     assert q_out.stride(-1) == 1 and k_out.stride(-1) == 1
-
-    MAX_FUSED_SIZE = 65536 // q.element_size()
-    BLOCK_D = min(MAX_FUSED_SIZE, triton.next_power_of_2(hidden_dim))
+    BLOCK_D = min(65536 // q.element_size(), triton.next_power_of_2(hidden_dim))
     if hidden_dim > BLOCK_D:
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
-
-    # tokens, hidden_dim are runtime args of the BT-tiled kernel, so no recompile across batches.
-    # BT-tiled is ~8x faster than the per-row kernel for prefill (tokens>>1) since the
-    # per-row path uses 512 threads to process hidden_dim<=512 elements (under-utilized).
     if hidden_dim <= 512:
-        BT = 8
-        fused_l2norm_qk_kernel_small[(triton.cdiv(tokens, BT),)](
-            q_flat,
-            k_flat,
-            q_out,
-            k_out,
-            eps,
-            tokens,
-            hidden_dim,
-            BT=BT,
-            BD=BLOCK_D,
-            num_warps=2,
-            num_stages=1,
+        BT, dev = 8, q_flat.device
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        cache_key = ("fused_l2norm_qk_small", dev_idx, q_flat.dtype, q_out.dtype, hidden_dim, BLOCK_D, eps, BT, _align_mask4(q_flat, k_flat, q_out, k_out))
+        fast_launch_triton_kernel(
+            fused_l2norm_qk_kernel_small, cache_key, triton.cdiv(tokens, BT), 1, 1, torch.cuda.current_stream(dev_idx).cuda_stream,
+            (q_flat, k_flat, q_out, k_out, eps, tokens, hidden_dim, BT, BLOCK_D), num_warps=2, num_stages=1,
         )
     else:
-        fused_l2norm_qk_kernel[(tokens,)](
-            q_flat,
-            k_flat,
-            q_out,
-            k_out,
-            eps=eps,
-            D=hidden_dim,
-            BD=BLOCK_D,
-            num_warps=8,
-            num_stages=3,
-        )
-
+        fused_l2norm_qk_kernel[(tokens,)](q_flat, k_flat, q_out, k_out, eps=eps, D=hidden_dim, BD=BLOCK_D, num_warps=8, num_stages=3)
     return q_out.reshape(shape_og), k_out.reshape(shape_og)
 
 

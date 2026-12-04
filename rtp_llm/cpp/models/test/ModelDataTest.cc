@@ -781,4 +781,37 @@ TEST_F(ModelDataTest, testGenerationPrefillCudaGraphRejectsDistributedOrEplbMoe)
                                                        kMaskedMoeBackendSupported));
 }
 
+TEST_F(ModelDataTest, testReorderCacheRowsAvoidsHostSyncAndPreservesValues) {
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+
+    // 3-D CUDA block table: identity order returns original storage without extra copies.
+    auto block_table = torch::arange(12, cuda_i32).reshape({2, 2, 3});
+    auto same_blocks = reorderCacheRows(block_table, {0, 1}, /*block_table=*/true);
+    EXPECT_TRUE(same_blocks.is_same(block_table));
+
+    // Non-identity order reorders directly on GPU via slice + stack.
+    auto swapped_blocks = reorderCacheRows(block_table, {1, 0}, /*block_table=*/true);
+    EXPECT_TRUE(swapped_blocks.is_cuda());
+    EXPECT_EQ(swapped_blocks.sizes(), (torch::IntArrayRef{2, 2, 3}));
+    EXPECT_TRUE(torch::equal(swapped_blocks.cpu(),
+                             torch::cat({block_table.narrow(0, 1, 1), block_table.narrow(0, 0, 1)}, 0).cpu()));
+
+    // 1-D CUDA group_types: identity and non-identity reorder.
+    auto group_types = torch::tensor({10, 20}, cuda_i32);
+    EXPECT_TRUE(reorderCacheRows(group_types, {0, 1}, /*block_table=*/false).is_same(group_types));
+    auto swapped_types = reorderCacheRows(group_types, {1, 0}, /*block_table=*/false);
+    EXPECT_TRUE(swapped_types.is_cuda());
+    EXPECT_EQ(swapped_types.sizes(), (torch::IntArrayRef{2}));
+    EXPECT_TRUE(torch::equal(swapped_types.cpu(), torch::tensor({20, 10}, torch::kInt32)));
+
+    // Out-of-range row index fails cleanly instead of indexing invalid device memory.
+    EXPECT_THROW(reorderCacheRows(block_table, {2, 0}, /*block_table=*/true), RTPException);
+
+    // CPU pinned input stays pinned when reordered.
+    auto pinned_types = torch::tensor({3, 7}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    auto reordered_pinned = reorderCacheRows(pinned_types, {1, 0}, /*block_table=*/false);
+    EXPECT_TRUE(reordered_pinned.is_pinned());
+    EXPECT_TRUE(torch::equal(reordered_pinned, torch::tensor({7, 3}, torch::kInt32)));
+}
+
 }  // namespace rtp_llm

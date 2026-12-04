@@ -859,6 +859,11 @@ bool isCpuTpBroadcasterInitialized() {
     return CpuTpBroadcaster::instance().isInitialized();
 }
 
+bool isCommOpsRegistered() {
+    std::lock_guard<std::mutex> lock(g_comm_mutex);
+    return g_allreduce_fn != nullptr;
+}
+
 AllReduceOutput execAllReduce(const AllReduceParams& params) {
     py::gil_scoped_acquire gil;
     py::function           fn;

@@ -19,6 +19,7 @@ def _make_layer(
     ffn_tp_size=2,
     attn_tp_size=2,
     ep_size=1,
+    dp_size=1,
     moe_style=2,
     with_shared_expert_gate=False,
 ):
@@ -35,7 +36,7 @@ def _make_layer(
     parallelism_config = SimpleNamespace(
         ep_size=ep_size,
         dp_rank=0,
-        dp_size=1,
+        dp_size=dp_size,
         get_ffn_tp_size=lambda: ffn_tp_size,
         get_attn_tp_size=lambda: attn_tp_size,
     )
@@ -111,18 +112,21 @@ def _configure_forward(layer, *, gate_enabled=False):
 class GenericMoeInitializationTest(TestCase):
     def test_unified_decision_covers_all_predicate_terms(self):
         cases = (
-            ("pure_tp_shared_supported", True, 2, 1, 2, True),
-            ("ffn_tp_one", True, 1, 1, 2, False),
-            ("ep_mode", True, 2, 2, 2, False),
-            ("no_shared_expert", True, 2, 1, 1, False),
-            ("unsupported_router", False, 2, 1, 2, False),
+            ("pure_tp_shared_supported", True, 2, 1, 1, 2, True),
+            ("tp_equal_ep_single_dp_supported", True, 2, 2, 1, 2, True),
+            ("ffn_tp_one", True, 1, 1, 1, 2, False),
+            ("ep_gt_ffn_tp_multi_dp", True, 2, 4, 2, 2, False),
+            ("ep_mode_unsupported_router", False, 2, 2, 1, 2, False),
+            ("no_shared_expert", True, 2, 1, 1, 1, False),
+            ("unsupported_router", False, 2, 1, 1, 2, False),
         )
-        for name, supports, ffn_tp, ep_size, moe_style, expected in cases:
+        for name, supports, ffn_tp, ep_size, dp_size, moe_style, expected in cases:
             with self.subTest(name=name):
                 layer = _make_layer(
                     supports_skip_tp_allreduce=supports,
                     ffn_tp_size=ffn_tp,
                     ep_size=ep_size,
+                    dp_size=dp_size,
                     moe_style=moe_style,
                 )
                 self.assertEqual(layer.use_unified_tp_allreduce, expected)
@@ -185,8 +189,31 @@ class GenericMoeUnifiedAllreduceTest(TestCase):
         self.assertTrue(fused_moe.call_args.kwargs["skip_tp_allreduce"])
 
     @patch("rtp_llm.models_py.model_desc.generic_moe.all_reduce")
+    def test_tp_equal_ep_single_dp_unifies_routed_and_shared_reduce(
+        self, mock_all_reduce
+    ):
+        layer = _make_layer(ep_size=2, dp_size=1, supports_skip_tp_allreduce=True)
+        hidden_states, routed_output, shared_output, gate_output, fused_moe = (
+            _configure_forward(layer, gate_enabled=True)
+        )
+        expected_input = routed_output.clone()
+        expected_input.add_(torch.sigmoid(gate_output) * shared_output)
+        mock_all_reduce.side_effect = lambda tensor, group: tensor * 2
+
+        result = layer(hidden_states)
+
+        mock_all_reduce.assert_called_once()
+        reduce_input = mock_all_reduce.call_args.args[0]
+        self.assertIs(mock_all_reduce.call_args.kwargs["group"], Group.TP)
+        self.assertIs(reduce_input, routed_output)
+        torch.testing.assert_close(reduce_input, expected_input)
+        torch.testing.assert_close(result, expected_input * 2)
+        self.assertTrue(fused_moe.call_args.kwargs["skip_tp_allreduce"])
+        self.assertTrue(layer.shared_expert.call_args.kwargs["skip_allreduce"])
+
+    @patch("rtp_llm.models_py.model_desc.generic_moe.all_reduce")
     def test_ep_reduces_shared_output_only(self, mock_all_reduce):
-        layer = _make_layer(ep_size=2)
+        layer = _make_layer(ep_size=2, supports_skip_tp_allreduce=False)
         hidden_states, routed_output, shared_output, _, fused_moe = _configure_forward(
             layer
         )
@@ -202,11 +229,12 @@ class GenericMoeUnifiedAllreduceTest(TestCase):
 
     @patch("rtp_llm.models_py.model_desc.generic_moe.all_reduce")
     def test_ep_gate_is_applied_before_shared_reduce(self, mock_all_reduce):
-        layer = _make_layer(ep_size=2)
+        layer = _make_layer(ep_size=2, supports_skip_tp_allreduce=False)
         hidden_states, routed_output, shared_output, gate_output, fused_moe = (
             _configure_forward(layer, gate_enabled=True)
         )
-        expected_shared = torch.sigmoid(gate_output) * shared_output
+        expected_routed = routed_output.clone()
+        expected_shared = shared_output.clone()
         mock_all_reduce.side_effect = lambda tensor, group: tensor * 2
 
         result = layer(hidden_states)
@@ -214,7 +242,9 @@ class GenericMoeUnifiedAllreduceTest(TestCase):
         reduce_input = mock_all_reduce.call_args.args[0]
         self.assertIsNot(reduce_input, routed_output)
         torch.testing.assert_close(reduce_input, expected_shared)
-        torch.testing.assert_close(result, routed_output + expected_shared * 2)
+        torch.testing.assert_close(
+            result, expected_routed + torch.sigmoid(gate_output) * (expected_shared * 2)
+        )
         self.assertFalse(fused_moe.call_args.kwargs["skip_tp_allreduce"])
 
     @patch("rtp_llm.models_py.model_desc.generic_moe.all_reduce")
