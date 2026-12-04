@@ -140,6 +140,53 @@ class Glm54ImageEmbedding(Glm53FlashImageEmbedding):
             super().get_preprocess_params(), use_checkpoint_processor_options=True
         )
 
+    @torch.inference_mode()
+    def batched_embedding(self, data_list, mm_types, **kwargs):
+        if len(data_list) != len(mm_types):
+            raise ValueError("GLM54 media and type counts differ")
+        if len(data_list) < 2 or self._device.type != "cuda":
+            return super().batched_embedding(data_list, mm_types, **kwargs)
+
+        grids = []
+        sizes = []
+        for data in data_list:
+            grid = data[1].cpu()
+            if grid.shape != (1, 3):
+                raise ValueError("GLM Loop expects a single media grid per ViT result")
+            frames, height, width = grid[0].tolist()
+            merge = self.visual.spatial_merge_size
+            if (
+                frames <= 0
+                or height <= 0
+                or width <= 0
+                or height % merge
+                or width % merge
+            ):
+                raise ValueError(
+                    "GLM Loop vision grid does not match the spatial merge"
+                )
+            if data[0].shape[0] != frames * height * width:
+                raise ValueError("GLM Loop patch count does not match the media grid")
+            if len(data) == 2 and frames != 1:
+                raise ValueError(
+                    "GLM Loop expects a still image to have one temporal patch"
+                )
+            if len(data) > 2 and len(data[2]) != frames:
+                raise ValueError(
+                    "GLM Loop timestamp count does not match temporal grid"
+                )
+            grids.append(grid)
+            sizes.append(frames * height * width // (merge * merge))
+
+        pixels = torch.cat(
+            [data[0].to(self._device, dtype=self._data_type) for data in data_list]
+        )
+        embeddings = self.visual(pixels, torch.cat(grids), preserve_media_shapes=True)
+        return [
+            self._format_embeddings(features.clone(), data)
+            for features, data in zip(embeddings.split(sizes), data_list)
+        ]
+
     def _format_embeddings(self, embeddings, data):
         grid_thw = data[1]
         if grid_thw.shape != (1, 3):

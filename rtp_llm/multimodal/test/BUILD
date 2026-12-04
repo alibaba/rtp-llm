@@ -352,3 +352,13 @@ py_test(
     srcs = ["mm_preprocess_executor_test.py"],
     deps = ["//rtp_llm:testlib"],
 )
+
+py_test(
+    name = "glm54_vit_batch_test",
+    srcs = ["glm54_vit_batch_test.py", "glm54_vit_test.py"],
+    main = "glm54_vit_batch_test.py",
+    data = ["//:th_transformer"],
+    deps = ["//rtp_llm:testlib"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)

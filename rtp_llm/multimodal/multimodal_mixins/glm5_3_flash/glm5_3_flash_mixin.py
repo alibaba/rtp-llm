@@ -231,6 +231,14 @@ def _clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float | None):
     return F.silu(gate) * up
 
 
+def _media_projection(module, x, media_lengths=None):
+    # P/D feature hashes depend on exact bytes. Keep the original per-media
+    # convolution/GEMM shapes while packing row-local work across requests.
+    if media_lengths is None:
+        return module(x)
+    return torch.cat([module(part) for part in x.split(media_lengths)], dim=0)
+
+
 class Glm53FlashVisionPatchEmbed(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -309,8 +317,11 @@ class Glm53FlashVisionAttention(nn.Module):
         rotary_freqs: torch.Tensor,
         rotary_emb=None,
         sequence_groups=None,
+        media_lengths=None,
     ) -> torch.Tensor:
-        qkv = self.qkv(x).view(-1, 3, self.num_heads, self.head_dim)
+        qkv = _media_projection(self.qkv, x, media_lengths).view(
+            -1, 3, self.num_heads, self.head_dim
+        )
         q, k, v = qkv.unbind(1)
         if qkv.is_cuda and not torch.is_grad_enabled() and rotary_emb is not None:
             from .vision_kernels import qk_norm_rope
@@ -346,7 +357,9 @@ class Glm53FlashVisionAttention(nn.Module):
                 out.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim)
             )
             offset = next_offset
-        return self.proj(torch.cat(outputs).reshape(x.shape))
+        return _media_projection(
+            self.proj, torch.cat(outputs).reshape(x.shape), media_lengths
+        )
 
 
 class Glm53FlashVisionMLP(nn.Module):
@@ -364,9 +377,11 @@ class Glm53FlashVisionMLP(nn.Module):
             config.intermediate_size, config.hidden_size, bias=bias
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(
-            _clamped_swiglu(self.gate_proj(x), self.up_proj(x), self.limit)
+    def forward(self, x: torch.Tensor, media_lengths=None) -> torch.Tensor:
+        gate = _media_projection(self.gate_proj, x, media_lengths)
+        up = _media_projection(self.up_proj, x, media_lengths)
+        return _media_projection(
+            self.down_proj, _clamped_swiglu(gate, up, self.limit), media_lengths
         )
 
 
@@ -379,12 +394,23 @@ class Glm53FlashVisionBlock(nn.Module):
         self.mlp = Glm53FlashVisionMLP(config)
 
     def forward(
-        self, x, sequence_lengths, rotary_freqs, rotary_emb=None, sequence_groups=None
+        self,
+        x,
+        sequence_lengths,
+        rotary_freqs,
+        rotary_emb=None,
+        sequence_groups=None,
+        media_lengths=None,
     ):
         x = x + self.attn(
-            self.norm1(x), sequence_lengths, rotary_freqs, rotary_emb, sequence_groups
+            self.norm1(x),
+            sequence_lengths,
+            rotary_freqs,
+            rotary_emb,
+            sequence_groups,
+            media_lengths,
         )
-        return x + self.mlp(self.norm2(x))
+        return x + self.mlp(self.norm2(x), media_lengths)
 
 
 class Glm53FlashPatchMerger(nn.Module):
@@ -401,10 +427,14 @@ class Glm53FlashPatchMerger(nn.Module):
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.gelu(self.post_projection_norm(self.proj(x)))
-        return self.down_proj(
-            _clamped_swiglu(self.gate_proj(x), self.up_proj(x), self.limit)
+    def forward(self, x: torch.Tensor, media_lengths=None) -> torch.Tensor:
+        x = F.gelu(
+            self.post_projection_norm(_media_projection(self.proj, x, media_lengths))
+        )
+        gate = _media_projection(self.gate_proj, x, media_lengths)
+        up = _media_projection(self.up_proj, x, media_lengths)
+        return _media_projection(
+            self.down_proj, _clamped_swiglu(gate, up, self.limit), media_lengths
         )
 
 
@@ -452,11 +482,22 @@ class Glm53FlashVisionModel(nn.Module):
         position_ids = torch.cat(positions).to(self.rotary_inv_freq.device)
         return (position_ids[..., None] * self.rotary_inv_freq).flatten(1)
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+        *,
+        preserve_media_shapes=False,
+    ):
         # Preprocessing provides CPU metadata. Do not upload it just to call
         # tolist()/item(), which would synchronize the shared CUDA stream.
         grid_thw = grid_thw.cpu()
-        x = self.patch_embed(pixel_values)
+        media_lengths = (
+            grid_thw.prod(-1).tolist()
+            if preserve_media_shapes and len(grid_thw) > 1
+            else None
+        )
+        x = _media_projection(self.patch_embed, pixel_values, media_lengths)
         rotary_freqs = self._rotary_freqs(grid_thw)
         emb = torch.cat((rotary_freqs.float(), rotary_freqs.float()), dim=-1)
         rotary_emb = (emb.cos(), emb.sin())
@@ -470,7 +511,14 @@ class Glm53FlashVisionModel(nn.Module):
             else:
                 sequence_groups.append((length, 1))
         for block in self.blocks:
-            x = block(x, sequence_lengths, rotary_freqs, rotary_emb, sequence_groups)
+            x = block(
+                x,
+                sequence_lengths,
+                rotary_freqs,
+                rotary_emb,
+                sequence_groups,
+                media_lengths,
+            )
         x = self.post_layernorm(x)
         merge = self.spatial_merge_size
         x = x.view(-1, merge, merge, x.shape[-1]).permute(0, 3, 1, 2)
@@ -483,7 +531,12 @@ class Glm53FlashVisionModel(nn.Module):
         else:
             x = self.downsample(x)
         x = x.flatten(1)
-        return self.merger(x)
+        output_lengths = (
+            [length // (merge * merge) for length in media_lengths]
+            if media_lengths is not None
+            else None
+        )
+        return self.merger(x, output_lengths)
 
 
 def _build_visual_model(mm_related_params: VitParameters) -> Glm53FlashVisionModel:
