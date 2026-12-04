@@ -15,6 +15,7 @@ from rtp_llm.config.py_config_modules import (
     LoadConfig,
     PyEnvConfigs,
     ServerConfig,
+    active_draft_tokens_per_cycle,
     resolve_max_generate_batch_size,
 )
 from rtp_llm.ops import (
@@ -73,6 +74,10 @@ class EngineConfig:
     grammar_config: GrammarConfig
     load_config: LoadConfig
     collective_config: CollectiveConfig = field(default_factory=CollectiveConfig)
+
+    @property
+    def active_draft_tokens_per_cycle(self) -> int:
+        return active_draft_tokens_per_cycle(self.sp_config)
 
     def to_string(self) -> str:
         """Return a formatted string representation of EngineConfig for debugging.

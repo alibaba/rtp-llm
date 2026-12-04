@@ -6,6 +6,7 @@ import threading
 from contextlib import aclosing
 from dataclasses import asdict
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncGenerator,
     Callable,
@@ -60,6 +61,9 @@ from rtp_llm.utils.word_util import (
     truncate_token_with_stop_word_id,
 )
 
+if TYPE_CHECKING:
+    from rtp_llm.config.model_config import ModelConfig
+
 request_counter = AtomicCounter()
 
 
@@ -83,6 +87,7 @@ class Pipeline(object):
         master_config=None,
         parallelism_config=None,
         prefill_cp_config=None,
+        model_config: Optional["ModelConfig"] = None,
     ):
         self.pd_sep_config = pd_sep_config
         self.tokenizer = tokenizer
@@ -106,6 +111,7 @@ class Pipeline(object):
             master_config=master_config,
             parallelism_config=parallelism_config,
             prefill_cp_config=prefill_cp_config,
+            model_config=model_config,
         )
 
     async def close(self) -> None:

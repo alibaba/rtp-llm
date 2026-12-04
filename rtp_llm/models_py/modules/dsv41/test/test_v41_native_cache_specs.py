@@ -49,10 +49,11 @@ LEGACY_INDEX = "indexer_kv"
 COMPACT_INDEX = "indexer_kv_c2"
 
 
-def make_config(ratios, *, compact=True, physical_tokens=128, bounded=False):
+def make_config(ratios, *, compact=True, physical_tokens=128, bounded=False, gamma=0):
     config = ModelConfig()
     config.num_layers = len(ratios)
     config.is_mtp = False
+    config.gen_num_per_cycle = gamma
     config.attn_config.tokens_per_block = physical_tokens
     config.attn_config.kernel_tokens_per_block = 128
     config.attn_config.layer_compress_ratios = list(ratios)
@@ -112,6 +113,23 @@ class V41NativeCacheSpecsTest(unittest.TestCase):
                             entries=128,
                             layers=[2],
                         )
+
+    def test_swa_stride_matches_across_pd_roles_without_a_local_draft(self):
+        config = make_config([2, 1], bounded=True, gamma=3)
+        for cp_size in (1, 2, 4):
+            with self.subTest(cp_size=cp_size):
+                prefill = native.describe_basic_config(config, cp_size, True)
+                decode = native.describe_basic_config(config, cp_size, False)
+                for tag in ("swa_kv", "decoder_swa_kv"):
+                    self.assertEqual(decode[tag]["block_stride_bytes"], 160 * 528)
+                    self.assertEqual(
+                        prefill[tag]["block_stride_bytes"] * cp_size,
+                        decode[tag]["block_stride_bytes"],
+                    )
+                self.assertEqual(
+                    prefill["csa_state"]["block_stride_bytes"] * cp_size,
+                    decode["csa_state"]["block_stride_bytes"],
+                )
 
     def test_ratio_two_only_does_not_require_legacy_group(self):
         for cp_size in (1, 2, 4):
