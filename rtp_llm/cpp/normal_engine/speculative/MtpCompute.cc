@@ -360,6 +360,11 @@ void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
         output.target_probs_cpu = response_probs.to(torch::kCPU, /*non_blocking=*/true);
     }
     if (cap_applied || !had_host_copy || response_probs.defined()) {
+        if (had_host_copy && !cap_applied && output.transfer_done_event) {
+            // Preserve D2H completion ordering for graph-replayed pinned host
+            // copies enqueued on SpeculativeSampler's separate copy stream.
+            output.transfer_done_event->block(cuda_graph::graphGetCurrentStream());
+        }
         output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
     }
     if (verify_result.consumed_event) {

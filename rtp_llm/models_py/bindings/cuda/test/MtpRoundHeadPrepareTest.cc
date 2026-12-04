@@ -1256,5 +1256,68 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
     }
 }
 
+TEST_F(MtpRoundHeadPrepareTest, GraphPrepareSynthesizesZeroPadFillForStridedBlockTable) {
+    const int64_t batch       = 3;
+    const int64_t graph_batch = 6;
+    const int64_t width       = 5;
+    const int64_t cap_width   = width + 4;
+    auto          storage     = torch::arange(batch * (width + 3), cudaInt32()).reshape({batch, width + 3});
+    auto          source      = storage.slice(1, 1, width + 1);
+    auto          pages       = torch::full({graph_batch, cap_width}, -99, cudaInt32());
+
+    CudaGraphPrepareFillParams fills;
+    FusedD2DCopyParams         copies;
+    FusedStridedCopyParams     strided;
+    strided.addWithZeroPad(source.data_ptr(),
+                           pages.data_ptr(),
+                           batch,
+                           width * sizeof(int32_t),
+                           source.stride(0) * sizeof(int32_t),
+                           graph_batch,
+                           cap_width * sizeof(int32_t),
+                           pages.stride(0) * sizeof(int32_t));
+    ASSERT_TRUE(tryInvokeCudaGraphPrepare(fills, copies, strided, stream_));
+    ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+
+    auto expected = torch::zeros_like(pages);
+    expected.slice(0, 0, batch).slice(1, 0, width).copy_(source);
+    ASSERT_TRUE(torch::equal(pages, expected));
+
+    // A second write targeting only the zero-padded tail overlaps the synthesized full-table fill.
+    auto overlap_src = torch::ones({1, 2}, cudaInt32());
+    strided.add(overlap_src.data_ptr(),
+                pages.data_ptr<int32_t>() + batch * cap_width,
+                1,
+                2 * sizeof(int32_t),
+                overlap_src.stride(0) * sizeof(int32_t),
+                cap_width * sizeof(int32_t));
+    EXPECT_FALSE(tryInvokeCudaGraphPrepare(fills, copies, strided, stream_));
+
+    // Invalid zero-pad contracts reject without touching pages.
+    pages.fill_(-55);
+    FusedStridedCopyParams bad_row_bytes;
+    bad_row_bytes.addWithZeroPad(source.data_ptr(),
+                                 pages.data_ptr(),
+                                 batch,
+                                 width * sizeof(int32_t),
+                                 source.stride(0) * sizeof(int32_t),
+                                 graph_batch,
+                                 (cap_width - 1) * sizeof(int32_t),
+                                 pages.stride(0) * sizeof(int32_t));
+    EXPECT_FALSE(tryInvokeCudaGraphPrepare(fills, copies, bad_row_bytes, stream_));
+
+    FusedStridedCopyParams bad_zero_rows;
+    bad_zero_rows.addWithZeroPad(source.data_ptr(),
+                                 pages.data_ptr(),
+                                 0,
+                                 width * sizeof(int32_t),
+                                 source.stride(0) * sizeof(int32_t),
+                                 graph_batch,
+                                 cap_width * sizeof(int32_t),
+                                 pages.stride(0) * sizeof(int32_t));
+    EXPECT_FALSE(tryInvokeCudaGraphPrepare(fills, copies, bad_zero_rows, stream_));
+    EXPECT_TRUE(torch::equal(pages, torch::full_like(pages, -55)));
+}
+
 }  // namespace
 }  // namespace rtp_llm

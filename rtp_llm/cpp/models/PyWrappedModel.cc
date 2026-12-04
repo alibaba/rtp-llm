@@ -540,27 +540,27 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     lift_host(py_attn_inputs.sequence_lengths, sequence_lengths_host_shadow);
     lift_host(py_attn_inputs.input_lengths, input_lengths_host_shadow);
 #endif
-    if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.is_cuda()) {
-        py_attn_inputs.prefix_lengths_device = py_attn_inputs.prefix_lengths;
-    } else if (prefix_lengths_host_shadow.defined()) {
-        py_attn_inputs.prefix_lengths_device = tensorHoldHostAndToCuda(prefix_lengths_host_shadow);
-    } else {
-        py_attn_inputs.prefix_lengths_device = to_device_i32(py_attn_inputs.prefix_lengths);
-    }
+    const torch::Tensor orig_prefix_cuda =
+        (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.is_cuda()) ?
+            py_attn_inputs.prefix_lengths :
+            torch::Tensor();
     if (py_attn_inputs.input_lengths.defined() && !py_attn_inputs.input_lengths.is_cuda()
-        && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.is_cuda()) {
+        && orig_prefix_cuda.defined()) {
         py_attn_inputs.prefix_lengths =
-            prefix_lengths_host_shadow.defined() ? prefix_lengths_host_shadow : normalize_i32(py_attn_inputs.prefix_lengths.cpu());
+            prefix_lengths_host_shadow.defined() ? prefix_lengths_host_shadow : normalize_i32(orig_prefix_cuda.cpu());
     }
     // The device metadata kernel below runs before the deferred fused H2D
     // flush. A host prefix paired with device input lengths must be enqueued
     // on this stream now, so the kernel cannot read an unfilled staging tensor.
     // normalize_i32() has already pinned and retained the host source.
-    if (py_attn_inputs.input_lengths.defined() && py_attn_inputs.input_lengths.is_cuda()
-        && py_attn_inputs.prefix_lengths.defined() && !py_attn_inputs.prefix_lengths.is_cuda()) {
+    if (orig_prefix_cuda.defined()) {
+        py_attn_inputs.prefix_lengths_device = orig_prefix_cuda;
+    } else if (py_attn_inputs.input_lengths.defined() && py_attn_inputs.input_lengths.is_cuda()
+               && py_attn_inputs.prefix_lengths.defined() && !py_attn_inputs.prefix_lengths.is_cuda()) {
         py_attn_inputs.prefix_lengths_device = py_attn_inputs.prefix_lengths.to(torch::kCUDA, /*non_blocking=*/true);
     } else {
-        py_attn_inputs.prefix_lengths_device = to_device_i32(py_attn_inputs.prefix_lengths);
+        py_attn_inputs.prefix_lengths_device =
+            to_device_i32(prefix_lengths_host_shadow.defined() ? prefix_lengths_host_shadow : py_attn_inputs.prefix_lengths);
     }
     py_attn_inputs.input_lengths_device  = to_device_i32(py_attn_inputs.input_lengths);
     py_attn_inputs.prefix_lengths_host   = prefix_lengths_host_shadow;

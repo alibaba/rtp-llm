@@ -35,18 +35,6 @@ namespace rtp_llm {
 namespace speculative {
 namespace {
 
-torch::Tensor getCachedConstantBoolVector(torch::Tensor& cached,
-                                          bool           fill_value,
-                                          int64_t        batch_size,
-                                          const torch::Device& device) {
-    if (!cached.defined() || cached.size(0) < batch_size || cached.device() != device) {
-        const int64_t cap = std::max<int64_t>(batch_size, cached.defined() ? cached.size(0) : 0);
-        const auto    opts = torch::TensorOptions().dtype(torch::kBool).device(device);
-        cached             = fill_value ? torch::ones({cap}, opts) : torch::zeros({cap}, opts);
-    }
-    return cached.narrow(0, 0, batch_size);
-}
-
 torch::Tensor getCachedDummyUniforms(torch::Tensor& cached,
                                      int64_t        batch_size,
                                      int64_t        width,

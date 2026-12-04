@@ -1495,6 +1495,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
                 sampler_input.capture_original_probs = std::any_of(pstreams.begin(), pstreams.end(), [](const auto& s) {
                     return s->generateConfig()->return_all_probs == ReturnAllProbsMode::ORIGINAL;
                 });
+                if (sampler_input.capture_original_probs) {
+                    sampler_input.return_original_all_probs = false;
+                }
                 holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
                 sampler_output = std::move(sampler_->forward(sampler_input));
                 if (target_logprobs.defined())

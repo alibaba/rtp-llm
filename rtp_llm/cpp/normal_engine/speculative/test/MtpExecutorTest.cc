@@ -7164,6 +7164,73 @@ TEST_F(MtpExecutorBroadcastTest, BroadcastPostRejectionPackedTest) {
     EXPECT_EQ(b_no_hook, 1u);
     EXPECT_EQ(numels_no_hook, (std::vector<int64_t>{32}));
 }
+
+TEST_F(MtpExecutorTest, PrefillWithReturnAllProbsOriginalAndDefaultSucceeds) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle   = 4;
+    test_config.vocab_size_override = 4;
+    auto components                 = createMtpExecutorComponents(test_config);
+
+    auto s_orig =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1}, 8);
+    s_orig->generateConfig()->is_streaming     = true;
+    s_orig->generateConfig()->return_all_probs = ReturnAllProbsMode::ORIGINAL;
+    s_orig->setReturnAllProbs(ReturnAllProbsMode::ORIGINAL);
+    s_orig->generateConfig()->do_sample = false;
+    s_orig->generateConfig()->top_k     = 1;
+
+    auto s_default =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {2, 3}, 8);
+    s_default->generateConfig()->is_streaming     = true;
+    s_default->generateConfig()->return_all_probs = ReturnAllProbsMode::DEFAULT;
+    s_default->setReturnAllProbs(ReturnAllProbsMode::DEFAULT);
+    s_default->generateConfig()->do_sample = false;
+    s_default->generateConfig()->top_k     = 1;
+
+    const auto cuda_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto       logits_row = torch::tensor({{0.0f, 1.0f, 2.0f, 3.0f}}, cuda_f32);
+    GptModelOutputs target_out;
+    target_out.logits            = logits_row.repeat({2, 1});
+    target_out.all_hidden_states = torch::zeros({4, 2}, cuda_f32);
+    GptModelOutputs draft_out;
+    draft_out.logits             = logits_row.repeat({2, 1});
+    draft_out.all_hidden_states  = torch::zeros({4, 2}, cuda_f32);
+
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_target_model->setOutputs({target_out});
+    components.fake_draft_model->setOutputs({draft_out});
+
+    setupFakeModelsWithRealSamplers(components.executor.get(),
+                                    std::move(components.fake_target_model),
+                                    std::move(components.fake_draft_model),
+                                    std::make_unique<spec::FastTopKSampler>(),
+                                    std::make_unique<spec::SpeculativeSampler>(torch::Tensor(), 4),
+                                    std::make_unique<Sampler>(SamplerInitParams{8, false}));
+    components.executor->has_custom_samplers_for_test_          = false;
+    components.executor->has_custom_fast_topk_sampler_for_test_ = false;
+
+    const auto status = components.executor->process(ScheduleOutput{{s_orig, s_default}});
+    ASSERT_TRUE(status.ok()) << status.ToString();
+
+    auto out_orig = s_orig->nextOutput(100);
+    ASSERT_TRUE(out_orig.ok()) << out_orig.status().ToString();
+    ASSERT_EQ(out_orig.value().generate_outputs.size(), 1u);
+    ASSERT_TRUE(out_orig.value().generate_outputs[0].aux_info.all_probs.has_value());
+    EXPECT_TRUE(torch::allclose(out_orig.value().generate_outputs[0].aux_info.all_probs->cpu().reshape({1, 4}),
+                                torch::softmax(logits_row.cpu(), -1),
+                                1e-5,
+                                1e-6));
+
+    auto out_def = s_default->nextOutput(100);
+    ASSERT_TRUE(out_def.ok()) << out_def.status().ToString();
+    ASSERT_EQ(out_def.value().generate_outputs.size(), 1u);
+    ASSERT_TRUE(out_def.value().generate_outputs[0].aux_info.all_probs.has_value());
+    EXPECT_TRUE(torch::allclose(out_def.value().generate_outputs[0].aux_info.all_probs->cpu().reshape({1, 4}),
+                                torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}}),
+                                1e-5,
+                                1e-6));
+}
 #endif
 
 }  // namespace rtp_llm

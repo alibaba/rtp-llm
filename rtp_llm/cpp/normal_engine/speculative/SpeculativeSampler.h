@@ -221,8 +221,6 @@ protected:
     // Reusable buffers to avoid per-forward GPU allocations and uniform H2D
     // transfers in batchSample(). Grow-only along batch dim.
     mutable torch::Tensor draft_probs_padding_buffer_;
-    mutable torch::Tensor cached_do_sample_false_;
-    mutable torch::Tensor cached_do_sample_true_;
     mutable torch::Tensor cached_dummy_uniforms_;
 };
 

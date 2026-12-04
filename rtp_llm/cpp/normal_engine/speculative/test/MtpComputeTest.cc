@@ -236,6 +236,77 @@ TEST_F(MtpComputeTest, RejectionConsumptionProtectsRunnerBuffersAcrossRounds) {
     EXPECT_EQ(next_processor->calls.load(), 1);
     EXPECT_FALSE(gate.timedOut());
 }
+
+TEST_F(MtpComputeTest, RunRejectionSamplingResponseProbsPreservesSeparateCopyStreamEvent) {
+    const auto copy_stream = cuda_graph::graphGetStreamFromPool(false);
+    const auto consumer    = cuda_graph::graphGetStreamFromPool(false);
+    ASSERT_NE(copy_stream, consumer);
+
+    class CopyStreamSampler: public speculative::SpeculativeSampler {
+    public:
+        explicit CopyStreamSampler(torch::Stream stream):
+            speculative::SpeculativeSampler({}, 1), copy_stream_(stream) {
+            tokens_dev_  = torch::tensor({{4, 7}}, torch::kInt32).cuda();
+            lengths_dev_ = torch::tensor({2}, torch::kInt32).cuda();
+            tokens_host_ = torch::empty({1, 2}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+            length_host_ = torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        }
+
+        speculative::SpeculativeSamplerOutput
+        forward(const speculative::SpeculativeSamplingParams&, SamplerOutput&, SamplerOutput&) override {
+            speculative::SpeculativeSamplerOutput output;
+            output.accept_tokens     = tokens_dev_;
+            output.accept_len        = lengths_dev_;
+            output.accept_tokens_cpu = tokens_host_;
+            output.accept_len_cpu    = length_host_;
+            cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(copy_stream_));
+            output.accept_tokens_cpu.copy_(output.accept_tokens, /*non_blocking=*/true);
+            output.accept_len_cpu.copy_(output.accept_len, /*non_blocking=*/true);
+            output.transfer_done_event->record(copy_stream_);
+            return output;
+        }
+
+    private:
+        torch::Stream copy_stream_;
+        torch::Tensor tokens_dev_;
+        torch::Tensor lengths_dev_;
+        torch::Tensor tokens_host_;
+        torch::Tensor length_host_;
+    };
+
+    CopyStreamSampler                  sampler(copy_stream);
+    SamplerOutput                      draft;
+    SamplerOutput                      target;
+    target.token_ids          = torch::tensor({{4}, {7}}, torch::kInt32).cuda();
+    target.all_probs          = torch::tensor({{{0.1f, 0.9f}, {0.8f, 0.2f}}}, torch::kFloat32).cuda();
+    target.original_all_probs = torch::tensor({{{0.25f, 0.75f}, {0.6f, 0.4f}}}, torch::kFloat32).cuda();
+    speculative::SpeculativeSamplingParams params;
+    params.response_modes = {ReturnAllProbsMode::ORIGINAL};
+    SpecLogitsVerifyRunner::LaunchResult verify_result;
+
+    {
+        cuda_graph::GraphStreamGuard          guard(cuda_graph::toGraphStream(consumer));
+        speculative::SpeculativeSamplerOutput warmup;
+        mtp::runRejectionSampling(sampler, params, draft, target, verify_result, warmup);
+        warmup.transfer_done_event->synchronize();
+    }
+    cuda_graph::graphDeviceSynchronize();
+
+    CudaStreamGate gate(copy_stream);
+    ASSERT_TRUE(gate.waitUntilEntered());
+    speculative::SpeculativeSamplerOutput output;
+    {
+        cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(consumer));
+        mtp::runRejectionSampling(sampler, params, draft, target, verify_result, output);
+    }
+    EXPECT_FALSE(output.transfer_done_event->query());
+    gate.release();
+    output.transfer_done_event->synchronize();
+    EXPECT_EQ(toVec<int32_t>(output.accept_tokens_cpu), (std::vector<int32_t>{4, 7}));
+    EXPECT_EQ(toVec<int32_t>(output.accept_len_cpu), (std::vector<int32_t>{2}));
+    EXPECT_TRUE(torch::equal(output.target_probs_cpu, target.original_all_probs.cpu()));
+    EXPECT_FALSE(gate.timedOut());
+}
 #endif
 
 TEST_F(MtpComputeTest, DSparkPublicationReportsPeerFailureAfterBothLocalWaits) {
