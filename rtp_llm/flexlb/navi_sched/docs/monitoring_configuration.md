@@ -18,6 +18,8 @@
 - 容器资源与网络指标归入同一容器资源分组，汇总所选范围，保留各 target 原有 sum/avg/max 和时间下采样。业务 status/reason/operation/parameter_index 等有意义的维度按指标语义保留，选择器维度不再进入图例。活跃实例表显示所选范围内的实例数，不能引用已聚合的 Host。
 - KMon 旧前端不能将 regexp tags 正确映射回 target，因此使用正式 regexp filters。它对 filters 按 metric 映射，同一个 metric 的平均值、峰值或分位数须拆成独立图，避免多条查询被错标为首个 target。
 - 图例不能包含未解析的模板、缺失标签或完全相同的多条序列名称。API 响应的标签、映射后的 target 和最终图例都要验收。
+- 心跳汇总表对 role.alive 求 sum，显示所选范围在绘图时间桶内的心跳实例数，不把 max=1 当作实例总数；数值列必须可见，汇总标签不再链接为 Host。它不表示进程或历史 Host 的全局去重数。
+- 批量验收复用公共 `scripts/monitoring_query_batch.py`：只合并相同 tenant、时间窗口和真实 limit 的请求，按响应 query id 归属到用例；同 metric 的不同筛选不能按 metric 名混配。遇到 507 或无法归属的响应自动拆批，不改筛选、采样窗口或 topN，不把 HTTP 错误或无样本算通过。
 
 ## 指标口径
 

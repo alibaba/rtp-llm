@@ -69,11 +69,16 @@ class MonitoringGroupingTest(unittest.TestCase):
         value = self.fixture()
         table = value['panels'][0]['panels'][0]
         table.update(type='table-old', title='活跃主机')
+        table['targets'][0]['metric'] = 'navi_sched.role.alive'
+        table['targets'][0]['aggregator'] = 'max'
         table['targets'][0]['alias'] = '$tag_host'
         repaired = module.aggregate_selected_scope(value)
         table = repaired['panels'][0]['panels'][0]
-        self.assertEqual('所选范围活跃实例数', table['title'])
-        self.assertEqual('活跃实例数', table['targets'][0]['alias'])
+        self.assertEqual('所选范围心跳实例数', table['title'])
+        self.assertEqual('心跳实例数', table['targets'][0]['alias'])
+        self.assertEqual('sum', table['targets'][0]['aggregator'])
+        self.assertTrue(all(not style.get('link') and style.get('type') != 'hidden'
+                            for style in table['styles']))
         self.assertEqual(repaired, module.aggregate_selected_scope(repaired))
 
 

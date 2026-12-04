@@ -53,10 +53,23 @@ def aggregate_selected_scope(original):
             target['alias'] = ' / '.join(part for part in parts if part) or panel.get('title', target.get('metric', ''))
         if panel.get('targets') and panel.get('type') != 'table-old':
             panel['title'] = panel.get('title', '').replace('单机', '所选节点').replace('（按部署聚合）', '（所选范围）')
-        if panel.get('type') == 'table-old' and panel.get('title') == '活跃主机':
-            panel['title'] = '所选范围活跃实例数'
+        heartbeat_table = (panel.get('type') == 'table-old'
+                           and panel.get('title') in {'活跃主机', '所选范围活跃实例数', '所选范围心跳实例数'}
+                           and panel.get('targets')
+                           and all(target.get('metric') == 'navi_sched.role.alive'
+                                   for target in panel['targets']))
+        if heartbeat_table:
+            panel['title'] = '所选范围心跳实例数'
+            panel['description'] = ('对所选范围内的 role.alive 上报值求和。仅统计该绘图时间桶有心跳样本的实例，'
+                                    '不代表全部进程数或历史 Host 去重数。')
+            panel['columns'] = [{'text': 'Current', 'value': 'current'}]
+            panel['styles'] = [
+                {'alias': '指标', 'pattern': 'Metric', 'type': 'string'},
+                {'alias': '心跳实例数', 'pattern': 'Current', 'type': 'number',
+                 'unit': 'short', 'decimals': 0}]
             for target in panel.get('targets', []):
-                target['alias'] = '活跃实例数'
+                target['alias'] = '心跳实例数'
+                target['aggregator'] = 'sum'
         elif panel.get('type') == 'row':
             panel['title'] = panel.get('title', '').replace('单机', '所选节点')
     return dashboard
