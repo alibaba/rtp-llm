@@ -2051,6 +2051,7 @@ TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsMultiSequenceEvenWhenDra
 
     auto single                                   = make_query(0, true);
     single->generate_config->num_return_sequences = 1;
+    single->generate_config->return_all_probs     = ReturnAllProbsMode::NONE;
     EXPECT_FALSE(engine->makeStream(single)->hasError());
 
     engine->parallelism_config.pp_size          = 2;
@@ -2062,6 +2063,28 @@ TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsMultiSequenceEvenWhenDra
     engine->parallelism_config.pp_size = 1;
     engine->sp_config.type             = SP_TYPE_NONE;
     EXPECT_FALSE(engine->makeStream(make_query(1, true))->hasError());
+}
+
+TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsReturnAllProbsEvenWhenDraftIsDisabled) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    auto make_query = [](ReturnAllProbsMode mode, bool disabled) {
+        auto query                                   = make_shared<GenerateInput>();
+        query->input_ids                             = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                       = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens       = 1;
+        query->generate_config->force_disable_sp_run = disabled;
+        query->generate_config->return_all_probs     = mode;
+        return query;
+    };
+    engine->sp_config.type = SP_TYPE_MTP;
+    for (bool disabled : {false, true}) {
+        auto stream = engine->makeStream(make_query(ReturnAllProbsMode::ORIGINAL, disabled));
+        EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    }
+    auto compact                              = make_query(ReturnAllProbsMode::NONE, false);
+    compact->generate_config->return_logprobs = true;
+    EXPECT_FALSE(engine->makeStream(compact)->hasError());
 }
 
 TEST_F(NormalEngineTest, testDirectEngineEntriesConvertPrefillValidationErrorsToStreamErrors) {

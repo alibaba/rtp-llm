@@ -50,6 +50,9 @@ def tensor_pb_to_torch(tensor_pb) -> Optional[torch.Tensor]:
 
 
 class EmbeddingEndpoint(object):
+    _health_channel: Optional[grpc.aio.Channel] = None
+    options: Tuple[Tuple[str, Any], ...] = ()
+
     def __init__(
         self,
         model_config,
@@ -66,6 +69,14 @@ class EmbeddingEndpoint(object):
         if client_config is not None:
             for key, value in client_config.items():
                 self.options.append((key, value))
+        existing = {k for k, _ in self.options}
+        for k, v in (
+            ("grpc.initial_reconnect_backoff_ms", 200),
+            ("grpc.min_reconnect_backoff_ms", 200),
+            ("grpc.max_reconnect_backoff_ms", 1000),
+        ):
+            if k not in existing:
+                self.options.append((k, v))
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
         logging.info(f"embedding endpoint grpc options: {self.options}")
@@ -74,16 +85,27 @@ class EmbeddingEndpoint(object):
         self._channel_pool = GrpcHostChannelPool(
             options=self.options, cleanup_interval=60
         )
+        self._health_channel: Optional[grpc.aio.Channel] = None
+
+    async def _close_health_channel(self) -> None:
+        ch, self._health_channel = self._health_channel, None
+        if ch is not None:
+            try:
+                await ch.close()
+            except Exception as e:
+                logging.warning("Failed to close embedding health channel: %s", e)
 
     async def health_check(self) -> bool:
         """Liveness probe for the embedding backend over gRPC."""
+        if self._health_channel is None:
+            self._health_channel = grpc.aio.insecure_channel(self.address, options=list(self.options))
         try:
-            channel = await self._channel_pool.get(self.address)
-            stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+            stub = pb2_grpc.EmbeddingRpcServiceStub(self._health_channel)
             await stub.health(pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3)
             return True
         except Exception as e:
             logging.warning("embedding backend health check failed: %s", e)
+            await self._close_health_channel()
             return False
 
     async def start_profile(self, req: Any) -> Dict[str, Any]:
@@ -109,6 +131,7 @@ class EmbeddingEndpoint(object):
             return {"error": f"Failed to start profile: {e}"}
 
     async def close(self) -> None:
+        await self._close_health_channel()
         await self._channel_pool.close()
 
     async def embedding(

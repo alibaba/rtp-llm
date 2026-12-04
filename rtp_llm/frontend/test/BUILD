@@ -90,3 +90,12 @@ py_test(
         "//rtp_llm:testlib",
     ],
 )
+
+py_test(
+    name = "gunzip_request_middleware_test",
+    srcs = ["gunzip_request_middleware_test.py"],
+    deps = [
+        "//rtp_llm:frontend",
+        "//rtp_llm:testlib",
+    ],
+)

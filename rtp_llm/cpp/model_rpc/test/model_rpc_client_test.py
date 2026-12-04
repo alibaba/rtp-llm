@@ -1,9 +1,11 @@
+import array
 import asyncio
 import gc
 import importlib
 import json
 import struct
 import sys
+import time
 from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -59,6 +61,7 @@ from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.py_config_modules import GenerateEnvConfig
 from rtp_llm.config.response_format_compiler import ReasoningFormat
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
+    TOKEN_IDS_BYTES_THRESHOLD,
     ModelRpcClient,
     _grpc_status_details,
     StreamState,
@@ -5793,6 +5796,21 @@ class PdTraceDecisionTest(unittest.TestCase):
                 _selected_pd_separation(RoleType.DECODE, config, master_admitted)
             self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
         self.assertFalse(_selected_pd_separation(RoleType.PDFUSION, config, True))
+
+
+class TokenIdsWireSerializationTest(unittest.TestCase):
+    def test_trans_input_token_ids_bytes_and_threshold(self):
+        large = GenerateInput(request_id=101, token_ids=torch.arange(TOKEN_IDS_BYTES_THRESHOLD, dtype=torch.int32), mm_inputs=[], generate_config=GenerateConfig())
+        with patch.object(torch.Tensor, "tolist", side_effect=AssertionError("unexpected tolist()")):
+            pb_large = trans_input(large)
+        self.assertEqual(len(pb_large.token_ids), 0)
+        dec = array.array("i")
+        dec.frombytes(pb_large.token_ids_bytes)
+        if sys.byteorder != "little":
+            dec.byteswap()
+        self.assertEqual(list(dec), list(range(TOKEN_IDS_BYTES_THRESHOLD)))
+        pb_small = trans_input(GenerateInput(request_id=102, token_ids=torch.arange(TOKEN_IDS_BYTES_THRESHOLD - 1, dtype=torch.int32), mm_inputs=[], generate_config=GenerateConfig()))
+        self.assertEqual((len(pb_small.token_ids), pb_small.token_ids_bytes), (TOKEN_IDS_BYTES_THRESHOLD - 1, b""))
 
 
 if __name__ == "__main__":

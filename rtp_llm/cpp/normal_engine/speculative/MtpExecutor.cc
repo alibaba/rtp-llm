@@ -3639,6 +3639,15 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.prepare_streams(stream_size=%zu)", streams.size());
 
     for (auto& stream : streams) {
+        if (!stream->generateInput()->fake_query
+            && stream->generateConfig()->return_all_probs != ReturnAllProbsMode::NONE) {
+            if (!stream->hasError()) {
+                stream->reportError(ErrorCode::INVALID_PARAMS,
+                                    "speculative decoding does not support return_all_probs");
+            }
+            continue;
+        }
+
         if (isPrefillOnly(stream)) {
             if (role_type_ == RoleType::DECODE) {
                 if (!stream->hasError()) {

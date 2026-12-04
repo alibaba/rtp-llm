@@ -1235,11 +1235,16 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
         stream->reportError(ErrorCode::INVALID_PARAMS, "compact logprobs is unsupported with pipeline parallelism");
         return false;
     }
-    if (parallelism_config.pp_size <= 1 && sp_config.type != SP_TYPE_NONE && !stream->generateInput()->fake_query
-        && stream->maxBatchSize() > 1) {
-        stream->reportError(ErrorCode::INVALID_PARAMS,
-                            "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
-        return false;
+    if (parallelism_config.pp_size <= 1 && sp_config.type != SP_TYPE_NONE && !stream->generateInput()->fake_query) {
+        if (stream->maxBatchSize() > 1) {
+            stream->reportError(ErrorCode::INVALID_PARAMS,
+                                "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
+            return false;
+        }
+        if (stream->generateConfig()->return_all_probs != ReturnAllProbsMode::NONE) {
+            stream->reportError(ErrorCode::INVALID_PARAMS, "speculative decoding does not support return_all_probs");
+            return false;
+        }
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
         return true;

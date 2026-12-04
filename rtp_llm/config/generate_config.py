@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.config.generate_config_normalizer import GenerateConfigNormalizer
 from rtp_llm.config.grammar_constraint import parse_json_grammar_value
 from rtp_llm.config.response_format import (
     ResponseFormat,
@@ -774,7 +775,7 @@ class GenerateConfig(BaseModel):
             and "max_thinking_tokens" not in self.model_fields_set
         ):
             self.max_thinking_tokens = (
-                INT32_MAX if int(env_budget) < 0 else int(env_budget)
+                GenerateConfigNormalizer.normalize_thinking_budget(int(env_budget))
             )
         requested_mode = self.thinking_mode
         if requested_mode == ThinkingMode.UNSPECIFIED and enable_thinking is None:
@@ -902,6 +903,20 @@ class GenerateConfig(BaseModel):
                 "PD separation requires can_use_pd_separation=true; local decode is unsupported",
             )
 
+    def normalize_bounds(
+        self,
+        *,
+        max_seq_len: Optional[int] = None,
+        prompt_len: int = 0,
+    ) -> None:
+        """Clamp oversized top_k and max_new_tokens against INT32_MAX and context limit."""
+        GenerateConfigNormalizer.clamp_top_k(self)
+        GenerateConfigNormalizer.clamp_max_new_tokens(
+            self,
+            max_seq_len=max_seq_len,
+            prompt_len=prompt_len,
+        )
+
     def validate(self) -> None:
         """Validate regular fields without preparing grammar.
 
@@ -911,6 +926,7 @@ class GenerateConfig(BaseModel):
         """
         try:
             self._validate_prefill_only()
+            GenerateConfigNormalizer.validate_sampling_and_limits(self)
             check_with_info(
                 is_union_positive_integer(self.top_k),
                 f"top_k {self.top_k} is wrong data type",

@@ -144,6 +144,11 @@ _DETERMINISTIC_GRAMMAR_ERROR_MARKERS = (
     "structural tag parsing error",
     "structural tag syntax error",
     "structural tag lexer error",
+    "json_schema_converter.cc:",
+    "enum array must not be empty",
+    "invalid schema",
+    "unsupported schema",
+    "must not be empty",
 )
 
 

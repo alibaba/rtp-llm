@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Iterator, NamedTuple
 
 import torch
 
+from rtp_llm.config.generate_config_normalizer import GenerateConfigNormalizer
 from rtp_llm.config.response_format import parse_response_format
 from rtp_llm.config.thinking_mode import INT32_MAX
 from rtp_llm.dash_sc.proto import predict_v2_pb2
@@ -238,6 +239,17 @@ def _parse_optional_scalar_int(request, tensor_name: str) -> int | None:
     if not ids:
         return None
     return int(ids[0])
+
+
+def _parse_optional_scalar_bool(request, tensor_name: str) -> bool | None:
+    inp, raw = _find_input_raw(request, tensor_name)
+    if inp is None or not raw:
+        return None
+    if inp.datatype == "BOOL":
+        return raw[0] != 0
+    if (v := _parse_optional_scalar_int(request, tensor_name)) is None:
+        v = _parse_optional_scalar_float(request, tensor_name)
+    return v != 0 if v is not None else None
 
 
 def _parse_optional_scalar_float(request, tensor_name: str) -> float | None:
@@ -753,6 +765,9 @@ class SamplingParams:
     response_format: str | None = None
     json_format: bool = False
     structural_tag: str | None = None
+    logprobs: bool = False
+    top_logprobs: int = 0
+    explicit_top_k: bool = False
 
     @property
     def n(self) -> int:
@@ -769,7 +784,7 @@ class SamplingParams:
         request_controls: DashScRequestControls | None = None,
     ):
         """Build ``GenerateConfig``; request controls supply non-sampling knobs."""
-        from rtp_llm.config.generate_config import GenerateConfig
+        from rtp_llm.config.generate_config import GenerateConfig, ReturnAllProbsMode
 
         structural_tag = self.structural_tag
         if self.response_format is not None:
@@ -800,12 +815,11 @@ class SamplingParams:
                 backend_max_new_tokens = min(
                     backend_max_new_tokens, int(self.max_total_tokens)
                 )
-        if request_max_think is None:
-            max_thinking_tokens = backend_max_new_tokens
-        elif request_max_think < 0:
-            max_thinking_tokens = INT32_MAX
-        else:
-            max_thinking_tokens = request_max_think
+        max_thinking_tokens = (
+            backend_max_new_tokens
+            if request_max_think is None
+            else GenerateConfigNormalizer.normalize_thinking_budget(int(request_max_think))
+        )
         return GenerateConfig(
             max_new_tokens=backend_max_new_tokens,
             num_return_sequences=self.num_return_sequences,
@@ -820,6 +834,7 @@ class SamplingParams:
             stop_words_list=self.stop_words_list_py(),
             max_thinking_tokens=max_thinking_tokens,
             return_input_ids=return_input_ids,
+            return_all_probs=ReturnAllProbsMode.ORIGINAL if self.logprobs else ReturnAllProbsMode.NONE,
             is_streaming=True,
             response_format=response_format,
             structural_tag=structural_tag,
@@ -913,7 +928,7 @@ def parse_sampling_params(
     ``top_p``, ``top_k``, ``stop_words_list``, ``temperature``,
     ``min_new_tokens`` (or DashScope alias ``min_length``), ``seed``,
     ``repetition_penalty``, ``frequency_penalty``, ``presence_penalty``,
-    ``max_new_think_tokens`` / ``max_think_length``.
+    ``max_new_think_tokens`` / ``max_think_length``, ``logprobs``, ``top_logprobs``.
 
     Legacy: if there is no ``top_k`` input, ``request.parameters["top_k"].int64_param``
     is used instead.
@@ -921,6 +936,7 @@ def parse_sampling_params(
     num_return_sequences = 0
     top_p = 1.0
     top_k = 0
+    explicit_top_k = False
     temperature = 1.0
     min_new_tokens = 0
     random_seed: int | None = None
@@ -949,10 +965,12 @@ def parse_sampling_params(
     v = _parse_optional_scalar_int(request, "top_k")
     if v is not None:
         top_k = v
+        explicit_top_k = True
     elif "top_k" in request.parameters:
         p = request.parameters["top_k"]
         if p.HasField("int64_param"):
             top_k = int(p.int64_param)
+            explicit_top_k = True
 
     vf = _parse_optional_scalar_float(request, "temperature")
     if vf is not None:
@@ -979,6 +997,15 @@ def parse_sampling_params(
     vf = _parse_optional_scalar_float(request, "presence_penalty")
     if vf is not None:
         presence_penalty = vf
+
+    if (logprobs := _parse_optional_scalar_bool(request, "logprobs")) is None:
+        logprobs = _parse_optional_parameter_bool(request, "logprobs")
+    if logprobs is None:
+        logprobs = _parse_optional_bool(_lookup_ds_request_control(ds_attrs, "logprobs"))
+    if (top_logprobs := _parse_optional_scalar_int(request, "top_logprobs")) is None:
+        top_logprobs = _parse_optional_parameter_int(request, "top_logprobs")
+    if top_logprobs is None:
+        top_logprobs = _parse_optional_int_value(_lookup_ds_request_control(ds_attrs, "top_logprobs"))
 
     for tensor_name in ("max_think_length", "max_new_think_tokens"):
         v = _parse_optional_scalar_int(request, tensor_name)
@@ -1012,6 +1039,9 @@ def parse_sampling_params(
         response_format=response_format,
         json_format=json_format,
         structural_tag=structural_tag,
+        logprobs=bool(logprobs),
+        top_logprobs=top_logprobs or 0,
+        explicit_top_k=explicit_top_k,
     )
 
 
@@ -1361,6 +1391,33 @@ def _token_ids_list_from_generate_output(out_py: GenerateOutput) -> list[int]:
     return ids
 
 
+def _append_logprobs_parameter(
+    infer: predict_v2_pb2.ModelInferResponse, out_py: GenerateOutput, generated_ids: list[int], top_logprobs: int
+) -> None:
+    rows: list[dict[str, float]] = []
+    if generated_ids:
+        err = "all_probs is missing or cannot be aligned while logprobs is requested"
+        if out_py.all_probs is None:
+            raise RuntimeError(err)
+        probs = out_py.all_probs.detach().to(device="cpu", dtype=torch.float32)
+        while probs.dim() > 2 and probs.shape[0] == 1:
+            probs = probs.squeeze(0)
+        probs = probs.unsqueeze(0) if probs.dim() == 1 else probs
+        src_ids = _token_ids_list_from_generate_output(out_py)
+        if probs.dim() != 2 or probs.shape[0] != len(src_ids) or src_ids[: len(generated_ids)] != generated_ids:
+            raise RuntimeError(err)
+        limit = max(top_logprobs, 0)
+        for tid, row in zip(generated_ids, probs):
+            if not 0 <= tid < row.numel():
+                raise RuntimeError("generated token is outside the probability vocabulary")
+            pos = row.masked_fill(~(torch.isfinite(row) & (row > 0.0)), 0.0)
+            top = pos.topk(min(limit, int(pos.count_nonzero()))) if limit else None
+            scores = {str(cid): sc for cid, sc in zip(top.indices.tolist(), top.values.log().tolist())} if top else {}
+            scores[str(tid)] = float(pos[tid].clamp(min=1e-45).log().item())
+            rows.append(scores)
+    infer.parameters["logprobs"].string_param = json.dumps(rows, allow_nan=False, separators=(",", ":"))
+
+
 def _first_int(value: int | list[int] | tuple[int, ...] | None) -> int | None:
     if value is None:
         return None
@@ -1434,9 +1491,19 @@ def prepend_to_generated_ids_tensor(
         cur_len = shape[-1] if shape else 0
         if cur_len <= 0:
             return False
+        prefixed_logprobs = None
+        if "logprobs" in infer.parameters:
+            rows = json.loads(infer.parameters["logprobs"].string_param)
+            if type(rows) is not list or len(rows) != cur_len:
+                raise ValueError("logprobs rows must match generated_ids before echo")
+            prefixed_logprobs = json.dumps(
+                [{str(t): None} for t in token_ids] + rows, allow_nan=False, separators=(",", ":")
+            )
         prefix_raw = struct.pack("<%di" % len(token_ids), *token_ids)
         infer.raw_output_contents[i] = prefix_raw + bytes(infer.raw_output_contents[i])
         out.shape[:] = [1, cur_len + len(token_ids)]
+        if prefixed_logprobs is not None:
+            infer.parameters["logprobs"].string_param = prefixed_logprobs
         return True
     return False
 
@@ -1525,15 +1592,28 @@ def _append_prompt_cache_usage_parameters(
     infer.parameters["prompt_cached_token_num"].int64_param = cached_tokens
 
 
+def resolve_prompt_and_cached_tokens(
+    aux_info: Any, prompt_token_fallback: int = 0, prompt_token_offset: int = 0
+) -> tuple[int, int]:
+    if aux_info is None:
+        return int(prompt_token_fallback), 0
+    offset = int(prompt_token_offset)
+    prompt_tokens = max(0, int(aux_info.input_len) - offset)
+    reuse_len = int(aux_info.reuse_len)
+    return prompt_tokens, (min(reuse_len, prompt_tokens) if offset else reuse_len)
+
+
 def _append_aux_info_metrics_outputs(
     infer: predict_v2_pb2.ModelInferResponse,
     out_py: GenerateOutput,
     prompt_token_fallback: int = 0,
+    prompt_token_offset: int = 0,
 ) -> None:
-    """``prompt_token_num`` = AuxInfo.input_len; ``prompt_cached_token_num`` = AuxInfo.reuse_len."""
+    """``prompt_token_num`` = AuxInfo.input_len minus internal prefix offset; ``prompt_cached_token_num`` = AuxInfo.reuse_len."""
     ax = out_py.aux_info
-    input_len = int(ax.input_len) if ax is not None else int(prompt_token_fallback)
-    reuse_len = int(ax.reuse_len) if ax is not None else 0
+    input_len, reuse_len = resolve_prompt_and_cached_tokens(
+        ax, prompt_token_fallback, prompt_token_offset
+    )
     _append_int32_scalar_output(infer, "prompt_token_num", input_len)
     _append_int32_scalar_output(infer, "prompt_cached_token_num", reuse_len)
     _set_aux_info_timing_parameters(infer, ax)
@@ -1577,6 +1657,8 @@ def build_stream_response_from_generate_outputs(
     stream_finished: bool | None = None,
     token_ids: list[int] | None = None,
     log_input_output: bool = True,
+    top_logprobs: int = 0,
+    emit_logprobs: bool = True,
 ) -> predict_v2_pb2.ModelStreamInferResponse:
     """Build ``ModelStreamInferResponse`` from one ``GenerateOutputs`` chunk.
 
@@ -1616,6 +1698,8 @@ def build_stream_response_from_generate_outputs(
         out_py,
         prompt_token_fallback=len(request_input_ids or []),
     )
+    if emit_logprobs and generate_config is not None and generate_config.return_all_probs:
+        _append_logprobs_parameter(infer, out_py, generated_ids, top_logprobs)
     infer.parameters["incremental_output"].int64_param = 1 if is_streaming else 0
     _append_dashllm_limit_parameters(
         infer,
@@ -1653,11 +1737,13 @@ class StreamResponseBuilder:
         "_model_name",
         "_image_tokens",
         "_prompt_token_fallback",
+        "_prompt_token_offset",
         "_request_log_tag",
         "_request_input_ids",
         "_return_input_ids",
         "_is_streaming",
         "_generate_config",
+        "_top_logprobs",
         "_eos_token_id",
         "_max_token_id",
         "_template",
@@ -1683,12 +1769,14 @@ class StreamResponseBuilder:
         request_input_ids: list[int] | None = None,
         return_input_ids: bool = False,
         is_streaming: bool = True,
-        generate_config: Any = None,
+        generate_config: GenerateConfig | None = None,
         eos_token_id: int | None = None,
         max_token_id: int | None = None,
         log_input_output: bool = True,
         image_tokens: int | None = None,
         prompt_token_fallback: int | None = None,
+        prompt_token_offset: int = 0,
+        top_logprobs: int = 0,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id
         self._model_name = model_name
@@ -1698,11 +1786,13 @@ class StreamResponseBuilder:
             if prompt_token_fallback is None
             else prompt_token_fallback
         )
+        self._prompt_token_offset = int(prompt_token_offset)
         self._request_log_tag = request_log_tag
         self._request_input_ids = request_input_ids
         self._return_input_ids = return_input_ids
         self._is_streaming = is_streaming
         self._generate_config = generate_config
+        self._top_logprobs = top_logprobs
         self._eos_token_id = eos_token_id
         self._max_token_id = max_token_id
         self._log_input_output = log_input_output
@@ -1726,6 +1816,7 @@ class StreamResponseBuilder:
         finish_reason_override: int | None = None,
         stream_finished: bool | None = None,
         token_ids: list[int] | None = None,
+        emit_logprobs: bool = True,
     ) -> predict_v2_pb2.ModelStreamInferResponse:
         if not go.generate_outputs:
             raise ValueError("StreamResponseBuilder.build expects non-empty outputs")
@@ -1749,12 +1840,10 @@ class StreamResponseBuilder:
                 self._template.infer_response.parameters["image_tokens"].int64_param = (
                     self._image_tokens
                 )
-        prompt_tokens = (
-            int(aux_info.input_len)
-            if aux_info is not None
-            else self._prompt_token_fallback
+        prompt_tokens, cached_tokens = resolve_prompt_and_cached_tokens(
+            aux_info, self._prompt_token_fallback, self._prompt_token_offset
         )
-        cached_tokens = int(aux_info.reuse_len) if aux_info is not None else 0
+        include_logprobs = emit_logprobs and self._generate_config is not None and bool(self._generate_config.return_all_probs)
 
         if self._template is None:
             response = predict_v2_pb2.ModelStreamInferResponse()
@@ -1766,11 +1855,7 @@ class StreamResponseBuilder:
             _append_generated_ids_output(infer, generated_ids)
             _append_finish_reason_output(infer, finished, finish_reason_override)
             _append_finished_output(infer, finished)
-            _append_aux_info_metrics_outputs(
-                infer,
-                out_py,
-                prompt_token_fallback=self._prompt_token_fallback,
-            )
+            _append_aux_info_metrics_outputs(infer, out_py, self._prompt_token_fallback, self._prompt_token_offset)
             if self._image_tokens is not None:
                 infer.parameters["image_tokens"].int64_param = self._image_tokens
             infer.parameters["incremental_output"].int64_param = (
@@ -1799,6 +1884,8 @@ class StreamResponseBuilder:
             self._template_prompt_tokens = prompt_tokens
             self._template_cached_tokens = cached_tokens
             self._template_think_token_num = generate_think_token_num
+            if include_logprobs:
+                _append_logprobs_parameter(infer, out_py, generated_ids, self._top_logprobs)
             logging.debug(
                 "[DashScGrpc] [%s] generated_ids: %s",
                 self._request_log_tag,
@@ -1816,6 +1903,8 @@ class StreamResponseBuilder:
         response = predict_v2_pb2.ModelStreamInferResponse()
         response.CopyFrom(self._template)
         infer = response.infer_response
+        if include_logprobs:
+            _append_logprobs_parameter(infer, out_py, generated_ids, self._top_logprobs)
 
         generated_raw = (
             struct.pack("<%di" % len(generated_ids), *generated_ids)

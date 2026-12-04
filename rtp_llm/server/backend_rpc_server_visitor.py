@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, List, Optional,
 import torch
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.generate_config import RoleAddr, RoleType
+from rtp_llm.config.generate_config import ReturnAllProbsMode, RoleAddr, RoleType
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
@@ -85,6 +85,8 @@ _TERMINAL_ROUTE_EXCEPTION_TYPES = frozenset(
 
 
 class BackendRPCServerVisitor:
+    max_seq_len: Optional[int] = None
+
     def __init__(
         self,
         max_seq_len: int,  # max_seq_len_ from ModelConfig
@@ -1005,6 +1007,7 @@ class BackendRPCServerVisitor:
             route_span.finish()
 
     def check_sp_supported(self, input: GenerateInput):
+        input.speculative_return_all_probs = False
         if not self.sp_config or not self.sp_config.model_type:
             return
         if input.generate_config.force_disable_sp_run:
@@ -1025,12 +1028,10 @@ class BackendRPCServerVisitor:
                 ExceptionType.UNSUPPORTED_OPERATION,
                 "speculative decoding does not support num_return_sequences > 1 or num_beams > 1",
             )
-        # speculative decoding does not support return_all_probs
-        if input.generate_config.return_all_probs:
-            raise FtRuntimeException(
-                ExceptionType.UNSUPPORTED_OPERATION,
-                "speculative decoding does not support return_all_probs",
-            )
+
+        input.speculative_return_all_probs = (
+            input.generate_config.return_all_probs != ReturnAllProbsMode.NONE
+        )
 
     def check_prefill_cp_supported(self, input: GenerateInput) -> None:
         if not self._prefill_cp_active:
@@ -1105,6 +1106,16 @@ class BackendRPCServerVisitor:
                 f"request length is {input.prompt_length}, max_new_tokens is {max_new_tokens}",
             )
 
+    def _normalize_request_bounds(self, input: GenerateInput) -> None:
+        try:
+            prompt_len = input.prompt_length
+        except AttributeError:
+            prompt_len = 0
+        input.generate_config.normalize_bounds(
+            max_seq_len=self.max_seq_len,
+            prompt_len=prompt_len,
+        )
+
     @torch.inference_mode()
     async def enqueue(
         self, input: GenerateInput
@@ -1132,6 +1143,7 @@ class BackendRPCServerVisitor:
 
         try:
             self.fill_request_info(input)
+            self._normalize_request_bounds(input)
             input.generate_config.validate()
             self._validate_input(input)
             self.check_sp_supported(input)
@@ -1282,6 +1294,7 @@ class BackendRPCServerVisitor:
             return []
         for input in inputs:
             self.fill_request_info(input)
+            self._normalize_request_bounds(input)
             input.generate_config.validate()
             self._validate_input(input)
             self.check_sp_supported(input)

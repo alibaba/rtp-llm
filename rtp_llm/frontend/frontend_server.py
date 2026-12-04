@@ -364,6 +364,22 @@ class FrontendServer(object):
             timestamp_ms=slot >> 12,
         )
 
+    def _build_infer_request_dict(self, request: ChatCompletionRequest, request_id: int) -> Dict[str, Any]:
+        al = self._access_logger
+        if not request.private_request and al is not None and (al.logger is not None or al.query_logger is not None):
+            d = request.model_dump(exclude_none=True)
+        else:
+            d = {"private_request": request.private_request}
+            if request.stream is not None:
+                d["stream"] = request.stream
+            extra = request.model_extra or {}
+            for key in ("source", "yield_generator", "generate_config", "generation_config"):
+                if extra.get(key) is not None:
+                    d[key] = extra[key]
+        d["aux_info"] = request.aux_info and (request.extra_configs is None or request.extra_configs.aux_info)
+        d[request_id_field_name] = request_id
+        return d
+
     def _request_metric_tags(self, request: Any, headers=None) -> Dict[str, str]:
         request = request if isinstance(request, dict) else {}
         normalized = extract_request_headers(headers)
@@ -750,13 +766,7 @@ class FrontendServer(object):
             return response
 
         try:
-            request_dict = request.model_dump(exclude_none=True)
-            # Preserve the client's explicit Optional[bool] intent after the
-            # backend-only copy above forces AuxInfo collection on.
-            request_dict["aux_info"] = request.aux_info and (
-                request.extra_configs is None or request.extra_configs.aux_info
-            )
-            request_dict[request_id_field_name] = request_id
+            request_dict = self._build_infer_request_dict(request, request_id)
             token = _USE_HTTP_STATUS_MAPPING.set(True)
             try:
                 rep = await self._infer_wrap(request_dict, raw_request, generate_call)

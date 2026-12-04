@@ -7,6 +7,7 @@ from typing_extensions import override
 
 from rtp_llm.openai.api_datatype import ChatCompletionRequest
 from rtp_llm.openai.renderer_factory_register import register_renderer
+from rtp_llm.openai.renderers.custom_renderer import RenderedInputs
 from rtp_llm.openai.renderers.reasoning_tool_base_renderer import (
     ReasoningToolBaseRenderer,
 )
@@ -62,6 +63,14 @@ class Qwen3CoderRenderer(ReasoningToolBaseRenderer):
         env.filters["items"] = smart_items
 
     @override
+    def render_chat(self, request: ChatCompletionRequest) -> RenderedInputs:
+        rendered = super().render_chat(request)
+        request._rendered_prompt_ends_with_think = rendered.rendered_prompt.endswith(
+            self.think_start_tag
+        )
+        return rendered
+
+    @override
     def _create_reasoning_parser(
         self, request: ChatCompletionRequest
     ) -> Optional[ReasoningParser]:
@@ -69,8 +78,13 @@ class Qwen3CoderRenderer(ReasoningToolBaseRenderer):
             return None
 
         try:
-            rendered_result = self.render_chat(request)
-            if rendered_result.rendered_prompt.endswith(self.think_start_tag):
+            ends_with_think = request._rendered_prompt_ends_with_think
+            if ends_with_think is None:
+                rendered_result = self.render_chat(request)
+                ends_with_think = rendered_result.rendered_prompt.endswith(
+                    self.think_start_tag
+                )
+            if ends_with_think:
                 return ReasoningParser(model_type="qwen3-thinking")
         except Exception as e:
             logging.error(f"Failed to render chat in _create_reasoning_parser: {e}")

@@ -180,6 +180,9 @@ message GenerateConfigPB {
     // Bare zero-token prefill and positive-token capture remain best-effort (fail-open).
     bool capture_hidden_states = 82;
     bool profile_light = 83;
+    // SP clients set the legacy probability fields to NONE for old-backend safety.
+    // 0=unset, 2=DEFAULT, 3=ORIGINAL; uses the same offset as return_all_probs_mode.
+    int32 speculative_return_all_probs_mode = 84;
 }
 
 message MMPreprocessConfigPB {
@@ -331,6 +334,9 @@ message GenerateInputPB {
     V41RequestInputsPB v41_inputs = 12;
     // Master has already admitted this request to the selected Prefill.
     bool enqueued_by_master = 13;
+    // Little-endian int32 raw token bytes for large prompts (>= 1024 tokens).
+    // Takes precedence over repeated int32 token_ids when non-empty.
+    bytes token_ids_bytes = 14;
 }
 
 message AuxInfoPB {

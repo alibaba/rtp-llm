@@ -13,6 +13,7 @@ from rtp_llm.config.generate_config import (
     ReturnAllProbsMode,
     ThinkingMode,
 )
+from rtp_llm.config.generate_config_normalizer import GenerateConfigNormalizer
 from rtp_llm.config.grammar_constraint import GrammarConstraint
 from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.model_config import ModelConfig
@@ -24,7 +25,6 @@ from rtp_llm.config.py_config_modules import (
 )
 from rtp_llm.config.response_format import ResponseFormat, normalize_think_tag
 from rtp_llm.config.response_format_compiler import ReasoningFormat
-from rtp_llm.config.thinking_mode import INT32_MAX
 from rtp_llm.frontend.recommendation_parser import parse_and_fill_banned_combo
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.openai.api_datatype import (
@@ -67,6 +67,8 @@ def _positive_int_or_none(value: Optional[int]) -> Optional[int]:
 
 
 class OpenaiEndpoint(object):
+    max_seq_len: Optional[int] = None
+
     def __init__(
         self,
         model_config: ModelConfig,
@@ -256,12 +258,10 @@ class OpenaiEndpoint(object):
             if isinstance(item, str):
                 stop_words.append(item)
             elif isinstance(item, int) and not isinstance(item, bool):
-                if item < 0:
-                    raise FtRuntimeException(
-                        ExceptionType.ERROR_INPUT_FORMAT_ERROR,
-                        f"stop token id must be >= 0, got {item}",
-                    )
-                stop_token_ids.append([item])
+                try:
+                    stop_token_ids.append([GenerateConfigNormalizer.validate_stop_token_id(item)])
+                except ValueError as e:
+                    raise FtRuntimeException(ExceptionType.ERROR_INPUT_FORMAT_ERROR, str(e)) from e
             else:
                 raise FtRuntimeException(
                     ExceptionType.ERROR_INPUT_FORMAT_ERROR,
@@ -303,7 +303,7 @@ class OpenaiEndpoint(object):
         if request.top_p != None:
             config.top_p = request.top_p
         if request.top_k != None:
-            config.top_k = min(request.top_k, INT32_MAX)
+            config.top_k = request.top_k
         if request.presence_penalty != None:
             config.presence_penalty = request.presence_penalty
         if request.frequency_penalty != None:
@@ -375,11 +375,10 @@ class OpenaiEndpoint(object):
         if request.logprobs or request.functions:
             config.is_streaming = True
         if request.prompt_logprobs is not None:
-            if request.prompt_logprobs <= 0 or request.prompt_logprobs > 1024:
-                raise FtRuntimeException(
-                    ExceptionType.ERROR_INPUT_FORMAT_ERROR,
-                    f"prompt_logprobs must be in [1, 1024], got {request.prompt_logprobs}",
-                )
+            try:
+                GenerateConfigNormalizer.validate_prompt_logprobs(request.prompt_logprobs)
+            except ValueError as e:
+                raise FtRuntimeException(ExceptionType.ERROR_INPUT_FORMAT_ERROR, str(e)) from e
             config.return_prompt_logits = True
             config.prompt_logits_top_k = request.prompt_logprobs
             config.enforce_prompt_scoring_constraints()
@@ -396,8 +395,7 @@ class OpenaiEndpoint(object):
         ):
             config.max_thinking_tokens = request.extra_configs.max_thinking_tokens
         if request.thinking_budget is not None:
-            budget = int(request.thinking_budget)
-            config.max_thinking_tokens = INT32_MAX if budget < 0 else budget
+            config.max_thinking_tokens = GenerateConfigNormalizer.normalize_thinking_budget(int(request.thinking_budget))
         config.thinking_mode = renderer.resolve_thinking_mode(request)
         config.in_think_mode = config.thinking_mode == ThinkingMode.ENABLED
         if config.thinking_mode == ThinkingMode.DISABLED:
@@ -408,6 +406,14 @@ class OpenaiEndpoint(object):
         elif request.max_tokens != None:
             config.max_new_tokens = request.max_tokens
         self._apply_renderer_chat_constraints(renderer, request, config)
+        extra_set = request.extra_configs.model_fields_set if request.extra_configs else ()
+        GenerateConfigNormalizer.normalize(
+            config,
+            max_seq_len=self.max_seq_len,
+            prompt_len=len(input_ids) if input_ids is not None else 0,
+            explicit_do_sample="do_sample" in extra_set,
+            explicit_top_k=request.top_k is not None or "top_k" in extra_set,
+        )
         config.add_thinking_params(
             self.tokenizer,
             self.generate_env_config,

@@ -1,9 +1,9 @@
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 
-#include <optional>
-
+#include <cstring>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 #include "RPCPool.h"
@@ -137,22 +137,23 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
     generate_config->is_streaming              = config_proto->is_streaming();
     generate_config->frontend_metric_streaming = config_proto->frontend_metric_streaming();
     TRANS_OPTIONAL(aux_info);
-    generate_config->timeout_ms           = config_proto->timeout_ms();
-    generate_config->sp_edit              = config_proto->sp_edit();
-    generate_config->force_disable_sp_run = config_proto->force_disable_sp_run();
-    generate_config->force_sp_accept      = config_proto->force_sp_accept();
-    generate_config->return_cum_log_probs = config_proto->return_cum_log_probs();
-    if (config_proto->return_all_probs_mode() != 0) {
-        // new client: explicit mode (offset 1). Clamp out-of-range values to NONE
-        // so a malformed client can't synthesize an undefined ReturnAllProbsMode.
-        int mode = config_proto->return_all_probs_mode() - 1;
-        if (mode < static_cast<int>(ReturnAllProbsMode::NONE)
-            || mode > static_cast<int>(ReturnAllProbsMode::ORIGINAL)) {
-            mode = static_cast<int>(ReturnAllProbsMode::NONE);
-        }
-        generate_config->return_all_probs = static_cast<ReturnAllProbsMode>(mode);
+    generate_config->timeout_ms               = config_proto->timeout_ms();
+    generate_config->sp_edit                  = config_proto->sp_edit();
+    generate_config->force_disable_sp_run     = config_proto->force_disable_sp_run();
+    generate_config->force_sp_accept          = config_proto->force_sp_accept();
+    generate_config->return_cum_log_probs     = config_proto->return_cum_log_probs();
+    const int wire_probs_mode                 = config_proto->speculative_return_all_probs_mode() != 0 ?
+                                                    config_proto->speculative_return_all_probs_mode() :
+                                                    config_proto->return_all_probs_mode();
+    if (wire_probs_mode != 0) {
+        // 1-based wire enum; clamp out-of-range client values to NONE.
+        const int mode = wire_probs_mode - 1;
+        generate_config->return_all_probs =
+            (mode >= static_cast<int>(ReturnAllProbsMode::NONE)
+             && mode <= static_cast<int>(ReturnAllProbsMode::ORIGINAL))
+                ? static_cast<ReturnAllProbsMode>(mode)
+                : ReturnAllProbsMode::NONE;
     } else {
-        // legacy client: only bool field set
         generate_config->return_all_probs =
             config_proto->return_all_probs() ? ReturnAllProbsMode::DEFAULT : ReturnAllProbsMode::NONE;
     }
@@ -287,9 +288,7 @@ std::shared_ptr<GenerateInput> QueryConverter::transQuery(const GenerateInputPB*
     if (generate_input->generate_config && generate_input->generate_config->trace_id.empty()) {
         generate_input->generate_config->trace_id = generate_input->request_info.trace_id;
     }
-    generate_input->input_ids =
-        torch::from_blob(const_cast<int*>(input->token_ids().data()), {(int64_t)input->token_ids_size()}, torch::kInt32)
-            .clone();
+    generate_input->input_ids = QueryConverter::decodeTokenIds(input->token_ids(), input->token_ids_bytes());
     if (input->has_v41_inputs()) {
         const auto& typed = input->v41_inputs();
         if (typed.schema_version() != 1) {
@@ -392,6 +391,39 @@ std::vector<RoleAddr> QueryConverter::getRoleAddrs(const GenerateConfigPB* confi
 
 torch::Tensor QueryConverter::transTensor(const TensorPB& tensor_pb) {
     return TensorPbConvert::pbToTorch(tensor_pb);
+}
+
+torch::Tensor QueryConverter::decodeTokenIds(const ::google::protobuf::RepeatedField<int32_t>& token_ids,
+                                             const std::string&                                token_ids_bytes) {
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
+    if (!token_ids_bytes.empty()) {
+        if (token_ids_bytes.size() % sizeof(int32_t) != 0)
+            throw std::invalid_argument("token_ids_bytes size must be a multiple of 4 bytes");
+        auto res = torch::empty({static_cast<int64_t>(token_ids_bytes.size() / sizeof(int32_t))}, torch::kInt32);
+        std::memcpy(res.data_ptr<int32_t>(), token_ids_bytes.data(), token_ids_bytes.size());
+        return res;
+    }
+    return token_ids.empty()
+               ? torch::empty({0}, torch::kInt32)
+               : torch::from_blob(const_cast<int*>(token_ids.data()), {static_cast<int64_t>(token_ids.size())}, torch::kInt32)
+                     .clone();
+}
+
+void QueryConverter::encodeTokenIds(const int32_t*                              data,
+                                    size_t                                      num_tokens,
+                                    ::google::protobuf::RepeatedField<int32_t>* token_ids,
+                                    std::string*                                token_ids_bytes,
+                                    size_t                                      binary_threshold) {
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
+    if (token_ids) token_ids->Clear();
+    if (token_ids_bytes) token_ids_bytes->clear();
+    if (num_tokens == 0 || data == nullptr) return;
+    if (token_ids_bytes && num_tokens >= binary_threshold) {
+        token_ids_bytes->assign(reinterpret_cast<const char*>(data), num_tokens * sizeof(int32_t));
+    } else if (token_ids) {
+        token_ids->Resize(static_cast<int>(num_tokens), 0);
+        std::memcpy(token_ids->mutable_data(), data, num_tokens * sizeof(int32_t));
+    }
 }
 
 void QueryConverter::transTensorPB(TensorPB* tensor_pb, const torch::Tensor& tensor) {

@@ -5,6 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import Any, List
 from unittest import TestCase, main
+from unittest.mock import patch
 
 from jinja2 import Environment
 from transformers import AutoTokenizer
@@ -29,6 +30,7 @@ from rtp_llm.openai.api_datatype import (
 from rtp_llm.openai.renderer_factory import ChatRendererFactory, RendererParams
 from rtp_llm.openai.renderer_factory_register import _renderer_factory
 from rtp_llm.openai.renderers.basic_renderer import BasicRenderer
+from rtp_llm.openai.renderers.qwen3_code_renderer import Qwen3CoderRenderer
 from rtp_llm.openai.renderers.qwen35_renderer import Qwen4Renderer, Qwen35Renderer
 from rtp_llm.openai.renderers.qwen_agent_renderer import QwenAgentRenderer
 from rtp_llm.openai.renderers.qwen_agent_tool_renderer import QwenAgentToolRenderer
@@ -519,6 +521,23 @@ class TemplateTest(TestCase):
                             "<think>\n\n</think>\n\n" if disabled else "<think>\n"
                         )
                     )
+
+    def test_qwen35_and_qwen3_coder_reasoning_parser_reuses_private_attr(self):
+        env_cfg = GenerateEnvConfig()
+        env_cfg.think_mode = "enabled"
+        tok, msgs = _Qwen35DefaultTemplateTokenizer(), [ChatMessage(role=RoleEnum.user, content="hello")]
+        for model_type, cls in (("qwen35_dense", Qwen35Renderer), ("qwen3_coder_moe", Qwen3CoderRenderer)):
+            r = cls(tok, RendererParams(model_type=model_type, max_seq_len=1024, eos_token_id=0, stop_word_ids_list=[]), env_cfg, RenderConfig())
+            req = ChatCompletionRequest(messages=msgs)
+            r.render_chat(req)
+            self.assertTrue(req._rendered_prompt_ends_with_think)
+            self.assertNotIn("_rendered_prompt_ends_with_think", req.model_dump_json())
+            with patch.object(r, "render_chat", side_effect=AssertionError("render_chat called twice")):
+                self.assertEqual(r._create_reasoning_parser(req).parse_non_stream("thought</think>answer"), ("thought", "answer"))
+            req_fb = ChatCompletionRequest(messages=msgs)
+            with patch.object(r, "render_chat", wraps=r.render_chat) as m:
+                self.assertIsNotNone(r._create_reasoning_parser(req_fb))
+            self.assertEqual(m.call_count, 1)
 
     def test_basic_renderer_preserves_template_thinking_default(self):
         generate_env_config = GenerateEnvConfig()
