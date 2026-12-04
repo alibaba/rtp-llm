@@ -11,8 +11,8 @@ from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, spmd_mesh as 
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.batching import RequestOwnerMap
 from rtp_llm.tpu.worker.models.qwen35.pools import (
-    StackedGdnStates, _cached_gather_bucket_fn, _prepare_per_layer_gdn_in, extract_gdn_single_row,
-    prewarm_gdn_state_helpers,
+    StackedGdnStates, _cached_gather_bucket_fn, _cached_gather_merge_fn, _cached_gather_to_bucket_fn, _cached_zero_fn,
+    _prepare_per_layer_gdn_in, extract_gdn_single_row, prewarm_gdn_state_helpers,
 )
 
 __all__ = ["DecodeBucketWarmupDesc", "PrefillBucketWarmupDesc", "Qwen35WarmupResult", "run_qwen35_precompile_plan"]
@@ -84,62 +84,149 @@ def _warm_decode_branch(
     dec_kv_sh = rt_mesh.make_sharding(mesh, tuple(ex.kv.decode_spec))
     kv_sds = [sds(tuple(int(d) for d in ex.kv.layer_for_mesh(fi, is_prefill=False).shape), ex.kv.layers[fi].dtype, sharding=dec_kv_sh) for fi in range(ex._p_full)]
     has_full = ex._p_full > 0
+    rw = int(ex._warmup_verify_rw) if "_warmup_verify_rw" in dir(ex) else 1
+    warm_aux = "_warmup_capture_aux" in dir(ex) and bool(ex._warmup_capture_aux)
+    verify_qs = tuple(sorted({q for q in (min(4, rw), min(4, rw + 1), *( (5,) if rw >= 5 else () )) if q > 1})) if (warm_aux and rw >= 2) else ()
+    ex._warmed_verify_qs = verify_qs
     s1_jobs: List[layer_compile.StagePrecompileJob] = []
-    s1_meta: Dict[int, Tuple[Any, Any]] = {}
+    s1_seen: Set[Any] = set()
+    s1_meta: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
     for bb in valid_b:
-        desc = DecodeBucketWarmupDesc(bb, dec_pps, se, dp_s, dax)
-        ek, efn = ex._get_embed_fn(is_prefill=False, tb=desc.bb, stage_entry=desc.stage_entry)
-        ent_sds = sds((desc.bb, ex.cfg.hidden_size), jnp.bfloat16, sharding=bt_sh) if se else sds((desc.bb,), jnp.int32, sharding=tok_sh)
-        pos_sds = sds((desc.bb,), jnp.int32, sharding=tok_sh) if has_full else None
-        s1_meta[desc.bb] = (ek, (ent_sds, pos_sds))
-        s1_jobs.append(layer_compile.StagePrecompileJob(ek, efn, (ent_sds, pos_sds, emb_d), aot_split=layer_compile.StageAotSplit((ent_sds, pos_sds), emb_d, ())))
+        for q_v in (1, *verify_qs):
+            tb_v = bb * q_v
+            ek, efn = ex._get_embed_fn(is_prefill=False, tb=tb_v, stage_entry=se)
+            s1_meta[(bb, q_v)] = (ek, (None, None))
+            if ek in s1_seen:
+                continue
+            s1_seen.add(ek)
+            ent_sds = sds((tb_v, ex.cfg.hidden_size), jnp.bfloat16, sharding=bt_sh) if se else sds((tb_v,), jnp.int32, sharding=tok_sh)
+            pos_sds = sds((tb_v,), jnp.int32, sharding=tok_sh) if has_full else None
+            s1_meta[(bb, q_v)] = (ek, (ent_sds, pos_sds))
+            s1_jobs.append(layer_compile.StagePrecompileJob(ek, efn, (ent_sds, pos_sds, emb_d), aot_split=layer_compile.StageAotSplit((ent_sds, pos_sds), emb_d, ())))
     s1_built = ex._layer_exec.precompile_stage_jobs(s1_jobs, label="qwen35_decode:embed", workers=eff_w, use_exec_disk_cache=use_disk_cache)
 
+    cu_sh = rt_mesh.make_sharding(mesh, (dax,)) if dax else ex._rep_dec
+    use_pool = ex.gdn_pool is not None and ex._p_gdn > 0
+    pool_st_sds = (
+        (
+            sds(tuple(int(d) for d in ex.gdn_pool.conv[0].shape), ex.gdn_pool.conv[0].dtype, sharding=ex.gdn_pool.conv[0].sharding),
+            sds(tuple(int(d) for d in ex.gdn_pool.rec[0].shape), ex.gdn_pool.rec[0].dtype, sharding=ex.gdn_pool.rec[0].sharding),
+            sds(tuple(int(d) for d in ex.gdn_pool.conv_hist[0].shape), ex.gdn_pool.conv_hist[0].dtype, sharding=ex.gdn_pool.conv_hist[0].sharding),
+            sds(tuple(int(d) for d in ex.gdn_pool.rec_hist[0].shape), ex.gdn_pool.rec_hist[0].dtype, sharding=ex.gdn_pool.rec_hist[0].sharding),
+        )
+        if use_pool
+        else None
+    )
     s2_jobs: List[layer_compile.StagePrecompileJob] = []
     s2_keys: Set[Any] = {j.key for j in s1_jobs}
     for bb in valid_b:
-        ek, _ = s1_meta[bb]
-        h_info, cos_info, sin_info = _compiled_out_sds(jax, s1_built[ek])
-        c_sds, r_sds = sds((bb, cdim, km1), jnp.float32, sharding=c_sh), sds((bb, nvl, dk, dv), jnp.float32, sharding=r_sh)
-        has_g_sds = sds((bb,), jnp.bool_, sharding=ex._rep_dec)
-        meta_sds: Tuple[Any, ...] = (
-            (cos_info, sin_info, sds((bb,), jnp.int32, sharding=tok_sh), sds((bb, dec_pps), jnp.int32, sharding=bt_sh), has_g_sds)
-            if has_full
-            else (cos_info, sin_info, None, None, has_g_sds)
-        )
-        for g in ex._layer_groups:
-            grp_w = tuple(layers_d[li] for li in g.layer_indices)
-            grp_st_sds = tuple(((c_sds, r_sds) if ex._gdn_idx[li] >= 0 else kv_sds[ex._full_idx[li]]) for li in g.layer_indices)
-            gk, gfn = ex._get_group_fn(g.sig, is_prefill=False, tb=bb, pps=dec_pps, sample_weights=grp_w)
-            if gk not in s2_keys:
-                s2_keys.add(gk)
-                s2_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_info, grp_st_sds, grp_w, meta_sds)))
-        fk, ffn = ex._get_final_fn(is_prefill=False, tb=bb, compute_logits=False, emit_pre_norm=False)
-        if fk not in s2_keys:
-            s2_keys.add(fk)
-            s2_jobs.append(layer_compile.StagePrecompileJob(fk, ffn, (h_info, fw_d), aot_split=layer_compile.StageAotSplit((h_info,), fw_d, ())))
+        gdn_st_sds = pool_st_sds if pool_st_sds is not None else (sds((bb, cdim, km1), jnp.float32, sharding=c_sh), sds((bb, nvl, dk, dv), jnp.float32, sharding=r_sh))
+        has_g_sds = sds((bb,), jnp.bool_, sharding=(tok_sh if use_pool else ex._rep_dec))
+        pool_meta_sds: Tuple[Any, ...] = (sds((bb,), jnp.int32, sharding=tok_sh), sds((bb,), jnp.int32, sharding=tok_sh)) if use_pool else ()
+        for q_v in (1, *verify_qs):
+            ek, _ = s1_meta[(bb, q_v)]
+            h_info, cos_info, sin_info = _compiled_out_sds(jax, s1_built[ek])
+            meta_base: Tuple[Any, ...] = (
+                (cos_info, sin_info, sds((bb,), jnp.int32, sharding=tok_sh), sds((bb, dec_pps), jnp.int32, sharding=bt_sh), has_g_sds, *pool_meta_sds)
+                if has_full
+                else (cos_info, sin_info, None, None, has_g_sds, *pool_meta_sds)
+            )
+            meta_sds = (*meta_base, sds((dp_s * (bb // dp_s + 1),), jnp.int32, sharding=cu_sh)) if q_v > 1 else meta_base
+            for g in ex._layer_groups:
+                grp_w = tuple(layers_d[li] for li in g.layer_indices)
+                grp_st_sds = tuple((gdn_st_sds if ex._gdn_idx[li] >= 0 else kv_sds[ex._full_idx[li]]) for li in g.layer_indices)
+                gk, gfn = ex._get_group_fn(g.sig, is_prefill=False, tb=bb, pps=dec_pps, sample_weights=grp_w, q_len=q_v, use_gdn_pool=use_pool)
+                if gk not in s2_keys:
+                    s2_keys.add(gk)
+                    s2_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_info, grp_st_sds, grp_w, meta_sds)))
+            for epn in ((False, True) if q_v > 1 else (False,)):
+                fk, ffn = ex._get_final_fn(is_prefill=False, tb=bb * q_v, compute_logits=False, emit_pre_norm=epn)
+                if fk not in s2_keys:
+                    s2_keys.add(fk)
+                    s2_jobs.append(layer_compile.StagePrecompileJob(fk, ffn, (h_info, fw_d), aot_split=layer_compile.StageAotSplit((h_info,), fw_d, ())))
     ex._layer_exec.precompile_stage_jobs(s2_jobs, label="qwen35_decode:groups", workers=eff_w, use_exec_disk_cache=use_disk_cache)
 
     ready_vals: List[Any] = []
     for bb in valid_b:
-        c_list, r_list, has_g = _prepare_per_layer_gdn_in(None, bb, ex._p_gdn, (), ex.cfg, ex.tp_size, mesh, jax, jnp, dp_ax=dax)
+        if use_pool:
+            c_list, r_list = [], []
+            has_g = jax.device_put(np.zeros((bb,), np.bool_), tok_sh)
+            pool_meta_t: Tuple[Any, ...] = (jax.device_put(np.full((bb,), -1, np.int32), tok_sh), jax.device_put(np.full((bb,), -1, np.int32), tok_sh))
+        else:
+            c_list, r_list, has_g = _prepare_per_layer_gdn_in(None, bb, ex._p_gdn, (), ex.cfg, ex.tp_size, mesh, jax, jnp, dp_ax=dax)
+            pool_meta_t = ()
         entry = jax.device_put(jnp.zeros((bb, ex.cfg.hidden_size), jnp.bfloat16) if se else jnp.zeros((bb,), jnp.int32), bt_sh if se else tok_sh)
         rp_d = jax.device_put(jnp.zeros((bb,), jnp.int32), tok_sh) if has_full else None
         if has_full:
             bt_w, sl_d = np.full((bb, dec_pps), -1, np.int32), np.zeros((bb,), np.int32)
             bt_w[0, 0], sl_d[0] = 0, 1
-            meta_tail: Tuple[Any, ...] = (jax.device_put(jnp.asarray(sl_d, jnp.int32), tok_sh), jax.device_put(jnp.asarray(bt_w, jnp.int32), bt_sh), jax.device_put(has_g, ex._rep_dec))
+            meta_tail: Tuple[Any, ...] = (jax.device_put(jnp.asarray(sl_d, jnp.int32), tok_sh), jax.device_put(jnp.asarray(bt_w, jnp.int32), bt_sh), has_g, *pool_meta_t)
         else:
-            meta_tail = (None, None, jax.device_put(has_g, ex._rep_dec))
-        dec_out = ex._run_groups_and_final(is_prefill=False, tb=bb, pps=dec_pps, se=se, cmp_lg=False, emit_pn=False, entry=entry, pos_a=rp_d, meta_tail=meta_tail, c_list=c_list, r_list=r_list, wv=wv_d)
-        ready_vals.extend(x for x in (*dec_out, *c_list, *r_list) if x is not None)
+            meta_tail = (None, None, has_g, *pool_meta_t)
+        dec_out = ex._run_groups_and_final(is_prefill=False, tb=bb, pps=dec_pps, se=se, cmp_lg=False, emit_pn=False, entry=entry, pos_a=rp_d, meta_tail=meta_tail, c_list=c_list, r_list=r_list, wv=wv_d, use_gdn_pool=use_pool)
         ready_vals.extend(prewarm_gdn_state_helpers(bb, ex._p_gdn, ex.cfg, ex.tp_size, mesh, jax, jnp, dp_ax=dax, block=False))
         ready_vals.append(jax.device_put(jax.device_put(np.zeros((bb,), np.int32), ex.primary_device), tok_sh))
         if dp_s > 1 and dec_out[0] is not None:
-            gfn = _cached_gather_bucket_fn(jax, tuple(int(d) for d in dec_out[0].shape), dec_out[0].dtype, ex._rep_dec)
+            gfn = _cached_gather_bucket_fn(jax, tuple(int(d) for d in dec_out[0].shape), dec_out[0].dtype, ex._rep_dec, ix_len=bb, in_sh=dec_out[0].sharding)
             ready_vals.append(gfn(dec_out[0], jax.device_put(np.zeros((bb,), np.int32), ex._rep_dec)))
+        for q_v in verify_qs:
+            tb_v, b_loc = bb * q_v, bb // dp_s
+            ent_v = jax.device_put(jnp.zeros((tb_v, ex.cfg.hidden_size), jnp.bfloat16) if se else jnp.zeros((tb_v,), jnp.int32), bt_sh if se else tok_sh)
+            rp_v = jax.device_put(jnp.zeros((tb_v,), jnp.int32), tok_sh) if has_full else None
+            ready_vals.append(jax.device_put(jax.device_put(np.zeros((tb_v,), np.int32), ex.primary_device), tok_sh))
+            cu_np = np.zeros((dp_s * (b_loc + 1),), np.int32)
+            cu_np[1 : b_loc + 1] = q_v
+            mt_v = (*meta_tail, jax.device_put(cu_np, cu_sh))
+            for epn in (False, True):
+                v_out = ex._run_groups_and_final(is_prefill=False, tb=bb, pps=dec_pps, se=se, cmp_lg=False, emit_pn=epn, entry=ent_v, pos_a=rp_v, meta_tail=mt_v, c_list=c_list, r_list=r_list, wv=wv_d, q_len=q_v, use_gdn_pool=use_pool)
+                ready_vals.extend(x for x in v_out if x is not None)
+                if v_out[0] is not None:
+                    gfn_v = _cached_gather_bucket_fn(jax, tuple(int(d) for d in v_out[0].shape), v_out[0].dtype, ex._rep_dec, ix_len=tb_v, in_sh=v_out[0].sharding)
+                    ready_vals.append(gfn_v(v_out[0], jax.device_put(np.zeros((tb_v,), np.int32), ex._rep_dec)))
+                if epn and v_out[1] is not None:
+                    gfn_p = _cached_gather_bucket_fn(jax, tuple(int(d) for d in v_out[1].shape), v_out[1].dtype, ex._rep_dec, ix_len=tb_v, in_sh=v_out[1].sharding)
+                    ready_vals.append(gfn_p(v_out[1], jax.device_put(np.zeros((tb_v,), np.int32), ex._rep_dec)))
+        ready_vals.extend(x for x in (*dec_out, *c_list, *r_list) if x is not None)
         if bb not in ex.warmed_decode_buckets:
             ex.warmed_decode_buckets.append(bb)
+    if ex._p_gdn > 0 and valid_b and ex.gdn_pool is None:
+        out_sh_c = rt_mesh.make_sharding(mesh, (None, tp_ax, None))
+        out_sh_r = rt_mesh.make_sharding(mesh, (None, tp_ax, None, None))
+        c_dst_map = {b: _cached_zero_fn(jax, jnp, (b, cdim, km1), jnp.float32, c_sh)() for b in valid_b}
+        r_dst_map = {b: _cached_zero_fn(jax, jnp, (b, nvl, dk, dv), jnp.float32, r_sh)() for b in valid_b}
+        ix_map = {b: jax.device_put(np.zeros((b,), np.int32), ex._rep_dec) for b in valid_b}
+        keep_map = {b: jax.device_put(np.ones((b,), np.bool_), ex._rep_dec) for b in valid_b}
+        c_rep_z_sh = rt_mesh.make_sharding(mesh, (dax,)) if (dax and not tp_ax) else None
+        for b_src in sorted({1, *valid_b}):
+            c_s = c_dst_map[b_src] if b_src in c_dst_map else None
+            r_s = r_dst_map[b_src] if b_src in r_dst_map else None
+            c_can = jax.jit(lambda x: x, out_shardings=c_rep_z_sh)(c_s) if (c_s is not None and c_rep_z_sh is not None) else None
+            r_can = jax.jit(lambda x: x, out_shardings=c_rep_z_sh)(r_s) if (r_s is not None and c_rep_z_sh is not None) else None
+            c_rep = jax.device_put(np.zeros((b_src, cdim, km1), np.float32), ex._rep_dec)
+            r_rep = jax.device_put(np.zeros((b_src, nvl, dk, dv), np.float32), ex._rep_dec)
+            for b_dst in valid_b:
+                ix_d, keep_d, c_d_z, r_d_z = ix_map[b_dst], keep_map[b_dst], c_dst_map[b_dst], r_dst_map[b_dst]
+                if b_src == 1:
+                    c_1o = _cached_zero_fn(jax, jnp, (1, cdim, km1), jnp.float32, out_sh_c)()
+                    r_1o = _cached_zero_fn(jax, jnp, (1, nvl, dk, dv), jnp.float32, out_sh_r)()
+                    for s_sh, c_in, r_in in ((out_sh_c, c_1o, r_1o), (ex._rep_dec, c_rep, r_rep)):
+                        s_shr = out_sh_r if s_sh == out_sh_c else ex._rep_dec
+                        ready_vals.append(_cached_gather_to_bucket_fn(jax, jnp, (1, cdim, km1), (b_dst, cdim, km1), jnp.float32, c_sh, s_sh)(c_in, ix_d, keep_d))
+                        ready_vals.append(_cached_gather_to_bucket_fn(jax, jnp, (1, nvl, dk, dv), (b_dst, nvl, dk, dv), jnp.float32, r_sh, s_shr)(r_in, ix_d, keep_d))
+                        ready_vals.append(_cached_gather_merge_fn(jax, jnp, (1, cdim, km1), (b_dst, cdim, km1), jnp.float32, c_sh, s_sh)(c_d_z, c_in, ix_d, keep_d))
+                        ready_vals.append(_cached_gather_merge_fn(jax, jnp, (1, nvl, dk, dv), (b_dst, nvl, dk, dv), jnp.float32, r_sh, s_shr)(r_d_z, r_in, ix_d, keep_d))
+                if c_s is not None and b_dst < b_src:
+                    ready_vals.append(_cached_gather_bucket_fn(jax, (b_src, cdim, km1), jnp.float32, out_sh_c, ix_len=b_dst, in_sh=c_sh)(c_s, ix_d))
+                    ready_vals.append(_cached_gather_bucket_fn(jax, (b_src, nvl, dk, dv), jnp.float32, out_sh_r, ix_len=b_dst, in_sh=r_sh)(r_s, ix_d))
+                if c_s is not None and b_dst != b_src:
+                    c_pairs = [(c_sh, c_s), (ex._rep_dec, c_rep)] + ([(c_rep_z_sh, c_can)] if c_can is not None else [])
+                    r_pairs = [(r_sh, r_s), (ex._rep_dec, r_rep)] + ([(c_rep_z_sh, r_can)] if r_can is not None else [])
+                    for s_sh, c_in in c_pairs:
+                        ready_vals.append(_cached_gather_to_bucket_fn(jax, jnp, (b_src, cdim, km1), (b_dst, cdim, km1), jnp.float32, c_sh, s_sh)(c_in, ix_d, keep_d))
+                        ready_vals.append(_cached_gather_merge_fn(jax, jnp, (b_src, cdim, km1), (b_dst, cdim, km1), jnp.float32, c_sh, s_sh)(c_d_z, c_in, ix_d, keep_d))
+                    for s_sh, r_in in r_pairs:
+                        ready_vals.append(_cached_gather_to_bucket_fn(jax, jnp, (b_src, nvl, dk, dv), (b_dst, nvl, dk, dv), jnp.float32, r_sh, s_sh)(r_in, ix_d, keep_d))
+                        ready_vals.append(_cached_gather_merge_fn(jax, jnp, (b_src, nvl, dk, dv), (b_dst, nvl, dk, dv), jnp.float32, r_sh, s_sh)(r_d_z, r_in, ix_d, keep_d))
     ready_vals.extend(x for x in ex.kv.layers if x is not None)
     if ready_vals:
         jax.block_until_ready(ready_vals)

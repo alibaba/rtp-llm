@@ -25,6 +25,7 @@ _CPU_FILE_WEIGHTS = {
     "test_qwen38_critical.py": 95.0,
     "test_mxfp_moe.py": 45.0,
     "test_qwen35_state_and_mixed.py": 35.0,
+    "test_qwen35_slo.py": 25.0,
     "test_qwen38_zero_recompile_e2e.py": 45.0,
     "test_qwen38_c3_decode_rs.py": 20.0,
     "test_worker_server_seams.py": 18.0,

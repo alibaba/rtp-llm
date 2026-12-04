@@ -55,11 +55,19 @@ class RequestOwnerMap:
         return r
 
     def preferred_rank_for(self, block_table: Sequence[int]) -> Optional[int]:
+        counts: Dict[int, int] = {}
+        first_r: Optional[int] = None
         for b in block_table:
             r = self.rank_of_block(int(b))
             if r is not None:
-                return r
-        return None
+                if first_r is None:
+                    first_r = r
+                counts[r] = (counts[r] if r in counts else 0) + 1
+        if not counts:
+            return None
+        if len(counts) == 1:
+            return first_r
+        return max(counts, key=lambda r: (counts[r], self.pages_per_rank - len(self._h2l[r]), r == first_r))
 
     def _resolve_batch_owners(
         self,
@@ -273,12 +281,13 @@ class RequestOwnerMap:
                 next_rr = ovf_rr
             elif free_rr is not None:
                 next_rr = free_rr
-        prot = {int(b) for row in block_tables for b in row if int(b) > 0} | self.live_blocks()
+        prot = {int(b) for row in block_tables for b in row if int(b) > 0}
         if kv_pool is not None:
             ensure_seq_blocks_on_owners(kv_pool, self, block_tables, owners_l, prot)
         tok = np.zeros((bb,), np.int32)
         sl = np.full((bb,), -1, np.int32)
         bt = np.full((bb, int(pps)), -1, np.int32)
+        live_prot = prot | self.live_blocks()
         for i, r in enumerate(owners_l):
             slot = o2s[i]
             tok[slot] = int(token_ids[i])
@@ -289,7 +298,7 @@ class RequestOwnerMap:
                 if bi == 0:
                     bt[slot, j] = 0
                 elif bi > 0:
-                    lp = self.local_page(r, bi, protected=prot)
+                    lp = self.local_page(r, bi, protected=live_prot)
                     bt[slot, j] = (r * self.pages_per_rank + lp) if (not dp_sharded and self.num_ranks > 1) else lp
         self._rr = next_rr
         for i, k in enumerate(keys):
@@ -315,11 +324,10 @@ def ensure_seq_blocks_on_owners(
     pre_src: Dict[int, Tuple[int, int]] = {}
     pending: List[Tuple[int, int, int, int]] = []
     seen_dst: Set[Tuple[int, int]] = set()
-    prot_set = (
-        {int(b) for b in protected if int(b) > 0}
-        | {int(b) for row in block_tables for b in row if int(b) > 0}
-        | om.live_blocks()
-    )
+    batch_prot = {int(b) for b in protected if int(b) > 0} | {
+        int(b) for row in block_tables for b in row if int(b) > 0
+    }
+    prot_set = batch_prot | om.live_blocks()
     for i, r_dst in enumerate(owners):
         rd = int(r_dst) % om.num_ranks
         row = block_tables[i] if i < len(block_tables) else ()
@@ -347,38 +355,85 @@ def ensure_seq_blocks_on_owners(
             raise Q35KvPoolExhaustedError(
                 f"Rank {rd} KV local page pool exhausted: needs {len(need_r)} > pages_per_rank={om.pages_per_rank}"
             )
-        if not om.allow_lru_evict and len(set(om._h2l[rd]) | need_r) > om.pages_per_rank:
-            raise Q35KvPoolExhaustedError(
-                f"Rank {rd} KV local page pool full (cap={om.pages_per_rank}) with allow_lru_evict=False"
-            )
+    if not om.allow_lru_evict and kv_pool._layers:
+        for rd, need_r in needed_on_rank.items():
+            if (deficit := len(set(om._h2l[rd]) | need_r) - om.pages_per_rank) > 0:
+                rebalance_rank_slots(kv_pool, om, rd, deficit, prot_set | need_r, reserved_by_rank=needed_on_rank)
+                if (rem := len(set(om._h2l[rd]) | need_r) - om.pages_per_rank) > 0:
+                    rebalance_rank_slots(kv_pool, om, rd, rem, batch_prot | need_r, reserved_by_rank=needed_on_rank)
     if not pending:
         return 0
-    touched_ranks = {rd for _, _, rd, _ in pending}
-    snap_h2l = {r: dict(om._h2l[r]) for r in touched_ranks}
-    snap_l2h = {r: dict(om._l2h[r]) for r in touched_ranks}
-    snap_lru = {r: list(om._lru[r]) for r in touched_ranks}
+    all_ranks = range(om.num_ranks)
+    snap_h2l = {r: dict(om._h2l[r]) for r in all_ranks}
+    snap_l2h = {r: dict(om._l2h[r]) for r in all_ranks}
+    snap_lru = {r: list(om._lru[r]) for r in all_ranks}
     moves: List[Tuple[int, int, int, int]] = []
     moved_sources: List[Tuple[int, int]] = []
     seen_moved: Set[Tuple[int, int]] = set()
+    used_swap_src: Set[Tuple[int, int]] = set()
     try:
+        if not om.allow_lru_evict and kv_pool._layers:
+            for rd, need_r in needed_on_rank.items():
+                if (over := len(set(om._h2l[rd]) | need_r) - om.pages_per_rank) <= 0:
+                    continue
+                evac = [b for b in om._lru[rd] if b not in need_r and b not in prot_set]
+                if len(evac) < over:
+                    seen_ev = set(evac)
+                    evac.extend(b for b in om._lru[rd] if b not in need_r and b not in batch_prot and b not in seen_ev)
+                for r_src, lp_src, dst_r, bi in pending:
+                    if over <= 0 or not evac:
+                        break
+                    src_need = needed_on_rank[r_src] if r_src in needed_on_rank else ()
+                    if dst_r != rd or bi in src_need or (r_src, bi) in used_swap_src:
+                        continue
+                    b_ev = evac.pop(0)
+                    lp_ev = om._h2l[rd].pop(b_ev)
+                    om._l2h[rd].pop(lp_ev, None)
+                    if b_ev in om._lru[rd]:
+                        om._lru[rd].remove(b_ev)
+                    om._h2l[rd][bi], om._l2h[rd][lp_ev] = lp_ev, bi
+                    om._lru[rd].append(bi)
+                    om._h2l[r_src].pop(bi, None)
+                    om._h2l[r_src][b_ev], om._l2h[r_src][lp_src] = lp_src, b_ev
+                    if bi in om._lru[r_src]:
+                        om._lru[r_src].remove(bi)
+                    om._lru[r_src].append(b_ev)
+                    moves.append((r_src, lp_src, rd, lp_ev))
+                    moves.append((rd, lp_ev, r_src, lp_src))
+                    used_swap_src.add((r_src, bi))
+                    over -= 1
         for r_src, lp_src, rd, bi in pending:
+            if (r_src, bi) in used_swap_src and bi in om._h2l[rd]:
+                continue
             lp_dst = om.local_page(rd, bi, protected=prot_set)
             moves.append((r_src, lp_src, rd, lp_dst))
             if (r_src, bi) not in seen_moved:
                 seen_moved.add((r_src, bi))
                 moved_sources.append((r_src, bi))
     except Exception:
-        for r in touched_ranks:
-            om._h2l[r] = snap_h2l[r]
-            om._l2h[r] = snap_l2h[r]
-            om._lru[r] = snap_lru[r]
+        for r in all_ranks:
+            om._h2l[r], om._l2h[r], om._lru[r] = snap_h2l[r], snap_l2h[r], snap_lru[r]
         raise
+    if not kv_pool._layers:
+        return 0
+    migrate_kv_slots(kv_pool, moves)
+    for r_src, bi in moved_sources:
+        if bi not in (needed_on_rank[r_src] if r_src in needed_on_rank else ()):
+            lp = om._h2l[r_src].pop(bi, None)
+            if lp is not None:
+                om._l2h[r_src].pop(lp, None)
+            if bi in om._lru[r_src]:
+                om._lru[r_src].remove(bi)
+    return len(moves)
+
+
+def migrate_kv_slots(kv_pool: Any, moves: Sequence[Tuple[int, int, int, int]]) -> None:
+    if not moves or kv_pool is None or not kv_pool._layers:
+        return
     import jax
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    if not kv_pool._layers:
-        return 0
     fn = _get_kv_migrate_fn(jax, kv_pool)
     n_moves = len(moves)
     cap = max(16, 1 << (n_moves - 1).bit_length())
@@ -394,14 +449,57 @@ def ensure_seq_blocks_on_owners(
     sr, sp, dr, dp = (jax.device_put(x, rep) for x in (sr_np, sp_np, dr_np, dp_np))
     for li in range(len(kv_pool._layers)):
         kv_pool.replace_layer(li, fn(kv_pool._layers[li], sr, sp, dr, dp))
-    for r_src, bi in moved_sources:
-        if bi not in (needed_on_rank[r_src] if r_src in needed_on_rank else ()):
-            lp = om._h2l[r_src].pop(bi, None)
-            if lp is not None:
-                om._l2h[r_src].pop(lp, None)
-            if bi in om._lru[r_src]:
-                om._lru[r_src].remove(bi)
-    return n_moves
+
+
+def rebalance_rank_slots(
+    kv_pool: Any, om: RequestOwnerMap, target_r: int, deficit: int, blocked: Set[int],
+    *, max_cap: Optional[int] = None, reserved_by_rank: Optional[Mapping[int, Set[int]]] = None,
+) -> int:
+    if deficit <= 0 or kv_pool is None or not kv_pool._layers or om.num_ranks <= 1:
+        return 0
+    cap_r = min(int(om.pages_per_rank), int(max_cap) if max_cap is not None else int(om.pages_per_rank))
+    cands = [b for b in om._lru[target_r] if b not in blocked and b in om._h2l[target_r]]
+    for b in list(om._h2l[target_r]):
+        if len(cands) >= deficit:
+            break
+        if b not in blocked and b not in cands:
+            cands.append(b)
+    if not cands:
+        return 0
+    all_r = range(om.num_ranks)
+    eff_used = (lambda r: len(om._h2l[r].keys() | reserved_by_rank[r]) if (reserved_by_rank is not None and r in reserved_by_rank) else len(om._h2l[r]))
+    snap_h2l = {r: dict(om._h2l[r]) for r in all_r}
+    snap_l2h = {r: dict(om._l2h[r]) for r in all_r}
+    snap_lru = {r: list(om._lru[r]) for r in all_r}
+    moves: List[Tuple[int, int, int, int]] = []
+    moved: List[int] = []
+    try:
+        for bi in cands[:deficit]:
+            dst = max(
+                (r for r in all_r if r != target_r and eff_used(r) < cap_r),
+                key=lambda r: (cap_r - eff_used(r), -r),
+                default=-1,
+            )
+            if dst < 0:
+                break
+            lp_src = om._h2l[target_r][bi]
+            lp_dst = om.local_page(dst, bi, protected=blocked)
+            moves.append((target_r, lp_src, dst, lp_dst))
+            moved.append(bi)
+    except Exception:
+        for r in all_r:
+            om._h2l[r], om._l2h[r], om._lru[r] = snap_h2l[r], snap_l2h[r], snap_lru[r]
+        raise
+    if not moves:
+        return 0
+    migrate_kv_slots(kv_pool, moves)
+    for bi in moved:
+        lp = om._h2l[target_r].pop(bi, None)
+        if lp is not None:
+            om._l2h[target_r].pop(lp, None)
+        if bi in om._lru[target_r]:
+            om._lru[target_r].remove(bi)
+    return len(moved)
 
 
 def _get_kv_migrate_fn(jax: Any, kv_pool: Any) -> Any:
@@ -429,9 +527,13 @@ def prewarm_kv_migrate(kv_pool: Any) -> None:
 
     fn = _get_kv_migrate_fn(jax, kv_pool)
     rep = NamedSharding(kv_pool.decode_mesh, P())
-    z = jax.device_put(np.zeros((16,), np.int32), rep)
-    dp_drop = jax.device_put(np.full((16,), int(kv_pool.pages_per_rank), np.int32), rep)
-    out0 = fn(kv_pool._layers[0], z, z, z, dp_drop)
+    ppr = int(kv_pool.pages_per_rank)
+    max_cap = max(16, 1 << (max(1, ppr) - 1).bit_length())
+    out0 = kv_pool._layers[0]
+    for cap in (c for c in (16, 32, 64, 128) if c <= max_cap):
+        z = jax.device_put(np.zeros((cap,), np.int32), rep)
+        dp_drop = jax.device_put(np.full((cap,), ppr, np.int32), rep)
+        out0 = fn(out0, z, z, z, dp_drop)
     kv_pool.replace_layer(0, out0)
     jax.block_until_ready(out0)
 
@@ -448,7 +550,8 @@ def sync_kv_block_locs(
 ) -> Tuple[List[int], Any]:
     import numpy as np
 
-    prot = {int(b) for row in block_tables for b in row if int(b) > 0} | om.live_blocks()
+    prot = {int(b) for row in block_tables for b in row if int(b) > 0}
+    live_prot = prot | om.live_blocks()
     owners = [
         om.owner_for(
             keys[i],
@@ -475,7 +578,7 @@ def sync_kv_block_locs(
                     continue
                 r_ex = om.rank_of_block(bi)
                 r_blk = r_ex if r_ex is not None else (((bi - 1) % om.num_ranks) if bi > 0 else (j % om.num_ranks))
-                lp = om.local_page(r_blk, bi, protected=prot)
+                lp = om.local_page(r_blk, bi, protected=live_prot)
                 bt[i, j] = r_blk * om.pages_per_rank + lp
         return owners, bt
     if kv_pool is not None:
@@ -485,7 +588,7 @@ def sync_kv_block_locs(
         row = block_tables[i] if i < len(block_tables) else ()
         for j, b in enumerate(row[: int(pps)]):
             if int(b) >= 0:
-                bt[i, j] = om.local_page(owners[i], int(b), protected=prot)
+                bt[i, j] = om.local_page(owners[i], int(b), protected=live_prot)
     return owners, bt
 
 

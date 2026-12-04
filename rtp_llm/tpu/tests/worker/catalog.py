@@ -41,6 +41,7 @@ CATALOG = (
     _cpu("test_mxfp_moe.py"),
     _cpu("test_nvfp4_moe.py"),
     _cpu("test_pd_kv_wire_formats.py"),
+    _cpu("test_qwen35_slo.py"),
     _cpu("test_qwen35_state_and_mixed.py"),
     _cpu("test_qwen35_zero_recompile.py"),
     _cpu("test_qwen38_c3_decode_rs.py"),

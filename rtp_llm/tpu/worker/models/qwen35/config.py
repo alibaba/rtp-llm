@@ -529,6 +529,9 @@ def resolve_qwen35_s_max(cfg_map: Optional[Mapping[str, Any]], *, gdn_slots: int
         for key in ("prefill_s_max", "prefill_seq_capacity", "spmd_prefill_seq_cap"):
             if (raw := _m(cfg_map, key)) is not None and int(raw) > 0:
                 return max(1, min(slots, int(raw)))
+    if (env_s := str(os.environ["RTP_LLM_TPU_PREFILL_S_MAX"] if "RTP_LLM_TPU_PREFILL_S_MAX" in os.environ else "").strip()):
+        if (env_v := int(env_s)) > 0:
+            return max(1, min(slots, env_v))
     pd_role = str(_m(cfg_map, "pd_role") or "").strip().lower()
     max_ctx = int(_m(cfg_map, "max_context_batch_size") or 0)
     if max_ctx == 1 or (pd_role == "prefill" and max_ctx <= 0):
