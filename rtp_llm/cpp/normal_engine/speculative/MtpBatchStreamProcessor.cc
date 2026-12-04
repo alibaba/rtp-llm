@@ -176,7 +176,6 @@ struct AcceptedMtpLogprobSelection {
 AcceptedMtpLogprobSelection collectAcceptedMtpLogprobRows(const StreamGroups&  stream_groups,
                                                           const torch::Tensor& accept_len_cpu,
                                                           const torch::Tensor& accept_tokens_cpu,
-                                                          int64_t              positions_per_batch,
                                                           int64_t              captured_row_count) {
     RTP_LLM_CHECK(accept_len_cpu.defined());
     RTP_LLM_CHECK(!accept_len_cpu.is_cuda());
@@ -185,7 +184,8 @@ AcceptedMtpLogprobSelection collectAcceptedMtpLogprobRows(const StreamGroups&  s
     RTP_LLM_CHECK(!accept_tokens_cpu.is_cuda());
     RTP_LLM_CHECK(accept_tokens_cpu.dim() == 2);
     RTP_LLM_CHECK(accept_tokens_cpu.size(0) == accept_len_cpu.size(0));
-    RTP_LLM_CHECK(accept_tokens_cpu.size(1) >= positions_per_batch);
+    // Short DSpARK verification exposes fewer rows than the draft horizon.
+    const int64_t positions_per_batch = accept_tokens_cpu.size(1);
     RTP_LLM_CHECK(positions_per_batch > 0);
 
     auto                        accept_len_i32 = accept_len_cpu.to(torch::kInt32).contiguous();
@@ -2244,7 +2244,6 @@ void MtpBatchStreamProcessor::finalizeDecodeTargetLogprobs(
     auto       selection = collectAcceptedMtpLogprobRows(stream_groups,
                                                    accepted.lengths,
                                                    accepted.token_ids,
-                                                   static_cast<int64_t>(propose_step_ + 1),
                                                    target_logprobs.dense_row_count);
     // Decode cannot know which speculative rows become content until
     // acceptance. Recompute K from only streams that actually contributed a
