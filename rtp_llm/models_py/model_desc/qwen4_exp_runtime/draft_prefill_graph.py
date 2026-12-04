@@ -124,6 +124,7 @@ class _ReplayWorkspace:
     def __init__(self, key):
         self.key = key
         self.reference_host = None
+        self.reference_host_view = None
         self.reference = None
         self.invalid = None
         self.state_inputs = {}
@@ -191,12 +192,13 @@ class _ReplayWorkspace:
                 device="cpu",
                 pin_memory=transported.is_cuda,
             )
+            self.reference_host_view = self.reference_host.numpy()
             self.reference = (
                 torch.empty_like(self.reference_host, device=device)
                 if transported.is_cuda
                 else self.reference_host
             )
-        host = self.reference_host.numpy()
+        host = self.reference_host_view
         host[0] = lengths
         host[1] = prefixes
 

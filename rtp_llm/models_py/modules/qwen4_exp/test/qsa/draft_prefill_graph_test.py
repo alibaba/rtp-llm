@@ -313,6 +313,7 @@ class DraftPrefillGraphTest(unittest.TestCase):
         hook.prepare_cuda_graph(groups)
         workspace = hook._workspace
         pointers = (workspace.reference_host.data_ptr(), workspace.reference.data_ptr())
+        host_view = workspace.reference_host_view
         # Shrink the live tokens without changing this bucket's storage.
         anchor.input_lengths.copy_(torch.tensor([2, 0, 0], dtype=torch.int32))
         anchor.prefix_lengths.copy_(torch.tensor([9, 0, 0], dtype=torch.int32))
@@ -320,6 +321,8 @@ class DraftPrefillGraphTest(unittest.TestCase):
         anchor.combo_position_ids.fill_(999)
         hook.prepare_cuda_graph(groups)
         self.assertIs(hook._workspace, workspace)
+        self.assertIs(workspace.reference_host_view, host_view)
+        self.assertEqual(host_view.tolist(), [[2, 0, 0], [9, 0, 0]])
         self.assertEqual(
             (workspace.reference_host.data_ptr(), workspace.reference.data_ptr()),
             pointers,
