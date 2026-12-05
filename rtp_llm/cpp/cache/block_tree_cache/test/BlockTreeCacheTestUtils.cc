@@ -710,7 +710,8 @@ bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
     }
     if (force_drop) {
         BlockTreeEvictor::DropBatchContext context;
-        auto                               task = cache.evictor_.chooseDropTask(group_set_id, tier, context);
+        auto                               task = cache.evictor_.chooseDropTask(
+            group_set_id, tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         if (!task) {
             return false;
         }
@@ -731,7 +732,8 @@ int BlockTreeCacheTestPeer::dropBlocksForTest(BlockTreeCache& cache, size_t num_
         bool evicted = false;
         for (const GroupSetPtr& group_set : cache.tree_->groupSets()) {
             BlockTreeEvictor::DropBatchContext context;
-            if (auto task = cache.evictor_.chooseDropTask(group_set->groupSetId(), tier, context)) {
+            if (auto task = cache.evictor_.chooseDropTask(
+                    group_set->groupSetId(), tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)) {
                 cache.evictor_.runDropTask(std::move(*task));
                 evicted = true;
                 break;

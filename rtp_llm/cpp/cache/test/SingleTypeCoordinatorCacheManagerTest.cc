@@ -206,7 +206,8 @@ static rtp_llm::CacheConfig makeMtpCacheConfigByCreateSpConfig(uint32_t main_lay
     rtp_llm::RuntimeConfig runtime_config;
 
     rtp_llm::KVCacheConfig kv_cache_config;
-    kv_cache_config.test_block_num = static_cast<int>(block_num);
+    kv_cache_config.kv_cache_pool_block_weights = R"({"default":1})";
+    kv_cache_config.test_block_num              = static_cast<int>(block_num);
 
     rtp_llm::SpeculativeExecutionConfig sp_config;
     sp_config.type              = SP_TYPE_MTP;

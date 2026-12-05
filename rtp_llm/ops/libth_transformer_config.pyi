@@ -773,9 +773,10 @@ class KVCacheConfig:
     swa_pool_blocks: int
     enable_linear_cache_reclaim: bool
     kv_cache_pool_block_weights: str
+    memory_cache_pool_block_weights: str
+    disk_cache_pool_block_weights: str
     max_block_size_per_item: int
     memory_cache_size_mb: int
-    memory_cache_swa_block_ratio: float
     dsv41_decoder_swa_pool_blocks: int
     device_host_timeout_ms: int
     disk_cache_paths: str

@@ -143,7 +143,6 @@ std::string KVCacheConfig::to_string() const {
         << "multi_task_prompt_tokens: " << (multi_task_prompt_tokens.empty() ? "empty" : "non-empty") << "\n"
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
-        << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
         << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
@@ -181,7 +180,6 @@ std::string KVCacheConfig::to_string() const {
         << "seq_size_per_block: " << seq_size_per_block << "\n"
         << "kernel_seq_size_per_block: " << kernel_seq_size_per_block << "\n"
         << "test_block_num: " << test_block_num << "\n"
-
         << "enable_device_cache: " << enable_device_cache << "\n"
         << "enable_memory_cache: " << enable_memory_cache << "\n"
         << "enable_disk_cache: " << enable_disk_cache << "\n"
@@ -201,7 +199,9 @@ std::string KVCacheConfig::to_string() const {
         << "kv_cache_event_snapshot_interval_ms: " << kv_cache_event_snapshot_interval_ms << "\n"
         << "kvcm_asyncwrapper_thread_num: " << kvcm_asyncwrapper_thread_num << "\n"
         << "kvcm_asyncwrapper_queue_size: " << kvcm_asyncwrapper_queue_size << "\n"
-        << "block_tree_full_prefix_scan_interval_ms: " << block_tree_full_prefix_scan_interval_ms << "\n";
+        << "block_tree_full_prefix_scan_interval_ms: " << block_tree_full_prefix_scan_interval_ms << "\n"
+        << "memory_cache_pool_block_weights: " << memory_cache_pool_block_weights << "\n"
+        << "disk_cache_pool_block_weights: " << disk_cache_pool_block_weights << "\n";
     return oss.str();
 }
 

@@ -100,15 +100,12 @@ transferSkipReason(const GroupSet& group_set, TreeNode* node, size_t group_set_i
 
 }  // namespace
 
-bool EvictionCandidates::Heap::EntryLess::operator()(const Entry& a, const Entry& b) const noexcept {
-    // Ascending order: the smallest entry is considered first.
-    if (a.primary_key != b.primary_key)
-        return a.primary_key < b.primary_key;
-    if (a.secondary_key != b.secondary_key)
-        return a.secondary_key < b.secondary_key;
-    if (a.cache_key != b.cache_key)
-        return a.cache_key < b.cache_key;
-    return std::less<TreeNode*>{}(a.node, b.node);  // process-local deterministic tie-breaker
+bool EvictionCandidates::RankedNode::operator<(const RankedNode& other) const noexcept {
+    if (priority != other.priority)
+        return priority < other.priority;
+    if (node->cache_key != other.node->cache_key)
+        return node->cache_key < other.node->cache_key;
+    return std::less<TreeNode*>{}(node, other.node);
 }
 
 EvictionCandidates::Heap::Heap(EvictionPolicy policy): policy_(policy) {}
@@ -129,8 +126,7 @@ void EvictionCandidates::Heap::shrinkRejectedPrefixForAdmission(const_iterator p
         return;
     }
     auto& boundary = rejected_prefix_->boundary;
-    if (boundary && !EntryLess{}(*boundary, *position)
-        && !rejected_prefix_->rejected_candidates.count(position->node)) {
+    if (boundary && !(*boundary < *position) && !rejected_prefix_->rejected_candidates.count(position->node)) {
         if (position == begin()) {
             boundary.reset();
         } else {
@@ -139,25 +135,16 @@ void EvictionCandidates::Heap::shrinkRejectedPrefixForAdmission(const_iterator p
     }
 }
 
-EvictionCandidates::Entry EvictionCandidates::Heap::makeEntry(TreeNode* node, const CandidateMeta& meta) const {
-    Entry entry;
-    entry.node      = node;
-    entry.cache_key = node ? node->cache_key : 0;
+EvictionCandidates::RankedNode EvictionCandidates::Heap::rankNode(TreeNode* node, const CandidateMeta& meta) const {
     switch (policy_) {
         case EvictionPolicy::LRU:
-            entry.primary_key   = meta.last_access_seq;
-            entry.secondary_key = meta.admission_seq;
-            break;
+            return {node, {meta.last_access_seq, meta.admission_seq}};
         case EvictionPolicy::LFU:
-            entry.primary_key   = meta.hit_count;
-            entry.secondary_key = meta.last_access_seq;
-            break;
+            return {node, {meta.hit_count, meta.last_access_seq}};
         case EvictionPolicy::FIFO:
-            entry.primary_key   = meta.admission_seq;
-            entry.secondary_key = 0;
-            break;
+            return {node, {meta.admission_seq, 0}};
     }
-    return entry;
+    RTP_LLM_FAIL("unsupported eviction policy: %d", static_cast<int>(policy_));
 }
 
 void EvictionCandidates::Heap::upsert(TreeNode* node, const CandidateMeta& meta) {
@@ -166,123 +153,123 @@ void EvictionCandidates::Heap::upsert(TreeNode* node, const CandidateMeta& meta)
     if (updateIfPresent(node, meta)) {
         return;
     }
-    auto [ordered_it, inserted] = ordered_.insert(makeEntry(node, meta));
-    RTP_LLM_CHECK_WITH_INFO(inserted,
-                            "EvictionCandidates::Heap::upsert failed to insert a unique entry for node=%p",
-                            static_cast<void*>(node));
+    auto [ranked_position, inserted] = ranked_nodes_.insert(rankNode(node, meta));
+    RTP_LLM_CHECK_WITH_INFO(
+        inserted, "EvictionCandidates::Heap::upsert failed to insert ranked node=%p", static_cast<void*>(node));
     try {
-        auto index_result = index_.emplace(node, ordered_it);
+        const bool indexed = positions_by_node_.emplace(node, ranked_position).second;
         RTP_LLM_CHECK_WITH_INFO(
-            index_result.second, "EvictionCandidates::Heap::upsert failed to index node=%p", static_cast<void*>(node));
+            indexed, "EvictionCandidates::Heap::upsert failed to index node=%p", static_cast<void*>(node));
     } catch (...) {
-        ordered_.erase(ordered_it);
+        ranked_nodes_.erase(ranked_position);
         throw;
     }
-    shrinkRejectedPrefixForAdmission(ordered_it);
+    shrinkRejectedPrefixForAdmission(ranked_position);
 }
 
 bool EvictionCandidates::Heap::updateIfPresent(TreeNode* node, const CandidateMeta& meta) {
-    auto index_it = index_.find(node);
-    if (index_it == index_.end()) {
+    auto node_position = positions_by_node_.find(node);
+    if (node_position == positions_by_node_.end()) {
         return false;
     }
-    auto handle    = ordered_.extract(index_it->second);
-    handle.value() = makeEntry(node, meta);
-    auto result    = ordered_.insert(std::move(handle));
+    auto ranked_handle    = ranked_nodes_.extract(node_position->second);
+    ranked_handle.value() = rankNode(node, meta);
+    auto result           = ranked_nodes_.insert(std::move(ranked_handle));
     assert(result.inserted);
-    index_it->second = result.position;
+    node_position->second = result.position;
     shrinkRejectedPrefixForAdmission(result.position);
     return true;
 }
 
 void EvictionCandidates::Heap::erase(TreeNode* node) {
-    auto index_it = index_.find(node);
-    if (index_it == index_.end())
+    auto node_position = positions_by_node_.find(node);
+    if (node_position == positions_by_node_.end())
         return;
     if (rejected_prefix_ && rejected_prefix_->boundary && rejected_prefix_->boundary->node == node) {
         rejected_prefix_->boundary.reset();
     }
-    ordered_.erase(index_it->second);
-    index_.erase(index_it);
+    ranked_nodes_.erase(node_position->second);
+    positions_by_node_.erase(node_position);
 }
 
-std::optional<EvictionCandidates::Entry>
+std::optional<EvictionCandidates::RankedNode>
 EvictionCandidates::Heap::best(const std::function<bool(TreeNode*)>& can_evict) const {
-    for (const Entry& entry : ordered_) {
-        if (can_evict(entry.node)) {
-            return entry;
+    for (const RankedNode& ranked_node : ranked_nodes_) {
+        if (can_evict(ranked_node.node)) {
+            return ranked_node;
         }
     }
     return std::nullopt;
 }
 
-std::optional<EvictionCandidates::Entry>
+std::optional<EvictionCandidates::RankedNode>
 EvictionCandidates::Heap::bestForDrop(const std::function<bool(TreeNode*)>& can_evict,
                                       std::unordered_set<TreeNode*>&        rejected_candidates,
-                                      std::optional<RejectedPrefixScope>*   rejected_prefix_scope) {
+                                      std::optional<RejectedPrefixScope>*   rejected_prefix_scope,
+                                      TreeNode*                             previous_candidate) {
     const bool same_batch = rejected_prefix_ && &rejected_prefix_->rejected_candidates == &rejected_candidates;
-    const auto first_it =
-        same_batch && rejected_prefix_->boundary ? ordered_.upper_bound(*rejected_prefix_->boundary) : begin();
-    const auto end_it       = end();
-    auto       candidate_it = first_it;
-    for (; candidate_it != end_it; ++candidate_it) {
-        if (can_evict(candidate_it->node)) {
-            break;
-        }
+    auto       scan_begin = begin();
+    if (previous_candidate) {
+        scan_begin = std::next(positions_by_node_.at(previous_candidate));
+    } else if (same_batch && rejected_prefix_->boundary) {
+        scan_begin = ranked_nodes_.upper_bound(*rejected_prefix_->boundary);
     }
-    if (candidate_it != first_it && (same_batch || (!rejected_prefix_ && rejected_prefix_scope))) {
+    const auto candidate_position =
+        std::find_if(scan_begin, end(), [&](const RankedNode& candidate) { return can_evict(candidate.node); });
+    if (!previous_candidate && candidate_position != scan_begin
+        && (same_batch || (!rejected_prefix_ && rejected_prefix_scope))) {
         if (!rejected_prefix_) {
             rejected_prefix_scope->emplace(rejected_prefix_, rejected_candidates);
         }
-        rejected_prefix_->boundary = *std::prev(candidate_it);
+        rejected_prefix_->boundary = *std::prev(candidate_position);
     }
-    if (candidate_it == end_it) {
+    if (candidate_position == end()) {
         return std::nullopt;
     }
-    return *candidate_it;
+    return *candidate_position;
 }
 
-// The cache lock keeps the heap stable apart from erasing already visited entries.
+// The cache lock keeps the heap stable apart from erasing already visited candidates.
 class EvictionCandidates::Heap::ParentCandidateCursor {
 public:
-    explicit ParentCandidateCursor(const Heap& heap): heap_(heap), next_heap_entry_(heap.ordered_.begin()) {}
+    explicit ParentCandidateCursor(const Heap& heap): heap_(heap), next_ranked_node_(heap.ranked_nodes_.begin()) {}
     ParentCandidateCursor(const ParentCandidateCursor&) = delete;
 
     void addParentCandidate(TreeNode* node, const CandidateMeta& meta) {
-        parent_candidates_.push(heap_.makeEntry(node, meta));
+        parent_candidates_.push(heap_.rankNode(node, meta));
     }
     TreeNode* takeNextCandidate(bool& from_parents) {
         from_parents =
             !parent_candidates_.empty()
-            && (next_heap_entry_ == heap_.ordered_.end() || EntryLess{}(parent_candidates_.top(), *next_heap_entry_));
+            && (next_ranked_node_ == heap_.ranked_nodes_.end() || parent_candidates_.top() < *next_ranked_node_);
         if (from_parents) {
             TreeNode* node = parent_candidates_.top().node;
             parent_candidates_.pop();
             return node;
         }
-        return next_heap_entry_ == heap_.ordered_.end() ? nullptr : (next_heap_entry_++)->node;
+        return next_ranked_node_ == heap_.ranked_nodes_.end() ? nullptr : (next_ranked_node_++)->node;
     }
     size_t parentCandidateCount() const {
         return parent_candidates_.size();
     }
 
 private:
-    struct EntryGreater {
-        bool operator()(const Entry& a, const Entry& b) const {
-            return EntryLess{}(b, a);
+    struct RankedNodeGreater {
+        bool operator()(const RankedNode& a, const RankedNode& b) const {
+            return b < a;
         }
     };
-    const Heap&                                                  heap_;
-    OrderedSet::const_iterator                                   next_heap_entry_;
-    std::priority_queue<Entry, std::vector<Entry>, EntryGreater> parent_candidates_;
+    const Heap&                                                                 heap_;
+    RankedNodes::const_iterator                                                 next_ranked_node_;
+    std::priority_queue<RankedNode, std::vector<RankedNode>, RankedNodeGreater> parent_candidates_;
 };
 
 bool EvictionCandidates::Heap::contains(TreeNode* node) const {
-    return index_.find(node) != index_.end();
+    return positions_by_node_.find(node) != positions_by_node_.end();
 }
 
 size_t EvictionCandidates::Heap::size() const {
-    return ordered_.size();
+    return ranked_nodes_.size();
 }
 
 bool isEvictable(const BlockTree& tree, const TreeNode& node, size_t group_set_id, Tier source_tier) {
@@ -413,22 +400,25 @@ EvictionCandidates::chooseTransferVictims(Tier target_tier, size_t max_victim_co
     return batch;
 }
 
-TreeNode* EvictionCandidates::chooseDropVictim(std::unordered_set<TreeNode*>&        rejected_candidates,
-                                               const std::function<bool(TreeNode*)>& can_reclaim,
-                                               std::optional<RejectedPrefixScope>*   rejected_prefix_scope,
-                                               EvictionVictimCounters*               counters) {
+std::optional<EvictionCandidates::RankedNode>
+EvictionCandidates::chooseDropVictim(DropRejections&                       rejections,
+                                     const std::function<bool(TreeNode*)>& can_reclaim,
+                                     EvictionVictimCounters*               counters,
+                                     bool                                  remember_rejected_prefix,
+                                     TreeNode*                             previous_candidate) {
+    auto&               rejected_candidates = rejections.rejected_candidates;
     ChooseVictimMetrics metrics(counters);
     metrics.begin(heap_.size());
-    bool       invalid   = false;
+    bool       invalid_candidate = false;
     const auto can_evict = [&](TreeNode* node) {
         metrics.scan();
         if (rejected_candidates.count(node)) {
             metrics.skip(EvictionCandidateSkipReason::CACHED_REJECTION);
             return false;
         }
-        invalid = !isEvictable(tree_, *node, group_set_id_, source_tier_);
-        if (invalid) {
-            return true;  // Stop the scan so the caller can erase the stale entry.
+        invalid_candidate = !isEvictable(tree_, *node, group_set_id_, source_tier_);
+        if (invalid_candidate) {
+            return true;  // Stop the scan so the caller can erase the stale candidate.
         }
         if (!can_reclaim(node)) {
             rejected_candidates.insert(node);
@@ -437,21 +427,18 @@ TreeNode* EvictionCandidates::chooseDropVictim(std::unordered_set<TreeNode*>&   
         }
         return true;
     };
-    std::optional<Entry> entry;
-    while (true) {
-        entry = heap_.bestForDrop(std::ref(can_evict), rejected_candidates, rejected_prefix_scope);
-        if (!entry) {
-            return nullptr;
-        }
-        if (!invalid) {
-            break;
+    while (const auto ranked_node =
+               heap_.bestForDrop(std::ref(can_evict),
+                                 rejected_candidates,
+                                 remember_rejected_prefix ? &rejections.rejected_prefix_scope : nullptr,
+                                 previous_candidate)) {
+        if (!invalid_candidate) {
+            return ranked_node;
         }
         metrics.skip(EvictionCandidateSkipReason::INVALID_CANDIDATE);
-        eraseInvalidCandidate(entry->node);
+        eraseInvalidCandidate(ranked_node->node);
     }
-
-    metrics.finish(true);
-    return entry->node;
+    return std::nullopt;
 }
 
 }  // namespace rtp_llm

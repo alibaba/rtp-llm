@@ -4,7 +4,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -25,9 +24,8 @@ struct BlockTreeCacheLayout {
     std::vector<std::vector<std::string>>      group_members;
     std::vector<BackingLayout>                 backing_layouts;
     BlockTreeCacheSizing                       sizing;
-    std::optional<BlockTreeCacheBlockNums>     block_nums;
+    std::optional<BlockTreeCacheCapacity>      capacity;
     BlockTreeCrcWorkspacePlan                  crc_workspaces;
-    std::unordered_map<CacheGroupType, size_t> eviction_block_bytes;
 };
 
 using BlockTreeCacheLayoutPtr = std::shared_ptr<BlockTreeCacheLayout>;

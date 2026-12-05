@@ -56,7 +56,8 @@ using block_tree_cache_test::chooseTransferVictimsForTest;
 std::optional<EvictionDropTask>
 chooseDropTaskForTest(BlockTreeEvictor& evictor, size_t group_set_id, Tier source_tier) {
     BlockTreeEvictor::DropBatchContext context;
-    return evictor.chooseDropTask(group_set_id, source_tier, context);
+    return evictor.chooseDropTask(
+        group_set_id, source_tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
 }
 
 auto chooseAndReserveVictimsForTest(
@@ -2260,7 +2261,7 @@ TEST(BlockTreeEvictorSinglePassTest, EvictionBatchesPreserveOrderAndVisitEachCan
         for (const auto policy : {EvictionPolicy::LRU, EvictionPolicy::LFU, EvictionPolicy::FIFO}) {
             SCOPED_TRACE(static_cast<int>(policy));
             // Full batches, rejected prefixes, exhaustion with/without remaining
-            // rejected entries, and zero limit retain the logical metric boundaries.
+            // rejected candidates, and zero limit retain the logical metric boundaries.
             for (const auto& [rejected, limit] :
                  {std::pair<size_t, size_t>{0, 3}, {2, 3}, {5, 3}, {3, 5}, {0, 8}, {2, 0}}) {
                 SCOPED_TRACE(::testing::Message() << "rejected=" << rejected << " limit=" << limit);
@@ -2270,7 +2271,7 @@ TEST(BlockTreeEvictorSinglePassTest, EvictionBatchesPreserveOrderAndVisitEachCan
     }
 }
 
-TEST_F(BlockTreeEvictorTest, EvictionBatchKeepsRejectedCandidatesAndErasesStaleEntry) {
+TEST_F(BlockTreeEvictorTest, EvictionBatchKeepsRejectedCandidatesAndErasesStaleCandidate) {
     auto host_pool = makePinnedHostPool(7);
     ASSERT_NE(host_pool, nullptr);
     resetGroup(host_pool);
@@ -3945,7 +3946,8 @@ TEST(BlockTreeEvictorCascadeTest, InteriorSwaDropInvalidatesAncestorMatches) {
         BlockTreeEvictor::DropBatchContext context;
         const auto                         drop_leaf = [&](size_t expected_blocks) {
             if (same_pass) {
-                auto task = evictor->chooseDropTask(0, Tier::HOST, context);
+                auto task = evictor->chooseDropTask(
+                    0, Tier::HOST, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
                 if (!task) {
                     return false;
                 }
@@ -4316,7 +4318,7 @@ TEST_F(BlockTreeEvictorTest, ChooseVictimMetricsFrozenSourcesAndFirstRejectionRe
     }
 }
 
-TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsInvalidHeapEntry) {
+TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsInvalidCandidate) {
     MultiNodeBlocks device_blocks = allocateDeviceBlocksForTest(*group_, 2, BlockTreeRefType::CACHE);
     ASSERT_EQ(device_blocks.size(), 2u);
 
@@ -4511,7 +4513,8 @@ TEST_F(BlockTreeEvictorTest, PrefixReclaimClearsCertificateOnExceptionAfterCompl
     const auto drop_then_throw = [&] {
         BlockTreeEvictor::DropBatchContext context;
         context.rejected_prefix_scope.emplace(heap.rejected_prefix_, context.rejected_candidates);
-        auto task = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+        auto task =
+            evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         evictor_->runDropTask(std::move(*task), &context);
         EXPECT_TRUE(heap.isSkippingRejectedPrefix());
@@ -4543,7 +4546,9 @@ TEST_F(BlockTreeEvictorTest, PrefixTerminalSelectionsPreserveLogicalMetricsWitho
         context.rejected_candidates.insert(nodes.begin(), nodes.end());
         context.rejected_prefix_scope.emplace(heap.rejected_prefix_, context.rejected_candidates);
         for (size_t i = 0; i < 2; ++i) {
-            EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context).has_value());
+            EXPECT_FALSE(
+                evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)
+                    .has_value());
         }
     }
     const auto  metrics  = evictor_->getAndResetEvictionVictimMetrics();
@@ -4568,7 +4573,8 @@ TEST_F(BlockTreeEvictorTest, OtherBatchStartsAtHeapHeadWhilePrefixIsActive) {
         BlockTreeEvictor::DropBatchContext other_context;
         owning_context.rejected_prefix_scope.emplace(evictor_->candidatesFor(0, Tier::DEVICE)->heap_.rejected_prefix_,
                                                      owning_context.rejected_candidates);
-        const auto task = evictor_->chooseDropTask(0, Tier::DEVICE, owning_context);
+        const auto task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, owning_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         EXPECT_EQ(task->primary_desc.node, insertedNode(second));
         ASSERT_EQ(owning_context.rejected_candidates.count(insertedNode(first)), 1u);
@@ -4576,18 +4582,21 @@ TEST_F(BlockTreeEvictorTest, OtherBatchStartsAtHeapHeadWhilePrefixIsActive) {
         ASSERT_TRUE(device_pool_->canReclaimCacheBlock(blocks[0][0]));
 
         // A different rejection set must not inherit the outer batch's boundary.
-        const auto independent_task = evictor_->chooseDropTask(0, Tier::DEVICE, other_context);
+        const auto independent_task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, other_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(independent_task);
         EXPECT_EQ(independent_task->primary_desc.node, insertedNode(first));
 
-        const auto scoped_task = evictor_->chooseDropTask(0, Tier::DEVICE, owning_context);
+        const auto scoped_task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, owning_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(scoped_task.has_value());
         EXPECT_EQ(scoped_task->primary_desc.node, insertedNode(second));
         EXPECT_EQ(owning_context.rejected_candidates.count(insertedNode(first)), 1u);
     }
 
     BlockTreeEvictor::DropBatchContext next_context;
-    const auto                         next_task = evictor_->chooseDropTask(0, Tier::DEVICE, next_context);
+    const auto                         next_task =
+        evictor_->chooseDropTask(0, Tier::DEVICE, next_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(next_task.has_value());
     EXPECT_EQ(next_task->primary_desc.node, insertedNode(first));
     EXPECT_EQ(reclaimForTest(*evictor_, 0, 0, 2), 2u);
@@ -5076,6 +5085,35 @@ TEST_F(BlockTreeEvictorTest, ReclaimUsesPhysicalProgressAfterZeroOrNegativeNetRe
     }
 }
 
+TEST(BlockTreeEvictorSharedPoolTest, RegistersOnlyPhysicalPoolsWithMultipleMembers) {
+    auto shared   = makeTestDevicePool(4, "partially_shared");
+    auto separate = makeTestDevicePool(4, "dedicated");
+    auto other    = makeTestDevicePool(4, "other");
+    auto host     = makePinnedHostPool(4);
+    auto disk     = makeTestDiskPool(4, "dedicated_disk");
+    auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{shared, separate, shared}, host, disk);
+    auto swa  = std::make_shared<SWAGroupSet>(128, 64, std::vector<DeviceBlockPoolPtr>{other}, host, nullptr);
+    const auto full_policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    const auto topology    = block_transfer_engine_test::makeTestTopology(
+        {block_transfer_engine_test::makeTestGroupBase(full_policy, {0}, 16),
+            block_transfer_engine_test::makeTestGroupBase(full_policy, {1}, 16),
+            block_transfer_engine_test::makeTestGroupBase(full_policy, {2}, 16),
+            block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::SWA), {3}, 16)});
+    const auto tags = topology->groupTags();
+    full->initialize(0, topology, {tags[0], tags[1], tags[2]}, {}, 0);
+    swa->initialize(1, topology, {tags[3]}, {}, 0);
+    BlockTree          tree({full, swa});
+    TestEvictorRuntime runtime;
+    auto               config = makeEvictorConfig(8);
+    config.enable_host_cache  = true;
+    config.tier_pools[Tier::DEVICE].push_back({"shared", {tags[0], tags[2]}, 1});
+    config.tier_pools[Tier::HOST].push_back({"shared", {tags[0], tags[1], tags[2], tags[3]}, 1});
+    auto evictor        = runtime.make(&tree, config, nullptr);
+    ASSERT_EQ(evictor->shared_candidates_.size(), 2u);
+    EXPECT_TRUE(evictor->shared_candidates_[0].usesPool(shared.get()));
+    EXPECT_TRUE(evictor->shared_candidates_[1].usesPool(host.get()));
+}
+
 TEST(BlockTreeEvictorPrefixTest, ReclaimAccountsForMultiBlockCascade) {
     constexpr size_t requested = 32;
     constexpr size_t eligible  = 24;
@@ -5207,7 +5245,7 @@ TEST(BlockTreeEvictorPrefixTest, CrossGroupPruneRemovesRejectedBoundaryAndEmptyA
         auto&                                   heap = evictor->candidatesFor(0, Tier::DEVICE)->heap_;
         EvictionCandidates::RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
         const auto qualify = [&](TreeNode* node) { return rejected_candidates.count(node) == 0; };
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates, nullptr, nullptr).has_value());
         EXPECT_EQ(evictor->candidateCount(0, Tier::DEVICE), 1u);
         // The already rejected FULL candidate becomes physically reclaimable,
         // then a real SWA drop cascades to FULL and removes the empty prefix.
@@ -5215,7 +5253,7 @@ TEST(BlockTreeEvictorPrefixTest, CrossGroupPruneRemovesRejectedBoundaryAndEmptyA
         BlockTreeEvictorTestPeer::runDropTask(*evictor, leaf, 1, Tier::DEVICE);
         EXPECT_EQ(tree.size(), 0u);
         EXPECT_TRUE(tree.findNode({100, 101}).empty());
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates, nullptr, nullptr).has_value());
         EXPECT_EQ(evictor->candidateCount(0, Tier::DEVICE), 0u);
         EXPECT_TRUE(evictor->candidateNodes(0, Tier::DEVICE).empty());
         // R retains the erased identity, but the copied boundary was invalidated
@@ -5342,7 +5380,8 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
     constexpr auto                         trigger = EvictionVictimTrigger::WATERMARK;
     BlockTreeEvictor::DropBatchContext     context;
     context.watermark_drop = true;
-    const auto first       = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+    const auto first =
+        evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(first.has_value());
     EXPECT_EQ(first->primary_desc.node, nodes[1]);
     EXPECT_EQ(context.rejected_candidates.count(nodes[0]), 1u);
@@ -5351,11 +5390,13 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
     // Model a concurrent request release. The same pass must not revisit
     // the held prefix, even after its pool reference has gone away.
     device_pool_->decRef(blocks[0][0]);
-    const auto second = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+    const auto second =
+        evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(second.has_value());
     EXPECT_EQ(second->primary_desc.node, nodes[2]);
     reserveEvictionSourceForTest(*evictor_, second->primary_desc);
-    EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context).has_value());
+    EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)
+                     .has_value());
 
     const auto selection = evictor_->getAndResetEvictionVictimMetrics();
     expectEvictionVictimCounters(
@@ -5367,7 +5408,8 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
 
     BlockTreeEvictor::DropBatchContext next_context;
     next_context.watermark_drop = true;
-    const auto next_pass        = evictor_->chooseDropTask(0, Tier::DEVICE, next_context);
+    const auto next_pass =
+        evictor_->chooseDropTask(0, Tier::DEVICE, next_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(next_pass.has_value());
     EXPECT_EQ(next_pass->primary_desc.node, nodes[0]);
     const auto retried = evictor_->getAndResetEvictionVictimMetrics();
@@ -6249,7 +6291,8 @@ TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsDeviceParentOfLoadingChildUnlessFo
 
         BlockTreeEvictor::DropBatchContext context;
         context.watermark_drop = true;
-        auto task              = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+        auto task =
+            evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         EXPECT_EQ(task->primary_desc.node, parent);
         EXPECT_EQ(evictor_->candidateStats().device_candidates, 2u);
@@ -7136,7 +7179,8 @@ TEST_F(BlockTreeEvictorTest, SharedSourceBlockReleasedOncePerEvictionDescriptor)
         EXPECT_EQ(resource.host_block, desc.target_blocks.front());
     }
     BlockTreeEvictor::DropBatchContext context;
-    const auto                         task = evictor_->chooseDropTask(0, Tier::HOST, context);
+    const auto                         task =
+        evictor_->chooseDropTask(0, Tier::HOST, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(task);
     EXPECT_EQ(evictor_->candidateCount(0, Tier::HOST), 2u);
 }

@@ -2,64 +2,46 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <map>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "absl/status/statusor.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 
 namespace rtp_llm {
 
 struct BlockTreeGroupSetSizing {
-    std::string first_tag;
+    std::string first_group_tag;
     size_t      pool_stride = 0;
+    std::string local_device_tag{};
 };
 
 struct BlockTreeCacheSizing {
     std::vector<BlockTreeGroupSetSizing> group_sets;
     size_t                               host_budget_bytes = 0;
     size_t                               disk_budget_bytes = 0;
-    // 1.0 retains device-proportional HOST sizing; non-default values split usable FULL/SWA slots.
-    double host_swa_block_ratio = 1.0;
-};
-
-using TierBlockNumOverrides = std::unordered_map<CacheGroupType, size_t>;
-
-struct BlockTreeCacheBlockNums {
-    TierBlockNumOverrides host;
-    TierBlockNumOverrides disk;
+    CacheConfig::TierPools               tier_pools;
 };
 
 struct GroupSetPoolSizing {
-    CacheGroupType type;
+    std::string    first_group_tag;
     size_t         device_blocks;
     size_t         pool_stride;
 };
 
-std::vector<size_t> computeTierBlockCounts(size_t                     capacity_bytes,
-                                           const std::vector<size_t>& device_block_counts,
-                                           const std::vector<size_t>& pool_strides);
-
-// Ratios apply to usable blocks, while the byte budget also includes each
-// pool's reserved block zero. Without both FULL and SWA, preserve equal counts.
-std::vector<size_t> computeHostUsableBlockCounts(size_t                             capacity_bytes,
-                                                 const std::vector<size_t>&         strides,
-                                                 const std::vector<CacheGroupType>& types,
-                                                 double                             swa_full_ratio);
-
-std::optional<BlockTreeCacheBlockNums> computeHostDiskBlockCounts(const std::vector<GroupSetPoolSizing>& group_sets,
+absl::StatusOr<BlockTreeCacheCapacity> computeHostDiskBlockCounts(const std::vector<GroupSetPoolSizing>& group_sets,
                                                                   const BlockTreeCacheSizing&            sizing);
 
 /**
- * Final physical block counts: DEVICE per tag, HOST/DISK per GroupSet type.
+ * Final physical block counts: DEVICE per tag, HOST/DISK per physical pool.
  */
 struct NegotiatedCapacity {
     uint32_t                paged_block_num = 0;
     PPBlockNumOverrides     block_num_overrides;
-    BlockTreeCacheBlockNums block_tree;
-    std::unordered_map<CacheGroupType, size_t> eviction_block_bytes;
+    BlockTreeCacheCapacity  block_tree;
 };
 
 /**

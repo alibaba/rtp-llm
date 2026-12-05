@@ -20,7 +20,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTask.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/EvictionMetrics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionCandidates.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/SharedEvictionCandidates.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionStrategy.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
@@ -103,12 +103,11 @@ private:
     // Reuse only within one eviction pass for the same group, tier and mode,
     // while holding the cache mutex, with only synchronous drops mutating the tree.
     // A new pass must recheck released references and matchability.
-    struct DropBatchContext {
-        const IBlockPool*                                drop_pool{nullptr};
-        bool                                             watermark_drop{false};
-        std::unordered_set<TreeNode*>                    rejected_candidates;
-        std::unordered_map<TreeNode*, bool>              endpoint_matchable;
-        std::optional<EvictionCandidates::RejectedPrefixScope> rejected_prefix_scope;
+    struct DropBatchContext: EvictionCandidates::DropRejections {
+        std::vector<EvictionCandidates::DropRejections> shared_rejections;
+        const IBlockPool*                               drop_pool{nullptr};
+        bool                                            watermark_drop{false};
+        std::unordered_map<TreeNode*, bool>             endpoint_matchable;
     };
 
     struct GroupSetEvictionContext {
@@ -119,20 +118,23 @@ private:
         std::vector<std::chrono::steady_clock::time_point>              next_device_evict_log;
     };
 
+    void                initEvictionCandidates();
     EvictionCandidates* candidatesFor(size_t group_set_id, Tier tier) const;
     EvictionVictimCounters*
     getEvictionVictimCounters(EvictionVictimTrigger trigger, Tier tier, CacheGroupType group_type, bool drop);
-    std::optional<EvictionDropTask> chooseDropTask(size_t            group_set_id,
-                                                   Tier              source_tier,
-                                                   DropBatchContext& context,
-                                                   DropMode          drop_mode      = DropMode::CASCADE,
-                                                   bool              may_drop_again = false);
-    bool canReclaimDeviceBlocks(size_t group_set_id, const BlockIdList& blocks) const;
-    std::optional<EvictionDropTask> chooseDeviceDropTask(EvictionDropTask task, DropMode drop_mode) const;
-    void                            logZeroDeviceEvictLocked(size_t group_set_id,
-                                                             size_t member_group_id,
-                                                             size_t required_blocks,
-                                                             size_t rejected_candidate_count);
+    std::optional<EvictionDropTask> chooseDropTask(size_t                          group_set_id,
+                                                   Tier                            source_tier,
+                                                   DropBatchContext&               context,
+                                                   DropMode                        drop_mode,
+                                                   bool                            may_drop_again,
+                                                   const SharedEvictionCandidates* shared_candidates);
+    std::optional<EvictionDropTask> planReclaimableDrop(
+        TreeNode* node, size_t group_set_id, Tier source_tier, DropBatchContext& context, DropMode drop_mode) const;
+    bool canReclaimDeviceBlocks(size_t group_set_id, const BlockIdList& blocks, const IBlockPool* required_pool) const;
+    void logZeroDeviceEvictLocked(size_t group_set_id,
+                                  size_t member_group_id,
+                                  size_t required_blocks,
+                                  size_t rejected_candidate_count);
 
     // Builds the drop closure without reserving or detaching its resources.
     EvictionDropTask
@@ -181,6 +183,7 @@ private:
     OnDemandEvictionStrategy                                  on_demand_strategy_;
     std::mutex                                                watermark_mutex_;
     std::vector<GroupSetEvictionContext>                      group_contexts_;
+    std::vector<SharedEvictionCandidates>                     shared_candidates_;
     mutable EvictionVictimMetrics           eviction_victim_metrics_;
     // Process-local logical clocks (read/written only under the cache mutex).
     uint64_t access_seq_{0};

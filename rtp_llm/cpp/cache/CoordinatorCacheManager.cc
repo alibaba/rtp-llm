@@ -200,7 +200,7 @@ bool CoordinatorCacheManager::init() {
                              group.block_num,
                              pool->totalBlocksNum(),
                              pool->getTotalSizeBytes(),
-                             reserveBlocksForPool(id));
+                             reserveBlocksForPool(pool, reserveBlocksNum()));
         }
     }
     return true;
@@ -842,12 +842,21 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     RTP_LLM_CHECK_WITH_INFO(block_tree_cache_ == nullptr, "BlockTreeCache has already been attached");
 
     block_tree_cache_ = std::move(block_tree_cache);
-    for (const auto& group_set : block_tree_cache_->groupSets()) {
-        const auto& tags = group_set->groupTags();
-        for (size_t i = 0; i < tags.size(); ++i) {
-            const ReusableGroupLocation member{group_set->groupSetId(), i};
-            kv_cache_groups_[config_.topology().groupIdForTag(tags[i])]->setEvictCallback(
-                [cache = block_tree_cache_, member](size_t blocks) { return cache->evictForGroupSet(member, blocks); });
+    for (const auto& members : device_pool_members_) {
+        const auto location_for = [&](size_t id) {
+            return block_tree_cache_->tree()->reusableGroupLocation(kv_cache_groups_[id]->tag());
+        };
+        const auto reusable = std::find_if(members.begin(), members.end(), [&](size_t id) { return location_for(id); });
+        if (reusable == members.end()) {
+            continue;
+        }
+        const auto* fallback = location_for(*reusable);
+        for (const size_t id : members) {
+            const auto* location = location_for(id);
+            kv_cache_groups_[id]->setEvictCallback(
+                [cache = block_tree_cache_, member = location ? *location : *fallback](size_t blocks) {
+                    return cache->evictForGroupSet(member, blocks);
+                });
         }
     }
 }
@@ -899,7 +908,9 @@ bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheR
         if (locations.empty()) {
             continue;
         }
-        if (!group->ensureFreeBlocks(locations.size() + reserveBlocksForPoolMetrics(i))) {
+        const size_t required_free_blocks = locations.size() + reserveBlocksForPool(pool, reserveBlocksNum());
+        if (required_free_blocks > pool->totalBlocksNum()
+            || !group->ensureFreeBlocks(static_cast<int>(required_free_blocks))) {
             return false;
         }
         auto new_blocks = pool->malloc(locations.size());
@@ -996,10 +1007,13 @@ int CoordinatorCacheManager::deviceCacheMetricTokensPerBlock() const {
 
 std::vector<KVCachePoolCapacity> CoordinatorCacheManager::poolCapacities() const {
     std::vector<KVCachePoolCapacity> result;
-    for (size_t id = 0; id < group_block_pools_.size(); ++id) {
-        const auto& pool = group_block_pools_[id];
-        if (pool) {
-            result.push_back({config_.groupTags()[id], pool->availableBlocksNum(), reserveBlocksForPool(id)});
+    result.reserve(physical_device_pools_.size());
+    for (size_t i = 0; i < physical_device_pools_.size(); ++i) {
+        auto& capacity            = result.emplace_back();
+        capacity.available_blocks = physical_device_pools_[i]->availableBlocksNum();
+        capacity.reserve_blocks   = reserveBlocksForPool(physical_device_pools_[i], reserveBlocksNum());
+        for (const size_t group_id : device_pool_members_[i]) {
+            capacity.group_tags.push_back(config_.groupTags()[group_id]);
         }
     }
     return result;
@@ -1031,7 +1045,7 @@ std::vector<CachePoolMetrics> CoordinatorCacheManager::poolMetrics() const {
         metrics_data.used_blocks                 = metrics_data.total_blocks - metrics_data.free_blocks;
         metrics_data.active_blocks               = pool->activeBlocksNum();
         metrics_data.available_blocks            = pool->availableBlocksNum();
-        metrics_data.reserve_blocks              = reserveBlocksForPoolMetrics(pool_index);
+        metrics_data.reserve_blocks              = reserveBlocksForPool(pool, reserveBlocksNum());
         metrics_data.request_ref_blocks          = pool->referencedBlocksNum();
         metrics_data.remote_connector_ref_blocks = pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR);
         metrics_data.pd_connector_ref_blocks     = pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR);
@@ -2453,33 +2467,66 @@ bool CoordinatorCacheManager::doInit() {
                               group_id);
             return false;
         }
-        const auto tag        = group.tag;
-        const auto group_type = group.policy.group_type;
-        appendPoolSummary(pool_summary, has_pool, group_id, tag, group_type, pool_config);
-        pool_total_bytes += pool_config.total_size_bytes;
-        pool_total_blocks += pool_config.physical_block_count;
         group_pool_configs.push_back(std::move(pool_config));
     }
 
-    if (has_pool) {
-        const auto summary = pool_summary.str();
-        RTP_LLM_LOG_INFO("CoordinatorCacheManager pool summary: pools=[%s], total_size=%zu bytes total_size_mb=%.2f "
-                         "total_blocks=%zu",
-                         summary.c_str(),
-                         pool_total_bytes,
-                         static_cast<double>(pool_total_bytes) / kBytesPerMB,
-                         pool_total_blocks);
+    const auto device_pool_configs = config_.tier_pools.find(Tier::DEVICE);
+    if (device_pool_configs != config_.tier_pools.end()) {
+        for (const auto& pool_config : device_pool_configs->second) {
+            const auto& group_tags = pool_config.group_tags;
+            if (group_tags.size() == 1) {
+                continue;
+            }
+            const auto pool_owner_group_id = config_.topology().groupIdForTag(group_tags.front());
+            auto&      owner_config        = group_pool_configs[pool_owner_group_id];
+            size_t block_count = owner_config.physical_block_count;
+            for (const auto& tag : group_tags) {
+                const auto& member_config = group_pool_configs[config_.topology().groupIdForTag(tag)];
+                RTP_LLM_CHECK_WITH_INFO(
+                    owner_config.use_pinned_cpu_backing == member_config.use_pinned_cpu_backing
+                        && owner_config.allocate_storage == member_config.allocate_storage
+                        && std::equal(owner_config.memory_layouts.begin(),
+                                      owner_config.memory_layouts.end(),
+                                      member_config.memory_layouts.begin(),
+                                      member_config.memory_layouts.end(),
+                                      [](const auto& a, const auto& b) { return a.sameBlockLayout(b); }),
+                    "DEVICE shared pool members %s and %s have incompatible block layouts",
+                    group_tags.front().c_str(),
+                    tag.c_str());
+                block_count = std::min<size_t>(block_count, member_config.physical_block_count);
+            }
+            RTP_LLM_CHECK_WITH_INFO(block_count <= std::numeric_limits<BlockIdxType>::max(),
+                                    "DEVICE shared pool capacity exceeds block ID range");
+            auto physical_group      = topology_groups[pool_owner_group_id];
+            physical_group.block_num = block_count;
+            auto shared_pool_config  = DeviceBlockPoolConfigHelper::createConfigForGroup(config_, physical_group);
+            shared_pool_config.pool_name = pool_config.pool_name;
+            shared_pool_config.use_pinned_cpu_backing    = owner_config.use_pinned_cpu_backing;
+            shared_pool_config.use_device_malloc_backing = owner_config.use_device_malloc_backing;
+            owner_config                                 = std::move(shared_pool_config);
+        }
     }
-
+    std::unordered_map<std::string, size_t> pool_indices_by_name;
     int group_id = 0;
     for (const auto& cache_group : topology_groups) {
-        const auto& pool_config = group_pool_configs[static_cast<size_t>(group_id)];
+        const auto* pool_config        = CacheConfig::findPoolConfig(config_.tier_pools, Tier::DEVICE, cache_group.tag);
+        const auto& pool_name          = pool_config ? pool_config->pool_name : cache_group.tag;
+        const auto& owner_tag          = pool_config ? pool_config->group_tags.front() : cache_group.tag;
+        const auto& device_pool_config = group_pool_configs[config_.topology().groupIdForTag(owner_tag)];
         const auto  group_type  = cache_group.policy.group_type;
-        auto group_pool = std::make_shared<DeviceBlockPool>(std::make_shared<const DeviceBlockPoolConfig>(pool_config));
-        RTP_LLM_CHECK_WITH_INFO(group_pool->init(),
-                                "Failed to initialize block pool %s(group %d)",
-                                pool_config.pool_name.c_str(),
-                                group_id);
+        auto [position, inserted]      = pool_indices_by_name.emplace(pool_name, physical_device_pools_.size());
+        if (inserted) {
+            auto pool =
+                std::make_shared<DeviceBlockPool>(std::make_shared<const DeviceBlockPoolConfig>(device_pool_config));
+            RTP_LLM_CHECK_WITH_INFO(pool->init(), "failed to initialize device pool %s", pool_name.c_str());
+            appendPoolSummary(pool_summary, has_pool, group_id, cache_group.tag, group_type, device_pool_config);
+            pool_total_bytes += device_pool_config.total_size_bytes;
+            pool_total_blocks += device_pool_config.physical_block_count;
+            physical_device_pools_.push_back(std::move(pool));
+            device_pool_members_.emplace_back();
+        }
+        auto& group_pool = physical_device_pools_[position->second];
+        device_pool_members_[position->second].push_back(group_id);
 
         SingleTypeCacheManagerPtr group;
         if (group_type == CacheGroupType::LINEAR) {
@@ -2497,7 +2544,7 @@ bool CoordinatorCacheManager::doInit() {
 
         RTP_LLM_CHECK_WITH_INFO(group->init(config_.layerIdsForGroup(cache_group.tag)),
                                 "Failed to initialize SingleTypeCacheManager %s(group_id %d)",
-                                pool_config.pool_name.c_str(),
+                                device_pool_config.pool_name.c_str(),
                                 group_id);
         RTP_LLM_CHECK_WITH_INFO(group->tag() == cache_group.tag && group->blockPool() == group_pool,
                                 "cache manager/pool binding mismatch for tag %s",
@@ -2505,6 +2552,26 @@ bool CoordinatorCacheManager::doInit() {
         group_block_pools_.push_back(group_pool);
         kv_cache_groups_.push_back(group);
         ++group_id;
+    }
+
+    if (has_pool) {
+        const auto summary = pool_summary.str();
+        RTP_LLM_LOG_INFO("CoordinatorCacheManager pool summary: pools=[%s], total_size=%zu bytes total_size_mb=%.2f "
+                         "total_blocks=%zu",
+                         summary.c_str(),
+                         pool_total_bytes,
+                         static_cast<double>(pool_total_bytes) / kBytesPerMB,
+                         pool_total_blocks);
+    }
+
+    for (size_t i = 0; i < device_pool_members_.size(); ++i) {
+        const auto& members = device_pool_members_[i];
+        if (std::any_of(members.begin(), members.end(), [&](size_t id) {
+                return kv_cache_groups_[id]->isReservable() && topology_groups[id].policy.explicit_block_num == 0;
+            })) {
+            reservable_device_pools_.insert(physical_device_pools_[i]);
+            reservable_block_count_ += physical_device_pools_[i]->totalBlocksNum();
+        }
     }
 
 #if USING_CUDA || USING_ROCM
@@ -2790,7 +2857,7 @@ void CoordinatorCacheManager::blockBatchCopyByGroup(const std::vector<TaggedBloc
 
 size_t CoordinatorCacheManager::freeBlocksNum() const {
     size_t total = 0;
-    for (const auto& pool : group_block_pools_) {
+    for (const auto& pool : physical_device_pools_) {
         total += pool->freeBlocksNum();
     }
     return total;
@@ -2798,7 +2865,7 @@ size_t CoordinatorCacheManager::freeBlocksNum() const {
 
 size_t CoordinatorCacheManager::availableBlocksNum() const {
     size_t total = 0;
-    for (const auto& pool : group_block_pools_) {
+    for (const auto& pool : physical_device_pools_) {
         if (pool) {
             total += pool->availableBlocksNum();
         }
@@ -2815,17 +2882,47 @@ size_t CoordinatorCacheManager::minTokenCapacity(bool use_available_blocks, bool
         size_t      min_tokens = std::numeric_limits<size_t>::max();
         bool        saw_group  = false;
         const auto& groups     = config_.topology().groups();
-        for (size_t group_id = 0; group_id < group_block_pools_.size(); ++group_id) {
-            if (only_full_groups && groups[group_id].policy.group_type != CacheGroupType::FULL) {
+        for (size_t pool_index = 0; pool_index < device_pool_members_.size(); ++pool_index) {
+            const auto&  group_ids  = device_pool_members_[pool_index];
+            const size_t blocks     = use_available_blocks ? physical_device_pools_[pool_index]->availableBlocksNum() :
+                                                             physical_device_pools_[pool_index]->totalBlocksNum();
+            size_t       max_tokens = std::numeric_limits<size_t>::max();
+            size_t       eligible_group_count = 0;
+            for (auto group_id : group_ids) {
+                if (!only_full_groups || groups[group_id].policy.group_type == CacheGroupType::FULL) {
+                    ++eligible_group_count;
+                    max_tokens = std::min(max_tokens, blocks * logicalSeqSizePerBlockForCapacity(groups[group_id].tag));
+                }
+            }
+            if (!eligible_group_count) {
                 continue;
             }
-            if (!group_block_pools_[group_id]) {
-                continue;
+            saw_group = true;
+            if (eligible_group_count > 1) {
+                size_t min_feasible_tokens = 0;
+                while (min_feasible_tokens < max_tokens) {
+                    const size_t tokens           = min_feasible_tokens + (max_tokens - min_feasible_tokens + 1) / 2;
+                    size_t       remaining_blocks = blocks;
+                    bool         fits             = true;
+                    for (auto group_id : group_ids) {
+                        if (only_full_groups && groups[group_id].policy.group_type != CacheGroupType::FULL) {
+                            continue;
+                        }
+                        const size_t tokens_per_block = logicalSeqSizePerBlockForCapacity(groups[group_id].tag);
+                        const size_t required_blocks  = tokens / tokens_per_block + (tokens % tokens_per_block != 0);
+                        if (required_blocks > remaining_blocks) {
+                            fits = false;
+                            break;
+                        }
+                        remaining_blocks -= required_blocks;
+                    }
+                    if (fits)
+                        min_feasible_tokens = tokens;
+                    else
+                        max_tokens = tokens - 1;
+                }
             }
-            saw_group        = true;
-            const auto block = use_available_blocks ? group_block_pools_[group_id]->availableBlocksNum() :
-                                                      group_block_pools_[group_id]->totalBlocksNum();
-            min_tokens       = std::min(min_tokens, block * logicalSeqSizePerBlockForCapacity(groups[group_id].tag));
+            min_tokens = std::min(min_tokens, max_tokens);
         }
         return std::make_pair(saw_group, min_tokens);
     };
@@ -2851,7 +2948,7 @@ size_t CoordinatorCacheManager::totalTokensNum() const {
 
 size_t CoordinatorCacheManager::totalBlocksNum() const {
     size_t total = 0;
-    for (const auto& pool : group_block_pools_) {
+    for (const auto& pool : physical_device_pools_) {
         total += pool->totalBlocksNum();
     }
     return total;
@@ -2897,33 +2994,24 @@ KVCacheTokenCapacity CoordinatorCacheManager::tokenCapacity(size_t default_seq_s
     return {totalTokensNum(), availableTokensNum()};
 }
 
-size_t CoordinatorCacheManager::reserveBlocksForPoolMetrics(size_t pool_index) const {
-    return reserveBlocksForPool(pool_index);
-}
-
 void CoordinatorCacheManager::regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store) {
-    for (auto& pool : group_block_pools_) {
+    for (auto& pool : physical_device_pools_) {
         pool->regUserMr(model_id, cache_store);
     }
 }
 
 int64_t CoordinatorCacheManager::getMrCostTimeMs() const {
     int64_t total = 0;
-    for (const auto& pool : group_block_pools_) {
+    for (const auto& pool : physical_device_pools_) {
         total += pool->getMrCostTimeMs();
     }
     return total;
 }
 
 size_t CoordinatorCacheManager::totalReservableFreeBlocks() const {
-    size_t      total  = 0;
-    const auto& groups = config_.topology().groups();
-    for (size_t group_id = 0; group_id < group_block_pools_.size(); ++group_id) {
-        if (!group_block_pools_[group_id] || group_id >= kv_cache_groups_.size() || !kv_cache_groups_[group_id]
-            || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0) {
-            continue;
-        }
-        total += group_block_pools_[group_id]->freeBlocksNum();
+    size_t total = 0;
+    for (const auto& pool : reservable_device_pools_) {
+        total += pool->freeBlocksNum();
     }
     return total;
 }
@@ -2932,26 +3020,11 @@ size_t CoordinatorCacheManager::reservableFreeBlocksNum() const {
     return totalReservableFreeBlocks();
 }
 
-size_t CoordinatorCacheManager::reserveBlocksForPool(size_t group_id) const {
-    const auto& groups = config_.topology().groups();
-    if (group_id >= group_block_pools_.size() || group_id >= kv_cache_groups_.size() || !group_block_pools_[group_id]
-        || !kv_cache_groups_[group_id] || !kv_cache_groups_[group_id]->isReservable()
-        || groups[group_id].policy.explicit_block_num > 0) {
+size_t CoordinatorCacheManager::reserveBlocksForPool(const DeviceBlockPoolPtr& pool, size_t reserve_blocks) const {
+    if (reserve_blocks == 0 || reservable_block_count_ == 0 || !reservable_device_pools_.count(pool)) {
         return 0;
     }
-
-    size_t total_reservable_blocks = 0;
-    for (size_t current_group_id = 0; current_group_id < group_block_pools_.size(); ++current_group_id) {
-        if (!group_block_pools_[current_group_id] || current_group_id >= kv_cache_groups_.size()
-            || !kv_cache_groups_[current_group_id] || !kv_cache_groups_[current_group_id]->isReservable()
-            || groups[current_group_id].policy.explicit_block_num > 0) {
-            continue;
-        }
-        total_reservable_blocks += group_block_pools_[current_group_id]->totalBlocksNum();
-    }
-    return total_reservable_blocks == 0 ?
-               0 :
-               reserveBlocksNum() * group_block_pools_[group_id]->totalBlocksNum() / total_reservable_blocks;
+    return reserve_blocks * pool->totalBlocksNum() / reservable_block_count_;
 }
 
 MallocStatus CoordinatorCacheManager::evaluateInitCapacity(const MallocInfo& malloc_info,
@@ -2979,69 +3052,58 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
     const int   raw_seq_len        = malloc_info.complete_token_ids->seqLength();
     const int   reserve_step       = malloc_info.complete_token_ids->getReserveStep();
 
-    size_t total_reservable_blocks = 0;
-    {
-        const auto& groups = config_.topology().groups();
-        for (size_t group_id = 0; group_id < group_block_pools_.size(); ++group_id) {
-            if (!group_block_pools_[group_id] || group_id >= kv_cache_groups_.size() || !kv_cache_groups_[group_id]
-                || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0) {
-                continue;
-            }
-            total_reservable_blocks += group_block_pools_[group_id]->totalBlocksNum();
-        }
-    }
-
     MallocStatus            status = MallocStatus::NONE;
     const RequiredPositions no_required_positions;
     const auto&             topology_groups = config_.topology().groups();
-    for (int group_id = 0; group_id < static_cast<int>(kv_cache_groups_.size()); ++group_id) {
-        const size_t group_index            = static_cast<size_t>(group_id);
-        const auto&  tag                    = topology_groups[group_index].tag;
-        const int    group_common_seq       = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_common_seq_len);
-        const int    group_seq_len          = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_seq_len);
-        const bool   reuse_enabled              = reuseEnabledForGroup(malloc_info, config_, tag);
-        const int    group_reuse_blocks_len = malloc_info.batch_kv_cache_resource->blocksNum(0, tag);
-        const int    effective_reuse_blocks_len = reuse_enabled ? group_reuse_blocks_len : 0;
-        const auto&  base_required_positions =
-            required_positions == nullptr ? no_required_positions : (*required_positions)[group_index];
-        const int group_reserve = config_.isLinearReplayGroup(group_id) ? 0 : reserve_step;
-        const auto group_required_positions =
-            chunkRequiredPositions(malloc_info, *kv_cache_groups_[group_index], group_reserve, base_required_positions);
-        const auto need = kv_cache_groups_[group_index]->getNeedBlocks(
-            group_common_seq,
-            group_seq_len,
-            group_reserve,
-            effective_reuse_blocks_len,
-            reuse_enabled,
-            group_required_positions,
-            malloc_info.batch_kv_cache_resource->cacheResource(0).blockIds(tag).reclaimedPrefixBlocks());
-        const int    need_blocks    = need.common_blocks + batch_size * need.extra_blocks;
-        const size_t planned_blocks = static_cast<size_t>(std::max(need_blocks, 0));
-
-        const auto&  pool         = group_block_pools_[group_index];
+    for (const auto& members : device_pool_members_) {
+        const size_t    group_index         = members.front();
+        const auto&     pool                = group_block_pools_[group_index];
+        size_t          planned_blocks      = 0;
+        const size_t    pool_reserve_blocks = reserveBlocksForPool(pool, reserve_blocks);
+        InitBlockDemand demand;
+        for (const size_t member_index : members) {
+            const auto& tag              = topology_groups[member_index].tag;
+            const int   group_common_seq = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_common_seq_len);
+            const int   group_seq_len    = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_seq_len);
+            const bool  reuse_enabled    = reuseEnabledForGroup(malloc_info, config_, tag);
+            const int   group_reuse_blocks_len     = malloc_info.batch_kv_cache_resource->blocksNum(0, tag);
+            const int   effective_reuse_blocks_len = reuse_enabled ? group_reuse_blocks_len : 0;
+            const auto& base_required_positions =
+                required_positions == nullptr ? no_required_positions : (*required_positions)[member_index];
+            const int  group_reserve            = config_.isLinearReplayGroup(member_index) ? 0 : reserve_step;
+            const auto group_required_positions = chunkRequiredPositions(
+                malloc_info, *kv_cache_groups_[member_index], group_reserve, base_required_positions);
+            const auto need = kv_cache_groups_[member_index]->getNeedBlocks(
+                group_common_seq,
+                group_seq_len,
+                group_reserve,
+                effective_reuse_blocks_len,
+                reuse_enabled,
+                group_required_positions,
+                malloc_info.batch_kv_cache_resource->cacheResource(0).blockIds(tag).reclaimedPrefixBlocks());
+            const int    need_blocks           = need.common_blocks + batch_size * need.extra_blocks;
+            const size_t member_planned_blocks = static_cast<size_t>(std::max(need_blocks, 0));
+            const auto   member_demand = initBlockDemand(malloc_info, member_planned_blocks, tag, reuse_enabled);
+            planned_blocks += member_planned_blocks;
+            demand.retained_blocks += member_demand.retained_blocks;
+            demand.additional_blocks += member_demand.additional_blocks;
+        }
         const size_t total_blocks = pool->totalBlocksNum();
-        const auto   demand       = initBlockDemand(malloc_info, planned_blocks, tag, reuse_enabled);
-        const size_t group_reserve_blocks =
-            (!kv_cache_groups_[group_index]->isReservable()
-             || topology_groups[group_index].policy.explicit_block_num > 0 || total_reservable_blocks == 0) ?
-                0 :
-                reserve_blocks * total_blocks / total_reservable_blocks;
-
         if (demand.retained_blocks > total_blocks || planned_blocks > total_blocks - demand.retained_blocks
-            || group_reserve_blocks > total_blocks - demand.retained_blocks - planned_blocks) {
+            || pool_reserve_blocks > total_blocks - demand.retained_blocks - planned_blocks) {
             if (malloc_info.verbose) {
                 RTP_LLM_LOG_INFO("HybridPool initMalloc permanently rejected: request_id=%ld pool_name=%s "
                                  "group=%d tag=%s retained_blocks=%zu planned_blocks=%zu total_blocks=%zu "
-                                 "reserve_blocks=%zu group_reserve_blocks=%zu",
+                                 "reserve_blocks=%zu pool_reserve_blocks=%zu",
                                  malloc_info.request_id,
                                  pool->poolName().c_str(),
-                                 group_id,
+                                 static_cast<int>(group_index),
                                  topology_groups[group_index].tag.c_str(),
                                  demand.retained_blocks,
                                  planned_blocks,
                                  total_blocks,
                                  reserve_blocks,
-                                 group_reserve_blocks);
+                                 pool_reserve_blocks);
             }
             return MallocStatus::PERMANENT_RESOURCE_EXHAUSTED;
         }
@@ -3050,7 +3112,7 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
             continue;
         }
 
-        const size_t required_free_blocks = demand.additional_blocks + group_reserve_blocks;
+        const size_t required_free_blocks = demand.additional_blocks + pool_reserve_blocks;
         size_t       free_blocks          = pool->freeBlocksNum();
         if (free_blocks < required_free_blocks
             && required_free_blocks <= static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -3061,15 +3123,15 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
             if (malloc_info.verbose) {
                 RTP_LLM_LOG_INFO("HybridPool initMalloc rejected by reserve blocks: request_id=%ld pool_name=%s "
                                  "group=%d need_blocks=%zu total_blocks=%zu free_blocks=%zu "
-                                 "reserve_blocks=%zu group_reserve_blocks=%zu",
+                                 "reserve_blocks=%zu pool_reserve_blocks=%zu",
                                  malloc_info.request_id,
                                  pool->poolName().c_str(),
-                                 group_id,
+                                 static_cast<int>(group_index),
                                  demand.additional_blocks,
                                  total_blocks,
                                  free_blocks,
                                  reserve_blocks,
-                                 group_reserve_blocks);
+                                 pool_reserve_blocks);
             }
             // Keep scanning: a later pool may turn this into a permanent verdict.
             status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
@@ -3185,15 +3247,16 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
 
         const auto&     pool               = group_block_pools_[group_index];
         const size_t    free_blocks        = pool->freeBlocksNum();
-        const size_t    group_reserve      = reserve_admission ? reserveBlocksForPool(group_index) : 0;
-        const long long required_available = need_blocks < 0 ? -1 : static_cast<long long>(need_blocks + group_reserve);
+        const size_t    pool_reserve_blocks = reserve_admission ? reserveBlocksForPool(pool, reserve_blocks) : 0;
+        const long long required_available =
+            need_blocks < 0 ? -1 : static_cast<long long>(need_blocks + pool_reserve_blocks);
         const long long shortfall =
             required_available < 0 ? -1 : std::max(required_available - static_cast<long long>(free_blocks), 0LL);
 
         RTP_LLM_LOG_WARNING(
             "CoordinatorCacheManager malloc failure pool: error_code=602 request_id=%ld gid=%d pool_name=%s "
             "group_type=%s tag=%s failed=%d need_blocks=%d need_slots=%d "
-            "group_reserve_blocks=%zu required_available_blocks=%lld shortfall_blocks=%lld "
+            "pool_reserve_blocks=%zu required_available_blocks=%lld shortfall_blocks=%lld "
             "current_slots=%zu "
             "current_valid_blocks=%zu total_blocks=%zu free_blocks=%zu "
             "request_ref_blocks=%zu remote_connector_ref_blocks=%zu pd_connector_ref_blocks=%zu "
@@ -3207,7 +3270,7 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             gid == failed_group,
             need_blocks,
             need_slots,
-            group_reserve,
+            pool_reserve_blocks,
             required_available,
             shortfall,
             current_slots,

@@ -542,7 +542,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("multi_task_prompt_tokens", &KVCacheConfig::multi_task_prompt_tokens)
         .def_readwrite("reserve_block_ratio", &KVCacheConfig::reserve_block_ratio)
         .def_readwrite("memory_cache_size_mb", &KVCacheConfig::memory_cache_size_mb)
-        .def_readwrite("memory_cache_swa_block_ratio", &KVCacheConfig::memory_cache_swa_block_ratio)
         .def_readwrite("dsv41_decoder_swa_pool_blocks", &KVCacheConfig::dsv41_decoder_swa_pool_blocks)
         .def_readwrite("device_host_timeout_ms", &KVCacheConfig::device_host_timeout_ms)
         .def_readwrite("disk_cache_paths", &KVCacheConfig::disk_cache_paths)
@@ -582,6 +581,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("swa_pool_blocks", &KVCacheConfig::swa_pool_blocks)
         .def_readwrite("enable_linear_cache_reclaim", &KVCacheConfig::enable_linear_cache_reclaim)
         .def_readwrite("kv_cache_pool_block_weights", &KVCacheConfig::kv_cache_pool_block_weights)
+        .def_readwrite("memory_cache_pool_block_weights", &KVCacheConfig::memory_cache_pool_block_weights)
+        .def_readwrite("disk_cache_pool_block_weights", &KVCacheConfig::disk_cache_pool_block_weights)
         .def_readwrite("fp8_kv_cache", &KVCacheConfig::fp8_kv_cache)
         .def_readwrite("ssm_state_dtype", &KVCacheConfig::ssm_state_dtype)
         .def_readwrite("kv_cache_mem_mb", &KVCacheConfig::kv_cache_mem_mb)
@@ -652,7 +653,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      29,
+                                      32,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -722,7 +723,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_crc,
                                       self.linear_pool_blocks,
                                       self.swa_pool_blocks,
-                                      self.memory_cache_swa_block_ratio,
                                       self.dsv41_decoder_swa_pool_blocks,
                                       self.kvcm_task_timeout_ms,
                                       self.kv_cache_event_snapshot_interval_ms,
@@ -739,7 +739,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.device_cache_evict_max_pending_bytes,
                                       self.disk_cache_full_staging_block_count,
                                       self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count);
+                                      self.disk_cache_linear_staging_block_count,
+                                      self.memory_cache_pool_block_weights,
+                                      self.disk_cache_pool_block_weights);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -751,36 +753,21 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       at the tail (size 80), keeping main's indices untouched;
                 // v25 = v24 + kv_cache_pool_block_weights appended at the tail
                 //       (size 81).
-                // Each step strips its tail fields and steps the version down so
-                // both families' older states keep decoding through main's ladder.
-                const py::tuple extended_state = t;
+                // v24 and later share the v23 base fields. v32 omits the retired HOST ratio.
                 const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v32_layout = extended_version == 32 && t.size() == 87;
                 // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
-                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
-                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
+                const bool has_tier_weights    = has_v32_layout || (extended_version == 31 && t.size() == 88);
+                const bool has_shared_pools    = has_tier_weights || (extended_version == 30 && t.size() == 87);
+                const bool has_v29_staging     = has_shared_pools || (extended_version == 29 && t.size() == 86);
+                const bool has_v26_staging     = extended_version == 26 && t.size() == 84;
                 const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
                                                  || (extended_version == 27 && t.size() == 86)
                                                  || (extended_version == 26 && t.size() == 85);
-                if (has_eviction_fields || has_v26_staging) {
-                    t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
-                    t[1] = py::int_(25);
-                }
-                const py::tuple pool_weights_v25_state = t;
-                const bool      has_v25_pool_weights_field =
-                    t.size() == 81 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 25;
-                if (has_v25_pool_weights_field) {
-                    // Drop the tail per-pool weights; indices 0-79 become v24.
-                    t    = t[py::slice(0, 80, 1)].cast<py::tuple>();
-                    t[1] = py::int_(24);
-                }
-                const py::tuple reclaim_v24_state = t;
-                const bool      has_v24_reclaim_field =
-                    t.size() == 80 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 24;
-                if (has_v24_reclaim_field) {
-                    // Drop the tail reclaim flag; indices 0-78 become main's v23.
-                    t    = t[py::slice(0, 79, 1)].cast<py::tuple>();
-                    t[1] = py::int_(23);
-                }
+                const bool has_v25_pool_weights_field =
+                    has_eviction_fields || has_v26_staging || (extended_version == 25 && t.size() == 81);
+                const bool has_v24_reclaim_field =
+                    has_v25_pool_weights_field || (extended_version == 24 && t.size() == 80);
                 const py::tuple merged_pool_state = t;
                 const bool      has_merged_pool_fields =
                     t.size() == 74 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 11;
@@ -824,7 +811,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
 
-                const int  version = t[1].cast<int>();
+                const int  version = has_v24_reclaim_field ? 23 : t[1].cast<int>();
                 const bool valid_legacy_state =
                     version == 1 && (t.size() == kLegacyFieldCount + 2 || t.size() == kQueueConfigFieldCount + 2);
                 const bool valid_write_sync_state = version == 2 && t.size() == kWriteSyncFieldCount + 2;
@@ -834,7 +821,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 const bool valid_reserve_removed_state = version == 5 && t.size() == kReserveRemovedFieldCount + 2;
                 const bool valid_v6_state              = version == 6 && t.size() == kV6FieldCount + 2;
                 const bool valid_extended_state =
-                    version >= 7 && version <= 23 && t.size() == kExtendedStateSizes[version - 7];
+                    has_v24_reclaim_field
+                    || (version >= 7 && version <= 23 && t.size() == kExtendedStateSizes[version - 7]);
                 if (!valid_legacy_state && !valid_write_sync_state && !valid_queue_write_sync_state
                     && !valid_pinned_host_state && !valid_reserve_removed_state && !valid_v6_state
                     && !valid_extended_state) {
@@ -845,10 +833,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 // The compact layout starts at version 21. Version 22 drops the abort ratios.
                 const bool   compact_state       = version >= 21;
                 const size_t retired_abort_slots = version == 21 ? 2 : 0;
-                // Version 23 drops the fixed-pool placement flag from slot 53.
-                const auto field = [&](size_t index) { return t[index - (version >= 23 && index > 53 ? 1 : 0)]; };
+                // In v22 coordinates, v23 removed the placement flag at 53 and v32 removed the HOST ratio at 72.
+                const auto field = [&](size_t index) {
+                    return t[index - (version >= 23 && index > 53) - (has_v32_layout && index > 72)];
+                };
                 if (version >= 11) {
-                    c.memory_cache_swa_block_ratio  = field(compact_state ? 72 : 78).cast<double>();
+                    if (!has_v32_layout && field(compact_state ? 72 : 78).cast<double>() != 1.0) {
+                        throw std::runtime_error(
+                            "Migrate MEMORY_CACHE_SWA_BLOCK_RATIO to MEMORY_CACHE_POOL_BLOCK_WEIGHTS");
+                    }
                     c.dsv41_decoder_swa_pool_blocks = field(compact_state ? 73 : 79).cast<uint32_t>();
                 }
                 if (version >= 12) {
@@ -966,23 +959,27 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (has_reclaim_field) {
                     c.enable_linear_cache_reclaim = reclaim_state[70].cast<bool>();
                 }
+                size_t tail = has_v32_layout ? 78 : 79;
                 if (has_v24_reclaim_field) {
-                    // v24 appended the reclaim flag at index 79 after main's v23 fields.
-                    c.enable_linear_cache_reclaim = reclaim_v24_state[79].cast<bool>();
+                    c.enable_linear_cache_reclaim = t[tail++].cast<bool>();
                 }
                 if (has_v25_pool_weights_field) {
-                    // v25 appended the per-pool weights at index 80 after v24.
-                    c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
+                    c.kv_cache_pool_block_weights = t[tail++].cast<std::string>();
                 }
                 if (has_eviction_fields) {
-                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
+                    c.block_tree_last_tier_evict_strategy  = t[tail++].cast<std::string>();
+                    c.device_cache_evict_max_pending_bytes = t[tail++].cast<int64_t>();
                 }
                 if (has_v29_staging || has_v26_staging) {
-                    const size_t offset = has_v29_staging ? 83 : 81;
-                    c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
-                    c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
-                    c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
+                    c.disk_cache_full_staging_block_count   = t[tail++].cast<std::optional<int64_t>>();
+                    c.disk_cache_swa_staging_block_count    = t[tail++].cast<std::optional<int64_t>>();
+                    c.disk_cache_linear_staging_block_count = t[tail++].cast<std::optional<int64_t>>();
+                }
+                if (has_tier_weights) {
+                    c.memory_cache_pool_block_weights = t[tail++].cast<std::string>();
+                    c.disk_cache_pool_block_weights   = t[tail].cast<std::string>();
+                } else if (has_shared_pools && !t[tail].cast<std::string>().empty()) {
+                    throw std::runtime_error("Migrate KV_CACHE_SHARED_POOLS to per-tier pool block weights");
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();

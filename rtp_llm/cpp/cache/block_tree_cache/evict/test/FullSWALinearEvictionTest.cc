@@ -54,6 +54,34 @@ protected:
     std::unique_ptr<BlockTreeCache> cache_;
 };
 
+TEST_F(FullSWALinearEvictionTest, SharedPoolRetrySelectsColdestEligibleGroup) {
+    auto                                  pool = block_tree_cache_test::makeStructuralDevicePool(0);
+    const std::vector<DeviceBlockPoolPtr> pools{pool};
+    auto                                  full   = std::make_shared<FullGroupSet>(pools, nullptr, nullptr);
+    auto                                  swa    = std::make_shared<SWAGroupSet>(128, 64, pools, nullptr, nullptr);
+    auto                                  linear = std::make_shared<LinearGroupSet>(pools, nullptr, nullptr);
+    BlockTreeCacheConfig                  config;
+    config.tier_pools[Tier::DEVICE].push_back({"shared", {"group0", "group1", "group2"}, 1});
+    cache_                            = makeBlockTreeCacheForTest({full, swa, linear}, config);
+
+    insertPath({100}, 10, 20, 30);
+    insertPath({200}, 11, 21, 31);
+    const BlockIdList held{10, 11, 20, 31};
+    pool->incRef(held);
+
+    // The older leaf can release LINEAR, the newer one SWA.
+    EXPECT_EQ(cache_->evictForGroupSet({0, 0}, 1), 1u);
+    EXPECT_FALSE(pool->isAllocated(30));
+    EXPECT_TRUE(pool->isAllocated(21));
+    EXPECT_EQ(cache_->evictForGroupSet({2, 0}, 1), 1u);
+    EXPECT_FALSE(pool->isAllocated(21));
+    EXPECT_EQ(cache_->evictForGroupSet({1, 0}, 1), 0u);
+    for (const auto block : held) {
+        EXPECT_TRUE(pool->hasRequestRef(block));
+    }
+    pool->decRef(held);
+}
+
 TEST_F(FullSWALinearEvictionTest, PromotingExistingPrefixRemovesAllGroupCandidates) {
     insertPath({100, 200, 300}, 10, 20, 30);
     ASSERT_EQ(cache_->getStats().device_heap_total_size, 7u);

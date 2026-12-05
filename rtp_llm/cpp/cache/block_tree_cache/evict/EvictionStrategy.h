@@ -52,6 +52,9 @@ public:
 
     size_t computeWatermarkEvictCount(const GroupSet&                                group_set,
                                       const std::unordered_map<IBlockPool*, size_t>& pending_release_counts);
+    size_t watermarkDeviceMember(size_t group_set_id) const {
+        return watermark_rounds_[group_set_id].device_member;
+    }
     bool   finishBatchDrop(const GroupSet& group_set, const EvictionBatchResult& result);
     bool   startWatermark(size_t group_set_id, std::optional<TierWatermark> watermark);
     void   stopWatermark(size_t group_set_id);
@@ -69,6 +72,7 @@ private:
     struct WatermarkEvictionRound {
         std::optional<TierWatermark> watermark;
         size_t                       required_count{0};
+        size_t                       device_member{0};
         size_t                       scheduled_count{0};
         size_t                       pending_count{0};
         bool                         freed_blocks_while_waiting{false};

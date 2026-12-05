@@ -1531,12 +1531,17 @@ private:
         std::vector<kvcm::ClientWrapper::PoolRegistration>  registrations;
         std::vector<std::string>                            registration_tags;
         std::unordered_map<std::string, DeviceBlockPoolPtr> pools_by_tag;
+        std::unordered_set<const DeviceBlockPool*>          registered_pools;
         registrations.reserve(ordered_groups.size());
         registration_tags.reserve(ordered_groups.size());
         pools_by_tag.reserve(ordered_groups.size());
         for (int32_t group_id : ordered_groups) {
             const auto& tag  = groups.at(group_id).tag;
             const auto& pool = pool_resolver(tag);
+            pools_by_tag.emplace(tag, pool);
+            if (!registered_pools.insert(pool.get()).second) {
+                continue;
+            }
             if (!pool->getBaseAddress() || pool->getTotalSizeBytes() == 0) {
                 RTP_LLM_LOG_ERROR("KVCM group %d has no valid registration span", group_id);
                 return {};
@@ -1588,7 +1593,6 @@ private:
                              tag.c_str(),
                              use_gdr ? "gdr" : "standard",
                              registration_size);
-            pools_by_tag.emplace(tag, pool);
             registration_tags.push_back(tag);
             registrations.push_back(std::move(registration));
         }
@@ -1701,31 +1705,30 @@ private:
                 return result;
             }
         } else {
-            // Mooncake binds each client to its pool's span. Keep the original
-            // tag routing for non-PACE requests, including mixed-backend tags.
-            std::unordered_map<std::string, std::vector<size_t>> indices_by_tag;
+            // Mooncake binds each transfer client to one registered physical span.
+            std::unordered_map<const DeviceBlockPool*, std::vector<size_t>> indices_by_pool;
             for (size_t index = 0; index < tags.size(); ++index) {
-                indices_by_tag[tags[index]].push_back(index);
+                indices_by_pool[pools_by_tag_.at(tags[index]).get()].push_back(index);
             }
-            // Publish replacements only after every tag succeeds.
+            // Publish replacements only after every pool succeeds.
             actual_uris = uris;
             for (const auto& tag : registration_tags_) {
-                const auto found = indices_by_tag.find(tag);
-                if (found == indices_by_tag.end()) {
+                const auto found = indices_by_pool.find(pools_by_tag_.at(tag).get());
+                if (found == indices_by_pool.end()) {
                     continue;
                 }
                 const auto&                    indices = found->second;
-                kv_cache_manager::UriStrVec    tag_uris, tag_actual_uris;
-                kv_cache_manager::BlockBuffers tag_buffers;
+                kv_cache_manager::UriStrVec    pool_uris, pool_actual_uris;
+                kv_cache_manager::BlockBuffers pool_buffers;
                 for (size_t index : indices) {
-                    tag_uris.push_back(uris[index]);
-                    tag_buffers.push_back(std::move(buffers[index]));
+                    pool_uris.push_back(uris[index]);
+                    pool_buffers.push_back(std::move(buffers[index]));
                 }
                 const auto result = executeClientTransfer(operation,
                                                           tag,
-                                                          tag_uris,
-                                                          tag_buffers,
-                                                          tag_actual_uris,
+                                                          pool_uris,
+                                                          pool_buffers,
+                                                          pool_actual_uris,
                                                           response,
                                                           source_may_be_touched,
                                                           transfer_attempted,
@@ -1733,12 +1736,12 @@ private:
                 if (result != TransferResult::SUCCESS) {
                     return result;
                 }
-                for (size_t index = 0; index < tag_actual_uris.size(); ++index) {
-                    actual_uris[indices[index]] = std::move(tag_actual_uris[index]);
+                for (size_t index = 0; index < pool_actual_uris.size(); ++index) {
+                    actual_uris[indices[index]] = std::move(pool_actual_uris[index]);
                 }
-                indices_by_tag.erase(found);
+                indices_by_pool.erase(found);
             }
-            RTP_LLM_CHECK(indices_by_tag.empty());
+            RTP_LLM_CHECK(indices_by_pool.empty());
         }
         if (operation == REMOTE_OPERATION_WRITE && !actual_uris.empty() && actual_uris != uris) {
             for (auto& uri : actual_uris) {

@@ -938,7 +938,6 @@ TEST(StorageBackendTest, InvalidPoolBindingsFailBeforeDerivedInitOrIo) {
         return std::vector<BlockInfo>{{false, 0, 0, reinterpret_cast<void*>(1), 16}};
     };
     EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}}, resolver));
-    EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"group_1", pool}}, resolver));
     EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"missing", pool}}, resolver));
     EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"", pool}}, resolver));
     EXPECT_ANY_THROW(backend.init(topology, {{"group_0", pool}, {"group_1", nullptr}}, resolver));
@@ -946,7 +945,7 @@ TEST(StorageBackendTest, InvalidPoolBindingsFailBeforeDerivedInitOrIo) {
     EXPECT_EQ(resolutions, 0u);
     EXPECT_EQ(executor->pendingCount(), 0u);
     EXPECT_EQ(pool->refCount(block), 1u);
-    ASSERT_TRUE(backend.init(topology, {{"group_1", std::make_shared<TestBlockPool>()}, {"group_0", pool}}, resolver));
+    ASSERT_TRUE(backend.init(topology, {{"group_1", pool}, {"group_0", pool}}, resolver));
     EXPECT_EQ(backend.initCalls(), 1u);
     backend.shutdown();
     pool->decRef(block);

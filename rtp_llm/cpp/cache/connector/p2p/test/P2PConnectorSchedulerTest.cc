@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <future>
+#include <numeric>
 #include <set>
 #include <map>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PBroadcastClient.h"
+#include "rtp_llm/cpp/cache/connector/p2p/P2PWritebackResourceUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerPrefillRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
@@ -1823,6 +1825,42 @@ TEST(P2PRetainedKvTest, OldLeaseStillRequiresPhysicalStopConfirmation) {
     EXPECT_TRUE(expired->resource_);
     EXPECT_FALSE(expired->lease_all_ranks_stopped_.load());
     EXPECT_EQ(expired->nextWakeupMs(false), std::numeric_limits<int64_t>::max());
+}
+
+TEST(P2PRetainedKvTest, SharedDeviceCapacityCountsEachPoolOnce) {
+    P2PConnectorSchedulerConfig config;
+    const auto                  topology = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+    auto                        groups   = topology->groups();
+    for (auto& group : groups) {
+        group.block_num = 100;
+    }
+    config.topology                      = CacheTopology::create(std::move(groups), topology->layers());
+    config.physical_block_bytes_by_group = {{"group0", 64}, {"group1", 64}};
+    const auto resource                  = std::make_shared<KVCacheResource>();
+    resource->initGroups(config.topology);
+    BlockIndicesType first(40), second(20);
+    std::iota(first.begin(), first.end(), 1);
+    std::iota(second.begin(), second.end(), 41);
+    resource->mutableBlockIds("group0").assign(std::move(first));
+    resource->mutableBlockIds("group1").assign(std::move(second));
+
+    auto control_pool = std::make_shared<autil::LockFreeThreadPool>(1, 16, nullptr, "P2PSharedCapacity");
+    for (const bool shared : {false, true}) {
+        if (shared) {
+            config.shared_device_pool_names = {{"group0", "shared"}, {"group1", "shared"}};
+        }
+        const auto                          capacity = (shared ? 100u : 200u) * 64u;
+        P2PConnectorAsyncReadContextChecker checker;
+        ASSERT_TRUE(checker.init(nullptr, nullptr, control_pool, config));
+        EXPECT_EQ(checker.total_kv_bytes_, capacity);
+
+        WritebackRetainedKv retained;
+        ASSERT_TRUE(retained.init(config, false));
+        retained.check({resource});
+        EXPECT_EQ(retained.total_bytes_, capacity);
+        EXPECT_EQ(retained.last_status_.retained_kv_bytes, 60u * 64u);
+        EXPECT_DOUBLE_EQ(retained.last_status_.retained_kv_percent, shared ? 60.0 : 30.0);
+    }
 }
 
 TEST(P2PRetainedKvTest, CapacityIncludesAllDecodePipelineStages) {

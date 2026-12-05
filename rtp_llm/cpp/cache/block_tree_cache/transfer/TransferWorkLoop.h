@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/CacheGroupType.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DiskBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostStagingBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcCopyExecutor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
@@ -32,7 +32,7 @@ class DiskIOExecutor;
 // outlives this owner's shutdown/join; pass nullptr only for routes without Disk.
 class TransferWorkLoop {
 public:
-    using StagingPools = std::map<CacheGroupType, std::shared_ptr<HostStagingBlockPool>>;
+    using StagingPools           = std::map<const DiskBlockPool*, std::shared_ptr<HostStagingBlockPool>>;
     using BeforeCompleteCallback = std::function<void(const TransferResult&)>;
 
     TransferWorkLoop(std::vector<GroupSetPtr>                       groups,

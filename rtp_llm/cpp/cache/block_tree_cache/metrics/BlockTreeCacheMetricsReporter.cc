@@ -115,29 +115,24 @@ void BlockTreeCacheMetricsReporter::flushStageMetrics() const {
 std::vector<CachePoolMetrics>
 BlockTreeCacheMetricsReporter::collectPoolMetrics(const std::vector<GroupSetPtr>&       group_sets,
                                                   std::chrono::steady_clock::time_point now) {
-    std::unordered_set<const IBlockPool*> reported_device_pools;
+    std::unordered_set<const IBlockPool*> reported_pools;
     std::vector<CachePoolMetrics>         metrics_list;
     for (const GroupSetPtr& group_set : group_sets) {
         const std::vector<DeviceBlockPoolPtr>& device_pools = group_set->devicePools();
         for (const DeviceBlockPoolPtr& pool : device_pools) {
-            if (pool == nullptr) {
-                continue;
-            }
-            const std::pair<std::unordered_set<const IBlockPool*>::iterator, bool> insert_result =
-                reported_device_pools.insert(pool.get());
-            if (!insert_result.second) {
+            if (!pool || !reported_pools.insert(pool.get()).second) {
                 continue;
             }
             metrics_list.push_back(makeDevicePoolMetrics(*pool));
         }
 
         const std::shared_ptr<HostBlockPool> host_pool = group_set->hostPool();
-        if (host_pool != nullptr) {
+        if (host_pool && reported_pools.insert(host_pool.get()).second) {
             metrics_list.push_back(makePoolMetrics(Tier::HOST, *host_pool));
         }
 
         const std::shared_ptr<DiskBlockPool> disk_pool = group_set->diskPool();
-        if (disk_pool != nullptr) {
+        if (disk_pool && reported_pools.insert(disk_pool.get()).second) {
             auto               metrics_data = makePoolMetrics(Tier::DISK, *disk_pool);
             const PoolIOSample sample{disk_pool->readBytes(), disk_pool->writeBytes(), now};
             metrics_data.read_bytes  = static_cast<int64_t>(sample.read_bytes);
@@ -596,10 +591,9 @@ void BlockTreeCacheMetricsReporter::accumulateTransferBytes(const TransferDescri
         }
     } else if (desc.source_tier == Tier::HOST) {
         transfer_bytes[{group_set->hostPool()->poolName(), group_set->groupType()}] +=
-            group_set->hostPool()->blockSizeBytes();
+            desc.target_tier == Tier::DISK ? group_set->diskTransferBytes() : group_set->payloadBytes();
     } else {
-        transfer_bytes[{group_set->diskPool()->poolName(), group_set->groupType()}] +=
-            group_set->diskPool()->blockSizeBytes();
+        transfer_bytes[{group_set->diskPool()->poolName(), group_set->groupType()}] += group_set->diskTransferBytes();
     }
 }
 

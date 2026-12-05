@@ -209,9 +209,9 @@ struct KVCacheConfig {
     uint32_t swa_pool_blocks                                   = 0;
     // Opt-in request policy; only models declaring history-state reclaim support may enable it.
     bool enable_linear_cache_reclaim = false;
-    // Optional JSON map from cache-group tags to positive pool block-count weights.
-    // Empty preserves the existing pool sizing policy.
     std::string kv_cache_pool_block_weights = "";
+    std::string memory_cache_pool_block_weights;
+    std::string disk_cache_pool_block_weights;
     // Fields merged from PyKvCacheConfig
     int fp8_kv_cache = 0;
     // "auto" preserves a model-declared recurrent-state dtype. Models
@@ -239,9 +239,6 @@ struct KVCacheConfig {
 
     // Optional V4.1 decoder-only SWA override, including reserved block zero.
     uint32_t dsv41_decoder_swa_pool_blocks = 0;
-
-    // Usable HOST SWA blocks per FULL block; does not change checkpoint spacing.
-    double memory_cache_swa_block_ratio = 1.0;
 
     // Optional DSV4 HCA_STATE pool block count override. 0 means HCA_STATE
     // follows dsv4_fixed_pool_blocks or the normal automatically derived count.

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
+#include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/KVCacheSpec.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/LinearReplayPlan.h"
@@ -72,7 +73,21 @@ public:
     // reusable per group; replaces the old linear_step field.
     int reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     // Deployment sizing only; never part of a cache Spec or group policy identity.
-    std::map<std::string, uint32_t> pool_block_weights;
+    struct PoolConfig {
+        std::string              pool_name;
+        std::vector<std::string> group_tags;
+        uint32_t                 weight;
+
+        bool operator==(const PoolConfig& other) const {
+            return pool_name == other.pool_name && group_tags == other.group_tags && weight == other.weight;
+        }
+    };
+    using TierPools = std::map<Tier, std::vector<PoolConfig>>;
+    TierPools                      tier_pools;
+    static const PoolConfig*       findPoolConfig(const TierPools& tier_pools, Tier tier, const std::string& group_tag);
+    static std::vector<PoolConfig> parseTierPools(
+        Tier tier, const std::string& json, const std::map<std::string, std::vector<std::string>>& members_by_tag);
+    const std::string& poolName(Tier tier, const std::string& group_tag) const;
 
     // Accepted-prefix replay is enabled for target LINEAR groups during MTP.
     // Group IDs follow the merged physical topology; the draft groups are excluded.
@@ -223,8 +238,9 @@ public:
 
     static bool samePolicy(const CacheGroupPolicy& lhs, const CacheGroupPolicy& rhs);
 
-    // Shared by budget estimation and final capacity publication. The
-    // deployment weight scales a pool group's share of the baseline blocks.
+    // The baseline includes slot zero and sizes the highest-weight local DEVICE pool.
+    uint32_t        maxLocalDevicePoolWeight() const;
+    static uint32_t weightedUsableBlocks(uint32_t baseline, uint32_t weight, uint32_t max_weight);
     uint32_t blockWeight(const std::string& tag) const;
     uint32_t blockNumForGroup(const GroupBase& group, uint32_t baseline) const;
     uint32_t maxBaselineBlockNum() const;

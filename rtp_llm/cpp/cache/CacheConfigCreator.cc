@@ -1,13 +1,14 @@
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 
+#include <set>
 #include <algorithm>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <utility>
 #include <cstring>
-#include <rapidjson/document.h>
 
+#include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/KVCacheSpec.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
 #include "rtp_llm/cpp/cache/MemoryEvaluationHelper.h"
@@ -34,6 +35,13 @@ bool blockNumFitsBudget(uint32_t block_num, size_t total_budget_bytes, const KVC
     }
 
     size_t remaining = total_budget_bytes - budget.explicit_pool_reserve_bytes;
+    for (const auto& [weight, stride] : budget.pool_stride_bytes_by_weight) {
+        const auto usable = CacheConfig::weightedUsableBlocks(block_num, weight, budget.max_pool_weight);
+        if (usable != 0 && stride > remaining / usable) {
+            return false;
+        }
+        remaining -= usable * stride;
+    }
     if (budget.paged_block_bytes > 0) {
         if (static_cast<size_t>(block_num) > remaining / budget.paged_block_bytes) {
             return false;
@@ -58,7 +66,9 @@ void addBudgetBytes(size_t& total, size_t bytes, size_t count = 1) {
 KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
     KVCacheBlockBudget budget;
     budget.max_baseline_block_num = config.maxBaselineBlockNum();
+    budget.max_pool_weight        = config.maxLocalDevicePoolWeight();
     addBudgetBytes(budget.explicit_pool_reserve_bytes, config.linear_replay.reserve_bytes);
+    std::map<const CacheConfig::PoolConfig*, size_t> device_pool_strides;
     for (size_t gid = 0; gid < config.topology().groups().size(); ++gid) {
         const auto& group          = config.topology().groups()[gid];
         size_t      group_bytes    = 0;
@@ -87,6 +97,11 @@ KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
                                     group.tag.c_str());
             append_segment(*sub, sub->topology().groups()[gid], false);
         }
+        if (const auto* pool_config = CacheConfig::findPoolConfig(config.tier_pools, Tier::DEVICE, group.tag)) {
+            auto& stride = device_pool_strides[pool_config];
+            stride       = std::max(stride, group_bytes);
+            continue;
+        }
         const auto& policy = group.policy;
         if (policy.explicit_block_num > 0) {
             if (policy.charge_to_paged_budget) {
@@ -104,52 +119,64 @@ KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
                 break;
         }
     }
+    for (const auto& [pool_config, stride] : device_pool_strides) {
+        if (stride == 0) {
+            continue;
+        }
+        addBudgetBytes(budget.explicit_pool_reserve_bytes, stride);
+        addBudgetBytes(budget.pool_stride_bytes_by_weight[pool_config->weight], stride);
+    }
     return budget;
 }
 
-void resolvePoolBlockWeights(CacheConfig& config, const std::string& json, int64_t pp_size) {
-    if (json.empty()) {
-        return;
-    }
-    rapidjson::Document document;
-    document.Parse<rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
-    RTP_LLM_CHECK_WITH_INFO(json.find('\0') == std::string::npos && !document.HasParseError() && document.IsObject(),
-                            "KV_CACHE_POOL_BLOCK_WEIGHTS must be a JSON object of pool tags to positive integers");
-    std::map<std::string, uint32_t> weights;
-    for (auto it = document.MemberBegin(); it != document.MemberEnd(); ++it) {
-        const std::string tag(it->name.GetString(), it->name.GetStringLength());
-        RTP_LLM_CHECK_WITH_INFO(it->value.IsUint64() && it->value.GetUint64() > 0
-                                    && it->value.GetUint64() <= std::numeric_limits<int32_t>::max(),
-                                "KV_CACHE_POOL_BLOCK_WEIGHTS pool '%s' must have a positive int32 integer weight",
-                                tag.c_str());
-        RTP_LLM_CHECK_WITH_INFO(weights.emplace(tag, static_cast<uint32_t>(it->value.GetUint64())).second,
-                                "KV_CACHE_POOL_BLOCK_WEIGHTS has duplicate pool '%s'",
-                                tag.c_str());
-        const auto group = std::find_if(config.groups().begin(),
-                                        config.groups().end(),
-                                        [&](const GroupBase& candidate) { return candidate.tag == tag; });
-        if (group == config.groups().end()) {
-            /** PP accepts weight entries for pools outside the configured model. */
-            RTP_LLM_CHECK_WITH_INFO(pp_size > 1,
-                                    "KV_CACHE_POOL_BLOCK_WEIGHTS has unknown pool '%s' in merged target/draft topology",
-                                    tag.c_str());
-            continue;
+void resolveTierPools(CacheConfig& config, Tier tier, const std::string& json) {
+    std::map<std::string, std::vector<std::string>> members_by_tag;
+    if (tier == Tier::DEVICE) {
+        for (const auto& group : config.groups()) {
+            if (group.policy.memory_placement == CacheMemoryPlacement::DEVICE && !group.policy.explicit_block_num) {
+                members_by_tag.emplace(group.tag, std::vector<std::string>{group.tag});
+            }
         }
-        RTP_LLM_CHECK_WITH_INFO(group->policy.memory_placement == CacheMemoryPlacement::DEVICE,
-                                "KV_CACHE_POOL_BLOCK_WEIGHTS pool '%s' must be DEVICE resident",
-                                tag.c_str());
-        RTP_LLM_CHECK_WITH_INFO(group->policy.explicit_block_num == 0,
-                                "KV_CACHE_POOL_BLOCK_WEIGHTS pool '%s' conflicts with explicit_block_num=%u",
-                                tag.c_str(),
-                                group->policy.explicit_block_num);
+    } else {
+        std::vector<std::vector<std::string>> records;
+        RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, records), "invalid %s layout", tierName(tier));
+        for (auto& members : records) {
+            const std::string tag = members.size() == 1 ?
+                                        members.front() :
+                                        metricCacheGroupTypeName(config.group(members.front()).policy.group_type);
+            RTP_LLM_CHECK_WITH_INFO(members_by_tag.emplace(tag, std::move(members)).second,
+                                    "duplicate packed %s group tag '%s'",
+                                    tierName(tier),
+                                    tag.c_str());
+        }
     }
-    config.pool_block_weights = std::move(weights);
-    // Children have the merged logical topology, including empty target-only
-    // groups. Their physical views must publish the same pool capacities.
-    for (auto& sub : config.mtp_sub_configs) {
-        RTP_LLM_CHECK_WITH_INFO(sub != nullptr, "MTP cache configuration is null while resolving pool weights");
-        sub->pool_block_weights = config.pool_block_weights;
+    auto                               pool_configs = CacheConfig::parseTierPools(tier, json, members_by_tag);
+    std::map<std::string, std::string> lower_pool_names_by_upper_pool_name;
+    for (const auto& pool_config : pool_configs) {
+        if (tier == Tier::DEVICE && pool_config.group_tags.size() > 1) {
+            RTP_LLM_CHECK_WITH_INFO(
+                std::find(config.groupTags().begin(), config.groupTags().end(), pool_config.pool_name)
+                    == config.groupTags().end(),
+                "shared DEVICE pool name conflicts with model group %s",
+                pool_config.pool_name.c_str());
+        } else if (tier == Tier::HOST || tier == Tier::DISK) {
+            const Tier upper_tier = tier == Tier::HOST ? Tier::DEVICE : Tier::HOST;
+            for (const auto& tag : pool_config.group_tags) {
+                const auto& upper_pool_name = config.poolName(upper_tier, tag);
+                const auto [it, inserted] =
+                    lower_pool_names_by_upper_pool_name.emplace(upper_pool_name, pool_config.pool_name);
+                RTP_LLM_CHECK_WITH_INFO(inserted || it->second == pool_config.pool_name,
+                                        "%s pool '%s' is split across %s pools '%s' and '%s' (group '%s')",
+                                        tierName(upper_tier),
+                                        upper_pool_name.c_str(),
+                                        tierName(tier),
+                                        it->second.c_str(),
+                                        pool_config.pool_name.c_str(),
+                                        tag.c_str());
+            }
+        }
     }
+    config.tier_pools.emplace(tier, std::move(pool_configs));
 }
 
 std::pair<uint32_t, uint32_t> resolveSeqSizes(const ModelConfig& model_config, const KVCacheConfig& kv_cache_config) {
@@ -361,7 +388,7 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
 }  // namespace
 
 uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlockBudget& budget) {
-    if (budget.paged_block_bytes == 0 && budget.swa_block_bytes == 0) {
+    if (!budget.paged_block_bytes && !budget.swa_block_bytes && budget.pool_stride_bytes_by_weight.empty()) {
         return budget.explicit_pool_reserve_bytes <= total_budget_bytes ? 1u : 0u;
     }
 
@@ -497,7 +524,18 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
             config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, module, config.layer_num));
         }
     }
-    resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights, parallelism_config.pp_size);
+    if (!kv_cache_config.kv_cache_pool_block_weights.empty()) {
+        resolveTierPools(config, Tier::DEVICE, kv_cache_config.kv_cache_pool_block_weights);
+    }
+    if (kv_cache_config.enable_memory_cache) {
+        resolveTierPools(config, Tier::HOST, kv_cache_config.memory_cache_pool_block_weights);
+    }
+    if (kv_cache_config.enable_disk_cache) {
+        resolveTierPools(config, Tier::DISK, kv_cache_config.disk_cache_pool_block_weights);
+    }
+    for (auto& sub : config.mtp_sub_configs) {
+        sub->tier_pools = config.tier_pools;
+    }
     return config;
 }
 
@@ -717,6 +755,17 @@ CacheConfigCreator::sizingSignature(const CacheConfig& config, uint32_t baseline
         number(static_cast<uint64_t>(policy.cp_mapping));
         number(static_cast<uint64_t>(policy.cp_slice));
         number(policy.sliding_window_size);
+        for (const auto tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
+            const auto* pool_config = CacheConfig::findPoolConfig(config.tier_pools, tier, group.tag);
+            const auto& pool_name   = pool_config ? pool_config->pool_name : group.tag;
+            if (pool_config) {
+                number(pool_config->weight);
+            }
+            number(pool_name.size());
+            for (unsigned char character : pool_name) {
+                byte(character);
+            }
+        }
         number(config.blockWeight(group.tag));
         if (baseline > 0) {
             number(config.layerIdsForGroup(group.tag).empty() ? 0 : config.blockNumForGroup(group, baseline));

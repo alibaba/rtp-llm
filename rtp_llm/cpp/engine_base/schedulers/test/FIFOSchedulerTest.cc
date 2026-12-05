@@ -113,6 +113,10 @@ protected:
         auto       allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager->config_);
         // Unmocked accounting and failure classification need the delegated allocator's topology.
         allocator->group_block_pools_ = real_allocator->groupBlockPools();
+        allocator->physical_device_pools_   = real_allocator->physical_device_pools_;
+        allocator->device_pool_members_     = real_allocator->device_pool_members_;
+        allocator->reservable_device_pools_ = real_allocator->reservable_device_pools_;
+        allocator->reservable_block_count_  = real_allocator->reservable_block_count_;
         allocator->kv_cache_groups_   = real_allocator->cacheGroups();
         allocator->setReserveBlocksNum(real_allocator->reserveBlocksNum());
         EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
@@ -1023,8 +1027,9 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionAllowsLongGenerationWithinPhysic
         auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 45, 2, DataType::TYPE_FP16);
         config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
         config.enable_linear_cache_reclaim = reclaim;
-        config.pool_block_weights          = {{"full1", 7}, {"linear", 2}};
-        config.finalizeBlockNums(7, RuntimeConfig{});
+        config.tier_pools[Tier::DEVICE].push_back({"full1", {"full1"}, 7});
+        config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 2});
+        config.finalizeBlockNums(43, RuntimeConfig{});
         auto resources = makeSchedulerResources(config, 2);
         ASSERT_TRUE(resources.cache_manager->init());
         resources.resource_context.reuse_cache                               = true;
@@ -1119,12 +1124,13 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
             auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 67, 2, DataType::TYPE_FP16);
             config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
             config.enable_linear_cache_reclaim = reclaim;
-            config.pool_block_weights          = {{"full1", 10}, {"linear", 1}};
+            config.tier_pools[Tier::DEVICE].push_back({"full1", {"full1"}, 10});
+            config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 1});
             // Each MTP stream retains 23 blocks; incremental allocation needs
             // one shared spare before removing the old tail (24 + 23 = 47).
             // Without tail-only reuse D must hold the whole prompt history, so
             // the rejection pool only has to sit below the 32 prompt blocks.
-            config.finalizeBlockNums(reserve_step == 0 ? 7 : (tail_only ? 48 : 31), RuntimeConfig{});
+            config.finalizeBlockNums(reserve_step == 0 ? 71 : (tail_only ? 471 : 301), RuntimeConfig{});
             auto resources = makeSchedulerResources(config, 2);
             ASSERT_TRUE(resources.cache_manager->init());
             resources.resource_context.role_type                                 = RoleType::DECODE;
@@ -1170,7 +1176,8 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
                 const auto       capacities_before = resources.cache_manager->poolCapacities();
                 std::vector<int> predicted_by_pool;
                 for (const auto& capacity : capacities_before) {
-                    predicted_by_pool.push_back(stream->estimateInitialNeedBlocks(capacity.tag));
+                    ASSERT_EQ(capacity.group_tags.size(), 1u);
+                    predicted_by_pool.push_back(stream->estimateInitialNeedBlocks(capacity.group_tags.front()));
                 }
                 const auto status = resource.initKVBlock();
                 if (!tail_only) {
@@ -1185,13 +1192,14 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
                 EXPECT_EQ(predicted, static_cast<int>(free_before - resources.cache_manager->freeBlocksNum()));
                 const auto capacities_after = resources.cache_manager->poolCapacities();
                 ASSERT_EQ(capacities_after.size(), capacities_before.size());
-                for (size_t pool = 0; pool < capacities_before.size(); ++pool) {
-                    ASSERT_EQ(capacities_after[pool].tag, capacities_before[pool].tag);
-                    EXPECT_EQ(predicted_by_pool[pool],
-                              static_cast<int>(capacities_before[pool].available_blocks
-                                               - capacities_after[pool].available_blocks))
-                        << "tag=" << capacities_before[pool].tag << " reserve_step=" << reserve_step;
-                    EXPECT_EQ(stream->estimateInitialNeedBlocks(capacities_after[pool].tag), 0)
+                for (size_t pool_index = 0; pool_index < capacities_before.size(); ++pool_index) {
+                    ASSERT_EQ(capacities_after[pool_index].group_tags, capacities_before[pool_index].group_tags);
+                    EXPECT_EQ(predicted_by_pool[pool_index],
+                              static_cast<int>(capacities_before[pool_index].available_blocks
+                                               - capacities_after[pool_index].available_blocks))
+                        << "tag=" << capacities_before[pool_index].group_tags.front()
+                        << " reserve_step=" << reserve_step;
+                    EXPECT_EQ(stream->estimateInitialNeedBlocks(capacities_after[pool_index].group_tags.front()), 0)
                         << "already allocated ownership must not be charged twice";
                 }
                 stream->reportEvent(StreamEvents::LoadInitiated);
@@ -1240,14 +1248,65 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
     }
 }
 
+TEST_F(FIFOSchedulerTest, SharedPoolAdmissionSumsMemberDemand) {
+    for (int max_new_tokens : {1, 9}) {
+        SCOPED_TRACE(max_new_tokens);
+        auto config                       = test::makeFullSwaLinearCacheConfig();
+        config.tier_pools[Tier::DEVICE].push_back({"shared", {"full", "swa"}, 1});
+        if (max_new_tokens == 1) {
+            config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 2});
+        }
+        config.finalizeBlockNums(max_new_tokens == 1 ? 31 : 16, RuntimeConfig{});
+        auto resources = makeSchedulerResources(config, 4);
+        ASSERT_TRUE(resources.cache_manager->init());
+        PDFusionRatioScheduler scheduler(resources.runtime_config,
+                                         resources.model_config,
+                                         makePDFusionPDSepConfig(),
+                                         ParallelismConfig{},
+                                         resources.cache_manager);
+        const auto&            pools       = resources.cache_manager->coordinator_manager_->groupBlockPools();
+        const auto&            shared_pool = pools.at(config.topology().groupIdForTag("full"));
+        ASSERT_EQ(shared_pool, pools.at(config.topology().groupIdForTag("swa")));
+        ASSERT_NE(shared_pool, pools.at(config.topology().groupIdForTag("linear")));
+        auto stream = makeStream(
+            {1, 2, 3, 4}, resources.model_config, resources.runtime_config, resources.resource_context, max_new_tokens);
+        const int full = stream->estimateInitialNeedBlocks("full");
+        const int swa  = stream->estimateInitialNeedBlocks("swa");
+        ASSERT_GT(full, 0);
+        ASSERT_GT(swa, 0);
+        // Two unallocated streams fit separately by tag, but exceed their common pool by one block.
+        const int    steps = max_new_tokens - 1;
+        const size_t available =
+            2 * (stream->estimatePeakNeedBlocks(steps, "full") + stream->estimatePeakNeedBlocks(steps, "swa")) - 1;
+        if (steps > 0) {
+            ASSERT_GT(available, 2 * (full + swa));
+        }
+        ASSERT_GT(shared_pool->freeBlocksNum(), available);
+        const auto held = shared_pool->malloc(shared_pool->freeBlocksNum() - available).value();
+        shared_pool->incRef(held);
+        ASSERT_TRUE(scheduler.tryAdmitKVForPrefill(stream));
+        auto next = makeStream(
+            {5, 6, 7, 8}, resources.model_config, resources.runtime_config, resources.resource_context, max_new_tokens);
+        EXPECT_FALSE(scheduler.tryAdmitKVForPrefill(next));
+        shared_pool->decRef(held);
+        EXPECT_TRUE(scheduler.tryAdmitKVForPrefill(next));
+        scheduler.stop();
+    }
+}
+
 TEST_F(FIFOSchedulerTest, WeightedPoolsWaitForExhaustedPoolAndReadmitAfterCancellation) {
     for (const std::string limiting_tag : {"full1", "linear"}) {
         SCOPED_TRACE(limiting_tag);
         auto config                             = test::makeSimpleHybridMhaCacheConfig(4, 5, 1, DataType::TYPE_FP16);
         config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
-        config.pool_block_weights               = {{"full1", 3}, {"linear", 3}};
-        config.pool_block_weights[limiting_tag] = 1;
-        config.finalizeBlockNums(5, RuntimeConfig{});
+        config.tier_pools[Tier::DEVICE].push_back({"full1", {"full1"}, 3});
+        config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 3});
+        for (auto& pool_config : config.tier_pools[Tier::DEVICE]) {
+            if (pool_config.pool_name == limiting_tag) {
+                pool_config.weight = 1;
+            }
+        }
+        config.finalizeBlockNums(13, RuntimeConfig{});
         auto resources = makeSchedulerResources(config, 1);
         ASSERT_TRUE(resources.cache_manager->init());
         resources.resource_context.reuse_cache                               = true;
@@ -1270,14 +1329,14 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsWaitForExhaustedPoolAndReadmitAfterCancel
         const auto& pools = resources.cache_manager->coordinator_manager_->groupBlockPools();
         for (size_t gid = 0; gid < config.groups().size(); ++gid) {
             const bool limited = config.groups()[gid].tag == limiting_tag;
-            EXPECT_EQ(pools[gid]->availableBlocksNum(), limited ? 0u : 10u);
+            EXPECT_EQ(pools[gid]->availableBlocksNum(), limited ? 0u : 8u);
         }
         ASSERT_TRUE(scheduler.enqueue(waiting).ok());
         verifyOnlyScheduledStream(scheduler, running);
         EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
         EXPECT_EQ(waiting->curBlocksNum(), 0);
         EXPECT_FALSE(waiting->hasError());
-        // Ten idle blocks in the other pool cannot satisfy this request. Once
+        // Eight idle blocks in the other pool cannot satisfy this request. Once
         // its owner is cancelled, the same waiting stream must be admitted.
         running->reportError(ErrorCode::CANCELLED, "release limiting weighted pool");
         verifyOnlyScheduledStream(scheduler, waiting);
@@ -1305,11 +1364,16 @@ TEST_F(FIFOSchedulerTest, WeightedPoolLifecycleAdmissionCannotBorrowAnotherPools
         SCOPED_TRACE(limiting_tag.empty() ? "balanced" : limiting_tag);
         auto config               = test::makeSimpleHybridMhaCacheConfig(4, 5, 1, DataType::TYPE_FP16);
         config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
-        config.pool_block_weights = {{"full1", 4}, {"linear", 4}};
+        config.tier_pools[Tier::DEVICE].push_back({"full1", {"full1"}, 4});
+        config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 4});
         if (!limiting_tag.empty()) {
-            config.pool_block_weights[limiting_tag] = 1;
+            for (auto& pool_config : config.tier_pools[Tier::DEVICE]) {
+                if (pool_config.pool_name == limiting_tag) {
+                    pool_config.weight = 1;
+                }
+            }
         }
-        config.finalizeBlockNums(5, RuntimeConfig{});
+        config.finalizeBlockNums(17, RuntimeConfig{});
         auto resources = makeSchedulerResources(config, 1);
         ASSERT_TRUE(resources.cache_manager->init());
         resources.resource_context.reuse_cache                               = true;
@@ -1352,9 +1416,14 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsRemainSubjectToPerPoolReserveOnAdmission)
         SCOPED_TRACE(limiting_tag);
         auto config                             = test::makeSimpleHybridMhaCacheConfig(4, 9, 1, DataType::TYPE_FP16);
         config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
-        config.pool_block_weights               = {{"full1", 3}, {"linear", 3}};
-        config.pool_block_weights[limiting_tag] = 1;
-        config.finalizeBlockNums(9, RuntimeConfig{});
+        config.tier_pools[Tier::DEVICE].push_back({"full1", {"full1"}, 3});
+        config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, 3});
+        for (auto& pool_config : config.tier_pools[Tier::DEVICE]) {
+            if (pool_config.pool_name == limiting_tag) {
+                pool_config.weight = 1;
+            }
+        }
+        config.finalizeBlockNums(25, RuntimeConfig{});
         KVCacheConfig options;
         options.reserve_block_ratio              = 50;
         auto resources                           = makeSchedulerResources(config, 1);
@@ -1362,7 +1431,7 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsRemainSubjectToPerPoolReserveOnAdmission)
         resources.resource_context.cache_manager = resources.cache_manager;
         resources.resource_context.reuse_cache   = true;
         ASSERT_TRUE(resources.cache_manager->init());
-        ASSERT_EQ(resources.cache_manager->reserveBlocksNum(), 17u);
+        ASSERT_EQ(resources.cache_manager->reserveBlocksNum(), 16u);
         resources.runtime_config.max_generate_batch_size                     = 4;
         resources.runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
         resources.runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";

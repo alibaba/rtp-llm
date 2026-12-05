@@ -2866,7 +2866,8 @@ TEST(BlockTreeLoaderTest, NonOwnerLoadKeepsRemovedNodesPendingUntilLastUserFinis
             {
                 std::lock_guard<std::mutex> lock(env->cache->mutex_);
                 BlockTreeEvictor::DropBatchContext context;
-                while (auto task = env->cache->evictor_.chooseDropTask(0, source, context)) {
+                while (auto task = env->cache->evictor_.chooseDropTask(
+                           0, source, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)) {
                     env->cache->evictor_.runDropTask(std::move(*task));
                 }
             }

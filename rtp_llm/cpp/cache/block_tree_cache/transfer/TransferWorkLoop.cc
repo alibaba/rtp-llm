@@ -305,7 +305,7 @@ bool TransferWorkLoop::plan(Entry& entry) {
         entry.step = Step::PLAIN_DEVICE_COPY;
     }
     if (combined) {
-        if (!staging_.pools.count(group(entry)->groupType()))
+        if (!staging_.pools.count(group(entry)->diskPool().get()))
             throw std::invalid_argument("async disk staging is unavailable");
         entry.batch_timer   = timer(entry.task,
                                   "worker_batch_total",
@@ -345,7 +345,7 @@ bool TransferWorkLoop::acquireStaging(Entry& entry, bool waiting) {
         retryStaging();
         return false;
     }
-    auto leases = staging_.pools.at(group(entry)->groupType())->tryMallocBatch(entry.task.descriptors().size());
+    auto leases = staging_.pools.at(group(entry)->diskPool().get())->tryMallocBatch(entry.task.descriptors().size());
     if (!leases) {
         if (!waiting)
             waitForResource(entry, staging_.waiting);
@@ -366,7 +366,7 @@ void TransferWorkLoop::releaseStaging(Entry& entry) {
 }
 
 void TransferWorkLoop::retryStaging() {
-    std::set<CacheGroupType> blocked;
+    std::set<const DiskBlockPool*> blocked;
     for (auto* waiting = staging_.waiting.head; waiting;) {
         auto* next = waiting->next;
         withEntry(*waiting, [&] {
@@ -380,10 +380,10 @@ void TransferWorkLoop::retryStaging() {
                                         CacheCopyError::NOT_EXECUTED)));
                 return;
             }
-            const auto type = group(*waiting)->groupType();
-            if (blocked.count(type) || !acquireStaging(*waiting, true)) {
+            const auto* disk_pool = group(*waiting)->diskPool().get();
+            if (blocked.count(disk_pool) || !acquireStaging(*waiting, true)) {
                 unqueue.dismiss();
-                blocked.insert(type);
+                blocked.insert(disk_pool);
                 return;
             }
             unqueue.run();
@@ -562,9 +562,10 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
 
 void TransferWorkLoop::submitDisk(Entry& entry) {
     startStepTimer(entry, entry.step == Step::DISK_READ ? "disk_read" : "disk_write");
-    auto*                    pool   = group(entry)->diskPool().get();
+    const auto&              owner           = *group(entry);
+    auto*                    pool            = owner.diskPool().get();
     const bool               write  = entry.step == Step::DISK_WRITE;
-    const auto               stride = pool->strideBytes();
+    const auto               bytes_per_block = owner.diskTransferBytes();
     BlockIdList              blocks;
     std::vector<void*>       buffers;
     std::vector<const void*> write_buffers;
@@ -574,8 +575,8 @@ void TransferWorkLoop::submitDisk(Entry& entry) {
     write_buffers.reserve(descriptors.size());
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& host  = entry.hosts[i];
-        const auto& owner = *group(entry);
-        if (owner.storageBytes() > stride || !isValidHostBufferView(host, owner.payloadBytes(), stride)) {
+        if (owner.storageBytes() > bytes_per_block
+            || !isValidHostBufferView(host, owner.payloadBytes(), bytes_per_block)) {
             fail(entry, unsubmittedResult(TransferStatus::DISK_IO_ERROR));
             return;
         }
@@ -589,8 +590,9 @@ void TransferWorkLoop::submitDisk(Entry& entry) {
     // Ordinary rejection has no I/O/callback. Accepted workers own completion.
     // Submission exceptions propagate to withEntry; it handles OOM locally.
     assert(disk_io_executor_ != nullptr);
-    const auto status = write ? pool->asyncWrite(*disk_io_executor_, blocks, write_buffers, stride, std::move(done)) :
-                                pool->asyncRead(*disk_io_executor_, blocks, buffers, stride, std::move(done));
+    const auto status =
+        write ? pool->asyncWrite(*disk_io_executor_, blocks, write_buffers, bytes_per_block, std::move(done)) :
+                pool->asyncRead(*disk_io_executor_, blocks, buffers, bytes_per_block, std::move(done));
     if (status != BlockIOStatus::OK) {
         recordDiskResult(entry, status);
         completed_.push(entry);

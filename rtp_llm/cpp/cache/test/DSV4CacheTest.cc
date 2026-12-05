@@ -372,6 +372,7 @@ TEST(CacheConfigCreatorTest, SparseIndexerUsesIndependentNaturalStridePool) {
     ParallelismConfig parallelism_config;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = R"({"default":1,"indexer_kv":1})";
     kv_cache_config.kernel_seq_size_per_block = 128;
     kv_cache_config.test_block_num            = 4;
 
@@ -475,6 +476,7 @@ TEST(CacheConfigCreatorTest, LinearReplayReservesLogBytesIndependentlyOfLinearPo
     for (const uint32_t linear_pool_blocks : {0u, 7u}) {
         SCOPED_TRACE(linear_pool_blocks);
         options.linear_pool_blocks = linear_pool_blocks;
+        options.kv_cache_pool_block_weights = linear_pool_blocks ? R"({"full":1})" : R"({"full":1,"linear":1})";
         auto config = CacheConfigCreator::createConfig(model, parallelism, options);
 #if !USING_CUDA || USE_PPU
         EXPECT_NO_THROW(
@@ -1194,6 +1196,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolBackingFitsBudgetExac
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = R"({"full":1,"swa":1,"linear":1})";
     kv_cache_config.kv_cache_mem_mb = 1;
     kv_cache_config.reuse_cache_tail_blocks = 4;
 
@@ -1226,6 +1229,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolBackingFitsBudgetExac
 TEST(CacheConfigCreatorTest, LinearCacheReclaimDefaultsOffRegardlessOfModelCapability) {
     ParallelismConfig pc;
     KVCacheConfig     options;
+    options.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
     // The sizing knob carried alongside reclaim switched to main #1574's
     // reuse_cache_tail_blocks when the legacy linear_step field retired.
     options.reuse_cache_tail_blocks = 3;
@@ -1245,6 +1249,7 @@ TEST(CacheConfigCreatorTest, LinearCacheReclaimRequiresOptInAndModelCapability) 
     mc.linear_attention_config.supports_history_state_reclaim = true;
     ParallelismConfig pc;
     KVCacheConfig     options;
+    options.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
     options.enable_linear_cache_reclaim = true;
 
     EXPECT_TRUE(CacheConfigCreator::createConfig(mc, pc, options).enable_linear_cache_reclaim);
@@ -1263,6 +1268,7 @@ TEST(CacheConfigCreatorTest, LinearCacheReclaimIsInactiveForFullOnlyDraft) {
     pc.tp_size                            = 2;
     pc.prefill_cp_config.kv_cache_sharded = true;
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.enable_linear_cache_reclaim = true;
 
     const auto config = CacheConfigCreator::createConfig(mc, pc, options);
@@ -1278,6 +1284,7 @@ TEST(CacheConfigCreatorTest, LinearCacheReclaimRejectsCpShardingOnlyWhenEnabled)
     pc.tp_size                            = 2;
     pc.prefill_cp_config.kv_cache_sharded = true;
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
 
     EXPECT_FALSE(CacheConfigCreator::createConfig(mc, pc, options).enable_linear_cache_reclaim);
     options.enable_linear_cache_reclaim = true;
@@ -1304,6 +1311,7 @@ TEST(CacheConfigCreatorTest, LinearCacheReclaimRejectsProjectedKeySpan) {
     pc.role_type                          = RoleType::PREFILL;
     pc.prefill_cp_config.kv_cache_sharded = true;
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"projected_state":1})";
 
     const auto original = CacheConfigCreator::createConfig(mc, pc, options);
     EXPECT_FALSE(original.enable_linear_cache_reclaim);
@@ -1765,6 +1773,7 @@ TEST(CacheConfigCreatorTest, DSV4StateSwaPoolsFollowGlobalBlocks) {
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeightsWithDynamicHcaState;
     kv_cache_config.test_block_num = 100;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 0);
     runtime_config.max_generate_batch_size                      = 5;
@@ -1787,6 +1796,7 @@ TEST(CacheConfigCreatorTest, DSV4HcaStatePoolBlocksOverridesOnlyHcaState) {
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config.test_block_num = 100;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 350);
     runtime_config.max_generate_batch_size                      = 5;
@@ -1825,6 +1835,7 @@ TEST(CacheConfigTest, DSV4HybridPoolRuntimeConfigAllowsDecoupledPhysicalAndKerne
         mc.attn_config.tokens_per_block        = seq_size_per_block;
         mc.attn_config.kernel_tokens_per_block = kernel_seq_size_per_block;
         KVCacheConfig kv_cache_config;
+        kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
         kv_cache_config.seq_size_per_block        = seq_size_per_block;
         kv_cache_config.kernel_seq_size_per_block = kernel_seq_size_per_block;
         kv_cache_config.test_block_num            = 100;
@@ -1863,6 +1874,7 @@ TEST(CacheConfigTest, DSV4HybridPoolRuntimeConfigRejectsInvalidKernelShape) {
         mc.attn_config.tokens_per_block        = seq_size_per_block;
         mc.attn_config.kernel_tokens_per_block = kernel_seq_size_per_block;
         KVCacheConfig kv_cache_config;
+        kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
         kv_cache_config.seq_size_per_block        = seq_size_per_block;
         kv_cache_config.kernel_seq_size_per_block = kernel_seq_size_per_block;
         kv_cache_config.test_block_num            = 100;
@@ -1890,6 +1902,7 @@ TEST(CacheConfigCreatorTest, DSV4HcaStatePoolBlocksIndependentOfMaxConcurrency) 
         ParallelismConfig pc;
         RuntimeConfig     runtime_config;
         KVCacheConfig     kv_cache_config;
+        kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
         kv_cache_config.seq_size_per_block = 128;
         kv_cache_config.test_block_num     = 100;
         setDsv4ExplicitPoolBlocks(mc, "hca_state", 256);
@@ -1920,6 +1933,7 @@ TEST(CacheConfigCreatorTest, DSV4FixedPoolBlocksIndependentOfMaxConcurrency) {
         ParallelismConfig pc;
         RuntimeConfig     runtime_config;
         KVCacheConfig     kv_cache_config;
+        kv_cache_config.kv_cache_pool_block_weights = R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1})";
         kv_cache_config.seq_size_per_block = 128;
         kv_cache_config.test_block_num     = 100;
         for (const auto& tag : dsv4StateSwaTags()) {
@@ -1955,6 +1969,7 @@ TEST(CacheConfigCreatorTest, DSV4HcaStatePoolBlocksCanBeOverriddenByConfig) {
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config.test_block_num = 100;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 6);
     runtime_config.max_generate_batch_size                      = 2;
@@ -2089,6 +2104,7 @@ TEST(CacheConfigTest, RuntimeKernelBlockOverrideUpdatesTopology) {
     ParallelismConfig parallelism_config;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = R"({"default":1})";
     kv_cache_config.kernel_seq_size_per_block = 64;
     kv_cache_config.test_block_num            = 2;
 
@@ -2326,6 +2342,7 @@ TEST(CacheConfigCreatorTest, GenericPoolOverridesReserveTheirActualBacking) {
     ParallelismConfig parallelism;
     RuntimeConfig     runtime;
     KVCacheConfig     options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.reuse_cache_tail_blocks = 8;
     options.linear_pool_blocks      = 7;
     options.swa_pool_blocks         = 5;
@@ -2353,6 +2370,7 @@ TEST(CacheConfigCreatorTest, FullyExplicitLinearOnlyPoolsHaveNoAutomaticMarginal
     ParallelismConfig parallelism;
     RuntimeConfig     runtime;
     KVCacheConfig     options;
+    options.kv_cache_pool_block_weights = R"({})";
     options.linear_pool_blocks = 7;
     options.kv_cache_mem_mb    = 1;
     auto       config          = CacheConfigCreator::createConfig(model, parallelism, options);
@@ -2367,6 +2385,7 @@ TEST(CacheConfigCreatorTest, ModelSpecificCapacityTakesPrecedenceOverGenericSwaP
     auto              model = makeProModelConfig();
     ParallelismConfig parallelism;
     KVCacheConfig     options;
+    options.kv_cache_pool_block_weights = R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1})";
     options.swa_pool_blocks = 32;
     auto config             = CacheConfigCreator::createConfig(model, parallelism, options);
     config.finalizeBlockNums(100, RuntimeConfig{});
@@ -2441,6 +2460,7 @@ TEST(CacheConfigTest, HcaStateReserveDeductedFromPagedBudget) {
     const uint32_t large_hca_state_pool = 256;
 
     KVCacheConfig kv_cache_config_with;
+    kv_cache_config_with.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config_with.seq_size_per_block = 128;
     kv_cache_config_with.kv_cache_mem_mb    = 65536;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", small_hca_state_pool);
@@ -2451,6 +2471,7 @@ TEST(CacheConfigTest, HcaStateReserveDeductedFromPagedBudget) {
     auto config_with = rtp_llm::test::finalizeCacheConfig(created_config_with, config_with_candidate_block_num);
 
     KVCacheConfig kv_cache_config_without;
+    kv_cache_config_without.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config_without.seq_size_per_block = 128;
     kv_cache_config_without.kv_cache_mem_mb    = 65536;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", large_hca_state_pool);
@@ -2498,6 +2519,7 @@ TEST(CacheConfigTest, DSV4StateSwaPoolsWithoutExplicitBlocksFollowBaseline) {
 
     ParallelismConfig pc;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeightsWithDynamicHcaState;
     kv_cache_config.test_block_num = 100;
     kv_cache_config.reuse_cache_tail_blocks = 4;
     auto mc                        = makeProModelConfig();
@@ -2533,6 +2555,7 @@ TEST(CacheConfigTest, DSV4MtpKeepsProposeLayerInSwaPool) {
     runtime_config.fifo_scheduler_config.max_context_batch_size = 1;
 
     KVCacheConfig kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config.seq_size_per_block        = 16384;
     kv_cache_config.kernel_seq_size_per_block = 128;
     kv_cache_config.test_block_num            = 100;
@@ -2611,6 +2634,7 @@ TEST(CacheConfigTest, DSV4MtpJointBudgetIncludesScoreAndProposeSwaBacking) {
     runtime_config.fifo_scheduler_config.max_context_batch_size = 1;
 
     KVCacheConfig kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kv_cache_config.seq_size_per_block        = 128;
     kv_cache_config.kernel_seq_size_per_block = 128;
     kv_cache_config.kv_cache_mem_mb           = 65536;
@@ -2828,6 +2852,7 @@ TEST(CacheConfigTest, DSV4NonMtpSpConfigDoesNotInflateRing) {
     rc.max_generate_batch_size                      = 2;
     rc.fifo_scheduler_config.max_context_batch_size = 1;
     KVCacheConfig kvc;
+    kvc.kv_cache_pool_block_weights = kDsv4DeviceWeights;
     kvc.seq_size_per_block        = 128;
     kvc.kernel_seq_size_per_block = 128;
     kvc.test_block_num            = 50;
@@ -4099,6 +4124,7 @@ void addCreationFixedPool(ModelConfig& model, bool host, uint32_t blocks = 7) {
 
 TEST(CacheConfigCreatorTest, LayoutAndBudgetCalculationLeaveGroupCapacityUnresolved) {
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.test_block_num = 13;
     auto config            = CacheConfigCreator::createConfig(makeCreationModel(), {}, options);
     EXPECT_EQ(config.group("full").block_num, 0u);
@@ -4121,6 +4147,54 @@ TEST(CacheConfigCreatorTest, LayoutAndBudgetCalculationLeaveGroupCapacityUnresol
     EXPECT_ANY_THROW(config.finalizeBlockNums(0, {}));
 }
 
+TEST(CacheConfigCreatorTest, SharedPoolsResolveTagsSeparatelyForEachTier) {
+    auto model                                                          = makeCreationModel();
+    auto window                                                         = model.kv_cache_spec_descs[0][0];
+    window.tag                                                          = "window";
+    window.group_type                                                   = CacheGroupType::SWA;
+    model.kv_cache_spec_descs[0][0].reuse.emplace().enable_prefix_reuse = true;
+    window.reuse.emplace().enable_prefix_reuse                          = true;
+    model.kv_cache_spec_descs[0].push_back(window);
+    KVCacheConfig options;
+    options.enable_memory_cache = true;
+    options.enable_disk_cache = true;
+    options.kv_cache_pool_block_weights = R"({"cache":{"group_tags":["window","full"],"weight":2}})";
+    options.memory_cache_pool_block_weights = R"({"host_cache":{"group_tags":["full","window"],"weight":1}})";
+    options.disk_cache_pool_block_weights   = R"({"packed":{"group_tags":["full","window"],"weight":1}})";
+    auto config = CacheConfigCreator::createConfig(model, {}, options);
+    EXPECT_EQ(config.poolName(Tier::DEVICE, "window"), "cache");
+    EXPECT_EQ(config.poolName(Tier::HOST, "window"), "host_cache");
+    EXPECT_EQ(config.poolName(Tier::DISK, "window"), "packed");
+
+    options.kv_cache_pool_block_weights.clear();
+    for (const auto* json : {"", R"({"window":1,"full":1})"}) {
+        options.disk_cache_pool_block_weights = json;
+        EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    }
+    options.memory_cache_pool_block_weights.clear();
+    options.disk_cache_pool_block_weights = R"({"packed":{"group_tags":["window","full"],"weight":1}})";
+    EXPECT_NO_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    options.disk_cache_pool_block_weights.clear();
+    const auto defaults = CacheConfigCreator::createConfig(model, {}, options);
+    EXPECT_EQ(defaults.tier_pools.count(Tier::DEVICE), 0u);
+    EXPECT_EQ(defaults.blockWeight("window"), 1u);
+    for (const auto tier : {Tier::HOST, Tier::DISK}) {
+        const auto& pool_configs = defaults.tier_pools.at(tier);
+        ASSERT_EQ(pool_configs.size(), 2u);
+        for (const auto& pool_config : pool_configs) {
+            EXPECT_EQ(pool_config.group_tags, std::vector<std::string>{pool_config.pool_name});
+            EXPECT_EQ(pool_config.weight, 1u);
+        }
+    }
+    for (const auto* json : {R"({"window":1,"full":0})",
+                             R"({"pool":{"group_tags":["window","absent"],"weight":1}})",
+                             R"({"pool":{"group_tags":["window","window"],"weight":2}})",
+                             R"({"full":{"group_tags":["window","full"],"weight":2}})"}) {
+        options.kv_cache_pool_block_weights = json;
+        EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    }
+}
+
 TEST(CacheConfigCreatorTest, PoolBlockWeightsScaleUnroundedGroupRuleBlocks) {
     auto model        = makeCreationModel();
     auto window       = model.kv_cache_spec_descs[0][0];
@@ -4134,34 +4208,79 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsScaleUnroundedGroupRuleBlocks) {
     const auto baseline                 = CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {});
     EXPECT_EQ(baseline, 9u);
     config.finalizeBlockNums(baseline, {});
-    EXPECT_EQ(config.group("full").block_num, 36u);
-    // Since #1574 SWA pools follow the unrounded baseline share.
-    EXPECT_EQ(config.group("window").block_num, 18u);
-    EXPECT_EQ(config.pool_block_weights.at("full"), 4u);
+    EXPECT_EQ(config.group("full").block_num, 9u);
+    EXPECT_EQ(config.group("window").block_num, 5u);
+    EXPECT_EQ(config.blockWeight("full"), 2u);
     EXPECT_EQ(config.group("full").policy.explicit_block_num, 0u);
     EXPECT_TRUE(config.group("full").policy.reservable);
 }
 
-TEST(CacheConfigCreatorTest, PoolBlockWeightsPreserveOmittedAndUnitDefaults) {
-    auto          model = makeHybridAttentionModelConfig();
+TEST(CacheConfigCreatorTest, DeviceWeightsAreRelativeEvenWithSmallBudgets) {
+    auto          model = makeCreationModel(1, 1700);
     KVCacheConfig options;
-    options.kv_cache_mem_mb    = 1;
-    const auto legacy          = CacheConfigCreator::createConfig(model, {}, options);
-    const auto legacy_baseline = CacheConfigCreator::computeLocalBlockNum(legacy, model, {}, options, {});
-    for (const std::string json : {"", "{}", R"({"full":1,"linear":1})"}) {
-        SCOPED_TRACE(json);
+    options.kv_cache_mem_mb = 1;
+    for (const auto* json : {R"({"full":1})", R"({"full":100})"}) {
+        options.kv_cache_pool_block_weights = json;
+        auto       config                   = CacheConfigCreator::createConfig(model, {}, options);
+        const auto baseline                 = CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {});
+        config.finalizeBlockNums(baseline, {});
+        EXPECT_EQ(config.group("full").block_num - 1, 37u);
+    }
+    auto swa       = model.kv_cache_spec_descs[0][0];
+    swa.tag        = "swa";
+    swa.group_type = CacheGroupType::SWA;
+    model.kv_cache_spec_descs[0].push_back(swa);
+    for (const auto* json : {R"({"full":2,"swa":1})", R"({"full":100,"swa":50})", R"({"full":100,"swa":99})"}) {
+        options.kv_cache_pool_block_weights = json;
+        auto       config                   = CacheConfigCreator::createConfig(model, {}, options);
+        const auto baseline                 = CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {});
+        config.finalizeBlockNums(baseline, {});
+        const bool nearly_equal = config.blockWeight("swa") == 99;
+        EXPECT_EQ(config.group("full").block_num - 1, nearly_equal ? 18u : 24u);
+        EXPECT_EQ(config.group("swa").block_num - 1, nearly_equal ? 17u : 12u);
+    }
+}
+
+TEST(CacheConfigCreatorTest, HostPoolKeepsReusableMembersOfEachDevicePoolTogether) {
+    auto  model         = makeCreationModel();
+    auto& descs         = model.kv_cache_spec_descs.front();
+    descs.front().reuse = CacheReusePolicyDesc{true};
+    auto desc           = descs.front();
+    desc.tag            = "full_other";
+    descs.push_back(desc);
+    desc.tag        = "swa";
+    desc.group_type = CacheGroupType::SWA;
+    descs.push_back(desc);
+    desc.tag   = "private_swa";
+    desc.reuse = CacheReusePolicyDesc{false};
+    descs.push_back(desc);
+
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights =
+        R"({"device_shared":{"group_tags":["full","swa","private_swa"],"weight":1},"full_other":1})";
+    EXPECT_NO_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    options.enable_memory_cache = true;
+    EXPECT_THROW(CacheConfigCreator::createConfig(model, {}, options), std::exception);
+    options.memory_cache_pool_block_weights = R"({"full":1,"swa":1})";
+    EXPECT_THROW(CacheConfigCreator::createConfig(model, {}, options), std::exception);
+    options.memory_cache_pool_block_weights = R"({"host_shared":{"group_tags":["full","swa"],"weight":1}})";
+    const auto config                       = CacheConfigCreator::createConfig(model, {}, options);
+    for (const auto* tag : {"full", "full_other", "swa"}) {
+        EXPECT_EQ(config.poolName(Tier::HOST, tag), "host_shared");
+    }
+    EXPECT_EQ(CacheConfig::findPoolConfig(config.tier_pools, Tier::HOST, "private_swa"), nullptr);
+}
+
+TEST(CacheConfigCreatorTest, LegacyDeviceWeightsGiveOmittedGroupsWeightOne) {
+    const auto    model = makeHybridAttentionModelConfig();
+    KVCacheConfig options;
+    for (const auto* json : {R"({"full":4})", R"({"full":4,"linear":1})"}) {
         options.kv_cache_pool_block_weights = json;
         auto config                         = CacheConfigCreator::createConfig(model, {}, options);
-        EXPECT_EQ(CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {}), legacy_baseline);
         config.finalizeBlockNums(13, {});
         EXPECT_EQ(config.group("full").block_num, 13u);
-        EXPECT_EQ(config.group("linear").block_num, 13u);
+        EXPECT_EQ(config.group("linear").block_num, 4u);
     }
-    options.kv_cache_pool_block_weights = R"({"full":4})";
-    auto config                         = CacheConfigCreator::createConfig(model, {}, options);
-    config.finalizeBlockNums(13, {});
-    EXPECT_EQ(config.group("full").block_num, 52u);
-    EXPECT_EQ(config.group("linear").block_num, 13u);
 }
 
 TEST(CacheConfigCreatorTest, PoolBlockWeightsRejectInvalidJsonAndNonPositiveIntegerValues) {
@@ -4205,7 +4324,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsRejectUnknownExplicitAndHostPoolTar
         options.kv_cache_pool_block_weights = R"({"full":4})";
         auto config                         = CacheConfigCreator::createConfig(model, {}, options);
         config.finalizeBlockNums(9, {});
-        EXPECT_EQ(config.group("full").block_num, 36u);
+        EXPECT_EQ(config.group("full").block_num, 9u);
         EXPECT_EQ(config.group("state").block_num, 7u);
     }
     auto  host_model                      = makeCreationModel();
@@ -4226,20 +4345,20 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsValidateMergedTargetAndPropagateToD
     draft.hybrid_attention_config.hybrid_attention_types = {HybridAttentionType::NONE};
     setHybridAttentionKvCacheSpecs(draft);
     KVCacheConfig options;
-    options.kv_cache_pool_block_weights = R"({"linear":2,"full":4})";
+    options.kv_cache_pool_block_weights = R"({"linear":100,"full":50})";
     SpeculativeExecutionConfig sp;
     sp.type              = SP_TYPE_MTP;
     sp.gen_num_per_cycle = 2;
     auto config          = CacheConfigCreator::createConfig(target, {}, options, sp, &draft, true);
     config.finalizeBlockNums(9, {});
-    EXPECT_EQ(config.group("linear").block_num, 18u);
-    EXPECT_EQ(config.group("full").block_num, 36u);
+    EXPECT_EQ(config.group("linear").block_num, 9u);
+    EXPECT_EQ(config.group("full").block_num, 5u);
     ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
     for (const auto& sub : config.mtp_sub_configs) {
         EXPECT_TRUE(sub->layerIdsForGroup("linear").empty());
-        EXPECT_EQ(sub->pool_block_weights, config.pool_block_weights);
-        EXPECT_EQ(sub->group("linear").block_num, 18u);
-        EXPECT_EQ(sub->group("full").block_num, 36u);
+        EXPECT_EQ(sub->tier_pools, config.tier_pools);
+        EXPECT_EQ(sub->group("linear").block_num, 9u);
+        EXPECT_EQ(sub->group("full").block_num, 5u);
     }
 }
 
@@ -4260,7 +4379,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetIncludesScalesDraftSegmentsAn
         const auto baseline =
             CacheConfigCreator::computeLocalBlockNum(config, target, {}, options, {}, std::nullopt, sp);
         config.finalizeBlockNums(baseline, {});
-        ASSERT_EQ(config.group("full").block_num, 4u * baseline);
+        ASSERT_EQ(config.group("full").block_num, baseline);
         const auto pool = DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("full"));
         ASSERT_EQ(pool.memory_layouts.size(), 3u);
         EXPECT_GT(pool.memory_layouts[0].kv_scale_stride_bytes, 0u);
@@ -4280,14 +4399,15 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetIncludesScalesDraftSegmentsAn
     }
 }
 
-TEST(CacheConfigCreatorTest, PoolBlockWeightsWarmupStaysSmallAndBlockIdOverflowIsRejected) {
+TEST(CacheConfigCreatorTest, LargeWeightKeepsWarmupSmallAndAllowsSinglePoolToUseEverySlot) {
     const auto    model = makeCreationModel();
     KVCacheConfig options;
     options.kv_cache_pool_block_weights = R"({"full":2147483647})";
     const auto warmup                   = CacheConfigCreator::createWarmupConfig(model, {}, options);
     EXPECT_EQ(warmup.group("full").block_num, 2u);
     auto config = CacheConfigCreator::createConfig(model, {}, options);
-    EXPECT_ANY_THROW(config.finalizeBlockNums(2, {}));
+    config.finalizeBlockNums(38, {});
+    EXPECT_EQ(config.group("full").block_num - 1, 37u);
     // The existing FFN sentinel-only baseline remains a legal sizing input.
     options.kv_cache_pool_block_weights = R"({"full":1})";
     config                              = CacheConfigCreator::createConfig(model, {}, options);
@@ -4314,7 +4434,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetRespectsWeightedPoolsAndInteg
         return bytes;
     };
     config.finalizeBlockNums(baseline, {});
-    EXPECT_EQ(config.group("window").block_num, baseline * 3u);
+    EXPECT_EQ(config.group("window").block_num, (baseline - 1) * 3u / 4 + 1);
     EXPECT_LE(actual_bytes(config), 1024u * 1024u);
     config.finalizeBlockNums(baseline + 1, {});
     EXPECT_GT(actual_bytes(config), 1024u * 1024u);
@@ -4324,16 +4444,17 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetRespectsWeightedPoolsAndInteg
     options.kv_cache_pool_block_weights = R"({"full":4})";
     config                              = CacheConfigCreator::createConfig(makeCreationModel(), {}, options);
     const auto bounded = CacheConfigCreator::computeLocalBlockNum(config, makeCreationModel(), {}, options, {});
-    EXPECT_EQ(bounded, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) / 4);
+    EXPECT_EQ(bounded, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
     config.finalizeBlockNums(bounded, {});
     EXPECT_ANY_THROW(config.finalizeBlockNums(bounded + 1, {}));
     options.test_block_num = std::numeric_limits<int32_t>::max();
-    EXPECT_ANY_THROW(CacheConfigCreator::computeLocalBlockNum(config, makeCreationModel(), {}, options, {}));
+    EXPECT_EQ(CacheConfigCreator::computeLocalBlockNum(config, makeCreationModel(), {}, options, {}), bounded);
 }
 
 TEST(CacheConfigCreatorTest, PoolBlockWeightsRankSignaturesUseCanonicalDefaultsAndRejectMismatches) {
     const auto    model = makeHybridAttentionModelConfig();
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
     auto          config                = CacheConfigCreator::createConfig(model, {}, options);
     const auto    defaults              = CacheConfigCreator::sizingSignature(config);
     options.kv_cache_pool_block_weights = R"({"linear":1,"full":1})";
@@ -4342,7 +4463,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsRankSignaturesUseCanonicalDefaultsA
     options.kv_cache_pool_block_weights = R"({"full":4,"linear":2})";
     config                              = CacheConfigCreator::createConfig(model, {}, options);
     const auto weighted                 = CacheConfigCreator::sizingSignature(config);
-    options.kv_cache_pool_block_weights = R"({"linear":2,"full":4})";
+    options.kv_cache_pool_block_weights = R"({"linear":50,"full":100})";
     auto reordered                      = CacheConfigCreator::createConfig(model, {}, options);
     EXPECT_EQ(CacheConfigCreator::sizingSignature(reordered), weighted);
     EXPECT_NE(weighted, defaults);
@@ -4362,8 +4483,11 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsRankSignaturesUseCanonicalDefaultsA
 }
 
 TEST(CacheConfigCreatorTest, PoolBlockWeightsRankAgreementPreservesFfnDisaggregationCohorts) {
-    const auto attention          = CacheConfigCreator::createConfig(makeHybridAttentionModelConfig(), {}, {});
-    const auto ffn                = CacheConfigCreator::createConfig(makeCreationModel(), {}, {});
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
+    const auto attention = CacheConfigCreator::createConfig(makeHybridAttentionModelConfig(), {}, options);
+    options.kv_cache_pool_block_weights = R"({"full":1})";
+    const auto ffn                      = CacheConfigCreator::createConfig(makeCreationModel(), {}, options);
     const int  candidates[]       = {13, 21, 99};
     const auto attention_baseline = CacheConfigCreator::selectConfirmedBlockNum(candidates, 3, false);
     const auto ffn_baseline       = CacheConfigCreator::selectConfirmedBlockNum(candidates, 3, true);
@@ -4403,7 +4527,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsWarmupDefersJsonValidationUntilMerg
         options.kv_cache_pool_block_weights = json;
         const auto warmup                   = CacheConfigCreator::createWarmupConfig(model, {}, options);
         EXPECT_EQ(warmup.group("full").block_num, 2u);
-        EXPECT_TRUE(warmup.pool_block_weights.empty());
+        EXPECT_TRUE(warmup.tier_pools.empty());
     }
     KVCacheConfig options;
     options.kv_cache_pool_block_weights = R"({"unknown":1})";
@@ -4439,6 +4563,7 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsSolverMatchesDiscreteBudgetOracleAn
     auto model                                 = makeCreationModel();
     model.kv_cache_spec_descs[0][0].group_type = CacheGroupType::SWA;
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     auto config    = CacheConfigCreator::createConfig(model, {}, options);
     const auto bound = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
     EXPECT_EQ(config.maxBaselineBlockNum(), bound);
@@ -4474,6 +4599,7 @@ TEST(CacheConfigCreatorTest, MergedBudgetUsesEachPhysicalSegmentOnce) {
             }
             addCreationFixedPool(target, host);
             KVCacheConfig options;
+            options.kv_cache_pool_block_weights = R"({"full":1})";
             options.kv_cache_mem_mb = 1;
             options.reuse_cache_tail_blocks = 3;
             SpeculativeExecutionConfig sp;
@@ -4519,6 +4645,7 @@ TEST(CacheConfigCreatorTest, MtpModuleCountsPreserveEagleAndDsparkRules) {
     auto          target = makeCreationModel();
     auto          draft  = makeCreationModel(2);
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.test_block_num = 5;
     SpeculativeExecutionConfig sp;
     sp.type              = SP_TYPE_MTP;
@@ -4546,6 +4673,7 @@ TEST(CacheConfigCreatorTest, MtpRejectsUnknownDraftTagsButAllowsUnusedTargetGrou
     auto draft  = target;
     addCreationFixedPool(draft, false);
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.test_block_num = 5;
     SpeculativeExecutionConfig sp;
     sp.type              = SP_TYPE_MTP;
@@ -4575,6 +4703,7 @@ TEST(CacheConfigCreatorTest, MtpRejectsUnknownDraftTagsButAllowsUnusedTargetGrou
 TEST(CacheConfigCreatorTest, MtpRejectsIncompatiblePoolPolicyAndTokenSpans) {
     auto          target = makeCreationModel();
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.test_block_num = 5;
     SpeculativeExecutionConfig sp;
     sp.type                                                      = SP_TYPE_MTP;
@@ -4598,6 +4727,7 @@ TEST(CacheConfigCreatorTest, ExplicitOnlyAutomaticBudgetUsesMinimalBaseline) {
     desc.capacity->explicit_block_num     = 7;
     desc.capacity->charge_to_paged_budget = true;
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({})";
     options.kv_cache_mem_mb = 1;
     const auto layout       = CacheConfigCreator::createConfig(model, {}, options);
     EXPECT_EQ(CacheConfigCreator::computeLocalBlockNum(layout, model, {}, options, {}), 1u);
@@ -4615,6 +4745,7 @@ TEST(CacheConfigCreatorTest, RejectsInvalidMtpBudgetSegmentsBeforeIndexing) {
     auto model = makeCreationModel();
     addCreationFixedPool(model, false, 4);
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.kv_cache_mem_mb = 1;
     auto layout             = CacheConfigCreator::createConfig(model, {}, options);
     ASSERT_EQ(layout.groupNums(), 2);
@@ -4638,6 +4769,7 @@ TEST(CacheConfigCreatorTest, ExplicitPoolBudgetMultiplicationOverflowIsRejected)
     const auto warmup = CacheConfigCreator::createWarmupConfig(model, {});
     EXPECT_EQ(warmup.group("state").kvBlockStrideBytes(), std::numeric_limits<size_t>::max() / 2);
     KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
     options.kv_cache_mem_mb = 1;
     try {
         const auto layout = CacheConfigCreator::createConfig(model, {}, options);

@@ -228,7 +228,7 @@ TEST(PPTopologyValidatorTest, CaptureLocalStageBuildsSnapshot) {
     EXPECT_EQ(snapshot.groups[0].cache_key_token_stride, 4u);
     EXPECT_EQ(snapshot.groups[0].block_num, 42u);
     ASSERT_EQ(snapshot.block_tree.group_sets.size(), 1u);
-    EXPECT_EQ(snapshot.block_tree.group_sets[0].first_tag, "default");
+    EXPECT_EQ(snapshot.block_tree.group_sets[0].first_group_tag, "default");
     EXPECT_EQ(snapshot.block_tree.group_sets[0].pool_stride, 4096u);
     EXPECT_EQ(snapshot.block_tree.host_budget_bytes, 1024u * 1024u);
 }
@@ -258,7 +258,7 @@ TEST(PPTopologyValidatorTest, SnapshotSerializeRoundTrip) {
     original.groups[1].explicit_block_num = 45;
     original.block_tree.host_budget_bytes = 1024 * 1024;
     original.block_tree.disk_budget_bytes = 2 * 1024 * 1024;
-    original.block_tree.host_swa_block_ratio = std::nextafter(0.3, 1.0);
+    original.block_tree.tier_pools[Tier::HOST].push_back({"named | pool", {"full", "linear"}, 3});
     const auto payload                    = original.serialize();
     EXPECT_EQ(payload.substr(0, payload.find('|')), "full\x1flinear");
     const auto decoded = StageCacheSnapshot::deserialize(payload);
@@ -277,21 +277,21 @@ TEST(PPTopologyValidatorTest, SnapshotSerializeRoundTrip) {
     }
     ASSERT_EQ(decoded.block_tree.group_sets.size(), original.block_tree.group_sets.size());
     for (size_t i = 0; i < original.block_tree.group_sets.size(); ++i) {
-        EXPECT_EQ(decoded.block_tree.group_sets[i].first_tag, original.block_tree.group_sets[i].first_tag);
+        EXPECT_EQ(decoded.block_tree.group_sets[i].first_group_tag, original.block_tree.group_sets[i].first_group_tag);
         EXPECT_EQ(decoded.block_tree.group_sets[i].pool_stride, original.block_tree.group_sets[i].pool_stride);
     }
     EXPECT_EQ(decoded.block_tree.host_budget_bytes, original.block_tree.host_budget_bytes);
     EXPECT_EQ(decoded.block_tree.disk_budget_bytes, original.block_tree.disk_budget_bytes);
-    EXPECT_EQ(decoded.block_tree.host_swa_block_ratio, original.block_tree.host_swa_block_ratio);
+    EXPECT_EQ(decoded.block_tree.tier_pools, original.block_tree.tier_pools);
 
     const auto empty = StageCacheSnapshot::deserialize(StageCacheSnapshot{}.serialize());
     EXPECT_TRUE(empty.groups.empty());
     EXPECT_TRUE(empty.block_tree.group_sets.empty());
-    EXPECT_DOUBLE_EQ(empty.block_tree.host_swa_block_ratio, 1.0);
+    EXPECT_TRUE(empty.block_tree.tier_pools.empty());
 
     for (const auto* invalid : {"0", "-1", "nan", "inf", "0.5trailing"}) {
         auto malformed = payload;
-        malformed.replace(malformed.rfind('|') + 1, std::string::npos, invalid);
+        malformed.replace(malformed.find("|pools") + 1, std::string::npos, invalid);
         EXPECT_THROW(StageCacheSnapshot::deserialize(malformed), std::exception);
     }
 
@@ -393,7 +393,7 @@ TEST(PPTopologyValidatorTest, TierCountsUseAgreedDeviceBlocksAndSeparateBudgets)
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_EQ(canonicalBlockNums(result), (std::vector<uint32_t>{10, 10}));
-    for (const auto type : {CacheGroupType::FULL, CacheGroupType::SWA}) {
+    for (const auto type : {"full", "swa"}) {
         EXPECT_EQ(result.agreed.block_tree.host.at(type), 60u);
         EXPECT_EQ(result.agreed.block_tree.disk.at(type), 30u);
     }
@@ -410,10 +410,10 @@ TEST(PPTopologyValidatorTest, TierCountsRespectStageStridesAndMissingGroupSets) 
 
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 60u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 24u);
-    EXPECT_EQ(result.agreed.eviction_block_bytes.at(CacheGroupType::FULL), 6144u);
-    EXPECT_EQ(result.agreed.eviction_block_bytes.at(CacheGroupType::SWA), 8192u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("full"), 60u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("swa"), 24u);
+    EXPECT_EQ(result.agreed.block_tree.mean_record_stride_bytes.at("full"), 6144u);
+    EXPECT_EQ(result.agreed.block_tree.mean_record_stride_bytes.at("swa"), 8192u);
     EXPECT_TRUE(result.agreed.block_tree.disk.empty());
 }
 
@@ -430,9 +430,9 @@ TEST(PPTopologyValidatorTest, DiskEvictionChargeAveragesOnlyWritingStages) {
 
     const auto result = validatePPTopology({stage0, stage1, stage2});
     ASSERT_TRUE(result.ok) << result.error;
-    const auto& bytes = result.agreed.eviction_block_bytes;
-    EXPECT_EQ(bytes.at(CacheGroupType::FULL), 5462u);  /** ceil((4096 + 4096 + 8192) / 3) */
-    EXPECT_EQ(bytes.at(CacheGroupType::SWA), 6144u);   /** (4096 + 8192) / 2 */
+    const auto& bytes = result.agreed.block_tree.mean_record_stride_bytes;
+    EXPECT_EQ(bytes.at("full"), 5462u); /** ceil((4096 + 4096 + 8192) / 3) */
+    EXPECT_EQ(bytes.at("swa"), 6144u);  /** (4096 + 8192) / 2 */
 }
 
 TEST(PPTopologyValidatorTest, TierWeightsUseEachStageFirstMemberWithUnequalPools) {
@@ -442,13 +442,13 @@ TEST(PPTopologyValidatorTest, TierWeightsUseEachStageFirstMemberWithUnequalPools
     stage1.groups[0].block_num = 30;
     stage1.groups[2].block_num = 15;
     std::swap(stage1.groups[0], stage1.groups[2]);
-    stage1.block_tree.group_sets[0].first_tag = "full_b";
+    stage1.block_tree.group_sets[0].local_device_tag = "full_b";
     stage0.block_tree.host_budget_bytes = stage1.block_tree.host_budget_bytes = 100 * 4096;
 
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 33u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 40u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("full"), 33u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("swa"), 40u);
 }
 
 TEST(PPTopologyValidatorTest, TierSizingRejectsInconsistentEnablementAndMissingGroupSets) {
@@ -472,7 +472,8 @@ TEST(PPTopologyValidatorTest, NonDefaultHostRatioUsesUsableSlotsAndLeavesDiskDev
         auto stage0                         = makeTierSnapshot(10, 10);
         auto stage1                         = makeTierSnapshot(20, 10);
         stage0.block_tree.host_budget_bytes = stage1.block_tree.host_budget_bytes = 120 * 4096;
-        stage0.block_tree.host_swa_block_ratio = stage1.block_tree.host_swa_block_ratio = ratio;
+        stage0.block_tree.tier_pools[Tier::HOST] = stage1.block_tree.tier_pools[Tier::HOST] = {
+            {"full", {"full"}, ratio == 0.5 ? 2u : 1u}, {"swa", {"swa"}, ratio == 0.5 ? 1u : 2u}};
         stage0.block_tree.disk_budget_bytes                                             = 240 * 4096;
         stage1.block_tree.disk_budget_bytes                                             = 60 * 4096;
 
@@ -480,60 +481,129 @@ TEST(PPTopologyValidatorTest, NonDefaultHostRatioUsesUsableSlotsAndLeavesDiskDev
         ASSERT_TRUE(result.ok) << result.error;
         EXPECT_EQ(canonicalBlockNums(result), (std::vector<uint32_t>{10, 10}));
         // Both reserved block-zero slots consume budget; the requested ratio applies to the usable remainder.
-        EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), ratio == 0.5 ? 79u : 40u);
-        EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), ratio == 0.5 ? 40u : 79u);
-        EXPECT_EQ(result.agreed.block_tree.disk.at(CacheGroupType::FULL), 30u);
-        EXPECT_EQ(result.agreed.block_tree.disk.at(CacheGroupType::SWA), 30u);
+        EXPECT_EQ(result.agreed.block_tree.host.at("full"), ratio == 0.5 ? 79u : 40u);
+        EXPECT_EQ(result.agreed.block_tree.host.at("swa"), ratio == 0.5 ? 40u : 79u);
+        EXPECT_EQ(result.agreed.block_tree.disk.at("full"), 30u);
+        EXPECT_EQ(result.agreed.block_tree.disk.at("swa"), 30u);
     }
 }
 
 TEST(PPTopologyValidatorTest, NonDefaultHostRatioUsesSmallestStageBudget) {
     auto stage0                            = makeTierSnapshot(40, 10);
     auto stage1                            = makeTierSnapshot(20, 10);
-    stage0.block_tree.host_swa_block_ratio = stage1.block_tree.host_swa_block_ratio = 0.5;
+    stage0.block_tree.tier_pools[Tier::HOST] =
+        stage1.block_tree.tier_pools[Tier::HOST] = {{"full", {"full"}, 2}, {"swa", {"swa"}, 1}};
     stage0.block_tree.host_budget_bytes                                             = 120 * 4096;
     stage1.block_tree.host_budget_bytes                                             = 90 * 4096;
 
     const auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 59u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 30u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("full"), 59u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("swa"), 30u);
 }
 
 TEST(PPTopologyValidatorTest, NonDefaultHostRatioUsesEachStagePoolStrides) {
     auto stage0                            = makeTierSnapshot(40, 10);
     auto stage1                            = stage0;
-    stage0.block_tree.host_swa_block_ratio = stage1.block_tree.host_swa_block_ratio = 0.5;
+    stage0.block_tree.tier_pools[Tier::HOST] =
+        stage1.block_tree.tier_pools[Tier::HOST] = {{"full", {"full"}, 2}, {"swa", {"swa"}, 1}};
     stage0.block_tree.host_budget_bytes = stage1.block_tree.host_budget_bytes = 120 * 4096;
     stage0.block_tree.group_sets[1].pool_stride                               = 8192;
     stage1.block_tree.group_sets[0].pool_stride                               = 8192;
 
     const auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 47u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 24u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("full"), 47u);
+    EXPECT_EQ(result.agreed.block_tree.host.at("swa"), 24u);
 }
 
-TEST(PPTopologyValidatorTest, NonDefaultHostRatioRejectsBudgetWithoutUsableSlots) {
-    auto stage                            = makeTierSnapshot(10, 10);
-    stage.block_tree.host_budget_bytes    = 3 * 4096;
-    stage.block_tree.host_swa_block_ratio = 0.5;
-    const auto result                     = validatePPTopology({stage});
-    EXPECT_FALSE(result.ok);
-    EXPECT_NE(result.error.find("usable block"), std::string::npos);
-}
-
-TEST(PPTopologyValidatorTest, RejectsInvalidHostRatioInSizingAndWireFormat) {
-    for (const double ratio :
-         {0.0, -1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
-        auto stage                            = makeTierSnapshot(10, 10);
-        stage.block_tree.host_budget_bytes    = 120 * 4096;
-        stage.block_tree.host_swa_block_ratio = ratio;
-        const auto result                     = validatePPTopology({stage});
-        EXPECT_FALSE(result.ok);
-        EXPECT_NE(result.error.find("HOST SWA block ratio"), std::string::npos);
-        EXPECT_THROW(stage.serialize(), std::exception);
+TEST(PPTopologyValidatorTest, SharedPoolsUseSmallestPhysicalSlotCountAcrossStages) {
+    auto stage0                         = makeTierSnapshot(40, 10);
+    stage0.block_tree.host_budget_bytes = stage0.block_tree.disk_budget_bytes = 120 * 4096;
+    for (const auto tier : {Tier::HOST, Tier::DISK}) {
+        stage0.block_tree.tier_pools[tier].push_back({"shared", {"full", "swa"}, 1});
     }
+    auto stage1                                 = stage0;
+    stage0.block_tree.group_sets[1].pool_stride = 8192;
+    stage1.block_tree.group_sets[0].pool_stride = 8192;
+    const auto result                           = validatePPTopology(
+        {StageCacheSnapshot::deserialize(stage1.serialize()), StageCacheSnapshot::deserialize(stage0.serialize())});
+    ASSERT_TRUE(result.ok) << result.error;
+    // Both stages have 480 KiB and an 8 KiB slot, despite opposite record sizes.
+    EXPECT_EQ(result.agreed.block_tree.host, (TierBlockNumOverrides{{"shared", 60}}));
+    EXPECT_EQ(result.agreed.block_tree.disk, (TierBlockNumOverrides{{"shared", 60}}));
+
+    stage1.block_tree.group_sets[0].pool_stride = 16384;
+    stage0.block_tree.disk_budget_bytes         = 16 * 1024;
+    const auto limited                          = validatePPTopology({stage0, stage1});
+    ASSERT_TRUE(limited.ok) << limited.error;
+    EXPECT_EQ(limited.agreed.block_tree.host, (TierBlockNumOverrides{{"shared", 30}}));
+    EXPECT_EQ(limited.agreed.block_tree.disk, (TierBlockNumOverrides{{"shared", 2}}));
+
+    stage1.block_tree.tier_pools.erase(Tier::DISK);
+    EXPECT_FALSE(validatePPTopology({stage0, stage1}).ok);
+}
+
+TEST(PPTopologyValidatorTest, PartialSharingCombinesMemberByteWeightsBeforeRounding) {
+    BlockTreeCacheSizing sizing;
+    sizing.disk_budget_bytes = sizing.host_budget_bytes = 30 * 4096;
+    sizing.tier_pools[Tier::DISK]                       = {{"full_swa", {"full", "swa"}, 1}, {"linear", {"linear"}, 1}};
+    sizing.tier_pools[Tier::HOST]                       = {{"full_linear", {"full", "linear"}, 2}, {"swa", {"swa"}, 1}};
+    const auto counts = computeHostDiskBlockCounts({{"full", 8, 4096}, {"swa", 1, 8192}, {"linear", 5, 4096}}, sizing);
+    ASSERT_TRUE(counts.ok()) << counts.status();
+    // Equal DISK weights give both pools the same number of usable slots.
+    EXPECT_EQ(counts->disk, (TierBlockNumOverrides{{"full_swa", 10}, {"linear", 10}}));
+    // HOST has one reserved slot per physical pool and half as many usable SWA slots.
+    EXPECT_EQ(counts->host, (TierBlockNumOverrides{{"full_linear", 14}, {"swa", 7}}));
+}
+
+TEST(PPTopologyValidatorTest, HostRatioUsesSharedFullPoolOnStageWithoutFullLayers) {
+    auto stage0 = makeTierSnapshot(1000, 2);
+    stage0.groups.push_back(makeGroupSnapshot("linear", CacheGroupType::LINEAR, 1000));
+    stage0.block_tree.group_sets.push_back({"linear", 4096});
+    stage0.block_tree.host_budget_bytes      = 1024 * 1024;
+    stage0.block_tree.tier_pools[Tier::HOST] = {{"full_linear", {"full", "linear"}, 2}, {"swa", {"swa"}, 1}};
+    auto stage1                              = stage0;
+    stage1.groups.front().has_local_backing  = false;
+    stage1.groups.front().block_num          = 0;
+    stage1.block_tree.group_sets.erase(stage1.block_tree.group_sets.begin());
+
+    const auto result = validatePPTopology({stage0, StageCacheSnapshot::deserialize(stage1.serialize())});
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.agreed.block_tree.host, (TierBlockNumOverrides{{"full_linear", 170}, {"swa", 85}}));
+}
+
+TEST(PPTopologyValidatorTest, HostRatioOneUsesDeviceWeightsForSeparatePools) {
+    auto stage                         = makeTierSnapshot(40, 10);
+    stage.block_tree.host_budget_bytes = 100 * 4096;
+    const auto result                  = validatePPTopology({stage});
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.agreed.block_tree.host, (TierBlockNumOverrides{{"full", 80}, {"swa", 20}}));
+}
+
+TEST(PPTopologyValidatorTest, ReportsTierWithInsufficientBudget) {
+    for (const auto tier : {Tier::HOST, Tier::DISK}) {
+        auto stage                         = makeTierSnapshot(10, 10);
+        stage.block_tree.host_budget_bytes = tier == Tier::HOST ? 3 * 4096 : 20 * 4096;
+        stage.block_tree.disk_budget_bytes = tier == Tier::DISK ? 3 * 4096 : 20 * 4096;
+        stage.block_tree.tier_pools[tier]  = {{"full", {"full"}, 2}, {"swa", {"swa"}, 1}};
+        const auto result                  = validatePPTopology({stage});
+        EXPECT_FALSE(result.ok);
+        EXPECT_NE(result.error.find(std::string(tierName(tier)) + " budget"), std::string::npos) << result.error;
+        EXPECT_NE(result.error.find("stage 0"), std::string::npos) << result.error;
+    }
+}
+
+TEST(PPTopologyValidatorTest, SameTypePoolsNegotiateSeparatelyByName) {
+    auto stage = makeSameTypeSnapshot({"linear_a", "linear_b"}, 10);
+    stage.block_tree.group_sets.push_back({"linear_b", 8192});
+    stage.block_tree.host_budget_bytes              = 60 * 4096;
+    stage.block_tree.tier_pools[Tier::HOST]         = {{"a", {"linear_a"}, 2}, {"b", {"linear_b"}, 1}};
+    auto other                                      = stage;
+    other.block_tree.group_sets.front().pool_stride = 8192;
+    const auto result = validatePPTopology({stage, StageCacheSnapshot::deserialize(other.serialize())});
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.agreed.block_tree.host, (TierBlockNumOverrides{{"a", 19}, {"b", 10}}));
 }
 
 }  // namespace rtp_llm

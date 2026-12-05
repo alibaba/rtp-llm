@@ -290,7 +290,8 @@ static CacheConfig makeTinyHybridMtpConfigByCreateSpConfig(SpeculativeType    sp
 
     RuntimeConfig runtime_cfg;
     KVCacheConfig kv_cache_cfg;
-    kv_cache_cfg.test_block_num = 8;
+    kv_cache_cfg.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
+    kv_cache_cfg.test_block_num              = 8;
 
     SpeculativeExecutionConfig sp_cfg;
     sp_cfg.type              = sp_type;
@@ -402,7 +403,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MultipleFullGroupsPreserveBudgetAn
                                 {HybridAttentionType::NONE, HybridAttentionType::NONE, HybridAttentionType::NONE},
                                 {"full", "full1", "full1"});
     KVCacheConfig options;
-    options.kv_cache_mem_mb = 1;
+    options.kv_cache_pool_block_weights = R"({"full":1,"full1":1})";
+    options.kv_cache_mem_mb             = 1;
     const ParallelismConfig parallelism;
     auto                    config = CacheConfigCreator::createConfig(cfg, parallelism, options);
     ASSERT_EQ(config.groupNums(), 2);
@@ -786,7 +788,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, CreateSpConfigPreservesQwenPacking
 
     RuntimeConfig runtime_cfg;
     KVCacheConfig kv_cache_cfg;
-    kv_cache_cfg.test_block_num = 8;
+    kv_cache_cfg.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
+    kv_cache_cfg.test_block_num              = 8;
 
     SpeculativeExecutionConfig sp_cfg;
     sp_cfg.type              = SP_TYPE_MTP;

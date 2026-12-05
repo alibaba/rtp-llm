@@ -146,13 +146,14 @@ void WatermarkEvictionStrategy::finishTransferBatchScheduling(const GroupSet& gr
 
 size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
     const GroupSet& group_set, const std::unordered_map<IBlockPool*, size_t>& pending_release_counts) {
-    const auto  group_set_id   = group_set.groupSetId();
-    auto&       round          = watermark_rounds_[group_set_id];
-    const auto& watermark      = *round.watermark;
-    bool        has_pending    = false;
-    bool        high_reached   = false;
-    size_t      required_count = 0;
-    const auto  inspect        = [&](IBlockPool* pool) {
+    const auto  group_set_id              = group_set.groupSetId();
+    auto&       round                     = watermark_rounds_[group_set_id];
+    const auto& watermark                 = *round.watermark;
+    bool        has_pending               = false;
+    bool        high_reached              = false;
+    size_t      required_count            = 0;
+    size_t      selected_pool_evict_count = 0;
+    const auto  inspect                   = [&](IBlockPool* pool, size_t member) {
         const auto   pending       = pending_release_counts.find(pool);
         const size_t pending_count = pending == pending_release_counts.end() ? 0 : pending->second;
         const size_t used          = pool->usedBlocksNum();
@@ -174,17 +175,22 @@ size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
             static_cast<size_t>(std::ceil(static_cast<double>(total) * watermark.high_ratio));
         const size_t low_used_blocks =
             static_cast<size_t>(std::floor(static_cast<double>(total) * watermark.low_ratio));
-        has_pending  = has_pending || pending_count != 0;
-        high_reached = high_reached || effective_used >= high_used_blocks;
-        required_count =
-            std::max(required_count, effective_used > low_used_blocks ? effective_used - low_used_blocks : 0);
+        has_pending                   = has_pending || pending_count != 0;
+        const bool   high             = effective_used >= high_used_blocks;
+        const size_t pool_evict_count = effective_used > low_used_blocks ? effective_used - low_used_blocks : 0;
+        if ((high && !high_reached) || (high == high_reached && pool_evict_count > selected_pool_evict_count)) {
+            round.device_member       = member;
+            selected_pool_evict_count = pool_evict_count;
+        }
+        high_reached   = high_reached || high;
+        required_count = std::max(required_count, pool_evict_count);
     };
     if (source_ == Tier::DEVICE) {
-        for (const auto& pool : group_set.devicePools()) {
-            inspect(pool.get());
+        for (size_t i = 0; i < group_set.devicePools().size(); ++i) {
+            inspect(group_set.devicePools()[i].get(), i);
         }
     } else if (auto* pool = group_set.hostOrDiskPool(source_)) {
-        inspect(pool);
+        inspect(pool, 0);
     }
     if (required_count == 0 && !has_pending) {
         watermark_triggered_[group_set_id] = false;

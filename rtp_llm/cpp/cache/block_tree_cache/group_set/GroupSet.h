@@ -70,6 +70,10 @@ public:
     size_t storageBytes() const {
         return storage_bytes_;
     }
+    // Local aligned record length, including the CRC footer when enabled.
+    size_t diskTransferBytes() const {
+        return disk_transfer_bytes_;
+    }
     bool crcEnabled() const {
         return enable_crc_;
     }
@@ -108,6 +112,7 @@ private:
     size_t                               payload_bytes_{0};
     size_t                               eviction_block_bytes_{0};
     size_t                               storage_bytes_{0};
+    size_t                               disk_transfer_bytes_{0};
     bool                                 enable_crc_{false};
     bool                                 uses_physical_payload_geometry_{false};
 };

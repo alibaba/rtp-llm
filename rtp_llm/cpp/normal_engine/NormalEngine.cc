@@ -1126,8 +1126,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
         const auto                capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
-        block_tree_layout->block_nums = capacity.block_tree;
-        block_tree_layout->eviction_block_bytes = capacity.eviction_block_bytes;
+        block_tree_layout->capacity = capacity.block_tree;
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
     }

@@ -93,6 +93,17 @@ cc_test(
 )
 
 cc_test(
+    name = "cache_pool_capacity_test",
+    srcs = ["CachePoolCapacityTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache:cache_capacity_negotiator",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "pp_topology_validator_test",
     srcs = ["PPTopologyValidatorTest.cc"],
     copts = test_copts,

@@ -81,7 +81,7 @@ bool longerLifetimeFirst(const AdmissionStreamInfo& lhs, const AdmissionStreamIn
 }
 
 AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& streams,
-                                      const std::string&                      pool_tag = {}) {
+                                      const std::vector<std::string>&         group_tags) {
     AdmissionPeak peak;
     int64_t       peak_tokens        = -1;
     int64_t       active_base_tokens = 0;
@@ -122,9 +122,13 @@ AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& st
         if (stream.remaining_kv_steps < peak.decode_step) {
             break;
         }
-        peak.need_blocks += pool_tag.empty() ?
-                                estimateNeedBlocks(stream.stream, peak.decode_step) :
-                                std::max(stream.stream->estimatePeakNeedBlocks(peak.decode_step, pool_tag), 0);
+        if (group_tags.empty()) {
+            peak.need_blocks += estimateNeedBlocks(stream.stream, peak.decode_step);
+        } else {
+            for (const auto& tag : group_tags) {
+                peak.need_blocks += std::max(stream.stream->estimatePeakNeedBlocks(peak.decode_step, tag), 0);
+            }
+        }
     }
     return peak;
 }
@@ -359,7 +363,7 @@ void PDFusionRatioScheduler::buildAdmissionPeakState() {
         }
     }
     std::sort(state->streams.begin(), state->streams.end(), longerLifetimeFirst);
-    state->peak           = estimateApproximatePeak(state->streams);
+    state->peak           = estimateApproximatePeak(state->streams, {});
     admission_peak_state_ = std::move(state);
 }
 
@@ -385,7 +389,7 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
                                             AdmissionStreamInfo{new_stream, remaining_kv_steps},
                                             longerLifetimeFirst);
     const auto candidate_it   = state.streams.insert(insert_it, {new_stream, remaining_kv_steps});
-    auto       candidate_peak = estimateApproximatePeak(state.streams);
+    auto       candidate_peak = estimateApproximatePeak(state.streams, {});
     // Adding work cannot invalidate a block requirement already sampled before this candidate.
     candidate_peak.need_blocks = std::max(candidate_peak.need_blocks, state.peak.need_blocks);
     if (enforce_capacity && candidate_peak.need_blocks > lifecycle_capacity) {
@@ -398,7 +402,7 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
     return true;
 }
 
-bool PDFusionRatioScheduler::tryAddToWeightedAdmissionPeakState(const GenerateStreamPtr& new_stream) {
+bool PDFusionRatioScheduler::tryAddToPoolAdmissionPeakState(const GenerateStreamPtr& new_stream) {
     auto&                state            = *admission_peak_state_;
     const bool           enforce_capacity = !state.streams.empty();
     const auto           capacities       = cache_manager_->poolCapacities();
@@ -407,14 +411,17 @@ bool PDFusionRatioScheduler::tryAddToWeightedAdmissionPeakState(const GenerateSt
     for (const auto& capacity : capacities) {
         // Re-read current ownership: earlier admissions in this round may
         // already own blocks, which have also left available_blocks.
-        int64_t initial = std::max(new_stream->estimateInitialNeedBlocks(capacity.tag), 0);
-        for (const auto& stream : state.streams) {
-            initial += std::max(stream.stream->estimateInitialNeedBlocks(capacity.tag), 0);
+        int64_t initial = 0;
+        for (const auto& tag : capacity.group_tags) {
+            initial += std::max(new_stream->estimateInitialNeedBlocks(tag), 0);
+            for (const auto& stream : state.streams) {
+                initial += std::max(stream.stream->estimateInitialNeedBlocks(tag), 0);
+            }
         }
         const size_t initial_capacity = capacity.available_blocks > capacity.reserve_blocks ?
                                             capacity.available_blocks - capacity.reserve_blocks :
                                             0;
-        const auto   previous         = estimateApproximatePeak(state.streams, capacity.tag).need_blocks;
+        const auto   previous         = estimateApproximatePeak(state.streams, capacity.group_tags).need_blocks;
         if (enforce_capacity
             && (initial > static_cast<int64_t>(initial_capacity)
                 || previous > static_cast<int64_t>(capacity.available_blocks))) {
@@ -426,7 +433,7 @@ bool PDFusionRatioScheduler::tryAddToWeightedAdmissionPeakState(const GenerateSt
     const auto                it = state.streams.insert(
         std::lower_bound(state.streams.begin(), state.streams.end(), candidate, longerLifetimeFirst), candidate);
     for (size_t id = 0; id < capacities.size(); ++id) {
-        const auto peak = estimateApproximatePeak(state.streams, capacities[id].tag).need_blocks;
+        const auto peak = estimateApproximatePeak(state.streams, capacities[id].group_tags).need_blocks;
         if (enforce_capacity
             && std::max(previous_peaks[id], peak) > static_cast<int64_t>(capacities[id].available_blocks)) {
             state.streams.erase(it);
@@ -445,9 +452,14 @@ bool PDFusionRatioScheduler::tryAdmitKVForPrefill(const GenerateStreamPtr& new_s
         buildAdmissionPeakState();
     }
 
-    const auto& weights = cache_manager_->cacheConfig().pool_block_weights;
-    if (std::any_of(weights.begin(), weights.end(), [](const auto& item) { return item.second != 1; })) {
-        return tryAddToWeightedAdmissionPeakState(new_stream);
+    const auto& config       = cache_manager_->cacheConfig();
+    const auto  device_pool_configs = config.tier_pools.find(Tier::DEVICE);
+    if (device_pool_configs != config.tier_pools.end()
+        && std::any_of(
+            device_pool_configs->second.begin(), device_pool_configs->second.end(), [](const auto& pool_config) {
+                return pool_config.group_tags.size() > 1 || pool_config.weight != 1;
+            })) {
+        return tryAddToPoolAdmissionPeakState(new_stream);
     }
 
     const size_t available        = cache_manager_->availableBlocksNum();

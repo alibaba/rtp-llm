@@ -173,6 +173,10 @@ void GroupSet::initialize(size_t                               group_set_id,
     group_tags_           = std::move(group_tags);
     payload_bytes_        = physical_payload_bytes;
     eviction_block_bytes_ = eviction_block_bytes;
+    disk_transfer_bytes_  = backing_layout.pool_stride;
+    if (disk_pool_ && physical_payload_bytes && !disk_transfer_bytes_) {
+        disk_transfer_bytes_ = disk_pool_->strideBytes();
+    }
     enable_crc_           = backing_layout.crc_enabled;
     storage_bytes_        = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
 }

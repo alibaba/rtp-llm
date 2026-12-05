@@ -44,6 +44,7 @@ struct P2PConnectorSchedulerConfig {
     bool                                 local_full_page_rr              = false;
     int                                  decode_transfer_layer_end       = std::numeric_limits<int>::max();
     std::map<std::string, size_t>        physical_block_bytes_by_group;
+    std::map<std::string, std::string>   shared_device_pool_names;
     size_t                               cache_key_tokens_per_block = 1;
     int64_t                              cache_key_hash_seed        = 0;
     int                                  cp_rank = 0;
@@ -53,6 +54,37 @@ struct P2PConnectorSchedulerConfig {
     // stage descriptions carried by GetPeerInfo and StartLoad.
     ParallelismConfig parallelism_config;
     RoleType          role_type = RoleType::PDFUSION;
+
+    size_t initCapacityBytes(std::map<std::string, size_t>& block_bytes_by_group, bool device_only) const {
+        block_bytes_by_group.clear();
+        size_t                                           total_bytes = 0;
+        std::map<std::string, std::pair<size_t, size_t>> shared_pool_sizes;
+        for (const auto& group : topology->groups()) {
+            if (device_only && group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
+                continue;
+            }
+            const auto   physical = physical_block_bytes_by_group.find(group.tag);
+            const size_t bytes    = physical == physical_block_bytes_by_group.end() ?
+                                        topology->blockSizeBytesForGroup(group.tag) :
+                                        physical->second;
+            block_bytes_by_group.emplace(group.tag, bytes);
+            const auto shared = shared_device_pool_names.find(group.tag);
+            if (shared == shared_device_pool_names.end()) {
+                total_bytes += bytes * group.block_num;
+            } else {
+                auto [it, inserted] = shared_pool_sizes.try_emplace(shared->second, bytes, group.block_num);
+                if (!inserted) {
+                    auto& [stride, blocks] = it->second;
+                    stride                 = std::max(stride, bytes);
+                    blocks                 = std::min<size_t>(blocks, group.block_num);
+                }
+            }
+        }
+        for (const auto& [pool_name, size] : shared_pool_sizes) {
+            total_bytes += size.first * size.second;
+        }
+        return total_bytes;
+    }
 
     static P2PConnectorSchedulerConfig create(const RuntimeConfig&     runtime_config,
                                               const CacheStoreConfig&  cache_store_config,
