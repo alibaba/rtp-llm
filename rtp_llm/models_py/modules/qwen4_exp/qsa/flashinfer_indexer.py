@@ -43,8 +43,8 @@ def use_fused_indexer_prep():
     return enabled == "1" and use_flashinfer_indexer()
 
 
-def flashinfer_fp8_padded_tokens(tokens, heads):
-    """Use fixed BSHD compile shapes for the measured single-request buckets."""
+def flashinfer_fp8_bshd_tokens(tokens, heads):
+    """Return the fixed BSHD compile bucket for measured single-request shapes."""
     padded = (tokens + 3) // 4 * 4
     chunk_size = os.environ.get("QWEN4_QSA_INDEXER_CHUNK_SIZE")
     if (
@@ -53,7 +53,13 @@ def flashinfer_fp8_padded_tokens(tokens, heads):
         and (chunk_size is None or int(chunk_size) == 0 or int(chunk_size) >= padded)
     ):
         return padded
-    return tokens
+    return None
+
+
+def flashinfer_fp8_padded_tokens(tokens, heads):
+    """Use fixed BSHD compile shapes for the measured single-request buckets."""
+    padded = flashinfer_fp8_bshd_tokens(tokens, heads)
+    return tokens if padded is None else padded
 
 
 def select_flashinfer_prefill_blocks(q, block_keys, *, real_tokens=None):
@@ -74,8 +80,7 @@ def select_flashinfer_prefill_blocks(q, block_keys, *, real_tokens=None):
         tokens, heads, _ = q.shape
         real_tokens = tokens if real_tokens is None else real_tokens
         if (
-            tokens == flashinfer_fp8_padded_tokens(real_tokens, heads)
-            and tokens in (4096, 16384)
+            tokens == flashinfer_fp8_bshd_tokens(real_tokens, heads)
             and block_keys.shape[1] == tokens // 4
         ):
             return _select_flashinfer_fp8_bshd(q, block_keys)[:real_tokens]

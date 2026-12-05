@@ -65,9 +65,9 @@ def try_prepare_fused_prefill(
     base_rope = is_qsa_rope_style(rope_config, "Base")
     position_factor = int(rope_config.index_factor)
     if base_rope:
-        # Eager draft preparation supplies canonical text positions. It has
-        # no coordinate side pool and only uses the zero-prefix path here.
-        if not emit_dense or position_factor not in (1, 3):
+        # Eager draft preparation supplies canonical text positions and has no
+        # coordinate side pool.
+        if position_factor not in (1, 3):
             return None
         tables = (state_table, kv_table)
         pools = (state_pool, kv_pool)

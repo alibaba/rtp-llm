@@ -101,24 +101,46 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     prefixes = self.host_values(prefix_host)
     if any(prefix < 0 or prefix % 128 for prefix in prefixes):
         return None
-    emit_dense = not any(prefixes)
-    if draft and (not emit_dense or not is_qsa_rope_style(rope_config, "Base")):
+    all_zero_prefix = not any(prefixes)
+    if draft and (not all_zero_prefix or not is_qsa_rope_style(rope_config, "Base")):
         return None
     position_factor = int(rope_config.index_factor)
     if position_factor not in ((1, 3) if draft else (3,)):
         return None
     compressed = [(p + n) // 4 for p, n in zip(prefixes, lengths)]
-    if min(compressed) < 1 or (emit_dense and batch != 1):
-        return None
-    # The paged FlashInfer API has no internal score windows. Bound the
-    # compact candidate buffer with the existing paged scorer budget.
-    if (
-        not emit_dense
-        and _indexer_payload_dtype() == torch.bfloat16
-        and 4 * sum(n * k for n, k in zip(lengths, compressed))
-        > _MAX_SCORE_WORKSPACE_BYTES
-    ):
-        return None
+    kv_dtype = _indexer_payload_dtype()
+
+    from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
+        flashinfer_fp8_bshd_tokens,
+        select_flashinfer_prefix_blocks,
+        try_flashinfer_prefill_selection,
+    )
+
+    if kv_dtype == torch.float8_e4m3fn:
+        # Only fixed 4K/16K single-request cold prefill uses the dense FP8 BSHD
+        # fast path. Other FP8 shapes (including multi-request cold batches and
+        # arbitrary single-request lengths) score paged E4M3 keys directly so
+        # FlashInfer FROST does not CuTe-compile per exact sequence length.
+        bshd_tokens = (
+            flashinfer_fp8_bshd_tokens(q.shape[0], q.shape[1])
+            if all_zero_prefix and batch == 1
+            else None
+        )
+        emit_dense = bshd_tokens is not None
+        dense_tokens = bshd_tokens if emit_dense else q.shape[0]
+    else:
+        emit_dense = all_zero_prefix and batch == 1
+        dense_tokens = q.shape[0]
+        if min(compressed) < 1:
+            return None
+        # The paged FlashInfer API has no internal score windows. Bound the
+        # compact candidate buffer with the existing paged scorer budget.
+        if (
+            not emit_dense
+            and 4 * sum(n * k for n, k in zip(lengths, compressed))
+            > _MAX_SCORE_WORKSPACE_BYTES
+        ):
+            return None
 
     device = q.device
     prefix_device, cu = inputs.prefix_lengths_device, inputs.cu_seqlens_device
@@ -187,11 +209,6 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     ):
         return None
 
-    from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
-        flashinfer_fp8_padded_tokens,
-        select_flashinfer_prefix_blocks,
-        try_flashinfer_prefill_selection,
-    )
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
         try_prepare_fused_prefill,
     )
@@ -200,11 +217,6 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     if checks is not None and not checks.verified:
         checks.verify()
     self.mark_side_cache_written()
-    dense_tokens = (
-        flashinfer_fp8_padded_tokens(q.shape[0], q.shape[1])
-        if emit_dense and kv_pool.dtype == torch.float8_e4m3fn
-        else q.shape[0]
-    )
     prepared = try_prepare_fused_prefill(
         q,
         raw_keys,
@@ -243,7 +255,14 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
 
     if kv_pool.dtype == torch.float8_e4m3fn:
         return _select_fp8_prefill_pages(
-            rotated, kv_pool, kv_table, visible_lengths, lengths, compressed
+            rotated,
+            kv_pool,
+            kv_table,
+            visible_lengths,
+            prefixes,
+            lengths,
+            compressed,
+            phase="prefill" if all_zero_prefix else "prefix_prefill",
         )
 
     from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import expand_qsa_block_ids
@@ -261,20 +280,47 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     return expand_qsa_block_ids(block_ids, visible_lengths)
 
 
-def _select_fp8_prefill_pages(q, pool, table, visible_lengths, lengths, compressed):
-    """Score the live E4M3 pages in bounded windows without gathering keys."""
+def _select_fp8_prefill_pages(
+    q,
+    pool,
+    table,
+    visible_lengths,
+    prefixes,
+    lengths,
+    compressed,
+    *,
+    phase="prefix_prefill",
+):
+    """Score the live E4M3 pages in bounded causal windows without gathering keys."""
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
 
     output = torch.empty((q.shape[0], 2051), dtype=torch.int32, device=q.device)
     offset = 0
-    for request, (length, columns) in enumerate(zip(lengths, compressed)):
-        # FROST reads scores using vector loads along the row stride.
-        columns = (columns + 7) // 8 * 8
-        chunk = max(1, _MAX_SCORE_WORKSPACE_BYTES // max(1, columns * 4))
-        for start in range(offset, offset + length, chunk):
-            end = min(start + chunk, offset + length)
+    for request, (prefix, length, total_columns) in enumerate(
+        zip(prefixes, lengths, compressed)
+    ):
+        if total_columns == 0:
+            rows = output[offset : offset + length]
+            rows.fill_(-1)
+            tail = torch.arange(length, dtype=torch.int32, device=q.device)
+            mask = tail.unsqueeze(0) <= tail.unsqueeze(1)
+            rows[:, 2048 : 2048 + length] = torch.where(mask, tail.unsqueeze(0), -1)
+            offset += length
+            continue
+        local_start = 0
+        while local_start < length:
+            # Bound columns by the causal end of this window rather than the
+            # entire request, saving ~2x score work on long prefills.
+            # FROST reads scores using 8-element vector loads along the row stride.
+            probe_end = min(local_start + 4096, length)
+            probe_columns = max(8, ((prefix + probe_end) // 4 + 7) // 8 * 8)
+            max_rows = max(1, _MAX_SCORE_WORKSPACE_BYTES // (probe_columns * 4))
+            local_end = min(local_start + min(4096, max_rows), length)
+            columns = max(8, ((prefix + local_end) // 4 + 7) // 8 * 8)
+            start = offset + local_start
+            end = offset + local_end
             visible = visible_lengths[start:end]
             counts = torch.empty_like(visible)
             scores = qsa_paged_indexer_score(
@@ -291,9 +337,7 @@ def _select_fp8_prefill_pages(q, pool, table, visible_lengths, lengths, compress
             )
             rows = output[start:end]
             if try_flashinfer_paged_scores(scores, counts, visible, rows):
-                log_fp8_indexer_execution(
-                    "prefix_prefill", "triton_e4m3_flashinfer_topk"
-                )
+                log_fp8_indexer_execution(phase, "triton_e4m3_flashinfer_topk")
             else:
                 rows.copy_(
                     select_qsa_paged_tokens(
@@ -305,7 +349,8 @@ def _select_fp8_prefill_pages(q, pool, table, visible_lengths, lengths, compress
                         scores_are_masked=True,
                     )
                 )
-                log_fp8_indexer_execution("prefix_prefill", "triton_e4m3")
+                log_fp8_indexer_execution(phase, "triton_e4m3")
+            local_start = local_end
         offset += length
     return output
 

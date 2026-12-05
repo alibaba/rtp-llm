@@ -296,6 +296,401 @@ class QsaFlashInferTest(unittest.TestCase):
             )
             torch.testing.assert_close(ids[ids >= 0].sort().values, wanted)
 
+    def _fused_runtime_fixture(self, lengths, *, fp8=True, draft_factor=None):
+        from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
+            INDEXER_KV_TAG,
+            INDEXER_ROPE_POS_TAG,
+            INDEXER_STATE_TAG,
+        )
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
+            Qwen4ExpQSARuntimeContext,
+        )
+
+        total = sum(lengths)
+        rope, _, joint, gamma = self._prep_fixture(total)
+        q, raw = joint[:, :8], joint[:, 8]
+        if draft_factor is not None:
+            rope.style = "Base"
+            rope.index_factor = draft_factor
+            positions = torch.cat(
+                [
+                    torch.arange(n, device="cuda", dtype=torch.int32)[:, None].repeat(
+                        1, draft_factor
+                    )
+                    for n in lengths
+                ],
+                dim=0,
+            )
+        else:
+            positions = torch.cat(
+                [
+                    (
+                        torch.arange(n, device="cuda")[:, None]
+                        + torch.arange(3, device="cuda")
+                    ).int()
+                    for n in lengths
+                ],
+                dim=0,
+            )
+
+        batch = len(lengths)
+        pages_per_req = [(n + 127) // 128 for n in lengths]
+        max_pages = max(pages_per_req)
+        table_host = torch.zeros((batch, max_pages), dtype=torch.int32)
+        next_block = 1
+        for req, pages in enumerate(pages_per_req):
+            for page in range(pages):
+                table_host[req, page] = next_block
+                next_block += 1
+        table_dev = table_host.cuda()
+
+        pool_blocks = next_block + 1
+        kv_dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        kv_pool = torch.zeros((pool_blocks, 32, 128), device="cuda", dtype=kv_dtype)
+        state_pool = torch.zeros(
+            (pool_blocks, 8, 128), device="cuda", dtype=torch.float32
+        )
+        pos_pool = (
+            None
+            if draft_factor is not None
+            else torch.full((pool_blocks, 8, 3), -1, device="cuda", dtype=torch.int32)
+        )
+
+        cu_values = [0]
+        for n in lengths:
+            cu_values.append(cu_values[-1] + n)
+        cu_host = torch.tensor(cu_values, dtype=torch.int32)
+        prefix_host = torch.zeros(batch, dtype=torch.int32)
+        metadata = dict(
+            is_prefill=True,
+            is_target_verify=False,
+            is_cuda_graph=False,
+            is_s_padded=False,
+            context_parallel_info=None,
+            cache_store_inputs=None,
+            input_lengths=torch.tensor(lengths, dtype=torch.int32),
+            prefix_lengths=prefix_host,
+            prefix_lengths_device=prefix_host.cuda(),
+            sequence_lengths=torch.zeros(batch, dtype=torch.int32),
+            cu_seqlens=cu_host,
+            cu_seqlens_device=cu_host.cuda(),
+            cu_kv_seqlens_device=cu_host.cuda(),
+            combo_position_ids=positions.flatten().contiguous(),
+        )
+        pos_cache = (
+            None
+            if pos_pool is None
+            else SimpleNamespace(
+                tag=INDEXER_ROPE_POS_TAG,
+                kv_cache_base=pos_pool.reshape(pool_blocks, -1),
+                seq_size_per_block=128,
+            )
+        )
+        pos_inputs = (
+            None
+            if pos_pool is None
+            else SimpleNamespace(
+                **metadata,
+                kv_cache_block_id=table_host,
+                kv_cache_block_id_device=table_dev,
+            )
+        )
+        ctx = Qwen4ExpQSARuntimeContext(
+            main_cache=SimpleNamespace(tag="full"),
+            main_inputs=SimpleNamespace(**metadata),
+            indexer_kv_cache=SimpleNamespace(
+                tag=INDEXER_KV_TAG,
+                kv_cache_base=kv_pool.view(torch.uint8).reshape(pool_blocks, -1),
+                seq_size_per_block=128,
+            ),
+            indexer_kv_inputs=SimpleNamespace(
+                **metadata,
+                kv_cache_kernel_block_id=table_host,
+                kv_cache_kernel_block_id_device=table_dev,
+            ),
+            indexer_state_cache=SimpleNamespace(
+                tag=INDEXER_STATE_TAG,
+                kv_cache_base=state_pool.reshape(pool_blocks, -1),
+                seq_size_per_block=128,
+            ),
+            indexer_state_inputs=SimpleNamespace(
+                **metadata,
+                kv_cache_block_id=table_host,
+                kv_cache_block_id_device=table_dev,
+            ),
+            position_state_cache=pos_cache,
+            position_state_inputs=pos_inputs,
+            is_mtp_draft=draft_factor is not None,
+        )
+        indexer = Qwen4ExpQSAIndexer(
+            joint.new_empty((1152, 32)),
+            gamma,
+            gamma,
+            n_heads=8,
+            kv_heads=1,
+            head_dim=128,
+            token_budget=2048,
+            compress_ratio=4,
+            norm_eps=1e-6,
+            rope_config=rope,
+        )
+        return (
+            ctx,
+            q,
+            raw,
+            positions,
+            indexer,
+            rope,
+            kv_pool,
+            state_pool,
+            pos_pool,
+            table_dev,
+        )
+
+    def _assert_full_causal_selection(self, selected, lengths):
+        offset = 0
+        for length in lengths:
+            for local in (0, 1, 2, 3, length // 2, length - 1):
+                if local >= length:
+                    continue
+                row = selected[offset + local]
+                wanted = torch.arange(local + 1, device="cuda", dtype=torch.int32)
+                torch.testing.assert_close(row[row >= 0].sort().values, wanted)
+            offset += length
+
+    def test_fused_cold_prefill_fp8_multi_request_and_short_tail(self):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_prefill import (
+            try_fused_prefill_selection,
+        )
+
+        lengths = [133, 3, 256, 2060]
+        with (
+            patch.dict("os.environ", {"RTP_QWEN4_FP8_INDEXER": "1"}),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer.try_flashinfer_prefill_selection",
+                side_effect=AssertionError("dense FP8 prefill must not be used"),
+            ),
+        ):
+            (
+                ctx,
+                q,
+                raw,
+                positions,
+                indexer,
+                rope,
+                kv_pool,
+                state_pool,
+                pos_pool,
+                table_dev,
+            ) = self._fused_runtime_fixture(lengths, fp8=True)
+            selected = try_fused_prefill_selection(ctx, q, raw, indexer, rope)
+
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.shape, (sum(lengths), 2051))
+        # First three requests fit within the 2048-token budget (including length=3).
+        self._assert_full_causal_selection(selected[: sum(lengths[:3])], lengths[:3])
+        # Verify the length=3 request's exact tail slots.
+        short_rows = selected[133:136]
+        self.assertTrue(bool((short_rows[:, :2048] == -1).all()))
+        expected_short_tail = torch.tensor(
+            [[0, -1, -1], [0, 1, -1], [0, 1, 2]], device="cuda", dtype=torch.int32
+        )
+        torch.testing.assert_close(short_rows[:, 2048:], expected_short_tail)
+
+        # For length=2060, TopK must select 512 blocks + exact tail for rows >= 2052.
+        req3_offset = sum(lengths[:3])
+        cos, sin = self._prep_rope(positions[req3_offset:], rope)
+        expected_q = apply_partial_rope(
+            exact_head_rms_norm(q[req3_offset:], indexer.q_norm_gamma, 1e-6),
+            cos[:, None],
+            sin[:, None],
+            output_dtype=torch.float8_e4m3fn,
+        )
+        visible = torch.arange(1, 2061, device="cuda", dtype=torch.int32)
+        ref_scores = qsa_paged_indexer_score(
+            expected_q.unsqueeze(0),
+            None,
+            kv_pool.flatten(0, 1),
+            table_dev[3:4],
+            visible.unsqueeze(0),
+            block_size=32,
+            max_ctx_len=520,
+            validate_block_table=False,
+            token_lengths=True,
+        )
+        ref_selected = select_qsa_paged_tokens(
+            ref_scores,
+            visible,
+            compress_ratio=4,
+            token_budget=2048,
+            validate_lengths=False,
+            scores_are_masked=True,
+        )
+        actual_req3 = selected[req3_offset:]
+        for row_idx in (0, 3, 2047, 2051, 2052, 2059):
+            torch.testing.assert_close(
+                actual_req3[row_idx, 2048:], ref_selected[row_idx, 2048:]
+            )
+            actual_blocks = actual_req3[row_idx, :2048:4]
+            ref_blocks = ref_selected[row_idx, :2048:4]
+            self.assertEqual(
+                int((actual_blocks >= 0).sum().item()),
+                int((ref_blocks >= 0).sum().item()),
+            )
+            torch.testing.assert_close(
+                actual_blocks[actual_blocks >= 0].sort().values,
+                ref_blocks[ref_blocks >= 0].sort().values,
+            )
+
+        # Verify state/position ring writes on the length=3 request's page.
+        short_block = int(table_dev[1, 0].item())
+        torch.testing.assert_close(
+            state_pool[short_block, :3], raw[133:136].float(), atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            pos_pool[short_block, :3], positions[133:136], atol=0, rtol=0
+        )
+
+    def test_fused_cold_prefill_fp8_single_request_routes_only_bshd_buckets_to_dense(
+        self,
+    ):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_prefill import (
+            try_fused_prefill_selection,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa import flashinfer_indexer
+
+        # Arbitrary single-request length (173) avoids dense FROST varlen compile.
+        with (
+            patch.dict("os.environ", {"RTP_QWEN4_FP8_INDEXER": "1"}),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer.try_flashinfer_prefill_selection",
+                side_effect=AssertionError("non-BSHD FP8 length must use paged scorer"),
+            ),
+        ):
+            ctx, q, raw, _, indexer, rope, *_ = self._fused_runtime_fixture(
+                [173], fp8=True
+            )
+            selected = try_fused_prefill_selection(ctx, q, raw, indexer, rope)
+        self.assertIsNotNone(selected)
+        self._assert_full_causal_selection(selected, [173])
+
+        # Fixed 4096 BSHD bucket retains the dense BSHD fast path.
+        with (
+            patch.dict("os.environ", {"RTP_QWEN4_FP8_INDEXER": "1"}),
+            patch.object(
+                flashinfer_indexer,
+                "_select_flashinfer_fp8_bshd",
+                wraps=flashinfer_indexer._select_flashinfer_fp8_bshd,
+            ) as bshd_mock,
+            patch.object(
+                flashinfer_indexer,
+                "_select_flashinfer_fp8_prefill",
+                side_effect=AssertionError("4096 BSHD must not fall back to varlen"),
+            ),
+        ):
+            ctx_4k, q_4k, raw_4k, _, indexer_4k, rope_4k, *_ = (
+                self._fused_runtime_fixture([4096], fp8=True)
+            )
+            selected_4k = try_fused_prefill_selection(
+                ctx_4k, q_4k, raw_4k, indexer_4k, rope_4k
+            )
+        self.assertIsNotNone(selected_4k)
+        bshd_mock.assert_called_once()
+
+        # Smaller chunk override disables the 4096 BSHD bucket and routes to paged.
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "RTP_QWEN4_FP8_INDEXER": "1",
+                    "QWEN4_QSA_INDEXER_CHUNK_SIZE": "2048",
+                },
+            ),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer.try_flashinfer_prefill_selection",
+                side_effect=AssertionError("chunk-limited 4096 must use paged scorer"),
+            ),
+        ):
+            ctx_chunk, q_chunk, raw_chunk, _, indexer_chunk, rope_chunk, *_ = (
+                self._fused_runtime_fixture([4096], fp8=True)
+            )
+            selected_chunk = try_fused_prefill_selection(
+                ctx_chunk, q_chunk, raw_chunk, indexer_chunk, rope_chunk
+            )
+        self.assertIsNotNone(selected_chunk)
+        self.assertEqual(selected_chunk.shape, (4096, 2051))
+
+    def test_fused_cold_draft_prefill_fp8_multi_request(self):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_prefill import (
+            try_fused_prefill_selection,
+        )
+
+        lengths = [131, 68, 2]
+        for factor in (1, 3):
+            with self.subTest(position_factor=factor):
+                with (
+                    patch.dict("os.environ", {"RTP_QWEN4_FP8_INDEXER": "1"}),
+                    patch(
+                        "rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer.try_flashinfer_prefill_selection",
+                        side_effect=AssertionError(
+                            "multi-request draft cold prefill must use paged scorer"
+                        ),
+                    ),
+                ):
+                    (
+                        ctx,
+                        q,
+                        raw,
+                        _,
+                        indexer,
+                        rope,
+                        _,
+                        state_pool,
+                        _,
+                        table_dev,
+                    ) = self._fused_runtime_fixture(
+                        lengths, fp8=True, draft_factor=factor
+                    )
+                    selected = try_fused_prefill_selection(ctx, q, raw, indexer, rope)
+                self.assertIsNotNone(selected)
+                self._assert_full_causal_selection(selected, lengths)
+                short_block = int(table_dev[2, 0].item())
+                torch.testing.assert_close(
+                    state_pool[short_block, :2],
+                    raw[199:201].float(),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_fused_cold_prefill_bf16_multi_request(self):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_prefill import (
+            try_fused_prefill_selection,
+        )
+
+        lengths = [129, 135]
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "RTP_QWEN4_FP8_INDEXER": "0",
+                    "QWEN4_QSA_FUSED_INDEXER_PREP": "1",
+                    "QWEN4_QSA_INDEXER_BACKEND": "flashinfer",
+                },
+            ),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer.try_flashinfer_prefill_selection",
+                side_effect=AssertionError(
+                    "multi-request BF16 cold prefill must use paged prefix scorer"
+                ),
+            ),
+        ):
+            ctx, q, raw, _, indexer, rope, *_ = self._fused_runtime_fixture(
+                lengths, fp8=False
+            )
+            selected = try_fused_prefill_selection(ctx, q, raw, indexer, rope)
+        self.assertIsNotNone(selected)
+        self._assert_full_causal_selection(selected, lengths)
+
     def test_fused_decode_replays_with_live_lengths_and_positions(self):
         rope, inv, joint, gamma = self._prep_fixture(4)
         q, raw = joint[:, :8], joint[:, 8]
