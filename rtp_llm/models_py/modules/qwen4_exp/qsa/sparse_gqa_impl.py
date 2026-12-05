@@ -1194,6 +1194,146 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
         return output.transpose(1, 2).reshape(tokens, self.q_width)
 
+    def _forward_ragged_paged_host_tiled(
+        self,
+        q: torch.Tensor,
+        kv_cache: LayerKVCache,
+        plan: PagedInputs | IncrementalPrefillInputs,
+        rows: range,
+        output: torch.Tensor,
+    ) -> None:
+        tile = self._host_reader.queries
+        for row in rows:
+            request = plan.requests[row]
+            for begin in range(request.start, request.end, tile):
+                end = min(begin + tile, request.end)
+                offset = begin - request.start
+                query = (
+                    q[begin:end]
+                    .view(1, end - begin, self.head_num, self.head_dim)
+                    .transpose(1, 2)
+                )
+                tile_output = self._read_host_paged(
+                    query,
+                    kv_cache,
+                    plan.block_table[row : row + 1],
+                    request.kv_lens[:, offset : offset + end - begin],
+                    request.selected_indices[:, offset : offset + end - begin],
+                    row=row,
+                )
+                output[begin:end].view(
+                    1, end - begin, self.head_num, self.head_dim
+                ).copy_(tile_output.transpose(1, 2))
+
+    def _forward_ragged_paged_host_staged(
+        self,
+        q: torch.Tensor,
+        kv_cache: LayerKVCache,
+        plan: PagedInputs | IncrementalPrefillInputs,
+    ) -> torch.Tensor:
+        """Stage missing Host prefix pages once per layer, then run full-request paged attention."""
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            sparse_paged_gqa_attn,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            plan_prefill_host_chunks,
+            prefill_staging_max_pages,
+        )
+
+        inputs = self.attn_inputs
+        requests = plan.requests
+        page_size = int(plan.page_size)
+        output = torch.empty_like(q)
+        columns = int(inputs.qsa_host_pages.shape[1])
+        can_batch_stage = (
+            not self.batch_invariant
+            and int(plan.block_table.shape[0]) == len(requests)
+            and int(plan.block_table.shape[1]) == columns
+        )
+        if not can_batch_stage:
+            self._forward_ragged_paged_host_tiled(
+                q, kv_cache, plan, range(len(requests)), output
+            )
+            return output
+
+        prefixes_device = getattr(plan, "prefixes_device", None)
+        plan_prefixes_host = getattr(plan, "prefixes_host", None)
+        if all(req.prefix is not None for req in requests):
+            prefixes_host = [int(req.prefix) for req in requests]
+        elif plan_prefixes_host is not None and all(
+            x is not None for x in plan_prefixes_host
+        ):
+            prefixes_host = [int(x) for x in plan_prefixes_host]
+        elif prefixes_device is not None:
+            prefixes_host = [int(x) for x in prefixes_device.tolist()]
+        else:
+            prefixes_host = [0 for _ in requests]
+        # Only strictly sealed full prefix pages (< floor(prefix / page_size)) can live on Host;
+        # a partial active write page at prefix // page_size is always GPU-resident.
+        prefix_page_counts = [max(0, p) // page_size for p in prefixes_host]
+        max_staging_pages = prefill_staging_max_pages()
+        chunks = plan_prefill_host_chunks(prefix_page_counts, max_staging_pages)
+        if prefixes_device is not None and prefixes_device.device == q.device:
+            prefix_pages_dev = torch.div(
+                prefixes_device.to(dtype=torch.int32).clamp_min(0),
+                page_size,
+                rounding_mode="floor",
+            ).contiguous()
+        else:
+            cache_key = (tuple(prefix_page_counts), q.device)
+            cached_pref = getattr(self._host_reader, "_prefill_prefix_pages_cache", None)
+            if cached_pref is not None and cached_pref[0] == cache_key:
+                prefix_pages_dev = cached_pref[1]
+            else:
+                prefix_pages_dev = torch.tensor(
+                    prefix_page_counts, dtype=torch.int32, device=q.device
+                )
+                self._host_reader._prefill_prefix_pages_cache = (cache_key, prefix_pages_dev)
+
+        fit_cap = max((p for _, _, p in chunks if p <= max_staging_pages), default=0)
+        kv_scale_args = self._paged_kv_scale_args(kv_cache)
+        for r_begin, r_end, chunk_pages in chunks:
+            if chunk_pages > max_staging_pages:
+                self._forward_ragged_paged_host_tiled(
+                    q, kv_cache, plan, range(r_begin, r_end), output
+                )
+                continue
+            patched_table, scratch = self._host_reader.stage_prefill_chunk(
+                kv_cache,
+                device_table=plan.block_table[r_begin:r_end],
+                host_pages=inputs.qsa_host_pages[r_begin:r_end],
+                expected_generations=inputs.qsa_host_row_generations[r_begin:r_end],
+                prefix_pages=prefix_pages_dev[r_begin:r_end],
+                row_errors=inputs.qsa_host_row_errors[r_begin:r_end],
+                staging_capacity=max(1, fit_cap),
+            )
+            for local_row, row in enumerate(range(r_begin, r_end)):
+                request = requests[row]
+                start, end = int(request.start), int(request.end)
+                query_len = end - start
+                request_q = (
+                    q[start:end]
+                    .view(1, query_len, self.head_num, self.head_dim)
+                    .transpose(1, 2)
+                    .contiguous()
+                )
+                request_output = sparse_paged_gqa_attn(
+                    request_q,
+                    kv_cache.kv_cache_base,
+                    patched_table[local_row : local_row + 1].contiguous(),
+                    request.kv_lens,
+                    request.selected_indices,
+                    page_size=page_size,
+                    kv_head_num=self.kv_head_num,
+                    validate_selected=False,
+                    _scratch=scratch,
+                    **kv_scale_args,
+                )
+                output[start:end].copy_(
+                    request_output.transpose(1, 2).reshape(query_len, self.q_width)
+                )
+        return output
+
     def _forward_ragged_paged(
         self,
         q: torch.Tensor,
@@ -1215,25 +1355,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             getattr(self, "_host_reader", None) is not None
             and self._eager_prefill_needs_host_reader(int(plan.page_size))
         ):
-            output = torch.empty_like(q)
-            tile = self._host_reader.queries
-            for row, request in enumerate(plan.requests):
-                for begin in range(request.start, request.end, tile):
-                    end = min(begin + tile, request.end)
-                    offset = begin - request.start
-                    query = q[begin:end].view(1, end - begin, self.head_num, self.head_dim).transpose(1, 2)
-                    tile_output = self._read_host_paged(
-                        query,
-                        kv_cache,
-                        plan.block_table[row : row + 1],
-                        request.kv_lens[:, offset : offset + end - begin],
-                        request.selected_indices[:, offset : offset + end - begin],
-                        row=row,
-                    )
-                    output[begin:end].view(1, end - begin, self.head_num, self.head_dim).copy_(
-                        tile_output.transpose(1, 2)
-                    )
-            return output
+            return self._forward_ragged_paged_host_staged(q, kv_cache, plan)
 
         if self.batch_invariant:
             from rtp_llm.models_py.determinism.batch_invariant import (

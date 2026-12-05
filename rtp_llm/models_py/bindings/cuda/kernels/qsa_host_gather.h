@@ -282,6 +282,53 @@ RTP_QSA_HD inline int32_t resolvedHostGatherLocator(const HostGatherPlan& plan,
     return hostGatherLocator(atom.device_page, atom.device_token + token % plan.atom_tokens, plan.page_tokens);
 }
 
+// Plan for once-per-layer batched Host prefix page staging during eager continuation prefill.
+// Missing Host prefix pages (col < prefix_pages[row] && device_table[row, col] <= 0) are
+// validated fail-closed, assigned unique staging slots 0..staging_capacity-1 (virtual ID
+// resident_pages + 1 + slot), and copied ONCE via 16B vectorized warp transfers.
+struct PrefillHostStagePlan {
+    const int32_t*        device_table;          // [batch, page_columns]
+    const HostGatherPage* pages;                 // [batch, page_columns]
+    const uint64_t*       expected_generations;  // [batch]
+    const int32_t*        prefix_pages;          // [batch]
+    int32_t*              row_errors;            // [batch] sticky 0=OK, 2=STALE, 3=INVALID
+    int32_t*              patched_table;         // [batch, page_columns]
+    int32_t*              staging_counter;       // [1] reset to 0 before staging
+    int32_t*              stage_jobs;            // [staging_capacity, 3]: (row, col, slot)
+    uint64_t*             counters;              // optional [4]: resident_hits, hot_hits, host_misses, host_miss_bytes
+    int32_t               batch;
+    int32_t               page_columns;
+    int32_t               page_tokens;
+    int32_t               atom_tokens;
+    int32_t               resident_pages;
+    int32_t               staging_capacity;
+    int32_t               kv_planes;             // 2 * local KV heads
+};
+
+RTP_QSA_HD inline HostGatherStatus validatePrefillHostSourcePage(const HostGatherPage& source,
+                                                                 uint64_t expected_generation,
+                                                                 int32_t page_tokens,
+                                                                 int32_t kv_planes,
+                                                                 const HostGatherPlane& kv,
+                                                                 const HostGatherPlane& scale) {
+    if (expected_generation == 0 || source.directory_generation != expected_generation || source.generation == 0) {
+        return HostGatherStatus::STALE;
+    }
+    const auto address = reinterpret_cast<uintptr_t>(source.mapped_record);
+    if (address == 0 || address % 16 != 0) {
+        return HostGatherStatus::INVALID;
+    }
+    const auto plane_rows = static_cast<size_t>(page_tokens) * static_cast<size_t>(kv_planes);
+    if (kv.host_offset > source.payload_bytes
+        || plane_rows > (source.payload_bytes - kv.host_offset) / kv.bytes_per_head_token
+        || (scale.device_base && (scale.host_offset > source.payload_bytes
+                                  || plane_rows
+                                         > (source.payload_bytes - scale.host_offset) / scale.bytes_per_head_token))) {
+        return HostGatherStatus::INVALID;
+    }
+    return HostGatherStatus::READY;
+}
+
 #undef RTP_QSA_HD
 
 // CPU reference implementation of one row's persistent hot-cache LRU step,
@@ -312,5 +359,17 @@ cudaError_t resolveAndGatherHostAtoms(HostGatherPlan plan,
                                       const HostGatherPlane& scale,
                                       cudaStream_t stream,
                                       bool validate_only = false);
+
+// CPU reference implementation of stagePrefillHostPages for host-side unit tests.
+bool stagePrefillHostPagesCpu(const PrefillHostStagePlan& plan,
+                              const HostGatherPlane& kv,
+                              const HostGatherPlane& scale);
+
+// Validates and stages all missing Host prefix pages for a continuation prefill
+// batch/chunk in two zero-sync GPU kernels (plan + vectorized full-page warp copy).
+cudaError_t stagePrefillHostPages(const PrefillHostStagePlan& plan,
+                                  const HostGatherPlane& kv,
+                                  const HostGatherPlane& scale,
+                                  cudaStream_t stream);
 
 }  // namespace rtp_llm::qsa

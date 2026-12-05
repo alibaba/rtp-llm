@@ -1071,5 +1071,462 @@ class LayerHotCacheAndCountersTest(unittest.TestCase):
         self.assertEqual(model._qsa_max_persistent_queries, 1)
 
 
+class BatchedHostPrefillStagingTest(unittest.TestCase):
+    """Phase B P0-B: Logical-locator _scratch parity, SM100/SM103 compile, and once-per-layer staging."""
+
+    def _run_logical_online_kernel(
+        self,
+        q: torch.Tensor,
+        resident: torch.Tensor,
+        resident_scale: torch.Tensor | None,
+        scratch: torch.Tensor | None,
+        scratch_scale: torch.Tensor | None,
+        block_table: torch.Tensor,
+        kv_lens: torch.Tensor,
+        selected: torch.Tensor,
+        *,
+        page_size: int,
+        splits: int = 2,
+        block_k: int = 16,
+    ) -> torch.Tensor:
+        batch, q_heads, query_len, head_dim = q.shape
+        kv_heads = resident.shape[2]
+        cache_blocks = resident.shape[0]
+        scratch_blocks = 0 if scratch is None else scratch.shape[0]
+        fp8 = resident_scale is not None
+        scale_ptr = resident_scale if fp8 else resident
+        scale_strides = resident_scale.stride() if fp8 else (0, 0, 0, 0)
+        scratch_ptr = scratch if scratch is not None else resident
+        scratch_scale_ptr = (
+            scratch_scale if (scratch is not None and fp8) else scale_ptr
+        )
+        selected_width = int(selected.shape[-1])
+        partial = torch.empty(
+            (batch, q_heads, query_len, splits, head_dim + 2), dtype=torch.float32
+        )
+        _sparse_paged_online_split_kernel[(query_len * splits, batch, q_heads)](
+            q,
+            resident,
+            scale_ptr,
+            scratch_ptr,
+            scratch_scale_ptr,
+            block_table,
+            kv_lens,
+            selected,
+            partial,
+            *q.stride()[:3],
+            *resident.stride()[:4],
+            *scale_strides,
+            *block_table.stride(),
+            *kv_lens.stride(),
+            *selected.stride()[:2],
+            selected_width,
+            int(block_table.shape[1]),
+            cache_blocks,
+            scratch_blocks,
+            scratch_ptr.stride(0),
+            scratch_scale_ptr.stride(0),
+            HAS_COUNT=False,
+            PHYSICAL_LOCATORS=False,
+            SEPARATE_SCRATCH=scratch is not None,
+            FP8_CACHE=fp8,
+            H_Q=q_heads,
+            H_KV=kv_heads,
+            QUERY_LEN=query_len,
+            PAGE_SIZE=page_size,
+            D=head_dim,
+            SCALE=1.0 / float(head_dim) ** 0.5,
+            BLOCK_K=block_k,
+            NUM_SPLITS=splits,
+            BLOCKS_PER_SPLIT=triton.cdiv(selected_width, block_k * splits),
+        )
+        out = torch.empty_like(q)
+        _merge_sparse_paged_splits_kernel[(batch * q_heads * query_len,)](
+            partial,
+            out,
+            out,
+            D=head_dim,
+            NUM_SPLITS=splits,
+            HEADS=q_heads,
+            QUERIES=query_len,
+            WITH_GATE=False,
+        )
+        return out
+
+    def test_logical_locator_scratch_matches_all_resident_bit_exact_bf16_and_fp8(self):
+        if os.environ.get("TRITON_INTERPRET") != "1":
+            self.skipTest("Requires TRITON_INTERPRET=1 on CPU")
+        torch.manual_seed(2026)
+        batch, q_heads, kv_heads, query_len, page_size, head_dim = 2, 6, 1, 4, 8, 32
+        # Build an all-resident pool with 8 pages (0=dummy, 1..7 live) and split pages 1,2,3
+        # into separate staging_kv[1..3] (virtual IDs resident_pages + 1..3), leaving pages 4..7 resident.
+        full_pages = 8
+        q = torch.randn((batch, q_heads, query_len, head_dim), dtype=torch.bfloat16)
+        kv_lens = torch.tensor([[32, 32, 32, 32], [24, 24, 24, 24]], dtype=torch.int32)
+        selected = torch.tensor(
+            [
+                [
+                    [0, 3, 7, 8, 12, 15, 16, 20, 24, 27, 30, 31, -1, -1, -1, -1],
+                    [1, 4, 9, 13, 17, 21, 25, 29, -1, -1, -1, -1, -1, -1, -1, -1],
+                    [2, 5, 10, 14, 18, 22, 26, 28, -1, -1, -1, -1, -1, -1, -1, -1],
+                    [0, 8, 16, 24, 7, 15, 23, 31, -1, -1, -1, -1, -1, -1, -1, -1],
+                ],
+                [
+                    [0, 5, 8, 11, 16, 20, 23, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                    [2, 6, 9, 14, 18, 21, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                    [1, 7, 10, 15, 19, 22, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                    [3, 4, 12, 13, 17, 20, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                ],
+            ],
+            dtype=torch.int32,
+        )
+        # Logical columns: row 0 -> [1, 4, 2, 5], row 1 -> [3, 6, 7, 0].
+        resident_bt = torch.tensor([[1, 4, 2, 5], [3, 6, 7, 0]], dtype=torch.int32)
+        # Patched block table maps staged pages 1->full_pages+1, 2->full_pages+2, 3->full_pages+3.
+        patched_bt = torch.tensor(
+            [[full_pages + 1, 4, full_pages + 2, 5], [full_pages + 3, 6, 7, 0]],
+            dtype=torch.int32,
+        )
+
+        # BF16 bit-exact check.
+        full_bf16 = torch.randn(
+            (full_pages, 2, kv_heads, page_size, head_dim), dtype=torch.bfloat16
+        )
+        resident_bf16 = full_bf16.clone()
+        resident_bf16[1:4].fill_(99.0)  # Poison evicted pages so any accidental resident read fails!
+        staging_bf16 = torch.zeros(
+            (4, 2, kv_heads, page_size, head_dim), dtype=torch.bfloat16
+        )
+        staging_bf16[1:4].copy_(full_bf16[1:4])
+        ref_bf16 = self._run_logical_online_kernel(
+            q, full_bf16, None, None, None, resident_bt, kv_lens, selected, page_size=page_size
+        )
+        got_bf16 = self._run_logical_online_kernel(
+            q, resident_bf16, None, staging_bf16, None, patched_bt, kv_lens, selected, page_size=page_size
+        )
+        torch.testing.assert_close(got_bf16, ref_bf16, atol=0.0, rtol=0.0)
+
+        # FP8 E4M3 + FP32 scale bit-exact check.
+        full_fp8 = (
+            torch.randn((full_pages, 2, kv_heads, page_size, head_dim), dtype=torch.float32)
+            .clamp(-4.0, 4.0)
+            .to(torch.float8_e4m3fn)
+        )
+        full_scale = torch.rand((full_pages, 2, kv_heads, page_size), dtype=torch.float32) + 0.25
+        resident_fp8 = full_fp8.clone()
+        resident_scale = full_scale.clone()
+        resident_fp8[1:4].zero_()
+        resident_scale[1:4].fill_(123.0)
+        staging_fp8 = torch.zeros(
+            (4, 2, kv_heads, page_size, head_dim), dtype=torch.float8_e4m3fn
+        )
+        staging_scale = torch.zeros((4, 2, kv_heads, page_size), dtype=torch.float32)
+        staging_fp8[1:4].copy_(full_fp8[1:4])
+        staging_scale[1:4].copy_(full_scale[1:4])
+        ref_fp8 = self._run_logical_online_kernel(
+            q, full_fp8, full_scale, None, None, resident_bt, kv_lens, selected, page_size=page_size
+        )
+        got_fp8 = self._run_logical_online_kernel(
+            q, resident_fp8, resident_scale, staging_fp8, staging_scale, patched_bt, kv_lens, selected, page_size=page_size
+        )
+        torch.testing.assert_close(got_fp8, ref_fp8, atol=0.0, rtol=0.0)
+
+        # Fail-closed check: zeroed patched_bt row and dummy scratch page (full_pages) both output exact 0.
+        errored_bt = torch.tensor([[0, 0, 0, 0], [full_pages, full_pages, 0, 0]], dtype=torch.int32)
+        errored_out = self._run_logical_online_kernel(
+            q, resident_bf16, None, staging_bf16, None, errored_bt, kv_lens, selected, page_size=page_size
+        )
+        self.assertTrue(bool((errored_out == 0).all().item()))
+
+    def test_logical_locator_scratch_compiles_offline_sm100_and_sm103(self):
+        env = {k: v for k, v in os.environ.items() if k != "TRITON_INTERPRET"}
+        code = """
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+    _sparse_paged_online_split_kernel,
+)
+
+for arch in (100, 103):
+    target = GPUTarget("cuda", arch, 32)
+    for fp8 in (False, True):
+        cache_ty = "*fp8e4nv" if fp8 else "*bf16"
+        scale_ty = "*fp32" if fp8 else cache_ty
+        src = ASTSource(
+            fn=_sparse_paged_online_split_kernel,
+            signature={
+                "q_ptr": "*bf16",
+                "cache_ptr": cache_ty,
+                "cache_scale_ptr": scale_ty,
+                "scratch_ptr": cache_ty,
+                "scratch_scale_ptr": scale_ty,
+                "block_table_ptr": "*i32",
+                "kv_lens_ptr": "*i32",
+                "selected_ptr": "*i32",
+                "partial_ptr": "*fp32",
+                "stride_q_b": "i64",
+                "stride_q_h": "i64",
+                "stride_q_s": "i64",
+                "stride_cache_page": "i64",
+                "stride_cache_kv": "i64",
+                "stride_cache_h": "i64",
+                "stride_cache_token": "i64",
+                "stride_scale_page": "i64",
+                "stride_scale_kv": "i64",
+                "stride_scale_h": "i64",
+                "stride_scale_token": "i64",
+                "stride_bt_b": "i64",
+                "stride_bt_block": "i64",
+                "stride_len_b": "i64",
+                "stride_len_s": "i64",
+                "stride_sel_b": "i64",
+                "stride_sel_s": "i64",
+                "selected_width": "i32",
+                "max_blocks": "i32",
+                "cache_blocks": "i32",
+                "scratch_blocks": "i32",
+                "stride_scratch_page": "i64",
+                "stride_scratch_scale_page": "i64",
+            },
+            constexprs={
+                "HAS_COUNT": False,
+                "PHYSICAL_LOCATORS": False,
+                "SEPARATE_SCRATCH": True,
+                "FP8_CACHE": fp8,
+                "H_Q": 24,
+                "H_KV": 2,
+                "QUERY_LEN": 16,
+                "PAGE_SIZE": 128,
+                "D": 256,
+                "SCALE": 1.0 / 16.0,
+                "BLOCK_K": 64,
+                "NUM_SPLITS": 8,
+                "BLOCKS_PER_SPLIT": 5,
+            },
+        )
+        compiled = triton.compile(src, target=target)
+        assert compiled.asm["cubin"], f"SM{arch} fp8={fp8} missing cubin"
+"""
+        subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+    def test_forward_ragged_paged_stages_once_per_layer_and_chunks_by_cap(self):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            plan_prefill_host_chunks,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import (
+            SparseGqaFmhaImpl,
+        )
+
+        # Verify pure chunking planner.
+        self.assertEqual(plan_prefill_host_chunks([4, 4, 4], max_staging_pages=12), [(0, 3, 12)])
+        self.assertEqual(
+            plan_prefill_host_chunks([5, 5, 4, 2], max_staging_pages=8),
+            [(0, 1, 5), (1, 2, 5), (2, 4, 6)],
+        )
+        self.assertEqual(
+            plan_prefill_host_chunks([2, 15, 3], max_staging_pages=8),
+            [(0, 1, 2), (1, 2, 15), (2, 3, 3)],
+        )
+
+        # Build a 2-request continuation prefill with 16 queries each (previously 4 tiled calls!).
+        impl = SparseGqaFmhaImpl.__new__(SparseGqaFmhaImpl)
+        impl.is_prefill = True
+        impl.is_target_verify = False
+        impl.batch_invariant = False
+        impl.head_num = 4
+        impl.kv_head_num = 1
+        impl.head_dim = 16
+        impl.q_width = 64
+        impl.attn_configs = SimpleNamespace(indexer_topk=512)
+        impl.attn_inputs = SimpleNamespace(
+            is_cuda_graph=False,
+            prefix_lengths=torch.tensor([256, 256], dtype=torch.int32),
+            kv_cache_kernel_block_id=torch.tensor(
+                [[0, 0, 5, 0], [0, 0, 6, 0]], dtype=torch.int32
+            ),
+            qsa_host_pages=torch.zeros((2, 4, 32), dtype=torch.uint8),
+            qsa_host_row_generations=torch.tensor([11, 12], dtype=torch.int64),
+            qsa_host_row_errors=torch.zeros((2,), dtype=torch.int32),
+        )
+
+        stage_calls = []
+        attn_calls = []
+        tiled_calls = []
+
+        class _FakeReader:
+            queries = 8
+
+            def stage_prefill_chunk(self, kv_cache, **kwargs):
+                stage_calls.append((tuple(kwargs["device_table"].shape), kwargs["staging_capacity"]))
+                patched = kwargs["device_table"].clone()
+                scratch = (torch.zeros((1 + kwargs["staging_capacity"], 2, 1, 128, 16)), None)
+                return patched, scratch
+
+        impl._host_reader = _FakeReader()
+        impl._paged_kv_scale_args = lambda kv_cache: {}
+        impl._read_host_paged = lambda *a, **kw: (tiled_calls.append(1) or a[0])
+
+        req0 = SimpleNamespace(
+            start=0, end=16, prefix=256,
+            kv_lens=torch.full((1, 16), 272, dtype=torch.int32),
+            selected_indices=torch.zeros((1, 16, 8), dtype=torch.int32),
+        )
+        req1 = SimpleNamespace(
+            start=16, end=32, prefix=256,
+            kv_lens=torch.full((1, 16), 272, dtype=torch.int32),
+            selected_indices=torch.zeros((1, 16, 8), dtype=torch.int32),
+        )
+        plan = SimpleNamespace(
+            tokens=32,
+            page_size=128,
+            block_table=torch.tensor([[0, 0, 5, 0], [0, 0, 6, 0]], dtype=torch.int32),
+            requests=[req0, req1],
+        )
+        kv_cache = SimpleNamespace(kv_cache_base=torch.zeros((16, 2, 1, 128, 16), dtype=torch.bfloat16))
+        q = torch.randn((32, 64), dtype=torch.bfloat16)
+
+        def _fake_sparse_paged_gqa_attn(req_q, *args, **kwargs):
+            attn_calls.append((tuple(req_q.shape), kwargs.get("validate_selected"), kwargs.get("_scratch") is not None))
+            return torch.ones_like(req_q)
+
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha.sparse_paged_gqa_attn",
+            side_effect=_fake_sparse_paged_gqa_attn,
+        ):
+            out = impl._forward_ragged_paged(q, kv_cache, plan)
+
+        # Single stage call for BOTH requests combined (4 total prefix pages), ZERO tiled fallback,
+        # and ONE full-request attention call per request (query_len=16, NOT tile=8)!
+        self.assertEqual(stage_calls, [((2, 4), 4)])
+        self.assertEqual(tiled_calls, [])
+        self.assertEqual(
+            attn_calls,
+            [((1, 4, 16, 16), False, True), ((1, 4, 16, 16), False, True)],
+        )
+        self.assertEqual(tuple(out.shape), (32, 64))
+        self.assertTrue(bool((out == 1).all().item()))
+
+        # Now cap staging to 2 pages -> splits into 2 chunks of 1 request each, still ZERO tiled calls!
+        stage_calls.clear()
+        attn_calls.clear()
+        with patch.dict(os.environ, {"QWEN4_HISPARSE_PREFILL_STAGING_PAGES": "2"}):
+            with patch(
+                "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha.sparse_paged_gqa_attn",
+                side_effect=_fake_sparse_paged_gqa_attn,
+            ):
+                impl._forward_ragged_paged(q, kv_cache, plan)
+        self.assertEqual(stage_calls, [((1, 4), 2), ((1, 4), 2)])
+        self.assertEqual(tiled_calls, [])
+
+        # Cap staging to 1 page (< req prefix 2 pages) -> falls back cleanly to tiled reader!
+        stage_calls.clear()
+        attn_calls.clear()
+        with patch.dict(os.environ, {"QWEN4_HISPARSE_PREFILL_STAGING_PAGES": "1"}):
+            impl._forward_ragged_paged(q, kv_cache, plan)
+        self.assertEqual(stage_calls, [])
+        self.assertEqual(len(tiled_calls), 4)
+
+    def test_forward_ragged_paged_handles_none_req_prefix_and_uses_floor_sealed_pages(self):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import (
+            SparseGqaFmhaImpl,
+        )
+
+        impl = SparseGqaFmhaImpl.__new__(SparseGqaFmhaImpl)
+        impl.is_prefill = True
+        impl.is_target_verify = False
+        impl.batch_invariant = False
+        impl.head_num = 4
+        impl.kv_head_num = 1
+        impl.head_dim = 16
+        impl.q_width = 64
+        impl.attn_configs = SimpleNamespace(indexer_topk=512)
+        impl.attn_inputs = SimpleNamespace(
+            is_cuda_graph=False,
+            prefix_lengths=torch.tensor([130], dtype=torch.int32),
+            kv_cache_kernel_block_id=torch.tensor([[0, 7, 0, 0]], dtype=torch.int32),
+            qsa_host_pages=torch.zeros((1, 4, 32), dtype=torch.uint8),
+            qsa_host_row_generations=torch.tensor([21], dtype=torch.int64),
+            qsa_host_row_errors=torch.zeros((1,), dtype=torch.int32),
+        )
+
+        captured = []
+
+        class _CapturingReader:
+            queries = 8
+
+            def stage_prefill_chunk(self, kv_cache, **kwargs):
+                captured.append(
+                    (kwargs["prefix_pages"].tolist(), int(kwargs["staging_capacity"]))
+                )
+                return kwargs["device_table"].clone(), (
+                    torch.zeros((2, 2, 1, 128, 16), dtype=torch.bfloat16),
+                    None,
+                )
+
+        impl._host_reader = _CapturingReader()
+        impl._paged_kv_scale_args = lambda kv_cache: {}
+
+        # Case 1: real IncrementalPrefillInputs with req.prefix=None (where plan.prefixes_host
+        # returns (None,)!) + unaligned prefixes_device=[130], page_size=128 -> MUST fall back to
+        # prefixes_device and floor to 1 sealed Host page (NOT crash on int(None) or ceil=2!).
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import (
+            IncrementalPrefillInputs,
+            PrefillRequest,
+        )
+
+        req_none = PrefillRequest(
+            start=0,
+            end=4,
+            kv_lens=torch.full((1, 4), 134, dtype=torch.int32),
+            selected_indices=torch.zeros((1, 4, 8), dtype=torch.int32),
+            prefix=None,
+        )
+        plan_none = IncrementalPrefillInputs(
+            batch=1,
+            tokens=4,
+            block_table=torch.tensor([[0, 7, 0, 0]], dtype=torch.int32),
+            page_size=128,
+            requests=(req_none,),
+            selected_indices=torch.zeros((4, 8), dtype=torch.int32),
+            prefixes_device=torch.tensor([130], dtype=torch.int32),
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+        )
+        self.assertEqual(plan_none.prefixes_host, (None,))
+        kv_cache = SimpleNamespace(
+            kv_cache_base=torch.zeros((16, 2, 1, 128, 16), dtype=torch.bfloat16)
+        )
+        q = torch.randn((4, 64), dtype=torch.bfloat16)
+
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha.sparse_paged_gqa_attn",
+            side_effect=lambda req_q, *a, **kw: torch.zeros_like(req_q),
+        ):
+            impl._forward_ragged_paged(q, kv_cache, plan_none)
+        self.assertEqual(captured, [([1], 1)])
+
+        # Case 2: explicit unaligned req.prefix=130 without prefixes_device -> ALSO floors to 1!
+        captured.clear()
+        req_unaligned = SimpleNamespace(
+            start=0,
+            end=4,
+            prefix=130,
+            kv_lens=torch.full((1, 4), 134, dtype=torch.int32),
+            selected_indices=torch.zeros((1, 4, 8), dtype=torch.int32),
+        )
+        plan_unaligned = SimpleNamespace(
+            tokens=4,
+            page_size=128,
+            block_table=torch.tensor([[0, 7, 0, 0]], dtype=torch.int32),
+            requests=[req_unaligned],
+        )
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha.sparse_paged_gqa_attn",
+            side_effect=lambda req_q, *a, **kw: torch.zeros_like(req_q),
+        ):
+            impl._forward_ragged_paged(q, kv_cache, plan_unaligned)
+        self.assertEqual(captured, [([1], 1)])
+
+
 if __name__ == "__main__":
     unittest.main()

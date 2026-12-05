@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstring>
 #include <numeric>
 #include <unordered_set>
 #include <vector>
@@ -573,6 +574,140 @@ TEST(QsaHostGatherContractTest, InvalidDestinationHotPagesAndOutOfRangeSlotFailC
     EXPECT_EQ(h.status[0], HostGatherStatus::INVALID);
     for (int32_t loc : h.locators) {
         EXPECT_EQ(loc, -1);
+    }
+}
+
+TEST(QsaHostGatherContractTest, StagePrefillHostPagesStagesOnceCopiesBitExactAndFailsClosed) {
+    constexpr int32_t kBatch         = 3;
+    constexpr int32_t kCols          = 5;
+    constexpr int32_t kPageTokens    = 16;
+    constexpr int32_t kAtomTokens    = 4;
+    constexpr int32_t kKvPlanes      = 2;
+    constexpr int32_t kKvRowBytes    = 16;  // 16B aligned
+    constexpr int32_t kScaleRowBytes = 4;
+    constexpr int32_t kResidentPages = 100;
+    constexpr int32_t kStagingCap    = 6;
+    constexpr size_t  kKvPageBytes   = static_cast<size_t>(kKvPlanes) * kPageTokens * kKvRowBytes;
+    constexpr size_t  kScaleBytes    = static_cast<size_t>(kKvPlanes) * kPageTokens * kScaleRowBytes;
+    constexpr size_t  kRecordBytes   = kKvPageBytes + kScaleBytes;
+
+    // 16B aligned host records (1 per (row, col)) and staging buffers (1 dummy + kStagingCap).
+    alignas(16) std::array<uint8_t, kBatch * kCols * kRecordBytes> host_mem{};
+    for (int32_t r = 0; r < kBatch; ++r) {
+        for (int32_t c = 0; c < kCols; ++c) {
+            uint8_t* rec = host_mem.data() + static_cast<size_t>(r * kCols + c) * kRecordBytes;
+            for (size_t b = 0; b < kKvPageBytes; ++b) {
+                rec[b] = static_cast<uint8_t>((r * 53 + c * 17 + b) & 0xFF);
+            }
+            for (size_t b = 0; b < kScaleBytes; ++b) {
+                rec[kKvPageBytes + b] = static_cast<uint8_t>((0xA0 + r * 7 + c * 3 + b) & 0xFF);
+            }
+        }
+    }
+    alignas(16) std::array<uint8_t, (1 + kStagingCap) * kKvPageBytes> staging_kv{};
+    alignas(16) std::array<uint8_t, (1 + kStagingCap) * kScaleBytes>  staging_scale{};
+    staging_kv.fill(0xEE);
+    staging_scale.fill(0xDD);
+
+    // Row 0: mixed prefix_pages=4 -> col 0 resident (11), cols 1,2 host, col 3 resident (12), col 4 active write (13).
+    // Row 1: stale host page at col 1 -> must fail closed (row_errors[1] == STALE, patched[1,:] == 0).
+    // Row 2: all-host prefix_pages=2 -> cols 0,1 host, col 2 active write (21).
+    std::vector<int32_t> device_table{
+        11, 0,  0,  12, 13,
+        0,  0,  20, 0,  0,
+        0,  0,  21, 0,  0,
+    };
+    std::vector<uint64_t> expected_gens{101, 102, 103};
+    std::vector<int32_t>  prefix_pages{4, 2, 2};
+    std::vector<int32_t>  row_errors{0, 0, 0};
+    std::vector<int32_t>  patched_table(kBatch * kCols, -1);
+    std::vector<int32_t>  stage_jobs(kStagingCap * 3, -1);
+    int32_t               staging_counter = -1;
+    std::array<uint64_t, kHostGatherCounterCount> counters{};
+
+    std::vector<HostGatherPage> pages(kBatch * kCols);
+    for (int32_t r = 0; r < kBatch; ++r) {
+        for (int32_t c = 0; c < kCols; ++c) {
+            auto& p = pages[static_cast<size_t>(r * kCols + c)];
+            p.mapped_record        = host_mem.data() + static_cast<size_t>(r * kCols + c) * kRecordBytes;
+            p.generation           = static_cast<uint64_t>(1000 + r * kCols + c);
+            p.payload_bytes        = kRecordBytes;
+            p.directory_generation = expected_gens[r];
+        }
+    }
+    // Corrupt Row 1 col 1 directory_generation -> STALE!
+    pages[1 * kCols + 1].directory_generation = 9999;
+
+    HostGatherPlane kv_plane{staging_kv.data(), 0, kKvPageBytes, kKvRowBytes, staging_kv.size()};
+    HostGatherPlane scale_plane{staging_scale.data(), kKvPageBytes, kScaleBytes, kScaleRowBytes, staging_scale.size()};
+    PrefillHostStagePlan plan{};
+    plan.device_table         = device_table.data();
+    plan.pages                = pages.data();
+    plan.expected_generations = expected_gens.data();
+    plan.prefix_pages         = prefix_pages.data();
+    plan.row_errors           = row_errors.data();
+    plan.patched_table        = patched_table.data();
+    plan.staging_counter      = &staging_counter;
+    plan.stage_jobs           = stage_jobs.data();
+    plan.counters             = counters.data();
+    plan.batch                = kBatch;
+    plan.page_columns         = kCols;
+    plan.page_tokens          = kPageTokens;
+    plan.atom_tokens          = kAtomTokens;
+    plan.resident_pages       = kResidentPages;
+    plan.staging_capacity     = kStagingCap;
+    plan.kv_planes            = kKvPlanes;
+
+    ASSERT_TRUE(stagePrefillHostPagesCpu(plan, kv_plane, scale_plane));
+    EXPECT_EQ(row_errors[0], 0);
+    EXPECT_EQ(row_errors[1], static_cast<int32_t>(HostGatherStatus::STALE));
+    EXPECT_EQ(row_errors[2], 0);
+    // Exactly 4 missing pages staged (Row 0 cols 1,2 + Row 2 cols 0,1); Row 1 consumed 0 slots.
+    EXPECT_EQ(staging_counter, 4);
+
+    // Row 0 patched table preserves resident cols 0,3,4 and stages cols 1,2 into virtual slots 101,102.
+    EXPECT_EQ(patched_table[0], 11);
+    EXPECT_EQ(patched_table[1], kResidentPages + 1);
+    EXPECT_EQ(patched_table[2], kResidentPages + 2);
+    EXPECT_EQ(patched_table[3], 12);
+    EXPECT_EQ(patched_table[4], 13);
+    // Row 1 fail-closed: all zeros.
+    for (int32_t c = 0; c < kCols; ++c) {
+        EXPECT_EQ(patched_table[1 * kCols + c], 0);
+    }
+    // Row 2 stages cols 0,1 into virtual slots 103,104 and preserves active write col 2.
+    EXPECT_EQ(patched_table[2 * kCols + 0], kResidentPages + 3);
+    EXPECT_EQ(patched_table[2 * kCols + 1], kResidentPages + 4);
+    EXPECT_EQ(patched_table[2 * kCols + 2], 21);
+    EXPECT_EQ(patched_table[2 * kCols + 3], 0);
+
+    // Bit-exact verification of every staged KV + scale page, and dummy slot 0 untouched.
+    for (size_t b = 0; b < kKvPageBytes; ++b) {
+        EXPECT_EQ(staging_kv[b], 0xEE);
+    }
+    const std::array<std::pair<int32_t, int32_t>, 4> expected_sources{{{0, 1}, {0, 2}, {2, 0}, {2, 1}}};
+    for (int32_t slot = 0; slot < 4; ++slot) {
+        const auto [r, c] = expected_sources[slot];
+        const uint8_t* src = host_mem.data() + static_cast<size_t>(r * kCols + c) * kRecordBytes;
+        const uint8_t* dst_kv = staging_kv.data() + static_cast<size_t>(1 + slot) * kKvPageBytes;
+        const uint8_t* dst_sc = staging_scale.data() + static_cast<size_t>(1 + slot) * kScaleBytes;
+        EXPECT_EQ(std::memcmp(src, dst_kv, kKvPageBytes), 0);
+        EXPECT_EQ(std::memcmp(src + kKvPageBytes, dst_sc, kScaleBytes), 0);
+    }
+    // Counters: 2 resident prefix pages (Row 0 cols 0,3) = 8 atoms; 4 staged pages = 16 atoms.
+    EXPECT_EQ(counters[kCounterResidentHits], 8u);
+    EXPECT_EQ(counters[kCounterHostMisses], 16u);
+    EXPECT_EQ(counters[kCounterHostMissBytes], 4u * kRecordBytes);
+
+    // Overflow test: staging_capacity=1 fails Row 0 closed when 2 pages are missing.
+    row_errors.assign(kBatch, 0);
+    patched_table.assign(kBatch * kCols, -1);
+    plan.batch            = 1;
+    plan.staging_capacity = 1;
+    ASSERT_TRUE(stagePrefillHostPagesCpu(plan, kv_plane, scale_plane));
+    EXPECT_EQ(row_errors[0], static_cast<int32_t>(HostGatherStatus::INVALID));
+    for (int32_t c = 0; c < kCols; ++c) {
+        EXPECT_EQ(patched_table[c], 0);
     }
 }
 

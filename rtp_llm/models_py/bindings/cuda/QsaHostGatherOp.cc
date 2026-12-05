@@ -308,6 +308,108 @@ private:
     at::Tensor  counters_;
 };
 
+void stageQsaPrefillHostPages(const at::Tensor& device_table,
+                              const at::Tensor& pages,
+                              const at::Tensor& expected_generations,
+                              const at::Tensor& prefix_pages,
+                              const at::Tensor& row_errors,
+                              const at::Tensor& staging_kv,
+                              const std::optional<at::Tensor>& staging_scale,
+                              const at::Tensor& patched_table,
+                              const at::Tensor& staging_counter,
+                              const at::Tensor& stage_jobs,
+                              const std::optional<at::Tensor>& counters,
+                              int32_t heads,
+                              int32_t head_dim,
+                              int32_t page_tokens,
+                              int32_t atom_tokens,
+                              size_t kv_host_offset,
+                              size_t scale_host_offset,
+                              int32_t resident_pages) {
+    TORCH_CHECK(device_table.defined() && device_table.is_cuda() && device_table.dim() == 2,
+                "QSA prefill staging requires a 2D CUDA device_table");
+    const auto    device  = device_table.device();
+    const int64_t batch64 = device_table.size(0);
+    const int64_t cols64  = device_table.size(1);
+    constexpr auto max_i32 = std::numeric_limits<int32_t>::max();
+    TORCH_CHECK(batch64 >= 0 && batch64 <= max_i32 && cols64 > 0 && cols64 <= max_i32 && heads > 0
+                    && heads <= max_i32 / 2 && head_dim > 0 && head_dim <= max_i32 / 2 && page_tokens > 0
+                    && atom_tokens > 0 && page_tokens % atom_tokens == 0 && resident_pages > 0,
+                "Invalid QSA prefill staging geometry");
+    const auto batch   = static_cast<int32_t>(batch64);
+    const auto columns = static_cast<int32_t>(cols64);
+    if (batch == 0) {
+        return;
+    }
+
+    checkTensor(device_table, device, at::kInt, {batch, columns});
+    checkTensor(pages, device, at::kByte, {batch, columns, sizeof(HostGatherPage)});
+    checkTensor(expected_generations, device, at::kLong, {batch});
+    checkTensor(prefix_pages, device, at::kInt, {batch});
+    checkTensor(row_errors, device, at::kInt, {batch});
+    checkTensor(patched_table, device, at::kInt, {batch, columns});
+    checkTensor(staging_counter, device, at::kInt, {1});
+    TORCH_CHECK(pages.storage_offset() % alignof(HostGatherPage) == 0,
+                "QSA prefill staging host page descriptors are misaligned");
+
+    TORCH_CHECK(staging_kv.defined() && staging_kv.device() == device
+                    && (staging_kv.scalar_type() == at::kBFloat16 || staging_kv.scalar_type() == at::kFloat8_e4m3fn)
+                    && staging_kv.dim() == 2 && staging_kv.size(0) >= 2 && staging_kv.stride(1) == 1
+                    && staging_kv.size(0) <= max_i32 / page_tokens - resident_pages,
+                "Invalid QSA prefill staging KV pool");
+    const auto staging_capacity = static_cast<int32_t>(staging_kv.size(0) - 1);
+    checkTensor(stage_jobs, device, at::kInt, {staging_capacity, 3});
+    if (counters.has_value()) {
+        checkTensor(*counters, device, at::kLong, {kHostGatherCounterCount});
+    }
+
+    const auto kv_width = int64_t{2} * heads * page_tokens;
+    TORCH_CHECK(kv_width <= std::numeric_limits<int64_t>::max() / head_dim && staging_kv.size(1) >= kv_width * head_dim
+                    && staging_kv.stride(0) >= kv_width * head_dim,
+                "QSA prefill staging requires packed HND KV");
+    const auto elem_size = static_cast<int32_t>(staging_kv.element_size());
+    HostGatherPlane kv_plane{static_cast<uint8_t*>(staging_kv.data_ptr()),
+                             kv_host_offset,
+                             static_cast<size_t>(staging_kv.stride(0)) * elem_size,
+                             head_dim * elem_size,
+                             bytesFromTensorAddress(staging_kv)};
+    HostGatherPlane scale_plane{};
+    if (staging_kv.scalar_type() == at::kFloat8_e4m3fn) {
+        TORCH_CHECK(staging_scale && staging_scale->defined() && staging_scale->device() == device
+                        && staging_scale->scalar_type() == at::kFloat && staging_scale->dim() == 2
+                        && staging_scale->size(0) == staging_kv.size(0) && staging_scale->size(1) >= kv_width
+                        && staging_scale->stride(1) == 1 && staging_scale->stride(0) >= kv_width,
+                    "QSA prefill staging requires packed FP32 K and V scales for FP8");
+        scale_plane = {static_cast<uint8_t*>(staging_scale->data_ptr()),
+                       scale_host_offset,
+                       static_cast<size_t>(staging_scale->stride(0)) * sizeof(float),
+                       sizeof(float),
+                       bytesFromTensorAddress(*staging_scale)};
+    }
+
+    PrefillHostStagePlan plan{};
+    plan.device_table         = device_table.const_data_ptr<int32_t>();
+    plan.pages                = reinterpret_cast<const HostGatherPage*>(pages.const_data_ptr());
+    plan.expected_generations = reinterpret_cast<const uint64_t*>(expected_generations.const_data_ptr<int64_t>());
+    plan.prefix_pages         = prefix_pages.const_data_ptr<int32_t>();
+    plan.row_errors           = row_errors.data_ptr<int32_t>();
+    plan.patched_table        = patched_table.data_ptr<int32_t>();
+    plan.staging_counter      = staging_counter.data_ptr<int32_t>();
+    plan.stage_jobs           = stage_jobs.data_ptr<int32_t>();
+    plan.counters             = counters.has_value() ? reinterpret_cast<uint64_t*>(counters->data_ptr<int64_t>()) : nullptr;
+    plan.batch                = batch;
+    plan.page_columns         = columns;
+    plan.page_tokens          = page_tokens;
+    plan.atom_tokens          = atom_tokens;
+    plan.resident_pages       = resident_pages;
+    plan.staging_capacity     = staging_capacity;
+    plan.kv_planes            = heads * 2;
+
+    c10::cuda::CUDAGuard guard(device);
+    C10_CUDA_CHECK(stagePrefillHostPages(plan, kv_plane, scale_plane,
+                                         at::cuda::getCurrentCUDAStream(device.index()).stream()));
+}
+
 }  // namespace
 
 void registerPyQsaHostGather(py::module& module) {
@@ -341,6 +443,27 @@ void registerPyQsaHostGather(py::module& module) {
         .def_property_readonly("status", &QsaHostGatherWorkspace::status)
         .def_property_readonly("host_atom_counts", &QsaHostGatherWorkspace::hostAtomCounts)
         .def_property_readonly("counters", &QsaHostGatherWorkspace::counters);
+
+    module.def("stage_qsa_prefill_host_pages",
+               &stageQsaPrefillHostPages,
+               py::arg("device_table"),
+               py::arg("pages"),
+               py::arg("expected_generations"),
+               py::arg("prefix_pages"),
+               py::arg("row_errors"),
+               py::arg("staging_kv"),
+               py::arg("staging_scale"),
+               py::arg("patched_table"),
+               py::arg("staging_counter"),
+               py::arg("stage_jobs"),
+               py::arg("counters"),
+               py::arg("heads"),
+               py::arg("head_dim"),
+               py::arg("page_tokens"),
+               py::arg("atom_tokens"),
+               py::arg("kv_host_offset"),
+               py::arg("scale_host_offset"),
+               py::arg("resident_pages"));
 }
 
 }  // namespace rtp_llm

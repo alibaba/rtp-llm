@@ -28,6 +28,7 @@ def _validate_sparse_paged_indices(
     *,
     page_size: int,
     cache_blocks: int,
+    scratch_blocks: int = 0,
 ) -> None:
     """Check paged reads with one device-to-host verdict on valid inputs."""
     table_width = int(block_table.shape[1])
@@ -47,7 +48,11 @@ def _validate_sparse_paged_indices(
             safe_logical_blocks.to(torch.long),
         )
         invalid_missing = (selected >= 0) & (physical <= 0)
-        invalid_pool = (selected >= 0) & (physical >= cache_blocks)
+        total_blocks = cache_blocks + scratch_blocks
+        invalid_pool = (selected >= 0) & (
+            (physical >= total_blocks)
+            | ((scratch_blocks > 0) & (physical == cache_blocks))
+        )
         invalid_selection = (
             invalid_negative
             | invalid_visible
@@ -76,7 +81,7 @@ def _validate_sparse_paged_indices(
             raise ValueError("selected index resolves to an unallocated cache block")
         max_physical = int(physical.masked_fill(selected < 0, 0).max().item())
         raise ValueError(
-            f"block table physical id {max_physical} exceeds cache blocks {cache_blocks}"
+            f"block table physical id {max_physical} exceeds cache blocks {cache_blocks + scratch_blocks}"
         )
 
 
@@ -211,7 +216,8 @@ def _sparse_paged_online_split_kernel(
                 candidate
                 & (logical < max_blocks)
                 & (physical > 0)
-                & (physical < cache_blocks)
+                & (physical < cache_blocks + scratch_blocks)
+                & ((scratch_blocks == 0) | (physical != cache_blocks))
             )
         cache_row = (
             kv_head * stride_cache_h
@@ -440,8 +446,6 @@ def sparse_paged_gqa_attn(
         raise ValueError("block_table must contain at least one logical block")
     if _physical_locators != (_output_workspace is not None):
         raise ValueError("QSA direct locators and fixed attention workspace must be provided together")
-    if _scratch is not None and not _physical_locators:
-        raise ValueError("A QSA scratch pool requires physical locators")
     scratch_blocks = 0
     scratch_kv = kv_cache
     scratch_scale = scale_pointer
@@ -525,6 +529,7 @@ def sparse_paged_gqa_attn(
             selected[..., :-1] if selected_has_count else selected,
             page_size=page_size,
             cache_blocks=cache_blocks,
+            scratch_blocks=scratch_blocks,
         )
 
     q = q.contiguous()
@@ -561,6 +566,7 @@ def sparse_paged_gqa_attn(
     if (
         splits is None
         and not _physical_locators
+        and _scratch is None
         and query_len >= 16
         and head_dim == 256
         and kv_heads in (1, 2)

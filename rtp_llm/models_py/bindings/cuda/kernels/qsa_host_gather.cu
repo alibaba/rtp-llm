@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -954,6 +955,323 @@ cudaError_t resolveAndGatherHostAtoms(HostGatherPlan plan,
         return status;
     }
     return launchCompactCopy(plan, kv, scale, stream);
+}
+
+namespace {
+
+bool validPrefillStage(const PrefillHostStagePlan& plan, const HostGatherPlane& kv, const HostGatherPlane& scale) {
+    constexpr auto max_i32 = std::numeric_limits<int32_t>::max();
+    if (plan.batch < 0 || plan.page_columns <= 0 || plan.page_tokens <= 0 || plan.atom_tokens <= 0
+        || plan.page_tokens % plan.atom_tokens != 0 || plan.resident_pages <= 0 || plan.staging_capacity <= 0
+        || plan.kv_planes <= 0 || !plan.device_table || !plan.pages || !plan.expected_generations || !plan.prefix_pages
+        || !plan.row_errors || !plan.patched_table || !plan.staging_counter || !plan.stage_jobs
+        || plan.staging_capacity > max_i32 - 1 - plan.resident_pages
+        || plan.resident_pages + 1 + plan.staging_capacity > max_i32 / plan.page_tokens) {
+        return false;
+    }
+    HostGatherPlan geometry{};
+    geometry.page_tokens  = plan.page_tokens;
+    geometry.kv_planes    = plan.kv_planes;
+    geometry.scratch_base = plan.resident_pages;
+    geometry.device_pages = plan.resident_pages + 1 + plan.staging_capacity;
+    return validHostGatherPlane(kv, geometry, 16)
+           && (!scale.device_base || validHostGatherPlane(scale, geometry, 4));
+}
+
+template<class Unit>
+__device__ __forceinline__ void copyFullPageWarp(int32_t kv_planes,
+                                                 int32_t page_tokens,
+                                                 const HostGatherPlane& plane,
+                                                 const uint8_t* record,
+                                                 int32_t slot,
+                                                 int lane) {
+    const auto* source = reinterpret_cast<const Unit*>(record + plane.host_offset);
+    auto*       dest =
+        reinterpret_cast<Unit*>(plane.device_base + static_cast<size_t>(1 + slot) * plane.device_page_stride);
+    const size_t total_units =
+        static_cast<size_t>(kv_planes) * static_cast<size_t>(page_tokens) * plane.bytes_per_head_token / sizeof(Unit);
+    for (size_t u = static_cast<size_t>(lane); u < total_units; u += 32) {
+        __stcg(dest + u, __ldcg(source + u));
+    }
+}
+
+__global__ void planPrefillHostStages(PrefillHostStagePlan plan, HostGatherPlane kv, HostGatherPlane scale) {
+    const int32_t row = blockIdx.x;
+    const int32_t tid = threadIdx.x;
+    const int32_t C   = plan.page_columns;
+    const size_t  row_base = static_cast<size_t>(row) * static_cast<size_t>(C);
+
+    const int32_t  init_err     = plan.row_errors[row];
+    const int32_t  pref_pages   = plan.prefix_pages[row];
+    const uint64_t expected_gen = plan.expected_generations[row];
+
+    __shared__ int s_row_err;
+    __shared__ int s_resident_pages;
+    __shared__ int s_staged_pages;
+    if (tid == 0) {
+        int err = init_err;
+        if (pref_pages < 0 || pref_pages > C) {
+            err = max(err, static_cast<int>(HostGatherStatus::INVALID));
+        }
+        s_row_err        = err;
+        s_resident_pages = 0;
+        s_staged_pages   = 0;
+    }
+    __syncthreads();
+
+    if (s_row_err != 0) {
+        if (tid == 0 && s_row_err != init_err) {
+            atomicMax(&plan.row_errors[row], s_row_err);
+        }
+        for (int32_t col = tid; col < C; col += blockDim.x) {
+            plan.patched_table[row_base + col] = 0;
+        }
+        return;
+    }
+
+    // Pass 1: fail-closed validation before claiming any staging slots.
+    for (int32_t col = tid; col < C; col += blockDim.x) {
+        const int32_t dev = plan.device_table[row_base + col];
+        if (dev < -1 || dev >= plan.resident_pages) {
+            atomicMax(&s_row_err, static_cast<int>(HostGatherStatus::INVALID));
+            continue;
+        }
+        if (col < pref_pages && dev <= 0) {
+            const auto st = validatePrefillHostSourcePage(
+                plan.pages[row_base + col], expected_gen, plan.page_tokens, plan.kv_planes, kv, scale);
+            if (st != HostGatherStatus::READY) {
+                atomicMax(&s_row_err, static_cast<int>(st));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_row_err != 0) {
+        if (tid == 0) {
+            atomicMax(&plan.row_errors[row], s_row_err);
+        }
+        for (int32_t col = tid; col < C; col += blockDim.x) {
+            plan.patched_table[row_base + col] = 0;
+        }
+        return;
+    }
+
+    // Pass 2: claim unique staging slots for missing Host pages and emit patched block table.
+    for (int32_t col = tid; col < C; col += blockDim.x) {
+        const int32_t dev = plan.device_table[row_base + col];
+        if (col < pref_pages && dev <= 0) {
+            const int32_t slot = atomicAdd(plan.staging_counter, 1);
+            if (slot >= 0 && slot < plan.staging_capacity) {
+                const size_t job_idx        = static_cast<size_t>(slot) * 3u;
+                plan.stage_jobs[job_idx]    = row;
+                plan.stage_jobs[job_idx + 1] = col;
+                plan.stage_jobs[job_idx + 2] = slot;
+                plan.patched_table[row_base + col] = plan.resident_pages + 1 + slot;
+                atomicAdd(&s_staged_pages, 1);
+            } else {
+                atomicMax(&s_row_err, static_cast<int>(HostGatherStatus::INVALID));
+                plan.patched_table[row_base + col] = 0;
+            }
+        } else {
+            plan.patched_table[row_base + col] = (dev > 0) ? dev : 0;
+            if (col < pref_pages && dev > 0) {
+                atomicAdd(&s_resident_pages, 1);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_row_err != 0) {
+        if (tid == 0) {
+            atomicMax(&plan.row_errors[row], s_row_err);
+        }
+        for (int32_t col = tid; col < C; col += blockDim.x) {
+            plan.patched_table[row_base + col] = 0;
+        }
+        return;
+    }
+
+    if (tid == 0 && plan.counters != nullptr) {
+        const uint64_t atoms_per_page = static_cast<uint64_t>(plan.page_tokens / plan.atom_tokens);
+        const uint64_t row_bytes = static_cast<uint64_t>(kv.bytes_per_head_token)
+                                   + (scale.device_base ? static_cast<uint64_t>(scale.bytes_per_head_token) : 0ULL);
+        const uint64_t page_bytes =
+            static_cast<uint64_t>(plan.page_tokens) * static_cast<uint64_t>(plan.kv_planes) * row_bytes;
+        if (s_resident_pages > 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&plan.counters[kCounterResidentHits]),
+                      static_cast<unsigned long long>(static_cast<uint64_t>(s_resident_pages) * atoms_per_page));
+        }
+        if (s_staged_pages > 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&plan.counters[kCounterHostMisses]),
+                      static_cast<unsigned long long>(static_cast<uint64_t>(s_staged_pages) * atoms_per_page));
+            atomicAdd(reinterpret_cast<unsigned long long*>(&plan.counters[kCounterHostMissBytes]),
+                      static_cast<unsigned long long>(static_cast<uint64_t>(s_staged_pages) * page_bytes));
+        }
+    }
+}
+
+__global__ void copyStagedPrefillPages(PrefillHostStagePlan plan, HostGatherPlane kv, HostGatherPlane scale) {
+    const int32_t total_jobs = min(*plan.staging_counter, plan.staging_capacity);
+    if (total_jobs <= 0) {
+        return;
+    }
+    const int32_t warp_id      = threadIdx.x / 32;
+    const int32_t lane         = threadIdx.x % 32;
+    const int32_t global_warp  = blockIdx.x * kCopyWarps + warp_id;
+    const int32_t total_warps  = gridDim.x * kCopyWarps;
+    const size_t  page_columns = static_cast<size_t>(plan.page_columns);
+
+    for (int32_t job = global_warp; job < total_jobs; job += total_warps) {
+        const size_t  job_idx = static_cast<size_t>(job) * 3u;
+        const int32_t row     = plan.stage_jobs[job_idx];
+        const int32_t col     = plan.stage_jobs[job_idx + 1];
+        const int32_t slot    = plan.stage_jobs[job_idx + 2];
+        if (row < 0 || row >= plan.batch || plan.row_errors[row] != 0 || slot < 0 || slot >= plan.staging_capacity) {
+            continue;
+        }
+        const auto* record = plan.pages[static_cast<size_t>(row) * page_columns + static_cast<size_t>(col)].mapped_record;
+        copyFullPageWarp<uint4>(plan.kv_planes, plan.page_tokens, kv, record, slot, lane);
+        if (scale.device_base != nullptr) {
+            copyFullPageWarp<uint32_t>(plan.kv_planes, plan.page_tokens, scale, record, slot, lane);
+        }
+    }
+}
+
+}  // namespace
+
+bool stagePrefillHostPagesCpu(const PrefillHostStagePlan& plan,
+                              const HostGatherPlane& kv,
+                              const HostGatherPlane& scale) {
+    if (plan.batch == 0) {
+        return true;
+    }
+    if (!validPrefillStage(plan, kv, scale)) {
+        return false;
+    }
+    *plan.staging_counter = 0;
+    const int32_t  C              = plan.page_columns;
+    const uint64_t atoms_per_page = static_cast<uint64_t>(plan.page_tokens / plan.atom_tokens);
+    const size_t   kv_page_bytes =
+        static_cast<size_t>(plan.kv_planes) * static_cast<size_t>(plan.page_tokens) * kv.bytes_per_head_token;
+    const size_t scale_page_bytes =
+        scale.device_base
+            ? static_cast<size_t>(plan.kv_planes) * static_cast<size_t>(plan.page_tokens) * scale.bytes_per_head_token
+            : size_t{0};
+
+    for (int32_t row = 0; row < plan.batch; ++row) {
+        const size_t row_base = static_cast<size_t>(row) * static_cast<size_t>(C);
+        int32_t      row_err  = plan.row_errors[row];
+        const int32_t pref    = plan.prefix_pages[row];
+        if (pref < 0 || pref > C) {
+            row_err = std::max(row_err, static_cast<int32_t>(HostGatherStatus::INVALID));
+        }
+        if (row_err == 0) {
+            for (int32_t col = 0; col < C; ++col) {
+                const int32_t dev = plan.device_table[row_base + col];
+                if (dev < -1 || dev >= plan.resident_pages) {
+                    row_err = std::max(row_err, static_cast<int32_t>(HostGatherStatus::INVALID));
+                } else if (col < pref && dev <= 0) {
+                    const auto st = validatePrefillHostSourcePage(plan.pages[row_base + col],
+                                                                  plan.expected_generations[row],
+                                                                  plan.page_tokens,
+                                                                  plan.kv_planes,
+                                                                  kv,
+                                                                  scale);
+                    if (st != HostGatherStatus::READY) {
+                        row_err = std::max(row_err, static_cast<int32_t>(st));
+                    }
+                }
+            }
+        }
+        if (row_err != 0) {
+            plan.row_errors[row] = std::max(plan.row_errors[row], row_err);
+            std::fill_n(plan.patched_table + row_base, C, 0);
+            continue;
+        }
+
+        int32_t resident_count = 0;
+        int32_t staged_count   = 0;
+        for (int32_t col = 0; col < C; ++col) {
+            const int32_t dev = plan.device_table[row_base + col];
+            if (col < pref && dev <= 0) {
+                const int32_t slot = (*plan.staging_counter)++;
+                if (slot >= 0 && slot < plan.staging_capacity) {
+                    const size_t job_idx         = static_cast<size_t>(slot) * 3u;
+                    plan.stage_jobs[job_idx]     = row;
+                    plan.stage_jobs[job_idx + 1] = col;
+                    plan.stage_jobs[job_idx + 2] = slot;
+                    plan.patched_table[row_base + col] = plan.resident_pages + 1 + slot;
+                    ++staged_count;
+                } else {
+                    row_err = std::max(row_err, static_cast<int32_t>(HostGatherStatus::INVALID));
+                    plan.patched_table[row_base + col] = 0;
+                }
+            } else {
+                plan.patched_table[row_base + col] = (dev > 0) ? dev : 0;
+                if (col < pref && dev > 0) {
+                    ++resident_count;
+                }
+            }
+        }
+        if (row_err != 0) {
+            plan.row_errors[row] = std::max(plan.row_errors[row], row_err);
+            std::fill_n(plan.patched_table + row_base, C, 0);
+            continue;
+        }
+        if (plan.counters != nullptr) {
+            plan.counters[kCounterResidentHits] += static_cast<uint64_t>(resident_count) * atoms_per_page;
+            plan.counters[kCounterHostMisses] += static_cast<uint64_t>(staged_count) * atoms_per_page;
+            plan.counters[kCounterHostMissBytes] +=
+                static_cast<uint64_t>(staged_count) * static_cast<uint64_t>(kv_page_bytes + scale_page_bytes);
+        }
+    }
+
+    const int32_t total_jobs = std::min(*plan.staging_counter, plan.staging_capacity);
+    for (int32_t job = 0; job < total_jobs; ++job) {
+        const size_t  job_idx = static_cast<size_t>(job) * 3u;
+        const int32_t row     = plan.stage_jobs[job_idx];
+        const int32_t col     = plan.stage_jobs[job_idx + 1];
+        const int32_t slot    = plan.stage_jobs[job_idx + 2];
+        if (row < 0 || row >= plan.batch || plan.row_errors[row] != 0 || slot < 0 || slot >= plan.staging_capacity) {
+            continue;
+        }
+        const auto* record =
+            plan.pages[static_cast<size_t>(row) * static_cast<size_t>(C) + static_cast<size_t>(col)].mapped_record;
+        std::memcpy(kv.device_base + static_cast<size_t>(1 + slot) * kv.device_page_stride,
+                    record + kv.host_offset,
+                    kv_page_bytes);
+        if (scale.device_base != nullptr) {
+            std::memcpy(scale.device_base + static_cast<size_t>(1 + slot) * scale.device_page_stride,
+                        record + scale.host_offset,
+                        scale_page_bytes);
+        }
+    }
+    return true;
+}
+
+cudaError_t stagePrefillHostPages(const PrefillHostStagePlan& plan,
+                                  const HostGatherPlane& kv,
+                                  const HostGatherPlane& scale,
+                                  cudaStream_t stream) {
+    if (plan.batch == 0) {
+        return cudaSuccess;
+    }
+    if (!validPrefillStage(plan, kv, scale)) {
+        return cudaErrorInvalidValue;
+    }
+    auto err = cudaMemsetAsync(plan.staging_counter, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    planPrefillHostStages<<<plan.batch, kResolveThreads, 0, stream>>>(plan, kv, scale);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int64_t raw_blocks = (static_cast<int64_t>(plan.staging_capacity) + kCopyWarps - 1) / kCopyWarps;
+    const int     grid_blocks = static_cast<int>(std::min<int64_t>(std::max<int64_t>(1, raw_blocks), 128));
+    copyStagedPrefillPages<<<grid_blocks, kCopyThreads, 0, stream>>>(plan, kv, scale);
+    return cudaGetLastError();
 }
 
 }  // namespace rtp_llm::qsa

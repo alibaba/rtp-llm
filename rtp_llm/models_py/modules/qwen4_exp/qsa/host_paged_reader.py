@@ -769,3 +769,153 @@ class HostPagedReader:
             _scratch=(layer_kv, layer_scale),
         )
         return result[:, :, :live]
+
+    def stage_prefill_chunk(
+        self,
+        kv_cache,
+        *,
+        device_table: torch.Tensor,
+        host_pages: torch.Tensor,
+        expected_generations: torch.Tensor,
+        prefix_pages: torch.Tensor,
+        row_errors: torch.Tensor,
+        staging_capacity: int,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None]]:
+        """Stage all missing Host prefix pages for a continuation prefill chunk once per layer."""
+        from rtp_llm.ops.compute_ops import stage_qsa_prefill_host_pages
+
+        resident = kv_cache.kv_cache_base
+        if resident.shape[0] != self.resident_pages or resident.dtype != self.kv_dtype:
+            raise RuntimeError("QSA Host reader cache layout changed")
+        chunk_rows, columns = int(device_table.shape[0]), int(device_table.shape[1])
+        cap = max(1, int(staging_capacity))
+        staging = getattr(self, "_prefill_staging", None)
+        if (
+            staging is None
+            or staging.staging_capacity < cap
+            or staging.max_rows < chunk_rows
+            or staging.columns != columns
+            or staging.dtype != self.kv_dtype
+            or staging.device != self.device
+        ):
+            staging = PrefillHostStagingWorkspace(
+                max_rows=max(chunk_rows, staging.max_rows if staging is not None else 1),
+                columns=columns,
+                staging_capacity=max(cap, staging.staging_capacity if staging is not None else 1),
+                page_tokens=self.page_tokens,
+                kv_heads=self.kv_heads,
+                head_dim=self.head_dim,
+                dtype=self.kv_dtype,
+                device=self.device,
+            )
+            self._prefill_staging = staging
+        patched = staging.patched_table[:chunk_rows]
+        kv_offset, scale_offset = kv_cache.qsa_host_offsets
+        stage_qsa_prefill_host_pages(
+            device_table.contiguous(),
+            host_pages.contiguous(),
+            expected_generations.contiguous(),
+            prefix_pages.contiguous(),
+            row_errors,
+            staging.staging_kv_flat,
+            staging.staging_scale_flat,
+            patched,
+            staging.staging_counter,
+            staging.stage_jobs,
+            self.stats_counters,
+            self.kv_heads,
+            self.head_dim,
+            self.page_tokens,
+            self.atom_tokens,
+            kv_offset,
+            scale_offset,
+            self.resident_pages,
+        )
+        return patched, (staging.staging_kv, staging.staging_scale)
+
+
+DEFAULT_PREFILL_STAGING_MAX_PAGES = 512
+
+
+def prefill_staging_max_pages() -> int:
+    raw = os.environ.get("QWEN4_HISPARSE_PREFILL_STAGING_PAGES")
+    if raw:
+        val = int(raw)
+        if val > 0:
+            return val
+    return DEFAULT_PREFILL_STAGING_MAX_PAGES
+
+
+def plan_prefill_host_chunks(
+    prefix_page_counts: list[int],
+    max_staging_pages: int = DEFAULT_PREFILL_STAGING_MAX_PAGES,
+) -> list[tuple[int, int, int]]:
+    """Partition request rows into contiguous chunks fitting within max_staging_pages."""
+    if max_staging_pages <= 0:
+        raise ValueError(f"max_staging_pages must be positive, got {max_staging_pages}")
+    chunks: list[tuple[int, int, int]] = []
+    n = len(prefix_page_counts)
+    idx = 0
+    while idx < n:
+        p = max(0, int(prefix_page_counts[idx]))
+        if p > max_staging_pages:
+            chunks.append((idx, idx + 1, p))
+            idx += 1
+            continue
+        begin = idx
+        total = p
+        idx += 1
+        while idx < n:
+            nxt = max(0, int(prefix_page_counts[idx]))
+            if nxt > max_staging_pages or total + nxt > max_staging_pages:
+                break
+            total += nxt
+            idx += 1
+        chunks.append((begin, idx, total))
+    return chunks
+
+
+class PrefillHostStagingWorkspace:
+    """Transient per-forward staging buffer shared across all QSA layers during continuation prefill."""
+
+    def __init__(
+        self,
+        *,
+        max_rows: int,
+        columns: int,
+        staging_capacity: int,
+        page_tokens: int,
+        kv_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ):
+        self.max_rows = int(max_rows)
+        self.columns = int(columns)
+        self.staging_capacity = max(1, int(staging_capacity))
+        self.dtype = dtype
+        self.device = device
+        slots = 1 + self.staging_capacity
+        self.staging_kv = torch.empty(
+            (slots, 2, int(kv_heads), int(page_tokens), int(head_dim)),
+            dtype=dtype,
+            device=device,
+        )
+        self.staging_kv_flat = self.staging_kv.view(slots, -1)
+        if dtype == torch.float8_e4m3fn:
+            self.staging_scale = torch.empty(
+                (slots, 2, int(kv_heads), int(page_tokens)),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.staging_scale_flat = self.staging_scale.view(slots, -1)
+        else:
+            self.staging_scale = None
+            self.staging_scale_flat = None
+        self.patched_table = torch.empty(
+            (self.max_rows, self.columns), dtype=torch.int32, device=device
+        )
+        self.staging_counter = torch.empty((1,), dtype=torch.int32, device=device)
+        self.stage_jobs = torch.empty(
+            (self.staging_capacity, 3), dtype=torch.int32, device=device
+        )
