@@ -82,6 +82,16 @@ cc_test(
 )
 
 cc_test(
+    name = "mtp_draft_prefill_padding_offset_test",
+    srcs = ["mtp_draft_prefill_padding_offset_test.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cuda_graph:mtp_draft_prefill_padding_offset",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "cuda_graph_prepare_fill_rocm_test",
     srcs = ["cuda_graph_prepare_fill_test.cc"],
     copts = copts(),

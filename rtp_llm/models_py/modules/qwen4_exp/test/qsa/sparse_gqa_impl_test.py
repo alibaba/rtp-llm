@@ -131,6 +131,44 @@ class SparseGqaRoutingTest(unittest.TestCase):
                 impl.prepare_cuda_graph(impl.attn_inputs)
                 torch.testing.assert_close(captured, refreshed)
 
+    def test_draft_graph_mode_prepares_and_refreshes_padding_sentinel(self):
+        attn_configs, attn_inputs = _configs(is_prefill=True)
+        attn_inputs.is_cuda_graph = True
+        calls = []
+
+        class _SentinelRopeWriter:
+            def __init__(self, _configs):
+                pass
+
+            def prepare(self, inputs):
+                calls.append(("prepare", inputs))
+                return SimpleNamespace(kind="plain")
+
+            def prepare_with_padding_sentinel(self, inputs):
+                calls.append(("prepare_sentinel", inputs))
+                return SimpleNamespace(kind="sentinel")
+
+            def refresh_padding_sentinel_params(self, params, inputs):
+                calls.append(("refresh_sentinel", params.kind, inputs))
+
+        with patch.object(
+            sparse_gqa_impl, "FusedRopeKVCachePrefillOpQKVOut", _SentinelRopeWriter
+        ):
+            impl = SparseGqaFmhaImpl(attn_configs, attn_inputs)
+        self.assertEqual(impl.rope_params.kind, "plain")
+        impl.set_mtp_draft_mode(True)
+        sentinel_params = impl.rope_params
+        self.assertEqual(sentinel_params.kind, "sentinel")
+        # Repeated activation during capture must not reallocate sentinel tensors.
+        impl.set_mtp_draft_mode(True)
+        self.assertIs(impl.rope_params, sentinel_params)
+        impl.prepare_cuda_graph(attn_inputs)
+        self.assertEqual(
+            [c[0] for c in calls],
+            ["prepare", "prepare_sentinel", "refresh_sentinel"],
+        )
+        self.assertEqual(calls[2][1], "sentinel")
+
     def test_sparse_qwen4_prefill_routes_to_sparse_gqa(self):
         attn_configs, _ = _configs()
         self.assertEqual(_select_attention_impl_key(attn_configs), "sparse_gqa")

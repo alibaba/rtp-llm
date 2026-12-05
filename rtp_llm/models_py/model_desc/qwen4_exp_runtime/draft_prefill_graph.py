@@ -119,6 +119,20 @@ class DraftPrefillGraphReplay(Mapping):
                 "cu_kv_seqlens_device",
             ):
                 getattr(anchor, name).zero_()
+            padding_offset = getattr(anchor, "padding_offset", None)
+            if (
+                padding_offset is not None
+                and padding_offset.numel() == self.token_capacity
+            ):
+                sentinel_tgt = len(lengths) * lanes
+                sentinel_offsets = torch.arange(
+                    sentinel_tgt,
+                    sentinel_tgt - self.token_capacity,
+                    -1,
+                    dtype=padding_offset.dtype,
+                    device=padding_offset.device,
+                )
+                padding_offset.copy_(sentinel_offsets, non_blocking=True)
             for tag, impl in self.impls.items():
                 groups[tag].combo_position_ids.zero_()
                 impl.prepare_cuda_graph(groups[tag])

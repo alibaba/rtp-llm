@@ -3,6 +3,7 @@
 #include "rtp_llm/cpp/cuda_graph/combo_position_ids_validation.h"
 #include "rtp_llm/cpp/cuda_graph/prepared_attention_inputs_guard.h"
 #include "rtp_llm/cpp/cuda_graph/generation_prefill_cuda_graph_replay_metadata.h"
+#include "rtp_llm/cpp/cuda_graph/mtp_draft_prefill_padding_offset.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -454,6 +455,10 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
         forward_event_.synchronize();
+    } else if (usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+        // Async preparation can run on a different stream. Order its updates
+        // after the previous replay has consumed the same padding storage.
+        forward_event_.block(cuda_graph::graphGetCurrentStream());
     }
 
     struct GenerationPrefillPrepareCompletionGuard {
@@ -968,6 +973,41 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                         cu_seqlens[batch_idx + 1] = token_idx;
                         cumulative_padding += state.current_real_graph_seq_len - input_length;
                     }
+                } else if (usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+                    const bool live_input_lengths_on_cuda = inputs.attention_inputs.input_lengths.is_cuda();
+                    if (live_input_lengths_on_cuda && pending_host_mirror_d2h) {
+                        RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_mtp_input_lengths_d2h)");
+                        host_mirror_copy_event.synchronize();
+                        pending_host_mirror_d2h = false;
+                    }
+                    // Wait for the previous H2D copy from the reusable pinned
+                    // staging buffer before overwriting it on the host.
+                    mtp_draft_prefill_padding_offset_event_.synchronize();
+                    const auto& input_lengths_host = live_input_lengths_on_cuda ?
+                                                         py_model_inputs_.attention_inputs.input_lengths :
+                                                         inputs.attention_inputs.input_lengths;
+                    auto* padding_offset_host = mtp_draft_prefill_padding_offset_host_.data_ptr<int32_t>();
+                    RTP_LLM_CHECK_WITH_INFO(
+                        prepareMtpDraftPrefillPaddingOffset(input_lengths_host.data_ptr<int32_t>(),
+                                                            input_lengths_host.numel(),
+                                                            padding_offset_host,
+                                                            mtp_draft_prefill_padding_offset_host_.numel(),
+                                                            state.current_batch_size,
+                                                            selected_graph_batch_size,
+                                                            num_tokens_per_bs_,
+                                                            state.current_seq_len,
+                                                            state.current_real_graph_seq_len),
+                        "MTP draft prefill CUDA graph padding_offset metadata is inconsistent: "
+                        "live_batch=%d graph_batch=%d tokens_per_bs=%d live_tokens=%d bucket=%d",
+                        state.current_batch_size,
+                        selected_graph_batch_size,
+                        num_tokens_per_bs_,
+                        state.current_seq_len,
+                        state.current_real_graph_seq_len);
+                    optimizedCopyAsync(mtp_draft_prefill_padding_offset_host_,
+                                       py_model_inputs_.attention_inputs.padding_offset,
+                                       static_cast<size_t>(state.current_real_graph_seq_len) * sizeof(int32_t));
+                    mtp_draft_prefill_padding_offset_event_.record(cuda_graph::graphGetCurrentStream());
                 } else {
                     copyToHostMirror(inputs.attention_inputs.padding_offset,
                                      py_model_inputs_.attention_inputs.padding_offset,
@@ -1296,6 +1336,34 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
     }
     state.current_real_graph_seq_len = *it;
     state.current_batch_size         = inputs.attention_inputs.input_lengths.size(0);
+    if (isMtpDraftPrefillCudaGraph() && !usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+        auto       graph_it         = graph_instances_.find(state.current_real_graph_seq_len);
+        const bool has_packed_writer = graph_it != graph_instances_.end()
+                                       && graph_it->second.mem_hold_.attn_pyobj_.ptr() != nullptr
+                                       && !graph_it->second.mem_hold_.attn_pyobj_.is_none();
+        if (has_packed_writer) {
+            const auto&    input_lengths      = inputs.attention_inputs.input_lengths;
+            const bool     host_readable      = input_lengths.defined() && !input_lengths.is_cuda();
+            const int32_t* input_lengths_host = host_readable ? input_lengths.data_ptr<int32_t>() : nullptr;
+            const size_t   input_lengths_cap  = host_readable ? static_cast<size_t>(input_lengths.numel()) : 0;
+            if (!canRunPackedMtpDraftPrefillWithCapturedStride(input_lengths_host,
+                                                               input_lengths_cap,
+                                                               state.current_batch_size,
+                                                               num_tokens_per_bs_,
+                                                               state.current_seq_len,
+                                                               state.current_real_graph_seq_len)) {
+                if (observe_fallback) {
+                    RTP_LLM_LOG_DEBUG("packed MTP draft prefill CUDA graph fallback: "
+                                      "live_batch=%d live_tokens=%d bucket=%d tokens_per_bs=%d",
+                                      state.current_batch_size,
+                                      state.current_seq_len,
+                                      state.current_real_graph_seq_len,
+                                      num_tokens_per_bs_);
+                }
+                return false;
+            }
+        }
+    }
     if (isGenerationPrefillCudaGraph()) {
         state.real_request_count          = state.current_batch_size;
         state.real_token_count            = state.current_seq_len;
@@ -1747,9 +1815,15 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
     }
     // padding_offset [max_num_token_, int32] (for attention padding)
     const int64_t padding_offset_capacity =
-        isGenerationPrefillCudaGraph() ? max_num_token_ : static_cast<int64_t>(max_seq_len_) * max_bs_;
+        (isGenerationPrefillCudaGraph() || usesFixedCapacityMtpDraftPrefillCudaGraph()) ?
+            max_num_token_ :
+            static_cast<int64_t>(max_seq_len_) * max_bs_;
     if (isGenerationPrefillCudaGraph()) {
         generation_prefill_cuda_graph_padding_offset_host_ =
+            torch::zeros({padding_offset_capacity}, options_cpu_int32_).pin_memory();
+        inputs.attention_inputs.padding_offset = torch::zeros({padding_offset_capacity}, options_cuda_int32_);
+    } else if (usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+        mtp_draft_prefill_padding_offset_host_ =
             torch::zeros({padding_offset_capacity}, options_cpu_int32_).pin_memory();
         inputs.attention_inputs.padding_offset = torch::zeros({padding_offset_capacity}, options_cuda_int32_);
     } else {

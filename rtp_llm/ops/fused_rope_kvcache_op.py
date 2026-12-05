@@ -84,6 +84,7 @@ class FusedRopeAttnParams:
     context_total_kv_length: int
     decode_plan: bool
     attn_type: torch.dtype
+    prefix_lengths_device: Optional[torch.Tensor] = None
 
 
 class FusedRopeKVCachePrefillOpBase:
@@ -164,6 +165,122 @@ class FusedRopeKVCachePrefillOpBase:
             self._prepare_graph_rope_cache(params)
         return params
 
+    def prepare_with_padding_sentinel(
+        self, attn_inputs: PyAttentionInputs
+    ) -> FusedRopeAttnParams:
+        """Prepare prefill RoPE/KV params with one trailing reserved-block-0 sentinel row.
+
+        Request-lane MTP draft graphs capture ``grid.x = bucket`` tokens while
+        all ``B`` real rows can be live with fewer than ``bucket`` tokens.
+        Routing padded tail tokens to sentinel row ``B`` (prefix 0, block 0,
+        zero length) prevents both out-of-bounds batch indexing and live-row
+        KV cache corruption.
+        """
+        params = self.prepare(attn_inputs)
+        cu = params.cu_seqlens
+        if cu is None or cu.ndim != 1 or cu.numel() < 2:
+            raise RuntimeError(
+                "FusedRopeKVCachePrefillOp sentinel requires 1-D cu_seqlens"
+            )
+        batch = int(cu.numel()) - 1
+        sentinel_cu = torch.empty((batch + 2,), dtype=cu.dtype, device=cu.device)
+        sentinel_cu[: batch + 1].copy_(cu, non_blocking=True)
+        sentinel_cu[batch + 1 :].copy_(cu[batch : batch + 1], non_blocking=True)
+        params.cu_seqlens = sentinel_cu
+
+        src_prefix_device = getattr(attn_inputs, "prefix_lengths_device", None)
+        src_prefix = (
+            src_prefix_device
+            if src_prefix_device is not None
+            and src_prefix_device.numel() > 0
+            and src_prefix_device.is_cuda
+            else params.prefix_lengths
+        )
+        if src_prefix is not None and src_prefix.numel() > 0:
+            if src_prefix.ndim != 1 or int(src_prefix.numel()) != batch:
+                raise RuntimeError(
+                    "FusedRopeKVCachePrefillOp sentinel prefix_lengths shape mismatch"
+                )
+            sentinel_prefix = torch.zeros(
+                (batch + 1,), dtype=src_prefix.dtype, device=cu.device
+            )
+            sentinel_prefix[:batch].copy_(src_prefix, non_blocking=True)
+            params.prefix_lengths_device = sentinel_prefix
+
+        offset = params.kv_cache_offset
+        if offset is not None:
+            if (
+                offset.ndim != 4
+                or int(offset.shape[0]) != batch
+                or int(offset.shape[2]) != 2
+            ):
+                raise RuntimeError(
+                    "FusedRopeKVCachePrefillOp sentinel kv_cache_offset shape mismatch"
+                )
+            sentinel_offset = torch.empty(
+                (batch + 1, *offset.shape[1:]),
+                dtype=offset.dtype,
+                device=offset.device,
+            )
+            sentinel_offset[:batch].copy_(offset, non_blocking=True)
+            sentinel_offset[batch, :, 0, :].zero_()
+            sentinel_offset[batch, :, 1, :].fill_(1)
+            params.kv_cache_offset = sentinel_offset
+
+        return params
+
+    def refresh_padding_sentinel_params(
+        self, params: FusedRopeAttnParams, attn_inputs: PyAttentionInputs
+    ) -> None:
+        """Refresh live rows in place while keeping sentinel row B at block 0."""
+        captured_cu = params.cu_seqlens
+        if captured_cu is None or captured_cu.ndim != 1 or captured_cu.numel() < 3:
+            raise RuntimeError(
+                "FusedRopeKVCachePrefillOp sentinel cu_seqlens is uninitialized"
+            )
+        batch = int(captured_cu.numel()) - 2
+        live_cu = attn_inputs.cu_seqlens_device
+        if (
+            live_cu is None
+            or live_cu.ndim != 1
+            or int(live_cu.numel()) != batch + 1
+            or live_cu.dtype != captured_cu.dtype
+        ):
+            raise RuntimeError(
+                "FusedRopeKVCachePrefillOp sentinel replay cu_seqlens geometry changed"
+            )
+        captured_cu[: batch + 1].copy_(live_cu, non_blocking=True)
+        captured_cu[batch + 1 :].copy_(live_cu[batch : batch + 1], non_blocking=True)
+
+        captured_prefix = params.prefix_lengths_device
+        if captured_prefix is not None:
+            live_prefix = getattr(attn_inputs, "prefix_lengths_device", None)
+            if live_prefix is None or live_prefix.numel() == 0:
+                live_prefix = attn_inputs.prefix_lengths
+            if (
+                live_prefix is None
+                or live_prefix.ndim != 1
+                or int(live_prefix.numel()) != batch
+                or live_prefix.dtype != captured_prefix.dtype
+            ):
+                raise RuntimeError(
+                    "FusedRopeKVCachePrefillOp sentinel replay prefix_lengths geometry changed"
+                )
+            captured_prefix[:batch].copy_(live_prefix, non_blocking=True)
+
+        captured_offset = params.kv_cache_offset
+        if captured_offset is not None:
+            offset = self.prepare_kv_cache_offset(attn_inputs)
+            if (
+                offset is None
+                or offset.shape != (batch, *captured_offset.shape[1:])
+                or offset.dtype != captured_offset.dtype
+            ):
+                raise RuntimeError(
+                    "FusedRopeKVCachePrefillOp sentinel replay kv_cache_offset geometry changed"
+                )
+            captured_offset[:batch].copy_(offset, non_blocking=True)
+
     def _forward(
         self,
         qkv: torch.Tensor,
@@ -183,6 +300,13 @@ class FusedRopeKVCachePrefillOpBase:
             rope_cache = get_rope_cache_once(rope_config, self.attn_configs.max_seq_len)
             if check_rope_cache(rope_config, rope_cache):
                 rope_cache_data = rope_cache.data
+
+        prefix_prompt_lengths = (
+            params.prefix_lengths_device
+            if params.prefix_lengths_device is not None
+            and params.prefix_lengths_device.numel() > 0
+            else params.prefix_lengths
+        )
 
         return _get_fused_rope_kvcache().prefill_fused_rope_kvcache(
             qkv,
@@ -222,7 +346,7 @@ class FusedRopeKVCachePrefillOpBase:
             rope_mrope_dim1=rope_config.mrope_dim1,
             rope_mrope_dim2=rope_config.mrope_dim2,
             rope_mrope_dim3=rope_config.mrope_dim3,
-            prefix_prompt_lengths=params.prefix_lengths,
+            prefix_prompt_lengths=prefix_prompt_lengths,
             max_prefix_length=params.max_prefix_length,
             count_length=params.max_prefix_length > 0,
         )

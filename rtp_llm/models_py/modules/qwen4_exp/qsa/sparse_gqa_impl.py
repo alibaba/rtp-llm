@@ -154,7 +154,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise RuntimeError(
                 "qwen4_exp MTP draft mode cannot change with an unconsumed selection"
             )
+        was_mtp_draft = self._is_mtp_draft
         self._is_mtp_draft = enabled
+        if (
+            enabled
+            and not was_mtp_draft
+            and self._is_draft_graph()
+            and hasattr(self.rope_kvcache_impl, "prepare_with_padding_sentinel")
+        ):
+            self.rope_params = self.rope_kvcache_impl.prepare_with_padding_sentinel(
+                self.attn_inputs
+            )
 
     def begin_qsa_cache_transaction(self) -> None:
         """Reset the main-cache phase before the paired side-cache write."""
@@ -463,6 +473,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise RuntimeError(
                 "qwen4_exp sparse GQA graph prepare requires a graph role"
             )
+        if self._is_draft_graph() and hasattr(
+            self.rope_kvcache_impl, "refresh_padding_sentinel_params"
+        ):
+            self.rope_kvcache_impl.refresh_padding_sentinel_params(
+                self.rope_params, attn_inputs
+            )
+            return
         if self.is_target_verify or self._is_draft_graph():
             offset = self.rope_kvcache_impl.prepare_kv_cache_offset(attn_inputs)
         else:

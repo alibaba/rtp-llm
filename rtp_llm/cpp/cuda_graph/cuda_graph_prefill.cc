@@ -99,6 +99,7 @@ void CudaGraphRunner::capturePrefill() {
             inputs.attention_inputs.cu_kv_seqlens_device.copy_(cu_kv_seqlens_host);
             inputs.attention_inputs.input_lengths_device.copy_(input_lengths);
             inputs.attention_inputs.prefix_lengths_device.copy_(prefix_lengths);
+            inputs.attention_inputs.padding_offset.zero_();
         }
 
         inputs.attention_inputs.context_total_kv_length = seq_len;

@@ -120,6 +120,7 @@ class DraftPrefillGraphTest(unittest.TestCase):
         anchor = groups["full"]
         anchor.is_s_padded = True
         anchor.cu_kv_seqlens_device = anchor.cu_seqlens_device.clone()
+        anchor.padding_offset = torch.zeros(12, dtype=torch.int32)
         for inputs in groups.values():
             inputs.kv_cache_kernel_block_id.zero_()
             inputs.kv_cache_block_id_device.zero_()
@@ -131,6 +132,10 @@ class DraftPrefillGraphTest(unittest.TestCase):
         self.assertFalse(anchor.cu_seqlens_device.any())
         self.assertFalse(anchor.cu_kv_seqlens_device.any())
         self.assertFalse(anchor.combo_position_ids.any())
+        for token_idx in range(12):
+            tgt = token_idx + int(anchor.padding_offset[token_idx].item())
+            self.assertEqual(tgt // 4, 3)
+            self.assertEqual(tgt % 4, 0)
         delegate.prepare_cuda_graph.assert_called_once_with(anchor)
 
     def test_replay_resolves_state_pages_from_refreshed_kernel_table(self):
@@ -237,6 +242,156 @@ class DraftPrefillGraphTest(unittest.TestCase):
         groups[INDEXER_STATE_TAG].kv_cache_block_id_device[1, 1] = 0
         with self.assertRaisesRegex(RuntimeError, "raw-state pages"):
             hook.prepare_cuda_graph(groups)
+
+    def test_fused_rope_padding_sentinel_routes_live_and_tail_writes_without_corruption(
+        self,
+    ):
+        from rtp_llm.ops import fused_rope_kvcache_op
+        from rtp_llm.ops.fused_rope_kvcache_op import FusedRopeKVCachePrefillOpQKVOut
+
+        page_size = 128
+        lanes = 4
+        bucket = 8
+        graph_batch = 2
+
+        def _cpu_block_array(block_ids):
+            k = block_ids * 2
+            v = block_ids * 2 + 1
+            return torch.stack((k, v), dim=1).unsqueeze(1).contiguous()
+
+        def _compute_sentinel_padding_offset(lengths):
+            padding = [0] * bucket
+            packed = 0
+            for batch_idx, length in enumerate(lengths):
+                offset = batch_idx * lanes - packed
+                for j in range(length):
+                    padding[packed + j] = offset
+                packed += length
+            sentinel_tgt = graph_batch * lanes
+            for token_idx in range(packed, bucket):
+                padding[token_idx] = sentinel_tgt - token_idx
+            return torch.tensor(padding, dtype=torch.int32)
+
+        def _make_attn_inputs(lengths, prefixes, block_table):
+            cu = [0]
+            cu_kv = [0]
+            for length, prefix in zip(lengths, prefixes):
+                cu.append(cu[-1] + length)
+                cu_kv.append(cu_kv[-1] + prefix + length)
+            return SimpleNamespace(
+                kv_cache_kernel_block_id_device=block_table,
+                padding_offset=_compute_sentinel_padding_offset(lengths),
+                combo_position_ids=torch.zeros(bucket * 3, dtype=torch.int32),
+                cu_seqlens_device=torch.tensor(cu, dtype=torch.int32),
+                cu_kv_seqlens_device=torch.tensor(cu_kv, dtype=torch.int32),
+                input_lengths=torch.tensor(lengths, dtype=torch.int32),
+                prefix_lengths=torch.tensor(prefixes, dtype=torch.int32),
+                prefix_lengths_device=torch.tensor(prefixes, dtype=torch.int32),
+                sequence_lengths=torch.zeros(graph_batch, dtype=torch.int32),
+                context_total_kv_length=cu_kv[-1],
+                dtype="bf16",
+                is_cuda_graph=True,
+                is_prefill=True,
+                is_target_verify=False,
+                context_parallel_info=None,
+            )
+
+        attn_configs = SimpleNamespace(
+            head_num=64,
+            kv_head_num=4,
+            size_per_head=256,
+            kernel_tokens_per_block=page_size,
+            max_seq_len=32768,
+            use_logn_attn=False,
+            rope_config=SimpleNamespace(style=0),
+        )
+        op = FusedRopeKVCachePrefillOpQKVOut(attn_configs)
+        capture_table = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32)
+        capture_inputs = _make_attn_inputs([4, 4], [120, 250], capture_table)
+
+        fake_kernel = SimpleNamespace(convert_offset_to_block_array=_cpu_block_array)
+        with (
+            patch.object(
+                fused_rope_kvcache_op, "_get_fused_rope_kvcache", return_value=fake_kernel
+            ),
+            patch.object(
+                fused_rope_kvcache_op, "get_scalar_type", return_value=torch.bfloat16
+            ),
+            patch.object(op, "_prepare_graph_rope_cache"),
+        ):
+            params = op.prepare_with_padding_sentinel(capture_inputs)
+            cu_ptr = params.cu_seqlens.data_ptr()
+            prefix_ptr = params.prefix_lengths_device.data_ptr()
+            offset_ptr = params.kv_cache_offset.data_ptr()
+
+            self.assertEqual(tuple(params.cu_seqlens.shape), (graph_batch + 2,))
+            self.assertEqual(
+                tuple(params.prefix_lengths_device.shape), (graph_batch + 1,)
+            )
+            self.assertEqual(
+                tuple(params.kv_cache_offset.shape), (graph_batch + 1, 1, 2, 3)
+            )
+            self.assertEqual(int(params.prefix_lengths_device[graph_batch].item()), 0)
+            self.assertTrue(torch.all(params.kv_cache_offset[graph_batch, :, 0, :] == 0))
+            self.assertTrue(torch.all(params.kv_cache_offset[graph_batch, :, 1, :] == 1))
+
+            # Replay sequence mirrors wm226: rows=2 tokens=5 followed by rows=2 tokens=3 and tokens=2,
+            # including page-boundary prefix=127 with len=1 where page 1 is unallocated (block 0).
+            replay_cases = (
+                ([3, 2], [120, 250], torch.tensor([[3, 4, 0], [5, 6, 7]], dtype=torch.int32)),
+                ([4, 1], [124, 127], torch.tensor([[8, 9, 0], [10, 0, 0]], dtype=torch.int32)),
+                ([2, 1], [126, 255], torch.tensor([[11, 0, 0], [12, 13, 0]], dtype=torch.int32)),
+                ([1, 2], [127, 126], torch.tensor([[14, 0, 0], [15, 0, 0]], dtype=torch.int32)),
+                ([1, 1], [127, 255], torch.tensor([[16, 0, 0], [17, 18, 0]], dtype=torch.int32)),
+            )
+            for lengths, prefixes, table in replay_cases:
+                with self.subTest(lengths=lengths, prefixes=prefixes):
+                    replay_inputs = _make_attn_inputs(lengths, prefixes, table)
+                    params.padding_offset.copy_(replay_inputs.padding_offset)
+                    op.refresh_padding_sentinel_params(params, replay_inputs)
+
+                    self.assertEqual(params.cu_seqlens.data_ptr(), cu_ptr)
+                    self.assertEqual(params.prefix_lengths_device.data_ptr(), prefix_ptr)
+                    self.assertEqual(params.kv_cache_offset.data_ptr(), offset_ptr)
+
+                    batch_size = int(params.cu_seqlens.size(0)) - 1
+                    self.assertEqual(batch_size, graph_batch + 1)
+                    self.assertEqual(int(params.cu_seqlens[graph_batch + 1].item()), sum(lengths))
+                    self.assertEqual(int(params.prefix_lengths_device[graph_batch].item()), 0)
+
+                    # Simulate prefill_fused_rope_kvcache.cu for every blockIdx.x in 0..bucket-1.
+                    live_slots = []
+                    for b, (length, prefix) in enumerate(zip(lengths, prefixes)):
+                        for j in range(length):
+                            live_slots.append((b, j, prefix + j))
+
+                    live_blocks = {
+                        int(table[b, pos // page_size].item())
+                        for b, _, pos in live_slots
+                    }
+                    self.assertNotIn(0, live_blocks)
+
+                    for token_idx in range(bucket):
+                        tgt = token_idx + int(params.padding_offset[token_idx].item())
+                        batch_idx = tgt // params.max_seq_len
+                        seq_idx = tgt % params.max_seq_len
+                        self.assertGreaterEqual(batch_idx, 0)
+                        self.assertLess(batch_idx, batch_size)
+                        prefix_len = int(params.prefix_lengths_device[batch_idx].item())
+                        dst_kv_seq_idx = seq_idx + prefix_len
+                        page = dst_kv_seq_idx // page_size
+                        self.assertLess(page, params.kv_cache_offset.shape[3])
+                        k_off = int(params.kv_cache_offset[batch_idx, 0, 0, page].item())
+                        v_off = int(params.kv_cache_offset[batch_idx, 0, 1, page].item())
+                        if token_idx < len(live_slots):
+                            exp_b, exp_j, exp_pos = live_slots[token_idx]
+                            self.assertEqual((batch_idx, seq_idx, dst_kv_seq_idx), (exp_b, exp_j, exp_pos))
+                            exp_blk = int(table[exp_b, exp_pos // page_size].item())
+                            self.assertEqual((k_off, v_off), (exp_blk * 2, exp_blk * 2 + 1))
+                        else:
+                            self.assertEqual(batch_idx, graph_batch)
+                            self.assertEqual((seq_idx, dst_kv_seq_idx), (0, 0))
+                            self.assertEqual((k_off, v_off), (0, 1))
 
 
 if __name__ == "__main__":
