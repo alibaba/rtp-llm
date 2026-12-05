@@ -838,14 +838,23 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
         qsa_runtime: Optional[Qwen4ExpQSARuntimeContext] = None,
         pending_injection=None,
+        *,
+        inplace_residual: bool = False,
     ) -> tuple:
+        if isinstance(pending_injection, list):
+            pending_injection = pending_injection.pop() if pending_injection else None
         if pending_injection is not None:
             previous_output, previous_gate = pending_injection
+            pending_injection = None
             hidden_states, hyper_states, inject_weights = (
                 self.attn_hyper_connection.forward_with_injection(
-                    hyper_states, previous_output, previous_gate
+                    hyper_states,
+                    previous_output,
+                    previous_gate,
+                    inplace=inplace_residual,
                 )
             )
+            del previous_output, previous_gate
         else:
             hidden_states, hyper_states, inject_weights = self.attn_hyper_connection(
                 hyper_states
@@ -860,15 +869,19 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         if qsa_runtime is not None:
             attn_kwargs["qsa_runtime"] = qsa_runtime
         hidden_states = self.self_attn(**attn_kwargs)
+        del attn_kwargs
         if isinstance(self.mlp_hyper_connection, GatedResidual):
             hidden_states, hyper_states, inject_weights = (
                 self.mlp_hyper_connection.forward_with_injection(
-                    hyper_states, hidden_states, inject_weights
+                    hyper_states,
+                    hidden_states,
+                    inject_weights,
+                    inplace=inplace_residual,
                 )
             )
         else:
             hyper_states = inject_into_residual(
-                hyper_states, hidden_states, inject_weights
+                hyper_states, hidden_states, inject_weights, inplace=inplace_residual
             )
             hidden_states, hyper_states, inject_weights = self.mlp_hyper_connection(
                 hyper_states
@@ -1627,7 +1640,9 @@ class Qwen4ExpModel(Qwen35Model):
             if prepared_hyper is None
             else prepared_hyper
         )
+        del hidden_states, prepared_hyper
 
+        inplace_residual = bool(not is_cuda_graph and not hyper_states.requires_grad)
         pending_injection = None
         defer_residual = False
         defer_m11_residual = False
@@ -1667,7 +1682,7 @@ class Qwen4ExpModel(Qwen35Model):
             if str(i) in self.ple_layers:
                 if pending_injection is not None:
                     hyper_states = inject_into_residual(
-                        hyper_states, *pending_injection
+                        hyper_states, *pending_injection, inplace=inplace_residual
                     )
                     pending_injection = None
                 if self.kv_cache is None:
@@ -1730,19 +1745,25 @@ class Qwen4ExpModel(Qwen35Model):
                     and not module_hooks._global_forward_hooks
                 )
             if can_defer:
+                pending_slot = (
+                    [pending_injection] if pending_injection is not None else None
+                )
+                pending_injection = None
                 hyper_states, pending_output, pending_gate = (
                     decoder_layer.forward_deferred(
                         hyper_states,
                         layer_fmha_impl,
-                        pending_injection=pending_injection,
+                        pending_injection=pending_slot,
+                        inplace_residual=inplace_residual,
                         **layer_kwargs,
                     )
                 )
                 pending_injection = (pending_output, pending_gate)
+                del pending_output, pending_gate, pending_slot
             else:
                 if pending_injection is not None:
                     hyper_states = inject_into_residual(
-                        hyper_states, *pending_injection
+                        hyper_states, *pending_injection, inplace=inplace_residual
                     )
                     pending_injection = None
                 hyper_states = decoder_layer(
@@ -1752,7 +1773,10 @@ class Qwen4ExpModel(Qwen35Model):
 
         # PLE and MTP/global-mixer consumers observe the materialized BF16 stream.
         if pending_injection is not None:
-            hyper_states = inject_into_residual(hyper_states, *pending_injection)
+            hyper_states = inject_into_residual(
+                hyper_states, *pending_injection, inplace=inplace_residual
+            )
+            pending_injection = None
 
         if getattr(self, "_capture_mtp_target_hidden", False):
             # The pre-collapse stream is the MTP input. Return it as a

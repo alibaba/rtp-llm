@@ -74,10 +74,10 @@ def _hc_prefill_inject_norm(
         tl.store(AMAX + row * 4 + group, tl.max(absolute, 0))
 
 
-def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
+def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, inplace: bool = False):
     hidden = sublayer.shape[-1]
     rows = x.numel() // (4 * hidden)
-    residual = torch.empty_like(x)
+    residual = x if inplace else torch.empty_like(x)
     norm = torch.empty_like(x)
     collect = hidden == 2560 and (
         7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
@@ -118,7 +118,7 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
     return residual, norm, scale
 
 
-def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
+def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, inplace: bool = False):
     if not (
         x.is_cuda
         and torch.version.hip is None
@@ -147,4 +147,4 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
             return None
     elif capability != (12, 0) or not (1 <= rows <= 32 or 4093 <= rows <= 16384):
         return None
-    return _inject_grouped_norm(x, sublayer, gates, gamma, eps)
+    return _inject_grouped_norm(x, sublayer, gates, gamma, eps, inplace=inplace)

@@ -11,7 +11,44 @@ class Qwen4GatedResidual(GatedResidual):
         super().__init__(*args, **kwargs)
         self._hc_role = str(kwargs.get("role", "PDFUSION")).rsplit(".", 1)[-1]
 
-    def _forward_normed(self, hyper_input, normed, *, down_input_scale=None):
+    def forward(self, hyper_input: torch.Tensor):
+        chunk_rows = (
+            self._wide_prefill_chunk_rows(hyper_input)
+            if type(self) is Qwen4GatedResidual
+            else 0
+        )
+        if chunk_rows:
+            rows = hyper_input.shape[0]
+            mixed_out = torch.empty(
+                (rows, self.hidden_size),
+                device=hyper_input.device,
+                dtype=hyper_input.dtype,
+            )
+            inject_out = (
+                torch.empty(
+                    (rows, self.hc_mult),
+                    device=hyper_input.device,
+                    dtype=hyper_input.dtype,
+                )
+                if self.inject is not None
+                else None
+            )
+            for start in range(0, rows, chunk_rows):
+                end = min(start + chunk_rows, rows)
+                x_chunk = hyper_input[start:end]
+                normed_chunk = self._norm(x_chunk)
+                _, _, gates_chunk = self._forward_normed(
+                    x_chunk, normed_chunk, out_mixed=mixed_out[start:end]
+                )
+                if inject_out is not None:
+                    inject_out[start:end].copy_(gates_chunk)
+                del normed_chunk, gates_chunk
+            return mixed_out, hyper_input, inject_out
+        return super().forward(hyper_input)
+
+    def _forward_normed(
+        self, hyper_input, normed, *, down_input_scale=None, out_mixed=None
+    ):
         up = self.up_projection
         weight = self.mix_up if up is None else up.weight
         scale = None if up is None else up.scale
@@ -49,10 +86,15 @@ class Qwen4GatedResidual(GatedResidual):
                 mix, gates = separate_down_inject_epilogue(down, injection)
                 return hc_up_mix(mix, weight, normed, scale), hyper_input, gates
         return super()._forward_normed(
-            hyper_input, normed, down_input_scale=down_input_scale
+            hyper_input,
+            normed,
+            down_input_scale=down_input_scale,
+            out_mixed=out_mixed,
         )
 
-    def forward_with_injection(self, hyper_input, sublayer_out, inject_weights):
+    def forward_with_injection(
+        self, hyper_input, sublayer_out, inject_weights, *, inplace: bool = False
+    ):
         # A BF16 descriptor has no FP8 projection/scale consumer. Fuse the
         # producer independently of the projection dtype, then ignore the
         # optional FP8 scale. Other layouts keep the shared implementation.
@@ -65,14 +107,80 @@ class Qwen4GatedResidual(GatedResidual):
                 try_inject_grouped_norm,
             )
 
+            chunk_rows = (
+                self._wide_prefill_chunk_rows(hyper_input)
+                if type(self) is Qwen4GatedResidual
+                else 0
+            )
+            if chunk_rows:
+                rows = hyper_input.shape[0]
+                first_end = min(chunk_rows, rows)
+                first_result = try_inject_grouped_norm(
+                    hyper_input[:first_end],
+                    sublayer_out[:first_end],
+                    inject_weights[:first_end],
+                    self.norm_gamma,
+                    self.norm_eps,
+                    inplace=inplace,
+                )
+                if first_result is not None:
+                    residual_out = (
+                        hyper_input if inplace else torch.empty_like(hyper_input)
+                    )
+                    mixed_out = torch.empty(
+                        (rows, self.hidden_size),
+                        device=hyper_input.device,
+                        dtype=hyper_input.dtype,
+                    )
+                    inject_out = (
+                        torch.empty(
+                            (rows, self.hc_mult),
+                            device=hyper_input.device,
+                            dtype=hyper_input.dtype,
+                        )
+                        if self.inject is not None
+                        else None
+                    )
+                    res_chunk, normed_chunk, _ = first_result
+                    if not inplace:
+                        residual_out[:first_end].copy_(res_chunk)
+                    _, _, gates_chunk = self._forward_normed(
+                        res_chunk, normed_chunk, out_mixed=mixed_out[:first_end]
+                    )
+                    if inject_out is not None:
+                        inject_out[:first_end].copy_(gates_chunk)
+                    del first_result, res_chunk, normed_chunk, gates_chunk
+                    for start in range(first_end, rows, chunk_rows):
+                        end = min(start + chunk_rows, rows)
+                        res_chunk, normed_chunk, _ = try_inject_grouped_norm(
+                            hyper_input[start:end],
+                            sublayer_out[start:end],
+                            inject_weights[start:end],
+                            self.norm_gamma,
+                            self.norm_eps,
+                            inplace=inplace,
+                        )
+                        if not inplace:
+                            residual_out[start:end].copy_(res_chunk)
+                        _, _, gates_chunk = self._forward_normed(
+                            res_chunk, normed_chunk, out_mixed=mixed_out[start:end]
+                        )
+                        if inject_out is not None:
+                            inject_out[start:end].copy_(gates_chunk)
+                        del res_chunk, normed_chunk, gates_chunk
+                    return mixed_out, residual_out, inject_out
+
             result = try_inject_grouped_norm(
                 hyper_input,
                 sublayer_out,
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
+                inplace=inplace,
             )
             if result is not None:
                 residual, normed, _ = result
                 return self._forward_normed(residual, normed)
-        return super().forward_with_injection(hyper_input, sublayer_out, inject_weights)
+        return super().forward_with_injection(
+            hyper_input, sublayer_out, inject_weights, inplace=inplace
+        )

@@ -45,15 +45,28 @@ def is_supported(logits: torch.Tensor, normed: torch.Tensor, branches: int) -> b
 
 
 def fused_mix_reduce(
-    logits: torch.Tensor, normed: torch.Tensor, branches: int
+    logits: torch.Tensor,
+    normed: torch.Tensor,
+    branches: int,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if not is_supported(logits, normed, branches):
         raise ValueError("unsupported Qwen4 gated residual mix layout")
     hidden = int(logits.shape[-1]) // branches
     rows = logits.numel() // (branches * hidden)
-    result = torch.empty(
-        (*logits.shape[:-1], hidden), device=logits.device, dtype=logits.dtype
-    )
+    expected_shape = (*logits.shape[:-1], hidden)
+    if out is not None:
+        if (
+            out.shape != expected_shape
+            or out.dtype != logits.dtype
+            or out.device != logits.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError("unsupported Qwen4 gated residual mix output buffer")
+        result = out
+    else:
+        result = torch.empty(expected_shape, device=logits.device, dtype=logits.dtype)
     block, warps = 128, 4
     if hidden == 2560 and torch.cuda.get_device_capability(logits.device) == (12, 0):
         # Fewer CTAs for the bandwidth-bound prefill consumer. The four BF16
@@ -80,7 +93,14 @@ def fused_mix_reduce(
     return result
 
 
-def try_fused_mix_reduce(logits, normed, branches):
+def try_fused_mix_reduce(logits, normed, branches, *, out=None):
     if not is_supported(logits, normed, branches):
         return None
-    return fused_mix_reduce(logits, normed, branches)
+    if out is not None and (
+        out.shape != (*logits.shape[:-1], int(logits.shape[-1]) // branches)
+        or out.dtype != logits.dtype
+        or out.device != logits.device
+        or not out.is_contiguous()
+    ):
+        return None
+    return fused_mix_reduce(logits, normed, branches, out=out)

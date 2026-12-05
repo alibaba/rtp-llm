@@ -34,7 +34,12 @@ def _inject_kernel(
 
 @triton.jit
 def _inject_group_tile(
-    hyper_ptr, sublayer_ptr, gate_ptr, output_ptr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr
+    hyper_ptr,
+    sublayer_ptr,
+    gate_ptr,
+    output_ptr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     tile = tl.program_id(0)
     tiles_per_branch: tl.constexpr = HIDDEN // BLOCK
@@ -83,16 +88,18 @@ def fused_inject(
     hyper_input: torch.Tensor,
     sublayer_out: torch.Tensor,
     inject_weights: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     if not is_supported(hyper_input, sublayer_out, inject_weights):
         raise ValueError("unsupported Qwen4 gated residual injection layout")
-    output = torch.empty_like(hyper_input)
+    output = hyper_input if inplace else torch.empty_like(hyper_input)
     total = hyper_input.numel()
     if total:
         hidden = sublayer_out.shape[-1]
-        if (
-            hidden == 8192
-            and torch.cuda.get_device_capability(hyper_input.device) in ((10, 0), (10, 3))
+        if hidden == 8192 and torch.cuda.get_device_capability(hyper_input.device) in (
+            (10, 0),
+            (10, 3),
         ):
             # One CTA reads a scalar gate and contiguous columns from its branch.
             block = 2048 if total >= 64 * 4 * hidden else 1024
@@ -122,7 +129,9 @@ def fused_inject(
     return output
 
 
-def try_fused_inject(hyper_input, sublayer_out, inject_weights):
+def try_fused_inject(
+    hyper_input, sublayer_out, inject_weights, *, inplace: bool = False
+):
     if not is_supported(hyper_input, sublayer_out, inject_weights):
         return None
-    return fused_inject(hyper_input, sublayer_out, inject_weights)
+    return fused_inject(hyper_input, sublayer_out, inject_weights, inplace=inplace)

@@ -1,3 +1,4 @@
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -39,6 +40,8 @@ def inject_into_residual(
     hyper_input: torch.Tensor,
     sublayer_out: torch.Tensor,
     inject_weights: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Write a sublayer output back into every branch of the residual stream.
 
@@ -50,11 +53,31 @@ def inject_into_residual(
             try_fused_inject,
         )
 
-        result = try_fused_inject(hyper_input, sublayer_out, inject_weights)
+        result = try_fused_inject(
+            hyper_input, sublayer_out, inject_weights, inplace=inplace
+        )
         if result is not None:
             return result
     injection = sublayer_out.unsqueeze(-2) * inject_weights.unsqueeze(-1)
+    if inplace:
+        hyper_input.add_(injection.flatten(-2))
+        return hyper_input
     return hyper_input + injection.flatten(-2)
+
+
+_DEFAULT_WIDE_PREFILL_CHUNK_ROWS = 16384
+_WIDE_PREFILL_MIN_WIDTH = 32768
+_GATED_RESIDUAL_CHUNK_TOKENS_ENV = "RTP_GATED_RESIDUAL_CHUNK_TOKENS"
+
+
+def _gated_residual_chunk_tokens() -> int:
+    raw = os.environ.get(_GATED_RESIDUAL_CHUNK_TOKENS_ENV)
+    if raw is None or not raw.strip():
+        return _DEFAULT_WIDE_PREFILL_CHUNK_ROWS
+    chunk_tokens = int(raw)
+    if chunk_tokens < 0:
+        raise ValueError(f"{_GATED_RESIDUAL_CHUNK_TOKENS_ENV} must be non-negative")
+    return chunk_tokens
 
 
 class GatedResidual(nn.Module):
@@ -143,6 +166,25 @@ class GatedResidual(nn.Module):
             hyper_input, self.norm_gamma, self.hidden_size, self.norm_eps
         )
 
+    def _wide_prefill_chunk_rows(self, hyper_input: torch.Tensor) -> int:
+        if not (
+            hyper_input.is_cuda
+            and torch.version.hip is None
+            and hyper_input.ndim == 2
+            and hyper_input.is_contiguous()
+            and self.hc_hidden_size >= _WIDE_PREFILL_MIN_WIDTH
+            and self.down_projection is None
+            and self.up_projection is None
+            and not hyper_input.requires_grad
+            and not self._has_forward_hooks()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return 0
+        chunk_rows = _gated_residual_chunk_tokens()
+        if chunk_rows <= 0 or hyper_input.shape[0] <= chunk_rows:
+            return 0
+        return chunk_rows
+
     def forward(
         self, hyper_input: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
@@ -151,6 +193,38 @@ class GatedResidual(nn.Module):
                 f"expected {self.hc_hidden_size} gated residual features, got "
                 f"{hyper_input.shape[-1]}"
             )
+        chunk_rows = (
+            self._wide_prefill_chunk_rows(hyper_input)
+            if type(self) is GatedResidual
+            else 0
+        )
+        if chunk_rows:
+            rows = hyper_input.shape[0]
+            mixed_out = torch.empty(
+                (rows, self.hidden_size),
+                device=hyper_input.device,
+                dtype=hyper_input.dtype,
+            )
+            inject_out = (
+                torch.empty(
+                    (rows, self.hc_mult),
+                    device=hyper_input.device,
+                    dtype=hyper_input.dtype,
+                )
+                if self.inject is not None
+                else None
+            )
+            for start in range(0, rows, chunk_rows):
+                end = min(start + chunk_rows, rows)
+                x_chunk = hyper_input[start:end]
+                normed_chunk = self._norm(x_chunk)
+                _, _, gates_chunk = self._forward_normed(
+                    x_chunk, normed_chunk, out_mixed=mixed_out[start:end]
+                )
+                if inject_out is not None:
+                    inject_out[start:end].copy_(gates_chunk)
+                del normed_chunk, gates_chunk
+            return mixed_out, hyper_input, inject_out
         if (
             self.down_projection is not None
             and self.down_projection.use_scaled_mm
@@ -187,6 +261,8 @@ class GatedResidual(nn.Module):
         hyper_input: torch.Tensor,
         sublayer_out: torch.Tensor,
         inject_weights: torch.Tensor,
+        *,
+        inplace: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if (
             not self._has_forward_hooks()
@@ -204,14 +280,24 @@ class GatedResidual(nn.Module):
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
+                inplace=inplace,
             )
             if fused is not None:
                 residual, normed, scale = fused
                 return self._forward_normed(residual, normed, down_input_scale=scale)
-        return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
+        return self(
+            inject_into_residual(
+                hyper_input, sublayer_out, inject_weights, inplace=inplace
+            )
+        )
 
     def _forward_normed(
-        self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
+        self,
+        hyper_input: torch.Tensor,
+        normed: torch.Tensor,
+        *,
+        down_input_scale=None,
+        out_mixed: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
 
         inject_weights = None
@@ -296,13 +382,19 @@ class GatedResidual(nn.Module):
                     try_fused_mix_reduce,
                 )
 
-                mixed = try_fused_mix_reduce(mix_logits, normed, self.hc_mult)
+                mixed = try_fused_mix_reduce(
+                    mix_logits, normed, self.hc_mult, out=out_mixed
+                )
             if mixed is None:
                 branches = (self.hc_mult, self.hidden_size)
                 mix = torch.sigmoid(mix_logits)
                 mixed = (
                     mix.unflatten(-1, branches) * normed.unflatten(-1, branches)
                 ).mean(-2)
+                if out_mixed is not None:
+                    out_mixed.copy_(mixed)
+                    mixed = out_mixed
+            del mix_logits
 
         if self.inject is None:
             return mixed, hyper_input, None
