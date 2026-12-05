@@ -16,6 +16,7 @@ cc_library(
     srcs = glob([
         "*.cc",
     ], exclude = ["PDFusionScheduleCoordinator.cc"]),
+    copts = copts(),
     deps = [
         ":pdfusion_schedule_coordinator",
         "//rtp_llm/cpp/engine_base/stream:stream",
@@ -23,6 +24,9 @@ cc_library(
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/models:context_parallel_layout",
         "//rtp_llm/cpp/utils:profiling_scope",
-    ] + torch_deps(),
+    ] + torch_deps() + select({
+        "//:using_cuda": ["@local_config_cuda//cuda:cuda_headers"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )

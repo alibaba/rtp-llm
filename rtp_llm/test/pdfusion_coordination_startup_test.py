@@ -54,6 +54,7 @@ class PDFusionCoordinationStartupTest(unittest.TestCase):
         self.addCleanup(scope.stop)
         os.environ.pop("PDFUSION_SCHEDULE_TRACE", None)
         os.environ.pop("PDFUSION_TRACE_RUN_ID", None)
+        os.environ.pop("PDFUSION_COORD_BACKEND", None)
 
     def test_disabled_mode_does_not_create_group(self):
         config = PyEnvConfigs()
@@ -163,6 +164,140 @@ class PDFusionCoordinationStartupTest(unittest.TestCase):
                     if proc.is_alive():
                         proc.kill()
                     proc.join()
+
+    def _multihost_config(self, world_rank: int, group_id: str) -> PyEnvConfigs:
+        config = PyEnvConfigs()
+        config.parallelism_config.world_size = 4
+        config.parallelism_config.local_world_size = 2
+        config.parallelism_config.world_rank = world_rank
+        config.runtime_config.fifo_scheduler_config.pdfusion_coord_mode = "cadence"
+        config.runtime_config.fifo_scheduler_config.pdfusion_coord_group_id = group_id
+        return config
+
+    def test_coord_backend_invalid_value_raises(self):
+        for value in ("", "mpi", "NCCL", "invalid"):
+            with self.subTest(value=value), patch.dict(
+                os.environ, PDFUSION_COORD_BACKEND=value
+            ):
+                config = self._multihost_config(0, "0123456789abcdef0123456789abcdef")
+                with self.assertRaises(ValueError):
+                    initialize_pdfusion_control_group(config)
+
+    def test_coord_backend_explicit_gloo_overrides_nccl_default(self):
+        import torch
+
+        group_id = "0123456789abcdef0123456789abcdef"
+        config = self._multihost_config(0, group_id)
+        fake_group = object()
+        with (
+            patch.dict(os.environ, PDFUSION_COORD_BACKEND="gloo"),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_backend", return_value="nccl"),
+            patch("torch.distributed.new_group", return_value=fake_group) as new_group,
+            patch("torch.distributed.broadcast") as broadcast,
+            patch(
+                "torch._C._distributed_c10d._register_process_group"
+            ) as register_pg,
+            self.assertLogs(level="INFO") as logs,
+        ):
+            initialize_pdfusion_control_group(config)
+
+        self.assertEqual(new_group.call_args.kwargs["backend"], "gloo")
+        self.assertEqual(broadcast.call_args.args[0].device, torch.device("cpu"))
+        register_pg.assert_called_once_with(group_id, fake_group)
+        self.assertTrue(
+            any(
+                f"PDFUSION_COORD_BOOTSTRAP group={group_id} backend=gloo" in msg
+                for msg in logs.output
+            )
+        )
+
+    def test_coord_backend_nccl_default_and_explicit(self):
+        import torch
+
+        leader_id = "fedcba9876543210fedcba9876543210"
+        peer_id = "00112233445566778899aabbccddeeff"
+
+        real_tensor = torch.tensor
+
+        class _FakeCudaByteTensor:
+            def __init__(self, data, device):
+                self._data = list(data)
+                self.device = device
+
+            def cpu(self):
+                return real_tensor(self._data, dtype=torch.uint8, device="cpu")
+
+        for env_override, rank, initial_id in (
+            ({}, 0, leader_id),
+            ({"PDFUSION_COORD_BACKEND": "nccl"}, 1, peer_id),
+        ):
+            with self.subTest(env_override=env_override, rank=rank):
+                config = self._multihost_config(rank, initial_id)
+                fake_group = object()
+                created_devices = []
+
+                def _fake_tensor(data, *, dtype=None, device=None):
+                    created_devices.append(device)
+                    return _FakeCudaByteTensor(data, device)
+
+                def _fake_empty(size, *, dtype=None, device=None):
+                    created_devices.append(device)
+                    return _FakeCudaByteTensor([0] * size, device)
+
+                def _fake_broadcast(tensor, src=0, group=None):
+                    self.assertEqual(src, 0)
+                    self.assertIs(group, fake_group)
+                    self.assertEqual(tensor.device, torch.device("cuda", 3))
+                    tensor._data[:] = list(bytes.fromhex(leader_id))
+
+                with (
+                    patch.dict(os.environ, env_override),
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.current_device", return_value=3),
+                    patch("torch.distributed.is_initialized", return_value=True),
+                    patch("torch.distributed.get_backend", return_value="nccl"),
+                    patch(
+                        "torch.distributed.new_group", return_value=fake_group
+                    ) as new_group,
+                    patch("torch.tensor", side_effect=_fake_tensor),
+                    patch("torch.empty", side_effect=_fake_empty),
+                    patch(
+                        "torch.distributed.broadcast", side_effect=_fake_broadcast
+                    ) as broadcast,
+                    patch(
+                        "torch._C._distributed_c10d._register_process_group"
+                    ) as register_pg,
+                    patch("logging.info") as log_info,
+                ):
+                    initialize_pdfusion_control_group(config)
+
+                self.assertEqual(new_group.call_args.kwargs["backend"], "nccl")
+                self.assertEqual(created_devices, [torch.device("cuda", 3)])
+                broadcast.assert_called_once()
+                self.assertEqual(
+                    config.runtime_config.fifo_scheduler_config.pdfusion_coord_group_id,
+                    leader_id,
+                )
+                register_pg.assert_called_once_with(leader_id, fake_group)
+                if rank == 0:
+                    log_info.assert_called_once_with(
+                        "PDFUSION_COORD_BOOTSTRAP group=%s backend=%s",
+                        leader_id,
+                        "nccl",
+                    )
+                else:
+                    log_info.assert_not_called()
+
+    def test_coord_backend_nccl_without_cuda_raises(self):
+        config = self._multihost_config(0, "0123456789abcdef0123456789abcdef")
+        with (
+            patch.dict(os.environ, PDFUSION_COORD_BACKEND="nccl"),
+            patch("torch.cuda.is_available", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError):
+                initialize_pdfusion_control_group(config)
 
 
 if __name__ == "__main__":

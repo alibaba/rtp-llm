@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <thread>
@@ -12,9 +13,18 @@
 #include <utility>
 #include <unistd.h>
 #if __has_include(<torch/csrc/distributed/c10d/GroupRegistry.hpp>)
+#include <ATen/ops/empty.h>
 #include <ATen/ops/from_blob.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
+#if USING_CUDA && __has_include(<c10/cuda/CUDAGuard.h>) && __has_include(<c10/cuda/CUDAStream.h>) \
+    && __has_include(<ATen/cuda/CUDAEvent.h>)
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#define RTP_LLM_HAS_PDFUSION_NCCL_CONTROL 1
+#endif
 #endif
 namespace rtp_llm {
 namespace {
@@ -31,10 +41,104 @@ RuntimeConfig schedulerRuntime(const RuntimeConfig& runtime, const PDFusionCaden
     return effective;
 }
 #if __has_include(<torch/csrc/distributed/c10d/GroupRegistry.hpp>)
+#if defined(RTP_LLM_HAS_PDFUSION_NCCL_CONTROL)
+struct NcclAllGatherScratch {
+    explicit NcclAllGatherScratch(c10::DeviceIndex device):
+        device_index(device),
+        stream(c10::cuda::getStreamFromPool(/*isHighPriority=*/true, device)),
+        done_event(cudaEventDisableTiming) {}
+
+    c10::DeviceIndex      device_index;
+    c10::cuda::CUDAStream stream;
+    c10::cuda::CUDAEvent  done_event;
+    int64_t               cached_count = 0;
+    at::Tensor            send_host;
+    at::Tensor            recv_host;
+    at::Tensor            send_dev;
+    at::Tensor            recv_dev;
+
+    void ensureBuffers(int64_t count, int rank_count) {
+        if (cached_count == count && send_host.defined()) {
+            return;
+        }
+        const auto host_opts = at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true);
+        const auto dev_opts  = at::TensorOptions().dtype(at::kByte).device(at::Device(at::kCUDA, device_index));
+        send_host            = at::empty({count}, host_opts);
+        recv_host            = at::empty({rank_count * count}, host_opts);
+        send_dev             = at::empty({count}, dev_opts);
+        recv_dev             = at::empty({rank_count * count}, dev_opts);
+        cached_count         = count;
+    }
+};
+#endif
+
 PDFusionScheduleCoordinator::AllGather cadenceAllGather(const std::string& group_id, int rank, int rank_count) {
     auto group = c10d::resolve_process_group(group_id);
     if (group->getRank() != rank || group->getSize() != rank_count) {
         throw std::invalid_argument("cadence control group does not match DP ranks");
+    }
+    if (group->getBackendName() == "nccl") {
+#if defined(RTP_LLM_HAS_PDFUSION_NCCL_CONTROL)
+        if (c10::cuda::device_count() <= 0) {
+            throw std::runtime_error("NCCL cadence control group requires an available CUDA device");
+        }
+        const auto device_index = c10::cuda::current_device();
+        auto       scratch      = std::make_shared<NcclAllGatherScratch>(device_index);
+        RTP_LLM_LOG_INFO("PDFUSION_COORD transport=nccl device=%d stream_id=%lld group=%s",
+                         static_cast<int>(device_index),
+                         static_cast<long long>(scratch->stream.id()),
+                         group_id.c_str());
+        return [group = std::move(group), rank_count, scratch = std::move(scratch)](
+                   void* input, void* output, size_t bytes, int timeout_ms) {
+            if (bytes == 0) {
+                return;
+            }
+            const auto                 count = static_cast<int64_t>(bytes);
+            c10::cuda::CUDAGuard       device_guard(scratch->device_index);
+            c10::cuda::CUDAStreamGuard stream_guard(scratch->stream);
+            scratch->ensureBuffers(count, rank_count);
+            std::memcpy(scratch->send_host.data_ptr(), input, bytes);
+            scratch->send_dev.copy_(scratch->send_host, /*non_blocking=*/true);
+            c10d::AllgatherOptions gather_options;
+            gather_options.timeout = std::chrono::milliseconds(timeout_ms);
+            auto work              = group->_allgather_base(scratch->recv_dev, scratch->send_dev, gather_options);
+            // Stream-order scratch->stream behind the NCCL collective with zero CPU sleep.
+            work->wait();
+            scratch->recv_host.copy_(scratch->recv_dev, /*non_blocking=*/true);
+            scratch->done_event.record(scratch->stream);
+
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + std::chrono::milliseconds(timeout_ms);
+            while (!scratch->done_event.query()) {
+                if (work->isCompleted()) {
+                    if (auto ex = work->exception()) {
+                        work->abort();
+                        std::rethrow_exception(ex);
+                    }
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    work->abort();
+                    throw std::runtime_error("NCCL cadence allgather timed out");
+                }
+                if (now - start < std::chrono::microseconds(500)) {
+                    std::this_thread::yield();
+                } else {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+                    std::this_thread::sleep_for(std::min(std::chrono::microseconds(200), remaining));
+                }
+            }
+            if (work->isCompleted()) {
+                if (auto ex = work->exception()) {
+                    work->abort();
+                    std::rethrow_exception(ex);
+                }
+            }
+            std::memcpy(output, scratch->recv_host.data_ptr(), static_cast<size_t>(rank_count) * bytes);
+        };
+#else
+        throw std::runtime_error("NCCL cadence control group requires CUDA support");
+#endif
     }
     return [group = std::move(group), rank_count](void* input, void* output, size_t bytes, int timeout_ms) {
         const auto             count   = static_cast<int64_t>(bytes);
