@@ -598,5 +598,133 @@ class GroupedSparsePagedAttentionTest(unittest.TestCase):
         torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
 
 
+class GroupedSparsePagedAttentionSm103Test(unittest.TestCase):
+    """The narrow sm_103 domain: BF16 KV, one query per request, GQA group 12.
+
+    `GroupedSparsePagedAttentionTest` above exercises group 3 and query_len up
+    to 4, which sm_103 deliberately does not admit, so it still skips there.
+    This class covers exactly what the sm_103 dispatch accepts, and pins the
+    two exclusions that keep it honest: FP8 KV (where grouped folds the page
+    scale into BF16 before QK while the general kernel keeps FP32) and
+    query_len > 1.
+    """
+
+    SUPPORTED = ((12, 0), (10, 3), (10, 0))
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA required")
+        cls.capability = torch.cuda.get_device_capability()
+        if cls.capability not in cls.SUPPORTED:
+            raise unittest.SkipTest(f"grouped sm_10x domain excludes {cls.capability}")
+
+    def inputs(self, query_len=1, batch=32, heads=12, dtype=torch.bfloat16):
+        torch.manual_seed(2609 + query_len + batch)
+        q = torch.randn(batch, heads, query_len, 256, device="cuda",
+                        dtype=torch.bfloat16)
+        cache = torch.randn(batch * 3 + 1, 2, 1, 128, 256, device="cuda",
+                            dtype=torch.bfloat16)
+        if dtype == torch.float8_e4m3fn:
+            cache = cache.to(dtype)
+        table = torch.arange(1, batch * 3 + 1, device="cuda",
+                             dtype=torch.int32).view(batch, 3)
+        lengths = torch.full((batch, query_len), 383, device="cuda",
+                             dtype=torch.int32)
+        lengths[0, 0] = 0  # zero-length row
+        selected = torch.randint(383, (batch, query_len, 2051), device="cuda",
+                                 dtype=torch.int32)
+        selected.masked_fill_(selected >= lengths.unsqueeze(-1), -1)
+        selected[1] = -1  # all-invalid row
+        return q, cache, table, lengths, selected
+
+    def _scale_for(self, cache):
+        return torch.ones((cache.shape[0], 2, 1, 128), device="cuda",
+                          dtype=torch.float32)
+
+    def test_grouped_dispatches_and_matches_reference(self):
+        import rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha as candidate
+
+        inputs = self.inputs()
+        with patch.object(
+            candidate,
+            "grouped_sparse_paged_split",
+            wraps=candidate.grouped_sparse_paged_split,
+        ) as invoked:
+            actual = sparse_paged_gqa_attn(*inputs, page_size=128, kv_head_num=1)
+            self.assertEqual(invoked.call_count, 1, "grouped path must dispatch")
+        q, cache, table, lengths, selected = inputs
+        torch.testing.assert_close(
+            actual, _reference(q, cache, table, lengths, selected),
+            atol=2e-3, rtol=1e-2,
+        )
+
+    def test_grouped_graph_replay_tracks_live_metadata(self):
+        import rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha as candidate
+
+        inputs = self.inputs()
+        q, cache, table, lengths, selected = inputs
+        with patch.object(
+            candidate,
+            "grouped_sparse_paged_split",
+            wraps=candidate.grouped_sparse_paged_split,
+        ) as invoked:
+            sparse_paged_gqa_attn(*inputs, page_size=128, kv_head_num=1)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = sparse_paged_gqa_attn(
+                    *inputs, page_size=128, kv_head_num=1, graph_capture=True
+                )
+            self.assertEqual(invoked.call_count, 2)
+        graph.replay()
+        torch.testing.assert_close(
+            actual, _reference(q, cache, table, lengths, selected),
+            atol=2e-3, rtol=1e-2,
+        )
+        # Replay must follow new queries, KV, block table, lengths and selection.
+        q.normal_()
+        cache.normal_()
+        table.copy_(table.flip(1))
+        lengths.fill_(255)
+        lengths[0, 0] = 0
+        selected.random_(0, 255)
+        selected.masked_fill_(selected >= lengths.unsqueeze(-1), -1)
+        selected[1] = -1
+        graph.replay()
+        torch.testing.assert_close(
+            actual, _reference(q, cache, table, lengths, selected),
+            atol=2e-3, rtol=1e-2,
+        )
+        # Unallocated and out-of-pool pages must read as zero, not stale data.
+        for invalid in (0, cache.shape[0] + 7):
+            table.fill_(invalid)
+            graph.replay()
+            torch.testing.assert_close(actual, torch.zeros_like(actual))
+
+    def test_sm103_excludes_fp8_kv_and_multi_query(self):
+        import rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha as candidate
+
+        sm120 = self.capability == (12, 0)
+        fp8 = self.inputs(dtype=torch.float8_e4m3fn)
+        with patch.object(
+            candidate,
+            "grouped_sparse_paged_split",
+            wraps=candidate.grouped_sparse_paged_split,
+        ) as invoked:
+            sparse_paged_gqa_attn(
+                *fp8, page_size=128, kv_head_num=1,
+                kv_scale=self._scale_for(fp8[1]),
+            )
+            self.assertEqual(invoked.call_count, 1 if sm120 else 0)
+        multi = self.inputs(query_len=2)
+        with patch.object(
+            candidate,
+            "grouped_sparse_paged_split",
+            wraps=candidate.grouped_sparse_paged_split,
+        ) as invoked:
+            sparse_paged_gqa_attn(*multi, page_size=128, kv_head_num=1)
+            self.assertEqual(invoked.call_count, 1 if sm120 else 0)
+
+
 if __name__ == "__main__":
     unittest.main()

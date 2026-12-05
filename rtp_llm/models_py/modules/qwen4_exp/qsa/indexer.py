@@ -484,7 +484,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
         ):
             capability = torch.cuda.get_device_capability(qk_proj.device)
             self._rope_inv_freq_fused_only = (
-                capability == (10, 3) and use_fused_indexer_prep()
+                capability in ((10, 0), (10, 3)) and use_fused_indexer_prep()
             )
             if capability == (12, 0) or self._rope_inv_freq_fused_only:
                 base = float(rope_config.base)

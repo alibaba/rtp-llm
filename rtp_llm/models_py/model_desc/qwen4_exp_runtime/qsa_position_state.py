@@ -133,7 +133,7 @@ class QSAPositionState:
             and ratio == 4
             and device.type == "cuda"
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(device) == (10, 3)
+            and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
             and use_fused_indexer_prep()
             and batch == 1
             and 1 <= count <= 4

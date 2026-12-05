@@ -253,7 +253,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             and hidden_states.is_cuda
             and torch.version.hip is None
             and hidden_states.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+            and torch.cuda.get_device_capability(hidden_states.device)
+            in ((10, 0), (10, 3))
             and not any(
                 name in self.qsa_indexer.__dict__
                 for name in ("project", "project_raw", "split_projected")
@@ -272,7 +273,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             and hidden_states.is_cuda
             and torch.version.hip is None
             and hidden_states.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+            and torch.cuda.get_device_capability(hidden_states.device)
+            in ((10, 0), (10, 3))
             and not any(
                 name in self.qsa_indexer.__dict__
                 for name in (
@@ -1771,14 +1773,14 @@ class Qwen4ExpModel(Qwen35Model):
             capability = torch.cuda.get_device_capability(hyper_states.device)
             rows, width = hyper_states.shape
             defer_m11_residual = (
-                capability == (10, 3)
+                capability in ((10, 0), (10, 3))
                 and width == 32768
                 and rows > 0
                 and hyper_states.is_contiguous()
                 and not hyper_states.requires_grad
             )
             defer_residual = defer_m11_residual or (
-                capability == (12, 0)
+                capability in ((10, 0), (12, 0))
                 and not is_cuda_graph
                 and width == 10240
                 and 4093 <= rows <= 16384

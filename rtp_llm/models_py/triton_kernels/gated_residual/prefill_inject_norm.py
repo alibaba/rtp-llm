@@ -143,8 +143,14 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
     rows = x.numel() // width
     capability = torch.cuda.get_device_capability(x.device)
     if width == 32768:
-        if capability != (10, 3) or rows == 0:
+        if capability not in ((10, 0), (10, 3)) or rows == 0:
             return None
-    elif capability != (12, 0) or not (1 <= rows <= 32 or 4093 <= rows <= 16384):
+    elif capability == (12, 0):
+        if not (1 <= rows <= 32 or 4093 <= rows <= 16384):
+            return None
+    elif capability == (10, 0):
+        if not (4093 <= rows <= 16384):
+            return None
+    else:
         return None
     return _inject_grouped_norm(x, sublayer, gates, gamma, eps)

@@ -18,7 +18,8 @@ def try_snapshot_decode(positions, kv, kt, state, st, *, inclusive_lengths=False
     if not (
         positions.is_cuda
         and torch.version.hip is None
-        and torch.cuda.get_device_capability(positions.device) in ((10, 3), (12, 0))
+        and torch.cuda.get_device_capability(positions.device)
+        in ((10, 0), (10, 3), (12, 0))
         and positions.ndim == 1
         and 1 <= positions.numel() <= 32
         and positions.dtype == torch.int32

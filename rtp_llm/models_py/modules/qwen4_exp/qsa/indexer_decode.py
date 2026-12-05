@@ -48,7 +48,7 @@ def try_prepare_fused_decode(
         q.ndim != 3
         or not q.is_cuda
         or torch.version.hip is not None
-        or torch.cuda.get_device_capability(q.device) != (10, 3)
+        or torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3))
         or int(rope_config.dim) != 64
         or not getattr(rope_config, "indexer_is_neox_style", True)
         or inv_freq is None
@@ -208,7 +208,7 @@ def try_prepare_fused_target_decode(
         q.ndim != 3
         or not q.is_cuda
         or torch.version.hip is not None
-        or torch.cuda.get_device_capability(q.device) != (10, 3)
+        or torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3))
         or inv_freq is None
         or not is_qsa_rope_style(rope_config, "Mrope")
         or int(rope_config.dim) != 64

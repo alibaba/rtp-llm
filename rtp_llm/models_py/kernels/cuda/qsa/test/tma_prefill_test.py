@@ -6,12 +6,28 @@ from unittest.mock import patch
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.qsa import tma_prefill as _tma_prefill
 from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
+    _PAGED_TMA_FP8_MAX_CONTEXT,
+    _PAGED_TMA_MAX_CONTEXT,
     try_causal_qsa_prefill,
     try_paged_causal_qsa_prefill,
     try_ragged_causal_qsa_prefill,
     try_ragged_paged_qsa_prefill,
 )
+
+# The packed (non-paged) entry points keep their original single-capability
+# contract: they have only ever been measured on the development target.
+_PACKED_CAPABILITY = (12, 0)
+
+# Capabilities whose paged kernels these tests have been run against. This is
+# deliberately wider than the shipped `_PAGED_TMA_CAPABILITIES`: enabling
+# sm_103 in production regressed end-to-end throughput (see the measurement
+# recorded next to that constant), but the kernel is correct there and must
+# stay covered so the gate can be reopened on evidence rather than guesswork.
+# A capability in this set but not in the shipped one runs under a patched
+# gate for the duration of the test.
+_PAGED_TEST_CAPABILITIES = ((12, 0), (10, 3))
 
 
 def make_selection(tokens):
@@ -58,14 +74,50 @@ def reference(q, k, v, selected):
 
 class TmaPrefillTest(unittest.TestCase):
     def setUp(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
-            12,
-            0,
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        self.capability = torch.cuda.get_device_capability()
+        if (
+            self.capability != _PACKED_CAPABILITY
+            and self.capability not in _PAGED_TEST_CAPABILITIES
         ):
-            self.skipTest("SM120 required")
+            self.skipTest(f"no TMA prefill entry point supports {self.capability}")
         torch.manual_seed(471)
 
+    def _require_packed(self):
+        """Guard the packed entry points, which stay SM120-only."""
+        if self.capability != _PACKED_CAPABILITY:
+            self.skipTest(f"packed TMA prefill requires {_PACKED_CAPABILITY}")
+
+    def _require_paged(self):
+        """Guard the paged entry points, widening the gate only for this test."""
+        shipped = _tma_prefill._PAGED_TMA_CAPABILITIES
+        if self.capability in shipped:
+            return
+        if self.capability not in _PAGED_TEST_CAPABILITIES:
+            self.skipTest(f"paged TMA prefill is not covered on {self.capability}")
+        patcher = patch.object(
+            _tma_prefill,
+            "_PAGED_TMA_CAPABILITIES",
+            tuple(dict.fromkeys(shipped + (self.capability,))),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _widen_paged_context(self, limit):
+        """Raise the BF16 context ceiling for one test.
+
+        The shipped ceiling is a measured performance crossover, not a
+        correctness bound (`membership_max_words` sizes the bitmap from the
+        context). Tests that assert correctness past it say so explicitly
+        instead of depending on whatever the crossover currently is.
+        """
+        patcher = patch.object(_tma_prefill, "_PAGED_TMA_MAX_CONTEXT", limit)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_packed_graph_partition_changes_rounded_tile_count(self):
+        self._require_packed()
         for heads, lengths, updated in (
             (6, [130, 140, 135], [131, 139, 135]),
             (12, [520, 528, 536], [521, 527, 536]),
@@ -118,6 +170,7 @@ class TmaPrefillTest(unittest.TestCase):
                     )
 
     def test_paged_graph_partition_changes_rounded_tile_count(self):
+        self._require_paged()
         for heads, lengths, updated in (
             (6, [130, 140, 135], [131, 139, 135]),
             (12, [520, 528, 536], [521, 527, 536]),
@@ -184,6 +237,7 @@ class TmaPrefillTest(unittest.TestCase):
                         )
 
     def test_packed_qkv_matches_fp64_with_partial_tiles_holes_and_empty_rows(self):
+        self._require_packed()
         for heads, tokens in ((6, 257), (12, 257), (6, 513), (12, 513)):
             with self.subTest(heads=heads, tokens=tokens):
                 _, q, k, v = make_inputs(tokens, heads)
@@ -201,6 +255,7 @@ class TmaPrefillTest(unittest.TestCase):
                 self.assertEqual(packed_output.data_ptr(), actual.data_ptr())
 
     def test_short_requests_match_fp64_and_refresh_graph_inputs(self):
+        self._require_packed()
         for heads in (6, 12):
             for tokens in (1, 2, 3, 7, 17, 32, 67, 127):
                 with self.subTest(heads=heads, tokens=tokens):
@@ -300,6 +355,7 @@ class TmaPrefillTest(unittest.TestCase):
         return (scores.softmax(-1).nan_to_num(0) @ v.double()).to(q.dtype)
 
     def test_paged_cache_padding_scales_and_graph_updates(self):
+        self._require_paged()
         capacity = 2 * torch.cuda.get_device_properties().multi_processor_count
         tile_boundaries = tuple(
             (1024 - tokens, tokens)
@@ -372,6 +428,7 @@ class TmaPrefillTest(unittest.TestCase):
                         )
 
     def test_paged_value_and_scale_ranges_preserve_bf16_exponents(self):
+        self._require_paged()
         for heads in (6, 12):
             for fp8 in (False, True):
                 with self.subTest(heads=heads, fp8=fp8):
@@ -459,6 +516,7 @@ class TmaPrefillTest(unittest.TestCase):
         return torch.cat(outputs)
 
     def test_batched_paged_refreshes_partition_prefixes_and_cache_inputs(self):
+        self._require_paged()
         for heads in (6, 12):
             for fp8 in (False, True):
                 with self.subTest(heads=heads, fp8=fp8):
@@ -537,6 +595,7 @@ class TmaPrefillTest(unittest.TestCase):
                     )
 
     def test_batched_paged_guards_keep_unsupported_metadata_on_general_path(self):
+        self._require_paged()
         q, backing, _, table, ids, scale, cu, pd = self._paged_batch_case(
             12, [129, 257], [128, 128], True
         )
@@ -572,6 +631,7 @@ class TmaPrefillTest(unittest.TestCase):
                 self.assertIsNone(run(**changes))
 
     def test_batched_paged_runtime_requires_trusted_selection_and_plan(self):
+        self._require_paged()
         from rtp_llm.models_py.modules.qwen4_exp.qsa import sparse_gqa_impl
         from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import (
             IncrementalPrefillInputs,
@@ -644,6 +704,7 @@ class TmaPrefillTest(unittest.TestCase):
         torch.testing.assert_close(actual, torch.cat(outputs), atol=0, rtol=0)
 
     def test_batched_paged_host_plan_avoids_unused_request_views(self):
+        self._require_paged()
         from rtp_llm.models_py.modules.qwen4_exp.qsa import sparse_gqa_impl
         from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import _PrefillRequests
 
@@ -683,6 +744,7 @@ class TmaPrefillTest(unittest.TestCase):
         torch.testing.assert_close(fallback, expected, atol=0.0078125, rtol=0.008)
 
     def test_fp8_staging_preserves_values_and_scale_bits(self):
+        self._require_paged()
         from rtp_llm.models_py.kernels.cuda.qsa.prefill_staging import stage_paged_kv
 
         lengths, prefixes = [129, 257], [1024, 1152]
@@ -744,6 +806,7 @@ class TmaPrefillTest(unittest.TestCase):
         self.assertTrue((scales[0] == 0).all())
 
     def test_staged_sparse_frontier_updates_after_empty_tiles(self):
+        self._require_paged()
         for heads, prefix, tokens in (
             (6, 1024, 513),
             (6, 1534, 513),
@@ -800,6 +863,7 @@ class TmaPrefillTest(unittest.TestCase):
                 )
 
     def test_staged_fp8_graph_refreshes_partition_pages_and_scales(self):
+        self._require_paged()
         for heads in (6, 12):
             with self.subTest(heads=heads):
                 lengths, prefixes = [129, 257], [1024, 1152]
@@ -857,6 +921,7 @@ class TmaPrefillTest(unittest.TestCase):
                 torch.testing.assert_close(actual, normal * (2.0**17), atol=0, rtol=0)
 
     def test_long_prefix_fp8_value_scales_preserve_bf16_range(self):
+        self._require_paged()
         q, backing, cache, table, selected, scale = self._paged_case(
             12, 1024, 129, True
         )
@@ -873,6 +938,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_paged_runtime_preserves_selection_provenance(self):
+        self._require_paged()
         from rtp_llm.models_py.modules.qwen4_exp.qsa import sparse_gqa_impl
         from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import (
             IncrementalPrefillInputs,
@@ -961,6 +1027,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_bf16_value_range_is_preserved(self):
+        self._require_packed()
         _, q, k, v = make_inputs(129, 12)
         selected = make_selection(129)
         unscaled = try_causal_qsa_prefill(q, k, v, selected)
@@ -978,6 +1045,7 @@ class TmaPrefillTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(actual).all())
 
     def test_runtime_uses_packed_views_only_for_indexer_owned_selections(self):
+        self._require_packed()
         from rtp_llm.models_py.modules.qwen4_exp.qsa import sparse_gqa_impl
 
         tokens, heads = 257, 12
@@ -1096,6 +1164,7 @@ class TmaPrefillTest(unittest.TestCase):
         torch.testing.assert_close(actual, expected, atol=0.0078125, rtol=0.008)
 
     def test_graph_replay_refreshes_membership_and_qkv(self):
+        self._require_packed()
         packed, q, k, v = make_inputs(257, 12)
         selected = make_selection(257)
         for _ in range(3):
@@ -1115,6 +1184,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_unsupported_shapes_and_alignment_return_to_general_kernel(self):
+        self._require_packed()
         _, q, k, v = make_inputs(257, 12)
         selected = make_selection(257)
         self.assertIsNone(try_causal_qsa_prefill(q[:, :3], k, v, selected))
@@ -1127,6 +1197,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_no_device_scalar_readback(self):
+        self._require_packed()
         _, q, k, v = make_inputs(257, 12)
         selected = make_selection(257)
         try_causal_qsa_prefill(q, k, v, selected)
@@ -1142,6 +1213,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_missing_gluon_retains_standard_tma_fallback(self):
+        self._require_packed()
         _, q, k, v = make_inputs(257, 6)
         selected = make_selection(257)
         module = "rtp_llm.models_py.kernels.cuda.qsa.tma_pipeline"
@@ -1153,6 +1225,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_packed_ragged_refreshes_request_partition_and_isolates_tail_tiles(self):
+        self._require_packed()
         for heads in (6, 12):
             with self.subTest(heads=heads):
                 packed, q, k, v = make_inputs(257, heads)
@@ -1210,6 +1283,7 @@ class TmaPrefillTest(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, atol=0.0078125, rtol=0.008)
 
     def test_packed_ragged_guards_keep_unsupported_metadata_on_general_path(self):
+        self._require_packed()
         packed, _, _, _ = make_inputs(257, 12)
         q, k, v = packed.split([12 * 256, 256, 256], -1)
         ids = torch.cat([make_selection(129), make_selection(128)], 1)[0]
@@ -1222,6 +1296,7 @@ class TmaPrefillTest(unittest.TestCase):
         )
 
     def test_batched_paged_table_geometry_reuses_compiled_pipeline(self):
+        self._require_paged()
         try:
             from rtp_llm.models_py.kernels.cuda.qsa import tma_paged_ragged_pipeline
         except ImportError:
@@ -1276,6 +1351,7 @@ class TmaPrefillTest(unittest.TestCase):
                     self.assertEqual(len(set(hashes)), 1)
 
     def test_prefill_validator_table_geometry_reuses_compiled_kernel(self):
+        self._require_paged()
         from rtp_llm.models_py.kernels.cuda.qsa import prefill_validation
 
         kernel = prefill_validation._validate_packed_inputs
@@ -1313,6 +1389,7 @@ class TmaPrefillTest(unittest.TestCase):
         self.assertEqual(len(set(hashes)), 1)
 
     def test_staged_preparation_reuses_kernel_across_table_geometry(self):
+        self._require_paged()
         from rtp_llm.models_py.kernels.cuda.qsa import prefill_staging
 
         kernel = prefill_staging._prepare_paged_kv
@@ -1355,6 +1432,7 @@ class TmaPrefillTest(unittest.TestCase):
         self.assertEqual(len(set(hashes)), 1)
 
     def test_runtime_lengths_reuse_compiled_pipeline(self):
+        self._require_packed()
         try:
             from rtp_llm.models_py.kernels.cuda.qsa import tma_pipeline
         except ImportError:
@@ -1384,6 +1462,231 @@ class TmaPrefillTest(unittest.TestCase):
                         )
                 self.assertEqual(len(hashes), len(lengths))
                 self.assertEqual(len(set(hashes)), 1)
+
+    def test_paged_context_above_the_legacy_ceiling_matches_reference(self):
+        """Contexts past the old 128-word membership limit stay exact.
+
+        Both paged entry points previously refused `prefix + query_len > 4096`
+        because `_write_membership` cleared a row with one `tl.arange(0,
+        MAX_WORDS)` store and the launchers passed a literal 128 words, leaving
+        stale bits in the tail. The width is now derived from the context, so
+        these shapes must match the fp64 reference exactly as the shorter ones do.
+        """
+        self._require_paged()
+        self._widen_paged_context(32768)
+        for heads in (6, 12):
+            for prefix, tokens in ((3968, 129), (3968, 257), (7900, 292)):
+                with self.subTest(heads=heads, prefix=prefix, tokens=tokens):
+                    self.assertGreater(prefix + tokens, 4096)
+                    q, backing, cache, table, selected, _ = self._paged_case(
+                        heads, prefix, tokens, False
+                    )
+                    actual = try_paged_causal_qsa_prefill(
+                        q, cache, table, selected, prefix=prefix, page_size=128, kv_head_num=1
+                    )
+                    self.assertIsNotNone(actual)
+                    torch.testing.assert_close(
+                        actual,
+                        self._paged_reference(q, cache, table, selected, prefix, None),
+                        atol=0.0078125,
+                        rtol=0.008,
+                    )
+
+    def test_paged_last_membership_word_selects_and_clears_at_4097(self):
+        """A 4097-position row exercises the word the old literal never touched.
+
+        `_write_membership` cleared a row with one `tl.arange(0, MAX_WORDS)`
+        store and both paged launchers passed a literal 128 words, so word 128
+        (positions 4096..4127) was never cleared and never written. Drive the
+        last query row from that word alone: its only visible selection is the
+        tail position 4096. A stale or unwritten word 128 changes the result,
+        and a row whose visible length stops short of that word must not pick
+        up anything from it.
+        """
+        self._require_paged()
+        self._widen_paged_context(8192)
+        prefix, tokens = 3968, 129
+        bound = prefix + tokens
+        self.assertEqual(bound, 4097)
+        self.assertEqual(-(-bound // 32), 129)  # one word past the old literal
+        for heads in (6, 12):
+            with self.subTest(heads=heads):
+                q, _, cache, table, selected, _ = self._paged_case(
+                    heads, prefix, tokens, False
+                )
+                # Last row: visible length 4097, so position 4096 is its tail
+                # and the only entry left inside word 128.
+                selected[0, -1, :2048] = -1
+                selected[0, -1, 2048:] = torch.tensor(
+                    [bound - 1, -1, -1], device=selected.device, dtype=torch.int32
+                )
+                # First row: visible length 3969 ends in word 124, so nothing
+                # in word 128 may be read for it.
+                self.assertLess(prefix + 1, 128 * 32)
+                actual = try_paged_causal_qsa_prefill(
+                    q,
+                    cache,
+                    table,
+                    selected,
+                    prefix=prefix,
+                    page_size=128,
+                    kv_head_num=1,
+                )
+                self.assertIsNotNone(actual)
+                torch.testing.assert_close(
+                    actual,
+                    self._paged_reference(q, cache, table, selected, prefix, None),
+                    atol=0.0078125,
+                    rtol=0.008,
+                )
+
+    def test_paged_context_ceilings_hand_longer_requests_to_general_kernel(self):
+        """Both remaining ceilings are deliberate, so both must still bite.
+
+        The BF16 ceiling is the measured crossover above which the kernel's
+        masked scan of every visible position stops beating the general
+        kernel's top_k gather. FP8 has its own, lower ceiling because its
+        staging launcher still hardcodes 128 membership words.
+        """
+        self._require_paged()
+        shipped = _tma_prefill._PAGED_TMA_MAX_CONTEXT
+        over = shipped - 255
+        q, _, cache, table, selected, _ = self._paged_case(12, over, 256, False)
+        self.assertEqual(over + 256, shipped + 1)
+        self.assertIsNone(
+            try_paged_causal_qsa_prefill(
+                q, cache, table, selected, prefix=over, page_size=128, kv_head_num=1
+            )
+        )
+        # With BF16 allowed well past it, FP8 must still fall back one position
+        # past its own limit while BF16 of the same shape goes fast.
+        self._widen_paged_context(32768)
+        fp8_prefix = _PAGED_TMA_FP8_MAX_CONTEXT - 255
+        self.assertEqual(fp8_prefix + 256, _PAGED_TMA_FP8_MAX_CONTEXT + 1)
+        q8, _, cache8, table8, selected8, scale8 = self._paged_case(
+            12, fp8_prefix, 256, True
+        )
+        self.assertIsNone(
+            try_paged_causal_qsa_prefill(
+                q8,
+                cache8,
+                table8,
+                selected8,
+                prefix=fp8_prefix,
+                page_size=128,
+                kv_head_num=1,
+                kv_scale=scale8,
+            )
+        )
+        q16, _, cache16, table16, selected16, _ = self._paged_case(
+            12, fp8_prefix, 256, False
+        )
+        self.assertIsNotNone(
+            try_paged_causal_qsa_prefill(
+                q16,
+                cache16,
+                table16,
+                selected16,
+                prefix=fp8_prefix,
+                page_size=128,
+                kv_head_num=1,
+            )
+        )
+
+    def test_ragged_paged_fp8_repartition_bound_rejected(self):
+        """SM120 GPU regression: reject ragged FP8 when max(prefixes)+max(lengths) > 4096."""
+        self._require_paged()
+        q, backing, _, table, ids, scale, cu, pd = self._paged_batch_case(
+            12, [128, 256], [3968, 0], True
+        )
+        self.assertIsNone(
+            try_ragged_paged_qsa_prefill(
+                q,
+                backing,
+                table,
+                ids,
+                lengths=[128, 256],
+                prefixes=[3968, 0],
+                cu_seqlens=cu,
+                prefixes_device=pd,
+                page_size=128,
+                kv_head_num=1,
+                kv_scale=scale,
+            )
+        )
+
+
+class TmaPrefillAdmissionCpuTest(unittest.TestCase):
+    def test_ragged_paged_fp8_admission_uses_partition_independent_bound(self):
+        """FP8 ragged admission must use max(prefixes) + max(lengths), not max(p + s).
+
+        With prefixes=[3968, 0] and lengths=[128, 256], per-request p + s stays <= 4096,
+        but the replay workspace covers 4224 positions (132 words) while FP8 staging
+        clears only 128 words. Repartitioning [128, 256] -> [256, 128] would expose
+        uncleared words 128..131 to request 0.
+        """
+        sentinel = object()
+
+        class _FakeCudaTensor(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        def _fake_cuda(t):
+            return t.as_subclass(_FakeCudaTensor)
+
+        q = _fake_cuda(torch.empty((384, 12 * 256), dtype=torch.bfloat16))
+        cache = _fake_cuda(torch.empty((64, 2, 1, 128, 256), dtype=torch.float8_e4m3fn))
+        scale = _fake_cuda(torch.empty((64, 2, 1, 128), dtype=torch.float32))
+        table = _fake_cuda(torch.zeros((2, 64), dtype=torch.int32))
+        selected = _fake_cuda(torch.zeros((384, 2051), dtype=torch.int32))
+        cu = _fake_cuda(torch.tensor([0, 128, 384], dtype=torch.int32))
+        prefixes_dev = _fake_cuda(torch.tensor([3968, 0], dtype=torch.int32))
+
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+            patch(
+                "rtp_llm.models_py.kernels.cuda.qsa.tma_paged_ragged_pipeline.run_prefill",
+                return_value=sentinel,
+            ) as runner,
+        ):
+            # Per-request max(3968+128, 0+256) == 4096, but workspace bound 3968+256 == 4224 > 4096.
+            self.assertIsNone(
+                try_ragged_paged_qsa_prefill(
+                    q,
+                    cache,
+                    table,
+                    selected,
+                    lengths=[128, 256],
+                    prefixes=[3968, 0],
+                    cu_seqlens=cu,
+                    prefixes_device=prefixes_dev,
+                    page_size=128,
+                    kv_head_num=1,
+                    kv_scale=scale,
+                )
+            )
+            runner.assert_not_called()
+
+            # Partition-independent bound 3840 + 256 == 4096 stays admitted.
+            prefixes_ok = _fake_cuda(torch.tensor([3840, 0], dtype=torch.int32))
+            self.assertIs(
+                try_ragged_paged_qsa_prefill(
+                    q,
+                    cache,
+                    table,
+                    selected,
+                    lengths=[128, 256],
+                    prefixes=[3840, 0],
+                    cu_seqlens=cu,
+                    prefixes_device=prefixes_ok,
+                    page_size=128,
+                    kv_head_num=1,
+                    kv_scale=scale,
+                ),
+                sentinel,
+            )
+            runner.assert_called_once()
 
 
 if __name__ == "__main__":

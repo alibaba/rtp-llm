@@ -791,7 +791,7 @@ def prepare_qtoken(
         and qkv is not None
         and not q_only
         and requests == 1
-        and torch.cuda.get_device_capability(qkv.device) == (10, 3)
+        and torch.cuda.get_device_capability(qkv.device) in ((10, 0), (10, 3))
     )
     singleton_histogram = (
         tune_base and padded_rows and routes == tokens == 4 and histogram_blocks == 8192

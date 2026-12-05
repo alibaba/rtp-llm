@@ -63,7 +63,7 @@ def is_supported(
             or (
                 group_size == 8192
                 and x.shape[-1] == 32768
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in ((10, 0), (10, 3))
             )
         )
         and x.shape[-1] == gamma.numel()

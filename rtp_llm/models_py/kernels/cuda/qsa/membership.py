@@ -4,6 +4,22 @@ import triton
 import triton.language as tl
 
 
+def membership_max_words(bound: int) -> int:
+    """Zeroing vector width for one membership row covering ``bound`` positions.
+
+    ``_write_membership`` clears a row with a single ``tl.arange(0, MAX_WORDS)``
+    store guarded by ``word < WORDS``. A row therefore keeps stale bits whenever
+    ``WORDS`` exceeds ``MAX_WORDS``, which is what previously bounded paged TMA
+    prefill to 4096 positions. Keep the established widths for every context the
+    callers already accepted so their Triton specializations are unchanged, and
+    grow by powers of two beyond them.
+    """
+    words = triton.cdiv(max(int(bound), 1), 32)
+    if words <= 16:
+        return 16
+    return max(128, 1 << (words - 1).bit_length())
+
+
 @triton.jit
 def _find_request(Cu, row, B):
     low = 0

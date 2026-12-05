@@ -11,6 +11,7 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from rtp_llm.models_py.kernels.cuda.qsa.membership import (
     _find_request,
     _write_membership,
+    membership_max_words,
 )
 from rtp_llm.models_py.kernels.cuda.qsa.ragged_metadata import _locate
 from rtp_llm.models_py.kernels.cuda.qsa.tma_paged_pipeline import _execute_prefill
@@ -100,6 +101,12 @@ def run_prefill(
     heads = width // 256
     dim = 256
     longest = max(lengths)
+    # Deliberately the partition-independent upper bound, not the tighter
+    # `max(p + s)` the admission gate uses: every value derived from it here
+    # is baked into a captured graph (membership row width, the staged KV
+    # workspace, PIPE/FRONTIER), and replay may move length between requests
+    # of a fixed token count. A per-request bound would be too small for a
+    # repartitioned replay.
     bound = max(prefix_host) + longest
     scaled = cache.dtype == torch.float8_e4m3fn
     qm, group = (
@@ -121,7 +128,7 @@ def run_prefill(
             prefixes,
             len(lengths),
             words,
-            16 if bound <= 512 else 128,
+            membership_max_words(bound),
             num_warps=4,
         )
     fp8 = cache.dtype == torch.float8_e4m3fn

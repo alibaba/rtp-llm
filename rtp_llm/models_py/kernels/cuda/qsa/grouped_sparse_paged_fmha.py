@@ -6,6 +6,35 @@ import triton
 import triton.language as tl
 
 
+# sm_120 is the development target and keeps its original, unrestricted
+# dispatch. sm_100 (GB200) and sm_103 (B300) are admitted only on the exact
+# domain that was measured for parity and throughput: BF16 KV, one query per
+# request, GQA head group 12.
+#
+# The BF16 restriction is load bearing. With FP8 KV this kernel folds the page
+# scale into K and rounds to BF16 before QK (`:227`), while the general kernel
+# keeps that product in FP32 (`sparse_paged_fmha.py:206`); on non-unit scales
+# the two diverge by ~0.245 absolute, so admitting FP8 here would be a silent
+# precision change rather than the parity that was measured. `preferred_splits`
+# returns None on SM10x, so the caller picks 8 splits and `is_supported` would
+# otherwise accept FP8 as well.
+_GROUPED_DEV_CAPABILITY = (12, 0)
+_GROUPED_SM10X = ((10, 0), (10, 3))
+
+
+def _capability_domain_supported(q, cache, group_heads) -> bool:
+    capability = torch.cuda.get_device_capability(q.device)
+    if capability == _GROUPED_DEV_CAPABILITY:
+        return True
+    if capability in _GROUPED_SM10X:
+        return (
+            cache.dtype == torch.bfloat16
+            and q.shape[2] == 1
+            and group_heads == 12
+        )
+    return False
+
+
 def preferred_splits(q, cache, selected, *, page_size, block_k):
     """Measured FP8 TP2 shapes; keep the original split policy elsewhere."""
     if not (
@@ -101,7 +130,7 @@ def is_supported(
             )
         )
         and block_k == 64
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and _capability_domain_supported(q, cache, group_heads)
     )
 
 

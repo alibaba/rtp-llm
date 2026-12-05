@@ -13,6 +13,42 @@ import triton.language as tl
 
 from rtp_llm.models_py.kernels.cuda.qsa.membership import _write_membership
 
+# Paged TMA prefill stays on its development capability. Widening it to
+# sm_103 was measured end to end on 8xB300 EP8 (48L Qwen3.8-Flash-Next,
+# DP8/EP8, identical 1,536,000-token workload, runs back to back):
+#
+#   stock                                      879.36 and 879.57 tok/s/GPU
+#   sm_103 enabled, context ceiling 4096       856.31 tok/s/GPU  (-2.6%)
+#   sm_103 enabled, context ceiling 32768      827.03 tok/s/GPU  (-5.9%)
+#
+# The kernel itself is 8-19x faster than the general sparse kernel in a
+# single-layer microbenchmark and bit-comparable against an fp32 reference,
+# so the regression is not a correctness or kernel-quality problem: paged TMA
+# scans every visible position in tiles of 32 and masks the non-selected ones,
+# which is O(context), while the general kernel gathers only the indexer's
+# top_k. Production prefill runs at context p50 6365 / p90 9185, i.e. ~9x more
+# tile iterations for the masked scan, and the microbenchmark missed this
+# because its synthetic selection spread blocks uniformly over the whole
+# visible range instead of following the indexer's real distribution.
+#
+# Keep the conservative gate until the crossover is measured against a
+# captured production selection distribution. `_PAGED_TMA_CAPABILITIES` stays
+# as the single place to widen, and the paged tests follow it.
+_PAGED_TMA_CAPABILITIES = ((12, 0),)
+
+# Not a correctness bound: `membership_max_words` now sizes the bitmap zeroing
+# width from the context, which the tests cover at 4097/4225/8192. It is the
+# measured crossover above which the masked scan stops beating the general
+# kernel's top_k gather (B300, batch 2 x 221 queries: 8.0x at 4K, 5.5x at 8K,
+# 2.6x at 16K, 1.4x at 32K on a uniform synthetic selection), and the
+# end-to-end numbers above show that crossover arrives earlier on real
+# selections. Hold it at the context the entry points already shipped with.
+_PAGED_TMA_MAX_CONTEXT = 4096
+
+# FP8 KV above 1024 positions stages its pages through `_prepare_paged_kv`,
+# whose in-kernel membership width is still a literal 128 words.
+_PAGED_TMA_FP8_MAX_CONTEXT = 4096
+
 
 @triton.jit(do_not_specialize=["S", "WORDS"])
 def _build_membership(Ids, Mask, S, WORDS, MAX_WORDS: tl.constexpr):
@@ -242,7 +278,11 @@ def try_paged_causal_qsa_prefill(
         and q.shape[1] in (6, 12)
         and q.shape[3] == 256
         and 128 <= q.shape[2]
-        and prefix + q.shape[2] <= 4096
+        and prefix + q.shape[2] <= _PAGED_TMA_MAX_CONTEXT
+        and (
+            cache.dtype != torch.float8_e4m3fn
+            or prefix + q.shape[2] <= _PAGED_TMA_FP8_MAX_CONTEXT
+        )
         and q.stride(-1) == 1
         and min(q.stride()) > 0
         and kv_head_num == 1
@@ -263,7 +303,7 @@ def try_paged_causal_qsa_prefill(
         and selected.shape == (1, q.shape[2], 2051)
         and selected.dtype == torch.int32
         and selected.is_contiguous()
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and torch.cuda.get_device_capability(q.device) in _PAGED_TMA_CAPABILITIES
     ):
         return None
     if cache.ndim == 2:
@@ -319,7 +359,21 @@ def try_ragged_paged_qsa_prefill(
         and len(prefixes) == len(lengths)
         and all(isinstance(p, int) and p >= 0 for p in prefixes)
         and min(lengths) >= 128
-        and max(prefixes) + max(lengths) <= 4096
+        # A request only ever reads its own prefix plus its own queries, so the
+        # eager admission bound is the largest per-request context. The replay
+        # workspace still uses the partition-independent `max(prefixes) +
+        # max(lengths)` upper bound (see `run_prefill`), which is why the two
+        # differ: repartitioning a fixed token count can move length between
+        # requests, and the captured buffers must survive that.
+        and max(p + s for p, s in zip(prefixes, lengths)) <= _PAGED_TMA_MAX_CONTEXT
+        # FP8 staging clears 128 membership words (4096 positions), while the
+        # replay workspace sizes membership to `max(prefixes) + max(lengths)`.
+        # Gate FP8 on the partition-independent bound so repartitioning tokens
+        # across requests cannot expose uncleared words beyond word 127.
+        and (
+            cache.dtype != torch.float8_e4m3fn
+            or max(prefixes) + max(lengths) <= _PAGED_TMA_FP8_MAX_CONTEXT
+        )
         and q.ndim == 2
         and q.is_cuda
         and torch.version.hip is None
@@ -358,7 +412,7 @@ def try_ragged_paged_qsa_prefill(
         and selected.shape == (q.shape[0], 2051)
         and selected.dtype == torch.int32
         and selected.is_contiguous()
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and torch.cuda.get_device_capability(q.device) in _PAGED_TMA_CAPABILITIES
     ):
         return None
     if cache.ndim == 2:

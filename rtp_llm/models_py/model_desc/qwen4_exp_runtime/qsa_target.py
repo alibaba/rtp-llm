@@ -72,7 +72,10 @@ def select_target_verify_tokens(
         )
 
     get_frequency = getattr(indexer, "rope_inv_freq", None)
-    fused_rope = raw_query and torch.cuda.get_device_capability(q.device) == (10, 3)
+    fused_rope = raw_query and torch.cuda.get_device_capability(q.device) in (
+        (10, 0),
+        (10, 3),
+    )
     frequency = None
     if callable(get_frequency):
         frequency = (

@@ -38,8 +38,8 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
 
 class QsaFlashInferTest(unittest.TestCase):
     def _prep_fixture(self, rows):
-        if torch.cuda.get_device_capability() != (10, 3):
-            self.skipTest("fused QSA preparation requires SM103")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("fused QSA preparation requires SM100 or SM103")
         torch.manual_seed(1234)
         rope = SimpleNamespace(
             style="Mrope",

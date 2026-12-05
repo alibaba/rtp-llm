@@ -805,6 +805,7 @@ def _paged_prefill(
 
 
 def run_prefill(q, cache, table, selected, prefix, page_size, scale):
+    from rtp_llm.models_py.kernels.cuda.qsa.membership import membership_max_words
     from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import _build_membership
 
     _, heads, tokens, dim = q.shape
@@ -832,7 +833,7 @@ def run_prefill(q, cache, table, selected, prefix, page_size, scale):
             membership,
             prefix + tokens,
             words,
-            16 if prefix + tokens <= 512 else 128,
+            membership_max_words(prefix + tokens),
             num_warps=4,
         )
     pages = cache.shape[0]

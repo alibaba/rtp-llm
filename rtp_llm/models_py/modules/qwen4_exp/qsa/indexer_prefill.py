@@ -84,7 +84,7 @@ def try_prepare_fused_prefill(
     if not (
         q.is_cuda
         and torch.version.hip is None
-        and torch.cuda.get_device_capability(q.device) == (10, 3)
+        and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
         and 0 < max_length <= rows
         and 0 < batch <= 65535
         and (not emit_dense or (batch == 1 and max_length == rows))
