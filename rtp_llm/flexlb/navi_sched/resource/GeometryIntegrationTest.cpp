@@ -6,6 +6,7 @@
 #include "aios/navi_sched/scheduler/CostSchedulerGraph.h"
 #include "aios/navi_sched/scheduler/CostSchedulerKernelInternal.h"
 #include <limits>
+#include <cstring>
 #include <atomic>
 #include <cstdlib>
 #include <chrono>
@@ -861,9 +862,11 @@ TEST_F(GeometryIntegrationTest, testGeometryGradientUsesIdleTailWithoutRepair)
         }
         ASSERT_TRUE(deadlineGraph->finishProjection(iteration));
     }
-    EXPECT_EQ(1u, deadlineGraph->actualLoopCount());
+    // The current optimizer guarantees two initial iterations, even at the deadline.
+    EXPECT_EQ(2u, deadlineGraph->actualLoopCount());
     EXPECT_EQ("time_budget", deadlineGraph->_stopReason);
-    EXPECT_FALSE(CostSchedulerKernelInternal::shouldRunNextLoop(1, 10, 100, 90, 30, 1));
+    EXPECT_TRUE(CostSchedulerKernelInternal::shouldRunNextLoop(1, 10, 100, 90, 30, 1));
+    EXPECT_FALSE(CostSchedulerKernelInternal::shouldRunNextLoop(2, 10, 100, 90, 30, 1));
     EXPECT_TRUE(CostSchedulerKernelInternal::shouldRunNextLoop(1, 10, 100, 20, 20, 1));
     graph.reset();
     EXPECT_FALSE(tableLifetime.expired());
@@ -3100,9 +3103,11 @@ TEST_F(GeometryIntegrationTest, testDiscreteSearchMatchesBaselineAndDoesNotRegre
                 Result result;
                 result.assignments = original;
                 const auto start = std::chrono::steady_clock::now();
-                const auto search =
-                    baseline ? discrete_baseline::refine
-                             : CostSchedulerKernelInternal::refineDiscreteAssignment;
+                // Call directly so the current entry point retains its default start policy.
+                const auto search = [&](auto &&...arguments) {
+                    if (baseline) return discrete_baseline::refine(arguments...);
+                    return CostSchedulerKernelInternal::refineDiscreteAssignment(arguments...);
+                };
                 result.valid = search(
                     context, costs.data(), result.assignments.data(), tokens.data(),
                     inverse.data(), total, 0.5, 0.0, result.loss, timeBudgetUs,
@@ -3361,6 +3366,27 @@ TEST_F(GeometryIntegrationTest, testConditionalQueueWholeSchedulerParityAndPerfo
                         context._scheduleNodes[n]._queueLookupPromptBoundary =
                             std::numeric_limits<int64_t>::max();
                     }
+                }
+                for (const auto range : {std::pair<size_t, size_t>{0, nodeCount},
+                                         {3, nodeCount - 2}}) {
+                    const auto count = (range.second - range.first) * requestCount;
+                    std::vector<double> reference(count), fused(count);
+                    std::vector<CostSchedulerKernelInternal::NodeGradient> referenceNodes(nodeCount), fusedNodes(nodeCount);
+                    const auto referenceLoss = CostSchedulerKernelInternal::forwardNodeRange(
+                        context, costs.get(), weights.data(), tokens.data(), inverse.data(),
+                        total, .37, 128., range.first, range.second, referenceNodes.data(), nullptr, nullptr);
+                    CostSchedulerKernelInternal::backwardNodeRange(
+                        context, costs.get(), weights.data(), tokens.data(), inverse.data(),
+                        requestCount, range.first, range.second, referenceNodes.data(), reference.data());
+                    int64_t forwardUs = -1, backwardUs = -1;
+                    const auto fusedLoss = CostSchedulerKernelInternal::forwardBackwardNodeRange(
+                        context, costs.get(), weights.data(), tokens.data(), inverse.data(),
+                        total, .37, 128., range.first, range.second, fusedNodes.data(), fused.data(),
+                        &forwardUs, &backwardUs);
+                    EXPECT_EQ(0, std::memcmp(&referenceLoss, &fusedLoss, sizeof(double)));
+                    EXPECT_EQ(0, std::memcmp(reference.data(), fused.data(), count * sizeof(double)));
+                    EXPECT_GE(forwardUs, 0);
+                    EXPECT_GE(backwardUs, 0);
                 }
                 std::vector<int64_t> samples;
                 for (size_t sample = 0; sample < 10; ++sample) {
@@ -4062,4 +4088,137 @@ TEST_F(GeometryIntegrationTest, testLiveOrderWitnessUsesCanonicalFrozenGeometry)
     EXPECT_EQ(4, viewed.features.getExecutionStepCount());
     EXPECT_EQ(102400, viewed.features.getGlobalPaddedTokens());
 }
+
+TEST_F(GeometryIntegrationTest, testRequestTiledInitializationPreservesScalarAndAliasedStorage)
+{
+    const auto scalar = [](double *weights, const NaviSchedScheduleContext &context,
+                           const double *table, size_t tableCount, size_t begin, size_t end) {
+        const auto requests = context.requestCount(), nodes = context.nodeCount();
+        const auto mask = tableCount - 1;
+        for (size_t request = begin; request < end; ++request) {
+            double total = 0.0;
+            for (size_t node = 0; node < nodes; ++node) total += table[(node * requests + request) & mask];
+            const auto inverse = 1.0 / total;
+            double sum = 0.0;
+            for (size_t node = 0; node + 1 < nodes; ++node) {
+                const auto index = node * requests + request;
+                weights[index] = table[index & mask] * inverse;
+                sum += weights[index];
+            }
+            weights[(nodes - 1) * requests + request] = 1.0 - sum;
+        }
+    };
+    for (size_t requests : {0u, 1u, 17u, 255u, 256u, 257u, 513u}) {
+        for (size_t nodeCount : {1u, 3u, 131u}) {
+            NaviSchedScheduleContext context;
+            context._requests.resize(requests);
+            std::vector<NaviSchedNodeConstPtr> nodes(nodeCount);
+            std::vector<NaviSchedNodeSnapshot> snapshots(nodeCount);
+            for (size_t node = 0; node < nodeCount; ++node) {
+                nodes[node] = std::make_shared<ConditionalQueueGeometryNode>();
+                snapshots[node].info = std::make_shared<NaviSchedNodeInfo>();
+            }
+            context.setNodes(std::move(nodes), std::move(snapshots));
+            std::vector<double> table(64);
+            for (size_t i = 0; i < table.size(); ++i) table[i] = 1.0 + (i % 17) * .013;
+            for (size_t begin : {size_t{0}, requests / 3, requests}) {
+                std::vector<double> reference(std::max(size_t{1}, requests * nodeCount), -7.0);
+                auto tiled = reference;
+                scalar(reference.data(), context, table.data(), table.size(), begin, requests);
+                ASSERT_TRUE(CostSchedulerKernelInternal::initializeWeightRequestRange(
+                    tiled.data(), context, table.data(), table.size(), begin, requests));
+                EXPECT_EQ(0, std::memcmp(reference.data(), tiled.data(), reference.size() * sizeof(double)));
+            }
+            if (nodeCount > 3) continue;
+            for (size_t outputOffset : {0u, 1u, 32u}) {
+                for (size_t inputOffset : {0u, 1u, 32u}) {
+                    std::vector<double> reference(std::max(outputOffset + requests * nodeCount, inputOffset + 64) + 1);
+                    for (size_t i = 0; i < reference.size(); ++i) reference[i] = 1.0 + (i % 257) * .002;
+                    auto tiled = reference;
+                    scalar(reference.data() + outputOffset, context, reference.data() + inputOffset,
+                           64, requests / 4, requests);
+                    ASSERT_TRUE(CostSchedulerKernelInternal::initializeWeightRequestRange(
+                        tiled.data() + outputOffset, context, tiled.data() + inputOffset, 64, requests / 4, requests));
+                    EXPECT_EQ(0, std::memcmp(reference.data(), tiled.data(), reference.size() * sizeof(double)));
+                }
+            }
+        }
+    }
+}
+TEST_F(GeometryIntegrationTest, testOrdinaryGradientFastPathPreservesScalarOrder)
+{
+    constexpr size_t requests = 17, nodeCount = 3;
+    NaviSchedScheduleContext context;
+    context._requests.resize(requests);
+    std::vector<NaviSchedNodeConstPtr> nodes(nodeCount);
+    std::vector<NaviSchedNodeSnapshot> snapshots(nodeCount);
+    for (size_t node = 0; node < nodeCount; ++node) {
+        nodes[node] = std::make_shared<ConditionalQueueGeometryNode>();
+        snapshots[node].info = std::make_shared<NaviSchedNodeInfo>();
+        auto model = std::make_shared<NaviSchedLatencyModel>();
+        model->binaryVersion = NonLinearPrefillModelR::PD_BINARY_VERSION;
+        snapshots[node].latencyModel = model;
+    }
+    context.setNodes(std::move(nodes), std::move(snapshots));
+    std::vector<int64_t> tokens(requests);
+    std::vector<double> inverse(requests), weights(requests * nodeCount);
+    std::vector<float> costs(weights.size() * 2);
+    for (size_t request = 0; request < requests; ++request) {
+        tokens[request] = 1 + request * 17;
+        inverse[request] = 1.0 / tokens[request];
+    }
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = .1 + (i % 5) * .1;
+        costs[i] = static_cast<float>(.3 + (i % 7) * .17);
+        costs[i + weights.size()] = static_cast<float>(1.2 + (i % 11) * .19);
+    }
+    for (bool capacitySplit : {false, true}) {
+        for (double capacity : {0., .5, 100.}) {
+            std::vector<CostSchedulerKernelInternal::NodeGradient> nodeGradients(nodeCount);
+            std::vector<double> reference(weights.size()), actual(weights.size());
+            for (size_t node = 0; node < nodeCount; ++node) {
+                auto &g = nodeGradients[node];
+                g.cost = node ? .37 : 0.;
+                g.totalPromptToken = -.013;
+                g.weight = -0.;
+                g.inverseToken = .42;
+                g.capacitySplit = capacitySplit;
+                g.runningCapacity = capacity;
+                const auto offset = node * requests;
+                double totalWeight = 0.;
+                for (size_t r = 0; r < requests; ++r) totalWeight += weights[offset + r];
+                size_t boundary = requests;
+                float boundaryDelta = 0.;
+                if (capacitySplit && capacity > 0. && totalWeight > capacity) {
+                    double prefix = 0.;
+                    for (size_t r = 0; r < requests; ++r) {
+                        const auto next = prefix + weights[offset + r];
+                        if (next >= capacity) { boundary = r; break; }
+                        prefix = next;
+                    }
+                    if (boundary < requests) {
+                        boundaryDelta = costs[offset + boundary] - costs[weights.size() + offset + boundary];
+                    }
+                }
+                for (size_t r = 0; r < requests; ++r) {
+                    double derivative = costs[offset + r];
+                    if (capacitySplit) {
+                        if (capacity <= 0.) derivative = costs[weights.size() + offset + r];
+                        else if (totalWeight > capacity && boundary < requests) {
+                            derivative = r < boundary ? costs[offset + r] - boundaryDelta
+                                                     : costs[weights.size() + offset + r];
+                        }
+                    }
+                    reference[offset + r] = g.cost * derivative + g.totalPromptToken * tokens[r] +
+                                            g.weight + 0. + 0. + 0. + g.inverseToken * inverse[r];
+                }
+            }
+            CostSchedulerKernelInternal::backwardNodeRange(
+                context, costs.data(), weights.data(), tokens.data(), inverse.data(),
+                requests, 0, nodeCount, nodeGradients.data(), actual.data());
+            EXPECT_EQ(0, std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(double)));
+        }
+    }
+}
+
 } // namespace navi_sched

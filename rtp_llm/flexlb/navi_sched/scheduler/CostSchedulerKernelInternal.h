@@ -318,6 +318,15 @@ public:
                                    double latencyWeightConcavity, size_t nodeBegin,
                                    size_t nodeEnd, NodeGradient *nodeGradients,
                                    double *firstTerms, double *secondTerms);
+    static double forwardBackwardNodeRange(const NaviSchedScheduleContext &context,
+                                   const float *costs, const double *weights,
+                                   const int64_t *requestTokenCounts,
+                                   const double *inverseRequestTokenCounts,
+                                   double tokenNormalizationDenominator, double lambda,
+                                   double latencyWeightConcavity, size_t nodeBegin,
+                                   size_t nodeEnd, NodeGradient *nodeGradients,
+                                   double *gradients, int64_t *forwardUs = nullptr,
+                                   int64_t *backwardUs = nullptr);
     static double forwardDiscrete(const NaviSchedScheduleContext &context,
                                   const float *costs, const uint32_t *nodeIndexes,
                                   const int64_t *requestTokenCounts,
@@ -379,6 +388,15 @@ public:
                                size_t iteration);
 
 private:
+    static double forwardNodeRangeImpl(const NaviSchedScheduleContext &context,
+                                   const float *costs, const double *weights,
+                                   const int64_t *requestTokenCounts,
+                                   const double *inverseRequestTokenCounts,
+                                   double tokenNormalizationDenominator, double lambda,
+                                   double latencyWeightConcavity, size_t nodeBegin,
+                                   size_t nodeEnd, NodeGradient *nodeGradients,
+                                   double *firstTerms, double *secondTerms, double *gradients,
+                                   int64_t *forwardUs, int64_t *backwardUs);
     static bool improveGroupedAssignment(
         const NaviSchedScheduleContext &context, const float *costs,
         uint32_t *nodeIndexes, const int64_t *requestTokenCounts,

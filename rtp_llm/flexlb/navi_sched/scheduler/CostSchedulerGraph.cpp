@@ -756,28 +756,25 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     const auto phaseCpuBeginUs = _tracePerformance ? autil::TimeUtility::cpuThreadTimeUs() : 0;
     worker.phaseStartUs        = beginUs;
     _locks.materialize(_weights.get(), range.first, range.second);
-    worker.forwardValue = CostSchedulerKernelInternal::forwardNodeRange(
+    const auto materializeEndUs = autil::TimeUtility::monotonicTimeUs();
+    int64_t forwardUs = 0;
+    int64_t backwardUs = 0;
+    worker.forwardValue = CostSchedulerKernelInternal::forwardBackwardNodeRange(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
         _config.latencyWeightConcavity, range.first, range.second,
-        worker.nodeGradients.get(), nullptr, nullptr);
-    auto forwardEndUs = autil::TimeUtility::monotonicTimeUs();
+        worker.nodeGradients.get(), worker.gradients.get(), &forwardUs, &backwardUs);
+    const auto gradientEndUs = autil::TimeUtility::monotonicTimeUs();
     if (!std::isfinite(worker.forwardValue)) {
         fail();
         return false;
     }
-    CostSchedulerKernelInternal::backwardNodeRange(
-        *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
-        _inverseRequestTokenCounts.get(), _requestCount, range.first, range.second,
-        worker.nodeGradients.get(), worker.gradients.get());
-    auto backwardEndUs = autil::TimeUtility::monotonicTimeUs();
-    worker.gradientUs = backwardEndUs - beginUs;
-    auto gradients = worker.gradients.get();
-    _gradientSpans[workerIndex].values = gradients;
+    worker.gradientUs = gradientEndUs - beginUs;
+    _gradientSpans[workerIndex].values = worker.gradients.get();
     auto updateEndUs = autil::TimeUtility::monotonicTimeUs();
-    worker.forwardUs = forwardEndUs - beginUs;
-    worker.backwardUs = backwardEndUs - forwardEndUs;
-    worker.updateUs = updateEndUs - backwardEndUs;
+    worker.forwardUs = forwardUs + materializeEndUs - beginUs;
+    worker.backwardUs = backwardUs;
+    worker.updateUs = updateEndUs - gradientEndUs;
     worker.phaseEndUs                  = updateEndUs;
     if (_tracePerformance)
         worker.phaseCpuUs = autil::TimeUtility::cpuThreadTimeUs() - phaseCpuBeginUs;
