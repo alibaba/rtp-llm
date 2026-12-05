@@ -337,6 +337,7 @@ def is_supported(
     """Gate known unsupported paths; execution failures must still propagate."""
     if (
         torch.device(device).type != "cuda"
+        or torch.version.hip is not None
         or num_heads != 32
         or head_dim != 128
         or block_size not in (64, 128)

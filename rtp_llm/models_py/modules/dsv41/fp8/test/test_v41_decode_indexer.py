@@ -1136,11 +1136,21 @@ class V41DecodeIndexerTest(unittest.TestCase):
             with self.subTest(logical=logical, ratio=ratio):
                 _check_unallocated_table_rows(logical, ratio)
 
+    @patch.object(torch.version, "hip", None)
     def test_missing_backend_and_device_gates(self):
         from rtp_llm.models_py.modules.dsv41.fp8 import _indexer_score
 
         with patch.object(
             _indexer_score, "has_fp8_fp4_paged_mqa_logits", return_value=False
+        ):
+            self.assertFalse(fused.is_supported(torch.device("cuda"), 128))
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=AssertionError("CUDA query"),
+            ),
         ):
             self.assertFalse(fused.is_supported(torch.device("cuda"), 128))
         self.assertFalse(fused.is_supported(torch.device("cpu"), 128))

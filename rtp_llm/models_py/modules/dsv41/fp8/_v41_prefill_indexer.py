@@ -30,6 +30,7 @@ def is_supported(device: torch.device, num_heads: int, head_dim: int) -> bool:
     """Gate unsupported devices/dependencies, never catch execution failures."""
     if (
         torch.device(device).type != "cuda"
+        or torch.version.hip is not None
         or num_heads not in (32, 64)
         or head_dim != 128
     ):
@@ -38,9 +39,9 @@ def is_supported(device: torch.device, num_heads: int, head_dim: int) -> bool:
         from ._indexer_score import has_fp8_fp4_mqa_logits
     except ImportError:
         return False
-    return has_fp8_fp4_mqa_logits() and torch.cuda.get_device_capability(device)[0] in (
-        9,
-        10,
+    # The SM90 MQA entry point takes FP8 inputs, not these packed MXFP4 rows.
+    return (
+        has_fp8_fp4_mqa_logits() and torch.cuda.get_device_capability(device)[0] == 10
     )
 
 

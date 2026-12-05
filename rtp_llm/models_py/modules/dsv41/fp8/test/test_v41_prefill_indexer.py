@@ -109,6 +109,7 @@ class V41PrefillIndexerCPU(unittest.TestCase):
                 self.assertEqual(actual.shape, (rows, keys))
                 self.assertEqual(actual.dtype, torch.float32)
 
+    @patch.object(torch.version, "hip", None)
     def test_default_enable_and_supported_device_contract(self):
         with patch.object(
             score_backend, "has_fp8_fp4_mqa_logits", return_value=True
@@ -116,15 +117,26 @@ class V41PrefillIndexerCPU(unittest.TestCase):
             self.assertTrue(indexer.is_supported(torch.device("cuda"), 32, 128))
 
         with patch.object(score_backend, "has_fp8_fp4_mqa_logits", return_value=True):
-            for major in (8, 9, 10, 11):
+            for major in (8, 9, 10, 11, 12):
                 for heads, dim in ((32, 128), (64, 128), (16, 128), (32, 64)):
                     with self.subTest(major=major, heads=heads, dim=dim), patch.object(
                         torch.cuda, "get_device_capability", return_value=(major, 0)
                     ):
                         self.assertEqual(
                             indexer.is_supported(torch.device("cuda"), heads, dim),
-                            major in (9, 10) and heads in (32, 64) and dim == 128,
+                            major == 10 and heads in (32, 64) and dim == 128,
                         )
+
+    def test_hip_falls_back_without_querying_cuda(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=AssertionError("CUDA query"),
+            ),
+        ):
+            self.assertFalse(indexer.is_supported(torch.device("cuda"), 32, 128))
 
     def test_missing_deepgemm_api_falls_back(self):
         with patch.object(
