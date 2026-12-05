@@ -6,6 +6,7 @@
 #include "navi/log/NaviLogger.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -216,23 +217,59 @@ bool CostSchedulerKernelInternal::initializeWeightRequestRange(
         return false;
     }
     auto randomWeightMask = randomWeightCount - 1;
-    for (size_t requestIndex = requestBegin; requestIndex < requestEnd; ++requestIndex) {
-        double randomWeightSum = 0.0;
-        for (size_t nodeIndex = 0; nodeIndex < nodeCount; ++nodeIndex) {
-            randomWeightSum += randomWeights[(nodeIndex * requestCount + requestIndex) &
-                                             randomWeightMask];
+    if (requestBegin == requestEnd) {
+        return true;
+    }
+    // Keep the original read/write order when the random table aliases the output.
+    const auto outputAddress = reinterpret_cast<std::uintptr_t>(weights);
+    const auto tableAddress = reinterpret_cast<std::uintptr_t>(randomWeights);
+    const bool overlaps = outputAddress >= tableAddress
+        ? (outputAddress - tableAddress) / sizeof(double) < randomWeightCount
+        : (tableAddress - outputAddress) / sizeof(double) / requestCount < nodeCount;
+    if (overlaps) {
+        for (size_t requestIndex = requestBegin; requestIndex < requestEnd; ++requestIndex) {
+            double randomWeightSum = 0.0;
+            for (size_t nodeIndex = 0; nodeIndex < nodeCount; ++nodeIndex) {
+                randomWeightSum += randomWeights[(nodeIndex * requestCount + requestIndex) &
+                                                 randomWeightMask];
+            }
+            double normalizedWeightSum = 0.0;
+            randomWeightSum = 1.0 / randomWeightSum;
+            for (size_t nodeIndex = 0; nodeIndex + 1 < nodeCount; ++nodeIndex) {
+                auto index = nodeIndex * requestCount + requestIndex;
+                auto normalizedWeight =
+                    randomWeights[index & randomWeightMask] * randomWeightSum;
+                weights[index] = normalizedWeight;
+                normalizedWeightSum += normalizedWeight;
+            }
+            weights[(nodeCount - 1) * requestCount + requestIndex] =
+                1.0 - normalizedWeightSum;
         }
-        double normalizedWeightSum = 0.0;
-        randomWeightSum = 1.0 / randomWeightSum;
-        for (size_t nodeIndex = 0; nodeIndex + 1 < nodeCount; ++nodeIndex) {
-            auto index = nodeIndex * requestCount + requestIndex;
-            auto normalizedWeight =
-                randomWeights[index & randomWeightMask] * randomWeightSum;
-            weights[index] = normalizedWeight;
-            normalizedWeightSum += normalizedWeight;
+        return true;
+    }
+    constexpr size_t requestTile = 256;
+    for (size_t begin = requestBegin; begin < requestEnd;) {
+        const auto width = std::min(requestTile, requestEnd - begin);
+        std::array<double, requestTile> inverseSums{};
+        for (size_t node = 0; node < nodeCount; ++node) {
+            const auto base = node * requestCount + begin;
+            for (size_t i = 0; i < width; ++i)
+                inverseSums[i] += randomWeights[(base + i) & randomWeightMask];
         }
-        weights[(nodeCount - 1) * requestCount + requestIndex] =
-            1.0 - normalizedWeightSum;
+        for (size_t i = 0; i < width; ++i) inverseSums[i] = 1.0 / inverseSums[i];
+
+        std::array<double, requestTile> sums{};
+        for (size_t node = 0; node + 1 < nodeCount; ++node) {
+            const auto base = node * requestCount + begin;
+            for (size_t i = 0; i < width; ++i) {
+                const double weight = randomWeights[(base + i) & randomWeightMask] * inverseSums[i];
+                weights[base + i] = weight;
+                sums[i] += weight;
+            }
+        }
+        const auto last = (nodeCount - 1) * requestCount + begin;
+        for (size_t i = 0; i < width; ++i) weights[last + i] = 1.0 - sums[i];
+        begin += width;
     }
     return true;
 }
@@ -982,12 +1019,57 @@ double CostSchedulerKernelInternal::forwardNodeRange(
     size_t nodeBegin, size_t nodeEnd, NodeGradient *nodeGradients, double *firstTerms,
     double *secondTerms)
 {
+    return forwardNodeRangeImpl(context, costs, weights, requestTokenCounts,
+                               inverseRequestTokenCounts, tokenNormalizationDenominator,
+                               lambda, latencyWeightConcavity, nodeBegin, nodeEnd,
+                               nodeGradients, firstTerms, secondTerms, nullptr, nullptr, nullptr);
+}
+
+double CostSchedulerKernelInternal::forwardBackwardNodeRange(
+    const NaviSchedScheduleContext &context, const float *costs, const double *weights,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    size_t nodeBegin, size_t nodeEnd, NodeGradient *nodeGradients, double *gradients, int64_t *forwardUs, int64_t *backwardUs)
+{
+    if (nodeBegin != nodeEnd && (!nodeGradients || !gradients)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    // Preserve the two objective reductions while reusing each node's hot rows.
+    return forwardNodeRangeImpl(context, costs, weights, requestTokenCounts,
+                               inverseRequestTokenCounts, tokenNormalizationDenominator,
+                               lambda, latencyWeightConcavity, nodeBegin, nodeEnd,
+                               nodeGradients, nullptr, nullptr, gradients, forwardUs, backwardUs);
+}
+
+double CostSchedulerKernelInternal::forwardNodeRangeImpl(
+    const NaviSchedScheduleContext &context, const float *costs, const double *weights,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    size_t nodeBegin, size_t nodeEnd, NodeGradient *nodeGradients, double *firstTerms,
+    double *secondTerms, double *gradients, int64_t *forwardUs, int64_t *backwardUs)
+{
     double sum1 = 0.0;
     double sum2 = 0.0;
     auto requestCount = context.requestCount();
     auto firstScale = lambda / tokenNormalizationDenominator;
     auto secondScale = (1.0 - lambda) / requestCount;
     const auto matrixSize = requestCount * context.nodeCount();
+    const bool timed = forwardUs || backwardUs;
+    if (forwardUs) *forwardUs = 0;
+    if (backwardUs) *backwardUs = 0;
+    auto nodeBeginUs = timed ? autil::TimeUtility::monotonicTimeUs() : 0;
+    const auto finishNode = [&](size_t nodeIndex) {
+        if (!gradients) return;
+        const auto forwardEndUs = timed ? autil::TimeUtility::monotonicTimeUs() : 0;
+        const auto localNode = nodeIndex - nodeBegin;
+        backwardNodeRange(context, costs, weights, requestTokenCounts,
+                          inverseRequestTokenCounts, requestCount, nodeIndex, nodeIndex + 1,
+                          nodeGradients + localNode, gradients + localNode * requestCount);
+        const auto backwardEndUs = timed ? autil::TimeUtility::monotonicTimeUs() : 0;
+        if (forwardUs) *forwardUs += forwardEndUs - nodeBeginUs;
+        if (backwardUs) *backwardUs += backwardEndUs - forwardEndUs;
+        nodeBeginUs = backwardEndUs;
+    };
     for (size_t nodeIndex = nodeBegin; nodeIndex < nodeEnd; ++nodeIndex) {
         auto rowOffset = nodeIndex * requestCount;
         if (nodeGradients) {
@@ -1011,6 +1093,7 @@ double CostSchedulerKernelInternal::forwardNodeRange(
             }
             sum1 += firstTerm;
             sum2 += secondTerm;
+            finishNode(nodeIndex);
             continue;
         }
         auto costRow = costs + rowOffset;
@@ -1220,6 +1303,7 @@ double CostSchedulerKernelInternal::forwardNodeRange(
         }
         sum1 += firstTerm;
         sum2 += secondTerm;
+        finishNode(nodeIndex);
     }
     return sum1 * firstScale + sum2 * secondScale;
 }
@@ -2183,6 +2267,27 @@ void CostSchedulerKernelInternal::backwardNodeRange(
             calculateCapacitySplitMarginalCosts(
                 costRow, waitingCostRow, weights + rowOffset, requestCount,
                 nodeGradient.runningCapacity, gradientRow);
+        }
+        if (!geometry && !queueInputs && nodeGradient.queueLookupMember == 0.0) {
+            // Specialize once per node instead of checking policies for every request.
+            const auto writeGradients = [&](auto capacitySplit) {
+                for (size_t request = 0; request < requestCount; ++request) {
+                    const double derivative = decltype(capacitySplit)::value
+                        ? gradientRow[request] : costRow[request];
+                    // Keep the original additions, including the inactive policy terms.
+                    gradientRow[request] =
+                        nodeGradient.cost * derivative +
+                        nodeGradient.totalPromptToken * requestTokenCounts[request] +
+                        nodeGradient.weight + 0.0 + 0.0 + 0.0 +
+                        nodeGradient.inverseToken * inverseRequestTokenCounts[request];
+                }
+            };
+            if (nodeGradient.capacitySplit) {
+                writeGradients(std::true_type{});
+            } else {
+                writeGradients(std::false_type{});
+            }
+            continue;
         }
         auto calculateGradients = [&](auto lookupEnabled) {
             for (size_t requestIndex = 0; requestIndex < requestCount; ++requestIndex) {
