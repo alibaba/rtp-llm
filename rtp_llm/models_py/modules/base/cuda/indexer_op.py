@@ -324,6 +324,7 @@ class IndexerOp(nn.Module):
         stable_topk: bool = False,
         enable_fuse_kernels: bool = True,
         indexer_fused_topk: bool = False,
+        schedule_cp_logits: bool = False,
     ):
         """
         Initialize IndexerOp.
@@ -339,6 +340,11 @@ class IndexerOp(nn.Module):
             scale_fmt: FP8 quantization format (default: "ue8m0")
         """
         super().__init__()
+        self.schedule_cp_logits = (
+            schedule_cp_logits
+            and hasattr(deep_gemm, "get_mqa_logits_metadata")
+            and hasattr(deep_gemm, "fp8_fp4_mqa_logits")
+        )
         self.indexer_fused_topk = indexer_fused_topk
         self.glm5_prefill_topk = stable_topk and indexer_fused_topk
         self.index_n_heads = index_n_heads
@@ -1367,17 +1373,37 @@ class IndexerOp(nn.Module):
                 or self._prefill_topk_backend == "topk_v3_tie_break",
                 physical_tiles=self.glm5_prefill_topk,
             )
+            # A default CTA owns a Q tile and walks its entire KV interval.
+            # Under the score workspace limit, long contexts can leave most
+            # SMs idle. The explicit schedule shares KV tiles across CTAs while
+            # keeping the same FP32 score and stable Top-K for each query.
+            split_kv = (
+                self.schedule_cp_logits
+                and sharded_cp_kv
+                and cp_size == 8
+                and chunk_rows < nr
+                and not torch.cuda.is_current_stream_capturing()
+                and chunk_rows * self.index_n_heads < 128 * deep_gemm.get_num_sms()
+            )
             row_start = 0
             while row_start < nr:
                 row_end = min(row_start + chunk_rows, nr)
-                logits_p = _fp8_mqa_logits_compat(
-                    q_part[row_start:row_end],
-                    kv_fp8_full,
-                    weights_part[row_start:row_end],
-                    ks[row_start:row_end],
-                    ke[row_start:row_end],
-                    clean_logits=False,
-                )
+                row_slice = slice(row_start, row_end)
+                q = q_part[row_slice]
+                w = weights_part[row_slice]
+                starts, ends = ks[row_slice], ke[row_slice]
+                if split_kv:
+                    schedule = deep_gemm.get_mqa_logits_metadata(
+                        starts, ends, total_kv_tokens, self.index_n_heads
+                    )
+                    logits_p = deep_gemm.fp8_fp4_mqa_logits(
+                        (q, None), kv_fp8_full, w, starts, ends,
+                        clean_logits=False, schedule_meta=schedule,
+                    )
+                else:
+                    logits_p = _fp8_mqa_logits_compat(
+                        q, kv_fp8_full, w, starts, ends, clean_logits=False
+                    )
                 topk_part = logits_p.new_empty(
                     (logits_p.shape[0], self.index_topk), dtype=torch.int32
                 )

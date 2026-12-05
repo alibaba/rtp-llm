@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -177,6 +178,56 @@ class StableTopkTest(unittest.TestCase):
                         .repeat(4, 1)[:, :width]
                     )
                     self.check_case(scores, [0, 1, 3, 0], [0, 129, width, width], k)
+
+    def test_cp8_scheduled_mqa_matches_original_topk(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("The GLM-5.4 CP8 schedule targets SM103")
+        from rtp_llm.models_py.modules.base.cuda import indexer_op
+
+        op = indexer_op.IndexerOp(32, 128, 2048, 64, stable_topk=True)
+        generator = torch.Generator(device="cuda").manual_seed(54)
+        rows, width = 40, 8192
+        q = torch.randn(rows, 32, 128, device="cuda", generator=generator).to(
+            torch.float8_e4m3fn
+        )
+        k = torch.randn(width, 128, device="cuda", generator=generator).to(q.dtype)
+        weights = torch.ones(rows, 32, device="cuda")
+        scales = torch.ones(width, 1, device="cuda")
+        ids = torch.arange(rows, dtype=torch.int32, device="cuda")
+        starts = (ids >= 20).int() * 4096
+        ends = starts + 4000 + ids
+        args = dict(
+            q_fp8=q,
+            weights=weights,
+            kv_cache=None,
+            fmha_params=None,
+            attention_inputs=None,
+            total_local_ids=ids,
+            cu_kv_seqlens_global=None,
+            num_kv_tokens=width,
+            precomputed_ks=starts,
+            precomputed_ke=ends,
+            precomputed_lengths=ends - starts,
+            precomputed_topk_off=starts,
+            kv_cache_sharded=True,
+            cp_size=8,
+            total_local_ids_is_identity=True,
+            prepared_keys=(k, scales.view(torch.uint8)),
+        )
+        dg = indexer_op.deep_gemm
+        with patch.object(indexer_op, "_fp8_mqa_logits_chunk_rows", return_value=12):
+            expected = op._get_topk_ragged_cp(**args)
+            op.schedule_cp_logits = True
+            with patch.object(
+                dg, "get_mqa_logits_metadata", wraps=dg.get_mqa_logits_metadata
+            ) as schedule:
+                actual = op._get_topk_ragged_cp(**args)
+                self.assertEqual(schedule.call_count, 4)
+                args["cp_size"] = 1
+                single = op._get_topk_ragged_cp(**args)
+                self.assertEqual(schedule.call_count, 4)
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertTrue(torch.equal(single, expected))
 
     def test_equal_scores_overflow_and_graph_replay(self):
         for k in (512, 1024, 2048):

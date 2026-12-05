@@ -181,6 +181,11 @@ class Indexer(nn.Module):
             is_neox_style=self.is_neox_style,
             stable_topk=stable_topk,
             enable_fuse_kernels=self._fuse_kernels_enabled,
+            schedule_cp_logits=(
+                getattr(attn_config, "glm54_indexer_source_semantics", False)
+                and self.cos_sin_cache.is_cuda
+                and torch.cuda.get_device_capability(self.cos_sin_cache.device) == (10, 3)
+            ),
             indexer_fused_topk=self._fuse_kernels_enabled
             and hw_kernel_config is not None
             and (
