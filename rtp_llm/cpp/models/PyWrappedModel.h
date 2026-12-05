@@ -113,6 +113,7 @@ public:
         return proposal_logits_buffer_;
     }
     void                                  releaseBuffers() override;
+    void                                  clearBuffersAfterError() override;
     std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t batch) const override;
     torch::Tensor                         getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor                         getMtpLastHiddenStates(int64_t num_tokens) override;
@@ -178,6 +179,7 @@ private:
     // both as hidden_states and all_hidden_states.
     GptModelOutputs forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
     void            holdInputsHostBuffers(const GptModelInputs& inputs);
+    void                  clearTransientForwardState() noexcept;
     GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
     CudaGraphState& selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
     std::optional<size_t> selectDSparkGraphIndex(const torch_ext::PyAttentionInputs& attention_inputs) const;

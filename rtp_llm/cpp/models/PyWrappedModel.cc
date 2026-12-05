@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/TorchCudaOom.h"
+#include <c10/util/Exception.h>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -230,6 +232,21 @@ void PyWrappedModel::cleanupAfterConstructionFailure() noexcept {
     }
 }
 
+void PyWrappedModel::clearTransientForwardState() noexcept {
+    if (held_attn_pyobj_.ptr()) {
+        try {
+            py::gil_scoped_acquire gil;
+            held_attn_pyobj_ = py::object();
+        } catch (...) {
+            held_attn_pyobj_.release();
+        }
+    }
+    d2d_copies_.clear();
+    cp_mtp_last_hidden_states_ = torch::Tensor();
+    attention_inputs_          = torch_ext::PyAttentionInputs{};
+    attention_inputs_by_tag_.clear();
+}
+
 void PyWrappedModel::releaseBuffers() {
     if (held_attn_pyobj_.ptr()) {
         py::gil_scoped_acquire gil;
@@ -238,6 +255,11 @@ void PyWrappedModel::releaseBuffers() {
     // TensorHolder release point (PyWrappedModel): advances model-internal
     // host staging buffers from tensorHoldHostAndToCuda()/holdInputsHostBuffers().
     buffer_holder_.release();
+}
+
+void PyWrappedModel::clearBuffersAfterError() {
+    clearTransientForwardState();
+    buffer_holder_.clear();
 }
 
 torch::Tensor PyWrappedModel::getMtpTargetHiddenStates(int64_t num_tokens) {
@@ -1482,112 +1504,133 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                     GenerationPrefillCudaGraphStatus::GRAPH_INPUT_SHAPE_MISMATCH :
                     graph_state.generation_prefill_status;
         }
-        if (can_run_graph) {
+        {
             py::gil_scoped_acquire gil;
-            RTP_LLM_PROFILE_SCOPE("py_model.forward(cuda_graph)");
-            RTP_LLM_LOG_DEBUG(
-                "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
-                py_model_inputs.attention_inputs.is_target_verify,
-                py_model_inputs.attention_inputs.is_prefill,
-                graph_state.current_real_graph_bs);
-            py_model_inputs.attention_inputs.is_s_padded = true;
-            if (deferred_context_total_kv_length_) {
-                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)
-                    && py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
+            {
+                try {
+                    if (can_run_graph) {
+                        RTP_LLM_PROFILE_SCOPE("py_model.forward(cuda_graph)");
+                        RTP_LLM_LOG_DEBUG(
+                            "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
+                            py_model_inputs.attention_inputs.is_target_verify,
+                            py_model_inputs.attention_inputs.is_prefill,
+                            graph_state.current_real_graph_bs);
+                        py_model_inputs.attention_inputs.is_s_padded = true;
+                        if (deferred_context_total_kv_length_) {
+                            if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)
+                                && py_model_inputs.attention_inputs.prefix_lengths.defined()
+                                && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
+                                const int full_kv =
+                                    py_model_inputs.attention_inputs.total_tokens
+                                    + static_cast<int>(
+                                        py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
+                                py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
+                                for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
+                                    (void)tag;
+                                    tagged_inputs.context_total_kv_length = full_kv;
+                                }
+                            }
+                            deferred_context_total_kv_length_ = false;
+                        }
+                        PrefillProgressScope::mark(PrefillPhase::GRAPH);
+                        auto forward_graph = [&]() {
+#if USING_CUDA
+                            if (auto* cuda_runner = dynamic_cast<CudaGraphRunner*>(graph_runner)) {
+                                return cuda_runner->forward(
+                                    py_model_inputs,
+                                    graph_state,
+                                    pending_attention_metadata_.cu_seqlens ? &pending_attention_metadata_ : nullptr);
+                            }
+                            invokeBuildAttentionInputMetadata(pending_attention_metadata_,
+                                                              cuda_graph::graphGetCurrentStream().stream());
+#endif
+                            return graph_runner->forward(py_model_inputs, graph_state);
+                        };
+                        if (const auto index = selectDSparkGraphIndex(py_model_inputs.attention_inputs)) {
+                            const auto& budget = dspark_graph_budgets_[*index];
+                            RTP_LLM_PROFILE_SCOPE_DYNAMIC(
+                                "py_model.dspark_graph(role=%s,budget=%d,batch=%d,logical_rows=%d,graph_rows=%d)",
+                                dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
+                                budget.budget,
+                                graph_state.current_batch_size,
+                                graph_state.seq_len_sum,
+                                graph_state.current_real_graph_bs * budget.tokensPerBatch());
+                            py_model_outputs = forward_graph();
+                        } else {
+                            py_model_outputs = forward_graph();
+                        }
+#if USING_CUDA
+                        pending_attention_metadata_ = {};
+#endif
+                        PrefillProgressScope::mark(PrefillPhase::TAIL);
+                        if (is_generation_prefill_runner) {
+                            generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
+                        }
+                        RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
+                    } else {
+                        if (deferred_context_total_kv_length_) {
+                            if (py_model_inputs.attention_inputs.prefix_lengths.defined()
+                                && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
+                                const int full_kv =
+                                    py_model_inputs.attention_inputs.total_tokens
+                                    + static_cast<int>(
+                                        py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
+                                py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
+                                for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
+                                    (void)tag;
+                                    tagged_inputs.context_total_kv_length = full_kv;
+                                }
+                            }
+                            deferred_context_total_kv_length_ = false;
+                        }
+#if USING_CUDA
+                        // Shape/backend eligibility is decided after building the inputs.
+                        // An eager fallback must materialize the same metadata first.
+                        invokeBuildAttentionInputMetadata(pending_attention_metadata_,
+                                                          cuda_graph::graphGetCurrentStream().stream());
+                        pending_attention_metadata_ = {};
+#endif
+                        // Preserve the already gathered/CP-shuffled CPU storage for an
+                        // optional CPU lookup, without a CUDA-to-host round trip. This
+                        // fresh PyModelInputs is request-local; graph, decode and target
+                        // verify paths leave the sidecar undefined. Keep the CUDA history
+                        // above unchanged for the normal GPU path and graph contract.
+                        if (py_model_inputs.attention_inputs.is_prefill
+                            && !py_model_inputs.attention_inputs.is_target_verify
+                            && !py_model_inputs.attention_inputs.is_cuda_graph && inputs.engram_token_windows.defined()
+                            && inputs.engram_token_windows.device().is_cpu()) {
+                            py_model_inputs.engram_token_windows_host = inputs.engram_token_windows;
+                        }
+                        RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
+                        RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
+                                          py_model_inputs.attention_inputs.is_target_verify,
+                                          py_model_inputs.attention_inputs.is_prefill);
+                        // Eager encoders can enqueue their embedding work before planning attention on the host.
+                        held_attn_pyobj_ = prepare_attention_in_forward_ ?
+                                               py::none() :
+                                               py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+                        if (PrefillProgressScope::active()) {
+                            py_model_inputs.prefill_layer_progress = &PrefillProgressScope::markLayer;
+                        }
+                        auto outputs = py_forward_method_(py_model_inputs, held_attn_pyobj_);
+                        PrefillProgressScope::mark(PrefillPhase::TAIL);
+                        py_model_outputs = outputs.cast<PyModelOutputs>();
                     }
-                }
-                deferred_context_total_kv_length_ = false;
-            }
-            PrefillProgressScope::mark(PrefillPhase::GRAPH);
-            auto forward_graph                           = [&]() {
-#if USING_CUDA
-                if (auto* cuda_runner = dynamic_cast<CudaGraphRunner*>(graph_runner)) {
-                    return cuda_runner->forward(py_model_inputs,
-                                                graph_state,
-                                                pending_attention_metadata_.cu_seqlens ? &pending_attention_metadata_ :
-                                                                                         nullptr);
-                }
-                invokeBuildAttentionInputMetadata(pending_attention_metadata_,
-                                                  cuda_graph::graphGetCurrentStream().stream());
-#endif
-                return graph_runner->forward(py_model_inputs, graph_state);
-            };
-            if (const auto index = selectDSparkGraphIndex(py_model_inputs.attention_inputs)) {
-                const auto& budget = dspark_graph_budgets_[*index];
-                RTP_LLM_PROFILE_SCOPE_DYNAMIC(
-                    "py_model.dspark_graph(role=%s,budget=%d,batch=%d,logical_rows=%d,graph_rows=%d)",
-                    dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
-                    budget.budget,
-                    graph_state.current_batch_size,
-                    graph_state.seq_len_sum,
-                    graph_state.current_real_graph_bs * budget.tokensPerBatch());
-                py_model_outputs = forward_graph();
-            } else {
-                py_model_outputs = forward_graph();
-            }
-#if USING_CUDA
-            pending_attention_metadata_ = {};
-#endif
-            PrefillProgressScope::mark(PrefillPhase::TAIL);
-            if (is_generation_prefill_runner) {
-                generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
-            }
-            RTP_LLM_LOG_DEBUG("[PyWrappedModel] CUDA graph forward completed");
-        } else {
-            if (deferred_context_total_kv_length_) {
-                if (py_model_inputs.attention_inputs.prefix_lengths.defined()
-                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
-                    const int full_kv =
-                        py_model_inputs.attention_inputs.total_tokens
-                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
-                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
-                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
-                        (void)tag;
-                        tagged_inputs.context_total_kv_length = full_kv;
+                } catch (const py::error_already_set& e) {
+                    const std::string error_message = e.what();
+                    RTP_LLM_LOG_ERROR("Python error during forward call on Python instance: %s", error_message.c_str());
+                    if (isTorchCudaOomMessage(error_message)) {
+                        try {
+                            py::module_::import("gc").attr("collect")();
+                        } catch (...) {}
                     }
+                    // Rethrow unchanged: the outer guard releases transient state and pybind11
+                    // restores the exact Python exception type (torch.OutOfMemoryError,
+                    // MemoryError, RuntimeError) for the caller. OOM recovery still recognizes
+                    // it through the message.
+                    throw;
                 }
-                deferred_context_total_kv_length_ = false;
             }
-#if USING_CUDA
-            // Shape/backend eligibility is decided after building the inputs.
-            // An eager fallback must materialize the same metadata first.
-            invokeBuildAttentionInputMetadata(pending_attention_metadata_,
-                                              cuda_graph::graphGetCurrentStream().stream());
-            pending_attention_metadata_ = {};
-#endif
-            // Preserve the already gathered/CP-shuffled CPU storage for an
-            // optional CPU lookup, without a CUDA-to-host round trip. This
-            // fresh PyModelInputs is request-local; graph, decode and target
-            // verify paths leave the sidecar undefined. Keep the CUDA history
-            // above unchanged for the normal GPU path and graph contract.
-            if (py_model_inputs.attention_inputs.is_prefill && !py_model_inputs.attention_inputs.is_target_verify
-                && !py_model_inputs.attention_inputs.is_cuda_graph && inputs.engram_token_windows.defined()
-                && inputs.engram_token_windows.device().is_cpu()) {
-                py_model_inputs.engram_token_windows_host = inputs.engram_token_windows;
-            }
-            py::gil_scoped_acquire gil;
-            RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
-            RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
-                              py_model_inputs.attention_inputs.is_target_verify,
-                              py_model_inputs.attention_inputs.is_prefill);
-            // Eager encoders can enqueue their embedding work before planning attention on the host.
-            held_attn_pyobj_ = prepare_attention_in_forward_ ?
-                                   py::none() :
-                                   py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
-            if (PrefillProgressScope::active()) {
-                py_model_inputs.prefill_layer_progress = &PrefillProgressScope::markLayer;
-            }
-            auto outputs = py_forward_method_(py_model_inputs, held_attn_pyobj_);
-            PrefillProgressScope::mark(PrefillPhase::TAIL);
-            py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 
         cache_store_write_cycle.finish();
@@ -1813,13 +1856,25 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
 
     } catch (const py::error_already_set& e) {
-        RTP_LLM_LOG_ERROR("Python error during forward call on Python instance: %s", e.what());
+        std::string err_msg;
+        {
+            py::gil_scoped_acquire gil;
+            err_msg = e.what();
+        }
+        RTP_LLM_LOG_ERROR("Python error during forward call on Python instance: %s", err_msg.c_str());
+        clearTransientForwardState();
+        throw;
+    } catch (const c10::OutOfMemoryError& e) {
+        RTP_LLM_LOG_ERROR("C++ OOM during forward call on Python instance: %s", e.what());
+        clearTransientForwardState();
         throw;
     } catch (const std::exception& e) {
         RTP_LLM_LOG_ERROR("C++ error during forward call on Python instance: %s", e.what());
+        clearTransientForwardState();
         throw;
     } catch (...) {
         RTP_LLM_LOG_ERROR("An unknown error occurred during forward call on Python instance.");
+        clearTransientForwardState();
         throw;
     }
 }
