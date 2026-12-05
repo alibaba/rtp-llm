@@ -268,6 +268,11 @@ def _prefill_compress_main_kernel(
         pooled = _add_rn(
             _mul_rn(prev, tl.div_rn(e0, denom)), _mul_rn(current, tl.div_rn(e1, denom))
         )
+        pooled = tl.where(
+            (prev_score == -float("inf")) & (current_score == -float("inf")),
+            0.0,
+            pooled,
+        )
     else:
         pooled = current
     inv = tl.rsqrt(_add_rn(_torch_mean_square(pooled, 512, REDUCE_WIDTH), EPS))

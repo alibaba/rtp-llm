@@ -184,6 +184,11 @@ def _compress_norm_main_store_kernel(
         pooled = (previous * tl.div_rn(previous_exp, denominator)) + (
             current * tl.div_rn(current_exp, denominator)
         )
+        pooled = tl.where(
+            (previous_score == -float("inf")) & (current_score == -float("inf")),
+            0.0,
+            pooled,
+        )
     else:
         pooled = current
     inverse_rms = tl.rsqrt(_torch_square_sum_512(pooled, ROWS) / 512 + EPS)
