@@ -276,6 +276,19 @@ bool PyWrappedModel::hasMtpTargetHiddenBuffer() const {
     return has_mtp_hidden_buffer_;
 }
 
+torch::Tensor PyWrappedModel::restoreMtpPrefillHiddenStates(torch::Tensor hidden, const GptModelInputs& inputs) {
+    RTP_LLM_CHECK_WITH_INFO(context_parallel_processor_ && mtp_prefill_cp_params_.has_value(),
+                            "MTP CP restore requires the current prefill layout");
+    const auto& cp = *mtp_prefill_cp_params_;
+    RTP_LLM_CHECK_WITH_INFO(hidden.defined() && hidden.dim() == 2
+                                && hidden.size(0) * device_props_.tp_size == cp.prefill_qkv_restore_indice.numel(),
+                            "MTP CP hidden rows do not match the current rank-local layout");
+    const auto rows = context_parallel_processor_->handleOutputs(hidden, inputs, cp);
+    RTP_LLM_CHECK_WITH_INFO(rows == static_cast<size_t>(inputs.combo_tokens.numel()),
+                            "restored MTP hidden rows must match the global draft tokens");
+    return hidden;
+}
+
 void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
     py::gil_scoped_acquire gil;
     py_model_.attr("load_mtp_indexer_topk")(topk);
@@ -484,10 +497,22 @@ ErrorInfo PyWrappedModel::discardHiddenStateCapture(const GptModelInputs& inputs
 
 // Helper function to build PyAttentionInputs from GptModelInputs
 torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptModelInputs& inputs,
-                                                                    bool                  defer_device_metadata) {
+                                                                    bool                  defer_device_metadata,
+                                                                    const GptModelInputs* logical_inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
     deferred_context_total_kv_length_ = false;
     torch_ext::PyAttentionInputs py_attn_inputs;
+    py_attn_inputs.is_warmup    = inputs.warmup || inputs.is_fake_stream;
+    const int64_t token_count   = inputs.combo_tokens.defined() ? inputs.combo_tokens.numel() : 0;
+    const auto&   logical_input = logical_inputs ? *logical_inputs : inputs;
+    const int64_t logical_tokens =
+        logical_input.combo_tokens.defined() ? logical_input.combo_tokens.numel() : token_count;
+    const bool    sp_padding             = sp_padder_.usesPadding(inputs);
+    const int64_t valid_tokens           = inputs.is_fake_stream ? 0 : logical_tokens;
+    const bool    needs_valid_token_mask = sp_padding && valid_tokens < token_count;
+    if (sp_padding) {
+        py_attn_inputs.valid_token_count = valid_tokens;
+    }
     if (const auto* replay = inputs.targetLinearReplay()) {
         py_attn_inputs.linear_replay = *replay;
     }
@@ -595,7 +620,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     const auto host_i32 = torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true);
 
     if (context_batch_size > 0 && py_attn_inputs.input_lengths.is_cuda()) {
-        py_attn_inputs.total_tokens = inputs.combo_tokens.defined() ? static_cast<int>(inputs.combo_tokens.numel()) : 0;
+        py_attn_inputs.total_tokens = static_cast<int>(token_count);
         if (supports_device_only_attention_metadata_ && py_attn_inputs.prefix_lengths.is_cuda()) {
             // The CUDA graph fused padding kernel reads the live cumulative
             // KV tail directly from cu_kv_seqlens_device. V4.1 FP8 consumers
@@ -604,7 +629,8 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             py_attn_inputs.context_total_kv_length = -1;
         }
 #if USING_CUDA
-        else if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.is_target_verify
+        else if (enable_cuda_graph_ && !inputs.warmup
+                 && (py_attn_inputs.is_target_verify || py_attn_inputs.is_draft_extend)
             && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0
             && py_attn_inputs.prefix_lengths.is_cuda()) {
             py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
@@ -650,12 +676,18 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             py_attn_inputs.sequence_lengths_plus_1_device =
                 storage.narrow(0, 2 * scan_size + py_attn_inputs.total_tokens, batch_size);
         }
+        if (needs_valid_token_mask) {
+            py_attn_inputs.valid_token_mask =
+                torch::empty({token_count}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+        }
         auto metadata = prepareAttentionInputMetadata(py_attn_inputs.input_lengths_device,
                                                       py_attn_inputs.prefix_lengths_device,
                                                       py_attn_inputs.cu_seqlens_device,
                                                       py_attn_inputs.cu_kv_seqlens_device,
                                                       py_attn_inputs.padding_offset,
-                                                      py_attn_inputs.sequence_lengths_plus_1_device);
+                                                      py_attn_inputs.sequence_lengths_plus_1_device,
+                                                      py_attn_inputs.valid_token_mask,
+                                                      valid_tokens);
         if (defer_device_metadata && supports_device_only_attention_metadata_) {
             pending_attention_metadata_ = metadata;
         } else {
@@ -724,6 +756,16 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         }
     }
 
+    if (needs_valid_token_mask && !py_attn_inputs.valid_token_mask.defined()) {
+        if (valid_tokens <= 0) {
+            py_attn_inputs.valid_token_mask =
+                torch::zeros({token_count}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+        } else {
+            py_attn_inputs.valid_token_mask =
+                torch::arange(token_count, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA))
+                < valid_tokens;
+        }
+    }
     return py_attn_inputs;
 }
 
@@ -754,15 +796,18 @@ static void calculatePaddingOffsetDeviceAware(torch_ext::PyAttentionInputs& py_a
 }
 
 // Helper function to setup KV cache for attention inputs
-torch_ext::AttentionInputsByTag
-PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
-                                               const GptModelInputs&         inputs) {
+torch_ext::AttentionInputsByTag PyWrappedModel::setupKVCacheForAttentionInputs(
+    torch_ext::PyAttentionInputs& py_attn_inputs, const GptModelInputs& inputs, const GptModelInputs* logical_inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.setupKVCacheForAttentionInputs");
     if (!inputs.kv_cache_kernel_block_id.defined()) {
         return {};
     }
     RTP_LLM_CHECK_WITH_INFO(inputs.kv_cache_kernel_block_id.dim() == 2 || inputs.kv_cache_kernel_block_id.dim() == 3,
                             "kv_cache_kernel_block_id must be [batch, blocks] or [group, batch, blocks]");
+
+    const auto publication_block_table = [&](const torch::Tensor& table) {
+        return sp_padder_.slicePublicationBlockTable(table, inputs, logical_inputs);
+    };
 
     if (inputs.kv_cache_kernel_block_id.dim() == 2) {
         RTP_LLM_CHECK_WITH_INFO(!kv_cache_layer_layout_.has_value()
@@ -785,11 +830,16 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
             py_attn_inputs.kv_cache_block_id_device = tensorHoldHostAndToCuda(py_attn_inputs.kv_cache_block_id);
             if (py_attn_inputs.cache_store_inputs.has_value()) {
                 // prepareWriteCacheParams already owns the host snapshot of
-                // this table. Reuse it instead of reading the device copy back.
-                const auto& host_table = py_attn_inputs.cache_store_inputs->host_kv_cache_offset;
-                RTP_LLM_CHECK_WITH_INFO(host_table.device().is_cpu()
-                                            && host_table.sizes() == py_attn_inputs.kv_cache_block_id.sizes(),
+                // this table. Reuse it instead of reading the device copy back,
+                // while keeping SP publication narrowed to logical rows.
+                const auto& expected_table = (logical_inputs && logical_inputs->kv_cache_block_id.defined()) ?
+                                                 logical_inputs->kv_cache_block_id :
+                                                 py_attn_inputs.kv_cache_block_id;
+                const auto& host_table     = py_attn_inputs.cache_store_inputs->host_kv_cache_offset;
+                RTP_LLM_CHECK_WITH_INFO(host_table.defined() && host_table.device().is_cpu()
+                                            && host_table.sizes() == expected_table.sizes(),
                                         "cache-store host block table must match its device table");
+                py_attn_inputs.cache_store_inputs->host_kv_cache_offset = publication_block_table(host_table);
             }
         }
         return {};
@@ -845,11 +895,15 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
         if (inputs.kv_cache_block_id.defined()) {
             group_inputs.kv_cache_block_id = inputs.kv_cache_block_id[payload_row];
             if (group_inputs.cache_store_inputs.has_value()) {
-                const auto& host_table = py_attn_inputs.cache_store_inputs->host_kv_cache_offset;
-                RTP_LLM_CHECK_WITH_INFO(host_table.device().is_cpu()
-                                            && host_table.sizes() == inputs.kv_cache_block_id.sizes(),
+                const auto& expected_table = (logical_inputs && logical_inputs->kv_cache_block_id.defined()) ?
+                                                 logical_inputs->kv_cache_block_id :
+                                                 inputs.kv_cache_block_id;
+                const auto& host_table     = py_attn_inputs.cache_store_inputs->host_kv_cache_offset;
+                RTP_LLM_CHECK_WITH_INFO(host_table.defined() && host_table.device().is_cpu()
+                                            && host_table.sizes() == expected_table.sizes(),
                                         "cache-store host block table must match the grouped device table");
-                group_inputs.cache_store_inputs->host_kv_cache_offset = host_table[payload_row];
+                group_inputs.cache_store_inputs->host_kv_cache_offset =
+                    publication_block_table(host_table[payload_row]);
             }
             if (group.kernelBlocksPerKvBlock() == 1) {
                 // Attention needs the cyclic execution IDs; CacheStore keeps the publication table above.
@@ -1142,7 +1196,9 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
         pending_attention_metadata_ = {};
 #endif
         attention_inputs = buildPyAttentionInputs(
-            inputs, enable_cuda_graph_ && (inputs.is_target_verify || dspark_model_role_ != DSparkModelRole::NONE));
+            inputs,
+            enable_cuda_graph_ && (inputs.is_target_verify || dspark_model_role_ != DSparkModelRole::NONE),
+            cache_store_host_inputs);
         attention_inputs.is_s_padded = inputs.warmup || inputs.is_fake_stream;
     }
     if (!inputs.warmup && inputs.pd_separation) {
@@ -1159,7 +1215,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
     }
     {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(setup_kv_cache)");
-        attention_inputs_by_tag_ = setupKVCacheForAttentionInputs(attention_inputs, inputs);
+        attention_inputs_by_tag_ = setupKVCacheForAttentionInputs(attention_inputs, inputs, cache_store_host_inputs);
     }
     attention_inputs_ = std::move(attention_inputs);
 
@@ -1284,9 +1340,65 @@ static torch::Tensor copyPackedEmbeddingIds(const GptModelInputs& inputs) {
     return ids.as_strided({rows, ids.numel()}, {ids.numel(), 1}).to(torch::kCUDA, /*non_blocking=*/true);
 }
 
+PyModelInputs PyWrappedModel::buildPyModelInputs(const GptModelInputs& inputs) {
+    const auto to_cuda = [](const torch::Tensor& tensor) {
+        if (tensor.is_cuda()) {
+            return tensor;
+        }
+        return tensor.to(torch::kCUDA, /*non_blocking=*/true);
+    };
+    const auto                   packed_ids = pooled_host_attention_lengths_ && !device_props_.enable_prefill_cp ?
+                                                  copyPackedEmbeddingIds(inputs) :
+                                                  torch::Tensor{};
+    torch::Tensor                token_ids;
+    torch::Tensor                combo_position_ids;
+    torch_ext::PyEmbeddingInputs embedding_inputs;
+    if (packed_ids.defined()) {
+        token_ids                              = packed_ids[0];
+        combo_position_ids                     = packed_ids[1];
+        embedding_inputs.combo_tokens_type_ids = packed_ids[2];
+        if (inputs.text_tokens_mask.defined()) {
+            embedding_inputs.text_tokens_mask = packed_ids[3];
+        }
+    } else {
+        token_ids          = to_cuda(inputs.combo_tokens);
+        combo_position_ids = inputs.combo_position_ids.defined() ? to_cuda(inputs.combo_position_ids) : torch::empty({0});
+        embedding_inputs   = buildPyEmbeddingInputs(inputs);
+    }
+    auto input_hiddens     = inputs.last_hidden_states.defined() ? inputs.last_hidden_states : torch::empty({0});
+    auto multimodal_inputs = buildPyMultimodalInputs(inputs);
+    // Reuse the queued position and type-id copies for the BERT metadata as well.
+    auto bert_embedding_inputs =
+        buildBertEmbeddingInputs(inputs, combo_position_ids, embedding_inputs.combo_tokens_type_ids);
+    auto py_model_inputs = PyModelInputs({token_ids,
+                                          input_hiddens,
+                                          combo_position_ids,
+                                          embedding_inputs,
+                                          multimodal_inputs,
+                                          attention_inputs_,
+                                          attention_inputs_by_tag_,
+                                          bert_embedding_inputs});
+    if (inputs.combo_tokens.device().is_cpu()) {
+        py_model_inputs.input_ids_host = inputs.combo_tokens;
+    }
+    if (inputs.text_tokens_mask.defined() && inputs.text_tokens_mask.device().is_cpu()) {
+        py_model_inputs.text_tokens_mask_host = inputs.text_tokens_mask;
+    }
+    py_model_inputs.need_all_logits        = inputs.need_all_logits;
+    py_model_inputs.need_all_hidden_states = inputs.need_all_hidden_states;
+    py_model_inputs.expert_token_counts    = expert_balancer_.stable_expert_token_counts();
+    if (inputs.engram_token_windows.defined()) {
+        buffer_holder_.hold_host(inputs.engram_token_windows);
+        py_model_inputs.engram_token_windows = inputs.engram_token_windows.to(torch::kCUDA, /*non_blocking=*/true);
+    }
+    py_model_inputs.pp_intermediates = inputs.pp_intermediates;
+    return py_model_inputs;
+}
+
 GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     PrefillProgressScope::mark(PrefillPhase::PREPARE);
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
+    mtp_prefill_cp_params_.reset();
 
     // Establish the cleanup guard before touching inputs: both the performance
     // wrapper and host-buffer retention can throw. A failed async prepare must
@@ -1299,12 +1411,38 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     } flag_guard{prepared_attention_inputs_};
 
     cp_mtp_last_hidden_states_ = torch::Tensor();
-    holdInputsHostBuffers(inputs);
     ErrorInfo capture_outcome;
     const bool capture_hidden_states = shouldCaptureHiddenStates(inputs);
     const auto capture_input_ids     = capture_hidden_states ? inputs.combo_tokens : torch::Tensor();
 
     const bool has_context_request = inputs.input_lengths.size(0) != inputs.sequence_lengths.size(0);
+    const bool sp_padding          = sp_padder_.usesPadding(inputs);
+    // Target Verify / Draft Extend on a Query-CP Prefill worker use the SP
+    // layout instead of CP zigzag even though sequence_lengths is empty.
+    const bool use_context_parallel = usesContextParallelPrefill(inputs, device_props_.enable_prefill_cp);
+    // Graph buckets already satisfy SP alignment. Keep the source unpadded
+    // until graph selection; eager-only paths pad up front.
+    const bool defer_sp_padding = enable_cuda_graph_ && !capture_hidden_states && !use_context_parallel
+                                  && inputs.pp_intermediates.empty()
+                                  && (!has_context_request || inputs.is_target_verify || inputs.is_draft_extend);
+    bool                          sp_padded = sp_padding && !defer_sp_padding;
+    std::optional<GptModelInputs> padded_inputs;
+    const GptModelInputs*         exec_inputs      = &inputs;
+    const auto                    apply_sp_padding = [&]() -> bool {
+        padded_inputs = sp_padder_.padInputs(inputs, buffer_holder_);
+        if (padded_inputs->combo_tokens.numel() != inputs.combo_tokens.numel()) {
+            exec_inputs = &*padded_inputs;
+            return true;
+        }
+        padded_inputs.reset();
+        return false;
+    };
+    if (sp_padded && apply_sp_padding()) {
+        // Async prepare used raw dimensions; eager consumes the padded layout.
+        prepared_attention_inputs_.store(false, std::memory_order_release);
+    }
+    holdInputsHostBuffers(*exec_inputs);
+
     // Packed hidden-state collection is eager, not a generation-prefill graph attempt.
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
         !capture_hidden_states && owns_generation_prefill_cuda_graph_ && !is_prefill_cuda_graph_mode_
@@ -1327,59 +1465,30 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         // retain its existing CPU tensors before that rewrite. Tensor aliases
         // are owned by PyCacheStoreInputs until the async writer finishes.
         GptModelInputs        cache_store_host_inputs;
-        const GptModelInputs* cache_store_host_inputs_ptr = nullptr;
-        if (device_props_.enable_prefill_cp && has_context_request && !inputs.warmup && inputs.pd_separation) {
+        const GptModelInputs* cache_store_host_inputs_ptr = &inputs;
+        if (use_context_parallel && !inputs.warmup && inputs.pd_separation) {
             cache_store_host_inputs     = inputs;
             cache_store_host_inputs_ptr = &cache_store_host_inputs;
         }
-        if (device_props_.enable_prefill_cp && has_context_request) {
+        if (use_context_parallel) {
             /** Build rank-local inputs and CP metadata, including configured MTP hidden-state layout. */
-            context_parallel_processor_->handleInputs(const_cast<GptModelInputs&>(inputs), cp_params);
+            context_parallel_processor_->handleInputs(const_cast<GptModelInputs&>(*exec_inputs), cp_params);
             // CP replaces the per-token tensors after holdInputsHostBuffers().
-            buffer_holder_.hold_host(inputs.combo_tokens);
-            buffer_holder_.hold_host(inputs.combo_position_ids);
-            buffer_holder_.hold_host(inputs.combo_tokens_type_ids);
-            buffer_holder_.hold_host(inputs.text_tokens_mask);
-        }
-
-        const auto                   packed_ids = pooled_host_attention_lengths_ && !device_props_.enable_prefill_cp ?
-                                                      copyPackedEmbeddingIds(inputs) :
-                                                      torch::Tensor{};
-        torch::Tensor                token_ids;
-        torch::Tensor                combo_position_ids;
-        torch_ext::PyEmbeddingInputs embedding_inputs;
-        if (packed_ids.defined()) {
-            token_ids                              = packed_ids[0];
-            combo_position_ids                     = packed_ids[1];
-            embedding_inputs.combo_tokens_type_ids = packed_ids[2];
-            if (inputs.text_tokens_mask.defined()) {
-                embedding_inputs.text_tokens_mask = packed_ids[3];
+            buffer_holder_.hold_host(exec_inputs->combo_tokens);
+            buffer_holder_.hold_host(exec_inputs->combo_position_ids);
+            buffer_holder_.hold_host(exec_inputs->combo_tokens_type_ids);
+            buffer_holder_.hold_host(exec_inputs->text_tokens_mask);
+            if (use_spec_decoding_) {
+                mtp_prefill_cp_params_ = cp_params;
             }
-        } else {
-            token_ids = inputs.combo_tokens.is_cuda() ? inputs.combo_tokens :
-                                                        inputs.combo_tokens.to(torch::kCUDA, /*non_blocking=*/true);
-            if (inputs.combo_position_ids.defined()) {
-                combo_position_ids = inputs.combo_position_ids.is_cuda() ?
-                                         inputs.combo_position_ids :
-                                         inputs.combo_position_ids.to(torch::kCUDA, /*non_blocking=*/true);
-            } else {
-                combo_position_ids = torch::empty({0});
-            }
-            embedding_inputs = buildPyEmbeddingInputs(inputs);
         }
-        torch::Tensor input_hiddens =
-            inputs.last_hidden_states.defined() ? inputs.last_hidden_states : torch::empty({0});
-
-        auto multimodal_inputs = buildPyMultimodalInputs(inputs);
-        auto bert_embedding_inputs =
-            buildBertEmbeddingInputs(inputs, combo_position_ids, embedding_inputs.combo_tokens_type_ids);
         if (!prepared_attention_inputs_.load(std::memory_order_acquire)) {
-            prepareAttentionInputs(inputs,
+            prepareAttentionInputs(*exec_inputs,
                                    /*skip_forward_event_sync=*/true,
                                    cache_store_host_inputs_ptr,
                                    /*defer_graph_prepare=*/true);
         }
-        if (device_props_.enable_prefill_cp && has_context_request) {
+        if (use_context_parallel) {
             attention_inputs_.context_parallel_info = cp_params;
             if (attention_inputs_.cache_store_inputs.has_value()) {
                 attention_inputs_.cache_store_inputs->input_lengths_host = cp_params.prefill_actual_input_lengths_cpu;
@@ -1395,30 +1504,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         CacheStoreWriteCycleGuard cache_store_write_cycle(
             cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_);
 
-        auto py_model_inputs = PyModelInputs({token_ids,
-                                              input_hiddens,
-                                              combo_position_ids,
-                                              embedding_inputs,
-                                              multimodal_inputs,
-                                              attention_inputs_,
-                                              attention_inputs_by_tag_,
-                                              bert_embedding_inputs});
-
-        if (inputs.combo_tokens.device().is_cpu()) {
-            py_model_inputs.input_ids_host = inputs.combo_tokens;
-        }
-        if (inputs.text_tokens_mask.defined() && inputs.text_tokens_mask.device().is_cpu()) {
-            py_model_inputs.text_tokens_mask_host = inputs.text_tokens_mask;
-        }
-        py_model_inputs.capture_hidden_states  = capture_hidden_states;
-        py_model_inputs.need_all_logits        = inputs.need_all_logits;
-        py_model_inputs.need_all_hidden_states = inputs.need_all_hidden_states;
-        py_model_inputs.expert_token_counts    = expert_balancer_.stable_expert_token_counts();
-        if (inputs.engram_token_windows.defined()) {
-            buffer_holder_.hold_host(inputs.engram_token_windows);
-            py_model_inputs.engram_token_windows = inputs.engram_token_windows.to(torch::kCUDA, /*non_blocking=*/true);
-        }
-        py_model_inputs.pp_intermediates = inputs.pp_intermediates;
+        auto py_model_inputs                  = buildPyModelInputs(*exec_inputs);
+        py_model_inputs.capture_hidden_states = capture_hidden_states;
 #if USING_CUDA
         if (pending_attention_metadata_.cu_seqlens) {
             // Async preparation can allocate on another stream. These live
@@ -1437,6 +1524,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                                        attn.cu_kv_seqlens_device,
                                        attn.padding_offset,
                                        attn.sequence_lengths_plus_1_device,
+                                       attn.valid_token_mask,
                                        attn.kv_cache_kernel_block_id_device,
                                        py_model_inputs.input_ids,
                                        py_model_inputs.input_hiddens,
@@ -1481,6 +1569,18 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?
                     GenerationPrefillCudaGraphStatus::GRAPH_INPUT_SHAPE_MISMATCH :
                     graph_state.generation_prefill_status;
+        }
+        if (!can_run_graph && sp_padding && !sp_padded) {
+            sp_padded = true;
+            if (apply_sp_padding()) {
+                holdInputsHostBuffers(*exec_inputs);
+                prepareAttentionInputs(*exec_inputs,
+                                       /*skip_forward_event_sync=*/true,
+                                       cache_store_host_inputs_ptr,
+                                       /*defer_graph_prepare=*/true);
+                py_model_inputs                       = buildPyModelInputs(*exec_inputs);
+                py_model_inputs.capture_hidden_states = capture_hidden_states;
+            }
         }
         if (can_run_graph) {
             py::gil_scoped_acquire gil;
@@ -1569,9 +1669,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             // verify paths leave the sidecar undefined. Keep the CUDA history
             // above unchanged for the normal GPU path and graph contract.
             if (py_model_inputs.attention_inputs.is_prefill && !py_model_inputs.attention_inputs.is_target_verify
-                && !py_model_inputs.attention_inputs.is_cuda_graph && inputs.engram_token_windows.defined()
-                && inputs.engram_token_windows.device().is_cpu()) {
-                py_model_inputs.engram_token_windows_host = inputs.engram_token_windows;
+                && !py_model_inputs.attention_inputs.is_cuda_graph && exec_inputs->engram_token_windows.defined()
+                && exec_inputs->engram_token_windows.device().is_cpu()) {
+                py_model_inputs.engram_token_windows_host = exec_inputs->engram_token_windows;
             }
             py::gil_scoped_acquire gil;
             RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
@@ -1590,6 +1690,15 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 
+        if (py_model_outputs.mtp_target_hidden_states.defined()) {
+            auto& mtp_hidden = py_model_outputs.mtp_target_hidden_states;
+            if (sp_padding && py_model_outputs.pp_intermediates.empty()) {
+                mtp_hidden = mtp_hidden.narrow(0, 0, inputs.combo_tokens.numel());
+            }
+            // Graph replay reuses its output storage. Each forward result owns
+            // the recurrent features consumed by the speculative executor.
+            mtp_hidden = mtp_hidden.clone();
+        }
         cache_store_write_cycle.finish();
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
@@ -1612,10 +1721,14 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         }
         // The Python output is always canonical final hidden state. Capture is
         // an optional packed side payload and must never replace this tensor.
+        const auto canonical_hidden_states = [&]() {
+            return sp_padding ? py_model_outputs.hidden_states.narrow(0, 0, inputs.combo_tokens.numel()) :
+                                py_model_outputs.hidden_states;
+        };
         torch::Tensor hidden_states;
         if (!capture_hidden_states || dspark_model_role_ != DSparkModelRole::NONE) {
-            hidden_states = dspark_model_role_ == DSparkModelRole::PROPOSE ?
-                                py_model_outputs.hidden_states : py_model_outputs.hidden_states.clone();
+            auto canonical = canonical_hidden_states();
+            hidden_states  = dspark_model_role_ == DSparkModelRole::PROPOSE ? canonical : canonical.clone();
         }
         if (dspark_model_role_ != DSparkModelRole::NONE) {
             if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
@@ -1634,6 +1747,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             return finalize_outputs(attach_model_outputs(std::move(outputs)));
         }
         if (capture_hidden_states) {
+            const auto& token_ids = py_model_inputs.input_ids;
             enum class CaptureStatus : int32_t { FATAL = -1, HARD_ERROR = 0, RECOVERABLE_ERROR = 1, SUCCESS = 2 };
             std::exception_ptr local_error;
             const auto agree = [&](CaptureStatus status, const char* peer_fatal) {
@@ -1679,7 +1793,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 }
             };
             run_local_work([&] {
-                hidden_states = py_model_outputs.hidden_states.clone();
+                hidden_states         = canonical_hidden_states().clone();
                 capture_expected_rows = capture_input_ids.numel();
                 if (py_model_outputs.capture_error && !py_model_outputs.capture_error->empty()) {
                     reason = std::move(*py_model_outputs.capture_error);
@@ -1690,8 +1804,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                         captured_hidden_states, token_ids.numel(), token_ids.device(), capture_layout_context);
                     if (!reason.empty()) {
                         local_status = CaptureStatus::HARD_ERROR;
-                    } else if (device_props_.enable_prefill_cp && has_context_request) {
+                    } else if (use_context_parallel) {
                         capture_layout_context = "context parallel restored captured hidden-state";
+                    } else if (sp_padding && captured_hidden_states.size(0) > capture_expected_rows) {
+                        captured_hidden_states = captured_hidden_states.narrow(0, 0, capture_expected_rows);
                     }
                 }
             });
@@ -1700,7 +1816,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 RTP_LLM_PROFILE_SCOPE("py_model.capture_layout_status");
                 capture_status = agree(local_status, "fatal hidden-state capture preparation failure on another TP rank");
             }
-            if (capture_status == CaptureStatus::SUCCESS && device_props_.enable_prefill_cp && has_context_request) {
+            if (capture_status == CaptureStatus::SUCCESS && use_context_parallel) {
                 RTP_LLM_PROFILE_SCOPE("py_model.capture_cp_restore");
                 const auto run_local_stage = [&](c10::function_ref<void()> work) {
                     run_local_work(work);
@@ -1717,7 +1833,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                     if (!hidden_states.defined()) {
                         // Drop the optional payload before retrying a required
                         // snapshot. Never return an alias of model-owned scratch.
-                        hidden_states = py_model_outputs.hidden_states.clone();
+                        hidden_states = canonical_hidden_states().clone();
                     }
                     if (capture_status == CaptureStatus::HARD_ERROR) {
                         if (local_status != capture_status) {
@@ -1742,8 +1858,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 std::exception_ptr owner_error;
                 if (device_props_.tp_rank == 0) {
                     try {
-                        auto host_lengths = device_props_.enable_prefill_cp && has_context_request ?
-                            cp_params.prefill_actual_input_lengths_cpu : captureHostLengths(inputs.input_lengths);
+                        auto host_lengths = use_context_parallel ? cp_params.prefill_actual_input_lengths_cpu :
+                                                                   captureHostLengths(inputs.input_lengths);
                         if (!host_lengths.defined()) {
                             reason = "capture OOM";
                             hidden_state_capture_publisher_->rejectRequest(reason, /*operational=*/true);
@@ -1788,7 +1904,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 }
             }
         }
-        if (device_props_.enable_prefill_cp && has_context_request) {
+        if (use_context_parallel) {
             if (!inputs.need_all_logits && !inputs.need_all_hidden_states) {
                 context_parallel_processor_->handleOutputsLastHidden(hidden_states, inputs, cp_params);
                 if (has_mtp_hidden_buffer_ && !has_py_mtp_last_hidden_getter_) {
@@ -2059,13 +2175,16 @@ PPIntermediateTensors PyWrappedModel::makePPWarmUpInputTensors(const GptModelInp
     int64_t    local_token_num   = inputs.combo_tokens.numel();
     const auto decode_batch_size = inputs.sequence_lengths.size(0);
     const auto batch_size        = inputs.input_lengths.size(0);
-    if (enable_cp && batch_size != decode_batch_size) {
+    const bool use_cp            = usesContextParallelPrefill(inputs, enable_cp);
+    if (use_cp) {
         /** Match CP handleInputs by padding each prefill sequence before splitting. */
         const auto* input_lengths = inputs.input_lengths.data_ptr<int32_t>();
         local_token_num           = decode_batch_size;
         for (int64_t i = decode_batch_size; i < batch_size; ++i) {
             local_token_num += makeZigzagTokenLayout(input_lengths[i], device_props_.tp_size).token_count_per_rank;
         }
+    } else if (auto sp_local_tokens = sp_padder_.localWarmUpTokenCount(inputs)) {
+        local_token_num = *sp_local_tokens;
     }
 
     auto hidden_template =

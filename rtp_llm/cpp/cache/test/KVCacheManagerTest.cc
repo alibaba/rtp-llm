@@ -1029,11 +1029,11 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     SpeculativeExecutionConfig sp;
     sp.type                     = SP_TYPE_MTP;
     sp.gen_num_per_cycle        = 2;
-    auto       candidate_config = CacheConfigCreator::createConfig(target, {}, options, sp, &draft, true);
+    auto       candidate_config = CacheConfigCreator::createConfig(target, {}, options, sp, &draft);
     const auto candidate =
         CacheConfigCreator::computeLocalBlockNum(candidate_config, target, {}, options, {}, std::nullopt, sp);
     EXPECT_EQ(candidate_config.group("default").block_num, 0u);
-    ASSERT_EQ(candidate_config.mtp_sub_configs.size(), 2u);
+    ASSERT_EQ(candidate_config.mtp_sub_configs.size(), 1u);
     for (const auto& sub : candidate_config.mtp_sub_configs) {
         EXPECT_EQ(sub->group("default").block_num, 0u);
     }
@@ -1056,14 +1056,14 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     ASSERT_TRUE(manager.hasP2PWriteback());
     const auto& config = manager.cacheConfig();
     EXPECT_EQ(config.group("default").block_num, candidate);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
     ASSERT_EQ(manager.coordinator_manager_->groupBlockPools().size(), 1u);
     const auto& pool        = manager.coordinator_manager_->groupBlockPools()[0];
     const auto  pool_config = std::dynamic_pointer_cast<const DeviceBlockPoolConfig>(pool->config_);
     ASSERT_NE(pool_config, nullptr);
-    ASSERT_EQ(pool_config->memory_layouts.size(), 3u);
-    // FP16 K+V: 4 tokens/block * 2 bytes/element * (2 target + 2*4 draft elements/token).
-    constexpr size_t bytes_per_block = 4 * 2 * 2 * (2 + 2 * 4);
+    ASSERT_EQ(pool_config->memory_layouts.size(), 2u);
+    // FP16 K+V: one target segment (32 bytes) plus one draft segment (64 bytes).
+    constexpr size_t bytes_per_block = 4 * 2 * 2 * (2 + 4);
     const auto&      writeback_bytes = manager.p2p_connector_->config_.scheduler_config.physical_block_bytes_by_group;
     const auto       entry           = writeback_bytes.find("default");
     ASSERT_NE(entry, writeback_bytes.end());

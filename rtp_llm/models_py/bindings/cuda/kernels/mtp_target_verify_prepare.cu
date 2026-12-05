@@ -1017,6 +1017,7 @@ void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                                                        lm_output_indexes.data_ptr<int32_t>(),
                                                                        tokens_per_batch,
                                                                        static_cast<int32_t>(batch_size));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void invokeMtpSpecDecodeMetadataPrepare(torch::Tensor& input_lengths,

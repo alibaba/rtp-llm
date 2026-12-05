@@ -88,6 +88,7 @@ else:
         CudaMegaMoeFp8SEStrategy,
         CudaMegaMoeFp8Strategy,
         CudaMegaMoeFusedStrategy,
+        CudaMegaMoeK3Strategy,
         CudaMegaMoeSEStrategy,
         CudaMegaMoeStrategy,
         CudaNoQuantCppStrategy,
@@ -104,6 +105,7 @@ else:
     # FP8/FP4 EP models. ``mega_moe`` remains an explicit rollback path.
     registry.register(CudaMegaMoeSEStrategy())
     registry.register(CudaMegaMoeStrategy())
+    registry.register(CudaMegaMoeK3Strategy())
     registry.register(CudaMegaMoeFp8Strategy())
     registry.register(CudaMegaMoeFp8SEStrategy())
     registry.register(CudaMegaMoeFusedStrategy())

@@ -51,6 +51,9 @@ struct CudaGraphPrepareFillRegion {
 struct CudaGraphPrepareFillParams {
     int32_t                    region_count = 0;
     CudaGraphPrepareFillRegion regions[kMaxCudaGraphPrepareFillRegions];
+    bool*                      valid_token_mask  = nullptr;
+    int64_t                    mask_count        = 0;
+    int64_t                    valid_token_count = 0;
 };
 
 void invokeCudaGraphPrepareFill(CudaGraphPrepareFillParams params, CudaGraphPrepareStream stream);

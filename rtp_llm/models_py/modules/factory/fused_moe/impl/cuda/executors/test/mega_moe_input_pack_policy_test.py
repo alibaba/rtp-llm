@@ -148,6 +148,7 @@ class InputPackPolicyTest(unittest.TestCase):
     def test_fp8_constructor_preserves_strided_e8m0_checkpoint_scales(self):
         config = SimpleNamespace(
             layer_id=0,
+            activation_type="swiglu",
             moe_strategy="mega_moe_fp8",
             dim=256,
             moe_inter_dim=256,

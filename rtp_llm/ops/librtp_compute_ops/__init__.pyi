@@ -261,6 +261,7 @@ class PyAttentionInputs:
     is_cuda_graph: bool
     is_prefill: bool
     is_s_padded: bool
+    is_warmup: bool
     is_target_verify: bool
     uniform_verify_lengths: bool
     requires_uniform_verify_lengths: bool
@@ -268,6 +269,8 @@ class PyAttentionInputs:
     mtp_indexer_seed_rows: torch.Tensor
     linear_replay: LinearReplayInputs | None
     is_packed_target_verify: bool
+    valid_token_mask: torch.Tensor
+    valid_token_count: int
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
@@ -333,6 +336,8 @@ class PyModelInitResources:
     def is_speculative(self) -> bool: ...
     @property
     def is_decode_role(self) -> bool: ...
+    @property
+    def packed_mtp_draft_update(self) -> bool: ...
     @property
     def max_context_batch_size(self) -> int: ...
 

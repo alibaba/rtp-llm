@@ -41,6 +41,7 @@ from rtp_llm.ops import (
     KVCacheSpecType,
     MoeConfig,
     ParallelismConfig,
+    RuntimeConfig,
 )
 from rtp_llm.resident_weights import ResidentWeights, checkpoint_digest, vmm
 from rtp_llm.resident_weights.store import StoreSettings
@@ -85,6 +86,8 @@ class BaseModel(object):
     kv_cache_config: KVCacheConfig
     fmha_config: FMHAConfig
     moe_config: MoeConfig
+    runtime_config: Optional[RuntimeConfig] = None
+    supports_shared_expert_weight_shard: bool = False
 
     def __init__(
         self,
@@ -121,6 +124,14 @@ class BaseModel(object):
         self.kv_cache_config = kv_cache_config
         self.fmha_config = fmha_config
         self.moe_config = moe_config
+        if (
+            self.moe_config is not None
+            and self.moe_config.shared_expert_weight_shard
+            and not self.supports_shared_expert_weight_shard
+        ):
+            raise ValueError(
+                f"--shared_expert_weight_shard is not supported by {type(self).__name__}"
+            )
         self.max_generate_batch_size = max_generate_batch_size
         self.load_method = load_method
         self.vit_config = vit_config
@@ -483,6 +494,13 @@ class BaseModel(object):
         """
         return ()
 
+    @staticmethod
+    def speculative_parallelism_config(
+        parallelism: ParallelismConfig,
+    ) -> ParallelismConfig:
+        """Resolve the draft model's parallelism from the target configuration."""
+        return parallelism
+
     @classmethod
     def from_config(
         cls,
@@ -503,6 +521,7 @@ class BaseModel(object):
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
+        runtime_config: Optional[RuntimeConfig] = None,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -533,6 +552,7 @@ class BaseModel(object):
             moe_pure_tp_preshard=moe_pure_tp_preshard,
             resident_weights_config=resident_weights_config,
         )
+        model.runtime_config = runtime_config
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(
                 "weight_alias_names require an explicit weight_alias_owner"
@@ -685,6 +705,7 @@ class BaseModel(object):
 
         weights_info: ModelDeployWeightInfo = self.get_weight_cls()(
             moe_strategy=self.moe_config.moe_strategy,
+            shared_expert_weight_shard=self.moe_config.shared_expert_weight_shard,
             model_config=self.model_config,
             parallelism_config=self.parallelism_config,
             hw_kernel_config=self.hw_kernel_config,

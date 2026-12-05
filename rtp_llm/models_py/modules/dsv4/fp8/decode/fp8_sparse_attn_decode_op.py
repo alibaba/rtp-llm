@@ -38,7 +38,7 @@ try:
             )
 
             _FLASH_MLA_AVAILABLE = True
-except (ImportError, AttributeError, ValueError) as e:
+except (ImportError, OSError, AttributeError, ValueError) as e:
     logging.warning("[dsv4-fp8] flash_mla wheel unavailable (%s)", e)
 
 

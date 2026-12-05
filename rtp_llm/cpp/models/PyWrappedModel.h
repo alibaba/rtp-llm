@@ -5,6 +5,7 @@
 #include <c10/core/InferenceMode.h>
 #include "rtp_llm/cpp/models/HiddenStateCapturePublisher.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
+#include "rtp_llm/cpp/models/SequenceParallelPadder.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 #include "rtp_llm/cpp/models/eplb/ExpertBalancer.h"
 
@@ -88,7 +89,8 @@ public:
                    bool                      allow_cuda_graph             = true,
                    bool                      track_cache_store_completion = false,
                    bool                      enable_cache_store           = true,
-                   MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL);
+                   MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL,
+                   bool                      packed_mtp_draft_update      = false);
     ~PyWrappedModel();
 
     bool usePooledEmbeddingForward(const py::object& handler) {
@@ -117,13 +119,14 @@ public:
     torch::Tensor                         getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor                         getMtpLastHiddenStates(int64_t num_tokens) override;
     bool                                  hasMtpTargetHiddenBuffer() const override;
-    void                                  prepareAttentionInputs(const GptModelInputs& inputs) override;
-    void                                  prepareAttentionInputs(const GptModelInputs& inputs,
-                                                                 bool                  skip_forward_event_sync,
-                                                                 const GptModelInputs* cache_store_host_inputs = nullptr,
-                                                                 bool                  defer_graph_prepare = false);
-    void                                  updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
-    std::string                           waitCacheStorePublication() override;
+    torch::Tensor restoreMtpPrefillHiddenStates(torch::Tensor hidden, const GptModelInputs& inputs) override;
+    void          prepareAttentionInputs(const GptModelInputs& inputs) override;
+    void          prepareAttentionInputs(const GptModelInputs& inputs,
+                                         bool                  skip_forward_event_sync,
+                                         const GptModelInputs* cache_store_host_inputs = nullptr,
+                                         bool                  defer_graph_prepare = false);
+    void          updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
+    std::string   waitCacheStorePublication() override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
     py::object& getPyModel() { return py_model_; }
     void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
@@ -137,16 +140,27 @@ private:
     std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs);
 
 private:
+    SequenceParallelPadder                            sp_padder_;
+    std::optional<torch_ext::PyContextParallelParams> mtp_prefill_cp_params_;
+    bool usesContextParallelPrefill(const GptModelInputs& inputs, bool enable_cp) const {
+        const bool has_context_request = inputs.input_lengths.size(0) != inputs.sequence_lengths.size(0);
+        return enable_cp && has_context_request
+               && !(sp_padder_.enabled() && (inputs.is_target_verify || inputs.is_draft_extend));
+    }
+
     // Helper functions to reduce code duplication
     torch_ext::PyAttentionInputs    buildPyAttentionInputs(const GptModelInputs& inputs,
-                                                           bool                  defer_device_metadata = false);
+                                                           bool                  defer_device_metadata = false,
+                                                           const GptModelInputs* logical_inputs        = nullptr);
     torch_ext::PyEmbeddingInputs    buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs   buildPyMultimodalInputs(const GptModelInputs& inputs);
     torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs& inputs,
                                                              const torch::Tensor&  prepared_position_ids,
                                                              const torch::Tensor&  prepared_type_ids);
+    PyModelInputs                   buildPyModelInputs(const GptModelInputs& inputs);
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
-                                                                   const GptModelInputs&         inputs);
+                                                                   const GptModelInputs&         inputs,
+                                                                   const GptModelInputs* logical_inputs = nullptr);
     GptModelOutputs                 callForwardPostLayers(torch::Tensor         hidden_states,
                                                           const GptModelInputs& inputs,
                                                           bool                  skip_final_layernorm,
@@ -277,7 +291,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                       bool                      allow_cuda_graph,
                                       bool                      track_cache_store_completion,
                                       bool                      enable_cache_store,
-                                      MtpIndexerRole            mtp_indexer_role):
+                                      MtpIndexerRole            mtp_indexer_role,
+                                      bool                      packed_mtp_draft_update):
     device_props_(buildExecProperties(params.parallelism_config)),
     // Every prefill-shaped forward of a CP-enabled model goes through the
     // standard split/gather path — including the DSpARK draft commit, whose
@@ -421,6 +436,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
     init_resources.max_context_batch_size = params.runtime_config.fifo_scheduler_config.max_context_batch_size;
 
+    init_resources.packed_mtp_draft_update = packed_mtp_draft_update;
+
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
@@ -434,6 +451,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         RTP_LLM_CHECK(py::hasattr(py_model_, "set_mtp_indexer_role"));
         py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
     }
+    const bool sp_padding_enabled = params.parallelism_config.tp_size > 1
+                                    && py::hasattr(py_instance, "requires_sequence_parallel_padding")
+                                    && py_instance.attr("requires_sequence_parallel_padding").cast<bool>();
+    sp_padder_                = SequenceParallelPadder(sp_padding_enabled,
+                                        params.parallelism_config.tp_size,
+                                        device_props_.enable_prefill_cp,
+                                        packed_mtp_draft_update);
     auto py_initialize_method = py_model_.attr("initialize");
     try {
         py_init_result = py_initialize_method(init_resources);
@@ -598,6 +622,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         RTP_LLM_CHECK_WITH_INFO(graph_params.kernel_block_table_width > 0,
                                 "CUDA graph requires Executor to provide a positive kernel block table width");
 
+        graph_params.sequence_parallel_size = sp_padder_.enabled() ? params.parallelism_config.tp_size : 1;
         if (use_dspark_budget_graphs) {
             // Scheduler admission uses max_generate_batch_size, independently
             // of frontend concurrency. Reject uncovered batches before capture.

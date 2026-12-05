@@ -24,6 +24,11 @@ class LinearBase(nn.Module, ABC):
     supports_fused_bias_gelu_quant = False
     supports_prequantized_activation = False
     fused_activation_quant_format: Optional[str] = None
+    is_f16_linear: bool = False
+    is_fp8_gemm_linear: bool = False
+    is_fp8_natural: bool = False
+    dynamic_input_scale: bool = False
+    scale_ue8m0: bool = False
 
     @property
     def supports_output_rows(self) -> bool:
@@ -86,6 +91,23 @@ class LinearBase(nn.Module, ABC):
             max_len: max input length to cache.
         """
         pass
+
+    def supports_skip_head_mid(
+        self, input: torch.Tensor, head_splits: tuple[int, int, int]
+    ) -> bool:
+        """Whether this linear can write a per-head GEMM around a middle gap."""
+        return False
+
+    def forward_skip_head_mid(
+        self,
+        input: torch.Tensor,
+        head_splits: tuple[int, int, int],
+        *,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support skip-head-mid projection"
+        )
 
     @abstractmethod
     def forward(self, input: torch.Tensor) -> torch.Tensor:

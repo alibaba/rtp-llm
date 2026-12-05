@@ -9,7 +9,7 @@ import librtp_compute_ops
 import libth_transformer_config
 import torch
 import typing
-__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'debug_kernel', 'dispose_communicator', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'layernorm', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
+__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'attn_res', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'custom_all_gather_decode_nvfp4', 'custom_all_gather_direct', 'custom_all_gather_fp8_direct', 'custom_all_gather_fp8_staging', 'custom_all_gather_staging', 'debug_kernel', 'dispose_communicator', 'dsa_select_page_rr_candidates', 'dsa_select_topk_candidates', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'is_cuda_fabric_allocation', 'layernorm', 'mega_topk', 'mega_topk_resident_clusters', 'mega_topk_workspace_bytes', 'mla_decode_q_concat_cache_insert', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'nvfp4_quantize', 'nvfp4_quantize_strided_from_amax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'push_reduce_scatter', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
 
 
 class FlashInferMlaAttnParams(librtp_compute_ops.ParamsBase):
@@ -139,6 +139,8 @@ class GroupTopKOp:
         ...
     def forward(self, topk_values: torch.Tensor, topk_indices: torch.Tensor, scores: torch.Tensor, scores_with_bias: torch.Tensor, n_group: int, topk_group: int, topk: int, renormalize: bool, routed_scaling_factor: float) -> None:
         ...
+    def forward_fused_sigmoid(self, topk_values: torch.Tensor, topk_indices: torch.Tensor, router_logits: torch.Tensor, correction_bias: torch.Tensor, topk: int, renormalize: bool, routed_scaling_factor: float) -> None:
+        ...
 class SelectTopkOp:
     def __init__(self, model_config: libth_transformer_config.ModelConfig) -> None:
         ...
@@ -202,7 +204,7 @@ def allocate_shared_buffer(size: int) -> tuple[int, torch.Tensor]:
     """
     Allocate shared CUDA buffer with IPC handle for inter-process communication
     """
-def concat_and_cache_mla(kv_c: torch.Tensor, k_pe: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor, kv_cache_dtype: str, scale: torch.Tensor) -> None:
+def concat_and_cache_mla(kv_c: torch.Tensor, k_pe: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor, kv_cache_dtype: str, scale: torch.Tensor, use_ue8m0: bool = False) -> None:
     """
     Concat and cache MLA (Multi-Head Latent Attention) kernel
     """
@@ -396,3 +398,183 @@ class TrtllmArFusionHandle:
         """
         AllReduce kernel
         """
+
+def mla_decode_q_concat_cache_insert(
+    q_latent: torch.Tensor,
+    q_position: torch.Tensor,
+    kv_latent: torch.Tensor,
+    k_position: torch.Tensor,
+    q_out: torch.Tensor,
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None: ...
+
+
+def dsa_select_topk_candidates(
+    scores: torch.Tensor,
+    positions: torch.Tensor,
+    starts: typing.Optional[torch.Tensor],
+    ends: typing.Optional[torch.Tensor],
+    output_scores: torch.Tensor,
+    output_positions: torch.Tensor,
+    topk: int,
+) -> None: ...
+
+
+def dsa_select_page_rr_candidates(
+    received: torch.Tensor,
+    query_positions: torch.Tensor,
+    output_scores: torch.Tensor,
+    output_positions: torch.Tensor,
+    topk: int,
+    shards: int,
+    shard_rank: int,
+    page: int,
+    start: int,
+) -> None: ...
+
+
+def is_cuda_fabric_allocation(tensor: torch.Tensor) -> bool: ...
+
+
+def custom_all_gather_staging(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    counters: torch.Tensor,
+    workspace_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
+
+
+def custom_all_gather_fp8_staging(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    output_values: torch.Tensor,
+    output_scales: torch.Tensor,
+    workspace: torch.Tensor,
+    counters: torch.Tensor,
+    workspace_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
+
+
+def custom_all_gather_direct(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    semaphores: torch.Tensor,
+    output_mc_ptr: int,
+    semaphore_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
+
+
+def custom_all_gather_decode_nvfp4(
+    input: torch.Tensor,
+    workspace: torch.Tensor,
+    semaphores: torch.Tensor,
+    output_mc_ptr: int,
+    semaphore_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    local_rows: int,
+    /,
+) -> None: ...
+
+
+def custom_all_gather_fp8_direct(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    output_values: torch.Tensor,
+    output_scales: torch.Tensor,
+    semaphores: torch.Tensor,
+    output_values_mc_ptr: int,
+    output_scales_mc_ptr: int,
+    semaphore_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
+
+
+def push_reduce_scatter(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    peers: list[torch.Tensor],
+    counters: torch.Tensor,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
+
+
+def mega_topk(
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    rows_per_request: int,
+    kv_page_tokens: int,
+    output: torch.Tensor,
+    count: torch.Tensor,
+    peers: torch.Tensor,
+    multicast_ptr: int,
+    epochs: torch.Tensor,
+    rank: int,
+    world: int,
+    k: int,
+    max_local_kvlen: int,
+    resident: list[int],
+    global_page_tokens: int = 0,
+) -> None: ...
+
+
+def mega_topk_resident_clusters() -> list[int]: ...
+
+
+def mega_topk_workspace_bytes(world: int, slots: int) -> int: ...
+
+
+def nvfp4_quantize(
+    input: torch.Tensor,
+    inverse_global_scale: torch.Tensor,
+    output: torch.Tensor,
+    output_scale: torch.Tensor,
+) -> None: ...
+
+
+def nvfp4_quantize_strided_from_amax(
+    input: torch.Tensor,
+    amax_partials: torch.Tensor,
+    output: torch.Tensor,
+    output_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    compute_amax: bool = False,
+) -> None: ...
+
+
+def attn_res(
+    prefix: torch.Tensor,
+    delta: typing.Optional[torch.Tensor],
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    output_norm_weight: typing.Optional[torch.Tensor],
+    output: torch.Tensor,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float,
+    output_norm_eps: float,
+    shared_delta: typing.Optional[torch.Tensor] = None,
+    fp8_output: typing.Optional[torch.Tensor] = None,
+    fp8_scales: typing.Optional[torch.Tensor] = None,
+    amax_partials: typing.Optional[torch.Tensor] = None,
+    nvfp4_packet: typing.Optional[torch.Tensor] = None,
+    nvfp4_rowwise: bool = False,
+) -> None: ...

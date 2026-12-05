@@ -213,7 +213,12 @@ _PAIRED_GPU_TESTS = [
 
 test_suite(
     name = "dsv4_cuda13_unit",
-    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
+    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [
+        ":test_moe_warmup",
+        ":dsv4_model_contract_group",
+        ":test_mega_inv_rope_fp8_quant",
+        "//rtp_llm/models_py/model_desc/test:kimi_k31_cuda13_x86_unit",
+    ] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
 )
 
 # Keep the smaller historical selection for callers that request it explicitly;
@@ -225,6 +230,7 @@ test_suite(
         ":test_hc_impl",
         ":test_moe_warmup",
         ":test_layer_profiler_ranges",
+        "//rtp_llm/models_py/model_desc/test:kimi_k31_cuda13_x86_unit",
     ] + _PAIRED_GPU_TESTS,
 )
 

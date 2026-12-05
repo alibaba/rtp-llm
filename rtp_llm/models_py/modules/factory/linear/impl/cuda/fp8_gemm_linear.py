@@ -24,6 +24,7 @@ class CudaFp8GEMMLinear(LinearBase):
     supports_fused_bias_gelu_quant = True
     supports_prequantized_activation = True
     fused_activation_quant_format = "fp8_ue8m0_block128_colmajor"
+    is_fp8_gemm_linear: bool = True
 
     @classmethod
     def can_handle(
@@ -205,10 +206,12 @@ class CudaFp8GEMMLinear(LinearBase):
         self,
         input: torch.Tensor,
         input_scales: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
         apply_bias: bool = True,
     ) -> torch.Tensor:
+        """Consume grouped E4M3 values and their explicit scales without requantizing."""
         return self._deepgemm_linear.forward_quantized(
-            input, input_scales, apply_bias=apply_bias
+            input, input_scales, out=out, apply_bias=apply_bias
         )
 
     def forward_quantized_with_bias_gelu_quantized(
@@ -217,3 +220,14 @@ class CudaFp8GEMMLinear(LinearBase):
         return self._deepgemm_linear.forward_quantized_with_bias_gelu_quantized(
             input, input_scales
         )
+
+    def quantize_collective_input(
+        self, input: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize collective inputs without advertising fused-norm support.
+
+        Attention backends probe ``quantize_input`` to opt into a different
+        RMSNorm/quantization kernel. Collective reuse must not change that
+        capability or the wrapper's existing attention execution path.
+        """
+        return self._deepgemm_linear.quantize_input(input)
