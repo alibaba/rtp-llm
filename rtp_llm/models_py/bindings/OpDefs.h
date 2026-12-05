@@ -413,6 +413,13 @@ struct PyModelInputs {
     torch::Tensor engram_token_windows_host;
     bool          need_all_logits        = true;
     bool          need_all_hidden_states = true;
+    // Optional CUDA int32 [num_lm] last-token row indices populated only when
+    // post-layers consume solely lm_output_indexes rows (non-CP, eager prefill
+    // with !need_all_logits && !need_all_hidden_states). Models may opt in to
+    // gather/normalize only those rows and set PyModelOutputs::is_last_hidden_only.
+    torch::Tensor last_hidden_row_indexes;
+    // True when input_hiddens already holds this rank's SP-local rows [local_rows, H].
+    bool input_hiddens_is_sp_local = false;
 
     // Internal homogeneous-batch signal; not part of the Generate RPC/config surface.
     bool capture_hidden_states = false;
@@ -451,6 +458,9 @@ struct PyModelOutputs {
     // computed from pre-norm proposal hidden. The sampler adds the Markov term.
     // Explicit output ownership lets CUDA graph replay return current values.
     torch::Tensor dspark_confidence_hidden_logits;
+    // True when hidden_states (and optional mtp_target_hidden_states) already
+    // contain only the lm_output_indexes-selected rows ([num_lm, hidden_size]).
+    bool is_last_hidden_only = false;
 
     PyModelOutputs() = default;
 

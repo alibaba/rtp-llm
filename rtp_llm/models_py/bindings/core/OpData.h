@@ -74,6 +74,9 @@ struct GptModelInputs {
 
     // for mtp model
     torch::Tensor last_hidden_states;
+    // True when last_hidden_states is already rank-local SP [padded_tokens/tp_size, H]
+    // (exchanged directly from target CP-zigzag via all_to_all without full AllGather).
+    bool last_hidden_states_is_sp_local = false;
 
     torch::Tensor attention_mask;  // [batch_size, seq_len, seq_len]
 
@@ -178,6 +181,9 @@ struct GptModelOutputs {
     // this separate from all_hidden_states lets the executor distinguish a
     // real graph-instance output from the ordinary decoder hidden tensor.
     torch::Tensor mtp_target_hidden_states;
+    // True when mtp_target_hidden_states already holds per-request last rows
+    // ([num_lm, hidden_size]) rather than full sequence rows ([seq, hidden_size]).
+    bool is_last_hidden_only = false;
 
     // Optional V4.1 confidence-head hidden contribution, CUDA FP32 [B*gamma, 1].
     // Owned by this forward result; the sampler adds the previous-token Markov
@@ -450,7 +456,8 @@ struct AllGatherParams {
     const std::vector<torch::Tensor>& recv_buffers;
     ParallelMode                      mode = ParallelMode::TP;
     std::vector<torch::Tensor>        send_buffers;
-    bool                              inplace = true;
+    bool                              inplace          = true;
+    bool                              transpose_gather = false;
 };
 
 struct RejectionSamplingParams {

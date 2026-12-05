@@ -287,6 +287,12 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("bert_embedding_inputs") = BertEmbeddingInputs())
         .def_readwrite("need_all_logits", &PyModelInputs::need_all_logits)
         .def_readwrite("need_all_hidden_states", &PyModelInputs::need_all_hidden_states)
+        .def_readwrite("last_hidden_row_indexes",
+                       &PyModelInputs::last_hidden_row_indexes,
+                       "Optional CUDA int32 row indices when only lm_output_indexes rows are needed")
+        .def_readwrite("input_hiddens_is_sp_local",
+                       &PyModelInputs::input_hiddens_is_sp_local,
+                       "True when input_hiddens already holds this rank's SP-local rows")
         .def_readwrite("engram_token_windows", &PyModelInputs::engram_token_windows)
         .def_readwrite("engram_token_windows_host",
                        &PyModelInputs::engram_token_windows_host,
@@ -365,7 +371,10 @@ void registerPyOpDefs(pybind11::module& m) {
                        "PP stage-boundary tensors to send to the downstream stage (empty on last stage)")
         .def_readwrite("dspark_confidence_hidden_logits",
                        &PyModelOutputs::dspark_confidence_hidden_logits,
-                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits");
+                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits")
+        .def_readwrite("is_last_hidden_only",
+                       &PyModelOutputs::is_last_hidden_only,
+                       "True when outputs already contain only lm_output_indexes-selected rows");
 }
 
 }  // namespace torch_ext

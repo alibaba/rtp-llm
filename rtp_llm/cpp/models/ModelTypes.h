@@ -325,6 +325,24 @@ public:
     virtual torch::Tensor restoreMtpPrefillHiddenStates(torch::Tensor /*hidden*/, const GptModelInputs& /*inputs*/) {
         throw std::runtime_error("model cannot restore CP MTP prefill hidden states");
     }
+    virtual bool acceptsSpLocalPrefillHidden() const {
+        return false;
+    }
+    virtual bool canRestoreMtpPrefillHiddenStatesToSpLocal() const {
+        return false;
+    }
+    virtual torch::Tensor restoreMtpPrefillHiddenStatesToSpLocal(torch::Tensor /*hidden*/,
+                                                                 const GptModelInputs& /*inputs*/,
+                                                                 ModelBase& /*draft_model*/) {
+        throw std::runtime_error("model cannot restore CP MTP prefill hidden states to SP-local");
+    }
+    virtual torch::Tensor runSpLocalCpHiddenRestore(const torch::Tensor& /*cp_hidden*/,
+                                                    const torch::Tensor& /*restore_indice_cpu*/,
+                                                    const torch::Tensor& /*padding_mask_cpu*/,
+                                                    int64_t /*valid_tokens*/,
+                                                    const torch::Tensor& /*actual_input_lengths_cpu*/) {
+        throw std::runtime_error("draft model cannot run SP-local CP hidden restore");
+    }
 
     // Optional CP-prefill companion: expose one final pre-hc row per request
     // (DSv4: [B, hc*D]) so MTP stream update does not require a full sequence

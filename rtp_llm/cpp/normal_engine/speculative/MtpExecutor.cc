@@ -1505,8 +1505,14 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
         if (draft_needs_global_prefill_hidden) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(restore_target_hidden_for_draft)");
-            model_input.last_hidden_states =
-                model_->restoreMtpPrefillHiddenStates(model_input.last_hidden_states, model_input);
+            if (draft_model_->acceptsSpLocalPrefillHidden() && model_->canRestoreMtpPrefillHiddenStatesToSpLocal()) {
+                model_input.last_hidden_states = model_->restoreMtpPrefillHiddenStatesToSpLocal(
+                    model_input.last_hidden_states, model_input, *draft_model_);
+                model_input.last_hidden_states_is_sp_local = true;
+            } else {
+                model_input.last_hidden_states =
+                    model_->restoreMtpPrefillHiddenStates(model_input.last_hidden_states, model_input);
+            }
         }
         if (is_block_draft_) {
             batch_stream_processor_->validatePrefillDSparkCommitInput(model_input);
@@ -1570,6 +1576,13 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         draft_last_hidden_states = draft_model_->getMtpLastHiddenStates(stream_groups.totalSamplerBatchSizeOut());
         RTP_LLM_CHECK_WITH_INFO(draft_last_hidden_states.defined() && draft_last_hidden_states.numel() > 0,
                                 "CP MTP draft last-hidden buffer must contain per-request rows");
+    } else if (!is_block_draft_ && draft_model_output.is_last_hidden_only) {
+        RTP_LLM_CHECK_WITH_INFO(
+            draft_model_output.mtp_target_hidden_states.defined()
+                && draft_model_output.mtp_target_hidden_states.size(0)
+                       == static_cast<int64_t>(stream_groups.totalSamplerBatchSizeOut()),
+            "Last-hidden-only MTP draft output must contain per-request recurrent rows");
+        draft_last_hidden_states = draft_model_output.mtp_target_hidden_states;
     } else if (!is_block_draft_) {
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_model_output, *draft_model_);
     }

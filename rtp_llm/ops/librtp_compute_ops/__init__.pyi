@@ -346,6 +346,8 @@ class PyModelInputs:
     def prefill_layer_progress(self) -> typing.Callable[[int], None] | None: ...
     need_all_hidden_states: bool
     need_all_logits: bool
+    last_hidden_row_indexes: torch.Tensor | None
+    input_hiddens_is_sp_local: bool
     engram_token_windows: torch.Tensor
     expert_token_counts: torch.Tensor | None
     input_ids_host: torch.Tensor | None
@@ -465,6 +467,7 @@ class PyModelOutputs:
     ) -> None:
         """Initialize with hidden states, target features and scalar confidence contributions."""
 
+    is_last_hidden_only: bool
     @property
     def hidden_states(self) -> torch.Tensor:
         """

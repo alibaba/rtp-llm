@@ -289,6 +289,44 @@ torch::Tensor PyWrappedModel::restoreMtpPrefillHiddenStates(torch::Tensor hidden
     return hidden;
 }
 
+bool PyWrappedModel::acceptsSpLocalPrefillHidden() const {
+    return accepts_sp_local_prefill_hidden_;
+}
+
+bool PyWrappedModel::canRestoreMtpPrefillHiddenStatesToSpLocal() const {
+    return context_parallel_processor_ && mtp_prefill_cp_params_.has_value()
+           && mtp_prefill_cp_params_->prefill_qkv_restore_indice_cpu.defined()
+           && mtp_prefill_cp_params_->prefill_qkv_padding_mask_cpu.defined();
+}
+
+torch::Tensor PyWrappedModel::restoreMtpPrefillHiddenStatesToSpLocal(torch::Tensor         hidden,
+                                                                     const GptModelInputs& inputs,
+                                                                     ModelBase&            draft_model) {
+    RTP_LLM_CHECK_WITH_INFO(canRestoreMtpPrefillHiddenStatesToSpLocal(),
+                            "MTP CP->SP restore requires current prefill layout with host CP indices");
+    const auto& cp = *mtp_prefill_cp_params_;
+    RTP_LLM_CHECK_WITH_INFO(hidden.defined() && hidden.dim() == 2
+                                && hidden.size(0) * device_props_.tp_size == cp.prefill_qkv_restore_indice_cpu.numel(),
+                            "MTP CP hidden rows do not match the current rank-local layout");
+    return draft_model.runSpLocalCpHiddenRestore(hidden,
+                                                 cp.prefill_qkv_restore_indice_cpu,
+                                                 cp.prefill_qkv_padding_mask_cpu,
+                                                 inputs.combo_tokens.numel(),
+                                                 cp.prefill_actual_input_lengths_cpu);
+}
+
+torch::Tensor PyWrappedModel::runSpLocalCpHiddenRestore(const torch::Tensor& cp_hidden,
+                                                        const torch::Tensor& restore_indice_cpu,
+                                                        const torch::Tensor& padding_mask_cpu,
+                                                        int64_t              valid_tokens,
+                                                        const torch::Tensor& actual_input_lengths_cpu) {
+    py::gil_scoped_acquire gil;
+    return py_model_
+        .attr("restore_cp_hidden_to_sp_local")(
+            cp_hidden, restore_indice_cpu, padding_mask_cpu, valid_tokens, actual_input_lengths_cpu)
+        .cast<torch::Tensor>();
+}
+
 void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
     py::gil_scoped_acquire gil;
     py_model_.attr("load_mtp_indexer_topk")(topk);
@@ -1384,8 +1422,9 @@ PyModelInputs PyWrappedModel::buildPyModelInputs(const GptModelInputs& inputs) {
     if (inputs.text_tokens_mask.defined() && inputs.text_tokens_mask.device().is_cpu()) {
         py_model_inputs.text_tokens_mask_host = inputs.text_tokens_mask;
     }
-    py_model_inputs.need_all_logits        = inputs.need_all_logits;
-    py_model_inputs.need_all_hidden_states = inputs.need_all_hidden_states;
+    py_model_inputs.need_all_logits           = inputs.need_all_logits;
+    py_model_inputs.need_all_hidden_states    = inputs.need_all_hidden_states;
+    py_model_inputs.input_hiddens_is_sp_local = inputs.last_hidden_states_is_sp_local;
     py_model_inputs.expert_token_counts    = expert_balancer_.stable_expert_token_counts();
     if (inputs.engram_token_windows.defined()) {
         buffer_holder_.hold_host(inputs.engram_token_windows);
@@ -1682,6 +1721,24 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             held_attn_pyobj_ = prepare_attention_in_forward_ ?
                                    py::none() :
                                    py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+            const bool can_return_last_hidden_only =
+                !use_context_parallel && !capture_hidden_states && !custom_output_enabled_
+                && dspark_model_role_ == DSparkModelRole::NONE && description_.output_vocab_size == 0
+                && !inputs.need_all_logits && !inputs.need_all_hidden_states && !inputs.skip_lm_head
+                && has_context_request && inputs.sequence_lengths.size(0) == 0
+                && !inputs.is_target_verify && !inputs.is_draft_extend && inputs.pp_intermediates.empty()
+                && inputs.lm_output_indexes.defined() && inputs.lm_output_indexes.numel() > 0;
+            if (can_return_last_hidden_only) {
+                if (py_model_inputs.attention_inputs.mtp_indexer_seed_rows.defined()
+                    && py_model_inputs.attention_inputs.mtp_indexer_seed_rows.numel()
+                           == inputs.lm_output_indexes.numel()) {
+                    py_model_inputs.last_hidden_row_indexes = py_model_inputs.attention_inputs.mtp_indexer_seed_rows;
+                } else {
+                    buffer_holder_.hold_host(inputs.lm_output_indexes);
+                    py_model_inputs.last_hidden_row_indexes =
+                        inputs.lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true);
+                }
+            }
             if (PrefillProgressScope::active()) {
                 py_model_inputs.prefill_layer_progress = &PrefillProgressScope::markLayer;
             }
@@ -1690,9 +1747,23 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             py_model_outputs = outputs.cast<PyModelOutputs>();
         }
 
+        const bool last_hidden_only = py_model_outputs.is_last_hidden_only;
+        if (last_hidden_only) {
+            RTP_LLM_CHECK_WITH_INFO(
+                py_model_inputs.last_hidden_row_indexes.defined()
+                    && py_model_outputs.hidden_states.defined()
+                    && py_model_outputs.hidden_states.size(0) == inputs.lm_output_indexes.numel(),
+                "is_last_hidden_only requires requested last_hidden_row_indexes and matching hidden_states rows");
+        }
         if (py_model_outputs.mtp_target_hidden_states.defined()) {
             auto& mtp_hidden = py_model_outputs.mtp_target_hidden_states;
-            if (sp_padding && py_model_outputs.pp_intermediates.empty()) {
+            if (last_hidden_only) {
+                RTP_LLM_CHECK_WITH_INFO(
+                    mtp_hidden.size(0) == inputs.lm_output_indexes.numel(),
+                    "is_last_hidden_only mtp_target_hidden_states rows mismatch: got %ld, expected %ld",
+                    mtp_hidden.size(0),
+                    inputs.lm_output_indexes.numel());
+            } else if (sp_padding && py_model_outputs.pp_intermediates.empty()) {
                 mtp_hidden = mtp_hidden.narrow(0, 0, inputs.combo_tokens.numel());
             }
             // Graph replay reuses its output storage. Each forward result owns
@@ -1702,8 +1773,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         cache_store_write_cycle.finish();
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
-        auto attach_model_outputs = [&py_model_outputs, &capture_outcome](GptModelOutputs outputs) {
+        auto attach_model_outputs = [&py_model_outputs, &capture_outcome, last_hidden_only](GptModelOutputs outputs) {
             outputs.hidden_state_capture_error = capture_outcome;
+            outputs.is_last_hidden_only        = last_hidden_only;
             if (py_model_outputs.mtp_target_hidden_states.defined()) {
                 outputs.mtp_target_hidden_states = py_model_outputs.mtp_target_hidden_states;
             }
@@ -1722,8 +1794,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         // The Python output is always canonical final hidden state. Capture is
         // an optional packed side payload and must never replace this tensor.
         const auto canonical_hidden_states = [&]() {
-            return sp_padding ? py_model_outputs.hidden_states.narrow(0, 0, inputs.combo_tokens.numel()) :
-                                py_model_outputs.hidden_states;
+            return (!last_hidden_only && sp_padding)
+                       ? py_model_outputs.hidden_states.narrow(0, 0, inputs.combo_tokens.numel())
+                       : py_model_outputs.hidden_states;
         };
         torch::Tensor hidden_states;
         if (!capture_hidden_states || dspark_model_role_ != DSparkModelRole::NONE) {
@@ -1925,6 +1998,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             return finalize_outputs(
                 attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, num_valid_tokens)));
         }
+        if (last_hidden_only) {
+            return finalize_outputs(
+                attach_model_outputs(forwardPostLayersLastHidden(hidden_states, inputs)));
+        }
         return finalize_outputs(
             attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
 
@@ -1993,25 +2070,14 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden, const t
 
 torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input) {
     RTP_LLM_PROFILE_SCOPE("py_model.tpSyncEmbeddingOrLogits");
-    const auto tp_size     = device_props_.tp_size;
-    const auto tp_rank     = device_props_.tp_rank;
-    const auto rows        = input.size(0);
-    const auto cols        = input.size(1);
-    const auto local_numel = input.numel();
-    auto       all_data    = torch::empty({rows, cols * (int64_t)tp_size}, input.options());
-    // Copy local data into the correct rank position
-    auto all_data_flat = all_data.reshape({rows * cols * (int64_t)tp_size});
-    auto input_flat    = input.reshape({local_numel});
-    all_data_flat.slice(0, local_numel * tp_rank, local_numel * (tp_rank + 1)).copy_(input_flat);
-    execAllGather({{all_data}});
+    const auto tp_size = device_props_.tp_size;
+    const auto rows    = input.size(0);
+    const auto cols    = input.size(1);
+    auto       send    = input.contiguous();
+    auto       output  = torch::empty({rows, cols * (int64_t)tp_size}, send.options());
+    execAllGather({{output}, ParallelMode::TP, {send}, /*inplace=*/false, /*transpose_gather=*/true});
     cudaCheckLastError();
-    // Transpose [tp_size, batch, hidden] -> [batch, tp_size, hidden] -> [batch, hidden * tp_size]
-    auto transposed = all_data.reshape({(int64_t)tp_size, rows, cols})
-                          .permute({1, 0, 2})
-                          .contiguous()
-                          .reshape({rows, cols * (int64_t)tp_size});
-    cudaCheckLastError();
-    return transposed;
+    return output;
 }
 
 GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,

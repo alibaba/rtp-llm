@@ -151,7 +151,19 @@ GptModelInputs SequenceParallelPadder::padInputs(const GptModelInputs& source, T
             return append(tensor.to(torch::kCUDA, /*non_blocking=*/true), rows, value);
         };
     out.combo_tokens       = append_prefill_token(source.combo_tokens, extra_tokens, 0);
-    out.last_hidden_states = append(source.last_hidden_states, extra_tokens, 0);
+    if (source.last_hidden_states_is_sp_local && source.last_hidden_states.defined()) {
+        const int64_t expected_local_rows = geometry.padded_tokens / tp_size_;
+        RTP_LLM_CHECK_WITH_INFO(
+            source.last_hidden_states.size(0) == expected_local_rows,
+            "SP-local last_hidden_states expected %ld rows (padded_tokens=%ld, tp_size=%ld), got %ld",
+            expected_local_rows,
+            geometry.padded_tokens,
+            tp_size_,
+            source.last_hidden_states.size(0));
+        out.last_hidden_states = source.last_hidden_states;
+    } else {
+        out.last_hidden_states = append(source.last_hidden_states, extra_tokens, 0);
+    }
     if (source.combo_position_ids.defined() && source.combo_position_ids.numel() > 0) {
         const int64_t pos_factor = (tokens > 0 && source.combo_position_ids.numel() % tokens == 0) ?
                                        (source.combo_position_ids.numel() / tokens) :

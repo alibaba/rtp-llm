@@ -893,7 +893,11 @@ void execAllGather(const AllGatherParams& params) {
         recv_list.append(t);
     for (auto& t : params.send_buffers)
         send_list.append(t);
-    fn(recv_list, static_cast<int>(params.mode), send_list, params.inplace);
+    if (params.transpose_gather) {
+        fn(recv_list, static_cast<int>(params.mode), send_list, params.inplace, true);
+    } else {
+        fn(recv_list, static_cast<int>(params.mode), send_list, params.inplace);
+    }
 }
 
 std::unique_ptr<P2PWork> execISend(const torch::Tensor& tensor, int64_t global_peer, const std::string& group_name) {

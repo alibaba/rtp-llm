@@ -120,6 +120,16 @@ public:
     torch::Tensor                         getMtpLastHiddenStates(int64_t num_tokens) override;
     bool                                  hasMtpTargetHiddenBuffer() const override;
     torch::Tensor restoreMtpPrefillHiddenStates(torch::Tensor hidden, const GptModelInputs& inputs) override;
+    bool          acceptsSpLocalPrefillHidden() const override;
+    bool          canRestoreMtpPrefillHiddenStatesToSpLocal() const override;
+    torch::Tensor restoreMtpPrefillHiddenStatesToSpLocal(torch::Tensor         hidden,
+                                                         const GptModelInputs& inputs,
+                                                         ModelBase&            draft_model) override;
+    torch::Tensor runSpLocalCpHiddenRestore(const torch::Tensor& cp_hidden,
+                                            const torch::Tensor& restore_indice_cpu,
+                                            const torch::Tensor& padding_mask_cpu,
+                                            int64_t              valid_tokens,
+                                            const torch::Tensor& actual_input_lengths_cpu) override;
     void          prepareAttentionInputs(const GptModelInputs& inputs) override;
     void          prepareAttentionInputs(const GptModelInputs& inputs,
                                          bool                  skip_forward_event_sync,
@@ -216,7 +226,8 @@ private:
     bool                                            deferred_context_total_kv_length_{false};
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;
-    bool                                            has_py_mtp_last_hidden_getter_ = false;
+    bool                                            has_py_mtp_last_hidden_getter_   = false;
+    bool                                            accepts_sp_local_prefill_hidden_ = false;
     torch::Tensor                                   residual_scale_fp32_;
     torch::Tensor                                   residual_scale_;
     TensorHolder                                    buffer_holder_;
@@ -848,6 +859,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     }
 
     has_py_mtp_last_hidden_getter_ = py::hasattr(py_model_, "get_mtp_last_hidden_states");
+    accepts_sp_local_prefill_hidden_ = device_props_.tp_size > 1 && !device_props_.enable_prefill_cp
+                                       && py::hasattr(py_model_, "restore_cp_hidden_to_sp_local");
 
     // Speculative prefill CP needs every target rank to retain the complete
     // rank-local hidden sequence for the following draft prefill. The normal
