@@ -91,8 +91,14 @@ class HostReactor:
         refresh host list for each domain right now
         :return:
         """
-        for k, v in self.domain_map.items():
-            self.refresh_domain_srv_lst(k)
+        # Take a snapshot under the same lock used by update_domain_map().
+        # Iterating the live dict races with refresh_domain_srv_lst() adding
+        # the first host list for a domain and used to kill the update thread
+        # with "dictionary changed size during iteration".
+        with self.domain_update_lock:
+            domains = list(self.domain_map.keys())
+        for domain in domains:
+            self.refresh_domain_srv_lst(domain)
 
     def get_host_list_by_domain_now(self, domain: str):
         """

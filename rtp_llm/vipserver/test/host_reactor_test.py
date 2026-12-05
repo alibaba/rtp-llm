@@ -1,5 +1,6 @@
 import importlib
 import sys
+import threading
 import types
 import unittest
 from contextlib import ExitStack
@@ -27,6 +28,7 @@ class HostReactorTest(unittest.TestCase):
         )
         patches.enter_context(patch.object(self.module.logging, "warning"))
         patches.enter_context(patch.object(self.module.logging, "error"))
+        patches.enter_context(patch.object(self.module.logging, "exception"))
         proxy = self.module.VIPServerProxy()
         proxy.srv_hosts = ["192.0.2.1"]
         self.reactor = self.module.HostReactor(proxy)
@@ -88,6 +90,58 @@ class HostReactorTest(unittest.TestCase):
                 ),
                 original,
             )
+
+    def test_refresh_uses_snapshot_when_domain_map_grows(self):
+        self.respond(self.hosts("10.0.0.1"), domain="domain-a")
+        self.respond(self.hosts("10.0.0.2"), domain="domain-b")
+        original_refresh = self.reactor.refresh_domain_srv_lst
+        added = {"done": False}
+
+        def refresh_and_add_domain(domain):
+            if not added["done"]:
+                added["done"] = True
+                self.reactor.update_domain_map(
+                    {"domain-c": [self.module.Host("10.0.0.3", 8000)]}
+                )
+            return original_refresh(domain)
+
+        with patch.object(
+            self.reactor,
+            "refresh_domain_srv_lst",
+            side_effect=refresh_and_add_domain,
+        ):
+            self.reactor.refresh_cache_domain_srv_lst()
+        self.assertTrue(added["done"])
+
+        # domain-c was added after the snapshot, so it is refreshed next pass.
+        self.respond(self.hosts("10.0.0.4"), domain="domain-c")
+        with patch.object(
+            self.reactor,
+            "refresh_domain_srv_lst",
+            side_effect=refresh_and_add_domain,
+        ):
+            self.reactor.refresh_cache_domain_srv_lst()
+        self.assertEqual(
+            self.reactor.get_host_list_by_domain("domain-c")[0].ip, "10.0.0.4"
+        )
+
+    def test_update_thread_survives_iteration_error(self):
+        calls = []
+        recovered = threading.Event()
+
+        def flaky_refresh():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("transient failure")
+            recovered.set()
+
+        thread = self.module.UpdateThread("test", flaky_refresh, interval=0.01)
+        thread.start()
+        try:
+            self.assertTrue(recovered.wait(2.0), "update thread stopped after error")
+        finally:
+            thread.stop_flag = True
+            thread.join(1.0)
 
     def test_empty_domain_does_not_block_other_domain_updates(self):
         original = self.respond(self.hosts("10.0.0.1"))

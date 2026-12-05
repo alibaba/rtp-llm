@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 
@@ -14,4 +15,9 @@ class UpdateThread(threading.Thread):
     def run(self):
         while not self.stop_flag:
             time.sleep(self.interval)
-            self.func()
+            try:
+                self.func()
+            except Exception:
+                # A transient refresh failure must not permanently stop the
+                # only thread that keeps VipServer host lists fresh.
+                logging.exception("update thread %s iteration failed", self.name)
