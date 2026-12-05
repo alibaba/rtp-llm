@@ -32,7 +32,9 @@ mode reads tensors from `mw.global_weights[W.*]` and
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from functools import cache
+from importlib import import_module
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -40,8 +42,10 @@ from rtp_llm.config.cuda_graph import (
     CudaGraphSelectionMode,
     GenerationPrefillCudaGraphUnsupportedBackend,
 )
+from rtp_llm.config.layer_partition import stage_layer_range
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.distributed.rank_layout import Group, RankLayout
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules.dsv4 import _profiler
 from rtp_llm.models_py.modules.dsv4.chunk_env import (
@@ -54,15 +58,106 @@ from rtp_llm.models_py.modules.dsv4.decode.forward import (
     build_paged_pool_specs,
     forward_decode,
 )
+from rtp_llm.models_py.modules.dsv4.fp8.attention_backend import (
+    cuda_device_index,
+    get_sparse_attention_backend,
+)
+from rtp_llm.models_py.modules.dsv4.fp8.flashinfer_sparse_mla import (
+    FlashInferSparseMlaWorkspace,
+)
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import primary_attention_inputs
+from rtp_llm.models_py.modules.dsv4.pipeline import (
+    Dsv4StagePlan,
+    make_mhc_intermediates,
+    make_stage_output,
+    read_mhc_intermediate,
+)
 from rtp_llm.models_py.modules.dsv4.prefill.forward import forward_prefill
 from rtp_llm.models_py.modules.dsv4.transformer import V4Args, V4Transformer
+from rtp_llm.models_py.modules.factory.fused_moe.defs.decode_plan import DecodeMoePlan
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     cp_padded_tokens_per_rank_bound,
     resolve_moe_max_tokens_per_rank,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.workspace import (
+    MoeWorkspace,
+)
+from rtp_llm.models_py.utils.arch import is_sm120
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.warmup import model_warm_up_enabled
+
+
+def validate_execution_providers(
+    device: torch.device,
+    *,
+    model_name: str = "DeepSeek-V4",
+    role_type: Optional[RoleType] = None,
+) -> None:
+    """Validate required attention, projection, and MoE execution providers on ``device``."""
+    index = cuda_device_index(device)
+    if index is not None and is_sm120(torch.device("cuda", index)):
+        _validate_execution_providers(index, model_name, role_type)
+
+
+@cache
+def _validate_execution_providers(
+    index: int,
+    model_name: str = "DeepSeek-V4",
+    role_type: Optional[RoleType] = None,
+) -> None:
+    # Imported here: SM120-only provider modules load only on SM120 workers.
+    from rtp_llm.models_py.modules.dsv4.fp8.flashinfer_sparse_mla import (
+        sparse_mla_available,
+    )
+    from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.grouped_fp4 import (
+        has_fp8_fp4_grouped_kernel,
+    )
+    from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.flashinfer_decode import (
+        flashinfer_decode_available,
+    )
+
+    device = torch.device("cuda", index)
+    try:
+        deep_gemm = import_module("deep_gemm")
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        deep_gemm = None
+
+    checks = [
+        (
+            "the SM120 DeepGEMM operations",
+            deep_gemm is not None
+            and all(
+                callable(getattr(deep_gemm, sym, None))
+                for sym in (
+                    "fp8_gemm_nt",
+                    "fp8_einsum",
+                    "tf32_hc_prenorm_gemm",
+                    "fp8_fp4_mqa_logits",
+                    "fp8_fp4_paged_mqa_logits",
+                    "get_paged_mqa_logits_metadata",
+                )
+            ),
+        ),
+        ("the SM120 sparse MLA operation", sparse_mla_available()),
+        (
+            "the DeepGEMM grouped FP8xFP4 MoE operation",
+            has_fp8_fp4_grouped_kernel(device),
+        ),
+    ]
+    if role_type != RoleType.PREFILL:
+        checks.append(
+            (
+                "the SM120 FlashInfer decode MoE providers",
+                flashinfer_decode_available(device),
+            )
+        )
+
+    missing = [name for name, available in checks if not available]
+    if missing:
+        raise RuntimeError(
+            f"{model_name} on SM120 requires the x86 CUDA 13 RTP-LLM build; "
+            "this environment lacks " + ", ".join(missing)
+        )
 
 
 def _materialize_meta_buffers(module: torch.nn.Module, device: str) -> int:
@@ -238,6 +333,45 @@ def _resolve_dsv4_moe_strategy(moe_config) -> str:
     return requested or "auto"
 
 
+def _is_prefill_only_role(parallelism_config) -> bool:
+    role_type = getattr(parallelism_config, "role_type", None)
+    return role_type == RoleType.PREFILL or (
+        str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
+    )
+
+
+def resolve_moe_cp_size(
+    prefill_cp_size: int, tp_size: int, *, is_decode_role: bool
+) -> int:
+    """Return physical MoE context-parallel size (disabled on decode-only roles)."""
+    return int(tp_size) if (int(prefill_cp_size) > 1 and not is_decode_role) else 1
+
+
+def _apply_parallelism_to_v4_args(args: V4Args, parallelism_config) -> None:
+    """Apply runtime parallelism fields (incl. CP attention TP=1) onto V4Args."""
+    if parallelism_config is None:
+        return
+    if hasattr(parallelism_config, "get_attn_tp_size"):
+        args.tp_size = int(parallelism_config.get_attn_tp_size() or 1)
+        args.tp_rank = int(parallelism_config.get_attn_tp_rank() or 0)
+    else:
+        args.tp_size = int(getattr(parallelism_config, "tp_size", 1) or 1)
+        args.tp_rank = int(getattr(parallelism_config, "tp_rank", 0) or 0)
+    for field_name, default in (
+        ("ep_size", 1),
+        ("ep_rank", 0),
+        ("dp_size", 1),
+        ("dp_rank", 0),
+        ("world_size", 1),
+        ("world_rank", 0),
+    ):
+        setattr(
+            args,
+            field_name,
+            int(getattr(parallelism_config, field_name, default) or default),
+        )
+
+
 def _resolve_dsv4_moe_inter_dim(model_config: ModelConfig) -> int:
     """Resolve one routed expert's width and validate shared-expert metadata."""
     n_shared_experts = int(model_config.n_shared_experts)
@@ -373,6 +507,50 @@ class DeepSeekV4Model(GptModelBase):
             max_generate_batch_size,
             moe_config=moe_config,
         )
+        is_prefill_only = _is_prefill_only_role(parallelism_config)
+        pp_size = int(getattr(parallelism_config, "pp_size", 1))
+        pp_rank = int(getattr(parallelism_config, "pp_rank", 0))
+        is_draft = bool(getattr(model_config, "is_mtp", False))
+        tail_ids = (
+            stage_layer_range(parallelism_config.pp_stage_layer_counts, pp_size - 1)
+            if pp_size > 1 and not is_draft
+            else None
+        )
+        args.stage_plan = Dsv4StagePlan(
+            self.layer_ids() if pp_size > 1 else range(args.n_layers),
+            args.n_layers,
+            pp_size,
+            pp_rank,
+            is_draft,
+            tail_ids,
+        )
+        if pp_size > 1 and not is_prefill_only:
+            raise ValueError("DeepSeek-V4 pipeline parallelism requires PREFILL")
+        if pp_size > 1:
+            args.moe_rank_layout = RankLayout.from_parallelism_config(
+                parallelism_config
+            )
+            logging.info(
+                "[DeepSeekV4Model] resolved pipeline placement %s", args.stage_plan
+            )
+        if torch.cuda.is_available():
+            device = torch.device("cuda", torch.cuda.current_device())
+            raw_role = getattr(parallelism_config, "role_type", None)
+            role_type = (
+                RoleType.PREFILL
+                if is_prefill_only
+                else (raw_role if isinstance(raw_role, RoleType) else None)
+            )
+            validate_execution_providers(
+                device, model_name="DeepSeek-V4", role_type=role_type
+            )
+            if args.fp8_kv_cache:
+                get_sparse_attention_backend(device).validate_sparse_envelope(
+                    window_size=args.window_size,
+                    max_seq_len=args.max_seq_len,
+                    compress_ratios=args.compress_ratios,
+                    index_topk=args.index_topk,
+                )
         self._max_generate_batch_size = int(max_generate_batch_size)
         assert self._max_generate_batch_size > 0, (
             "max_generate_batch_size must be positive, "
@@ -388,7 +566,9 @@ class DeepSeekV4Model(GptModelBase):
                 getattr(model_config, "capture_aux_hidden_layer_ids", None) or ()
             )
         )
-        if self._capture_aux_hidden_layer_ids:
+        if self._captures_aux_hidden and args.stage_plan.partitioned:
+            args.stage_plan.validate_draft_taps(self._capture_aux_hidden_layer_ids)
+        if self._capture_aux_hidden_layer_ids and args.stage_plan.owns_head:
             # DSpARK: the captured aux features ride the shared MTP hidden
             # buffer instead of a dedicated output channel. The factory sets
             # the capture ids on both the target and the draft config, so
@@ -417,24 +597,10 @@ class DeepSeekV4Model(GptModelBase):
         # the sequence-axis work instead runs via CP.  The helper
         # ``ParallelismConfig.get_attn_tp_size()`` already returns 1 in
         # that case; use it instead of raw ``tp_size``.
-        if parallelism_config is not None:
-            if hasattr(parallelism_config, "get_attn_tp_size"):
-                args.tp_size = int(parallelism_config.get_attn_tp_size() or 1)
-                args.tp_rank = int(parallelism_config.get_attn_tp_rank() or 0)
-            else:
-                args.tp_size = int(getattr(parallelism_config, "tp_size", 1) or 1)
-                args.tp_rank = int(getattr(parallelism_config, "tp_rank", 0) or 0)
-            args.ep_size = int(getattr(parallelism_config, "ep_size", 1) or 1)
-            args.ep_rank = int(getattr(parallelism_config, "ep_rank", 0) or 0)
-            args.dp_size = int(getattr(parallelism_config, "dp_size", 1) or 1)
-            args.dp_rank = int(getattr(parallelism_config, "dp_rank", 0) or 0)
-            args.world_size = int(getattr(parallelism_config, "world_size", 1) or 1)
-            args.world_rank = int(getattr(parallelism_config, "world_rank", 0) or 0)
+        _apply_parallelism_to_v4_args(args, parallelism_config)
         if args.world_size > 1:
             logging.info(
-                "[DeepSeekV4Model] parallelism: world=%d tp=%d/%d ep=%d/%d dp=%d/%d "
-                "(scaffold only — V4 sharding not yet implemented; see "
-                "docs/dsv4/parallel_design.md)",
+                "[DeepSeekV4Model] parallelism: world=%d tp=%d/%d ep=%d/%d dp=%d/%d",
                 args.world_size,
                 args.tp_rank,
                 args.tp_size,
@@ -481,6 +647,8 @@ class DeepSeekV4Model(GptModelBase):
             args.swiglu_limit,
         )
         self._v4_args = args
+        self._attn_workspace = FlashInferSparseMlaWorkspace()
+        self._moe_workspace = MoeWorkspace()
         # Surface FP8 KV-cache flag at the Model level so
         # ``prepare_fmha_impl`` can dispatch BF16 / FP8 decode FMHA impls
         # without re-reading attn_config.
@@ -604,7 +772,12 @@ class DeepSeekV4Model(GptModelBase):
         torch.set_default_dtype(torch.bfloat16)
         try:
             with torch.device("meta"):
-                self.v4 = V4Transformer(self._v4_args, mw=self.weight)
+                self.v4 = V4Transformer(
+                    self._v4_args,
+                    mw=self.weight,
+                    attn_workspace=self._attn_workspace,
+                    moe_workspace=self._moe_workspace,
+                )
         finally:
             torch.set_default_dtype(prev_dtype)
 
@@ -621,7 +794,10 @@ class DeepSeekV4Model(GptModelBase):
         assert self.v4 is not None
         mtp_hidden = None
         mtp_last_hidden_capacity = None
-        if Dsv4SharedRuntimeBufferStore.mtp_hidden_requested():
+        stage = getattr(self.v4, "stage_plan", None)
+        if (
+            stage is None or stage.owns_head
+        ) and Dsv4SharedRuntimeBufferStore.mtp_hidden_requested():
             # MTP rows are the pre-hc residual (hc_mult*dim); DSpARK rows are
             # the captured aux features (len(capture_ids)*dim). Target and
             # draft carry the same capture ids in their configs, so both
@@ -720,6 +896,21 @@ class DeepSeekV4Model(GptModelBase):
         self._is_decode_role = bool(init_resource.is_decode_role)
         self._max_context_batch_size = init_resource.max_context_batch_size
         self._v4_args.is_decode_role = self._is_decode_role
+
+        # CP repurposes the physical TP group for sequence parallelism, so
+        # ``V4Args.tp_size`` is attention-facing (1 under CP) while MoE
+        # executors that own their communication need the physical topology.
+        physical_tp_size = int(getattr(self.parallelism_config, "tp_size", 1) or 1)
+        physical_tp_rank = int(getattr(self.parallelism_config, "tp_rank", 0) or 0)
+        moe_cp_size = resolve_moe_cp_size(
+            self._prefill_cp_size,
+            physical_tp_size,
+            is_decode_role=self._is_decode_role,
+        )
+        self._v4_args.moe_tp_size = physical_tp_size
+        self._v4_args.moe_tp_rank = physical_tp_rank
+        self._v4_args.moe_cp_enabled = moe_cp_size > 1
+        self._v4_args.moe_cp_size = moe_cp_size
         runtime_resolved_max_tokens_per_rank = resolve_moe_max_tokens_per_rank(
             max_seq_len=int(self._v4_args.max_seq_len),
             current_max_tokens_per_rank=int(self._v4_args.max_tokens_per_rank),
@@ -781,10 +972,15 @@ class DeepSeekV4Model(GptModelBase):
         torch.set_default_dtype(torch.bfloat16)
         try:
             with torch.device("meta"):
-                self.v4 = V4Transformer(self._v4_args, mw=self.weight)
+                self.v4 = V4Transformer(
+                    self._v4_args,
+                    mw=self.weight,
+                    attn_workspace=self._attn_workspace,
+                    moe_workspace=self._moe_workspace,
+                )
         finally:
             torch.set_default_dtype(prev_dtype)
-        if self._captures_aux_hidden:
+        if self._captures_aux_hidden and self.v4.stage_plan.owns_head:
             self.v4.set_aux_hidden_capture_layer_ids(self._capture_aux_hidden_layer_ids)
 
         # Recompute RoPE on the real device and prebuild the compressors'
@@ -843,8 +1039,15 @@ class DeepSeekV4Model(GptModelBase):
                 _run_triton_warmup_launch_with_retry,
             )
 
-            if len(self.v4.layers) > 2 and self.v4.layers[2].attn.indexer is not None:
-                _idx = self.v4.layers[2].attn.indexer  # first CSA layer (ratio=4)
+            _idx = next(
+                (
+                    layer.attn.indexer
+                    for layer in self.v4.layers
+                    if layer.attn.indexer is not None
+                ),
+                None,
+            )
+            if _idx is not None:
                 _H = int(_idx.n_heads)
                 _D = int(_idx.head_dim)
                 _ratio = max(int(_idx.compress_ratio), 1)
@@ -888,50 +1091,58 @@ class DeepSeekV4Model(GptModelBase):
                 )
 
             try:
-                from rtp_llm.models_py.utils.flash_mla_legacy import (
-                    flash_mla_sparse_fwd as _flash_mla_sparse_fwd,
-                )
-
                 _swa_attn = self.v4.layers[0].attn
-                _H_swa = int(_swa_attn.n_heads)
-                _D_swa = int(_swa_attn.head_dim)
-                _W_swa = int(_swa_attn.window_size)
-                _q_swa = _torch.zeros(
-                    (2, _H_swa, _D_swa), dtype=_torch.bfloat16, device=device_str
-                )
-                _kv_swa = _torch.zeros(
-                    (5, 1, _D_swa), dtype=_torch.bfloat16, device=device_str
-                )
-                _idx_swa = _torch.full(
-                    (2, 1, _W_swa), -1, dtype=_torch.int32, device=device_str
-                )
-                _cp_rank_swa = 0
-                try:
-                    import torch.distributed as _dist
+                if not get_sparse_attention_backend(
+                    _torch.device(device_str)
+                ).uses_flash_mla_prefill(_swa_attn.n_heads):
+                    logging.info(
+                        "[DeepSeekV4Model] selected attention backend skips FlashMLA prewarm"
+                    )
+                else:
+                    # Import FlashMLA lazily so backends that do not use it do not require it.
+                    from rtp_llm.models_py.utils.flash_mla_legacy import (
+                        flash_mla_sparse_fwd as _flash_mla_sparse_fwd,
+                    )
 
-                    if _dist.is_available() and _dist.is_initialized():
-                        _cp_rank_swa = int(_dist.get_rank())
-                except Exception:
+                    _H_swa = int(_swa_attn.n_heads)
+                    _D_swa = int(_swa_attn.head_dim)
+                    _W_swa = int(_swa_attn.window_size)
+                    _q_swa = _torch.zeros(
+                        (2, _H_swa, _D_swa), dtype=_torch.bfloat16, device=device_str
+                    )
+                    _kv_swa = _torch.zeros(
+                        (5, 1, _D_swa), dtype=_torch.bfloat16, device=device_str
+                    )
+                    _idx_swa = _torch.full(
+                        (2, 1, _W_swa), -1, dtype=_torch.int32, device=device_str
+                    )
                     _cp_rank_swa = 0
-                _first_topk_len_swa = min(_cp_rank_swa + 1, 5, _W_swa)
-                _idx_swa[0, 0, :_first_topk_len_swa] = _torch.arange(
-                    _first_topk_len_swa, dtype=_torch.int32, device=device_str
-                )
-                _idx_swa[1, 0, :5] = _torch.arange(
-                    5, dtype=_torch.int32, device=device_str
-                )
-                _topk_len_swa = _torch.tensor(
-                    [_first_topk_len_swa, 5], dtype=_torch.int32, device=device_str
-                )
-                _flash_mla_sparse_fwd(
-                    q=_q_swa,
-                    kv=_kv_swa,
-                    indices=_idx_swa,
-                    sm_scale=float(_swa_attn.softmax_scale),
-                    attn_sink=_swa_attn.attn_sink,
-                    topk_length=_topk_len_swa,
-                )
-                logging.info("[DeepSeekV4Model] flash_mla SWA kv_full prewarm done")
+                    try:
+                        import torch.distributed as _dist
+
+                        if _dist.is_available() and _dist.is_initialized():
+                            _cp_rank_swa = int(_dist.get_rank())
+                    except Exception:
+                        _cp_rank_swa = 0
+                    _first_topk_len_swa = min(_cp_rank_swa + 1, 5, _W_swa)
+                    _idx_swa[0, 0, :_first_topk_len_swa] = _torch.arange(
+                        _first_topk_len_swa, dtype=_torch.int32, device=device_str
+                    )
+                    _idx_swa[1, 0, :5] = _torch.arange(
+                        5, dtype=_torch.int32, device=device_str
+                    )
+                    _topk_len_swa = _torch.tensor(
+                        [_first_topk_len_swa, 5], dtype=_torch.int32, device=device_str
+                    )
+                    _flash_mla_sparse_fwd(
+                        q=_q_swa,
+                        kv=_kv_swa,
+                        indices=_idx_swa,
+                        sm_scale=float(_swa_attn.softmax_scale),
+                        attn_sink=_swa_attn.attn_sink,
+                        topk_length=_topk_len_swa,
+                    )
+                    logging.info("[DeepSeekV4Model] flash_mla SWA kv_full prewarm done")
             except Exception:
                 logging.exception(
                     "[DeepSeekV4Model] flash_mla SWA kv_full prewarm failed"
@@ -1000,6 +1211,7 @@ class DeepSeekV4Model(GptModelBase):
                     gen_num_per_cycle=self._gen_num_per_cycle,
                     fixed_region_cp_size=_fixed_region_cp_size,
                     fixed_region_prefill_sliced=_fixed_region_prefill_sliced,
+                    stage_local=self.v4.stage_plan.pp_size > 1,
                 )
                 _dense_shapes = _collect_dsv4_dense_gemm_shapes(self)
                 _dense_gemm_prefill_chunk_size = 0
@@ -1036,6 +1248,15 @@ class DeepSeekV4Model(GptModelBase):
                     fp8_kv_cache=self.fp8_kv_cache,
                     kv_cache_sharded=_prefill_kv_cache_sharded,
                     device=_jit_device,
+                    participants=(
+                        tuple(
+                            self._v4_args.moe_rank_layout.group_of(
+                                Group.TP, self._v4_args.world_rank
+                            )
+                        )
+                        if self._v4_args.moe_rank_layout is not None
+                        else None
+                    ),
                 )
                 _dense_gemm_max_m = resolve_dense_gemm_warmup_max_m(
                     max_seq_len=int(self._v4_args.max_seq_len),
@@ -1124,6 +1345,116 @@ class DeepSeekV4Model(GptModelBase):
         self._materialized = True
 
         return True
+
+    def _reserve_swa_width_request(self) -> int:
+        return int(getattr(self._v4_args, "window_size", 0) or 0)
+
+    def reserve_decode_workspace(self, buckets, widths, device_id: int) -> int:
+        """Reserve fixed decode EP scratch and warm sparse-MLA scratch before KV sizing."""
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.graph_decode import (
+            Fp8Fp4DecodeGraphWorkspace,
+            decode_workspace_geometry,
+        )
+
+        args = self._v4_args
+        if not widths or any(not 0 < width <= args.max_seq_len for width in widths):
+            raise ValueError("Decode graph phase width must fit the model context")
+        device = torch.device("cuda", int(device_id))
+        geometry = decode_workspace_geometry(
+            buckets,
+            widths,
+            args.ep_size,
+            args.dim,
+            args.moe_inter_dim,
+            args.n_routed_experts,
+            args.n_activated_experts,
+        )
+        moe_bytes = self._moe_workspace.get_or_create(
+            Fp8Fp4DecodeGraphWorkspace
+        ).reserve(geometry, device, ep_rank=args.ep_rank)
+        mla_bytes = 0
+        if args.fp8_kv_cache:
+            from rtp_llm.models_py.modules.dsv4.fp8.decode.decode_attn_metadata import (
+                _compressed_index_width_for_ratio,
+            )
+            from rtp_llm.models_py.modules.dsv4.fp8.flashinfer_sparse_mla import (
+                DECODE_MAX_TOKENS,
+                SM120_EXTRA_TOPK_WIDTHS,
+                SM120_PREFILL_EXTRA_TOPK_WIDTHS,
+                validate_sm120_swa_topk_width,
+            )
+
+            mla_ws = self._attn_workspace.warmup(device)
+            mla_bytes = int(mla_ws.nbytes)
+            requested_swa_width = self._reserve_swa_width_request()
+            if requested_swa_width > 0:
+                swa_width = validate_sm120_swa_topk_width(
+                    requested_swa_width, context="DeepSeek-V4"
+                )
+                index_topk = int(getattr(args, "index_topk", 0) or 0)
+                requested_extra_widths = []
+                for raw_ratio in getattr(args, "compress_ratios", ()) or ():
+                    ratio = int(raw_ratio)
+                    if ratio <= 1:
+                        continue
+                    width = _compressed_index_width_for_ratio(
+                        ratio, int(args.max_seq_len) // ratio, index_topk
+                    )
+                    if width > 0:
+                        requested_extra_widths.append(width)
+                max_requested_extra = max(requested_extra_widths, default=0)
+                decode_extra_width = (
+                    next(
+                        (
+                            w
+                            for w in SM120_EXTRA_TOPK_WIDTHS
+                            if w >= max_requested_extra
+                        ),
+                        SM120_EXTRA_TOPK_WIDTHS[-1],
+                    )
+                    if max_requested_extra > 0
+                    else 0
+                )
+                prefill_extra_width = (
+                    next(
+                        (
+                            w
+                            for w in SM120_PREFILL_EXTRA_TOPK_WIDTHS
+                            if w >= max_requested_extra
+                        ),
+                        SM120_PREFILL_EXTRA_TOPK_WIDTHS[-1],
+                    )
+                    if max_requested_extra > 0
+                    else 0
+                )
+                max_decode_tokens = max(int(b) for b in buckets) * max(
+                    int(w) for w in widths
+                )
+                swa_slots = max(
+                    min(max_decode_tokens, DECODE_MAX_TOKENS) * swa_width,
+                    max_decode_tokens * (128 if decode_extra_width > 0 else swa_width),
+                )
+                extra_slots = (
+                    max(
+                        min(max_decode_tokens, DECODE_MAX_TOKENS) * decode_extra_width,
+                        max_decode_tokens * prefill_extra_width,
+                    )
+                    if max_decode_tokens > DECODE_MAX_TOKENS
+                    else max_decode_tokens * decode_extra_width
+                )
+                mla_bytes += self._attn_workspace.reserve_packed(
+                    device,
+                    swa_slots=swa_slots,
+                    extra_slots=extra_slots,
+                )
+        return moe_bytes + mla_bytes
+
+    def make_empty_intermediate_tensors(
+        self, hidden_template: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        return make_mhc_intermediates(
+            hidden_template, self._v4_args.hc_mult, self._v4_args.dim
+        )
 
     def _should_capture_cuda_graph(self, attn: Any, is_target_verify: bool) -> bool:
         """Default: capture decode + verify, skip plain prefill.  MTP
@@ -1352,6 +1683,23 @@ class DeepSeekV4Model(GptModelBase):
             logging.warning(
                 "[DeepSeekV4Model] forward() with kv_cache=None — warmup only"
             )
+            stage = getattr(self._v4_args, "stage_plan", None)
+            if stage is not None and stage.partitioned:
+                if not stage.owns_embedding:
+                    read_mhc_intermediate(
+                        inputs.pp_intermediates,
+                        inputs.input_ids,
+                        self._v4_args.hc_mult,
+                        self._v4_args.dim,
+                    )
+                shape = (inputs.input_ids.numel(), self._v4_args.dim)
+                hidden = torch.zeros(
+                    shape, dtype=torch.bfloat16, device=inputs.input_ids.device
+                )
+                if stage.owns_head:
+                    return PyModelOutputs(hidden)
+                hidden = hidden.unsqueeze(-2).expand(-1, self._v4_args.hc_mult, -1)
+                return make_stage_output(hidden, owns_head=False)
             T = max(inputs.input_ids.numel(), 1)
             device = self.v4.embed.weight.device
             hidden = torch.zeros(
@@ -1386,7 +1734,19 @@ class DeepSeekV4Model(GptModelBase):
             else None
         )
 
-        if _is_decode_fmha(fmha_impl) or bool(getattr(attn, "is_target_verify", False)):
+        planned_decode = (
+            _is_decode_fmha(fmha_impl)
+            or bool(getattr(attn, "is_target_verify", False))
+            or DecodeMoePlan.from_inputs(inputs) is not None
+        )
+        stage = getattr(self._v4_args, "stage_plan", None)
+        if (
+            stage is not None
+            and stage.partitioned
+            and (planned_decode or not attn.is_prefill)
+        ):
+            raise RuntimeError("DeepSeek-V4 PP stages execute only prefill")
+        if planned_decode:
             if bool(getattr(attn, "is_target_verify", False)):
                 assert bool(
                     getattr(self.v4, "fp8_kv_cache", False)

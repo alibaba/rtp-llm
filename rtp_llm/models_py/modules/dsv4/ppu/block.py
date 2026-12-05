@@ -1,32 +1,36 @@
 """PPU overrides; unchanged behavior is inherited from the shared DSV4 implementation."""
 
 from __future__ import annotations
-from rtp_llm.models_py.modules.dsv4.block import (
-    _PrefillFastHCImpls,
-    _MOE_WEIGHT_NAMES,
-)
+
+import functools
 import logging
 import os
 from typing import Callable, Dict, Optional, Tuple
+
 import torch
 import torch.nn as nn
+
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv4 import _profiler
-from rtp_llm.models_py.modules.dsv4.ppu.chunk_env import chunked_moe_enabled
+from rtp_llm.models_py.modules.dsv4.block import Block as _BaseBlock
+from rtp_llm.models_py.modules.dsv4.block import (
+    _MOE_WEIGHT_NAMES,
+    _PrefillFastHCImpls,
+)
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.attention import (
     AttentionFP8,
     CommitOnlyAttentionFP8,
 )
+from rtp_llm.models_py.modules.dsv4.ppu.chunk_env import chunked_moe_enabled
 from rtp_llm.models_py.modules.dsv4.ppu.hc.factory import build_hc_unit
+from rtp_llm.models_py.modules.dsv4.ppu.tp_norm import tp_rms_norm
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     ChunkedFp8Fp4MoeLayer,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.weight_adapter import (
     adapt_split_moe_weights,
 )
-from rtp_llm.models_py.modules.dsv4.ppu.tp_norm import tp_rms_norm
 from rtp_llm.utils.model_weight import W
-from rtp_llm.models_py.modules.dsv4.block import Block as _BaseBlock
 
 def build_baseline_moe(*, tp_size=1, tp_rank=0, platform_provider=None, **kwargs):
     # PPU builders receive the untouched checkpoint dictionary and therefore
@@ -154,6 +158,7 @@ class Block(_BaseBlock):
         platform_provider: object = None,
         commit_only: bool = False,
         n_physical_experts: Optional[int] = None,
+        moe_workspace: Optional[object] = None,
     ):
         super(_BaseBlock, self).__init__()
         self.layer_id = layer_id
@@ -230,10 +235,10 @@ class Block(_BaseBlock):
             n_physical_experts=n_physical_experts,
             record_function_scope=_profiler.moe_record_function_scope,
         )
-        self.ffn = (
-            platform_provider.build_moe(
-                build_baseline_moe, tp_rank=tp_rank, **moe_kwargs
-            )
+        self.ffn = platform_provider.build_moe(
+            functools.partial(build_baseline_moe, moe_workspace=moe_workspace),
+            tp_rank=tp_rank,
+            **moe_kwargs,
         )
 
         # Framework loader already casts norms to bf16 (compute_dtype) and

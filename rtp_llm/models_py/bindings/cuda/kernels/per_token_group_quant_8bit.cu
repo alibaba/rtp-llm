@@ -4,19 +4,20 @@
 #include "vec_dtypes.cuh"
 #include "util.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <cmath>
 #include <type_traits>
 
 namespace rtp_llm {
 
-__device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
-    unsigned mask = 0xffff;
+__device__ __forceinline__ float GroupReduceMax(float val, const int warp_lane_id) {
+    const unsigned mask = (warp_lane_id < 16) ? 0x0000ffffu : 0xffff0000u;
 
-    val = fmaxf(val, __shfl_xor_sync(mask, val, 8));
-    val = fmaxf(val, __shfl_xor_sync(mask, val, 4));
-    val = fmaxf(val, __shfl_xor_sync(mask, val, 2));
-    val = fmaxf(val, __shfl_xor_sync(mask, val, 1));
+    val = fmaxf(val, __shfl_xor_sync(mask, val, 8, 16));
+    val = fmaxf(val, __shfl_xor_sync(mask, val, 4, 16));
+    val = fmaxf(val, __shfl_xor_sync(mask, val, 2, 16));
+    val = fmaxf(val, __shfl_xor_sync(mask, val, 1, 16));
     return val;
 }
 
@@ -28,14 +29,14 @@ template<typename T,
 __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
                                                   void* __restrict__ output_q,
                                                   scale_packed_t* __restrict__ output_s,
-                                                  const int   group_size,
-                                                  const int   num_groups,
-                                                  const int   groups_per_block,
-                                                  const float eps,
-                                                  const float min_8bit,
-                                                  const float max_8bit,
-                                                  const int   num_groups_per_row = 0,
-                                                  const int   scale_stride       = 0) {
+                                                  const int     group_size,
+                                                  const int     num_groups,
+                                                  const int     groups_per_block,
+                                                  const float   eps,
+                                                  const float   min_8bit,
+                                                  const float   max_8bit,
+                                                  const int     num_groups_per_row = 0,
+                                                  const int64_t scale_stride       = 0) {
     const int     threads_per_group = 16;
     const int64_t local_group_id    = threadIdx.x / threads_per_group;
     const int     lane_id           = threadIdx.x % threads_per_group;
@@ -54,12 +55,22 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
 
     if constexpr (IS_COLUMN_MAJOR) {
         const int num_elems_per_pack = static_cast<int>(sizeof(scale_packed_t) / sizeof(scale_element_t));
-        const int row_idx            = global_group_id / num_groups_per_row;
-        const int col_idx_unpacked   = global_group_id % num_groups_per_row;
-        const int col_idx            = col_idx_unpacked / num_elems_per_pack;
-        const int pack_idx           = col_idx_unpacked % num_elems_per_pack;
-        scale_output                 = reinterpret_cast<scale_element_t*>(output_s)
-                       + (col_idx * scale_stride * num_elems_per_pack + row_idx * num_elems_per_pack + pack_idx);
+        const int     row_idx            = global_group_id / num_groups_per_row;
+        const int     col_idx_unpacked   = global_group_id % num_groups_per_row;
+        const int     col_idx            = col_idx_unpacked / num_elems_per_pack;
+        const int     pack_idx           = col_idx_unpacked % num_elems_per_pack;
+        const int64_t scale_offset       = static_cast<int64_t>(col_idx) * scale_stride * num_elems_per_pack
+                                     + static_cast<int64_t>(row_idx) * num_elems_per_pack + pack_idx;
+        scale_output = reinterpret_cast<scale_element_t*>(output_s) + scale_offset;
+        if constexpr (SCALE_UE8M0) {
+            const int remainder_num_groups = num_groups_per_row % num_elems_per_pack;
+            if ((remainder_num_groups != 0) && (col_idx_unpacked == num_groups_per_row - 1)) {
+                const int pad_bytes = num_elems_per_pack - remainder_num_groups;
+                for (int shift = 1 + lane_id; shift <= pad_bytes; shift += threads_per_group) {
+                    *(scale_output + shift) = 0;
+                }
+            }
+        }
     } else {
         static_assert(!SCALE_UE8M0);
         scale_output = output_s + global_group_id;
@@ -92,7 +103,7 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
         }
     }
 
-    local_absmax = GroupReduceMax(local_absmax, lane_id);
+    local_absmax = GroupReduceMax(local_absmax, static_cast<int>(threadIdx.x & 31));
 
     float y_s = local_absmax / max_8bit;
     if constexpr (SCALE_UE8M0) {
@@ -150,14 +161,33 @@ void per_token_group_quant_8bit(torch::Tensor input,
                                 bool          scale_ue8m0 = false) {
     CHECK_INPUT(input);
     CHECK_INPUT(output_q);
-    TORCH_CHECK(output_q.numel() == input.numel(), "legacy group quantization requires matching input/output sizes");
+    TORCH_CHECK(output_q.numel() == input.numel(), "per_token_group_quant_8bit output_q numel must match input numel");
+    TORCH_CHECK(group_size > 0, "per_token_group_quant_8bit group_size must be positive");
+    TORCH_CHECK(output_q.device() == input.device() && output_s.device() == input.device(),
+                "input, output_q, and output_s must be on the same CUDA device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0,
+                "per_token_group_quant_8bit input must be 16-byte aligned");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 16 == 0,
+                "per_token_group_quant_8bit output_q must be 16-byte aligned");
 
+    TORCH_CHECK(input.dim() >= 1 && input.size(-1) % group_size == 0,
+                "per_token_group_quant_8bit input last dim must be divisible by group_size");
+    const int vec_elems = 16 / static_cast<int>(input.element_size());
+    TORCH_CHECK(group_size % vec_elems == 0,
+                "per_token_group_quant_8bit group_size must be divisible by 16-byte vector width");
     const int num_groups = input.numel() / group_size;
 
     CHECK_EQ(input.numel() % group_size, 0);
+    TORCH_CHECK(output_q.sizes() == input.sizes(), "per_token_group_quant_8bit output_q shape must match input");
     CHECK_EQ(output_s.dim(), 2);
+    TORCH_CHECK(output_s.scalar_type() == (scale_ue8m0 ? torch::kInt32 : torch::kFloat32),
+                "per_token_group_quant_8bit output_s dtype mismatch");
+    if (num_groups == 0) {
+        return;
+    }
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const c10::cuda::CUDAGuard device_guard(input.device());
+    cudaStream_t               stream = at::cuda::getCurrentCUDAStream(input.device().index());
 
     constexpr int THREADS_PER_GROUP = 16;
 
@@ -177,10 +207,21 @@ void per_token_group_quant_8bit(torch::Tensor input,
     const int num_blocks  = num_groups / groups_per_block;
     const int num_threads = groups_per_block * THREADS_PER_GROUP;
 
-    const bool is_column_major    = output_s.stride(0) < output_s.stride(1);
-    const int  hidden_dim         = input.size(input.dim() - 1);
-    const int  num_groups_per_row = hidden_dim / group_size;
-    const int  scale_stride       = output_s.stride(1);
+    const bool    is_column_major    = output_s.stride(0) < output_s.stride(1);
+    const int     hidden_dim         = input.size(input.dim() - 1);
+    const int     num_groups_per_row = hidden_dim / group_size;
+    const int     num_rows           = num_groups / num_groups_per_row;
+    const int64_t scale_stride       = output_s.stride(1);
+    if (is_column_major) {
+        const int elems_per_pack = scale_ue8m0 ? 4 : 1;
+        const int needed_cols    = (num_groups_per_row + elems_per_pack - 1) / elems_per_pack;
+        TORCH_CHECK(output_s.stride(0) == 1 && output_s.size(0) >= num_rows && output_s.stride(1) >= num_rows
+                        && output_s.size(1) >= needed_cols,
+                    "per_token_group_quant_8bit output_s invalid for column-major scales");
+    } else {
+        TORCH_CHECK(!scale_ue8m0 && output_s.is_contiguous() && output_s.numel() >= num_groups,
+                    "per_token_group_quant_8bit output_s invalid for row-major scales");
+    }
 
 #define LAUNCH_KERNEL(T, DST_DTYPE)                                                                                    \
     do {                                                                                                               \

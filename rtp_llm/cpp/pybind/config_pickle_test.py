@@ -298,6 +298,7 @@ class HWKernelConfigPickleTest(unittest.TestCase):
         config.glm5_cmp_moe_dual_stream = False
         config.fused_router_pad = False
         config.glm5_cp_defer_padded_scatter = True
+        config.enable_agreed_dp_decode = True
 
         restored = pickle.loads(pickle.dumps(config))
 
@@ -318,6 +319,11 @@ class HWKernelConfigPickleTest(unittest.TestCase):
         self.assertFalse(restored.glm5_cmp_moe_dual_stream)
         self.assertFalse(restored.fused_router_pad)
         self.assertTrue(restored.glm5_cp_defer_padded_scatter)
+        self.assertTrue(restored.enable_agreed_dp_decode)
+        previous = _new_hw_kernel_config()
+        previous.__setstate__(config.__getstate__()[:20])
+        self.assertTrue(previous.glm5_cp_defer_padded_scatter)
+        self.assertFalse(previous.enable_agreed_dp_decode)
         previous = _new_hw_kernel_config()
         previous.__setstate__(config.__getstate__()[:19])
         self.assertFalse(previous.glm5_cp_defer_padded_scatter)
@@ -335,6 +341,19 @@ class HWKernelConfigPickleTest(unittest.TestCase):
         self.assertEqual(
             restored.dyn_decode_gate_thresholds, config.dyn_decode_gate_thresholds
         )
+
+    def test_fifteen_tuple_defaults_agreed_dp_decode_to_off(self):
+        config = HWKernelConfig()
+        config.enable_fuse_kernels = False
+        config.glm5_cp_opt = True
+        config.enable_glm5_cmp = True
+        config.enable_agreed_dp_decode = True
+        restored = _new_hw_kernel_config()
+        restored.__setstate__(config.__getstate__()[:15])
+        self.assertFalse(restored.enable_fuse_kernels)
+        self.assertTrue(restored.glm5_cp_opt)
+        self.assertTrue(restored.enable_glm5_cmp)
+        self.assertFalse(restored.enable_agreed_dp_decode)
 
     def test_threshold_defaults_and_explicit_empty_survive_pickle(self):
         config = HWKernelConfig()
@@ -403,7 +422,7 @@ class HWKernelConfigPickleTest(unittest.TestCase):
                 self.assertFalse(restored.enable_dynamic_decode_backend)
 
     def test_unsupported_tuple_sizes_are_rejected(self):
-        for size in (6, 14, 17, 18, 21):
+        for size in (6, 14, 17, 18, 22):
             with self.subTest(size=size), self.assertRaisesRegex(
                 RuntimeError, "Invalid state"
             ):

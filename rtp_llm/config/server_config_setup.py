@@ -7,7 +7,14 @@ from typing import Optional
 
 import torch
 
-from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_max_generate_batch_size
+from rtp_llm.config.moe_worker_profile import (
+    participating_sm120_state,
+    validate_moe_worker_profile,
+)
+from rtp_llm.config.py_config_modules import (
+    PyEnvConfigs,
+    resolve_max_generate_batch_size,
+)
 from rtp_llm.model_factory_register import ModelDict
 from rtp_llm.models_py.distributed.rank_layout import Group, RankLayout
 from rtp_llm.ops import (
@@ -15,6 +22,7 @@ from rtp_llm.ops import (
     PrefillCPConfig,
     RoleType,
     SpeculativeType,
+    VitSeparation,
 )
 from rtp_llm.utils.fuser import fetch_remote_file_to_local
 
@@ -155,11 +163,39 @@ def auto_configure_deepep(
         and deep_ep_config.use_mori_ep is None
     ):
         # All are None, use auto configuration
-        _apply_auto_deepep_config(
-            moe_config=moe_config,
-            parallelism_config=parallelism_config,
-            role_type=role_type,
+        is_model_worker = role_type in {
+            RoleType.PREFILL,
+            RoleType.DECODE,
+            RoleType.PDFUSION,
+        }
+        # Probe capabilities for every EP worker; SM120 disables automatic DeepEP.
+        sm120_state = (
+            participating_sm120_state(parallelism_config.local_world_size)
+            if is_model_worker and parallelism_config.ep_size > 1
+            else "none"
         )
+        if sm120_state != "none":
+            moe_config.use_deepep_moe = False
+            moe_config.use_deepep_low_latency = False
+            moe_config.use_deepep_internode = False
+            if sm120_state == "mixed":
+                logging.warning(
+                    "Mixed SM120 and non-SM120 participating GPUs detected "
+                    "(local_world_size=%s); disabling automatic DeepEP selection "
+                    "and deferring heterogeneous checks to MoE preflight",
+                    parallelism_config.local_world_size,
+                )
+            else:
+                logging.info(
+                    "Automatic DeepEP selection is disabled on SM120; a concrete "
+                    "MoE backend will validate after model configuration is loaded"
+                )
+        else:
+            _apply_auto_deepep_config(
+                moe_config=moe_config,
+                parallelism_config=parallelism_config,
+                role_type=role_type,
+            )
     else:
         # User has set at least one value, copy them to moe_config
         if deep_ep_config.use_deepep_moe is not None:
@@ -686,6 +722,20 @@ def configure_kv_cache_event_host_ip_port(py_env_configs: PyEnvConfigs) -> None:
         )
 
 
+def normalize_legacy_vit_role(py_env_configs: PyEnvConfigs) -> None:
+    """Resolve legacy VIT_SEPARATION=ROLE + PDFUSION into explicit RoleType.VIT."""
+    if (
+        py_env_configs.vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
+        and py_env_configs.role_config.role_type == RoleType.PDFUSION
+    ):
+        logging.warning(
+            "VIT_SEPARATION=ROLE detected without ROLE_TYPE=VIT. "
+            "Auto-setting ROLE_TYPE=VIT for backward compatibility. "
+            "Please migrate to ROLE_TYPE=VIT explicitly."
+        )
+        py_env_configs.role_config.role_type = RoleType.VIT
+
+
 def setup_and_configure_server(py_env_configs: PyEnvConfigs):
     """
     Build parallelism_config from env and run auto_configure_deepep.
@@ -695,6 +745,7 @@ def setup_and_configure_server(py_env_configs: PyEnvConfigs):
         py_env_configs: PyEnvConfigs object to configure
     """
     setup_default_args(py_env_configs)
+    normalize_legacy_vit_role(py_env_configs)
     fetch_model_files_to_local(py_env_configs)
     # DeepEP's wrapper init derives ll_num_max_token from
     # runtime_config.max_generate_batch_size while the low-latency router
@@ -719,3 +770,8 @@ def setup_and_configure_server(py_env_configs: PyEnvConfigs):
     # Set local ip if not already set (e.g. for world_info / distributed_server)
     if not py_env_configs.server_config.ip:
         py_env_configs.server_config.ip = socket.gethostbyname(socket.gethostname())
+
+    if py_env_configs.role_config.role_type == RoleType.FRONTEND:
+        return
+
+    validate_moe_worker_profile(py_env_configs)

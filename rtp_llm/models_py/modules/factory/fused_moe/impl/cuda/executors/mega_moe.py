@@ -61,6 +61,19 @@ _MEGA_INTERMEDIATE_ALIGNMENT = 16 * FP4_BLOCK
 _MMA_TYPE = "fp8xfp4"
 
 
+def _prewarm_deep_gemm_locality_domains(device: torch.device) -> None:
+    """Initialize DeepGEMM SM locality domains eagerly outside CUDA graph capture."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return
+    import deep_gemm
+
+    locality_domain = getattr(getattr(deep_gemm, "_C", None), "locality_domain", None)
+    getter = getattr(locality_domain, "get_balanced_sm_locality_domains", None)
+    if callable(getter):
+        with torch.cuda.device(device):
+            getter()
+
+
 @lru_cache(maxsize=None)
 def _native_mega_intermediate_supported(
     group_size: int, num_experts: int, num_topk: int, hidden: int, intermediate: int
@@ -381,6 +394,10 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         self._mega_buf = self._allocate_mega_buffer()
         self._mega_y = self._allocate_mega_output()
         self._input_packer = self._new_input_packer()
+        # DeepGEMM 2.8.2 initializes balanced_sm_locality_domains lazily with
+        # host-syncing .item() calls on first mega_moe launch; pre-warm here
+        # outside CUDA graph capture even when MODEL_WARM_UP=0.
+        _prewarm_deep_gemm_locality_domains(self._mega_y.device)
         if not self._defer_jit_until_shared_weights:
             self._maybe_warmup_jit_once()
 

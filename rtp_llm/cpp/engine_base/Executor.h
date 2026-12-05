@@ -28,6 +28,9 @@ public:
         return {ErrorCode::EXECUTION_EXCEPTION, "executor does not support hidden-state capture"};
     }
 
+    // Publish outstanding stream updates before scheduling or releasing their KV cache.
+    virtual void syncMutableStreamState() {}
+
     /** Complete pending work on the engine loop thread before executor teardown. */
     virtual absl::Status finish() {
         return absl::OkStatus();

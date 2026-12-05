@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from datetime import timedelta
 from functools import lru_cache, partial
 from importlib import import_module
@@ -124,7 +125,9 @@ def _swa_slot_metadata_batch_warmup_sizes(
     return _batch_bucket_warmup_sizes(max_batch_size, max_supported_batch=1024)
 
 
-def _run_cp_metadata_warmup(local_warmup: Callable[[], bool]) -> bool:
+def _run_cp_metadata_warmup(
+    local_warmup: Callable[[], bool], participants: tuple[int, ...] | None = None
+) -> bool:
     """Agree on local JIT outcomes without issuing work on a failed CUDA device."""
     import torch.distributed as dist
 
@@ -138,9 +141,12 @@ def _run_cp_metadata_warmup(local_warmup: Callable[[], bool]) -> bool:
     global _CP_METADATA_WARMUP_EPOCH
     _CP_METADATA_WARMUP_EPOCH += 1
     rank = dist.get_rank()
-    world_size = dist.get_world_size()
+    peers = range(dist.get_world_size()) if participants is None else participants
+    if rank not in peers:
+        raise ValueError(f"CP warmup rank {rank} is outside its group {peers}")
     store = dist.distributed_c10d._get_default_store()
-    prefix = f"rtp_llm/dsv4/cp_metadata/{_CP_METADATA_WARMUP_EPOCH}/"
+    scope = "" if participants is None else f"tp-{peers[0]}/"
+    prefix = f"rtp_llm/dsv4/cp_metadata/{scope}{_CP_METADATA_WARMUP_EPOCH}/"
     local_error: Optional[Exception] = None
     completed = False
     try:
@@ -158,7 +164,7 @@ def _run_cp_metadata_warmup(local_warmup: Callable[[], bool]) -> bool:
     }
     try:
         store.set(prefix + str(rank), json.dumps(outcome).encode("utf-8"))
-        keys = [prefix + str(peer) for peer in range(world_size)]
+        keys = [prefix + str(peer) for peer in peers]
         store.wait(keys, timedelta(seconds=_CP_METADATA_WARMUP_TIMEOUT_SECONDS))
         outcomes = [json.loads(store.get(key)) for key in keys]
     except Exception as status_error:
@@ -172,7 +178,7 @@ def _run_cp_metadata_warmup(local_warmup: Callable[[], bool]) -> bool:
 
     failures = [
         f"rank {peer}: {status['error']}"
-        for peer, status in enumerate(outcomes)
+        for peer, status in zip(peers, outcomes)
         if status["error"] is not None
     ]
     if failures:
@@ -196,6 +202,7 @@ def warmup_prefill_cp_metadata_jit(
     fp8_kv_cache: bool,
     kv_cache_sharded: bool,
     device: torch.device,
+    participants: tuple[int, ...] | None = None,
 ) -> None:
     """Compile the metadata and indexer gather signatures used by CP prefill."""
     if not model_warm_up_enabled():
@@ -228,7 +235,8 @@ def warmup_prefill_cp_metadata_jit(
             fp8_kv_cache=fp8_kv_cache,
             kv_cache_sharded=kv_cache_sharded,
             device=device,
-        )
+        ),
+        participants,
     )
     if not completed:
         return
@@ -497,12 +505,20 @@ def _dist_rank() -> int:
     return 0
 
 
-def _dist_barrier() -> None:
+def _dist_barrier(stage_local: bool = False) -> None:
     try:
         import torch.distributed as dist
 
         if dist.is_available() and dist.is_initialized():
-            dist.barrier()
+            if stage_local:
+                from rtp_llm.models_py.distributed.collective_torch import (
+                    Group,
+                    barrier,
+                )
+
+                barrier(Group.TP)
+            else:
+                dist.barrier()
     except Exception:
         logging.exception("[DSV4 KernelWarmup] distributed barrier failed")
         raise
@@ -656,7 +672,8 @@ def _run_deepgemm_warmup_launch_with_retry(
     attempts = _DEEPGEMM_WARMUP_COMPILE_RETRIES + 1
     for attempt in range(1, attempts + 1):
         try:
-            launch_fn()
+            with _cuda_device_context(device):
+                launch_fn()
             return
         except RuntimeError as error:
             if not _is_deepgemm_nvcc_compile_error(error):
@@ -760,6 +777,13 @@ def _is_cuda_device(device: torch.device) -> bool:
     return torch.device(device).type == "cuda" and torch.cuda.is_available()
 
 
+def _cuda_device_context(device: torch.device):
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(dev)
+    return nullcontext()
+
+
 def _assert_not_capturing() -> None:
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
@@ -774,7 +798,8 @@ def _sync_cuda(device: torch.device) -> None:
 
 def _release_cuda_cache(device: torch.device) -> None:
     if _is_cuda_device(device):
-        torch.cuda.empty_cache()
+        with _cuda_device_context(device):
+            torch.cuda.empty_cache()
 
 
 def _positive_ints(values: Iterable[Any]) -> list[int]:
@@ -842,6 +867,7 @@ def warmup_compressor_combine_branch_kernels(
     gen_num_per_cycle: int,
     fixed_region_cp_size: int = 1,
     fixed_region_prefill_sliced: bool = False,
+    stage_local: bool = False,
 ) -> None:
     """Compile batched/varlen Triton branches that B=1 gRPC warmup misses."""
 
@@ -881,7 +907,7 @@ def warmup_compressor_combine_branch_kernels(
     if warmup_key in _BRANCH_KERNEL_JIT_WARMED_KEYS:
         return
 
-    _dist_barrier()
+    _dist_barrier(stage_local)
     rank = _dist_rank()
     if rank == 0:
         logging.info(
@@ -911,7 +937,7 @@ def warmup_compressor_combine_branch_kernels(
             fixed_region_prefill_sliced=fixed_region_prefill_sliced,
         )
     _sync_cuda(device)
-    _dist_barrier()
+    _dist_barrier(stage_local)
     if rank == 0:
         logging.info("[DSV4 BranchKernels] JIT warmup done in %.2fs", time.time() - t0)
     _BRANCH_KERNEL_JIT_WARMED_KEYS.add(warmup_key)
@@ -1073,23 +1099,30 @@ def _warmup_fused_kv_compress_norm_rope_insert(
             )
 
 
-def _shape_key(kind: str, n_value: int, k_value: int) -> tuple[str, int, int]:
+_DEFAULT_FP8_ACT_BLOCK = 128
+
+
+def _shape_key(
+    kind: str, n_value: int, k_value: int, act_block: Optional[int] = None
+) -> tuple[Any, ...]:
+    if act_block is not None and int(act_block) != _DEFAULT_FP8_ACT_BLOCK:
+        return (str(kind), int(n_value), int(k_value), int(act_block))
     return (str(kind), int(n_value), int(k_value))
 
 
 def _maybe_add_shape(
-    shapes: Dict[tuple[str, int, int], dict],
-    key: tuple[str, int, int],
+    shapes: Dict[tuple[Any, ...], dict],
+    key: tuple[Any, ...],
     info: dict,
 ) -> None:
     if key not in shapes:
         shapes[key] = info
 
 
-def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[str, int, int], dict]:
+def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[Any, ...], dict]:
     """Collect representative dense DeepGEMM shapes from the live DSV4 model."""
 
-    shapes: Dict[tuple[str, int, int], dict] = {}
+    shapes: Dict[tuple[Any, ...], dict] = {}
     for module_name, module in model.named_modules():
         cls_name = module.__class__.__name__
         if (
@@ -1128,13 +1161,25 @@ def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[str, int, int], di
             _maybe_add_shape(
                 shapes,
                 key,
-                {"name": module_name, "weight": weight, "scale": scale},
+                {
+                    "name": module_name,
+                    "weight": weight,
+                    "scale": scale,
+                    "act_block": 128,
+                },
             )
 
     for module_name, module in model.named_modules():
         warmup_weights = getattr(module, "dense_gemm_warmup_weights", None)
         if callable(warmup_weights):
-            _collect_dense_gemm_warmup_weights(shapes, module_name, warmup_weights())
+            act_block_fn = getattr(module, "dense_gemm_warmup_act_block_size", None)
+            act_block = int(act_block_fn()) if callable(act_block_fn) else 128
+            _collect_dense_gemm_warmup_weights(
+                shapes,
+                module_name,
+                warmup_weights(),
+                act_block=act_block,
+            )
         # NOTE: MegaMoEStrategy intentionally NOT walked here — its own
         # ``_maybe_warmup_jit_once`` covers ``fp8_fp4_mega_moe`` (a distinct
         # symm-mem kernel from ``fp8_fp4_gemm_nt`` used by GroupedFP4 /
@@ -1301,9 +1346,11 @@ def _collect_dsv4_fp8_mqa_logits_shapes(model: Any) -> Dict[tuple[int, int], dic
 
 
 def _collect_dense_gemm_warmup_weights(
-    shapes: Dict[tuple[str, int, int], dict],
+    shapes: Dict[tuple[Any, ...], dict],
     module_name: str,
     warmup_weights: Any,
+    *,
+    act_block: int = 128,
 ) -> None:
     for name, weight_stack, scale_stack_t in warmup_weights:
         if not isinstance(weight_stack, torch.Tensor) or not isinstance(
@@ -1319,11 +1366,16 @@ def _collect_dense_gemm_warmup_weights(
         )
         n_value = int(weight.shape[0])
         k_value = int(weight.shape[1]) * 2
-        key = _shape_key("fp8_fp4", n_value, k_value)
+        key = _shape_key("fp8_fp4", n_value, k_value, act_block=act_block)
         _maybe_add_shape(
             shapes,
             key,
-            {"name": f"{module_name}.{name}", "weight": weight, "scale": scale},
+            {
+                "name": f"{module_name}.{name}",
+                "weight": weight,
+                "scale": scale,
+                "act_block": int(act_block),
+            },
         )
 
 
@@ -1339,7 +1391,8 @@ def _get_deep_gemm_num_sms(device: torch.device) -> int:
     try:
         import deep_gemm
 
-        num_sms = int(deep_gemm.get_num_sms())
+        with _cuda_device_context(device):
+            num_sms = int(deep_gemm.get_num_sms())
         if num_sms > 0:
             return num_sms
     except Exception:
@@ -1668,17 +1721,6 @@ def _generate_dense_gemm_warmup_m_grid(
     return tuple(sorted(reps_by_signature.values()))
 
 
-def _mhc_prenorm_deepgemm_backend_enabled() -> bool:
-    # DeepGEMM is the only mHC prenorm GEMM backend; constant seam kept for
-    # warmup tests that patch this selector.
-    return True
-
-
-def _mhc_prenorm_deepgemm_backend_name() -> str:
-    # DeepGEMM is the only mHC prenorm GEMM backend.
-    return "deepgemm"
-
-
 def _compute_mhc_prenorm_num_split(
     *,
     m_value: int,
@@ -1729,18 +1771,9 @@ def _generate_mhc_prenorm_warmup_specs(
     return tuple((split, reps_by_split[split]) for split in sorted(reps_by_split))
 
 
-def _fp8_mqa_logits_available() -> bool:
-    try:
-        import deep_gemm
-
-        return hasattr(deep_gemm, "fp8_mqa_logits")
-    except Exception:
-        return False
-
-
 @torch.inference_mode()
 def warmup_dense_gemm_jit(
-    shapes: Dict[tuple[str, int, int], dict],
+    shapes: Dict[tuple[Any, ...], dict],
     *,
     max_m: int,
     device: torch.device,
@@ -1752,7 +1785,8 @@ def warmup_dense_gemm_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    _assert_not_capturing()
+    with _cuda_device_context(device):
+        _assert_not_capturing()
 
     num_sms = _get_deep_gemm_num_sms(device)
     shape_keys = tuple(sorted(shapes.keys()))
@@ -1834,7 +1868,14 @@ def warmup_batched_fp8_einsum_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    _assert_not_capturing()
+    try:
+        import deep_gemm
+    except ImportError:
+        return
+    if not callable(getattr(deep_gemm, "fp8_einsum", None)):
+        return
+    with _cuda_device_context(device):
+        _assert_not_capturing()
 
     num_sms = _get_deep_gemm_num_sms(device)
     shape_keys = tuple(sorted(shapes.keys()))
@@ -1921,20 +1962,32 @@ def warmup_mhc_prenorm_gemm_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    _assert_not_capturing()
+    with _cuda_device_context(device):
+        _assert_not_capturing()
 
-    backend = _mhc_prenorm_deepgemm_backend_name()
+    backend = "deepgemm"
     num_sms = _get_deep_gemm_num_sms(device)
+    sm_counts = [num_sms]
+    if torch.cuda.is_available():
+        phys_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        if phys_sms > 0 and phys_sms not in sm_counts:
+            sm_counts.append(phys_sms)
+
     shape_keys = tuple(sorted(shapes.keys()))
-    specs_by_shape = {
-        key: _generate_mhc_prenorm_warmup_specs(
-            max_m=int(max_m),
-            k_value=int(key[1]),
-            num_sms=num_sms,
-        )
-        for key in shape_keys
-    }
-    specs_by_shape = {key: specs for key, specs in specs_by_shape.items() if specs}
+    specs_by_shape = {}
+    for key in shape_keys:
+        by_split: dict[int, int] = {}
+        for sm_count in sm_counts:
+            for split, m_value in _generate_mhc_prenorm_warmup_specs(
+                max_m=int(max_m),
+                k_value=int(key[1]),
+                num_sms=sm_count,
+            ):
+                by_split.setdefault(split, m_value)
+        if by_split:
+            specs_by_shape[key] = tuple(
+                (split, by_split[split]) for split in sorted(by_split)
+            )
     if not specs_by_shape:
         return
 
@@ -1942,7 +1995,7 @@ def warmup_mhc_prenorm_gemm_jit(
         int(max_m),
         str(backend),
         tuple((key, specs_by_shape.get(key, ())) for key in shape_keys),
-        int(num_sms),
+        tuple(sm_counts),
         str(device),
     )
     if warmup_key in _MHC_PRENORM_GEMM_JIT_WARMED_KEYS:
@@ -1952,11 +2005,11 @@ def warmup_mhc_prenorm_gemm_jit(
     if rank == 0:
         total_launches = sum(len(specs) for specs in specs_by_shape.values())
         logging.info(
-            "[DSV4 mHC] JIT warmup start: %d shapes, %d num_splits launches, max_m=%d, num_sms=%d, backend=%s: %s",
+            "[DSV4 mHC] JIT warmup start: %d shapes, %d num_splits launches, max_m=%d, sm_counts=%s, backend=%s: %s",
             len(shape_keys),
             total_launches,
             int(max_m),
-            num_sms,
+            sm_counts,
             backend,
             shape_keys,
         )
@@ -2018,7 +2071,8 @@ def warmup_mhc_head_fused_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    _assert_not_capturing()
+    with _cuda_device_context(device):
+        _assert_not_capturing()
 
     shape_keys = tuple(sorted(shapes.keys()))
     warmup_key = (shape_keys, str(device))
@@ -2070,11 +2124,24 @@ def warmup_fp8_mqa_logits_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    if not _fp8_mqa_logits_available():
-        return
-    _assert_not_capturing()
+    from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
+        supports_dsv4_mqa_logits,
+    )
 
-    shape_keys = tuple(sorted(shapes.keys()))
+    if not supports_dsv4_mqa_logits(device):
+        return
+    with _cuda_device_context(device):
+        _assert_not_capturing()
+
+    shape_keys = tuple(
+        sorted(
+            key
+            for key in shapes.keys()
+            if supports_dsv4_mqa_logits(device, num_heads=key[0])
+        )
+    )
+    if not shape_keys:
+        return
     warmup_key = (shape_keys, str(device))
     if warmup_key in _FP8_MQA_LOGITS_JIT_WARMED_KEYS:
         return
@@ -2339,6 +2406,7 @@ def _create_dummy_fp8_input(
     m_value: int,
     k_value: int,
     device: torch.device,
+    group_size: int = 128,
     scale_ue8m0: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
@@ -2349,7 +2417,7 @@ def _create_dummy_fp8_input(
     scale = create_per_token_group_quant_fp8_output_scale(
         x_shape=a.shape,
         device=device,
-        group_size=128,
+        group_size=group_size,
         column_major_scales=True,
         scale_tma_aligned=True,
         scale_ue8m0=scale_ue8m0,
@@ -2367,10 +2435,16 @@ def _create_dummy_batched_fp8_einsum_input(
     groups: int,
     k_value: int,
     device: torch.device,
+    scale_dtype: torch.dtype = torch.int32,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     a = torch.zeros(
         (m_value, groups, k_value), dtype=torch.float8_e4m3fn, device=device
     )
+    if scale_dtype == torch.float32:
+        a_scale = torch.ones(
+            (m_value, groups, k_value // 128), dtype=torch.float32, device=device
+        )
+        return a, a_scale
     packed_sf_k = _ceil_div(k_value, 512)
     tma_m = _align(m_value, 4)
     scale_group_major = torch.empty(
@@ -2385,12 +2459,12 @@ def _create_dummy_batched_fp8_einsum_input(
 
 def _launch_dummy_gemm(
     *,
-    key: tuple[str, int, int],
+    key: tuple[Any, ...],
     info: dict,
     m_value: int,
     device: torch.device,
 ) -> None:
-    kind, n_value, k_value = key
+    kind, n_value, k_value = key[0], key[1], key[2]
     if kind == "fp8":
         from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import fp8_gemm_nt
 
@@ -2415,10 +2489,12 @@ def _launch_dummy_gemm(
     if kind == "fp8_fp4":
         from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import fp8_fp4_gemm_nt
 
+        act_block = int(info.get("act_block", 128))
         a, a_scale = _create_dummy_fp8_input(
             m_value=m_value,
             k_value=k_value,
             device=device,
+            group_size=act_block,
             scale_ue8m0=True,
         )
         out = torch.empty((m_value, n_value), dtype=torch.bfloat16, device=device)
@@ -2426,7 +2502,7 @@ def _launch_dummy_gemm(
             (a, a_scale),
             (info["weight"], info["scale"]),
             out,
-            recipe_a=(1, 128),
+            recipe_a=(1, act_block),
             recipe_b=(1, 32),
         )
         del a, a_scale, out
@@ -2450,6 +2526,7 @@ def _launch_dummy_batched_fp8_einsum(
         groups=groups,
         k_value=k_value,
         device=device,
+        scale_dtype=info["scale"].dtype,
     )
     out = torch.empty((m_value, groups, n_value), dtype=torch.bfloat16, device=device)
     deep_gemm.fp8_einsum(
@@ -2624,6 +2701,8 @@ def _launch_dummy_fp8_mqa_logits(
 ) -> None:
     import deep_gemm
 
+    from rtp_llm.models_py.utils.arch import is_sm120
+
     num_heads, head_dim = key
     block_q = max(1, 128 // int(num_heads))
     seq_len = max(1, block_q)
@@ -2638,13 +2717,37 @@ def _launch_dummy_fp8_mqa_logits(
     ks = torch.zeros((seq_len,), dtype=torch.int32, device=device)
     ke = torch.full((seq_len,), seq_len_kv, dtype=torch.int32, device=device)
 
-    logits = deep_gemm.fp8_mqa_logits(
-        q,
-        (k, k_scale),
-        weights,
-        ks,
-        ke,
-        False,
-        0,
-    )
+    if is_sm120(device):
+        from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
+            _sm120_mqa_optional_kwargs,
+        )
+
+        mqa_op = deep_gemm.fp8_fp4_mqa_logits
+        logits = mqa_op(
+            (q, None),
+            (k, k_scale),
+            weights,
+            ks,
+            ke,
+            max_seqlen_k=0,
+            **_sm120_mqa_optional_kwargs(
+                mqa_op, clean_logits=False, logits_dtype=torch.float32
+            ),
+        )
+    else:
+        from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
+            run_legacy_fp8_mqa_logits,
+        )
+
+        logits = run_legacy_fp8_mqa_logits(
+            deep_gemm,
+            q,
+            k,
+            k_scale,
+            weights,
+            ks,
+            ke,
+            clean_logits=False,
+            max_seqlen_k=0,
+        )
     del q, k, k_scale, weights, ks, ke, logits

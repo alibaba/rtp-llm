@@ -159,6 +159,7 @@ mtp_executor_test_deps = [
     "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
     "//rtp_llm/cpp/engine_base/schedulers",
     "//rtp_llm/cpp/models",
+    "//rtp_llm/cpp/models:agreed_decode_execution",
     "//rtp_llm/cpp/normal_engine",
     "//rtp_llm/cpp/normal_engine/test:mock_engine",
     "//rtp_llm/cpp/testing:device_test_utils",

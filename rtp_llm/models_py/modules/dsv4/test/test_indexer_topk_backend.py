@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -9,6 +10,7 @@ from rtp_llm.models_py.modules.dsv4.indexer_topk import (
     TorchIndexerTopKBackend,
     select_indexer_topk,
 )
+from rtp_llm.models_py.utils.arch import is_sm120
 
 
 def _assert_topk_sets(testcase, got, ref):
@@ -156,6 +158,10 @@ class TestIndexerTopKBackend(unittest.TestCase):
         lengths = torch.tensor(
             [4096, 3000, 2048, 17], device="cuda", dtype=torch.int32
         )
+        if is_sm120(score.device):
+            with self.assertRaisesRegex(RuntimeError, "SM120 shared memory"):
+                FastIndexerTopKBackend().select(score, 2048, lengths=lengths)
+            return
         fast = FastIndexerTopKBackend().select(score, 2048, lengths=lengths)
         ref = TorchIndexerTopKBackend().select(score, 2048, lengths=lengths)
         _assert_topk_sets(self, fast.cpu(), ref.cpu())
@@ -177,6 +183,25 @@ class TestIndexerTopKBackend(unittest.TestCase):
         lengths = torch.tensor([1024, 33], dtype=torch.int32)
         with self.assertRaisesRegex(RuntimeError, "requires CUDA float32"):
             PersistentIndexerTopKBackend().select(score, 512, lengths=lengths)
+
+
+class TestIndexerTopKBackendSm120(unittest.TestCase):
+    """SM120 shared-memory fast-TopK rejection contract cases."""
+
+    def test_fast_backend_topk_2048_architecture_contract(self):
+        torch.manual_seed(3)
+        score = torch.randn(4, 4096, device="cuda", dtype=torch.float32)
+        lengths = torch.tensor([4096, 3000, 2048, 17], device="cuda", dtype=torch.int32)
+        if is_sm120(score.device):
+            with patch(
+                "rtp_llm.models_py.kernels.cuda.fast_topk.fast_topk_v2"
+            ) as kernel, self.assertRaisesRegex(RuntimeError, "SM120 shared memory"):
+                FastIndexerTopKBackend().select(score, 2048, lengths=lengths)
+            kernel.assert_not_called()
+            return
+        fast = FastIndexerTopKBackend().select(score, 2048, lengths=lengths)
+        ref = TorchIndexerTopKBackend().select(score, 2048, lengths=lengths)
+        _assert_topk_sets(self, fast.cpu(), ref.cpu())
 
 
 if __name__ == "__main__":

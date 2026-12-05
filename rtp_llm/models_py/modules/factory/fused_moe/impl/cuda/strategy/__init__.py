@@ -8,6 +8,8 @@ from .fp4 import (
     CudaNvfp4MarlinStrategy,
 )
 from .fp8_fp4 import (
+    CudaFp8Fp4A2aDecodeStrategy,
+    CudaFp8Fp4EpGatherReduceStrategy,
     CudaGroupedFp4Strategy,
     CudaLocalLoopStrategy,
     CudaMegaMoeFp8SEStrategy,
@@ -72,4 +74,6 @@ __all__ = [
     "CudaMegaMoeStrategy",
     "CudaGroupedFp4Strategy",
     "CudaLocalLoopStrategy",
+    "CudaFp8Fp4EpGatherReduceStrategy",
+    "CudaFp8Fp4A2aDecodeStrategy",
 ]

@@ -168,3 +168,80 @@ class CudaLocalLoopStrategy(_CudaFp8Fp4Strategy):
         )
 
         return LocalLoopExecutor
+
+
+class _CudaFp8Fp4PassThroughStrategy(_CudaFp8Fp4Strategy):
+    """Pass-through FP8/FP4 strategy whose executors own EP communication."""
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        phy2log_path = getattr(config, "phy2log_path", None)
+        if not phy2log_path:
+            phy2log_path = getattr(
+                getattr(config, "model_config", None), "phy2log_path", None
+            )
+        checker.check(not str(phy2log_path or "").strip())
+
+    def can_handle(self, config: MoEConfigAdapter) -> bool:
+        if not getattr(config, "allow_collective_fp8_fp4", False):
+            # Base strategy evaluation imports the executor and runs its probes.
+            self.skip_reason = None
+            return False
+        return super().can_handle(config)
+
+    def get_attributes(self) -> StrategyAttributes:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_router import (
+            Fp8Fp4Router,
+        )
+
+        return StrategyAttributes(
+            router_class=Fp8Fp4Router,
+            executor_class=self.get_executor_class(),
+            quant_config=FusedMoEQuantConfig(
+                quant_dtype="fp8_fp4",
+                block_shape=[128, 32],
+            ),
+        )
+
+
+class CudaFp8Fp4EpGatherReduceStrategy(_CudaFp8Fp4PassThroughStrategy):
+    strategy_name = "fp8_fp4_pure_cp"
+    requires_ep = True
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_ep_gather_reduce import (
+            is_pure_cp,
+        )
+
+        checker.check(int(config.ep_size) > 1 and is_pure_cp(config))
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_ep_gather_reduce import (
+            Fp8Fp4EpGatherReduceExecutor,
+        )
+
+        return Fp8Fp4EpGatherReduceExecutor
+
+
+class CudaFp8Fp4A2aDecodeStrategy(_CudaFp8Fp4PassThroughStrategy):
+    """Explicit-only after startup profile resolution; factory ``auto`` does not select it directly."""
+
+    strategy_name = "fp8_fp4_pure_dp"
+    requires_ep = True
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        checker.check(config.moe_strategy == cls.strategy_name)
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_a2a_decode import (
+            Fp8Fp4A2aDecodeExecutor,
+        )
+
+        return Fp8Fp4A2aDecodeExecutor

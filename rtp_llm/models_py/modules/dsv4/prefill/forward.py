@@ -114,6 +114,7 @@ from rtp_llm.models_py.modules.dsv4.kv_cache_utils import (
     build_block_tables_batched,
     primary_attention_inputs,
 )
+from rtp_llm.models_py.modules.dsv4.pipeline import make_stage_output
 from rtp_llm.models_py.modules.dsv4.prefill_workspace import PrefillWorkspace
 from rtp_llm.models_py.modules.factory.attention.common import (
     create_write_cache_store_impl,
@@ -121,6 +122,7 @@ from rtp_llm.models_py.modules.factory.attention.common import (
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     synchronized_moe_chunk_plan,
 )
+from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 from rtp_llm.ops import ParallelismConfig
 from rtp_llm.ops.compute_ops import (
@@ -356,6 +358,7 @@ def forward_layers(
     attention_inputs: Any = None,
     prepare_hidden_fn: Optional[Any] = None,
     capture_context: Optional[Any] = None,
+    upstream_hidden: Optional[torch.Tensor] = None,
 ) -> PyModelOutputs:
     """Flat per-layer loop — vLLM-aligned layout.
 
@@ -384,6 +387,17 @@ def forward_layers(
     owned KV regions are registered with the PD-disagg cache_store immediately
     after that layer's forward.
     """
+    # Defragment cached blocks on large prefills before allocating the
+    # multi-GiB PrefillWorkspace, skipping while CUDA graph capture is active.
+    if (
+        getattr(v4, "_defrag_before_large_prefill", False)
+        and int(input_ids.size(0)) > 8192
+        and input_ids.is_cuda
+    ):
+        if not stream_is_capturing(input_ids.device):
+            with torch.cuda.device(input_ids.device):
+                torch.cuda.empty_cache()
+
     # Allocate the max-sized workspace before CP metadata, embedding, or any
     # other forward-local CUDA tensor. If embedding lands in the cached block
     # first, it can split the only contiguous region large enough for this
@@ -397,10 +411,10 @@ def forward_layers(
         )
         ws = PrefillWorkspace(
             input_ids.device,
-            q_rows=v4._prefill_ws_q_rows,
+            q_rows=int(v4._prefill_ws_q_rows),
             q_dim=v4._prefill_ws_q_dim,
             reserve_cp=reserve_cp,
-            cp_rows=v4._prefill_ws_full_rows,
+            cp_rows=int(v4._prefill_ws_full_rows),
             main_w=v4._prefill_ws_main_w,
             idx_w=v4._prefill_ws_idx_w,
         )
@@ -459,7 +473,12 @@ def forward_layers(
                 cache_store_source, kv_cache
             )
 
-    if prepare_hidden_fn is None:
+    stage = getattr(v4, "stage_plan", None)
+    if upstream_hidden is not None:
+        # The PP transport preserves the CP lane. Only the token IDs and
+        # metadata above are rebuilt by the local CP input processor.
+        h = upstream_hidden
+    elif prepare_hidden_fn is None:
         h = v4.embed(input_ids)  # [T_total, dim]
         h = h.unsqueeze(-2).repeat(1, v4.hc_mult, 1)  # [T_total, hc, dim]
     else:
@@ -531,9 +550,8 @@ def forward_layers(
             ):
                 sp_int_for_meta = int(host_prefix_lengths.reshape(-1)[0].item())
                 any_cont_for_meta = bool((host_prefix_lengths > 0).any().item())
-            elif (
-                positions.device.type == "cpu"
-                or not torch.cuda.is_current_stream_capturing()
+            elif positions.device.type == "cpu" or not stream_is_capturing(
+                positions.device
             ):
                 sp_int_for_meta = int(positions[0].item())
             else:
@@ -634,7 +652,10 @@ def forward_layers(
                 else v4.layers
             )
             for layer_idx, layer_call in enumerate(layer_calls):
-                with layer_forward_range(layer_idx):
+                global_id = (
+                    stage.layer_ids[layer_idx] if stage is not None else layer_idx
+                )
+                with layer_forward_range(global_id):
                     expert_load = expert_load_for_layer(expert_token_counts, layer_idx)
                     h = layer_call(
                         h,  # [T, hc, dim]
@@ -645,10 +666,10 @@ def forward_layers(
                         block_tables_by_type=block_tables_by_type,
                         expert_load=expert_load,
                     )  # [T, hc, dim]
-                    if layer_idx in capture_ids:
-                        v4.capture_aux_hidden(layer_idx, h)
+                    if global_id in capture_ids:
+                        v4.capture_aux_hidden(global_id, h)
                     if capture_context is not None:
-                        capture_context.capture_layer(layer_idx, h)
+                        capture_context.capture_layer(global_id, h)
                     if write_cache_store_impl_by_tag:
                         for layer_cache in kv_cache.get_layer_cache_groups(layer_idx):
                             writer = write_cache_store_impl_by_tag.get(
@@ -657,7 +678,7 @@ def forward_layers(
                             if writer is None:
                                 raise RuntimeError(
                                     "missing cache-store writer for layer "
-                                    f"{layer_idx} tag {layer_cache.tag!r}"
+                                    f"{global_id} tag {layer_cache.tag!r}"
                                 )
                             writer(layer_cache)
                     elif write_cache_store_impl is not None:
@@ -665,7 +686,7 @@ def forward_layers(
                         if len(layer_caches) != 1:
                             raise RuntimeError(
                                 "plain cache-store inputs require exactly one cache group "
-                                f"for layer {layer_idx}; got {len(layer_caches)}"
+                                f"for layer {global_id}; got {len(layer_caches)}"
                             )
                         write_cache_store_impl(layer_caches[0])
     finally:
@@ -678,6 +699,9 @@ def forward_layers(
         # on a near-full card. ``clear`` is idempotent (sets None per layer).
         if v4.fp8_kv_cache:
             clear_prefill_meta_shared_fp8(v4)
+
+    if stage is not None and not stage.owns_head:
+        return make_stage_output(h, owns_head=False)
 
     if v4._mtp_hidden_buffer is not None:
         if capture_aux:
@@ -743,6 +767,14 @@ def forward_prefill(
     set_cp_info(v4, parallelism_config, attn, is_prefill=True)
 
     input_ids: torch.Tensor = inputs.input_ids  # [T_total] flat 1D
+    stage = getattr(v4, "stage_plan", None)
+    upstream_hidden = (
+        stage.resolve_incoming_carrier(
+            inputs.pp_intermediates, input_ids, v4.hc_mult, v4.args.dim
+        )
+        if stage is not None
+        else None
+    )
 
     # Framework already populates these — don't recompute.
     #  * ``attn.cu_seqlens``          : [B+1]     per-request cumulative prefix sum
@@ -758,7 +790,7 @@ def forward_prefill(
     # boundaries retained at capture time, and D2H copies are not capture-safe.
     host_cu_seqlens = attn.cu_seqlens
     cu_seqlens_device = attn.cu_seqlens_device
-    is_capturing = input_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    is_capturing = stream_is_capturing(input_ids.device)
     framework_cu_seqlens = host_cu_seqlens
     if (
         is_capturing
@@ -836,4 +868,5 @@ def forward_prefill(
         prepare_hidden_fn=prepare_hidden_fn,
         capture_context=capture_context,
         expert_token_counts=inputs.expert_token_counts,
+        upstream_hidden=upstream_hidden,
     )

@@ -37,6 +37,7 @@ class DSparkCudaGraphContractTest(unittest.TestCase):
                 window_size=128,
                 dim=dim,
                 vocab_size=17,
+                fp8_kv_cache=False,
             )
 
         model_config = SimpleNamespace(
@@ -463,6 +464,155 @@ class DSparkCudaGraphContractTest(unittest.TestCase):
                     self.assertTrue(
                         torch.equal(regular_writer.call_args.kwargs["kv"], gathered_kv)
                     )
+
+    def test_commit_masks_uneven_acceptance_before_swa_wrap(self) -> None:
+        from rtp_llm.ops.compute_ops import DecodeExecutionMode, DecodeExecutionPhase
+
+        req_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+        positions = torch.tensor([7, 8, 9, 10], dtype=torch.int32)
+        prefix = torch.tensor([7, 9], dtype=torch.int32)
+        valid_rows = torch.tensor([True, False, True, False], dtype=torch.bool)
+        masked_reqs, masked_pos, committed_ends = (
+            dspark_model_module.mask_dspark_commit(
+                req_ids, positions, prefix, valid_rows
+            )
+        )
+        self.assertEqual(masked_reqs.tolist(), [0, -1, 1, -1])
+        self.assertEqual(masked_pos.tolist(), [7, -1, 9, -1])
+        self.assertEqual(committed_ends.tolist(), [8, 10])
+
+        model = _dspark_harness(gamma=2)
+        torch.nn.Module.__init__(model)
+        model.v4 = SimpleNamespace(layers=[SimpleNamespace(attn=object())])
+        model.kv_cache = object()
+        inputs = SimpleNamespace(
+            attention_inputs=SimpleNamespace(prefix_lengths_device=prefix),
+            decode_execution=SimpleNamespace(
+                mode=DecodeExecutionMode.GRAPH,
+                phase=DecodeExecutionPhase.MTP_COMMIT,
+                bucket=2,
+                token_width=2,
+            ),
+            decode_row_validity=valid_rows,
+        )
+        with (
+            patch.object(
+                model,
+                "_swa_block_table",
+                return_value=torch.tensor([[1], [2]], dtype=torch.int32),
+            ),
+            patch.object(
+                dspark_model_module, "require_pool_tokens_per_block", return_value=16
+            ),
+            patch.object(
+                dspark_model_module, "as_attention_inputs_by_tag", return_value={}
+            ),
+            patch.object(
+                dspark_model_module, "create_write_cache_store_impl", return_value=None
+            ),
+            patch.object(model, "_commit_layer_features") as commit_layer,
+        ):
+            model.commit_feature_rows(
+                main_x=torch.zeros((4, 8), dtype=torch.bfloat16),
+                context_req_ids=req_ids,
+                context_positions=positions,
+                committed_ends=torch.tensor([9, 11], dtype=torch.int32),
+                inputs=inputs,
+            )
+        commit_layer.assert_called_once()
+        args = commit_layer.call_args.args
+        self.assertEqual(args[2].tolist(), [0, -1, 1, -1])
+        self.assertEqual(args[3].tolist(), [7, -1, 9, -1])
+        self.assertEqual(args[4].tolist(), [8, 10])
+
+    def test_decode_masks_write_slots_without_reallocating(self) -> None:
+        from rtp_llm.models_py.modules.dsv4.decode.forward import (
+            mask_decode_cache_writes,
+        )
+
+        swa_slots = torch.tensor([4, 5, 6, 7], dtype=torch.long)
+        csa_slots = torch.tensor([8, 9, 10, 11], dtype=torch.long)
+        valid_rows = torch.tensor([True, False, True, False], dtype=torch.bool)
+        metadata = SimpleNamespace(
+            pool_write_slot_mappings={"swa": swa_slots},
+            compressor_state_slot_mappings={"csa": csa_slots},
+        )
+        swa_ptr = swa_slots.data_ptr()
+        csa_ptr = csa_slots.data_ptr()
+
+        mask_decode_cache_writes(metadata, valid_rows)
+        self.assertEqual(swa_slots.data_ptr(), swa_ptr)
+        self.assertEqual(csa_slots.data_ptr(), csa_ptr)
+        self.assertEqual(swa_slots.tolist(), [4, -1, 6, -1])
+        self.assertEqual(csa_slots.tolist(), [8, -1, 10, -1])
+
+    def test_eager_mtp_commit_uses_planned_width_and_device_prefix(self) -> None:
+        import rtp_llm.models_py.modules.dsv4.decode.forward as decode_forward
+        from rtp_llm.models_py.modules.factory.fused_moe.defs.decode_plan import (
+            DecodeMoePlan,
+        )
+        from rtp_llm.ops.compute_ops import DecodeExecutionMode, DecodeExecutionPhase
+
+        plan = DecodeMoePlan(
+            DecodeExecutionMode.EAGER,
+            DecodeExecutionPhase.MTP_COMMIT,
+            bucket=2,
+            token_width=6,
+            valid_rows=torch.ones(12, dtype=torch.bool),
+        )
+        prefix_device = torch.tensor([10, 20], dtype=torch.int32)
+        attn = SimpleNamespace(
+            is_prefill=False,
+            input_lengths=torch.tensor([6, 6], dtype=torch.int32),
+            prefix_lengths=torch.tensor([1, 2], dtype=torch.int32),
+            prefix_lengths_device=prefix_device,
+            sequence_lengths=torch.tensor([16, 26], dtype=torch.int32),
+            block_table=torch.tensor([[1], [2]], dtype=torch.int32),
+            cu_seqlens=None,
+            is_target_verify=False,
+            padding_offset=None,
+        )
+        v4_args = SimpleNamespace(
+            max_seq_len=128,
+            window_size=64,
+            head_dim=64,
+            compress_ratios=(0, 0),
+            n_layers=2,
+            index_topk=32,
+        )
+        with patch(
+            "rtp_llm.models_py.modules.dsv4.fp8.decode.decode_attn_metadata.build_decode_metadata_fp8"
+        ) as build_fp8:
+            decode_forward.build_metadata_eager(
+                v4_args=v4_args,
+                attn_inputs=attn,
+                device=torch.device("cpu"),
+                paged_pool_specs={},
+                kv_cache=None,
+                fp8_kv_cache=True,
+                decode_plan=plan,
+            )
+        build_fp8.assert_called_once()
+        self.assertEqual(build_fp8.call_args.kwargs["q_len"], 6)
+        self.assertIs(build_fp8.call_args.kwargs["attention_inputs"], prefix_device)
+
+        with patch(
+            "rtp_llm.models_py.modules.dsv4.decode.decode_attn_metadata.build_decode_metadata"
+        ) as build_bf16:
+            decode_forward.build_metadata_eager(
+                v4_args=v4_args,
+                attn_inputs=attn,
+                device=torch.device("cpu"),
+                paged_pool_specs={},
+                kv_cache=None,
+                fp8_kv_cache=False,
+                decode_plan=plan,
+            )
+        build_bf16.assert_called_once()
+        self.assertEqual(build_bf16.call_args.kwargs["q_len"], 6)
+        self.assertTrue(
+            torch.equal(build_bf16.call_args.kwargs["start_pos"], prefix_device)
+        )
 
 
 if __name__ == "__main__":

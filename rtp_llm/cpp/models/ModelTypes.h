@@ -62,6 +62,8 @@ enum class MtpIndexerRole : int32_t {
     REUSE  = 2,
 };
 
+class AgreedDecodeExecution;
+
 struct GptModelInitParams {
     const rtp_llm::Weights                       weights;
     const GptModelDescription                    description;
@@ -96,9 +98,10 @@ struct GptModelInitParams {
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
     // Set uniformly on all ranks constructing the temporary accuracy-check executor.
-    bool accuracy_check_mode = false;
-    EPLBConfig              eplb_config;
-    QuantAlgo               quant_algo;
+    bool                   accuracy_check_mode     = false;
+    EPLBConfig             eplb_config;
+    QuantAlgo              quant_algo;
+    AgreedDecodeExecution* agreed_decode_execution = nullptr;
 };
 
 enum GptModelInputIndex : size_t {

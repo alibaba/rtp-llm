@@ -25,7 +25,7 @@ import functools
 import json
 import logging
 import os
-from typing import List
+from typing import List, Tuple
 
 import torch
 
@@ -49,7 +49,7 @@ from rtp_llm.models.dsv4_kv_cache import (
     build_dsv4_kv_cache_spec_descs,
     resolve_dsv4_tokens_per_block,
 )
-from rtp_llm.ops import HybridAttentionType, KvCacheDataType, RoleType
+from rtp_llm.ops import HybridAttentionType, KvCacheDataType, RoleType, TaskType
 from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
     W,
@@ -177,6 +177,12 @@ class DeepSeekV4Weight(DeepSeekV2Weight):
         whether the layer's router is hash (``layer_id < num_hash_layers``) or
         noaux_tc (``layer_id >= num_hash_layers``).
     """
+
+    tail_stage_global_weight_names: Tuple[str, ...] = (
+        W.v4_hc_head_base,
+        W.v4_hc_head_fn,
+        W.v4_hc_head_scale,
+    )
 
     def get_weight_info(self):
         info = super().get_weight_info()
@@ -736,6 +742,17 @@ class DeepSeekV4(DeepSeekV2):
                 )
         return super().create_model_loader()
 
+    def support_pp(self) -> bool:
+        from rtp_llm.models_py.utils.arch import is_sm120
+
+        parallel = self.parallelism_config
+        return (
+            self.model_config.model_type == "deepseek_v4"
+            and self.model_config.task_type == TaskType.LANGUAGE_MODEL
+            and _is_prefill_role(parallel.role_type)
+            and is_sm120(parallel.local_rank)
+        )
+
     def _create_python_model(self):
         if _is_ppu_flash(self.model_config):
             from rtp_llm.models_py.model_desc.deepseek_v4_ppu.model import (
@@ -1095,6 +1112,7 @@ class DeepSeekV4DSparkWeight(DeepSeekV4Weight):
     """Three-stage DSpARK draft weights stored under ``mtp.{i}``."""
 
     _LAYER_PREFIX: str = "mtp.{i}"
+    pp_size: int = 1
 
     def _process_meta(self, meta_dict, weight_keys):  # type: ignore[override]
         super()._process_meta(meta_dict, weight_keys)
@@ -1127,6 +1145,10 @@ class DeepSeekV4DSparkWeight(DeepSeekV4Weight):
             W.v4_dspark_main_norm,
             W.v4_dspark_main_proj_w,
         }
+        if self.pp_size > 1:
+            # The tail-stage commit model does not embed tokens, and its
+            # target owner has no embedding on this rank.
+            global_names.remove(W.embedding)
         info.layer_weights = [
             [weight for weight in layer if weight.name in layer_names]
             for layer in info.layer_weights
@@ -1191,7 +1213,7 @@ class DeepSeekV4DSpark(DeepSeekV4):
 
     @classmethod
     def speculative_weight_alias_names(cls, target_model, draft_model_config):
-        """Borrow the two full-vocabulary matrices from the target owner."""
+        """Borrow vocabulary matrices retained by this rank's target stage."""
         if not isinstance(target_model, DeepSeekV4) or isinstance(
             target_model, DeepSeekV4DSpark
         ):
@@ -1218,6 +1240,9 @@ class DeepSeekV4DSpark(DeepSeekV4):
                 "DeepSeek-V4 DSpark cannot alias semantically incompatible "
                 f"target weights: {details}"
             )
+        parallel = getattr(target_model, "parallelism_config", None)
+        if getattr(parallel, "pp_size", 1) > 1:
+            return (W.lm_head,)
         return (W.embedding, W.lm_head)
 
     @classmethod

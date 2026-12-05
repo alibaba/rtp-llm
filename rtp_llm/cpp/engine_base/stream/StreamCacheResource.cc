@@ -296,6 +296,14 @@ void StreamCacheResource::init(int batch_size) {
     pending_linear_history_committed_tokens_ = 0;
 }
 
+int StreamCacheResource::prefillChunkAlignment() const {
+    if (!resource_context_.cache_manager) {
+        return 0;
+    }
+    const auto& mapper = resource_context_.cache_manager->cpSlotMapper();
+    return mapper && mapper->isSharded() ? reuseBlockTokens() : seqSizePerBlock();
+}
+
 bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& tag, int32_t* dst) const {
     if (!stream_->useChunkWindow() || stream_->isFakeStream()) {
         return false;

@@ -2,14 +2,14 @@
 
 It routes tokens by expert, runs grouped
 ``m_grouped_fp8_fp4_gemm_nt_contiguous`` for the
-gate/up projection, fuse SiLU+mul+FP8 requant, run grouped down projection,
-then gather/reduce by router weight.
+gate/up projection, fuses SiLU+mul+FP8 requant, runs grouped down projection,
+then gathers/reduces by router weight.
 
-Single-card + DeepGEMM ≥ 2.4 + SM100 selects this path by default. Pass
-``moe_strategy=local_loop`` to opt out.
+Supports SM100 (``act_block=128``) and exact SM120 (``act_block=32``). Pass
+``moe_strategy=local_loop`` to opt out on SM100.
 
 Forward is the 4-opt prefill path:
-  (1) quant input ONCE pre-permute (vs. ×topk on padded buffer)
+  (1) quant input ONCE pre-permute (vs. xtopk on padded buffer)
   (2) Triton ep_scatter (vs. argsort + bincount + cumsum + index_copy chain)
   (3) Fused silu+mul+fp8 quant kernel (vs. clamp + silu + mul + cast + quant)
   (4) Triton ep_gather with router-weight reduce (vs. index_select +
@@ -39,6 +39,11 @@ from rtp_llm.models_py.triton_kernels.moe.ep_kernels import (
 )
 from rtp_llm.models_py.triton_kernels.moe.silu_mul_fp8_quant import (
     silu_mul_fp8_quant_packed,
+    silu_mul_fp8_quant_packed_g32,
+)
+from rtp_llm.models_py.utils.arch import is_sm120
+from rtp_llm.models_py.utils.cuda_graph_warmup import (
+    stream_is_capturing as _stream_is_capturing,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 from rtp_llm.models_py.utils.math import align, ceil_div
@@ -48,18 +53,15 @@ from .fp8_fp4_base import Fp8Fp4ExecutorBase, normalize_moe_w13_gate_up
 
 # ep_scatter requires m_indices.shape[0] % BLOCK_E == 0 (BLOCK_E=128); also
 # DeepGEMM contiguous requires per-expert M to be a multiple of the kernel's
-# alignment (128 on SM100). We use the same constant.
+# alignment (128). We assert compatibility in setup_weights().
 _GROUPED_ALIGNMENT = 128
 
 
-def _has_fp8_fp4_grouped_kernel() -> bool:
+def _has_fp8_fp4_grouped_kernel(device: Optional[torch.device] = None) -> bool:
     """True iff the grouped FP4 routed-expert path should be used.
 
-    Requires deep_gemm ≥ 2.4 (ships ``m_grouped_fp8_fp4_gemm_nt_contiguous``)
-    and an SM100 device.
-
-    Selection is based only on runtime support. An explicit public strategy
-    argument controls whether this implementation is selected.
+    Requires deep_gemm >= 2.4 (ships ``m_grouped_fp8_fp4_gemm_nt_contiguous``
+    and dense ``fp8_fp4_gemm_nt``) on SM100 or SM120.
     """
     try:
         import deep_gemm
@@ -69,10 +71,25 @@ def _has_fp8_fp4_grouped_kernel() -> bool:
         return False
     if not hasattr(deep_gemm, "get_mk_alignment_for_contiguous_layout"):
         return False
+    if not hasattr(deep_gemm, "fp8_fp4_gemm_nt"):
+        return False
+    if not hasattr(deep_gemm, "transform_sf_into_required_layout"):
+        return False
     if not torch.cuda.is_available():
         return False
-    cap = torch.cuda.get_device_capability()
-    return cap[0] == 10
+    cap = (
+        torch.cuda.get_device_capability()
+        if device is None
+        else torch.cuda.get_device_capability(device)
+    )
+    return cap[0] == 10 or cap == (12, 0)
+
+
+def has_fp8_fp4_grouped_kernel(
+    device: Optional[torch.device] = None,
+) -> bool:
+    """Public check for DeepGEMM grouped + dense FP8xFP4 MoE support on ``device``."""
+    return _has_fp8_fp4_grouped_kernel(device)
 
 
 class GroupedFp4Executor(Fp8Fp4ExecutorBase):
@@ -83,6 +100,14 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         checker.check(config.dim % FP8_BLOCK == 0)
         checker.check(config.moe_inter_dim % FP8_BLOCK == 0)
         checker.check(_has_fp8_fp4_grouped_kernel())
+        if torch.cuda.is_available() and is_sm120():
+            checker.check(bool(getattr(config, "allow_collective_fp8_fp4", False)))
+            phy2log_path = getattr(config, "phy2log_path", None)
+            if not phy2log_path:
+                phy2log_path = getattr(
+                    getattr(config, "model_config", None), "phy2log_path", None
+                )
+            checker.check(not str(phy2log_path or "").strip())
 
     def setup_weights(self, layer_weights: Dict) -> None:
         """Stack EP-sliced routed-expert tensors into ``[E, ...]`` int8 +
@@ -92,18 +117,17 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         ``layer_weights`` (each shaped ``[E_local, ...]``).
 
         Memory: pop the framework's stacked tensors so the only references
-        kept alive are the repacked grouped buffers below, then bulk-copy
-        in one `[:, :inter].copy_(stacked)` shot per slice (vs the legacy
-        per-expert loop) — same allocation footprint, simpler code path.
-        ``torch.cuda.empty_cache()`` after the copies returns the freed
-        FP4 blocks to the CUDA driver so they don't sit in PyTorch's
-        caching allocator while KV-pool sizing measures available HBM.
+        kept alive are the repacked grouped buffers below, freeing staging
+        buffers immediately via ``torch.cuda.empty_cache()`` so KV-pool sizing
+        measures real residual HBM.
         """
+        import deep_gemm
+
         from rtp_llm.utils.model_weight import W
 
         cfg = self.cfg
         group = (
-            f"fp8_fp4.grouped_fp4.routed:e{cfg.physical_expert_num}:d{cfg.dim}"
+            f"fp8_fp4.grouped_fp4.routed:v2:e{cfg.physical_expert_num}:d{cfg.dim}"
             f":i{cfg.moe_inter_dim}:w1_{cfg.moe_w1_layout}"
         )
         (
@@ -111,8 +135,6 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             self._s13,
             self._w2,
             self._s2,
-            self._s13_dense_t,
-            self._s2_dense_t,
         ) = resident_init_tensors(
             layer_weights,
             transform_key=group,
@@ -121,12 +143,24 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
                 f"{group}.s13",
                 f"{group}.w2",
                 f"{group}.s2",
-                f"{group}.s13_dense_t",
-                f"{group}.s2_dense_t",
             ),
             consumed_names=(W.moe_w1, W.moe_s1, W.moe_w2, W.moe_s2),
             builder=lambda: self._build_weights(layer_weights),
         )
+        if self._w13.dtype == torch.uint8:
+            self._w13 = self._w13.view(torch.int8)
+        if self._w2.dtype == torch.uint8:
+            self._w2 = self._w2.view(torch.int8)
+        device = self._w13.device if self._w13.is_cuda else None
+        self._is_sm120 = bool(torch.cuda.is_available() and is_sm120(device))
+        self._act_block = FP4_BLOCK if self._is_sm120 else FP8_BLOCK
+        self.preserve_output_dtype = self._is_sm120
+        kernel_align = int(deep_gemm.get_mk_alignment_for_contiguous_layout())
+        if _GROUPED_ALIGNMENT % kernel_align != 0:
+            raise RuntimeError(
+                f"DeepGEMM contiguous alignment {kernel_align} must divide "
+                f"{_GROUPED_ALIGNMENT}"
+            )
 
     def _build_weights(self, layer_weights: Dict):
         from rtp_llm.utils.model_weight import W
@@ -146,31 +180,13 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
 
         s13 = prepare_fp4_weight_scale_for_deepgemm(s13_raw, 2 * inter, D, E)
         s2 = prepare_fp4_weight_scale_for_deepgemm(s2_raw, D, inter, E)
-        s13_dense = prepare_fp4_weight_scale_for_deepgemm(
-            s13_raw.reshape(E * 2 * inter, D // FP4_BLOCK),
-            E * 2 * inter,
-            D,
-        )
-        s13_dense_t = s13_dense.as_strided(
-            (E, s13_dense.size(1), 2 * inter),
-            (2 * inter, E * 2 * inter, 1),
-        )
-        s2_dense = prepare_fp4_weight_scale_for_deepgemm(
-            s2_raw.reshape(E * D, inter // FP4_BLOCK),
-            E * D,
-            inter,
-        )
-        s2_dense_t = s2_dense.as_strided(
-            (E, s2_dense.size(1), D),
-            (D, E * D, 1),
-        )
         del s13_raw, s2_raw
 
         # Return loader's freed FP4 blocks to CUDA so the KV-cache
         # planner sees the real residual HBM rather than what's
         # cached-but-unused inside PyTorch's allocator.
         torch.cuda.empty_cache()
-        return w13, s13, w2, s2, s13_dense_t, s2_dense_t
+        return w13, s13, w2, s2
 
     def get_eplb_weights(self) -> tuple[torch.Tensor, ...]:
         return (
@@ -178,15 +194,16 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             self._s13,
             self._w2,
             self._s2,
-            self._s13_dense_t,
-            self._s2_dense_t,
         )
+
+    def dense_gemm_warmup_act_block_size(self) -> int:
+        return self._act_block
 
     def dense_gemm_warmup_weights(self):
         """Expose the two dense fallback GEMMs to model-level JIT warmup."""
         return (
-            ("grouped_w13", self._w13, self._s13_dense_t),
-            ("grouped_w2", self._w2, self._s2_dense_t),
+            ("grouped_w13", self._w13, self._s13.transpose(1, 2)),
+            ("grouped_w2", self._w2, self._s2.transpose(1, 2)),
         )
 
     def forward(
@@ -194,38 +211,47 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         x: torch.Tensor,
         weights: torch.Tensor,
         indices: torch.Tensor,
-        expert_load: Optional[ExpertLoadContext],
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> torch.Tensor:
-        """4-opt prefill path; returns ``[N, D] fp32``.
+        """4-opt prefill path; returns ``[N, D] fp32``."""
+        N, D = x.shape
+        E = self.cfg.physical_expert_num
+        device = x.device
 
-        Args:
-          x: ``[N, D]`` BF16 flattened tokens (post-MoE-gate activation).
-          weights: ``[N, topk]`` FP32 router weights.
-          indices: ``[N, topk]`` int64 expert IDs.
+        if N == 0:
+            return torch.zeros(N, D, dtype=torch.float32, device=device)
+        if _stream_is_capturing(device):
+            if expert_load is not None:
+                routed_ids = torch.where(weights != 0, indices, -1)
+                _, num_recv = recompute_topk_ids_sum_expert_count(routed_ids, 0, E)
+                expert_load.expert_token_counts.add_(num_recv)
+            return self._forward_capture_topk(x, weights, indices)
+        return self.forward_eager(x, weights, indices, expert_load=expert_load)
 
-        Returns:
-          y: ``[N, D]`` float32 sum over (token, top-k) of
-             ``weight * expert[idx](x)``.
-        """
+    def forward_eager(
+        self,
+        x: torch.Tensor,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        output_rank_count: Optional[int] = None,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ) -> torch.Tensor:
         cfg = self.cfg
         N, D = x.shape
         E = cfg.physical_expert_num
         inter = cfg.moe_inter_dim
         device = x.device
+        act_block = self._act_block
 
         if N == 0:
             return torch.zeros(N, D, dtype=torch.float32, device=device)
-        if torch.cuda.is_current_stream_capturing():
-            if expert_load is not None:
-                _, num_recv = recompute_topk_ids_sum_expert_count(indices, 0, E)
-                expert_load.expert_token_counts.add_(num_recv)
-            return self._forward_capture_topk(x, weights, indices)
 
         # (1) Quant input ONCE — column-major TMA-aligned UE8M0 packed scale,
         # shape compatible with both ep_scatter input and DeepGEMM contiguous.
         a_fp8, a_scale = sgl_per_token_group_quant_fp8(
             x.contiguous(),
-            group_size=FP8_BLOCK,
+            group_size=act_block,
             eps=1e-4,
             column_major_scales=True,
             scale_tma_aligned=True,
@@ -233,15 +259,18 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         )
 
         # Per-expert counts in local index space (== global since ep_size==1).
+        # Mask zero-weight routing slots to -1 so they cost no expert compute,
+        # never enter EPLB load statistics, and cannot produce 0 * Inf = NaN.
+        routed_ids = torch.where(weights != 0, indices, -1)
         adjusted_topk_ids, num_recv = recompute_topk_ids_sum_expert_count(
-            indices,
+            routed_ids,
             current_expert_start_id=0,
             num_local_experts=E,
         )
         if expert_load is not None:
             expert_load.expert_token_counts.add_(num_recv)
 
-        # Sum of aligned counts → all_tokens (CPU sync, ~E ints; same kind of
+        # Sum of aligned counts -> all_tokens (CPU sync, ~E ints; same kind of
         # sync the framework's contiguous executor does at deepgemm_hybrid_executor.py:445).
         num_recv_cpu = num_recv.cpu().tolist()
         aligned_counts_list = [align(c, _GROUPED_ALIGNMENT) for c in num_recv_cpu]
@@ -249,13 +278,8 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         if all_tokens == 0:
             return torch.zeros((N, D), dtype=torch.float32, device=device)
 
-        # ep_scatter's kernel_1 builds expert_start_loc as the EXCLUSIVE cumsum
-        # of the per-expert counts it receives. For per-expert padded layout we
-        # therefore must pass the ALIGNED counts (not the raw ``num_recv``) —
-        # otherwise consecutive experts overlap each other's padding rows and
-        # the GEMM reads garbage. Mirrors framework
-        # ``deepgemm_hybrid_executor.py::execute_contiguous`` which builds a
-        # GPU tensor of aligned counts before calling ep_scatter.
+        # ep_scatter's kernel_1 builds expert_start_loc as the exclusive cumsum
+        # of the counts it receives; pass aligned counts so experts never overlap.
         aligned_counts = torch.tensor(
             aligned_counts_list,
             dtype=torch.int32,
@@ -264,22 +288,16 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
         ).to(device, non_blocking=True)
 
         # (2) Triton ep_scatter: per-expert padded layout in 1 kernel pair.
-        # Output scale is column-major TMA-aligned int32 (matches DeepGEMM
-        # contiguous expectation when scale_ue8m0=True) — see framework's
-        # deepgemm_hybrid_executor.py:427-432 for the same allocation pattern.
         scatter_out = torch.empty(
             (all_tokens, D), dtype=torch.float8_e4m3fn, device=device
         )
         scatter_out_scale = torch.zeros(
-            [ceil_div(D // FP8_BLOCK, 4), all_tokens],
+            [ceil_div(D // act_block, 4), all_tokens],
             device=device,
             dtype=torch.int,
         ).transpose(0, 1)
-        # m_indices is fully overwritten by ep_scatter's kernel_1 (one expert_id
-        # per row across the aligned region). Padding rows therefore tag a real
-        # expert and DeepGEMM does (wasted) compute against it; ep_gather only
-        # fetches the valid rows tracked in ``output_index`` so the wasted
-        # output is discarded. Matches framework pattern.
+        # ep_scatter initializes padding rows of m_indices to a real expert id;
+        # ep_gather reads only valid rows via output_index, discarding padding.
         m_indices = torch.empty(all_tokens, dtype=torch.int32, device=device)
         output_index = torch.empty_like(adjusted_topk_ids)
         expert_start_loc = torch.empty_like(aligned_counts)
@@ -295,9 +313,9 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             output_index,
             scale_ue8m0=True,
             expert_token_counts=None,
+            scale_block_size=act_block,
         )
-        # Defensive clamp against any -1 leakage (e.g. if num_local_experts is
-        # later split for EP > 1); matches framework safety guard.
+        # Defensive clamp against any -1 leakage (matches framework safety guard).
         m_indices.clamp_(min=0, max=E - 1)
         del a_fp8, a_scale
 
@@ -310,19 +328,23 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             (self._w13, self._s13),
             gate_up,
             m_indices,
-            recipe_a=(1, FP8_BLOCK),
+            recipe_a=(1, act_block),
             recipe_b=(1, FP4_BLOCK),
         )
         del scatter_out, scatter_out_scale
 
         # (3) Fused SiLU+clamp+mul + per-token-group FP8 quant + UE8M0 packed scale.
-        # Router weight is NOT applied here — the ep_gather below folds it
-        # into the topk-reduce.
-        h_fp8, h_scale = silu_mul_fp8_quant_packed(
-            gate_up,
-            clamp_limit=cfg.swiglu_limit,
-            group_size=FP8_BLOCK,
-        )
+        if act_block == FP4_BLOCK:
+            h_fp8, h_scale = silu_mul_fp8_quant_packed_g32(
+                gate_up,
+                clamp_limit=cfg.swiglu_limit,
+            )
+        else:
+            h_fp8, h_scale = silu_mul_fp8_quant_packed(
+                gate_up,
+                clamp_limit=cfg.swiglu_limit,
+                group_size=act_block,
+            )
         del gate_up
 
         # GEMM 2: down
@@ -332,18 +354,23 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             (self._w2, self._s2),
             down_out,
             m_indices,
-            recipe_a=(1, FP8_BLOCK),
+            recipe_a=(1, act_block),
             recipe_b=(1, FP4_BLOCK),
         )
         del h_fp8, h_scale
 
-        # (4) Triton ep_gather: per output token accumulates topk source rows
-        # × router weight in fp32 register, single BF16 store. No
-        # [N, topk, D] fp32 intermediate (legacy materialised ~700 MB at
-        # N=4k, topk=6, D=7168).
-        gather_out = torch.empty((N, D), dtype=torch.bfloat16, device=device)
-        ep_gather(down_out, adjusted_topk_ids, weights, output_index, gather_out)
-        return gather_out.float()
+        # (4) Triton ep_gather: accumulate weighted top-k rows directly into
+        # [N, D] FP32 without materializing an [N, topk, D] intermediate.
+        gather_out = torch.empty((N, D), dtype=torch.float32, device=device)
+        ep_gather(
+            down_out,
+            adjusted_topk_ids,
+            weights,
+            output_index,
+            gather_out,
+            output_rank_count=1 if output_rank_count is None else output_rank_count,
+        )
+        return gather_out
 
     def _forward_capture_topk(
         self,
@@ -353,9 +380,13 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
     ) -> torch.Tensor:
         cfg = self.cfg
         N, D = x.shape
+        E = cfg.physical_expert_num
         inter = cfg.moe_inter_dim
         K = indices.size(1)
         device = x.device
+        act_block = self._act_block
+        s13_dense_t = self._s13.transpose(1, 2)
+        s2_dense_t = self._s2.transpose(1, 2)
 
         x_2d = x.reshape(N, D).contiguous()
         if x_2d.dtype != torch.bfloat16:
@@ -367,7 +398,7 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             x_n = x_2d[n : n + 1].contiguous()
             x_fp8, x_scale = sgl_per_token_group_quant_fp8(
                 x_n,
-                group_size=FP8_BLOCK,
+                group_size=act_block,
                 eps=1e-4,
                 column_major_scales=True,
                 scale_tma_aligned=True,
@@ -375,11 +406,13 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
             )
             for k in range(K):
                 eid_t = indices[n, k : k + 1]
-                router_w = weights[n, k : k + 1, None]
+                raw_w = weights[n, k : k + 1, None]
+                valid = (eid_t >= 0) & (eid_t < E) & (raw_w.squeeze(-1) != 0)
+                safe_eid = eid_t.clamp(min=0, max=E - 1)
 
-                w13 = torch.index_select(self._w13, 0, eid_t).squeeze(0)
+                w13 = torch.index_select(self._w13, 0, safe_eid).squeeze(0)
                 s13 = (
-                    torch.index_select(self._s13_dense_t, 0, eid_t)
+                    torch.index_select(s13_dense_t, 0, safe_eid)
                     .squeeze(0)
                     .transpose(0, 1)
                 )
@@ -388,18 +421,24 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
                     (x_fp8, x_scale),
                     (w13, s13),
                     gate_up,
-                    recipe_a=(1, FP8_BLOCK),
+                    recipe_a=(1, act_block),
                     recipe_b=(1, FP4_BLOCK),
                 )
 
-                h_fp8, h_scale = silu_mul_fp8_quant_packed(
-                    gate_up,
-                    clamp_limit=cfg.swiglu_limit,
-                    group_size=FP8_BLOCK,
-                )
-                w2 = torch.index_select(self._w2, 0, eid_t).squeeze(0)
+                if act_block == FP4_BLOCK:
+                    h_fp8, h_scale = silu_mul_fp8_quant_packed_g32(
+                        gate_up,
+                        clamp_limit=cfg.swiglu_limit,
+                    )
+                else:
+                    h_fp8, h_scale = silu_mul_fp8_quant_packed(
+                        gate_up,
+                        clamp_limit=cfg.swiglu_limit,
+                        group_size=act_block,
+                    )
+                w2 = torch.index_select(self._w2, 0, safe_eid).squeeze(0)
                 s2 = (
-                    torch.index_select(self._s2_dense_t, 0, eid_t)
+                    torch.index_select(s2_dense_t, 0, safe_eid)
                     .squeeze(0)
                     .transpose(0, 1)
                 )
@@ -408,9 +447,13 @@ class GroupedFp4Executor(Fp8Fp4ExecutorBase):
                     (h_fp8, h_scale),
                     (w2, s2),
                     down_out,
-                    recipe_a=(1, FP8_BLOCK),
+                    recipe_a=(1, act_block),
                     recipe_b=(1, FP4_BLOCK),
                 )
-                y[n : n + 1].add_(down_out.float() * router_w)
+                y[n : n + 1].add_(
+                    torch.where(
+                        valid.unsqueeze(-1), down_out.float() * raw_w.float(), 0.0
+                    )
+                )
 
         return y

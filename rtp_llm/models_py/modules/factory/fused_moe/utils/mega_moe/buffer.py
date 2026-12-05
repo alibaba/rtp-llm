@@ -12,6 +12,7 @@ The cache key set MUST stay invariant across the refactor — see Phase 1 risk
 """
 
 import logging
+from inspect import signature
 
 import torch
 
@@ -35,18 +36,31 @@ def estimate_mega_moe_symm_buffer_bytes(
     try:
         import deep_gemm
 
-        return int(
-            deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-                group_size,
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-                use_fp8_dispatch,
-                activation,
-            )[0]
+        get_size = deep_gemm._C.get_symm_buffer_size_for_mega_moe
+        get_alignment = getattr(deep_gemm._C, "get_token_alignment_for_mega_moe", None)
+        if callable(get_alignment):
+            alignment = int(get_alignment())
+            num_max_tokens_per_rank = (
+                (num_max_tokens_per_rank + alignment - 1) // alignment * alignment
+            )
+        shape_args = (
+            group_size,
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
         )
+        try:
+            result = get_size(
+                *shape_args,
+                "fp8xfp4" if use_fp8_dispatch else "bf16xbf16",
+                activation,
+                0,
+            )
+        except TypeError:
+            result = get_size(*shape_args, use_fp8_dispatch, activation)
+        return int(result[0])
     except Exception:
         return None
 
@@ -93,15 +107,20 @@ def _get_or_create_mega_buf(
             if group_size > 0
             else None
         )
-        buf = deep_gemm.get_symm_buffer_for_mega_moe(
+        make_buffer = deep_gemm.get_symm_buffer_for_mega_moe
+        if "mma_type" in signature(make_buffer).parameters:
+            dispatch = {"mma_type": "fp8xfp4" if use_fp8_dispatch else "bf16xbf16"}
+        else:
+            dispatch = {"use_fp8_dispatch": use_fp8_dispatch}
+        buf = make_buffer(
             group=group,
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=num_topk,
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
-            use_fp8_dispatch=use_fp8_dispatch,
             activation=activation,
+            **dispatch,
         )
         actual_bytes = None
         try:
@@ -195,6 +214,11 @@ def _mega_moe_unavailable_reason(
     cap = torch.cuda.get_device_capability()
     if cap[0] < 10:
         return f"CUDA device capability sm{cap[0]}{cap[1]} is below SM100"
+    # The DeepGEMM Mega kernels target datacenter Blackwell; SM120
+    # (compute capability 12.0) has no compatible cubin and uses the SM120
+    # executors instead.
+    if tuple(cap) == (12, 0):
+        return "MegaMoE is unavailable on SM120 (compute capability 12.0)"
     return None
 
 

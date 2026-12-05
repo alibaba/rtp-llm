@@ -1,4 +1,4 @@
-load(":defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
+load(":defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test", "dsv4_sm120_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -129,6 +129,11 @@ dsv4_py_test_group(
 )
 
 dsv4_py_test(
+    name = "test_pipeline_stage_contract",
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_py_test(
     name = "test_mtp_hidden_buffer",
     deps = _MODEL_TEST_DEPS,
     timeout = "moderate",
@@ -211,6 +216,73 @@ _PAIRED_GPU_TESTS = [
     "//rtp_llm/models_py/triton_kernels/moe/test:test_mega_moe_gate_pack_cuda13",
 ]
 
+_DSV4_CUDA13_X86 = select({
+    "@//:using_cuda13_x86": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# Source-level CPU contracts for the SM120/CP prefill path.
+py_test(
+    name = "test_cp_host_staging_cpu",
+    srcs = ["test_cp_host_staging_cpu.py"],
+    deps = _MODEL_TEST_DEPS,
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+    target_compatible_with = _DSV4_CUDA13_X86,
+)
+
+# Imports libcuda.so.1 via rtp_llm.ops.compute_ops: pin to L20_CU13 with GPU_COUNT=0.
+_SOURCE_LIBCUDA_CPU_TESTS = [
+    "test_prefill_async_head_cpu",
+    "test_suffix_gather_max_host_cpu",
+]
+
+[
+    py_test(
+        name = name,
+        srcs = [name + ".py"],
+        deps = _MODEL_TEST_DEPS,
+        env = {
+            "CUDA_VISIBLE_DEVICES": "",
+            "GPU_COUNT": "0",
+            "TRITON_INTERPRET": "1",
+        } if name == "test_prefill_async_head_cpu" else {
+            "CUDA_VISIBLE_DEVICES": "",
+            "GPU_COUNT": "0",
+        },
+        exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+        tags = ["L20_CU13"],
+        target_compatible_with = _DSV4_CUDA13_X86,
+    )
+    for name in _SOURCE_LIBCUDA_CPU_TESTS
+]
+
+dsv4_sm120_py_test(
+    name = "test_indexer_topk_backend_sm120",
+    src = "test_indexer_topk_backend.py",
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_small_batch_projections",
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_ordered_reduce_scatter",
+    gpu_count = 8,
+    args = ["-k", "test_producer_and_subgroup_reduction_8rank"],
+    tags = ["manual"],
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py/triton_kernels:moe"],
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_ordered_reduce_scatter_4rank",
+    src = "test_sm120_ordered_reduce_scatter.py",
+    gpu_count = 4,
+    args = ["-k", "test_producer_and_subgroup_reduction_4rank"],
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py/triton_kernels:moe"],
+)
+
 test_suite(
     name = "dsv4_cuda13_unit",
     tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
@@ -232,4 +304,36 @@ dsv4_sm100_py_test(
     name = "test_mega_inv_rope_fp8_quant",
     deps = _DSV4_TEST_DEPS,
     only_x86 = True,
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_batch_invariant_linear",
+    args = [
+        "-k",
+        "not(test_nondefault_device_and_stream)",
+    ],
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_batch_invariant_linear_multi_gpu",
+    src = "test_sm120_batch_invariant_linear.py",
+    gpu_count = 2,
+    args = [
+        "-k",
+        "test_nondefault_device_and_stream",
+    ],
+    deps = _MODEL_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_hc_impl_sm120",
+    src = "test_hc_impl.py",
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:tile_kernels_mhc"],
+)
+
+dsv4_sm120_py_test(
+    name = "test_dsv4_kernel_jit_warmup_sm120",
+    src = "test_dsv4_kernel_jit_warmup.py",
+    deps = _MODEL_TEST_DEPS,
 )

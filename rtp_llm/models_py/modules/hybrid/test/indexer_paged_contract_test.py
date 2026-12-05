@@ -161,6 +161,43 @@ class IndexerPagedContractTest(unittest.TestCase):
                     if precomputed:
                         vendor.get_paged_mqa_logits_metadata.assert_not_called()
 
+    def test_legacy_logits_use_the_legacy_schedule_entry(self):
+        lengths = torch.tensor([7, 11], dtype=torch.int32)
+        schedule = torch.tensor([[0, 0], [2, 0]], dtype=torch.int32)
+        legacy = Mock(return_value=schedule)
+        shared = Mock(side_effect=RuntimeError("varlen indices required"))
+
+        def logits(q, kv, weights, context, table, metadata, max_len, **kw):
+            self.assertIs(metadata, schedule)
+            return torch.zeros(2, 64)
+
+        vendor = SimpleNamespace(
+            fp8_paged_mqa_logits=logits,
+            get_legacy_paged_mqa_logits_metadata=legacy,
+            get_paged_mqa_logits_metadata=shared,
+            get_num_sms=lambda: 1,
+        )
+        with (
+            patch.object(indexer_op, "deep_gemm", vendor),
+            patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
+        ):
+            self.assertIs(
+                indexer_op._get_paged_mqa_logits_metadata_compat(lengths, 64, 1),
+                schedule,
+            )
+            result = indexer_op._fp8_paged_mqa_logits_compat(
+                torch.empty(2, 1, 1, 1),
+                torch.empty(0),
+                torch.empty(0),
+                lengths,
+                torch.empty(0),
+                64,
+                64,
+            )
+        self.assertEqual(result.shape, (2, 64))
+        shared.assert_not_called()
+        self.assertEqual(legacy.call_count, 2)
+
     def test_stable_topk_dispatch_respects_architecture(self):
         for sm10x in (False, True):
             with (
@@ -536,6 +573,51 @@ class IndexerPagedContractTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "page geometry mismatch"):
             self.make_operator()._indexer_cache_view(cache)
+
+    def test_ppu_deepgemm_mqa_retains_fast_path_while_cuda_blocks_non_sm90_sm100(self):
+        from rtp_llm.models_py.kernels.cuda import deepgemm_mqa
+
+        fake_dg = SimpleNamespace(
+            __version__="2.8.0",
+            fp8_mqa_logits=lambda *args, **kwargs: None,
+            fp8_paged_mqa_logits=lambda *args, **kwargs: None,
+            get_paged_mqa_logits_metadata=lambda *args, **kwargs: None,
+        )
+        cuda_dev = torch.device("cuda", 0)
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+            patch.object(deepgemm_mqa, "is_ppu", return_value=True),
+        ):
+            self.assertTrue(deepgemm_mqa.supports_mqa_logits(cuda_dev, backend=fake_dg))
+            self.assertTrue(
+                deepgemm_mqa.deepgemm_supports_block_kv(cuda_dev, 128, backend=fake_dg)
+            )
+            self.assertFalse(
+                deepgemm_mqa.deepgemm_supports_block_kv(cuda_dev, 64, backend=fake_dg)
+            )
+            self.assertTrue(
+                deepgemm_mqa.supports_paged_mqa_logits(cuda_dev, 128, backend=fake_dg)
+            )
+            self.assertFalse(
+                deepgemm_mqa.supports_paged_mqa_logits(cuda_dev, 64, backend=fake_dg)
+            )
+
+        for cap in ((8, 9), (12, 0)):
+            with (
+                self.subTest(capability=cap),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch.object(deepgemm_mqa, "is_ppu", return_value=False),
+            ):
+                self.assertFalse(
+                    deepgemm_mqa.supports_mqa_logits(cuda_dev, backend=fake_dg)
+                )
+                self.assertFalse(
+                    deepgemm_mqa.supports_paged_mqa_logits(
+                        cuda_dev, 64, backend=fake_dg
+                    )
+                )
 
 
 if __name__ == "__main__":

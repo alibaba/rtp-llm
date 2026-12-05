@@ -235,6 +235,64 @@ class MqaScoreAbiTest(unittest.TestCase):
             )
         self.assertEqual(operation.call_count, 1)
 
+    def test_fp8_paged_prefers_legacy_metadata_when_available(self):
+        q_fp8 = torch.zeros(2, 1, 32, 128, dtype=torch.uint8)
+        w_fold = torch.ones(2, 32)
+        kv_pool = torch.zeros(256, 132, dtype=torch.uint8)
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        context_lens = torch.tensor([[10], [20]], dtype=torch.int32)
+
+        for has_legacy in (True, False):
+            with self.subTest(has_legacy=has_legacy):
+                backend, vendor = load_backend(None, None)
+                result = torch.zeros(2, 128, dtype=torch.float32)
+                vendor.fp8_paged_mqa_logits = Mock(return_value=result)
+                legacy_sched = object()
+                if has_legacy:
+                    vendor.get_legacy_paged_mqa_logits_metadata = Mock(
+                        return_value=legacy_sched
+                    )
+                with patch.object(backend, "_get_num_sms", return_value=148):
+                    actual = backend.fp8_paged_indexer_score(
+                        q_fp8,
+                        w_fold,
+                        kv_pool,
+                        block_table,
+                        context_lens,
+                        64,
+                        128,
+                    )
+                self.assertIs(actual, result)
+                if has_legacy:
+                    vendor.get_legacy_paged_mqa_logits_metadata.assert_called_once_with(
+                        context_lens, 64, 148
+                    )
+                    vendor.get_paged_mqa_logits_metadata.assert_not_called()
+                    self.assertIs(
+                        vendor.fp8_paged_mqa_logits.call_args.args[5], legacy_sched
+                    )
+                else:
+                    vendor.get_paged_mqa_logits_metadata.assert_called_once_with(
+                        context_lens, 64, 148
+                    )
+                    self.assertIs(
+                        vendor.fp8_paged_mqa_logits.call_args.args[5],
+                        vendor.get_paged_mqa_logits_metadata.return_value,
+                    )
+
+        legacy_only = SimpleNamespace(
+            fp8_paged_mqa_logits=Mock(),
+            get_legacy_paged_mqa_logits_metadata=Mock(),
+        )
+        spec = importlib.util.spec_from_file_location(
+            "rtp_llm.models_py.modules.dsv41.fp8._mqa_score_abi_legacy_only",
+            _indexer_score.__file__,
+        )
+        backend_legacy = importlib.util.module_from_spec(spec)
+        with patch.dict("sys.modules", {"deep_gemm": legacy_only}):
+            spec.loader.exec_module(backend_legacy)
+        self.assertTrue(backend_legacy.has_fp8_paged_mqa_logits())
+
 
 if __name__ == "__main__":
     unittest.main()

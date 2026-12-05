@@ -630,6 +630,7 @@ class HWKernelConfig:
     decode_capture_batch_sizes: list[int]
     enable_decode_cascade_attention: bool
     deterministic_attn: bool
+    enable_agreed_dp_decode: bool
     enable_cuda_graph: bool
     enable_cuda_graph_debug_mode: bool
     indexer_fused_topk: bool

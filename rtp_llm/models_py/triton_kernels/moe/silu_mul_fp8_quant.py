@@ -38,12 +38,13 @@ column-major packed UE8M0 contract, but one scale per 32 activations to match
 so that all 32 lanes of a group live in a single warp-level reduction.
 
 Router weight is NOT folded in here — it's applied by the downstream
-``ep_gather`` (Phase 2 optimization 4) so we only output silu(gate)*up.
+``ep_gather`` so we only output silu(gate)*up.
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -71,8 +72,8 @@ def _silu_mul_fp8_quant_packed_kernel(
 ):
     N_2: tl.constexpr = N // 2
 
-    pid_pack = tl.program_id(0).to(tl.int64)  # which packed-int32 column (= 4 groups)
-    pid_m = tl.program_id(1).to(tl.int64)  # which BLOCK_M row tile
+    pid_m = tl.program_id(0).to(tl.int64)  # which BLOCK_M row tile
+    pid_pack = tl.program_id(1).to(tl.int64)  # which packed-int32 column (= 4 groups)
     m_offset = pid_m * BLOCK_M
 
     if m_offset >= M:
@@ -162,8 +163,8 @@ def _silu_mul_fp8_quant_packed_split_kernel(
     BLOCK_M: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
 ):
-    pid_pack = tl.program_id(0).to(tl.int64)
-    pid_m = tl.program_id(1).to(tl.int64)
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_pack = tl.program_id(1).to(tl.int64)
     m_offset = pid_m * BLOCK_M
 
     if m_offset >= M:
@@ -172,7 +173,6 @@ def _silu_mul_fp8_quant_packed_split_kernel(
     offs_m = tl.arange(0, BLOCK_M).to(tl.int64)
     offs_n = tl.arange(0, GROUP_SIZE)
     row_mask = (m_offset + offs_m) < M
-
     gate_base = (m_offset + offs_m[:, None]) * gate_stride_m
     up_base = (m_offset + offs_m[:, None]) * up_stride_m
     out_base = (m_offset + offs_m[:, None]) * output_q_stride_m
@@ -264,6 +264,8 @@ def silu_mul_fp8_quant_packed(
     else:
         assert output_q.shape == (M, N_2)
         assert output_q.dtype == fp8_dtype
+        assert output_q.device == gate_up.device
+        assert output_q.is_contiguous()
 
     if output_scale is None:
         # Allocate as [num_packed_groups, tma_aligned_M] int32 row-major, then
@@ -277,34 +279,41 @@ def silu_mul_fp8_quant_packed(
     else:
         assert output_scale.shape == (M, num_packed_groups)
         assert output_scale.dtype == torch.int32
+        assert output_scale.device == gate_up.device
+        assert output_scale.stride(0) == 1
+        assert M == 0 or (
+            output_scale.stride(1) >= M and output_scale.stride(1) % 4 == 0
+        )
         output_scale_packed = output_scale
 
     BLOCK_M = 8
-    grid = (num_packed_groups, (M + BLOCK_M - 1) // BLOCK_M)
+    grid = ((M + BLOCK_M - 1) // BLOCK_M, num_packed_groups)
 
     num_warps = max(4, group_size // 32)
     num_stages = 2
 
     has_clamp = clamp_limit > 0
-    _silu_mul_fp8_quant_packed_kernel[grid](
-        gate_up,
-        output_q,
-        output_scale_packed,
-        M,
-        gate_up.stride(0),
-        output_q.stride(0),
-        output_scale_packed.stride(1),
-        clamp_limit if has_clamp else 0.0,
-        N=N,
-        NUM_GROUPS=num_groups_per_row,
-        fp8_min=fp8_min,
-        fp8_max=fp8_max,
-        GROUP_SIZE=group_size,
-        BLOCK_M=BLOCK_M,
-        HAS_CLAMP=has_clamp,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    dev_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else nullcontext()
+    with dev_ctx:
+        _silu_mul_fp8_quant_packed_kernel[grid](
+            gate_up,
+            output_q,
+            output_scale_packed,
+            M,
+            gate_up.stride(0),
+            output_q.stride(0),
+            output_scale_packed.stride(1),
+            clamp_limit if has_clamp else 0.0,
+            N=N,
+            NUM_GROUPS=num_groups_per_row,
+            fp8_min=fp8_min,
+            fp8_max=fp8_max,
+            GROUP_SIZE=group_size,
+            BLOCK_M=BLOCK_M,
+            HAS_CLAMP=has_clamp,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
 
     return output_q, output_scale_packed
 
@@ -318,11 +327,12 @@ def silu_mul_fp8_quant_packed_from_parts(
     output_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Same fused activation+quant path as :func:`silu_mul_fp8_quant_packed`,
-    but reads gate/up from two contiguous BF16 GEMM outputs.
+    but reads separate BF16 ``gate`` and ``up`` matrices with unit column stride
+    (rows need not be contiguous).
     """
     assert gate.dim() == 2 and up.dim() == 2
     assert gate.shape == up.shape, f"gate/up shape mismatch: {gate.shape} vs {up.shape}"
-    assert gate.is_contiguous() and up.is_contiguous(), "gate/up must be contiguous"
+    assert gate.stride(1) == 1 and up.stride(1) == 1, "gate/up columns must be dense"
     assert gate.dtype == torch.bfloat16 and up.dtype == torch.bfloat16
 
     M, N_2 = gate.shape
@@ -343,6 +353,8 @@ def silu_mul_fp8_quant_packed_from_parts(
     else:
         assert output_q.shape == (M, N_2)
         assert output_q.dtype == fp8_dtype
+        assert output_q.device == gate.device
+        assert output_q.is_contiguous()
 
     if output_scale is None:
         output_scale_packed = torch.empty(
@@ -353,58 +365,52 @@ def silu_mul_fp8_quant_packed_from_parts(
     else:
         assert output_scale.shape == (M, num_packed_groups)
         assert output_scale.dtype == torch.int32
+        assert output_scale.device == gate.device
+        assert output_scale.stride(0) == 1
+        assert M == 0 or (
+            output_scale.stride(1) >= M and output_scale.stride(1) % 4 == 0
+        )
         output_scale_packed = output_scale
 
     if M == 0:
         return output_q, output_scale_packed
 
     BLOCK_M = 8
-    grid = (num_packed_groups, (M + BLOCK_M - 1) // BLOCK_M)
+    grid = ((M + BLOCK_M - 1) // BLOCK_M, num_packed_groups)
     has_clamp = clamp_limit > 0
-    _silu_mul_fp8_quant_packed_split_kernel[grid](
-        gate,
-        up,
-        output_q,
-        output_scale_packed,
-        M,
-        gate.stride(0),
-        up.stride(0),
-        output_q.stride(0),
-        output_scale_packed.stride(1),
-        clamp_limit if has_clamp else 0.0,
-        N_2=N_2,
-        NUM_GROUPS=num_groups_per_row,
-        fp8_min=fp8_min,
-        fp8_max=fp8_max,
-        GROUP_SIZE=group_size,
-        BLOCK_M=BLOCK_M,
-        HAS_CLAMP=has_clamp,
-        num_warps=max(4, group_size // 32),
-        num_stages=2,
-    )
+    dev_ctx = torch.cuda.device(gate.device) if gate.is_cuda else nullcontext()
+    with dev_ctx:
+        _silu_mul_fp8_quant_packed_split_kernel[grid](
+            gate,
+            up,
+            output_q,
+            output_scale_packed,
+            M,
+            gate.stride(0),
+            up.stride(0),
+            output_q.stride(0),
+            output_scale_packed.stride(1),
+            clamp_limit if has_clamp else 0.0,
+            N_2=N_2,
+            NUM_GROUPS=num_groups_per_row,
+            fp8_min=fp8_min,
+            fp8_max=fp8_max,
+            GROUP_SIZE=group_size,
+            BLOCK_M=BLOCK_M,
+            HAS_CLAMP=has_clamp,
+            num_warps=max(4, group_size // 32),
+            num_stages=2,
+        )
 
     return output_q, output_scale_packed
 
 
-@triton.jit
-def _mul_ftz(a, b):
-    return tl.inline_asm_elementwise(
-        "mul.ftz.f32 $0, $1, $2;",
-        "=f,f,f",
-        [a, b],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit(do_not_specialize=["scale_stride", "legacy"])
+@triton.jit(do_not_specialize=["scale_stride"])
 def _silu_mul_fp8_quant_packed_g32_kernel(
     gate_up_ptr,  # [M, 2N] BF16 row-major (row stride 2N)
     q_ptr,  # [M, N] FP8 e4m3fn
     scales_ptr,  # column-major [num_packed_groups, tma_aligned_M] int32 view
     scale_stride,
-    legacy,
     N: tl.constexpr,
     APPLY_CLAMP: tl.constexpr,
     CLAMP_LIMIT: tl.constexpr,
@@ -430,18 +436,17 @@ def _silu_mul_fp8_quant_packed_g32_kernel(
     amax = tl.max(
         tl.maximum(tl.abs(y), 2.0**-126, propagate_nan=tl.PropagateNan.NONE), 1
     )
-    if legacy:
-        raw = tl.maximum(amax / 448.0, 1.0e-10)
-        scale = tl.exp2(tl.ceil(tl.log2(raw)))
-        scaled = y / scale[:, None]
-        biased = tl.log2(scale).to(tl.int32) + 127
-    else:
-        # CUDA13 native v2 uses FTZ and fast_log2_ceil/fast_pow2.
-        raw = _mul_ftz(amax, 1.0 / 448.0)
-        bits = raw.to(tl.int32, bitcast=True)
-        biased = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-        reciprocal = ((254 - biased) << 23).to(tl.float32, bitcast=True)
-        scaled = _mul_ftz(y, reciprocal[:, None])
+    # Always use the legacy rounding path to stay invariant across batch sizes
+    # (avoids the ~4M-element v2 dispatch threshold).
+    # Clamp non-finite groups before log2->int32 (log2(inf)->int32 is UB) and
+    # keep the exact same 2^127 scale (E8M0 byte 254) for division and storage.
+    is_finite_amax = amax <= 3.4028234663852886e38
+    amax_finite = tl.where(is_finite_amax, amax, 3.4028234663852886e38)
+    raw = tl.maximum(amax_finite / 448.0, 1.0e-10)
+    scale_exp = tl.where(is_finite_amax, tl.ceil(tl.log2(raw)).to(tl.int32), 127)
+    scale = tl.exp2(scale_exp.to(tl.float32))
+    scaled = y / scale[:, None]
+    biased = scale_exp + 127
     q = tl.minimum(
         tl.maximum(scaled, -448.0, propagate_nan=tl.PropagateNan.NONE), 448.0
     ).reshape((BLOCK_N,))
@@ -463,8 +468,8 @@ def silu_mul_fp8_quant_packed_g32(
     materializing ``hidden``, so the FP8 input and its group-32 scales match
     ``sgl_per_token_group_quant_fp8(..., group_size=32)`` bit-for-bit.
 
-    Quantization always uses the v2 kernel; small shapes below ``M*N`` of
-    4Mi elements take the eager fallback. Unused scale-pack bytes are
+    Always uses the legacy rounding path to stay invariant across batch sizes
+    (no ~4M-element dispatch switch). Unused scale-pack bytes are
     initialized to zero.
 
     Returns:
@@ -482,21 +487,19 @@ def silu_mul_fp8_quant_packed_g32(
     ).T[:m]
     if m * n == 0:
         return quant, scales
-    # Small shapes stay on the legacy eager path: the fused kernel's launch
-    # overhead dominates below ~4M elements.
-    legacy = m * n < 4 * 1024 * 1024
     apply_clamp = clamp_limit is not None and clamp_limit > 0.0
-    _silu_mul_fp8_quant_packed_g32_kernel[(m, triton.cdiv(n, 1024))](
-        gate_up,
-        quant,
-        scales,
-        scales.stride(1),
-        legacy,
-        N=n,
-        APPLY_CLAMP=apply_clamp,
-        CLAMP_LIMIT=float(clamp_limit) if apply_clamp else 0.0,
-        BLOCK_N=1024,
-        num_warps=8,
-        enable_fp_fusion=False,
-    )
+    dev_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else nullcontext()
+    with dev_ctx:
+        _silu_mul_fp8_quant_packed_g32_kernel[(m, triton.cdiv(n, 1024))](
+            gate_up,
+            quant,
+            scales,
+            scales.stride(1),
+            N=n,
+            APPLY_CLAMP=apply_clamp,
+            CLAMP_LIMIT=float(clamp_limit) if apply_clamp else 0.0,
+            BLOCK_N=1024,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
     return quant, scales

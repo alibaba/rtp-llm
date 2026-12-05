@@ -7334,12 +7334,16 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
         {"shared_unaligned_with_reuse", 64, 256, false, true, true, false, true, all_tail_blocks, 256, true},
         {"shared_unaligned_group", 192, 256, false, false, true, false, true, all_tail_blocks, 256, true},
         {"shared_aligned", 128, 256, false, false, true, false, false, all_tail_blocks, 128, true},
+        {"shared_cp2_small_physical_base", 128, 256, false, false, true, false, true, all_tail_blocks, 64, true, 2},
         {"shared_cp_aligned", 512, 256, false, false, true, false, false, all_tail_blocks, 256, true},
         {"shared_chunk_disabled", 64, 0, false, false, true, false, false, all_tail_blocks, 64, true},
         {"cp_round_robin", 256, 768, false, false, true, false, true, all_tail_blocks, 256, false, 2, true},
         {"cp_round_robin_reuse", 256, 768, true, true, true, false, true, all_tail_blocks, 256, false, 2, true},
         {"shared_cp_round_robin", 128, 256, false, false, true, false, true, all_tail_blocks, 128, true, 2, true},
         {"cp_compact", 256, 768, false, false, true, false, false, all_tail_blocks, 256, false, 2},
+        {"cp2_scaled_group_block", 512, 2048, false, false, true, false, false, all_tail_blocks, 256, false, 2},
+        {"cp4_scaled_group_block", 1024, 4096, false, false, true, false, false, all_tail_blocks, 256, false, 4},
+        {"cp2_oversized_group_block", 1024, 2048, false, false, true, false, true, all_tail_blocks, 256, false, 2},
         {"single_rank_round_robin", 256, 768, false, false, true, false, false, all_tail_blocks, 256, false, 1, true},
         {"unsharded_round_robin", 256, 768, false, false, true, false, false, all_tail_blocks, 256, false, 0, true},
         {"cp_round_robin_chunk_disabled",
@@ -7566,4 +7570,43 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
 }
 
+TEST_F(FIFOSchedulerTest, testCpShardedPrefillChunkAlignmentEnforcedInCppScheduler) {
+    CacheConfig cache_config = makeMhaCacheConfig(1, 32, 1, 4, /*seq_size_per_block=*/4, rtp_llm::DataType::TYPE_FP16);
+    auto        cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    // Attach a CP=2 sharded mapper before constructing the scheduler so reuseBlockTokens() == 8.
+    cache_manager->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4);
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 128;
+    model_config.vocab_size  = 2048;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                     = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 128;
+    runtime_config.fifo_scheduler_config.prefill_chunk_size    = 20;  // intermediate grant floors to 16 (multiple of 8)
+    PDSepConfig pd_sep_config;
+    pd_sep_config.role_type = RoleType::PREFILL;
+    ParallelismConfig parallelism_config;
+
+    FIFOScheduler aligned_scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.role_type     = RoleType::PREFILL;
+    auto stream                    = makeStream(std::vector<int>(24, 1), model_config, runtime_config, resource_context, 4);
+    ASSERT_TRUE(aligned_scheduler.enqueue(stream).ok());
+    ASSERT_TRUE(expectPrefillBatch(aligned_scheduler.schedule(), {stream}, {16}));
+
+    // Keeping raw prefill_chunk_size=20 allows a 3-row final chunk of 6 tokens (3 * 6 = 18 <= 20)
+    // to finish in one step instead of flooring the round budget to 16 and getting grant=0.
+    FIFOScheduler multi_row_scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    auto          multi_row_stream = makeStream(
+        std::vector<int>(6, 1), model_config, runtime_config, resource_context, 4, /*num_return_sequences=*/3);
+    ASSERT_TRUE(multi_row_scheduler.enqueue(multi_row_stream).ok());
+    ASSERT_TRUE(expectPrefillBatch(multi_row_scheduler.schedule(), {multi_row_stream}, {6}));
+    EXPECT_FALSE(multi_row_stream->hasError());
+
+    runtime_config.fifo_scheduler_config.prefill_chunk_size = 4;  // below CP alignment 8
+    EXPECT_THROW(FIFOScheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager),
+                 std::exception);
+}
 }  // namespace rtp_llm

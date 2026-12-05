@@ -1,3 +1,10 @@
+load("//rtp_llm/test/utils:cuda13_sm120_test.bzl", "cuda13_sm120_py_test")
+
+_CUDA_ONLY = select({
+    "@//:using_cuda": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
@@ -62,4 +69,21 @@ py_test(
         "@//:using_cuda13_x86": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+)
+
+py_test(
+    name = "fp8_linear_factory_sm120_test",
+    srcs = ["fp8_linear_factory_sm120_test.py"],
+    deps = py_test_deps,
+    target_compatible_with = _CUDA_ONLY,
+)
+
+cuda13_sm120_py_test(
+    name = "fp4_gemm_linear_sm120_test",
+    srcs = ["fp4_gemm_linear_test.py"],
+    main = "fp4_gemm_linear_test.py",
+    args = ["-v"],
+    deps = py_test_deps,
+    env = {"RTP_LLM_REQUIRE_SM120": "1"},
+    legacy_create_init = 0,
 )

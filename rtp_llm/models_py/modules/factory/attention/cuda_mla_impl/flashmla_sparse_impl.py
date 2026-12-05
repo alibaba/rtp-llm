@@ -30,6 +30,7 @@ try:
 except (ImportError, AttributeError, ValueError) as e:
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import get_deepgemm_num_sms
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
     MlaKVCacheWriteOp,
@@ -555,19 +556,10 @@ class SparseMlaImpl(MlaImplBase):
         the captured schedule tensor address stable, so replay updates it in
         place instead of replacing the tensor object.
         """
-        # Other architectures use the legacy/shape-probing indexer entry.
-        if not is_sm10x():
-            return
         if not (
             _is_multi_token_decode(attn_inputs)
             or not bool(getattr(attn_inputs, "is_prefill", False))
         ):
-            return
-        try:
-            import deep_gemm
-        except Exception:
-            return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -576,6 +568,24 @@ class SparseMlaImpl(MlaImplBase):
             lengths = self.fmha_params.kvlen_d
         if not isinstance(lengths, torch.Tensor) or lengths.numel() == 0:
             return
+        # Other architectures use the legacy/shape-probing indexer entry.
+        if not is_sm10x(lengths.device if lengths.is_cuda else None):
+            return
+
+        try:
+            import deep_gemm
+        except Exception:
+            return
+
+        if not (
+            hasattr(deep_gemm, "get_legacy_paged_mqa_logits_metadata")
+            or hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
+        ):
+            return
+
+        from rtp_llm.models_py.kernels.cuda.deepgemm_mqa import (
+            supports_paged_mqa_logits,
+        )
         from rtp_llm.models_py.modules.base.cuda.indexer_op import (
             _get_paged_mqa_logits_metadata_compat,
             _paged_mqa_context_lens_dim,
@@ -611,9 +621,27 @@ class SparseMlaImpl(MlaImplBase):
             self.fmha_params.schedule_next_n = next_n
         next_n = self.fmha_params.schedule_next_n
         planned_lengths = lengths.reshape(-1, next_n) if next_n > 1 else lengths
-        new_schedule = _get_paged_mqa_logits_metadata_compat(
-            planned_lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
-        )
+        if planned_lengths.is_cuda and not supports_paged_mqa_logits(
+            planned_lengths.device,
+            self.seq_size_per_block,
+            backend=deep_gemm,
+            allow_sm100_legacy_metadata=True,
+        ):
+            return
+
+        if planned_lengths.is_cuda:
+            with torch.cuda.device(planned_lengths.device):
+                new_schedule = _get_paged_mqa_logits_metadata_compat(
+                    planned_lengths,
+                    self.seq_size_per_block,
+                    get_deepgemm_num_sms(planned_lengths.device, backend=deep_gemm),
+                )
+        else:
+            new_schedule = _get_paged_mqa_logits_metadata_compat(
+                planned_lengths,
+                self.seq_size_per_block,
+                get_deepgemm_num_sms(planned_lengths.device, backend=deep_gemm),
+            )
 
         current = getattr(self.fmha_params, "schedule_metadata", None)
         has_current = False

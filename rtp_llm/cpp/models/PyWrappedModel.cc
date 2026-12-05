@@ -21,10 +21,12 @@
 #include <unordered_set>
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <string>
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #if USING_CUDA
 #include <c10/cuda/CUDAStream.h>
@@ -40,6 +42,11 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
+
+[[noreturn]] void fatalAgreedDecodeViolation(const char* file, int line, const std::string& info) {
+    RTP_LLM_LOG_ERROR("[FATAL agreed decode at %s:%d] %s", file, line, info.c_str());
+    std::abort();
+}
 
 /** Record metadata readiness after these copies, independently of the per-layer KV events. */
 torch::Tensor toHostAsync(const torch::Tensor& tensor, bool& has_d2h) {
@@ -1095,7 +1102,9 @@ torch_ext::PyMultimodalInputs PyWrappedModel::buildPyMultimodalInputs(const GptM
 }
 
 void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs) {
-    prepareAttentionInputs(inputs, false);
+    if (!agreed_decode_execution_) {
+        prepareAttentionInputs(inputs, false);
+    }
 }
 
 void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
@@ -1193,7 +1202,6 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
                                            torch_ext::BertEmbeddingInputs()});
     auto* runner          = selectGraphRunner(attention_inputs_);
     auto& state           = selectGraphState(attention_inputs_);
-    state                 = CudaGraphState();
     // Device-only metadata is now produced by forward's graph input nodes.
     // Keep async CPU gathering/H2D staging, and bind the complete copy plan
     // once token/hidden tensors are available at forward.
@@ -1202,7 +1210,8 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
 #else
     const bool metadata_deferred = false;
 #endif
-    if (moe_forward_allows_graph_ && !inputs.capture_hidden_states && enable_cuda_graph_ && runner != nullptr && !metadata_deferred
+    if (!agreed_decode_execution_ && moe_forward_allows_graph_ && !inputs.capture_hidden_states && enable_cuda_graph_
+        && runner != nullptr && !metadata_deferred
         && (!defer_graph_prepare || runner == generation_prefill_graph_runner_.get())
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
         if (deferred_context_total_kv_length_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
@@ -1319,6 +1328,49 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     };
 
     try {
+        std::optional<DecodeExecution> agreed_execution;
+        if (agreed_decode_execution_) {
+            const int64_t rows = inputs.input_lengths.defined() ? inputs.input_lengths.numel() : 0;
+            if (!owns_py_model_) {
+                const int64_t tokens = inputs.combo_tokens.defined() ? inputs.combo_tokens.numel() : 0;
+                RTP_LLM_CHECK_WITH_INFO(
+                    rows > 0 && inputs.input_lengths.dim() == 1 && tokens > 0 && tokens % rows == 0,
+                    "decode warmup input geometry must have a positive integer token width");
+                const int  token_width = static_cast<int>(tokens / rows);
+                const auto phase =
+                    inputs.is_target_verify ? DecodeExecutionPhase::TARGET_VERIFY : DecodeExecutionPhase::TARGET;
+                agreed_execution = DecodeExecution{DecodeExecutionMode::EAGER, phase, 0, token_width};
+            } else {
+                const bool verifies = agreed_decode_phase_ == DecodeExecutionPhase::TARGET_VERIFY
+                                      || agreed_decode_phase_ == DecodeExecutionPhase::DSPARK_PROPOSAL
+                                      || agreed_decode_phase_ == DecodeExecutionPhase::DSPARK_COMMIT;
+                const bool prefill_shape = verifies || agreed_decode_phase_ == DecodeExecutionPhase::MTP_COMMIT;
+                const bool has_required_hiddens =
+                    !decodePhaseRequiresInputHiddens(agreed_decode_phase_) || inputs.is_fake_stream
+                    || (inputs.last_hidden_states.defined() && inputs.last_hidden_states.numel() > 0);
+                const bool valid = rows > 0 && inputs.input_lengths.dim() == 1 && inputs.combo_tokens.defined()
+                                   && inputs.combo_tokens.numel() / agreed_decode_token_width_ == rows
+                                   && inputs.combo_tokens.numel() % agreed_decode_token_width_ == 0
+                                   && inputs.is_target_verify == verifies && inputs.sequence_lengths.defined()
+                                   && inputs.sequence_lengths.numel() == (prefill_shape ? 0 : rows)
+                                   && has_required_hiddens;
+                if (!valid) {
+                    fatalAgreedDecodeViolation(__FILE__,
+                                               __LINE__,
+                                               "decode input geometry does not match the agreed scheduling round");
+                }
+                const int64_t local_requests = inputs.is_fake_stream ? 0 : rows;
+                try {
+                    agreed_execution = agreed_decode_execution_->resolveExecution(
+                        agreed_decode_phase_, agreed_decode_token_width_, local_requests);
+                } catch (const std::exception& e) {
+                    fatalAgreedDecodeViolation(__FILE__, __LINE__, e.what());
+                } catch (...) {
+                    fatalAgreedDecodeViolation(__FILE__, __LINE__, "resolveExecution failed in agreed decode");
+                }
+            }
+        }
+
         RTP_LLM_LOG_DEBUG("Calling forward method on Python object instance.");
 
         PyContextParallelParams cp_params;
@@ -1461,8 +1513,45 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             && generation_prefill_graph_runner_ != nullptr && !is_generation_prefill_runner) {
             generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::MIXED_PREFILL_DECODE_NOT_SUPPORTED;
         }
-        const bool can_run_graph = moe_forward_allows_graph_ && !capture_hidden_states && enable_cuda_graph_ && graph_runner != nullptr
-                                   && graph_runner->canRun(py_model_inputs, graph_state);
+        bool can_run_graph = false;
+        if (agreed_execution) {
+            if (inputs.is_fake_stream || !inputs.decode_row_validity.defined()) {
+                py_model_inputs.decode_row_validity =
+                    torch::full({token_ids.numel()}, !inputs.is_fake_stream, token_ids.options().dtype(torch::kBool));
+            } else {
+                const auto& validity = inputs.decode_row_validity;
+                if (!(validity.device() == token_ids.device() && validity.scalar_type() == torch::kBool
+                      && validity.dim() == 1 && validity.is_contiguous() && validity.numel() == token_ids.numel())) {
+                    fatalAgreedDecodeViolation(
+                        __FILE__,
+                        __LINE__,
+                        "agreed decode row validity must be a contiguous device mask matching token rows");
+                }
+                py_model_inputs.decode_row_validity = validity;
+            }
+            py_model_inputs.decode_execution = *agreed_execution;
+            if (py_model_inputs.input_hiddens.defined() && py_model_inputs.input_hiddens.numel() > 0
+                && !py_model_inputs.input_hiddens.is_contiguous()) {
+                py_model_inputs.input_hiddens = py_model_inputs.input_hiddens.contiguous();
+            }
+            if (agreed_execution->mode == DecodeExecutionMode::GRAPH) {
+                can_run_graph = !capture_hidden_states && enable_cuda_graph_ && graph_runner != nullptr
+                                && graph_runner->canRun(py_model_inputs, graph_state);
+                if (!can_run_graph) {
+                    fatalAgreedDecodeViolation(
+                        __FILE__,
+                        __LINE__,
+                        "Agreed decode graph replay failed eligibility check (phase="
+                            + std::to_string(static_cast<int>(agreed_execution->phase))
+                            + ", bucket=" + std::to_string(agreed_execution->bucket)
+                            + ", width=" + std::to_string(agreed_execution->token_width)
+                            + ", capture_hidden=" + std::to_string(static_cast<int>(capture_hidden_states)) + ")");
+                }
+            }
+        } else {
+            can_run_graph = moe_forward_allows_graph_ && !capture_hidden_states && enable_cuda_graph_
+                            && graph_runner != nullptr && graph_runner->canRun(py_model_inputs, graph_state);
+        }
         if (!capture_hidden_states && !inputs.warmup && !dspark_graph_budgets_.empty()
             && py_model_inputs.attention_inputs.is_target_verify) {
             RTP_LLM_CHECK_WITH_INFO(
@@ -1476,6 +1565,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 py_model_inputs.attention_inputs.input_lengths.size(0),
                 py_model_inputs.input_ids.numel());
         }
+        // The eager Python instance retains this wrapper's SEED/REUSE role and
+        // shares its request-local TopK buffer with the graph clones. Batches
+        // outside the captured buckets must use that same role eagerly.
         if (!capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
             generation_prefill_cuda_graph_status =
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?

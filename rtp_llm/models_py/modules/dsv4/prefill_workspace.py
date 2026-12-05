@@ -122,6 +122,47 @@ class PrefillWorkspace:
         union_bytes = max(self._q_bytes, cp_region_bytes)
         union_bytes = ((union_bytes + align - 1) // align) * align
         self._union = torch.empty(union_bytes, dtype=torch.uint8, device=device)
+        # Reused paged KV caches and linear slot mappings for CP byte-sliced or
+        # local-pool repacking paths, avoiding per-layer allocations.
+        self._packed_kv_caches: dict[str, torch.Tensor] = {}
+        self._linear_slots: dict[str, torch.Tensor] = {}
+
+    def packed_kv_cache(
+        self,
+        role: str,
+        *,
+        num_tokens: int,
+        page_size: int,
+        entry_bytes: int = 584,
+    ) -> torch.Tensor:
+        num_tokens = int(num_tokens)
+        page_size = int(page_size)
+        entry_bytes = int(entry_bytes)
+        assert num_tokens >= 0 and page_size > 0 and entry_bytes > 0
+        blocks = max((num_tokens + page_size - 1) // page_size, 1)
+        cache = self._packed_kv_caches.get(role)
+        if (
+            cache is None
+            or int(cache.shape[0]) < blocks
+            or int(cache.shape[1]) != page_size
+            or int(cache.shape[2]) != entry_bytes
+        ):
+            cache = torch.empty(
+                (blocks, page_size, entry_bytes),
+                dtype=torch.uint8,
+                device=self._device,
+            )
+            self._packed_kv_caches[role] = cache
+        return cache[:blocks]
+
+    def linear_slot_mapping(self, role: str, num_tokens: int) -> torch.Tensor:
+        num_tokens = int(num_tokens)
+        assert num_tokens >= 0
+        slots = self._linear_slots.get(role)
+        if slots is None or int(slots.numel()) < num_tokens:
+            slots = torch.arange(num_tokens, dtype=torch.int64, device=self._device)
+            self._linear_slots[role] = slots
+        return slots[:num_tokens]
 
     def prefill_q(self, num_tokens: int) -> torch.Tensor:
         """``[num_tokens, q_dim]`` bf16 view at the front of the union buffer."""

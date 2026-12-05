@@ -22,6 +22,7 @@
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 #include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
+#include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -47,12 +48,16 @@
 #include <random>
 #include <stdexcept>
 
+#if USING_CUDA || USING_ROCM
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
+#endif
+
 #if USING_CUDA
 #include "c10/cuda/CUDACachingAllocator.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
-#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 
 #include "c10/cuda/CUDAGuard.h"
+#include <cuda_runtime.h>
 #endif
 
 #ifdef __linux__
@@ -291,6 +296,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
             "remove the generation-prefill configuration when using speculative execution on PDFUSION (type=%s)",
             SpeculativeExecutionConfig::to_string(sp_config.type).c_str());
     }
+    pp_prefill_cp_ = parallelism_config.pp_size > 1 && pd_sep_config.role_type == RoleType::PREFILL
+                     && parallelism_config.prefill_cp_config.is_enabled();
     if (!model_config_.output_vocab_ids.empty()) {
         RTP_LLM_CHECK_WITH_INFO(sp_config.type == SP_TYPE_NONE,
                                 "output vocabulary pruning does not support speculative, MTP, or EAGLE engines");
@@ -341,6 +348,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     RTP_LLM_LOG_INFO("ROCm NormalEngine ctor: set device to %d", parallelism_config.local_rank);
 #endif
 
+    decode_replica_coordinator_ = createAgreedDpDecodeCoordinator(params, propose_params_ != nullptr);
+
     std::optional<WarmUpResult> warm_up_result = std::nullopt;
 #if USING_CUDA
     if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)) {
@@ -370,7 +379,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
         dynamic_decode_gate_enabled_ = gate_result.value();
     }
-    initCacheManager(warm_up_result);
+    initCacheManager(params, warm_up_result);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -395,23 +404,27 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             [this]() { step_profiler_.finishStep(); },
             propose_params_.get()));
     } else if (sp_config.type != SP_TYPE_NONE) {
-        auto mtp_executor = std::make_unique<MtpExecutor>(
-            params, propose_params_, resource_context_.cache_manager, kv_cache_group_num_);
+        auto mtp_executor = std::make_unique<MtpExecutor>(params,
+                                                          propose_params_,
+                                                          resource_context_.cache_manager,
+                                                          kv_cache_group_num_,
+                                                          false,
+                                                          decode_replica_coordinator_.get());
         mtp_executor->setModelForwardCallbacks([this]() { step_profiler_.startStep(); },
                                                [this]() { step_profiler_.finishStep(); });
         executor_ = std::move(mtp_executor);
     } else {
-        executor_.reset(new NormalExecutor(
-            params,
-            resource_context_.cache_manager,
-            false,
-            false,
-            0,
-            [this]() { step_profiler_.startStep(); },
-            [this]() { step_profiler_.finishStep(); },
-            true,
-            false,
-            dynamic_decode_gate_enabled_));
+        executor_.reset(new NormalExecutor(params,
+                                           resource_context_.cache_manager,
+                                           false,
+                                           false,
+                                           0,
+                                           [this]() { step_profiler_.startStep(); },
+                                           [this]() { step_profiler_.finishStep(); },
+                                           true,
+                                           false,
+                                           dynamic_decode_gate_enabled_,
+                                           decode_replica_coordinator_.get()));
     }
     serving_device_health_ = executor_->servingDeviceHealth();
 }
@@ -841,7 +854,17 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     if (parallelism_config.pp_size > 1) {
         executor_.reset(new PPExecutor(params, cache_manager, true));
     } else {
-        executor_.reset(new NormalExecutor(params, cache_manager, true, false, 0));
+        executor_.reset(new NormalExecutor(params,
+                                           cache_manager,
+                                           true,
+                                           false,
+                                           0,
+                                           nullptr,
+                                           nullptr,
+                                           true,
+                                           false,
+                                           false,
+                                           decode_replica_coordinator_.get()));
     }
     // preRun creates its stream through resource_context_; expose the same
     // finalized warmup topology that the temporary executor owns.
@@ -867,7 +890,8 @@ std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_ne
     stream->setIsFakeStream(true);
     stream->setMetricsReporter(nullptr);
     stream->fakeInitKVBlock();
-    if (pd_sep_config.role_type == RoleType::PDFUSION || pd_sep_config.role_type == RoleType::DECODE) {
+    if (!stream->hasError()
+        && (pd_sep_config.role_type == RoleType::PDFUSION || pd_sep_config.role_type == RoleType::DECODE)) {
         auto new_tokens = torch::zeros({1, 1}, torch::kInt32);
 
         StreamUpdateInfo update_info{new_tokens,
@@ -1099,7 +1123,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
+void NormalEngine::initCacheManager(const EngineInitParams& params, std::optional<WarmUpResult> warm_up_result) {
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
@@ -1196,6 +1220,11 @@ absl::Status NormalEngine::startLoop() {
     preallocateTorchCudaPoolForPrefill(pd_sep_config.role_type, getDeviceId(), runtime_config);
 #endif
     RTP_LLM_LOG_INFO("start normal engine loop");
+    {
+        const std::lock_guard<std::mutex> lock(decode_admission_mutex_);
+        decode_stop_error_ = ErrorInfo::OkStatus();
+        decode_admission_closed_.store(false, std::memory_order_release);
+    }
     running_     = true;
     loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
     return absl::OkStatus();
@@ -1207,19 +1236,35 @@ absl::Status NormalEngine::stop() {
         return absl::OkStatus();
     }
     RTP_LLM_LOG_INFO("stop normal engine");
-    running_                    = false;
-    const auto scheduler_status = scheduler_->requestStop();
-    if (loop_thread_) {
-        // Ask rank 0 to stop at a step boundary. Receivers must finish all model
-        // collectives for inputs that rank 0 has already published before exiting.
-        CpuTpBroadcaster::instance().requestStop();
-        loop_thread_->join();
-        loop_thread_.reset();
+    absl::Status scheduler_status;
+    absl::Status release_status;
+    if (decode_replica_coordinator_) {
+        closeDecodeAdmission();
+        if (loop_thread_) {
+            loop_thread_->join();
+            loop_thread_.reset();
+        }
+        if (!decode_scheduler_stopped_) {
+            decode_scheduler_stop_status_ = scheduler_->stop();
+            scheduler_->finalizeCancelledStreams();
+            decode_scheduler_stopped_ = true;
+        }
+        scheduler_status = decode_scheduler_stop_status_;
+    } else {
+        running_         = false;
+        scheduler_status = scheduler_->requestStop();
+        if (loop_thread_) {
+            // Ask rank 0 to stop at a step boundary. Receivers must finish all model
+            // collectives for inputs that rank 0 has already published before exiting.
+            CpuTpBroadcaster::instance().requestStop();
+            loop_thread_->join();
+            loop_thread_.reset();
+        }
+        // The loop has stopped using FIFO resources. Batch Decode releases its
+        // streams later in finalizeStop(), after the executor has drained.
+        release_status = scheduler_->stop();
+        scheduler_->finalizeCancelledStreams();
     }
-    // The loop has stopped using FIFO resources. Batch Decode releases its
-    // streams later in finalizeStop(), after the executor has drained.
-    const auto release_status = scheduler_->stop();
-    scheduler_->finalizeCancelledStreams();
     // An aborted template has never scheduled a step or admitted an async
     // output. PP finish would enter collectives that require serving peers.
     // On startup failure the launcher tears down the rank processes together.
@@ -1243,19 +1288,61 @@ absl::Status NormalEngine::stop() {
     return release_status.ok() ? finalize_status : release_status;
 }
 
+void NormalEngine::closeDecodeAdmission(const absl::Status& failure) {
+    const std::lock_guard<std::mutex> lock(decode_admission_mutex_);
+    running_ = false;
+    if (!failure.ok() && decode_stop_error_.ok()) {
+        decode_stop_error_ = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, failure.ToString());
+    }
+    decode_admission_closed_.store(true, std::memory_order_release);
+}
+
+ErrorInfo NormalEngine::decodeAdmissionClosedErrorLocked() const {
+    if (!decode_stop_error_.ok()) {
+        return decode_stop_error_;
+    }
+    return {ErrorCode::CANCELLED, "decode replica stopped"};
+}
+
+bool NormalEngine::acquireDecodeAdmissionLock(std::unique_lock<std::mutex>& lock) {
+    if (!decode_replica_coordinator_) {
+        return true;
+    }
+    lock = std::unique_lock<std::mutex>(decode_admission_mutex_);
+    return running_.load();
+}
+
 void NormalEngine::loop() try {
     auto stop_profiler = c10::make_scope_exit([this] { step_profiler_.stop(); });
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
     c10::InferenceMode inference_guard(true);
     setCurrentThreadDevice(getDeviceId());
-    auto& tp_broadcaster = CpuTpBroadcaster::instance();
-    while (parallelism_config.pp_size > 1 ? running_.load() : !tp_broadcaster.shouldStop(!running_)) {
+    auto&        tp_broadcaster = CpuTpBroadcaster::instance();
+    absl::Status loop_failure;
+    while (decode_replica_coordinator_
+           || (parallelism_config.pp_size > 1 ? running_.load() : !tp_broadcaster.shouldStop(!running_))) {
         try {
-            auto status = parallelism_config.pp_size > 1 ? pp_step() : step();
+            bool replica_stopped = false;
+            auto status          = parallelism_config.pp_size > 1 ? pp_step() : step(replica_stopped);
             if (!status.ok()) {
                 RTP_LLM_LOG_ERROR("step running error: %s", status.ToString().c_str());
+                if (decode_replica_coordinator_) {
+                    if (decode_replica_coordinator_->hasAgreedFailure()) {
+                        // Agreed failure votes must unwind every rank through the shared decode teardown below.
+                        loop_failure = status;
+                        break;
+                    }
+                    const auto save_status = trySaveStepError();
+                    if (!save_status.ok()) {
+                        RTP_LLM_LOG_WARNING("step error save skipped: %s", save_status.ToString().c_str());
+                    }
+                    THROW_IF_STATUS_ERROR(status);
+                }
                 THROW_IF_STATUS_ERROR(trySaveStepError());
+            }
+            if (replica_stopped) {
+                break;
             }
         } catch (const CpuTpBroadcastStopped& e) {
             running_ = false;
@@ -1263,10 +1350,24 @@ void NormalEngine::loop() try {
             break;
         }
     }
-    running_ = false;
+    if (decode_replica_coordinator_) {
+        closeDecodeAdmission(loop_failure);
+        executor_->syncMutableStreamState();
+#if USING_CUDA || USING_ROCM
+        cuda_graph::graphGetCurrentStream().synchronize();
+#endif
+    } else {
+        running_ = false;
+    }
     // Publish only after the last complete step, while sockets remain alive
     // for the receivers and subsequent model teardown collectives.
-    THROW_IF_STATUS_ERROR(executor_->finish());
+    const auto finish_status = executor_->finish();
+    if (decode_replica_coordinator_) {
+        decode_scheduler_stop_status_ = scheduler_->stop();
+        scheduler_->finalizeCancelledStreams();
+        decode_scheduler_stopped_ = true;
+    }
+    THROW_IF_STATUS_ERROR(finish_status);
     tp_broadcaster.finish();
 } catch (const CpuTpPeerClosed& error) {
     if (running_) {
@@ -1279,21 +1380,48 @@ absl::Status NormalEngine::trySaveStepError() const {
     return absl::UnimplementedError("can not save yet!");
 }
 
-ErrorInfo NormalEngine::checkHealth() const {
+ErrorInfo NormalEngine::checkInternalHealth(bool allow_closed_decode_admission) const {
     if (serving_device_health_ && !serving_device_health_->healthy()) {
         return {ErrorCode::EXECUTION_EXCEPTION, "local serving device context is unavailable"};
     }
+    if (!allow_closed_decode_admission && decode_replica_coordinator_
+        && decode_admission_closed_.load(std::memory_order_acquire)) {
+        const std::lock_guard<std::mutex> lock(decode_admission_mutex_);
+        return decodeAdmissionClosedErrorLocked();
+    }
     return ErrorInfo::OkStatus();
+}
+
+ErrorInfo NormalEngine::checkHealth() const {
+    return checkInternalHealth(/*allow_closed_decode_admission=*/false);
+}
+
+static bool isMtpEagleSpecType(SpeculativeType type) {
+    return type == SP_TYPE_MTP || type == SP_TYPE_EAGLE || isBlockDraftType(type);
 }
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
         return false;
     }
-    const auto health = checkHealth();
+    // Internal decode placeholders for an already-agreed round must not hit external admission closure,
+    // while fatal serving device failures still abort construction.
+    const auto health = checkInternalHealth(/*allow_closed_decode_admission=*/stream->generateInput()->fake_query);
     if (!health.ok()) {
         stream->reportError(health.code(), health.ToString());
         return false;
+    }
+    if (pp_prefill_cp_ && !stream->isFakeStream()) {
+        const auto& config = *stream->generateConfig();
+        if (!isPpPrefillCpRequestSupported(config.num_beams,
+                                           config.num_return_sequences,
+                                           !config.variable_num_beams.empty(),
+                                           sp_config.type != SP_TYPE_NONE,
+                                           config.force_disable_sp_run)) {
+            stream->reportError(ErrorCode::INVALID_PARAMS,
+                                "PP prefill CP requires one sequence and a uniform speculative configuration");
+            return false;
+        }
     }
     if (parallelism_config.pp_size > 1 && stream->generateConfig()->return_logprobs) {
         stream->reportError(ErrorCode::INVALID_PARAMS, "compact logprobs is unsupported with pipeline parallelism");
@@ -1305,15 +1433,52 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
                             "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
         return false;
     }
-    if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
+    const bool is_prefill_only = stream->generateConfig()->isPrefillOnly();
+    if (pd_sep_config.role_type == RoleType::DECODE && is_prefill_only) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, kDecodeRolePrefillOnlyError);
+        return false;
+    }
+    if (parallelism_config.pp_size <= 1 && isMtpEagleSpecType(sp_config.type) && !stream->generateInput()->fake_query
+        && !is_prefill_only) {
+        if (auto error = LogitsProcessorFactory::validateMtpCompatibility(stream->getAllLogitsProcessorPtr());
+            error.has_value()) {
+            stream->reportError(error->code(), error->ToString());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NormalEngine::validateDecodeEnqueue(const GenerateStreamPtr& stream) const {
+    if (!validateStreamForScheduling(stream)) {
+        return false;
+    }
+    if (!decode_replica_coordinator_) {
         return true;
     }
-    stream->reportError(ErrorCode::INVALID_PARAMS, kDecodeRolePrefillOnlyError);
+    const auto&          config = *stream->generateConfig();
+    DecodeReplicaRequest req{};
+    req.fake                      = stream->isFakeStream();
+    req.context                   = stream->isContextStream();
+    req.cache_ready               = stream->curBlocksNum() > 0;
+    req.pd_handoff                = stream->queryPdSep();
+    req.beams                     = config.num_beams;
+    req.sequences                 = config.num_return_sequences;
+    req.worker_uses_speculation   = sp_config.type != SP_TYPE_NONE;
+    req.force_disable_speculation = config.force_disable_sp_run;
+    req.has_variable_beams        = !config.variable_num_beams.empty();
+    const auto* error             = decode_replica_coordinator_->admissionError(req);
+    if (!error) {
+        return true;
+    }
+    stream->reportError(ErrorCode::INVALID_PARAMS, error);
     return false;
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr<GenerateInput>& input) {
-    const auto health = checkHealth();
+    // Internal decode placeholders for an already-agreed round must not hit external admission closure,
+    // while fatal serving device failures still abort construction.
+    const auto health = checkInternalHealth(/*allow_closed_decode_admission=*/input->fake_query);
     if (!health.ok()) {
         // Build an error-only response without invoking custom output, capture
         // admission, grammar setup or a request-seeded CUDA generator.
@@ -1462,7 +1627,15 @@ std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<G
 
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-    if (!validateStreamForScheduling(stream)) {
+    if (!validateDecodeEnqueue(stream)) {
+        stream->cancelHiddenStateCapture();
+        stream->finishWithoutGenerate();
+        return;
+    }
+    std::unique_lock<std::mutex> admission;
+    if (!acquireDecodeAdmissionLock(admission)) {
+        const auto err = decodeAdmissionClosedErrorLocked();
+        stream->reportError(err.code(), err.ToString());
         stream->cancelHiddenStateCapture();
         stream->finishWithoutGenerate();
         return;
@@ -1519,13 +1692,24 @@ NormalEngine::enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams) {
     }
 
     for (size_t i = 0; i < streams.size(); ++i) {
-        if (validateStreamForScheduling(streams[i])) {
+        if (validateDecodeEnqueue(streams[i])) {
             schedulable_indexes.push_back(i);
             schedulable_streams.push_back(streams[i]);
         } else {
             streams[i]->cancelHiddenStateCapture();
             streams[i]->finishWithoutGenerate();
         }
+    }
+
+    std::unique_lock<std::mutex> admission;
+    if (!acquireDecodeAdmissionLock(admission)) {
+        const auto err = decodeAdmissionClosedErrorLocked();
+        for (const auto& stream : schedulable_streams) {
+            stream->reportError(err.code(), err.ToString());
+            stream->cancelHiddenStateCapture();
+            stream->finishWithoutGenerate();
+        }
+        return {std::vector<bool>(streams.size(), false), std::move(streams)};
     }
 
     auto              schedulable_result = scheduler_->enqueueGroup(schedulable_streams);
@@ -1550,9 +1734,20 @@ std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<Gene
     return enqueuePreparedGroup(streams).second;
 }
 
-absl::Status NormalEngine::step() try {
+void NormalEngine::filterMtpStreamsIfNeeded(std::list<GenerateStreamPtr>& streams) {
+    if (parallelism_config.pp_size == 1 && isMTPEagle()) {
+        MtpExecutor::validateAndFilterStreams(streams, pd_sep_config.role_type);
+    }
+}
+
+absl::Status NormalEngine::step() {
+    bool replica_stopped = false;
+    return step(replica_stopped);
+}
+
+absl::Status NormalEngine::step(bool& replica_stopped) try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
-    while (pause_) {
+    while (!decode_replica_coordinator_ && pause_) {
         // wait 50ms if system paused.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -1560,11 +1755,59 @@ absl::Status NormalEngine::step() try {
     int64_t        tps_schedule_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     ScheduleOutput schedule_output;
     auto&          streams = schedule_output.streams;
-    if (parallelism_config.tp_rank == 0) {
+    if (decode_replica_coordinator_) {
+        // Pause and stop apply at a round boundary, before any scheduler can
+        // advance streams or reserve KV for the next model step.
+        const auto         control = decode_replica_coordinator_->beginRound(pause_, !running_);
+        DecodeReplicaRound round   = control;
+        if (control == DecodeReplicaRound::EXECUTE) {
+            int64_t local_requests = -1;
+            try {
+                // Freeze mutable stream state and filter incompatible streams BEFORE
+                // computing the round request count for Gloo agreement.
+                executor_->syncMutableStreamState();
+                auto scheduled = scheduler_->scheduleWithoutWaiting();
+                if (scheduled.ok()) {
+                    schedule_output = std::move(scheduled).value();
+                    filterMtpStreamsIfNeeded(streams);
+                    local_requests =
+                        normalizeAndCountScheduledDecodeRequests(streams, [](const GenerateStreamPtr& stream) {
+                            stream->reportError(
+                                ErrorCode::INVALID_PARAMS,
+                                "agreed decode replica only executes single-sequence decode streams");
+                        });
+                } else {
+                    RTP_LLM_LOG_ERROR("decode replica scheduler failed: %s", scheduled.status().ToString().c_str());
+                }
+            } catch (const std::exception& e) {
+                RTP_LLM_LOG_ERROR("decode replica could not freeze scheduled streams: %s", e.what());
+            } catch (...) {
+                RTP_LLM_LOG_ERROR("decode replica could not freeze scheduled streams");
+            }
+            round = decode_replica_coordinator_->agreeScheduledRequests(local_requests);
+        }
+        switch (round) {
+            case DecodeReplicaRound::INVALID:
+                return absl::InternalError("decode replica received invalid scheduled requests or a scheduler failure");
+            case DecodeReplicaRound::STOP:
+                replica_stopped = true;
+                return absl::OkStatus();
+            case DecodeReplicaRound::PAUSED:
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                return absl::OkStatus();
+            case DecodeReplicaRound::IDLE:
+                // Back off only when the entire replica has no scheduled work.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return absl::OkStatus();
+            case DecodeReplicaRound::EXECUTE:
+                break;
+        }
+    } else if (parallelism_config.tp_rank == 0) {
         {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
         }
+        filterMtpStreamsIfNeeded(streams);
         if (parallelism_config.dp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
@@ -1586,6 +1829,9 @@ absl::Status NormalEngine::step() try {
     }
 
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
+    if (decode_replica_coordinator_) {
+        mayAddFakeStream(streams);
+    }
     const bool   report_metrics     = isKmonMetricReportingEnabled();
     int64_t      step_begin_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     absl::Status status             = absl::OkStatus();
@@ -1700,7 +1946,7 @@ bool NormalEngine::isMTPEagle() {
     // draft ownership (EngineBase contract): a PP decode instance admits
     // requests on its first stage, where no local draft model exists, so they
     // must read the global sp_config instead of propose_params_.
-    return sp_config.type == SP_TYPE_MTP || sp_config.type == SP_TYPE_EAGLE || isBlockDraftType(sp_config.type);
+    return isMtpEagleSpecType(sp_config.type);
 }
 
 bool NormalEngine::isEagle() {
@@ -1748,16 +1994,16 @@ void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
         bool need_decode  = false;
         switch (pd_sep_config.role_type) {
             case RoleType::PREFILL:
-                need_prefill = streams.empty();
+                need_prefill = std::none_of(streams.begin(), streams.end(), MtpExecutor::isPrefillPhaseStream);
                 break;
             case RoleType::DECODE:
-                need_decode = streams.empty();
+                need_decode = std::all_of(streams.begin(), streams.end(), MtpExecutor::isPrefillPhaseStream);
                 break;
             case RoleType::PDFUSION: {
                 bool has_prefill = false;
                 bool has_decode  = false;
                 for (const auto& stream : streams) {
-                    if (stream->isContextStream()) {
+                    if (MtpExecutor::isPrefillPhaseStream(stream)) {
                         has_prefill = true;
                     } else {
                         has_decode = true;
