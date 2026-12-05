@@ -7,11 +7,11 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
-#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -52,6 +52,7 @@ extern char** environ;
 
 #define private public
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/models/SampleInfos.h"
@@ -1081,9 +1082,7 @@ public:
                                                              params.parallelism_config,
                                                              test_kv_cache_config,
                                                              cache_sp_config,
-                                                             &propose_cache_model_config,
-                                                             /*is_mtp=*/true,
-                                                             /*is_eagle=*/false);
+                                                             &propose_cache_model_config);
         const uint32_t local_block_num    = CacheConfigCreator::computeLocalBlockNum(cache_config,
                                                                                   score_cache_model_config,
                                                                                   params.runtime_config,
@@ -1409,7 +1408,29 @@ public:
     }
 };
 
-#if USING_CUDA
+TEST_F(MtpExecutorTest, PrepareStreamsPreservesCancelledScheduledRows) {
+    auto       components  = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    const auto make_stream = [&] {
+        auto stream = createDecodeStream(
+            components.model_config,
+            components.runtime_config,
+            components.resource_context,
+            {0, 1},
+            {torch::tensor({2}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)});
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+    auto active    = make_stream();
+    auto cancelled = make_stream();
+    cancelled->reportError(ErrorCode::CANCELLED, "cancel after scheduler selection");
+
+    std::list<GenerateStreamPtr> prefill_streams;
+    std::list<GenerateStreamPtr> decode_streams;
+    components.executor->prepareStreams({cancelled, active}, prefill_streams, decode_streams);
+    EXPECT_TRUE(prefill_streams.empty());
+    EXPECT_EQ(decode_streams, (std::list<GenerateStreamPtr>{cancelled, active}));
+}
+
 TEST_F(MtpExecutorTest, LinearReplayGatherPreservesCancelledBatchRows) {
     auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
     auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
@@ -1605,6 +1626,7 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
         components.fake_target_model->setInputObserver([&](const GptModelInputs& prepared) {
             saw_prepare = true;
             EXPECT_TRUE(prepared.is_target_verify);
+            EXPECT_FALSE(prepared.is_draft_extend);
             ASSERT_TRUE(prepared.linear_replay.has_value());
             const auto expected = expected_replay.tensors();
             const auto actual   = prepared.linear_replay->tensors();
@@ -1652,6 +1674,95 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
         EXPECT_TRUE(torch::equal(state.next_kv_cache_block_id_gpu.cpu(), table.cpu()));
         EXPECT_TRUE(torch::equal(state.next_kv_cache_kernel_block_id_gpu.cpu(), table.cpu()));
     }
+}
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, AsyncBookkeepingWaitsForDraftCompletion) {
+    MtpExecutorTestConfig config;
+    config.gen_num_per_cycle = 1;
+    auto  components         = createMtpExecutorComponents(config);
+    auto* executor           = components.executor.get();
+    auto  stream =
+        createDecodeStream(components.model_config,
+                           components.runtime_config,
+                           components.resource_context,
+                           {0, 1},
+                           {torch::tensor({2}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)});
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->setIsContextStream(false);
+    const auto                          cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    GenerateStream::MtpAsyncDeviceState state;
+    state.next_seq_len_gpu = torch::tensor({stream->seqLength()}, cuda_i32);
+    stream->setMtpAsyncDeviceState(std::move(state));
+
+    spec::SpeculativeSamplerOutput accepted;
+    accepted.accept_len        = torch::tensor({1}, cuda_i32);
+    accepted.accept_tokens     = torch::tensor({3, 0}, cuda_i32).reshape({1, 2});
+    accepted.accept_len_cpu    = accepted.accept_len.to(torch::kCPU, true);
+    accepted.accept_tokens_cpu = accepted.accept_tokens.to(torch::kCPU, true);
+    MergedOutput draft_output;
+    draft_output.sampler_output.token_ids = torch::tensor({1}, cuda_i32).reshape({1, 1});
+    accepted.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+    accepted.transfer_done_event->synchronize();
+    const auto dispatch = [&](const std::shared_ptr<torch::Event>& draft_ready) {
+        torch::Tensor engram_output;
+        return executor->dispatchDecodeAsync(StreamGroups({stream}),
+                                             accepted,
+                                             MtpTargetLogprobs{},
+                                             {},
+                                             {},
+                                             {},
+                                             draft_output,
+                                             std::nullopt,
+                                             {},
+                                             accepted.transfer_done_event,
+                                             draft_ready,
+                                             {},
+                                             engram_output);
+    };
+    // Initialize the dispatch kernels and allocator before blocking a CUDA
+    // stream; first-use initialization may otherwise wait for that stream.
+    auto& runner = executor->spec_bookkeeping_runner_;
+    ASSERT_TRUE(dispatch(accepted.transfer_done_event).ok());
+    runner.sync(cuda_graph::graphGetCurrentStream());
+    cuda_graph::graphGetCurrentStream().synchronize();
+    const int previous_length = stream->seqLength();
+
+    auto draft_stream  = cuda_graph::graphGetStreamFromPool(false);
+    auto release_draft = std::make_shared<std::promise<void>>();
+    auto draft_gate    = release_draft->get_future().share();
+    // Unblock the callback even when an assertion exits early, and retain its
+    // stack-owned future until this stream has finished using it.
+    auto release_guard = std::shared_ptr<void>(nullptr, [release_draft, draft_stream](void*) {
+        release_draft->set_value();
+        draft_stream.synchronize();
+    });
+    ASSERT_EQ(cudaLaunchHostFunc(
+                  draft_stream.stream(),
+                  [](void* gate) {
+                      // Bound a driver/allocation failure as well as assertion cleanup.
+                      static_cast<std::shared_future<void>*>(gate)->wait_for(std::chrono::seconds(10));
+                  },
+                  &draft_gate),
+              cudaSuccess);
+    auto draft_done = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    draft_done->record(draft_stream);
+    ASSERT_TRUE(dispatch(draft_done).ok());
+    ASSERT_FALSE(draft_done->query());
+    {
+        std::unique_lock<std::mutex> lock(runner.mutex_);
+        EXPECT_FALSE(runner.cv_done_.wait_for(lock, std::chrono::milliseconds(100), [&] { return runner.task_done_; }))
+            << "rejection completion must not permit host commit before the final draft KV access";
+    }
+    EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+    {
+        std::lock_guard<std::mutex> lock(*stream->mutex_);
+        EXPECT_EQ(stream->seqLength(), previous_length);
+    }
+    release_guard.reset();
+    runner.sync(cuda_graph::graphGetCurrentStream());
+    EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+    EXPECT_EQ(stream->seqLength(), previous_length + 1);
 }
 
 TEST_F(MtpExecutorTest, LinearReplayTargetAnchorUsesDeviceStateOrHostFallback) {
@@ -1761,6 +1872,7 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
         EXPECT_EQ(inputs.kv_scale_stride_bytes, draft_scale);
     });
     executor->setTargetModel(std::move(components.fake_target_model));
+    auto* draft_prefill_model = components.fake_draft_prefill_model.get();
     executor->setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
 
     const auto     cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
@@ -1806,9 +1918,35 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     int64_t               forward_us = 0;
     executor->runDSparkProposal(input, streams, round, output, forward_us);
     EXPECT_TRUE(saw_proposal);
+
+    bool saw_update = false;
+    draft_prefill_model->setInputObserver([&](const GptModelInputs& forwarded) {
+        saw_update = true;
+        EXPECT_FALSE(forwarded.is_target_verify);
+        EXPECT_EQ(forwarded.is_draft_extend, !executor->is_block_draft_);
+    });
+    draft_prefill_model->setInputs({input});
+    draft_prefill_model->setOutputs({GptModelOutputs{}});
+    executor->runDraftPrefillForward(input);
+    EXPECT_TRUE(saw_update);
 }
 
 INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheStrideTest, ::testing::Values(0, 1, 2));
+TEST_F(MtpExecutorTest, testExplicitMtpHiddenDefaultRows) {
+    auto components                 = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    auto output                     = createRandomGptModelOutputs(3, 4, 8);
+    output.mtp_target_hidden_states = torch::ones({3, 8}, torch::kFloat32);
+    mtp::maybeOverrideLastHiddenWithMtpBuffer(output, *components.fake_draft_model);
+    EXPECT_TRUE(output.all_hidden_states.equal(output.mtp_target_hidden_states));
+}
+
+TEST_F(MtpExecutorTest, testExplicitMtpHiddenPositiveRowsRemainStrict) {
+    auto components                 = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    auto output                     = createRandomGptModelOutputs(3, 4, 8);
+    output.mtp_target_hidden_states = torch::ones({3, 8}, torch::kFloat32);
+    EXPECT_NO_THROW(mtp::maybeOverrideLastHiddenWithMtpBuffer(output, *components.fake_target_model, 3));
+    EXPECT_ANY_THROW(mtp::maybeOverrideLastHiddenWithMtpBuffer(output, *components.fake_target_model, 2));
+}
 
 TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWithoutWaiting) {
     const char* previous = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
@@ -3500,6 +3638,8 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     }
     test_config.enable_hidden_state_capture = with_prefill_only;
     auto components = createMtpExecutorComponents(test_config);
+    const int64_t draft_rows =
+        (components.executor->useStreamAsync() || components.executor->useAsyncDeviceState()) ? 5 : 3;
 
     size_t batch_size = 1;
 
@@ -3565,11 +3705,13 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     auto next_draft_input    = GptModelInputs{};
     auto next_draft_output   = GptModelOutputs{};
     next_draft_output.logits = torch::tensor({1.9f, 1.10f, 1.11f, 1.12f}).reshape({(int64_t)batch_size, 4});
-    next_draft_output.all_hidden_states =
-        torch::tensor({0.1f, 0.1f, 0.2f, 0.22f, 0.3f, 0.33f, 0.0f, 0.0f, 0.0f, 0.0f}).reshape({5, 2});
+    next_draft_output.all_hidden_states = torch::tensor({0.1f, 0.1f, 0.2f, 0.22f, 0.3f, 0.33f, 0.0f, 0.0f, 0.0f, 0.0f})
+                                              .reshape({5, 2})
+                                              .narrow(0, 0, draft_rows)
+                                              .to(torch::kCUDA);
 
-    next_draft_input.combo_tokens      = torch::tensor({3, 2, 0}, torch::kInt32);
-    next_draft_input.input_lengths     = torch::tensor({3}, torch::kInt32);
+    next_draft_input.combo_tokens      = torch::tensor({3, 2, 0, 0, 0}, torch::kInt32).narrow(0, 0, draft_rows);
+    next_draft_input.input_lengths     = torch::tensor({draft_rows}, torch::kInt32);
     next_draft_input.prefix_lengths    = torch::tensor({2}, torch::kInt32);
     next_draft_input.lm_output_indexes = torch::tensor({2}, torch::kInt32);
 
@@ -3593,13 +3735,14 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
                                .reshape({(int64_t)(batch_size * (propose_step + 1)), 4});
     target_output.all_hidden_states =
         torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f, 0.09f, 0.10f})
-            .reshape({(int64_t)(propose_step + 1), 2});
+            .reshape({(int64_t)(propose_step + 1), 2})
+            .to(torch::kCUDA);
     target_output.mtp_target_hidden_states = target_output.all_hidden_states;
     // Replay returns the current features above even if the model's Python
     // attribute still refers to rows from graph capture.
     components.fake_target_model->setMtpTargetHiddenStates(torch::full_like(target_output.all_hidden_states, -1));
 
-    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, 3);
+    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, draft_rows);
 
     if (components.executor->useStreamAsync()) {
         // Async MTP device state keeps the full verify width; only the
@@ -3629,7 +3772,7 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     auto target_sample_all_probs_data = createRandomVector<float>(batch_size * (propose_step + 1) * vocab_size, 1);
     auto sampler_input                = SamplerInputs{target_output.logits};
     auto sampler_output =
-        SamplerOutput{torch::tensor({3, 2, 0, 0, 0}, torch::kInt32).reshape({(int64_t)batch_size, 5})};
+        SamplerOutput{torch::tensor({3, 2, 0, 0, 0}, torch::kInt32).reshape({(int64_t)batch_size * 5, 1})};
     sampler_output.all_probs = torch::tensor(target_sample_all_probs_data)
                                    .reshape({(int64_t)(batch_size * (propose_step + 1)), (int64_t)vocab_size});
     components.fake_sampler->setInputs({sampler_input});
@@ -3738,6 +3881,7 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
     EXPECT_EQ(profile_finishes_at_draft_forward, 0);
     EXPECT_EQ(profile_starts, 1);
     EXPECT_EQ(profile_finishes, 1);
+    components.executor->spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
     stream1->waitPendingAsyncBookkeeping();
     if (components.executor->useStreamAsync()) {
         const auto state = stream1->getMtpAsyncDeviceState();
@@ -3794,6 +3938,8 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     test_config.gen_num_per_cycle   = propose_step;
     test_config.vocab_size_override = vocab_size;
     auto components                 = createMtpExecutorComponents(test_config);
+    const int64_t draft_rows =
+        (components.executor->useStreamAsync() || components.executor->useAsyncDeviceState()) ? 3 : 1;
 
     auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
     auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
@@ -3829,13 +3975,14 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
 
     auto next_draft_input               = GptModelInputs{};
     auto next_draft_output              = GptModelOutputs{};
-    next_draft_input.combo_tokens       = torch::tensor({1}, torch::kInt32);
-    next_draft_input.input_lengths      = torch::tensor({1}, torch::kInt32);
+    next_draft_input.combo_tokens       = torch::tensor({1, 0, 0}, torch::kInt32).narrow(0, 0, draft_rows);
+    next_draft_input.input_lengths      = torch::tensor({draft_rows}, torch::kInt32);
     next_draft_input.prefix_lengths     = torch::tensor({2}, torch::kInt32);
     next_draft_input.lm_output_indexes  = torch::tensor({0}, torch::kInt32);
-    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, 1);
+    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, draft_rows);
     next_draft_output.logits            = torch::tensor({0.2f, 0.1f, 0.8f, 0.0f}).reshape({1, 4});
-    next_draft_output.all_hidden_states = torch::tensor({0.21f, 0.22f}).reshape({1, 2});
+    next_draft_output.all_hidden_states =
+        torch::tensor({0.21f, 0.22f, 0.0f, 0.0f, 0.0f, 0.0f}).reshape({3, 2}).narrow(0, 0, draft_rows).to(torch::kCUDA);
 
     auto* draft_model = components.fake_draft_model.get();
     if (components.executor->useStreamAsync()) {
@@ -4951,6 +5098,8 @@ TEST_F(MtpExecutorTest, testDecodeOneStepSpecLogitsCapReplacesInvalidDraftWithTa
     test_config.gen_num_per_cycle   = propose_step;
     test_config.vocab_size_override = vocab_size;
     auto components                 = createMtpExecutorComponents(test_config);
+    const int64_t draft_rows =
+        (components.executor->useStreamAsync() || components.executor->useAsyncDeviceState()) ? 2 : 1;
 
     auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
     auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
@@ -4975,13 +5124,14 @@ TEST_F(MtpExecutorTest, testDecodeOneStepSpecLogitsCapReplacesInvalidDraftWithTa
 
     auto next_draft_input               = GptModelInputs{};
     auto next_draft_output              = GptModelOutputs{};
-    next_draft_input.combo_tokens       = torch::tensor({1}, torch::kInt32);
-    next_draft_input.input_lengths      = torch::tensor({1}, torch::kInt32);
+    next_draft_input.combo_tokens       = torch::tensor({1, 2}, torch::kInt32).narrow(0, 0, draft_rows);
+    next_draft_input.input_lengths      = torch::tensor({draft_rows}, torch::kInt32);
     next_draft_input.prefix_lengths     = torch::tensor({2}, torch::kInt32);
     next_draft_input.lm_output_indexes  = torch::tensor({0}, torch::kInt32);
-    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, 1);
+    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, draft_rows);
     next_draft_output.logits            = torch::tensor({0.2f, 0.1f, 0.8f, 0.0f}).reshape({1, 4});
-    next_draft_output.all_hidden_states = torch::tensor({0.21f, 0.22f}).reshape({1, 2});
+    next_draft_output.all_hidden_states =
+        torch::tensor({0.21f, 0.22f, 0.0f, 0.0f}).reshape({2, 2}).narrow(0, 0, draft_rows).to(torch::kCUDA);
 
     if (components.executor->useStreamAsync()) {
         // Async MTP keeps the full verify width before committing the accepted prefix.
@@ -5092,6 +5242,7 @@ void MtpExecutorTest::runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hi
     test_config.gen_num_per_cycle   = propose_step;
     test_config.vocab_size_override = vocab_size;
     auto components                 = createMtpExecutorComponents(test_config);
+    const bool fixed_width = components.executor->useStreamAsync() || components.executor->useAsyncDeviceState();
 
     // Create context stream
     auto stream1_new_tokens        = torch::tensor({{3}}, torch::kInt32);
@@ -5147,12 +5298,22 @@ void MtpExecutorTest::runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hi
     next_draft_output.logits =
         torch::tensor({1.9f, 1.10f, 1.11f, 1.12f, 2.9f, 2.10f, 2.11f, 2.12f}).reshape({(int64_t)batch_size, 4});
     next_draft_output.all_hidden_states =
-        torch::tensor({0.1f, 0.11f, 1.1f, 1.11f, 1.2f, 1.22f, 1.3f, 1.33f, 1.4f, 1.44f, 1.5f, 1.55f}).reshape({6, 2});
+        torch::tensor({0.1f, 0.11f, 0.0f, 0.0f,  0.0f, 0.0f,  0.0f, 0.0f,  0.0f, 0.0f,
+                       1.1f, 1.11f, 1.2f, 1.22f, 1.3f, 1.33f, 1.4f, 1.44f, 1.5f, 1.55f})
+            .reshape({10, 2})
+            .to(torch::kCUDA);
 
-    next_draft_input.combo_tokens      = torch::tensor({3, 3, 0, 2, 2, 1}, torch::kInt32);
-    next_draft_input.input_lengths     = torch::tensor({1, 5}, torch::kInt32);
+    next_draft_input.combo_tokens      = torch::tensor({3, 0, 0, 0, 0, 3, 0, 2, 2, 1}, torch::kInt32);
+    next_draft_input.input_lengths     = torch::tensor({5, 5}, torch::kInt32);
     next_draft_input.prefix_lengths    = torch::tensor({3, 2}, torch::kInt32);
-    next_draft_input.lm_output_indexes = torch::tensor({0, 5}, torch::kInt32);
+    next_draft_input.lm_output_indexes = torch::tensor({0, 9}, torch::kInt32);
+    const auto accepted_rows           = torch::tensor({0, 5, 6, 7, 8, 9}, torch::kLong);
+    if (!fixed_width) {
+        next_draft_input.combo_tokens       = next_draft_input.combo_tokens.index_select(0, accepted_rows);
+        next_draft_input.input_lengths     = torch::tensor({1, 5}, torch::kInt32);
+        next_draft_input.lm_output_indexes = torch::tensor({0, 5}, torch::kInt32);
+        next_draft_output.all_hidden_states = next_draft_output.all_hidden_states.index_select(0, accepted_rows.to(torch::kCUDA));
+    }
 
     // set target model
     // verify [3, 2, 0, 0, 0], [3, 0, 2, 2, 1]
@@ -5175,12 +5336,12 @@ void MtpExecutorTest::runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hi
 
     auto target_hidden = target_output.all_hidden_states;
     if (use_mtp_hidden_buffer) {
-        /** Extra capacity and distinct values expose both fallback misuse and a post-COMPACT prefix overwrite. */
+        // Extra capacity and distinct values expose fallback misuse and layout mismatches.
         auto mtp_hidden_buffer = torch::arange(24, torch::kFloat32).reshape({12, 2}) + 100;
         components.fake_target_model->setMtpTargetHiddenStates(mtp_hidden_buffer);
         target_hidden = mtp_hidden_buffer.narrow(0, 0, 10);
     }
-    next_draft_input.last_hidden_states = torch::cat({target_hidden.narrow(0, 0, 1), target_hidden.narrow(0, 5, 5)});
+    next_draft_input.last_hidden_states = fixed_width ? target_hidden : target_hidden.index_select(0, accepted_rows);
 
     if (components.executor->useStreamAsync()) {
         // Each stream retains five verify rows, including rejected positions.
@@ -5307,6 +5468,7 @@ void MtpExecutorTest::runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hi
     // Verify executor was created successfully
     auto status = components.executor->process(ScheduleOutput{{stream1, stream2}});
     ASSERT_TRUE(status.ok());
+    components.executor->spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
     stream1->waitPendingAsyncBookkeeping();
     stream2->waitPendingAsyncBookkeeping();
     if (seed_mode >= 0) {

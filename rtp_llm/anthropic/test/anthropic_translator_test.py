@@ -556,6 +556,7 @@ class AnthropicTranslatorTest(TestCase):
         )
         oai = translate_anthropic_request(count_req)
         self.assertEqual((oai.max_tokens, oai.parallel_tool_calls), (None, False))
+        self.assertIsNone(oai.top_p)
         self.assertEqual(
             [m.role for m in oai.messages],
             [
@@ -695,6 +696,13 @@ class AnthropicTranslatorTest(TestCase):
             ],
             model="claude-stream",
         )
+        self.assertEqual(events[0][0], "message_start")
+        self.assertEqual(
+            events[0][1]["message"]["usage"],
+            {"input_tokens": 20, "cache_read_input_tokens": 10, "output_tokens": 0},
+        )
+        self.assertEqual(events[-2][0], "message_delta")
+        self.assertEqual(events[-2][1]["usage"], {"output_tokens": 24})
         starts = [p for n, p in events if n == "content_block_start"]
         stops = [p for n, p in events if n == "content_block_stop"]
         self.assertEqual(

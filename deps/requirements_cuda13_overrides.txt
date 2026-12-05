@@ -16,4 +16,5 @@ nvidia-nvshmem-cu13==3.5.19
 nvidia-cuda-cccl==13.2.86
 # FA4 b21 pins 4.6.0.dev0, but QuACK 0.6.5 requires >=4.7.
 # Match the CUDA13 FlashInfer toolchain; retain the FA4 packed-sub API patch.
-nvidia-cutlass-dsl==4.8.1
+# Preserve the cu13 extra when uv replaces the wheel's dependency requirement.
+nvidia-cutlass-dsl[cu13]==4.8.1

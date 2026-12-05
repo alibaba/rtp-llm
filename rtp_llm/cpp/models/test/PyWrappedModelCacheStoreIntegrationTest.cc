@@ -48,6 +48,10 @@ void registerExecCtxOps(pybind11::module& m);
 namespace rtp_llm::test {
 
 struct PyWrappedModelTestPeer {
+    static GptModelInputs padInputs(PyWrappedModel& model, const GptModelInputs& inputs) {
+        return model.sp_padder_.padInputs(inputs, model.buffer_holder_);
+    }
+
     static void replaceContextParallelProcessor(PyWrappedModel&                            model,
                                                 std::unique_ptr<IContextParallelProcessor> processor) {
         model.context_parallel_processor_ = std::move(processor);
@@ -187,6 +191,23 @@ struct PyWrappedModelTestPeer {
         if (auto* publisher = capturePublisher(model)) {
             publisher->flushAndClose();
         }
+    }
+
+    static py::dict preparedTagMetadata(const PyWrappedModel& model, bool include_common = false) {
+        py::dict result;
+        auto     inputs_by_tag = model.attention_inputs_by_tag_;
+        if (include_common)
+            inputs_by_tag.emplace("common", model.attention_inputs_);
+        for (const auto& [tag, inputs] : inputs_by_tag) {
+            py::dict metadata;
+            metadata["sequence_lengths_plus_1"] = inputs.sequence_lengths_plus_1_device.clone();
+            metadata["decode_cu_seqlens"]       = inputs.decode_cu_seqlens_device.clone();
+            metadata["valid_token_mask"] =
+                inputs.valid_token_mask.defined() ? py::cast(inputs.valid_token_mask.clone()) : py::none();
+            metadata["valid_token_count"] = inputs.valid_token_count;
+            result[py::str(tag)]          = std::move(metadata);
+        }
+        return result;
     }
 };
 
@@ -393,6 +414,33 @@ void ensureRuntimeInitialized() {
             initRuntime(0);
         }
     });
+}
+
+py::dict runTpSyncCacheRows(int                             rank,
+                            const std::vector<std::string>& tags,
+                            torch::Tensor                   blocks,
+                            torch::Tensor                   kernel_blocks,
+                            torch::Tensor                   group_types) {
+    GptModelInputs inputs;
+    inputs.kv_cache_group_tags = tags;
+    if (rank == 0) {
+        const auto batch                = blocks.dim() == 3 ? blocks.size(1) : blocks.size(0);
+        inputs.combo_tokens             = torch::zeros({batch}, torch::kInt32);
+        inputs.input_lengths            = torch::ones({batch}, torch::kInt32);
+        inputs.kv_cache_block_id        = std::move(blocks);
+        inputs.kv_cache_kernel_block_id = std::move(kernel_blocks);
+        inputs.kv_cache_group_types     = std::move(group_types);
+    }
+    ParallelismConfig config;
+    config.tp_size = 2;
+    config.tp_rank = rank;
+    tpSyncModelInputs(inputs, config);
+    py::dict result;
+    result["tags"]   = inputs.kv_cache_group_tags;
+    result["blocks"] = inputs.kv_cache_block_id;
+    result["kernel"] = inputs.kv_cache_kernel_block_id;
+    result["types"]  = inputs.kv_cache_group_types;
+    return result;
 }
 
 struct TestCacheSpec: public KVCacheSpec {
@@ -1000,6 +1048,29 @@ Scenario makeScenario(const std::string& name) {
             std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
         return scenario;
     }
+    if (name == "cuda_spec_decode_verify" || name == "cuda_spec_decode_update" || name == "cuda_spec_decode_context") {
+        constexpr int64_t    batch       = 9;
+        constexpr int32_t    query_width = 4;
+        auto                 config      = makeCacheConfig({{"full", 128, 256}});
+        auto                 layout      = makeLayout(config);
+        std::vector<int64_t> request_ids(batch);
+        std::iota(request_ids.begin(), request_ids.end(), int64_t{501});
+        const std::vector<int32_t> input_lengths(batch, query_width);
+        const std::vector<int64_t> cache_keys(batch, 0);
+        const std::vector<int32_t> block_ids(batch, 1);
+        auto inputs = makeInputs(input_lengths, request_ids, cache_keys, 1, block_ids, {"full"}, 1, 128, 256);
+        std::vector<int32_t> prefixes(batch);
+        std::iota(prefixes.begin(), prefixes.end(), int32_t{16});
+        inputs.input_lengths    = inputs.input_lengths.cuda();
+        inputs.prefix_lengths   = pinnedTensor(prefixes, {batch}).cuda();
+        inputs.is_target_verify = name == "cuda_spec_decode_verify";
+        inputs.is_draft_extend  = name == "cuda_spec_decode_update";
+        inputs.pd_separation    = false;
+        Scenario scenario{
+            std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
+        scenario.parallelism.role_type = RoleType::DECODE;
+        return scenario;
+    }
     if (name == "mtp_placeholders" || name == "mtp_placeholders_extra_payload" || name == "mtp_missing_placeholder"
         || name == "single_model_extra_payload") {
         const bool single_group = name == "single_model_extra_payload";
@@ -1099,6 +1170,119 @@ Scenario makeScenario(const std::string& name) {
         scenario.inputs.need_all_hidden_states = false;
         return scenario;
     }
+    if (name == "sp_pp_boundary" || name == "sp_pp_boundary_mismatch" || name == "sp_pp_boundary_0d_mismatch"
+        || name == "sp_pp_tail") {
+        auto     config = makeCacheConfig({{"default", 2, 16}});
+        auto     layout = makeLayout(config);
+        auto     inputs = makeInputs(/*input_lengths=*/{2, 3},
+                                 /*request_ids=*/{501, 502},
+                                 /*cache_keys=*/{5001, 5002, 5003, 5004},
+                                 /*cache_keys_width=*/2,
+                                 /*block_ids=*/{1, -1, 2, 3},
+                                 /*group_tags=*/{"default"},
+                                 /*block_table_width=*/2,
+                                 /*global_tokens_per_block=*/2,
+                                 /*global_stride_bytes=*/16);
+        Scenario scenario{
+            std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
+        scenario.parallelism.tp_size = 2;
+        scenario.parallelism.pp_size = 3;
+        scenario.parallelism.pp_rank = name == "sp_pp_tail" ? 2 : 1;
+        const int64_t logical_rows   = scenario.inputs.combo_tokens.numel();  // 5 -> padded 6 -> rank-local 3
+        if (name == "sp_pp_boundary_0d_mismatch") {
+            scenario.inputs.pp_intermediates = {
+                {"hidden_states",
+                 torch::tensor(1.0f, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA))}};
+        } else {
+            const int64_t inter_rows = name == "sp_pp_boundary_mismatch" ? logical_rows : 3;
+            const auto    hidden =
+                torch::arange(inter_rows, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA))
+                    .reshape({inter_rows, 1});
+            scenario.inputs.pp_intermediates = {{"hidden_states", hidden},
+                                                {"residual", hidden + 10},
+                                                {"mtp_aux_hidden_states", torch::cat({hidden + 20, hidden + 30}, 1)}};
+        }
+        scenario.inputs.engram_token_windows =
+            torch::arange(logical_rows * 2, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true))
+                .reshape({logical_rows, 2});
+        scenario.inputs.skip_lm_head           = name == "sp_pp_tail";
+        scenario.inputs.need_all_logits        = false;
+        scenario.inputs.need_all_hidden_states = name == "sp_pp_tail";
+        return scenario;
+    }
+    if (name == "sp_pp_target_verify_boundary" || name == "sp_pp_target_verify_tail") {
+        auto config             = makeCacheConfig({{"default", 2, 16}});
+        auto layout             = makeLayout(config);
+        auto inputs             = makeInputs(/*input_lengths=*/{3, 3, 3},
+                                 /*request_ids=*/{601, 602, 603},
+                                 /*cache_keys=*/{6001, 6002, 6003, 6004, 6005, 6006},
+                                 /*cache_keys_width=*/2,
+                                 /*block_ids=*/{1, 2, 1, 2, 1, 2},
+                                 /*group_tags=*/{"default"},
+                                 /*block_table_width=*/2,
+                                 /*global_tokens_per_block=*/2,
+                                 /*global_stride_bytes=*/16);
+        inputs.is_target_verify = true;
+        inputs.prefix_lengths   = pinnedTensor({1, 1, 1}, {3});
+        inputs.pd_separation    = false;
+        Scenario scenario{
+            std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
+        scenario.parallelism.tp_size = 2;
+        scenario.parallelism.pp_size = 3;
+        scenario.parallelism.pp_rank = name == "sp_pp_target_verify_tail" ? 2 : 1;
+        // 3 requests x width 3 = 9 logical -> padded 4 x 3 = 12 -> rank-local 6
+        const auto hidden =
+            torch::arange(6, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA)).reshape({6, 1});
+        scenario.inputs.pp_intermediates       = {{"hidden_states", hidden}, {"residual", hidden + 10}};
+        scenario.inputs.skip_lm_head           = name == "sp_pp_target_verify_tail";
+        scenario.inputs.need_all_logits        = false;
+        scenario.inputs.need_all_hidden_states = name == "sp_pp_target_verify_tail";
+        return scenario;
+    }
+    if (name == "sp_pp_decode_boundary") {
+        auto config                    = makeCacheConfig({{"default", 2, 16}});
+        auto layout                    = makeLayout(config);
+        auto inputs                    = makeInputs(/*input_lengths=*/{1, 1, 1},
+                                 /*request_ids=*/{701, 702, 703},
+                                 /*cache_keys=*/{7001, 7002, 7003, 7004, 7005, 7006},
+                                 /*cache_keys_width=*/2,
+                                 /*block_ids=*/{1, 2, 1, 2, 1, 2},
+                                 /*group_tags=*/{"default"},
+                                 /*block_table_width=*/2,
+                                 /*global_tokens_per_block=*/2,
+                                 /*global_stride_bytes=*/16);
+        inputs.sequence_lengths        = pinnedTensor({2, 2, 2}, {3});
+        inputs.sequence_lengths_plus_1 = pinnedTensor({3, 3, 3}, {3});
+        inputs.prefix_lengths          = pinnedTensor({}, {0});
+        inputs.pd_separation           = false;
+        Scenario scenario{
+            std::move(config), std::move(layout.layout), std::move(layout.base_addresses), std::move(inputs)};
+        scenario.parallelism.tp_size = 4;
+        scenario.parallelism.pp_size = 3;
+        scenario.parallelism.pp_rank = 1;
+        // 3 decode requests x 1 = 3 logical -> padded 4 -> rank-local 1
+        const auto hidden =
+            torch::arange(1, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA)).reshape({1, 1});
+        scenario.inputs.pp_intermediates       = {{"hidden_states", hidden}, {"residual", hidden + 10}};
+        scenario.inputs.need_all_logits        = false;
+        scenario.inputs.need_all_hidden_states = false;
+        return scenario;
+    }
+    if (name == "sp_pp_boundary_aligned" || name == "sp_pp_boundary_aligned_mismatch") {
+        auto scenario                = makeMultiTagScenario();
+        scenario.parallelism.tp_size = 2;
+        scenario.parallelism.pp_size = 3;
+        scenario.parallelism.pp_rank = 1;
+        const int64_t logical_rows   = scenario.inputs.combo_tokens.numel();  // 4 -> padded 4 -> rank-local 2
+        const int64_t inter_rows     = name == "sp_pp_boundary_aligned_mismatch" ? logical_rows : 2;
+        const auto    hidden =
+            torch::arange(inter_rows, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA))
+                .reshape({inter_rows, 1});
+        scenario.inputs.pp_intermediates       = {{"hidden_states", hidden}, {"residual", hidden + 10}};
+        scenario.inputs.need_all_logits        = false;
+        scenario.inputs.need_all_hidden_states = false;
+        return scenario;
+    }
     if (name == "prefill_only_pd_cache_store_disabled") {
         auto scenario                 = makeMultiTagScenario();
         scenario.inputs.pd_separation = true;
@@ -1138,6 +1322,11 @@ Scenario makeScenario(const std::string& name) {
         return scenario;
     }
     if (name == "capture_bf16_tp") {
+        auto scenario                = makeCaptureScenario(false, true, false);
+        scenario.parallelism.tp_size = 2;
+        return scenario;
+    }
+    if (name == "capture_bf16_sp_padding") {
         auto scenario                = makeCaptureScenario(false, true, false);
         scenario.parallelism.tp_size = 2;
         return scenario;
@@ -1345,14 +1534,13 @@ py::list runTpSyncModelInputsScenario(int64_t                                   
     inputs.skip_lm_head          = initial_flags;
     inputs.capture_hidden_states = initial_flags;
     if (grouped_cache && !skip_run) {
-        // Tags are rank-local configuration; only the payload uses canonical order on the wire.
-        inputs.kv_cache_group_tags =
-            tp_rank % 2 == 0 ? std::vector<std::string>{"linear", "full"} : std::vector<std::string>{"full", "linear"};
+        // Producers publish canonical payload rows on every rank.
+        inputs.kv_cache_group_tags = {"full", "linear"};
         if (tp_rank == 0) {
-            inputs.kv_cache_block_id        = pinnedTensor({31, 32, 11, 12}, {2, 1, 2});
-            inputs.kv_cache_kernel_block_id = pinnedTensor({131, 132, 111, 112}, {2, 1, 2});
-            inputs.kv_cache_group_types     = pinnedTensor({0, 1}, {2});
-            inputs.kv_cache_update_mapping  = pinnedTensor({0, 3, 4, 1, 1, 2}, {2, 3});
+            inputs.kv_cache_block_id        = pinnedTensor({11, 12, 31, 32}, {2, 1, 2});
+            inputs.kv_cache_kernel_block_id = pinnedTensor({111, 112, 131, 132}, {2, 1, 2});
+            inputs.kv_cache_group_types     = pinnedTensor({1, 0}, {2});
+            inputs.kv_cache_update_mapping  = pinnedTensor({1, 3, 4, 0, 1, 2}, {2, 3});
         }
     }
     if (tp_rank == 0 && !skip_run) {
@@ -1412,17 +1600,58 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
 
     RTP_LLM_CHECK_WITH_INFO(forward_count > 0, "forward_count must be positive");
 
+    const bool inspect_padding  = scenario_name.rfind("request_padding ", 0) == 0;
     const bool cacheless_warmup = scenario_name == "cacheless_warmup";
     const bool inspect_final_norm_parity =
         scenario_name == "final_norm_parity_capture_off" || scenario_name == "final_norm_parity_capture_on";
-    const bool          eplb_phase       = scenario_name == "eplb_prefill_then_verify";
-    const auto          input_scenario   = (cacheless_warmup || eplb_phase) ? "multi_tag" : scenario_name;
-    auto       scenario         = makeScenario(input_scenario);
+    const bool eplb_phase     = scenario_name == "eplb_prefill_then_verify";
+    const auto input_scenario = (inspect_padding || cacheless_warmup || eplb_phase) ? "multi_tag" : scenario_name;
+    auto       scenario       = makeScenario(input_scenario);
     if (!capture_plan.is_none()) {
         auto plan = capture_plan.cast<py::dict>();
         scenario.parallelism.tp_size = plan["tp_size"].cast<int64_t>();
         scenario.parallelism.tp_rank = plan["tp_rank"].cast<int64_t>();
-        scenario.capture_layer_ids = plan["layers"].cast<std::vector<int64_t>>();
+        scenario.capture_layer_ids   = plan["layers"].cast<std::vector<int64_t>>();
+    }
+    if (scenario_name == "capture_bf16_sp_padding" || scenario_name.rfind("sp_pp_", 0) == 0) {
+        py_model.attr("requires_sequence_parallel_padding") = true;
+    }
+    if (inspect_padding) {
+        py_model.attr("requires_sequence_parallel_padding") = true;
+        std::istringstream parameters(scenario_name);
+        std::string        name;
+        int                tp = 0, batch = 0, width = 0, prefill = 0, grouped = 0, update = 0, pos_factor = 1;
+        parameters >> name >> tp >> batch >> width >> prefill >> grouped >> update;
+        if (!(parameters >> pos_factor)) {
+            pos_factor = 1;
+        }
+        RTP_LLM_CHECK_WITH_INFO(parameters.eof() || parameters, "invalid request padding test geometry");
+        RTP_LLM_CHECK_WITH_INFO(batch > 0 && width > 0 && pos_factor > 0, "invalid request padding test geometry");
+        scenario.parallelism.tp_size  = tp;
+        const int  tokens             = batch * width + prefill;
+        const auto host               = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+        scenario.inputs.input_lengths = torch::full({batch}, width, host);
+        if (prefill)
+            scenario.inputs.input_lengths[0] += 1;
+        scenario.inputs.prefix_lengths =
+            (prefill || width > 1) ? torch::full({batch}, 65535, host) : torch::empty({0}, host);
+        scenario.inputs.sequence_lengths =
+            (!prefill && width == 1) ? torch::full({batch}, 65535, host) : torch::empty({0}, host);
+        scenario.inputs.sequence_lengths_plus_1 = torch::full({batch}, 65536, host);
+        scenario.inputs.combo_tokens            = torch::arange(tokens, host);
+        scenario.inputs.combo_position_ids      = torch::arange(tokens * pos_factor, host);
+        scenario.inputs.text_tokens_mask        = torch::ones({tokens}, host);
+        scenario.inputs.last_hidden_states =
+            torch::arange(tokens * 2, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA)).reshape({tokens, 2});
+        scenario.inputs.lm_output_indexes        = torch::arange(batch, host) * width + width - 1 + prefill;
+        scenario.inputs.is_target_verify         = !prefill && width > 1 && !update;
+        scenario.inputs.is_draft_extend          = !prefill && update;
+        scenario.inputs.kv_cache_block_id        = torch::arange(2 * batch * 3, host).reshape({2, batch, 3}) + 1;
+        scenario.inputs.kv_cache_kernel_block_id = scenario.inputs.kv_cache_block_id + 100;
+        if (!grouped) {
+            scenario.inputs.kv_cache_block_id        = scenario.inputs.kv_cache_block_id[0];
+            scenario.inputs.kv_cache_kernel_block_id = scenario.inputs.kv_cache_kernel_block_id[0];
+        }
     }
     auto                cache_store = std::make_shared<RecordingCacheStore>();
     FakeMetricsReporter fake_metrics_reporter;
@@ -1555,6 +1784,22 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
         }
         if (!after_capture_setup.is_none()) {
             after_capture_setup(PyWrappedModelTestPeer::captureStore(model));
+        }
+        if (inspect_padding) {
+            const auto padded = PyWrappedModelTestPeer::padInputs(model, scenario.inputs);
+            py::dict   result;
+            result["tokens"]                  = padded.combo_tokens;
+            result["positions"]               = padded.combo_position_ids;
+            result["hidden"]                  = padded.last_hidden_states;
+            result["mask"]                    = padded.text_tokens_mask;
+            result["input_lengths"]           = padded.input_lengths;
+            result["prefix_lengths"]          = padded.prefix_lengths;
+            result["sequence_lengths"]        = padded.sequence_lengths;
+            result["sequence_lengths_plus_1"] = padded.sequence_lengths_plus_1;
+            result["physical_table"]          = padded.kv_cache_block_id;
+            result["kernel_table"]            = padded.kv_cache_kernel_block_id;
+            result["output_indexes"]          = padded.lm_output_indexes;
+            return result;
         }
         TestContextParallelProcessor* test_cp_processor = nullptr;
         if (scenario.replace_cp_processor) {
@@ -2129,6 +2374,259 @@ py::object makeNativeLmHead(py::object                   py_model,
         py::arg("need_all_logits") = false);
 }
 
+py::dict runMtpDecodeForward(py::object py_model, const std::string& scenario) {
+    static std::once_flag runtime_once;
+    std::call_once(runtime_once, []() { initRuntime(/*device_id=*/0); });
+    constexpr int                  width          = 4;
+    const bool                     inline_prepare = scenario == "sp_unaligned_inline_prepare";
+    const bool                     tagged_q1      = scenario == "multi_tag_q1_prepare";
+    const bool                     sp_unaligned   = scenario == "sp_unaligned" || inline_prepare || tagged_q1;
+    const std::vector<std::string> tags =
+        tagged_q1 ? std::vector<std::string>{"full", "aux"} : std::vector<std::string>{"full"};
+    auto    config = makeCacheConfig(tagged_q1 ? std::vector<GroupSpec>{{"full", 4, 64}, {"aux", 4, 64}} :
+                                              std::vector<GroupSpec>{{"full", 4, 64}});
+    Weights weights;
+    weights.layers.resize(1);
+    auto lm_head    = std::make_shared<DenseWeights>();
+    lm_head->kernel = torch::eye(width, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16));
+    weights.lm_head = std::move(lm_head);
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_BF16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = width;
+    description.output_vocab_size            = width;
+    description.output_vocab_padded_size     = width;
+    if (sp_unaligned) {
+        weights.lm_head.reset();
+    }
+    GptModelInitParams params{weights, description, std::make_optional(makeLayout(config).layout)};
+    if (sp_unaligned) {
+        // Exercise TP2 padding geometry on one GPU. No decoder or post-layer
+        // collective is mocked: the fake decoder has no collectives, and this
+        // scenario omits lm_head rather than pretending to test TP transport.
+        params.parallelism_config.tp_size = 2;
+        // world_size describes real test participants, unlike the synthetic
+        // TP2 padding geometry. Do not request a distributed capture barrier.
+        params.parallelism_config.world_size = 1;
+    }
+    params.cache_manager =
+        std::make_shared<KVCacheManager>(config, true, nullptr, KVCacheConfig{}, ParallelismConfig{});
+    TORCH_CHECK(params.cache_manager->init(), "decode forward test cache manager init failed");
+    params.max_seq_len                        = 8;
+    params.hidden_size                        = width;
+    params.kernel_block_table_width           = 2;
+    params.hw_kernel_config.enable_cuda_graph = true;
+    if (!sp_unaligned) {
+        params.hw_kernel_config.generation_prefill_cuda_graph_max_requests = 2;
+        params.hw_kernel_config.generation_prefill_capture_token_buckets   = {8};
+    }
+    params.hw_kernel_config.decode_capture_batch_sizes                 = {1, 2};
+    params.runtime_config.max_generate_batch_size                      = 2;
+    params.runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
+    params.profile_debug_logging_config.check_nan                      = scenario == "check_nan";
+    PyWrappedModel model(params, py_model);
+
+    const bool context = scenario == "context";
+    auto       inputs =
+        makeInputs(context ? std::vector<int32_t>{3, 3} : std::vector<int32_t>{1, 1},
+                   {1, 2},
+                   {1, 2, 3, 4},
+                   2,
+                   tagged_q1 ? std::vector<int32_t>{1, 2, 3, 4, 4, 3, 2, 1} : std::vector<int32_t>{1, 2, 3, 4},
+                   tags,
+                   2,
+                   4,
+                   64);
+    inputs.pd_separation = false;
+    if (!tagged_q1) {
+        inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);
+        inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.squeeze(0);
+    }
+    inputs.combo_tokens = torch::arange(
+        1, inputs.combo_tokens.numel() + 1, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    if (!context) {
+        inputs.sequence_lengths = pinnedTensor({3, 4}, {2});
+        inputs.prefix_lengths   = pinnedTensor({}, {0});
+    }
+    inputs.need_all_logits = scenario == "all_logits";
+    if (sp_unaligned) {
+        // Prime the same physical B=2 graph with nonzero data in both rows.
+        // The later B=1 replay must actively zero the old second row.
+        inputs.combo_tokens = inputs.combo_tokens + 6;
+        inputs.last_hidden_states =
+            torch::full({2, width}, 7, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+        model.prepareAttentionInputs(inputs);
+        model.updateKVCacheKernelBlockId(inputs);
+        (void)model.forward(inputs);
+        inputs               = makeInputs({1},
+                                          {1},
+                                          {1, 2},
+                            2,
+                            tagged_q1 ? std::vector<int32_t>{1, 2, 3, 4} : std::vector<int32_t>{1, 2},
+                            tags,
+                            2,
+                            4,
+                            64);
+        inputs.pd_separation = false;
+        if (!tagged_q1) {
+            inputs.kv_cache_block_id        = inputs.kv_cache_block_id.squeeze(0);
+            inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.squeeze(0);
+        }
+        inputs.combo_tokens = torch::ones({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        inputs.last_hidden_states =
+            torch::arange(10, 10 + width, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA))
+                .reshape({1, width});
+        inputs.sequence_lengths = pinnedTensor({3}, {1});
+        inputs.prefix_lengths   = pinnedTensor({}, {0});
+    }
+    if (tagged_q1) {
+        inputs.input_lengths            = inputs.input_lengths.cuda();
+        inputs.sequence_lengths         = inputs.sequence_lengths.cuda();
+        inputs.kv_cache_block_id        = inputs.kv_cache_block_id.cuda();
+        inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.cuda();
+    }
+    py::dict result;
+    result["first_input_hiddens"] = inputs.last_hidden_states;
+    result["python_calls_before"] = py_model.attr("forward_calls");
+    if (!inline_prepare) {
+        model.prepareAttentionInputs(inputs);
+        if (tagged_q1) {
+            result["first_tag_metadata"] = PyWrappedModelTestPeer::preparedTagMetadata(model);
+        }
+        model.updateKVCacheKernelBlockId(inputs);
+    }
+    auto first                         = model.forward(inputs);
+    result["python_calls_after_first"] = py_model.attr("forward_calls");
+    result["first_normalized"]         = first.all_hidden_states;
+    result["first_recurrent"]          = first.mtp_target_hidden_states;
+    result["first_logits"]             = first.logits;
+
+    // Change source addresses and values before replaying the same graph key.
+    inputs.combo_tokens = inputs.combo_tokens + 3;
+    if (sp_unaligned) {
+        inputs.last_hidden_states = inputs.last_hidden_states + 5;
+    }
+    if (tagged_q1) {
+        inputs.sequence_lengths            = inputs.sequence_lengths + 3;
+        py_model.attr("fail_next_prepare") = true;
+        try {
+            model.prepareAttentionInputs(inputs);
+            TORCH_CHECK(false, "injected Q1 prepare failure was not propagated");
+        } catch (const py::error_already_set& e) {
+            TORCH_CHECK(std::string(e.what()).find("injected Q1 prepare failure") != std::string::npos, e.what());
+        }
+        result["published_after_failure"] = PyWrappedModelTestPeer::attentionInputsPrepared(model);
+    }
+    result["next_input_hiddens"] = inputs.last_hidden_states;
+    if (!inline_prepare) {
+        model.prepareAttentionInputs(inputs);
+        if (tagged_q1) {
+            result["next_tag_metadata"] = PyWrappedModelTestPeer::preparedTagMetadata(model);
+        }
+        model.updateKVCacheKernelBlockId(inputs);
+    }
+    auto next                           = model.forward(inputs);
+    result["python_calls_after_second"] = py_model.attr("forward_calls");
+    result["next_normalized"]           = next.all_hidden_states;
+    result["next_recurrent"]            = next.mtp_target_hidden_states;
+    result["next_logits"]               = next.logits;
+    result["normal_snapshots_distinct"] = first.all_hidden_states.data_ptr() != next.all_hidden_states.data_ptr();
+    result["recurrent_snapshots_distinct"] =
+        first.mtp_target_hidden_states.data_ptr() != next.mtp_target_hidden_states.data_ptr();
+    if (tagged_q1) {
+        // B=3 pads to physical B=4, exceeding the largest captured bucket B=2.
+        // Prepare retains raw source rows; forward materializes the eager layout.
+        auto fallback                     = inputs;
+        fallback.combo_tokens             = inputs.combo_tokens.repeat({3});
+        fallback.last_hidden_states       = inputs.last_hidden_states.repeat({3, 1});
+        fallback.input_lengths            = inputs.input_lengths.repeat({3});
+        fallback.sequence_lengths         = inputs.sequence_lengths.repeat({3});
+        fallback.kv_cache_block_id        = inputs.kv_cache_block_id.repeat({1, 3, 1});
+        fallback.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.repeat({1, 3, 1});
+        model.prepareAttentionInputs(fallback);
+        result["fallback_normalized"]   = model.forward(fallback).all_hidden_states;
+        result["fallback_tag_metadata"] = PyWrappedModelTestPeer::preparedTagMetadata(model, true);
+    }
+    return result;
+}
+
+py::dict runPPWarmUpInputTensorsScenario(py::object           py_model,
+                                         int64_t              tp_size,
+                                         std::vector<int32_t> input_lengths,
+                                         bool                 is_decode,
+                                         bool                 is_target_verify,
+                                         bool                 is_draft_extend,
+                                         bool                 enable_cp) {
+    ensureRuntimeInitialized();
+    auto              config = makeCacheConfig({{"default", 2, 16}});
+    auto              layout = makeLayout(config);
+    ParallelismConfig parallelism;
+    parallelism.tp_size = tp_size;
+    parallelism.tp_rank = 0;
+    parallelism.pp_size = 2;
+    parallelism.pp_rank = 1;
+    if (enable_cp) {
+        parallelism.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
+    }
+    auto    manager = std::make_shared<KVCacheManager>(config,
+                                                    /*warmup=*/true,
+                                                    /*metrics_reporter=*/nullptr,
+                                                    KVCacheConfig{},
+                                                    parallelism);
+    Weights weights;
+    weights.layers.resize(1);
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_FP16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = 4;
+
+    GptModelInitParams params{weights,
+                              description,
+                              std::make_optional(layout.layout),
+                              /*model_id=*/0,
+                              parallelism,
+                              HWKernelConfig{},
+                              ProfilingDebugLoggingConfig{},
+                              RuntimeConfig{/*max_generate_batch_size=*/32},
+                              ConcurrencyConfig{},
+                              SpeculativeExecutionConfig{},
+                              /*max_seq_len=*/64,
+                              /*hidden_size=*/4,
+                              manager,
+                              /*mtp_cache_config_index=*/0,
+                              /*hc_mult=*/1};
+    PyWrappedModel     model(params,
+                         std::move(py_model),
+                         /*is_prefill_cuda_graph_mode=*/false,
+                         /*use_spec_decoding=*/false,
+                         DSparkModelRole::NONE,
+                         /*allow_cuda_graph=*/false,
+                         /*track_cache_store_completion=*/false,
+                         /*enable_cache_store=*/false);
+
+    int64_t total_tokens = 0;
+    for (int32_t len : input_lengths) {
+        total_tokens += len;
+    }
+    const auto     host = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    GptModelInputs inputs;
+    inputs.combo_tokens  = torch::arange(total_tokens, host);
+    inputs.input_lengths = pinnedTensor(input_lengths, {static_cast<int64_t>(input_lengths.size())});
+    inputs.sequence_lengths =
+        is_decode ? torch::full({static_cast<int64_t>(input_lengths.size())}, 4, host) : torch::empty({0}, host);
+    inputs.is_target_verify = is_target_verify;
+    inputs.is_draft_extend  = is_draft_extend;
+
+    auto     intermediates = model.makePPWarmUpInputTensors(inputs, enable_cp);
+    py::dict result;
+    result["pp_intermediates"] = intermediates.tensors;
+    return result;
+}
+
 }  // namespace
 }  // namespace rtp_llm::test
 
@@ -2253,6 +2751,7 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
         .def("close", &rtp_llm::test::CaptureAtenProbe::close);
     m.def("capture_gil_held", [] { return PyGILState_Check() != 0; });
     m.def("drain_capture_publisher_without_close", &rtp_llm::test::drainCapturePublisherWithoutClose);
+    m.def("run_tp_sync_cache_rows", &rtp_llm::test::runTpSyncCacheRows);
     m.def("close_capture_publisher_without_gil", &rtp_llm::test::closeCapturePublisherWithoutGil);
     m.def("initialize_capture_publisher", &rtp_llm::test::initializeCapturePublisher);
     m.def("run_tp_sync_model_inputs_scenario",
@@ -2263,6 +2762,7 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("skip_run"),
           py::arg("initial_flags") = false,
           py::arg("grouped_cache") = false);
+    m.def("run_mtp_decode_forward", &rtp_llm::test::runMtpDecodeForward);
     m.def("run_scenario",
           &rtp_llm::test::runPyWrappedModelCacheStoreScenario,
           py::arg("py_model"),
@@ -2284,4 +2784,13 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("forward_flags")                   = std::vector<std::pair<bool, bool>>{},
           py::arg("release_gil_during_construction") = false,
           py::arg("enable_eplb")                     = false);
+    m.def("run_pp_warmup_input_tensors",
+          &rtp_llm::test::runPPWarmUpInputTensorsScenario,
+          py::arg("py_model"),
+          py::arg("tp_size"),
+          py::arg("input_lengths"),
+          py::arg("is_decode")        = false,
+          py::arg("is_target_verify") = false,
+          py::arg("is_draft_extend")  = false,
+          py::arg("enable_cp")        = false);
 }

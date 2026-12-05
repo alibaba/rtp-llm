@@ -27,6 +27,9 @@ struct LengthPairSum {
 };
 
 __global__ void buildAttentionInputMetadataKernel(AttentionInputMetadataParams params) {
+    for (int64_t i = threadIdx.x; params.valid_token_mask && i < params.mask_tokens; i += blockDim.x) {
+        params.valid_token_mask[i] = i < params.valid_tokens;
+    }
     if (params.batch_size == 0) {
         return;
     }
@@ -94,7 +97,9 @@ AttentionInputMetadataParams prepareAttentionInputMetadata(const at::Tensor& inp
                                                            const at::Tensor& cu_seqlens,
                                                            const at::Tensor& cu_kv_seqlens,
                                                            const at::Tensor& padding_offset,
-                                                           const at::Tensor& sequence_lengths_plus_1) {
+                                                           const at::Tensor& sequence_lengths_plus_1,
+                                                           const at::Tensor& valid_token_mask,
+                                                           int64_t           valid_tokens) {
     TORCH_CHECK(input_lengths.defined(), "input_lengths must be defined");
     TORCH_CHECK(input_lengths.is_cuda(), "input_lengths must be a CUDA tensor");
     TORCH_CHECK(input_lengths.scalar_type() == at::kInt, "input_lengths must be int32");
@@ -114,6 +119,10 @@ AttentionInputMetadataParams prepareAttentionInputMetadata(const at::Tensor& inp
                         && sequence_lengths_plus_1.scalar_type() == at::kInt && sequence_lengths_plus_1.is_contiguous()
                         && sequence_lengths_plus_1.numel() == batch_size),
                 "sequence_lengths_plus_1 must be contiguous CUDA int32 [batch]");
+    TORCH_CHECK(!valid_token_mask.defined()
+                    || (valid_token_mask.device() == input_lengths.device()
+                        && valid_token_mask.scalar_type() == at::kBool && valid_token_mask.is_contiguous()),
+                "valid token mask must be contiguous CUDA bool");
     const int32_t* prefix_ptr = nullptr;
     if (prefix_lengths.defined() && prefix_lengths.numel() > 0) {
         TORCH_CHECK(prefix_lengths.is_contiguous(), "prefix_lengths must be contiguous");
@@ -127,6 +136,9 @@ AttentionInputMetadataParams prepareAttentionInputMetadata(const at::Tensor& inp
             cu_kv_seqlens.data_ptr<int32_t>(),
             padding_offset.defined() && padding_offset.numel() > 0 ? padding_offset.data_ptr<int32_t>() : nullptr,
             sequence_lengths_plus_1.defined() ? sequence_lengths_plus_1.data_ptr<int32_t>() : nullptr,
+            valid_token_mask.defined() ? valid_token_mask.data_ptr<bool>() : nullptr,
+            valid_token_mask.defined() ? valid_token_mask.numel() : 0,
+            valid_tokens,
             batch_size,
             total_tokens,
             input_lengths.get_device()};
@@ -204,9 +216,17 @@ void invokeBuildAttentionInputMetadata(const at::Tensor& input_lengths,
                                        at::Tensor&       cu_kv_seqlens,
                                        at::Tensor&       padding_offset,
                                        cudaStream_t      stream,
-                                       const at::Tensor& sequence_lengths_plus_1) {
-    auto params = prepareAttentionInputMetadata(
-        input_lengths, prefix_lengths, cu_seqlens, cu_kv_seqlens, padding_offset, sequence_lengths_plus_1);
+                                       const at::Tensor& sequence_lengths_plus_1,
+                                       const at::Tensor& valid_token_mask,
+                                       int64_t           valid_tokens) {
+    auto params = prepareAttentionInputMetadata(input_lengths,
+                                                prefix_lengths,
+                                                cu_seqlens,
+                                                cu_kv_seqlens,
+                                                padding_offset,
+                                                sequence_lengths_plus_1,
+                                                valid_token_mask,
+                                                valid_tokens);
     const c10::cuda::CUDAGuard guard(input_lengths.device());
     if (params.batch_size == 0) {
         if (cu_seqlens.numel())
@@ -215,6 +235,8 @@ void invokeBuildAttentionInputMetadata(const at::Tensor& input_lengths,
             cu_kv_seqlens.zero_();
         if (padding_offset.defined() && padding_offset.numel())
             padding_offset.zero_();
+        if (valid_token_mask.defined() && valid_token_mask.numel())
+            valid_token_mask.zero_();
         return;
     }
     invokeBuildAttentionInputMetadata(params, stream);

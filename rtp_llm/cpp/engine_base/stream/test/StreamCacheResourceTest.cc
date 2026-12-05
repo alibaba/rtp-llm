@@ -4,6 +4,7 @@
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include <future>
 #include <utility>
 #include <tuple>
 

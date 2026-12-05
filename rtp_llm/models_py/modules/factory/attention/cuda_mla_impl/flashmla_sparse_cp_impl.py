@@ -19,7 +19,7 @@ try:
             flash_mla_with_kvcache,
             get_mla_metadata,
         )
-except (ImportError, AttributeError, ValueError) as _e:
+except (ImportError, OSError, AttributeError, ValueError) as _e:
     logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
 
 from rtp_llm.models_py.distributed.collective_torch import Group

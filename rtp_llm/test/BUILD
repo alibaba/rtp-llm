@@ -21,6 +21,7 @@ py_test(
     ],
     deps = [
         "//rtp_llm:testlib",
+        "//rtp_llm:xgrammar",
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
@@ -112,6 +113,97 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k3_openai_endpoint_test",
+    srcs = ["kimi_k3_openai_endpoint_test.py"],
+    data = ["//rtp_llm:sdk"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm:xgrammar",
+    ],
+    env = {"GPU_COUNT": "0"},
+)
+
+test_suite(
+    name = "kimi_k3_openai_protocol_tests",
+    tests = [
+        ":kimi_k3_openai_endpoint_test",
+    ],
+)
+
+py_test(
+    name = "kimi_k3_multimodal_test",
+    srcs = ["kimi_k3_multimodal_test.py"],
+    data = ["testdata/kimi_k3/preprocessor_config.json"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k3_jit_warmup_test",
+    srcs = ["kimi_k3_jit_warmup_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "kimi_k3_jit_warmup_test_x86",
+    srcs = ["kimi_k3_jit_warmup_test.py"],
+    main = "kimi_k3_jit_warmup_test.py",
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "kimi_k3_rope_cpu_test",
+    srcs = ["kimi_k3_rope_test.py"],
+    main = "kimi_k3_rope_test.py",
+    args = ["KimiK3RopeCpuTest"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "kimi_k3_rope_test",
+    srcs = ["kimi_k3_rope_test.py"],
+    main = "kimi_k3_rope_test.py",
+    args = ["KimiK3RopeTest"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k3_rope_jit_cache_test",
+    size = "large",
+    srcs = ["kimi_k3_rope_test.py"],
+    main = "kimi_k3_rope_test.py",
+    args = ["KimiK3RopeJitCacheTest"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
@@ -544,4 +636,20 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k3_cache_config_test",
+    srcs = ["kimi_k3_cache_config_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "kimi_k3_fp8_weight_test",
+    srcs = ["kimi_k3_fp8_weight_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
 )

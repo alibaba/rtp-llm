@@ -26,25 +26,40 @@ _ROPE_DIM = 64
 _HEADS_PER_GROUP = 8
 
 
+def _has_required_ops(backend) -> bool:
+    try:
+        return (
+            callable(backend.fused_norm_rope_attn_rope_cast_fwd)
+            and callable(backend.fused_norm_rope_attn_rope_cast_decode)
+            and callable(backend.permute_q_b_proj)
+            and callable(backend.permute_wv_proj)
+        )
+    except AttributeError:
+        return False
+
+
 @lru_cache(maxsize=1)
 def _backend():
-    # RTP uses FlashMLA's pybind package, not vLLM's torch.ops namespace. The
-    # original pybind ABI returns freshly allocated output tensors; allocations
-    # are captured normally by CUDA graphs. Do not pass vLLM-only out arguments.
+    # Post-#230 FlashMLA wheels register the freshly-allocated-return ABI under
+    # ``torch.ops.flash_mla`` when ``flash_mla`` is imported (via
+    # STABLE_TORCH_LIBRARY); pre-#230 wheels expose it on ``flash_mla.cuda``.
+    # Do not pass vLLM-only out arguments, and never fall back to
+    # ``flash_mla._legacy_C``, which rejects V4.1 KV formats at runtime.
+    try:
+        importlib.import_module("flash_mla")
+    except (ImportError, OSError):
+        return None
+    try:
+        ops_ns = torch.ops.flash_mla
+    except AttributeError:
+        ops_ns = None
+    if ops_ns is not None and _has_required_ops(ops_ns):
+        return ops_ns
     try:
         module = importlib.import_module("flash_mla.cuda")
     except (ImportError, OSError):
         return None
-    try:
-        available = (
-            callable(module.fused_norm_rope_attn_rope_cast_fwd)
-            and callable(module.fused_norm_rope_attn_rope_cast_decode)
-            and callable(module.permute_q_b_proj)
-            and callable(module.permute_wv_proj)
-        )
-    except AttributeError:
-        return None
-    return module if available else None
+    return module if _has_required_ops(module) else None
 
 
 def is_supported(attn) -> bool:

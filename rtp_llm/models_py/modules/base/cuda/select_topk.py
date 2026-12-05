@@ -51,6 +51,26 @@ class GroupTopK(nn.Module):
             routed_scaling_factor,
         )
 
+    def forward_fused_sigmoid(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        router_logits: torch.Tensor,
+        correction_bias: torch.Tensor,
+        topk: int,
+        renormalize: bool,
+        routed_scaling_factor: float,
+    ) -> None:
+        self.group_topk_op.forward_fused_sigmoid(
+            topk_weights,
+            topk_ids,
+            router_logits,
+            correction_bias,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+        )
+
 
 class FakeBalanceExpert(nn.Module):
     def __init__(

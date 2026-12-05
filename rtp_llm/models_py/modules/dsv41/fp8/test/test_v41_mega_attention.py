@@ -130,13 +130,13 @@ class MegaAttentionCPU(unittest.TestCase):
         )
         self.addCleanup(mega._backend.cache_clear)
         for missing in required:
-            backend = SimpleNamespace(
+            partial = SimpleNamespace(
                 **{name: Mock() for name in required if name != missing}
             )
             mega._backend.cache_clear()
             with self.subTest(missing=missing), patch.object(
-                mega.importlib, "import_module", return_value=backend
-            ):
+                mega.importlib, "import_module", return_value=partial
+            ), patch.object(mega.torch, "ops", SimpleNamespace(flash_mla=partial)):
                 self.assertIsNone(mega._backend())
         for exception in (ImportError("old wheel"), OSError("missing library")):
             mega._backend.cache_clear()
@@ -144,6 +144,50 @@ class MegaAttentionCPU(unittest.TestCase):
                 mega.importlib, "import_module", side_effect=exception
             ):
                 self.assertIsNone(mega._backend())
+
+    def test_backend_prefers_torch_ops_flash_mla(self):
+        ops_ns = SimpleNamespace(
+            fused_norm_rope_attn_rope_cast_fwd=Mock(),
+            fused_norm_rope_attn_rope_cast_decode=Mock(),
+            permute_q_b_proj=Mock(),
+            permute_wv_proj=Mock(),
+        )
+        self.addCleanup(mega._backend.cache_clear)
+        mega._backend.cache_clear()
+
+        def fake_import(name):
+            if name == "flash_mla":
+                return SimpleNamespace()
+            raise AssertionError(f"unexpected import {name}")
+
+        with patch.object(
+            mega.importlib, "import_module", side_effect=fake_import
+        ), patch.object(mega.torch, "ops", SimpleNamespace(flash_mla=ops_ns)):
+            self.assertIs(mega._backend(), ops_ns)
+
+    def test_backend_falls_back_to_pybind_cuda_module(self):
+        pybind = SimpleNamespace(
+            fused_norm_rope_attn_rope_cast_fwd=Mock(),
+            fused_norm_rope_attn_rope_cast_decode=Mock(),
+            permute_q_b_proj=Mock(),
+            permute_wv_proj=Mock(),
+        )
+        self.addCleanup(mega._backend.cache_clear)
+        mega._backend.cache_clear()
+
+        def fake_import(name):
+            if name == "flash_mla":
+                return SimpleNamespace()
+            if name == "flash_mla.cuda":
+                return pybind
+            raise AssertionError(f"unexpected import {name}")
+
+        with patch.object(
+            mega.importlib, "import_module", side_effect=fake_import
+        ), patch.object(
+            mega.torch, "ops", SimpleNamespace(flash_mla=SimpleNamespace())
+        ):
+            self.assertIs(mega._backend(), pybind)
 
     def test_preparation_errors_are_not_hidden(self):
         with patch.object(mega, "is_supported", return_value=True), patch.object(

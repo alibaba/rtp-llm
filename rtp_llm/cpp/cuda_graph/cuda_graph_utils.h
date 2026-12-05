@@ -58,6 +58,8 @@ public:
         py_model_inputs_.expert_token_counts                       = inputs.expert_token_counts;
         py_model_inputs_.combo_position_ids                        = inputs.combo_position_ids;
 
+        py_model_inputs_.attention_inputs.valid_token_mask       = inputs.attention_inputs.valid_token_mask;
+
         // for spec
         py_model_inputs_.input_hiddens                            = inputs.input_hiddens;
         py_model_inputs_.attention_inputs.cu_seqlens_device       = inputs.attention_inputs.cu_seqlens_device;
