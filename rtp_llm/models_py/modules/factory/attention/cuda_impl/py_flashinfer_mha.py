@@ -24,6 +24,7 @@ from rtp_llm.models_py.utils.arch import is_sm10x, is_sm90
 from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
 from rtp_llm.ops.compute_ops import (
     FusedRopeKVCacheDecodeOp,
+    FusedRopeKVCachePrefillOpQKVOut,
     LayerKVCache,
     ParamsBase,
     PyAttentionInputs,
@@ -1190,7 +1191,31 @@ class PyFlashinferHybridPrefillImpl(PyFlashinferPrefillImplBase):
 
 
 class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
-    """FlashInfer prefill implementation with ragged KV cache layout using MhaRotaryEmbeddingOp."""
+    """FlashInfer prefill implementation with ragged KV cache layout.
+
+    Uses MhaRotaryEmbeddingOp for standard RoPE styles and
+    FusedRopeKVCachePrefillOpQKVOut when MRoPE is requested on CUDA (e.g. SM8x
+    GPUs where TRT-LLM FMHA v2 is unavailable).
+    """
+
+    def __init__(
+        self,
+        attn_configs: AttentionConfigs,
+        attn_inputs: PyAttentionInputs,
+        parallelism_config: Optional[ParallelismConfig] = None,
+    ) -> None:
+        self._use_fused_mrope = attn_configs.rope_config.style == RopeStyle.Mrope
+        self.fused_rope_kvcache_impl = (
+            FusedRopeKVCachePrefillOpQKVOut(attn_configs)
+            if self._use_fused_mrope
+            else None
+        )
+        self.fused_rope_params = (
+            self.fused_rope_kvcache_impl.prepare(attn_inputs)
+            if self.fused_rope_kvcache_impl is not None
+            else None
+        )
+        super().__init__(attn_configs, attn_inputs, parallelism_config)
 
     def _create_fmha_impl(
         self, attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs
@@ -1200,7 +1225,7 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
 
     def _create_rope_impl(self, attn_configs: AttentionConfigs) -> Any:
         """Create RoPE implementation for ragged layout."""
-        if attn_configs.rope_config.style == RopeStyle.No:
+        if attn_configs.rope_config.style in (RopeStyle.No, RopeStyle.Mrope):
             return None
         return MhaRotaryEmbeddingOp(attn_configs)
 
@@ -1209,6 +1234,24 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
     ) -> tuple[torch.Tensor, ...]:
         """For ragged layout, pass Q/K/V directly to the ragged wrapper."""
         return query, key, value
+
+    def forward(
+        self,
+        qkv: torch.Tensor,
+        kv_cache: Optional[LayerKVCache],
+        layer_idx: int = 0,
+    ) -> torch.Tensor:
+        if not self._use_fused_mrope:
+            return super().forward(qkv, kv_cache, layer_idx)
+        if self.need_rope_kv_cache and self.fused_rope_kvcache_impl is not None:
+            qkv = self.fused_rope_kvcache_impl.forward(
+                qkv, kv_cache, self.fused_rope_params
+            )
+        query, key, value = self._split_qkv(qkv)
+        common.apply_write_cache_store(
+            self.write_cache_store_impl, self.attn_inputs, kv_cache
+        )
+        return self.fmha_impl.forward(query, key, value, kv_cache)
 
     def support_cuda_graph(self) -> bool:
         return False
@@ -1220,8 +1263,8 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
         Returns True if:
         1. The underlying ragged FMHA op supports the inputs
            (requires prefix_lengths to be empty or zero)
-        2. MhaRotaryEmbeddingOp supports the inputs
-        3. Mrope is not used
+        2. RoPE is non-MRoPE (via MhaRotaryEmbeddingOp) or MRoPE on CUDA
+           (via FusedRopeKVCachePrefillOpQKVOut)
 
         Note: Unlike the paged variant, ragged prefill is kept enabled on
         Blackwell: TRT-LLM Gen prefill requires a paged kv cache and
@@ -1229,9 +1272,9 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
         one. Without this fallback, sm_120 has no usable prefill impl for
         such cases.
         """
-        return (
-            PyFlashinferPrefillAttnOp.support(attn_inputs)
-            and attn_configs.rope_config.style != RopeStyle.Mrope
+        return PyFlashinferPrefillAttnOp.support(attn_inputs) and (
+            attn_configs.rope_config.style != RopeStyle.Mrope
+            or get_device_type() == DeviceType.Cuda
         )
 
 

@@ -17,11 +17,12 @@ struct MultimodalOutput {
 
 class MultimodalFeature {
 public:
-    std::vector<torch::Tensor>   features;
-    std::vector<MultimodalInput> inputs;
-    torch::Tensor                text_tokens_mask;  // text part for 1 and multimodal part for 0
-    torch::Tensor                locs;              // multimodal input locations
-    torch::Tensor                expanded_ids;
+    std::vector<torch::Tensor>                features;
+    std::vector<MultimodalInput>              inputs;
+    torch::Tensor                             text_tokens_mask;  // text part for 1 and multimodal part for 0
+    torch::Tensor                             locs;              // multimodal input locations
+    torch::Tensor                             expanded_ids;
+    std::optional<std::vector<torch::Tensor>> mm_position_ids = std::nullopt;
     MultimodalFeature() {}
     std::string debugString() const {
         std::stringstream debug_string;
@@ -30,6 +31,7 @@ public:
                      << ", text_tokens_mask: tensor[" << text_tokens_mask.numel() << "]"
                      << ", locs: tensor[" << locs.numel() << "]"
                      << ", expanded_ids: tensor[" << expanded_ids.numel() << "]"
+                     << ", mm_position_ids: " << (mm_position_ids.has_value() ? mm_position_ids->size() : size_t{0})
                      << "}";
         return debug_string.str();
     }

@@ -59,7 +59,12 @@ class DenseEmbeddingRenderer(EmbeddingRendererBase):
         if "left" in request_json:
             return SimilarityRequest(**request_json)
         else:
-            return OpenAIEmbeddingRequest(**request_json)
+            request = OpenAIEmbeddingRequest(**request_json)
+            if request.dimensions is not None and request.dimensions <= 0:
+                raise ValueError(
+                    f"dimensions must be positive, got {request.dimensions}"
+                )
+            return request
 
     def similar_func(
         self, left: EmbeddingResponseFormat, right: EmbeddingResponseFormat
@@ -74,6 +79,14 @@ class DenseEmbeddingRenderer(EmbeddingRendererBase):
         input_tokens: torch.Tensor,
     ) -> List[float]:
         assert isinstance(res, torch.Tensor)
+        dimensions = getattr(request, "dimensions", None)
+        if dimensions is not None:
+            if dimensions <= 0 or dimensions > res.shape[-1]:
+                raise ValueError(
+                    f"dimensions must be between 1 and {res.shape[-1]}, got {dimensions}"
+                )
+            res = res[..., :dimensions]
+            res = torch.nn.functional.normalize(res.float(), p=2, dim=-1).to(res.dtype)
         return res.tolist()
 
     async def render_log_response(self, response: Dict[str, Any]):

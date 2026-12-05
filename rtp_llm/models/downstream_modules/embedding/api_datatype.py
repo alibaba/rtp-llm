@@ -121,6 +121,7 @@ class OpenAIEmbeddingRequest(PyDanticModelBase):
     ] = None
     model: str = ""
     encoding_format: str = "float"
+    dimensions: Optional[int] = None
     user: str = ""
     extra_configs: ExtraConfigs = ExtraConfigs()
 

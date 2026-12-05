@@ -409,6 +409,7 @@ ErrorInfo MultimodalProcessor::updateMultimodalFeatures(std::shared_ptr<rtp_llm:
     mm_features.expanded_ids     = expanded_ids.expanded_ids;
     mm_features.text_tokens_mask = expanded_ids.text_tokens_mask;
     mm_features.locs             = expanded_ids.locs;
+    mm_features.mm_position_ids  = std::move(mm_embedding_res.mm_position_ids);
     input->multimodal_features.emplace(mm_features);
     input->token_ids      = expanded_ids.expanded_ids;
     input->token_type_ids = expanded_ids.token_type_ids;
@@ -431,6 +432,7 @@ MultimodalProcessor::getMultimodalFeatures(const torch::Tensor&                 
     mm_features.expanded_ids     = expanded_ids.expanded_ids;
     mm_features.text_tokens_mask = expanded_ids.text_tokens_mask;
     mm_features.locs             = expanded_ids.locs;
+    mm_features.mm_position_ids  = std::move(mm_embedding_res.mm_position_ids);
     return mm_features;
 }
 

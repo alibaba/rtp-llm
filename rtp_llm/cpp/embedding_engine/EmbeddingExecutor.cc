@@ -6,6 +6,8 @@
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
+#include "rtp_llm/cpp/models/position_ids/PositionIdsGenerator.h"
+#include "rtp_llm/cpp/model_utils/RopeConfig.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include <ATen/TensorIndexing.h>
 #include <torch/extension.h>
@@ -92,6 +94,13 @@ void EmbeddingExecutor::init_position_ids(int max_seq_len) {
 }
 
 namespace {
+PositionIdsStyle resolveEmbeddingPositionIdsStyle(const ModelConfig& model_config) {
+    if (model_config.attn_config.rope_config.style == RopeStyle::Mrope) {
+        return PositionIdsStyle::MROPE;
+    }
+    return static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
+}
+
 #if USING_CUDA
 torch::Tensor toCudaInt32ModelInput(const torch::Tensor& tensor) {
     if (!tensor.defined()) {
@@ -113,12 +122,14 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
     int64_t token_num  = 0;
     int64_t batch_size = 0;
     calcTokenNum(streams, token_num, batch_size);
-    GptModelInputs model_input;
-    auto           i32_options = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    GptModelInputs         model_input;
+    auto                   i32_options           = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    const PositionIdsStyle mm_position_ids_style = resolveEmbeddingPositionIdsStyle(model_config_);
+    const int64_t          position_factor       = (mm_position_ids_style == PositionIdsStyle::MROPE) ? 3 : 1;
 
     model_input.combo_tokens          = torch::empty({token_num}, i32_options);
     model_input.combo_tokens_type_ids = torch::empty({token_num}, i32_options);
-    model_input.combo_position_ids    = torch::empty({token_num}, i32_options);
+    model_input.combo_position_ids    = torch::empty({token_num * position_factor}, i32_options);
     model_input.input_lengths         = torch::empty({batch_size}, i32_options);
     model_input.sequence_lengths      = torch::empty({0}, i32_options);
     model_input.prefix_lengths        = torch::zeros({batch_size}, i32_options);
@@ -170,6 +181,8 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
         memcpy(input_lengths + (int)batch_idx,
                stream->embeddingInput()->input_lengths.data_ptr(),
                stream->batchSize() * sizeof(int32_t));
+        const bool use_mm_position_ids = mm_position_ids_style != PositionIdsStyle::DEFAULT && mm_feature.has_value()
+                                         && mm_feature.value().mm_position_ids.has_value() && batchSize == 1;
         int length_idx = 0;
         for (int i = 0; i < batchSize; i++) {
             int seqLen = stream->embeddingInput()->input_lengths.data_ptr<int32_t>()[i];
@@ -178,9 +191,38 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
                                     int(seqLen),
                                     int(position_bias),
                                     (int)max_position_ids_tensor_.size(0));
-            memcpy(merged_positon_ids + token_idx + length_idx,
-                   max_position_ids_tensor_.data_ptr<int32_t>() + position_bias,
-                   seqLen * sizeof(int32_t));
+            if (use_mm_position_ids) {
+                torch::Tensor generated = PositionIdsGenerator::generatePositionIds(
+                    seqLen, mm_position_ids_style, mm_feature.value().locs, mm_feature.value().mm_position_ids);
+                torch::Tensor pos_cpu =
+                    generated.is_cuda() ? generated.cpu().contiguous() : generated.contiguous();
+                const int64_t expected_numel = static_cast<int64_t>(seqLen) * position_factor;
+                RTP_LLM_CHECK_WITH_INFO(pos_cpu.numel() == expected_numel,
+                                        "generated embedding position_ids size(%ld) != expected(%ld)",
+                                        static_cast<long>(pos_cpu.numel()),
+                                        static_cast<long>(expected_numel));
+                const int32_t* src = pos_cpu.data_ptr<int32_t>();
+                int32_t*       dst = merged_positon_ids + static_cast<int64_t>(token_idx + length_idx) * position_factor;
+                if (position_bias == 0) {
+                    memcpy(dst, src, static_cast<size_t>(expected_numel) * sizeof(int32_t));
+                } else {
+                    for (int64_t k = 0; k < expected_numel; ++k) {
+                        dst[k] = src[k] + position_bias;
+                    }
+                }
+            } else if (position_factor == 3) {
+                int32_t* dst = merged_positon_ids + static_cast<int64_t>(token_idx + length_idx) * 3;
+                for (int p = 0; p < seqLen; ++p) {
+                    const int32_t val = p + position_bias;
+                    dst[3 * p]        = val;
+                    dst[3 * p + 1]    = val;
+                    dst[3 * p + 2]    = val;
+                }
+            } else {
+                memcpy(merged_positon_ids + token_idx + length_idx,
+                       max_position_ids_tensor_.data_ptr<int32_t>() + position_bias,
+                       seqLen * sizeof(int32_t));
+            }
             length_idx += seqLen;
         }
 

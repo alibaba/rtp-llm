@@ -41,7 +41,7 @@ class Qwen3NextBase(BaseModel):
         return self.py_model
 
     def support_cuda_graph(self) -> bool:
-        return True
+        return self.model_config.task_type == TaskType.LANGUAGE_MODEL
 
     def support_pp(self) -> bool:
         return self.model_config.task_type == TaskType.LANGUAGE_MODEL
