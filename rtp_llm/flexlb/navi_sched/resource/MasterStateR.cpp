@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "aios/navi_sched/data/BlockHashUtil.h"
 #include "aios/navi_sched/data/NaviSchedAgentEvent.h"
@@ -2551,6 +2552,13 @@ bool MasterStateR::reportAgent(const NodeStatePtr &state,
     auto receiveTimeUs = autil::TimeUtility::currentTime();
     decltype(state->_pendingBatchReservations) handshakeReservations;
     std::vector<navi::AsyncPipePtr> terminalDispatchPipes;
+    struct IncompleteBatchRequest {
+        uint64_t requestId;
+        int state;
+        bool dispatchAcknowledged;
+    };
+    std::vector<IncompleteBatchRequest> incompleteBatchRequests;
+    size_t incompleteBatchRequestCount = 0;
     bool reservationStateValid = true;
     bool admissionObserved = false;
     int64_t admittedScheduleBatchId = 0;
@@ -2639,6 +2647,28 @@ bool MasterStateR::reportAgent(const NodeStatePtr &state,
             MasterBatchReservation::Transition transition;
             if (!candidate.markCompleted(localBatch, successful, transition)) {
                 return false;
+            }
+            // Partial abnormal completions retain explicit received IDs. Admission
+            // above has already moved those IDs out of WAITING; retain only a
+            // bounded diagnostic for other requests before the reservation retires.
+            if (!successful && !localBatch.requestIds.empty()) {
+                const std::unordered_set<uint64_t> reportedIds(
+                    localBatch.requestIds.begin(), localBatch.requestIds.end());
+                for (const auto &entry : candidate._requests) {
+                    if (entry.state != MasterBatchReservation::RequestState::WAITING &&
+                        entry.state != MasterBatchReservation::RequestState::FAILED) {
+                        continue;
+                    }
+                    if (reportedIds.count(entry.request.requestId)) {
+                        continue;
+                    }
+                    ++incompleteBatchRequestCount;
+                    if (incompleteBatchRequests.size() < 8) {
+                        incompleteBatchRequests.push_back({entry.request.requestId,
+                                                          static_cast<int>(entry.state),
+                                                          entry.dispatchAcknowledged});
+                    }
+                }
             }
             if (transition.changed) {
                 if (!state->refreshReservationPredictionLocked(candidate, false) ||
@@ -3045,6 +3075,18 @@ bool MasterStateR::reportAgent(const NodeStatePtr &state,
             request->latencyMs, request->latencyValidation ? 1 : 0,
             request->agentPredictedExecutionLatencyMs, request->backendQueueLatencyMs,
             reservationStateValid ? 1 : 0);
+    }
+    for (const auto &missing : incompleteBatchRequests) {
+        NAVI_KERNEL_LOG(
+            WARN,
+            "[navi-master-incomplete-batch] agent=%s schedule_batch_id=%ld "
+            "local_batch_id=%ld request_id=%lu request_state=%d "
+            "dispatch_acknowledged=%d not_in_report_count=%lu report_request_count=%d "
+            "reservation_transition_valid=%d",
+            agentId.c_str(), request->localBatch.scheduleBatchId,
+            request->localBatch.localBatchId, missing.requestId, missing.state,
+            int(missing.dispatchAcknowledged), incompleteBatchRequestCount,
+            request->localBatch.requestCount, int(reservationStateValid));
     }
     if (handshakePendingCleared) {
         NAVI_KERNEL_LOG(INFO,
