@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
+from rtp_llm.device.device_type import is_hip, is_ppu
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.load_config import LoadMethod
 from rtp_llm.models.base_model import BaseModel
@@ -62,6 +63,7 @@ class Llama(BaseModel):
         else:
             raise Exception("llama parameter from unkown source")
 
+        config.attn_config.per_token_scale = is_hip() or is_ppu()
         return config
 
     @staticmethod

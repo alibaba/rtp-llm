@@ -54,7 +54,8 @@ struct MHAKVCacheSpec: public KVCacheSpec {
 
         spec->per_token_k_elems = static_cast<size_t>(local_kv_heads) * attn.size_per_head;
         spec->head_dim_         = attn.size_per_head;
-        if (spec->dtype_ == DataType::TYPE_INT8 || spec->dtype_ == DataType::TYPE_FP8_E4M3) {
+        if (spec->dtype_ == DataType::TYPE_INT8
+            || (spec->dtype_ == DataType::TYPE_FP8_E4M3 && attn.per_token_scale)) {
             spec->per_token_k_scale_bytes = static_cast<size_t>(local_kv_heads) * sizeof(float);
         }
         return spec;

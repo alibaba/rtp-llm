@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig, ssm_state_dtype_str_to_data_type
+from rtp_llm.device.device_type import is_hip, is_ppu
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.base_model import BaseModel
 from rtp_llm.models.hybrid_kv_cache import build_hybrid_kv_cache_spec_descs
@@ -85,6 +86,7 @@ class Qwen3NextBase(BaseModel):
         cls._parse_moe_config(config_json, config)
         cls._parse_hybrid_attention_config(config_json, config)
         cls._parse_linear_attention_config(config_json, config)
+        config.attn_config.per_token_scale = is_hip() or is_ppu()
         cls._parse_extra_text_config(config_json, config)
 
         return config
@@ -245,6 +247,7 @@ class Qwen35Moe(Qwen3NextBase):
         cls._parse_hybrid_attention_config(text_config_json, config)
         cls._parse_linear_attention_config(text_config_json, config)
         cls._parse_mm_config(config_json, config)
+        config.attn_config.per_token_scale = is_hip() or is_ppu()
         cls._parse_extra_text_config(text_config_json, config)
 
         return config

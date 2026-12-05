@@ -11,7 +11,12 @@ namespace rtp_llm {
 
 class AlignedHostMemory {
 public:
-    AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name);
+    static constexpr size_t kDefaultMaxRegisterChunkBytes = 256ULL << 30;
+    AlignedHostMemory(size_t             usable_bytes,
+                      size_t             alignment,
+                      const std::string& allocation_name,
+                      size_t             block_stride_bytes       = 0,
+                      size_t             max_register_chunk_bytes = kDefaultMaxRegisterChunkBytes);
     ~AlignedHostMemory();
 
     uint8_t* data() const;

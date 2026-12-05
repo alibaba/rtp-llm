@@ -1,10 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+import rtp_llm.ops as rtp_ops
 from rtp_llm.ops import AttentionConfigs, RopeStyle, get_rope_cache_once
-from rtp_llm.ops.compute_ops import get_typemeta
+from rtp_llm.ops.compute_ops import LayerKVCache, get_typemeta
 from rtp_llm.ops.fused_rope_kvcache_op import FusedRopeKVCachePrefillOpQKVOut
 
 
@@ -25,13 +27,13 @@ class GenerationPrefillRopeCacheTest(unittest.TestCase):
             op._prepare_graph_rope_cache(params)
 
     @staticmethod
-    def inputs(length, *, graph):
+    def inputs(length, *, graph, block_ids=None):
         cu = torch.tensor([0, length], dtype=torch.int32, device="cuda")
         return SimpleNamespace(
             is_prefill=True,
             is_cuda_graph=graph,
             context_parallel_info=None,
-            kv_cache_kernel_block_id_device=None,
+            kv_cache_kernel_block_id_device=block_ids,
             combo_position_ids=None,
             padding_offset=None,
             cu_seqlens_device=cu,
@@ -92,6 +94,50 @@ class GenerationPrefillRopeCacheTest(unittest.TestCase):
             self.assertEqual(op._graph_rope_cache.data_ptr(), ptr)
         with self.assertRaisesRegex(RuntimeError, "captured RoPE cache"):
             op.prepare(self.inputs(6145, graph=True))
+
+    def test_fp8_kv_cache_without_scale_base(self):
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 14, 2, 64
+        cfg.max_seq_len, cfg.tokens_per_block = 8192, 64
+        cfg.kernel_tokens_per_block, cfg.need_rope_kv_cache = 64, True
+        cfg.kv_cache_dtype = rtp_ops.KvCacheDataType.FP8
+        cfg.rope_config.style = RopeStyle.Base
+        cfg.rope_config.dim, cfg.rope_config.base = 64, 1000000
+        rc = rtp_ops.RopeCache()
+        rc.used, rc.dim, rc.base = True, 64, 1000000
+        rc.data = rtp_ops.get_rope_cache(cfg.rope_config, cfg.max_seq_len, True)
+        bids = torch.tensor([[0]], dtype=torch.int32, device="cuda")
+        qkv = torch.randn(37, 18 * 64, dtype=torch.bfloat16, device="cuda")
+        kv = torch.zeros(10, 2, 2, 64, 64, dtype=torch.float8_e4m3fn, device="cuda")
+        cache = LayerKVCache(kv, 64, 0, "default", None)
+        p_in = self.inputs(37, graph=False, block_ids=bids)
+        d_in = self.inputs(1, graph=False, block_ids=bids)
+        d_in.sequence_lengths = torch.tensor([37], dtype=torch.int32, device="cuda")
+        rope_mod = rtp_ops.fused_rope_kvcache_op
+        with patch.object(rope_mod, "get_rope_cache_once", return_value=rc):
+            qout = rope_mod.FusedRopeKVCachePrefillOpQOut(cfg)
+            dec = rope_mod.FusedRopeKVCacheDecodeOp(cfg)
+            for op, x, inp in ((qout, qkv, p_in), (dec, qkv[:1], d_in)):
+                out = op.forward(x.clone(), cache, op.prepare(inp))
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertIs(op._dummy_scale, qout._dummy_scale)
+            scales = torch.full((10, 2, 2, 64), float("nan"), device="cuda")
+            ec = LayerKVCache(kv, 64, 0, "default", scales.view(10, -1))
+            eo = FusedRopeKVCachePrefillOpQKVOut(cfg)
+            eo.forward(qkv.clone(), ec, eo.prepare(p_in))
+            self.assertIsNone(eo._dummy_scale)
+            ones = torch.ones(2, 2, 37, dtype=torch.float32, device="cuda")
+            self.assertTrue(torch.equal(scales[0, :, :, :37], ones))
+            with rope_mod._DUMMY_KV_SCALE_LOCK:
+                rope_mod._DUMMY_KV_SCALE_BY_DEVICE.clear()
+            cg_op, cg = FusedRopeKVCachePrefillOpQKVOut(cfg), torch.cuda.CUDAGraph()
+            cg_p = cg_op.prepare(self.inputs(37, graph=True, block_ids=bids))
+            with torch.cuda.graph(cg):
+                out = cg_op.forward(qkv, cache, cg_p)
+            self.assertNotIn(qkv.device, rope_mod._DUMMY_KV_SCALE_BY_DEVICE)
+            cg.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.isfinite(out).all())
 
 
 if __name__ == "__main__":

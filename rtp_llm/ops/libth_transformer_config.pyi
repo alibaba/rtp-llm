@@ -92,6 +92,7 @@ class AttentionConfigs:
     is_causal: bool
     is_sparse: bool
     kv_cache_dtype: KvCacheDataType
+    per_token_scale: bool
     kv_head_num: int
     kv_lora_rank: int
     max_seq_len: int

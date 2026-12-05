@@ -1,5 +1,6 @@
 import importlib.util
 import logging
+import threading
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -86,9 +87,49 @@ class FusedRopeAttnParams:
     attn_type: torch.dtype
 
 
-class FusedRopeKVCachePrefillOpBase:
+_DUMMY_KV_SCALE_LOCK = threading.Lock()
+_DUMMY_KV_SCALE_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+
+
+class _FusedRopeKVCacheBase:
     def __init__(self, attn_configs: AttentionConfigs) -> None:
         self.attn_configs = attn_configs
+        self._dummy_scale: Optional[torch.Tensor] = None
+
+    def _get_kv_scale(self, kv_cache: Optional[LayerKVCache]) -> Optional[torch.Tensor]:
+        if kv_cache is None:
+            return None
+        if kv_cache.kv_scale_base is not None and kv_cache.kv_scale_base.numel() > 0:
+            return kv_cache.kv_scale_base
+        base = kv_cache.kv_cache_base
+        if base is None or base.dtype != torch.float8_e4m3fn:
+            return None
+        cfg = self.attn_configs
+        # convert_offset_to_block_array uses 2 slots/page (K=2p, V=2p+1).
+        needed = 2 * base.shape[0] * cfg.kernel_tokens_per_block * cfg.kv_head_num
+        if needed <= 0:
+            return None
+        dev = base.device
+        cached = self._dummy_scale
+        if cached is not None and cached.device == dev and cached.numel() >= needed:
+            return cached
+        capturing = dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        with _DUMMY_KV_SCALE_LOCK:
+            if dev in _DUMMY_KV_SCALE_BY_DEVICE:
+                shared = _DUMMY_KV_SCALE_BY_DEVICE[dev]
+                if shared.numel() >= needed:
+                    self._dummy_scale = shared
+                    return shared
+            dummy = torch.ones(needed, dtype=torch.float32, device=dev)
+            if not capturing:
+                _DUMMY_KV_SCALE_BY_DEVICE[dev] = dummy
+            self._dummy_scale = dummy
+            return dummy
+
+
+class FusedRopeKVCachePrefillOpBase(_FusedRopeKVCacheBase):
+    def __init__(self, attn_configs: AttentionConfigs) -> None:
+        super().__init__(attn_configs)
         self._graph_rope_cache: Optional[torch.Tensor] = None
 
     def _prepare_graph_rope_cache(self, params: FusedRopeAttnParams) -> None:
@@ -201,7 +242,7 @@ class FusedRopeKVCachePrefillOpBase:
             store_cache=store_cache,
             use_paged_fmha=use_paged_fmha,
             kv_cache=None if kv_cache is None else kv_cache.kv_cache_base,
-            kv_cache_scale=None if kv_cache is None else kv_cache.kv_scale_base,
+            kv_cache_scale=self._get_kv_scale(kv_cache),
             kv_cache_offset=params.kv_cache_offset,
             kv_cache_offset_h=params.kv_cache_offset_h,
             rope_cache=rope_cache_data,
@@ -262,33 +303,11 @@ class FusedRopeKVCachePrefillOpQOut(FusedRopeKVCachePrefillOpBase):
         )
 
 
-class FusedRopeKVCacheDecodeOp:
+class FusedRopeKVCacheDecodeOp(_FusedRopeKVCacheBase):
     def __init__(self, attn_configs: AttentionConfigs) -> None:
-        self.attn_configs = attn_configs
-        self._dummy_scale: Optional[torch.Tensor] = None
+        super().__init__(attn_configs)
         self._sequence_lengths_device: Optional[torch.Tensor] = None
         self.use_device_plus_1: bool = False
-
-    def _get_kv_scale(self, kv_cache: LayerKVCache) -> Optional[torch.Tensor]:
-        # FP8 KV cache uses direct cast (no dynamic scaling), so the kernel always writes
-        # scale = 1.0. The buffer here is an output target for the kernel, not a real scale.
-        #
-        # `is not None` is sufficient here: pybind11 maps an undefined C++ torch::Tensor to
-        # Python None, and the cache allocator only stores defined tensors with numel > 0
-        # (see CoordinatorCacheManager::allLayerCacheBase). MHAKVCacheSpec guarantees
-        # FP8 dtype always has a scale buffer, so the dummy-scale branch below is purely
-        # defensive and unreachable under normal operation.
-        if kv_cache.kv_scale_base is not None:
-            return kv_cache.kv_scale_base
-        if kv_cache.kv_cache_base.dtype == torch.float8_e4m3fn:
-            num_pages = kv_cache.kv_cache_base.shape[0]
-            # convert_offset_to_block_array encodes K offset = page*2, V offset = page*2+1,
-            # so max offset is 2*num_pages-1 and scale buffer needs 2*num_pages blocks.
-            needed = 2 * num_pages * self.attn_configs.kernel_tokens_per_block * self.attn_configs.kv_head_num
-            if self._dummy_scale is None or self._dummy_scale.numel() < needed:
-                self._dummy_scale = torch.ones(needed, dtype=torch.float32, device=kv_cache.kv_cache_base.device)
-            return self._dummy_scale
-        return None
 
     def refresh_sequence_lengths(
         self,

@@ -42,7 +42,8 @@ absl::StatusOr<std::unordered_map<std::string, SystemPromptParams>> SystemPrompt
                                             stream->completeTokenIdsPtr(),
                                             /*is_resident=*/true,
                                             /*target_tier=*/rtp_llm::Tier::DEVICE};
-            size_t              resident_prefix_length = 0;
+            insert_info.prompt_len        = stream->inputLength();
+            size_t resident_prefix_length = 0;
             cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             size_t                              expected_prefix_length = kv_cache.cacheKeys(0).size();
             const std::shared_ptr<CPSlotMapper> mapper                 = cache_manager->cpSlotMapper();
