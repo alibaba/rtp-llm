@@ -735,15 +735,17 @@ def _causal_conv1d_update_kernel(
 
     sequence_length = tl.load(sequence_lengths_ptr + idx_seq).to(tl.int32)
     # CUDA graph replay rounds a live batch up to the next captured bucket and
-    # marks the extra rows with sequence_length == 0.  Do not derive a page
+    # marks the extra rows with sequence_length <= 1.  Do not derive a page
     # offset for those rows: cal_block_idx(sequence_length - 1, ...) would be
     # negative and read before the row's block-map storage.
-    if sequence_length <= 0:
+    if sequence_length <= 1:
         return
     read_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
     read_block_id = tl.load(
         block_map_ptr + idx_seq * stride_block_map + read_block_offset
     ).to(tl.int64)
+    if read_block_id < 0:
+        return
     # STEP 1: READ init_state data
     conv_states_base = (
         conv_state_ptr
@@ -809,7 +811,7 @@ def _causal_conv1d_update_kernel(
             block_map_ptr + idx_seq * stride_block_map + write_block_offset
         ).to(tl.int64)
 
-        if write_block_id != -1:
+        if write_block_id >= 0:
             conv_state_base = (
                 conv_state_ptr
                 + (write_block_id * stride_conv_state_seq)

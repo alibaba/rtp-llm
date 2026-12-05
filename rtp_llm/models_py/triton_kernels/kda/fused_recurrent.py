@@ -138,7 +138,11 @@ def fused_recurrent_kda_fwd_kernel(
     state_offset = state_v * K + state_k if STATE_V_FIRST else state_k * V + state_v
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
+            if sequence_length <= 1:
+                return
             load_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
+            if (load_block_offset < 0) or (load_block_offset >= max_block_size):
+                return
             read_block_id = tl.load(
                 block_map + i_n * max_block_size + load_block_offset
             ).to(tl.int64)
@@ -226,15 +230,30 @@ def fused_recurrent_kda_fwd_kernel(
                 write_block_offset = (
                     cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK) + i_t
                 )
+                valid_write = (write_block_offset >= 0) & (
+                    write_block_offset < max_block_size
+                )
                 write_block_id = tl.load(
-                    block_map + i_n * max_block_size + write_block_offset
+                    block_map + i_n * max_block_size + write_block_offset,
+                    mask=valid_write,
+                    other=-1,
                 ).to(tl.int64)
-                p_ht = ht + write_block_id * stride_final_state_token
+                if write_block_id > 0:
+                    p_ht = (
+                        ht
+                        + write_block_id * stride_final_state_token
+                        + i_hv * K * V
+                        + state_offset
+                    )
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
             else:
-                p_ht = ht + (bos + i_t) * stride_final_state_token
-            p_ht = p_ht + i_hv * K * V
-            p_ht += state_offset
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+                p_ht = (
+                    ht
+                    + (bos + i_t) * stride_final_state_token
+                    + i_hv * K * V
+                    + state_offset
+                )
+                tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         p_q += H * K
         p_k += H * K

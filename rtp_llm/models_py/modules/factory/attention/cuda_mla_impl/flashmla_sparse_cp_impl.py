@@ -19,8 +19,12 @@ try:
             flash_mla_with_kvcache,
             get_mla_metadata,
         )
-except (ImportError, OSError, AttributeError, ValueError) as _e:
+except (ImportError, AttributeError, ValueError) as _e:
     logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
+except OSError as _e:
+    if "libcuda.so" not in str(_e) and "libcuda.so" not in str(_e.__cause__ or ""):
+        raise
+    logging.warning(f"flash_mla unavailable without CUDA driver: {_e}")
 
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import (

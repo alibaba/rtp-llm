@@ -551,6 +551,75 @@ class KimiK3RopeCpuTest(unittest.TestCase):
             assembled = embedding._assemble_image(Image.new("RGB", (28, 28)), features)
             self.assertEqual(assembled.shape[1], hidden_size)
 
+    def test_coerce_image_handles_i16_exif_and_pixel_limit(self) -> None:
+        import numpy as np
+
+        from rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_image_processor import (
+            MAX_KIMI_K3_IMAGE_PIXELS,
+        )
+
+        processor = KimiK3VisionProcessor(_media_config())
+
+        # 16-bit grayscale (I;16) downscales cleanly instead of clamping to 255
+        arr16 = np.full((28, 28), 32768, dtype=np.uint16)
+        img16 = Image.fromarray(arr16, mode="I;16")
+        out16 = processor.preprocess({"type": "image", "image": img16})
+        self.assertEqual(out16["pixel_values"].shape[1:], (3, 14, 14))
+
+        # EXIF orientation=6 rotates 28x56 image into 56x28 before resize
+        exif = Image.Exif()
+        exif[274] = 6
+        img_exif = Image.new("RGB", (28, 56), color=(10, 20, 30))
+        img_exif.info["exif"] = exif.tobytes()
+        coerced = processor._coerce_image({"type": "image", "image": img_exif})["image"]
+        self.assertEqual(coerced.size, (56, 28))
+
+        # Pixel cap enforced explicitly even if Pillow's global limit is disabled
+        with mock.patch(
+            "rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_image_processor.MAX_KIMI_K3_IMAGE_PIXELS",
+            100,
+        ):
+            with self.assertRaisesRegex(ValueError, "exceeds limit"):
+                processor._coerce_image(
+                    {"type": "image", "image": Image.new("RGB", (20, 20))}
+                )
+        self.assertGreater(MAX_KIMI_K3_IMAGE_PIXELS, 100)
+
+    def test_image_embedding_microbatches_by_patch_budget(self) -> None:
+        cfg = _media_config()
+        cfg["in_patch_limit"] = 16
+        cfg["patch_limit_on_one_side"] = 8
+        processor = KimiK3VisionProcessor(cfg)
+
+        embedding = object.__new__(KimiK3ImageEmbedding)
+        embedding.image_processor = processor
+        calls = []
+
+        class _FakeVisionTower:
+            patch_embed = SimpleNamespace(
+                proj=SimpleNamespace(weight=torch.zeros(1, dtype=torch.float32))
+            )
+
+            def __call__(self, pixel_values, grid_thws):
+                calls.append(len(grid_thws))
+                return [
+                    torch.ones((int(t * h * w), 8)) for t, h, w in grid_thws.tolist()
+                ]
+
+        embedding.vision_tower = _FakeVisionTower()
+        embedding.mm_projector = None
+
+        images = [Image.new("RGB", (112, 112)) for _ in range(5)]
+        with mock.patch(
+            "rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_vit.mm_projector_forward",
+            side_effect=lambda _proj, outs: outs,
+        ):
+            outputs = embedding.image_embedding(images)
+
+        self.assertEqual(len(outputs), 5)
+        self.assertEqual(sum(calls), 5)
+        self.assertGreater(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from rtp_llm.config.generate_config import (
     thinking_mode_from_value,
 )
 from rtp_llm.config.grammar_constraint import GrammarConstraint
+from rtp_llm.config.response_format_compiler import ReasoningFormat
 from rtp_llm.config.thinking_mode import THINK_MODE_VALUES
 from rtp_llm.models.kimi_k3.kimi_k3_request_contract import (
     RESPONSE_CLOSE,
@@ -87,6 +88,14 @@ def _resolve_thinking_enabled(
             )
         return value
 
+    if request.thinking_budget == 0:
+        return False
+    if (
+        request.extra_configs is not None
+        and request.extra_configs.max_thinking_tokens == 0
+    ):
+        return False
+
     if request.thinking is not None:
         return request.thinking.type == "enabled"
     if request.enable_thinking is not None:
@@ -96,14 +105,6 @@ def _resolve_thinking_enabled(
         return template_bool("thinking")
     if "enable_thinking" in template_kwargs:
         return template_bool("enable_thinking")
-
-    if request.thinking_budget == 0:
-        return False
-    if (
-        request.extra_configs is not None
-        and request.extra_configs.max_thinking_tokens == 0
-    ):
-        return False
 
     mode = (
         request.extra_configs.thinking_mode
@@ -127,12 +128,20 @@ def _resolve_thinking_enabled(
     if type(request.reasoning_effort) is str:
         return True
 
-    response_format = request.response_format
-    if response_format is not None and response_format.type != "text":
-        return False
-    if request.json_format:
-        return False
+    # Forced tool calls clear response_format/json_format constraints, so they
+    # should not suppress thinking on their own.
+    if not KimiK3Renderer._tool_choice_forces_tool(request):
+        response_format = request.response_format
+        if response_format is not None and response_format.type != "text":
+            return False
+        if request.json_format:
+            return False
     return True
+
+
+def effective_thinking_enabled(request: ChatCompletionRequest) -> bool:
+    """Single canonical check for whether Kimi K3 opens its think channel."""
+    return _resolve_thinking_enabled(request, _chat_template_kwargs(request))
 
 
 @dataclass(frozen=True)
@@ -208,6 +217,17 @@ class _K3OutputDelta(OutputDelta):
         )
 
 
+@dataclass(frozen=True)
+class _K3XtmlSpan:
+    was_in_reasoning: bool
+    now_in_reasoning: bool
+    was_response_closed: bool
+    now_response_closed: bool
+    prefix_in_text: int
+    content_text: str
+    pending_text: str
+
+
 class K3XtmlDecoder:
     """Own all per-choice XTML state and decode one engine delta atomically."""
 
@@ -218,8 +238,7 @@ class K3XtmlDecoder:
         self.tools_pending = ""
         self.in_tools = False
         self.tool_calls_seen = 0
-        self.logprobs_in_content = not thinking
-        self.logprobs_marker_pending: List[ChatCompletionTokenLogprob] = []
+        self._logprobs_pending: List[ChatCompletionTokenLogprob] = []
         self.next_tool_id_index = 0
         self.used_tool_ids: set[str] = set()
         self.used_tool_hex: set[str] = set()
@@ -268,14 +287,23 @@ class K3XtmlDecoder:
         ],
         *,
         flush: bool = False,
+        compact_logprobs: bool = False,
     ) -> K3ParsedDelta:
-        # Tokens and decoded text have independent partial-marker buffers.
+        # Drive content and logprobs from the single XTML state machine so
+        # partial-marker holdbacks and emitted response tokens stay atomic.
         if type(logprobs) is ChatCompletionTokenLogprob:
             logprobs = [logprobs]
-        content_logprobs = KimiK3Renderer._decode_content_logprobs(
-            self, logprobs, flush=flush
+        delta, span = KimiK3Renderer._decode_xtml_text_with_span(
+            self, text, flush=flush
         )
-        delta = KimiK3Renderer._decode_xtml_text(self, text, flush=flush)
+        content_logprobs = KimiK3Renderer._align_content_logprobs(
+            self,
+            text,
+            logprobs,
+            span,
+            flush=flush,
+            compact_logprobs=compact_logprobs,
+        )
         return K3ParsedDelta(delta=delta, content_logprobs=content_logprobs)
 
 
@@ -301,9 +329,20 @@ class KimiK3Renderer(CustomChatRenderer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.add_extra_stop_words(["<|end_of_msg|>"])
-        self._think_transition_start_id = self.tokenizer.encode(
-            self._THINK_TO_RESPONSE
-        )[0]
+        self._think_transition_ids = list(
+            self.tokenizer.encode(self._THINK_TO_RESPONSE)
+        )
+        self._think_transition_start_id = self._think_transition_ids[0]
+        media_pad_id = (
+            self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
+            if hasattr(self.tokenizer, "convert_tokens_to_ids")
+            else None
+        )
+        self._media_pad_id = (
+            media_pad_id
+            if isinstance(media_pad_id, int) and media_pad_id >= 0
+            else None
+        )
 
     _TOOLS_OPEN = "<|open|>tools<|sep|>"
     _TOOLS_CLOSE = "<|close|>tools<|sep|>"
@@ -330,8 +369,16 @@ class KimiK3Renderer(CustomChatRenderer):
     def resolve_thinking_mode(self, request: ChatCompletionRequest) -> ThinkingMode:
         return (
             ThinkingMode.ENABLED
-            if _resolve_thinking_enabled(request, _chat_template_kwargs(request))
+            if effective_thinking_enabled(request)
             else ThinkingMode.DISABLED
+        )
+
+    @override
+    def get_reasoning_format(self) -> ReasoningFormat:
+        return ReasoningFormat(
+            tag_begin="",
+            tag_end=self._THINK_TO_RESPONSE,
+            no_think_excludes=(self._THINK_TO_RESPONSE,),
         )
 
     @staticmethod
@@ -385,65 +432,54 @@ class KimiK3Renderer(CustomChatRenderer):
         return response
 
     @classmethod
-    def _decode_content_logprobs(
+    def _align_content_logprobs(
         cls,
         decoder: K3XtmlDecoder,
+        text: str,
         logprobs: Optional[List[ChatCompletionTokenLogprob]],
+        span: _K3XtmlSpan,
         *,
         flush: bool = False,
+        compact_logprobs: bool = False,
     ) -> List[ChatCompletionTokenLogprob]:
-        """Keep scores for visible response tokens outside XTML envelopes."""
+        """Emit logprobs atomically with the visible response text."""
+        incoming = [
+            item for item in (logprobs or []) if item.token != "<|end_of_msg|>"
+        ]
+        if span.was_response_closed or span.now_in_reasoning:
+            decoder._logprobs_pending.clear()
+            return []
 
-        result: List[ChatCompletionTokenLogprob] = []
+        if span.was_in_reasoning and not compact_logprobs and span.prefix_in_text > 0:
+            prefix = text[: span.prefix_in_text]
+            joined = "".join(item.token for item in incoming)
+            if joined.startswith(prefix):
+                skipped = 0
+                idx = 0
+                while idx < len(incoming) and skipped < span.prefix_in_text:
+                    token_len = len(incoming[idx].token)
+                    if skipped + token_len > span.prefix_in_text:
+                        break
+                    skipped += token_len
+                    idx += 1
+                incoming = incoming[idx:]
 
-        def append_content(item: ChatCompletionTokenLogprob) -> None:
-            if decoder.logprobs_in_content:
-                result.append(item)
+        pool = decoder._logprobs_pending + incoming
+        decoder._logprobs_pending = []
+        target_len = len(span.content_text)
+        emitted: List[ChatCompletionTokenLogprob] = []
+        consumed = 0
+        idx = 0
+        while idx < len(pool) and consumed < target_len:
+            item = pool[idx]
+            emitted.append(item)
+            consumed += len(item.token)
+            idx += 1
 
-        def consume(item: ChatCompletionTokenLogprob) -> None:
-            pending = decoder.logprobs_marker_pending
-            if not pending:
-                if item.token in cls._XTML_CONTROL_TOKENS:
-                    pending.append(item)
-                elif item.token != "<|end_of_msg|>":
-                    append_content(item)
-                return
-
-            pending.append(item)
-            tokens = [entry.token for entry in pending]
-            if len(tokens) == 2 and tokens[1] not in cls._XTML_CHANNEL_TAGS:
-                buffered = list(pending)
-                pending.clear()
-                append_content(buffered[0])
-                consume(buffered[1])
-                return
-            if len(tokens) < 3:
-                return
-            if tokens[2] == "<|sep|>":
-                # A think budget may close the thinking channel without
-                # emitting an explicit response-open marker.
-                decoder.logprobs_in_content = (tokens[0], tokens[1]) in (
-                    ("<|open|>", "response"),
-                    ("<|close|>", "think"),
-                )
-                pending.clear()
-                return
-
-            buffered = list(pending)
-            pending.clear()
-            append_content(buffered[0])
-            for buffered_item in buffered[1:]:
-                consume(buffered_item)
-
-        for item in logprobs or []:
-            consume(item)
-
-        if flush and decoder.logprobs_marker_pending:
-            buffered = list(decoder.logprobs_marker_pending)
-            decoder.logprobs_marker_pending.clear()
-            for item in buffered:
-                append_content(item)
-        return result
+        remaining = pool[idx:]
+        if not span.now_response_closed and not flush and span.pending_text:
+            decoder._logprobs_pending = remaining
+        return emitted
 
     @override
     async def render_response_stream(
@@ -475,6 +511,13 @@ class KimiK3Renderer(CustomChatRenderer):
     def _decode_xtml_text(
         cls, decoder: K3XtmlDecoder, text: str, flush: bool = False
     ) -> DeltaMessage:
+        delta, _ = cls._decode_xtml_text_with_span(decoder, text, flush=flush)
+        return delta
+
+    @classmethod
+    def _decode_xtml_text_with_span(
+        cls, decoder: K3XtmlDecoder, text: str, flush: bool = False
+    ) -> tuple[DeltaMessage, _K3XtmlSpan]:
         """Split K3 reasoning/content channels and remove their XTML envelope.
 
         In thinking mode the generation prompt has already opened the
@@ -493,18 +536,29 @@ class KimiK3Renderer(CustomChatRenderer):
         tools channel is surfaced as ``tool_calls``. Partial markers are
         buffered across streaming chunks.
         """
-
+        was_in_reasoning = decoder.in_reasoning
+        was_response_closed = decoder.response_closed
         if decoder.response_closed:
             tool_calls = cls._parse_tools_delta(decoder, text, flush)
-            return DeltaMessage(tool_calls=tool_calls)
+            return DeltaMessage(tool_calls=tool_calls), _K3XtmlSpan(
+                was_in_reasoning=was_in_reasoning,
+                now_in_reasoning=False,
+                was_response_closed=True,
+                now_response_closed=True,
+                prefix_in_text=0,
+                content_text="",
+                pending_text="",
+            )
 
         think_to_response = cls._THINK_TO_RESPONSE
         response_closure = cls._RESPONSE_CLOSE
+        prev_pending_len = len(decoder.xtml_pending)
         combined = decoder.xtml_pending + text
         decoder.xtml_pending = ""
         reasoning = ""
         content = ""
         tool_calls: Optional[List[ToolCall]] = None
+        prefix_in_text = 0
 
         if decoder.in_reasoning:
             transition_at = combined.find(think_to_response)
@@ -515,9 +569,19 @@ class KimiK3Renderer(CustomChatRenderer):
                     reasoning, decoder.xtml_pending = cls._split_marker_prefix(
                         combined, think_to_response
                     )
-                return DeltaMessage(reasoning_content=reasoning or None)
+                return DeltaMessage(reasoning_content=reasoning or None), _K3XtmlSpan(
+                    was_in_reasoning=True,
+                    now_in_reasoning=True,
+                    was_response_closed=False,
+                    now_response_closed=False,
+                    prefix_in_text=0,
+                    content_text="",
+                    pending_text=decoder.xtml_pending,
+                )
             reasoning = combined[:transition_at]
-            combined = combined[transition_at + len(think_to_response) :]
+            marker_end = transition_at + len(think_to_response)
+            prefix_in_text = max(0, marker_end - prev_pending_len)
+            combined = combined[marker_end:]
             decoder.in_reasoning = False
 
         closure_at = combined.find(response_closure)
@@ -537,6 +601,14 @@ class KimiK3Renderer(CustomChatRenderer):
             reasoning_content=reasoning or None,
             content=content or None,
             tool_calls=tool_calls,
+        ), _K3XtmlSpan(
+            was_in_reasoning=was_in_reasoning,
+            now_in_reasoning=False,
+            was_response_closed=was_response_closed,
+            now_response_closed=decoder.response_closed,
+            prefix_in_text=prefix_in_text,
+            content_text=content,
+            pending_text=decoder.xtml_pending,
         )
 
     @classmethod
@@ -699,7 +771,6 @@ class KimiK3Renderer(CustomChatRenderer):
         stop_word_slice_list: List[str],
         is_streaming: bool,
     ) -> OutputDelta:
-        had_compact_logprobs = status.compact_logprobs
         delta = await super()._update_single_status(
             status,
             output,
@@ -710,17 +781,14 @@ class KimiK3Renderer(CustomChatRenderer):
         )
         if type(status) is not _KimiK3StreamStatus:
             return delta
-        if status.compact_logprobs and not had_compact_logprobs:
-            # Compact rows start after the reasoner's transition into the
-            # response. The probability parser never sees those XTML tokens.
-            status.xtml_decoder.logprobs_in_content = True
         if type(delta.output_str) is str and delta.output_str:
-            flush = status.finish_reason is not None
+            flush = bool(output.finished) or status.finish_reason is not None
             was_reasoning = status.xtml_decoder.in_reasoning
             parsed = status.xtml_decoder.decode(
                 delta.output_str,
                 delta.logprobs,
                 flush=flush,
+                compact_logprobs=status.compact_logprobs,
             )
             if was_reasoning:
                 status.reasoning_tokens = self._count_reasoning_tokens(status)
@@ -754,8 +822,7 @@ class KimiK3Renderer(CustomChatRenderer):
             aux = buffer.output.aux_info
             pending_text = buffer.delta_output_string
             if (
-                buffer.request.logprobs
-                and not pending_text
+                not pending_text
                 and len(buffer.output_ids) > len(buffer.last_output_ids)
             ):
                 decoded_string, _ = self._prepare_decoded_string_for_emit(
@@ -794,7 +861,12 @@ class KimiK3Renderer(CustomChatRenderer):
                     else None
                 )
             was_reasoning = buffer.xtml_decoder.in_reasoning
-            parsed = buffer.xtml_decoder.decode(pending_text, pending_probs, flush=True)
+            parsed = buffer.xtml_decoder.decode(
+                pending_text,
+                pending_probs,
+                flush=True,
+                compact_logprobs=buffer.compact_logprobs,
+            )
             if was_reasoning:
                 buffer.reasoning_tokens = self._count_reasoning_tokens(
                     buffer, pending_text
@@ -1137,6 +1209,14 @@ class KimiK3Renderer(CustomChatRenderer):
             **template_kwargs,
         )
         token_ids = self._as_token_ids(input_ids)
+        if self._media_pad_id is not None:
+            actual_media_pads = token_ids.count(self._media_pad_id)
+            if actual_media_pads != len(mm_input.urls):
+                raise FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS,
+                    f"Kimi K3 prompt media placeholder count mismatch: expected "
+                    f"{len(mm_input.urls)}, got {actual_media_pads}",
+                )
         logging.debug("Kimi K3 rendered %d XTML prompt tokens", len(token_ids))
         # Leave rendered_prompt empty: both endpoints decode input_ids on demand
         # for debug output, avoiding a second expensive XTML template pass.
@@ -1216,6 +1296,7 @@ class KimiK3Renderer(CustomChatRenderer):
             generate_config.begin_think_token_ids = kimi_k3_pending_prompt_token_ids(
                 self.tokenizer, True
             )
+            generate_config.end_think_token_ids = list(self._think_transition_ids)
 
         structural_tag = self._build_tool_call_structural_tag(request)
         if structural_tag is not None:

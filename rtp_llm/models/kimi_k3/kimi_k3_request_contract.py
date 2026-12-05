@@ -245,6 +245,10 @@ def apply_kimi_k3_request_contract(
             config.top_p = 0.95
         elif isclose(top_p, 1.0, rel_tol=0.0, abs_tol=_TOP_P_ABS_TOL):
             config.top_p = 1.0
+        elif config.temperature == 0.0 and 0.0 <= top_p <= 1.0:
+            # Greedy decoding (temperature == 0) does not perform nucleus
+            # sampling; accept any valid probability in [0, 1].
+            config.top_p = top_p
         else:
             _reject("top_p", config.top_p, "to be 0.95 or 1.0")
 

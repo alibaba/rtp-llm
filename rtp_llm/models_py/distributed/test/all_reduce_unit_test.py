@@ -832,6 +832,48 @@ class CollectiveAgreementTest(unittest.TestCase):
         self.assertLessEqual(store.wait.call_args.args[1].total_seconds(), 120)
         gpu_collective.assert_not_called()
 
+    def test_exchange_group_state_timeout_publishes_abort_for_late_peer(self):
+        from rtp_llm.models_py.distributed import collective_utils
+
+        store = torch.distributed.HashStore()
+        group = SimpleNamespace(group_name="abort_sentinel_test")
+
+        class _FailingWaitStore:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def wait(self, keys, timeout):
+                raise RuntimeError("timed out")
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        with (
+            patch.object(
+                collective_utils.dist.distributed_c10d,
+                "_get_default_store",
+                return_value=_FailingWaitStore(store),
+            ),
+            patch.object(collective_utils.dist, "get_world_size", return_value=2),
+            patch.object(collective_utils.dist, "get_rank", return_value=0),
+            self.assertRaisesRegex(RuntimeError, "timed out"),
+        ):
+            collective_utils.exchange_group_state(group, True, "probe_abort")
+
+        # Reset epoch so peer 1 joins the exact same round after rank 0 timed out.
+        collective_utils._exchange_epochs[("abort_sentinel_test", "probe_abort")] -= 1
+        with (
+            patch.object(
+                collective_utils.dist.distributed_c10d,
+                "_get_default_store",
+                return_value=store,
+            ),
+            patch.object(collective_utils.dist, "get_world_size", return_value=2),
+            patch.object(collective_utils.dist, "get_rank", return_value=1),
+            self.assertRaisesRegex(RuntimeError, "aborted by peer"),
+        ):
+            collective_utils.exchange_group_state(group, True, "probe_abort")
+
 
 if __name__ == "__main__":
     unittest.main()

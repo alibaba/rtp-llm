@@ -368,18 +368,37 @@ class DirectedRowExchange:
 
     def _agree(self, phase, payload, error=""):
         key = f"{phase}/{self.rank}"
+        decision_key = f"{phase}/decision"
         self._store.set(key, json.dumps(dict(payload=payload, error=error)).encode())
         keys = [f"{phase}/{rank}" for rank in range(self.size)]
         try:
-            self._store.wait(keys, timedelta(seconds=_TIMEOUT_SECONDS))
+            if (
+                self._store.check([decision_key])
+                and self._store.get(decision_key) == b"abort"
+            ):
+                raise RuntimeError(
+                    f"directed exchange {phase} aborted by peer timeout or failure"
+                )
+            try:
+                self._store.wait(keys, timedelta(seconds=_TIMEOUT_SECONDS))
+            except Exception:
+                try:
+                    self._store.compare_set(decision_key, "", "abort")
+                except Exception:
+                    pass
+                raise
+            if self._store.compare_set(decision_key, "", "ok") == b"abort":
+                raise RuntimeError(
+                    f"directed exchange {phase} aborted by peer timeout or failure"
+                )
             records = [json.loads(raw) for raw in self._store.multi_get(keys)]
             # The last reader can release the round's keys: every participant
             # has already copied every record before incrementing this counter.
             # No waiter reads the counter or keys after this acknowledgement.
             completed = phase + "/readers"
             if self._store.add(completed, 1) == self.size:
-                for key in (*keys, completed):
-                    self._store.delete_key(key)
+                for k in (*keys, completed, decision_key):
+                    self._store.delete_key(k)
             errors = [
                 (rank, record["error"])
                 for rank, record in enumerate(records)

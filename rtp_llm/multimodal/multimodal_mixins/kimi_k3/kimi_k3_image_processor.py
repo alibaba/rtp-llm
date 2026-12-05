@@ -8,9 +8,49 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from transformers.image_processing_utils import BaseImageProcessor, BatchFeature
 from transformers.utils import TensorType
+
+# Explicit upper bound on decoded pixel count (matches Pillow's default limit)
+# so K3 rejects decompression bombs even if global Image.MAX_IMAGE_PIXELS is unset.
+MAX_KIMI_K3_IMAGE_PIXELS = 89_478_485
+
+
+def _check_image_pixel_limit(width: int, height: int) -> None:
+    pixels = int(width) * int(height)
+    if pixels <= 0 or pixels > MAX_KIMI_K3_IMAGE_PIXELS:
+        raise ValueError(
+            f"Kimi-K3 image pixel count {pixels} ({width}x{height}) exceeds "
+            f"limit {MAX_KIMI_K3_IMAGE_PIXELS}"
+        )
+
+
+def _normalize_exif_and_16bit(image: Image.Image) -> Image.Image:
+    """Apply EXIF orientation and safely downscale 16-bit grayscale images."""
+    width, height = image.size
+    _check_image_pixel_limit(width, height)
+    transparency = image.info.get("transparency")
+    # Apply EXIF orientation only when an orientation tag is present to avoid
+    # unnecessary copies on already-canonical images.
+    exif = image.getexif() if hasattr(image, "getexif") else None
+    if exif and exif.get(274, 1) != 1:
+        image = ImageOps.exif_transpose(image)
+        if transparency is not None and "transparency" not in image.info:
+            image.info["transparency"] = transparency
+
+    if image.mode.startswith("I;16") or image.mode == "I":
+        arr = np.asarray(image)
+        if image.mode.startswith("I;16"):
+            luma = np.clip(arr >> 8, 0, 255).astype(np.uint8)
+        else:
+            luma = np.clip(arr, 0, 255).astype(np.uint8)
+        if isinstance(transparency, int):
+            alpha = np.where(arr == transparency, 0, 255).astype(np.uint8)
+            image = Image.fromarray(np.stack([luma, alpha], axis=-1), mode="LA")
+        else:
+            image = Image.fromarray(luma, mode="L")
+    return image
 
 
 def load_kimi_k3_media_config(checkpoint_path: str) -> Dict[str, Any]:
@@ -168,6 +208,7 @@ class KimiK3VisionProcessor(BaseImageProcessor):
             raise TypeError(
                 f"KimiK3VisionProcessor expects PIL.Image, got {type(image)}"
             )
+        image = _normalize_exif_and_16bit(image)
         # Keep alpha/palette transparency until the resized image is composited
         # onto K3's configured background.
         return {"type": "image", "image": image}

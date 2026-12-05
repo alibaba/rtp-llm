@@ -23,8 +23,20 @@ def exchange_group_state(group, state, tag):
     prefix = _exchange_prefix(group, tag)
     store = dist.distributed_c10d._get_default_store()
     keys = [prefix + str(rank) for rank in range(dist.get_world_size(group))]
+    decision_key = prefix + "decision"
     store.set(keys[dist.get_rank(group)], json.dumps(state).encode())
-    store.wait(keys, timedelta(seconds=120))
+    if store.check([decision_key]) and store.get(decision_key) == b"abort":
+        raise RuntimeError(f"Collective {tag} aborted by peer timeout or failure")
+    try:
+        store.wait(keys, timedelta(seconds=120))
+    except Exception:
+        try:
+            store.compare_set(decision_key, "", "abort")
+        except Exception:
+            pass
+        raise
+    if store.compare_set(decision_key, "", "ok") == b"abort":
+        raise RuntimeError(f"Collective {tag} aborted by peer timeout or failure")
     return [json.loads(store.get(key)) for key in keys]
 
 

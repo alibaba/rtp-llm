@@ -127,8 +127,6 @@ class DecodeNvfp4AllGather:
             or local_rows % 4
             or not packet.rowwise
             or gate_cols not in (0, 96)
-            or not wire.is_contiguous()
-            or wire.data_ptr() % 16
             or not self.direct.can_gather_packed(wire.numel())
         ):
             return None
@@ -138,6 +136,12 @@ class DecodeNvfp4AllGather:
             return None
         if torch.cuda.get_device_capability(wire.device) != (10, 3):
             return None
+        # Never branch collective selection on rank-local contiguity or pointer
+        # alignment, which could send ranks down different collectives and hang.
+        if not wire.is_contiguous():
+            wire = wire.contiguous()
+        if wire.data_ptr() % 16:
+            wire = wire.clone()
 
         rows = local_rows * self.group.size()
         fp4_bytes = nvfp4_packet_capacity(rows, width, rowwise=True)

@@ -414,56 +414,64 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
     }
     if (tx == 0) {
         temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+        // Sentinel indicates degenerate residual mass; fall back to target sample.
+        temp_storage.sampled_id = target_vocab_size;
     }
-    // init the first rejected token to target_vocab_size
-    temp_storage.sampled_id = target_vocab_size - 1;
     __syncthreads();
     sum_relu_q_minus_p = temp_storage.block_aggregate.value;
     DType u            = uniform_samples[row_idx * (num_speculative_tokens + 1) + min(pos + 1, num_speculative_tokens)]
               * sum_relu_q_minus_p;
 
     float aggregate_relu_q_minus_p(0);
+    if (sum_relu_q_minus_p > 0.0f) {
 #pragma unroll 2
-    for (int i = 0; i < ceil_div(target_vocab_size, BLOCK_THREADS * VEC_SIZE); ++i) {
-        q_vec.fill(0);
-        p_vec.fill(0);
-        if ((i * BLOCK_THREADS + tx) * VEC_SIZE < target_vocab_size) {
-            q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * target_vocab_size
-                            + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-            if (pos != num_speculative_tokens) {
-                // there is no draft_probs for the bonus token
-                if (draft_probs_point_mass) {
-                    synthesizePointMassProbVec<VEC_SIZE>(p_vec,
-                                                         draft_token_ids[row_idx * num_speculative_tokens + pos],
-                                                         (i * BLOCK_THREADS + tx) * VEC_SIZE);
-                } else {
-                    p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * target_vocab_size
-                                    + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        for (int i = 0; i < ceil_div(target_vocab_size, BLOCK_THREADS * VEC_SIZE); ++i) {
+            q_vec.fill(0);
+            p_vec.fill(0);
+            if ((i * BLOCK_THREADS + tx) * VEC_SIZE < target_vocab_size) {
+                q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * target_vocab_size
+                                + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+                if (pos != num_speculative_tokens) {
+                    // there is no draft_probs for the bonus token
+                    if (draft_probs_point_mass) {
+                        synthesizePointMassProbVec<VEC_SIZE>(p_vec,
+                                                             draft_token_ids[row_idx * num_speculative_tokens + pos],
+                                                             (i * BLOCK_THREADS + tx) * VEC_SIZE);
+                    } else {
+                        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * target_vocab_size
+                                        + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+                    }
                 }
             }
-        }
 
-        vec_t<float, VEC_SIZE> relu_q_minus_p_vec;
+            vec_t<float, VEC_SIZE> relu_q_minus_p_vec;
 #pragma unroll
-        for (int j = 0; j < VEC_SIZE; ++j) {
-            relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], 0);
-        }
+            for (int j = 0; j < VEC_SIZE; ++j) {
+                relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], 0);
+            }
 
-        DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
-            i,
-            target_vocab_size,
-            [&](float x) { return x > 0; },
-            u,
-            relu_q_minus_p_vec,
-            aggregate_relu_q_minus_p,
-            &temp_storage);
-        if (aggregate_relu_q_minus_p > u) {
-            break;
+            DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+                i,
+                target_vocab_size,
+                [&](float x) { return x > 0; },
+                u,
+                relu_q_minus_p_vec,
+                aggregate_relu_q_minus_p,
+                &temp_storage);
+            if (aggregate_relu_q_minus_p > u) {
+                break;
+            }
         }
     }
     __syncthreads();
     if (tx == 0) {
         int sampled_id = temp_storage.sampled_id;
+        if (sampled_id >= target_vocab_size) {
+            sampled_id = target_token_ids ?
+                             target_token_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_token_stride
+                                              + target_token_stride - 1] :
+                             (target_vocab_size - 1);
+        }
         // set the first rejected token
         output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
         // pad remaining tokens with -1

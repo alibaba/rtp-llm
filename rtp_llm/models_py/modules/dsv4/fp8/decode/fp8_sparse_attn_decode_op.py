@@ -38,8 +38,12 @@ try:
             )
 
             _FLASH_MLA_AVAILABLE = True
-except (ImportError, OSError, AttributeError, ValueError) as e:
+except (ImportError, AttributeError, ValueError) as e:
     logging.warning("[dsv4-fp8] flash_mla wheel unavailable (%s)", e)
+except OSError as e:
+    if "libcuda.so" not in str(e) and "libcuda.so" not in str(e.__cause__ or ""):
+        raise
+    logging.warning("[dsv4-fp8] flash_mla wheel unavailable without CUDA driver (%s)", e)
 
 
 class SparseAttnV4DecodeFp8Op:

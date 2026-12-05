@@ -106,6 +106,29 @@ class PageRRSparseMlaOp(SparseMlaOp):
         )
         # Retain every capture bucket's scheduler tensors across preparations.
         self._fp8_schedules = {}
+        self._validate_fp8_decode_symbols()
+
+    def _validate_fp8_decode_symbols(self) -> None:
+        """Fail fast at startup if the configured FP8 sparse decode kernel is missing."""
+        if (
+            self.workspace_owner is None
+            or not getattr(self.workspace_owner, "sfa_use_fp8", False)
+            or not torch.cuda.is_available()
+        ):
+            return
+        from rtp_llm.models_py.utils import flash_mla_legacy
+
+        required = (
+            ("flash_mla_sparse_decode_fp8_kv",)
+            if self.sfa_decode_backend == "metadata_free"
+            else ("get_mla_metadata", "flash_mla_with_kvcache")
+        )
+        missing = [name for name in required if not hasattr(flash_mla_legacy, name)]
+        if missing:
+            raise ImportError(
+                f"flash_mla_legacy is missing required FP8 sparse decode symbol(s) "
+                f"for backend={self.sfa_decode_backend!r}: {', '.join(missing)}"
+            )
 
     def _decode_fp8_backend(self):
         """Which FP8 sparse decode operator this phase runs, if any."""

@@ -162,7 +162,7 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
         store<false>(params.output, vid, out);
 #pragma unroll
         for (uint32_t rank = 0; rank < WorldSize; ++rank) {
-            store<false>(poll_base + rank * params.stride_bytes, vid, zero);
+            store<true>(poll_base + rank * params.stride_bytes, vid, zero);
         }
     }
     __syncthreads();

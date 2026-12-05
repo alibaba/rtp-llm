@@ -966,6 +966,150 @@ class KimiK3RequestContractTest(unittest.TestCase):
                     thinking=False,
                 )
 
+    def test_greedy_temperature_zero_exempts_top_p(self) -> None:
+        for top_p in (0.0, 0.5, 0.95, 1.0):
+            with self.subTest(top_p=top_p):
+                config = self.config(temperature=0.0, top_p=top_p)
+                apply_kimi_k3_request_contract(
+                    config,
+                    specified_fields={"temperature", "top_p"},
+                    thinking=False,
+                )
+                self.assertEqual(config.temperature, 0.0)
+                self.assertEqual(config.top_p, top_p)
+        with self.assertRaisesRegex(FtRuntimeException, "top_p"):
+            apply_kimi_k3_request_contract(
+                self.config(temperature=0.6, top_p=0.5),
+                specified_fields={"temperature", "top_p"},
+                thinking=False,
+            )
+
+
+class KimiK3ReviewFixRegressionTest(unittest.TestCase):
+
+    def test_default_env_config_still_uses_k3_end_think_tokens_and_reasoning_format(
+        self,
+    ) -> None:
+        from rtp_llm.openai.api_datatype import ChatCompletionTokenLogprob
+        from rtp_llm.openai.renderers.kimi_k3_renderer import (
+            K3XtmlDecoder,
+            effective_thinking_enabled,
+        )
+
+        tokenizer = ProtocolTokenizer()
+        backend = TokenSource(tokenizer)
+        # Default GenerateEnvConfig() uses think_end_tag="</think>\n\n", NOT K3's XTML transition.
+        config = SimpleNamespace(
+            generate_env_config=GenerateEnvConfig(),
+            max_seq_len=8192,
+            model_name="kimi_k31",
+            model_type="kimi_k31",
+            special_tokens=SpecialTokens(),
+            template_type=None,
+            ckpt_path="",
+            render_config=RenderConfig(),
+        )
+        endpoint = OpenaiEndpoint(
+            config,
+            PyMiscellaneousConfig(),
+            VitConfig(),
+            tokenizer,
+            backend,
+        )
+        renderer = endpoint.chat_renderer
+        self.assertIsInstance(renderer, KimiK3Renderer)
+        self.assertEqual(renderer.get_reasoning_format().tag_end, THINK_TO_RESPONSE)
+
+        req_json = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            enable_thinking=True,
+            response_format={"type": "json_object"},
+        )
+        gen_cfg = endpoint._extract_generation_config(req_json, renderer)
+        self.assertEqual(
+            gen_cfg.end_think_token_ids, tokenizer.encode(THINK_TO_RESPONSE)
+        )
+
+        req_budget_zero = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            enable_thinking=True,
+            thinking_budget=0,
+        )
+        self.assertFalse(effective_thinking_enabled(req_budget_zero))
+
+        req_forced_tool = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[TOOL],
+            tool_choice="required",
+            response_format={"type": "json_object"},
+        )
+        self.assertTrue(effective_thinking_enabled(req_forced_tool))
+
+        # Unified K3XtmlDecoder keeps logprobs atomic across "<" holdback and
+        # literal XTML-looking sequences inside response content.
+        decoder = K3XtmlDecoder(False, req_budget_zero)
+        tok = lambda s: ChatCompletionTokenLogprob(
+            token=s, logprob=-0.1, top_logprobs=[]
+        )
+        p1 = decoder.decode("hi<", [tok("hi"), tok("<")], flush=False)
+        self.assertEqual(p1.delta.content, "hi")
+        self.assertEqual([t.token for t in p1.content_logprobs], ["hi"])
+        p2 = decoder.decode(
+            "!<|open|>tools<|sep|>x",
+            [tok("!"), tok("<|open|>"), tok("tools"), tok("<|sep|>"), tok("x")],
+            flush=True,
+        )
+        self.assertEqual(p2.delta.content, "<!<|open|>tools<|sep|>x")
+        self.assertEqual(
+            "".join(t.token for t in p2.content_logprobs),
+            "<!<|open|>tools<|sep|>x",
+        )
+
+        # Streaming UTF-8 holdback drains valid prefix at is_final even without logprobs.
+        status = _KimiK3StreamStatus(req_budget_zero, thinking=False)
+        held, _ = renderer._prepare_decoded_string_for_emit(
+            status, "abc\ufffd", is_streaming=True, is_final=False
+        )
+        self.assertIsNone(held)
+        drained, _ = renderer._prepare_decoded_string_for_emit(
+            status, "abc\ufffd", is_streaming=True, is_final=True
+        )
+        self.assertEqual(drained, "abc")
+
+    def test_media_pad_mismatch_and_partial_injection_rejected(self) -> None:
+        tokenizer = ProtocolTokenizer()
+        tokenizer.vocab.append("<|media_pad|>")
+        tokenizer.ids["<|media_pad|>"] = len(tokenizer.vocab) - 1
+        tokenizer.pieces = sorted(tokenizer.ids, key=len, reverse=True)
+        backend = TokenSource(tokenizer)
+        config = SimpleNamespace(
+            generate_env_config=GenerateEnvConfig(),
+            max_seq_len=8192,
+            model_name="kimi_k31",
+            model_type="kimi_k31",
+            special_tokens=SpecialTokens(),
+            template_type=None,
+            ckpt_path="",
+            render_config=RenderConfig(),
+        )
+        endpoint = OpenaiEndpoint(
+            config,
+            PyMiscellaneousConfig(),
+            VitConfig(),
+            tokenizer,
+            backend,
+        )
+        # Partial assistant message injecting <|media_pad|> must be rejected.
+        req_partial = ChatCompletionRequest(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "bad <|media_pad|>", "partial": True},
+            ],
+            enable_thinking=False,
+        )
+        with self.assertRaisesRegex(FtRuntimeException, "media placeholder"):
+            endpoint.render_chat(req_partial)
+
 
 if __name__ == "__main__":
     unittest.main()

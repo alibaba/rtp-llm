@@ -9,13 +9,14 @@ from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
-from PIL import Image
+from PIL import Image, ImageOps
 from transformers import AutoTokenizer
 from transformers.configuration_utils import PretrainedConfig
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.multimodal.mm_error_messages import raise_mm
 from rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_image_processor import (
+    MAX_KIMI_K3_IMAGE_PIXELS,
     KimiK3VisionProcessor,
 )
 from rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_moonvit import (
@@ -279,6 +280,19 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
         data = BytesIO(data.getbuffer())
         try:
             with Image.open(data) as image:
+                width, height = image.size
+                if width * height <= 0 or width * height > MAX_KIMI_K3_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Kimi-K3 image pixel count {width * height} ({width}x{height}) "
+                        f"exceeds limit {MAX_KIMI_K3_IMAGE_PIXELS}"
+                    )
+                transparency = image.info.get("transparency")
+                exif = image.getexif() if hasattr(image, "getexif") else None
+                if exif and exif.get(274, 1) != 1:
+                    transposed = ImageOps.exif_transpose(image)
+                    if transparency is not None and "transparency" not in transposed.info:
+                        transposed.info["transparency"] = transparency
+                    return transposed
                 if image.format in ("HEIF", "HEIC"):
                     return Image.frombytes(image.mode, image.size, image.tobytes())
                 return image.copy()
@@ -288,10 +302,9 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
                 f"Failed to open Kimi K3 image: {exc}",
             ) from exc
 
-    @torch.inference_mode()
-    def image_embedding(self, images: List[Image.Image]) -> List[torch.Tensor]:
-        if not images:
-            return []
+    def _image_embedding_microbatch(
+        self, images: List[Image.Image]
+    ) -> List[torch.Tensor]:
         medias = [{"type": "image", "image": image} for image in images]
         processed = self.image_processor.preprocess(medias, return_tensors="pt")
         pixel_values = processed["pixel_values"]
@@ -309,6 +322,37 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
         grid_thws = processed["grid_thws"]
         vision_outputs = self.vision_tower(pixel_values, grid_thws)
         return mm_projector_forward(self.mm_projector, vision_outputs)
+
+    @torch.inference_mode()
+    def image_embedding(self, images: List[Image.Image]) -> List[torch.Tensor]:
+        if not images:
+            return []
+        if len(images) == 1 or not hasattr(
+            self.image_processor, "max_padded_patch_count"
+        ):
+            return self._image_embedding_microbatch(images)
+
+        # Cap per-forward ViT memory by splitting large multi-image batches
+        # into patch-budgeted micro-batches (always admitting >= 1 image).
+        patch_budget = self.image_processor.max_padded_patch_count()
+        patch_size = int(self.image_processor.media_proc_cfg["patch_size"])
+        results: List[torch.Tensor] = []
+        batch: List[Image.Image] = []
+        batch_patches = 0
+        for image in images:
+            resize_cfg = self.image_processor._resize_config(image)
+            img_patches = (
+                (resize_cfg["new_height"] + resize_cfg["pad_height"]) // patch_size
+            ) * ((resize_cfg["new_width"] + resize_cfg["pad_width"]) // patch_size)
+            if batch and batch_patches + img_patches > patch_budget:
+                results.extend(self._image_embedding_microbatch(batch))
+                batch = []
+                batch_patches = 0
+            batch.append(image)
+            batch_patches += img_patches
+        if batch:
+            results.extend(self._image_embedding_microbatch(batch))
+        return results
 
     _TEXT_EMBEDDING_KEY = "language_model.model.embed_tokens.weight"
 

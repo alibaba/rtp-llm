@@ -101,25 +101,45 @@ __device__ __forceinline__ void load_vector(Vector& v, const void* base, uint32_
     }
 }
 
+template<bool Peer = false>
 __device__ __forceinline__ void store_vector(void* base, uint32_t index, const Vector& v) {
     void* ptr = static_cast<uint8_t*>(base) + int64_t(index) * 16;
-    asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
-                 :
-                 : "r"(v.words[0]), "r"(v.words[1]), "r"(v.words[2]), "r"(v.words[3]), "l"(ptr));
+    if constexpr (Peer) {
+        asm volatile("st.relaxed.sys.global.v4.b32 [%4], {%0, %1, %2, %3};"
+                     :
+                     : "r"(v.words[0]), "r"(v.words[1]), "r"(v.words[2]), "r"(v.words[3]), "l"(ptr)
+                     : "memory");
+    } else {
+        asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
+                     :
+                     : "r"(v.words[0]), "r"(v.words[1]), "r"(v.words[2]), "r"(v.words[3]), "l"(ptr));
+    }
 }
 
+template<bool Sys = false>
 __device__ __forceinline__ void multicast_vector(void* base, uint32_t index, const Vector& v) {
 #if __CUDA_ARCH__ >= 900
     void* ptr = static_cast<uint8_t*>(base) + int64_t(index) * 16;
     // PTX's v4.f32 store transports raw bits; these are bitcasts, not FP
     // conversions, including for FP8 payload bytes and packed scale words.
-    asm volatile("multimem.st.weak.global.v4.f32 [%4], {%0, %1, %2, %3};"
-                 :
-                 : "f"(__uint_as_float(v.words[0])),
-                   "f"(__uint_as_float(v.words[1])),
-                   "f"(__uint_as_float(v.words[2])),
-                   "f"(__uint_as_float(v.words[3])),
-                   "l"(ptr));
+    if constexpr (Sys) {
+        asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
+                     :
+                     : "f"(__uint_as_float(v.words[0])),
+                       "f"(__uint_as_float(v.words[1])),
+                       "f"(__uint_as_float(v.words[2])),
+                       "f"(__uint_as_float(v.words[3])),
+                       "l"(ptr)
+                     : "memory");
+    } else {
+        asm volatile("multimem.st.weak.global.v4.f32 [%4], {%0, %1, %2, %3};"
+                     :
+                     : "f"(__uint_as_float(v.words[0])),
+                       "f"(__uint_as_float(v.words[1])),
+                       "f"(__uint_as_float(v.words[2])),
+                       "f"(__uint_as_float(v.words[3])),
+                       "l"(ptr));
+    }
 #else
     asm volatile("trap;");
 #endif
@@ -223,7 +243,7 @@ __global__ void all_gather_staging_kernel(const __grid_constant__ Params p) {
             if (value.words[j] == 0)
                 value.words[j] = 0x8000u;
         }
-        multicast_vector(producer, vid, value);
+        multicast_vector<true>(producer, vid, value);
     }
     trigger_dependents();
 
@@ -241,7 +261,7 @@ __global__ void all_gather_staging_kernel(const __grid_constant__ Params p) {
                 check_collective_poll_timeout(poll_start, polls);
         } while (value.words[0] == 0 || value.words[1] == 0 || value.words[2] == 0 || value.words[3] == 0);
         store_vector(p.output, vid, value);
-        store_vector(src, local_vid, zero);
+        store_vector<true>(src, local_vid, zero);
     }
     __syncthreads();
     if (threadIdx.x == 0)
@@ -277,7 +297,7 @@ __global__ void all_gather_fp8_staging_kernel(const __grid_constant__ Params p) 
                 meta |= (value.words[j] >> 31) << j;
                 value.words[j] |= 0x80000000u;
             }
-            multicast_vector(producer, vid, value);
+            multicast_vector<true>(producer, vid, value);
             multicast_word(producer_meta + vid, meta);
         }
     }
@@ -322,7 +342,7 @@ __global__ void all_gather_fp8_staging_kernel(const __grid_constant__ Params p) 
         }
         // Reclaim payload AND metadata locally. The other phase protects a
         // peer still draining this round; PDL waits order local invocations.
-        store_vector(src, vid, zero);
+        store_vector<true>(src, vid, zero);
         asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(src_meta + vid), "r"(0u) : "memory");
     }
     __syncthreads();

@@ -48,7 +48,12 @@ class KimiK3RopeTest(unittest.TestCase):
         )
 
         torch.manual_seed(11)
-        for length, heads, width in ((1, 1, 8), (64, 12, 128), (257, 5, 64)):
+        for length, heads, width in (
+            (1, 1, 8),
+            (64, 12, 72),
+            (64, 12, 128),
+            (257, 5, 64),
+        ):
             with self.subTest(shape=(length, heads, width)):
                 q = torch.randn(
                     length, heads, width, device="cuda", dtype=torch.bfloat16
