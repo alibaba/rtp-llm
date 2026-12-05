@@ -2037,6 +2037,15 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         self._engine_core = engine_core
         self._enable_pp_kv_block_hashing(engine_core)
         _execution_timing_probe.bind_engine_loop_audit(self, engine_core)
+        try:
+            from .WorkerGapProbe import install as install_worker_gap_probe
+
+            install_worker_gap_probe(
+                self, engine_core, _execution_timing_probe._AsyncDiagnosticEmitter
+            )
+        except Exception as error:
+            self._worker_gap_probe_install_error = type(error).__name__
+
         if self._native_ingress:
             from .VLLMExecutionGeometry import capture_execution_policy
 
