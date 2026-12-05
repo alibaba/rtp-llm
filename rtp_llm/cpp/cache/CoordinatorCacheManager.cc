@@ -2453,6 +2453,7 @@ bool CoordinatorCacheManager::doInit() {
                               group_id);
             return false;
         }
+        pool_config.init_fill_byte = init_fill_byte_;
         const auto tag        = group.tag;
         const auto group_type = group.policy.group_type;
         appendPoolSummary(pool_summary, has_pool, group_id, tag, group_type, pool_config);

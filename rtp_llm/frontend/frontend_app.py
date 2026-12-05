@@ -25,6 +25,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, StreamingResponse
+from pydantic import BaseModel, StrictInt
 from typing_extensions import override
 from uvicorn import Config, Server
 from uvicorn.loops.auto import auto_loop_setup
@@ -69,6 +70,11 @@ from rtp_llm.utils.version_info import VersionInfo
 MAX_INCOMPLETE_EVENT_SIZE = 1024 * 1024
 
 STARTUP_WARMUP_HEALTH_GATE_FILE_ENV = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE"
+SYNTHETIC_KV_CACHE_AUTH_HEADER = "X-RTP-LLM-Synthetic-KV-Cache-Token"
+
+
+class _InsertKVCacheRequest(BaseModel):
+    token_ids: List[StrictInt]
 
 
 def _pre_stop_drain_seconds(
@@ -419,6 +425,7 @@ class GracefulShutdownServer(Server):
 
 class FrontendApp(object):
     _on_ready: Optional[Callable[[], None]] = None
+    py_env_configs: Optional[PyEnvConfigs] = None
 
     def __init__(
         self,
@@ -648,6 +655,20 @@ class FrontendApp(object):
                 )
             )
         )
+        # Dedicated opt-in perf-test switch (default false) + mandatory secret
+        # token. Disabled instances return 404 without forwarding RPCs.
+        synthetic_kv_cache_enabled = self.py_env_configs is not None and bool(
+            self.py_env_configs.kv_cache_config.enable_synthetic_kv_cache
+        )
+        synthetic_kv_cache_auth_token = (
+            str(self.py_env_configs.kv_cache_config.synthetic_kv_cache_auth_token)
+            if self.py_env_configs is not None
+            else ""
+        )
+        if synthetic_kv_cache_enabled and not synthetic_kv_cache_auth_token:
+            raise ValueError(
+                "synthetic_kv_cache_auth_token is required when enable_synthetic_kv_cache is enabled"
+            )
 
         @app.on_event("startup")
         async def startup():
@@ -1052,6 +1073,57 @@ class FrontendApp(object):
         ):
             check_not_draining(request)
             result = await self.grpc_client.post_request("update_scheduler_info", req)
+            return result
+
+        # Dedicated perf-test-only endpoint gated by enable_synthetic_kv_cache
+        # and synthetic_kv_cache_auth_token on both frontend (404/401) and
+        # backend (LocalRpcServer / KVCacheManager, local DEVICE cache only).
+        @app.post("/insert_kv_cache")
+        async def insert_kv_cache(req: _InsertKVCacheRequest, request: Request):
+            check_not_draining(request)
+            if not synthetic_kv_cache_enabled:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+            supplied_token = (
+                request.headers[SYNTHETIC_KV_CACHE_AUTH_HEADER]
+                if SYNTHETIC_KV_CACHE_AUTH_HEADER in request.headers
+                else ""
+            )
+            if not secrets.compare_digest(
+                supplied_token.encode("utf-8"),
+                synthetic_kv_cache_auth_token.encode("utf-8"),
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="insert_kv_cache authentication failed",
+                )
+            if not req.token_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="token_ids must be non-empty",
+                )
+            result = await self.grpc_client.post_request(
+                "insert_kv_cache",
+                {
+                    "token_ids": req.token_ids,
+                    "auth_token": synthetic_kv_cache_auth_token,
+                },
+            )
+            if "error" in result or "status" not in result or result["status"] != "ok":
+                http_status = (
+                    int(result["http_status"])
+                    if "http_status" in result
+                    else status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
+                error_msg = (
+                    result["error"] if "error" in result else "insert_kv_cache failed"
+                )
+                return ORJSONResponse(
+                    status_code=http_status,
+                    content={
+                        "status": "error",
+                        "error": error_msg,
+                    },
+                )
             return result
 
         @app.post("/chat/render")

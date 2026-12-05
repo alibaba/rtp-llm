@@ -13,6 +13,15 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import RpcServiceStu
 from rtp_llm.metrics import AccMetrics, GaugeMetrics, kmonitor
 from rtp_llm.utils.time_util import Timer
 
+_GRPC_STATUS_TO_HTTP = {
+    grpc.StatusCode.INVALID_ARGUMENT: 400,
+    grpc.StatusCode.UNAUTHENTICATED: 401,
+    grpc.StatusCode.PERMISSION_DENIED: 403,
+    grpc.StatusCode.FAILED_PRECONDITION: 412,
+    grpc.StatusCode.UNIMPLEMENTED: 501,
+    grpc.StatusCode.RESOURCE_EXHAUSTED: 507,
+}
+
 
 class GrpcClientWrapper:
     """Wrapper for direct gRPC calls"""
@@ -295,6 +304,61 @@ class GrpcClientWrapper:
             logging.error(f"Update scheduler info failed: {e}")
             return {"error": f"Failed to update scheduler info: {str(e)}"}
 
+    async def insert_kv_cache(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert synthetic KV cache entries for token_ids on the local engine"""
+        try:
+            if type(req) is not dict:
+                return {
+                    "error": "Request body must be a JSON object",
+                    "http_status": 400,
+                }
+            token_ids = req["token_ids"] if "token_ids" in req else None
+            if (
+                type(token_ids) is not list
+                or not token_ids
+                or any(type(t) is not int for t in token_ids)
+            ):
+                return {
+                    "error": "token_ids must be a non-empty list of integers",
+                    "http_status": 400,
+                }
+
+            auth_token = req["auth_token"] if "auth_token" in req else ""
+            if type(auth_token) is not str:
+                return {
+                    "error": "auth_token must be a string",
+                    "http_status": 400,
+                }
+
+            await self._ensure_connection()
+            insert_req = pb2.InsertKVCacheRequestPB(
+                token_ids=token_ids,
+                auth_token=auth_token,
+            )
+            response = await self.stub.InsertKVCache(insert_req)
+            return {
+                "status": "ok",
+                "inserted_tokens": int(response.inserted_tokens),
+                "inserted_blocks": int(response.inserted_blocks),
+                "already_cached_tokens": int(response.already_cached_tokens),
+            }
+        except grpc.aio.AioRpcError as e:
+            logging.error(f"Insert KV cache failed: {e}")
+            code = e.code()
+            http_status = (
+                _GRPC_STATUS_TO_HTTP[code] if code in _GRPC_STATUS_TO_HTTP else 500
+            )
+            return {
+                "error": f"Failed to insert KV cache: {e.details() or str(e)}",
+                "http_status": http_status,
+            }
+        except Exception as e:
+            logging.error(f"Insert KV cache failed: {e}")
+            return {
+                "error": f"Failed to insert KV cache: {str(e)}",
+                "http_status": 500,
+            }
+
     async def post_request(self, uri: str, req: Dict[str, Any]) -> Dict[str, Any]:
         """Generic POST request handler - routes to appropriate method based on URI"""
         try:
@@ -312,6 +376,8 @@ class GrpcClientWrapper:
                 return await self.dump_torch_allocator(req)
             elif uri == "update_scheduler_info":
                 return await self.update_scheduler_info(req)
+            elif uri == "insert_kv_cache":
+                return await self.insert_kv_cache(req)
             else:
                 # Default case - return empty success
                 return {"status": "ok"}

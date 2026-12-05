@@ -657,6 +657,28 @@ bool DeviceBlockPool::init() {
         initializeCacheBuffer();
         initializeLayerMappings();
         initializeLayoutStrategies();
+        if (cfg.init_fill_byte.has_value()) {
+            // Apply after initializeLayoutStrategies() because MemoryLayoutStrategy::init()
+            // clears KV tensors to 0 while keeping FP8 scale tensors initialized to 1.0.
+            const int64_t fill_val = static_cast<int64_t>(*cfg.init_fill_byte);
+            for (const auto& layout_cfg : cfg.memory_layouts) {
+                cache_aligned_buffer_
+                    .narrow(0,
+                            static_cast<int64_t>(layout_cfg.kv_cache_offset_bytes),
+                            static_cast<int64_t>(layout_cfg.kv_block_pool_size_bytes))
+                    .fill_(fill_val);
+                if (layout_cfg.hasScale() && layout_cfg.dtype != rtp_llm::TYPE_FP8_E4M3) {
+                    cache_aligned_buffer_
+                        .narrow(0,
+                                static_cast<int64_t>(layout_cfg.kv_scale_offset_bytes),
+                                static_cast<int64_t>(layout_cfg.kv_scale_pool_size_bytes))
+                        .fill_(fill_val);
+                }
+            }
+            if (cache_aligned_buffer_.is_cuda()) {
+                torch::cuda::synchronize(cache_aligned_buffer_.get_device());
+            }
+        }
     }
 
     markInitialized();

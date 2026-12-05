@@ -544,6 +544,13 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     parsed_args = parser.parse_args(args)
     py_env_configs.server_config.validate_allocator_dump_config()
     kv_cache_config = py_env_configs.kv_cache_config
+    if (
+        kv_cache_config.enable_synthetic_kv_cache
+        and not kv_cache_config.synthetic_kv_cache_auth_token
+    ):
+        raise ValueError(
+            "synthetic_kv_cache_auth_token is required when enable_synthetic_kv_cache is enabled"
+        )
     server_address, vipserver_domain = normalize_kvcm_address(
         kv_cache_config.kvcm_server_address
     )

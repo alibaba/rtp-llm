@@ -246,10 +246,24 @@ public:
         return health;
     }
 
-    ErrorInfo health;
-    int cache_reads{0};
+    absl::StatusOr<InsertKVCacheResult> insertKVCache(const std::vector<int32_t>& token_ids,
+                                                      const std::string&          auth_token) override {
+        last_inserted_token_ids  = token_ids;
+        last_inserted_auth_token = auth_token;
+        if (!insert_kv_cache_status.ok()) {
+            return insert_kv_cache_status;
+        }
+        return insert_kv_cache_result;
+    }
+
+    ErrorInfo                      health;
+    int                            cache_reads{0};
     std::vector<GenerateStreamPtr> streams;
     KVCacheInfo                    cache_status;
+    std::vector<int32_t>           last_inserted_token_ids;
+    std::string                    last_inserted_auth_token;
+    absl::Status                   insert_kv_cache_status = absl::OkStatus();
+    InsertKVCacheResult            insert_kv_cache_result;
 
 private:
     EngineFailureMode mode_;
@@ -718,32 +732,34 @@ TEST(LocalRpcServerTest, StopBeforeEngineInitializationIsSafe) {
 TEST(LocalRpcServerTest, DeviceHealthReachesHealthWorkerAndCacheProbes) {
     class HealthStatusServer: public TestLocalRpcServer {
     public:
-        EngineScheduleInfo getEngineScheduleInfo(int64_t) override { return {}; }
+        EngineScheduleInfo getEngineScheduleInfo(int64_t) override {
+            return {};
+        }
     };
     for (const bool healthy : {true, false}) {
         SCOPED_TRACE(healthy);
         HealthStatusServer server;
-        auto engine = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+        auto               engine = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
         if (!healthy) {
             engine->health = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "device unavailable");
         }
         server.setEngineForTest(engine);
-        grpc::ServerContext context;
-        EmptyPB empty;
+        grpc::ServerContext   context;
+        EmptyPB               empty;
         CheckHealthResponsePB health_response;
-        auto health_status = server.CheckHealth(&context, &empty, &health_response);
+        auto                  health_status = server.CheckHealth(&context, &empty, &health_response);
         EXPECT_EQ(health_status.ok(), healthy);
         EXPECT_EQ(health_response.health(), healthy ? "OK" : "UNHEALTHY");
         if (!healthy) {
             EXPECT_EQ(health_status.error_code(), grpc::StatusCode::UNAVAILABLE);
         }
         StatusVersionPB version;
-        WorkerStatusPB worker;
+        WorkerStatusPB  worker;
         EXPECT_TRUE(server.GetWorkerStatus(&context, &version, &worker).ok());
         EXPECT_EQ(worker.alive(), healthy);
         CacheVersionPB cache_version;
-        CacheStatusPB cache;
-        auto cache_status = server.GetCacheStatus(&context, &cache_version, &cache);
+        CacheStatusPB  cache;
+        auto           cache_status = server.GetCacheStatus(&context, &cache_version, &cache);
         EXPECT_EQ(cache_status.ok(), healthy);
         if (!healthy) {
             EXPECT_EQ(cache_status.error_code(), grpc::StatusCode::UNAVAILABLE);
@@ -1076,7 +1092,7 @@ TEST(LocalRpcServerTest, AllocatorDumpBroadcastReachesAllTpOrPpRanks) {
         std::array<std::atomic<int>, 2>                         dump_calls{0, 0};
         std::array<std::unique_ptr<AllocatorDumpRpcService>, 2> services;
         std::array<std::unique_ptr<grpc::Server>, 2>            rpc_servers;
-        autil::ScopeGuard shutdown_servers([&] {
+        autil::ScopeGuard                                       shutdown_servers([&] {
             for (auto& server : rpc_servers) {
                 if (server) {
                     server->Shutdown();
@@ -1084,7 +1100,7 @@ TEST(LocalRpcServerTest, AllocatorDumpBroadcastReachesAllTpOrPpRanks) {
                 }
             }
         });
-        std::vector<std::string> worker_addrs;
+        std::vector<std::string>                                worker_addrs;
         for (int rank = 0; rank < 2; ++rank) {
             auto& worker = workers[rank];
             worker.configureAllocatorDump(true, "secret");
@@ -1097,7 +1113,7 @@ TEST(LocalRpcServerTest, AllocatorDumpBroadcastReachesAllTpOrPpRanks) {
                 result.set_success(true);
                 return result;
             });
-            services[rank] = std::make_unique<AllocatorDumpRpcService>(worker);
+            services[rank]           = std::make_unique<AllocatorDumpRpcService>(worker);
             int                 port = 0;
             grpc::ServerBuilder builder;
             builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -1438,7 +1454,7 @@ TEST(RpcErrorCodeTest, CaptureBackpressureRoundTripsDeclaredRpcEnum) {
 
 TEST(LocalRpcServerTest, CaptureBackpressureSingleGrpcDetailsPreserveNativeCode) {
     TestLocalRpcServer server;
-    const auto status = server.serializeErrorMsg(
+    const auto         status = server.serializeErrorMsg(
         "capture", ErrorInfo(ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "capture admission full"));
 
     EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
@@ -1854,7 +1870,7 @@ TEST(LocalRpcServerTest, PollKeepsTerminalLogitsWhenSelectionCannotMatch) {
         model.vocab_size  = 16;
         ResourceContext resources;
         resources.role_type = RoleType::DECODE;
-        auto normal = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resources, nullptr);
+        auto normal         = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resources, nullptr);
         normal->generate_status_->status.store(StreamState::RUNNING);
 
         const auto logits = torch::zeros({1, 16});
@@ -1868,8 +1884,8 @@ TEST(LocalRpcServerTest, PollKeepsTerminalLogitsWhenSelectionCannotMatch) {
         }
 
         ASSERT_TRUE(normal->hasEvent(StreamEvents::GenerateDone));
-        TestLocalRpcServer             server;
-        RecordingWriter                writer;
+        TestLocalRpcServer              server;
+        RecordingWriter                 writer;
         std::shared_ptr<GenerateStream> stream = normal;
         ASSERT_TRUE(server.poll(&writer, stream).ok());
         ASSERT_EQ(writer.outputs_.size(), 1u);
@@ -1995,6 +2011,49 @@ TEST(LocalRpcServerTest, TerminalRpcPackingIsOutsideStreamLockAndCancellationSto
             EXPECT_EQ(output.output_ids().int32_data(), std::string("\x07\0\0\0", 4));
         }
     }
+}
+
+TEST_F(WorkerStatusRpcTest, InsertKVCacheRespectsGateAuthAndForwardsTokens) {
+    grpc::ServerContext    context;
+    InsertKVCacheRequestPB request;
+    request.add_token_ids(11);
+    request.add_token_ids(22);
+    request.add_token_ids(33);
+    request.add_token_ids(44);
+    InsertKVCacheResponsePB response;
+
+    // Default disabled switch must reject with PERMISSION_DENIED.
+    server_.maga_init_params_.kv_cache_config.enable_synthetic_kv_cache = false;
+    auto gated_status = server_.InsertKVCache(&context, &request, &response);
+    EXPECT_EQ(gated_status.error_code(), grpc::StatusCode::PERMISSION_DENIED);
+    EXPECT_TRUE(engine_->last_inserted_token_ids.empty());
+
+    // Enabled switch with missing or wrong token must reject with UNAUTHENTICATED.
+    server_.maga_init_params_.kv_cache_config.enable_synthetic_kv_cache     = true;
+    server_.maga_init_params_.kv_cache_config.synthetic_kv_cache_auth_token = "rpc-secret";
+    auto missing_auth_status = server_.InsertKVCache(&context, &request, &response);
+    EXPECT_EQ(missing_auth_status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
+    EXPECT_TRUE(engine_->last_inserted_token_ids.empty());
+
+    request.set_auth_token("wrong-secret");
+    auto wrong_auth_status = server_.InsertKVCache(&context, &request, &response);
+    EXPECT_EQ(wrong_auth_status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
+    EXPECT_TRUE(engine_->last_inserted_token_ids.empty());
+
+    // Valid token forwards both token_ids and auth_token.
+    request.set_auth_token("rpc-secret");
+    engine_->insert_kv_cache_result = InsertKVCacheResult{4, 1, 0};
+    auto ok_status                  = server_.InsertKVCache(&context, &request, &response);
+    ASSERT_TRUE(ok_status.ok()) << ok_status.error_message();
+    EXPECT_EQ(engine_->last_inserted_token_ids, (std::vector<int32_t>{11, 22, 33, 44}));
+    EXPECT_EQ(engine_->last_inserted_auth_token, "rpc-secret");
+    EXPECT_EQ(response.inserted_tokens(), 4);
+    EXPECT_EQ(response.inserted_blocks(), 1);
+    EXPECT_EQ(response.already_cached_tokens(), 0);
+
+    engine_->insert_kv_cache_status = absl::ResourceExhaustedError("out of blocks");
+    auto oom_status                 = server_.InsertKVCache(&context, &request, &response);
+    EXPECT_EQ(oom_status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
 }
 
 }  // namespace rtp_llm

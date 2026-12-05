@@ -271,6 +271,11 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                             "allocator dump authentication token is required when enabled");
     }
+    if (maga_init_params_.kv_cache_config.enable_synthetic_kv_cache
+        && maga_init_params_.kv_cache_config.synthetic_kv_cache_auth_token.empty()) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "synthetic KV cache authentication token is required when enabled");
+    }
     RTP_LLM_LOG_INFO("LocalRpcServer aux_string %s", maga_init_params_.misc_config.aux_string.c_str());
     propose_maga_init_params_ = propose_params.get();
 
@@ -313,8 +318,8 @@ void LocalRpcServer::updateRuntimeEndpoints(const RuntimeConfig& runtime_config)
     if (services_started_) {
         RTP_LLM_FAIL("runtime endpoints can only be updated before services start");
     }
-    engine_->resourceContext().cache_manager->updateRuntimeEndpoints(
-        runtime_config, autil::EnvUtil::getEnv("RequestedIP", ""));
+    engine_->resourceContext().cache_manager->updateRuntimeEndpoints(runtime_config,
+                                                                     autil::EnvUtil::getEnv("RequestedIP", ""));
     maga_init_params_.runtime_config.worker_addrs      = runtime_config.worker_addrs;
     maga_init_params_.runtime_config.worker_grpc_addrs = runtime_config.worker_grpc_addrs;
 }
@@ -1349,6 +1354,56 @@ grpc::Status LocalRpcServer::UpdateSchedulerInfo(grpc::ServerContext*           
     const auto        status         = engine_->getScheduler().updateSchedulerInfo(scheduler_info);
     return status.ok() ? grpc::Status::OK :
                          grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, std::string(status.message()));
+}
+
+grpc::Status LocalRpcServer::InsertKVCache(grpc::ServerContext*          context,
+                                           const InsertKVCacheRequestPB* request,
+                                           InsertKVCacheResponsePB*      response) {
+    RTP_LLM_PROFILE_FUNCTION();
+    const auto& kv_cache_config = maga_init_params_.kv_cache_config;
+    if (!kv_cache_config.enable_synthetic_kv_cache) {
+        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "InsertKVCache requires enable_synthetic_kv_cache");
+    }
+    if (kv_cache_config.synthetic_kv_cache_auth_token.empty()
+        || !constantTimeEquals(request->auth_token(), kv_cache_config.synthetic_kv_cache_auth_token)) {
+        return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "InsertKVCache authentication failed");
+    }
+    if (!engine_) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Engine is not initialized");
+    }
+    std::vector<int32_t> token_ids(request->token_ids().begin(), request->token_ids().end());
+    auto                 result_or = engine_->insertKVCache(token_ids, request->auth_token());
+    if (!result_or.ok()) {
+        const auto&      status = result_or.status();
+        grpc::StatusCode code   = grpc::StatusCode::INTERNAL;
+        switch (status.code()) {
+            case absl::StatusCode::kInvalidArgument:
+                code = grpc::StatusCode::INVALID_ARGUMENT;
+                break;
+            case absl::StatusCode::kPermissionDenied:
+                code = grpc::StatusCode::PERMISSION_DENIED;
+                break;
+            case absl::StatusCode::kUnauthenticated:
+                code = grpc::StatusCode::UNAUTHENTICATED;
+                break;
+            case absl::StatusCode::kFailedPrecondition:
+                code = grpc::StatusCode::FAILED_PRECONDITION;
+                break;
+            case absl::StatusCode::kResourceExhausted:
+                code = grpc::StatusCode::RESOURCE_EXHAUSTED;
+                break;
+            case absl::StatusCode::kUnimplemented:
+                code = grpc::StatusCode::UNIMPLEMENTED;
+                break;
+            default:
+                break;
+        }
+        return grpc::Status(code, std::string(status.message()));
+    }
+    response->set_inserted_tokens(static_cast<int64_t>(result_or->inserted_tokens));
+    response->set_inserted_blocks(static_cast<int64_t>(result_or->inserted_blocks));
+    response->set_already_cached_tokens(static_cast<int64_t>(result_or->already_cached_tokens));
+    return grpc::Status::OK;
 }
 
 grpc::Status

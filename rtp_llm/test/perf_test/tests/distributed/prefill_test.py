@@ -27,8 +27,10 @@ from rtp_llm.test.perf_test.tests.support.prefill import (
 
 def external_plan(root):
     path = Path(prefill_external_write_prefill_config(root))
+    raw = json.loads(path.read_text())
+    raw["workload"]["synthetic_cache_reuse"] = False
     return plan_from_source(
-        json.loads(path.read_text()),
+        raw,
         source_dir=path.parent,
         result_directory=str(root / "run"),
     )

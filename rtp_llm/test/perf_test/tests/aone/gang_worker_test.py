@@ -265,6 +265,12 @@ class GangWorkerTest(unittest.TestCase):
             }
 
         client.request.side_effect = request
+        client.insert_kv_cache.side_effect = lambda token_ids: {
+            "status": "ok",
+            "inserted_tokens": len(token_ids),
+            "inserted_blocks": 1 if token_ids else 0,
+            "already_cached_tokens": 0,
+        }
         session = SimpleNamespace(client=client, close=Mock())
         output = self.root / "prefill"
         with patch(

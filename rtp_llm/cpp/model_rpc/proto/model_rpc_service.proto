@@ -562,6 +562,17 @@ message UpdateSchedulerInfoRequestPB {
     string scheduler_info = 1;
 }
 
+message InsertKVCacheRequestPB {
+    repeated int32 token_ids = 1;
+    string auth_token = 2;
+}
+
+message InsertKVCacheResponsePB {
+    int64 inserted_tokens = 1;
+    int64 inserted_blocks = 2;
+    int64 already_cached_tokens = 3;
+}
+
 message SetLogLevelRequestPB {
     string log_level = 1;
 }
@@ -1432,6 +1443,7 @@ service RpcService {
     rpc DumpTorchAllocator(TorchAllocatorDumpRequestPB) returns (TorchAllocatorDumpResponsePB);
     rpc DumpTorchAllocatorInternal(TorchAllocatorDumpRequestPB) returns (TorchAllocatorDumpResultPB);
     rpc UpdateSchedulerInfo(UpdateSchedulerInfoRequestPB) returns (EmptyPB);
+    rpc InsertKVCache(InsertKVCacheRequestPB) returns (InsertKVCacheResponsePB);
 
     rpc UpdateWeights(UpdateWeightsRequestPB) returns (EmptyPB);
 
