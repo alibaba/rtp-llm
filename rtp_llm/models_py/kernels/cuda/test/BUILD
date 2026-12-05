@@ -164,3 +164,21 @@ cuda13_sm100_py_test(
     ],
     only_x86 = True,
 )
+
+cuda13_sm100_py_test(
+    name = "rmsnorm_sigmoid_gate_fp8_test",
+    srcs = ["rmsnorm_sigmoid_gate_fp8_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:triton",
+    ],
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "sigmoid_mul_fp8_test",
+    srcs = ["sigmoid_mul_fp8_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:triton",
+    ],
+    only_x86 = True,
+)

@@ -7,6 +7,7 @@
 #include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <cub/block/block_reduce.cuh>
 
@@ -469,6 +470,870 @@ void per_token_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
         }
         return true;
     });
+}
+
+namespace {
+
+__device__ __forceinline__ float fast_sigmoid_f32(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
+template<bool kAligned>
+__device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* ptr, float (&dst)[4]) {
+    if constexpr (kAligned) {
+        const uint2          v  = *reinterpret_cast<const uint2*>(ptr);
+        const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
+        const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
+        const float2         f0 = __bfloat1622float2(p0);
+        const float2         f1 = __bfloat1622float2(p1);
+        dst[0]                  = f0.x;
+        dst[1]                  = f0.y;
+        dst[2]                  = f1.x;
+        dst[3]                  = f1.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dst[i] = __bfloat162float(ptr[i]);
+        }
+    }
+}
+
+template<bool kAligned, bool kStream = false>
+__device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* ptr, float (&dst)[8]) {
+    if constexpr (kAligned) {
+        const uint4          v  = kStream ? __ldcs(reinterpret_cast<const uint4*>(ptr))
+                                          : __ldg(reinterpret_cast<const uint4*>(ptr));
+        const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
+        const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
+        const __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(&v.z);
+        const __nv_bfloat162 p3 = *reinterpret_cast<const __nv_bfloat162*>(&v.w);
+        const float2         f0 = __bfloat1622float2(p0);
+        const float2         f1 = __bfloat1622float2(p1);
+        const float2         f2 = __bfloat1622float2(p2);
+        const float2         f3 = __bfloat1622float2(p3);
+        dst[0]                  = f0.x;
+        dst[1]                  = f0.y;
+        dst[2]                  = f1.x;
+        dst[3]                  = f1.y;
+        dst[4]                  = f2.x;
+        dst[5]                  = f2.y;
+        dst[6]                  = f3.x;
+        dst[7]                  = f3.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = __bfloat162float(ptr[i]);
+        }
+    }
+}
+
+// Match IEEE754 signed zero for masked-out rows: (+0.0f) * weight[d] * 0.5f preserves weight sign bit.
+template<bool kAligned>
+__device__ __forceinline__ uint32_t signed_zero_fp8x4_from_weight(const __nv_bfloat16* w_ptr) {
+    if constexpr (kAligned) {
+        const uint2    w  = *reinterpret_cast<const uint2*>(w_ptr);
+        const uint32_t w0 = w.x;
+        const uint32_t w1 = w.y;
+        return ((w0 >> 8) & 0x80u) | ((w0 >> 16) & 0x8000u) | ((w1 << 8) & 0x800000u) | (w1 & 0x80000000u);
+    } else {
+        uint32_t z = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t sign = (static_cast<uint32_t>(__bfloat16_as_ushort(w_ptr[i])) >> 8) & 0x80u;
+            z |= (sign << (i * 8));
+        }
+        return z;
+    }
+}
+
+__device__ __forceinline__ void compute_ue8m0_exp_and_inv_scale(float amax, uint32_t& exp_u, float& inv_scale) {
+    // Exact division by 448.0f (1 op per head) preserves exact power-of-2 boundaries such as 1.75 * 2^k.
+    const float    scale_raw = fmaxf(amax / 448.0f, 1.0e-10f);
+    const uint32_t bits      = __float_as_uint(scale_raw);
+    const uint32_t raw_exp   = (bits >> 23) & 0xFFu;
+    const uint32_t raw_mant  = bits & 0x7FFFFFu;
+    if (raw_exp == 0xFFu) {
+        exp_u     = 0xFFu;
+        inv_scale = 0.0f;
+    } else {
+        exp_u = raw_exp + (raw_mant != 0u ? 1u : 0u);
+        if (exp_u <= 253u) {
+            inv_scale = __uint_as_float((254u - exp_u) << 23);
+        } else if (exp_u == 254u) {
+            inv_scale = __uint_as_float(0x00400000u);
+        } else {
+            exp_u     = 0xFFu;
+            inv_scale = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t pack_fp8x4_from_ptr(const float* v, float inv_scale) {
+    const float    q0 = fminf(fmaxf(v[0] * inv_scale, -448.0f), 448.0f);
+    const float    q1 = fminf(fmaxf(v[1] * inv_scale, -448.0f), 448.0f);
+    const float    q2 = fminf(fmaxf(v[2] * inv_scale, -448.0f), 448.0f);
+    const float    q3 = fminf(fmaxf(v[3] * inv_scale, -448.0f), 448.0f);
+    const uint32_t lo =
+        static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(make_float2(q0, q1), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t hi =
+        static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(make_float2(q2, q3), __NV_SATFINITE, __NV_E4M3));
+    return lo | (hi << 16);
+}
+
+template<bool kAligned>
+__device__ __forceinline__ void store_u32_fp8(uint8_t* ptr, uint32_t v) {
+    if constexpr (kAligned) {
+        *reinterpret_cast<uint32_t*>(ptr) = v;
+    } else {
+        ptr[0] = static_cast<uint8_t>(v & 0xFFu);
+        ptr[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        ptr[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        ptr[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    }
+}
+
+template<bool kAligned, bool kStream = false>
+__device__ __forceinline__ void store_u64_fp8(uint8_t* ptr, uint2 v) {
+    if constexpr (kAligned) {
+        if constexpr (kStream) {
+            __stcs(reinterpret_cast<uint2*>(ptr), v);
+        } else {
+            *reinterpret_cast<uint2*>(ptr) = v;
+        }
+    } else {
+        store_u32_fp8<false>(ptr, v.x);
+        store_u32_fp8<false>(ptr + 4, v.y);
+    }
+}
+
+// Decode / small-M kernel: 128 threads = 4 warps = 1 pack (4 heads) x 1 row.
+// Row-contiguous CTA scheduling: grid = (total_packs, rows), blockIdx.x = pg, blockIdx.y = row.
+template<bool kAligned, bool kMasked>
+__global__ __launch_bounds__(128) void rmsnorm_sigmoid_gate_group128_fp8_decode_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ weight,
+    const bool* __restrict__ valid_rows,
+    uint8_t* __restrict__ out,
+    int32_t* __restrict__ scale_wire,
+    int64_t rows,
+    int64_t heads,
+    int64_t x_row_stride,
+    int64_t x_head_stride,
+    int64_t gate_row_stride,
+    int64_t gate_head_stride,
+    float   eps) {
+    const int64_t  pg        = static_cast<int64_t>(blockIdx.x);
+    const int64_t  row       = static_cast<int64_t>(blockIdx.y);
+    const uint32_t warp_id   = threadIdx.x >> 5;
+    const uint32_t lane      = threadIdx.x & 31u;
+    const int64_t  head      = pg * 4 + static_cast<int64_t>(warp_id);
+    const int64_t  dim_base  = static_cast<int64_t>(lane) * 4;
+    const int64_t  width     = heads * 128;
+    const int64_t  aligned_m = (rows + 3) & ~3LL;
+    const uint32_t pad_exp   = (rows * width >= 4LL * 1024 * 1024) ? 0u : 0x3Fu;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    const bool row_valid = kMasked ? valid_rows[row] : true;
+    uint32_t   exp_u     = pad_exp;
+
+    if (head < heads) {
+        uint8_t* out_ptr = out + row * width + head * 128 + dim_base;
+        if constexpr (kMasked) {
+            if (!row_valid) {
+                store_u32_fp8<kAligned>(out_ptr, signed_zero_fp8x4_from_weight<kAligned>(weight + dim_base));
+                exp_u = 105u;
+            }
+        }
+        if (row_valid) {
+            float w[4], a[4], b[4];
+            load_bf16x4<kAligned>(weight + dim_base, w);
+            load_bf16x4<kAligned>(x + row * x_row_stride + head * x_head_stride + dim_base, a);
+            load_bf16x4<kAligned>(gate + row * gate_row_stride + head * gate_head_stride + dim_base, b);
+
+            float ss = a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                ss += __shfl_xor_sync(0xffffffffu, ss, offset);
+            }
+            const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = __bfloat162float(__float2bfloat16((a[i] * inv) * w[i] * fast_sigmoid_f32(b[i])));
+            }
+            float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+            }
+            amax = fmaxf(amax, 1.0e-4f);
+
+            float inv_scale;
+            compute_ue8m0_exp_and_inv_scale(amax, exp_u, inv_scale);
+            store_u32_fp8<kAligned>(out_ptr, pack_fp8x4_from_ptr(v, inv_scale));
+        }
+    }
+
+    __shared__ uint8_t s_exp[4];
+    if (lane == 0u) {
+        s_exp[warp_id] = static_cast<uint8_t>(exp_u);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const uint32_t packed_scale = static_cast<uint32_t>(s_exp[0]) | (static_cast<uint32_t>(s_exp[1]) << 8)
+                                      | (static_cast<uint32_t>(s_exp[2]) << 16)
+                                      | (static_cast<uint32_t>(s_exp[3]) << 24);
+        scale_wire[pg * aligned_m + row] = static_cast<int32_t>(packed_scale);
+        if (row == 0) {
+            for (int64_t r = rows; r < aligned_m; ++r) {
+                scale_wire[pg * aligned_m + r] = 0x7F7F7F7F;
+            }
+        }
+    }
+}
+
+// Prefill / large-M kernel: 256 threads = 4 rows x 4 heads (1 pack) simultaneously,
+// 16 threads/head (8 BF16/lane = LDG.E.128, 8 FP8/lane = STG.E.64),
+// 32 regs/thread (100% SM103 occupancy = 8 CTAs/SM), 1 __syncthreads(), coalesced int4 scale_wire store.
+// Supports both row-contiguous 2D grid (pg=blockIdx.x, quad=blockIdx.y when total_row_quads <= 65535)
+// and transposed grid when total_row_quads > 65535 via kSwapGrid.
+template<bool kAligned, bool kMasked, bool kSwapGrid>
+__global__ __launch_bounds__(256) void rmsnorm_sigmoid_gate_group128_fp8_prefill_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ weight,
+    const bool* __restrict__ valid_rows,
+    uint8_t* __restrict__ out,
+    int32_t* __restrict__ scale_wire,
+    int64_t rows,
+    int64_t heads,
+    int64_t x_row_stride,
+    int64_t x_head_stride,
+    int64_t gate_row_stride,
+    int64_t gate_head_stride,
+    float   eps) {
+    const int64_t  pg         = static_cast<int64_t>(kSwapGrid ? blockIdx.y : blockIdx.x);
+    const int64_t  quad_idx   = static_cast<int64_t>(kSwapGrid ? blockIdx.x : blockIdx.y);
+    const uint32_t row_local  = threadIdx.x >> 6;         // 0..3
+    const uint32_t head_local = (threadIdx.x >> 4) & 3u;  // 0..3
+    const uint32_t lane16     = threadIdx.x & 15u;        // 0..15
+    const int64_t  dim_base   = static_cast<int64_t>(lane16) * 8;
+    const int64_t  head       = pg * 4 + static_cast<int64_t>(head_local);
+    const int64_t  row        = (quad_idx << 2) + static_cast<int64_t>(row_local);
+    const int64_t  width      = heads * 128;
+    const int64_t  aligned_m  = (rows + 3) & ~3LL;
+    const uint32_t pad_exp    = (rows * width >= 4LL * 1024 * 1024) ? 0u : 0x3Fu;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    uint32_t exp_u;
+    if (row >= rows) {
+        exp_u = 0x7Fu;
+    } else if (head >= heads) {
+        exp_u = pad_exp;
+    } else {
+        const bool row_valid = kMasked ? valid_rows[row] : true;
+        uint8_t*   out_ptr   = out + row * width + head * 128 + dim_base;
+        if constexpr (kMasked) {
+            if (!row_valid) {
+                uint2 z;
+                z.x = signed_zero_fp8x4_from_weight<kAligned>(weight + dim_base);
+                z.y = signed_zero_fp8x4_from_weight<kAligned>(weight + dim_base + 4);
+                store_u64_fp8<kAligned>(out_ptr, z);
+                exp_u = 105u;
+            }
+        }
+        if (row_valid) {
+            float a[8], b[8], w[8];
+            load_bf16x8<kAligned, true>(x + row * x_row_stride + head * x_head_stride + dim_base, a);
+            load_bf16x8<kAligned, true>(gate + row * gate_row_stride + head * gate_head_stride + dim_base, b);
+            load_bf16x8<kAligned, false>(weight + dim_base, w);
+
+            float ss = a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3] + a[4] * a[4] + a[5] * a[5] + a[6] * a[6]
+                       + a[7] * a[7];
+            const uint32_t half_mask = (head_local & 1u) ? 0xFFFF0000u : 0x0000FFFFu;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                ss += __shfl_xor_sync(half_mask, ss, offset, 16);
+            }
+            const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+            float v[8];
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = __bfloat162float(__float2bfloat16((a[i] * inv) * w[i] * fast_sigmoid_f32(b[i])));
+                amax = fmaxf(amax, fabsf(v[i]));
+            }
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, offset, 16));
+            }
+            amax = fmaxf(amax, 1.0e-4f);
+
+            float inv_scale;
+            compute_ue8m0_exp_and_inv_scale(amax, exp_u, inv_scale);
+            uint2 fp8_8;
+            fp8_8.x = pack_fp8x4_from_ptr(&v[0], inv_scale);
+            fp8_8.y = pack_fp8x4_from_ptr(&v[4], inv_scale);
+            store_u64_fp8<kAligned, true>(out_ptr, fp8_8);
+        }
+    }
+
+    __shared__ alignas(16) uint8_t s_exp[4][4];
+    if (lane16 == 0u) {
+        s_exp[row_local][head_local] = static_cast<uint8_t>(exp_u);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int32_t* sw_ptr = scale_wire + pg * aligned_m + (quad_idx << 2);
+        if constexpr (kAligned) {
+            *reinterpret_cast<int4*>(sw_ptr) = *reinterpret_cast<const int4*>(&s_exp[0][0]);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint32_t p = static_cast<uint32_t>(s_exp[r][0]) | (static_cast<uint32_t>(s_exp[r][1]) << 8)
+                                   | (static_cast<uint32_t>(s_exp[r][2]) << 16)
+                                   | (static_cast<uint32_t>(s_exp[r][3]) << 24);
+                sw_ptr[r] = static_cast<int32_t>(p);
+            }
+        }
+    }
+}
+
+
+// Decode / small-M kernel for sigmoid_mul_group128_fp8:
+// 128 threads = 4 warps = 1 pack (4 groups of 128) x 1 row.
+template<bool kAligned, bool kMasked>
+__global__ __launch_bounds__(128) void sigmoid_mul_group128_fp8_decode_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    const bool* __restrict__ valid_rows,
+    uint8_t* __restrict__ out,
+    int32_t* __restrict__ scale_wire,
+    int64_t rows,
+    int64_t groups,
+    int64_t x_row_stride,
+    int64_t gate_row_stride) {
+    const int64_t  pg        = static_cast<int64_t>(blockIdx.x);
+    const int64_t  row       = static_cast<int64_t>(blockIdx.y);
+    const uint32_t warp_id   = threadIdx.x >> 5;
+    const uint32_t lane      = threadIdx.x & 31u;
+    const int64_t  group     = pg * 4 + static_cast<int64_t>(warp_id);
+    const int64_t  dim_base  = static_cast<int64_t>(lane) * 4;
+    const int64_t  width     = groups * 128;
+    const int64_t  aligned_m = (rows + 3) & ~3LL;
+    const uint32_t pad_exp   = (rows * width >= 4LL * 1024 * 1024) ? 0u : 0x3Fu;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    const bool row_valid = kMasked ? valid_rows[row] : true;
+    uint32_t   exp_u     = pad_exp;
+
+    if (group < groups) {
+        uint8_t* out_ptr = out + row * width + group * 128 + dim_base;
+        if constexpr (kMasked) {
+            if (!row_valid) {
+                store_u32_fp8<kAligned>(out_ptr, 0u);
+                exp_u = 105u;
+            }
+        }
+        if (row_valid) {
+            float a[4], b[4];
+            load_bf16x4<kAligned>(x + row * x_row_stride + group * 128 + dim_base, a);
+            load_bf16x4<kAligned>(gate + row * gate_row_stride + group * 128 + dim_base, b);
+
+            float v[4];
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float sig_bf16 = __bfloat162float(__float2bfloat16(fast_sigmoid_f32(b[i])));
+                v[i]                 = __bfloat162float(__float2bfloat16(a[i] * sig_bf16));
+                amax                 = fmaxf(amax, fabsf(v[i]));
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+            }
+            amax = fmaxf(amax, 1.0e-4f);
+
+            float inv_scale;
+            compute_ue8m0_exp_and_inv_scale(amax, exp_u, inv_scale);
+            store_u32_fp8<kAligned>(out_ptr, pack_fp8x4_from_ptr(v, inv_scale));
+        }
+    }
+
+    __shared__ uint8_t s_exp[4];
+    if (lane == 0u) {
+        s_exp[warp_id] = static_cast<uint8_t>(exp_u);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const uint32_t packed_scale = static_cast<uint32_t>(s_exp[0]) | (static_cast<uint32_t>(s_exp[1]) << 8)
+                                      | (static_cast<uint32_t>(s_exp[2]) << 16)
+                                      | (static_cast<uint32_t>(s_exp[3]) << 24);
+        scale_wire[pg * aligned_m + row] = static_cast<int32_t>(packed_scale);
+        if (row == 0) {
+            for (int64_t r = rows; r < aligned_m; ++r) {
+                scale_wire[pg * aligned_m + r] = 0x7F7F7F7F;
+            }
+        }
+    }
+}
+
+// Prefill / large-M kernel for sigmoid_mul_group128_fp8:
+// 256 threads = 4 rows x 4 groups (1 pack) simultaneously, looping over
+// quads_per_cta consecutive row-quads per CTA to eliminate multi-hundred-wave
+// CTA overhead on ultra-wide CP8 shapes (e.g. [8960, 12288] = 24 packs).
+// Uses normal coalesced LDG.E.128 / STG.E.64 (preserving L2 write-combining on
+// SM103), coalesced int4 scale_wire stores, and SM90+ PDL once per CTA.
+template<bool kAligned, bool kMasked, bool kSwapGrid>
+__global__ __launch_bounds__(256) void sigmoid_mul_group128_fp8_prefill_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    const bool* __restrict__ valid_rows,
+    uint8_t* __restrict__ out,
+    int32_t* __restrict__ scale_wire,
+    int64_t rows,
+    int64_t groups,
+    int64_t x_row_stride,
+    int64_t gate_row_stride,
+    int64_t total_row_quads,
+    int     quads_per_cta) {
+    const int64_t  pg          = static_cast<int64_t>(kSwapGrid ? blockIdx.y : blockIdx.x);
+    const int64_t  quad_base   = static_cast<int64_t>(kSwapGrid ? blockIdx.x : blockIdx.y) * quads_per_cta;
+    const int64_t  quad_end    = min(quad_base + quads_per_cta, total_row_quads);
+    const uint32_t row_local   = threadIdx.x >> 6;         // 0..3
+    const uint32_t group_local = (threadIdx.x >> 4) & 3u;  // 0..3
+    const uint32_t lane16      = threadIdx.x & 15u;        // 0..15
+    const int64_t  dim_base    = static_cast<int64_t>(lane16) * 8;
+    const int64_t  group       = pg * 4 + static_cast<int64_t>(group_local);
+    const int64_t  width       = groups * 128;
+    const int64_t  aligned_m   = (rows + 3) & ~3LL;
+    const uint32_t pad_exp     = (rows * width >= 4LL * 1024 * 1024) ? 0u : 0x3Fu;
+    const uint32_t half_mask   = (group_local & 1u) ? 0xFFFF0000u : 0x0000FFFFu;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    __shared__ alignas(16) uint8_t s_exp[4][4];
+
+    for (int64_t quad_idx = quad_base; quad_idx < quad_end; ++quad_idx) {
+        const int64_t row = (quad_idx << 2) + static_cast<int64_t>(row_local);
+        uint32_t      exp_u;
+        if (row >= rows) {
+            exp_u = 0x7Fu;
+        } else if (group >= groups) {
+            exp_u = pad_exp;
+        } else {
+            const bool row_valid = kMasked ? valid_rows[row] : true;
+            uint8_t*   out_ptr   = out + row * width + group * 128 + dim_base;
+            if constexpr (kMasked) {
+                if (!row_valid) {
+                    store_u64_fp8<kAligned, false>(out_ptr, make_uint2(0u, 0u));
+                    exp_u = 105u;
+                }
+            }
+            if (row_valid) {
+                float a[8], b[8];
+                load_bf16x8<kAligned, false>(x + row * x_row_stride + group * 128 + dim_base, a);
+                load_bf16x8<kAligned, false>(gate + row * gate_row_stride + group * 128 + dim_base, b);
+
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float sig_bf16 = __bfloat162float(__float2bfloat16(fast_sigmoid_f32(b[i])));
+                    v[i]                 = __bfloat162float(__float2bfloat16(a[i] * sig_bf16));
+                    amax                 = fmaxf(amax, fabsf(v[i]));
+                }
+#pragma unroll
+                for (int offset = 8; offset > 0; offset >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, offset, 16));
+                }
+                amax = fmaxf(amax, 1.0e-4f);
+
+                float inv_scale;
+                compute_ue8m0_exp_and_inv_scale(amax, exp_u, inv_scale);
+                uint2 fp8_8;
+                fp8_8.x = pack_fp8x4_from_ptr(&v[0], inv_scale);
+                fp8_8.y = pack_fp8x4_from_ptr(&v[4], inv_scale);
+                store_u64_fp8<kAligned, false>(out_ptr, fp8_8);
+            }
+        }
+
+        if (lane16 == 0u) {
+            s_exp[row_local][group_local] = static_cast<uint8_t>(exp_u);
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            int32_t* sw_ptr = scale_wire + pg * aligned_m + (quad_idx << 2);
+            if constexpr (kAligned) {
+                *reinterpret_cast<int4*>(sw_ptr) = *reinterpret_cast<const int4*>(&s_exp[0][0]);
+            } else {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint32_t p = static_cast<uint32_t>(s_exp[r][0]) | (static_cast<uint32_t>(s_exp[r][1]) << 8)
+                                       | (static_cast<uint32_t>(s_exp[r][2]) << 16)
+                                       | (static_cast<uint32_t>(s_exp[r][3]) << 24);
+                    sw_ptr[r] = static_cast<int32_t>(p);
+                }
+            }
+        }
+        if (quad_idx + 1 < quad_end) {
+            __syncthreads();
+        }
+    }
+}
+
+}  // namespace
+
+void rmsnorm_sigmoid_gate_group128_fp8(at::Tensor                x,
+                                       at::Tensor                gate,
+                                       at::Tensor                weight,
+                                       at::Tensor                out,
+                                       at::Tensor                scale_wire,
+                                       double                    eps,
+                                       c10::optional<at::Tensor> valid_rows) {
+    TORCH_CHECK(x.dim() == 3 && gate.dim() == 3 && weight.dim() == 1,
+                "rmsnorm_sigmoid_gate_group128_fp8 requires 3D x/gate and 1D weight");
+    TORCH_CHECK(x.sizes() == gate.sizes() && x.size(2) == 128 && weight.size(0) == 128,
+                "rmsnorm_sigmoid_gate_group128_fp8 requires matching [rows, heads, 128] inputs and [128] weight");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && gate.scalar_type() == at::kBFloat16
+                    && weight.scalar_type() == at::kBFloat16,
+                "rmsnorm_sigmoid_gate_group128_fp8 requires BF16 inputs and weight");
+    TORCH_CHECK(x.is_cuda() && gate.device() == x.device() && weight.device() == x.device(),
+                "rmsnorm_sigmoid_gate_group128_fp8 tensors must share a CUDA device");
+    TORCH_CHECK(x.stride(2) == 1 && gate.stride(2) == 1 && weight.stride(0) == 1,
+                "rmsnorm_sigmoid_gate_group128_fp8 requires unit inner stride");
+
+    const int64_t rows        = x.size(0);
+    const int64_t heads       = x.size(1);
+    const int64_t width       = heads * 128;
+    const int64_t total_packs = (heads + 3) / 4;
+    const int64_t aligned_m   = ((rows + 3) / 4) * 4;
+    TORCH_CHECK(heads > 0 && total_packs <= 65535,
+                "rmsnorm_sigmoid_gate_group128_fp8 requires 1 <= heads <= 262140");
+    TORCH_CHECK(out.is_cuda() && out.device() == x.device() && out.is_contiguous()
+                    && out.scalar_type() == at::kFloat8_e4m3fn && out.dim() == 2 && out.size(0) == rows
+                    && out.size(1) == width,
+                "rmsnorm_sigmoid_gate_group128_fp8 invalid out tensor");
+    TORCH_CHECK(scale_wire.is_cuda() && scale_wire.device() == x.device() && scale_wire.is_contiguous()
+                    && scale_wire.scalar_type() == at::kInt && scale_wire.dim() == 2
+                    && scale_wire.size(0) == total_packs && scale_wire.size(1) == aligned_m,
+                "rmsnorm_sigmoid_gate_group128_fp8 invalid scale_wire tensor");
+
+    const bool* valid_rows_ptr = nullptr;
+    if (valid_rows.has_value()) {
+        TORCH_CHECK(valid_rows->is_cuda() && valid_rows->device() == x.device() && valid_rows->is_contiguous()
+                        && valid_rows->scalar_type() == at::kBool && valid_rows->dim() == 1
+                        && valid_rows->size(0) == rows,
+                    "rmsnorm_sigmoid_gate_group128_fp8 requires contiguous CUDA bool [rows] valid_rows");
+        valid_rows_ptr = valid_rows->data_ptr<bool>();
+    }
+
+    if (rows == 0) {
+        return;
+    }
+
+    at::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t        stream = at::cuda::getCurrentCUDAStream(x.device().index());
+
+    const auto*   x_ptr            = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+    const auto*   gate_ptr         = reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr<at::BFloat16>());
+    const auto*   w_ptr            = reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>());
+    auto*         out_ptr          = reinterpret_cast<uint8_t*>(out.data_ptr<at::Float8_e4m3fn>());
+    auto*         sw_ptr           = scale_wire.data_ptr<int32_t>();
+    const int64_t x_row_stride     = x.stride(0);
+    const int64_t x_head_stride    = x.stride(1);
+    const int64_t gate_row_stride  = gate.stride(0);
+    const int64_t gate_head_stride = gate.stride(1);
+    const float   eps_f            = static_cast<float>(eps);
+    const bool    masked           = (valid_rows_ptr != nullptr);
+
+    const auto ptr_mask = reinterpret_cast<uintptr_t>(x_ptr) | reinterpret_cast<uintptr_t>(gate_ptr)
+                          | reinterpret_cast<uintptr_t>(w_ptr) | reinterpret_cast<uintptr_t>(out_ptr)
+                          | reinterpret_cast<uintptr_t>(sw_ptr);
+    const auto stride_bytes_mask = (static_cast<uintptr_t>(x_row_stride) | static_cast<uintptr_t>(x_head_stride)
+                                    | static_cast<uintptr_t>(gate_row_stride)
+                                    | static_cast<uintptr_t>(gate_head_stride))
+                                   << 1;
+    const bool aligned8  = ((ptr_mask | stride_bytes_mask) & 7u) == 0u;
+    const bool aligned16 = ((ptr_mask | stride_bytes_mask) & 15u) == 0u;
+
+    if (rows <= 256) {
+        const dim3 grid(static_cast<unsigned int>(total_packs), static_cast<unsigned int>(rows));
+        const dim3 block(128);
+        auto       launch_decode = [&](auto kAlignedTag, auto kMaskedTag) {
+            LAUNCH_KERNEL_WITH_PDL((rmsnorm_sigmoid_gate_group128_fp8_decode_kernel<decltype(kAlignedTag)::value,
+                                                                                    decltype(kMaskedTag)::value>),
+                                   grid,
+                                   block,
+                                   0,
+                                   stream,
+                                   x_ptr,
+                                   gate_ptr,
+                                   w_ptr,
+                                   valid_rows_ptr,
+                                   out_ptr,
+                                   sw_ptr,
+                                   rows,
+                                   heads,
+                                   x_row_stride,
+                                   x_head_stride,
+                                   gate_row_stride,
+                                   gate_head_stride,
+                                   eps_f);
+        };
+        if (aligned8) {
+            if (masked) {
+                launch_decode(std::true_type{}, std::true_type{});
+            } else {
+                launch_decode(std::true_type{}, std::false_type{});
+            }
+        } else {
+            if (masked) {
+                launch_decode(std::false_type{}, std::true_type{});
+            } else {
+                launch_decode(std::false_type{}, std::false_type{});
+            }
+        }
+    } else {
+        const int64_t total_row_quads = aligned_m >> 2;
+        const bool    swap_grid       = (total_row_quads > 65535);
+        const dim3    grid =
+            swap_grid ? dim3(static_cast<unsigned int>(total_row_quads), static_cast<unsigned int>(total_packs))
+                      : dim3(static_cast<unsigned int>(total_packs), static_cast<unsigned int>(total_row_quads));
+        const dim3 block(256);
+        auto       launch_prefill = [&](auto kAlignedTag, auto kMaskedTag, auto kSwapTag) {
+            LAUNCH_KERNEL_WITH_PDL((rmsnorm_sigmoid_gate_group128_fp8_prefill_kernel<decltype(kAlignedTag)::value,
+                                                                                     decltype(kMaskedTag)::value,
+                                                                                     decltype(kSwapTag)::value>),
+                                   grid,
+                                   block,
+                                   0,
+                                   stream,
+                                   x_ptr,
+                                   gate_ptr,
+                                   w_ptr,
+                                   valid_rows_ptr,
+                                   out_ptr,
+                                   sw_ptr,
+                                   rows,
+                                   heads,
+                                   x_row_stride,
+                                   x_head_stride,
+                                   gate_row_stride,
+                                   gate_head_stride,
+                                   eps_f);
+        };
+        if (aligned16 && !swap_grid) {
+            if (masked) {
+                launch_prefill(std::true_type{}, std::true_type{}, std::false_type{});
+            } else {
+                launch_prefill(std::true_type{}, std::false_type{}, std::false_type{});
+            }
+        } else if (aligned16 && swap_grid) {
+            if (masked) {
+                launch_prefill(std::true_type{}, std::true_type{}, std::true_type{});
+            } else {
+                launch_prefill(std::true_type{}, std::false_type{}, std::true_type{});
+            }
+        } else if (!swap_grid) {
+            if (masked) {
+                launch_prefill(std::false_type{}, std::true_type{}, std::false_type{});
+            } else {
+                launch_prefill(std::false_type{}, std::false_type{}, std::false_type{});
+            }
+        } else {
+            if (masked) {
+                launch_prefill(std::false_type{}, std::true_type{}, std::true_type{});
+            } else {
+                launch_prefill(std::false_type{}, std::false_type{}, std::true_type{});
+            }
+        }
+    }
+}
+
+
+void sigmoid_mul_group128_fp8(at::Tensor                x,
+                              at::Tensor                gate,
+                              at::Tensor                out,
+                              at::Tensor                scale_wire,
+                              c10::optional<at::Tensor> valid_rows) {
+    TORCH_CHECK(x.dim() == 2 && gate.dim() == 2 && x.sizes() == gate.sizes(),
+                "sigmoid_mul_group128_fp8 requires matching 2D x and gate");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && gate.scalar_type() == at::kBFloat16,
+                "sigmoid_mul_group128_fp8 requires BF16 inputs");
+    TORCH_CHECK(x.is_cuda() && gate.device() == x.device(),
+                "sigmoid_mul_group128_fp8 inputs must share a CUDA device");
+    TORCH_CHECK(x.stride(1) == 1 && gate.stride(1) == 1,
+                "sigmoid_mul_group128_fp8 requires unit inner stride");
+
+    const int64_t rows  = x.size(0);
+    const int64_t width = x.size(1);
+    TORCH_CHECK(width > 0 && (width % 128 == 0),
+                "sigmoid_mul_group128_fp8 requires width > 0 divisible by 128");
+    const int64_t groups      = width / 128;
+    const int64_t total_packs = (groups + 3) / 4;
+    const int64_t aligned_m   = ((rows + 3) / 4) * 4;
+    TORCH_CHECK(total_packs <= 65535,
+                "sigmoid_mul_group128_fp8 requires total_packs <= 65535");
+    TORCH_CHECK(out.is_cuda() && out.device() == x.device() && out.is_contiguous()
+                    && out.scalar_type() == at::kFloat8_e4m3fn && out.dim() == 2 && out.size(0) == rows
+                    && out.size(1) == width,
+                "sigmoid_mul_group128_fp8 invalid out tensor");
+    TORCH_CHECK(scale_wire.is_cuda() && scale_wire.device() == x.device() && scale_wire.is_contiguous()
+                    && scale_wire.scalar_type() == at::kInt && scale_wire.dim() == 2
+                    && scale_wire.size(0) == total_packs && scale_wire.size(1) == aligned_m,
+                "sigmoid_mul_group128_fp8 invalid scale_wire tensor");
+
+    const bool* valid_rows_ptr = nullptr;
+    bool        masked         = false;
+    if (valid_rows.has_value() && valid_rows->defined()) {
+        const auto& vr = *valid_rows;
+        TORCH_CHECK(vr.is_cuda() && vr.device() == x.device() && vr.is_contiguous() && vr.scalar_type() == at::kBool
+                        && vr.dim() == 1 && vr.size(0) == rows,
+                    "sigmoid_mul_group128_fp8 invalid valid_rows mask");
+        valid_rows_ptr = vr.data_ptr<bool>();
+        masked         = true;
+    }
+
+    if (rows == 0) {
+        return;
+    }
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    const cudaStream_t                stream          = at::cuda::getCurrentCUDAStream(x.get_device());
+    const __nv_bfloat16*              x_ptr           = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+    const __nv_bfloat16*              gate_ptr        = reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr());
+    uint8_t*                          out_ptr         = reinterpret_cast<uint8_t*>(out.data_ptr());
+    int32_t*                          sw_ptr          = scale_wire.data_ptr<int32_t>();
+    const int64_t                     x_row_stride    = x.stride(0);
+    const int64_t                     gate_row_stride = gate.stride(0);
+
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(x_ptr) & 7u) == 0u)
+                          && ((reinterpret_cast<uintptr_t>(gate_ptr) & 7u) == 0u)
+                          && ((reinterpret_cast<uintptr_t>(out_ptr) & 3u) == 0u) && ((x_row_stride & 3LL) == 0LL)
+                          && ((gate_row_stride & 3LL) == 0LL);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u)
+                           && ((reinterpret_cast<uintptr_t>(gate_ptr) & 15u) == 0u)
+                           && ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u)
+                           && ((reinterpret_cast<uintptr_t>(sw_ptr) & 15u) == 0u) && ((x_row_stride & 7LL) == 0LL)
+                           && ((gate_row_stride & 7LL) == 0LL);
+
+    if (rows <= 128) {
+        const dim3 grid(static_cast<unsigned int>(total_packs), static_cast<unsigned int>(rows));
+        const dim3 block(128);
+        auto       launch_decode = [&](auto kAlignedTag, auto kMaskedTag) {
+            LAUNCH_KERNEL_WITH_PDL((sigmoid_mul_group128_fp8_decode_kernel<decltype(kAlignedTag)::value,
+                                                                           decltype(kMaskedTag)::value>),
+                                   grid,
+                                   block,
+                                   0,
+                                   stream,
+                                   x_ptr,
+                                   gate_ptr,
+                                   valid_rows_ptr,
+                                   out_ptr,
+                                   sw_ptr,
+                                   rows,
+                                   groups,
+                                   x_row_stride,
+                                   gate_row_stride);
+        };
+        if (aligned8) {
+            if (masked) {
+                launch_decode(std::true_type{}, std::true_type{});
+            } else {
+                launch_decode(std::true_type{}, std::false_type{});
+            }
+        } else {
+            if (masked) {
+                launch_decode(std::false_type{}, std::true_type{});
+            } else {
+                launch_decode(std::false_type{}, std::false_type{});
+            }
+        }
+    } else {
+        const int64_t total_row_quads = aligned_m >> 2;
+        const int64_t base_ctas       = total_packs * total_row_quads;
+        int           quads_per_cta   = 1;
+        if (base_ctas >= 16384 && total_row_quads >= 32) {
+            quads_per_cta = 4;
+        } else if (base_ctas >= 4096 && total_row_quads >= 16) {
+            quads_per_cta = 2;
+        }
+        const int64_t grid_quads = (total_row_quads + quads_per_cta - 1) / quads_per_cta;
+        const bool    swap_grid  = (grid_quads > 65535);
+        const dim3    grid =
+            swap_grid ? dim3(static_cast<unsigned int>(grid_quads), static_cast<unsigned int>(total_packs))
+                      : dim3(static_cast<unsigned int>(total_packs), static_cast<unsigned int>(grid_quads));
+        const dim3 block(256);
+        auto       launch_prefill = [&](auto kAlignedTag, auto kMaskedTag, auto kSwapTag) {
+            LAUNCH_KERNEL_WITH_PDL((sigmoid_mul_group128_fp8_prefill_kernel<decltype(kAlignedTag)::value,
+                                                                            decltype(kMaskedTag)::value,
+                                                                            decltype(kSwapTag)::value>),
+                                   grid,
+                                   block,
+                                   0,
+                                   stream,
+                                   x_ptr,
+                                   gate_ptr,
+                                   valid_rows_ptr,
+                                   out_ptr,
+                                   sw_ptr,
+                                   rows,
+                                   groups,
+                                   x_row_stride,
+                                   gate_row_stride,
+                                   total_row_quads,
+                                   quads_per_cta);
+        };
+        if (aligned16 && !swap_grid) {
+            if (masked) {
+                launch_prefill(std::true_type{}, std::true_type{}, std::false_type{});
+            } else {
+                launch_prefill(std::true_type{}, std::false_type{}, std::false_type{});
+            }
+        } else if (aligned16 && swap_grid) {
+            if (masked) {
+                launch_prefill(std::true_type{}, std::true_type{}, std::true_type{});
+            } else {
+                launch_prefill(std::true_type{}, std::false_type{}, std::true_type{});
+            }
+        } else if (!swap_grid) {
+            if (masked) {
+                launch_prefill(std::false_type{}, std::true_type{}, std::false_type{});
+            } else {
+                launch_prefill(std::false_type{}, std::false_type{}, std::false_type{});
+            }
+        } else {
+            if (masked) {
+                launch_prefill(std::false_type{}, std::true_type{}, std::true_type{});
+            } else {
+                launch_prefill(std::false_type{}, std::false_type{}, std::true_type{});
+            }
+        }
+    }
 }
 
 #endif  // ENABLE_FP8

@@ -172,6 +172,25 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
     rtp_ops_m.def(
         "per_token_quant_fp8", &per_token_quant_fp8, py::arg("input"), py::arg("output_q"), py::arg("output_s"));
 
+#ifdef ENABLE_FP8
+    rtp_ops_m.def("rmsnorm_sigmoid_gate_group128_fp8",
+                  &rmsnorm_sigmoid_gate_group128_fp8,
+                  py::arg("x"),
+                  py::arg("gate"),
+                  py::arg("weight"),
+                  py::arg("out"),
+                  py::arg("scale_wire"),
+                  py::arg("eps"),
+                  py::arg("valid_rows") = std::nullopt);
+    rtp_ops_m.def("sigmoid_mul_group128_fp8",
+                  &sigmoid_mul_group128_fp8,
+                  py::arg("x"),
+                  py::arg("gate"),
+                  py::arg("out"),
+                  py::arg("scale_wire"),
+                  py::arg("valid_rows") = std::nullopt);
+#endif
+
     // RTP dense/strided and grouped-expert NVFP4 quantizers.
 #if defined(ENABLE_FP4)
 #if defined(USING_CUDA13) && USING_CUDA13

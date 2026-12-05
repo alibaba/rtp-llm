@@ -1,6 +1,7 @@
 #pragma once
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/torch.h>
+#include <optional>
 #include "rtp_llm/models_py/bindings/cuda/cuda_fp8_utils.h"
 
 #ifdef ENABLE_FP8
@@ -14,6 +15,18 @@ namespace rtp_llm {
 // Existing function
 void per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s, bool is_static);
 void per_token_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s);
+void rmsnorm_sigmoid_gate_group128_fp8(at::Tensor                x,
+                                       at::Tensor                gate,
+                                       at::Tensor                weight,
+                                       at::Tensor                out,
+                                       at::Tensor                scale_wire,
+                                       double                    eps,
+                                       c10::optional<at::Tensor> valid_rows = std::nullopt);
+void sigmoid_mul_group128_fp8(at::Tensor                x,
+                              at::Tensor                gate,
+                              at::Tensor                out,
+                              at::Tensor                scale_wire,
+                              c10::optional<at::Tensor> valid_rows = std::nullopt);
 
 void invokeComputeFP8Quantize128(__nv_fp8_e4m3*       fp8_output,
                                  float*               quant_ptr,

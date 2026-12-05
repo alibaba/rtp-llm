@@ -1471,8 +1471,20 @@ def silu_mul_masked_bf16_no_post_quant_fwd(
 
 
 @triton.jit
-def store_group128(values, out, scales, token, M, K: tl.constexpr, BLOCK: tl.constexpr):
-    cols = tl.arange(0, BLOCK)
+def store_group128(
+    values,
+    out,
+    scales,
+    token,
+    M,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PAD_LEGACY_4M: tl.constexpr = False,
+    col_base=0,
+    pack_base=0,
+):
+    cols = col_base + tl.arange(0, BLOCK)
+    # Match BF16 pointwise rounding before group-128 UE8M0 quantization.
     values = values.to(tl.bfloat16).to(tl.float32)
     grouped = tl.reshape(tl.where(cols < K, values, 0.0), (BLOCK // 128, 128))
     amax = tl.maximum(tl.max(tl.abs(grouped), axis=1), 1.0e-4)
@@ -1481,21 +1493,27 @@ def store_group128(values, out, scales, token, M, K: tl.constexpr, BLOCK: tl.con
         tl.minimum(tl.maximum(grouped / scale[:, None], -448.0), 448.0), (BLOCK,)
     )
     tl.store(out + token * K + cols, quantized, cols < K)
-    groups = tl.arange(0, BLOCK // 128)
+    groups = (col_base // 128) + tl.arange(0, BLOCK // 128)
     exp = (scale.to(tl.int32, bitcast=True) >> 23) & 255
-    exp = tl.where(groups < K // 128, exp, 127)
+    if PAD_LEGACY_4M:
+        # Match the existing quantizer's legacy/v2 padding at its 4M-element switch.
+        pad_exp = tl.where(M.to(tl.int64) * K >= 4 * 1024 * 1024, 0, 0x3F)
+    else:
+        pad_exp = 127
+    exp = tl.where(groups < K // 128, exp, pad_exp)
     exp4 = tl.reshape(exp, (BLOCK // 512, 4))
     shifts = tl.arange(0, 4) * 8
     packed = tl.sum(exp4 << shifts[None, :], axis=1)
-    pg = tl.arange(0, BLOCK // 512)
+    pg = pack_base + tl.arange(0, BLOCK // 512)
     aligned_m = tl.cdiv(M, 4) * 4
-    tl.store(scales + pg * aligned_m + token, packed, pg < triton.cdiv(K, 512))
+    total_packs = triton.cdiv(K, 512)
+    tl.store(scales + pg * aligned_m + token, packed, pg < total_packs)
     if token == 0:
         padding = M + tl.arange(0, 4)
         tl.store(
             scales + pg[:, None] * aligned_m + padding[None, :],
             0x7F7F7F7F,
-            (pg[:, None] < triton.cdiv(K, 512)) & (padding[None, :] < aligned_m),
+            (pg[:, None] < total_packs) & (padding[None, :] < aligned_m),
         )
 
 
@@ -1912,44 +1930,16 @@ def _is_triton_compatible(num_heads, nope_dim, rope_dim):
 # FP8 activation quantization and fused pointwise producers.
 
 
-@triton.jit
-def _store_group128(
-    values, out, scales, row, rows, width: tl.constexpr, block: tl.constexpr
-):
-    columns = tl.arange(0, block)
-    # The existing quantizer observes the BF16 result of the pointwise op.
-    values = values.to(tl.bfloat16).to(tl.float32)
-    groups = tl.reshape(tl.where(columns < width, values, 0.0), (block // 128, 128))
-    amax = tl.maximum(tl.max(tl.abs(groups), axis=1), 1.0e-4)
-    scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(amax / 448.0, 1.0e-10))))
-    quantized = tl.reshape(
-        tl.minimum(tl.maximum(groups / scale[:, None], -448.0), 448.0), (block,)
-    )
-    tl.store(out + row * width + columns, quantized, columns < width)
-
-    exponent = (scale.to(tl.int32, bitcast=True) >> 23) & 255
-    # Match the existing quantizer's legacy/v2 padding at its 4M-element switch.
-    pad_exponent = tl.where(rows.to(tl.int64) * width >= 4 * 1024 * 1024, 0, 0x3F)
-    exponent = tl.where(
-        tl.arange(0, block // 128) < width // 128, exponent, pad_exponent
-    )
-    packed = tl.sum(
-        tl.reshape(exponent, (block // 512, 4)) << (tl.arange(0, 4)[None, :] * 8),
-        axis=1,
-    )
-    packs = tl.arange(0, block // 512)
-    aligned_rows = tl.cdiv(rows, 4) * 4
-    tl.store(
-        scales + packs * aligned_rows + row, packed, packs < triton.cdiv(width, 512)
-    )
-    if row == 0:
-        padding = rows + tl.arange(0, 4)
-        tl.store(
-            scales + packs[:, None] * aligned_rows + padding[None, :],
-            0x7F7F7F7F,
-            (packs[:, None] < triton.cdiv(width, 512))
-            & (padding[None, :] < aligned_rows),
-        )
+def _group128_tile_block(rows: int, width: int) -> tuple[int, int]:
+    """Select a power-of-two multiple-of-512 tile width and warp count."""
+    if width <= 512:
+        return 512, 4
+    if rows <= 256:
+        # Small decode batches: split width into 1024-element tiles for higher SM occupancy.
+        return 1024, 4
+    # Prefill batches: 2048-element tiles with 2 warps eliminate wide-row register
+    # spilling (e.g. width 8192..16384) while minimizing CTA launch overhead.
+    return min(2048, triton.next_power_of_2(width)), 2
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -1967,7 +1957,10 @@ def _sigmoid_mul_group128_kernel(
     masked: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    columns = tl.arange(0, block)
+    tile = tl.program_id(1).to(tl.int64)
+    col_base = tile * block
+    pack_base = tile * (block // 512)
+    columns = col_base + tl.arange(0, block)
     valid = columns < width
     if masked:
         valid = valid & tl.load(valid_rows + row)
@@ -1976,7 +1969,18 @@ def _sigmoid_mul_group128_kernel(
     # Match BF16 eager gating: sigmoid rounds before the multiply, then the
     # grouped quantizer observes the BF16 product.
     sigmoid_bf16 = tl.sigmoid(b).to(tl.bfloat16).to(tl.float32)
-    _store_group128(a * sigmoid_bf16, out, scales, row, rows, width, block)
+    store_group128(
+        a * sigmoid_bf16,
+        out,
+        scales,
+        row,
+        rows,
+        width,
+        block,
+        True,
+        col_base,
+        pack_base,
+    )
 
 
 def sigmoid_mul_per_token_group_quant_fp8(
@@ -2028,19 +2032,26 @@ def sigmoid_mul_per_token_group_quant_fp8(
         ):
             raise ValueError("invalid caller-owned FP8 values or packed scales")
     if rows:
-        _sigmoid_mul_group128_kernel[(rows,)](
-            x,
-            gate,
-            x if valid_rows is None else valid_rows,
-            values,
-            scale_wire,
-            rows,
-            width,
-            x.stride(0),
-            gate.stride(0),
-            max(512, triton.next_power_of_2(width)),
-            valid_rows is not None,
-        )
+        cuda_op = _get_cuda_sigmoid_mul_group128_fp8()
+        if cuda_op is not None and (width + 511) // 512 <= 65535:
+            cuda_op(x, gate, values, scale_wire, valid_rows)
+        else:
+            block, num_warps = _group128_tile_block(rows, width)
+            grid = (rows, triton.cdiv(width, block))
+            _sigmoid_mul_group128_kernel[grid](
+                x,
+                gate,
+                x if valid_rows is None else valid_rows,
+                values,
+                scale_wire,
+                rows,
+                width,
+                x.stride(0),
+                gate.stride(0),
+                block,
+                valid_rows is not None,
+                num_warps=num_warps,
+            )
     return values, scale_wire.T[:rows, :]
 
 
@@ -2065,7 +2076,10 @@ def _rmsnorm_sigmoid_gate_group128_kernel(
     masked: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    columns = tl.arange(0, block)
+    tile = tl.program_id(1).to(tl.int64)
+    col_base = tile * block
+    pack_base = tile * (block // 512)
+    columns = col_base + tl.arange(0, block)
     head = columns // 128
     dim = columns % 128
     valid = columns < heads * 128
@@ -2087,7 +2101,7 @@ def _rmsnorm_sigmoid_gate_group128_kernel(
     # Preserve the native gated-norm kernel's BF16 rounding at quantization input.
     inverse = 1 / tl.sqrt(variance + eps)
     normalized = tl.reshape(groups * inverse[:, None], (block,))
-    _store_group128(
+    store_group128(
         normalized * gamma * tl.sigmoid(b),
         out,
         scales,
@@ -2095,7 +2109,46 @@ def _rmsnorm_sigmoid_gate_group128_kernel(
         rows,
         heads * 128,
         block,
+        True,
+        col_base,
+        pack_base,
     )
+
+
+_CUDA_SIGMOID_MUL_FP8_UNSET = object()
+_CUDA_SIGMOID_MUL_FP8 = _CUDA_SIGMOID_MUL_FP8_UNSET
+
+
+def _get_cuda_sigmoid_mul_group128_fp8():
+    global _CUDA_SIGMOID_MUL_FP8
+    if _CUDA_SIGMOID_MUL_FP8 is _CUDA_SIGMOID_MUL_FP8_UNSET:
+        try:
+            from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+            _CUDA_SIGMOID_MUL_FP8 = getattr(
+                rtp_llm_ops, "sigmoid_mul_group128_fp8", None
+            )
+        except Exception:
+            _CUDA_SIGMOID_MUL_FP8 = None
+    return _CUDA_SIGMOID_MUL_FP8
+
+
+_CUDA_RMSNORM_SIGMOID_GATE_FP8_UNSET = object()
+_CUDA_RMSNORM_SIGMOID_GATE_FP8 = _CUDA_RMSNORM_SIGMOID_GATE_FP8_UNSET
+
+
+def _get_cuda_rmsnorm_sigmoid_gate_group128_fp8():
+    global _CUDA_RMSNORM_SIGMOID_GATE_FP8
+    if _CUDA_RMSNORM_SIGMOID_GATE_FP8 is _CUDA_RMSNORM_SIGMOID_GATE_FP8_UNSET:
+        try:
+            from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+            _CUDA_RMSNORM_SIGMOID_GATE_FP8 = getattr(
+                rtp_llm_ops, "rmsnorm_sigmoid_gate_group128_fp8", None
+            )
+        except Exception:
+            _CUDA_RMSNORM_SIGMOID_GATE_FP8 = None
+    return _CUDA_RMSNORM_SIGMOID_GATE_FP8
 
 
 def rmsnorm_sigmoid_gate_per_token_group_quant_fp8(
@@ -2139,21 +2192,34 @@ def rmsnorm_sigmoid_gate_per_token_group_quant_fp8(
         dtype=torch.int32,
     )
     if rows:
-        _rmsnorm_sigmoid_gate_group128_kernel[(rows,)](
-            x,
-            gate,
-            x if valid_rows is None else valid_rows,
-            weight,
-            out,
-            scale_wire,
-            rows,
-            heads,
-            *x.stride(),
-            *gate.stride(),
-            eps,
-            max(512, triton.next_power_of_2(width)),
-            valid_rows is not None,
-        )
+        cuda_op = _get_cuda_rmsnorm_sigmoid_gate_group128_fp8()
+        if (
+            cuda_op is not None
+            and x.stride(2) == 1
+            and gate.stride(2) == 1
+            and weight.stride(0) == 1
+            and (heads + 3) // 4 <= 65535
+        ):
+            cuda_op(x, gate, weight, out, scale_wire, float(eps), valid_rows)
+        else:
+            block, num_warps = _group128_tile_block(rows, width)
+            grid = (rows, triton.cdiv(width, block))
+            _rmsnorm_sigmoid_gate_group128_kernel[grid](
+                x,
+                gate,
+                x if valid_rows is None else valid_rows,
+                weight,
+                out,
+                scale_wire,
+                rows,
+                heads,
+                *x.stride(),
+                *gate.stride(),
+                eps,
+                block,
+                valid_rows is not None,
+                num_warps=num_warps,
+            )
     return out, scale_wire.T[:rows, :]
 
 
